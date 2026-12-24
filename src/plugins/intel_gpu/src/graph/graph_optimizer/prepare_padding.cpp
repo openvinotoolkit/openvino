@@ -6,11 +6,13 @@
 
 #include "col2im_inst.h"
 #include "convolution_inst.h"
+#include "dynamic_quantize_inst.h"
 #include "fully_connected_inst.h"
 #include "mvn_inst.h"
 #include "pass_manager.h"
 #include "pooling_inst.h"
 #include "program_node.h"
+#include "rms_inst.h"
 #include "sliding_window_utils.hpp"
 
 using namespace cldnn;
@@ -21,22 +23,31 @@ void prepare_padding::run(program& p) {
         if (!node->is_type<fully_connected>()) {
             continue;
         }
+        // The innermost-dim padding below assumes NK / KN weights.
+        if (node->as<fully_connected>().get_primitive()->weights_layout == ov::intel_gpu::op::FcWeightsLayout::GNK) {
+            continue;
+        }
 
         auto& weight_node = node->get_dependency(1);
         if (weight_node.is_constant()) {
-            const size_t alignment = 2;
             auto weight_layout = weight_node.get_output_layout(false);
             const auto const_shape = weight_layout.get_partial_shape().to_shape();
             OPENVINO_ASSERT(!const_shape.empty(), "Data padding for int4 type data with an odd innermost dimension does not support zero dimension.");
             auto inner_most_idx = node->as<fully_connected>().get_primitive()->weights_rank - 1;
+            bool is_k_odd = const_shape[inner_most_idx] % 2 != 0;
+            const bool is_onednn_int4 = node->get_preferred_impl_type() == impl_types::onednn &&
+                                        weight_node.is_type<data>() &&
+                                        (weight_layout.data_type == cldnn::data_types::u4 ||
+                                         weight_layout.data_type == cldnn::data_types::i4);
 
-            if (const_shape[inner_most_idx] % alignment != 0) {
-                std::vector<ov::Dimension::value_type> new_paddings(const_shape.size(), 0);
-                new_paddings[inner_most_idx] = 1;
+            if (is_onednn_int4) {
+                // Align odd packed int4 weight rows to 4 bytes for oneDNN FC performance.
+                const size_t weight_alignment = 8;
+                const auto weight_padding = (weight_alignment - const_shape[inner_most_idx] % weight_alignment) % weight_alignment;
+                if (is_k_odd) {
+                    std::vector<ov::Dimension::value_type> new_paddings(const_shape.size(), 0);
+                    new_paddings[inner_most_idx] = static_cast<ov::Dimension::value_type>(weight_padding);
 
-                if (node->get_preferred_impl_type() == impl_types::onednn && weight_node.is_type<data>() &&
-                    (weight_node.get_output_layout(false).data_type == cldnn::data_types::u4 ||
-                     weight_node.get_output_layout(false).data_type == cldnn::data_types::i4)) {
                     auto weight_in_layout = weight_layout.convert_to_weights_layout(false);
                     auto weight_out_layout = weight_in_layout;
                     weight_out_layout.data_padding = padding::max(weight_out_layout.data_padding, padding({0}, new_paddings));
@@ -45,7 +56,49 @@ void prepare_padding::run(program& p) {
                     auto& new_reorder_node = p.get_or_create(new_reorder);
                     p.add_intermediate(new_reorder_node, *node, weight_node, new_reorder_node.get_dependencies().empty());
                     new_reorder_node.recalc_output_layouts(false);
-                } else if (node->get_preferred_impl_type() == impl_types::ocl &&
+
+                    // Align activation rows to 4 bytes alongside the int4 weights.
+                    // This will cause some amount of runtime performance overhead.
+                    // However, this is necessary to avoid ref kernel selection, and to take advantage of block loading instruction of xe2+ architecture.
+                    // In the future, we may back-propagate padding information to the producer so that it generates padded result directly.
+                    const auto input_layout = node->get_input_layout(0);
+                    const auto input_shape = input_layout.get_partial_shape();
+                    const auto input_element_size = data_type_traits::size_of(input_layout.data_type);
+                    bool activation_aligned = input_element_size % 4 == 0;
+                    if (!activation_aligned && input_shape.size() == 2) {  // Limited to 2d activation only, because it is the only validated path.
+                        const auto input_feature_idx = input_shape.size() - 1;
+                        if (input_shape[input_feature_idx].is_static()) {
+                            const auto input_alignment = 4 / input_element_size;
+                            const auto row_size = input_shape[input_feature_idx].get_length() +
+                                                  input_layout.data_padding._lower_size[input_feature_idx] +
+                                                  input_layout.data_padding._upper_size[input_feature_idx];
+                            const auto input_padding = (input_alignment - row_size % input_alignment) % input_alignment;
+                            activation_aligned = input_padding == 0;
+                            if (!activation_aligned) {
+                                auto input0_new_layout = input_layout;
+                                std::vector<ov::Dimension::value_type> input_paddings(input_shape.size(), 0);
+                                input_paddings[input_feature_idx] = input_layout.data_padding._upper_size[input_feature_idx] + input_padding;
+                                input0_new_layout.data_padding = padding::max(input0_new_layout.data_padding, padding({0}, input_paddings));
+                                auto new_input_reorder = std::make_shared<reorder>("padding_reorder_for_" + node->get_dependency(0).id(),
+                                                                                   input_info(node->get_dependency(0).id()),
+                                                                                   input0_new_layout);
+                                auto& new_input_reorder_node = p.get_or_create(new_input_reorder);
+                                p.add_intermediate(new_input_reorder_node, *node, node->get_dependency(0), new_input_reorder_node.get_dependencies().empty());
+                                new_input_reorder_node.recalc_output_layouts(false);
+                                activation_aligned = true;
+                            }
+                        }
+                    }
+                    if (!activation_aligned) {
+                        GPU_DEBUG_INFO << "[WARNING] " << node->id() << ": INT4 weights were padded, but activation padding was not added. Input layout: "
+                                       << input_layout.to_short_string() << std::endl;
+                    }
+                }
+            } else if (is_k_odd) {
+                std::vector<ov::Dimension::value_type> new_paddings(const_shape.size(), 0);
+                new_paddings[inner_most_idx] = 1;
+
+                if (node->get_preferred_impl_type() == impl_types::ocl &&
                            p.get_config().get_force_implementations().find(node->id()) == p.get_config().get_force_implementations().end() &&
                            node->get_input_layout(0).data_type == cldnn::data_types::f16 && node->get_input_layout(0).format == cldnn::format::bfyx &&
                            node->get_input_layout(0).get_partial_shape()[1].is_static() &&  // feature dim of input should be static
@@ -82,7 +135,14 @@ void prepare_padding::run(program& p) {
                 continue;
             }
 
-            auto add_required_padding = [&p](program_node& node, padding& needed_padding) {
+            auto has_fused_dynamic_quantize = [](const program_node& n) {
+                const auto& fused = n.get_fused_primitives();
+                return std::any_of(fused.begin(), fused.end(), [](const fused_primitive_desc& f_desc) {
+                    return f_desc.is_type<dynamic_quantize>();
+                });
+            };
+
+            auto add_required_padding = [&p, &has_fused_dynamic_quantize](program_node& node, padding& needed_padding) {
                 // Add extra reorder for cldnn primitive to handle required padding if needed
                 auto& input = node.get_dependency(0);
                 bool is_usr_onednn = false;
@@ -92,11 +152,15 @@ void prepare_padding::run(program& p) {
                     }
                 }
 
-                if ((input.get_preferred_impl_type() == impl_types::onednn || is_usr_onednn) && node.get_preferred_impl_type() == impl_types::ocl &&
-                    static_cast<bool>(needed_padding)) {
-                    auto new_reorder = std::make_shared<reorder>(node.id() + "_padding_reorder_for_" + input.id(), input.id(), input.get_output_layout());
+                const bool input_disallows_output_padding = (input.is_type<rms>() || input.is_type<mvn>()) && has_fused_dynamic_quantize(input);
+                if ((input.get_preferred_impl_type() == impl_types::onednn || is_usr_onednn || input_disallows_output_padding) &&
+                    node.get_preferred_impl_type() == impl_types::ocl && static_cast<bool>(needed_padding)) {
+                    const auto dep_with_port = node.get_dependency_with_port(0);
+                    auto new_reorder = std::make_shared<reorder>(node.id() + "_padding_reorder_for_" + input.id(),
+                                                                 input_info(input.id(), dep_with_port.second),
+                                                                 node.get_input_layout(0));
                     auto& new_reorder_node = p.get_or_create(new_reorder);
-                    p.add_intermediate(new_reorder_node, node, input);
+                    p.add_intermediate(new_reorder_node, node, 0);
                     new_reorder_node.recalc_output_layouts(false);
                 }
 
@@ -115,8 +179,9 @@ void prepare_padding::run(program& p) {
 
                 auto in_layout = prim_node.get_input_layout();
                 const auto spatial_rank = in_layout.get_spatial_rank();
-                if (spatial_rank > 3 || spatial_rank < 1)
+                if (spatial_rank > 3 || spatial_rank < 1) {
                     continue;  // FIXME: should support spatial_rank > 3?
+                }
 
                 auto padding_begin = prim->padding_begin;
                 auto padding_end = prim->padding_end;
@@ -266,13 +331,20 @@ void prepare_padding::run(program& p) {
 
         // WA to add reorder between MVN and Convolution or between col2im and Convolution
         // because Conv need input_node data with padding but MVN opt with default format and col2im do not support padding.
-        if (node.get_preferred_impl_type() == impl_types::ocl && format::is_default_format(conv_input_node.get_output_layout().format)) {
-            if (conv_input_node.is_type<mvn>() || conv_input_node.is_type<col2im>()) {
+        const auto dep_with_port = node.get_dependency_with_port(0);
+        const auto conv_in_layout = node.get_input_layout(0);
+        const bool rms_has_fused_dq =
+            conv_input_node.is_type<rms>() &&
+            std::any_of(conv_input_node.get_fused_primitives().begin(), conv_input_node.get_fused_primitives().end(), [](const fused_primitive_desc& f_desc) {
+                return f_desc.is_type<dynamic_quantize>();
+            });
+        if (node.get_preferred_impl_type() == impl_types::ocl && format::is_default_format(conv_in_layout.format)) {
+            if (conv_input_node.is_type<mvn>() || conv_input_node.is_type<col2im>() || (rms_has_fused_dq && static_cast<bool>(needed_padding))) {
                 auto new_reorder = std::make_shared<reorder>(node.id() + "_padding_reorder_for_" + conv_input_node.id(),
-                                                             conv_input_node.id(),
-                                                             conv_input_node.get_output_layout());
+                                                             input_info(conv_input_node.id(), dep_with_port.second),
+                                                             conv_in_layout);
                 auto& new_reorder_node = p.get_or_create(new_reorder);
-                p.add_intermediate(new_reorder_node, node, conv_input_node);
+                p.add_intermediate(new_reorder_node, node, 0);
                 new_reorder_node.recalc_output_layouts(false);
             }
         }
@@ -285,9 +357,8 @@ cldnn::padding prepare_padding::get_needed_padding_for_convolution(convolution_n
     auto conv = node.get_primitive();
     auto conv_layout = node.get_output_layout();
 
-    auto& conv_input_node = node.get_dependency(0);
-    // convolution have only one input primitive
-    auto prev_prim_output_layout = conv_input_node.get_output_layout();
+    // Use the convolution's selected input layout so multi-output producers (e.g., fused DQ scales) are handled accurately.
+    auto prev_prim_output_layout = node.get_input_layout(0);
 
     // Calculating input padding needed for convolution
     auto& filter_node = node.as<convolution>().weights();

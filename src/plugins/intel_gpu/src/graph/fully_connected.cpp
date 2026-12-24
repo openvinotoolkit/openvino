@@ -39,7 +39,7 @@ bool is_batch_after_spatial(const std::string order) {
     return false;
 }
 
-format::type get_preferred_format(fully_connected_node const& node, const kernel_impl_params& impl_param) {
+format::type get_preferred_format(fully_connected_node const& node, const kernel_impl_params& impl_param, data_types output_type) {
     if (node.get_preferred_impl_type() == impl_types::onednn && node.get_preferred_output_fmt() != format::any) {
         return node.get_preferred_output_fmt();
     }
@@ -67,10 +67,24 @@ format::type get_preferred_format(fully_connected_node const& node, const kernel
         no_spatial_padding &= (input_layout.data_padding._upper_size[2 + i] == 0);
     }
 
+    // A batch of 8 (f32) falls through to yxfb, for which fully_connected_gpu_bfyx_ref is the only FC kernel with weight
+    // decompression. An f32 FC with compressed weights that fc_f32_compressed_fits_ocl() accepts, the check the oneDNN routing
+    // applies before it hands an FC to OCL, keeps the plain format and runs on the optimized kernels. Every other FC stays on
+    // the reference kernel, f16 ones too: the optimized kernels accumulate f16 activations in half and convert f32 scales,
+    // zero points and biases to half, while the reference kernel accumulates in f32.
+    const auto desc = impl_param.typed_desc<fully_connected>();
+    const auto input_layout_of = [&](size_t i) -> const layout& {
+        return impl_param.get_input_layout(i);
+    };
+    const auto is_constant_of = [&](size_t i) {
+        return node.get_dependency(i).is_constant();
+    };
+    const bool keep_plain = fc_f32_compressed_fits_ocl(*desc, output_type, input_layout_of, is_constant_of);
+
     if (input_layout.data_type == data_types::f32 &&
         one_of<cldnn::format>(input_layout.format, {format::bfyx, format::bfzyx, format::bfwzyx}) &&
         no_spatial_padding &&
-        input_layout.batch() != 8) {
+        (input_layout.batch() != 8 || keep_plain)) {
         return input_layout.format;
     }
 
@@ -106,6 +120,15 @@ layout fully_connected_inst::calc_output_layout(fully_connected_node const& node
     auto input_pshape = input_layout.get_partial_shape();
     auto weights_layout = *impl_param.weights_layout;
     auto weights_pshape = weights_layout.get_partial_shape();
+    if (desc->weights_layout == ov::intel_gpu::op::FcWeightsLayout::GNK) {
+        // Legacy shape inference pads [G, N, gs] to bfyx [G, N, gs, 1].
+        if (desc->weights_rank == 3 && weights_pshape.size() == 4 && weights_pshape[3] == 1) {
+            weights_pshape = ov::PartialShape{weights_pshape[0], weights_pshape[1], weights_pshape[2]};
+        }
+        const auto dims = ov::intel_gpu::op::fc_weight_dims(weights_pshape, desc->weights_layout);
+        weights_pshape = ov::PartialShape{dims.N, dims.K};
+        weights_layout.set_partial_shape(weights_pshape);
+    }
     auto output_type = desc->output_data_types[0].value_or(input_layout.data_type);
     if (data_type_traits::is_i8_u8(input_layout.data_type) && desc->output_data_types[0]) {
         output_type = *desc->output_data_types[0];
@@ -145,14 +168,14 @@ layout fully_connected_inst::calc_output_layout(fully_connected_node const& node
         weights_layout.set_partial_shape(reshape_to_2d(weights_pshape, feature));
     }
 
-    format output_format = get_preferred_format(node, impl_param);
+    format output_format = get_preferred_format(node, impl_param, output_type);
 
     const auto& fused_prims = node.get_fused_primitives();
     for (const auto& f : fused_prims) {
         if (f.is_type<swiglu>()) {
             OPENVINO_ASSERT(fused_prims.size() == 1, "[GPU] Other operation is fused in addition to swiglu!");
             OPENVINO_ASSERT(fused_prims[0].typed_desc<swiglu>()->glu_type == ov::op::internal::GLU::GluType::Swish);
-            ov::PartialShape out_pshape = f.output_layout.get_partial_shape();
+            ov::PartialShape out_pshape = f.get_output_layout().get_partial_shape();
             GPU_DEBUG_TRACE_DETAIL << impl_param.desc->id << " fused with swiglu so override with its output layout: " << out_pshape.to_string()
                                     << std::endl;
             return layout(out_pshape, output_type, output_format);
@@ -209,9 +232,14 @@ std::vector<layout> fully_connected_inst::calc_output_layouts(fully_connected_no
 
     ov::op::v0::MatMul matmul_op;
     matmul_op.set_transpose_b(desc->weights_transposed);
+    auto weights_shape = weights_layout.get<ShapeType>();
+    if (desc->weights_layout == ov::intel_gpu::op::FcWeightsLayout::GNK) {
+        const auto dims = ov::intel_gpu::op::fc_weight_dims(weights_layout.get_partial_shape(), desc->weights_layout);
+        weights_shape = ShapeType{dims.N, dims.K};
+    }
     std::vector<ShapeType> input_shapes = {
         input_layout.get<ShapeType>(),
-        weights_layout.get<ShapeType>()
+        weights_shape
     };
 
     std::vector<ShapeType> output_shapes = ov::op::v0::shape_infer(&matmul_op, input_shapes);
@@ -236,7 +264,7 @@ std::vector<layout> fully_connected_inst::calc_output_layouts(fully_connected_no
 
     bool is_static = input_layout.is_static() && weights_layout.is_static();
     bool allow_new_shape_infer = impl_param.get_program().is_new_shape_infer();
-    format::type output_format = is_static && !allow_new_shape_infer ? get_preferred_format(node, impl_param) :
+    format::type output_format = is_static && !allow_new_shape_infer ? get_preferred_format(node, impl_param, output_type) :
                                               input_layout.format.value;
 
     if (node.get_preferred_output_fmt() != format::any) {
@@ -331,6 +359,17 @@ kernel_impl_params fully_connected_inst::get_fake_aligned_params(kernel_impl_par
             return std::move(orig_impl_param);
         }
 
+        // A 4-bit FC with 2..4 rows has a 128-register gemm kernel (4 columns); padding the rows to 16 sends it
+        // to the 256-register systolic kernel, which runs half the hardware threads per EU. Both are oneDNN
+        // kernels, and oneDNN runs the FC only on GPUs with XMX (immad).
+        if (orig_impl_param.dev_type == cldnn::device_type::integrated_gpu && orig_impl_param.get_device_info().supports_immad && batch_size >= 2 &&
+            batch_size <= 4 && orig_impl_param.weights_layout.has_value()) {
+            const auto small_row_wdt = orig_impl_param.weights_layout.value().data_type;
+            if (small_row_wdt == data_types::i4 || small_row_wdt == data_types::u4) {
+                return std::move(orig_impl_param);
+            }
+        }
+
         size_t fake_align_base = 8;
         if (orig_impl_param.dev_type == cldnn::device_type::integrated_gpu) {
             auto weights_layout_dt = orig_impl_param.weights_layout.value().data_type;
@@ -374,6 +413,7 @@ std::string fully_connected_inst::to_string(fully_connected_node const& node) {
 
     json_composite fc_info;
     fc_info.add("weights id", weights_id);
+    fc_info.add("weights layout", ov::intel_gpu::op::to_string(desc->weights_layout));
     fc_info.add("bias id", bias_id);
     fc_info.add("compressed weights", desc->compressed_weights ? "true" : "false");
     if (desc->compressed_weights) {

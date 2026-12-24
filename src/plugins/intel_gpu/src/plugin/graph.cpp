@@ -5,6 +5,7 @@
 #include "intel_gpu/graph/serialization/helpers.hpp"
 #include "intel_gpu/runtime/layout.hpp"
 #include "openvino/core/any.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/runtime/plugin_config.hpp"
 #include "openvino/runtime/threading/executor_manager.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
@@ -26,14 +27,22 @@
 #include "intel_gpu/primitives/dynamic_quantize.hpp"
 #include "intel_gpu/primitives/grouped_matmul.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
+#include "intel_gpu/primitives/kv_cache.hpp"
+#include "intel_gpu/primitives/paged_attention.hpp"
 #include "dynamic_quantize_inst.h"
 #include "grouped_matmul_inst.h"
 #include "fully_connected_inst.h"
+#include "paged_attention_inst.h"
+
+#include "intel_gpu/primitives/tp_allreduce.hpp"
+#include "intel_gpu/primitives/tp_gather.hpp"
+#include "mp/communicator.hpp"
 
 #include <list>
 #include <set>
 #include <unordered_set>
 #include <sstream>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <algorithm>
@@ -79,11 +88,11 @@ std::optional<std::chrono::microseconds> extract_start_time_from_intervals(
 
 namespace ov::intel_gpu {
 
-Graph::Graph(std::shared_ptr<ov::Model> model, const RemoteContextImpl::Ptr& context, const ExecutionConfig& config, uint16_t stream_id)
+Graph::Graph(std::shared_ptr<ov::Model> model, const RemoteContextImpl::Ptr& context, const ExecutionConfig& config, uint16_t stream_id, ov::internal::WeightSharingCtxPtr weight_sharing_ctx)
     : m_context(context)
     , m_config(config)
     , m_stream_id(stream_id) {
-    auto program_builder = std::make_shared<ProgramBuilder>(model, get_engine(), config);
+    auto program_builder = std::make_shared<ProgramBuilder>(model, get_engine(), config, weight_sharing_ctx);
     m_config = program_builder->get_config();
 
     build(program_builder->get_compiled_program());
@@ -94,6 +103,7 @@ Graph::Graph(std::shared_ptr<ov::Model> model, const RemoteContextImpl::Ptr& con
     profilingIDs = program_builder->profiling_ids;
     perfMap = program_builder->perfMap;
     m_input_layouts = program_builder->get_input_layouts();
+    m_weight_sharing_source_buffers = program_builder->get_weight_sharing_source_buffers();
 }
 
 Graph::Graph(cldnn::BinaryInputBuffer &ib, const RemoteContextImpl::Ptr& context, const ExecutionConfig& config, uint16_t stream_id)
@@ -152,7 +162,8 @@ Graph::Graph(std::shared_ptr<Graph> graph, uint16_t stream_id)
         , prevPrimitiveIDs(graph->prevPrimitiveIDs)
         , perfMap(graph->perfMap)
         , profilingIDs(graph->profilingIDs)
-        , m_input_layouts(graph->m_input_layouts) {
+        , m_input_layouts(graph->m_input_layouts)
+        , m_paged_attention_block_size(graph->m_paged_attention_block_size) {
     build(graph->get_network()->get_program());
 }
 
@@ -217,6 +228,22 @@ Graph::~Graph() {
 void Graph::build(std::shared_ptr<cldnn::program> program) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Graph::build");
 
+    for (const auto& node : program->get_processing_order()) {
+        if (node->is_type<cldnn::paged_attention>()) {
+            auto pa_prim = node->as<cldnn::paged_attention>().get_primitive();
+            size_t current_bs = pa_prim->get_block_size();
+            if (!m_paged_attention_block_size) {
+                m_paged_attention_block_size = current_bs;
+            } else {
+                OPENVINO_ASSERT(m_paged_attention_block_size.value() == current_bs,
+                                "[GPU] All PagedAttention layers must agree on the same block size, got ",
+                                m_paged_attention_block_size.value(),
+                                " vs ",
+                                current_bs);
+            }
+        }
+    }
+
     auto* external_queue = m_context->get_external_queue();
     if (external_queue) {
         OPENVINO_ASSERT(m_config.get_num_streams() == 1, "[GPU] Throughput streams can't be used with shared queue!");
@@ -225,6 +252,26 @@ void Graph::build(std::shared_ptr<cldnn::program> program) {
     } else {
         m_network = std::make_shared<cldnn::network>(program, m_stream_id);
     }
+    bind_collectives();
+
+    std::vector<cldnn::tensor_conversion_key> conversion_keys;
+    for (const auto& variable : m_network->get_variables_info()) {
+        const auto& info = variable.second;
+        const bool special_kv_state = std::any_of(info.m_primitives.begin(), info.m_primitives.end(),
+            [](const cldnn::primitive* primitive) {
+                const auto* kv = dynamic_cast<const cldnn::kv_cache*>(primitive);
+                return kv != nullptr && (kv->compressed || kv->indirect);
+            });
+        if (special_kv_state) {
+            continue;
+        }
+
+        const auto source_type = info.m_user_specified_type == ov::element::dynamic
+                                     ? info.m_layout.data_type
+                                     : static_cast<ov::element::Type_t>(info.m_user_specified_type);
+        conversion_keys.emplace_back(source_type, info.m_layout.data_type);
+    }
+    program->prepare_tensor_conversions(conversion_keys);
 
     std::string dry_run_path = GPU_DEBUG_VALUE_OR(m_config.get_dry_run_path(), "");
     std::string dump_graphs_path = GPU_DEBUG_VALUE_OR(m_config.get_dump_graphs_path(), "");
@@ -248,6 +295,116 @@ void Graph::build(std::shared_ptr<cldnn::program> program) {
 
 bool Graph::use_external_queue() const {
     return m_context->get_external_queue() != nullptr;
+}
+
+void Graph::bind_collectives() {
+    std::vector<cldnn::mp::CollectiveUse> collectives;
+    for (const auto& id : m_network->get_executed_primitive_ids()) {
+        const auto inst = m_network->get_primitive(id);
+        if (const auto prim = std::dynamic_pointer_cast<const cldnn::tp_allreduce>(inst->desc())) {
+            collectives.push_back({id, prim->collective_id, prim->rank, prim->world_size});
+        } else if (const auto prim = std::dynamic_pointer_cast<const cldnn::tp_gather>(inst->desc())) {
+            collectives.push_back({id, prim->collective_id, prim->rank, prim->world_size});
+        }
+    }
+    if (collectives.empty()) {
+        return;
+    }
+
+    const auto& communicator = m_context->get_mp_communicator();
+    OPENVINO_ASSERT(communicator != nullptr,
+                    "[GPU][MP] the model contains model-parallel collectives (", collectives.front().name,
+                    ", ...) and needs an MP context, but was compiled for an ordinary context");
+    // The plugin asks for an in-order queue, but the environment or a debug config can still override it.
+    const auto queue_type = m_network->get_stream().get_queue_type();
+    OPENVINO_ASSERT(!communicator->requires_in_order_queue() || queue_type == QueueTypes::in_order,
+                    "[GPU][MP] communication backend ",
+                    communicator->backend(),
+                    " needs an in-order queue, the model's ",
+                    ov::intel_gpu::queue_type.name(),
+                    " resolved to ",
+                    queue_type);
+    m_network->set_mp_channel(communicator->bind(collectives, m_stream_id));
+}
+
+void Graph::throw_if_collectives_failed() const {
+    if (const auto& channel = m_network->get_mp_channel()) {
+        channel->throw_if_aborted();
+    }
+}
+
+void Graph::abort_collectives(const std::string& reason) const {
+    if (const auto& channel = m_network->get_mp_channel()) {
+        channel->abort("[GPU][MP] rank " + std::to_string(channel->rank()) + " failed: " + reason);
+    }
+}
+
+std::vector<ov::AttentionCache::GroupInfo> Graph::get_cache_groups(const std::vector<ov::Output<const ov::Node>>& inputs) const {
+    using cldnn::paged_attention;
+    std::map<cldnn::primitive_id, size_t> port_of;
+    for (const auto& [port, ids] : inputPrimitiveIDs) {
+        for (const auto& id : ids) {
+            port_of.emplace(id, port);
+        }
+    }
+
+    std::set<size_t> cache_ports;
+    size_t block_size = 0;
+    for (const auto& id : m_network->get_executed_primitive_ids()) {
+        const auto prim = std::dynamic_pointer_cast<const paged_attention>(m_network->get_primitive(id)->desc());
+        if (!prim) {
+            continue;
+        }
+        const size_t prim_block_size = prim->has_xattention ? paged_attention::block_size_xattn : paged_attention::block_size;
+        OPENVINO_ASSERT(block_size == 0 || block_size == prim_block_size,
+                        "[GPU][MP] the paged-attention operations of one model use different block sizes");
+        block_size = prim_block_size;
+        for (const auto idx : {paged_attention::KEY_CACHE, paged_attention::VALUE_CACHE}) {
+            const auto it = port_of.find(prim->input.at(idx).pid);
+            OPENVINO_ASSERT(it != port_of.end(), "[GPU][MP] a cache input of ", id, " is not an input of the model");
+            cache_ports.insert(it->second);
+        }
+    }
+    if (cache_ports.empty()) {
+        return {};
+    }
+
+    ov::AttentionCache::GroupInfo group;
+    group.kind = ov::AttentionCache::GroupInfo::Kind::KEY_VALUE;
+    group.block_size = block_size;
+    for (const auto port : cache_ports) {
+        const auto& input = inputs.at(port);
+        const auto& shape = input.get_partial_shape();
+        OPENVINO_ASSERT(shape.rank().is_static() && shape.size() >= 2 && input.get_element_type().is_static(),
+                        "[GPU][MP] paged-attention cache input ", input.get_any_name(), " is not settled: ", shape, " ",
+                        input.get_element_type());
+        // Static only when the paged-attention op carries its head counts and sizes as runtime info.
+        const bool static_block = std::all_of(shape.begin() + 1, shape.end(), [](const ov::Dimension& d) {
+            return d.is_static();
+        });
+        OPENVINO_ASSERT(static_block, "[GPU][MP] paged-attention cache input ", input.get_any_name(), " has a dynamic dimension within a block: ", shape);
+        size_t block_elements = 1;
+        for (size_t d = 1; d < shape.size(); ++d) {
+            block_elements *= static_cast<size_t>(shape[d].get_length());
+        }
+        group.block_size_in_bytes += ov::util::get_memory_size(input.get_element_type(), block_elements);
+
+        // SDPAToPagedAttention names a cache input <key|value>_cache.<layer>.
+        const auto name = input.get_any_name();
+        const auto dot = name.rfind('.');
+        OPENVINO_ASSERT(dot != std::string::npos && dot + 1 < name.size() &&
+                            std::all_of(name.begin() + dot + 1, name.end(), [](char c) {
+                                return std::isdigit(static_cast<unsigned char>(c)) != 0;
+                            }),
+                        "[GPU][MP] paged-attention cache input ", name, " does not end in its layer index");
+        ov::AttentionCache::TensorInfo tensor;
+        tensor.name = name;
+        tensor.layer = static_cast<size_t>(std::stoull(name.substr(dot + 1)));
+        tensor.element_type = input.get_element_type();
+        tensor.shape = shape;
+        group.tensors.push_back(std::move(tensor));
+    }
+    return {group};
 }
 
 std::shared_ptr<ov::Model> Graph::get_runtime_model(std::vector<cldnn::primitive_info>& primitives_info, bool filter_const_primitives) {
@@ -509,6 +666,10 @@ std::shared_ptr<ov::Model> Graph::get_runtime_model(std::vector<cldnn::primitive
                             info["wzp_precision"] = ov::element::Type(zp_layout.data_type).get_type_name();
                         }
                     }
+                } else if (node.is_type<cldnn::paged_attention>()) {
+                    auto pa_prim = node.as<cldnn::paged_attention>().get_primitive();
+                    size_t block_size = pa_prim->get_block_size();
+                    info["block_size"] = std::to_string(block_size);
                 }
             }
         }
@@ -587,7 +748,11 @@ std::shared_ptr<ov::Model> Graph::get_runtime_model(std::vector<cldnn::primitive
         create_ov_node(pi);
     }
 
-    return std::make_shared<ov::Model>(results, params, "runtime_gpu_graph");
+    auto runtime_model = std::make_shared<ov::Model>(results, params, "runtime_gpu_graph");
+    if (auto pa_block_size = getPagedAttentionBlockSize()) {
+        runtime_model->get_rt_info()[ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE] = *pa_block_size;
+    }
+    return runtime_model;
 }
 
 // Cache blob format:

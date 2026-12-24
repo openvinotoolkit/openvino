@@ -8,6 +8,7 @@
 
 #include <openvino/core/parallel.hpp>
 
+#include "openvino/core/type/float16.hpp"
 #include "util.hpp"
 #include "util_xarch.hpp"
 
@@ -1576,6 +1577,34 @@ void ov::npuw::util::XARCH::unpack_u8f16(const ov::SoPtr<ov::ITensor>& from,
 #endif
 }
 
+void ov::npuw::util::XARCH::to_f16_buffer(const float* src, ov::float16* dst, std::size_t count) {
+    std::size_t scalar_start = 0;
+#if defined(HAVE_AVX2)
+    constexpr std::size_t vec_size = 8;
+    constexpr std::size_t block_size = 4096;
+    const std::size_t vector_elements = count - count % vec_size;
+    const std::size_t nblocks = vector_elements / block_size + (vector_elements % block_size != 0);
+    const auto convert_block = [&](std::size_t block) {
+        const std::size_t begin = block * block_size;
+        const std::size_t end = begin + std::min(block_size, vector_elements - begin);
+        for (std::size_t i = begin; i < end; i += vec_size) {
+            const __m256 values = _mm256_loadu_ps(src + i);
+            const __m128i converted = _mm256_cvtps_ph(values, _MM_FROUND_TO_NEAREST_INT);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), converted);
+        }
+    };
+    if (nblocks > 1) {
+        ov::parallel_for(nblocks, convert_block);
+    } else if (nblocks == 1) {
+        convert_block(0);
+    }
+    scalar_start = vector_elements;
+#endif
+    for (std::size_t i = scalar_start; i < count; ++i) {
+        dst[i] = ov::float16(src[i]);
+    }
+}
+
 ov::Tensor ov::npuw::util::XARCH::to_f16(const ov::Tensor& t) {
     ov::Shape shape = t.get_shape();
     NPUW_ASSERT(t.get_element_type() == ov::element::f32);
@@ -1585,18 +1614,7 @@ ov::Tensor ov::npuw::util::XARCH::to_f16(const ov::Tensor& t) {
     ov::Tensor tnew(ov::element::f16, shape);
 
 #if defined(HAVE_AVX2)
-    const float* psrc = t.data<float>();
-    uint8_t* pdst = static_cast<uint8_t*>(tnew.data());
-    const std::size_t nblocks = t.get_size() / 8;
-
-    ov::parallel_for(nblocks, [&](std::size_t i) {
-        const float* psrc_block = psrc + i * 8;
-        uint8_t* pdst_block = pdst + i * 16;  // 8 * 2 bytes for f16
-        __m256 vsrc = _mm256_loadu_ps(psrc_block);
-        __m128i vout = _mm256_cvtps_ph(vsrc, _MM_FROUND_TO_NEAREST_INT);
-        __m128i* pout = reinterpret_cast<__m128i*>(pdst_block);
-        _mm_storeu_si128(pout, vout);
-    });
+    to_f16_buffer(t.data<float>(), tnew.data<ov::float16>(), t.get_size());
 #else
     OPENVINO_THROW("AVX2 support is necessary but it's not enabled!");
 #endif
@@ -2034,4 +2052,45 @@ void ov::npuw::util::XARCH::unpack_f8f16_scale(const ov::SoPtr<ov::ITensor>& fro
 #else
     OPENVINO_THROW("AVX2 support is necessary but it's not enabled!");
 #endif
+}
+
+void ov::npuw::util::XARCH::rerotate_f16_rows(uint16_t* plane,
+                                              size_t num_tokens,
+                                              size_t seq_stride,
+                                              size_t rows_per_token,
+                                              size_t head_dim,
+                                              const float* delta_cos,
+                                              const float* delta_sin,
+                                              size_t half) {
+    for (size_t t = 0; t < num_tokens; ++t) {
+        const float* dcos = delta_cos + t * half;
+        const float* dsin = delta_sin + t * half;
+        uint16_t* token = plane + t * seq_stride;
+        for (size_t r = 0; r < rows_per_token; ++r) {
+            uint16_t* row = token + r * head_dim;
+            size_t j = 0;
+#if defined(HAVE_AVX2)
+            for (; j + 8 <= half; j += 8) {
+                const __m256 a = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(row + j)));
+                const __m256 b = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(row + j + half)));
+                const __m256 c = _mm256_loadu_ps(dcos + j);
+                const __m256 s = _mm256_loadu_ps(dsin + j);
+                // The compiler contracts these into FMAs, so a value here can land one
+                // f16 ULP away from what the scalar tail below would produce. Harmless
+                // for an f16 cache, but it does mean the two paths are not bit-equal.
+                const __m256 lo = _mm256_sub_ps(_mm256_mul_ps(a, c), _mm256_mul_ps(b, s));
+                const __m256 hi = _mm256_add_ps(_mm256_mul_ps(b, c), _mm256_mul_ps(a, s));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(row + j), _mm256_cvtps_ph(lo, _MM_FROUND_TO_NEAREST_INT));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(row + j + half),
+                                 _mm256_cvtps_ph(hi, _MM_FROUND_TO_NEAREST_INT));
+            }
+#endif
+            for (; j < half; ++j) {
+                const float a = static_cast<float>(ov::float16::from_bits(row[j]));
+                const float b = static_cast<float>(ov::float16::from_bits(row[j + half]));
+                row[j] = ov::float16(a * dcos[j] - b * dsin[j]).to_bits();
+                row[j + half] = ov::float16(b * dcos[j] + a * dsin[j]).to_bits();
+            }
+        }
+    }
 }

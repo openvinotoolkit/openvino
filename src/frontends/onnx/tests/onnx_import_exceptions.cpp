@@ -16,6 +16,14 @@ TEST(onnx_importer, exception_throws_Exception) {
     EXPECT_THROW(convert_model("depth_to_space_bad_blocksize.onnx"), Exception);
 }
 
+TEST(onnx_importer, attention_missing_weights) {
+    EXPECT_THROW(convert_model("com.microsoft/attention_missing_weights.onnx"), Exception);
+}
+
+TEST(onnx_importer, attention_invalid_mask_length) {
+    EXPECT_THROW(convert_model("com.microsoft/attention_invalid_mask_length.onnx"), Exception);
+}
+
 TEST(onnx_importer, exception_msg_Exception) {
     try {
         convert_model("depth_to_space_bad_blocksize.onnx");

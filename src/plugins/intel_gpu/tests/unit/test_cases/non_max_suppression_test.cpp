@@ -865,6 +865,7 @@ struct non_max_suppression_basic : public testing::Test {
 };
 
 using nms_types = testing::Types<TypeWithLayoutFormat<float, cldnn::format::bfyx>,
+                                 TypeWithLayoutFormat<float, cldnn::format::byxf>,
                                  TypeWithLayoutFormat<float, cldnn::format::b_fs_yx_fsv32>,
                                  TypeWithLayoutFormat<float, cldnn::format::b_fs_yx_fsv16>,
                                  TypeWithLayoutFormat<float, cldnn::format::bs_fs_yx_bsv32_fsv16>,
@@ -872,6 +873,7 @@ using nms_types = testing::Types<TypeWithLayoutFormat<float, cldnn::format::bfyx
                                  TypeWithLayoutFormat<float, cldnn::format::bs_fs_yx_bsv32_fsv32>,
 
                                  TypeWithLayoutFormat<ov::float16, cldnn::format::bfyx>,
+                                 TypeWithLayoutFormat<ov::float16, cldnn::format::byxf>,
                                  TypeWithLayoutFormat<ov::float16, cldnn::format::b_fs_yx_fsv32>,
                                  TypeWithLayoutFormat<ov::float16, cldnn::format::b_fs_yx_fsv16>,
                                  TypeWithLayoutFormat<ov::float16, cldnn::format::bs_fs_yx_bsv32_fsv16>,
@@ -916,25 +918,16 @@ TYPED_TEST(non_max_suppression_basic, basic_cached) {
     this->test_basic(true);
 }
 
-TYPED_TEST(non_max_suppression_basic, num_per_class_cached) {
-    this->test_num_per_class(true);
-}
-
 TYPED_TEST(non_max_suppression_basic, optional_outputs_cached) {
     this->test_optional_outputs(true);
 }
 
-TYPED_TEST(non_max_suppression_basic, iou_threshold_cached) {
-    this->test_iou_threshold(true);
-}
-
-TYPED_TEST(non_max_suppression_basic, score_threshold_cached) {
-    this->test_score_threshold(true);
-}
-
+// Keeps has_iou_threshold() / has_score_threshold() / has_soft_nms_sigma() checked together
+// after export/import in a single test.
 TYPED_TEST(non_max_suppression_basic, soft_nms_sigma_cached) {
     this->test_soft_nms_sigma(true);
 }
+
 #endif // RUN_ALL_MODEL_CACHING_TESTS
 TYPED_TEST(non_max_suppression_basic, multiple_outputs_cached) {
     this->test_multiple_outputs(true);

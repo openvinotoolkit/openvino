@@ -57,8 +57,11 @@ static constexpr Property<int32_t, PropertyMutability::RO> execution_units_count
 static constexpr Property<uint32_t, PropertyMutability::RO> cacheline_size{"GPU_CACHELINE_SIZE"};
 
 /**
- * @brief Read-only property to get statistics of GPU memory allocated by engine for each allocation type
+ * @brief Read-only property to get statistics of GPU memory allocated in the current process on the device for each
+ * allocation type, summed over all its contexts (the default one, user-created and model-parallel ones).
  * It contains information about current memory usage
+ * @note Memory the application allocates through native GPU APIs (including buffers it shares with OpenVINO as remote
+ * tensors), driver-internal allocations and allocations of other processes are not counted.
  * @ingroup ov_runtime_ocl_gpu_prop_cpp_api
  */
 static constexpr Property<std::map<std::string, uint64_t>, PropertyMutability::RO> memory_statistics{
@@ -180,20 +183,13 @@ static constexpr Property<bool> enable_large_allocations{"GPU_ENABLE_LARGE_ALLOC
  * When set to 0 (default), all weights are resident on GPU. A value of N means
  * N% of eligible weights are streamed from host memory on demand via an LRU cache,
  * reducing GPU memory usage at the cost of inference latency.
- * Currently supported for MoE expert weights only.
+ * Currently supported for MoE expert weights only. This property requires weightless
+ * caching: it automatically enables @ref ov::enable_weightless unless the user explicitly
+ * disables it. Setting this property together with @ref ov::enable_weightless(false) or
+ * @ref ov::cache_mode(ov::CacheMode::OPTIMIZE_SPEED) throws an exception.
  * @ingroup ov_runtime_ocl_gpu_prop_cpp_api
  */
 static constexpr Property<size_t, PropertyMutability::RW> offload_ratio{"OFFLOAD_RATIO"};
-
-/**
- * @brief Read-only property to get the PagedAttention block size used by the compiled model.
- * Block size is device-specific (e.g., 16 for standard PA on GPU, 256 under XAttention)
- * and is required for correct logical-to-physical block mapping when driving the PA graph directly.
- * Returns 0 if the model does not use PagedAttention.
- * @ingroup ov_runtime_ocl_gpu_prop_cpp_api
- */
-static constexpr Property<uint64_t, PropertyMutability::RO> paged_attention_block_size{
-    "GPU_PAGED_ATTENTION_BLOCK_SIZE"};
 
 /**
  * @brief These keys instruct the GPU plugin to use surface/buffer memory type.

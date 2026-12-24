@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <mutex>
 #include <optional>
 
 #include "attention.hpp"
@@ -13,6 +14,7 @@
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "moe_transformations/moe_transformation.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
@@ -26,6 +28,7 @@
 #include "spatial.hpp"
 #include "v1/subgraph_pipeline.hpp"
 #include "weights_bank.hpp"
+#include "weights_context.hpp"
 
 namespace intel_npu {
 class Plugin;
@@ -38,7 +41,20 @@ public:
     static std::shared_ptr<ov::npuw::ICompiledModel> create(const std::shared_ptr<ov::Model>& model,
                                                             const std::shared_ptr<const ov::IPlugin>& plugin,
                                                             const ov::AnyMap& properties);
+    // True when the stream holds an NPUW blob: a partitioned ORC container or an
+    // indicator-headed blob. The stream position is left where it was.
+    static bool is_npuw_blob(std::istream& stream);
+    // Imports any NPUW blob, routing it to the matching implementation's
+    // import_model(). The import counterpart of create().
+    static std::shared_ptr<ov::npuw::ICompiledModel> import_model(std::istream& stream,
+                                                                  const std::shared_ptr<const ov::IPlugin>& plugin,
+                                                                  const ov::AnyMap& properties);
     ICompiledModel(const std::shared_ptr<ov::Model>& model, const std::shared_ptr<const ov::IPlugin>& plugin);
+    // For a model whose tensors the caller allocates in the context of another device
+    ICompiledModel(const std::shared_ptr<ov::Model>& model,
+                   const std::shared_ptr<const ov::IPlugin>& plugin,
+                   const ov::SoPtr<ov::IRemoteContext>& context)
+        : ov::ICompiledModel(model, plugin, context) {}
 };
 
 // Minimum interface consumed by LLMCompiledModel from its sub-compiled models
@@ -147,6 +163,7 @@ private:
     friend class LLMInferRequest;
     friend class moe::MoEExecutor;
     friend class CompiledModelDescSerializationAccess;
+    friend class GQACompiledModel;
 
     bool compile_for_success(std::size_t id, const std::vector<std::string>& devices);
     ov::SoPtr<ov::ICompiledModel> compile_submodel(const std::shared_ptr<ov::Model>& submodel,
@@ -193,7 +210,8 @@ private:
 
     // API for easily create and manage NPUW infer-requests (promoted to ICompiledModel_v0)
 
-    bool is_gather_closure(const std::size_t idx, const std::size_t cidx) const;
+    bool is_read_by_host(const std::size_t idx, const std::size_t cidx) const;
+    bool is_host_write_gather_closure(const std::size_t idx, const std::size_t cidx) const;
     bool unpack_required(const std::size_t idx) const;
     bool unpack_required(const std::size_t idx, const std::size_t cidx) const;
 
@@ -201,10 +219,6 @@ private:
     void implement_properties();
 
     bool should_use_quantized_host_gather(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& properties) const;
-
-    // For full deserialization flow with weights (promoted to ICompiledModel_v0)
-    // For weightless serialization flow
-    void store_const_offsets(const std::shared_ptr<ov::Model>& model);
 
     // finalize_weights_bank() promoted to ICompiledModel_v0
     void detach_memory();
@@ -238,6 +252,16 @@ private:
 
     DeviceProperties m_meta_devices;
 
+    // set_property() updates m_meta_devices and m_non_npuw_props at runtime, while failsafe
+    // fallback compilation, infer request creation, get_property() and export may read them
+    // concurrently. m_props_mutex guards both maps and is held only for short map accesses, never
+    // while calling into the submodels: failsafe calls back into compile_submodel() under its own
+    // lock, so the lock order is m_set_property_mutex -> failsafe lock -> m_props_mutex.
+    mutable std::mutex m_props_mutex;
+    // Serializes set_property() calls so the submodels and the configs end up with the same values
+    std::mutex m_set_property_mutex;
+    ov::AnyMap non_npuw_props() const;
+
     DevList m_dev_list;
 
     struct execution_stats {
@@ -268,6 +292,9 @@ private:
 
         Subgraph::Gather host_gather;
         Subgraph::QuantUnpackGather quant_unpack_gather;
+
+        bool is_host_read_gather_closure(int64_t closure_id) const;
+        bool is_host_read_quantized_gather_closure(int64_t closure_id) const;
         std::optional<ov::npuw::compiled::Spatial> spatial;
         ov::npuw::v1::subgraphs::CompiledPipeline pipeline;
 
@@ -278,6 +305,10 @@ private:
         // FIXME: This is a 1:1 copy of the ov::npuw::Subgraph structure
         // w.r.t. function calls
         std::size_t param_base = 0;
+
+        std::size_t get_closure_param_id(std::size_t closure_id) const {
+            return param_base + closure_id;
+        }
 
         struct Closure {
             std::vector<ov::Tensor> closure;
@@ -305,9 +336,18 @@ private:
         execution_stats stat;
 
         void serialize(ov::npuw::s11n::Stream& stream,
-                       const ov::npuw::s11n::WeightsContext& ctx,
-                       std::optional<std::size_t> orc_device_index = std::nullopt,
-                       const ov::npuw::s11n::SubmodelDeserializeCtx* submodel_ctx = nullptr);
+                       const ov::npuw::s11n::ExportWeightsContext& ctx,
+                       std::optional<std::size_t> orc_device_index = std::nullopt);
+        void deserialize(ov::npuw::s11n::Stream& stream,
+                         const ov::npuw::s11n::ImportWeightsContext& ctx,
+                         const ov::npuw::s11n::SubmodelDeserializeCtx* submodel_ctx = nullptr);
+
+    private:
+        template <typename WeightsCtx>
+        void serialize_impl(ov::npuw::s11n::Stream& stream,
+                            const WeightsCtx& ctx,
+                            std::optional<std::size_t> orc_device_index,
+                            const ov::npuw::s11n::SubmodelDeserializeCtx* submodel_ctx);
     };
     std::vector<CompiledModelDesc> m_compiled_submodels;
 
@@ -320,11 +360,13 @@ private:
 
     std::unordered_map<const void*, std::size_t> m_const_to_offset;
     ov::npuw::s11n::BF16Cache m_bf16_consts;
-    ov::npuw::s11n::WeightsContext m_import_weights_ctx;
+    ov::npuw::s11n::ImportWeightsContext m_import_weights_ctx;
 
     std::shared_future<void> m_eval_future;
 
     static void validate_submodels(const std::vector<CompiledModelDesc>& submodels);
+
+    std::shared_ptr<ov::weight_sharing::Context> m_shared_ctx_ptr;
 };
 
 struct CompiledModelDescTestAccessor {
@@ -358,12 +400,16 @@ struct CompiledModelDescTestAccessor {
 // Throws ov::Exception when an index would cause an out-of-bounds vector access
 // in bind_global_params / unpack_closure at inference time.
 // has_compiled_model: true when a compiled_model was loaded (enables input-bounds checks).
+// skip_param_base_bound_check: true when a runtime behavior (e.g. HostFlashAttention) owns the
+// function prologue and substitutes its own, differently-shaped compiled model, making the
+// generic param_base/closure_size vs n_model_inputs invariant inapplicable.
 void validate_submodel_indices(const Subgraph::Gather& host_gather,
                                const Subgraph::QuantUnpackGather& quant_unpack_gather,
                                std::size_t param_base,
                                std::size_t closure_size,
                                bool has_compiled_model,
-                               std::size_t n_model_inputs);
+                               std::size_t n_model_inputs,
+                               bool skip_param_base_bound_check = false);
 
 }  // namespace npuw
 }  // namespace ov

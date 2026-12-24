@@ -3,36 +3,37 @@
 //
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
+#include <algorithm>
+#include <chrono>
+#include <utility>
+
 #include "auto_schedule.hpp"
 
+#include <stdexcept>
+
 #include "async_infer_request.hpp"
-#include "openvino/runtime/compilation_context.hpp"
-#include "openvino/util/file_util.hpp"
 #include "plugin.hpp"
 
 // ------------------------------AutoSchedule----------------------------
 namespace ov {
 namespace auto_plugin {
-bool AutoSchedule::select_other_device(const std::string& cur_dev_name) {
+bool AutoSchedule::select_other_device(const ModelInstanceKey& failed_instance) {
     {
         std::lock_guard<std::mutex> lock(m_context->m_fallback_mutex);
         // a recursive function to select other devices
-        std::function<bool(std::string)> get_execution_devices;
-        get_execution_devices = [&](const std::string& device_name) {
-            std::string real_device_name;
-            bool is_cpuhelp = false;
-            m_compile_context[FALLBACKDEVICE].m_model_precision = m_context->m_model_precision;
-            if (device_name == "CPU_HELP") {
-                // if infer failed in CPU_HELP, we will remove CPU from m_device_priorities
+        std::function<bool(const ModelInstanceKey&)> get_execution_devices;
+        get_execution_devices = [&](const ModelInstanceKey& failed) {
+            const auto& real_device_name = failed.device;
+            const bool is_cpuhelp = failed.is_startup_helper();
+            m_compile_context[FALLBACKDEVICE].request.m_model_precision = m_context->m_model_precision;
+            if (is_cpuhelp) {
+                // if infer failed in the startup helper, we will remove CPU from m_device_priorities
                 // and re-run infer request when m_compile_context[ACTUALDEVICE] is ready
-                real_device_name = "CPU";
-                is_cpuhelp = true;
                 wait_actual_compiled_model_ready();
-            } else {
-                real_device_name = device_name;
             }
+            const bool low_power_first_failure = check_and_disable_if_low_power_device_failed(real_device_name);
             const auto current_device_iter = deviceChecker().check_and_return_if_device_in_list<DeviceInformation>
-                                             (real_device_name, m_context->m_device_priorities);
+                                             (real_device_name, m_context->m_device_priorities, true);
             if (current_device_iter != m_context->m_device_priorities.end()) {
                 if (m_context->m_device_priorities.size() == 1) {
                     LOG_INFO_TAG("No other devices in m_device_priorities");
@@ -42,20 +43,28 @@ bool AutoSchedule::select_other_device(const std::string& cur_dev_name) {
                 if (is_cpuhelp) {
                     return true;
                 }
-            } else {
+            } else if (!low_power_first_failure) {
+                // an out-of-list low power target is absent from m_device_priorities, but its first failure
+                // still needs a fallback
                 LOG_DEBUG_TAG("Already selected the fallback device");
-                return m_compile_context[FALLBACKDEVICE].m_is_reload_success ? true : false;
+                return m_compile_context[FALLBACKDEVICE].is_ready();
             }
-            m_compile_context[FALLBACKDEVICE].m_meta_devices = m_context->m_device_priorities;
-            m_compile_context[FALLBACKDEVICE].m_is_load_success = false;
-            m_compile_context[FALLBACKDEVICE].m_worker_name = "";
-            m_compile_context[FALLBACKDEVICE].m_is_reload_success = false;
-            m_compile_context[FALLBACKDEVICE].m_device_info =
+            m_compile_context[FALLBACKDEVICE].request.m_meta_devices = m_context->m_device_priorities;
+            m_compile_context[FALLBACKDEVICE].request.m_profile = ModelInstanceKey::Profile::Main;
+            m_compile_context[FALLBACKDEVICE].m_device_context = nullptr;
+            // a previous fallback device is being replaced, drop its reservation
+            if (!m_compile_context[FALLBACKDEVICE].request.m_priority_released &&
+                !m_compile_context[FALLBACKDEVICE].request.m_device_info.unique_name.empty()) {
+                m_plugin->unregister_priority(m_context->m_model_priority,
+                                              m_compile_context[FALLBACKDEVICE].request.m_device_info.unique_name);
+            }
+            m_compile_context[FALLBACKDEVICE].request.m_priority_released = false;
+            m_compile_context[FALLBACKDEVICE].request.m_device_info =
                 m_plugin->select_device(m_context->m_device_priorities,
-                                        m_compile_context[FALLBACKDEVICE].m_model_precision,
+                                        m_compile_context[FALLBACKDEVICE].request.m_model_precision,
                                         m_context->m_model_priority,
                                         m_context->m_selection_policy,
-                                        m_context->m_low_power_device);
+                                        (m_context->m_low_power_device_unavailable ? std::nullopt : m_context->m_low_power_device));
             try {
                 m_compile_context[FALLBACKDEVICE].m_task();
                 // FALLBACKDEVICE need to be load again if infer failed, so reset promise here
@@ -64,25 +73,55 @@ bool AutoSchedule::select_other_device(const std::string& cur_dev_name) {
             } catch (const ov::Exception& iie) {
                 LOG_DEBUG_TAG("Load context in FALLBACKDEVICE with error: %s", iie.what());
             }
-            if (m_compile_context[FALLBACKDEVICE].m_is_reload_success) {
+            if (m_compile_context[FALLBACKDEVICE].is_ready()) {
                 m_compile_context[ACTUALDEVICE].m_is_enabled = false;
-                m_compile_context[ACTUALDEVICE].m_is_load_success = false;
-                m_compile_context[ACTUALDEVICE].m_is_already = false;
-                LOG_INFO_TAG("Select fallback device:%s", m_compile_context[FALLBACKDEVICE].m_device_info.device_name.c_str());
+                m_compile_context[ACTUALDEVICE].m_device_context = nullptr;
+                publish_active_instance();
+                LOG_INFO_TAG("Select fallback device:%s", m_compile_context[FALLBACKDEVICE].request.m_device_info.device_name.c_str());
                 return true;
             } else {
                 // load failed or generate works failed, so reselect other devices
-                return get_execution_devices(m_compile_context[FALLBACKDEVICE].m_device_info.device_name.c_str());
+                return get_execution_devices(ModelInstanceKey(m_compile_context[FALLBACKDEVICE].request.m_device_info.device_name));
             }
         };
 
-        return get_execution_devices(cur_dev_name);
+        return get_execution_devices(failed_instance);
     }
+}
+
+bool AutoSchedule::check_and_disable_if_low_power_device_failed(const std::string& failed_device_name) const {
+    if (m_context->m_low_power_device && m_context->m_low_power_device->device_name == failed_device_name &&
+        !m_context->m_low_power_device_unavailable.exchange(true)) {
+        LOG_WARNING_TAG("low_power_device:%s failed, excluding it from future selection",
+                        failed_device_name.c_str());
+        return true;
+    }
+    return false;
+}
+
+void AutoSchedule::publish_active_instance() {
+    m_instances.publish([this]() -> std::optional<ModelInstanceKey> {
+        for (const auto role : {FALLBACKDEVICE, ACTUALDEVICE, CPU}) {
+            const auto& compile_context = m_compile_context[role];
+            const auto* context = compile_context.m_device_context.load();
+            if (context && context->is_ready()) {
+                return context->key();
+            }
+        }
+        return std::nullopt;
+    });
 }
 
 void AutoSchedule::init() {
     if (m_context->m_bind_buffer) {
         LOG_INFO_TAG("bind buffer supported only under cumulative mode, ignoring");
+    }
+    if (m_context->m_dynamic_device_selection) {
+        // snapshot of the graph for on-demand compilation
+        m_dynamic_model = m_context->m_model->clone();
+        m_dynamic_executor = m_plugin->get_executor_manager()->get_idle_cpu_streams_executor(
+            ov::threading::IStreamsExecutor::Config{"AutoDynamicSchedule", 1, 0});
+        LOG_INFO_TAG("[dynamic] device is re-selected for every inference, inference is serialized per compiled model");
     }
     // initialize cpuHelpReleasetime
     m_cpuhelp_release_time = std::chrono::steady_clock::now();
@@ -90,45 +129,65 @@ void AutoSchedule::init() {
     // loadContext[ACTUALDEVICE] is always enabled,
     // when there is CPU and there are more than two devices, loadContext[CPU] is enabled
     m_compile_context[ACTUALDEVICE].m_is_enabled = true;
+    m_compile_context[ACTUALDEVICE].request.m_model_precision = m_context->m_model_precision;
+    m_compile_context[ACTUALDEVICE].request.m_meta_devices = m_context->m_device_priorities;
+    m_compile_context[ACTUALDEVICE].request.m_device_info =
+        m_plugin->select_device(m_context->m_device_priorities,
+                                m_compile_context[ACTUALDEVICE].request.m_model_precision,
+                                m_context->m_model_priority,
+                                m_context->m_selection_policy,
+                                (m_context->m_low_power_device_unavailable ? std::nullopt : m_context->m_low_power_device));
+    if (m_context->m_dynamic_device_selection) {
+        // nothing was reserved by select_device() in this mode
+        m_compile_context[ACTUALDEVICE].request.m_priority_released = true;
+    }
+    if (m_context->m_compile_for_all) {
+        const auto& actual_device = m_compile_context[ACTUALDEVICE].request.m_device_info.device_name;
+        const auto& candidates = m_compile_context[ACTUALDEVICE].request.m_meta_devices;
+        const bool has_device_to_compile = std::any_of(candidates.begin(), candidates.end(), [&](const auto& device) {
+            return device.device_name != actual_device && ov::DeviceIDParser(device.device_name).get_device_name() != "CPU";
+        });
+        if (!has_device_to_compile) {
+            LOG_INFO_TAG("compile_for_all cache pre-compilation is skipped: no other non-CPU candidate device");
+        } else {
+            // Fallbacks switch devices non-deterministically and would overlap with the background pre-compilation.
+            LOG_INFO_TAG("compile_for_all disables startup and runtime fallback");
+            m_context->m_startup_fallback = false;
+            m_context->m_runtime_fallback = false;
+            // Capture before the actual-device task releases the model.
+            m_compile_service->enable_precompile(m_plugin->get_cache_manager(), m_context->m_model);
+        }
+    }
     if (m_context->m_runtime_fallback) {
         m_compile_context[FALLBACKDEVICE].m_is_enabled = true;
     }
-    m_compile_context[ACTUALDEVICE].m_model_precision = m_context->m_model_precision;
-    m_compile_context[ACTUALDEVICE].m_meta_devices = m_context->m_device_priorities;
-    m_compile_context[ACTUALDEVICE].m_device_info =
-        m_plugin->select_device(m_context->m_device_priorities,
-                                m_compile_context[ACTUALDEVICE].m_model_precision,
-                                m_context->m_model_priority,
-                                m_context->m_selection_policy,
-                                m_context->m_low_power_device);
 
-    auto load_device_task = [&](AutoCompileContext* context_ptr, const std::shared_ptr<ov::Model>& model) {
-        try_to_compile_model(*context_ptr, model);
-        if (context_ptr->m_is_load_success) {
+    auto load_device_task = [&](RoleSlot* context_ptr, const std::shared_ptr<ov::Model>& model) {
+        auto result = try_to_compile_model(context_ptr->request, model);
+        context_ptr->m_err_message += result.m_error;
+        if (result.m_succeeded) {
             // release cloned model here
             const_cast<std::shared_ptr<ov::Model>&>(model).reset();
-            if (context_ptr->m_worker_name.empty()) {
-                context_ptr->m_worker_name = context_ptr->m_device_info.device_name;
+            context_ptr->m_device_context = &register_compile_result(context_ptr->request, std::move(result.m_compiled_model));
+            if (!m_context->m_dynamic_device_selection) {
+                publish_active_instance();
             }
-            generate_workers(context_ptr->m_worker_name, context_ptr->m_compiled_model);
-            context_ptr->m_is_already = true;
-            // reloadsuccess flag only for m_compile_context[FALLBACKDEVICE]
-            context_ptr->m_is_reload_success = true;
-            auto& device_name = context_ptr->m_device_info.device_name;
+            auto& device_name = context_ptr->request.m_device_info.device_name;
             LOG_INFO_TAG("device:%s compiling model finished", device_name.c_str());
             DEBUG_RUN([this, &context_ptr, &device_name] {
-                auto supported_config_keys = context_ptr->m_compiled_model->get_property(ov::supported_properties.name()).as<std::vector<ov::PropertyName>>();
+                auto supported_config_keys = context_ptr->compiled_model()->get_property(ov::supported_properties.name()).as<std::vector<ov::PropertyName>>();
                 std::lock_guard<std::mutex> lock(m_context->m_mutex);
                 for (const auto& cfg : supported_config_keys) {
                     try {
                         LOG_DEBUG_TAG("device:%s, GetConfig:%s=%s",
                                       device_name.c_str(),
                                       cfg.c_str(),
-                                      context_ptr->m_compiled_model->get_property(cfg).as<std::string>().c_str());
+                                      context_ptr->compiled_model()->get_property(cfg).as<std::string>().c_str());
                     } catch (const ov::Exception&) {
                     }
                 }
             });
+        } else {
         }
         context_ptr->m_promise.set_value();
         // the first compile model process finished
@@ -137,7 +196,7 @@ void AutoSchedule::init() {
         });
     };
     auto customize_helper_context_from_cache_setting = [this](bool is_actual_cpu,
-                                                              AutoCompileContext m_compile_context[],
+                                                              RoleSlot m_compile_context[],
                                                               ScheduleContext::Ptr& m_context) {
         m_compile_context[CPU].m_is_enabled = true;
         const auto cpu_iter = deviceChecker().check_and_return_if_device_in_list("CPU", m_context->m_device_priorities);
@@ -145,23 +204,20 @@ void AutoSchedule::init() {
             m_compile_context[CPU].m_is_enabled = false;
             return;
         }
-        m_compile_context[CPU].m_device_info = *cpu_iter;
-        m_compile_context[CPU].m_device_info.config[ov::hint::performance_mode.name()] =
+        m_compile_context[CPU].request.m_device_info = *cpu_iter;
+        m_compile_context[CPU].request.m_device_info.config[ov::hint::performance_mode.name()] =
             ov::hint::PerformanceMode::LATENCY;
-        std::string cache_dir =
-            m_compile_context[ACTUALDEVICE].m_device_info.config.count(ov::cache_dir.name())
-                ? m_compile_context[ACTUALDEVICE].m_device_info.config[ov::cache_dir.name()].as<std::string>()
-                : m_context->m_ov_core->get_property("", ov::cache_dir);
-        if (!cache_dir.empty() && (m_context->m_startup_fallback || m_context->m_runtime_fallback)) {
-            m_compile_context[CPU].m_device_info.config[ov::cache_dir.name()] = "";
+        if (CacheManager::disable_caching(*m_context->m_ov_core,
+                                          m_compile_context[CPU].request.m_device_info.device_name,
+                                          m_compile_context[CPU].request.m_device_info.config)) {
             LOG_INFO_TAG("Clear cache dir setting for CPU accelerator");
         }
-        m_compile_context[CPU].m_worker_name = "CPU_HELP";
+        m_compile_context[CPU].request.m_profile = ModelInstanceKey::Profile::StartupHelper;
         LOG_INFO_TAG("will load CPU for accelerator");
     };
     if (m_compile_context[ACTUALDEVICE].m_is_enabled) {
-        LOG_INFO_TAG("select device:%s", m_compile_context[ACTUALDEVICE].m_device_info.device_name.c_str());
-        bool is_actual_cpu = m_compile_context[ACTUALDEVICE].m_device_info.device_name.find("CPU") != std::string::npos;
+        LOG_INFO_TAG("select device:%s", m_compile_context[ACTUALDEVICE].request.m_device_info.device_name.c_str());
+        bool is_actual_cpu = m_compile_context[ACTUALDEVICE].request.m_device_info.device_name.find("CPU") != std::string::npos;
         // if Actual device is CPU or perf_hint is cumulative, disabled m_compile_context[CPU], only use
         // m_compile_context[ACTUALDEVICE]
         if (is_actual_cpu || !m_context->m_startup_fallback) {
@@ -182,6 +238,17 @@ void AutoSchedule::init() {
         }
     }
     OV_ITT_SCOPED_TASK(itt::domains::AutoPlugin, openvino::itt::handle(profilingTask));
+    // the contexts must exist before the devices are compiled concurrently, the map is not modified afterwards
+    for (auto&& device : m_context->m_device_priorities) {
+        add_device_context(device.device_name);
+    }
+    // an out-of-list low power device can be compiled concurrently with the startup helper or selected per inference
+    if (m_context->m_low_power_device) {
+        add_device_context(m_context->m_low_power_device->device_name);
+    }
+    if (m_compile_context[CPU].m_is_enabled) {
+        add_device_context(m_compile_context[CPU].request.instance_key());
+    }
     if (m_compile_context[CPU].m_is_enabled) {
         m_firstload_future = m_firstload_promise.get_future();
         // will not wait for compiling accelerator model,
@@ -192,57 +259,39 @@ void AutoSchedule::init() {
                 "AutoDeviceAsyncCompile",
                 static_cast<int>(std::thread::hardware_concurrency()) /* max possible #streams*/,
                 0 /*default threads per stream, workaround for ticket 62376*/});
-        for (auto&& device : m_context->m_device_priorities) {
-            // initialize containers before run async task
-            m_idle_worker_requests[device.device_name];
-            m_worker_requests[device.device_name];
-            m_infer_pipeline_tasks_device_specific[device.device_name] = nullptr;
-        }
-        m_idle_worker_requests["CPU_HELP"];
-        m_worker_requests["CPU_HELP"];
-        m_infer_pipeline_tasks_device_specific["CPU_HELP"] = nullptr;
         m_executor->run(m_compile_context[CPU].m_task);
         m_executor->run(m_compile_context[ACTUALDEVICE].m_task);
         auto recycleTask = [this]() mutable {
             wait_actual_compiled_model_ready();
-            while (!m_exitflag && m_compile_context[ACTUALDEVICE].m_is_already) {
+            auto& cpu_help = get_device_context(m_compile_context[CPU].request.instance_key());
+            while (!m_exitflag && m_compile_context[ACTUALDEVICE].is_ready()) {
                 // handle the case of ACTUAL faster than CPU
                 m_compile_context[CPU].m_future.wait();
                 // clean up helper infer requests
                 // first, wait for all the remaining requests to finish
-                for (auto& iter : m_worker_requests["CPU_HELP"]) {
-                    try {
-                        iter.m_inferrequest._ptr->wait();
-                    } catch (const ov::Exception& iie) {
-                        LOG_DEBUG_TAG("No infer results expected, infer in CPU_HELP throw some errors: %s", iie.what());
-                    }
-                }
-                // late enough to check the idle queue now
-                // second, check the idle queue if all requests are in place
-                size_t destroynum = 0;
-                std::pair<int, WorkerInferRequest*> worker;
-                std::list<Time> cpuhelp_all_start_times;
-                std::list<Time> cpuhelp_all_end_times;
-                auto first_infer_time = std::chrono::duration<double, std::milli>(0.0);
-                while (m_idle_worker_requests["CPU_HELP"].try_pop(worker)) {
-                    destroynum++;
-                    INFO_RUN([&cpuhelp_all_start_times, &cpuhelp_all_end_times, &worker]() {
-                        cpuhelp_all_start_times.splice(cpuhelp_all_start_times.end(), worker.second->m_start_times);
-                        cpuhelp_all_end_times.splice(cpuhelp_all_end_times.end(), worker.second->m_end_times);
-                    });
-                }
-                INFO_RUN([this, &first_infer_time, &cpuhelp_all_start_times, &cpuhelp_all_end_times]() {
-                    m_cpuhelp_infer_count = cpuhelp_all_start_times.size();
-                    OPENVINO_ASSERT(m_cpuhelp_infer_count == cpuhelp_all_end_times.size());
-                    if (m_cpuhelp_infer_count != 0) {
-                        first_infer_time = cpuhelp_all_end_times.front() - cpuhelp_all_start_times.front();
-                    }
-                    cpuhelp_all_start_times.sort(std::less<Time>());
-                    cpuhelp_all_end_times.sort(std::less<Time>());
+                cpu_help.pool().wait_all([this](const ov::Exception& iie) {
+                    LOG_DEBUG_TAG("No infer results expected, infer in the startup helper throw some errors: %s",
+                                  iie.what());
                 });
-                if (destroynum == m_worker_requests["CPU_HELP"].size()) {
-                    std::lock_guard<std::mutex> lock(m_context->m_mutex);
-                    INFO_RUN([this, first_infer_time, &cpuhelp_all_start_times, &cpuhelp_all_end_times, &destroynum]() {
+                // late enough to check the idle queue now
+                // second, release the helper once all its requests are in place, nothing to wait for if it never loaded
+                const auto destroynum = cpu_help.pool().size();
+                // no lock is held, the model queries cope with a helper that is released under them
+                if (!cpu_help.is_ready() || cpu_help.try_release()) {
+                    auto released_stats = cpu_help.take_released_stats();
+                    auto& cpuhelp_all_start_times = released_stats.first;
+                    auto& cpuhelp_all_end_times = released_stats.second;
+                    auto first_infer_time = std::chrono::duration<double, std::milli>(0.0);
+                    INFO_RUN([this, &first_infer_time, &cpuhelp_all_start_times, &cpuhelp_all_end_times]() {
+                        m_cpuhelp_infer_count = cpuhelp_all_start_times.size();
+                        OPENVINO_ASSERT(m_cpuhelp_infer_count == cpuhelp_all_end_times.size());
+                        if (m_cpuhelp_infer_count != 0) {
+                            first_infer_time = cpuhelp_all_end_times.front() - cpuhelp_all_start_times.front();
+                        }
+                        cpuhelp_all_start_times.sort(std::less<Time>());
+                        cpuhelp_all_end_times.sort(std::less<Time>());
+                    });
+                    INFO_RUN([this, first_infer_time, &cpuhelp_all_start_times, &cpuhelp_all_end_times, destroynum]() {
                         m_cpuhelp_release_time = std::chrono::steady_clock::now();
                         if (cpuhelp_all_start_times.size() >= destroynum + 1) {
                             // remove last worksize num requests, so the fps will be more accuracy
@@ -252,51 +301,68 @@ void AutoSchedule::init() {
                                                 ? std::chrono::duration<double, std::milli>(0.0)
                                                 : cpuhelp_all_end_times.back() - cpuhelp_all_start_times.front();
                             m_cpuhelp_fps = cpuhelp_all_start_times.size() * 1000 / duration.count();
-                            LOG_INFO_TAG("CPU_HELP: first inference time:%lf ms", first_infer_time.count());
-                            LOG_INFO_TAG("CPU_HELP:infer:%ld", m_cpuhelp_infer_count);
-                            LOG_INFO_TAG("CPU_HELP:fps:%lf", m_cpuhelp_fps);
+                            LOG_INFO_TAG("CPU(startup helper): first inference time:%lf ms", first_infer_time.count());
+                            LOG_INFO_TAG("CPU(startup helper):infer:%lu", static_cast<unsigned long>(m_cpuhelp_infer_count));
+                            LOG_INFO_TAG("CPU(startup helper):fps:%lf", m_cpuhelp_fps);
                         }
                     });
-                    LOG_INFO_TAG("release all work requests of CPU_HELP");
-                    m_worker_requests["CPU_HELP"].clear();
-                    m_compile_context[CPU].m_compiled_model._ptr.reset();
-                    m_compile_context[CPU].m_compiled_model._so.reset();
-                    m_compile_context[CPU].m_is_already = false;
+                    LOG_INFO_TAG("release all work requests of the startup helper");
+                    m_compile_context[CPU].m_device_context = nullptr;
+                    publish_active_instance();
                     LOG_INFO_TAG("helper released!!");
                     break;
                 }
             }
         };
         m_executor->run(std::move(recycleTask));
-    } else if (m_context->m_device_priorities.size() != 1 && m_context->m_str_devices_initial.size() != 1 &&
-               m_context->m_runtime_fallback) {
-        // The performance will has some drop then m_passthrough_compiled_model when enable ENABLE_RUNTIME_FALLBACK
-        for (auto&& device : m_context->m_device_priorities) {
-            // initialize containers before run async task
-            m_idle_worker_requests[device.device_name];
-            m_worker_requests[device.device_name];
-            m_infer_pipeline_tasks_device_specific[device.device_name] = nullptr;
-        }
+    } else if (m_context->m_dynamic_device_selection ||
+               (m_context->m_runtime_fallback &&
+                ((m_context->m_device_priorities.size() != 1 && m_context->m_str_devices_initial.size() != 1) ||
+                 // an out-of-list low power device can still fall back onto the candidates at runtime
+                 !deviceChecker().check_if_device_in_list<DeviceInformation>(
+                     m_compile_context[ACTUALDEVICE].request.m_device_info.device_name,
+                     m_context->m_device_priorities,
+                     true)))) {
+        // The performance will has some drop then the passthrough compiled model when enable ENABLE_RUNTIME_FALLBACK
         m_compile_context[ACTUALDEVICE].m_task();
+        if (m_context->m_dynamic_device_selection && m_compile_context[ACTUALDEVICE].is_ready()) {
+            // devices that failed to compile at startup were pruned from this copy only
+            m_context->m_device_priorities = m_compile_context[ACTUALDEVICE].request.m_meta_devices;
+            const auto& initial_device = m_compile_context[ACTUALDEVICE].request.m_device_info.device_name;
+            m_gate_current_device = initial_device;
+            m_instances.publish(ModelInstanceKey(initial_device));
+            LOG_INFO_TAG("[dynamic] initial target device:%s", initial_device.c_str());
+        }
     } else {
         // Only one device, or multiple devices of the same type (e.g., all GPU devices, including iGPU and dGPU), can
         // use passthrough model; no need to compile asynchronously
         LOG_INFO_TAG("Only one device or multiple devices of the same type will use passthrough compiled model");
+        m_model_only = !m_context->m_bind_buffer;
         m_compile_context[ACTUALDEVICE].m_task();
-        m_passthrough_compiled_model = m_compile_context[ACTUALDEVICE].m_compiled_model;
-        if (!m_context->m_bind_buffer) {
-            m_worker_requests.clear();
-            m_idle_worker_requests.clear();
-            m_infer_pipeline_tasks_device_specific.clear();
+        m_passthrough_context = m_compile_context[ACTUALDEVICE].m_device_context.load();
+        if (m_passthrough_context) {
+            m_passthrough_context->keep_alive();
         }
     }
-    m_context->m_hw_compiled_model = wait_first_compiled_model_ready();
+    capture_hw_metadata(wait_first_compiled_model_ready());
+    // compile_for_all disables the CPU helper, so the pre-compilation can start as soon as the actual device is ready.
+    if (m_compile_service->has_precompile() && m_compile_context[ACTUALDEVICE].is_ready()) {
+        // Failed startup devices were already removed from the actual context's candidates.
+        m_compile_service->start_precompile(m_compile_context[ACTUALDEVICE].request.m_device_info.device_name,
+                                            m_compile_context[ACTUALDEVICE].request.m_meta_devices,
+                                            [this](const std::string& device_name) {
+                                                const auto* context = find_device_context(device_name);
+                                                return context && context->is_ready();
+                                            });
+    }
 }
 
-void AutoSchedule::try_to_compile_model(AutoCompileContext& context, const std::shared_ptr<ov::Model>& model) {
-    auto& device = context.m_device_info.device_name;
-    auto& device_config = context.m_device_info.config;
-    auto& device_list = context.m_meta_devices;
+CompileResult AutoSchedule::try_to_compile_model(CompileRequest& request,
+                                                 const std::shared_ptr<ov::Model>& model) {
+    CompileResult result;
+    auto& device = request.m_device_info.device_name;
+    auto& device_config = request.m_device_info.config;
+    auto& device_list = request.m_meta_devices;
     bool cur_dev_is_cpu = (device.find("CPU") != std::string::npos);
     bool cur_dev_is_gpu = (device.find("GPU") != std::string::npos);
     {
@@ -325,31 +391,26 @@ void AutoSchedule::try_to_compile_model(AutoCompileContext& context, const std::
         }
     }
     try {
-        auto compile_start_time = std::chrono::high_resolution_clock::now();
-        if (!(m_context->m_model_path.empty())) {
-            context.m_compiled_model = m_context->m_ov_core->compile_model(m_context->m_model_path,
-                                                                           device,
-                                                                           device_config);
-        } else {
-            context.m_compiled_model = m_context->m_ov_core->compile_model(model, device, device_config);
-        }
-        context.m_is_load_success = true;
-        auto compile_end_time = std::chrono::high_resolution_clock::now();
-        auto compiled_time =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(compile_end_time - compile_start_time).count() *
-            0.000001;
-        LOG_INFO_TAG("Device: [%s]: Compile model took %lf ms", device.c_str(), compiled_time);
+        result.m_compiled_model = m_compile_service->compile(model, device, device_config);
+        result.m_succeeded = true;
     } catch (const ov::Exception& e) {
-        context.m_err_message += device + ":" + e.what();
+        result.m_error += device + ":" + e.what();
         LOG_WARNING_TAG("Device: [%s]: Compile model failure: %s", device.c_str(), e.what());
-        context.m_is_load_success = false;
+        result.m_succeeded = false;
+        mark_compile_failure(request, e.what());
     } catch (const std::exception& e) {
-        context.m_err_message += device + ":" + e.what();
+        result.m_error += device + ":" + e.what();
         LOG_WARNING_TAG("Device: [%s]: Compile model failure: %s", device.c_str(), e.what());
-        context.m_is_load_success = false;
+        result.m_succeeded = false;
+        mark_compile_failure(request, e.what());
     }
-    if (context.m_is_load_success || cur_dev_is_cpu) {
-        return;
+    const bool low_power_first_failure =
+        !result.m_succeeded && check_and_disable_if_low_power_device_failed(device);
+    // a failed low power CPU picked at startup must still cascade to the candidates
+    const bool retry_actual_low_power_device =
+        low_power_first_failure && &request == &m_compile_context[ACTUALDEVICE].request;
+    if (result.m_succeeded || (cur_dev_is_cpu && !retry_actual_low_power_device)) {
+        return result;
     }
     // need to recompile model, unregister it's priority
     // there maybe potential issue.
@@ -357,29 +418,42 @@ void AutoSchedule::try_to_compile_model(AutoCompileContext& context, const std::
     // configure 0 dGPU, 1 NPU, if dGPU compile failed,
     // the result will be not sure, maybe two models are compiled into NPU,
     // maybe 0 is compiled to NPU, 1 is compiled to iGPU
-    m_plugin->unregister_priority(m_context->m_model_priority, context.m_device_info.unique_name);
+    if (!request.m_priority_released) {
+        m_plugin->unregister_priority(m_context->m_model_priority, request.m_device_info.unique_name);
+        request.m_priority_released = true;
+    }
     // remove the current device from device_list
     auto erase_device = deviceChecker().check_and_return_if_device_in_list(device, device_list, true);
     if (erase_device != device_list.end())
         device_list.erase(erase_device);
     if (device_list.empty()) {
-        return;
+        return result;
     }
     // select next candidate device
     try {
         std::lock_guard<std::mutex> lock(m_context->m_mutex);
-        context.m_device_info = m_plugin->select_device(device_list,
-                                                        context.m_model_precision,
+        request.m_device_info = m_plugin->select_device(device_list,
+                                                        request.m_model_precision,
                                                         m_context->m_model_priority,
                                                         m_context->m_selection_policy,
-                                                        m_context->m_low_power_device);
+                                                        (m_context->m_low_power_device_unavailable ? std::nullopt : m_context->m_low_power_device));
     } catch (const ov::Exception&) {
-        return;
+        return result;
+    }
+    // select_device() registered the reselected device, so a failure on it has to unregister it again, unless
+    // the dynamic selection reserved nothing
+    request.m_priority_released = m_context->m_dynamic_device_selection;
+    if (m_context->m_dynamic_device_selection) {
+        if (const auto* ready_context = find_device_context(request.m_device_info.device_name);
+            ready_context && ready_context->is_ready()) {
+            result.m_succeeded = true;
+            return result;
+        }
     }
     // if the select device is CPU, need to check the config of m_compile_context[CPU]
-    // if they are same, do not need to compile again
-    cur_dev_is_cpu = (context.m_device_info.device_name.find("CPU") != std::string::npos);
-    if (cur_dev_is_cpu) {
+    // if they are same, do not need to compile again (only when the CPU helper is enabled)
+    cur_dev_is_cpu = (request.m_device_info.device_name.find("CPU") != std::string::npos);
+    if (cur_dev_is_cpu && m_compile_context[CPU].m_is_enabled) {
         auto compare = [](ov::AnyMap& a, ov::AnyMap& b) -> bool {
             if (a.size() != b.size()) {
                 return false;
@@ -396,13 +470,15 @@ void AutoSchedule::try_to_compile_model(AutoCompileContext& context, const std::
             }
             return true;
         };
-        if (compare(context.m_device_info.config, m_compile_context[CPU].m_device_info.config)) {
-            return;
+        if (compare(request.m_device_info.config, m_compile_context[CPU].request.m_device_info.config)) {
+            return result;
         }
     }
-    LOG_DEBUG_TAG("try to compile %s", context.m_device_info.device_name.c_str());
+    LOG_DEBUG_TAG("try to compile %s", request.m_device_info.device_name.c_str());
     // try to compile this candidate device
-    try_to_compile_model(context, model);
+    auto next = try_to_compile_model(request, model);
+    next.m_error = result.m_error + next.m_error;
+    return next;
 }
 
 SoCompiledModel AutoSchedule::wait_first_compiled_model_ready() {
@@ -412,8 +488,8 @@ SoCompiledModel AutoSchedule::wait_first_compiled_model_ready() {
     }
     // check if there is any device that have compiled model successfully
     for (int i = CONTEXTNUM - 2; i >= 0; i--) {
-        if (m_compile_context[i].m_is_enabled && m_compile_context[i].m_is_already) {
-            return m_compile_context[i].m_compiled_model;
+        if (m_compile_context[i].m_is_enabled && m_compile_context[i].is_ready()) {
+            return m_compile_context[i].compiled_model();
         }
     }
     // the first compiling is failed, wait for another compiling
@@ -421,8 +497,8 @@ SoCompiledModel AutoSchedule::wait_first_compiled_model_ready() {
         if (m_compile_context[i].m_is_enabled) {
             m_compile_context[i].m_future.wait();
             // check if compiling is successful
-            if (m_compile_context[i].m_is_already) {
-                return m_compile_context[i].m_compiled_model;
+            if (m_compile_context[i].is_ready()) {
+                return m_compile_context[i].compiled_model();
             }
         }
     }
@@ -451,7 +527,10 @@ void AutoSchedule::wait_actual_compiled_model_ready() const {
 }
 
 bool AutoSchedule::schedule_to_worker_infer_request(ov::threading::Task pipeline_task, DeviceName preferred_device) {
-    std::vector<DeviceInformation> devices;
+    if (m_context->m_dynamic_device_selection) {
+        return schedule_dynamic_task(std::move(pipeline_task), preferred_device);
+    }
+    std::vector<ModelInstanceKey> instances;
     // AUTO work mode
     // Devices that fail infer will be removed from the priority list in the callback, need lock here
     {
@@ -459,45 +538,434 @@ bool AutoSchedule::schedule_to_worker_infer_request(ov::threading::Task pipeline
         if (!preferred_device.empty()) {
             // if the device needed by customer is not ready, need to wait for it
             wait_actual_compiled_model_ready();
-            devices.push_back(m_compile_context[ACTUALDEVICE].m_device_info);
-            if (!deviceChecker().check_if_device_in_list<DeviceInformation>(preferred_device, devices)) {
+            if (!deviceChecker().check_if_device_in_list<DeviceInformation>(
+                    preferred_device,
+                    std::vector<DeviceInformation>{m_compile_context[ACTUALDEVICE].request.m_device_info})) {
                 OPENVINO_THROW("The preferred device should be the selected device");
             }
+            instances.push_back(m_compile_context[ACTUALDEVICE].request.instance_key());
         } else {
             // _acceleratorDevice could be the same as _cpuDevice, such as AUTO:CPU
-            if (m_compile_context[FALLBACKDEVICE].m_is_already) {
-                devices.push_back(m_compile_context[FALLBACKDEVICE].m_device_info);
+            if (m_compile_context[FALLBACKDEVICE].is_ready()) {
+                instances.push_back(m_compile_context[FALLBACKDEVICE].request.instance_key());
+            } else if (m_compile_context[ACTUALDEVICE].is_ready()) {
+                instances.push_back(m_compile_context[ACTUALDEVICE].request.instance_key());
             } else {
-                if (m_compile_context[ACTUALDEVICE].m_is_already) {
-                    devices.push_back(m_compile_context[ACTUALDEVICE].m_device_info);
-                } else {
-                    // replace deviceName with m_worker_name, so schedule can select correct
-                    // idleWorkerQueue
-                    auto m_device_info = m_compile_context[CPU].m_device_info;
-                    m_device_info.device_name = m_compile_context[CPU].m_worker_name;
-                    devices.push_back(std::move(m_device_info));
-                }
+                instances.push_back(m_compile_context[CPU].request.instance_key());
             }
         }
     }
-    for (auto&& device : devices) {
-        if (!preferred_device.empty() && (device.device_name != preferred_device)) {
+    for (auto&& instance : instances) {
+        if (!preferred_device.empty() && (instance.device != preferred_device)) {
             continue;
         }
-        if (run_pipeline_task(pipeline_task, m_idle_worker_requests[device.device_name], preferred_device)) {
+        if (run_pipeline_task(pipeline_task, get_device_context(instance).pool()) != DispatchResult::NotStarted) {
             return true;
         }
     }
     // no vacant requests this time, storing the task to the respective queue
     if (!preferred_device.empty()) {
-        m_infer_pipeline_tasks_device_specific[preferred_device]->push(std::move(pipeline_task));
+        get_device_context(preferred_device).pool().enqueue(std::move(pipeline_task));
     } else {
         m_infer_pipeline_tasks.push(std::move(pipeline_task));
     }
     return false;
 }
 
+bool AutoSchedule::schedule_dynamic_task(ov::threading::Task pipeline_task, const DeviceName& preferred_device) {
+    std::shared_ptr<ov::threading::IStreamsExecutor> executor;
+    {
+        std::lock_guard<std::mutex> lock(m_gate_mutex);
+        if (m_dynamic_shutdown) {
+            // AutoSchedule is being torn down, do not touch m_dynamic_executor anymore
+            return false;
+        }
+        if (m_gate_busy) {
+            m_gate_pending_tasks.emplace_back(std::move(pipeline_task), preferred_device);
+            LOG_DEBUG_TAG("[dynamic] an inference is still running, request queued, queue size:%lu",
+                          static_cast<unsigned long>(m_gate_pending_tasks.size()));
+            return false;
+        }
+        m_gate_busy = true;
+        executor = m_dynamic_executor;
+        ++m_active_dispatch;
+    }
+    // dispatching is offloaded so that neither start_async() nor the completion callback of a device is blocked
+    // by the device re-selection and by the compilation of the model on a newly selected device
+    submit_dynamic_dispatch(executor, std::move(pipeline_task), preferred_device);
+    return true;
+}
+
+void AutoSchedule::submit_dynamic_dispatch(const std::shared_ptr<ov::threading::IStreamsExecutor>& executor,
+                                           ov::threading::Task pipeline_task,
+                                           const DeviceName& preferred_device) {
+    executor->run([this, task = std::move(pipeline_task), preferred_device]() mutable {
+        // runs last in this body, so ~AutoSchedule() waiting on it never frees this under a live dispatch;
+        // the task stays owned by the closure so dropping its last reference cannot run ~AutoSchedule() here
+        struct DispatchDone {
+            AutoSchedule* self;
+            ~DispatchDone() {
+                self->end_dynamic_dispatch();
+            }
+        } done{this};
+        dispatch_dynamic_task(task, preferred_device);
+    });
+}
+
+void AutoSchedule::end_dynamic_dispatch() {
+    std::lock_guard<std::mutex> lock(m_gate_mutex);
+    if (--m_active_dispatch == 0) {
+        m_dispatch_done.notify_all();
+    }
+}
+
+void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, const DeviceName& preferred_device) {
+    try {
+        DeviceInformation device;
+        if (!preferred_device.empty()) {
+            std::lock_guard<std::mutex> lock(m_context->m_fallback_mutex);
+            const auto iter = deviceChecker().check_and_return_if_device_in_list<DeviceInformation>(
+                preferred_device, m_context->m_device_priorities, true);
+            if (iter != m_context->m_device_priorities.end()) {
+                device = *iter;
+            } else {
+                // a remote tensor of the low power device pins it even though it is not a candidate
+                const auto& low_power = m_context->m_low_power_device;
+                OPENVINO_ASSERT(low_power && !m_context->m_low_power_device_unavailable &&
+                                    low_power->device_name == preferred_device,
+                                "The preferred device should be one of the candidate devices or the low power device");
+                device = *low_power;
+            }
+            LOG_DEBUG_TAG("[dynamic] request is pinned to device:%s by a remote tensor, skip device re-selection",
+                          device.device_name.c_str());
+        } else {
+            device = select_dynamic_device();
+        }
+        const bool is_pinned = !preferred_device.empty();
+        const auto requested_device_name = device.device_name;
+        DeviceName previous_device;
+        double previous_infer_ms = -1.0;
+        {
+            std::lock_guard<std::mutex> lock(m_gate_mutex);
+            previous_device = m_gate_current_device;
+            previous_infer_ms = m_last_infer_ms;
+        }
+        if (previous_infer_ms >= 0.0) {
+            LOG_DEBUG_TAG("[dynamic] previous inference on device:%s took %lf ms",
+                          previous_device.c_str(),
+                          previous_infer_ms);
+        }
+        OPENVINO_ASSERT(ensure_device_ready(device),
+                        get_log_tag(),
+                        ": failed to compile the model on the selected device ",
+                        device.device_name);
+        // reject if a pinned request ended up compiled on a different device
+        OPENVINO_ASSERT(!is_pinned || device.device_name == requested_device_name,
+                        get_log_tag(),
+                        ": failed to compile the model on the device pinned by the remote tensor ",
+                        requested_device_name);
+        const auto& device_name = device.device_name;
+        {
+            std::lock_guard<std::mutex> lock(m_gate_mutex);
+            if (m_gate_current_device == device_name) {
+                LOG_DEBUG_TAG("[dynamic] target device:%s is unchanged, reuse its idle worker", device_name.c_str());
+            } else {
+                LOG_INFO_TAG("[dynamic] target device switched from %s to %s",
+                             m_gate_current_device.empty() ? "none" : m_gate_current_device.c_str(),
+                             device_name.c_str());
+                m_gate_current_device = device_name;
+                // published before the previous device can be released by release_inactive_devices()
+                m_instances.publish(ModelInstanceKey(device_name));
+                m_dynamic_switch_count++;
+            }
+        }
+        m_dynamic_infer_count++;
+        const auto dispatch_result =
+            run_pipeline_task(pipeline_task, get_device_context(device_name).pool());
+        OPENVINO_ASSERT(dispatch_result != DispatchResult::NotStarted, get_log_tag(),
+                        ": no idle infer request available on device ", device_name);
+        // a failure to start the request is swallowed by the pipeline: run_pipeline_task() returned the worker
+        // already, only the execution slot its callback would have freed must be opened here
+        if (dispatch_result == DispatchResult::FailedToStart) {
+            release_execution_slot();
+        }
+        // off the critical path: the next dispatch runs on this single stream executor, so it waits for the release
+        try {
+            release_inactive_devices(device_name);
+        } catch (const std::exception& ex) {
+            // releasing is only a memory optimization and must not fail a dispatched inference
+            LOG_WARNING_TAG("[dynamic] failed to release inactive devices: %s", ex.what());
+        }
+    } catch (const std::exception&) {
+        m_this_worker_infer_request = nullptr;
+        release_execution_slot();
+        // report the failure through the pipeline, otherwise the request would never complete; the task is gone
+        // once it has been dispatched, so the exception must not be left behind on this thread in that case
+        if (pipeline_task) {
+            m_this_scheduling_exception = std::current_exception();
+            pipeline_task();
+        }
+    }
+}
+
+DeviceInformation AutoSchedule::select_dynamic_device() {
+    const auto start_time = std::chrono::steady_clock::now();
+    DeviceInformation device;
+    {
+        std::lock_guard<std::mutex> lock(m_context->m_fallback_mutex);
+        // a device the failure policy still backs off is not selected, the low power override included
+        const auto low_power_available =
+            !m_context->m_low_power_device_unavailable &&
+            (!m_context->m_low_power_device ||
+             m_failure_policy.is_available(m_context->m_low_power_device->device_name,
+                                           std::chrono::steady_clock::now()));
+        const auto low_power_device = low_power_available ? m_context->m_low_power_device : std::nullopt;
+        // the low power device can run on its own once every other candidate has been excluded
+        OPENVINO_ASSERT(!m_context->m_device_priorities.empty() ||
+                            (low_power_device && m_plugin->get_low_power_mode().value_or(false)),
+                        get_log_tag(), ": no candidate device left to run the inference");
+        auto candidates = available_candidates();
+        if (candidates.empty()) {
+            // every candidate failed recently, retrying one of them early beats failing the inference
+            candidates = m_context->m_device_priorities;
+        }
+        device = m_plugin->select_device(candidates,
+                                        m_context->m_model_precision,
+                                        m_context->m_model_priority,
+                                        m_context->m_selection_policy,
+                                        low_power_device);
+    }
+    // select_device() reserves nothing in the dynamic selection
+    LOG_DEBUG_TAG("[dynamic] selected device:%s in %lf ms",
+                  device.device_name.c_str(),
+                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_time).count());
+    return device;
+}
+
+bool AutoSchedule::ensure_device_ready(DeviceInformation& device) {
+    const auto* device_context = find_device_context(device.device_name);
+    if (device_context && device_context->is_ready()) {
+        return true;
+    }
+    const auto start_time = std::chrono::steady_clock::now();
+    const auto requested_device_name = device.device_name;
+    CompileRequest request;
+    request.m_device_info = device;
+    request.m_model_precision = m_context->m_model_precision;
+    {
+        std::lock_guard<std::mutex> lock(m_context->m_fallback_mutex);
+        request.m_meta_devices = available_candidates();
+    }
+    const auto candidate_devices = request.m_meta_devices;
+    const auto state = device_context ? device_context->state() : DeviceExecutionContext::State::Unloaded;
+    if (state == DeviceExecutionContext::State::Released) {
+        LOG_INFO_TAG("[dynamic] device:%s was released, compiling the model again", device.device_name.c_str());
+    } else if (state == DeviceExecutionContext::State::Faulted) {
+        LOG_INFO_TAG("[dynamic] device:%s failed to compile before (%s), compiling the model again",
+                     device.device_name.c_str(),
+                     device_context->last_error().c_str());
+    } else {
+        LOG_INFO_TAG("[dynamic] device:%s is used for the first time, compiling the model", device.device_name.c_str());
+    }
+    // select_dynamic_device() reserved nothing for the requested device
+    request.m_priority_released = true;
+    auto result = try_to_compile_model(request, m_dynamic_model ? m_dynamic_model->clone() : nullptr);
+    const bool fell_back_to_other_device = request.m_device_info.device_name != requested_device_name;
+    // try_to_compile_model() drops every device that failed to compile from its own candidate list
+    std::vector<std::string> failed_devices;
+    for (const auto& candidate : candidate_devices) {
+        const auto remaining = std::find_if(request.m_meta_devices.begin(),
+                                            request.m_meta_devices.end(),
+                                            [&candidate](const DeviceInformation& remaining_device) {
+                                                return remaining_device.device_name == candidate.device_name;
+                                            });
+        if (remaining == request.m_meta_devices.end()) {
+            failed_devices.push_back(candidate.device_name);
+        }
+    }
+    const auto add_failed_device = [&failed_devices](const std::string& name) {
+        if (std::find(failed_devices.begin(), failed_devices.end(), name) == failed_devices.end()) {
+            failed_devices.push_back(name);
+        }
+    };
+    if (fell_back_to_other_device || !result.m_succeeded) {
+        add_failed_device(requested_device_name);
+    }
+    if (!result.m_succeeded) {
+        // a failed CPU is never erased from the candidate list by try_to_compile_model(), so it is not found above
+        add_failed_device(request.m_device_info.device_name);
+    }
+    if (!failed_devices.empty()) {
+        handle_compile_failures(failed_devices);
+    }
+    if (!result.m_succeeded) {
+        LOG_WARNING_TAG("[dynamic] compiling the model on device:%s failed, %s",
+                        device.device_name.c_str(),
+                        result.m_error.c_str());
+        return false;
+    }
+    device = request.m_device_info;
+    if (!get_device_context(device.device_name).is_ready()) {
+        try {
+            register_compile_result(request, std::move(result.m_compiled_model));
+        } catch (const std::exception& ex) {
+            // the compilation worked but the workers could not be created; without this the device is retried forever
+            mark_compile_failure(request, ex.what());
+            handle_compile_failures({device.device_name});
+            LOG_WARNING_TAG("[dynamic] creating the workers on device:%s failed, %s",
+                            device.device_name.c_str(),
+                            ex.what());
+            return false;
+        }
+    } else {
+        // the fallback landed on a device this schedule already compiled and has a worker for;
+        // reuse it instead of generating a second (duplicate) worker for the same device
+        LOG_DEBUG_TAG("[dynamic] fallback device:%s is already cached, reusing its compiled model/worker",
+                      device.device_name.c_str());
+    }
+    m_failure_policy.record_success(device.device_name);
+    const auto ready_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_time).count();
+    LOG_INFO_TAG("[dynamic] device:%s is ready in %lf ms", device.device_name.c_str(), ready_ms);
+    // a reload that missed the cache is the freeze the two-model bound accepts, so it is reported where it costs;
+    // devices not reporting ov::loaded_from_cache are left alone
+    if (state == DeviceExecutionContext::State::Released && device.device_name == requested_device_name) {
+        const auto stats = m_compile_service->stats(device.device_name);
+        if (stats && stats->last_loaded_from_cache == false) {
+            LOG_WARNING_TAG("[dynamic] device:%s has no usable cache blob, switching back to it cost %lf ms",
+                            device.device_name.c_str(),
+                            ready_ms);
+        }
+    }
+    return true;
+}
+
+void AutoSchedule::release_inactive_devices(const DeviceName& active_device) {
+    // compile_for_all leaves a cache blob for every candidate, so the inactive ones can be released; without it
+    // every compiled model is kept
+    if (!m_context->m_compile_for_all || active_device.empty()) {
+        return;
+    }
+    const auto* active = find_device_context(active_device);
+    // get_active_device() relies on this: the active device is published before the previous one is released
+    if (!active || !active->is_ready()) {
+        return;
+    }
+    std::vector<ModelInstanceKey> inactive;
+    m_instances.for_each([&](DeviceExecutionContext& context) {
+        // the startup helper is released by its own recycle task
+        if (context.key() == active_device || context.key().is_startup_helper() || !context.is_ready() ||
+            context.is_kept_alive()) {
+            return;
+        }
+        inactive.push_back(context.key());
+    });
+    // the two-model bound is hard: every inactive device releases its model, one without a cache blob pays a
+    // full recompilation when it is selected again
+    for (const auto& instance : inactive) {
+        if (get_device_context(instance).try_release()) {
+            LOG_INFO_TAG("[dynamic] device:%s is inactive, its compiled model is released",
+                         instance.to_string().c_str());
+        }
+    }
+}
+
+std::vector<DeviceInformation> AutoSchedule::available_candidates() const {
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<DeviceInformation> candidates;
+    for (const auto& device : m_context->m_device_priorities) {
+        if (m_failure_policy.is_available(device.device_name, now)) {
+            candidates.push_back(device);
+        }
+    }
+    return candidates;
+}
+
+void AutoSchedule::handle_compile_failures(const std::vector<DeviceName>& devices) {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(m_context->m_fallback_mutex);
+    for (const auto& name : devices) {
+        if (!m_failure_policy.record_failure(name, now)) {
+            LOG_WARNING_TAG("[dynamic] device:%s failed to compile, it is not selected for a while", name.c_str());
+            continue;
+        }
+        const auto iter = deviceChecker().check_and_return_if_device_in_list<DeviceInformation>(
+            name, m_context->m_device_priorities, true);
+        if (iter != m_context->m_device_priorities.end()) {
+            m_context->m_device_priorities.erase(iter);
+            LOG_WARNING_TAG("[dynamic] device:%s failed to compile too many times, excluding it from future selection",
+                            name.c_str());
+        }
+        // the low power device is selected outside the priorities list, so exclude it from that role as well
+        check_and_disable_if_low_power_device_failed(name);
+    }
+}
+
+void AutoSchedule::release_execution_slot() {
+    std::pair<ov::threading::Task, DeviceName> next;
+    std::shared_ptr<ov::threading::IStreamsExecutor> executor;
+    {
+        std::unique_lock<std::mutex> lock(m_gate_mutex);
+        if (m_dynamic_shutdown) {
+            // AutoSchedule is being torn down, do not touch m_dynamic_executor anymore; the queued requests can no
+            // longer run, so they are failed instead of being left to hang their callers.
+            // The gate stays busy meanwhile so that ~AutoSchedule() does not finish under them.
+            auto abandoned_tasks = std::move(m_gate_pending_tasks);
+            m_gate_pending_tasks.clear();
+            lock.unlock();
+            if (!abandoned_tasks.empty()) {
+                // it is surfaced to the caller as an ov::Exception by the scheduling stage of the pipeline
+                const auto cancelled =
+                    std::make_exception_ptr(std::runtime_error("Model is being destroyed, the request is cancelled"));
+                for (auto& abandoned : abandoned_tasks) {
+                    m_this_scheduling_exception = cancelled;
+                    abandoned.first();
+                }
+            }
+            lock.lock();
+            m_gate_busy = false;
+            // notified under the lock: it is the last access of the device callback to this object
+            m_dispatch_done.notify_all();
+            return;
+        }
+        m_gate_busy = false;
+        if (m_gate_pending_tasks.empty()) {
+            return;
+        }
+        next = std::move(m_gate_pending_tasks.front());
+        m_gate_pending_tasks.pop_front();
+        m_gate_busy = true;
+        executor = m_dynamic_executor;
+        ++m_active_dispatch;
+    }
+    LOG_DEBUG_TAG("[dynamic] inference finished, dispatching the next queued request");
+    submit_dynamic_dispatch(executor, std::move(next.first), next.second);
+}
+
 AutoSchedule::~AutoSchedule() {
+    std::shared_ptr<ov::threading::IStreamsExecutor> dynamic_executor;
+    {
+        // serialize with schedule_dynamic_task()/release_execution_slot(), which read/snapshot
+        // m_dynamic_executor under the same lock, so none of them races with resetting it below
+        std::unique_lock<std::mutex> lock(m_gate_mutex);
+        m_dynamic_shutdown = true;
+        dynamic_executor = std::move(m_dynamic_executor);
+        // in-flight dispatch tasks hold a raw this and may still finish a failed request, and the device completion
+        // callback of a running inference still uses this after it has notified the user request, so drain both
+        m_dispatch_done.wait(lock, [this] {
+            return m_active_dispatch == 0 && !m_gate_busy;
+        });
+    }
+    if (dynamic_executor) {
+        LOG_INFO_TAG("[dynamic] total inference:%lu, device switch:%lu",
+                     static_cast<unsigned long>(m_dynamic_infer_count.load()),
+                     static_cast<unsigned long>(m_dynamic_switch_count.load()));
+        // do not clear the executor manager's "AutoDynamicSchedule" entry here: clear() works by name and would
+        // also evict the executors of other alive AutoSchedule instances. get_idle_cpu_streams_executor() only
+        // hands out an executor nobody else holds, so instances never share one; just drop our own reference
+        // and let the executor manager keep it for reuse.
+        dynamic_executor.reset();
+    }
     // this is necessary to guarantee member destroyed after getting future
     if (m_compile_context[CPU].m_is_enabled) {
         m_exitflag = true;
@@ -507,9 +975,16 @@ AutoSchedule::~AutoSchedule() {
         m_plugin->get_executor_manager()->clear("AutoDeviceAsyncCompile");
         m_executor.reset();
     }
-    if (m_plugin)
+    // After the recycle task has stopped, so no new pre-compilation can be queued.
+    m_compile_service->stop_precompile();
+    if (m_plugin && !m_context->m_dynamic_device_selection) {
         m_plugin->unregister_priority(m_context->m_model_priority,
-                                      m_compile_context[ACTUALDEVICE].m_device_info.unique_name);
+                                      m_compile_context[ACTUALDEVICE].request.m_device_info.unique_name);
+        const auto& fallback = m_compile_context[FALLBACKDEVICE];
+        if (!fallback.request.m_priority_released && !fallback.request.m_device_info.unique_name.empty()) {
+            m_plugin->unregister_priority(m_context->m_model_priority, fallback.request.m_device_info.unique_name);
+        }
+    }
     if (m_context) {
         std::lock_guard<std::mutex> lock(m_context->m_fallback_mutex);
         m_context->m_device_priorities.clear();
@@ -517,10 +992,10 @@ AutoSchedule::~AutoSchedule() {
     /* NOTE: The only threads that use `MultiSchedule` worker infer requests' threads.
      *       But AsyncInferRequest destructor should wait for all asynchronous tasks by the request
      */
-    for (auto&& idleWorker : m_idle_worker_requests) {
-        // stop accepting any idle requests back (for re-scheduling)
-        idleWorker.second.set_capacity(0);
-    }
+    // stop accepting any idle requests back (for re-scheduling)
+    m_instances.for_each([](DeviceExecutionContext& context) {
+        context.stop_scheduling();
+    });
 }
 }  // namespace auto_plugin
 }  // namespace ov

@@ -32,6 +32,12 @@ tqdm<4.70
 autoawq==0.2.9; platform_system == "Linux" and platform_machine == "x86_64"
 triton==3.6.0; platform_system == "Linux" and platform_machine == "x86_64"
 gptqmodel==6.0.3; platform_system == "Linux" and platform_machine == "x86_64" and python_version < "3.12"
+# tokenicer is pulled transitively by gptqmodel 6.0.3 (tokenicer>=0.0.12, uncapped), whose
+# models/base.py does "from tokenicer import Tokenicer". The Tokenicer class was removed in 0.0.31.
+# 0.0.24-0.1.1 are not installable next to transformers==5.5.3 (they need transformers>=5.23 or
+# tokenizers>=0.23), so pip used to backtrack to 0.0.23; 0.1.2 dropped those requirements and got
+# picked instead -> ImportError on every GPTQ/AWQ case. Keep at 0.0.23 and bump together with gptqmodel.
+tokenicer==0.0.23; platform_system == "Linux" and platform_machine == "x86_64" and python_version < "3.12"
 
 peft==0.18.1; platform_system == "Linux" and platform_machine == "x86_64" and python_version < "3.12"
 
@@ -40,3 +46,7 @@ optimum==2.1.0; python_version < "3.12"
 
 # compressed-tensors (required for compressed-tensors quantized models, e.g. cyankiwi/Qwen3.5-4B-AWQ-4bit)
 compressed-tensors==0.17.1
+
+# pyarrow 26.0.0 release breaks PyTorch Models Tests due to NumPy incompatibility
+pyarrow==21.0.0; python_version < "3.12"
+pyarrow==25.0.1; python_version >= "3.12"

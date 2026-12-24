@@ -15,10 +15,7 @@
 #include "translate_session.hpp"
 #include "utils.hpp"
 
-namespace ov {
-namespace frontend {
-namespace pytorch {
-namespace op {
+namespace ov::frontend::pytorch::op {
 
 OutputVector translate_loop(const NodeContext& context) {
     const auto& inputs = context.inputs();
@@ -254,7 +251,7 @@ OutputVector translate_while_loop_fx(const NodeContext& context) {
 
     // Ensure condition is scalar boolean
     if (cond_output.get_partial_shape().rank().is_static() && cond_output.get_partial_shape().rank().get_length() > 0) {
-        cond_output = std::make_shared<ov::opset10::Squeeze>(cond_output);
+        cond_output = context.mark_node(std::make_shared<ov::opset10::Squeeze>(cond_output));
     }
 
     // Create results: [condition, body_output_0, body_output_1, ...]
@@ -297,7 +294,4 @@ OutputVector translate_while_loop_fx(const NodeContext& context) {
     return {context.mark_node(make_list_construct(outputs))};
 }
 
-}  // namespace op
-}  // namespace pytorch
-}  // namespace frontend
-}  // namespace ov
+}  // namespace ov::frontend::pytorch::op

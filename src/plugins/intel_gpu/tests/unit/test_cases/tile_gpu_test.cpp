@@ -353,6 +353,89 @@ TEST_F(tile_gpu, dynamic) {
     this->test_dynamic_1x2x2x2_axis_f();
 }
 
+class tile_gpu_byxf_test : public ::testing::TestWithParam<bool> {};
+
+TEST_P(tile_gpu_byxf_test, axis_x) {
+    auto& engine = get_test_engine();
+    const bool is_dynamic = GetParam();
+    const ov::PartialShape input_shape{1, 2, 2, 2};
+    auto input = engine.allocate_memory({input_shape, data_types::f32, format::byxf});
+
+    // Logical value at (b, f, y, x) is f*4 + y*2 + x; data below is in byxf memory order.
+    set_values(input, {0.f, 4.f, 1.f, 5.f,
+                       2.f, 6.f, 3.f, 7.f});
+
+    const auto in_shape = is_dynamic ? ov::PartialShape::dynamic(4) : input_shape;
+    topology topology;
+    topology.add(input_layout("input", layout{in_shape, data_types::f32, format::byxf}));
+    topology.add(tile("tile", input_info("input"), std::vector<int64_t>{1, 1, 1, 2}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"tile", {format::byxf, "", impl_types::ocl}}}));
+
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+
+    auto inst = network.get_primitive("tile");
+    ASSERT_EQ(inst->get_input_layout(0).format, format::byxf);
+    ASSERT_NE(inst->get_impl(), nullptr);
+    ASSERT_EQ(inst->get_impl()->is_dynamic(), is_dynamic);
+
+    auto outputs = network.execute();
+    auto output = outputs.at("tile").get_memory();
+    ASSERT_EQ(output->get_layout().format, format::byxf);
+    ASSERT_EQ(output->get_layout().get_partial_shape(), ov::PartialShape({1, 2, 2, 4}));
+
+    // Output [1, 2, 2, 4] in byxf memory order: out(f, y, x) = in(f, y, x % 2).
+    std::vector<float> ref_data = {0.f, 4.f, 1.f, 5.f, 0.f, 4.f, 1.f, 5.f,
+                                   2.f, 6.f, 3.f, 7.f, 2.f, 6.f, 3.f, 7.f};
+
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output_ptr.size(), ref_data.size());
+    for (size_t i = 0; i < ref_data.size(); ++i) {
+        ASSERT_EQ(output_ptr[i], ref_data[i]) << "Index=" << i;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(tile_gpu,
+                         tile_gpu_byxf_test,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                             return info.param ? "dynamic" : "static";
+                         });
+
+TEST_F(tile_gpu, fbyx_in2x1x1x2_axis_y_legacy_shape_infer) {
+    auto& engine = get_test_engine();
+    auto input = engine.allocate_memory({ov::PartialShape{2, 1, 1, 2}, data_types::f32, format::fbyx});
+    set_values(input, {1.f, 0.f, 5.f, 1.5f});
+
+    topology topology;
+    topology.add(input_layout("input", input->get_layout()));
+    topology.add(tile("tile", input_info("input"), std::vector<int64_t>{1, 1, 4, 1}));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+
+    auto outputs = network.execute();
+    auto output = outputs.at("tile").get_memory();
+    EXPECT_EQ(output->get_layout().get_partial_shape(), (ov::PartialShape{2, 1, 4, 2}));
+    ASSERT_EQ(output->get_layout().format, format::bfyx);
+
+    const std::vector<float> expected = {
+        1.f, 0.f, 1.f, 0.f, 1.f, 0.f, 1.f, 0.f,
+        5.f, 1.5f, 5.f, 1.5f, 5.f, 1.5f, 5.f, 1.5f
+    };
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output->count(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(output_ptr[i], expected[i]) << "Index=" << i;
+    }
+}
+
 class tile_cpu_impl : public tile_gpu {};
 TEST_F(tile_cpu_impl, basic_in1x2x2x2_axis_b) {
     this->test_basic_in1x2x2x2_axis_b(false, impl_types::cpu);
@@ -800,6 +883,14 @@ TEST_P(tile_test_bf16, test_case) {
     ASSERT_NO_FATAL_FAILURE(test(false));
 }
 
+// The tile kernel is dtype-generic and f32 runs the full parameter grid. For f16/bf16 only the dtype-dependent
+// parts matter (JIT type and the reorders to/from blocked layouts), so the first and the last repeat sets are
+// run on every layout.
+template<typename T>
+std::vector<Params<T>> firstAndLastTileParam(const std::vector<Params<T>>& all) {
+    return {all.front(), all.back()};
+}
+
 INSTANTIATE_TEST_SUITE_P(tile_gpu_2D,
                          tile_test_f32,
                          ::testing::Combine(
@@ -811,7 +902,7 @@ INSTANTIATE_TEST_SUITE_P(tile_gpu_2D,
 INSTANTIATE_TEST_SUITE_P(tile_gpu_2D,
                          tile_test_f16,
                          ::testing::Combine(
-                             ::testing::ValuesIn(generateTileParams2D<ov::float16>()),
+                             ::testing::ValuesIn(firstAndLastTileParam<ov::float16>(generateTileParams2D<ov::float16>())),
                              ::testing::Values(format::bfyx),
                              ::testing::ValuesIn(layouts_2d)),
                          PrintToStringParamName());
@@ -819,7 +910,7 @@ INSTANTIATE_TEST_SUITE_P(tile_gpu_2D,
 INSTANTIATE_TEST_SUITE_P(tile_gpu_2D,
                          tile_test_bf16,
                          ::testing::Combine(
-                             ::testing::ValuesIn(generateTileParams2D<ov::bfloat16>()),
+                             ::testing::ValuesIn(firstAndLastTileParam<ov::bfloat16>(generateTileParams2D<ov::bfloat16>())),
                              ::testing::Values(format::bfyx),
                              ::testing::ValuesIn(layouts_2d)),
                          PrintToStringParamName());
@@ -835,7 +926,7 @@ INSTANTIATE_TEST_SUITE_P(tile_gpu_3D,
 INSTANTIATE_TEST_SUITE_P(tile_gpu_3D,
                          tile_test_f16,
                          ::testing::Combine(
-                             ::testing::ValuesIn(generateTileParams3D<ov::float16>()),
+                             ::testing::ValuesIn(firstAndLastTileParam<ov::float16>(generateTileParams3D<ov::float16>())),
                              ::testing::Values(format::bfzyx),
                              ::testing::ValuesIn(layouts_3d)),
                          PrintToStringParamName());
@@ -843,7 +934,7 @@ INSTANTIATE_TEST_SUITE_P(tile_gpu_3D,
 INSTANTIATE_TEST_SUITE_P(tile_gpu_3D,
                          tile_test_bf16,
                          ::testing::Combine(
-                             ::testing::ValuesIn(generateTileParams3D<ov::bfloat16>()),
+                             ::testing::ValuesIn(firstAndLastTileParam<ov::bfloat16>(generateTileParams3D<ov::bfloat16>())),
                              ::testing::Values(format::bfzyx),
                              ::testing::ValuesIn(layouts_3d)),
                          PrintToStringParamName());
@@ -869,17 +960,44 @@ TEST_F(tile_gpu, basic_in1x2x2x2_axis_x_dense_cached) {
     this->test_basic_in1x2x2x2_axis_x_dense(true);
 }
 
-TEST_P(tile_test_f32, test_case_cached) {
+// Model export/import does not depend on the tiled axis, so the cached variants run a single
+// parameter set per (dtype, layout) instead of the full grid.
+struct tile_test_f32_cached : tile_test<float> {};
+struct tile_test_f16_cached : tile_test<ov::float16> {};
+struct tile_test_bf16_cached : tile_test<ov::bfloat16> {};
+
+template<typename T>
+std::vector<Params<T>> firstTileParam(const std::vector<Params<T>>& all) {
+    return {all.front()};
+}
+
+TEST_P(tile_test_f32_cached, test_case) {
     ASSERT_NO_FATAL_FAILURE(test(true));
 }
 
-TEST_P(tile_test_f16, test_case_cached) {
+TEST_P(tile_test_f16_cached, test_case) {
     ASSERT_NO_FATAL_FAILURE(test(true));
 }
 
-TEST_P(tile_test_bf16, test_case_cached) {
+TEST_P(tile_test_bf16_cached, test_case) {
     ASSERT_NO_FATAL_FAILURE(test(true));
 }
+
+#define TILE_CACHED_INSTANTIATE(SUITE, FIXTURE, T, DIM, FMT, LAYOUTS)                      \
+    INSTANTIATE_TEST_SUITE_P(SUITE, FIXTURE,                                              \
+                             ::testing::Combine(                                          \
+                                 ::testing::ValuesIn(firstTileParam<T>(generateTileParams##DIM<T>())), \
+                                 ::testing::Values(FMT),                                  \
+                                 ::testing::ValuesIn(LAYOUTS)),                           \
+                             PrintToStringParamName())
+
+TILE_CACHED_INSTANTIATE(tile_gpu_2D, tile_test_f32_cached, float, 2D, format::bfyx, layouts_2d);
+TILE_CACHED_INSTANTIATE(tile_gpu_2D, tile_test_f16_cached, ov::float16, 2D, format::bfyx, layouts_2d);
+TILE_CACHED_INSTANTIATE(tile_gpu_2D, tile_test_bf16_cached, ov::bfloat16, 2D, format::bfyx, layouts_2d);
+TILE_CACHED_INSTANTIATE(tile_gpu_3D, tile_test_f32_cached, float, 3D, format::bfzyx, layouts_3d);
+TILE_CACHED_INSTANTIATE(tile_gpu_3D, tile_test_f16_cached, ov::float16, 3D, format::bfzyx, layouts_3d);
+TILE_CACHED_INSTANTIATE(tile_gpu_3D, tile_test_bf16_cached, ov::bfloat16, 3D, format::bfzyx, layouts_3d);
+#undef TILE_CACHED_INSTANTIATE
 #endif
 TEST_F(tile_gpu, basic_in1x2x2x2_axis_z_cached) {
     this->test_basic_in1x2x2x2_axis_z(true);

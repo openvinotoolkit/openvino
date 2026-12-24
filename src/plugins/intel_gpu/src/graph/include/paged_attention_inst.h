@@ -17,15 +17,15 @@ private:
     using parent = typed_program_node_base<paged_attention>;
 
 public:
-    typed_program_node(const std::shared_ptr<paged_attention> prim, program& prog);
+    typed_program_node(std::shared_ptr<paged_attention> prim, program& prog);
 
     std::set<size_t> get_lockable_input_ids() const override {
-        std::set<size_t> input_ports = { PagedAttentionInputIdx::PAST_LENS,
-                                         PagedAttentionInputIdx::SUBSEQUENCE_BEGINS,
-                                         PagedAttentionInputIdx::BLOCK_INDICES,
-                                         PagedAttentionInputIdx::XATTENTION_THRESHOLD,
-                                         PagedAttentionInputIdx::XATTENTION_BLOCK_SIZE,
-                                         PagedAttentionInputIdx::MAX_CONTEXT_LEN };
+        std::set<size_t> input_ports = {PagedAttentionInputIdx::PAST_LENS,
+                                        PagedAttentionInputIdx::SUBSEQUENCE_BEGINS,
+                                        PagedAttentionInputIdx::BLOCK_INDICES_BEGINS,
+                                        PagedAttentionInputIdx::XATTENTION_THRESHOLD,
+                                        PagedAttentionInputIdx::XATTENTION_BLOCK_SIZE,
+                                        PagedAttentionInputIdx::MAX_CONTEXT_LEN};
 
         if (typed_desc()->has_score_aggregation) {
             input_ports.insert(PagedAttentionInputIdx::SCORE_AGGREGATION);
@@ -60,7 +60,7 @@ public:
 
     static std::string to_string(const paged_attention_node& node);
 
-    typed_primitive_inst(network& network, const paged_attention_node& desc);
+    typed_primitive_inst(network& network, const paged_attention_node& node);
     typed_primitive_inst(network& network) : parent(network) {}
 
     memory::ptr query_memory_ptr() const { return input_memory_ptr(PagedAttentionInputIdx::QUERY); }
@@ -87,6 +87,9 @@ public:
     memory::ptr adaptive_rkv_diversity_block_set_indices_begins_memory_ptr() const { return input_memory_ptr(PagedAttentionInputIdx::ADAPTIVE_RKV_DIVERSITY_BLOCK_SET_INDICES_BEGINS); }
     memory::ptr qq_bias_memory_ptr() const { return input_memory_ptr(PagedAttentionInputIdx::QQ_BIAS); }
     memory::ptr qq_bias_begins_memory_ptr() const { return input_memory_ptr(PagedAttentionInputIdx::QQ_BIAS_BEGINS); }
+
+private:
+    void on_execute() override;
 };
 
 using paged_attention_inst = typed_primitive_inst<paged_attention>;

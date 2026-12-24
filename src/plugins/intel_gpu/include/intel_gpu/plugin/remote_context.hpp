@@ -22,6 +22,10 @@
 #include <map>
 #include <memory>
 
+namespace cldnn::mp {
+class Communicator;
+}  // namespace cldnn::mp
+
 namespace ov::intel_gpu {
 
 class RemoteContextImpl : public ov::IRemoteContext {
@@ -53,10 +57,22 @@ public:
      */
     RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, const ov::AnyMap& params);
 
+    /**
+     * @brief Constructs the context of one rank of a collective group.
+     *
+     * @param known_contexts Map of existing in Plugin contexts.
+     * @param communicator This rank's communicator; the context runs on the communicator's rank device and owns
+     *                     the communicator, so every model compiled or imported with the context binds to it.
+     */
+    RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, std::shared_ptr<cldnn::mp::Communicator> communicator);
+
+    /// The MP communicator of this context; null for a context created without MP parameters.
+    const std::shared_ptr<cldnn::mp::Communicator>& get_mp_communicator() const { return m_mp_communicator; }
+
     const std::string& get_device_name() const override;
 
     const ov::AnyMap& get_property() const override;
-    ov::SoPtr<ov::ITensor> create_host_tensor(const ov::element::Type type, const ov::Shape& shape) override;
+    ov::SoPtr<ov::ITensor> create_host_tensor(ov::element::Type type, const ov::Shape& shape) override;
     ov::SoPtr<ov::IRemoteTensor> create_tensor(const ov::element::Type& type, const ov::Shape& shape, const ov::AnyMap& params) override;
 
     cldnn::engine& get_engine();
@@ -81,18 +97,31 @@ public:
 private:
     std::shared_ptr<RemoteContextImpl> get_this_shared_ptr();
 
-    std::string get_device_name(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, const cldnn::device::ptr current_device) const;
-    std::shared_ptr<ov::IRemoteTensor> reuse_surface(const ov::element::Type type, const ov::Shape& shape, const ov::AnyMap& params);
-    std::shared_ptr<ov::IRemoteTensor> reuse_memory(const ov::element::Type type, const ov::Shape& shape, cldnn::shared_handle mem, TensorType tensor_type);
-    std::shared_ptr<ov::IRemoteTensor> reuse_memory_from_cpu_va(const ov::element::Type type, const ov::Shape& shape, VirtualAddressMemory cpu_va, TensorType tensor_type);
-    std::shared_ptr<ov::IRemoteTensor> reuse_memory_from_handle(const ov::element::Type type, const ov::Shape& shape, SharedBufferHandle handle, TensorType tensor_type);
-    std::shared_ptr<ov::IRemoteTensor> reuse_memory_from_file(const ov::element::Type type, const ov::Shape& shape, const std::filesystem::path& file_path, size_t offset, ov::intel_gpu::AccessMode access);
-    std::shared_ptr<ov::IRemoteTensor> create_buffer(const ov::element::Type type, const ov::Shape& shape);
-    std::shared_ptr<ov::IRemoteTensor> create_usm(const ov::element::Type type, const ov::Shape& shape, TensorType alloc_type);
+    static std::string get_device_name(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, cldnn::device::ptr current_device);
+    std::shared_ptr<ov::IRemoteTensor> reuse_surface(ov::element::Type type, const ov::Shape& shape, const ov::AnyMap& params);
+    std::shared_ptr<ov::IRemoteTensor> reuse_memory(ov::element::Type type, const ov::Shape& shape, cldnn::shared_handle mem, TensorType tensor_type);
+    std::shared_ptr<ov::IRemoteTensor> reuse_memory_from_cpu_va(ov::element::Type type,
+                                                                const ov::Shape& shape,
+                                                                VirtualAddressMemory cpu_va,
+                                                                TensorType tensor_type);
+    std::shared_ptr<ov::IRemoteTensor> reuse_memory_from_handle(ov::element::Type type,
+                                                                const ov::Shape& shape,
+                                                                SharedBufferHandle handle,
+                                                                TensorType tensor_type);
+    std::shared_ptr<ov::IRemoteTensor> reuse_memory_from_file(ov::element::Type type,
+                                                              const ov::Shape& shape,
+                                                              const std::filesystem::path& file_path,
+                                                              size_t offset,
+                                                              ov::intel_gpu::AccessMode access);
+    std::shared_ptr<ov::IRemoteTensor> create_buffer(ov::element::Type type, const ov::Shape& shape);
+    std::shared_ptr<ov::IRemoteTensor> create_usm(ov::element::Type type, const ov::Shape& shape, TensorType alloc_type);
     void check_if_shared() const;
 
     void init_properties();
 
+    // Declared first so it is destroyed last: the device and the engine below sit on the
+    // device-group context the communicator keeps alive.
+    std::shared_ptr<cldnn::mp::Communicator> m_mp_communicator;
     std::shared_ptr<cldnn::device> m_device;
     std::shared_ptr<cldnn::engine> m_engine;
     ov::intel_gpu::gpu_handle_param m_va_display = nullptr;

@@ -7,6 +7,7 @@
 #include <cassert>
 #include <memory>
 #include <string>
+#include <cstdio>
 #include <vector>
 
 #include "CL/cl.h"
@@ -58,28 +59,26 @@ cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, uint32_t size) {
     return kernel.setArg(idx, size, nullptr);
 }
 
-cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, cldnn::memory::cptr mem) {
+cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, const cldnn::memory::cptr& mem) {
     if (!mem) {
         return CL_INVALID_ARG_VALUE;
     }
 
     if (mem->get_layout().format.is_image_2d()) {
-        auto buf = std::dynamic_pointer_cast<const ocl::gpu_image2d>(mem)->get_buffer();
+        auto buf = downcast<const ocl::gpu_image2d>(*mem).get_buffer();
         GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (image) " << idx << " mem: " << buf.get() << " size: " << mem->size() << std::endl;
         return kernel.setArg(idx, buf);
     }
     if (memory_capabilities::is_usm_type(mem->get_allocation_type())) {
-        auto buf = std::dynamic_pointer_cast<const ocl::gpu_usm>(mem)->get_buffer();
-        auto mem_type = std::dynamic_pointer_cast<const ocl::gpu_usm>(mem)->get_allocation_type();
-        GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (" << mem_type << ") " << idx << " mem: " << buf.get() << " size: " << mem->size()
-                               << std::endl;
+        const auto& usm_mem = downcast<const ocl::gpu_usm>(*mem);
+        auto buf = usm_mem.get_buffer();
+        GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (" << usm_mem.get_allocation_type() << ") " << idx << " mem: " << buf.get()
+                               << " size: " << mem->size() << std::endl;
         return kernel.setArgUsm(idx, buf);
     }
-    auto buf = std::dynamic_pointer_cast<const ocl::gpu_buffer>(mem)->get_buffer();
+    auto buf = downcast<const ocl::gpu_buffer>(*mem).get_buffer();
     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (buffer) " << idx << " mem: " << buf.get() << " size: " << mem->size() << std::endl;
     return kernel.setArg(idx, buf);
-
-    return CL_INVALID_ARG_VALUE;
 }
 
 void set_arguments_impl(ocl_kernel_type& kernel, const arguments_desc& args, const kernel_arguments_data& data) {
@@ -89,45 +88,31 @@ void set_arguments_impl(ocl_kernel_type& kernel, const arguments_desc& args, con
         cl_int status = CL_INVALID_ARG_VALUE;
         switch (args[i].t) {
         case args_t::INPUT:
-            OPENVINO_ASSERT(args[i].index < data.inputs.size() && data.inputs[args[i].index],
-                            "The allocated input memory is necessary to set kernel arguments.");
-            status = set_kernel_arg(kernel, i, data.inputs[args[i].index]);
-            break;
         case args_t::INPUT_OF_FUSED_PRIMITIVE:
-            OPENVINO_ASSERT(args[i].index < data.fused_op_inputs.size() && data.fused_op_inputs[args[i].index],
-                            "The allocated fused_op_input memory is necessary to set kernel arguments.");
-            status = set_kernel_arg(kernel, i, data.fused_op_inputs[args[i].index]);
-            break;
         case args_t::INTERNAL_BUFFER:
-            OPENVINO_ASSERT(args[i].index < data.intermediates.size() && data.intermediates[args[i].index],
-                            "The allocated intermediate memory is necessary to set kernel arguments.");
-            status = set_kernel_arg(kernel, i, data.intermediates[args[i].index]);
+        case args_t::OUTPUT: {
+            const auto* mem = get_arg_memory(args[i], data);
+            OPENVINO_ASSERT(mem != nullptr && *mem != nullptr,
+                            "The allocated memory of kernel argument ",
+                            i,
+                            " (type ",
+                            static_cast<int>(args[i].t),
+                            ", index ",
+                            args[i].index,
+                            ") is necessary to set kernel arguments.");
+            status = set_kernel_arg(kernel, i, *mem);
             break;
-        case args_t::OUTPUT:
-            OPENVINO_ASSERT(args[i].index < data.outputs.size() && data.outputs[args[i].index],
-                            "The allocated output memory is necessary to set kernel arguments.");
-            status = set_kernel_arg(kernel, i, data.outputs[args[i].index]);
-            break;
+        }
         case args_t::WEIGHTS:
-            status = set_kernel_arg(kernel, i, data.weights);
-            break;
         case args_t::BIAS:
-            status = set_kernel_arg(kernel, i, data.bias);
-            break;
         case args_t::WEIGHTS_ZERO_POINTS:
-            status = set_kernel_arg(kernel, i, data.weights_zero_points);
-            break;
         case args_t::ACTIVATIONS_ZERO_POINTS:
-            status = set_kernel_arg(kernel, i, data.activations_zero_points);
-            break;
         case args_t::COMPENSATION:
-            status = set_kernel_arg(kernel, i, data.compensation);
-            break;
         case args_t::SCALE_TABLE:
-            status = set_kernel_arg(kernel, i, data.scale_table);
-            break;
         case args_t::SLOPE:
-            status = set_kernel_arg(kernel, i, data.slope);
+        case args_t::CELL:
+        case args_t::SHAPE_INFO:
+            status = set_kernel_arg(kernel, i, *get_arg_memory(args[i], data));
             break;
         case args_t::SCALAR:
             if (data.scalars && args[i].index < data.scalars->size()) {
@@ -178,12 +163,6 @@ void set_arguments_impl(ocl_kernel_type& kernel, const arguments_desc& args, con
                 }
             }
             break;
-        case args_t::CELL:
-            status = set_kernel_arg(kernel, i, data.cell);
-            break;
-        case args_t::SHAPE_INFO:
-            status = set_kernel_arg(kernel, i, data.shape_info);
-            break;
         case args_t::LOCAL_MEMORY_SIZE:
             OPENVINO_ASSERT(args[i].index < data.local_memory_args->size() && data.local_memory_args->at(args[i].index),
                             "The allocated local memory is necessary to set kernel arguments.");
@@ -202,8 +181,9 @@ void set_arguments_impl(ocl_kernel_type& kernel, const arguments_desc& args, con
 }
 
 std::shared_ptr<device_clock_sync> make_device_clock(const ocl_engine& engine, const ExecutionConfig& config) {
-    if (!config.get_enable_profiling())
+    if (!config.get_enable_profiling()) {
         return nullptr;
+    }
 
     auto clock = std::make_shared<device_clock_sync>(engine.get_cl_device());
     return clock->is_valid() ? clock : nullptr;
@@ -316,14 +296,39 @@ event::ptr ocl_stream::enqueue_kernel(kernel& kernel,
         ocl::rethrow(err, _engine.get_device_info());
     }
 
+    // Diagnostic: force per-kernel completion so CL_OUT_OF_RESOURCES surfaces at the exact cldnn OCL kernel.
+    GPU_DEBUG_IF(ov::intel_gpu::ExecutionConfig::get_finish_after_enqueue()) {
+        try {
+            _command_queue.finish();
+        } catch (cl::Error const& err) {
+            std::string kname;
+            try { kname = kern.getInfo<CL_KERNEL_FUNCTION_NAME>(); } catch (...) {}
+            std::fprintf(stderr, "[FINISH_AFTER_ENQUEUE][cldnn] kernel='%s' finish err=%d\n", kname.c_str(), err.err());
+            std::fflush(stderr);
+            ocl::rethrow(err, _engine.get_device_info());
+        }
+    }
+
     return std::make_shared<ocl_event>(ret_ev, ++_queue_counter);
 }
 
-void ocl_stream::enqueue_barrier() {
-    try {
-        _command_queue.enqueueBarrierWithWaitList(nullptr, nullptr);
-    } catch (const cl::Error& err) {
-        OPENVINO_THROW(OCL_ERR_MSG_FMT(err));
+void ocl_stream::enqueue_barrier(const std::vector<event::ptr>& deps) {
+    if (deps.empty()) {
+        try {
+            _command_queue.enqueueBarrierWithWaitList(nullptr, nullptr);
+        } catch (const cl::Error& err) {
+            OPENVINO_THROW(OCL_ERR_MSG_FMT(err));
+        }
+    } else {
+        auto dep_events = utils::get_cl_events(deps);
+        if (dep_events.empty()) {
+            return;
+        }
+        try {
+            _command_queue.enqueueBarrierWithWaitList(&dep_events, nullptr);
+        } catch (const cl::Error& err) {
+            OPENVINO_THROW(OCL_ERR_MSG_FMT(err));
+        }
     }
 }
 
@@ -376,14 +381,6 @@ event::ptr ocl_stream::create_base_event() {
     cl::Event ret_ev;
     return std::make_shared<ocl_event>(ret_ev, ++_queue_counter);
 }
-
-#ifdef ENABLE_MLIR_FOR_GPU
-event::ptr ocl_stream::create_base_event(void* handle) {
-    cl::Event ret_ev;
-    ret_ev = reinterpret_cast<cl_event>(handle);
-    return std::make_shared<ocl_event>(ret_ev, ++_queue_counter);
-}
-#endif
 
 std::unique_ptr<surfaces_lock> ocl_stream::create_surfaces_lock(const std::vector<memory::ptr>& mem) const {
     return std::unique_ptr<ocl::ocl_surfaces_lock>(new ocl::ocl_surfaces_lock(mem, *this));
@@ -448,7 +445,7 @@ void ocl_stream::wait_for_events(const std::vector<event::ptr>& events) {
     }
 
     if (!clevents.empty()) {
-        auto err = clWaitForEvents(static_cast<cl_uint>(clevents.size()), &clevents[0]);
+        auto err = clWaitForEvents(static_cast<cl_uint>(clevents.size()), clevents.data());
         if (err != CL_SUCCESS) {
             OPENVINO_THROW("[GPU] clWaitForEvents failed with ", err, " code");
         }

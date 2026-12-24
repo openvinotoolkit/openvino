@@ -13,8 +13,8 @@
 #include "intel_npu/common/option_support_cache.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
-#include "ze_graph_ext_wrappers.hpp"
 
 namespace intel_npu {
 
@@ -24,12 +24,14 @@ public:
                           const std::shared_ptr<OptionSupportCache>& optionSupportCache = nullptr);
 
     std::shared_ptr<IGraph> compile(const std::shared_ptr<const ov::Model>& model,
-                                    const FilteredConfig& config) const override;
+                                    const Config& config,
+                                    const AdapterDescriptor& adapterDesc) const override;
 
-    std::shared_ptr<IGraph> compileWS(std::shared_ptr<ov::Model>&& model, const FilteredConfig& config) const override;
+    std::shared_ptr<IGraph> compileWS(std::shared_ptr<ov::Model>&& model,
+                                      const Config& config,
+                                      const AdapterDescriptor& adapterDesc) const override;
 
-    ov::SupportedOpsMap query(const std::shared_ptr<const ov::Model>& model,
-                              const FilteredConfig& config) const override;
+    ov::SupportedOpsMap query(const std::shared_ptr<const ov::Model>& model, const Config& config) const override;
 
     std::vector<std::string> get_supported_options() const override;
 
@@ -46,9 +48,10 @@ private:
 
     std::shared_ptr<ZeroInitStructsHolder> _zeroInitStruct;
     ScopedOptionSupportCache _optionSupportCache;
-    std::shared_ptr<ZeGraphExtWrappers> _zeGraphExt;
+    std::shared_ptr<ZeroGraphExtWrappers> _zeGraphExt;
 
-    ze_device_graph_properties_t _compilerProperties = {};
+    ze_graph_compiler_version_info_t _compilerVersion = {};
+    uint32_t _maxOpsetVersion = 0;
 
     Logger _logger;
 };

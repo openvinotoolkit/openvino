@@ -24,6 +24,7 @@
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/compilation_context.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
+#include "openvino/runtime/hsm_format.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/itensor.hpp"
@@ -50,6 +51,23 @@ ov::ICore::~ICore() = default;
 
 namespace {
 
+// Loader failures are std::runtime_error; surface them as ov::Exception for AUTO/MULTI.
+std::shared_ptr<void> load_plugin_library(const std::filesystem::path& lib) {
+    try {
+        return ov::util::load_shared_object(lib);
+    } catch (const std::runtime_error& ex) {
+        OPENVINO_THROW("Failed to load plugin library ", lib, ": ", ex.what());
+    }
+}
+
+void* get_plugin_symbol(const std::shared_ptr<void>& so, const char* symbol_name) {
+    try {
+        return ov::util::get_symbol(so, symbol_name);
+    } catch (const std::runtime_error& ex) {
+        OPENVINO_THROW("Failed to resolve symbol ", symbol_name, " in plugin library: ", ex.what());
+    }
+}
+
 // Probe each present candidate library and merge the devices they report into one canonical
 // device list, deduped by opaque fingerprint. Probe only (no plugin engine constructed).
 std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::filesystem::path>& candidate_libs) {
@@ -64,11 +82,11 @@ std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::fil
         // Only called for a dispatch group (>1 candidate), so a present candidate MUST export the
         // probe; a missing symbol is a hard error (an unscoreable library can't share a name).
         std::vector<ov::EnumeratedDevice> enumerated;
-        auto probe_so = ov::util::load_shared_object(lib);  // load failures propagate as-is
+        auto probe_so = load_plugin_library(lib);
         ov::EnumerateDevicesFunc* probe = nullptr;
         try {
             probe = reinterpret_cast<ov::EnumerateDevicesFunc*>(
-                ov::util::get_symbol(probe_so, ov::enumerate_devices_function));
+                get_plugin_symbol(probe_so, ov::enumerate_devices_function));
         } catch (const std::exception& ex) {
             OPENVINO_THROW("Library ",
                            lib,
@@ -396,6 +414,23 @@ ov::SharedContextManager& get_cache_wsh_ctx_manager() {
     static ov::SharedContextManager s_cache_wsh_ctx_manager;
     return s_cache_wsh_ctx_manager;
 }
+
+bool is_hsm_blob(const ov::Tensor& tensor) {
+    return tensor.get_byte_size() >= sizeof(ov::runtime::hsm::Header) &&
+           ov::runtime::hsm::Header::view(tensor.data()).magic == ov::runtime::hsm::BlobMagic::single;
+}
+
+bool is_hsm_blob(std::istream& stream) {
+    if (const auto start = stream.tellg(); start != std::streampos(-1)) {
+        ov::runtime::hsm::Header header{};
+        stream.read(reinterpret_cast<char*>(&header), sizeof(header));
+        stream.clear();  // must clear eof/fail before seekg can restore the original position
+        stream.seekg(start);
+        return header.magic == ov::runtime::hsm::BlobMagic::single;
+    } else {
+        return false;
+    }
+}
 }  // namespace
 
 bool ov::is_config_applicable(const std::string& user_device_name, const std::string& subprop_device_name) {
@@ -433,7 +468,7 @@ bool ov::is_config_applicable(const std::string& user_device_name, const std::st
 
 bool ov::is_virtual_device(const std::string& device_name) {
     return (device_name.find("AUTO") == 0 || device_name.find("MULTI") == 0 || device_name.find("HETERO") == 0 ||
-            device_name.find("BATCH") == 0);
+            device_name.find("BATCH") == 0 || device_name.substr(0, device_name.find(':')) == "MP");
 };
 
 namespace {
@@ -990,9 +1025,9 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
             desc.primary().m_plugin_create_func(plugin_impl);
             plugin = Plugin{plugin_impl, {}};
         } else {
-            so = ov::util::load_shared_object(desc.primary().m_lib_location);
+            so = load_plugin_library(desc.primary().m_lib_location);
             std::shared_ptr<ov::IPlugin> plugin_impl;
-            reinterpret_cast<ov::CreatePluginFunc*>(ov::util::get_symbol(so, ov::create_plugin_function))(plugin_impl);
+            reinterpret_cast<ov::CreatePluginFunc*>(get_plugin_symbol(so, ov::create_plugin_function))(plugin_impl);
             const auto& plugin_name = plugin_impl->get_device_name();
 
             // Check that device plugin name is the same as requested for HW plugins
@@ -1155,7 +1190,7 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<
                                                 is_proxy_device(patched_device_name));
     auto plugin = get_plugin(parsed.m_device_name, parsed.m_config);
     const auto& [cache_dir, cache_manager] = parsed.m_core_config.get_cache_config_for_device(plugin);
-    auto compiled_model = import_compiled_model(plugin, {}, config, model);
+    auto compiled_model = import_compiled_model(plugin, {}, parsed.m_config, model);
     // Skip caching for proxy plugin. HW plugin will load network from the cache
     if (compiled_model) {
         // hint::compiled_blob is set and imported skip compilation
@@ -1583,6 +1618,9 @@ void ov::CoreImpl::set_property(const std::string& device_name, const AnyMap& pr
     OPENVINO_ASSERT(device_name.find("BATCH:") != 0,
                     "set_property is supported only for BATCH itself (without devices). "
                     "You can configure the devices with set_property before creating the BATCH on top.");
+    OPENVINO_ASSERT(device_name.find("MP:") != 0,
+                    "set_property is supported only for MP itself (without devices). "
+                    "You can configure the devices with set_property before creating the MP on top.");
 
     // unsupport to set ov::device::properties to HW device through this function
     auto devices = get_registered_devices();
@@ -1628,6 +1666,9 @@ ov::Any ov::CoreImpl::get_property(const std::string& device_name,
     OPENVINO_ASSERT(device_name.find("BATCH:") != 0,
                     "You can only get_property of the BATCH itself (without devices). "
                     "get_property is also possible for the individual devices before creating the BATCH on top.");
+    OPENVINO_ASSERT(device_name.find("MP:") != 0,
+                    "You can only get_property of the MP itself (without devices). "
+                    "get_property is also possible for the individual devices before creating the MP on top.");
 
     auto parsed = parse_device_name_into_config(device_name, options);
 
@@ -1920,8 +1961,11 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model_and_cache(ov::Plugin& 
         try {
             // need to export network for further import from "cache"
             OV_ITT_SCOPE(FIRST_INFERENCE, ov::itt::domains::LoadTime, "Core::compile_model::Export");
+            const bool emits_hsm = device_supports_internal_property(plugin, ov::internal::emit_hsm_format) &&
+                                   plugin.get_property(ov::internal::emit_hsm_format.name(), cfg).as<bool>();
             std::string compiled_model_runtime_properties;
-            if (device_supports_internal_property(plugin, ov::internal::compiled_model_runtime_properties.name())) {
+            if (!emits_hsm &&
+                device_supports_internal_property(plugin, ov::internal::compiled_model_runtime_properties.name())) {
                 compiled_model_runtime_properties =
                     plugin.get_property(ov::internal::compiled_model_runtime_properties.name(), {}).as<std::string>();
             }
@@ -1939,16 +1983,18 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model_and_cache(ov::Plugin& 
             }
             // write compiled blob
             cache_content.m_cache_manager->write_cache_entry(cache_content.m_blob_id, [&](std::ostream& stream) {
-                uint32_t header_size_alignment{};
-                if (device_supports_internal_property(plugin, ov::internal::cache_header_alignment.name())) {
-                    header_size_alignment =
-                        plugin.get_property(ov::internal::cache_header_alignment.name(), {}).as<uint32_t>();
-                }
+                if (!emits_hsm) {
+                    uint32_t header_size_alignment{};
+                    if (device_supports_internal_property(plugin, ov::internal::cache_header_alignment.name())) {
+                        header_size_alignment =
+                            plugin.get_property(ov::internal::cache_header_alignment.name(), {}).as<uint32_t>();
+                    }
 
-                stream << ov::CompiledBlobHeader(ov::get_openvino_version().buildNumber,
-                                                 ov::ModelCache::calculate_file_info(cache_content.m_model_path),
-                                                 compiled_model_runtime_properties,
-                                                 header_size_alignment);
+                    stream << ov::CompiledBlobHeader(ov::get_openvino_version().buildNumber,
+                                                     ov::ModelCache::calculate_file_info(cache_content.m_model_path),
+                                                     compiled_model_runtime_properties,
+                                                     header_size_alignment);
+                }
                 compiled_model->export_model(stream);
             });
         } catch (const std::ios_base::failure&) {
@@ -1984,44 +2030,55 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::load_model_from_cache(
                              "Core::load_model_from_cache::ReadStreamAndImport");
                 ov::CompiledBlobHeader header;
                 size_t compiled_blob_offset = 0;
-                try {
-                    ov::util::VariantVisitor header_reader{[&](const ov::Tensor& tensor) {
-                                                               header.read_from_buffer(
-                                                                   static_cast<const char*>(tensor.data()),
-                                                                   tensor.get_byte_size(),
-                                                                   compiled_blob_offset);
-                                                           },
-                                                           [&](std::reference_wrapper<std::istream> stream) {
-                                                               stream >> header;
-                                                           }};
-                    std::visit(header_reader, compiled_blob);
 
-                    if (header.get_file_info() != ov::ModelCache::calculate_file_info(cache_content.m_model_path)) {
-                        // Original file is changed, don't use cache
-                        OPENVINO_THROW("Original model file is changed");
-                    }
-                    if (device_supports_internal_property(plugin,
-                                                          ov::internal::compiled_model_runtime_properties_supported)) {
-                        ov::AnyMap compiled_model_runtime_properties = {
-                            {ov::internal::compiled_model_runtime_properties.name(),
-                             std::string(header.get_runtime_info())}};
-                        auto res = plugin.get_property(ov::internal::compiled_model_runtime_properties_supported.name(),
-                                                       compiled_model_runtime_properties);
-                        if (!res.as<bool>()) {
-                            OPENVINO_THROW(
-                                "Original model runtime properties have been changed, not supported anymore!");
+                const auto is_hsm = std::visit(
+                    [](const auto& blob) {
+                        return is_hsm_blob(blob);
+                    },
+                    compiled_blob);
+
+                if (!is_hsm) {
+                    try {
+                        ov::util::VariantVisitor header_reader{[&](const ov::Tensor& tensor) {
+                                                                   header.read_from_buffer(
+                                                                       static_cast<const char*>(tensor.data()),
+                                                                       tensor.get_byte_size(),
+                                                                       compiled_blob_offset);
+                                                               },
+                                                               [&](std::reference_wrapper<std::istream> stream) {
+                                                                   stream >> header;
+                                                               }};
+                        std::visit(header_reader, compiled_blob);
+
+                        if (header.get_file_info() != ov::ModelCache::calculate_file_info(cache_content.m_model_path)) {
+                            // Original file is changed, don't use cache
+                            OPENVINO_THROW("Original model file is changed");
                         }
-                    } else {
-                        // Check whether the runtime version is not older than blob version
-                        if (!ov::util::is_version_compatible(
-                                ov::util::Version(header.get_openvino_version()),
-                                ov::util::Version(ov::get_openvino_version().buildNumber))) {
-                            // Build number mismatch, don't use this cache
-                            OPENVINO_THROW("Version does not match");
+                        if (device_supports_internal_property(
+                                plugin,
+                                ov::internal::compiled_model_runtime_properties_supported)) {
+                            ov::AnyMap compiled_model_runtime_properties = {
+                                {ov::internal::compiled_model_runtime_properties.name(),
+                                 std::string(header.get_runtime_info())}};
+                            auto res =
+                                plugin.get_property(ov::internal::compiled_model_runtime_properties_supported.name(),
+                                                    compiled_model_runtime_properties);
+                            if (!res.as<bool>()) {
+                                OPENVINO_THROW(
+                                    "Original model runtime properties have been changed, not supported anymore!");
+                            }
+                        } else {
+                            // Check whether the runtime version is not older than blob version
+                            if (!ov::util::is_version_compatible(
+                                    ov::util::Version(header.get_openvino_version()),
+                                    ov::util::Version(ov::get_openvino_version().buildNumber))) {
+                                // Build number mismatch, don't use this cache
+                                OPENVINO_THROW("Version does not match");
+                            }
                         }
+                    } catch (...) {
+                        throw HeaderException();
                     }
-                } catch (...) {
-                    throw HeaderException();
                 }
 
                 ov::AnyMap update_config = config;
@@ -2228,6 +2285,7 @@ std::shared_ptr<ov::Model> ov::CoreImpl::read_model(const std::shared_ptr<Aligne
 std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string& device_name) const {
     std::map<std::string, ov::Version> versions;
     std::vector<std::string> deviceNames;
+    std::vector<std::string> optional_devices;
 
     {
         // for compatibility with samples / demo
@@ -2247,6 +2305,7 @@ std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string&
             auto pos = device_name.find_first_of(":");
             if (pos != std::string::npos) {
                 deviceNames = ov::DeviceIDParser::get_multi_devices(device_name.substr(pos + 1));
+                optional_devices = deviceNames;
             }
             deviceNames.emplace_back("AUTO");
         } else if (device_name.find("BATCH") == 0) {
@@ -2255,6 +2314,12 @@ std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string&
                 deviceNames = {ov::DeviceIDParser::get_batch_device(device_name.substr(pos + 1))};
             }
             deviceNames.push_back("BATCH");
+        } else if (device_name.substr(0, device_name.find(':')) == "MP") {
+            auto pos = device_name.find_first_of(":");
+            if (pos != std::string::npos) {
+                deviceNames = ov::DeviceIDParser::get_multi_devices(device_name.substr(pos + 1));
+            }
+            deviceNames.push_back("MP");
         } else {
             deviceNames.push_back(device_name);
         }
@@ -2268,8 +2333,12 @@ std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string&
             ov::Plugin plugin = get_plugin(deviceNameLocal);
             versions[deviceNameLocal] = plugin.get_version();
         } catch (const ov::Exception& ex) {
-            std::string exception(ex.what());
-            if (exception.find("not registered in the OpenVINO Runtime") == std::string::npos) {
+            if (util::contains(optional_devices, deviceName_)) {
+                OPENVINO_DEBUG("get_versions: skipping AUTO candidate \"",
+                               deviceName_,
+                               "\" because its plugin is unavailable: ",
+                               ex.what());
+            } else if (std::string(ex.what()).find("not registered in the OpenVINO Runtime") == std::string::npos) {
                 throw;
             }
         }

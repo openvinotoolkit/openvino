@@ -15,8 +15,8 @@ enum class GroupQueryAttentionInputs : size_t {
     QUERY = 0,                  // Q (mandatory)
     KEY = 1,                    // K (mandatory)
     VALUE = 2,                  // V (mandatory)
-    PAST_KEY = 3,               // KV cache key (mandatory)
-    PAST_VALUE = 4,             // KV cache value (mandatory)
+    PAST_KEY = 3,               // KV cache key (mandatory; the ONNX FE passes an empty cache for an absent past)
+    PAST_VALUE = 4,             // KV cache value (mandatory; the ONNX FE passes an empty cache for an absent past)
     SEQLENS_K = 5,              // Sequence lengths (mandatory)
     TOTAL_SEQUENCE_LENGTH = 6,  // Total sequence length (mandatory)
     COS_CACHE = 7,              // RoPE cos cache (optional, required if do_rotary=1)
@@ -26,7 +26,9 @@ enum class GroupQueryAttentionInputs : size_t {
     HEAD_SINK = 11,             // Head sink (optional, required if smooth_softmax=1)
     K_SCALE = 12,               // Quantization scale for K (optional, required if kv_cache_bit_width != 0)
     V_SCALE = 13,               // Quantization scale for V (optional, required if kv_cache_bit_width != 0)
-    // Positions 14-15 are reserved (QK-Norm, not supported)
+    Q_NORM_WEIGHT = 14,         // Per-head Q RMSNorm weight [head_size] (optional, paired with K_NORM_WEIGHT)
+    K_NORM_WEIGHT = 15,         // Per-head K RMSNorm weight [head_size] (optional, paired with Q_NORM_WEIGHT)
+    QUERY_SEQLENS = 16,         // Valid (non-padded) rows of a right-padded query chunk [batch] (optional)
 };
 
 enum class GroupQueryAttentionQuantType {
@@ -35,8 +37,30 @@ enum class GroupQueryAttentionQuantType {
     PER_CHANNEL,
 };
 
+// Optional 4th output (ONNX qk_output): the attention scores before or after softmax.
+enum class GroupQueryAttentionQKOutput {
+    NONE,
+    BEFORE_SOFTMAX,
+    AFTER_SOFTMAX,
+};
+
+// Present KV length for a preallocated (static, non-windowed) past without query_seqlens. ONNX Runtime sizes it as
+// max(past_rows, total_sequence_length), a runtime value the op cannot infer from shapes alone; a frontend that knows
+// the model's expectation picks the mode, and a plugin may override it.
+enum class GroupQueryAttentionPresentKV {
+    AUTO,     // Shape-driven: a preallocated past is the whole capacity, written in place
+    GROWING,  // past_rows + kv_sequence_length
+    RUNTIME,  // max(past_rows, total_sequence_length), sized at runtime
+};
+
 OPENVINO_API
 std::ostream& operator<<(std::ostream& s, const GroupQueryAttentionQuantType& quant_type);
+
+OPENVINO_API
+std::ostream& operator<<(std::ostream& s, const GroupQueryAttentionQKOutput& qk_output);
+
+OPENVINO_API
+std::ostream& operator<<(std::ostream& s, const GroupQueryAttentionPresentKV& present_kv);
 
 }  // namespace ov::op::internal
 
@@ -52,6 +76,30 @@ public:
     ~AttributeAdapter() override;
 
     OPENVINO_RTTI("AttributeAdapter<ov::op::internal::GroupQueryAttentionQuantType>");
+};
+
+template <>
+class OPENVINO_API AttributeAdapter<op::internal::GroupQueryAttentionQKOutput>
+    : public EnumAttributeAdapterBase<op::internal::GroupQueryAttentionQKOutput> {
+public:
+    AttributeAdapter(op::internal::GroupQueryAttentionQKOutput& value)
+        : EnumAttributeAdapterBase<op::internal::GroupQueryAttentionQKOutput>(value) {}
+
+    ~AttributeAdapter() override;
+
+    OPENVINO_RTTI("AttributeAdapter<ov::op::internal::GroupQueryAttentionQKOutput>");
+};
+
+template <>
+class OPENVINO_API AttributeAdapter<op::internal::GroupQueryAttentionPresentKV>
+    : public EnumAttributeAdapterBase<op::internal::GroupQueryAttentionPresentKV> {
+public:
+    AttributeAdapter(op::internal::GroupQueryAttentionPresentKV& value)
+        : EnumAttributeAdapterBase<op::internal::GroupQueryAttentionPresentKV>(value) {}
+
+    ~AttributeAdapter() override;
+
+    OPENVINO_RTTI("AttributeAdapter<ov::op::internal::GroupQueryAttentionPresentKV>");
 };
 
 }  // namespace ov
@@ -76,7 +124,11 @@ public:
                         int64_t local_window_size = -1,
                         bool sliding_window_cache = false,
                         bool smooth_softmax = false,
-                        bool causal = true);
+                        bool causal = true,
+                        float softcap = 0.0f,
+                        float qk_norm_epsilon = 1e-6f,
+                        GroupQueryAttentionQKOutput qk_output = GroupQueryAttentionQKOutput::NONE,
+                        GroupQueryAttentionPresentKV present_kv = GroupQueryAttentionPresentKV::AUTO);
     void validate_and_infer_types() override;
     bool visit_attributes(AttributeVisitor& visitor) override;
     std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override;
@@ -130,6 +182,45 @@ public:
     bool get_causal() const {
         return m_causal;
     }
+    // Shared KV (ONNX kv_sequence_length == 0): key/value are statically empty and past_key/past_value already
+    // hold the complete KV, so nothing is appended and present_key/present_value equal the past.
+    bool is_shared_kv() const;
+    // True when the key/value sequence length may differ from the query's at runtime (separate K/V with a dynamic
+    // length, e.g. 0 for ORT shared KV), so the cache arithmetic must use the key's own length. Packed QKV is
+    // excluded: Q/K/V are split from one tensor, so S_kv == S_q even when that length is dynamic.
+    bool has_independent_kv_length() const;
+    // True when present keeps the past buffer's own capacity (a preallocated cache written in place): the past is
+    // non-empty and the past, query and key sequence lengths are static. Batch and head dimensions do not matter.
+    // Shape inference and the decomposition both use it, so the inferred and the decomposed present agree.
+    bool has_static_kv_inputs() const;
+    // Logit soft-capping (Gemma-style): when > 0, scaled scores become softcap * tanh(score / softcap)
+    // before the attention bias/mask and softmax. 0 disables it (the ONNX frontend maps ORT's "<= 0 disables" to 0).
+    float get_softcap() const {
+        return m_softcap;
+    }
+    // QK-Norm (Qwen3/Gemma3-style): when q_norm_weight/k_norm_weight are present, the new Q and K heads are
+    // RMS-normalized over head_size before RoPE: x * rsqrt(mean(x^2) + qk_norm_epsilon) * weight.
+    bool has_qk_norm() const;
+    // Right-padded query chunk (ONNX query_seqlens): only the first query_seqlens[b] of the S query rows are real
+    // tokens, so the past length is seqlens_k + 1 - query_seqlens[b] instead of seqlens_k + 1 - S. Also honored for a
+    // single-token step, where 0 marks an idle entry (ONNX Runtime).
+    bool has_query_seqlens() const;
+    float get_qk_norm_epsilon() const {
+        return m_qk_norm_epsilon;
+    }
+    // When not NONE, output 3 holds the [B, num_heads, S, total_sequence_length] attention scores before softmax
+    // (scaled, soft-capped, plus attention_bias; masked positions are 0) or after it, as in ONNX Runtime.
+    GroupQueryAttentionQKOutput get_qk_output() const {
+        return m_qk_output;
+    }
+    // Non-AUTO is valid only for a preallocated non-windowed past without query_seqlens (see
+    // GroupQueryAttentionPresentKV); call validate_and_infer_types() after changing it.
+    GroupQueryAttentionPresentKV get_present_kv() const {
+        return m_present_kv;
+    }
+    void set_present_kv(GroupQueryAttentionPresentKV present_kv) {
+        m_present_kv = present_kv;
+    }
 
 private:
     int64_t m_num_heads = 0;
@@ -144,6 +235,10 @@ private:
     bool m_sliding_window_cache = false;
     bool m_smooth_softmax = false;
     bool m_causal = true;
+    float m_softcap = 0.0f;
+    float m_qk_norm_epsilon = 1e-6f;
+    GroupQueryAttentionQKOutput m_qk_output = GroupQueryAttentionQKOutput::NONE;
+    GroupQueryAttentionPresentKV m_present_kv = GroupQueryAttentionPresentKV::AUTO;
 };
 
 }  // namespace ov::op::internal

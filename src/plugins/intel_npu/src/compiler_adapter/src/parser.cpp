@@ -9,25 +9,29 @@
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/utils/vm/npu_vm_runtime_api.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 #include "weightless_graph.hpp"
 #include "weightless_utils.hpp"
 
 namespace intel_npu {
 
-Parser::Parser(const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct)
+Parser::Parser(const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct,
+               const std::shared_ptr<IProfilingDecoder>& profilingDecoder)
     : _zeroInitStruct(zeroInitStruct),
+      _profilingDecoder(profilingDecoder),
       _logger("Parser", Logger::global().level()) {
     _logger.info("initialize Parser start");
 
-    _zeGraphExt = std::make_shared<ZeGraphExtWrappers>(_zeroInitStruct);
+    _zeGraphExt = std::make_shared<ZeroGraphExtWrappers>(_zeroInitStruct);
 
-    OPENVINO_ASSERT(_zeGraphExt != nullptr,
-                    "Failed to create ZeGraphExtWrappers in Parser. Please check if the driver is properly installed.");
+    OPENVINO_ASSERT(
+        _zeGraphExt != nullptr,
+        "Failed to create ZeroGraphExtWrappers in Parser. Please check if the driver is properly installed.");
 }
 
 std::shared_ptr<IGraph> Parser::parse(
     const ov::Tensor& mainBlob,
-    const FilteredConfig& config,
+    const Config& config,
     std::variant<std::monostate, std::shared_ptr<const ov::Model>, std::pair<std::string, std::shared_ptr<ov::ICore>>>&&
         weightsSource,
     const std::optional<std::vector<ov::Tensor>>& initBlobs,
@@ -37,14 +41,16 @@ std::shared_ptr<IGraph> Parser::parse(
 
     const void* data = mainBlob.data();
     size_t size = mainBlob.get_byte_size();
-    if (blobType.has_value() && (blobType.value() == BlobType::LLVM || blobType.value() == BlobType::BYTECODE)) {
+    if (blobType.has_value() && (blobType.value() == BlobType::BYTECODE)) {
         OPENVINO_ASSERT(
             config.get<ALLOW_BYTECODE>(),
             "The blob declares a payload that runs in-process on the host VM runtime instead of being parsed by the "
             "NPU driver, and NPU_ALLOW_BYTECODE is disabled, so only native NPU device blobs are accepted.");
         _logger.debug("Create graph for dynamic blob, use internal function to get metadata!");
         NPUVMRuntimeApi::initializeFromBlob(data, size);
-        return std::make_shared<DynamicGraph>(_zeroInitStruct, mainBlob, config, blobType.value());
+        auto dynamicGraph = std::make_shared<DynamicGraph>(_zeroInitStruct, mainBlob, blobType.value());
+        dynamicGraph->initialize(config);  // load metadata
+        return dynamicGraph;
     }
 
     GraphDescriptor mainGraphDesc;
@@ -52,7 +58,7 @@ std::shared_ptr<IGraph> Parser::parse(
 
     _logger.debug("main schedule parse start");
     OV_ITT_TASK_NEXT(PARSE_BLOB, "getMainGraphDescriptor");
-    mainGraphDesc = _zeGraphExt->getGraphDescriptor(mainBlob.data(), mainBlob.get_byte_size());
+    mainGraphDesc = _zeGraphExt->parseGraph(mainBlob.data(), mainBlob.get_byte_size());
 
     OV_ITT_TASK_NEXT(PARSE_BLOB, "getNetworkMetaMainGraph");
     mainNetworkMetadata = _zeGraphExt->getNetworkMeta(mainGraphDesc);
@@ -70,9 +76,9 @@ std::shared_ptr<IGraph> Parser::parse(
                                        mainGraphDesc,
                                        std::move(mainNetworkMetadata),
                                        mainBlob,
-                                       config,
                                        compatibilityDescriptor,
-                                       blobIsPersistent);
+                                       blobIsPersistent,
+                                       _profilingDecoder);
     }
 
     // The presence of init schedules means weights separation has been enabled at compilation time. Use a specific
@@ -83,7 +89,7 @@ std::shared_ptr<IGraph> Parser::parse(
     _logger.debug("inits schedule parse start");
     for (const auto& initBlob : initBlobs.value()) {
         OV_ITT_TASK_NEXT(PARSE_BLOB, "getInitGraphDescriptor");
-        auto initGraphDesc = _zeGraphExt->getGraphDescriptor(initBlob.data(), initBlob.get_byte_size());
+        auto initGraphDesc = _zeGraphExt->parseGraph(initBlob.data(), initBlob.get_byte_size());
         OV_ITT_TASK_NEXT(PARSE_BLOB, "getNetworkMetaInitGraph");
         auto initNetworkMeta = _zeGraphExt->getNetworkMeta(initGraphDesc);
 
@@ -101,9 +107,9 @@ std::shared_ptr<IGraph> Parser::parse(
                                              std::move(initNetworkMetadata),
                                              initBlobs,
                                              std::move(weightsSource),
-                                             config,
                                              blobIsPersistent,
-                                             compatibilityDescriptor);
+                                             compatibilityDescriptor,
+                                             _profilingDecoder);
 }
 
 }  // namespace intel_npu

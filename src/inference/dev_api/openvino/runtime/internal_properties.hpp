@@ -19,6 +19,8 @@ struct Context;
 
 namespace ov {
 
+class IAttentionCache;
+
 namespace internal {
 /**
  * @brief Read-only property to get a std::vector<PropertyName> of supported internal properties.
@@ -117,6 +119,17 @@ static constexpr Property<bool, PropertyMutability::RW> enable_lp_transformation
  * @ingroup ov_runtime_cpp_prop_api
  */
 static constexpr Property<uint32_t, PropertyMutability::RO> cache_header_alignment{"CACHE_HEADER_ALIGNMENT"};
+
+/**
+ * @brief Read-only property reporting whether a plugin's export_model() emits the HSM container format
+ * (see openvino/runtime/hsm_format.hpp) instead of the legacy format Core itself prepends
+ * ov::CompiledBlobHeader for. true = HSM, false/unreported = legacy - existing plugins need no change.
+ *
+ * @note Temporary, transition-only property: remove once all in-tree plugins emit HSM and Core drops
+ * the legacy ov::CompiledBlobHeader write/read path.
+ * @ingroup ov_dev_api_plugin_api
+ */
+static constexpr Property<bool, PropertyMutability::RO> emit_hsm_format{"EMIT_HSM_FORMAT"};
 
 /**
  * @brief Enum to define possible cache quant schema hints.
@@ -250,5 +263,13 @@ using WeightSharingCtxPtr = std::shared_ptr<const weight_sharing::Context>;
  * for further sharing of weights between models.
  */
 inline constexpr Property<WeightSharingCtxPtr, PropertyMutability::RW> model_sharing_context{"MODEL_SHARING_CONTEXT"};
+
+/**
+ * @brief Read-only compiled-model property: the attention cache the plugin manages (ov::IAttentionCache).
+ * A plugin that manages one lists it in ov::internal::supported_properties; ov::AttentionCache::from_compiled_model()
+ * wraps it.
+ * @ingroup ov_dev_api_plugin_api
+ */
+static constexpr Property<std::shared_ptr<IAttentionCache>, PropertyMutability::RO> attention_cache{"ATTENTION_CACHE"};
 }  // namespace internal
 }  // namespace ov

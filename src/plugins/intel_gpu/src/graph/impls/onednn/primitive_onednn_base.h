@@ -52,7 +52,7 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
 
             _scratchpad_md = _pd.scratchpad_desc();
 
-            GPU_DEBUG_IF(config.get_verbose() >= 4) {
+            GPU_DEBUG_IF(ov::intel_gpu::ExecutionConfig::get_verbose() >= 4) {
                 if (_scratchpad_md.get_size() > 0) {
                     static std::atomic_llong total{0};
                     int64_t size = _scratchpad_md.get_size() / 1048576;
@@ -86,6 +86,102 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
 
     bool is_cpu() const override { return false; }
     bool is_onednn() const override { return true; }
+
+    bool is_binary_mul_inplace_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const override {
+        if (!_attrs) {
+            return false;
+        }
+        return check_binary_mul_inplace_post_op(expected, onednn_idx);
+    }
+
+    bool post_op_structure_matches(const std::vector<post_op_kind>& expected) const override {
+        if (!_attrs) {
+            return false;
+        }
+        return structure_matches(_attrs->get_post_ops(), expected);
+    }
+
+    bool is_sum_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const override {
+        if (!_attrs) {
+            return false;
+        }
+        const dnnl::post_ops post_ops = _attrs->get_post_ops();
+        return onednn_idx < static_cast<size_t>(post_ops.len()) && structure_matches(post_ops, expected) &&
+               post_ops.kind(static_cast<int>(onednn_idx)) == dnnl::primitive::kind::sum;
+    }
+
+    bool has_compiled_post_op_chain() const override {
+        return _attrs != nullptr;
+    }
+
+    std::vector<size_t> compiled_sum_post_op_slots() const override {
+        std::vector<size_t> res;
+        if (!_attrs) {
+            return res;
+        }
+        const dnnl::post_ops post_ops = _attrs->get_post_ops();
+        for (int i = 0; i < post_ops.len(); i++) {
+            if (post_ops.kind(i) == dnnl::primitive::kind::sum) {
+                res.push_back(static_cast<size_t>(i));
+            }
+        }
+        return res;
+    }
+
+private:
+    // The compiled chain must have exactly the structure the node-side list describes; otherwise an index into that list
+    // would address a different compiled slot (the impl cache key does not cover the oneDNN post-op structure).
+    static bool structure_matches(const dnnl::post_ops& post_ops, const std::vector<post_op_kind>& expected) {
+        const auto len = static_cast<size_t>(post_ops.len());
+        if (expected.size() != len) {
+            return false;
+        }
+        for (size_t i = 0; i < len; i++) {
+            const auto kind = post_ops.kind(static_cast<int>(i));
+            switch (expected[i]) {
+            case post_op_kind::eltwise:
+                if (kind != dnnl::primitive::kind::eltwise) {
+                    return false;
+                }
+                break;
+            case post_op_kind::binary:
+                if (kind != dnnl::primitive::kind::binary) {
+                    return false;
+                }
+                break;
+            case post_op_kind::prelu:
+                if (kind != dnnl::primitive::kind::prelu) {
+                    return false;
+                }
+                break;
+            case post_op_kind::sum:
+                if (kind != dnnl::primitive::kind::sum) {
+                    return false;
+                }
+                break;
+            default:
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool check_binary_mul_inplace_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const {
+        const dnnl::post_ops post_ops = _attrs->get_post_ops();
+        const auto len = static_cast<size_t>(post_ops.len());
+        if (onednn_idx >= len || !structure_matches(post_ops, expected)) {
+            return false;
+        }
+        if (post_ops.kind(static_cast<int>(onednn_idx)) != dnnl::primitive::kind::binary) {
+            return false;
+        }
+        dnnl::algorithm alg = dnnl::algorithm::undef;
+        dnnl::memory::desc desc;
+        post_ops.get_params_binary(static_cast<int>(onednn_idx), alg, desc);
+        return alg == dnnl::algorithm::binary_mul_inplace;
+    }
+
+public:
 
     // Cache blob format:
     //     [ dnnl::primitive_attr ]
@@ -228,6 +324,7 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
             {
                 const kernel_impl_params* impl_params = reinterpret_cast<kernel_impl_params*>(ib.getKernelImplParams());
                 const std::vector<cldnn::fused_primitive_desc_onednn>& fused_desc = impl_params->fused_desc_onednn;
+                const std::vector<size_t> slot_to_list_idx = compiled_slot_list_indices(fused_desc);
                 dnnl::post_ops _post_ops;
                 int post_ops_len;
 
@@ -275,13 +372,16 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
                         dnnl::algorithm aalgorithm = dnnl::algorithm::undef;
                         ib >> make_data(&aalgorithm, sizeof(dnnl::algorithm));
 
-                        if (!fused_desc.at(idx).dims.empty()) {
-                            _post_ops.append_binary(aalgorithm,
-                                dnnl::memory::desc(fused_desc.at(idx).dims, fused_desc.at(idx).dt, fused_desc.at(idx).tag));
+                        // `idx` is the compiled slot; the node-side list can hold entries (`optimized`) that occupy no slot.
+                        OPENVINO_ASSERT(static_cast<size_t>(idx) < slot_to_list_idx.size(),
+                                        "[GPU] the compiled post-op chain has more slots than the frozen oneDNN post-op list describes");
+                        const auto& fused = fused_desc.at(slot_to_list_idx[idx]);
+                        if (!fused.dims.empty()) {
+                            _post_ops.append_binary(aalgorithm, dnnl::memory::desc(fused.dims, fused.dt, fused.tag));
                         } else {
-                            dnnl::memory::desc md = fused_desc.at(idx).flatten
-                                ? onednn::layout_to_memory_desc_flatten(impl_params->get_input_layout(fused_desc.at(idx).mem_dep), fused_desc.at(idx).tag)
-                                : onednn::layout_to_memory_desc(impl_params->get_input_layout(fused_desc.at(idx).mem_dep), fused_desc.at(idx).tag);
+                            dnnl::memory::desc md = fused.flatten
+                                                        ? onednn::layout_to_memory_desc_flatten(impl_params->get_input_layout(fused.mem_dep), fused.tag)
+                                                        : onednn::layout_to_memory_desc(impl_params->get_input_layout(fused.mem_dep), fused.tag);
 
                             _post_ops.append_binary(aalgorithm, md);
                         }
@@ -411,7 +511,9 @@ protected:
         return PrimType(_pd, cache_blob);
     }
 
-    virtual bool optimized_out(typed_primitive_inst<PType>&) const { return false; }
+    virtual bool optimized_out(typed_primitive_inst<PType>& /*unused*/) const {
+        return false;
+    }
 
     void configure_post_ops_arguments(typed_primitive_inst<PType>& instance, std::unordered_map<int, dnnl::memory>& args) const {
         auto& engine = instance.get_network().get_engine();
@@ -443,6 +545,7 @@ protected:
                 case onednn_post_op_type::binary_add:
                 case onednn_post_op_type::binary_sub:
                 case onednn_post_op_type::binary_mul:
+                case onednn_post_op_type::binary_mul_inplace:
                 case onednn_post_op_type::binary_max:
                 case onednn_post_op_type::binary_min:
                 case onednn_post_op_type::binary_div:
@@ -550,7 +653,7 @@ protected:
         return args;
     }
 
-    void init_kernels(const kernels_cache&, const kernel_impl_params&) override { }
+    void init_kernels(const kernels_cache& /*unused*/, const kernel_impl_params& /*unused*/) override {}
 
     void set_arguments_impl(typed_primitive_inst<PType>& instance) override {
         if (instance.can_be_optimized()) {
@@ -570,9 +673,6 @@ protected:
 
     event::ptr execute_impl(const std::vector<event::ptr>& /* events */,
                             typed_primitive_inst<PType>& instance) override {
-#ifdef OV_GPU_WITH_ZE_RT
-        static std::mutex execute_mutex;
-#endif
         auto& network = instance.get_network();
         auto& stream = network.get_stream();
         auto net_id = network.get_id();
@@ -588,14 +688,20 @@ protected:
 
         if (!instance.can_be_optimized()) {
             try {
-#ifdef OV_GPU_WITH_ZE_RT
-                // Prevent race condition issue for Level Zero runtime
-                // To be removed once MFDNN-15356 is resolved
-                std::lock_guard<std::mutex> lock(execute_mutex);
-#endif
                 _prim.execute(stream.get_onednn_stream(), _args[net_id]);
             } catch (dnnl::error& err) {
-                OPENVINO_THROW(err.what());
+                OPENVINO_THROW("[", instance.id(), "] ", err.what());
+            }
+
+            // Diagnostic: onednn primitives execute directly on the onednn stream and never pass through
+            // ocl_stream::enqueue_kernel, so force completion here too to surface async errors
+            // (e.g. CL_OUT_OF_RESOURCES) at this exact onednn primitive/layer.
+            GPU_DEBUG_IF(network.get_config().get_finish_after_enqueue()) {
+                try {
+                    stream.finish();
+                } catch (std::exception& err) {
+                    OPENVINO_THROW("[FINISH_AFTER_ENQUEUE][onednn] [", instance.id(), "] ", err.what());
+                }
             }
 
             if (_enable_profiling) {
@@ -619,12 +725,14 @@ protected:
                     event = stream.enqueue_marker({});
                 }
             }
+        } else if (instance.needs_completion_event()) {
+            event = stream.enqueue_marker({});
         }
 
         return event;
     }
 
-    std::vector<BufferDescriptor> get_internal_buffer_descs(const kernel_impl_params&) const override {
+    std::vector<BufferDescriptor> get_internal_buffer_descs(const kernel_impl_params& /*unused*/) const override {
         if (_scratchpad_md.get_size() == 0) {
             return {};
         }

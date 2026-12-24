@@ -8,10 +8,11 @@
 #include "common_test_utils/subgraph_builders/llm_builders.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/convert.hpp"
-#include "openvino/op/parameter.hpp"
-#include "openvino/op/result.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "shared_test_classes/base/utils/compare_results.hpp"
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <optional>
 
 namespace {
@@ -69,7 +70,6 @@ TEST_P(KVCacheTest, Inference_cached) {
         ov::test::utils::removeFilesWithExt(cacheDirName, "blob");
         ov::test::utils::removeFilesWithExt(cacheDirName, "cl_cache");
         ov::test::utils::removeDir(cacheDirName);
-        core->set_property(ov::cache_dir(cacheDirName));
         configuration.insert(ov::cache_dir(cacheDirName));
         compile_model();
     }

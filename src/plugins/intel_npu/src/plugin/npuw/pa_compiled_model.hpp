@@ -4,28 +4,56 @@
 
 #pragma once
 
+#include <cstddef>
+#include <functional>
+#include <map>
 #include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
+#include "llm_compiled_model_utils.hpp"
 #include "npuw/compiled_model.hpp"
+#include "pa_dispatch.hpp"
 
 namespace ov::npuw {
 
-// The front-end for the dynamic, stateless PagedAttention model deployed by
-// the GenAI continuous-batching pipeline. The model is compiled 1:1 on the PA
-// fallback device (CPU; the internal OPENVINO_NPUW_PA_DEVICE env var exists
-// for development), NPU*-prefixed properties are held at this level while
-// everything else is forwarded to the executing device.
-//
-// The exposed ports are the inner compiled model's own ports, so the cache
-// geometry the pipeline's KVCacheManager reads off them (element types,
-// block shapes) is the device-resolved truth with no copying involved.
+// Front-end for the dynamic PagedAttention model the GenAI CB pipeline
+// deploys. The model is compiled 1:1 on the PA device (CPU, or GPU with
+// OPENVINO_NPUW_PA_DEVICE=GPU), and its semi-static variants through NPUW: the
+// repeated blocks fold onto NPU and every PA op stays on the PA device. The
+// ports are the dynamic model's, so the pipeline reads the device-resolved KV
+// cache geometry off them. With variants, they and the LM head serve every
+// dispatch, and the dynamic model does not run.
 class PACompiledModel final : public ov::npuw::ICompiledModel {
 public:
     PACompiledModel(const std::shared_ptr<ov::Model>& model,
                     const std::shared_ptr<const ov::IPlugin>& plugin,
                     const ov::AnyMap& properties);
 
-    // The wrapper adds no I/O of its own -- it exposes the inner model's ports.
+    // The model the variants are reshaped from, made once: a clone in the
+    // layout of PAVariantLayout, its bf16 weights converted to f16.
+    static std::shared_ptr<ov::Model> prepare_variant_model(const std::shared_ptr<ov::Model>& base_model);
+
+    // The model cut at the pick of the sampled rows. The body returns the
+    // hidden states of all its tokens and the variants are made from it. The
+    // LM head takes the hidden state of one sampled token and returns its
+    // logits. The cut is made in the model itself.
+    struct Parts {
+        std::shared_ptr<ov::Model> body;
+        std::shared_ptr<ov::Model> lm_head;
+    };
+    static Parts split_lm_head(const std::shared_ptr<ov::Model>& model);
+
+    // The NPUW config the variants compile with: the NPU defaults of the LLM
+    // path plus the partitioning above, under the caller's properties, with one
+    // weights bank for all.
+    static ov::AnyMap make_variant_config(const ov::AnyMap& properties,
+                                          const std::string& pa_device,
+                                          const std::string& weights_bank,
+                                          const std::optional<util::NPUDesc>& npudesc);
+
     const std::vector<ov::Output<const ov::Node>>& inputs() const override;
     const std::vector<ov::Output<const ov::Node>>& outputs() const override;
 
@@ -39,16 +67,27 @@ private:
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;
 
     ov::SoPtr<ov::ICompiledModel> m_compiled_model;
+
+    // Keyed by chunk size.
+    std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> m_semi_static_models;
+    ov::SoPtr<ov::ICompiledModel> m_lm_head;
+
+    // The PA device's, 0 when it is not known.
+    std::size_t m_block_size = 0u;
 };
 
-// 1:1 forwarding request. The ports are shared with the inner request (see
-// PACompiledModel), so every call delegates without translation, and the
-// request holds no state of its own -- it provides exactly the guarantees of
-// using the inner request directly.
+// Validates each dispatch, then splits every subsequence, and every decode
+// batch, into chunks over the variants, largest first, and runs the LM head on
+// the sampled rows. Chunks fix only the token count: the cache is addressed
+// through the caller's block tables, so nothing is padded. A model without
+// variants runs each dispatch 1:1.
 class PAInferRequest final : public ov::ISyncInferRequest {
 public:
     PAInferRequest(const std::shared_ptr<const ov::ICompiledModel>& compiled_model,
-                   ov::SoPtr<ov::IAsyncInferRequest> inner_request);
+                   ov::SoPtr<ov::IAsyncInferRequest> inner_request,
+                   const std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>>& variants,
+                   const ov::SoPtr<ov::ICompiledModel>& lm_head,
+                   std::size_t block_size);
 
     void infer() override;
 
@@ -60,7 +99,37 @@ public:
     std::vector<ov::ProfilingInfo> get_profiling_info() const override;
 
 private:
+    struct ChunkRequest {
+        ov::SoPtr<ov::IAsyncInferRequest> request;
+        std::unordered_map<std::string, ov::Output<const ov::Node>> inputs;
+        ov::Output<const ov::Node> hidden;
+    };
+
+    pa::Dispatch parse_dispatch() const;
+    void log_dispatch_io(bool outputs) const;
+
+    void infer_chunked(const pa::Dispatch& d);
+    void run_chunk(ChunkRequest& chunk, const pa::Dispatch& d, int64_t global_start, int64_t n_chunk_tokens);
+
     ov::SoPtr<ov::IAsyncInferRequest> m_inner_request;
+
+    std::unordered_map<std::string, ov::Output<const ov::Node>> m_inputs_by_name;
+
+    // Largest first. The caller's tensors stay in m_inner_request.
+    std::map<std::size_t, ChunkRequest, std::greater<std::size_t>> m_chunk_requests;
+    std::size_t m_block_size = 0u;
+    ov::SoPtr<ov::IAsyncInferRequest> m_lm_head_request;
+
+    // The chunked path's sampled rows and their logits, served by get_tensor():
+    // the caller's logits tensor when it set one.
+    ov::SoPtr<ov::ITensor> m_sampled_hidden;
+    ov::SoPtr<ov::ITensor> m_chunked_logits;
+    ov::SoPtr<ov::ITensor> m_bound_logits;
+    bool m_serve_chunked_logits = false;
+    const ov::Node* m_logits_node = nullptr;
+
+    // No lock: one request, one user.
+    std::size_t m_dispatch_idx = 0u;
 };
 
 }  // namespace ov::npuw

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -22,6 +23,7 @@
 #include "intel_gpu/primitives/read_value.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/runtime/utils.hpp"
+#include "memory_dependency_set.h"
 #include "registry/implementation_manager.hpp"
 
 namespace cldnn {
@@ -92,31 +94,39 @@ public:
         if (!myprog.is_new_shape_infer()) {
             return false;
         }
-        for (auto* u : users) {
-            for (auto dep_idx : u->get_shape_infer_dependencies()) {
-                if (u->get_dependencies().size() <= dep_idx) {
-                    continue;
+
+        std::set<const program_node*> visited = {this};
+        auto is_shape_infer_dep_impl = [&visited](const auto& self, const program_node* node) {
+            for (auto* u : node->users) {
+                for (auto dep_idx : u->get_shape_infer_dependencies()) {
+                    if (u->get_dependencies().size() <= dep_idx) {
+                        continue;
+                    }
+                    if (u->is_fused_dep(dep_idx)) {
+                        continue;
+                    }
+                    if (u->get_dependencies().at(dep_idx).first == node) {
+                        return true;
+                    }
                 }
-                if (u->is_fused_dep(dep_idx)) {
-                    continue;
-                }
-                if (u->get_dependencies().at(dep_idx).first == this) {
+
+                if (u->can_be_optimized() && visited.insert(u).second && self(self, u)) {
                     return true;
                 }
             }
-        }
-        return false;
+            return false;
+        };
+
+        return is_shape_infer_dep_impl(is_shape_infer_dep_impl, this);
     }
 
     bool is_fused_dep(size_t dep_idx) const;
 
     bool has_fused_dep() const {
-        for (const auto& fused : get_fused_primitives()) {
-            if (fused.has_outer_dep()) {
-                return true;
-            }
-        }
-        return false;
+        const auto& fused_primitives = get_fused_primitives();
+        return std::any_of(fused_primitives.begin(), fused_primitives.end(), [](const auto& fused) {
+            return fused.has_outer_dep();
+        });
     }
 
     int32_t get_first_fused_dep_idx() const {
@@ -220,7 +230,7 @@ public:
         return desc->output_size();
     }
 
-    const std::vector<layout> get_input_layouts() const;
+    std::vector<layout> get_input_layouts() const;
     const layout& get_input_layout(size_t idx = 0) const;
     const ov::PartialShape& get_input_pshape(size_t idx = 0) const;
     ov::PartialShape get_output_pshape(size_t idx = 0) const;
@@ -250,9 +260,10 @@ public:
     size_t get_user_index(const program_node& node) const;
 
     const std::vector<uint32_t>& get_memory_dependencies() const;
+    bool has_memory_dependency(uint32_t id) const;
 
-    void add_memory_dependency(std::vector<size_t>);
-    void add_memory_dependency(const program_node& node);
+    void add_memory_dependency(std::vector<size_t> /*prim_list*/);
+    void add_memory_dependency(const program_node& dep);
 
     // At least the following scenarios are not allocating from memory pool:
     // 1. constant nodes
@@ -263,12 +274,9 @@ public:
 
     template <class PType>
     bool have_user_with_type() const {
-        for (const auto& usr : users) {
-            if (usr->is_type<PType>()) {
-                return true;
-            }
-        }
-        return false;
+        return std::any_of(users.begin(), users.end(), [](const auto& usr) {
+            return usr->template is_type<PType>();
+        });
     }
 
     bool is_detached(bool whole_branch = false);
@@ -334,7 +342,6 @@ public:
         return static_cast<bool>(get_output_layout().data_padding);
     }
 
-    bool has_padded_dependency();
     bool has_padded_dependency() const;
 
     bool is_input() const {
@@ -354,11 +361,9 @@ public:
         return valid_output_layouts[idx];
     }
     bool is_all_valid_output_layouts() const {
-        for (auto l : valid_output_layouts) {
-            if (!l)
-                return false;
-        }
-        return true;
+        return std::all_of(valid_output_layouts.begin(), valid_output_layouts.end(), [](bool valid) {
+            return valid;
+        });
     }
 
     uint8_t mark(uint8_t val = 1) {
@@ -476,10 +481,10 @@ public:
         reused_memory_color = color;
     }
 
-    bool is_reusing_memory() {
+    bool is_reusing_memory() const {
         return has_reused_memory;
     }
-    uint32_t get_reused_memory_color() {
+    uint32_t get_reused_memory_color() const {
         return reused_memory_color;
     }
 
@@ -522,6 +527,28 @@ public:
         return fused_prims_onednn;
     }
 
+    // The oneDNN binary post-op descriptor for the fused eltwise input `in` (shared by the freeze and by the sum -> binary_add downgrade).
+    struct onednn_binary_post_op {
+        dnnl::memory::desc md;
+        dnnl::memory::format_tag tag = dnnl::memory::format_tag::undef;
+        bool flatten = false;
+        dnnl::memory::dims dims;
+        dnnl::memory::data_type dt = dnnl::memory::data_type::undef;
+    };
+    // Whether a binary post-op descriptor of this node keeps the rank of the dst descriptor (blocked dst, convolution/deconvolution rules).
+    bool onednn_binary_keeps_dst_rank(const layout& out, const std::function<layout(int32_t)>& input_layout) const;
+    onednn_binary_post_op make_onednn_binary_post_op(layout in, const layout& out, const std::function<layout(int32_t)>& input_layout) const;
+
+    // patches, in place and without re-running the attribute construction (that would fold the constant bin+eltw coefficients a
+    // second time), the frozen in-place sum whose outer dependency is `mem_dep` into a binary_add: the list entry (all fields, so that a
+    // cache import rebuilds the same md), and a new dnnl::primitive_attr whose post-op chain differs only in that slot. The impl is NOT
+    // rebuilt here. Returns false if there is no frozen sum for mem_dep. Throws if the compiled chain does not match the list.
+    bool downgrade_onednn_sum_to_binary_add(size_t mem_dep);
+
+    // for a node whose selected impl is not oneDNN (OCL/CPU nodes can carry a lazily frozen list too): only relabels the frozen
+    // sum entry as binary_add. No md is built, attrs and impl are untouched, nothing can throw on an unconvertible dtype/format.
+    bool relabel_frozen_sum_as_binary_add(size_t mem_dep);
+
     void init_onednn_primitive_attributes();
     void create_onednn_primitive_attributes(const std::vector<fused_primitive_desc>& cldnn_post_ops,
                                             std::shared_ptr<dnnl::primitive_attr>& attrs,
@@ -541,12 +568,20 @@ public:
         return !get_fused_primitives().empty();
     }
 
-    layout get_fused_output_layout() const {
+    layout get_fused_output_layout(size_t idx = 0) const {
         auto fp = get_fused_primitives();
         if (fp.empty()) {
             return layout(data_types::f32, format::bfyx, tensor());
         }
-        return fp.back().output_layout;
+        return fp.back().output_layouts[idx];
+    }
+
+    std::vector<layout> get_fused_output_layouts() const {
+        auto fp = get_fused_primitives();
+        if (fp.empty()) {
+            return {layout(data_types::f32, format::bfyx, tensor())};
+	}
+        return fp.back().output_layouts;
     }
 
     bool need_lockable_memory() const;
@@ -580,7 +615,7 @@ public:
         return (idx < preferred_output_fmts.size()) ? preferred_output_fmts.at(idx) : format::any;
     }
 
-    void init_preferred_fmt(size_t dep_size, size_t user_size);
+    void init_preferred_fmt(size_t dep_node, size_t user_node);
     void set_preferred_input_fmt(size_t idx, format::type type);
     void set_preferred_output_fmt(size_t idx, format::type type);
 
@@ -597,6 +632,7 @@ public:
 
     bool can_use(impl_types impl_type) const;
     void select_preferred_formats(impl_types impl_type);
+    void set_num_outputs(size_t new_num_outputs);
 
 protected:
     size_t unique_id = 0;
@@ -617,7 +653,7 @@ protected:
     std::list<program_node*> users;
 
     // list of primitives that can reuse same memory buffers due to execution order conflicts
-    std::vector<uint32_t> memory_dependencies;
+    mutable memory_dependency_set memory_dependencies;
 
     impl_types impl_type = impl_types::any;
     impl_types forced_impl_type = impl_types::any;

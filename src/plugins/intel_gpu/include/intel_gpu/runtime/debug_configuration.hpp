@@ -38,6 +38,8 @@ enum class LogLevel : int8_t {
 };
 
 std::ostream& get_verbose_stream();
+/// get_verbose_stream() for concurrent threads: a line reaches it whole once it ends, never mixed with other lines written here.
+std::ostream& get_thread_safe_verbose_stream();
 }  // namespace ov::intel_gpu
 
 #ifdef GPU_DEBUG_CONFIG
@@ -75,23 +77,30 @@ static constexpr const char* prefix = "GPU_Debug: ";
 #define GPU_DEBUG_SET_ACTIVE_LUID(luid)
 #endif
 
-#define GPU_DEBUG_LOG_PREFIX ov::intel_gpu::get_verbose_stream() \
+#define GPU_DEBUG_LOG_PREFIX_TO(stream) stream \
                              << prefix \
                              << std::filesystem::path(__FILE__).filename().generic_string() << ":" \
                              << std::to_string(__LINE__) << ":" \
                              << __func__ << ": "
+#define GPU_DEBUG_LOG_PREFIX GPU_DEBUG_LOG_PREFIX_TO(ov::intel_gpu::get_verbose_stream())
 
-#define GPU_DEBUG_LOG_COLOR_PREFIX ov::intel_gpu::get_verbose_stream() \
+#define GPU_DEBUG_LOG_COLOR_PREFIX_TO(stream) stream \
                                    << color::dark_gray << std::string(prefix) \
                                    << color::blue << std::filesystem::path(__FILE__).filename().generic_string() << ":" \
                                    << color::purple << std::to_string(__LINE__) << ":" \
                                    << color::cyan << __func__ << ": " << color::reset
+#define GPU_DEBUG_LOG_COLOR_PREFIX GPU_DEBUG_LOG_COLOR_PREFIX_TO(ov::intel_gpu::get_verbose_stream())
 
 #define GPU_DEBUG_LOG_RAW_INT(min_verbose_level) if (ov::intel_gpu::ExecutionConfig::get_verbose() >= min_verbose_level) \
     (ov::intel_gpu::ExecutionConfig::get_verbose_color() ? GPU_DEBUG_LOG_COLOR_PREFIX : GPU_DEBUG_LOG_PREFIX)
 
 #define GPU_DEBUG_LOG_RAW(min_verbose_level) \
     GPU_DEBUG_LOG_RAW_INT(static_cast<std::underlying_type_t<ov::intel_gpu::LogLevel>>(min_verbose_level))
+
+#define GPU_DEBUG_LOG_RAW_THREAD_SAFE(min_verbose_level) \
+    if (ov::intel_gpu::ExecutionConfig::get_verbose() >= static_cast<std::underlying_type_t<ov::intel_gpu::LogLevel>>(min_verbose_level)) \
+    (ov::intel_gpu::ExecutionConfig::get_verbose_color() ? GPU_DEBUG_LOG_COLOR_PREFIX_TO(ov::intel_gpu::get_thread_safe_verbose_stream()) \
+                                                         : GPU_DEBUG_LOG_PREFIX_TO(ov::intel_gpu::get_thread_safe_verbose_stream()))
 #else
 #define GPU_DEBUG_IF(cond) if (0)
 #define GPU_DEBUG_VALUE_OR(debug_value, release_value) release_value
@@ -104,6 +113,7 @@ static constexpr const char* prefix = "GPU_Debug: ";
 #define GPU_DEBUG_SET_ACTIVE_LUID(luid)
 #endif
 #define GPU_DEBUG_LOG_RAW(min_verbose_level) if (0) ov::intel_gpu::get_verbose_stream()
+#define GPU_DEBUG_LOG_RAW_THREAD_SAFE(min_verbose_level) if (0) ov::intel_gpu::get_thread_safe_verbose_stream()
 #endif
 
 #define GPU_DEBUG_COUT              GPU_DEBUG_LOG_RAW(ov::intel_gpu::LogLevel::DISABLED)
@@ -111,3 +121,15 @@ static constexpr const char* prefix = "GPU_Debug: ";
 #define GPU_DEBUG_LOG               GPU_DEBUG_LOG_RAW(ov::intel_gpu::LogLevel::LOG)
 #define GPU_DEBUG_TRACE             GPU_DEBUG_LOG_RAW(ov::intel_gpu::LogLevel::TRACE)
 #define GPU_DEBUG_TRACE_DETAIL      GPU_DEBUG_LOG_RAW(ov::intel_gpu::LogLevel::TRACE_DETAIL)
+
+// GPU_DEBUG_<level> for threads that log at the same time: a line is written whole once it ends.
+#define GPU_DEBUG_THREAD_SAFE_COUT         GPU_DEBUG_LOG_RAW_THREAD_SAFE(ov::intel_gpu::LogLevel::DISABLED)
+#define GPU_DEBUG_THREAD_SAFE_INFO         GPU_DEBUG_LOG_RAW_THREAD_SAFE(ov::intel_gpu::LogLevel::INFO)
+#define GPU_DEBUG_THREAD_SAFE_LOG          GPU_DEBUG_LOG_RAW_THREAD_SAFE(ov::intel_gpu::LogLevel::LOG)
+#define GPU_DEBUG_THREAD_SAFE_TRACE        GPU_DEBUG_LOG_RAW_THREAD_SAFE(ov::intel_gpu::LogLevel::TRACE)
+#define GPU_DEBUG_THREAD_SAFE_TRACE_DETAIL GPU_DEBUG_LOG_RAW_THREAD_SAFE(ov::intel_gpu::LogLevel::TRACE_DETAIL)
+
+// Tagged log that prints "[tag] " after the regular prefix so that logs of a feature family can be collected with grep.
+// level: COUT/INFO/LOG/TRACE/TRACE_DETAIL. tag: string literal of lowercase letters/digits only (e.g. "dynquan").
+// Known tags are listed in src/plugins/intel_gpu/docs/gpu_debug_utils.md.
+#define GPU_DEBUG_TAGGED(level, tag) GPU_DEBUG_##level << "[" tag "] "
