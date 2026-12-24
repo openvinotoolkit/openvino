@@ -510,18 +510,16 @@ TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
         OV_ASSERT_NO_THROW(
             setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, hostInput, tag + "_host_input_baseline"));
 
-        auto zeroInput = zeroContext.create_host_tensor(model->input().get_element_type(), shape);
-        auto zeroInputSource =
-            ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 1);
-        ASSERT_EQ(zeroInputSource.get_byte_size(), zeroInput.get_byte_size());
-        std::memcpy(zeroInput.data(), zeroInputSource.data(), zeroInputSource.get_byte_size());
-        OV_ASSERT_NO_THROW(
-            setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, zeroInput, tag + "_zero_input"));
-
-        const auto outputShape = ctx.reqDynamic.get_tensor(model->output()).get_shape();
-        auto zeroOutput = zeroContext.create_host_tensor(model->output().get_element_type(), outputShape);
-        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), zeroOutput));
-        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_zero_output"));
+        SCOPED_TRACE(tag);
+        auto paddedShape = shape;
+        ++paddedShape.at(2);
+        ov::Tensor storage(hostInput.get_element_type(), paddedShape);
+        ov::Tensor strided(storage, ov::Coordinate(shape.size(), 0), ov::Coordinate(shape.begin(), shape.end()));
+        ASSERT_FALSE(strided.is_continuous());
+        hostInput.copy_to(strided);
+        ctx.reqDynamic.set_input_tensor(strided);
+        ASSERT_NO_FATAL_FAILURE(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_strided"));
+        ASSERT_NO_FATAL_FAILURE(checkZeroIO(model, ctx.reqDynamic, ctx.reqReference, false));
 
         const ov::Shape shape2 = makeInputShape(model, 1, false);
         auto zeroInput2 = zeroContext.create_host_tensor(model->input().get_element_type(), shape2);
