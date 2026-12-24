@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-24-11-57-36-000-51572169384",
+  "timestamp": "2026-12-24T11:57:36Z",
+  "run_id": "51572169384",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51572169384",
+  "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+  "pr_number": "41207",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41207",
+  "author": "PatrikStepan",
+  "category": "Infrastructure",
+  "title": "CPU functional tests ARM64 worker process exits with code 127 outside of any test",
+  "signature": "process of log exited with code 127 outside of any test|Infrastructure",
+  "signature_hash": "2260f2904133e5a7",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "run_parallel.py: one worker log exited with code 127 outside of any test, run marked unsuccessful (exit 255) although all 61662 executed tests passed"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_22_arm64_cross_compilation",
+      "conclusion": "failure",
+      "symptom": "Overall status gate failed because the CPU functional tests job failed"
+    }
+  ],
+  "key_errors": [
+    "ERROR:test_parallel_runner:Process of log_29.log exited with code 127 outside of any test",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 255.",
+    "INFO:test_parallel_runner:passed test counter is: 61662 / skipped test counter is: 12074 / disabled test counter is: 16"
+  ],
+  "root_cause": "run_parallel.py flags a run as unsuccessful when a gtest worker process exits with a non-zero code while no test is in progress (unresolved_crashes). Worker log_29.log (one of 18 shard processes) exited with 127 before/after running any test, while every executed test (61662) passed and no test was failed, crashed, hanged or interrupted. Exit code 127 outside a test on this runner is consistent with the glibc dynamic loader fatal-error path (ld.so exits with 127), the same signature previously seen on Ubuntu 22.04 ARM64 (pattern 39ded9b2c8a06334, dl-sort-maps assertion), or a process start failure; it is not a test regression. The PR only changes src/plugins/intel_npu files, which ov_cpu_func_tests does not exercise. The worker log_29.log is only available in the test-results-functional-cpu artifact and was not inspected, hence Medium confidence.",
+  "reproduction_steps": "N/A - intermittent worker-process start/exit failure on the ARM64 runner; re-running the job is expected to pass.",
+  "recommended_actions": [
+    "Re-run the failed CPU functional tests job (or re-queue the PR); all tests passed so a retry is expected to succeed",
+    "Inspect log_29.log in the test-results-functional-cpu artifact to confirm whether the 127 is an ld.so fatal error (dl-sort-maps) or a launch failure",
+    "If it recurs, consider making run_parallel.py print the tail of a log for unresolved_crashes so the cause is visible in the job log"
+  ],
+  "prevention_strategies": "Make the parallel test runner log the last lines of a worker log when it exits unexpectedly outside of any test, and retry such worker shards automatically (or via the workflow rerunner) because the exit is not tied to a test result.",
+  "historical_context": "First occurrence of this exact signature. Related: pattern 39ded9b2c8a06334 (ld.so dl-sort-maps DFS assertion on Ubuntu 22.04 ARM64, exit code 127, Infrastructure)."
+}

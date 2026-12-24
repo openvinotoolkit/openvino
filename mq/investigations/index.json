@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 727,
+  "total": 728,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7872,6 +7872,17 @@
       "category": "Flaky Test",
       "signature_hash": "a284d27dfee44614",
       "pr_number": "40043"
+    },
+    {
+      "investigation_id": "2026-12-24-11-57-36-000-51572169384",
+      "run_id": "51572169384",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51572169384",
+      "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+      "timestamp": "2026-12-24T11:57:36Z",
+      "title": "CPU functional tests ARM64 worker process exits with code 127 outside of any test",
+      "category": "Infrastructure",
+      "signature_hash": "2260f2904133e5a7",
+      "pr_number": "41207"
     }
   ]
 }

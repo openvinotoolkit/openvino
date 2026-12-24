@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "process of log exited with code 127 outside of any test|Infrastructure",
+  "signature_hash": "2260f2904133e5a7",
+  "title": "CPU functional tests ARM64 worker process exits with code 127 outside of any test",
+  "category": "Infrastructure",
+  "count": 1,
+  "first_seen": "2026-12-24T11:57:36Z",
+  "last_seen": "2026-12-24T11:57:36Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51572169384"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41207"
+  ],
+  "recent_timestamps": [
+    "2026-12-24T11:57:36Z"
+  ],
+  "rerun_search_string": "exited with code 127 outside of any test"
+}
