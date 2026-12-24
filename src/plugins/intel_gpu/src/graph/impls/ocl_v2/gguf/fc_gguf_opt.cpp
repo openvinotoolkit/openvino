@@ -4,6 +4,7 @@
 #include "openvino/core/type/element_type_info.hpp"
 #include "fc_gguf_opt.hpp"
 
+#include <algorithm>
 #include <limits>
 
 #include "../primitive_ocl_base.hpp"
@@ -11,6 +12,7 @@
 #include "../utils/kernel_generator.hpp"
 #include "fc_gguf_shuffle_gen.hpp"
 #include "fully_connected_inst.h"
+#include "gguf_activation_quantize.hpp"
 #include "runtime/ocl/ocl_device.hpp"
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
@@ -276,6 +278,57 @@ private:
     Q4kStage m_stage;
 };
 
+constexpr size_t compact_dq_group = 128;
+constexpr size_t compact_full_rows = 1024;
+
+class FCGGUFCompactGemmGenerator : public KernelGenerator {
+public:
+    explicit FCGGUFCompactGemmGenerator(bool full)
+        : KernelGenerator("fc_gguf_gemm_opt", full ? "compact_s8_m1024" : "compact_s8"), m_full(full) {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = make_base_jit_constants(params);
+        const auto& weights = params.get_input_layout(1);
+        const auto shape = weights.get_shape();
+        jit.add(make_type_jit_constants("INPUT0", params.get_input_layout(0).data_type));
+        jit.add(make_type_jit_constants("OUTPUT", params.get_output_layout(0).data_type));
+        jit.make(shuffled_format_define(weights.data_type), 1);
+        jit.make("GG_K", shape[1]);
+        jit.make("GG_N", shape[0]);
+        jit.make("GG_COMPACT_S8_GEMM", 1);
+        jit.make("GG_COMPACT_FULL_ROWS", m_full ? compact_full_rows : 0);
+        return jit;
+    }
+
+    [[nodiscard]] std::string get_build_options(const RuntimeParams& params) const override {
+        return KernelGenerator::get_build_options(params) + " -cl-intel-256-GRF-per-thread";
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
+        using Arg = ArgumentDescriptor::Types;
+        return {{Arg::INTERNAL_BUFFER, 0}, {Arg::INTERNAL_BUFFER, 1}, {Arg::INPUT, 1}, {Arg::OUTPUT, 0}, {Arg::SCALAR, 0}};
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
+            if (params.is_dynamic())
+                return;
+            const auto rows = params.get_input_layout(0).get_shape()[0];
+            const auto channels = params.get_input_layout(1).get_shape()[0];
+            kd.params.workGroups.global = {((channels + 127) / 128) * 16, ((rows + 255) / 256) * 16, 1};
+            kd.params.workGroups.local = {16, 16, 1};
+            cldnn::scalar_desc row_count{};
+            row_count.t = cldnn::scalar_desc::Types::UINT32;
+            row_count.v.u32 = static_cast<uint32_t>(rows);
+            kd.params.scalars = {row_count};
+        }};
+    }
+
+private:
+    bool m_full;
+};
+
 class FCGGUFOptImpl : public PrimitiveImplOCL {
 public:
     DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::FCGGUFOptImpl)
@@ -288,6 +341,8 @@ public:
     Stage::Ptr q5k_decode = make_stage<FCGGUFDecodeGenerator>("fc_gguf_q5k_sg", element::ggufq5k);
     Stage::Ptr q6k_decode = make_stage<FCGGUFDecodeGenerator>("fc_gguf_q6k_sg", element::ggufq6k);
     Stage::Ptr q8_0_decode = make_stage<FCGGUFDecodeGenerator>("fc_gguf_q8_0_sg", element::ggufq80);
+    Stage::Ptr compact_gemm = make_stage<FCGGUFCompactGemmGenerator>(false);
+    Stage::Ptr compact_full_gemm = make_stage<FCGGUFCompactGemmGenerator>(true);
 
     FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {}
     FCGGUFOptImpl(const cldnn::engine& engine, const RuntimeParams& params) : FCGGUFOptImpl() {
@@ -340,22 +395,32 @@ public:
         } else {
             add_stage(fc, params);
         }
+        if (can_compile_compact(engine, params)) {
+            add_stage(compact_gemm, params);
+            add_stage(compact_full_gemm, params);
+        }
         OPENVINO_ASSERT(!_order.empty(), "[GPU] fc_gguf_opt: no kernel stage was added");
     }
 
     [[nodiscard]] std::unique_ptr<cldnn::primitive_impl> clone() const override {
         auto copy = make_deep_copy<FCGGUFOptImpl>(this);
+        copy->m_activation_quantize.reset();
     #ifdef ENABLE_ONEDNN_FOR_GPU
         copy->m_transcode.reset();
     #endif
         return copy;
     }
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
     [[nodiscard]] std::vector<cldnn::BufferDescriptor> get_internal_buffer_descs(const RuntimeParams& params) const override {
+        if (use_compact(params)) {
+            const auto elements = params.get_input_layout(0).count();
+            return {{elements, element::i8}, {elements / compact_dq_group, element::f16}};
+        }
+#ifdef ENABLE_ONEDNN_FOR_GPU
         if (can_try_onednn(params)) {
             return {{params.get_input_layout(1).count(), element::f16}};
         }
+#endif
         return {};
     }
 
@@ -363,10 +428,24 @@ public:
                                             cldnn::primitive_inst& instance) override {
         const auto& params = *instance.get_impl_params();
         auto& stream = instance.get_network().get_stream();
+        auto& engine = instance.get_network().get_engine();
+        if (use_compact(params)) {
+            const auto activation = params.get_input_layout(0).get_shape();
+            const auto& buffers = instance.get_intermediates_memories();
+            OPENVINO_ASSERT(buffers.size() == 2, "Missing GGUF Compact S8 activation scratch buffers");
+            if (!m_activation_quantize) {
+                m_activation_quantize = std::make_shared<GgufActivationQuantizeKernel>(engine, activation[1], compact_dq_group);
+            }
+            const auto quantized = engine.reinterpret_buffer(*buffers[0], {activation, element::i8, cldnn::format::bfyx});
+            const auto scales = engine.reinterpret_buffer(
+                *buffers[1], {Shape{activation[0], activation[1] / compact_dq_group}, element::f16, cldnn::format::bfyx});
+            const auto event = m_activation_quantize->enqueue(stream, instance.dep_memory_ptr(0), quantized, scales, deps);
+            return PrimitiveImplOCL::execute({event}, instance);
+        }
+#ifdef ENABLE_ONEDNN_FOR_GPU
         if (!can_try_onednn(params) || stream.get_queue_type() != cldnn::QueueTypes::in_order) {
             return PrimitiveImplOCL::execute(deps, instance);
         }
-        auto& engine = instance.get_network().get_engine();
         const auto matrix = params.get_input_layout(1).get_shape();
         const auto rows = static_cast<dnnl::memory::dim>(params.get_input_layout(0).get_shape()[0]);
         if (!m_onednn_desc || m_onednn_rows != rows) {
@@ -401,12 +480,18 @@ public:
         m_transcode->enqueue(stream, fc_inst.weights_memory(), scratch, deps);
         m_onednn.execute(stream.get_onednn_stream(), {{DNNL_ARG_SRC, src}, {DNNL_ARG_WEIGHTS, weights}, {DNNL_ARG_DST, dst}});
         return stream.enqueue_marker({});
-    }
+#else
+        return PrimitiveImplOCL::execute(deps, instance);
 #endif
+    }
 
     [[nodiscard]] std::vector<size_t> get_stages_execution_order(const RuntimeParams& params) const override {
-        if (_order.size() == 1) {
-            return _order;
+        if (use_compact(params)) {
+            const bool full = params.get_input_layout(0).get_shape()[0] == compact_full_rows;
+            return {_order[_order.size() - (full ? 1 : 2)]};
+        }
+        if (_order.size() == (has_stage(compact_gemm) ? 3 : 1)) {
+            return {_order.front()};
         }
         return {_order[static_cast<size_t>(pick_q4k_stage(params.get_input_layout(0).get_shape()[0]))]};
     }
@@ -416,11 +501,46 @@ public:
         cldnn::kernel_arguments_data args;
         args.inputs = {instance.dep_memory_ptr(0), fc_inst.weights_memory()};
         args.outputs = {instance.output_memory_ptr()};
+        const auto& intermediates = instance.get_intermediates_memories();
+        args.intermediates.assign(intermediates.begin(), intermediates.end());
         return args;
     }
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
 private:
+    static bool can_compile_compact(const cldnn::engine& engine, const RuntimeParams& params) {
+        const auto& config = params.get_program().get_config();
+        if (!params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled || params.has_fused_primitives() ||
+            config.get_dynamic_quantization_group_size() != compact_dq_group ||
+            config.get_dynamic_quantization_group_size_max() < compact_dq_group ||
+            config.get_execution_mode() == ov::hint::ExecutionMode::ACCURACY ||
+            params.get_input_layout(0).data_type != element::f16 || params.get_output_layout(0).data_type != element::f16) {
+            return false;
+        }
+        const auto& weights = params.get_input_layout(1);
+        const auto shape = weights.get_shape();
+        const auto& device = engine.get_device_info();
+        const bool q6k = weights.data_type == element::ggufq6k;
+        const bool q80 = weights.data_type == element::ggufq80;
+        const auto max_rows = params.get_input_layout(0).get_partial_shape()[0].get_max_length();
+        return (max_rows == -1 || max_rows > static_cast<int64_t>(small_m_threshold)) &&
+               device.max_work_group_size >= 256 && device.max_local_mem_size >= (q6k ? 40960 : q80 ? 36864 : 33792) &&
+               std::find(device.supported_simd_sizes.begin(), device.supported_simd_sizes.end(), 16) !=
+                   device.supported_simd_sizes.end() &&
+               shape[0] < 50000 && (shape[0] % 128 == 0 || (q80 && shape[0] == 64)) &&
+               can_execute_gguf_prefill(engine, small_m_threshold + 1, shape[0], shape[1], weights.data_type);
+    }
+
+    bool use_compact(const RuntimeParams& params) const {
+        if (!has_stage(compact_gemm) || params.is_dynamic())
+            return false;
+        const auto rows = params.get_input_layout(0).get_shape()[0];
+        const auto weights = params.get_input_layout(1).get_shape();
+        return rows > small_m_threshold && rows <= std::numeric_limits<uint32_t>::max() / std::max(weights[0], weights[1]);
+    }
+
+    std::shared_ptr<GgufActivationQuantizeKernel> m_activation_quantize;
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
     static bool can_try_onednn(const RuntimeParams& params) {
         const auto& in = params.get_input_layout(0);
         const auto& weights = params.get_input_layout(1);

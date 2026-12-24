@@ -1235,10 +1235,14 @@ void check_dynamic_shuffled_stages(element::Type weight_type,
                                    size_t block_bytes,
                                    const std::string& format,
                                    size_t channels = 128,
-                                   bool sg_only = false) {
+                                   bool sg_only = false,
+                                   bool compact = false,
+                                   bool imported = false) {
+    SCOPED_TRACE(format);
+    SCOPED_TRACE(channels);
     auto& engine = ::tests::get_test_engine();
     constexpr size_t width = 512;
-    constexpr size_t max_rows = 289;
+    const size_t max_rows = compact ? 1024 : 289;
     if (!ocl::can_execute_gguf_prefill(engine, max_rows, 128, width, weight_type)) {
         GTEST_SKIP() << "Requires FP16 GGUF prefill support for the selected format";
     }
@@ -1246,6 +1250,35 @@ void check_dynamic_shuffled_stages(element::Type weight_type,
 
     const Shape weight_shape{channels, width};
     const auto weights = make_k_quant_weights(weight_type, gguf_type, block_bytes, weight_shape);
+    auto compact_weights = weights.dense;
+    if (compact && (weight_type == element::ggufq4k || weight_type == element::ggufq5k)) {
+        const float max_code = weight_type == element::ggufq4k ? 15.f : 31.f;
+        for (size_t offset = 0; offset < weights.dense.size(); offset += 128) {
+            float peak = 0.f;
+            std::array<float, 4> minima{};
+            std::array<float, 4> steps{};
+            for (size_t part = 0; part < 4; ++part) {
+                const auto begin = weights.dense.begin() + offset + part * 32;
+                const auto [low, high] = std::minmax_element(begin, begin + 32);
+                minima[part] = *low;
+                steps[part] = (*high - *low) / max_code;
+                peak = std::max({peak, std::abs(*low), std::abs(*high)});
+            }
+            const auto scale = peak == 0.f ? 1.f : peak / 127.f;
+            const auto inverse = 128.f / scale;
+            for (size_t part = 0; part < 4; ++part) {
+                const auto gain = static_cast<int>(std::nearbyint(steps[part] * inverse));
+                const auto bias = static_cast<int>(std::nearbyint(16384.f + minima[part] * inverse)) + 64;
+                for (size_t lane = 0; lane < 32; ++lane) {
+                    const auto index = offset + part * 32 + lane;
+                    const auto code = steps[part] == 0.f ? 0 :
+                        static_cast<int>(std::nearbyint((weights.dense[index] - minima[part]) / steps[part]));
+                    const auto quantized = ((code * gain + bias) / 128) % 256 - 128;
+                    compact_weights[index] = scale * quantized;
+                }
+            }
+        }
+    }
     const auto bytes = as_type_ptr<Constant>(weights.packed->get_input_node_shared_ptr(0));
     ASSERT_TRUE(bytes);
     const cldnn::layout weight_layout{PartialShape(weight_shape), weight_type, cldnn::format::bfyx};
@@ -1257,11 +1290,18 @@ void check_dynamic_shuffled_stages(element::Type weight_type,
     const cldnn::layout dynamic_layout{PartialShape{Dimension(1, max_rows), width}, element::f16, cldnn::format::bfyx};
     auto config = ::tests::get_test_default_config(engine);
     config.set_property(allow_new_shape_infer(true));
+    if (compact) {
+        config.set_user_property(ov::hint::dynamic_quantization_group_size(128));
+        config.set_property(ov::hint::execution_mode(ov::hint::ExecutionMode::PERFORMANCE));
+    }
     cldnn::topology topology(cldnn::input_layout("input", dynamic_layout), cldnn::data("weights", shuffled), fc);
-    cldnn::network network(engine, topology, config);
+    auto owned_network = ::tests::get_network(engine, topology, config, ::tests::get_test_stream_ptr(), imported);
+    auto& network = *owned_network;
     const auto instance = network.get_primitive("fc");
     size_t input_seed = 0;
-    for (const size_t rows : {1, 64, 65, 288, 289, 2, 1, 288, 288}) {
+    const std::vector<size_t> row_sequence = compact ? std::vector<size_t>{1, 64, 65, 1024, 2, 65}
+                                                     : std::vector<size_t>{1, 64, 65, 288, 289, 2, 1, 288, 288};
+    for (const auto rows : row_sequence) {
         SCOPED_TRACE(rows);
         auto input = engine.allocate_memory({PartialShape{rows, width}, element::f16, cldnn::format::bfyx});
         std::vector<ov::float16> activation(rows * width);
@@ -1274,6 +1314,7 @@ void check_dynamic_shuffled_stages(element::Type weight_type,
         const auto output = network.execute().at("fc").get_memory();
         ASSERT_TRUE(instance->get_impl()->is_dynamic());
         const bool uses_sg = sg_only || rows == 1;
+        const bool uses_compact = compact && rows > 64;
         ASSERT_TRUE(network.get_implementation_info("fc").starts_with("fc_gguf_" + format + (sg_only ? "_sg__" : "_dynamic__")));
         const auto dump = instance->get_impl()->get_kernels_dump_info(*instance->get_impl_params());
         const auto& entry = dump.get_entries();
@@ -1281,21 +1322,56 @@ void check_dynamic_shuffled_stages(element::Type weight_type,
         EXPECT_TRUE(entry.starts_with(uses_sg ? "fc_gguf_" + format + "_sg" : "fc_gguf_gemm_opt")) << entry;
         EXPECT_EQ(entry.find("small_m") != std::string::npos, !uses_sg && rows <= 64) << entry;
         EXPECT_EQ(entry.find("tail") != std::string::npos, !uses_sg && rows == 288) << entry;
+        ASSERT_EQ(entry.find("compact_s8") != std::string::npos, uses_compact) << entry;
+        EXPECT_EQ(entry.find("m1024") != std::string::npos, uses_compact && rows == 1024) << entry;
         ASSERT_EQ(output->get_layout().get_shape(), (Shape{rows, channels}));
         const cldnn::mem_lock<ov::float16> values(output, network.get_stream());
         for (size_t row = 0; row < rows; ++row) {
-            for (size_t channel = 0; channel < channels; ++channel) {
-                float dot = 0.f;
-                for (size_t index = 0; index < width; ++index) {
-                          const auto weight = weights.dense[channel * width + index];
-                          dot += static_cast<float>(activation[row * width + index]) *
-                              (uses_sg ? weight : static_cast<float>(float16(weight)));
+            std::array<float, width> activation_reference;
+            for (size_t group = 0; group < width; group += 128) {
+                float maximum = static_cast<float>(float16(0.003f));
+                for (size_t index = group; index < group + 128; ++index)
+                    maximum = std::max(maximum, std::abs(static_cast<float>(activation[row * width + index])));
+                const auto inverse = static_cast<float>(float16(127.f / maximum));
+                const auto scale = static_cast<float>(float16(1.f / inverse));
+                for (size_t index = group; index < group + 128; ++index) {
+                    const auto value = static_cast<float>(activation[row * width + index]);
+                    activation_reference[index] = uses_compact ? std::clamp(std::nearbyint(value * inverse), -128.f, 127.f) * scale : value;
                 }
-                ASSERT_EQ(values.data()[row * channels + channel], ov::float16(dot))
-                    << "row=" << row << ", channel=" << channel;
+            }
+            for (size_t channel = 0; channel < channels; ++channel) {
+                double dot = 0.0;
+                for (size_t index = 0; index < width; ++index) {
+                    const auto offset = channel * width + index;
+                    const auto weight = uses_compact ? compact_weights[offset] : weights.dense[offset];
+                    dot += static_cast<double>(activation_reference[index]) *
+                           (uses_sg || uses_compact ? weight : static_cast<float>(float16(weight)));
+                }
+                if (uses_compact) {
+                    const auto expected = static_cast<float>(float16(dot));
+                    ASSERT_NEAR(static_cast<float>(values.data()[row * channels + channel]), expected,
+                                std::max(0.001f, std::abs(expected) / 1024)) << "row=" << row << ", channel=" << channel;
+                } else {
+                    ASSERT_EQ(values.data()[row * channels + channel], ov::float16(dot))
+                        << "row=" << row << ", channel=" << channel;
+                }
             }
         }
     }
+}
+
+TEST(PrepareGGUFWeights, NativeDynamicCompactS8UsesQuantizedActivation) {
+    const auto& device = ::tests::get_test_engine().get_device_info();
+    if (device.max_work_group_size < 256 || device.max_local_mem_size < 40960 ||
+        std::find(device.supported_simd_sizes.begin(), device.supported_simd_sizes.end(), 16) == device.supported_simd_sizes.end()) {
+        GTEST_SKIP() << "Requires Compact S8 work-group capabilities";
+    }
+    ASSERT_NO_FATAL_FAILURE(check_dynamic_shuffled_stages(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, "q4k", 128, false, true));
+    ASSERT_NO_FATAL_FAILURE(check_dynamic_shuffled_stages(element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, "q5k", 128, false, true));
+    ASSERT_NO_FATAL_FAILURE(check_dynamic_shuffled_stages(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, "q6k", 128, false, true));
+    ASSERT_NO_FATAL_FAILURE(check_dynamic_shuffled_stages(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, "q8_0", 64, false, true));
+    ASSERT_NO_FATAL_FAILURE(check_dynamic_shuffled_stages(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, "q8_0", 128, false, true));
+    check_dynamic_shuffled_stages(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, "q8_0", 128, false, true, true);
 }
 
 TEST(PrepareGGUFWeights, NativeQ4KDynamicShuffledUsesSgWhenPrefillIsUnavailable) {
