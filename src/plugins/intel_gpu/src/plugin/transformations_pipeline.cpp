@@ -237,6 +237,7 @@
 #include "transformations/op_conversions/convert_softmax_downgrade.hpp"
 #include "transformations/op_conversions/convert_space_to_batch.hpp"
 #include "transformations/op_conversions/convert_space_to_depth.hpp"
+#include "transformations/op_conversions/convert_squeeze15_downgrade.hpp"
 #include "transformations/op_conversions/convert_ti_to_sequences.hpp"
 #include "transformations/op_conversions/convert_topk11_downgrade.hpp"
 #include "transformations/op_conversions/convert_weight_compressed_conv1x1_to_matmul.hpp"
@@ -1390,7 +1391,14 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         pass_config->disable<ov::pass::GroupQueryAttentionDecomposition>();
         // After CommonOptimizations: ShapeOf consumers of static branches are folded and do not block batching
         manager.register_pass<ov::intel_gpu::BatchReplicatedBranches>();
-        manager.register_pass<ov::intel_gpu::GroupQueryAttentionDecomposition>(device_info.supports_immad);
+        const bool gqa_compressed_kv_sdpa = device_info.supports_immad && cldnn::paged_attention::sdpa_ocl_selected(device_info) &&
+                                            config.get_enable_sdpa_micro() && config.get_enable_sdpa_optimization() &&
+                                            (infer_precision == ov::element::f16 || infer_precision == ov::element::dynamic);
+        manager.register_pass<ov::intel_gpu::GroupQueryAttentionDecomposition>(gqa_compressed_kv_sdpa, config.get_enable_sdpa_optimization());
+        manager.register_pass<ov::pass::ConvertSqueeze15ToSqueeze0>();
+        if (!config.get_enable_sdpa_optimization()) {
+            manager.register_pass<ov::pass::ScaledDotProductAttentionDecomposition>();
+        }
 
         // In the case of "zp/scale -> reshape -> transpose -> MOE",
         // "zp/scale -> reshape -> transpose" is constant-folded in the above "CommonOptimizations".
@@ -1563,8 +1571,16 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
             // TODO: sdpa_opt is not supporting sink_input for 1st token case yet
             constexpr size_t sink_idx = cldnn::scaled_dot_product_attention::ScaledDotProductAttentionInputIdx::SINK;
-            if (sdpa->get_input_size() > sink_idx && !device_info.supports_immad) {
-                return false;
+            if (sdpa->get_input_size() > sink_idx) {
+                if (!device_info.supports_immad) {
+                    return false;
+                }
+                const auto& sink_ps = sdpa->get_input_partial_shape(sink_idx);
+                const auto& q_ps = sdpa->get_input_partial_shape(0);
+                if (!sink_ps.is_static() || q_ps.rank().is_dynamic() || q_ps.size() != 4 || q_ps[1].is_dynamic() ||
+                    sink_ps.to_shape() != ov::Shape{1, static_cast<size_t>(q_ps[1].get_length()), 1, 1}) {
+                    return false;
+                }
             }
 
             const auto& query_ps = sdpa->get_input_partial_shape(0);

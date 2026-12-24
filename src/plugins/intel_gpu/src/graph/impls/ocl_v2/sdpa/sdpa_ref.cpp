@@ -19,7 +19,8 @@
 namespace ov::intel_gpu::ocl {
 namespace {
 
-ov::element::Type get_accumulator_type(const kernel_impl_params& params) {
+// The type of the scores / probabilities kept in tmp_buf (the kernel accumulates in f32, ACCUMULATOR_TYPE).
+ov::element::Type get_scratch_type(const kernel_impl_params& params) {
     auto input_dt = params.get_input_layout(0).data_type;
     // Use f32 accumulator for bf16 inputs to maintain precision
     if (input_dt == ov::element::bf16) {
@@ -38,7 +39,10 @@ protected:
         jit.add(make_tensors_jit_constants(params));
         auto desc = params.typed_desc<scaled_dot_product_attention>();
 
-        jit.add(make_type_jit_constants("ACCUMULATOR", get_accumulator_type(params)));
+        jit.add(make_type_jit_constants("ACCUMULATOR", ov::element::f32));
+        if (SDPARef::swaps_output_heads_and_seq(*desc)) {
+            jit.make("OUTPUT_TRANSPOSE_ORDER_PRESENT", 1);
+        }
 
         size_t data_inputs_num = get_data_inputs_num(*desc);
         if (sdpa_has_runtime_attn_mask_input(params)) {
@@ -124,6 +128,10 @@ protected:
                 auto f = extract_channel(ChannelName::FEATURE, out_l);
                 auto y = extract_channel(ChannelName::Y, out_l);
                 auto x = extract_channel(ChannelName::X, out_l);
+                // The kernel's grid is [batch * heads, seq, head]; a {0,2,1,3} output is [batch, seq, heads, head].
+                if (SDPARef::swaps_output_heads_and_seq(*desc)) {
+                    std::swap(f, y);
+                }
 
                 wgs.global = {b * f, y, x};
                 wgs.local = {1, 1, x};
@@ -160,7 +168,7 @@ public:
         std::vector<BufferDescriptor> internal_buffers;
 
         auto desc = params.typed_desc<scaled_dot_product_attention>();
-        const auto acc_type = get_accumulator_type(params);
+        const auto acc_type = get_scratch_type(params);
         if (!params.is_dynamic()) {
             const auto& k_l = params.input_layouts[1];
             const auto& out_l = params.output_layouts[0];
