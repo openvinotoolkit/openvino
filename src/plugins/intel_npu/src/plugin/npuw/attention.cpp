@@ -38,13 +38,29 @@ void ov::npuw::function::patch_broadcast_constants(const std::shared_ptr<ov::Mod
         }
 
         auto shape_values = shape_const->cast_vector<int32_t>();
-        bool patched = false;
-        for (auto&& d : shape_values) {
-            //  Assume the context length is the mask's innermost dimension
-            if (static_cast<std::size_t>(d) == target_length) {
-                d = 1;
-                patched = true;
+        const auto input_shape = op->get_input_partial_shape(0);
+        // A computed target keeps the dimensions which the Broadcast expands (absent or 1 in the input, e.g. the
+        // GQA group dimension), even if their value equals the context length.
+        const auto is_expanded_dim = [&](std::size_t target_dim) {
+            if (input_shape.rank().is_dynamic()) {
+                return false;
             }
+            // The input shape is aligned with the trailing dimensions of the target shape
+            const auto input_dim = static_cast<int64_t>(target_dim) + input_shape.rank().get_length() -
+                                   static_cast<int64_t>(shape_values.size());
+            return input_dim < 0 || input_shape[static_cast<std::size_t>(input_dim)] == 1;
+        };
+        bool patched = false;
+        for (std::size_t i = 0; i < shape_values.size(); ++i) {
+            //  Assume the context length is the mask's innermost dimension
+            if (static_cast<std::size_t>(shape_values[i]) != target_length) {
+                continue;
+            }
+            if (!is_const_source && is_expanded_dim(i)) {
+                continue;
+            }
+            shape_values[i] = 1;
+            patched = true;
         }
         if (!is_const_source && !patched) {
             // Keep a computed target shape that has no context dimension: it still follows the reshape.

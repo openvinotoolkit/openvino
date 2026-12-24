@@ -151,9 +151,10 @@ std::shared_ptr<ov::Node> make_shape_of_broadcast_shape(const std::shared_ptr<ov
 }
 
 enum class BroadcastTarget {
-    Constant,      // Constant target shape, BIDIRECTIONAL
-    Computed,      // Concat(..., Add(past_len, query_len), ...) target shape, BIDIRECTIONAL
-    ShapeOfNumpy,  // Target shape computed from ShapeOf of the KV Concat, NUMPY
+    Constant,              // Constant target shape, BIDIRECTIONAL
+    Computed,              // Concat(..., Add(past_len, query_len), ...) target shape, BIDIRECTIONAL
+    ShapeOfNumpy,          // Target shape computed from ShapeOf of the KV Concat, NUMPY
+    ShapeOfBidirectional,  // Same target shape, BIDIRECTIONAL
 };
 
 std::shared_ptr<ov::Model> build_reshaped_attention_model(
@@ -184,10 +185,13 @@ std::shared_ptr<ov::Model> build_reshaped_attention_model(
             make_computed_broadcast_shape<int64_t>({1, 2, 4}, past_len, query_len, {static_cast<int64_t>(head_dim)});
         value_broadcast_shape =
             make_computed_broadcast_shape<int32_t>({1, 2, 4, static_cast<int32_t>(head_dim)}, past_len, query_len, {});
-    } else if (broadcast_target == BroadcastTarget::ShapeOfNumpy) {
+    } else if (broadcast_target == BroadcastTarget::ShapeOfNumpy ||
+               broadcast_target == BroadcastTarget::ShapeOfBidirectional) {
         key_broadcast_shape = make_shape_of_broadcast_shape(key_concat, 4);
         value_broadcast_shape = make_shape_of_broadcast_shape(value_concat, 4);
-        broadcast_type = op::BroadcastType::NUMPY;
+        if (broadcast_target == BroadcastTarget::ShapeOfNumpy) {
+            broadcast_type = op::BroadcastType::NUMPY;
+        }
     } else {
         key_broadcast_shape = op::v0::Constant::create(
             element::i64,
@@ -243,6 +247,26 @@ std::shared_ptr<ov::Model> apply_split_kvcache_into_blocks(const std::shared_ptr
     ov::npuw::pass::SplitKVCacheIntoBlocks(block_size, v_transposed).run_on_model(cloned);
     return cloned;
 }
+
+// Specializes pyramid variant 0, which has no past KV, of a contiguous attention model.
+std::optional<ov::npuw::function::PyramidModelResult> specialize_first_prefill_variant(
+    const std::shared_ptr<ov::Model>& model,
+    size_t query_len) {
+    const auto validation = ov::npuw::function::validate_and_setup_pyramid_attention(model);
+    if (!validation) {
+        return std::nullopt;
+    }
+    const auto& info = get_contiguous_result(*validation);
+    return ov::npuw::function::process_pyramid_model(model,
+                                                     0,
+                                                     query_len,
+                                                     info.query_length,
+                                                     info.past_kv_length,
+                                                     info.full_context_length,
+                                                     info.past_key_sequence_dims,
+                                                     info.past_value_sequence_dims);
+}
+
 // --- Tests for validate_and_setup_pyramid_attention (Contiguous KV Cache) ---
 
 TEST(PyramidAttentionTest, ValidateSucceedsOnValidAttentionModel) {
@@ -491,20 +515,9 @@ TEST(PyramidAttentionTest, PrefillPatchesComputedGQABroadcastShape) {
     constexpr size_t full_context = query_len + past_len;
 
     auto model = build_reshaped_attention_model(query_len, past_len, head_dim, BroadcastTarget::Computed);
-    auto validation = ov::npuw::function::validate_and_setup_pyramid_attention(model);
-    ASSERT_TRUE(validation.has_value());
-    const auto& info = get_contiguous_result(*validation);
-
     // Variant 0 has no past KV: its context shrinks from 192 to 64 tokens.
     std::optional<ov::npuw::function::PyramidModelResult> variant;
-    ASSERT_NO_THROW(variant = ov::npuw::function::process_pyramid_model(model,
-                                                                        0,
-                                                                        query_len,
-                                                                        info.query_length,
-                                                                        info.past_kv_length,
-                                                                        info.full_context_length,
-                                                                        info.past_key_sequence_dims,
-                                                                        info.past_value_sequence_dims));
+    ASSERT_NO_THROW(variant = specialize_first_prefill_variant(model, query_len));
     ASSERT_TRUE(variant.has_value());
     EXPECT_EQ(variant->model->output(0).get_shape(), (ov::Shape{1, 8, query_len, head_dim}));
 
@@ -528,21 +541,10 @@ TEST(PyramidAttentionTest, PrefillKeepsShapeOfBasedNumpyBroadcastShape) {
     constexpr size_t head_dim = 16;
 
     auto model = build_reshaped_attention_model(query_len, past_len, head_dim, BroadcastTarget::ShapeOfNumpy);
-    auto validation = ov::npuw::function::validate_and_setup_pyramid_attention(model);
-    ASSERT_TRUE(validation.has_value());
-    const auto& info = get_contiguous_result(*validation);
-
     // A NUMPY Broadcast cannot take 1 for the context dimension: its ShapeOf-based target must be kept
     // and recomputed by the reshape of the variant.
     std::optional<ov::npuw::function::PyramidModelResult> variant;
-    ASSERT_NO_THROW(variant = ov::npuw::function::process_pyramid_model(model,
-                                                                        0,
-                                                                        query_len,
-                                                                        info.query_length,
-                                                                        info.past_kv_length,
-                                                                        info.full_context_length,
-                                                                        info.past_key_sequence_dims,
-                                                                        info.past_value_sequence_dims));
+    ASSERT_NO_THROW(variant = specialize_first_prefill_variant(model, query_len));
     ASSERT_TRUE(variant.has_value());
     EXPECT_EQ(variant->model->output(0).get_shape(), (ov::Shape{1, 8, query_len, head_dim}));
 
@@ -555,6 +557,19 @@ TEST(PyramidAttentionTest, PrefillKeepsShapeOfBasedNumpyBroadcastShape) {
         ++kept_broadcasts;
     }
     EXPECT_EQ(kept_broadcasts, 2u);
+}
+
+TEST(PyramidAttentionTest, PrefillKeepsGQAGroupDimEqualToContextLength) {
+    // The fixture expands 2 KV heads by 4 groups, so the group dimension equals the context length of 4.
+    constexpr size_t query_len = 2;
+    constexpr size_t past_len = 2;
+    constexpr size_t head_dim = 16;
+
+    auto model = build_reshaped_attention_model(query_len, past_len, head_dim, BroadcastTarget::ShapeOfBidirectional);
+    std::optional<ov::npuw::function::PyramidModelResult> variant;
+    ASSERT_NO_THROW(variant = specialize_first_prefill_variant(model, query_len));
+    ASSERT_TRUE(variant.has_value());
+    EXPECT_EQ(variant->model->output(0).get_shape(), (ov::Shape{1, 8, query_len, head_dim}));
 }
 
 TEST(PyramidAttentionTest, BlockPrefillSpecializesBothKVReshapeSequenceAxes) {
