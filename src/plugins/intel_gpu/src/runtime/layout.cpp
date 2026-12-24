@@ -382,9 +382,11 @@ size_t layout::get_linear_offset(tensor element) const {
         throw std::invalid_argument("Requested to calculate linear offset for an element which lies outside of the buffer range.");
     }
 
-    auto padded_size = t + l_padd + u_padd;
-    auto padded_element = element + l_padd;
-    return padded_size.get_linear_offset(padded_element, format);
+    // In-place adds: avoid creating temporary tensors
+    t += l_padd;
+    t += u_padd;
+    element += l_padd;
+    return t.get_linear_offset(element, format);
 }
 
 /// @brief Get aligned linear size calculated as multiplication of all elements.

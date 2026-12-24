@@ -622,8 +622,24 @@ public:
         if (base_n + blocks.size() + 1 > max_dims) {
             throw std::length_error("tensor::get_linear_offset: too many dimensions");
         }
-        size_t cnt = this->fill_sizes(fmt, my_sizes_buf, max_dims);
-        coord.fill_sizes(fmt, coords_buf, max_dims);
+        // Resolve the order -> internal position mapping once and fill both buffers in a single pass
+        const auto& output_order = fmt.order();
+        const auto& internal_order = fmt.internal_order();
+        size_t cnt = base_n;
+        if (details::is_order_prefix(output_order, internal_order)) {
+            std::copy(_sizes, _sizes + base_n, my_sizes_buf);
+            std::copy(coord._sizes, coord._sizes + base_n, coords_buf);
+        } else {
+            for (size_t i = 0; i < base_n; ++i) {
+                const char c = output_order[i];
+                const auto pos = details::find_channel(internal_order, c);
+                if (pos == std::string::npos) {
+                    throw std::domain_error(std::string("Unknown coord type: ") + c);
+                }
+                my_sizes_buf[i] = _sizes[pos];
+                coords_buf[i] = coord._sizes[pos];
+            }
+        }
         value_type* my_sizes = my_sizes_buf;
         value_type* adjusted_coords = coords_buf;
 
