@@ -12,6 +12,7 @@
 #include "intel_gpu/op/fully_connected.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
+#include "intel_gpu/op/segmented_gguf_weight.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
@@ -71,7 +72,8 @@ void evict_fold_inputs(const ov::Output<ov::Node>& source) {
 
 }  // namespace
 
-FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swiglu, bool evict_folded_weights) {
+FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swiglu, bool evict_folded_weights,
+                                                               bool use_segmented_gguf_weights) {
     using namespace ov::pass::pattern;
 
     // Three FCs connected to the same input
@@ -279,12 +281,26 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
 
         // Fold weights and scales before the graph is modified below, so that bailing out leaves the model intact
         const bool q4k_qkv = weight_dtype == ov::element::ggufq4k;
-        auto fused_weight = q4k_qkv ? merge_raw_q4k_rows(weight_nodes, k_size)
-                        : concat_and_fold(weight_nodes, transpose_b ? 0 : 1, "_fused_weight");
+        const auto total_rows = std::accumulate(orig_n_sizes.begin(), orig_n_sizes.end(), int64_t{0});
+        const bool segmented = q4k_qkv && use_segmented_gguf_weights && total_rows % 16 == 0 &&
+                               total_rows <= static_cast<int64_t>(std::numeric_limits<int>::max() / k_size) &&
+                               input.get_partial_shape().rank() == 2 && input.get_element_type() == element::f16 &&
+                               fc_nodes[0]->get_output_element_type(0) == element::f16;
+        std::shared_ptr<Node> fused_weight;
+        if (segmented) {
+            fused_weight = std::make_shared<op::SegmentedGGUFWeight>(weight_nodes);
+            fused_weight->set_friendly_name(weight_nodes.front().get_node()->get_friendly_name() + "_segmented_weight");
+            fused_weight->get_rt_info()[gguf_shuffle_pending] = true;
+        } else {
+            fused_weight = q4k_qkv ? merge_raw_q4k_rows(weight_nodes, k_size)
+                                   : concat_and_fold(weight_nodes, transpose_b ? 0 : 1, "_fused_weight");
+        }
         if (!fused_weight) {
             return false;
         }
-        folded_inputs.insert(folded_inputs.end(), weight_nodes.begin(), weight_nodes.end());
+        if (!segmented) {
+            folded_inputs.insert(folded_inputs.end(), weight_nodes.begin(), weight_nodes.end());
+        }
 
         auto fused_scale = q4k_qkv ? scale_nodes.front().get_node_shared_ptr()
                        : concat_and_fold(scale_nodes, get_param_n_axis(scale_nodes[0], transpose_b_scale), "_fused_scale");

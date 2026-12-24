@@ -7,6 +7,7 @@
 #include "common_test_utils/ov_test_utils.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
+#include "intel_gpu/op/segmented_gguf_weight.hpp"
 
 #include <string>
 #include <memory>
@@ -45,7 +46,8 @@ TEST(FullyConnectedHorizontalFusionGGUF, PreservesRawQ4KProjectionRows) {
     const auto type = element::ggufq4k;
     constexpr size_t width = 512;
     const auto row_bytes = width / element::gguf_block_elem_count(type) * element::gguf_block_byte_size(type);
-    for (const bool shuffled : {false, true}) {
+    for (const auto& [shuffled, segmented] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}}) {
+        SCOPED_TRACE(segmented);
         SCOPED_TRACE(shuffled);
         const auto input = std::make_shared<ov::op::v0::Parameter>(element::f16, PartialShape{Dimension(1, 8), width});
         const auto absent = std::make_shared<ov::intel_gpu::op::Placeholder>();
@@ -63,7 +65,7 @@ TEST(FullyConnectedHorizontalFusionGGUF, PreservesRawQ4KProjectionRows) {
         }
         const auto model = std::make_shared<Model>(outputs, ParameterVector{input});
         ov::pass::Manager manager;
-        manager.register_pass<FullyConnectedHorizontalFusion>();
+        manager.register_pass<FullyConnectedHorizontalFusion>(false, true, segmented);
         manager.run_passes(model);
         for (size_t index = 0; index < expected.size(); ++index) {
             const auto output = model->get_results()[index]->input_value(0);
@@ -75,11 +77,22 @@ TEST(FullyConnectedHorizontalFusionGGUF, PreservesRawQ4KProjectionRows) {
             ASSERT_TRUE(split);
             const auto fused = as_type_ptr<FullyConnected>(split->get_input_node_shared_ptr(0));
             ASSERT_TRUE(fused);
+            const auto port = output.get_index();
+            if (segmented) {
+                const auto weight = as_type_ptr<ov::intel_gpu::op::SegmentedGGUFWeight>(fused->get_input_node_shared_ptr(1));
+                ASSERT_TRUE(weight);
+                EXPECT_EQ(weight->get_output_shape(0), (Shape{48, width}));
+                EXPECT_EQ(weight->get_rt_info().count(gguf_shuffle_pending), 1);
+                EXPECT_EQ(weight->input_value(port), outputs[index].get_node()->input_value(1));
+                const auto segment = as_type_ptr<Constant>(weight->get_input_node_shared_ptr(port));
+                ASSERT_EQ(segment->get_byte_size(), expected[index].size());
+                EXPECT_TRUE(std::equal(expected[index].begin(), expected[index].end(), segment->get_data_ptr<uint8_t>()));
+                continue;
+            }
             const auto weight = as_type_ptr<Constant>(fused->get_input_node_shared_ptr(1));
             ASSERT_TRUE(weight);
             ASSERT_EQ(weight->get_shape(), (Shape{48, width}));
             const auto sizes = as_type_ptr<Constant>(split->get_input_node_shared_ptr(2))->cast_vector<int64_t>();
-            const auto port = output.get_index();
             const size_t offset = std::accumulate(sizes.begin(), sizes.begin() + port, size_t{0}) * row_bytes;
             ASSERT_EQ(static_cast<size_t>(sizes[port]) * row_bytes, expected[index].size());
             EXPECT_TRUE(std::equal(expected[index].begin(), expected[index].end(), weight->get_data_ptr<uint8_t>() + offset));

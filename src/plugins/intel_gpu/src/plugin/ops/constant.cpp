@@ -5,6 +5,7 @@
 #include "openvino/op/constant.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +15,7 @@
 #    include "graph/impls/ocl_v2/gguf/gguf_weight_shuffle.hpp"
 #endif
 #include "intel_gpu/op/convolution.hpp"
+#include "intel_gpu/op/segmented_gguf_weight.hpp"
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/primitives/data.hpp"
@@ -275,6 +277,11 @@ static bool is_btiwise(Node* node) {
 static void CreateConstantOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0::Constant>& op) {
     ov::Shape constDims = op->get_shape();
     auto constUsers = op->get_output_target_inputs(0);
+    if (!constUsers.empty() && std::all_of(constUsers.begin(), constUsers.end(), [](const auto& input) {
+            return ov::is_type<ov::intel_gpu::op::SegmentedGGUFWeight>(input.get_node());
+        })) {
+        return;
+    }
     std::unordered_map<std::shared_ptr<ov::op::v0::Constant>, ConstProperties> consts = {{op, {false}}};
 
     auto is_binary_eltwise = [&](ov::Node* op) -> bool {
@@ -430,6 +437,31 @@ static void CreateConstantOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0
     }
 }
 
+static void CreateSegmentedGGUFWeightOp(ProgramBuilder& p, const std::shared_ptr<op::SegmentedGGUFWeight>& weights) {
+#if defined(OV_GPU_WITH_OCL_RT)
+    std::array<ocl::GgufWeightSegment, 3> segments;
+    for (size_t index = 0; index < segments.size(); ++index) {
+        const auto source = ov::as_type_ptr<ov::op::v0::Constant>(weights->get_input_node_shared_ptr(index));
+        segments[index] = {source->get_data_ptr(), source->get_byte_size()};
+    }
+    const auto& shape = weights->get_output_shape(0);
+    const cldnn::layout layout(shape, element::ggufq4k, cldnn::format::bfyx);
+    auto memory = ocl::upload_shuffled_gguf_weights(p.get_engine(), layout, element::ggufq4k, shape,
+                                                    segments, p.ggufShuffleKernels[element::ggufq4k]);
+    p.add_primitive(*weights, cldnn::data(layer_type_name_ID(weights), memory));
+#else
+    OPENVINO_THROW("[GPU] Segmented GGUF weights require the OpenCL runtime");
+#endif
+}
+
 REGISTER_FACTORY_IMPL(v0, Constant);
+
+void __register_SegmentedGGUFWeight_internal() {
+    ProgramBuilder::RegisterFactory<op::SegmentedGGUFWeight>([](ProgramBuilder& p, const std::shared_ptr<Node>& node) {
+        const auto weights = ov::as_type_ptr<op::SegmentedGGUFWeight>(node);
+        OPENVINO_ASSERT(weights, "[GPU] Invalid segmented GGUF weight node");
+        CreateSegmentedGGUFWeightOp(p, weights);
+    });
+}
 
 }  // namespace ov::intel_gpu
