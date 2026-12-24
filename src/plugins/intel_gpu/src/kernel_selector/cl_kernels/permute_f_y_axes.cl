@@ -26,44 +26,57 @@ KERNEL (permute_f_y_axes)(
 #endif
     )
 {
-    const int bf = get_global_id(2);
-    const int f_idx = bf % INPUT0_FEATURE_NUM;
-    const int b_idx = bf / INPUT0_FEATURE_NUM;
-    const int x_start = get_global_id(0) * BLOCK_SIZE;
-    const int y_idx = get_global_id(1);
-    const int f_out_idx = get_global_id(1);
-    const int y_out_idx = bf % INPUT0_FEATURE_NUM;
-#if HAS_FUSED_OPS && IS_DYNAMIC
-    // FUSED_OPS_VEC loads the fused inputs through a vector pointer cast, which needs them contiguous and aligned to the
-    // vector. A padded or offset input may not be: the fused ops are applied per element then. The vectors of a work
-    // item follow each other along X from a multiple of VEC_SIZE, so checking the first one covers all of them.
+    const uint bf = (uint)get_global_id(2);
+    const uint in_f_num = (uint)INPUT0_FEATURE_NUM;
+    const uint f_idx = ((uint)INPUT0_BATCH_NUM == 1u) ? bf : (bf % in_f_num);
+    const uint b_idx = ((uint)INPUT0_BATCH_NUM == 1u) ? 0u : (bf / in_f_num);
+    const uint x_start = (uint)get_global_id(0) * (uint)BLOCK_SIZE;
+    const uint y_idx = (uint)get_global_id(1);
+    const uint f_out_idx = y_idx;
+    const uint y_out_idx = f_idx;
+#if HAS_FUSED_OPS && IS_DYNAMIC && !defined(PERMUTE_FUSED_OPS_SCALAR)
+    // A padded or offset fused operand may not be vector-loadable; check the first vector of this work item.
     const bool can_load_fused_vec = CAN_LOAD_FUSED_VEC(b_idx, f_out_idx, y_out_idx, x_start);
 #endif
 
     __attribute__((opencl_unroll_hint(J_TIMES)))
-    for (int j = 0; j < J_TIMES; ++j) {
-        const int x_idx = x_start + j * VEC_SIZE;
+    for (uint j = 0; j < J_TIMES; ++j) {
+        const uint x_vec_idx = x_start + j * (uint)VEC_SIZE;
+        const size_t input_idx = INPUT0_GET_INDEX((size_t)b_idx, (size_t)f_idx, (size_t)y_idx, (size_t)x_vec_idx);
 #if HAS_FUSED_OPS
-#if IS_DYNAMIC
+#   if IS_DYNAMIC && !defined(PERMUTE_FUSED_OPS_SCALAR)
         if (!can_load_fused_vec) {
-            for (int k = 0; k < VEC_SIZE; ++k) {
-                const int x_idx = x_start + j * VEC_SIZE + k;
+            for (uint v = 0; v < VEC_SIZE; ++v) {
+                const uint x_idx = x_vec_idx + v;
                 INPUT0_TYPE res = input[INPUT0_GET_INDEX(b_idx, f_idx, y_idx, x_idx)];
                 FUSED_OPS;
                 output[OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx)] = FUSED_OPS_RESULT;
             }
             continue;
         }
-#endif
+#   endif
+#   if defined(PERMUTE_FUSED_OPS_SCALAR)
+        IN_VEC_TYPE in_vec = READ_VEC(0, &input[input_idx]);
         OUT_VEC_TYPE result;
-        IN_VEC_TYPE res = READ_VEC(0, &input[INPUT0_GET_INDEX(b_idx, f_idx, y_idx, x_idx)]);
+        __attribute__((opencl_unroll_hint(VEC_SIZE)))
+        for (uint v = 0; v < VEC_SIZE; ++v) {
+            const uint x_idx = x_vec_idx + v;
+            INPUT0_TYPE res = in_vec[v];
+            FUSED_OPS;
+            result[v] = FUSED_OPS_RESULT;
+        }
+#   else
+        const uint x_idx = x_vec_idx;
+        OUT_VEC_TYPE result;
+        IN_VEC_TYPE res = READ_VEC(0, &input[input_idx]);
         FUSED_OPS_VEC;
         result = FUSED_OPS_RESULT_VEC;
+#   endif
 #else
-        IN_VEC_TYPE res = READ_VEC(0, &input[INPUT0_GET_INDEX(b_idx, f_idx, y_idx, x_idx)]);
+        IN_VEC_TYPE res = READ_VEC(0, &input[input_idx]);
         OUT_VEC_TYPE result = TO_OUTPUT_VECTOR_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_VECTOR_TYPE(res, VEC_SIZE), ACTIVATION_PARAMS), VEC_SIZE);
 #endif
-        const int output_idx = OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx);
+        const size_t output_idx = OUTPUT_GET_INDEX((size_t)b_idx, (size_t)f_out_idx, (size_t)y_out_idx, (size_t)x_vec_idx);
         WRITE_VEC(result, 0, &output[output_idx]);
     }
 }
@@ -305,4 +318,4 @@ KERNEL (permute_f_y_axes)(
 #endif // IS_DYNAMIC
 }
 
-#endif // #if defined (SIMPLE_MEM_COPY)
+#endif // defined(PERMUTE_SIMPLE_MEM_COPY)

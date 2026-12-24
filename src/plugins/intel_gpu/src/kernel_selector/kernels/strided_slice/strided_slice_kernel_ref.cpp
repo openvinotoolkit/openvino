@@ -112,16 +112,16 @@ CommonDispatchData StridedSliceKernelRef::SetDefault(const strided_slice_params&
     auto in_layout = params.inputs[0].GetLayout();
     auto out_layout = params.outputs[0].GetLayout();
     std::vector<std::vector<Tensor::DataChannelName>> dims_by_gws = {
-        {Tensor::DataChannelName::BATCH},
+        {Tensor::DataChannelName::X, Tensor::DataChannelName::Y, Tensor::DataChannelName::Z, Tensor::DataChannelName::W},
         {Tensor::DataChannelName::FEATURE},
-        {Tensor::DataChannelName::X, Tensor::DataChannelName::Y, Tensor::DataChannelName::Z, Tensor::DataChannelName::W}};
+        {Tensor::DataChannelName::BATCH}};
 
     // If the new_axis_mask is set, then begin, end, and stride are ignored
     // and a new length 1 dimension is adding. Input data just copying to output
     // TODO: remove data copying in case where only shape size changing
-    dispatchData.gws = {params.outputs[0].Batch().v,
+    dispatchData.gws = {params.outputs[0].W().v * params.outputs[0].Z().v * params.outputs[0].Y().v * params.outputs[0].X().v,
                         params.outputs[0].Feature().v,
-                        params.outputs[0].W().v * params.outputs[0].Z().v * params.outputs[0].Y().v * params.outputs[0].X().v};
+                        params.outputs[0].Batch().v};
 
     dispatchData.lws = GetOptimalLocalWorkGroupSizes(dispatchData.gws, params.engineInfo, in_layout, out_layout, dims_by_gws);
 
