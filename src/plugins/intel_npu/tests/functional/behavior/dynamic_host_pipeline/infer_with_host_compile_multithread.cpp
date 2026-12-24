@@ -69,6 +69,8 @@ public:
         return createESPCNX2ModelByName(modelName);
     }
 
+    void runZeroInputOutputTensorInfer(bool compilePerThread);
+
     static void runConcurrently(size_t threadCount,
                                 const std::function<void(size_t)>& worker,
                                 const std::function<void(const std::shared_future<void>&)>& beforeStart) {
@@ -592,7 +594,10 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_MultiCompiledModelsMultiRequests
 
 TEST_P(InferWithHostCompileMultithreadTests, MT_SingleCompileParallelZeroInputOutputTensorInfer) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    runZeroInputOutputTensorInfer(false);
+}
 
+void InferWithHostCompileMultithreadTests::runZeroInputOutputTensorInfer(bool compilePerThread) {
     constexpr size_t kThreadCount = 4;
     constexpr size_t kInferLoops = 3;
     auto referenceModel = createModelByName(selectedModelName);
@@ -607,10 +612,12 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_SingleCompileParallelZeroInputOu
 
     for (bool sharedQueue : {true, false}) {
         const auto cfg = makeConfig(sharedQueue);
-        auto model = createModelByName(selectedModelName);
-        ov::CompiledModel compiledModel;
-        OV_ASSERT_NO_THROW(compiledModel = core.compile_model(model, target_device, cfg));
-
+        std::vector<std::shared_ptr<ov::Model>> models(compilePerThread ? kThreadCount : 1);
+        std::vector<ov::CompiledModel> compiledModels(models.size());
+        if (!compilePerThread) {
+            models.front() = createModelByName(selectedModelName);
+            compiledModels.front() = core.compile_model(models.front(), target_device, cfg);
+        }
         std::atomic<size_t> successInferCount{0};
         std::vector<std::shared_ptr<ov::InferRequest>> requests(kThreadCount);
         std::vector<std::shared_ptr<ov::InferRequest>> referenceRequests(kThreadCount);
@@ -622,8 +629,10 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_SingleCompileParallelZeroInputOu
             runConcurrentlyAsync(
                 kThreadCount,
                 [this,
-                 model,
-                 &compiledModel,
+                      compilePerThread,
+                      &models,
+                      &compiledModels,
+                      &cfg,
                  &referenceCompiledModel,
                  &requests,
                  &referenceRequests,
@@ -631,6 +640,13 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_SingleCompileParallelZeroInputOu
                  &outputs,
                  &shape,
                  inferIdx](size_t threadIdx) {
+                          const auto index = compilePerThread ? threadIdx : 0;
+                          auto& model = models[index];
+                          auto& compiledModel = compiledModels[index];
+                          if (compilePerThread && !model) {
+                                model = createModelByName(selectedModelName);
+                                compiledModel = core.compile_model(model, target_device, cfg);
+                          }
                     if (!requests[threadIdx]) {
                         requests[threadIdx] = std::make_shared<ov::InferRequest>(compiledModel.create_infer_request());
                         referenceRequests[threadIdx] =
@@ -652,6 +668,9 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_SingleCompileParallelZeroInputOu
                     waitAndCompare(*requests[threadIdx], *referenceRequests[threadIdx]);
                     successInferCount.fetch_add(1, std::memory_order_relaxed);
                 });
+            if (!compilePerThread && inferIdx == 0) {
+                requests.front().reset();
+            }
         }
 
         ASSERT_EQ(successInferCount.load(std::memory_order_relaxed), kThreadCount * kInferLoops)
