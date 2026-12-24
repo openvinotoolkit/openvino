@@ -3144,4 +3144,6 @@ INSTANTIATE_TEST_SUITE_P(concat_5d_bzyxf_impl, concat_5d_bzyxf_impl_test,
         concat_5d_bzyxf_params{data_types::f16, 1, {{1, 8, 4, 6, 5}, {1, 8, 4, 6, 5}}, true, true},
         concat_5d_bzyxf_params{data_types::f16, 1, {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}}, true, true},
         concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}}, true, true},
-        concat_5d_bzyxf_params{data_types::f16, 1, {{1, 8, 4, 6, 5}, {1, 4, 4, 6, 5}, {1, 8, 4, 6, 5}, {1, 2, 4, 6, 5}, {1, 8, 4, 6, 5}}, true, true}));
+        concat_5d_bzyxf_params{data_types::f16, 1, {{1, 8, 4, 6, 5}, {1, 4, 4, 6, 5}, {1, 8, 4, 6, 5}, {1, 2, 4, 6, 5}, {1, 8, 4, 6, 5}}, true, true},
+        concat_5d_bzyxf_params{data_types::f16, 1, {{1, 0, 4, 6, 5}, {1, 8, 4, 6, 5}}, true},
+        concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 0, 4, 6, 5}, {1, 3, 4, 6, 5}}, true}));
