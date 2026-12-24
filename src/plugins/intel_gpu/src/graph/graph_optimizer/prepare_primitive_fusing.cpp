@@ -1111,6 +1111,8 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
 
             should_fuse |= input.is_type<lora>() && lora_supports_fusings(input.as<lora>());
 
+            should_fuse |= input.is_type<swiglu>();
+
             should_fuse |= input.is_type<paged_causal_conv1d>() && input.as<paged_causal_conv1d>().get_primitive()->dilation == 1 &&
                            !input.has_fused_primitives() && activation_node.get_dependencies().size() == 1 && !activation_node.has_fused_primitives() &&
                            !activation_node.get_primitive()->additional_params_input.is_valid() && input.get_output_layout(0).format == format::bfyx &&

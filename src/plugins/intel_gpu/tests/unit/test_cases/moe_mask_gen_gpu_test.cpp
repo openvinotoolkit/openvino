@@ -205,3 +205,73 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            std::make_tuple(8, 56, false),
                                            std::make_tuple(8, 256, true),
                                            std::make_tuple(8, 256, false)));
+
+// Many tokens over all the sub-groups of the parallel mask gen, with experts no token is routed to
+TEST(moe_unit, moe_mask_gen_parallel_multi_sg_test) {
+    auto& engine = get_test_engine();
+    constexpr int32_t top_k = 4;
+
+    for (const int32_t num_experts : {32, 256}) {
+        std::vector<int32_t> active_pool;
+        for (int32_t e = 0; e < num_experts; ++e) {
+            if (e != 3 && e != 17 && e != 29 && e != num_experts - 1) {
+                active_pool.push_back(e);
+            }
+        }
+        for (const int32_t num_tokens : {1, 7, 1025}) {
+            std::vector<int32_t> topk_idx(static_cast<size_t>(num_tokens) * top_k);
+            for (int32_t t = 0; t < num_tokens; ++t) {
+                for (int32_t k = 0; k < top_k; ++k) {
+                    topk_idx[t * top_k + k] = active_pool[(t * 7 + k * 5) % active_pool.size()];
+                }
+            }
+            const auto ref = make_sort_reference(topk_idx, top_k, num_experts);
+
+            std::vector<int32_t> expert_ids_ref;
+            std::vector<int32_t> tokens_lens_ref;
+            for (int32_t e = 0; e < num_experts; ++e) {
+                const int32_t len = ref.end_offsets[e] - (e == 0 ? 0 : ref.end_offsets[e - 1]);
+                if (len > 0) {
+                    expert_ids_ref.push_back(e);
+                    tokens_lens_ref.push_back(len);
+                }
+            }
+
+            for (const auto moe_type : {moe_mask_gen::expert_type::GEMM3_SWIGLU, moe_mask_gen::expert_type::GEMM2_BIAS_SWIGLU_CLAMP}) {
+                const bool is_3gemm = moe_type == moe_mask_gen::expert_type::GEMM3_SWIGLU;
+                const size_t num_outputs = is_3gemm ? 3 : 5;
+                topology topology(input_layout("topk", layout{ov::PartialShape{ov::Dimension::dynamic(), top_k}, data_types::i32, format::bfyx}),
+                                  moe_mask_gen("mask_gen", input_info("topk"), num_experts, top_k, moe_type));
+                for (size_t i = 0; i < num_outputs; ++i) {
+                    topology.add(reorder("out" + std::to_string(i), input_info("mask_gen", static_cast<int>(i)), format::bfyx, data_types::i32));
+                }
+                auto config = get_test_default_config(engine);
+                config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+                auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+                auto topk_mem = engine.allocate_memory(layout{ov::PartialShape{num_tokens, top_k}, data_types::i32, format::bfyx});
+                set_values(topk_mem, topk_idx);
+                network->set_input_data("topk", topk_mem);
+                auto outputs = network->execute();
+
+                auto check = [&](size_t output_idx, const std::vector<int32_t>& expected) {
+                    auto mem = outputs.at("out" + std::to_string(output_idx)).get_memory();
+                    cldnn::mem_lock<int32_t, mem_lock_type::read> ptr(mem, get_test_stream());
+                    for (size_t i = 0; i < expected.size(); i++) {
+                        ASSERT_EQ(ptr[i], expected[i])
+                            << "output " << output_idx << " index " << i << " tokens " << num_tokens << " experts " << num_experts << " 3gemm " << is_3gemm;
+                    }
+                };
+                check(0, ref.token_index);
+                check(1, ref.end_offsets);
+                if (is_3gemm) {
+                    check(2, ref.row_lut);
+                } else {
+                    check(2, expert_ids_ref);
+                    check(3, tokens_lens_ref);
+                    check(4, {static_cast<int32_t>(expert_ids_ref.size())});
+                }
+            }
+        }
+    }
+}

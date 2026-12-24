@@ -78,6 +78,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/memory_dependency_set_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/nodes_ordering_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/ocl_v2_impl_base_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/paged_attention_opt_helpers_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/primitive_comparison_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/command_list_and_recorder_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/remote_tensor_test.cpp
@@ -332,6 +333,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_utils/test_utils.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_utils/test_utils.h
     ${CMAKE_CURRENT_LIST_DIR}/test_utils/uniform_quantized_real_distribution.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/awq_glu_fusion_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/batch_replicated_branches_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/bcast_and_pad_zp_buffers_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/clamp_fp16_output_test.cpp

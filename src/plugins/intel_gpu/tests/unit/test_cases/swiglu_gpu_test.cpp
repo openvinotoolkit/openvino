@@ -2,13 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "test_utils.h"
-
-#include <intel_gpu/primitives/input_layout.hpp>
+#include <algorithm>
+#include <cmath>
+#include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/swiglu.hpp>
+#include <vector>
+
 #include "ov_ops/glu.hpp"
 #include "swiglu_inst.h"
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -387,7 +392,7 @@ static void run_swiglu(data_types dt, const std::string& kernel_name, int32_t C,
                                       : static_cast<float>(gpu_f16[i]);
     };
 
-    // BF16 ~7 mantissa bits; F16 ~10 but accumulates in half on GPU -> slightly looser
+    // BF16 ~7 mantissa bits; F16 ~10. The GPU accumulates in float, the tolerance covers the rounding of inputs and output
     float abs_floor = (dt == data_types::bf16) ? 0.25f : 0.05f;
     float rel_tol = (dt == data_types::bf16) ? 0.01f : 0.03f;
     for (size_t i = 0; i < output_ref->count(); ++i) {
@@ -527,5 +532,34 @@ TEST_P(swiglu_2dtype_test, dynamic) {
         float tolerance = std::max(abs_floor, std::abs(ref_val) * rel_tol);
         ASSERT_LE(diff, tolerance) << "Mismatch at i=" << i
             << " gpu=" << gpu_val << " ref=" << ref_val << " diff=" << diff;
+    }
+}
+
+TEST(swiglu_gpu_test, fused_activation_is_applied) {
+    auto& engine = get_test_engine();
+    const layout dynamic_layout{ov::PartialShape{ov::Dimension::dynamic(), ov::Dimension::dynamic(), 6}, data_types::f32, format::bfyx};
+    auto input_mem = engine.allocate_memory({ov::PartialShape{2, 1, 6}, data_types::f32, format::bfyx});
+    auto output_ref = engine.allocate_memory({ov::PartialShape{2, 1, 3}, data_types::f32, format::bfyx});
+    // some SwiGLU results are negative, so a dropped abs changes the output
+    set_values(input_mem, {4.9011f, 2.60f, -1.76636f, -0.16098f, -2.79297f, -3.6377f, -0.127686f, 6.6650f, -3.94043f, -1.35620f, 4.0985f, -1.1589f});
+    swiglu_ref<float>(input_mem, output_ref, 2, 0, 3, 0., 0.);
+
+    topology topology(input_layout("input", dynamic_layout),
+                      swiglu("swiglu", input_info("input"), -1, 3, ov::op::internal::GLU::GluType::Swish, 0, tensor()),
+                      activation("activation", input_info("swiglu"), activation_func::abs),
+                      reorder("output", input_info("activation"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", input_mem);
+    auto outputs = network.execute();
+
+    ASSERT_FALSE(network.get_primitive("swiglu")->get_node().get_fused_primitives().empty());
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(outputs.at("output").get_memory(), get_test_stream());
+    cldnn::mem_lock<float, mem_lock_type::read> output_ref_ptr(output_ref, get_test_stream());
+    for (size_t i = 0; i < output_ref->count(); ++i) {
+        EXPECT_NEAR(output_ptr[i], std::abs(output_ref_ptr[i]), 1e-3);
     }
 }
