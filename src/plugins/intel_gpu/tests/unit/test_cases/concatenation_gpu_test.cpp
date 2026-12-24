@@ -3023,3 +3023,105 @@ INSTANTIATE_TEST_SUITE_P(concat_5d_forced_kernel, concat_5d_forced_kernel_test,
         concat_5d_forced_params{data_types::f32, format::bzyxf, "concatenation_gpu_channels_last", {16, 1}, {4, 4, 4}, 1},
         // more than 4 inputs: one kernel per input
         concat_5d_forced_params{data_types::f16, format::bzyxf, "concatenation_gpu_channels_last", {3, 5, 2, 8, 4}, {3, 5, 7}, 2}));
+
+// 5D bzyxf concat without a forced kernel. Feature-axis concat must take concatenation_gpu_channels_last;
+// other axes are outside that kernel, so f16 must stay on oneDNN where available, and f32 (no oneDNN concat)
+// must not be left in bzyxf without a kernel.
+struct concat_5d_bzyxf_params {
+    data_types dt;
+    int64_t axis;
+    std::vector<ov::Shape> shapes;
+    bool force_bzyxf;
+};
+
+class concat_5d_bzyxf_impl_test : public ::testing::TestWithParam<concat_5d_bzyxf_params> {};
+
+TEST_P(concat_5d_bzyxf_impl_test, run) {
+    const auto p = GetParam();
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+    const size_t axis = static_cast<size_t>(p.axis);
+
+    topology topo;
+    std::vector<input_info> concat_inputs;
+    std::vector<std::vector<float>> data;
+    std::vector<memory::ptr> mems;
+    ov::Shape out_shape = p.shapes[0];
+    out_shape[axis] = 0;
+    for (size_t i = 0; i < p.shapes.size(); ++i) {
+        const layout l{ov::PartialShape(p.shapes[i]), p.dt, format::bfzyx};
+        auto vals = rg.generate_random_1d<float>(ov::shape_size(p.shapes[i]), -8.f, 8.f);
+        auto mem = engine.allocate_memory(l);
+        if (p.dt == data_types::f16) {
+            std::vector<ov::float16> h(vals.begin(), vals.end());
+            set_values(mem, h);
+            for (size_t k = 0; k < vals.size(); ++k)
+                vals[k] = static_cast<float>(h[k]);
+        } else {
+            set_values(mem, vals);
+        }
+        const std::string in_id = "input" + std::to_string(i);
+        const std::string re_id = "to_fmt" + std::to_string(i);
+        topo.add(input_layout(in_id, l));
+        topo.add(reorder(re_id, input_info(in_id), format::bzyxf, p.dt));
+        concat_inputs.emplace_back(re_id);
+        data.push_back(std::move(vals));
+        mems.push_back(mem);
+        out_shape[axis] += p.shapes[i][axis];
+    }
+    topo.add(concatenation("concat", concat_inputs, p.axis));
+    topo.add(reorder("out", input_info("concat"), format::bfzyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"concat", "out"}));
+    if (p.force_bzyxf) {
+        config.set_property(ov::intel_gpu::force_implementations(
+            ov::intel_gpu::ImplForcingMap{{"concat", {format::bzyxf, "", impl_types::any}}}));
+    }
+    network net(engine, topo, config);
+    for (size_t i = 0; i < mems.size(); ++i)
+        net.set_input_data("input" + std::to_string(i), mems[i]);
+
+    const auto impl = net.get_primitive("concat")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    if (axis == 1) {
+        ASSERT_EQ(impl->get_kernel_name().find("concatenation_gpu_channels_last"), 0u)
+            << "selected kernel: " << impl->get_kernel_name();
+    } else if (p.dt == data_types::f16 && engine.get_device_info().supports_immad) {
+        ASSERT_TRUE(impl->is_onednn()) << "selected kernel: " << impl->get_kernel_name();
+    } else {
+        ASSERT_NE(net.get_primitive("concat")->get_output_layout().format, format::bzyxf)
+            << "selected kernel: " << impl->get_kernel_name();
+    }
+
+    auto output = net.execute().at("out").get_memory();
+    mem_lock<float> out(output, get_test_stream());
+
+    const auto out_strides = ov::row_major_strides(out_shape);
+    for (size_t o = 0; o < ov::shape_size(out_shape); ++o) {
+        std::vector<size_t> c(5);
+        for (size_t k = 0; k < 5; ++k)
+            c[k] = (o / out_strides[k]) % out_shape[k];
+        size_t i = 0;
+        while (c[axis] >= p.shapes[i][axis]) {
+            c[axis] -= p.shapes[i][axis];
+            ++i;
+        }
+        const auto in_strides = ov::row_major_strides(p.shapes[i]);
+        size_t in_idx = 0;
+        for (size_t k = 0; k < 5; ++k)
+            in_idx += c[k] * in_strides[k];
+        ASSERT_EQ(out[o], data[i][in_idx]) << "output index " << o;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(concat_5d_bzyxf_impl, concat_5d_bzyxf_impl_test,
+    ::testing::Values(
+        concat_5d_bzyxf_params{data_types::f16, 1, {{1, 8, 4, 6, 5}, {1, 8, 4, 6, 5}}, true},
+        concat_5d_bzyxf_params{data_types::f16, 0, {{1, 8, 4, 6, 5}, {2, 8, 4, 6, 5}}, true},
+        concat_5d_bzyxf_params{data_types::f16, 2, {{1, 8, 4, 6, 5}, {1, 8, 3, 6, 5}}, true},
+        concat_5d_bzyxf_params{data_types::f16, 4, {{1, 8, 4, 6, 5}, {1, 8, 4, 6, 7}}, true},
+        concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}}, true},
+        concat_5d_bzyxf_params{data_types::f32, 0, {{1, 8, 4, 6, 5}, {2, 8, 4, 6, 5}}, false},
+        concat_5d_bzyxf_params{data_types::f32, 3, {{1, 8, 4, 6, 5}, {1, 8, 4, 2, 5}}, false}));
