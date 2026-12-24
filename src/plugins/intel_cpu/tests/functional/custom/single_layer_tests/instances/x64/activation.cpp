@@ -9,6 +9,7 @@
 #include "openvino/runtime/system_conf.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/filter_cpu_info.hpp"
+#include "utils/precision_support.h"
 #include "common_test_utils/test_enums.hpp"
 
 using namespace CPUTestUtils;
@@ -177,7 +178,7 @@ protected:
 TEST_P(ExpNanLayerCPUTest, CompareWithRefs) {
     run();
     if (std::get<7>(GetParam())) {
-        CheckNumberOfNodesWithType(compiledModel, "Subgraph", ov::with_cpu_x86_avx2() ? 1 : 0);
+        CheckNumberOfNodesWithType(compiledModel, "Subgraph", ov::intel_cpu::hasAvx2Support() ? 1 : 0);
     }
     CheckPluginRelatedResults(compiledModel, "Eltwise");
 }
