@@ -4,22 +4,25 @@
   "signature_hash": "0c33a04c2cbe783c",
   "title": "Artifact upload fails with FinalizeArtifact ECONNREFUSED after content upload completes",
   "category": "Network",
-  "count": 4,
+  "count": 5,
   "first_seen": "2026-11-05T13:52:45Z",
-  "last_seen": "2026-12-24T13:11:24Z",
+  "last_seen": "2026-12-24T17:17:51Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51626374946",
     "https://github.com/openvinotoolkit/openvino/actions/runs/51586114251",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49711488268",
     "https://github.com/openvinotoolkit/openvino/actions/runs/42166627607",
     "https://github.com/openvinotoolkit/openvino/actions/runs/42029379851"
   ],
   "affected_commits": [
+    "9eb21f2496492b3f58520cf525070dafaa245dba",
     "c4f9cdb91c405eb578c5dda0404cf9ed85bebfff",
     "0a9781dc44680b3a1a51942745e1028b925b1aa5",
     "77915ab634872d6a62ac7b40583584090677abce",
     "daea58a11fcc62dee9443fa01777b3491b1b2ecf"
   ],
   "recent_timestamps": [
+    "2026-12-24T17:17:51Z",
     "2026-12-24T13:11:24Z"
   ]
 }

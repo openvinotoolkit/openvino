@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-24-17-17-51-621-51626374946",
+  "timestamp": "2026-12-24T17:17:51Z",
+  "run_id": "51626374946",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51626374946",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "9eb21f2496492b3f58520cf525070dafaa245dba",
+  "pr_number": "41495",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41495",
+  "author": "michal-miotk",
+  "category": "Network",
+  "title": "Artifact upload fails with FinalizeArtifact ECONNREFUSED after content upload completes",
+  "signature": "Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "0c33a04c2cbe783c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Upload openvino-node NPM package step fails: FinalizeArtifact ECONNREFUSED after the 123253325-byte blob upload and SHA256 digest completed"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because the Build job failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-24T17:12:23.0750275Z Finished uploading artifact content to blob storage!\n2026-12-24T17:12:23.0751315Z SHA256 digest of uploaded artifact is d034f980d5bd970c9980d36b7aba2a11a8a96de74d5aa99d63360e25074de414\n2026-12-24T17:12:23.0751873Z Finalizing artifact upload\n2026-12-24T17:12:23.1114449Z ##[error]Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED\nIf you are using self-hosted runners, please make sure your runner has access to all GitHub endpoints"
+  ],
+  "root_cause": "The 'Upload openvino-node NPM package' step (ababushk/upload-artifact pinned to ebc7d74ace101c08868aed05dba2aaf274b9a2c7, job_build_linux.yml line 489) uploaded openvino_node_npm_package.zip (123253325 bytes) to blob storage and computed its SHA256 digest, but the final FinalizeArtifact request to the GitHub artifact service was refused (ECONNREFUSED) on the self-hosted runner aks-linux-16-cores-32gb. The five earlier artifact uploads in the same job finalized without error on the same runner, so the failure is limited to one connection attempt. This is a transient runner-to-GitHub connectivity problem, not a build or code defect. The head commit 9eb21f2 (PR #41495, documentation and intel_gpu changes) does not touch the upload step. It is the second occurrence of this signature on 2026-12-24 (the earlier one was run 51586114251), which suggests intermittent egress trouble on that runner pool.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Re-run the failed Build / Build job. Attempt 2 of run 51626374946 was already queued at investigation time. No code change is needed for a transient finalize failure.",
+    "Check egress from the aks-linux-16-cores-32gb runner pool to the GitHub Actions artifact service around 17:12 UTC on 2026-12-24, and compare with the earlier ECONNREFUSED at about 13:05 UTC on the same day.",
+    "Consider bounded retries for the openvino-node NPM package upload (job_build_linux.yml line 489, manylinux_2_28.yml line 289, job_build_windows.yml, mac_arm64.yml) rather than continue-on-error, because downstream jobs consume this artifact.",
+    "Watch pattern 0c33a04c2cbe783c (now 5 occurrences). Raise a runner-connectivity issue if it keeps recurring on aks-linux-16-cores-32gb."
+  ],
+  "prevention_strategies": "Retry transient artifact-service errors (ECONNREFUSED, ECONNRESET, ENOTFOUND) in upload and download steps. Track per-runner-pool recurrence of the artifact signatures so that a connectivity problem on one pool is noticed early.",
+  "historical_context": "Pattern 0c33a04c2cbe783c had 4 earlier occurrences: 2026-11-05 (run 42029379851), 2026-11-06 (run 42166627607), 2026-12-16 (run 49711488268), and 2026-12-24 13:11 UTC (run 51586114251, same Build / Build job). This run is occurrence 5. Related pattern b6957c2b9e09de1c (CreateArtifact ECONNREFUSED in Upload Test Results, 5 occurrences, last seen 2026-12-23) belongs to the same artifact-service connectivity family. The pattern schema records no resolutions, and earlier occurrences were classified as transient network failures."
+}
