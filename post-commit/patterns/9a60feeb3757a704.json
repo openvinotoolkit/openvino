@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "actions/setup-java Temurin JDK 17 version resolution fails: HTTP 403 with HTML Adoptium API temporarily offline page|External Service",
+  "signature_hash": "9a60feeb3757a704",
+  "title": "Android C++ unit and func test jobs fail in actions/setup-java: Adoptium API offline returns HTTP 403 HTML page",
+  "category": "External Service",
+  "count": 1,
+  "first_seen": "2026-12-24T19:23:54Z",
+  "last_seen": "2026-12-24T19:23:54Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51648855856"
+  ],
+  "affected_commits": [
+    "e818da27874272d66a4b6ebaeff8abf457078134"
+  ],
+  "recent_timestamps": [
+    "2026-12-24T19:23:54Z"
+  ]
+}

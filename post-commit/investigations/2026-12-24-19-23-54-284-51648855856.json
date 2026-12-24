@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-24-19-23-54-284-51648855856",
+  "timestamp": "2026-12-24T19:23:54Z",
+  "run_id": "51648855856",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51648855856",
+  "workflow_name": "Android",
+  "commit_sha": "e818da27874272d66a4b6ebaeff8abf457078134",
+  "pr_number": "41440",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41440",
+  "author": "wkobielx",
+  "category": "External Service",
+  "title": "Android C++ unit and func test jobs fail in actions/setup-java: Adoptium API offline returns HTTP 403 HTML page",
+  "signature": "actions/setup-java Temurin JDK 17 version resolution fails: HTTP 403 with HTML Adoptium API temporarily offline page|External Service",
+  "signature_hash": "9a60feeb3757a704",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "CXX_Unit_Tests",
+      "conclusion": "failure",
+      "symptom": "Set up Java 17 step fails with HTTP 403 from the Adoptium API; no build or test step runs"
+    },
+    {
+      "name": "CXX_Func_Tests",
+      "conclusion": "failure",
+      "symptom": "Set up Java 17 step fails with HTTP 403 from the Adoptium API; no build or test step runs"
+    },
+    {
+      "name": "ci/gha_overall_status_android",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because the upstream CXX jobs failed"
+    }
+  ],
+  "key_errors": [
+    "job-159657417143.log:1455 ##[error]HTTP 403: Permission denied or access restricted. (step: Set up Java 17, after 'Trying to resolve the latest version from remote')",
+    "job-159657417143.log:1456 ##[error]<!doctype html> ... <title>Adoptium API temporarily offline</title> ... <h1>API temporarily offline</h1>",
+    "job-159657417163.log:1460 ##[error]HTTP 403: Permission denied or access restricted. (CXX_Func_Tests, same step and same HTML body)",
+    "job-159658327127.log:52 ##[error]Process completed with exit code 1. (ci/gha_overall_status_android, step: Check status of all jobs)"
+  ],
+  "root_cause": "The CXX_Unit_Tests and CXX_Func_Tests jobs in android.yml call actions/setup-java (v6.3.0, pinned to d1374f8) with java-version 17 and distribution temurin. setup-java resolves the latest Temurin JDK 17 build from the Adoptium API before it installs the JDK. The Adoptium API was temporarily offline and returned an HTML maintenance page instead of JSON, which setup-java reported as HTTP 403 and aborted the step. Both CXX jobs failed at the same step within seconds of each other on separate runner jobs, which points to a shared upstream outage and not to a code or runner defect. Checkout, artifact download and setup-kvm succeeded, and the step failed before any build or test step ran, so the change under test (src/plugins/intel_cpu from PR 41440) never reached compilation or testing. The overall-status job failed only because it aggregates the failed upstream jobs.",
+  "reproduction_steps": "N/A (external outage). To check whether the upstream service is healthy, query the Adoptium API directly, for example curl -sI https://api.adoptium.net/v3/info/available_releases, and expect HTTP 200 with JSON rather than an HTML page.",
+  "recommended_actions": [
+    "Re-run the failed jobs of run 51648855856 once api.adoptium.net is healthy (a human action; this doctor does not re-run pipelines).",
+    "Before treating a setup-java HTTP 403 as a code failure, check the upstream service status. Failures before any build or test step with an HTML body are external.",
+    "Consider a retry wrapper around the Set up Java 17 step in android.yml (lines 413 and 509), or a JDK cache, so a transient Adoptium outage does not fail the whole job. Verify setup-java toolcache behavior before changing it."
+  ],
+  "prevention_strategies": "Treat Adoptium API outages as External Service failures and make the Android CXX jobs tolerant of them with a retry or cached JDK. Keep the overall-status job reporting upstream failures so the root cause stays visible in the first failed job.",
+  "historical_context": "Searched all tracked post-commit pattern records: no prior record for Adoptium or actions/setup-java. Closest related records: 4dd69b5f0be10a15 (Hugging Face HTTP 429, External Service, count 8) and 766337a16d990264 (LLM accuracy container init blocked by proxy, 2026-12-24, Network). Repository issue search for Adoptium or setup-java found no matching issues."
+}
