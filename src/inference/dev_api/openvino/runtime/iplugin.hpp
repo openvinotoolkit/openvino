@@ -353,6 +353,23 @@ using EnumerateDevicesFunc = void(std::vector<EnumeratedDevice>& /*out*/) noexce
  */
 constexpr static const auto enumerate_devices_function = OV_PP_TOSTRING(OV_ENUMERATE_DEVICES);
 
+/**
+ * @private
+ * @brief Optional config-aware variant of EnumerateDevicesFunc. Gets the config of the call that needs the
+ * device (e.g. compile_model), so a library can report a device described there (ov::compilation_device_descriptor)
+ * without a driver. Core prefers it when exported and falls back to EnumerateDevicesFunc otherwise.
+ */
+using EnumerateDevicesWithConfigFunc = void(const AnyMap& /*config*/, std::vector<EnumeratedDevice>& /*out*/) noexcept;
+
+#ifndef OV_ENUMERATE_DEVICES_WITH_CONFIG
+#    define OV_ENUMERATE_DEVICES_WITH_CONFIG ov_enumerate_dispatch_devices_with_config
+#endif
+
+/**
+ * @private
+ */
+constexpr static const auto enumerate_devices_with_config_function = OV_PP_TOSTRING(OV_ENUMERATE_DEVICES_WITH_CONFIG);
+
 }  // namespace ov
 
 /**
@@ -390,6 +407,24 @@ constexpr static const auto enumerate_devices_function = OV_PP_TOSTRING(OV_ENUME
             /* Report no devices instead - the library is then simply not a candidate. */                   \
             devices.clear();                                                                                \
         }                                                                                                   \
+    }
+
+/**
+ * @def OV_DEFINE_PLUGIN_ENUMERATE_WITH_CONFIG_FUNCTION(enumerate_fn)
+ * @brief Defines the exported config-aware probe (see ov::EnumerateDevicesWithConfigFunc) by forwarding to
+ * @p enumerate_fn. Optional; same contract as OV_DEFINE_PLUGIN_ENUMERATE_FUNCTION.
+ * @ingroup ov_dev_api_plugin_api
+ */
+#define OV_DEFINE_PLUGIN_ENUMERATE_WITH_CONFIG_FUNCTION(enumerate_fn)                                          \
+    OPENVINO_PLUGIN_API void OV_ENUMERATE_DEVICES_WITH_CONFIG(const ::ov::AnyMap& config,                      \
+                                                              ::std::vector<::ov::EnumeratedDevice>& devices) noexcept; \
+    void OV_ENUMERATE_DEVICES_WITH_CONFIG(const ::ov::AnyMap& config,                                          \
+                                          ::std::vector<::ov::EnumeratedDevice>& devices) noexcept {             \
+        try {                                                                                                  \
+            (enumerate_fn)(config, devices);                                                                   \
+        } catch (...) {                                                                                        \
+            devices.clear();                                                                                   \
+        }                                                                                                      \
     }
 
 /**

@@ -67,6 +67,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/force_implementations_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/format_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/graph_manipulation_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/hw_free_descriptor_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/impls_registry_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/impls_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/input_output_alias_test.cpp
@@ -628,6 +629,7 @@ set(GPU_UNIT_TESTS_OCL_RT_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/usm_memory_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/convert_color_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/cl_mem_input_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/hw_free_roundtrip_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/mem_perf_test.cpp
 )
 if(OV_GPU_TESTS_RT STREQUAL "OCL")

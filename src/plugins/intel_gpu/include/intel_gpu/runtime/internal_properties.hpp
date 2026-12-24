@@ -146,6 +146,10 @@ static constexpr Property<size_t, PropertyMutability::RW> max_kernels_per_batch{
 static constexpr Property<bool, PropertyMutability::RW> use_onednn{"GPU_USE_ONEDNN"};
 static constexpr Property<bool, PropertyMutability::RW> enable_sdpa_micro{"GPU_ENABLE_SDPA_MICRO"};
 static constexpr Property<bool, PropertyMutability::RW> use_cm{"GPU_USE_CM"};
+
+static constexpr Property<bool, PropertyMutability::RW> offline_compile{"GPU_OFFLINE_COMPILE"};
+static constexpr Property<bool, PropertyMutability::RW> disallow_runtime_compilation{"GPU_DISALLOW_RUNTIME_COMPILATION"};
+static constexpr Property<bool, PropertyMutability::RW> disallow_cpu_impl{"GPU_DISALLOW_CPU_IMPL"};
 static constexpr Property<bool, PropertyMutability::RW> enable_zero_copy_cache_load{"GPU_ENABLE_ZERO_COPY_CACHE_LOAD"};
 static constexpr Property<bool, PropertyMutability::RW> record_replay{"GPU_RECORD_REPLAY"};
 
@@ -250,6 +254,7 @@ static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> 
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_names{"GPU_FORCE_FP32_LAYER_NAMES"};
 static constexpr Property<bool, ov::PropertyMutability::RW> qsa_ocl_disable_xmx{"GPU_QSA_OCL_DISABLE_XMX"};
 static constexpr Property<int, ov::PropertyMutability::RW> qsa_score_budget_bytes{"GPU_QSA_SCORE_BUDGET_BYTES"};
+static constexpr Property<bool, ov::PropertyMutability::RW> serial_ocloc_compile{"GPU_SERIAL_OCLOC_COMPILE"};
 }  // namespace ov::intel_gpu
 
 namespace cldnn {

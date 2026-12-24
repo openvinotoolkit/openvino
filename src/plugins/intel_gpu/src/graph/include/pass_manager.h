@@ -261,6 +261,11 @@ private:
 class propagate_constants : public base_pass {
 public:
     propagate_constants() : base_pass("propagate_constants") {}
+    static std::vector<std::pair<program_node*, memory::ptr>> execute_subgraphs(network& net,
+                                                                                const std::vector<program_node*>& inputs,
+                                                                                const std::vector<std::vector<program_node*>>& subgraphs,
+                                                                                size_t begin,
+                                                                                size_t end);
 
 private:
     friend class PropagateConstantsTestHelper;
@@ -274,11 +279,9 @@ private:
     static void build_kernels(const std::vector<std::vector<program_node*>>& subgraphs, kernels_cache& cache);
     static std::optional<size_t> allocation_size(const std::vector<program_node*>& subgraph);
     static std::vector<std::pair<size_t, size_t>> make_batches(const std::vector<std::vector<program_node*>>& subgraphs);
-    static std::vector<std::pair<program_node*, memory::ptr>> execute_subgraphs(network& net,
-                                                                                const std::vector<program_node*>& inputs,
-                                                                                const std::vector<std::vector<program_node*>>& subgraphs,
-                                                                                size_t begin,
-                                                                                size_t end);
+    static std::vector<std::pair<program_node*, memory::ptr>> defer_to_import(program& p,
+                                                                              const std::vector<program_node*>& inputs,
+                                                                              const std::vector<std::vector<program_node*>>& subgraphs);
     static cache_tuple get_weightless_cache_info(program_node& node);
     static void replace_with_data(program& p,
                                   program_node& node,
