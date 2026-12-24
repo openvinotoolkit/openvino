@@ -98,8 +98,7 @@ public:
     void reset() const;
     void appendMemoryCopy(void* dst, const void* src, const std::size_t size) const;
     void appendGraphInitialize(const ze_graph_handle_t& graph_handle) const;
-    void appendGraphExecute(const ze_graph_handle_t& graph_handle,
-                            const ze_graph_profiling_query_handle_t& profiling_query_handle) const;
+    void appendGraphExecute(void* graph_handle, void* profiling_query_handle) const;
     void updateMutableCommandList(uint32_t index, const void* data) const;
     void updateMutableCommandListWithStrides(uint32_t index,
                                              const void* data,

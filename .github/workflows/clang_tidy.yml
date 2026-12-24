@@ -58,6 +58,7 @@ jobs:
 
   Docker:
     needs: Smart_CI
+    timeout-minutes: 30
     runs-on: aks-linux-4-cores-16gb-docker-build
     container:
       image: openvinogithubactions.azurecr.io/docker_build:0.2
@@ -89,6 +90,7 @@ jobs:
 
   Docker_Arm:
     needs: Smart_CI
+    timeout-minutes: 30
     runs-on: aks-linux-4-cores-8gb-arm-docker-build
     container:
       image: openvinogithubactions.azurecr.io/docker_build:0.2
