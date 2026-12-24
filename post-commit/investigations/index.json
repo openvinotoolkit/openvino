@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 264,
+  "total": 265,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2719,6 +2719,17 @@
       "category": "Flaky Test",
       "signature_hash": "da5b0923c1cd0777",
       "commit_sha": "a35798e955fc748e7d716f37b2688374fd454221"
+    },
+    {
+      "investigation_id": "2026-12-24-03-48-48-391-51492403563",
+      "run_id": "51492403563",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51492403563",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-24T03:48:48Z",
+      "title": "smoke_ScatterUpdateGeneralPathOutOfRangeIndices tests fail - expected ov::Exception not thrown",
+      "category": "Code Issue",
+      "signature_hash": "c7d3b823733ac934",
+      "commit_sha": "6d60c30d7cc587cd162919ebc6f245134b33f242"
     }
   ]
 }

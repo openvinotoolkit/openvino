@@ -4,10 +4,11 @@
   "signature_hash": "c7d3b823733ac934",
   "title": "smoke_ScatterUpdateGeneralPathOutOfRangeIndices tests fail - expected ov::Exception not thrown",
   "category": "Code Issue",
-  "count": 6,
+  "count": 7,
   "first_seen": "2026-11-13T17:29:48Z",
-  "last_seen": "2026-12-16T08:30:53Z",
+  "last_seen": "2026-12-24T03:48:48Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51492403563",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49739198829",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49479708123",
     "https://github.com/openvinotoolkit/openvino/actions/runs/44068555130",
@@ -16,6 +17,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/43358522038"
   ],
   "affected_commits": [
+    "6d60c30d7cc587cd162919ebc6f245134b33f242",
     "edecb0ef1f9d7f9dac3169de570015e9c5f99070",
     "e3c5e9875ed5371701c3c70bc79765ae109bb701",
     "d07632e9530196158b0714c659f1e97aff5490ea",
@@ -24,6 +26,6 @@
     "4ad119b2f9614a198fbd612676f4a1f3cbbcbe62"
   ],
   "recent_timestamps": [
-    "2026-12-16T08:30:53Z"
+    "2026-12-24T03:48:48Z"
   ]
 }

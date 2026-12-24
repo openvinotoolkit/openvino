@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-24-03-48-48-391-51492403563",
+  "timestamp": "2026-12-24T03:48:48Z",
+  "run_id": "51492403563",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51492403563",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "6d60c30d7cc587cd162919ebc6f245134b33f242",
+  "pr_number": "37459",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/37459",
+  "author": "aobolensk",
+  "category": "Code Issue",
+  "title": "smoke_ScatterUpdateGeneralPathOutOfRangeIndices tests fail - expected ov::Exception not thrown",
+  "signature": "test smoke_ScatterUpdateGeneralPathOutOfRangeIndices/ScatterUpdateLayerCPUErrorConditionTest.ThrowsOnOutOfRangeIndices failed: Expected exception ov::Exception was not thrown in scatter_update.cpp ThrowsOnOutOfRangeIndices CompareWithRefs|Code Issue",
+  "signature_hash": "c7d3b823733ac934",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "4 of 181k smoke tests failed: ScatterUpdate general-path out-of-range index cases did not throw on the CPU plugin (scatter_update.cpp:145)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregator job failed because the CPU functional tests job failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/scatter_update.cpp:145: Failure\nFailed\nExpected exception ov::Exception",
+    "[ FAILED ] smoke_ScatterUpdateGeneralPathOutOfRangeIndices/ScatterUpdateLayerCPUErrorConditionTest.ThrowsOnOutOfRangeIndices/f32_IS=[8.4]_[2.4]_TS=((8.4)_)_((2.4)_)_indices_shape=[2]_indices_values=(0.100000)axis=0_idx_precision=i64 (34 ms) ...",
+    "ERROR:test_parallel_runner:Printing [4/4] failed tests",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "The CPU plugin ScatterUpdate execution path did not raise for out-of-range indices in the general path. The failing check is OV_EXPECT_THROW(get_plugin_outputs(), ov::Exception) at scatter_update.cpp:145, so the CPU plugin inference completed without throwing for all 4 variants (f32 and i32 data x i32 and i64 indices, indices {0, 100000} on axis 0 of a [8, 4] data tensor). The TEMPLATE reference assertion on line 146 was not the reported failure. The axis out-of-range guard in ScatterUpdate::execute (src/plugins/intel_cpu/src/nodes/scatter_update.cpp, axisRelaxed block, CPU_NODE_ASSERT on all_of_values(out_of_range_flags, 0)) should throw for index 100000 on a dimension of size 8, so the reason it does not fire on this run is unverified. The source inspected is local HEAD 32c4d61e, not the failing commit 6d60c30d, which is not present in the local checkout; the GitHub file read at that commit was blocked by an integrity filter. The commit under test (PR #37459, snippets and CPU unit tests) does not modify the ScatterUpdate sources or this functional test. The same signature was already recorded on 6 earlier post-commit runs on other commits (newest prior commit edecb0ef, oldest 4ad119b2), so it predates commit 6d60c30d and is not introduced by it.",
+  "reproduction_steps": "Build the CPU functional tests (ov_cpu_func_tests) for commit 6d60c30d7cc587cd162919ebc6f245134b33f242 with the Linux Release configuration, then run: ./install/tests/ov_cpu_func_tests --gtest_filter='smoke_ScatterUpdateGeneralPathOutOfRangeIndices/*'. Expect the 4 ThrowsOnOutOfRangeIndices cases to fail with 'Expected exception ov::Exception'.",
+  "recommended_actions": [
+    "[ ] Reproduce locally on commit 6d60c30d with --gtest_filter='smoke_ScatterUpdateGeneralPathOutOfRangeIndices/*' and confirm which call (get_plugin_outputs or calculate_refs) fails to throw.",
+    "[ ] Debug ScatterUpdate::execute in src/plugins/intel_cpu/src/nodes/scatter_update.cpp (axisRelaxed out-of-range flag block) for indices {0, 100000} on axis 0 of shape [8, 4] to find why CPU_NODE_ASSERT does not fire.",
+    "[ ] Check git history of scatter_update.cpp and scatter_update.cpp tests between the first failing run (43358522038) and the latest (49739198829) to find the change that stopped the throw.",
+    "[ ] Assign an owner for the CPU ScatterUpdate node. If no fix is quick, add a skip with a linked issue for these 4 parameter combinations rather than deleting the test."
+  ],
+  "prevention_strategies": "Keep an out-of-range index regression test that runs on the node directly, not only through the full functional harness, so a silently non-throwing guard fails fast. Review changes to the ScatterUpdate out-of-range guard together with the ThrowsOnOutOfRangeIndices tests.",
+  "historical_context": "Same signature c7d3b823733ac934 (pattern count 6 before this run, first_seen 2026-11-13). Prior investigations: 43358522038 (2026-11-13), 43882340553 (2026-11-16), 44059821325 and 44068555130 (2026-11-17), 49479708123 (2026-12-15), 49739198829 (2026-12-16). No resolution is recorded in memory; the test is still failing."
+}
