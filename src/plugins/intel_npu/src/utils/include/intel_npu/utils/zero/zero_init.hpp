@@ -48,14 +48,17 @@ public:
     inline ze_context_handle_t getContext() const {
         return static_cast<ze_context_handle_t>(_context->getHandle());
     }
+    inline std::shared_ptr<IExtTables> getExtTables() const {
+        return _driver->getExtTables();
+    }
     inline ze_graph_dditable_ext_curr_t& getGraphDdiTable() const {
-        return _driver->getGraphDdiTable();
+        return *_driver->getExtTables()->getGraphExt();
     }
     inline ze_command_queue_npu_dditable_ext_curr_t& getCommandQueueDdiTable() const {
-        return _driver->getCommandQueueDdiTable();
+        return *_driver->getExtTables()->getCommandQueueExt();
     }
     inline ze_graph_profiling_dditable_ext_curr_t& getProfilingDdiTable() const {
-        return _driver->getProfilingDdiTable();
+        return *_driver->getExtTables()->getProfilingExt();
     }
     inline uint32_t getDriverVersion() const {
         return _driver->getDriverVersion();
@@ -86,6 +89,9 @@ public:
     }
     inline bool isCommandQueueQosSupported() const {
         return _driver->isCommandQueueQosSupported();
+    }
+    inline bool isCommandQueueDeviceSyncSupported() const {
+        return _driver->isCommandQueueDeviceSyncSupported();
     }
     inline uint32_t getCommandQueueGroupOrdinal() const {
         return _device->getCommandQueueGroupOrdinal();

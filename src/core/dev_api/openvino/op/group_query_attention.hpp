@@ -44,11 +44,23 @@ enum class GroupQueryAttentionQKOutput {
     AFTER_SOFTMAX,
 };
 
+// Present KV length for a preallocated (static, non-windowed) past without query_seqlens. ONNX Runtime sizes it as
+// max(past_rows, total_sequence_length), a runtime value the op cannot infer from shapes alone; a frontend that knows
+// the model's expectation picks the mode, and a plugin may override it.
+enum class GroupQueryAttentionPresentKV {
+    AUTO,     // Shape-driven: a preallocated past is the whole capacity, written in place
+    GROWING,  // past_rows + kv_sequence_length
+    RUNTIME,  // max(past_rows, total_sequence_length), sized at runtime
+};
+
 OPENVINO_API
 std::ostream& operator<<(std::ostream& s, const GroupQueryAttentionQuantType& quant_type);
 
 OPENVINO_API
 std::ostream& operator<<(std::ostream& s, const GroupQueryAttentionQKOutput& qk_output);
+
+OPENVINO_API
+std::ostream& operator<<(std::ostream& s, const GroupQueryAttentionPresentKV& present_kv);
 
 }  // namespace ov::op::internal
 
@@ -78,6 +90,18 @@ public:
     OPENVINO_RTTI("AttributeAdapter<ov::op::internal::GroupQueryAttentionQKOutput>");
 };
 
+template <>
+class OPENVINO_API AttributeAdapter<op::internal::GroupQueryAttentionPresentKV>
+    : public EnumAttributeAdapterBase<op::internal::GroupQueryAttentionPresentKV> {
+public:
+    AttributeAdapter(op::internal::GroupQueryAttentionPresentKV& value)
+        : EnumAttributeAdapterBase<op::internal::GroupQueryAttentionPresentKV>(value) {}
+
+    ~AttributeAdapter() override;
+
+    OPENVINO_RTTI("AttributeAdapter<ov::op::internal::GroupQueryAttentionPresentKV>");
+};
+
 }  // namespace ov
 
 namespace ov::op::internal {
@@ -103,7 +127,8 @@ public:
                         bool causal = true,
                         float softcap = 0.0f,
                         float qk_norm_epsilon = 1e-6f,
-                        GroupQueryAttentionQKOutput qk_output = GroupQueryAttentionQKOutput::NONE);
+                        GroupQueryAttentionQKOutput qk_output = GroupQueryAttentionQKOutput::NONE,
+                        GroupQueryAttentionPresentKV present_kv = GroupQueryAttentionPresentKV::AUTO);
     void validate_and_infer_types() override;
     bool visit_attributes(AttributeVisitor& visitor) override;
     std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override;
@@ -167,7 +192,7 @@ public:
     // True when present keeps the past buffer's own capacity (a preallocated cache written in place): the past is
     // non-empty and the past, query and key sequence lengths are static. Batch and head dimensions do not matter.
     // Shape inference and the decomposition both use it, so the inferred and the decomposed present agree.
-    bool has_fixed_kv_capacity() const;
+    bool has_static_kv_inputs() const;
     // Logit soft-capping (Gemma-style): when > 0, scaled scores become softcap * tanh(score / softcap)
     // before the attention bias/mask and softmax. 0 disables it (the ONNX frontend maps ORT's "<= 0 disables" to 0).
     float get_softcap() const {
@@ -188,6 +213,14 @@ public:
     GroupQueryAttentionQKOutput get_qk_output() const {
         return m_qk_output;
     }
+    // Non-AUTO is valid only for a preallocated non-windowed past without query_seqlens (see
+    // GroupQueryAttentionPresentKV); call validate_and_infer_types() after changing it.
+    GroupQueryAttentionPresentKV get_present_kv() const {
+        return m_present_kv;
+    }
+    void set_present_kv(GroupQueryAttentionPresentKV present_kv) {
+        m_present_kv = present_kv;
+    }
 
 private:
     int64_t m_num_heads = 0;
@@ -205,6 +238,7 @@ private:
     float m_softcap = 0.0f;
     float m_qk_norm_epsilon = 1e-6f;
     GroupQueryAttentionQKOutput m_qk_output = GroupQueryAttentionQKOutput::NONE;
+    GroupQueryAttentionPresentKV m_present_kv = GroupQueryAttentionPresentKV::AUTO;
 };
 
 }  // namespace ov::op::internal
