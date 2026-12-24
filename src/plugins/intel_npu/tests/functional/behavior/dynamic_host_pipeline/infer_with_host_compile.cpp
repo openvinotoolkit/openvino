@@ -477,6 +477,44 @@ TEST_P(InferWithHostCompileTests, DynamicBatchUsesOneVMExecution) {
     compareInferenceResult(model, reqDynamic1, reqReference1);
 
     ASSERT_EQ(countVMExecutions(logCapture.str()), 1u) << logCapture.str();
+
+    auto& request = testContext.reqDynamic;
+    auto& reference = testContext.reqReference;
+    const auto type = model->input().get_element_type();
+    const auto first = tensorBatch.front();
+    const auto second = tensorBatch.back();
+    const auto third = ov::test::utils::create_and_fill_tensor(type, singleBatchShape, 100, 200);
+    const auto fourth = ov::test::utils::create_and_fill_tensor(type, singleBatchShape, 100, 300);
+    const auto checkBatch = [&](const std::vector<ov::Tensor>& slices, bool packed, const char* stage) {
+        SCOPED_TRACE(stage);
+        const auto shape = makeInputShape(model, slices.size(), false);
+        ov::Tensor contiguous(type, shape);
+        auto* destination = static_cast<unsigned char*>(contiguous.data());
+        for (const auto& slice : slices) {
+            std::memcpy(destination, slice.data(), slice.get_byte_size());
+            destination += slice.get_byte_size();
+        }
+        ov::Tensor expectedInput(type, shape);
+        contiguous.copy_to(expectedInput);
+        reference.set_input_tensor(expectedInput);
+        if (packed) {
+            request.set_input_tensor(contiguous);
+        } else {
+            request.set_tensors(testContext.compiledModel.input(), slices);
+        }
+        logCapture.clear();
+        ASSERT_NO_FATAL_FAILURE(inferAndCompare(model, request, reference, stage));
+        ASSERT_EQ(countVMExecutions(logCapture.str()), 1u) << logCapture.str();
+        EXPECT_EQ(request.get_output_tensor().get_shape(), makeOutputShape(selectedModelName, shape));
+        EXPECT_EQ(request.get_output_tensor().get_byte_size(), reference.get_output_tensor().get_byte_size());
+    };
+    ASSERT_NO_FATAL_FAILURE(checkBatch({first, second}, false, "first_split"));
+    ASSERT_NO_FATAL_FAILURE(checkBatch({first, third}, false, "replace_second"));
+    ASSERT_NO_FATAL_FAILURE(checkBatch({fourth, third}, false, "replace_first"));
+    ASSERT_NO_FATAL_FAILURE(checkBatch({fourth, third}, true, "equivalent_packed"));
+    ASSERT_NO_FATAL_FAILURE(checkBatch({first, second, third}, false, "grow_split"));
+    ASSERT_NO_FATAL_FAILURE(checkBatch({first, second}, false, "shrink_split"));
+    ASSERT_NO_FATAL_FAILURE(checkBatch({first}, true, "single"));
 }
 
 TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
