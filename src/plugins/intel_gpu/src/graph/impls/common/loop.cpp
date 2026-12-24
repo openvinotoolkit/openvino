@@ -199,10 +199,20 @@ struct loop_impl : typed_primitive_impl<loop> {
             return ev;
         }
 
+        // An external input buffer swapped under an unchanged layout leaves the body bound to the old buffer (preprocessing runs once per
+        // shape). Re-bind only the inputs that changed; when that is not possible redo the input side of the preprocessing (the output
+        // mappings own state that must survive).
+        if (instance.preproc_memories_done && !instance.rebind_changed_external_inputs()) {
+            instance.backedge_memory_mappings.clear();
+            instance.concatenated_input_mem_mappings.clear();
+            instance.preproc_memories_done = false;
+        }
+
         if (!instance.preproc_memories_done) {
             instance.preprocess_output_memory(num_iterations);
             instance.preprocess_input_memory(num_iterations);
             instance.preprocess_backedge_memory();
+            instance.snapshot_external_inputs();
             instance.preproc_memories_done = true;
         }
 
