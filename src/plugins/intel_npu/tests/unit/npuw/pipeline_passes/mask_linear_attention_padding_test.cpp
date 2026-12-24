@@ -31,6 +31,7 @@
 #include "openvino/op/transpose.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
+#include "transformations/common_optimizations/fuse_ssm.hpp"
 
 namespace {
 
@@ -294,6 +295,89 @@ protected:
         }
         throw std::runtime_error("no consumer of " + param->get_friendly_name());
     }
+
+    // Number of time steps dt multiplied by the chunk mask, each feeding both the decay and the update of a
+    // selective scan.
+    static size_t count_masked_time_steps(const std::shared_ptr<ov::Model>& model) {
+        size_t masked = 0;
+        for (const auto& node : model->get_ordered_ops()) {
+            if (!ov::is_type<ov::op::v1::Multiply>(node)) {
+                continue;
+            }
+            auto mask = node->input_value(1);
+            while (ov::is_type<ov::op::v0::Convert>(mask.get_node()) ||
+                   ov::is_type<ov::op::v0::Unsqueeze>(mask.get_node())) {
+                mask = mask.get_node()->input_value(0);
+            }
+            masked += mask.get_node()->get_friendly_name() == "lincache_chunk_mask" &&
+                      node->output(0).get_target_inputs().size() == 2;
+        }
+        return masked;
+    }
+
+    // Number of selective-scan Loops which are still recognized and replaced by SelectiveSSM.
+    static size_t count_fusable_ssm_loops(const std::shared_ptr<ov::Model>& model) {
+        const auto fused = model->clone();
+        ov::pass::SelectiveSSMFusion().run_on_model(fused);
+        const auto ops = fused->get_ops();
+        return std::count_if(ops.begin(), ops.end(), [](const std::shared_ptr<ov::Node>& node) {
+            return std::string(node->get_type_name()) == "SelectiveSSM";
+        });
+    }
+
+    // Scales one input of every Loop: 2 is the decay dA of a selective scan, 3 the update dBx.
+    static void scale_loop_input(const std::shared_ptr<ov::Model>& model, size_t input_idx) {
+        for (const auto& node : model->get_ordered_ops()) {
+            if (const auto loop = ov::as_type_ptr<ov::op::v5::Loop>(node)) {
+                const auto source = loop->input_value(input_idx);
+                const auto half = ov::op::v0::Constant::create(source.get_element_type(), ov::Shape{}, {0.5f});
+                loop->input(input_idx).replace_source_output(std::make_shared<ov::op::v1::Multiply>(source, half));
+            }
+        }
+        model->validate_nodes_and_infer_types();
+    }
+
+    // A partial chunk padded on the left must leave exactly the same conv/ssm state and the same logits as the
+    // same tokens processed in a chunk of their own length, for a non-zero carried state.
+    static void expect_padded_chunk_matches_unpadded_chunk(const std::shared_ptr<ov::Model>& base,
+                                                           uint32_t chunk,
+                                                           uint32_t padding) {
+        ASSERT_LT(padding, chunk);
+        const auto past = make_lincache_past(make_static(base, chunk));
+
+        const auto reference_model = make_static(base, chunk - padding);
+        const auto reference = run(reference_model, chunk - padding, 0u, past);
+
+        auto padded_model = make_static(base, chunk);
+        const auto padded_without_pass = run(padded_model, chunk, padding, past);
+        ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(padded_model));
+        const auto padded = run(padded_model, chunk, padding, past);
+
+        ASSERT_FALSE(reference.empty());
+        float diff_with_pass = 0.f;
+        float diff_without_pass = 0.f;
+        for (const auto& [name, expected] : reference) {
+            ASSERT_TRUE(padded.count(name)) << name;
+            if (name == "logits") {
+                // Compare the last position only: the earlier ones belong to different chunk layouts.
+                const auto vocab = expected.get_shape().back();
+                const auto last = [&](const ov::Tensor& t) {
+                    return ov::Tensor(t,
+                                      ov::Coordinate{0, t.get_shape()[1] - 1, 0},
+                                      ov::Coordinate{1, t.get_shape()[1], vocab});
+                };
+                diff_with_pass = std::max(diff_with_pass, max_abs_diff(last(expected), last(padded.at(name))));
+                diff_without_pass =
+                    std::max(diff_without_pass, max_abs_diff(last(expected), last(padded_without_pass.at(name))));
+            } else {
+                EXPECT_LT(max_abs_diff(expected, padded.at(name)), 1e-4f) << name;
+                diff_without_pass = std::max(diff_without_pass, max_abs_diff(expected, padded_without_pass.at(name)));
+            }
+        }
+        EXPECT_LT(diff_with_pass, 1e-4f);
+        // The comparison is only meaningful if the unmasked model is actually wrong.
+        EXPECT_GT(diff_without_pass, 1e-3f);
+    }
 };
 
 TEST_F(MaskLinearAttentionPaddingTest, HybridModelIsRewrittenForAnyChunkLength) {
@@ -317,6 +401,73 @@ TEST_F(MaskLinearAttentionPaddingTest, HybridModelIsRewrittenForAnyChunkLength) 
         EXPECT_EQ(count_masked_loop_inputs(model), 2u * n_ssm) << "chunk " << chunk;
         EXPECT_EQ(count_ssm_masks(model), 1u) << "chunk " << chunk;
     }
+}
+
+TEST_F(MaskLinearAttentionPaddingTest, Mamba2ModelIsRewrittenForAnyChunkLength) {
+    const auto base = stateless(ov::test::npuw::build_mamba2_llm_test_model());
+    const auto n_conv = count_inputs(base, "cache_params.past.conv");
+    const auto n_ssm = count_inputs(base, "cache_params.past.ssm");
+    ASSERT_GT(n_conv, 0u);
+    ASSERT_EQ(n_conv, n_ssm);
+
+    for (const uint32_t chunk : {4u, 8u, 16u}) {
+        auto model = make_static(base, chunk);
+        const auto scatters_before = count_ops<ov::op::v3::ScatterUpdate>(model);
+        ASSERT_EQ(count_fusable_ssm_loops(model), n_ssm) << "chunk " << chunk;
+
+        ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model)) << "chunk " << chunk;
+        ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+        EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(model) - scatters_before, n_conv) << "chunk " << chunk;
+        // A padded token gets dt = 0, which keeps the state. The Loops stay as SelectiveSSMFusion expects them.
+        EXPECT_EQ(count_masked_time_steps(model), n_ssm) << "chunk " << chunk;
+        EXPECT_EQ(count_fusable_ssm_loops(model), n_ssm) << "chunk " << chunk;
+    }
+}
+
+// Something else updates the state after dBx is added.
+TEST_F(MaskLinearAttentionPaddingTest, Mamba2UpdateAfterTheAddLeavesModelUntouched) {
+    auto model = make_static(stateless(ov::test::npuw::build_mamba2_llm_test_model()), 8u);
+    insert_op_before_back_edge(model, [](const ov::Output<ov::Node>& state) {
+        return std::make_shared<ov::op::v0::Negative>(state);
+    });
+
+    const auto ops_before = model->get_ops().size();
+    EXPECT_FALSE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model));
+    EXPECT_EQ(model->get_ops().size(), ops_before);
+}
+
+TEST_F(MaskLinearAttentionPaddingTest, Mamba2ChunkedPrefillPipelineAppliesThePass) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+    ASSERT_NO_THROW(compiled = create_compiled_model(ov::test::npuw::build_mamba2_llm_test_model(),
+                                                     {{"NPUW_LLM_PREFILL_CHUNK_SIZE", "64"}},
+                                                     recorder));
+
+    const auto& prefill = require_sub_model(recorder, "_prefill");
+    const auto n_ssm = count_inputs(prefill.model, "cache_params.past.ssm");
+    EXPECT_EQ(count_masked_time_steps(prefill.model), n_ssm);
+    EXPECT_EQ(count_fusable_ssm_loops(prefill.model), n_ssm);
+}
+
+// dA is not the exponent of the time step, so dt = 0 would not make it 1.
+TEST_F(MaskLinearAttentionPaddingTest, Mamba2DecayNotExpOfTimeStepLeavesModelUntouched) {
+    auto model = make_static(stateless(ov::test::npuw::build_mamba2_llm_test_model()), 8u);
+    scale_loop_input(model, 2u);
+
+    const auto ops_before = model->get_ops().size();
+    EXPECT_FALSE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model));
+    EXPECT_EQ(model->get_ops().size(), ops_before);
+}
+
+// The time step of dBx cannot be found, so it cannot be masked.
+TEST_F(MaskLinearAttentionPaddingTest, Mamba2UpdateNotScaledByTimeStepLeavesModelUntouched) {
+    auto model = make_static(stateless(ov::test::npuw::build_mamba2_llm_test_model()), 8u);
+    scale_loop_input(model, 3u);
+
+    const auto ops_before = model->get_ops().size();
+    EXPECT_FALSE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model));
+    EXPECT_EQ(model->get_ops().size(), ops_before);
 }
 
 TEST_F(MaskLinearAttentionPaddingTest, GateConvertedBeforeExpIsRecognized) {
@@ -470,7 +621,6 @@ TEST_P(MaskLinearAttentionPaddingNumericsTest, PaddedChunkMatchesUnpaddedChunk) 
     }
     const uint32_t chunk = 8u;
     const auto [padding, relayout_conv, f16_gate] = GetParam();
-    ASSERT_LT(padding, chunk);
 
     auto base = stateless(ov::test::npuw::build_hybrid_llm_test_model());
     if (relayout_conv) {
@@ -479,45 +629,27 @@ TEST_P(MaskLinearAttentionPaddingNumericsTest, PaddedChunkMatchesUnpaddedChunk) 
     if (f16_gate) {
         convert_gate_before_exp(base);
     }
-    const auto past = make_lincache_past(make_static(base, chunk));
-
-    const auto reference_model = make_static(base, chunk - padding);
-    const auto reference = run(reference_model, chunk - padding, 0u, past);
-
-    auto padded_model = make_static(base, chunk);
-    const auto padded_without_pass = run(padded_model, chunk, padding, past);
-    ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(padded_model));
-    const auto padded = run(padded_model, chunk, padding, past);
-
-    ASSERT_FALSE(reference.empty());
-    float diff_with_pass = 0.f;
-    float diff_without_pass = 0.f;
-    for (const auto& [name, expected] : reference) {
-        ASSERT_TRUE(padded.count(name)) << name;
-        if (name == "logits") {
-            // Compare the last position only: the earlier ones belong to different chunk layouts.
-            const auto vocab = expected.get_shape().back();
-            const auto last = [&](const ov::Tensor& t) {
-                return ov::Tensor(t,
-                                  ov::Coordinate{0, t.get_shape()[1] - 1, 0},
-                                  ov::Coordinate{1, t.get_shape()[1], vocab});
-            };
-            diff_with_pass = std::max(diff_with_pass, max_abs_diff(last(expected), last(padded.at(name))));
-            diff_without_pass =
-                std::max(diff_without_pass, max_abs_diff(last(expected), last(padded_without_pass.at(name))));
-        } else {
-            EXPECT_LT(max_abs_diff(expected, padded.at(name)), 1e-4f) << name;
-            diff_without_pass = std::max(diff_without_pass, max_abs_diff(expected, padded_without_pass.at(name)));
-        }
-    }
-    EXPECT_LT(diff_with_pass, 1e-4f);
-    // The comparison is only meaningful if the unmasked model is actually wrong.
-    EXPECT_GT(diff_without_pass, 1e-3f);
+    expect_padded_chunk_matches_unpadded_chunk(base, chunk, padding);
 }
 
 INSTANTIATE_TEST_SUITE_P(PaddingLength,
                          MaskLinearAttentionPaddingNumericsTest,
                          ::testing::Combine(::testing::Values(1u, 3u, 7u), ::testing::Bool(), ::testing::Bool()));
+
+// Same check for the Mamba2 selective scan, whose decay and update are sliced along the axis 1.
+class MaskLinearAttentionPaddingMamba2NumericsTest : public MaskLinearAttentionPaddingTest,
+                                                     public ::testing::WithParamInterface<uint32_t> {};
+
+TEST_P(MaskLinearAttentionPaddingMamba2NumericsTest, PaddedChunkMatchesUnpaddedChunk) {
+    if (!cpu_available()) {
+        GTEST_SKIP() << "CPU plugin is required to execute the models";
+    }
+    expect_padded_chunk_matches_unpadded_chunk(stateless(ov::test::npuw::build_mamba2_llm_test_model()),
+                                               8u,
+                                               GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(PaddingLength, MaskLinearAttentionPaddingMamba2NumericsTest, ::testing::Values(1u, 3u, 7u));
 
 TEST_F(MaskLinearAttentionPaddingTest, FullChunkIsUnchanged) {
     if (!cpu_available()) {
