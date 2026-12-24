@@ -72,9 +72,7 @@ TEST_P(ConvertGatherMatmulToCompressedZP, ZeroPointType) {
             decompressed = std::make_shared<ov::op::v1::Reshape>(decompressed, target_shape, false);
         }
         auto indices = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{3, 2}, {0, 1, 2, 3, 0, 1});
-        // CONST_VALUES cannot compare the default dynamic-typed bias.
-        auto bias = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{OC}, {0.f});
-        auto gather_matmul = std::make_shared<ov::op::internal::GatherMatmul>(input, decompressed, indices, bias);
+        auto gather_matmul = std::make_shared<ov::op::internal::GatherMatmul>(input, decompressed, indices);
         model = std::make_shared<ov::Model>(ov::OutputVector{gather_matmul}, ov::ParameterVector{input});
     }
     {
@@ -82,7 +80,7 @@ TEST_P(ConvertGatherMatmulToCompressedZP, ZeroPointType) {
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{2, -1, IC});
         auto weights = ov::op::v0::Constant::create(p.weights_type, ov::Shape{E, OC, IC}, {1});
         auto indices = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{3, 2}, {0, 1, 2, 3, 0, 1});
-        auto bias = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{OC}, {0.f});
+        auto bias = std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0});
         auto scale = ov::op::v0::Constant::create(ov::element::f32, ref_scale_shape, {0.5f});
         auto zp = ov::op::v0::Constant::create(p.expect_converted_zp ? ov::element::u8 : p.weights_type,
                                                p.scalar_zp ? ov::Shape{1} : ref_scale_shape,

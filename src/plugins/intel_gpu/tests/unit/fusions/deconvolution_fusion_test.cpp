@@ -593,10 +593,6 @@ TEST_P(deconv_actv_eltw_actv, basic) {
     run_test();
 }
 
-TEST_P(deconv_actv_eltw_actv, basic_cached) {
-    run_test(true);
-}
-
 INSTANTIATE_TEST_SUITE_P(fusings_gpu, deconv_actv_eltw_actv, ::testing::ValuesIn(std::vector<deconv_test_params>{
     // Some fusings disabled under deconvolution -> convolution optimization
     deconv_test_params{ CASE_DECONV_FP32_1, 3, 2, 5 },
@@ -672,6 +668,43 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, deconv_actv_eltw_actv, ::testing::ValuesIn
     deconv_test_params{ CASE_DECONV_S8S8_3D_6, 2, 2, 5 },
     deconv_test_params{ CASE_DECONV_S8S8_3D_7, 2, 2, 5 },
     deconv_test_params{ CASE_DECONV_S8S8_3D_8, 2, 2, 5 },
+}));
+
+// Export/import of the compiled network does not depend on shape, stride or padding, so the cached variant
+// keeps one case per data type / input format / weights format / groups combination.
+class deconv_actv_eltw_actv_cached : public deconv_actv_eltw_actv {};
+TEST_P(deconv_actv_eltw_actv_cached, basic) {
+    run_test(true);
+}
+
+INSTANTIATE_TEST_SUITE_P(fusings_gpu, deconv_actv_eltw_actv_cached, ::testing::ValuesIn(std::vector<deconv_test_params>{
+    deconv_test_params{ CASE_DECONV_FP32_1, 3, 2, 5 },
+    deconv_test_params{ CASE_DECONV_FP32_2, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_FP32_4, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_FP16_1, 3, 2, 5 },
+    deconv_test_params{ CASE_DECONV_FP16_2, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_FP16_4, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_U8S8_1, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_U8S8_2, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_U8S8_8, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_S8S8_1, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_S8S8_2, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_S8S8_8, 2, 2, 5 },
+
+    deconv_test_params{ CASE_DECONV_FP32_3D_1, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_FP32_3D_2, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_FP32_3D_4, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_FP32_3D_9, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_FP16_3D_1, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_FP16_3D_2, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_FP16_3D_4, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_FP16_3D_9, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_U8S8_3D_1, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_U8S8_3D_2, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_U8S8_3D_4, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_S8S8_3D_1, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_S8S8_3D_2, 2, 2, 5 },
+    deconv_test_params{ CASE_DECONV_S8S8_3D_4, 2, 2, 5 },
 }));
 
 class deconv_scale_actv_quant_i8 : public DeconvolutionFusingTest {};
