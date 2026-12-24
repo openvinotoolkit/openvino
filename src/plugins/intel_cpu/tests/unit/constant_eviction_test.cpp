@@ -698,8 +698,9 @@ TEST(ConstantEvictionTest, GraphEvictsFusedLLMWeightsAtCompileTimeWithDynamicAct
     if (!ov::with_cpu_x86_avx512_core_amx()) {
         GTEST_SKIP() << "Fused LLM executors require AMX";
     }
-    if (parallel_get_max_threads() < 2) {
-        GTEST_SKIP() << "Fused LLM executors require at least two threads";
+    // QKVProjection rejects fewer than three threads.
+    if (parallel_get_max_threads() < 3) {
+        GTEST_SKIP() << "Fused LLM executors require at least three threads";
     }
 
     constexpr int hidden = 1536;
