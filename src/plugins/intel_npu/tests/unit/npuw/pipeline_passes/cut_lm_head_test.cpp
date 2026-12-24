@@ -13,12 +13,14 @@
 #include "llm_compiled_model.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/tanh.hpp"
 
 namespace {
 
@@ -172,6 +174,65 @@ TEST(CutLMHeadTest, NoLogitsIsUntouched) {
     ASSERT_EQ(model->get_results().size(), 1u);
     EXPECT_EQ(find_result_by_name(model, "not_logits"), result);
 }
+
+// --- Test 4 -------------------------------------------------------------------
+// Logits post-processing between the LM head MatMul and the logits Result. The whole
+// chain moves into the LM head sub-model, the original model ends at the MatMul input.
+//   Softcap:          MatMul -> Divide -> Tanh -> Multiply
+//   ScaledSoftcap:    MatMul -> Multiply -> Divide -> Tanh -> Multiply  (Muse-Glimmer)
+//   TwoScales:        MatMul -> Multiply -> Divide
+enum class LogitsTail { Softcap, ScaledSoftcap, TwoScales };
+
+class CutLMHeadLogitsTailTest : public testing::TestWithParam<LogitsTail> {};
+
+TEST_P(CutLMHeadLogitsTailTest, WholeTailMovesToLMHead) {
+    auto hidden = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, kSeq, kHidden});
+    hidden->output(0).set_names({"hidden"});
+    const auto scalar = [](float v) {
+        return ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {v});
+    };
+
+    std::shared_ptr<ov::Node> tail = std::make_shared<ov::op::v0::MatMul>(hidden, make_weights());
+    size_t tail_ops = 0;
+    if (GetParam() != LogitsTail::Softcap) {
+        tail = std::make_shared<ov::op::v1::Multiply>(tail, scalar(0.2f));  // output multiplier
+        ++tail_ops;
+    }
+    tail = std::make_shared<ov::op::v1::Divide>(tail, scalar(20.0f));  // 1 / softcap
+    ++tail_ops;
+    if (GetParam() != LogitsTail::TwoScales) {
+        tail = std::make_shared<ov::op::v0::Tanh>(tail);
+        tail = std::make_shared<ov::op::v1::Multiply>(tail, scalar(20.0f));
+        tail_ops += 2;
+    }
+    auto result = std::make_shared<ov::op::v0::Result>(tail);
+    result->output(0).set_names({LLMCompiledModel::layer_names::logits});
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{hidden}, "logits_tail");
+
+    std::shared_ptr<ov::Model> lm_head_model;
+    ASSERT_TRUE(ov::npuw::CutLMHead(lm_head_model).run_on_model(model));
+    ASSERT_NE(lm_head_model, nullptr);
+
+    const auto embeds = find_result_by_name(model, LLMCompiledModel::layer_names::output_embeds);
+    ASSERT_NE(embeds, nullptr);
+    EXPECT_EQ(embeds->input_value(0).get_node(), hidden.get());
+
+    // The LM head Result reads the last op of the tail, and no tail op is left out.
+    const auto head_result = lm_head_model->get_results().front();
+    EXPECT_EQ(head_result->input_value(0).get_node()->get_type_info(), tail->get_type_info());
+    size_t moved = 0;
+    for (const auto& op : lm_head_model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v1::Multiply>(op) || ov::is_type<ov::op::v1::Divide>(op) ||
+            ov::is_type<ov::op::v0::Tanh>(op)) {
+            ++moved;
+        }
+    }
+    EXPECT_EQ(moved, tail_ops);
+}
+
+INSTANTIATE_TEST_SUITE_P(CutLMHead,
+                         CutLMHeadLogitsTailTest,
+                         testing::Values(LogitsTail::Softcap, LogitsTail::ScaledSoftcap, LogitsTail::TwoScales));
 
 class CutLMHeadTiedWeightsTest : public testing::TestWithParam<bool> {};
 
