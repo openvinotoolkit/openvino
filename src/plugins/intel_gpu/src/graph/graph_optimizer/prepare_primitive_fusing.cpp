@@ -450,11 +450,12 @@ void prepare_primitive_fusing::fold_activations_scales(program& p) {
     };
 
     // Rules 2 and 3 replace a constant with a scaled copy. The copy has no weightless cache info, so a weightless blob would store it in
-    // full, and it would duplicate a constant imported from a weight sharing context or offloaded to disk: those constants stay.
+    // full, and it would duplicate a constant imported from a weight sharing context or offloaded to disk: those constants stay, and so
+    // does a constant that is a requested output.
     const auto& config = p.get_config();
     const bool may_replace_constants = !config.get_enable_weightless() && config.get_offload_ratio() == 0;
     auto can_replace_constant = [&](program_node& node) {
-        if (!may_replace_constants || !node.is_type<data>() || node.get_users().size() != 1) {
+        if (!may_replace_constants || !node.is_type<data>() || node.is_output() || node.get_users().size() != 1) {
             return false;
         }
         const auto& prim = node.as<data>().get_primitive();
@@ -462,11 +463,13 @@ void prepare_primitive_fusing::fold_activations_scales(program& p) {
     };
 
     // 1. x * c -> FCs, each followed by * (1 / c) only: the FCs take x, the multiplies after them go. c * (1 / c) is exactly 1 only for
-    //    a power of two c, and the oneDNN FCs accumulate in f32: they compute the same outputs from x.
+    //    a power of two c, and the oneDNN FCs accumulate in f32, which f16 inputs and weights cannot overflow: they compute the same
+    //    outputs from x.
     auto cancel_around_fcs = [&](program_node& scale_node, const scalar_scale& scale) {
         std::vector<std::pair<program_node*, scalar_scale>> post_scales;
         for (auto* fc : scale_node.get_users()) {
-            if (!is_onednn_fc_without_bias(p, *fc) || &fc->get_dependency(0) != &scale_node || fc->get_users().size() != 1) {
+            if (!is_onednn_fc_without_bias(p, *fc) || &fc->get_dependency(0) != &scale_node || fc->get_users().size() != 1 ||
+                fc->get_input_layout(0).data_type != data_types::f16 || fc->get_input_layout(1).data_type != data_types::f16) {
                 return false;
             }
             auto* post_node = fc->get_users().front();
@@ -518,7 +521,7 @@ void prepare_primitive_fusing::fold_activations_scales(program& p) {
             return false;
         }
         auto* fc = scale_node.get_users().front();
-        if (fc->is_type<reshape>() && fc->get_users().size() == 1) {
+        if (fc->is_type<reshape>() && !fc->is_output() && fc->get_users().size() == 1) {
             fc = fc->get_users().front();
         }
         if (!is_onednn_fc_without_bias(p, *fc) || fc->get_dependency(0).get_users().size() != 1) {
