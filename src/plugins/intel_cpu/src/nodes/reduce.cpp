@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "common/primitive_hashing_utils.hpp"
+#include "cpu_parallel.hpp"
 #include "cpu_types.h"
 #include "dnnl_extension_utils.h"
 #include "eltwise.h"
@@ -2542,7 +2543,52 @@ void Reduce::reduce_PLN(const uint8_t* in_ptr, uint8_t* out_ptr) {
                               0,
                               IB);
     } else {
-        for (size_t ib = 0; ib < IB; ib++) {
+        // Entering a parallel region per batch costs more than the reduction itself when batches are small, so split
+        // the batches between threads instead. Large batches are only split this way when that leaves at most 1/8 of
+        // the threads' time idle. ReduceDH_opt and ReduceCDW_opt share an intermediate buffer.
+        constexpr size_t small_batch_size = 16384;
+        const auto nthr = static_cast<size_t>(CpuParallel::get_num_worker_threads());
+        const bool small_batch = IC * ID * IH * IW <= small_batch_size;
+        const bool balanced = div_up(IB, nthr) * nthr * 8 <= IB * 9;
+        const bool parallel_batch =
+            !ReduceN && !ReduceDH_opt && !ReduceCDW_opt && IB >= nthr && (small_batch || balanced);
+        const auto inner_for = [&](size_t work, const auto& func) {
+            if (parallel_batch) {
+                for (size_t i = 0; i < work; i++) {
+                    func(i);
+                }
+            } else {
+                cpu_parallel->parallel_for(work, func);
+            }
+        };
+        const auto inner_for2d = [&](size_t D0, size_t D1, const auto& func) {
+            if (parallel_batch) {
+                for (size_t i = 0; i < D0; i++) {
+                    for (size_t j = 0; j < D1; j++) {
+                        func(i, j);
+                    }
+                }
+            } else {
+                cpu_parallel->parallel_for2d(D0, D1, func);
+            }
+        };
+        const auto inner_for3d = [&](size_t D0, size_t D1, size_t D2, const auto& func) {
+            if (parallel_batch) {
+                for (size_t i = 0; i < D0; i++) {
+                    for (size_t j = 0; j < D1; j++) {
+                        for (size_t k = 0; k < D2; k++) {
+                            func(i, j, k);
+                        }
+                    }
+                }
+            } else {
+                cpu_parallel->parallel_for3d(D0, D1, D2, func);
+            }
+        };
+        if (ReduceC && !ReduceD && !ReduceH && !ReduceW) {
+            reduce_stride = ID * IH * IW;
+        }
+        const auto reduce_batch = [&](size_t ib) {
             size_t ob = ReduceN ? 0 : ib;
             GET_PTR_N_PLN;
             if (!ReduceC && !ReduceD && ReduceW) {
@@ -2556,7 +2602,7 @@ void Reduce::reduce_PLN(const uint8_t* in_ptr, uint8_t* out_ptr) {
                     for (size_t i = 0; i < blk_size; i++) {
                         index_buf[i] = i * work_amount * src_data_size;
                     }
-                    cpu_parallel->parallel_for(IK, [&](size_t ik) {
+                    inner_for(IK, [&](size_t ik) {
                         size_t ok = ik;
                         reduce_kernel_process(in_ptr_n + ik * blk_size * inner_size * src_data_size,
                                               out_ptr_n + ok * blk_size * output_inner_size * dst_data_size,
@@ -2567,7 +2613,7 @@ void Reduce::reduce_PLN(const uint8_t* in_ptr, uint8_t* out_ptr) {
                     });
                     size_t tail_start = IK * blk_size;
                     size_t IT = outer_size - tail_start;
-                    cpu_parallel->parallel_for(IT, [&](size_t it) {
+                    inner_for(IT, [&](size_t it) {
                         size_t ot = it;
                         reduce_kernel_process(in_ptr_n + (tail_start + it) * inner_size * src_data_size,
                                               out_ptr_n + (tail_start + ot) * output_inner_size * dst_data_size,
@@ -2576,14 +2622,14 @@ void Reduce::reduce_PLN(const uint8_t* in_ptr, uint8_t* out_ptr) {
                     });
                 } else {
                     if (ReduceH) {
-                        cpu_parallel->parallel_for2d(IC, ID, [&](size_t ic, size_t id) {
+                        inner_for2d(IC, ID, [&](size_t ic, size_t id) {
                             size_t oc = ic;
                             size_t od = id;
                             GET_PTR_NCD_BASE_PTR_N_PLN;
                             reduce_kernel_process(in_ptr_ncd, out_ptr_ncd, work_amount, 1);
                         });
                     } else {
-                        cpu_parallel->parallel_for3d(IC, ID, IH, [&](size_t ic, size_t id, size_t ih) {
+                        inner_for3d(IC, ID, IH, [&](size_t ic, size_t id, size_t ih) {
                             size_t oc = ic;
                             size_t od = id;
                             GET_PTR_NCD_BASE_PTR_N_PLN;
@@ -2642,7 +2688,7 @@ void Reduce::reduce_PLN(const uint8_t* in_ptr, uint8_t* out_ptr) {
                         for (size_t id = 0; id < ID; id++) {
                             size_t od = ReduceD ? 0 : id;
                             GET_PTR_NCD_PLN;
-                            cpu_parallel->parallel_for(IH, [&](size_t ih) {
+                            inner_for(IH, [&](size_t ih) {
                                 size_t oh = ih;
                                 GET_PTR_NCDH_PLN;
                                 reduce_kernel_process(in_ptr_ncdh, out_ptr_ncdh, IW, 1);
@@ -2665,11 +2711,11 @@ void Reduce::reduce_PLN(const uint8_t* in_ptr, uint8_t* out_ptr) {
                     }
                 }
             } else if (!ReduceC && !ReduceD && ReduceH && !ReduceW) {
-                cpu_parallel->parallel_for2d(IC, ID, [&](size_t ic, size_t id) {
+                inner_for2d(IC, ID, [&](size_t ic, size_t id) {
                     size_t oc = ic;
                     size_t od = id;
                     GET_PTR_NCD_BASE_PTR_N_PLN;
-                    cpu_parallel->parallel_for(IW / blk_size, [&](size_t ibw) {
+                    inner_for(IW / blk_size, [&](size_t ibw) {
                         size_t obw = ibw;
                         reduce_kernel_process(in_ptr_ncd + ibw * blk_size * src_data_size,
                                               out_ptr_ncd + obw * blk_size * dst_data_size,
@@ -2726,10 +2772,10 @@ void Reduce::reduce_PLN(const uint8_t* in_ptr, uint8_t* out_ptr) {
                                               ID * IH);
                     });
                 } else {
-                    cpu_parallel->parallel_for(IC, [&](size_t ic) {
+                    inner_for(IC, [&](size_t ic) {
                         size_t oc = ic;
                         GET_PTR_NC_PLN;
-                        cpu_parallel->parallel_for(IWB, [&](size_t iwb) {
+                        inner_for(IWB, [&](size_t iwb) {
                             size_t owb = iwb;
                             reduce_kernel_process(in_ptr_nc + iwb * blk_size * src_data_size,
                                                   out_ptr_nc + owb * blk_size * dst_data_size,
@@ -2738,7 +2784,7 @@ void Reduce::reduce_PLN(const uint8_t* in_ptr, uint8_t* out_ptr) {
                                                   ID * IH);
                         });
                         size_t tail_start = IWB * blk_size;
-                        cpu_parallel->parallel_for(IW - tail_start, [&](size_t i_tail) {
+                        inner_for(IW - tail_start, [&](size_t i_tail) {
                             reduce_kernel_process(in_ptr_nc + (tail_start + i_tail) * src_data_size,
                                                   out_ptr_nc + (tail_start + i_tail) * dst_data_size,
                                                   1,
@@ -2748,7 +2794,7 @@ void Reduce::reduce_PLN(const uint8_t* in_ptr, uint8_t* out_ptr) {
                     });
                 }
             } else if (ReduceC && ReduceD && ReduceH && !ReduceW) {
-                cpu_parallel->parallel_for(IW / blk_size, [&](size_t ibw) {
+                inner_for(IW / blk_size, [&](size_t ibw) {
                     size_t obw = ibw;
                     reduce_kernel_process(in_ptr_n + ibw * blk_size * src_data_size,
                                           out_ptr_n + obw * blk_size * dst_data_size,
@@ -2765,8 +2811,7 @@ void Reduce::reduce_PLN(const uint8_t* in_ptr, uint8_t* out_ptr) {
                                       IC * ID * IH);
             } else if (ReduceC && !ReduceD && !ReduceH && !ReduceW) {
                 size_t IS = ID * IH * IW;
-                reduce_stride = IS;
-                cpu_parallel->parallel_for(IS / blk_size, [&](size_t ibs) {
+                inner_for(IS / blk_size, [&](size_t ibs) {
                     size_t obs = ibs;
                     reduce_kernel_process(in_ptr_n + ibs * blk_size * src_data_size,
                                           out_ptr_n + obs * blk_size * dst_data_size,
@@ -2806,6 +2851,13 @@ void Reduce::reduce_PLN(const uint8_t* in_ptr, uint8_t* out_ptr) {
                         }
                     }
                 }
+            }
+        };
+        if (parallel_batch) {
+            cpu_parallel->parallel_for(IB, reduce_batch);
+        } else {
+            for (size_t ib = 0; ib < IB; ib++) {
+                reduce_batch(ib);
             }
         }
     }
