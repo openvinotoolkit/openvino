@@ -2462,7 +2462,7 @@ public:
                             stream.flush();
                         }
                     }
-                });
+                }, &cur_net);
             if (!lease) {
                 if (auto* perf = moe_otd::get_perf_counters()) {
                     perf->batched_fallbacks.fetch_add(1, std::memory_order_relaxed);

@@ -34,6 +34,8 @@ struct MLIRGpuRuntime;
 
 namespace cldnn {
 
+class SplitWeightLoader;
+
 /// @brief Represents network output returned by @ref network::get_output().
 struct network_output {
     /// @brief Returns @ref event associated with the output.
@@ -197,6 +199,7 @@ public:
     uint32_t get_id() const { return net_id; }
     stream& get_stream() const { return *_stream; }
     stream::ptr get_stream_ptr() const { return _stream; }
+    SplitWeightLoader* get_moe_split_weight_loader();
 #ifdef ENABLE_MLIR_FOR_GPU
     ov::intel_gpu::mlir::MLIRGpuRuntime* gc_runtime() const {
         return _gc_runtime.get();
@@ -272,6 +275,8 @@ private:
     std::unique_ptr<memory_pool> _memory_pool;
     bool _internal;
     bool _is_primary_stream;
+    std::shared_ptr<SplitWeightLoader> _moe_split_weight_loader;
+    bool _moe_split_weight_loader_initialized = false;
     bool _is_dynamic = false;
     bool _enable_profiling = false;
     bool _reset_arguments;

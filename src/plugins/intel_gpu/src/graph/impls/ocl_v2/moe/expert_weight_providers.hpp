@@ -82,7 +82,8 @@ public:
                                                      const RoutedWeightViews& inputs,
                                                      const RoutedWeightViews& slot_buffers,
                                                      cldnn::stream& stream,
-                                                     const BeforeLoad& before_load);
+                                                     const BeforeLoad& before_load,
+                                                     cldnn::network* network = nullptr);
     size_t acquire_one(uint32_t expert, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream) override;
 
     LRUCache& cache() {

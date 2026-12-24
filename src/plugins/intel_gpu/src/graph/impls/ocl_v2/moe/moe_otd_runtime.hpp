@@ -17,6 +17,10 @@
 #include "lru_cache.hpp"
 #include "openvino/util/parallel_io.hpp"
 
+namespace cldnn {
+struct network;
+}
+
 namespace ov::intel_gpu::ocl::moe_otd {
 
 // Lightweight perf counters for OTD profiling.
@@ -110,5 +114,11 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
                                ParallelWeightReader& weight_reader,
                                const std::vector<SlicedTensor>& tensors,
                                const std::vector<std::pair<size_t, size_t>>& misses);
+
+void fill_split_weights(cldnn::network* network,
+                        cldnn::stream& exec_stream,
+                        ParallelWeightReader& weight_reader,
+                        const std::vector<SlicedTensor>& tensors,
+                        const std::vector<std::pair<size_t, size_t>>& misses);
 
 }  // namespace ov::intel_gpu::ocl::moe_otd

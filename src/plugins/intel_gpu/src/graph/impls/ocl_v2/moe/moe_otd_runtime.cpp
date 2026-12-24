@@ -8,15 +8,112 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <exception>
+#include <future>
 #include <mutex>
 #include <string_view>
+#include <thread>
 
+#include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "openvino/core/parallel.hpp"
+#include "runtime/ocl/ocl_engine.hpp"
+
+namespace cldnn {
+
+class SplitWeightLoader {
+public:
+    explicit SplitWeightLoader(cldnn::stream::ptr stream) : _stream(std::move(stream)), _worker([this] { run(); }) {}
+
+    ~SplitWeightLoader() {
+        {
+            std::lock_guard<std::mutex> guard(_mutex);
+            _stop = true;
+        }
+        _wake.notify_one();
+        _worker.join();
+    }
+
+    std::future<void> submit(ov::intel_gpu::ocl::moe_otd::ParallelWeightReader& reader,
+                             const std::vector<ov::intel_gpu::ocl::moe_otd::SlicedTensor>& tensors,
+                             const std::vector<std::pair<size_t, size_t>>& misses) {
+        std::packaged_task<void()> task([&] {
+            fill_weights_memory_batch(*_stream, reader, tensors, misses);
+            _stream->finish();
+        });
+        auto done = task.get_future();
+        {
+            std::lock_guard<std::mutex> guard(_mutex);
+            OPENVINO_ASSERT(!_task.valid(), "A split MoE upload is already pending");
+            _task = std::move(task);
+        }
+        _wake.notify_one();
+        return done;
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::packaged_task<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(_mutex);
+                _wake.wait(lock, [&] { return _stop || _task.valid(); });
+                if (!_task.valid()) {
+                    return;
+                }
+                task = std::move(_task);
+            }
+            task();
+        }
+    }
+
+    cldnn::stream::ptr _stream;
+    std::mutex _mutex;
+    std::condition_variable _wake;
+    std::packaged_task<void()> _task;
+    bool _stop = false;
+    std::thread _worker;
+};
+
+}  // namespace cldnn
 
 namespace ov::intel_gpu::ocl::moe_otd {
+
+static cldnn::stream::ptr create_split_copy_stream(cldnn::network& network) {
+#if CL_TARGET_OPENCL_VERSION >= 200
+    auto* engine = dynamic_cast<cldnn::ocl::ocl_engine*>(&network.get_engine());
+    if (!engine || !engine->get_device_info().supports_queue_families) {
+        return {};
+    }
+    const auto& device = engine->get_cl_device();
+    const auto& context = engine->get_cl_context();
+    const auto families = device.getInfo<CL_DEVICE_QUEUE_FAMILY_PROPERTIES_INTEL>();
+    constexpr auto required = CL_QUEUE_CAPABILITY_TRANSFER_BUFFER_INTEL | CL_QUEUE_CAPABILITY_CREATE_SINGLE_QUEUE_EVENTS_INTEL;
+    for (size_t family = 0; family < families.size(); ++family) {
+        const auto capabilities = families[family].capabilities;
+        if (families[family].count == 0 || (capabilities & required) != required || (capabilities & CL_QUEUE_CAPABILITY_KERNEL_INTEL) != 0) {
+            continue;
+        }
+        const cl_queue_properties properties[] = {CL_QUEUE_FAMILY_INTEL, static_cast<cl_queue_properties>(family), CL_QUEUE_INDEX_INTEL, 0, 0};
+        cl_int status = CL_SUCCESS;
+        cl::CommandQueue queue(clCreateCommandQueueWithProperties(context.get(), device.get(), properties, &status));
+        if (status == CL_SUCCESS) {
+            auto stream = engine->create_stream(network.get_config(), queue.get());
+            constexpr size_t probe_bytes = 64;
+            const cldnn::layout layout{ov::Shape{1, 1, 1, probe_bytes}, cldnn::data_types::u8, cldnn::format::bfyx};
+            auto host = engine->allocate_memory(layout, cldnn::allocation_type::usm_host, false);
+            auto device_memory = engine->allocate_memory(layout, cldnn::allocation_type::usm_device, false);
+            device_memory->copy_from(*stream, *host, 0, 0, probe_bytes, false)->wait();
+            return stream;
+        }
+    }
+#else
+    (void)network;
+#endif
+    return {};
+}
 
 void OtdPerfCounters::dump() const {
     const auto hits = gpu_hits.load(std::memory_order_relaxed);
@@ -278,4 +375,50 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
     }
 }
 
+void fill_split_weights(cldnn::network* network,
+                        cldnn::stream& exec_stream,
+                        ParallelWeightReader& weight_reader,
+                        const std::vector<SlicedTensor>& tensors,
+                        const std::vector<std::pair<size_t, size_t>>& misses) {
+    if (network && std::any_of(tensors.begin(), tensors.end(), [](const SlicedTensor& tensor) { return !tensor.source; }) &&
+        std::all_of(tensors.begin(), tensors.end(), [](const SlicedTensor& tensor) { return tensor.source || can_stage(tensor); })) {
+        if (auto* loader = network->get_moe_split_weight_loader()) {
+            std::vector<SlicedTensor> file_tensors;
+            std::vector<SlicedTensor> resident_tensors;
+            for (const auto& tensor : tensors) {
+                (tensor.source ? resident_tensors : file_tensors).push_back(tensor);
+            }
+            auto upload = loader->submit(weight_reader, file_tensors, misses);
+            try {
+                fill_weights_memory_batch(exec_stream, weight_reader, resident_tensors, misses);
+            } catch (...) {
+                upload.wait();
+                throw;
+            }
+            upload.get();
+            return;
+        }
+    }
+    fill_weights_memory_batch(exec_stream, weight_reader, tensors, misses);
+}
+
 }  // namespace ov::intel_gpu::ocl::moe_otd
+
+cldnn::SplitWeightLoader* cldnn::network::get_moe_split_weight_loader() {
+    using namespace ov::intel_gpu::ocl::moe_otd;
+    if (!_moe_split_weight_loader_initialized) {
+        cldnn::stream::ptr stream;
+        try {
+            stream = create_split_copy_stream(*this);
+        } catch (const ov::Exception& error) {
+            GPU_DEBUG_INFO << "Split MoE transfer queue unavailable: " << error.what() << '\n';
+        } catch (const cl::Error& error) {
+            GPU_DEBUG_INFO << "Split MoE transfer queue unavailable: " << error.what() << '\n';
+        }
+        if (stream) {
+            _moe_split_weight_loader = std::make_shared<SplitWeightLoader>(std::move(stream));
+        }
+        _moe_split_weight_loader_initialized = true;
+    }
+    return _moe_split_weight_loader.get();
+}

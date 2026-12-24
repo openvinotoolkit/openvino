@@ -157,7 +157,8 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_split(co
                                                                               const RoutedWeightViews& inputs,
                                                                               const RoutedWeightViews& slot_buffers,
                                                                               cldnn::stream& stream,
-                                                                              const BeforeLoad& before_load) {
+                                                                              const BeforeLoad& before_load,
+                                                                              cldnn::network* network) {
     reset_cache_if_slots_changed(slot_buffers);
     std::unordered_map<uint32_t, std::pair<size_t, bool>> assigned;
     for (const auto expert : experts) {
@@ -196,7 +197,7 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_split(co
     }
     before_load(slots, ready);
     if (!misses.empty()) {
-        moe_otd::fill_weights_memory_batch(stream, _weight_reader, get_sliced_tensors(inputs, slot_buffers), misses);
+        moe_otd::fill_split_weights(network, stream, _weight_reader, get_sliced_tensors(inputs, slot_buffers), misses);
         for (const auto& miss : misses) {
             _cache->set_filled(miss.second);
         }

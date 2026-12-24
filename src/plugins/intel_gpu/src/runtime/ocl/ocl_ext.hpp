@@ -97,6 +97,12 @@ typedef struct _cl_queue_family_properties_intel {
 
 #endif  // cl_intel_command_queue_families
 
+#ifndef CL_QUEUE_CAPABILITY_CREATE_SINGLE_QUEUE_EVENTS_INTEL
+#    define CL_QUEUE_CAPABILITY_CREATE_SINGLE_QUEUE_EVENTS_INTEL (1 << 0)
+#    define CL_QUEUE_CAPABILITY_TRANSFER_BUFFER_INTEL (1 << 8)
+#    define CL_QUEUE_CAPABILITY_KERNEL_INTEL (1 << 26)
+#endif
+
 /*******************************************
  * cl_intel_unified_shared_memory extension *
  ********************************************/
