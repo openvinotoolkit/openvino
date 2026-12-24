@@ -95,6 +95,35 @@ public:
     int32_t _sizes[_max_dimensionality];
     int32_t _dimSize;
 };
+
+/// @brief Position of the first occurrence of @p c in @p order, or std::string::npos.
+/// Order strings are tiny, so a plain loop is cheaper than a libc memchr call.
+inline size_t find_channel(const std::string& order, char c) {
+    const char* data = order.data();
+    const size_t size = order.size();
+    for (size_t i = 0; i < size; ++i) {
+        if (data[i] == c) {
+            return i;
+        }
+    }
+    return std::string::npos;
+}
+
+/// @brief Returns true if @p prefix is a prefix of @p str.
+inline bool is_order_prefix(const std::string& prefix, const std::string& str) {
+    const size_t n = prefix.size();
+    if (n > str.size()) {
+        return false;
+    }
+    const char* a = prefix.data();
+    const char* b = str.data();
+    for (size_t i = 0; i < n; ++i) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
 }  // namespace details
 
 template <typename... InitTys>
@@ -278,7 +307,7 @@ public:
             }
 
             // Fast path: channel is at the same position in both orders (the common case)
-            auto in_idx = (out_idx < in_order.size() && in_order[out_idx] == channel) ? out_idx : in_order.find(channel);
+            auto in_idx = (out_idx < in_order.size() && in_order[out_idx] == channel) ? out_idx : details::find_channel(in_order, channel);
             if (in_idx == std::string::npos) {
                 throw std::runtime_error("Internal order of a format contains channel which does not appear in external order.");
             }
@@ -444,7 +473,7 @@ private:
         sizes.reserve(n + extra);
 
         // Fast path: same channel order, so it is a plain copy (no per-element find)
-        if (n <= internal_order.size() && internal_order.compare(0, n, output_order) == 0) {
+        if (details::is_order_prefix(output_order, internal_order)) {
             sizes.assign(_sizes, _sizes + n);
             return sizes;
         }
@@ -454,7 +483,7 @@ private:
         value_type* out = sizes.data();
         for (size_t i = 0; i < n; ++i) {
             const char c = output_order[i];
-            const auto pos = internal_order.find(c);
+            const auto pos = details::find_channel(internal_order, c);
             if (pos == std::string::npos) {
                 throw std::domain_error(std::string("Unknown coord type: ") + c);
             }
@@ -473,13 +502,13 @@ private:
         if (n > out_capacity) {
             throw std::length_error("tensor::fill_sizes: output buffer is too small");
         }
-        if (n <= internal_order.size() && internal_order.compare(0, n, output_order) == 0) {
+        if (details::is_order_prefix(output_order, internal_order)) {
             std::copy(_sizes, _sizes + n, out);
             return n;
         }
         for (size_t i = 0; i < n; ++i) {
             const char c = output_order[i];
-            const auto pos = internal_order.find(c);
+            const auto pos = details::find_channel(internal_order, c);
             if (pos == std::string::npos) {
                 throw std::domain_error(std::string("Unknown coord type: ") + c);
             }
