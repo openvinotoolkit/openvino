@@ -541,8 +541,27 @@ TEST(VirtualMachineBufferManagerLeafTest, RecycleDeallocatesOwnedBuffersWithLeaf
     for (int round = 0; round < 5; ++round) {
         manager.create(/*size=*/64);
         manager.create(/*size=*/64);
+        ASSERT_EQ(counters.live, 2);
         manager.recycle();
         EXPECT_EQ(counters.live, 0);
+        EXPECT_EQ(manager.getCurrentMemorySize(), 0u);
+    }
+
+    std::array<uint8_t, 4> external = {1, 2, 3, 4};
+    const auto expected = external;
+    for (const size_t size : {128u, 512u, 32u, 256u, 64u}) {
+        SCOPED_TRACE(size);
+        manager.create(64);
+        manager.create(size);
+        ASSERT_EQ(counters.live, 2);
+        ASSERT_EQ(manager.getCurrentMemorySize(), 64u + size);
+        const auto borrowed = manager.createFromMemory(external.data(), external.size(), Permission::Read);
+        ASSERT_EQ(counters.live, 2);
+        manager.recycle();
+        EXPECT_FALSE(manager.exists(borrowed));
+        EXPECT_EQ(external, expected);
+        EXPECT_EQ(counters.live, 0);
+        EXPECT_EQ(manager.getCurrentMemorySize(), 0u);
     }
 }
 
