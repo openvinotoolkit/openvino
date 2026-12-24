@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "error pulling image configuration download failed after attempts denied blocked by proxy urlfilter policy|Infrastructure",
+  "signature_hash": "77fe2ddb88ce5801",
+  "title": "iGPU tests fail: Docker pull of ACR test image blocked by proxy URL filter",
+  "category": "Infrastructure",
+  "count": 1,
+  "first_seen": "2026-12-24T06:03:13Z",
+  "last_seen": "2026-12-24T06:03:13Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51507628072"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40961"
+  ],
+  "recent_timestamps": [
+    "2026-12-24T06:03:13Z"
+  ],
+  "rerun_search_string": "error pulling image configuration download failed after attempts"
+}

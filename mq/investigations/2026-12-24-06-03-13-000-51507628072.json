@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-24-06-03-13-000-51507628072",
+  "timestamp": "2026-12-24T06:03:13Z",
+  "run_id": "51507628072",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51507628072",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40961",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40961",
+  "author": "davidsnam-intel",
+  "category": "Infrastructure",
+  "title": "iGPU tests fail: Docker pull of ACR test image blocked by proxy URL filter",
+  "signature": "error pulling image configuration download failed after attempts denied blocked by proxy urlfilter policy|Infrastructure",
+  "signature_hash": "77fe2ddb88ce5801",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (func) / GPU",
+      "conclusion": "failure",
+      "symptom": "Initialize containers fails: docker pull of the ACR test image is blocked by the proxy URL filter (attempts 1 and 2); Upload Test Results then fails"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails because iGPU Tests failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-24T05:13:40.9585324Z error pulling image configuration: download failed after attempts=1: denied: <html block page> Blocked by <proxy> with PolicyID: 204 ... categorized as: Local URLfilter Block (attempting: https://wus2-1-acr-az-dp.azurecr.io/... r=ov_test/ubuntu_22_04_x64_igpu)",
+    "2026-12-24T05:14:06.5686112Z ##[error]Docker pull failed with exit code 1",
+    "2026-12-24T05:14:06.5784968Z ##[error]Value cannot be null. (Parameter 'ContainerId')"
+  ],
+  "root_cause": "The self-hosted iGPU runner (intel-gpu group) cannot fetch the config blob of openvinogithubactions.azurecr.io/ov_test/ubuntu_22_04_x64_igpu:pr-41388. The Intel proxy URL filter (PolicyID 204, Local URLfilter Block) rejects the request after the manifest pull succeeds, so the job container never starts. Docker pull retried and failed on both attempts 1 and 2, so this is an environment/network policy block, not a code failure. PR #40961 only touches GPU kernel_selector sources and a gemm unit test, which are not reached before container initialization. A plain rerun cannot clear it until the proxy policy or runner proxy configuration is fixed.",
+  "reproduction_steps": "N/A (environment-specific proxy block). Can be reproduced from a host behind the same proxy with: docker pull openvinogithubactions.azurecr.io/ov_test/ubuntu_22_04_x64_igpu:pr-41388",
+  "recommended_actions": [
+    "Infra owners (intel-gpu runner group): check the proxy URL-filter policy (PolicyID 204) for the ACR endpoint used by runners ov-dmz-12 (attempt 1) and ov-dmz-66 (attempt 2), and add an allowlist entry or fix the URL category",
+    "Verify that the image tag pr-41388 exists in ACR and is pullable from a host that is not behind the URL filter",
+    "After the proxy fix, re-queue PR #40961 in the merge queue manually; run 51507628072 is already on attempt 2, which remediate_transient_failure refuses",
+    "No code change is needed for PR #40961 for this failure"
+  ],
+  "prevention_strategies": "Add a runner pre-flight step that pulls the job image and fails with a clear infra message when the proxy blocks it, so these failures are not reported as test failures. Alert the intel-gpu runner owners when URL-filter blocks appear on ACR endpoints.",
+  "historical_context": "Related but different patterns: 2831f4ffa148d7b6 (ACR OAuth token refused, External Service), a7119d91b50469f5 (ACR unreachable, External Service), 966a1b79fea18174 (BuildKit image missing from ACR, Infrastructure). No prior record names a proxy URL-filter block on the iGPU image pull."
+}
