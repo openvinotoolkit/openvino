@@ -386,24 +386,125 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_SingleCompileParallelCreateReque
         std::vector<std::shared_ptr<ov::InferRequest>> requests(kThreadCount);
         std::vector<std::shared_ptr<ov::InferRequest>> referenceRequests(kThreadCount);
         std::vector<ov::Tensor> inputs(kThreadCount);
-        runConcurrentlyAsync(
-            kThreadCount,
-            [model, &compiledModel, &referenceCompiledModel, &small, &large, &requests, &referenceRequests, &inputs](
-                size_t threadIdx) {
-                const auto& shape = threadIdx % 2 == 0 ? small : large;
-                requests[threadIdx] = std::make_shared<ov::InferRequest>(compiledModel.create_infer_request());
-                referenceRequests[threadIdx] =
-                    std::make_shared<ov::InferRequest>(referenceCompiledModel.create_infer_request());
-                inputs[threadIdx] = makeInputTensor(model, shape, static_cast<int>(1 + threadIdx));
-                requests[threadIdx]->set_input_tensor(0, inputs[threadIdx]);
-                referenceRequests[threadIdx]->set_input_tensor(0, inputs[threadIdx]);
-            },
-            [&requests](size_t threadIdx) {
-                requests[threadIdx]->start_async();
-            },
-            [&requests, &referenceRequests](size_t threadIdx) {
-                waitAndCompare(*requests[threadIdx], *referenceRequests[threadIdx]);
-            });
+        for (size_t round = 0; round < 2; ++round) {
+            runConcurrentlyAsync(
+                kThreadCount,
+                [&](size_t threadIdx) {
+                    const auto& shape = threadIdx % 2 == round ? small : large;
+                    if (round == 0) {
+                        requests[threadIdx] = std::make_shared<ov::InferRequest>(compiledModel.create_infer_request());
+                        referenceRequests[threadIdx] =
+                            std::make_shared<ov::InferRequest>(referenceCompiledModel.create_infer_request());
+                    }
+                    inputs[threadIdx] = makeInputTensor(model, shape, static_cast<int>(1 + threadIdx + round * kThreadCount));
+                    requests[threadIdx]->set_input_tensor(0, inputs[threadIdx]);
+                    referenceRequests[threadIdx]->set_input_tensor(0, inputs[threadIdx]);
+                },
+                [&requests](size_t threadIdx) { requests[threadIdx]->start_async(); },
+                [&requests, &referenceRequests](size_t threadIdx) {
+                    waitAndCompare(*requests[threadIdx], *referenceRequests[threadIdx]);
+                });
+        }
+    }
+}
+
+TEST_P(InferWithHostCompileMultithreadTests, MT_PredictionFailureIsolatedFromSiblingRequests) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    auto model = createModelByName(selectedModelName);
+    const auto large = makeInputShape(model, 1, true);
+    const auto small = makeInputShape(model, 1, false);
+    ov::CompiledModel reference;
+    try {
+        reference = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
+    } catch (const ov::Exception& error) {
+        GTEST_SKIP() << error.what();
+    }
+    for (bool shared : {true, false}) {
+        SCOPED_TRACE(shared);
+        auto compiled = core.compile_model(model, target_device, makeConfig(shared));
+        auto first = compiled.create_infer_request();
+        auto second = compiled.create_infer_request();
+        auto third = compiled.create_infer_request();
+        auto expected = reference.create_infer_request();
+        ov::Tensor undersized(model->output().get_element_type(), makeOutputShape(selectedModelName, small));
+        for (int round = 0; round < 2; ++round) {
+            auto input = makeInputTensor(model, large, 1 + round);
+            auto left = makeInputTensor(model, small, 3 + round);
+            auto right = makeInputTensor(model, large, 5 + round);
+            first.set_input_tensor(input);
+            if (round == 0) {
+                first.set_output_tensor(undersized);
+            }
+            second.set_input_tensor(left);
+            third.set_input_tensor(right);
+            second.start_async();
+            third.start_async();
+            first.start_async();
+            if (round == 0) {
+                try {
+                    first.wait();
+                    ADD_FAILURE() << "Undersized output accepted";
+                } catch (const ov::Exception& error) {
+                    EXPECT_NE(std::string(error.what()).find("User output tensor shape is smaller than predicted shape"),
+                              std::string::npos) << error.what();
+                }
+                first = compiled.create_infer_request();
+            } else {
+                expected.set_input_tensor(input);
+                waitAndCompare(first, expected);
+            }
+            expected.set_input_tensor(left);
+            waitAndCompare(second, expected);
+            expected.set_input_tensor(right);
+            waitAndCompare(third, expected);
+        }
+    }
+}
+
+TEST_P(InferWithHostCompileMultithreadTests, MT_RequestChurnDuringIndependentInference) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    auto model = createModelByName(selectedModelName);
+    ov::CompiledModel reference;
+    try {
+        reference = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
+    } catch (const ov::Exception& error) {
+        GTEST_SKIP() << error.what();
+    }
+    auto expected = reference.create_infer_request();
+    bool observedBoth = true;
+    for (bool shared : {true, false}) {
+        auto compiled = core.compile_model(model, target_device, makeConfig(shared));
+        auto persistent = compiled.create_infer_request();
+        auto large = makeInputTensor(model, makeInputShape(model, 1, true), 17);
+        persistent.set_input_tensor(large);
+        int overlaps = 0;
+        for (int round = 0; round < 4; ++round) {
+            auto small = makeInputTensor(model, makeInputShape(model, 1, false), round + 1);
+            ov::Tensor result;
+            {
+                auto transient = compiled.create_infer_request();
+                transient.set_input_tensor(small);
+                transient.start_async();
+                persistent.start_async();
+                auto next = compiled.create_infer_request();
+                next.set_input_tensor(small);
+                transient.wait();
+                result = transient.get_output_tensor();
+            }
+            if (!persistent.wait_for(std::chrono::milliseconds{0})) {
+                ++overlaps;
+            }
+            expected.set_input_tensor(large);
+            waitAndCompare(persistent, expected);
+            expected.set_input_tensor(small);
+            expected.infer();
+            ov::test::utils::compare(expected.get_output_tensor(), result, result.get_element_type(), 0.02, 0.02);
+        }
+        RecordProperty(shared ? "shared_in_flight" : "private_in_flight", overlaps);
+        observedBoth = observedBoth && overlaps > 0;
+    }
+    if (!observedBoth && !HasFailure()) {
+        GTEST_SKIP() << "Did not observe an outstanding request after destruction in both queue modes";
     }
 }
 

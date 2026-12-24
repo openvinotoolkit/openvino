@@ -16,6 +16,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -268,6 +269,32 @@ TEST_F(VirtualMachineApiTest, CallWithResultsReturnsFunctionCallFailedForSignatu
     npu_vm_value result = intel_npu::vm::makeI64(0);
     EXPECT_EQ(npu_vm_call_with_results(engine, ADD_FUNC_NAME, static_cast<uint32_t>(args.size()), args.data(), 1, &result),
               NPU_VM_ERROR_FUNCTION_CALL_FAILED);
+}
+
+TEST_F(VirtualMachineApiTest, SharedModuleSurvivesIndependentEngineResetAndDestruction) {
+    const auto bytecode = makeValidBytecode();
+    ASSERT_EQ(npu_vm_parse_module(bytecode.data(), static_cast<uint32_t>(bytecode.size()), &module), NPU_VM_SUCCESS);
+    ASSERT_EQ(npu_vm_new_engine(&engine), NPU_VM_SUCCESS);
+    npu_vm_engine* second = nullptr;
+    ASSERT_EQ(npu_vm_new_engine(&second), NPU_VM_SUCCESS);
+    std::unique_ptr<npu_vm_engine, decltype(&npu_vm_destroy_engine)> sibling(second, npu_vm_destroy_engine);
+    ASSERT_NE(engine, second);
+    for (auto* current : {engine, second}) {
+        ASSERT_EQ(npu_vm_load_module(current, nullptr, module), NPU_VM_SUCCESS);
+    }
+    auto check = [](npu_vm_engine* current, int64_t value) {
+        const std::array<npu_vm_value, 2> args{makeI64(value), makeI64(7)};
+        auto result = makeI64(0);
+        ASSERT_EQ(npu_vm_call_with_results(current, ADD_FUNC_NAME, 2, args.data(), 1, &result), NPU_VM_SUCCESS);
+        EXPECT_EQ(result.i64, value + 7);
+    };
+    check(engine, 3);
+    check(second, 41);
+    ASSERT_EQ(npu_vm_reset_state(second, true), NPU_VM_SUCCESS);
+    check(engine, 5);
+    check(second, 13);
+    sibling.reset();
+    check(engine, 17);
 }
 
 TEST_F(VirtualMachineApiTest, CallWithResultsExecutesFunctionAndWritesResults) {

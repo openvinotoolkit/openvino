@@ -1,13 +1,13 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <future>
 
 #include "recording.hpp"
 
 namespace intel_npu::vm {
 namespace {
-class VMRecordingTest : public testing::Test {
-protected:
+struct RecordingState {
     std::array<MemRef, 4> refs{MemRef(0), MemRef(0), MemRef(0), MemRef(0)};
     std::array<npu_vm_runtime_mem_ref_handle_t, 4> handles{};
     std::array<int, 4> data{1, 2, 0, 0};
@@ -26,7 +26,7 @@ protected:
                   NPU_VM_RUNTIME_RESULT_SUCCESS);
     }
 
-    void SetUp() override {
+    void initialize() {
         for (size_t index = 0; index < refs.size(); ++index) {
             handles[index] = reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&refs[index]);
             ASSERT_NO_FATAL_FAILURE(bind(index, data[index]));
@@ -67,6 +67,45 @@ protected:
             });
     }
 };
+
+class VMRecordingTest : public testing::Test, protected RecordingState {
+protected:
+    void SetUp() override {
+        initialize();
+    }
+};
+
+TEST_F(VMRecordingTest, ConcurrentRequestsAlternateRecordingAndReplay) {
+    RecordingState sibling;
+    ASSERT_NO_FATAL_FAILURE(sibling.initialize());
+    ASSERT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    ASSERT_EQ(sibling.runLists(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    int left = 13;
+    int right = 21;
+    ASSERT_NO_FATAL_FAILURE(bind(1, left));
+    sibling.data[1] = 34;
+    auto runBoth = [&] {
+        auto other = std::async(std::launch::async, [&] { return sibling.runLists(); });
+        EXPECT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+        EXPECT_EQ(other.get(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    };
+    runBoth();
+    EXPECT_EQ(data[3], left);
+    EXPECT_EQ(sibling.data[3], 34);
+    EXPECT_EQ(records, 2);
+    EXPECT_EQ(replays, 0);
+    EXPECT_EQ(sibling.records, 1);
+    EXPECT_EQ(sibling.replays, 1);
+    left = 55;
+    ASSERT_NO_FATAL_FAILURE(sibling.bind(1, right));
+    runBoth();
+    EXPECT_EQ(data[3], 55);
+    EXPECT_EQ(sibling.data[3], right);
+    EXPECT_EQ(records, 2);
+    EXPECT_EQ(replays, 1);
+    EXPECT_EQ(sibling.records, 2);
+    EXPECT_EQ(sibling.replays, 1);
+}
 
 TEST_F(VMRecordingTest, FirstRecordThenReplayClearsAllDescriptors) {
     ASSERT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_SUCCESS);
