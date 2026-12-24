@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <iostream>
 #include <sstream>
 
@@ -35,7 +36,13 @@ public:
     Logger(const char* name, ov::log::Level lvl = ov::log::Level::NO);
     Logger(const std::string&, ov::log::Level lvl = ov::log::Level::NO) = delete;
     Logger(const std::string_view& name, ov::log::Level lvl = ov::log::Level::NO) = delete;
-    Logger(const Logger& log) = default;
+    // std::atomic is not copyable, so the copy operations read the level explicitly
+    Logger(const Logger& log) : _name(log._name), _logLevel(log.level()) {}
+    Logger& operator=(const Logger& log) {
+        _name = log._name;
+        setLevel(log.level());
+        return *this;
+    }
 
     Logger clone(const char* name) const;
     Logger clone(const std::string& name) const = delete;
@@ -52,12 +59,13 @@ public:
         _name = name;
     }
 
-    auto level() const {
-        return _logLevel;
+    // the level can be changed by one thread while others check it, a relaxed access is enough: it orders nothing else
+    ov::log::Level level() const {
+        return _logLevel.load(std::memory_order_relaxed);
     }
 
     Logger& setLevel(ov::log::Level lvl) {
-        _logLevel = lvl;
+        _logLevel.store(lvl, std::memory_order_relaxed);
         return *this;
     }
 
@@ -108,7 +116,7 @@ private:
 
 private:
     const char* _name;
-    ov::log::Level _logLevel = ov::log::Level::NO;
+    std::atomic<ov::log::Level> _logLevel{ov::log::Level::NO};
 };
 
 }  // namespace intel_npu

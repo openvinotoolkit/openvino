@@ -3,74 +3,17 @@
 //
 
 #include "include/batch_headers/fetch_data.cl"
-
-#define GET_INDICES_INDEX(idx_order) INPUT1_GET_INDEX(idx_order)
-#define GET_UPDATES_INDEX(idx_order) INPUT2_GET_INDEX(idx_order)
-#define GET_OUTPUT_INDEX(idx_order) OUTPUT_GET_INDEX(idx_order)
-#define GET_INPUT_INDEX(idx_order) INPUT0_GET_INDEX(idx_order)
-
-#if AXIS_VALUE == 0
-    #define SIZE INPUT0_BATCH_NUM
-    #define ASSIGN_INDEX(index) b = index
-#elif AXIS_VALUE == 1
-    #define SIZE INPUT0_FEATURE_NUM
-    #define ASSIGN_INDEX(index) f = index
-#endif
-#if OUTPUT_DIMS == 4
-    #define ORDER b,f,y,x
-    #if AXIS_VALUE == 2
-        #define SIZE INPUT0_SIZE_Y
-        #define ASSIGN_INDEX(index) y = index
-    #elif AXIS_VALUE == 3
-        #define SIZE INPUT0_SIZE_X
-        #define ASSIGN_INDEX(index) x = index
-    #endif
-#elif OUTPUT_DIMS == 5
-    #define ORDER b,f,z,y,x
-    #if AXIS_VALUE == 2
-        #define SIZE INPUT0_SIZE_Z
-        #define ASSIGN_INDEX(index) z = index
-    #elif AXIS_VALUE == 3
-        #define SIZE INPUT0_SIZE_Y
-        #define ASSIGN_INDEX(index) y = index
-    #elif AXIS_VALUE == 4
-        #define SIZE INPUT0_SIZE_X
-        #define ASSIGN_INDEX(index) x = index
-    #endif
-#elif OUTPUT_DIMS == 6
-    #define ORDER b,f,w,z,y,x
-    #if AXIS_VALUE == 2
-        #define SIZE INPUT0_SIZE_W
-        #define ASSIGN_INDEX(index) w = index
-    #elif AXIS_VALUE == 3
-        #define SIZE INPUT0_SIZE_Z
-        #define ASSIGN_INDEX(index) z = index
-    #elif AXIS_VALUE == 4
-        #define SIZE INPUT0_SIZE_Y
-        #define ASSIGN_INDEX(index) y = index
-    #elif AXIS_VALUE == 5
-        #define SIZE INPUT0_SIZE_X
-        #define ASSIGN_INDEX(index) x = index
-    #endif
-#endif
+#include "include/scatter_elements_update_common.cl"
 
 #if OUTPUT_DIMS != INPUT2_DIMS
     #error "OUTPUT_DIMS is supposed to be same as INPUT2_DIMS"
 #endif
 
 #ifdef REDUCE_MODE
-    #define SUM_MODE 1
-    #define PROD_MODE 2
-    #define MIN_MODE 3
-    #define MAX_MODE 4
-    #define MEAN_MODE 5
     #if INPUT2_IS_FP == 1 && INPUT2_TYPE_SIZE == 4   // f32
         #define FP_INT_MAX  MAXFLOAT
         #define FP_INT_MIN  (-MAXFLOAT)
     #elif INPUT2_IS_FP == 1                           // fp16
-        #define FP_SCALE     65504.0f
-        #define FP_SCALE_MAX 2147483648.0f
-        #define FP_SCALE_MIN -FP_SCALE_MAX
         #define FP_INT_MAX  32767
         #define FP_INT_MIN  (-32767)
     #else                                             // int
@@ -299,7 +242,7 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
         INPUT2_TYPE val = updates[(int)updates_idx];
         INPUT1_TYPE index = indices[(int)indices_idx];
 
-        if (index < 0) { index += SIZE; }
+        if (index < 0) { index += AXIS_SIZE; }
         ASSIGN_INDEX(index);
         const uint output_idx = GET_OUTPUT_INDEX(ORDER);
         #ifndef NO_LOCAL_MEMORY
@@ -377,7 +320,7 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
         const uint updates_idx = GET_UPDATES_INDEX(ORDER);
         INPUT2_TYPE val = updates[(int)updates_idx];
         INPUT1_TYPE index = indices[(int)indices_idx];
-        if (index < 0) {index += SIZE;}
+        if (index < 0) {index += AXIS_SIZE;}
         ASSIGN_INDEX(index);
         const uint output_idx = GET_OUTPUT_INDEX(ORDER);
         #if HAS_FUSED_OPS
@@ -420,7 +363,12 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
 
     #if REDUCE_MODE == MEAN_MODE
         if (count_k[output_idx] != 0) {
-            val /= (count_k[output_idx] + USE_INIT_VAL);
+            const int denom = count_k[output_idx] + USE_INIT_VAL;
+            #if INPUT2_IS_FP == 1
+                val /= denom;
+            #else
+                val = FUNC_CALL(scatter_int_floor_div)(val, denom);
+            #endif
         }
         #if USE_INIT_VAL == 0
         else {
@@ -440,29 +388,29 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
 }
 
 #ifdef REDUCE_MODE
-    #undef SUM_MODE
-    #undef PROD_MODE
-    #undef MIN_MODE
-    #undef MAX_MODE
-    #undef MEAN_MODE
     #undef REDUCTION_NEUTRAL_VALUE
     #undef ATOMIC_REDUCE_OP
     #undef DEFINE_ATOMIC_REDUCE
     #undef CAS_OP
-    #if INPUT2_IS_FP == 1 && INPUT2_TYPE_SIZE != 4
-        #undef FP_SCALE
-        #undef FP_SCALE_MAX
-        #undef FP_SCALE_MIN
-    #endif
     #undef FP_INT_MAX
     #undef FP_INT_MIN
     #undef FP_INT_ZERO
     #undef FP_INT_ONE
 #endif
 
+#undef SUM_MODE
+#undef PROD_MODE
+#undef MIN_MODE
+#undef MAX_MODE
+#undef MEAN_MODE
+#undef FP_SCALE
+#undef FP_SCALE_MAX
+#undef FP_SCALE_MIN
+
+#undef GET_INPUT_INDEX
 #undef GET_INDICES_INDEX
 #undef GET_UPDATES_INDEX
 #undef GET_OUTPUT_INDEX
 #undef ORDER
-#undef SIZE
+#undef AXIS_SIZE
 #undef ASSIGN_INDEX

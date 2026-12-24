@@ -230,15 +230,14 @@ TEST_P(CompileLogLevelPropertyTests, IsIndependentFromLogLevel) {
     ASSERT_EQ(pluginLevel.as<ov::log::Level>(), ov::log::Level::DEBUG);
 }
 
-using ResolveCompilationPlatformCacheTests = PropertiesManagerTests;
+using ResolveOnlineDevicePropertiesCacheTests = PropertiesManagerTests;
 
-// NPU_COMPILER_TYPE=PREFER_PLUGIN resolution looks up the device and the compilation platform for the
-// (deviceId, platform) argument pair on every compiler-gated property access. PluginPropertyManager caches the
-// last resolved (deviceId, platform) -> platform result in resolveCompilationPlatform() so repeated resolutions for
-// the same pair skip the costly device lookup. Observe this through the "device not found" warning logged by
-// utils::getDeviceById(): resolveCompilerType() always performs its own direct lookup, while
-// resolveCompilationPlatform() performs a second lookup only when its cache misses.
-TEST_P(ResolveCompilationPlatformCacheTests, CachesDeviceLookupForIdenticalArguments) {
+// NPU_COMPILER_TYPE=PREFER_PLUGIN resolution looks up the device to compile for, if any, for the (deviceId, platform)
+// argument pair on every compiler-gated property access. PluginPropertyManager caches the last resolved
+// (deviceId, platform) -> device properties result in resolveOnlineDeviceProperties() so repeated resolutions for the
+// same pair skip the costly device lookup. Observe this through the "device not found" warning logged by
+// utils::getDeviceById(), which resolveOnlineDeviceProperties() calls only when its cache misses.
+TEST_P(ResolveOnlineDevicePropertiesCacheTests, CachesDeviceLookupForIdenticalArguments) {
     const auto countOccurrences = [](const std::string& haystack, const std::string& needle) {
         size_t count = 0;
         for (size_t pos = haystack.find(needle); pos != std::string::npos;
@@ -266,28 +265,25 @@ TEST_P(ResolveCompilationPlatformCacheTests, CachesDeviceLookupForIdenticalArgum
     const ov::AnyMap arguments = {{ov::device::id(unknownDeviceId)},
                                   {ov::intel_npu::compiler_type(ov::intel_npu::CompilerType::PREFER_PLUGIN)}};
 
-    // First resolution for this (deviceId, platform) pair: both the direct getDeviceById() call performed by
-    // resolveCompilerType() and the one performed internally by resolveCompilationPlatform() run, logging the
-    // "device not found" warning twice.
+    // First resolution for this (deviceId, platform) pair: the device is looked up once.
     propertiesManager->isPropertySupported(ov::cache_mode.name(), arguments);
-    ASSERT_EQ(countOccurrences(logs, notFoundMessage(unknownDeviceId)), 2u);
+    ASSERT_EQ(countOccurrences(logs, notFoundMessage(unknownDeviceId)), 1u);
 
-    // Second resolution with the exact same arguments: resolveCompilationPlatform() must reuse the cached result,
-    // so only the direct lookup in resolveCompilerType() repeats.
+    // Second resolution with the exact same arguments: resolveOnlineDeviceProperties() must reuse the cached result.
     propertiesManager->isPropertySupported(ov::cache_mode.name(), arguments);
-    ASSERT_EQ(countOccurrences(logs, notFoundMessage(unknownDeviceId)), 3u);
+    ASSERT_EQ(countOccurrences(logs, notFoundMessage(unknownDeviceId)), 1u);
 
-    // A different device id invalidates the cache: both lookups run again for the new id.
+    // A different device id invalidates the cache: the lookup runs again for the new id.
     const std::string anotherUnknownDeviceId = unknownDeviceId + "_2";
     const ov::AnyMap otherDeviceArguments = {{ov::device::id(anotherUnknownDeviceId)},
                                              {ov::intel_npu::compiler_type(ov::intel_npu::CompilerType::PREFER_PLUGIN)}};
     propertiesManager->isPropertySupported(ov::cache_mode.name(), otherDeviceArguments);
-    ASSERT_EQ(countOccurrences(logs, notFoundMessage(anotherUnknownDeviceId)), 2u);
+    ASSERT_EQ(countOccurrences(logs, notFoundMessage(anotherUnknownDeviceId)), 1u);
 
     // Going back to the first device id misses the cache again, since the single-entry cache only remembers the
     // most recently resolved (deviceId, platform) pair.
     propertiesManager->isPropertySupported(ov::cache_mode.name(), arguments);
-    ASSERT_EQ(countOccurrences(logs, notFoundMessage(unknownDeviceId)), 5u);
+    ASSERT_EQ(countOccurrences(logs, notFoundMessage(unknownDeviceId)), 2u);
 }
 
 using CompatibilityCheckTests = PropertiesManagerTests;
@@ -1208,6 +1204,49 @@ TEST_P(QosPropertyTests, IsNotForwardedToTheCommandQueueWhenNotRequested) {
     ASSERT_FALSE(::intel_npu::CommandQueueParams::from_config(config).qos.has_value());
 }
 
+// OV Core queries EMIT_HSM_FORMAT with the per-compilation configuration to decide whether to write its own cache
+// header. A NPU_EXPORT_RAW_BLOB value passed as argument must take precedence over the plugin configuration.
+class EmitHsmFormatPropertyTests : public PropertiesManagerTests {
+protected:
+    bool emitsHsm(const ov::AnyMap& arguments = {}) const {
+        return propertiesManager->getProperty(ov::internal::emit_hsm_format.name(), arguments).as<bool>();
+    }
+};
+
+TEST_P(EmitHsmFormatPropertyTests, FollowsPluginConfigurationWithoutArguments) {
+    ASSERT_TRUE(emitsHsm());
+
+    propertiesManager->setProperty({ov::intel_npu::export_raw_blob(true)});
+    ASSERT_FALSE(emitsHsm());
+
+    propertiesManager->setProperty({ov::intel_npu::export_raw_blob(false)});
+    ASSERT_TRUE(emitsHsm());
+}
+
+TEST_P(EmitHsmFormatPropertyTests, RawBlobRequestOverridesDefaultPluginConfiguration) {
+    ASSERT_FALSE(emitsHsm({ov::intel_npu::export_raw_blob(true)}));
+    ASSERT_FALSE(emitsHsm({{ov::intel_npu::export_raw_blob.name(), "YES"}}));
+    // The plugin configuration must not be altered by the query.
+    ASSERT_TRUE(emitsHsm());
+}
+
+TEST_P(EmitHsmFormatPropertyTests, HsmRequestOverridesRawBlobPluginConfiguration) {
+    propertiesManager->setProperty({ov::intel_npu::export_raw_blob(true)});
+
+    ASSERT_TRUE(emitsHsm({ov::intel_npu::export_raw_blob(false)}));
+    ASSERT_TRUE(emitsHsm({{ov::intel_npu::export_raw_blob.name(), "NO"}}));
+    // The plugin configuration must not be altered by the query.
+    ASSERT_FALSE(emitsHsm());
+}
+
+TEST_P(EmitHsmFormatPropertyTests, UnrelatedArgumentsFallBackToPluginConfiguration) {
+    const ov::AnyMap unrelatedArguments = {ov::cache_dir("unused")};
+    ASSERT_TRUE(emitsHsm(unrelatedArguments));
+
+    propertiesManager->setProperty({ov::intel_npu::export_raw_blob(true)});
+    ASSERT_FALSE(emitsHsm(unrelatedArguments));
+}
+
 // DEVICE_ARCHITECTURE must always report the name of the resolved device, no matter how DEVICE_ID identifies it.
 class DeviceArchitecturePropertyTests : public PropertiesManagerTests {
 protected:
@@ -1291,7 +1330,7 @@ INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
                          PropertiesManagerTests::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
-                         ResolveCompilationPlatformCacheTests,
+                         ResolveOnlineDevicePropertiesCacheTests,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::Values(std::string{})),
                          PropertiesManagerTests::getTestCaseName);
@@ -1342,6 +1381,12 @@ INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
                          QosPropertyTests,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::Values(std::string{})),
+                         PropertiesManagerTests::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
+                         EmitHsmFormatPropertyTests,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::Values(std::string{})),
                          PropertiesManagerTests::getTestCaseName);

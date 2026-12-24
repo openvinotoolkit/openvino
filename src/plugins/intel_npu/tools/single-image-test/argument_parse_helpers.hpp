@@ -92,6 +92,8 @@ DECLARE_string(rrmse_loss_threshold);
 DECLARE_string(nrmse_loss_threshold);
 DECLARE_string(nrmse_prefill_seq_len_axis);
 DECLARE_string(nrmse_prefill_seq_len_size);
+DECLARE_string(align_outputs);
+DECLARE_double(align_min_overlap);
 DECLARE_string(l2norm_threshold);
 DECLARE_string(l2norm_dequant_scale);
 DECLARE_string(l2norm_dequant_zp);
