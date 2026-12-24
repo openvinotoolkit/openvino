@@ -3,103 +3,66 @@
 //
 
 #include "mvn_kernel_bfyx_opt.h"
-#include "kernel_selector_utils.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <iterator>
-#include <vector>
 #include <string>
+#include <vector>
 
 #include "dynamic_quantize/dynamic_quantize_kernel_params.h"
-
-namespace {
-std::vector<kernel_selector::fused_operation_desc>::const_iterator get_dq_it(const kernel_selector::mvn_params& params) {
-    return std::find_if(params.fused_ops.begin(), params.fused_ops.end(), [](const kernel_selector::fused_operation_desc& f) {
-        return f.GetType() == kernel_selector::KernelType::DYNAMIC_QUANTIZE;
-    });
-}
-
-bool has_dynamic_quantize_post_op(const kernel_selector::mvn_params& params) {
-    return get_dq_it(params) != params.fused_ops.end();
-}
-
-kernel_selector::Datatype get_last_post_op_dtype(const kernel_selector::base_params& params,
-                                                 kernel_selector::Datatype fallback_dt) {
-    auto dt = fallback_dt;
-    for (const auto& fused_op : params.fused_ops) {
-        if (fused_op.GetType() == kernel_selector::KernelType::REORDER ||
-            fused_op.GetType() == kernel_selector::KernelType::DYNAMIC_QUANTIZE) {
-            continue;
-        }
-        dt = fused_op.output_tensors[0].GetDType();
-    }
-    return dt;
-}
-
-// Quantization block length along the innermost (normalized) axis.
-size_t get_quant_group_size(const kernel_selector::mvn_params& params) {
-    const auto& dq = *get_dq_it(params);
-    const auto& dq_params = dynamic_cast<const kernel_selector::dynamic_quantize_fuse_params&>(*dq.op_params);
-    return dq_params.attrs.group_sizes.back();
-}
-
-// The (elements one work group normalizes, number of work groups) split, same as SetDefault.
-std::pair<size_t, size_t> get_data_set_split(const kernel_selector::mvn_params& params) {
-    const auto& input = params.inputs[0];
-    const size_t spatial_size = input.X().v * input.Y().v * input.Z().v;
-    if (params.mvnMode == kernel_selector::MVNMode::WITHIN_CHANNELS) {
-        return {spatial_size, input.Batch().v * input.Feature().v};
-    }
-    return {spatial_size * input.Feature().v, input.Batch().v};
-}
-
-// The normalization reduction needs two local-memory elements per work item.
-size_t get_max_lws(const kernel_selector::mvn_params& params) {
-    const auto local_mem_per_wi = 2 * BytesPerElement(params.inputs[0].GetDType());
-    return std::min(params.engineInfo.maxWorkGroupSize, params.engineInfo.maxLocalMemSize / local_mem_per_wi);
-}
-
-// Fused quantize split: a sub group owns whole blocks, values stay in registers.
-struct DqSplit {
-    size_t items_num = 0;
-    size_t lws = 0;
-    size_t blocks_per_subgroup = 0;
-};
-
-constexpr size_t kSubgroupSize = 16;
-// Upper bound of the per-work-item register cache.
-constexpr size_t kMaxItemsNum = 64;
-
-DqSplit get_dq_split(size_t data_set_size, size_t group_size, size_t max_lws) {
-    if (group_size == 0 || group_size % kSubgroupSize != 0 || data_set_size % group_size != 0) {
-        return {};
-    }
-
-    const size_t blocks = data_set_size / group_size;
-    const size_t items_per_block = group_size / kSubgroupSize;
-    // Prefer one block per sub group; grow only if that many sub groups won't fit a work group.
-    for (size_t blocks_per_subgroup = 1; blocks_per_subgroup <= blocks; ++blocks_per_subgroup) {
-        if (blocks % blocks_per_subgroup != 0) {
-            continue;
-        }
-        const size_t lws = (blocks / blocks_per_subgroup) * kSubgroupSize;
-        const size_t items_num = blocks_per_subgroup * items_per_block;
-        if (lws > max_lws || items_num > kMaxItemsNum) {
-            continue;
-        }
-        return {items_num, lws, blocks_per_subgroup};
-    }
-    return {};
-}
-
-}  // namespace
+#include "kernel_selector_utils.h"
 
 namespace kernel_selector {
 namespace {
-// Cap on the per-work-item slice held in registers; a larger private array risks spilling
-// to scratch, which would cost more than the passes it saves.
+// Cap on the per-work-item slice held in registers on the static path; a larger private array
+// risks spilling to scratch, which would cost more than the passes it saves.
 constexpr size_t kMaxCachedIters = 8;
 constexpr size_t kMaxScalarRegCacheIters = 16;
+
+enum class MvnDqMode { NONE = 0, INT8_GS128 = 1, INT8_PER_TOKEN = 2 };
+
+std::vector<fused_operation_desc>::const_iterator get_dq_it(const mvn_params& params) {
+    return std::find_if(params.fused_ops.begin(), params.fused_ops.end(), [](const fused_operation_desc& f) {
+        return f.GetType() == KernelType::DYNAMIC_QUANTIZE;
+    });
+}
+
+bool has_dynamic_quantize_post_op(const mvn_params& params) {
+    return get_dq_it(params) != params.fused_ops.end();
+}
+
+MvnDqMode get_mvn_dq_mode(const mvn_params& params) {
+    const auto dq_it = get_dq_it(params);
+    if (dq_it == params.fused_ops.end() || std::next(dq_it) != params.fused_ops.end()) {
+        return MvnDqMode::NONE;
+    }
+    const auto dq_p = dq_it->GetOpParams<dynamic_quantize_fuse_params>();
+    if (dq_p == nullptr) {
+        return MvnDqMode::NONE;
+    }
+    const auto& attrs = dq_p->attrs;
+    if (attrs.quantization_dt != ov::element::i8 || attrs.scale_dt != ov::element::f16 ||
+        attrs.quantization_type != ov::op::internal::DynamicQuantize::QuantizationType::Symmetric ||
+        attrs.output_storage_type != ov::op::internal::DynamicQuantize::OutputStorageType::Planar || attrs.group_sizes.empty() ||
+        !std::all_of(attrs.group_sizes.begin(), attrs.group_sizes.end() - 1, [](uint64_t g) {
+            return g == 1;
+        })) {
+        return MvnDqMode::NONE;
+    }
+    const uint64_t gs = attrs.group_sizes.back();
+    if (gs == 128 && (!attrs.precomputed_reduction || attrs.precomputed_reduction_dt == ov::element::i32)) {
+        return MvnDqMode::INT8_GS128;
+    }
+    if (gs == UINT64_MAX && !attrs.precomputed_reduction) {
+        return MvnDqMode::INT8_PER_TOKEN;
+    }
+    return MvnDqMode::NONE;
+}
+
+bool is_valid_mvn_int8_dq(const mvn_params& params) {
+    return get_mvn_dq_mode(params) != MvnDqMode::NONE;
+}
 
 bool HasAnyPaddingOrOffset(const DataTensor& tensor) {
     if (tensor.PitchesDifferFromLogicalDims() || tensor.has_dynamic_pad() || tensor.GetFirstElementOffset() != 0 || tensor.GetViewOffset() != 0) {
@@ -132,6 +95,13 @@ bool GetStaticDataSetSize(const mvn_params& params, size_t& static_data_set_size
     return false;
 }
 
+size_t ComputeMaxLws(const mvn_params& params) {
+    // We have two units of data per work item in current implementation.
+    const auto local_mem_per_wi = 2 * BytesPerElement(params.inputs[0].GetDType());
+    // Combining device execution and local memory restrictions to compute maximum possible LWS.
+    return std::min(params.engineInfo.maxWorkGroupSize, params.engineInfo.maxLocalMemSize / local_mem_per_wi);
+}
+
 void ComputeLwsAndItems(const mvn_params& params, size_t data_set_size, size_t max_lws, size_t& lws0, size_t& items_num) {
     items_num = data_set_size;
     lws0 = 1;
@@ -157,6 +127,71 @@ void ComputeLwsAndItems(const mvn_params& params, size_t data_set_size, size_t m
     }
 }
 
+// Static symmetric int8 DQ with a fixed block size runs on the sub group block layout. Per-token DQ, and gs=128 DQ of a
+// node with dynamic shapes, run on the scalar register cache layout, which also handles the decode skip.
+bool uses_block_dq(const mvn_params& params) {
+    if (!has_dynamic_quantize_post_op(params)) {
+        return false;
+    }
+    const auto dq_p = get_dq_it(params)->GetOpParams<dynamic_quantize_fuse_params>();
+    if (dq_p == nullptr || dq_p->attrs.group_sizes.empty()) {
+        return false;
+    }
+    const uint64_t gs = dq_p->attrs.group_sizes.back();
+    if (gs == UINT64_MAX) {
+        return false;
+    }
+    return gs != 128 || !(params.has_dynamic_tensors() || params.dq_dynamic_node);
+}
+
+// Block layout: a sub group owns whole blocks, values stay in registers.
+struct DqSplit {
+    size_t items_num = 0;
+    size_t lws = 0;
+    size_t blocks_per_subgroup = 0;
+};
+
+constexpr size_t kSubgroupSize = 16;
+// Upper bound of the per-work-item register cache.
+constexpr size_t kMaxItemsNum = 64;
+
+DqSplit get_dq_split(size_t data_set_size, size_t group_size, size_t max_lws) {
+    if (group_size == 0 || group_size % kSubgroupSize != 0 || data_set_size % group_size != 0) {
+        return {};
+    }
+
+    const size_t blocks = data_set_size / group_size;
+    const size_t items_per_block = group_size / kSubgroupSize;
+    // Prefer one block per sub group; grow only if that many sub groups won't fit a work group.
+    for (size_t blocks_per_subgroup = 1; blocks_per_subgroup <= blocks; ++blocks_per_subgroup) {
+        if (blocks % blocks_per_subgroup != 0) {
+            continue;
+        }
+        const size_t lws = (blocks / blocks_per_subgroup) * kSubgroupSize;
+        const size_t items_num = blocks_per_subgroup * items_per_block;
+        if (lws > max_lws || items_num > kMaxItemsNum) {
+            continue;
+        }
+        return {items_num, lws, blocks_per_subgroup};
+    }
+    return {};
+}
+
+uint64_t get_quant_group_size(const mvn_params& params) {
+    return get_dq_it(params)->GetOpParams<dynamic_quantize_fuse_params>()->attrs.group_sizes.back();
+}
+
+Datatype get_last_post_op_dtype(const mvn_params& params) {
+    auto dt = params.inputs[0].GetDType();
+    for (const auto& fused_op : params.fused_ops) {
+        if (fused_op.GetType() == KernelType::REORDER || fused_op.GetType() == KernelType::DYNAMIC_QUANTIZE) {
+            continue;
+        }
+        dt = fused_op.output_tensors[0].GetDType();
+    }
+    return dt;
+}
+
 struct ScalarRegCacheConfig {
     bool enabled = false;
     size_t data_set_size = 0;
@@ -164,10 +199,11 @@ struct ScalarRegCacheConfig {
     size_t max_iters = 1;
 };
 
-// Dynamic shapes with a static data set run on a fixed work group size which caches its slice of the data set in registers.
 ScalarRegCacheConfig GetScalarRegCacheConfig(const mvn_params& params) {
     ScalarRegCacheConfig cfg;
-    if (!params.has_dynamic_tensors() || has_dynamic_quantize_post_op(params) || params.inputs.empty() || params.outputs.empty()) {
+    const bool has_dq = has_dynamic_quantize_post_op(params);
+    // Preserve MVN_CACHE_ITERS for unfused static MVN while enabling scalar caching for dynamic and fused-DQ paths.
+    if ((!params.has_dynamic_tensors() && !has_dq) || params.inputs.empty() || params.outputs.empty() || uses_block_dq(params)) {
         return cfg;
     }
 
@@ -191,14 +227,40 @@ ScalarRegCacheConfig GetScalarRegCacheConfig(const mvn_params& params) {
         return cfg;
     }
 
-    const size_t max_lws = get_max_lws(params);
+    const size_t max_lws = ComputeMaxLws(params);
     if (max_lws == 0) {
+        return cfg;
+    }
+
+    if (has_dq) {
+        const auto dq_mode = get_mvn_dq_mode(params);
+        if (dq_mode == MvnDqMode::NONE || !params.engineInfo.supports_work_group_collective_functions || max_lws < 128 || data_set_size < 128 ||
+            (data_set_size % 128) != 0) {
+            return cfg;
+        }
+        if (std::any_of(params.outputs.begin(), params.outputs.end(), [](const DataTensor& t) {
+                return HasAnyPaddingOrOffset(t);
+            })) {
+            return cfg;
+        }
+        const size_t lws0 = (dq_mode == MvnDqMode::INT8_PER_TOKEN && (data_set_size % 256) == 0 && max_lws >= 256) ? 256 : 128;
+        const size_t max_iters = data_set_size / lws0;
+        if (max_iters < 1 || max_iters > 64) {
+            return cfg;
+        }
+        cfg.enabled = true;
+        cfg.data_set_size = data_set_size;
+        cfg.lws0 = lws0;
+        cfg.max_iters = max_iters;
         return cfg;
     }
 
     size_t lws0 = 1;
     size_t items_num = 0;
     ComputeLwsAndItems(params, data_set_size, max_lws, lws0, items_num);
+    if (lws0 == 0) {
+        return cfg;
+    }
 
     const size_t max_iters = (data_set_size + lws0 - 1) / lws0;
     if (max_iters < 1 || max_iters > kMaxScalarRegCacheIters) {
@@ -210,6 +272,27 @@ ScalarRegCacheConfig GetScalarRegCacheConfig(const mvn_params& params) {
     cfg.lws0 = lws0;
     cfg.max_iters = max_iters;
     return cfg;
+}
+bool is_valid_block_dq(const mvn_params& params) {
+    if (params.has_dynamic_tensors() || !params.mvnNormalizeVariance) {
+        return false;
+    }
+    const auto& dq = *get_dq_it(params);
+    const auto& attrs = dq.GetOpParams<dynamic_quantize_fuse_params>()->attrs;
+    const size_t group_size = attrs.group_sizes.back();
+    size_t data_set_size = 0;
+    if (!GetStaticDataSetSize(params, data_set_size)) {
+        return false;
+    }
+    const auto& input = params.inputs[0];
+    const size_t data_sets_count = params.mvnMode == MVNMode::WITHIN_CHANNELS ? input.Batch().v * input.Feature().v : input.Batch().v;
+    // The work group must own whole blocks, and a data set must be exactly the row the standalone quantize reads.
+    return group_size >= 32 && get_dq_split(data_set_size, group_size, ComputeMaxLws(params)).items_num != 0 &&
+           get_last_post_op_dtype(params) == input.GetDType() && !HasAnyPaddingOrOffset(input) && !HasAnyPaddingOrOffset(params.outputs[0]) &&
+           dq.output_tensors.size() == (attrs.precomputed_reduction ? 3U : 2U) &&
+           (data_set_size / group_size) * data_sets_count == dq.output_tensors[1].LogicalSize() &&
+           attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Symmetric && attrs.quantization_dt == ov::element::i8 &&
+           attrs.scale_dt == ov::element::f16;
 }
 }  // namespace
 
@@ -225,6 +308,7 @@ ParamsKey MVNKernelBfyxOpt::GetSupportedKey() const {
     k.EnableOutputDataType(Datatype::BF16);
     k.EnableOutputDataType(Datatype::INT8);
     k.EnableOutputDataType(Datatype::UINT8);
+    k.EnableOutputDataType(Datatype::INT32);
     k.EnableInputLayout(DataLayout::bfyx);
     k.EnableOutputLayout(DataLayout::bfyx);
     k.EnableInputLayout(DataLayout::bfzyx);
@@ -238,12 +322,69 @@ ParamsKey MVNKernelBfyxOpt::GetSupportedKey() const {
     return k;
 }
 
+bool MVNKernelBfyxOpt::Validate(const Params& p) const {
+    if (!Parent::Validate(p)) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    const auto& params = static_cast<const mvn_params&>(p);
+    if (has_dynamic_quantize_post_op(params)) {
+        const bool supported = uses_block_dq(params) ? is_valid_block_dq(params) : is_valid_mvn_int8_dq(params) && GetScalarRegCacheConfig(params).enabled;
+        if (!supported) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+    } else if (!params.outputs.empty() && params.outputs[0].GetDType() == Datatype::INT32) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    return true;
+}
+
+MVNKernelBfyxOpt::Parent::DispatchData MVNKernelBfyxOpt::SetDefaultScalars(const mvn_params& params) const {
+    DispatchData dispatchData;
+
+    const auto& input = params.inputs[0];
+    const auto max_lws = ComputeMaxLws(params);
+    dispatchData.maxSlmSize = max_lws;
+    if (!params.has_dynamic_tensors()) {
+        if (params.mvnMode == MVNMode::WITHIN_CHANNELS) {
+            dispatchData.dataSetSize = input.X().v * input.Y().v * input.Z().v;
+            dispatchData.dataSetsCount = input.Batch().v * input.Feature().v;
+        } else {
+            dispatchData.dataSetSize = input.X().v * input.Y().v * input.Z().v * input.Feature().v;
+            dispatchData.dataSetsCount = input.Batch().v;
+        }
+
+        if (uses_block_dq(params)) {
+            // One sub group per block: block maxes are sub group reductions, not work group barriers.
+            const auto split = get_dq_split(dispatchData.dataSetSize, get_quant_group_size(params), max_lws);
+            OPENVINO_ASSERT(split.items_num != 0, "[GPU] No work group layout for the fused dynamic quantize");
+            dispatchData.itemsNum = split.items_num;
+            dispatchData.lws = {split.lws, 1, 1};
+            dispatchData.gws = {split.lws, dispatchData.dataSetsCount, 1};
+            // The blocks tile the data set exactly.
+            dispatchData.leftovers = 0;
+            return dispatchData;
+        }
+
+        size_t lws0 = 1;
+        size_t items_num = dispatchData.dataSetSize;
+        ComputeLwsAndItems(params, dispatchData.dataSetSize, max_lws, lws0, items_num);
+
+        dispatchData.itemsNum = items_num;
+        dispatchData.lws = {lws0, 1, 1};
+        dispatchData.gws = {lws0, dispatchData.dataSetsCount, 1};
+        dispatchData.leftovers = dispatchData.dataSetSize % lws0;
+    }
+    return dispatchData;
+}
+
 MVNKernelBfyxOpt::Parent::DispatchData MVNKernelBfyxOpt::SetDefault(const mvn_params& params) const {
     const auto cfg = GetScalarRegCacheConfig(params);
     if (cfg.enabled) {
         DispatchData dispatchData;
         const auto& input = params.inputs[0];
-        dispatchData.maxSlmSize = get_max_lws(params);
+        dispatchData.maxSlmSize = ComputeMaxLws(params);
         dispatchData.dataSetSize = cfg.data_set_size;
         if (params.mvnMode == MVNMode::WITHIN_CHANNELS) {
             dispatchData.dataSetsCount = (!input.Batch().is_dynamic && !input.Feature().is_dynamic) ? (input.Batch().v * input.Feature().v) : 0;
@@ -256,106 +397,22 @@ MVNKernelBfyxOpt::Parent::DispatchData MVNKernelBfyxOpt::SetDefault(const mvn_pa
         dispatchData.gws = {cfg.lws0, std::max<size_t>(dispatchData.dataSetsCount, 1), 1};
         return dispatchData;
     }
-
-    DispatchData dispatchData;
-
-    const auto& input = params.inputs[0];
-
-    // Combining device execution and local memory restrictions to compute maximum possible LWS.
-    auto max_lws = get_max_lws(params);
-    dispatchData.maxSlmSize = max_lws;
-    if (!params.has_dynamic_tensors()) {
-        if (params.mvnMode == MVNMode::WITHIN_CHANNELS) {
-            dispatchData.dataSetSize = input.X().v * input.Y().v * input.Z().v;
-            dispatchData.dataSetsCount = input.Batch().v * input.Feature().v;
-        } else {
-            dispatchData.dataSetSize = input.X().v * input.Y().v * input.Z().v * input.Feature().v;
-            dispatchData.dataSetsCount = input.Batch().v;
-        }
-
-        // start with 1 thread per data set
-        dispatchData.gws[0] = 1;
-        dispatchData.gws[1] = dispatchData.dataSetsCount;
-        dispatchData.gws[2] = 1;
-        dispatchData.itemsNum = dispatchData.dataSetSize;
-
-        dispatchData.lws[0] = 1;
-        dispatchData.lws[1] = 1;
-        dispatchData.lws[2] = 1;
-
-        if (has_dynamic_quantize_post_op(params)) {
-            // One sub group per block: block maxes are sub group reductions, not wg barriers.
-            const auto split = get_dq_split(dispatchData.dataSetSize, get_quant_group_size(params), max_lws);
-            OPENVINO_ASSERT(split.items_num != 0, "[GPU] No work group layout for the fused dynamic quantize");
-            dispatchData.itemsNum = split.items_num;
-            dispatchData.lws[0] = split.lws;
-            dispatchData.gws[0] = split.lws;
-            // The blocks tile the data set exactly, so leftovers are 0.
-            dispatchData.leftovers = 0;
-            return dispatchData;
-        }
-
-        ComputeLwsAndItems(params, dispatchData.dataSetSize, max_lws, dispatchData.lws[0], dispatchData.itemsNum);
-
-        dispatchData.gws[0] = dispatchData.lws[0];
-        dispatchData.leftovers = dispatchData.dataSetSize % dispatchData.lws[0];
-    }
-    return dispatchData;
-}
-
-bool MVNKernelBfyxOpt::Validate(const Params& p) const {
-    const mvn_params& params = static_cast<const mvn_params&>(p);
-
-    if (!Parent::Validate(p)) {
-        DO_NOT_USE_THIS_KERNEL(p.layerID);
-    }
-
-    if (!has_dynamic_quantize_post_op(params)) {
-        return true;
-    }
-
-    const auto& dq = *get_dq_it(params);
-    const auto& dq_attrs = dynamic_cast<const kernel_selector::dynamic_quantize_fuse_params&>(*dq.op_params).attrs;
-
-    // Data sets must be exactly the rows the standalone dynamic_quantize would quantize.
-    const size_t group_size = dq_attrs.group_sizes.back();
-    const auto& [data_set_size, data_sets_count] = get_data_set_split(params);
-    // The work group must own whole blocks (see get_dq_split).
-    const bool has_block_layout = get_dq_split(data_set_size, group_size, get_max_lws(params)).items_num != 0;
-
-    const auto unpadded = [](const DataTensor& t) {
-        return std::all_of(t.GetDims().begin(), t.GetDims().end(), [](const auto& d) {
-            return !d.pad.is_dynamic && d.pad.before == 0 && d.pad.after == 0;
-        });
-    };
-    const auto dq_input_dt = get_last_post_op_dtype(params, params.inputs[0].GetDType());
-    const bool supported = has_block_layout && dq_input_dt == params.inputs[0].GetDType() && unpadded(params.inputs[0]) && unpadded(params.outputs[0]) &&
-                           (data_set_size / group_size) * data_sets_count == dq.output_tensors[1].LogicalSize() && params.mvnNormalizeVariance &&
-                           !params.has_dynamic_tensors() && dq.output_tensors.size() == (dq_attrs.precomputed_reduction ? 3U : 2U) &&
-                           dq_attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Symmetric &&
-                           dq_attrs.quantization_dt == ov::element::i8 && dq_attrs.scale_dt == ov::element::f16 &&
-                           group_size != std::numeric_limits<uint64_t>::max() && group_size >= 32;
-
-    if (!supported) {
-        DO_NOT_USE_THIS_KERNEL(p.layerID);
-    }
-
-    return true;
+    return SetDefaultScalars(params);
 }
 
 void MVNKernelBfyxOpt::GetUpdateDispatchDataFunc(KernelData& kd) const {
     kd.update_dispatch_data_func = [this](const Params& params, KernelData& kd) {
         const auto& prim_params = static_cast<const mvn_params&>(params);
         OPENVINO_ASSERT(kd.kernels.size() == 1, "[GPU] Invalid kernels size for update dispatch data func");
-        // the kernel with cached values keeps the work group size it was compiled for, passed along as a scalar
-        if (!kd.kernels[0].params.scalars.empty()) {
+        const bool use_scalar_reg_cache = !kd.kernels[0].params.scalars.empty();
+        if (use_scalar_reg_cache) {
             const size_t lws0 = kd.kernels[0].params.scalars[0].v.u32;
             const auto& input = prim_params.inputs[0];
             const size_t dataSetsCount = (prim_params.mvnMode == MVNMode::WITHIN_CHANNELS) ? (input.Batch().v * input.Feature().v) : input.Batch().v;
             kd.kernels[0].params.workGroups.local = {lws0, 1, 1};
             kd.kernels[0].params.workGroups.global = {lws0, std::max<size_t>(dataSetsCount, 1), 1};
         } else {
-            auto dispatchData = SetDefault(prim_params);
+            auto dispatchData = SetDefaultScalars(prim_params);
             kd.kernels[0].params.workGroups.global = dispatchData.gws;
             kd.kernels[0].params.workGroups.local = dispatchData.lws;
         }
@@ -370,7 +427,16 @@ JitConstants MVNKernelBfyxOpt::GetJitConstants(const mvn_params& params, MVNKern
     if (cfg.enabled) {
         const auto& input = params.inputs[0];
         DimensionAccessHelperJit dims(input);
-        const std::string data_set_count = params.mvnMode == MVNMode::WITHIN_CHANNELS ? toVectorMulString({dims.f(), dims.b()}) : dims.b();
+        std::string data_set_count;
+        if (params.has_dynamic_tensors()) {
+            if (params.mvnMode == MVNMode::WITHIN_CHANNELS) {
+                data_set_count = toVectorMulString({dims.f(), dims.b()});
+            } else {
+                data_set_count = dims.b();
+            }
+        } else {
+            data_set_count = std::to_string(dispatchData.dataSetsCount);
+        }
         jit.AddConstants({
             MakeJitConstant("MVN_SCALAR_REG_CACHE", 1),
             MakeJitConstant("MVN_MAX_ITERS", cfg.max_iters),
@@ -410,10 +476,7 @@ JitConstants MVNKernelBfyxOpt::GetJitConstants(const mvn_params& params, MVNKern
         }
     }
     const bool has_dynamic_quantize = has_dynamic_quantize_post_op(params);
-    const auto dq_input_dt = has_dynamic_quantize ? get_last_post_op_dtype(params, params.inputs[0].GetDType()) : params.inputs[0].GetDType();
-    // ACTIVATION is the type the unfused pair normalizes in, never the storage type.
-    // For bf16 that is wider than the stored row, so DQ_ROUND_TO_BF16 rounds it back.
-    auto activation_dt = (has_dynamic_quantize && dq_input_dt == Datatype::BF16) ? Datatype::F32 : GetActivationType(params);
+    auto activation_dt = GetActivationType(params);
     jit.Merge(MakeTypeJitConstants(activation_dt, "ACTIVATION"));
 
     if (!params.fused_ops.empty()) {
@@ -519,39 +582,45 @@ JitConstants MVNKernelBfyxOpt::GetJitConstants(const mvn_params& params, MVNKern
 
         // The quantize stays in the list: it stops MakeFusedOpsJitConstants converting to i8.
         jit.Merge(MakeFusedOpsJitConstants(params, { conf }));
-
         if (has_dynamic_quantize) {
-            const size_t group_size = get_quant_group_size(params);
-            const auto& dq = *get_dq_it(params);
-            const auto& dq_attrs = dynamic_cast<const kernel_selector::dynamic_quantize_fuse_params&>(*dq.op_params).attrs;
-            const size_t items_per_block = group_size / kSubgroupSize;
-            jit.AddConstants({
-                MakeJitConstant("HAS_DYNAMIC_QUANTIZE", "1"),
-                MakeJitConstant("OUTPUT1", dq.output_tensors[1]),
-                MakeJitConstant("QUANTIZE_GROUP_SIZE", group_size),
-                MakeJitConstant("NUM_QUANT_GROUPS", dispatchData.dataSetSize / group_size),
-                MakeJitConstant("QUANT_OUTPUT_MAX", "127"),
-                // Same limit and comparison type as the standalone dynamic_quantize kernel.
-                MakeJitConstant("QUANT_INPUT_MIN_ABS", "0.003h"),
-                // A work item caches the whole blocks its sub group owns.
-                MakeJitConstant("SUB_GROUP_SIZE", kSubgroupSize),
-                MakeJitConstant("ITEMS_PER_BLOCK", items_per_block),
-                MakeJitConstant("ITEMS_NUM", dispatchData.itemsNum),
-                MakeJitConstant("BLOCKS_PER_SUB_GROUP", dispatchData.itemsNum / items_per_block),
-            });
-            jit.Merge(MakeTypeJitConstants(dq_input_dt, "DQ_FUSED_OUT"));
-            // The unfused pair stores the row as bf16 and the quantize reads it back.
-            if (dq_input_dt == Datatype::BF16) {
-                jit.AddConstants({MakeJitConstant("DQ_ROUND_TO_BF16", "1")});
+            const auto dq_mode = get_mvn_dq_mode(params);
+            const auto dq_it = get_dq_it(params);
+            const auto dq_p = dq_it->GetOpParams<dynamic_quantize_fuse_params>();
+            const auto& attrs = dq_p->attrs;
+            jit.AddConstant(MakeJitConstant("HAS_DYNAMIC_QUANTIZE", 1));
+            jit.AddConstant(MakeJitConstant("DQ_INT8_GS128", dq_mode == MvnDqMode::INT8_GS128 ? 1 : 0));
+            jit.AddConstant(MakeJitConstant("DQ_INT8_PER_TOKEN", dq_mode == MvnDqMode::INT8_PER_TOKEN ? 1 : 0));
+            if (params.outputs.size() < 2 && dq_it->output_tensors.size() >= 2) {
+                jit.AddConstant(MakeJitConstant("OUTPUT1", dq_it->output_tensors[1]));
             }
-            // Precomputed reduction feeds the FC path's weight zero-point compensation.
-            if (dq_attrs.precomputed_reduction) {
-                OPENVINO_ASSERT(dq.output_tensors.size() == 3,
-                                "Fused dynamic quantize with precomputed reduction is expected to have 3 outputs");
+            const bool dq_has_precomp_reduction = attrs.precomputed_reduction && (params.outputs.size() >= 3 || dq_it->output_tensors.size() >= 3);
+            if (dq_has_precomp_reduction && params.outputs.size() < 3 && dq_it->output_tensors.size() >= 3) {
+                jit.AddConstant(MakeJitConstant("OUTPUT2", dq_it->output_tensors[2]));
+            }
+            jit.AddConstant(MakeJitConstant("DQ_HAS_PRECOMPUTED_REDUCTION", dq_has_precomp_reduction ? 1 : 0));
+            jit.AddConstant(MakeJitConstant("DQ_SKIP_THRESHOLD", static_cast<size_t>(params.dq_skip_threshold)));
+            jit.Merge(MakeTypeJitConstants(params.unfused_output_dt, "UNFUSED_OUTPUT"));
+            if (uses_block_dq(params)) {
+                const size_t group_size = attrs.group_sizes.back();
+                const size_t items_per_block = group_size / kSubgroupSize;
+                const auto dq_input_dt = get_last_post_op_dtype(params);
                 jit.AddConstants({
-                    MakeJitConstant("GENERATE_PRECOMPUTED_REDUCTION", "1"),
-                    MakeJitConstant("OUTPUT2", dq.output_tensors[2]),
+                    MakeJitConstant("QUANTIZE_GROUP_SIZE", group_size),
+                    MakeJitConstant("NUM_QUANT_GROUPS", dispatchData.dataSetSize / group_size),
+                    MakeJitConstant("QUANT_OUTPUT_MAX", "127"),
+                    // Same limit and comparison type as the standalone dynamic_quantize kernel.
+                    MakeJitConstant("QUANT_INPUT_MIN_ABS", "0.003h"),
+                    // A work item caches the whole blocks its sub group owns.
+                    MakeJitConstant("SUB_GROUP_SIZE", kSubgroupSize),
+                    MakeJitConstant("ITEMS_PER_BLOCK", items_per_block),
+                    MakeJitConstant("ITEMS_NUM", dispatchData.itemsNum),
+                    MakeJitConstant("BLOCKS_PER_SUB_GROUP", dispatchData.itemsNum / items_per_block),
                 });
+                jit.Merge(MakeTypeJitConstants(dq_input_dt, "DQ_FUSED_OUT"));
+                // The unfused pair stores the row as bf16 and the quantize reads it back.
+                if (dq_input_dt == Datatype::BF16) {
+                    jit.AddConstant(MakeJitConstant("DQ_ROUND_TO_BF16", "1"));
+                }
             }
         }
     }
@@ -560,34 +629,19 @@ JitConstants MVNKernelBfyxOpt::GetJitConstants(const mvn_params& params, MVNKern
 }
 
 KernelsData MVNKernelBfyxOpt::GetKernelsData(const Params& params) const {
-    auto kernels_data = GetCommonKernelsData(params);
-
-    // Extra DQ outputs must be in the arg descriptor, else CL_INVALID_KERNEL_ARGS at launch.
-    const bool has_dynamic_quantize = !kernels_data.empty() && !kernels_data[0].kernels.empty() &&
-                                      has_dynamic_quantize_post_op(static_cast<const mvn_params&>(params));
-    if (has_dynamic_quantize) {
-        const auto& dq = *get_dq_it(static_cast<const mvn_params&>(params));
-        const auto& dq_attrs = dynamic_cast<const kernel_selector::dynamic_quantize_fuse_params&>(*dq.op_params).attrs;
-        auto& arguments = kernels_data[0].kernels[0].params.arguments;
-        auto output_it = std::find_if(arguments.begin(), arguments.end(), [](const ArgumentDescriptor& arg) {
-            return arg.t == ArgumentDescriptor::Types::OUTPUT;
-        });
-        OPENVINO_ASSERT(output_it != arguments.end(), "[GPU] Missing output argument for fused dynamic quantize");
-        output_it = arguments.insert(std::next(output_it), {ArgumentDescriptor::Types::OUTPUT, 1});
-        if (dq_attrs.precomputed_reduction) {
-            arguments.insert(std::next(output_it), {ArgumentDescriptor::Types::OUTPUT, 2});
+    auto kds = GetCommonKernelsData(params);
+    if (!kds.empty()) {
+        const auto& mvn_params = static_cast<const kernel_selector::mvn_params&>(params);
+        const auto cfg = GetScalarRegCacheConfig(mvn_params);
+        if (cfg.enabled && !kds[0].kernels.empty()) {
+            ScalarDescriptor scalar;
+            scalar.t = ScalarDescriptor::Types::UINT32;
+            scalar.v.u32 = static_cast<uint32_t>(cfg.lws0);
+            kds[0].kernels[0].params.scalars.push_back(scalar);
         }
+        GetUpdateDispatchDataFunc(kds[0]);
     }
-
-    const auto cfg = GetScalarRegCacheConfig(static_cast<const mvn_params&>(params));
-    if (cfg.enabled && !kernels_data.empty() && !kernels_data[0].kernels.empty()) {
-        ScalarDescriptor scalar;
-        scalar.t = ScalarDescriptor::Types::UINT32;
-        scalar.v.u32 = static_cast<uint32_t>(cfg.lws0);
-        kernels_data[0].kernels[0].params.scalars.push_back(scalar);
-    }
-
-    return kernels_data;
+    return kds;
 }
 
 KernelsPriority MVNKernelBfyxOpt::GetKernelsPriority(const Params& /*params*/) const {

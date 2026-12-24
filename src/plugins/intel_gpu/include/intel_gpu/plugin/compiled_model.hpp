@@ -65,7 +65,8 @@ public:
     // v3: custom primitives persist dispatch rules and their shape-inference operation.
     // v4: rope primitive persists config.cos_sin_ndims.
     // v5: MoE 3GEMM persists the GEMM2 bias SwiGLU clamp flag and the SwiGLU kernel sub-group counts.
-    static constexpr uint32_t runtime_requirements_version = 5;
+    // v6: rms persists the residual input and sum output flags, rope persists the RMS gamma flag.
+    static constexpr uint32_t runtime_requirements_version = 6;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
     // the importer reject blobs that lack it (e.g. produced by an OpenVINO build predating this

@@ -3,11 +3,12 @@
 //
 
 #pragma once
-#include "intel_gpu/primitives/dynamic_quantize.hpp"
-#include "primitive_inst.h"
-
 #include <optional>
 #include <string>
+#include <vector>
+
+#include "intel_gpu/primitives/dynamic_quantize.hpp"
+#include "primitive_inst.h"
 
 namespace cldnn {
 
@@ -63,6 +64,13 @@ private:
 // Extra output layouts a host node must publish when a dynamic_quantize is fused into it.
 std::optional<std::vector<layout>> get_fused_dynamic_quantize_output_layouts(const kernel_impl_params& impl_param,
                                                                             const layout& input_layout);
+
+// Token count up to which int8 dynamic quantization is skipped at runtime when fc_users are the only consumers.
+size_t get_dynamic_quantization_skip_threshold(const std::vector<const program_node*>& fc_users);
+
+// Token count up to which the int8 dynamic quantization feeding the users of node is skipped at runtime (activations stay
+// floating point), or nullopt when a user needs them quantized. node is the dynamic_quantize node or the node it is fused into.
+std::optional<size_t> get_dynamic_quantization_skip_threshold(const program_node& node);
 
 using dynamic_quantize_inst = typed_primitive_inst<dynamic_quantize>;
 

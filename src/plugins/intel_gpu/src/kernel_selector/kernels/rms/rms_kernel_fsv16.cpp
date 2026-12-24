@@ -92,6 +92,9 @@ bool RMSKernelFsv16::Validate(const Params& p) const {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
     const auto& params = static_cast<const rms_params&>(p);
+    if (params.has_residual_input || params.emit_residual_sum) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
     const auto& in = params.inputs[0];
     const auto& out = params.outputs[0];
     if (params.has_dynamic_tensors() || GetNormalizationAxis(params) != Tensor::DataChannelName::FEATURE || in.GetLayout() != out.GetLayout()) {

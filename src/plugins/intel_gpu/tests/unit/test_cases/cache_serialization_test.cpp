@@ -18,6 +18,7 @@
 #include "intel_gpu/graph/serialization/utils.hpp"
 #include "intel_gpu/plugin/compiled_model.hpp"
 #include "intel_gpu/primitives/data.hpp"
+#include "intel_gpu/primitives/rms.hpp"
 #include "intel_gpu/primitives/rope.hpp"
 #include "test_utils.h"
 
@@ -398,6 +399,49 @@ TEST(cache_serialization, otd_partial_allocation_uses_weightless_metadata) {
     // OTD exposes the full Constant layout while allocating only resident slots.
     // Weightless caching must serialize metadata instead of reading that full layout.
     EXPECT_LT(serialized_size(partial_data), serialized_size(plain_data));
+}
+
+namespace {
+template <typename Primitive>
+void expect_round_trip(const Primitive& original, Primitive& loaded) {
+    membuf mem_buf;
+    {
+        std::ostream out_mem(&mem_buf);
+        BinaryOutputBuffer ob(out_mem);
+        original.save(ob);
+    }
+    std::istream in_mem(&mem_buf);
+    BinaryInputBuffer ib(in_mem, get_test_engine());
+    loaded.load(ib);
+    EXPECT_EQ(loaded, original);
+    EXPECT_EQ(loaded.hash(), original.hash());
+}
+}  // namespace
+
+TEST(cache_serialization, rope_without_rms_gamma_round_trip) {
+    RoPE::Config cfg{};
+    cfg.head_cnt = 4;
+    cfg.head_size = 64;
+    cfg.rotary_ndims = 64;
+    const std::vector<input_info> inputs = {input_info("x"), input_info("cos"), input_info("sin")};
+    cldnn::rope original("rope_0", inputs, cfg, 0, true, 1e-5f, false);
+    EXPECT_NE(original, cldnn::rope("rope_0", inputs, cfg, 0, true, 1e-5f, true));
+
+    cldnn::rope loaded;
+    expect_round_trip(original, loaded);
+    EXPECT_FALSE(loaded.rms_has_gamma);
+}
+
+TEST(cache_serialization, rms_residual_flags_round_trip) {
+    cldnn::rms original("rms_0", input_info("x"), input_info("gamma"), 1e-5f);
+    original.has_residual_input = true;
+    original.emit_residual_sum = true;
+    EXPECT_NE(original, cldnn::rms("rms_0", input_info("x"), input_info("gamma"), 1e-5f));
+
+    cldnn::rms loaded;
+    expect_round_trip(original, loaded);
+    EXPECT_TRUE(loaded.has_residual_input);
+    EXPECT_TRUE(loaded.emit_residual_sum);
 }
 
 TEST(cache_serialization, rope_cos_sin_ndims_contract_and_round_trip) {
