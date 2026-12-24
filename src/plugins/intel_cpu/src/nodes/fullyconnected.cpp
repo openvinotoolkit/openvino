@@ -58,6 +58,7 @@
 #if defined(OV_CPU_WITH_KLEIDIAI)
 #    include "nodes/executors/kleidiai/kleidiai_mm.hpp"
 #    include "openvino/core/shape.hpp"
+#    include "openvino/op/transpose.hpp"
 #    include "utils/arm_isa_support.h"
 #endif
 #if defined(OV_CPU_WITH_ACL)
@@ -110,6 +111,9 @@ ov::element::TypeVector FullyConnected::getSupportedCompressedActivationsTypes()
 #if defined(OPENVINO_ARCH_X86_64)
     // f16 is accepted only for fp8 weights, see isSupportedCompressedOperation()
     return {Type_t::f32, Type_t::bf16, Type_t::f16};
+#elif defined(OV_CPU_WITH_KLEIDIAI) && !defined(_MSC_VER)
+    // MSVC builds only the KleidiAI assembly kernels, which do not include the f16 ones
+    return {Type_t::f32, Type_t::f16};
 #elif defined(OV_CPU_WITH_KLEIDIAI)
     return {Type_t::f32};
 #else
@@ -257,6 +261,14 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
         }
 
         const auto weightsType = op->input(WEIGHTS).get_element_type();
+        // KleidiAI reads every row of 4-bit weights from a byte boundary, while OpenVINO stores them back to back, so
+        // odd rows keep the weights on the decompression path. Rows are IC long for [OC, IC] weights, and OC long for
+        // [IC, OC] weights, which arrive here behind a Transpose. Those are also read as [OC, IC] when the Transpose
+        // is not fused into the node, so they need both dimensions even.
+        const bool transposedWeights = ov::is_type<ov::op::v1::Transpose>(op->get_input_node_shared_ptr(WEIGHTS));
+        if (weightsType.bitwidth() == 4 && (IC % 2 != 0 || (transposedWeights && OC % 2 != 0))) {
+            return false;
+        }
         const bool hasWeightZeroPoints = op->get_input_size() > WEIGHT_ZERO_POINTS &&
                                          op->input(WEIGHT_ZERO_POINTS).get_element_type() != ov::element::dynamic;
 
@@ -510,9 +522,10 @@ void FullyConnected::executeDynamicImpl(const dnnl::stream& strm) {
 bool FullyConnected::canFuse(const NodePtr& node) const {
 #if defined(OV_CPU_WITH_KLEIDIAI)
     // Compressed weights are executed only by the KleidiAI executor, which supports a single fused activation
-    // that keeps the output type. Fusing anything else would leave no executor that can run the node.
+    // that keeps an f32 output type. Fusing anything else would leave no executor that can run the node.
     if (getAlgorithm() == Algorithm::FullyConnectedCompressed &&
         (!fusedWith.empty() || node->getType() != Type::Eltwise ||
+         getOriginalOutputPrecisionAtPort(0) != ov::element::f32 ||
          !MatMulKleidiAIExecutor::isSupportedActivation(node->getAlgorithm()) ||
          node->getOriginalOutputPrecisionAtPort(0) != getOriginalOutputPrecisionAtPort(0))) {
         return false;
