@@ -415,6 +415,47 @@ void InferWithHostCompileTests::checkZeroIO(const std::shared_ptr<ov::Model>& mo
     EXPECT_EQ(request.get_output_tensor().data(), replacement.data());
 }
 
+TEST_P(InferWithHostCompileTests, DependentAndIndependentBranches) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    auto first = createModelByName(selectedModelName);
+    auto second = createModelByName(selectedModelName);
+    auto left = first->get_parameters().front();
+    auto right = second->get_parameters().front();
+    right->set_friendly_name("independent_input");
+    right->output(0).get_tensor().set_names({"independent_input"});
+    const auto scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {2.0f});
+    const auto dependent = std::make_shared<ov::op::v1::Multiply>(first->get_results().front()->input_value(0), scale);
+    auto independent = second->get_results().front()->input_value(0);
+    independent.get_tensor().set_names({"independent_output"});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{dependent, independent}, ov::ParameterVector{left, right});
+    auto setup = prepareRuntimeCompareContext(model);
+    if (setup.status == RuntimeCompareStatus::skip) {
+        GTEST_SKIP() << setup.message;
+    }
+    ASSERT_NE(setup.status, RuntimeCompareStatus::fail) << setup.message;
+    auto& request = setup.context.reqDynamic;
+    auto& reference = setup.context.reqReference;
+    const auto shape = makeInputShape(first, 1, false);
+    auto input = ov::test::utils::create_and_fill_tensor(ov::element::f32, shape, 100, 0);
+    auto fixed = ov::test::utils::create_and_fill_tensor(ov::element::f32, shape, 100, 50);
+    for (auto* current : {&request, &reference}) {
+        current->set_input_tensor(0, input);
+        current->set_input_tensor(1, fixed);
+    }
+    for (int round = 0; round < 2; ++round) {
+        SCOPED_TRACE(round);
+        if (round == 1) {
+            std::memset(input.data(), 0, input.get_byte_size());
+        }
+        request.infer();
+        reference.infer();
+        for (size_t port = 0; port < 2; ++port) {
+            SCOPED_TRACE(port);
+            compareInferenceResult(model, request, reference, port);
+        }
+    }
+}
+
 TEST_P(InferWithHostCompileTests, DynamicBatchUsesOneVMExecution) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
     if (!hasDynamicBatch(selectedModelName)) {

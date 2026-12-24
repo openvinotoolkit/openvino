@@ -22,6 +22,8 @@ set(MANDATORY_UNIT_TESTS_LIBS
         "openvino_npu_compiler_adapter"
         "openvino::intel_npu_bytecode_utils"
         "openvino::intel_npu_vm_runtime"
+        "openvino::zero_loader"
+        "openvino::npu_zero_utils"
 
 )
 
@@ -330,4 +332,6 @@ target_sources(${TARGET_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/transformations/shared_weights_utils_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weights_bank_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/vm/buffer.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/vm/kernel_submission.cpp
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/utils/src/vm_runtime/vm_runtime/src/utils/kernel_execution.cpp
 )
