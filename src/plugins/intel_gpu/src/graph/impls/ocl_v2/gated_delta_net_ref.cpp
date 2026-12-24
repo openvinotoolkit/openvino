@@ -273,18 +273,16 @@ bool GatedDeltaNetReplayImplManager::validate_impl(const program_node& node) con
     if (hv % shape(0)[2].get_length() != 0 || hv % shape(1)[2].get_length() != 0 || (gate_width != 1 && gate_width != dk)) {
         return false;
     }
-    if (shape(0)[3] != dk || shape(3)[1] != hv || shape(3)[2] != dv || shape(3)[3] != dk ||
-        shape(4)[2] != hv || shape(5)[2] != hv || shape(5)[3] != 1 ||
-        shape(6)[2] != shape(1)[2] || shape(6)[3] != dk ||
-        shape(7)[2] != hv || shape(7)[3] != dv ||
-        shape(8)[2] != hv || shape(8)[3] != gate_width || shape(9)[2] != hv || shape(9)[3] != 1) {
+    if (shape(0)[3] != dk || shape(3)[1] != hv || shape(3)[2] != dv || shape(3)[3] != dk || shape(4)[2] != hv || shape(5)[2] != hv || shape(5)[3] != 1 ||
+        shape(6)[2] != shape(1)[2] || shape(6)[3] != dk || shape(7)[2] != hv || shape(7)[3] != dv || shape(8)[2] != hv || shape(8)[3] != gate_width ||
+        shape(9)[2] != hv || shape(9)[3] != 1) {
         return false;
     }
 
     const auto valid_output = [&node, &shape](size_t output, size_t type_input, size_t shape_input) {
         const auto& layout = node.get_output_layout(output);
-        return layout.format == format::bfyx && layout.data_type == node.get_input_layout(type_input).data_type &&
-               layout.get_partial_shape().rank() == 4 && layout.get_partial_shape().compatible(shape(shape_input));
+        return layout.format == format::bfyx && layout.data_type == node.get_input_layout(type_input).data_type && layout.get_partial_shape().rank() == 4 &&
+               layout.get_partial_shape().compatible(shape(shape_input));
     };
     return valid_output(0, 0, 2) && valid_output(1, 3, 3);
 }
