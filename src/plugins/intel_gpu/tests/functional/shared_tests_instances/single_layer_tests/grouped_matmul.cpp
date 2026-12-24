@@ -35,13 +35,6 @@ std::string expected_primitive(const std::string& native, const std::string& dec
 
 class GroupedMatMulCompressedLayerTest_GPU : public GroupedMatMulCompressedLayerTest {
 protected:
-    void SetUp() override {
-        if (std::get<2>(GetParam()) == ov::element::u3 && !immad_supported()) {
-            GTEST_SKIP() << "Compressed u3 weights require a systolic GPU (HW_MATMUL capability)";
-        }
-        GroupedMatMulCompressedLayerTest::SetUp();
-    }
-
     void check_results() {
         // Validates weights precision is preserved in the compiled model by
         // finding the FC / GroupedMatMul node in the exec graph and inspecting
@@ -92,6 +85,9 @@ protected:
 
 TEST_P(GroupedMatMulCompressedLayerTest_GPU, Inference) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (std::get<2>(GetParam()) == ov::element::u3 && !immad_supported()) {
+        GTEST_SKIP() << "Compressed u3 weights require a systolic GPU (HW_MATMUL capability)";
+    }
     run();
     check_results();
 }
