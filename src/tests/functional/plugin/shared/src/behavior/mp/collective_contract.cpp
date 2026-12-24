@@ -109,8 +109,15 @@ std::string MPCollectiveContractTest::get_test_case_name(
     return name.str();
 }
 
+std::function<void(ov::Core&)>& MPCollectiveContractTest::core_setup() {
+    static std::function<void(ov::Core&)> setup;
+    return setup;
+}
+
 void MPCollectiveContractTest::SetUp() {
     std::tie(m_device_type, m_world_size) = GetParam();
+    if (const auto& setup = core_setup())
+        setup(m_core);
     std::vector<std::string> ids;
     try {
         ids = m_core.get_property(m_device_type, ov::available_devices);

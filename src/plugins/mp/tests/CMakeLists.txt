@@ -5,8 +5,10 @@
 # Unit tests: the MP transformations (no device).
 add_subdirectory(unit)
 
-# The MP plugin end to end, its ranks on 2-4 devices of type OV_MP_TEST_DEVICE (GPU by default).
-# The collective contract the rank devices meet is tested by the device plugins
-# (src/tests/functional/plugin/shared/include/behavior/mp/).
-add_subdirectory(functional)
+# Functional tests: the MP plugin end to end, its ranks on 2-4 mock rank devices,
+# which run on the reference interpreter of the TEMPLATE plugin.
+if(ENABLE_TEMPLATE)
+    add_subdirectory(mock_device)
+    add_subdirectory(functional)
+endif()
 

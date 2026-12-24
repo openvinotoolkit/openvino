@@ -13,8 +13,6 @@
 // quantization group alignment, head split. Attention is here to make the
 // block realistic, not as the subject -- these blocks use SDPA, and the
 // PagedAttention formulation has its own suite in paged_attention_test.cpp.
-//
-// Needs two or more rank devices (rank_devices.hpp); the suite skips otherwise.
 
 #include <gtest/gtest.h>
 
@@ -22,7 +20,6 @@
 #include <map>
 #include <memory>
 #include <string>
-#include <tuple>
 #include <vector>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
@@ -34,29 +31,15 @@ namespace ov::mp::tp::tests {
 namespace {
 
 constexpr size_t sequence_length = 16;
-
-using Param = std::tuple<uint32_t, ov::element::Type>;
+// Both sides run in f32, so the outputs differ only by the order of the AllReduce summation.
+constexpr double tolerance = 1e-5;
 
 const std::vector<uint32_t> world_sizes = {2, 3, 4};
-const std::vector<ov::element::Type> precisions = {ov::element::f32, ov::element::f16};
 
-class TPAccuracyTest : public ::testing::TestWithParam<Param> {
+class TPAccuracyTest : public ::testing::TestWithParam<uint32_t> {
 protected:
     static uint32_t world_size() {
-        return std::get<0>(GetParam());
-    }
-
-    static ov::element::Type inference_precision() {
-        return std::get<1>(GetParam());
-    }
-
-    void SetUp() override {
-        if (const auto missing = missing_rank_devices(world_size()); !missing.empty())
-            GTEST_SKIP() << missing;
-    }
-
-    static double tolerance() {
-        return inference_precision() == ov::element::f16 ? 1e-2 : 1e-5;
+        return GetParam();
     }
 
     /// The single-device reference and the TP model over the parameter's world size.
@@ -82,9 +65,9 @@ protected:
         return {to_host(reference.get_output_tensor(0)), to_host(parallel.get_output_tensor(0))};
     }
 
-    /// Compares two outputs at the tolerance the current precision warrants.
+    /// Compares two outputs at the f32 tolerance.
     static void expect_close(const ov::Tensor& reference, const ov::Tensor& parallel) {
-        ov::test::utils::compare(reference, parallel, tolerance(), tolerance());
+        ov::test::utils::compare(reference, parallel, tolerance, tolerance);
     }
 
     static ov::Tensor to_host(const ov::Tensor& tensor) {
@@ -111,7 +94,7 @@ protected:
     }
 
     static ov::AnyMap precision_config() {
-        return {ov::hint::inference_precision(inference_precision())};
+        return {ov::hint::inference_precision(ov::element::f32)};
     }
 
     static ov::AnyMap tp_config() {
@@ -120,7 +103,7 @@ protected:
         return config;
     }
 
-    ov::Core core;
+    TestCore core;
 };
 
 TEST_P(TPAccuracyTest, MatchesSingleDeviceOnGatedMlpBlock) {
@@ -430,10 +413,9 @@ TEST_P(TPAccuracyTest, MatchesSingleDeviceOnAnIndivisibleVocabulary) {
 
 INSTANTIATE_TEST_SUITE_P(TP,
                          TPAccuracyTest,
-                         ::testing::Combine(::testing::ValuesIn(world_sizes), ::testing::ValuesIn(precisions)),
-                         [](const ::testing::TestParamInfo<Param>& info) {
-                             return "world" + std::to_string(std::get<0>(info.param)) + "_" +
-                                    std::get<1>(info.param).get_type_name();
+                         ::testing::ValuesIn(world_sizes),
+                         [](const ::testing::TestParamInfo<uint32_t>& info) {
+                             return "world" + std::to_string(info.param);
                          });
 
 }  // namespace

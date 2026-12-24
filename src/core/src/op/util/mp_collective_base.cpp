@@ -8,6 +8,8 @@
 
 namespace ov::op::util {
 
+CollectiveRendezvous::~CollectiveRendezvous() = default;
+
 MPCollectiveBase::MPCollectiveBase(const OutputVector& arguments,
                                    uint32_t group_rank,
                                    uint32_t group_size,
@@ -36,6 +38,42 @@ void MPCollectiveBase::validate_and_infer_types() {
                           m_group_rank,
                           " is outside of a group of ",
                           m_group_size);
+}
+
+void MPCollectiveBase::evaluate_collective(const Tensor& input,
+                                           const EvaluationContext& context,
+                                           const CollectiveRendezvous::Compute& compute) const {
+    const auto found = context.find(CollectiveRendezvous::context_key);
+    const auto rendezvous =
+        found == context.end() ? nullptr : found->second.as<std::shared_ptr<CollectiveRendezvous>>();
+    NODE_VALIDATION_CHECK(this, rendezvous, "CollectiveRendezvous not found.");
+    rendezvous->meet(*this, input, [&](const TensorVector& inputs) {
+        NODE_VALIDATION_CHECK(this,
+                              inputs.size() == m_group_size,
+                              "Got the inputs of ",
+                              inputs.size(),
+                              " ranks for a group of ",
+                              m_group_size,
+                              ".");
+        for (size_t rank = 0; rank < inputs.size(); ++rank) {
+            const auto& other = inputs[rank];
+            NODE_VALIDATION_CHECK(
+                this,
+                other.get_element_type() == input.get_element_type() && other.get_shape() == input.get_shape(),
+                "Rank ",
+                rank,
+                " has an input of ",
+                other.get_element_type(),
+                other.get_shape(),
+                ", rank ",
+                m_group_rank,
+                " one of ",
+                input.get_element_type(),
+                input.get_shape(),
+                ".");
+        }
+        compute(inputs);
+    });
 }
 
 }  // namespace ov::op::util

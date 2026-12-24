@@ -10,8 +10,6 @@
 // down both halves of that contract: what the facade reports and does, and
 // that a model running on the resulting cache computes what a single rank
 // device computes.
-//
-// Needs two or more rank devices (rank_devices.hpp); the suite skips otherwise.
 
 #include <gtest/gtest.h>
 
@@ -56,11 +54,6 @@ std::vector<int32_t> block_range(size_t first, size_t count) {
 
 class TPPagedAttentionTest : public ::testing::Test {
 protected:
-    void SetUp() override {
-        if (const auto missing = missing_rank_devices(world_size); !missing.empty())
-            GTEST_SKIP() << missing;
-    }
-
     /// The cache precision is pinned to f16 rather than left to the plugin,
     /// which would compress it to int8. Quantization is a step function, so the
     /// last-bit difference between a sharded and an unsharded reduction lands
@@ -172,7 +165,7 @@ protected:
         request.infer();
     }
 
-    ov::Core core;
+    TestCore core;
 };
 
 /// A paged-attention block the ranks split one way or another.
@@ -281,7 +274,7 @@ TEST_F(TPPagedAttentionTest, AllocatesReallocatesAndDeallocates) {
 TEST_F(TPPagedAttentionTest, TheCacheOutlivesItsCompiledModelAndCore) {
     ov::AttentionCache cache;
     {
-        ov::Core local;
+        TestCore local;
         auto compiled =
             local.compile_model(make_paged_attention_block(BlockConfig{}), mp_device(world_size), tp_config());
         cache = cache_of(compiled);

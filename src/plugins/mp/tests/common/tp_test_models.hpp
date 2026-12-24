@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -703,6 +704,17 @@ inline ov::Tensor make_block_input(const BlockConfig& config, size_t tokens, int
 /// `tokens` positions for make_paged_attention_block(): [tokens, 1, hidden].
 inline ov::Tensor make_paged_block_input(const BlockConfig& config, size_t tokens, int32_t seed = 7) {
     return make_block_input(ov::Shape{tokens, 1, config.hidden}, seed);
+}
+
+/// The bytes of the model's constants, a floating-point element at `real_bytes` when given.
+inline size_t constant_bytes(const ov::Model& model, std::optional<size_t> real_bytes = std::nullopt) {
+    size_t bytes = 0;
+    for (const auto& node : model.get_ops()) {
+        if (const auto c = ov::as_type_ptr<ov::op::v0::Constant>(node))
+            bytes += real_bytes && c->get_element_type().is_real() ? ov::shape_size(c->get_shape()) * *real_bytes
+                                                                   : c->get_byte_size();
+    }
+    return bytes;
 }
 
 }  // namespace ov::mp::tp::tests

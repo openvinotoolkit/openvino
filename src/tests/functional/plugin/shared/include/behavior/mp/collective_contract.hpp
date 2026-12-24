@@ -32,6 +32,10 @@ class MPCollectiveContractTest : public ::testing::TestWithParam<MPCollectiveCon
 public:
     static std::string get_test_case_name(const ::testing::TestParamInfo<MPCollectiveContractParams>& info);
 
+    /// Prepares the Core of every test before the device is looked up, e.g. registers a test device; a test
+    /// binary sets it before the tests run.
+    static std::function<void(ov::Core&)>& core_setup();
+
 protected:
     using Group = std::vector<std::shared_ptr<ov::mp::IExchange>>;
     using Contexts = std::vector<ov::RemoteContext>;

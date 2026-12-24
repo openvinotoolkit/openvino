@@ -3,8 +3,6 @@
 //
 // The MP plugin's options end to end: what it lists, what it forwards to the
 // rank contexts, and the state API on a split model.
-//
-// Needs two rank devices (rank_devices.hpp); the suite skips otherwise.
 
 #include <gtest/gtest.h>
 
@@ -71,7 +69,7 @@ private:
 
 // Listed by the plugin: the release options only; tuning knobs and debug options are not.
 TEST(MPOptionsTest, ListsItsReleaseOptions) {
-    ov::Core core;
+    TestCore core;
     const auto supported = core.get_property("MP", ov::supported_properties);
     for (const auto* name : {ov::device::priorities.name(),
                              ov::mp::parallelism.name(),
@@ -89,7 +87,7 @@ TEST(MPOptionsTest, ListsItsReleaseOptions) {
 }
 
 TEST(MPOptionsTest, RejectsANegativeTimeout) {
-    ov::Core core;
+    TestCore core;
     OV_EXPECT_THROW(core.compile_model(make_transformer_block(BlockConfig{}),
                                        "MP:" + rank_device_type() + ".0," + rank_device_type() + ".1",
                                        {tensor_parallel(), {ov::mp::communication_timeout_ms.name(), int64_t{-1}}}),
@@ -99,25 +97,20 @@ TEST(MPOptionsTest, RejectsANegativeTimeout) {
 
 // The parallelism is part of the cache key: a blob holds the model split one way.
 TEST(MPOptionsTest, TheParallelismIsACachingProperty) {
-    ov::Core core;
+    TestCore core;
     const auto caching = core.get_property("MP", ov::internal::caching_properties);
     EXPECT_TRUE(ov::util::contains(caching, ov::mp::parallelism.name()));
 }
 
 class MPOptionsOnDevicesTest : public ::testing::Test {
 protected:
-    void SetUp() override {
-        if (const auto missing = missing_rank_devices(world_size); !missing.empty())
-            GTEST_SKIP() << missing;
-    }
-
     ov::Tensor run(const std::shared_ptr<ov::Model>& model, const ov::Tensor& input, ov::AnyMap config = {}) {
         config.insert(tensor_parallel());
         auto request = core.compile_model(model, mp_device(world_size), config).create_infer_request();
         return infer(request, input);
     }
 
-    ov::Core core;
+    TestCore core;
 };
 
 // Set on the plugin instead of the call, the parallelism counts as chosen just the same.
@@ -126,15 +119,19 @@ TEST_F(MPOptionsOnDevicesTest, TheParallelismCanBeSetOnThePlugin) {
     EXPECT_NO_THROW(core.compile_model(make_transformer_block(BlockConfig{}), mp_device(world_size)));
 }
 
-// A staging buffer smaller than a prefill's payloads splits them into chunks; on two
-// ranks the sums are the same, so the result is bit for bit the same.
+// The staging size reaches the rank contexts, and the ranks run with it.
 TEST_F(MPOptionsOnDevicesTest, ACommBufferSizeReachesTheRankContexts) {
     const BlockConfig config;
     const auto model = make_transformer_block(config);
     const auto input = make_block_input(config, 16);
     const auto whole = run(model, input);
-    const auto chunked = run(model, input, {{ov::mp::communication_buffer_size.name(), uint64_t{4096}}});
-    expect_same_bits(whole, chunked);
+    auto compiled = core.compile_model(model,
+                                       mp_device(world_size),
+                                       {tensor_parallel(), {ov::mp::communication_buffer_size.name(), uint64_t{4096}}});
+    // A mock rank model answers what its MP context was created with.
+    EXPECT_EQ(compiled.get_property(ov::mp::internal::communication_buffer_size.name()).as<uint64_t>(), 4096u);
+    auto request = compiled.create_infer_request();
+    expect_same_bits(whole, infer(request, input));
 }
 
 // A staging no device can allocate is refused by name before any context exists.

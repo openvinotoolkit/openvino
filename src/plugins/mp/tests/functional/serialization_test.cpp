@@ -9,8 +9,6 @@
 // was exported from -- the collectives are rebuilt from scratch on import, so a
 // mistake there shows up as wrong numbers rather than as a load failure -- and
 // that a blob which does not belong is refused instead of half-loaded.
-//
-// Needs two or more rank devices (rank_devices.hpp); the suite skips otherwise.
 
 #include <gtest/gtest.h>
 
@@ -109,11 +107,6 @@ protected:
 
 class MPSerializationTest : public ::testing::Test {
 protected:
-    void SetUp() override {
-        if (const auto missing = missing_rank_devices(world_size); !missing.empty())
-            GTEST_SKIP() << missing;
-    }
-
     void TearDown() override {
         if (!m_cache_dir.empty()) {
             std::error_code ec;
@@ -164,7 +157,7 @@ protected:
         return blob.str();
     }
 
-    ov::Core core;
+    TestCore core;
 
 private:
     std::string m_cache_dir;
@@ -349,9 +342,6 @@ TEST_F(MPSerializationTest, CacheEntryIsAnHsmContainer) {
 // IR split two ways and three ways produces different blobs, and handing one to
 // the other would run a graph whose collectives expect ranks that are not there.
 TEST_F(MPSerializationTest, DifferentWorldSizeGetsItsOwnCacheEntry) {
-    if (const auto missing = missing_rank_devices(3); !missing.empty())
-        GTEST_SKIP() << missing << " to compare two world sizes";
-
     BlockConfig config;
     auto model = make_transformer_block(config);
 
@@ -369,9 +359,6 @@ TEST_F(MPSerializationTest, DifferentWorldSizeGetsItsOwnCacheEntry) {
 // Explicit import bypasses the cache key, so the mismatch has to be caught by
 // the blob itself.
 TEST_F(MPSerializationTest, ImportRejectsMismatchedTopology) {
-    if (const auto missing = missing_rank_devices(3); !missing.empty())
-        GTEST_SKIP() << missing << " to request a topology the blob was not built for";
-
     BlockConfig config;
     auto model = make_transformer_block(config);
 

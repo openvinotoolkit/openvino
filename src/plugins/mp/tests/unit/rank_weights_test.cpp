@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
 #include <string>
 #include <tuple>
 
@@ -14,17 +15,6 @@
 
 namespace ov::mp::tp::tests {
 namespace {
-
-/// The bytes of the model's constants, an f32 one at `f32_bytes` per element.
-size_t constant_bytes(const ov::Model& model, size_t f32_bytes) {
-    size_t bytes = 0;
-    for (const auto& node : model.get_ops()) {
-        if (const auto c = ov::as_type_ptr<ov::op::v0::Constant>(node))
-            bytes += c->get_element_type() == ov::element::f32 ? ov::shape_size(c->get_shape()) * f32_bytes
-                                                               : c->get_byte_size();
-    }
-    return bytes;
-}
 
 /// World size and the precision the devices keep floating-point constants in.
 using RankModelWeightsParams = std::tuple<uint32_t, ov::element::Type>;
@@ -39,9 +29,9 @@ public:
 // Read off the analyzed model, the estimate is what each rank model holds once it is built.
 TEST_P(TPRankModelWeightsTest, MatchTheRankModels) {
     const auto& [world_size, precision] = GetParam();
-    const size_t f32_bytes = precision == ov::element::f16 ? 2 : 4;
+    const auto real_bytes = precision == ov::element::f16 ? std::optional<size_t>{2} : std::nullopt;
     auto analyzed = make_block_with_lm_head(BlockConfig{}, 768);
-    ASSERT_NE(constant_bytes(*analyzed, 2), constant_bytes(*analyzed, 4)) << "the model has no f32 constants";
+    ASSERT_NE(constant_bytes(*analyzed, 2), constant_bytes(*analyzed)) << "the model has no f32 constants";
     analyze(analyzed, world_size);
     const auto weights = rank_weights(*analyzed, world_size, precision);
     ASSERT_EQ(weights.per_rank.size(), world_size);
@@ -49,7 +39,7 @@ TEST_P(TPRankModelWeightsTest, MatchTheRankModels) {
     for (uint32_t rank = 0; rank < world_size; ++rank) {
         const auto model = rank_model(analyzed, rank, world_size);
         // Shape constants of the rank model differ in value, never in size; the collectives add none.
-        EXPECT_EQ(weights.per_rank[rank], constant_bytes(*model, f32_bytes)) << "rank " << rank;
+        EXPECT_EQ(weights.per_rank[rank], constant_bytes(*model, real_bytes)) << "rank " << rank;
     }
 }
 

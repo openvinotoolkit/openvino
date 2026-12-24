@@ -5,10 +5,29 @@
 #include "openvino/op/collective_all_reduce.hpp"
 
 #include "collective_all_reduce_shape_inference.hpp"
+#include "element_visitor.hpp"
 #include "itt.hpp"
 #include "openvino/core/validation_util.hpp"
+#include "openvino/reference/collective_all_reduce.hpp"
 
 namespace ov::op::internal {
+namespace all_reduce {
+
+struct Evaluate : element::NoAction<bool> {
+    using element::NoAction<bool>::visit;
+
+    template <element::Type_t ET, class T = fundamental_type_for<ET>>
+    static result_type visit(const TensorVector& inputs, Tensor& out) {
+        std::vector<const T*> data;
+        data.reserve(inputs.size());
+        for (const auto& input : inputs)
+            data.push_back(input.data<const T>());
+        reference::collective_all_reduce_sum(data, out.data<T>(), out.get_size());
+        return true;
+    }
+};
+
+}  // namespace all_reduce
 
 CollectiveAllReduce::CollectiveAllReduce(const Output<Node>& input,
                                          uint32_t group_rank,
@@ -44,6 +63,43 @@ std::shared_ptr<Node> CollectiveAllReduce::clone_with_new_inputs(const OutputVec
                                                  m_group_id,
                                                  m_collective_id,
                                                  m_reduce_op);
+}
+
+bool CollectiveAllReduce::evaluate(TensorVector& outputs,
+                                   const TensorVector& inputs,
+                                   const EvaluationContext& context) const {
+    OV_OP_SCOPE(internal_CollectiveAllReduce_evaluate);
+    OPENVINO_ASSERT(inputs.size() == 1);
+    OPENVINO_ASSERT(outputs.size() == 1);
+    if (!has_evaluate())
+        return false;
+    const auto& in = inputs[0];
+    auto& out = outputs[0];
+    bool computed = false;
+    evaluate_collective(in, context, [&](const TensorVector& group_inputs) {
+        using namespace ov::element;
+        out.set_shape(in.get_shape());
+        computed = IF_TYPE_OF(internal_CollectiveAllReduce_evaluate,
+                              OV_PP_ET_LIST(bf16, f16, f32, f64),
+                              all_reduce::Evaluate,
+                              in.get_element_type(),
+                              group_inputs,
+                              out);
+    });
+    return computed;
+}
+
+bool CollectiveAllReduce::has_evaluate() const {
+    OV_OP_SCOPE(internal_CollectiveAllReduce_has_evaluate);
+    switch (get_input_element_type(0)) {
+    case element::bf16:
+    case element::f16:
+    case element::f32:
+    case element::f64:
+        return m_reduce_op == ReduceOp::SUM;
+    default:
+        return false;
+    }
 }
 
 }  // namespace ov::op::internal
