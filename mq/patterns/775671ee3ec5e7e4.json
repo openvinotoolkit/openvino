@@ -4,10 +4,11 @@
   "signature_hash": "775671ee3ec5e7e4",
   "title": "smoke_SparsePA_CPU_InvalidInputs tests fail: invalid input accepted",
   "category": "Code Issue",
-  "count": 13,
+  "count": 14,
   "first_seen": "2026-12-03T09:31:17Z",
-  "last_seen": "2026-12-24T01:14:38Z",
+  "last_seen": "2026-12-24T07:12:39Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51521794781",
     "https://github.com/openvinotoolkit/openvino/actions/runs/51465958134",
     "https://github.com/openvinotoolkit/openvino/actions/runs/51375454939",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49898678402",
@@ -16,10 +17,10 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/47531512259",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47468714570",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47369827459",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/47360131197",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/47341272459"
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47360131197"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40697",
     "https://github.com/openvinotoolkit/openvino/pull/37459",
     "https://github.com/openvinotoolkit/openvino/pull/41127",
     "https://github.com/openvinotoolkit/openvino/pull/41000",
@@ -28,10 +29,10 @@
     "https://github.com/openvinotoolkit/openvino/pull/37854",
     "https://github.com/openvinotoolkit/openvino/pull/40180",
     "https://github.com/openvinotoolkit/openvino/pull/40638",
-    "https://github.com/openvinotoolkit/openvino/pull/40561",
-    "https://github.com/openvinotoolkit/openvino/pull/38933"
+    "https://github.com/openvinotoolkit/openvino/pull/40561"
   ],
   "recent_timestamps": [
+    "2026-12-24T07:12:39Z",
     "2026-12-24T01:14:38Z",
     "2026-12-23T17:44:59Z"
   ],

@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 722,
+  "total": 723,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7817,6 +7817,17 @@
       "category": "Infrastructure",
       "signature_hash": "77fe2ddb88ce5801",
       "pr_number": "41388"
+    },
+    {
+      "investigation_id": "2026-12-24-07-12-39-580-51521794781",
+      "run_id": "51521794781",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51521794781",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-24T07:12:39Z",
+      "title": "smoke_SparsePA_CPU_InvalidInputs tests fail: invalid input accepted",
+      "category": "Code Issue",
+      "signature_hash": "775671ee3ec5e7e4",
+      "pr_number": "40697"
     }
   ]
 }
