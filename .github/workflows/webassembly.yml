@@ -92,7 +92,7 @@ jobs:
   Build:
     needs: [Docker, Smart_CI]
     if: "!needs.smart_ci.outputs.skip_workflow"
-    timeout-minutes: 40
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
