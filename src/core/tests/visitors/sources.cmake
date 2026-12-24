@@ -34,6 +34,8 @@ set(OV_CORE_TESTS_VISITORS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op/ceiling.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/clamp.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/col2im.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/collective_all_reduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/collective_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/concat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/constant.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/convert.cpp

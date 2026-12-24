@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 
 #include "intel_npu/common/npu.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
@@ -16,9 +17,29 @@ namespace utils {
 bool isNPUDevice(const uint32_t deviceId);
 uint32_t getSliceIdBySwDeviceId(const uint32_t swDevId);
 std::string getPlatformByDeviceName(const std::string_view deviceName);
-std::string getCompilationPlatform(const ov::SoPtr<IEngineBackend>& engineBackend,
-                                   const std::string_view platform,
-                                   const std::string_view deviceId);
+
+/**
+ * @brief Returns the properties of the device to compile for, or nullopt for offline compilation.
+ *
+ * The compilation is online when a device is present and NPU_PLATFORM is either AUTO_DETECT or the platform of that
+ * device. Any other NPU_PLATFORM means offline compilation for that platform.
+ *
+ * @param device The device selected by the DEVICE_ID. Null if none is available.
+ * @param platform The NPU_PLATFORM value.
+ */
+std::optional<IDevice::DeviceProperties> getOnlineDeviceProperties(const std::shared_ptr<IEngineDevice>& device,
+                                                                   const std::string_view platform);
+
+/**
+ * @brief Returns the standardized platform to compile for offline, or an empty string if none is known.
+ *
+ * NPU_PLATFORM has priority. When it is AUTO_DETECT, the platform is taken from the DEVICE_ID, which can name a
+ * platform when no device is present.
+ *
+ * @param platform The NPU_PLATFORM value.
+ * @param deviceId The DEVICE_ID value.
+ */
+std::string getOfflinePlatform(const std::string_view platform, const std::string_view deviceId);
 
 /**
  * @brief Gets the device by its ID.
