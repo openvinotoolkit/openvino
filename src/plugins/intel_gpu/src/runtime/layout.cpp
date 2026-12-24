@@ -359,13 +359,11 @@ std::vector<tensor::value_type> layout::get_pitches() const {
 
 
 size_t layout::get_linear_offset(tensor element) const {
-    auto default_fmt = format::get_default_format(format.dimension(), format::is_weights_format(format), format::is_grouped(format));
+    const size_t fmt_dim = format.dimension();
+    auto default_fmt = format::get_default_format(fmt_dim, format::is_weights_format(format), format::is_grouped(format));
 
-    std::vector<tensor::value_type> lower_sizes, upper_sizes;
-    lower_sizes.assign(data_padding._lower_size.begin(), data_padding._lower_size.begin() + format.dimension());
-    upper_sizes.assign(data_padding._upper_size.begin(), data_padding._upper_size.begin() + format.dimension());
-    const auto& l_padd = tensor(default_fmt, lower_sizes, 0);
-    const auto& u_padd = tensor(default_fmt, upper_sizes, 0);
+    const tensor l_padd(default_fmt, data_padding._lower_size.data(), fmt_dim, 0);
+    const tensor u_padd(default_fmt, data_padding._upper_size.data(), fmt_dim, 0);
 
     auto t = get_tensor();
     for (auto& d : t.raw) {

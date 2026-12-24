@@ -293,10 +293,14 @@ public:
     }
 
     tensor(const format& fmt, const std::vector<value_type>& sizes, value_type default_size = 1)
+        : tensor(fmt, sizes.data(), sizes.size(), default_size) {}
+
+    /// @brief Same as the vector overload, but takes a raw array so callers can avoid a heap allocation.
+    tensor(const format& fmt, const value_type* sizes, size_t count, value_type default_size = 1)
         : tensor(default_size) {
         const auto& in_order = fmt.order();
         const auto& out_order = fmt.internal_order();
-        if (in_order.size() != sizes.size()) {
+        if (in_order.size() != count) {
             throw std::invalid_argument("The count of values passed to initialize tensor does not match passed format.");
         }
 
