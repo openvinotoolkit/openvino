@@ -300,7 +300,7 @@ public:
             } else {
                 const auto rows = params.get_input_layout(0).get_shape()[0];
                 const auto weights = params.get_input_layout(1).get_shape();
-                const auto stage = rows > 1 && weight_type == element::ggufq4k &&
+                const auto stage = rows > 1 &&
                                            !can_execute_gguf_prefill(engine, rows, weights[0], weights[1], weight_type)
                                        ? Q4kStage::decode
                                        : pick_q4k_stage(rows);
@@ -411,7 +411,7 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
         const bool mixed_prefill = rows.is_static() && weight_type == element::ggufq4k &&
                                    engine.get_device_info().gfx_ver.major == 30 &&
                                    (input.data_type == element::f16 || output.data_type == element::f16);
-        const bool sg_fallback = rows.is_static() && weight_type == element::ggufq4k && fp16_io;
+        const bool sg_fallback = rows.is_static() && fp16_io;
         if (rows != ov::Dimension(1) &&
             (max_rows <= 1 || (!fp16_io && !mixed_prefill) ||
              (!sg_fallback && !can_execute_gguf_prefill(engine, max_rows, weight_shape[0], weight_shape[1], weight_type)))) {

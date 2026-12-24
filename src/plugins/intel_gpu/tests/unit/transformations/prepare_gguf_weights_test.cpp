@@ -985,11 +985,17 @@ TEST(PrepareGGUFWeights, NativeQ4KDecodeDispatchesExplicitShuffledWeights) {
     EXPECT_THROW(static_cast<void>(cldnn::network(engine, unsupported, config)), ov::Exception);
 }
 
-void check_q4k_static_prefill(element::Type output_type, element::Type input_type = element::f16, bool sg_fallback = false) {
+void check_static_shuffled_fc(element::Type output_type,
+                              element::Type input_type = element::f16,
+                              bool sg_fallback = false,
+                              element::Type weight_type = element::ggufq4k,
+                              gguf::GgufTensorType gguf_type = gguf::GGUF_TYPE_Q4_K,
+                              size_t block_bytes = 144,
+                              const std::string& format = "q4k") {
     auto& engine = ::tests::get_test_engine();
     constexpr size_t width = 512;
-    if (!ocl::can_execute_gguf_prefill(engine, 1024, 128, width)) {
-        GTEST_SKIP() << "Requires FP16 Q4_K prefill support";
+    if (!ocl::can_execute_gguf_prefill(engine, 1024, 128, width, weight_type)) {
+        GTEST_SKIP() << "Requires FP16 GGUF prefill support for the selected format";
     }
     const bool fp32_output = output_type == element::f32;
     const bool fp32_input = input_type == element::f32;
@@ -1000,12 +1006,11 @@ void check_q4k_static_prefill(element::Type output_type, element::Type input_typ
     struct PrefillCase {
         size_t rows;
         size_t channels;
-        const char* implementation;
+        std::string implementation;
     };
+        const auto sg_impl = "fc_gguf_" + format + "_sg__";
         const auto cases = sg_fallback
-                                                     ? std::vector<PrefillCase>{{1, 48, "fc_gguf_q4k_sg__"},
-                                                                                                            {2, 48, "fc_gguf_q4k_sg__"},
-                                                                                                            {8, 48, "fc_gguf_q4k_sg__"}}
+                                                     ? std::vector<PrefillCase>{{1, 48, sg_impl}, {2, 48, sg_impl}, {8, 48, sg_impl}}
                                                      : std::vector<PrefillCase>{
                                                          {2, 128, "fc_gguf_gemm_q4k_small_m__"},
                              PrefillCase{33, 128, "fc_gguf_gemm_q4k_small_m__"},
@@ -1021,12 +1026,12 @@ void check_q4k_static_prefill(element::Type output_type, element::Type input_typ
         const auto [rows, channels, expected_impl] = test;
         SCOPED_TRACE(rows);
         if (sg_fallback)
-            ASSERT_FALSE(ocl::can_execute_gguf_prefill(engine, 8, channels, width));
+            ASSERT_FALSE(ocl::can_execute_gguf_prefill(engine, 8, channels, width, weight_type));
         const Shape weight_shape{channels, width};
-        const auto weights = make_k_quant_weights(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, weight_shape);
+        const auto weights = make_k_quant_weights(weight_type, gguf_type, block_bytes, weight_shape);
         const auto bytes = as_type_ptr<Constant>(weights.packed->get_input_node_shared_ptr(0));
         ASSERT_TRUE(bytes);
-        const cldnn::layout weight_layout{PartialShape(weight_shape), element::ggufq4k, cldnn::format::bfyx};
+        const cldnn::layout weight_layout{PartialShape(weight_shape), weight_type, cldnn::format::bfyx};
         const cldnn::layout input_layout{PartialShape{rows, width}, input_type, cldnn::format::bfyx};
         const auto input = engine.allocate_memory(input_layout);
         std::vector<ov::float16> activation(rows * width);
@@ -1041,7 +1046,7 @@ void check_q4k_static_prefill(element::Type output_type, element::Type input_typ
         else
             ::tests::set_values(input, activation);
         cldnn::kernel::ptr shuffle_kernel;
-        auto shuffled = ocl::upload_shuffled_gguf_weights(engine, weight_layout, element::ggufq4k, weight_shape,
+        auto shuffled = ocl::upload_shuffled_gguf_weights(engine, weight_layout, weight_type, weight_shape,
                                                           bytes->get_data_ptr(), shuffle_kernel);
         ASSERT_TRUE(shuffled);
 
@@ -1088,19 +1093,31 @@ void check_q4k_static_prefill(element::Type output_type, element::Type input_typ
 }
 
 TEST(PrepareGGUFWeights, NativeQ4KPrefillDispatchesExplicitShuffledWeights) {
-    check_q4k_static_prefill(element::f16);
+    check_static_shuffled_fc(element::f16);
 }
 
 TEST(PrepareGGUFWeights, NativeQ4KPrefillWritesFp32WithoutFp16Rounding) {
-    check_q4k_static_prefill(element::f32);
+    check_static_shuffled_fc(element::f32);
 }
 
 TEST(PrepareGGUFWeights, NativeQ4KPrefillRoundsFp32InputToFp16) {
-    check_q4k_static_prefill(element::f16, element::f32);
+    check_static_shuffled_fc(element::f16, element::f32);
 }
 
 TEST(PrepareGGUFWeights, NativeQ4KStaticShuffledUsesSgWhenPrefillIsUnavailable) {
-    check_q4k_static_prefill(element::f16, element::f16, true);
+    check_static_shuffled_fc(element::f16, element::f16, true);
+}
+
+TEST(PrepareGGUFWeights, NativeQ5KStaticShuffledUsesSgWhenPrefillIsUnavailable) {
+    check_static_shuffled_fc(element::f16, element::f16, true, element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, "q5k");
+}
+
+TEST(PrepareGGUFWeights, NativeQ6KStaticShuffledUsesSgWhenPrefillIsUnavailable) {
+    check_static_shuffled_fc(element::f16, element::f16, true, element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, "q6k");
+}
+
+TEST(PrepareGGUFWeights, NativeQ80StaticShuffledUsesSgWhenPrefillIsUnavailable) {
+    check_static_shuffled_fc(element::f16, element::f16, true, element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, "q8_0");
 }
 
 void check_dynamic_shuffled_stages(element::Type weight_type,
