@@ -8,6 +8,7 @@
 
 #include "activation_inst.h"
 #include "condition_inst.h"
+#include "crop_inst.h"
 #include "dynamic_quantize_inst.h"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "loop_inst.h"
@@ -783,6 +784,9 @@ void program_node::save(cldnn::BinaryOutputBuffer& ob) const {
     ob << data_flow;
     ob << in_shape_of_subgraph;
     ob << runtime_skippable;
+    if (is_type<crop>()) {
+        ob << as<crop>().can_runtime_contiguous_subbuffer();
+    }
 
     ob << output;
     ob << user_mark;
@@ -983,6 +987,11 @@ void program_node::load(cldnn::BinaryInputBuffer& ib) {
     ib >> data_flow;
     ib >> in_shape_of_subgraph;
     ib >> runtime_skippable;
+    if (is_type<crop>()) {
+        bool can_contig_subbuf = false;
+        ib >> can_contig_subbuf;
+        as<crop>().set_runtime_contiguous_subbuffer(can_contig_subbuf);
+    }
 
     ib >> output;
     ib >> user_mark;

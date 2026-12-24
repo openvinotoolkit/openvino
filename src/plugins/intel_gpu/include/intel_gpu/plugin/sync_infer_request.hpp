@@ -217,6 +217,13 @@ private:
     std::vector<InputAliasRange> m_input_alias_ranges;
     bool m_input_alias_ranges_valid = false;
 
+    struct InputUsmTypeCache {
+        const ov::ITensor* last_queried_tensor = nullptr;
+        const void* last_queried_host_ptr = nullptr;
+        cldnn::allocation_type cached_usm_type = cldnn::allocation_type::unknown;
+    };
+    std::unordered_map<size_t, InputUsmTypeCache> m_input_usm_type_caches;
+
     uint64_t total_output_bytes = 0;
 
     // Per-output-port OutputMemoryBlock for zero-copy dynamic output.

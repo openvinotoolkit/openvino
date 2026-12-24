@@ -92,6 +92,14 @@ struct argument_desc {
 
     Types t;
     uint32_t index;
+
+    bool operator==(const argument_desc& rhs) const {
+        return t == rhs.t && index == rhs.index;
+    }
+
+    bool operator!=(const argument_desc& rhs) const {
+        return !(*this == rhs);
+    }
 };
 
 using arguments_desc = std::vector<argument_desc>;
