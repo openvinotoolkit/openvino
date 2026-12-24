@@ -24,6 +24,7 @@
 #include "eltwise_inst.h"
 #include "experimental_detectron_roi_feature_extractor_inst.hpp"
 #include "fully_connected_inst.h"
+#include "gated_delta_net_inst.h"
 #include "gather_inst.h"
 #include "gemm_inst.h"
 #include "graph_optimizer/prepare_buffer_fusing.h"
@@ -320,39 +321,43 @@ event::ptr primitive_inst::set_output_memory(memory::ptr mem_new, bool check, si
     return ev;
 }
 
-void primitive_inst::rebind_reused_eltw_output() {
+bool primitive_inst::rebind_reused_eltw_output() {
     // Called once from network::allocate_primitives(); later calls are no-ops.
     if (!_reused_eltw_rebind_pending) {
-        return;
+        return true;
     }
     _reused_eltw_rebind_pending = false;
     const void* ctor_ptr = _reused_eltw_ctor_dst_ptr;
     _reused_eltw_ctor_dst_ptr = nullptr;
     if (_reused_eltw_dep_idx < 0 || is_dynamic() || is_constant() || _outputs.empty() || !_outputs[0]) {
-        return;
+        return true;
     }
     // _deps may not be built yet at this point (build_insts_deps() runs after allocate_primitives()); use the node graph.
     if (!_node || static_cast<size_t>(_reused_eltw_dep_idx) >= _node->get_dependencies().size()) {
-        return;
+        return true;
     }
     const auto dep_port = _node->get_dependency_with_port(_reused_eltw_dep_idx);
     const auto dep_inst = _network.get_primitive(dep_port.first->id());
     if (dep_port.second != 0) {
+#ifndef NDEBUG
+        // The re-freeze downgrades a frozen sum whose addend is not output port 0, so a pending rebind never gets here.
+        OPENVINO_ASSERT(false, "[GPU] ", id(), " rebinds an in-place sum dst to output port ", dep_port.second, " of ", dep_port.first->id());
+#endif
         GPU_DEBUG_TRACE_DETAIL << id() << ": reused eltw dep " << dep_port.first->id() << " has output port " << dep_port.second
                                << "; keep the constructor binding (unreachable: the sum predicate rejects a dependency on output port != 0)" << std::endl;
-        return;
+        return false;
     }
     if (!dep_inst || !dep_inst->outputs_allocated() || dep_inst->_outputs.empty() || !dep_inst->_outputs[0]) {
-        return;
+        return false;  // the addend buffer does not exist yet: the rebind was supposed to run but could not
     }
     // Rebind only while dst is still the buffer bound at construction time (compared by raw pointer, no memory::ptr is held).
     if (_outputs[0]->buffer_ptr() != ctor_ptr) {
-        return;
+        return false;  // dst was rebound externally: not ours to re-point
     }
     auto& eng = get_network().get_engine();
     auto dep_mem = dep_inst->_outputs[0];
     if (eng.is_the_same_buffer(*dep_mem, *_outputs[0])) {
-        return;
+        return true;
     }
     const auto& out_layout = _impl_params->get_output_layout(0);
 #ifndef NDEBUG
@@ -362,39 +367,15 @@ void primitive_inst::rebind_reused_eltw_output() {
     GPU_DEBUG_TRACE_DETAIL << id() << ": rebind sum dst to output of " << dep_inst->id() << std::endl;
     set_output_memory(new_mem, false, 0);
     _output_aliases_reused_eltw = true;
+    return true;
 }
 
-bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
-    if (idx < 0 || !_node) {
-        return false;
-    }
-    const fused_primitive_desc* fused_op_desc = nullptr;
-    for (const auto& fused_op : _node->get_fused_primitives()) {
-        if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1 && fused_op.has_outer_dep() && fused_op.outer_dep_start_idx == idx) {
-            fused_op_desc = &fused_op;
-            break;
-        }
-    }
-    if (!fused_op_desc) {
-        return false;
-    }
-    const auto mode = fused_op_desc->typed_desc<eltwise>()->mode;
-    if (mode == eltwise_mode::sum) {
-        return true;
-    }
-    if (mode != eltwise_mode::prod) {
-        return false;
-    }
 #ifdef ENABLE_ONEDNN_FOR_GPU
-    // The impl may be a clone from a cache whose key does not cover the oneDNN post-op structure, so the answer is taken from the compiled
-    // attrs of the actual impl and verified against this node's own post-op list.
-    if (!_impl || !_impl->is_onednn()) {
-        return false;
-    }
-    const auto& list = _impl_params->fused_desc_onednn;
-    std::vector<post_op_kind> expected;
-    expected.reserve(list.size());
-    std::optional<size_t> inplace_slot;
+compiled_post_op_slots get_compiled_post_op_slots(const std::vector<fused_primitive_desc_onednn>& list,
+                                                  size_t mem_dep,
+                                                  std::initializer_list<onednn_post_op_type> wanted) {
+    compiled_post_op_slots res;
+    res.kinds.reserve(list.size());
     for (const auto& e : list) {
         post_op_kind kind = post_op_kind::unsupported;
         switch (e.op_type) {
@@ -430,15 +411,61 @@ bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
         default:
             break;
         }
-        if (e.op_type == onednn_post_op_type::binary_mul_inplace && e.mem_dep == static_cast<size_t>(idx)) {
-            inplace_slot = expected.size();
+        if (!res.slot && e.mem_dep == mem_dep && std::find(wanted.begin(), wanted.end(), e.op_type) != wanted.end()) {
+            res.slot = res.kinds.size();
         }
-        expected.push_back(kind);
+        res.kinds.push_back(kind);
     }
-    if (!inplace_slot) {
+    return res;
+}
+
+std::vector<size_t> compiled_slot_list_indices(const std::vector<fused_primitive_desc_onednn>& list) {
+    std::vector<size_t> res;
+    res.reserve(list.size());
+    for (size_t i = 0; i < list.size(); i++) {
+        if (occupies_compiled_post_op_slot(list[i])) {
+            res.push_back(i);
+        }
+    }
+    return res;
+}
+#endif  // ENABLE_ONEDNN_FOR_GPU
+
+bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
+    if (idx < 0 || !_node) {
         return false;
     }
-    return _impl->is_binary_mul_inplace_post_op(expected, *inplace_slot);
+    const fused_primitive_desc* fused_op_desc = nullptr;
+    for (const auto& fused_op : _node->get_fused_primitives()) {
+        if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1 && fused_op.has_outer_dep() && fused_op.outer_dep_start_idx == idx) {
+            fused_op_desc = &fused_op;
+            break;
+        }
+    }
+    if (!fused_op_desc) {
+        return false;
+    }
+    const auto mode = fused_op_desc->typed_desc<eltwise>()->mode;
+    if (mode != eltwise_mode::sum && mode != eltwise_mode::prod) {
+        return false;
+    }
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    // The impl may be a clone from a cache whose key does not cover the oneDNN post-op structure (a structure check), and a sum is only a sum
+    // if the impl was actually compiled with one: oneDNN does not bind src1 for a sum, so aliasing dst onto the addend of an impl that
+    // was built with a binary_add reads garbage. The answer is therefore taken from the compiled attrs of the actual impl, verified
+    // against this node's own post-op list.
+    if (!_impl || !_impl->is_onednn()) {
+        return false;
+    }
+    const auto slots = (mode == eltwise_mode::sum)
+                           ? get_compiled_post_op_slots(_impl_params->fused_desc_onednn,
+                                                        static_cast<size_t>(idx),
+                                                        {onednn_post_op_type::sum, onednn_post_op_type::optimized_sum})
+                           : get_compiled_post_op_slots(_impl_params->fused_desc_onednn, static_cast<size_t>(idx), {onednn_post_op_type::binary_mul_inplace});
+    if (!slots.slot) {
+        return false;
+    }
+    return (mode == eltwise_mode::sum) ? _impl->is_sum_post_op(slots.kinds, *slots.slot) : _impl->is_binary_mul_inplace_post_op(slots.kinds, *slots.slot);
 #else
     return false;
 #endif
@@ -593,11 +620,7 @@ void primitive_inst::update_shape() {
     }
 
     // Even though the predecessors' shapes are not changed, the output shape might be updated by the mem_dep
-    auto memory_deps = get_node().get_const_memory_deps();
-    for (auto& i : get_node().get_shape_infer_dependencies()) {
-        if (memory_deps.count(i) > 0) {
-            continue;
-        }
+    for (const size_t i : _runtime_shape_infer_deps) {
         if (i >= _deps.size()) {
             continue;
         }
@@ -627,11 +650,12 @@ void primitive_inst::update_shape() {
         return;
     }
 
+    auto memory_deps = get_node().get_const_memory_deps();
     std::vector<event::ptr> dependencies_events;
     auto queue_type = get_network().get_stream().get_queue_type();
     bool has_runtime_deps = false;
     bool need_queue_finish = false;
-    for (auto& i : get_node().get_shape_infer_dependencies()) {
+    for (auto& i : _shape_infer_deps) {
         // Some primitives may have flexible count of deps (e.g. reshape), thus allow skipping some deps
         if (memory_deps.count(i) > 0 || i >= get_node().get_dependencies().size()) {
             continue;
@@ -833,7 +857,7 @@ bool primitive_inst::need_reset_output_memory() const {
             // The optimized out user aliases its data input only. Shape infer dependencies (e.g. the target shape of a reshape)
             // are read on host to calculate the output shape, so they must not be reset. The reset is an asynchronous fill which
             // may overwrite the values that a CPU impl (e.g. shape_of) has already written on host.
-            const auto shape_infer_deps = user_inst->get_node().get_shape_infer_dependencies();
+            const auto& shape_infer_deps = user_inst->shape_infer_dependencies();
             if (std::find(shape_infer_deps.begin(), shape_infer_deps.end(), dependency_idx) != shape_infer_deps.end()) {
                 continue;
             }
@@ -2815,7 +2839,9 @@ void primitive_inst::prepare_primitive() {
     // If it is optimized out or skipped for zero dimension at the previous iteration,
     // Set this flag true to reset output memory in realloc_if_needed.
     const bool prev_execution_skipped = can_be_optimized() || (_impl_params->output_layouts[0].is_static() && _impl_params->output_layouts[0].count() == 0);
-    const auto orig_outputs = _outputs;
+    // Held, not raw pointers: a released buffer could be replaced at the same address before the comparison below.
+    const memory::ptr orig_output = _outputs.empty() ? nullptr : _outputs[0];
+    const std::vector<memory::ptr> orig_other_outputs(_outputs.size() > 1 ? std::next(_outputs.begin()) : _outputs.end(), _outputs.end());
     const bool output_reallocation_requested = _output_reallocation_requested ||
         (_remote_permute_output_alias && !get_network().is_output_remote_memory(*_remote_permute_output_alias));
     _output_reallocation_requested = false;
@@ -2828,6 +2854,12 @@ void primitive_inst::prepare_primitive() {
         if (_impl_params->output_layouts[0].count() == 0) {
             GPU_DEBUG_TRACE_DETAIL << id() << " : Skipping because output data is empty " << std::endl;
             set_flag(ExecutionFlags::SKIP);
+            // An empty sequence still has to hand the recurrent state through: output 1 is the input state. The copy
+            // runs in execute(), after the producers of the state.
+            if (is_empty_state_passthrough()) {
+                realloc_outputs(prev_execution_skipped);
+                OPENVINO_ASSERT(_outputs.size() == 2 && _outputs[1], "[GPU] ", id(), ": present_state buffer is not allocated");
+            }
         }
 
         // subgraph_input_changed can be available only shape_of is dynamic.
@@ -2982,15 +3014,21 @@ void primitive_inst::prepare_primitive() {
 
     if (!get_node().is_type<condition>() && !get_node().is_type<loop>()) {
         for (size_t i = 0; i < _outputs.size(); ++i) {
-            if (!orig_outputs[i] && !_outputs[i]) {
+            const memory* orig = nullptr;
+            if (i == 0) {
+                orig = orig_output.get();
+            } else if (i - 1 < orig_other_outputs.size()) {
+                orig = orig_other_outputs[i - 1].get();
+            }
+            if (!orig && !_outputs[i]) {
                 continue;
             }
 
-            if ((!orig_outputs[i] && _outputs[i]) || (orig_outputs[i] && !_outputs[i])) {
+            if ((!orig && _outputs[i]) || (orig && !_outputs[i])) {
                 set_flag(ExecutionFlags::MEMORY_CHANGED);
                 break;
             }
-            if (!get_network().get_engine().is_the_same_buffer(*orig_outputs[i], *_outputs[i])) {
+            if (orig != _outputs[i].get() && !get_network().get_engine().is_the_same_buffer(*orig, *_outputs[i])) {
                 set_flag(ExecutionFlags::MEMORY_CHANGED);
                 break;
             }
@@ -3040,10 +3078,30 @@ void primitive_inst::prepare_primitive() {
     }
 }
 
+bool primitive_inst::is_empty_state_passthrough() const {
+    return get_node().is_type<gated_delta_net>() && _impl_params->output_layouts.size() == 2 &&
+           _impl_params->output_layouts[0].is_static() && _impl_params->output_layouts[0].count() == 0 &&
+           _impl_params->output_layouts[1].is_static() && _impl_params->output_layouts[1].count() != 0;
+}
+
 void primitive_inst::execute() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle(id() + "::execute"));
     GPU_DEBUG_PROFILED_STAGE(instrumentation::pipeline_stage::inference);
     if (get_flag(ExecutionFlags::SKIP)) {
+        if (is_empty_state_passthrough()) {
+            // The skipped path collected no dependency events; wait for the producers of the state before copying it.
+            auto& stream = get_network().get_stream();
+            if (stream.get_queue_type() == QueueTypes::out_of_order) {
+                for (auto& input : _exec_deps) {
+                    add_dep_event(input->get_impl_params()->out_event);
+                }
+                stream.wait_for_events(_impl_params->dep_events);
+            }
+            OPENVINO_ASSERT(_outputs.size() == 2 && _outputs[1], "[GPU] ", id(), ": present_state buffer is not allocated");
+            // The raw copy reads the source from byte 0, so a padded (in-place cropped) state cannot be copied.
+            OPENVINO_ASSERT(dep_memory_ptr(3)->size() == _outputs[1]->size(), "[GPU] ", id(), ": a padded past_state is not supported for an empty sequence");
+            _outputs[1]->copy_from(stream, *dep_memory_ptr(3), true);
+        }
         set_out_event(get_network().get_stream().aggregate_events(_impl_params->dep_events));
         return;
     }
@@ -3124,6 +3182,16 @@ void primitive_inst::build_deps() {
         for (size_t i = 0; i < _deps.size(); ++i) {
             if (!_deps[i].first->get_node().is_type<data>()) {
                 _runtime_dep_idx.push_back(i);
+            }
+        }
+        const auto& node = get_node();
+        _shape_infer_deps = node.get_shape_infer_dependencies();
+        _runtime_shape_infer_deps.clear();
+        for (const size_t i : _shape_infer_deps) {
+            // As in program_node::get_const_memory_deps()
+            const bool const_memory_dep = i < node.get_dependencies().size() && !node.is_fused_dep(i) && node.get_dependency(i).is_type<data>();
+            if (!const_memory_dep) {
+                _runtime_shape_infer_deps.push_back(i);
             }
         }
     }
@@ -3255,21 +3323,6 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
                 _outputs = allocate_outputs();
             }
         }
-#if defined(ENABLE_ONEDNN_FOR_GPU) && !defined(NDEBUG)
-        // A static oneDNN impl whose attrs were frozen with a sum post-op accumulates into dst, so dst must alias that dependency.
-        if (!node.is_dynamic() && _impl && _impl->is_onednn()) {
-            for (const auto& e : node.get_fused_primitives_onednn()) {
-                if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum) {
-                    OPENVINO_ASSERT(reused_eltwmem_idx == static_cast<int32_t>(e.mem_dep) && alias_ok,
-                                    "[GPU] ",
-                                    id(),
-                                    ": sum post-op frozen for dependency ",
-                                    e.mem_dep,
-                                    " but dst does not alias it");
-                }
-            }
-        }
-#endif
     }
     if (_node) {
         GPU_DEBUG_TRACE_DETAIL << get_node().type()->to_string(*_node) << "\n";
@@ -3286,6 +3339,31 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
     }
     OPENVINO_ASSERT(_outputs.size() == get_node().get_output_layouts().size());
     OPENVINO_ASSERT(_max_output_layout_count.size() == get_node().get_output_layouts().size());
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    // Checked in Release on purpose: a loud failure at network construction beats silently summing onto uninitialized memory. oneDNN does
+    // not bind src1 for a sum, so the compiled post-op chain must have exactly the structure the node's frozen list describes (a compiled
+    // sum under a binary_add entry, or the reverse, is a mismatch), and every compiled in-place sum must have the output bound to the
+    // addend. Covers nodes that skipped allocation (a slot of an in-place concat) as well: no compiled sum may survive there. A node with
+    // an empty list, or an impl without compiled attributes (a gemm with a zero-element input), has no chain to compare.
+    if (!node.is_dynamic() && _impl && _impl->is_onednn() && _impl->has_compiled_post_op_chain() && !_impl_params->fused_desc_onednn.empty()) {
+        const auto& list = _impl_params->fused_desc_onednn;
+        const auto kinds = get_compiled_post_op_slots(list, 0, {}).kinds;
+        OPENVINO_ASSERT(_impl->post_op_structure_matches(kinds),
+                        "[GPU] the compiled oneDNN post-op chain of ",
+                        id(),
+                        " does not match its frozen post-op list");
+        for (const auto slot : _impl->compiled_sum_post_op_slots()) {
+            OPENVINO_ASSERT(_output_aliases_reused_eltw,
+                            "[GPU] the oneDNN impl of ",
+                            id(),
+                            " was compiled with an in-place sum at post-op slot ",
+                            slot,
+                            " but the output buffer is not bound to the addend (allocate_memory=",
+                            allocate_memory,
+                            ")");
+        }
+    }
+#endif  // ENABLE_ONEDNN_FOR_GPU
 }
 
 memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_t idx, bool reset, bool lockable, bool shareable) {

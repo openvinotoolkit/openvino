@@ -863,7 +863,9 @@ void loop_inst::concatenated_memory_mapping::slice_mem(const int64_t num_iterati
                             ") should be same with sliced_mems.size(", sliced_mems.size(), ")");
     OPENVINO_ASSERT(concatenated_mem != nullptr, "concatenated_mem should not be nullptr");
 
-    auto concat_layout = concat_data_prim->get_output_layout(io_prim_map.external_id.idx);
+    const auto concat_prim = concat_data_prim.lock();
+    OPENVINO_ASSERT(concat_prim != nullptr, "[GPU] concat_data_prim is not alive");
+    auto concat_layout = concat_prim->get_output_layout(io_prim_map.external_id.idx);
     auto sliced_layout = sliced_data_prim->get_output_layout(io_prim_map.internal_id.idx);
     auto concat_mem_shape = concat_layout.get_shape();
     auto sliced_mem_shape = sliced_layout.get_shape();
@@ -945,7 +947,9 @@ void loop_inst::concatenated_memory_mapping::concat_mem(const int64_t curent_ite
                         ") should be less than the number of sliced_mems(", sliced_mems.size(), ")");
     OPENVINO_ASSERT(concatenated_mem != nullptr, "concatenated_mem should not be nullptr");
 
-    auto concat_layout = concat_data_prim->get_output_layout(io_prim_map.external_id.idx);
+    const auto concat_prim = concat_data_prim.lock();
+    OPENVINO_ASSERT(concat_prim != nullptr, "[GPU] concat_data_prim is not alive");
+    auto concat_layout = concat_prim->get_output_layout(io_prim_map.external_id.idx);
     auto sliced_layout = sliced_data_prim->get_output_layout(io_prim_map.internal_id.idx);
     auto concat_mem_shape = concat_layout.get_shape();
     auto sliced_mem_shape = sliced_layout.get_shape();

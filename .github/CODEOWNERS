@@ -70,6 +70,23 @@
 /src/common/snippets/ @openvinotoolkit/openvino-ie-cpu-maintainers
 /thirdparty/xbyak/ @openvinotoolkit/openvino-ie-cpu-maintainers
 
+# OpenVINO CPU ARM:
+/src/plugins/intel_cpu/**/aarch64/**/* @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/**/arm/**/* @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/**/acl/**/* @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/**/kleidiai/**/* @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/**/kai/**/* @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/src/utils/arm_isa_support.* @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/thirdparty/ComputeLibrary/**/* @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/thirdparty/ComputeLibrary @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/thirdparty/kleidiai @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/thirdparty/ACLConfig.cmake @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/thirdparty/FindACL.cmake @openvinotoolkit/openvino-arm-maintainers
+/cmake/arm*.toolchain.cmake @openvinotoolkit/openvino-arm-maintainers
+/cmake/rpi* @openvinotoolkit/openvino-arm-maintainers
+/cmake/rpi_cross/**/* @openvinotoolkit/openvino-arm-maintainers
+/.github/dockerfiles/**/*arm64*/**/* @openvinotoolkit/openvino-arm-maintainers
+
 # OpenVINO LPT
 /src/common/low_precision_transformations/  @openvinotoolkit/openvino-ie-lpt-maintainers
 
@@ -130,6 +147,7 @@
 /docs/CMakeLists.txt @openvinotoolkit/openvino-ie-maintainers
 /**/*.rst  @openvinotoolkit/openvino-docs-maintainers
 /**/*.md  @openvinotoolkit/openvino-docs-maintainers
+/src/plugins/intel_cpu/**/*.md @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-cpu-maintainers
 /**/*.svg  @openvinotoolkit/openvino-docs-maintainers
 /docs/openvino-workflow/model-preparation/ @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ovc-maintainers
 /docs/openvino-workflow/running-inference/ @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-maintainers
@@ -159,6 +177,7 @@
 /.claude/skills/ov-public-api-review/ @openvinotoolkit/openvino-ngraph-maintainers @openvinotoolkit/openvino-ie-maintainers
 /.claude/skills/code-review/references/transformations.md @openvinotoolkit/openvino-ie-transformations-maintainers
 /.claude/skills/code-review/references/plugins.md @openvinotoolkit/openvino-ie-maintainers
+/.claude/skills/code-review/references/cpu.md @openvinotoolkit/openvino-ie-cpu-maintainers
 /.claude/skills/code-review/references/bindings.md @openvinotoolkit/openvino-ie-python-api-maintainers @openvinotoolkit/openvino-c-api-maintainers @openvinotoolkit/openvino-js-api-maintainers
 /.claude/skills/code-review/references/ci.md @openvinotoolkit/openvino-ci-maintainers
 /.claude/skills/ov-gpu-kernel-design/ @openvinotoolkit/openvino-ie-gpu-maintainers
