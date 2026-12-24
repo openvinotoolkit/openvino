@@ -165,6 +165,44 @@ std::vector<SparseSDPALayerTestParams> shuffled_cases() {
     return cases;
 }
 
+// The CPU node against the TEMPLATE reference (ov::reference::sparse_attention): both selection-head groupings, causal
+// and noncausal, left-padded batches and shuffled selections, in every activation precision.
+std::vector<SparseSDPALayerTestParams> template_ref_cases() {
+    std::vector<SparseSDPALayerTestParams> cases;
+    for (const auto precision : all_precisions) {
+        for (const size_t h_sel : {1, 2}) {
+            for (const bool causal : {true, false}) {
+                for (const size_t batch : {1, 2}) {
+                    cases.push_back(make_case(precision, h_sel, causal, batch, 16, 2));
+                }
+            }
+        }
+    }
+    return cases;
+}
+
+std::vector<SparseSDPALayerTestParams> template_ref_padded_cases() {
+    std::vector<SparseSDPALayerTestParams> cases;
+    for (const auto precision : {ov::element::f32, ov::element::bf16}) {
+        for (const bool causal : {true, false}) {
+            cases.push_back(make_case(precision, 1, causal, 4, 16, 2, {40, 37, 32, 4}));
+        }
+    }
+    return cases;
+}
+
+std::vector<SparseSDPALayerTestParams> template_ref_shuffled_cases() {
+    std::vector<SparseSDPALayerTestParams> cases;
+    for (const auto precision : {ov::element::f32, ov::element::bf16}) {
+        for (const bool causal : {true, false}) {
+            for (const auto& key_length : {std::vector<size_t>{}, std::vector<size_t>{96, 70}}) {
+                cases.push_back(make_case(precision, 1, causal, 2, 32, 4, key_length, 96, 20, 1, true));
+            }
+        }
+    }
+    return cases;
+}
+
 }  // namespace
 
 INSTANTIATE_TEST_SUITE_P(smoke_SparseSDPA_CPU_SelectionHeads,
@@ -195,6 +233,21 @@ INSTANTIATE_TEST_SUITE_P(smoke_SparseSDPA_CPU_AMX_Packed,
 INSTANTIATE_TEST_SUITE_P(smoke_SparseSDPA_CPU_Shuffled,
                          SparseSDPALayerCPUTest,
                          testing::ValuesIn(shuffled_cases()),
+                         SparseSDPALayerCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_SparseSDPA_CPU_TemplateRef,
+                         SparseSDPATemplateRefCPUTest,
+                         testing::ValuesIn(template_ref_cases()),
+                         SparseSDPALayerCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_SparseSDPA_CPU_TemplateRef_Padded,
+                         SparseSDPATemplateRefCPUTest,
+                         testing::ValuesIn(template_ref_padded_cases()),
+                         SparseSDPALayerCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_SparseSDPA_CPU_TemplateRef_Shuffled,
+                         SparseSDPATemplateRefCPUTest,
+                         testing::ValuesIn(template_ref_shuffled_cases()),
                          SparseSDPALayerCPUTest::getTestCaseName);
 
 }  // namespace ov::test

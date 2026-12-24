@@ -10,6 +10,7 @@
 #include "openvino/runtime/intel_cpu/properties.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
+#include "openvino/runtime/mp/properties.hpp"
 #include "pyopenvino/core/common.hpp"
 #include "pyopenvino/graph/any.hpp"
 #include "pyopenvino/utils/utils.hpp"
@@ -153,6 +154,7 @@ void regmodule_properties(py::module m) {
 
     // Submodule intel_cpu property
     wrap_property_RW(m_intel_cpu, ov::intel_cpu::denormals_optimization, "denormals_optimization");
+    wrap_property_RW(m_intel_cpu, ov::intel_cpu::multi_app_thread_sync_execution, "multi_app_thread_sync_execution");
     wrap_property_RW(m_intel_cpu,
                      ov::intel_cpu::sparse_weights_decompression_rate,
                      "sparse_weights_decompression_rate");
@@ -423,4 +425,24 @@ void regmodule_properties(py::module m) {
         .value("PREFER_PLUGIN", ov::intel_npu::CompilerType::PREFER_PLUGIN);
 
     wrap_property_RW(m_intel_npu, ov::intel_npu::compiler_type, "compiler_type");
+
+    // Submodule mp
+    py::module m_mp = m_properties.def_submodule("mp", "openvino.properties.mp submodule that simulates ov::mp");
+
+    py::enum_<ov::mp::Parallelism>(m_mp, "Parallelism", py::arithmetic())
+        .value("TENSOR",
+               ov::mp::Parallelism::TENSOR,
+               "Every layer is split over all devices, which work on the same token together.")
+        .value("PIPELINE",
+               ov::mp::Parallelism::PIPELINE,
+               "Consecutive groups of layers on consecutive devices. Not supported yet: compile_model rejects it.")
+        .value("DATA",
+               ov::mp::Parallelism::DATA,
+               "The whole model on every device, each serving its own requests. Not supported yet: compile_model "
+               "rejects it.");
+
+    wrap_property_RW(m_mp, ov::mp::parallelism, "parallelism");
+    wrap_property_RW(m_mp, ov::mp::communication_backend, "communication_backend");
+    wrap_property_RW(m_mp, ov::mp::communication_timeout_ms, "communication_timeout_ms");
+    wrap_property_RW(m_mp, ov::mp::communication_buffer_size, "communication_buffer_size");
 }

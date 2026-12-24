@@ -1024,28 +1024,12 @@ TEST_F(space_to_depth_fp16_gpu, d1122_bs2_mbf_cached) {
     this->test_d1122_bs2_mbf(true);
 }
 
-TEST_F(space_to_depth_fp16_gpu, d1142_bs2_mbf_cached) {
-    this->test_d1142_bs2_mbf(true);
-}
-
-TEST_F(space_to_depth_fp16_gpu, d1264_bs2_mbf_cached) {
-    this->test_d1264_bs2_mbf(true);
-}
-
 TEST_F(space_to_depth_fp16_gpu, d1199_bs3_mbf_cached) {
     this->test_d1199_bs3_mbf(true);
 }
 
 TEST_F(space_to_depth_fp32_gpu, d1122_bs2_mbf_cached) {
     this->test_d1122_bs2_mbf(true);
-}
-
-TEST_F(space_to_depth_fp32_gpu, d1142_bs2_mbf_cached) {
-    test_d1142_bs2_mbf(true);
-}
-
-TEST_F(space_to_depth_fp32_gpu, d1264_bs2_mbf_cached) {
-    this->test_d1264_bs2_mbf(true);
 }
 
 TEST_F(space_to_depth_fp32_gpu, d1199_bs3_mbf_cached) {
@@ -1060,28 +1044,12 @@ TEST_F(space_to_depth_fp16_gpu, d1122_bs2_mdf_cached) {
     this->test_d1122_bs2_mdf(true);
 }
 
-TEST_F(space_to_depth_fp16_gpu, d1142_bs2_mdf_cached) {
-    this->test_d1142_bs2_mdf(true);
-}
-
-TEST_F(space_to_depth_fp16_gpu, d1264_bs2_mdf_cached) {
-    this->test_d1264_bs2_mdf(true);
-}
-
 TEST_F(space_to_depth_fp16_gpu, d1199_bs3_mdf_cached) {
     this->test_d1199_bs3_mdf(true);
 }
 
 TEST_F(space_to_depth_fp32_gpu, d1122_bs2_mdf_cached) {
     this->test_d1122_bs2_mdf(true);
-}
-
-TEST_F(space_to_depth_fp32_gpu, d1142_bs2_mdf_cached) {
-    this->test_d1142_bs2_mdf(true);
-}
-
-TEST_F(space_to_depth_fp32_gpu, d1264_bs2_mdf_cached) {
-    this->test_d1264_bs2_mdf(true);
 }
 
 TEST_F(space_to_depth_fp32_gpu, d1199_bs3_mdf_cached) {

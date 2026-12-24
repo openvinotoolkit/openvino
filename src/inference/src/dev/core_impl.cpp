@@ -51,6 +51,23 @@ ov::ICore::~ICore() = default;
 
 namespace {
 
+// Loader failures are std::runtime_error; surface them as ov::Exception for AUTO/MULTI.
+std::shared_ptr<void> load_plugin_library(const std::filesystem::path& lib) {
+    try {
+        return ov::util::load_shared_object(lib);
+    } catch (const std::runtime_error& ex) {
+        OPENVINO_THROW("Failed to load plugin library ", lib, ": ", ex.what());
+    }
+}
+
+void* get_plugin_symbol(const std::shared_ptr<void>& so, const char* symbol_name) {
+    try {
+        return ov::util::get_symbol(so, symbol_name);
+    } catch (const std::runtime_error& ex) {
+        OPENVINO_THROW("Failed to resolve symbol ", symbol_name, " in plugin library: ", ex.what());
+    }
+}
+
 // Probe each present candidate library and merge the devices they report into one canonical
 // device list, deduped by opaque fingerprint. Probe only (no plugin engine constructed).
 std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::filesystem::path>& candidate_libs) {
@@ -65,11 +82,11 @@ std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::fil
         // Only called for a dispatch group (>1 candidate), so a present candidate MUST export the
         // probe; a missing symbol is a hard error (an unscoreable library can't share a name).
         std::vector<ov::EnumeratedDevice> enumerated;
-        auto probe_so = ov::util::load_shared_object(lib);  // load failures propagate as-is
+        auto probe_so = load_plugin_library(lib);
         ov::EnumerateDevicesFunc* probe = nullptr;
         try {
             probe = reinterpret_cast<ov::EnumerateDevicesFunc*>(
-                ov::util::get_symbol(probe_so, ov::enumerate_devices_function));
+                get_plugin_symbol(probe_so, ov::enumerate_devices_function));
         } catch (const std::exception& ex) {
             OPENVINO_THROW("Library ",
                            lib,
@@ -451,7 +468,7 @@ bool ov::is_config_applicable(const std::string& user_device_name, const std::st
 
 bool ov::is_virtual_device(const std::string& device_name) {
     return (device_name.find("AUTO") == 0 || device_name.find("MULTI") == 0 || device_name.find("HETERO") == 0 ||
-            device_name.find("BATCH") == 0);
+            device_name.find("BATCH") == 0 || device_name.substr(0, device_name.find(':')) == "MP");
 };
 
 namespace {
@@ -1008,9 +1025,9 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
             desc.primary().m_plugin_create_func(plugin_impl);
             plugin = Plugin{plugin_impl, {}};
         } else {
-            so = ov::util::load_shared_object(desc.primary().m_lib_location);
+            so = load_plugin_library(desc.primary().m_lib_location);
             std::shared_ptr<ov::IPlugin> plugin_impl;
-            reinterpret_cast<ov::CreatePluginFunc*>(ov::util::get_symbol(so, ov::create_plugin_function))(plugin_impl);
+            reinterpret_cast<ov::CreatePluginFunc*>(get_plugin_symbol(so, ov::create_plugin_function))(plugin_impl);
             const auto& plugin_name = plugin_impl->get_device_name();
 
             // Check that device plugin name is the same as requested for HW plugins
@@ -1601,6 +1618,9 @@ void ov::CoreImpl::set_property(const std::string& device_name, const AnyMap& pr
     OPENVINO_ASSERT(device_name.find("BATCH:") != 0,
                     "set_property is supported only for BATCH itself (without devices). "
                     "You can configure the devices with set_property before creating the BATCH on top.");
+    OPENVINO_ASSERT(device_name.find("MP:") != 0,
+                    "set_property is supported only for MP itself (without devices). "
+                    "You can configure the devices with set_property before creating the MP on top.");
 
     // unsupport to set ov::device::properties to HW device through this function
     auto devices = get_registered_devices();
@@ -1646,6 +1666,9 @@ ov::Any ov::CoreImpl::get_property(const std::string& device_name,
     OPENVINO_ASSERT(device_name.find("BATCH:") != 0,
                     "You can only get_property of the BATCH itself (without devices). "
                     "get_property is also possible for the individual devices before creating the BATCH on top.");
+    OPENVINO_ASSERT(device_name.find("MP:") != 0,
+                    "You can only get_property of the MP itself (without devices). "
+                    "get_property is also possible for the individual devices before creating the MP on top.");
 
     auto parsed = parse_device_name_into_config(device_name, options);
 
@@ -2262,6 +2285,7 @@ std::shared_ptr<ov::Model> ov::CoreImpl::read_model(const std::shared_ptr<Aligne
 std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string& device_name) const {
     std::map<std::string, ov::Version> versions;
     std::vector<std::string> deviceNames;
+    std::vector<std::string> optional_devices;
 
     {
         // for compatibility with samples / demo
@@ -2281,6 +2305,7 @@ std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string&
             auto pos = device_name.find_first_of(":");
             if (pos != std::string::npos) {
                 deviceNames = ov::DeviceIDParser::get_multi_devices(device_name.substr(pos + 1));
+                optional_devices = deviceNames;
             }
             deviceNames.emplace_back("AUTO");
         } else if (device_name.find("BATCH") == 0) {
@@ -2289,6 +2314,12 @@ std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string&
                 deviceNames = {ov::DeviceIDParser::get_batch_device(device_name.substr(pos + 1))};
             }
             deviceNames.push_back("BATCH");
+        } else if (device_name.substr(0, device_name.find(':')) == "MP") {
+            auto pos = device_name.find_first_of(":");
+            if (pos != std::string::npos) {
+                deviceNames = ov::DeviceIDParser::get_multi_devices(device_name.substr(pos + 1));
+            }
+            deviceNames.push_back("MP");
         } else {
             deviceNames.push_back(device_name);
         }
@@ -2302,8 +2333,12 @@ std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string&
             ov::Plugin plugin = get_plugin(deviceNameLocal);
             versions[deviceNameLocal] = plugin.get_version();
         } catch (const ov::Exception& ex) {
-            std::string exception(ex.what());
-            if (exception.find("not registered in the OpenVINO Runtime") == std::string::npos) {
+            if (util::contains(optional_devices, deviceName_)) {
+                OPENVINO_DEBUG("get_versions: skipping AUTO candidate \"",
+                               deviceName_,
+                               "\" because its plugin is unavailable: ",
+                               ex.what());
+            } else if (std::string(ex.what()).find("not registered in the OpenVINO Runtime") == std::string::npos) {
                 throw;
             }
         }

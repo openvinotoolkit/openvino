@@ -321,6 +321,7 @@ REGISTER_FACTORY(internal, DynamicQuantize);
 REGISTER_FACTORY(internal, PagedAttentionExtension);
 REGISTER_FACTORY(internal, PA_KV_Reorder);
 REGISTER_FACTORY(internal, PagedGatedDeltaNet);
+REGISTER_FACTORY(internal, PagedGatedDeltaNetGated);
 REGISTER_FACTORY(internal, PagedSelectiveSSM);
 REGISTER_FACTORY(internal, LoraSubgraph);
 REGISTER_FACTORY(internal, LoraSubgraphFused);
@@ -328,6 +329,8 @@ REGISTER_FACTORY(internal, MSDA);
 REGISTER_FACTORY(internal, VLSDPA);
 REGISTER_FACTORY(internal, MOECompressed);
 REGISTER_FACTORY(internal, MoERouterFused);
+REGISTER_FACTORY(internal, MoEExpertSort);
+REGISTER_FACTORY(internal, MoEScatterReduce);
 REGISTER_FACTORY(internal, GatedDeltaNet);
 REGISTER_FACTORY(internal, SelectiveSSM);
 REGISTER_FACTORY(internal, PagedCausalConv1D);
@@ -345,3 +348,7 @@ REGISTER_FACTORY(internal, QSAIndexer);
 REGISTER_FACTORY(internal, QSAIndexerInPlace);
 REGISTER_FACTORY(internal, PagedSparseAttention);
 REGISTER_FACTORY(internal, SparseSDPA);
+
+// ------------------------- Tensor Parallel ops ----------------------------- //
+REGISTER_FACTORY(internal, CollectiveAllReduce);
+REGISTER_FACTORY(internal, CollectiveGather);

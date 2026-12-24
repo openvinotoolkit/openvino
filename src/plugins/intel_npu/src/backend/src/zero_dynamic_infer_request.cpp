@@ -48,7 +48,13 @@ void ZeroDynamicInferRequest::sync_zero_tensor_with_graph(const ZeroInferRequest
             OV_ITT_TASK_NEXT(ZERO_SET_TENSOR, "create zero tensor");
             // Try to use the user tensor directly if its underlying data is already allocated in the same Level Zero
             // context.
-            levelZeroTensor = std::make_shared<ZeroTensor>(_initStructs, tensor);
+            const auto& metadata = foundPort.is_input() ? _metadata.inputs : _metadata.outputs;
+            const AllocationInfo importInfo(memory_purpose::unknown,
+                                            make_allocation_name(name_origin::port,
+                                                                 metadata.at(foundPort.idx).nameFromCompiler,
+                                                                 tensor->get_element_type(),
+                                                                 tensor->get_shape()));
+            levelZeroTensor = std::make_shared<ZeroTensor>(_initStructs, tensor, importInfo);
         } catch (const ZeroMemException& exception) {
             _logger.debug("sync_zero_tensor_with_graph - exception caught while trying to create a Level Zero tensor "
                           "from the user tensor: %s",
@@ -163,7 +169,15 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
         allocatedTensorShape[utils::BATCH_AXIS] = get_user_inputs(index).size();
     }
 
-    auto tensor = std::make_shared<ZeroTensor>(_initStructs, descriptor.precision, allocatedTensorShape, isInput);
+    auto tensor = std::make_shared<ZeroTensor>(_initStructs,
+                                               descriptor.precision,
+                                               allocatedTensorShape,
+                                               isInput,
+                                               AllocationInfo(isInput ? memory_purpose::input : memory_purpose::output,
+                                                              make_allocation_name(name_origin::port,
+                                                                                   descriptor.nameFromCompiler,
+                                                                                   descriptor.precision,
+                                                                                   allocatedTensorShape)));
 
     if (isInput) {
         if (get_user_input(index) == nullptr) {
