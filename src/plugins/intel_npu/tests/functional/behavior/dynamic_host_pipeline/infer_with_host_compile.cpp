@@ -136,6 +136,7 @@ public:
     static std::shared_ptr<ov::Model> createModelByName(const std::string& modelName);
 
     RuntimeCompareSetupResult prepareRuntimeCompareContext(const std::shared_ptr<ov::Model>& model);
+    void runDynamicShapeTransition(bool startLarge);
 
 protected:
     ov::Core core;
@@ -290,16 +291,13 @@ TEST_P(InferWithHostCompileTests, CompileAndImportFromTensorAndInfer) {
     OV_ASSERT_NO_THROW(reqDynamic.infer());
 }
 
-// Compile, infer with a large shape, then shrink the input shape and verify the dynamic v2 execution path still
-// produces the expected outputs and runtime state transitions.
 TEST_P(InferWithHostCompileTests, CompileAndInferWithDecreasedSize) {
-    // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    runDynamicShapeTransition(true);
+}
 
+void InferWithHostCompileTests::runDynamicShapeTransition(bool startLarge) {
     auto model = createModelByName(selectedModelName);
-    ScopedLogCapture logCapture;
-
-    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
     auto setupResult = prepareRuntimeCompareContext(model);
     if (setupResult.status == RuntimeCompareStatus::fail) {
         FAIL() << setupResult.message;
@@ -309,36 +307,37 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithDecreasedSize) {
     }
     auto& testContext = setupResult.context;
 
-    // Start with the largest shape allowed by the model's declared bounds.
-    const ov::Shape shape = makeInputShape(model, 1, true);
+    const auto initial = makeInputShape(model, 1, startLarge);
+    const auto other = makeInputShape(model, 1, !startLarge);
+    ASSERT_NE(initial, other);
+    const auto type = model->input().get_element_type();
+    const auto first = ov::test::utils::create_and_fill_tensor(type, initial, 100, 0);
+    const auto replacement = ov::test::utils::create_and_fill_tensor(type, initial, 100, 0);
+    const auto changed = ov::test::utils::create_and_fill_tensor(type, other, 100, 0);
+    auto& request = testContext.reqDynamic;
+    auto& reference = testContext.reqReference;
+    const auto check = [&](const ov::Tensor& input, const std::string& stage) {
+        SCOPED_TRACE(stage);
+        ASSERT_NO_FATAL_FAILURE(setInputInferAndCompare(model, request, reference, input, stage));
+        const auto output = request.get_output_tensor();
+        const auto expected = reference.get_output_tensor();
+        EXPECT_EQ(output.get_shape(), expected.get_shape());
+        EXPECT_EQ(output.get_byte_size(), expected.get_byte_size());
+    };
+    ASSERT_NO_FATAL_FAILURE(check(first, "initial"));
+    ASSERT_NO_FATAL_FAILURE(inferAndCompare(model, request, reference, "reuse"));
+    ASSERT_NO_FATAL_FAILURE(check(replacement, "replace"));
+    ASSERT_NO_FATAL_FAILURE(check(changed, "resize"));
+    ASSERT_NO_FATAL_FAILURE(check(first, "restore"));
 
-    ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor,
-                            "CompileAndInferWithDecreasedSize_first");
-
-    logCapture.clear();
-    inferAndCompare(model, testContext.reqDynamic, testContext.reqReference, "CompileAndInferWithDecreasedSize_second");
-
-    ov::Tensor inTensor1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor1,
-                            "CompileAndInferWithDecreasedSize_third");
-
-    logCapture.clear();
-
-    const ov::Shape shape2 = makeInputShape(model, 1, false);
-
-    ov::Tensor inTensor3 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape2, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor3,
-                            "CompileAndInferWithDecreasedSize_fourth");
+    const auto minimum = model->input().get_partial_shape().get_min_shape();
+    if (minimum != initial && minimum != other) {
+        ASSERT_NO_FATAL_FAILURE(check(ov::test::utils::create_and_fill_tensor(type, minimum, 100, 0), "minimum"));
+    }
+    auto oversized = makeInputShape(model, 1, true);
+    ++oversized.at(1);
+    EXPECT_THROW(request.set_input_tensor(ov::Tensor(type, oversized)), ov::Exception);
+    EXPECT_THROW(request.set_input_tensor(ov::Tensor(type, {1})), ov::Exception);
 }
 
 // Compile, infer with a small shape, then grow the input shape and verify the dynamic v2 execution path still
