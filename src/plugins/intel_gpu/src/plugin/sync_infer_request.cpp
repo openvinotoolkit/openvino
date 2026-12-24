@@ -1197,7 +1197,9 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
         } else {
             m_plugin_inputs[input_idx] = user_tensor_wrapper;
         }
-    } else if (is_usm_host_tensor && !convert_needed) {
+    } else if (is_usm_host_tensor && !convert_needed && (can_use_usm_host(engine, total_output_bytes) || need_lockable_mem)) {
+        // On a discrete GPU, a kernel reads system memory through PCIe. Share the user tensor only if USM host is permitted
+        // or the host must read the input. If not, copy the tensor to device memory.
         if (element_type != ::data_type_for_remote_tensor(element_type)) {
             m_plugin_inputs[input_idx] = {std::make_shared<RemoteTensorImpl>(m_context,
                                                                              user_tensor->get_shape(),
