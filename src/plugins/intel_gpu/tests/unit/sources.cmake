@@ -106,6 +106,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/oooq_memory_dependencies_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/post_optimize_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/prepare_buffer_fusing_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/runtime_concat_exec_order_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/prepare_padding_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/prepare_primitive_fusing_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/prepare_primitive_fusing_through_test.cpp
@@ -603,6 +604,7 @@ set(GPU_UNIT_TESTS_ONEDNN_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_external_buffer_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_sum_dst_rebind_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_mul_inplace_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_onednn_sum_refreeze_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/onednn/utils_test.cpp
 )
 if(ENABLE_ONEDNN_FOR_GPU)
