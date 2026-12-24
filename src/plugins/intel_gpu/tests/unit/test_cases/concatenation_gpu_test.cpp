@@ -3032,6 +3032,7 @@ struct concat_5d_bzyxf_params {
     int64_t axis;
     std::vector<ov::Shape> shapes;
     bool force_bzyxf;
+    bool relu = false;
 };
 
 class concat_5d_bzyxf_impl_test : public ::testing::TestWithParam<concat_5d_bzyxf_params> {};
@@ -3070,11 +3071,22 @@ TEST_P(concat_5d_bzyxf_impl_test, run) {
         out_shape[axis] += p.shapes[i][axis];
     }
     topo.add(concatenation("concat", concat_inputs, p.axis));
-    topo.add(reorder("out", input_info("concat"), format::bfzyx, data_types::f32));
+    if (p.relu) {
+        topo.add(activation("act", input_info("concat"), activation_func::relu));
+        topo.add(reorder("out", input_info("act"), format::bfzyx, data_types::f32));
+    } else {
+        topo.add(reorder("out", input_info("concat"), format::bfzyx, data_types::f32));
+    }
 
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::optimize_data(true));
-    config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"concat", "out"}));
+    // Activation is fused into concat only on the non-oneDNN path (out-of-order queue or no IMAD).
+    if (p.relu) {
+        config.set_user_property(ov::intel_gpu::use_onednn(false));
+        config.set_property(ov::intel_gpu::queue_type(QueueTypes::out_of_order));
+    }
+    config.set_property(ov::intel_gpu::custom_outputs(p.relu ? std::vector<std::string>{"out"}
+                                                             : std::vector<std::string>{"concat", "out"}));
     if (p.force_bzyxf) {
         config.set_property(ov::intel_gpu::force_implementations(
             ov::intel_gpu::ImplForcingMap{{"concat", {format::bzyxf, "", impl_types::any}}}));
@@ -3094,6 +3106,9 @@ TEST_P(concat_5d_bzyxf_impl_test, run) {
         ASSERT_NE(net.get_primitive("concat")->get_output_layout().format, format::bzyxf)
             << "selected kernel: " << impl->get_kernel_name();
     }
+    if (p.relu) {
+        ASSERT_TRUE(net.get_primitive("concat")->get_node().has_fused_primitives());
+    }
 
     auto output = net.execute().at("out").get_memory();
     mem_lock<float> out(output, get_test_stream());
@@ -3112,7 +3127,8 @@ TEST_P(concat_5d_bzyxf_impl_test, run) {
         size_t in_idx = 0;
         for (size_t k = 0; k < 5; ++k)
             in_idx += c[k] * in_strides[k];
-        ASSERT_EQ(out[o], data[i][in_idx]) << "output index " << o;
+        const float ref = p.relu ? std::max(data[i][in_idx], 0.f) : data[i][in_idx];
+        ASSERT_EQ(out[o], ref) << "output index " << o;
     }
 }
 
@@ -3124,4 +3140,8 @@ INSTANTIATE_TEST_SUITE_P(concat_5d_bzyxf_impl, concat_5d_bzyxf_impl_test,
         concat_5d_bzyxf_params{data_types::f16, 4, {{1, 8, 4, 6, 5}, {1, 8, 4, 6, 7}}, true},
         concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}}, true},
         concat_5d_bzyxf_params{data_types::f32, 0, {{1, 8, 4, 6, 5}, {2, 8, 4, 6, 5}}, false},
-        concat_5d_bzyxf_params{data_types::f32, 3, {{1, 8, 4, 6, 5}, {1, 8, 4, 2, 5}}, false}));
+        concat_5d_bzyxf_params{data_types::f32, 3, {{1, 8, 4, 6, 5}, {1, 8, 4, 2, 5}}, false},
+        concat_5d_bzyxf_params{data_types::f16, 1, {{1, 8, 4, 6, 5}, {1, 8, 4, 6, 5}}, true, true},
+        concat_5d_bzyxf_params{data_types::f16, 1, {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}}, true, true},
+        concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}}, true, true},
+        concat_5d_bzyxf_params{data_types::f16, 1, {{1, 8, 4, 6, 5}, {1, 4, 4, 6, 5}, {1, 8, 4, 6, 5}, {1, 2, 4, 6, 5}, {1, 8, 4, 6, 5}}, true, true}));
