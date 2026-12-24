@@ -11852,6 +11852,130 @@ TEST(fully_connected_gpu_gemv_woq_opt_dynamic, onednn_prefill_to_gemv_decode_swi
                                           false);
 }
 
+TEST(fully_connected_gpu_gemv_woq_opt_e2e, mixed_qkv_horizontal_fusion_and_decode_gemv) {
+    auto& engine = get_test_engine();
+    if (!gemv_woq_test_supported(engine)) {
+        GTEST_SKIP();
+    }
+    ov::Core core;
+    const auto available = core.get_available_devices();
+    if (std::find_if(available.begin(), available.end(), [](const std::string& d) {
+            return d.find("GPU") == 0;
+        }) == available.end()) {
+        GTEST_SKIP() << "GPU plugin not available in ov::Core";
+    }
+    const auto device_name = get_engine_gpu_device_name();
+
+    constexpr size_t K = 256;
+    constexpr size_t N_Q = 128;
+    constexpr size_t N_K = 64;
+    constexpr size_t N_V = 64;
+    constexpr size_t GS = 64;
+    constexpr size_t G = K / GS;
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto make_u8_branch = [&](const ov::Output<ov::Node>& x, size_t N, std::vector<float>& w_deq_out) {
+        auto w_raw = rg.generate_random_1d<uint8_t>(N * K, 0, 255);
+        auto z_raw = rg.generate_random_1d<uint8_t>(N, 120, 136);
+        auto s_raw = rg.generate_random_1d<ov::float16>(N, 0.002f, 0.01f, 1000);
+        w_deq_out.resize(N * K);
+        for (size_t n = 0; n < N; ++n) {
+            for (size_t k = 0; k < K; ++k) {
+                w_deq_out[n * K + k] = (static_cast<float>(w_raw[n * K + k]) - static_cast<float>(z_raw[n])) * static_cast<float>(s_raw[n]);
+            }
+        }
+        auto w_c = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{N, K}, w_raw.data());
+        auto z_c = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{N, 1}, z_raw.data());
+        auto s_c = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{N, 1}, s_raw.data());
+        auto sub = std::make_shared<ov::op::v1::Subtract>(std::make_shared<ov::op::v0::Convert>(w_c, ov::element::f16),
+                                                          std::make_shared<ov::op::v0::Convert>(z_c, ov::element::f16));
+        auto mul = std::make_shared<ov::op::v1::Multiply>(sub, s_c);
+        return std::make_shared<ov::op::v0::MatMul>(x, mul, false, true);
+    };
+
+    auto make_u4_branch = [&](const ov::Output<ov::Node>& x, size_t N, std::vector<float>& w_deq_out) {
+        auto w_vals = rg.generate_random_1d<int32_t>(N * K, 0, 15);
+        auto z_vals = rg.generate_random_1d<int32_t>(N * G, 6, 10);
+        auto s_raw = rg.generate_random_1d<ov::float16>(N * G, 0.005f, 0.02f, 1000);
+        std::vector<uint8_t> w_packed(N * K / 2, 0);
+        std::vector<uint8_t> z_packed(N * G / 2, 0);
+        w_deq_out.resize(N * K);
+        for (size_t i = 0; i < N * K; ++i) {
+            w_packed[i / 2] |= static_cast<uint8_t>((w_vals[i] & 0xF) << ((i % 2) * 4));
+        }
+        for (size_t i = 0; i < N * G; ++i) {
+            z_packed[i / 2] |= static_cast<uint8_t>((z_vals[i] & 0xF) << ((i % 2) * 4));
+        }
+        for (size_t n = 0; n < N; ++n) {
+            for (size_t g = 0; g < G; ++g) {
+                for (size_t j = 0; j < GS; ++j) {
+                    const size_t k = g * GS + j;
+                    w_deq_out[n * K + k] =
+                        (static_cast<float>(w_vals[n * K + k]) - static_cast<float>(z_vals[n * G + g])) * static_cast<float>(s_raw[n * G + g]);
+                }
+            }
+        }
+        auto w_c = std::make_shared<ov::op::v0::Constant>(ov::element::u4, ov::Shape{N, G, GS}, w_packed.data());
+        auto z_c = std::make_shared<ov::op::v0::Constant>(ov::element::u4, ov::Shape{N, G, 1}, z_packed.data());
+        auto s_c = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{N, G, 1}, s_raw.data());
+        auto sub = std::make_shared<ov::op::v1::Subtract>(std::make_shared<ov::op::v0::Convert>(w_c, ov::element::f16),
+                                                          std::make_shared<ov::op::v0::Convert>(z_c, ov::element::f16));
+        auto mul = std::make_shared<ov::op::v1::Multiply>(sub, s_c);
+        auto w2d = std::make_shared<ov::op::v1::Reshape>(
+            mul,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {static_cast<int64_t>(N), static_cast<int64_t>(K)}),
+            false);
+        return std::make_shared<ov::op::v0::MatMul>(x, w2d, false, true);
+    };
+
+    // Test both [q_u8, k_u4, v_u8] and [q_u4, k_u4, v_u8] patterns
+    for (bool q_is_u8 : {true, false}) {
+        auto x_param = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1, static_cast<int64_t>(K)});
+        std::vector<float> qw_deq, kw_deq, vw_deq;
+        auto q_mm = q_is_u8 ? make_u8_branch(x_param, N_Q, qw_deq) : make_u4_branch(x_param, N_Q, qw_deq);
+        auto k_mm = make_u4_branch(x_param, N_K, kw_deq);
+        auto v_mm = make_u8_branch(x_param, N_V, vw_deq);
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{q_mm, k_mm, v_mm}, ov::ParameterVector{x_param});
+        auto compiled = core.compile_model(model, device_name, ov::hint::inference_precision(ov::element::f16));
+        auto req = compiled.create_infer_request();
+
+        // Verify partial 2-way QKV fusion reduced 3 FCs -> 2 FCs in runtime graph
+        size_t fc_cnt = 0;
+        for (const auto& op : compiled.get_runtime_model()->get_ops()) {
+            const auto& rt = op->get_rt_info();
+            auto it = rt.find("layerType");
+            if (it != rt.end() && it->second.as<std::string>() == "FullyConnected") {
+                fc_cnt++;
+            }
+        }
+        EXPECT_EQ(fc_cnt, 2u) << "Expected 2 FullyConnected ops after partial 2-way QKV fusion (q_is_u8=" << q_is_u8 << ")";
+
+        for (size_t M : {size_t{16}, size_t{1}}) {
+            auto x_vals = rg.generate_random_1d<ov::float16>(M * K, -1.0f, 1.0f, 100);
+            req.set_input_tensor(0, ov::Tensor(ov::element::f16, {1, M, K}, x_vals.data()));
+            req.infer();
+
+            auto check_out = [&](size_t out_idx, size_t N, const std::vector<float>& w_deq) {
+                const auto* got = req.get_output_tensor(out_idx).data<const ov::float16>();
+                for (size_t m = 0; m < M; ++m) {
+                    for (size_t n = 0; n < N; ++n) {
+                        float ref = 0.0f;
+                        for (size_t k = 0; k < K; ++k) {
+                            ref += static_cast<float>(x_vals[m * K + k]) * w_deq[n * K + k];
+                        }
+                        const float tol = (M > 1 ? 0.08f : 0.02f) * std::max(std::fabs(ref), 1.0f);
+                        ASSERT_NEAR(static_cast<float>(got[m * N + n]), ref, tol)
+                            << "q_is_u8=" << q_is_u8 << " M=" << M << " out=" << out_idx << " m=" << m << " n=" << n;
+                    }
+                }
+            };
+            check_out(0, N_Q, qw_deq);
+            check_out(1, N_K, kw_deq);
+            check_out(2, N_V, vw_deq);
+        }
+    }
+}
+
 TEST(fully_connected_gpu_gemv_woq_opt_e2e, vision_tower_static_3d_compressed_fc_post_ops) {
     auto& engine = get_test_engine();
     if (!gemv_woq_test_supported(engine)) {
