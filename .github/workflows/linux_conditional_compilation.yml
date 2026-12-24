@@ -166,7 +166,13 @@ jobs:
 
       - name: Configure build parallelism
         # Read by every cmake --build, nested ones included (e.g. ExternalProject), so do not pass --parallel or -j
-        run: echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
+        # LINK_JOBS limits the parallel links of the static test executables; lower it if the build runs out of RAM
+        run: |
+          parallel_level=$(nproc)
+          link_jobs=$(( parallel_level > 1 ? parallel_level / 2 : 1 ))
+          echo "Build jobs: ${parallel_level}, link jobs: ${link_jobs}"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=${parallel_level}" >> "$GITHUB_ENV"
+          echo "LINK_JOBS=${link_jobs}" >> "$GITHUB_ENV"
 
       #
       # Build
@@ -186,7 +192,7 @@ jobs:
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=${{ env.CMAKE_C_COMPILER_LAUNCHER }} \
             -DCMAKE_CXX_COMPILER_LAUNCHER=${{ env.CMAKE_CXX_COMPILER_LAUNCHER }} \
-            -DCMAKE_JOB_POOLS:STRING=link_jobs=8 \
+            -DCMAKE_JOB_POOLS:STRING=link_jobs=${LINK_JOBS} \
             -DCMAKE_JOB_POOL_LINK:STRING=link_jobs \
             -S ${OPENVINO_REPO} \
             -B ${BUILD_DIR}

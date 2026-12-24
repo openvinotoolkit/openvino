@@ -150,6 +150,20 @@ so that it follows the `runs-on` value:
 so do not add `--parallel` or `-j` to the build commands. A flag duplicates the variable and does not reach nested builds,
 and `--parallel` without a number makes CMake ignore the variable and run `make -j`, which starts an unlimited number of jobs.
 
+Builds with `-DBUILD_SHARED_LIBS=OFF` and tests link large executables at the end of the build, and with one link per core
+they can use all the RAM of the runner. Such Ninja builds also limit the number of link jobs, derived in the same step:
+
+```yaml
+- name: Configure build parallelism
+  run: |
+    parallel_level=$(nproc)
+    link_jobs=$(( parallel_level > 1 ? parallel_level / 2 : 1 ))
+    echo "CMAKE_BUILD_PARALLEL_LEVEL=${parallel_level}" >> "$GITHUB_ENV"
+    echo "LINK_JOBS=${link_jobs}" >> "$GITHUB_ENV"
+```
+
+and pass `-DCMAKE_JOB_POOLS:STRING=link_jobs=${LINK_JOBS} -DCMAKE_JOB_POOL_LINK:STRING=link_jobs` to the CMake configure step.
+
 The `C++ unit tests` job in the [`ubuntu_22.yml`](./../../../../.github/workflows/ubuntu_22.yml) workflow uses the `aks-linux-4-cores-16gb` group:
 ```yaml
 CXX_Unit_Tests:

@@ -125,7 +125,13 @@ jobs:
 
       - name: Configure build parallelism
         # Read by every cmake --build, nested ones included (e.g. ExternalProject), so do not pass --parallel or -j
-        run: echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
+        # LINK_JOBS limits the parallel links of the static test executables; lower it if the build runs out of RAM
+        run: |
+          parallel_level=$(nproc)
+          link_jobs=$(( parallel_level > 1 ? parallel_level / 2 : 1 ))
+          echo "Build jobs: ${parallel_level}, link jobs: ${link_jobs}"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=${parallel_level}" >> "$GITHUB_ENV"
+          echo "LINK_JOBS=${link_jobs}" >> "$GITHUB_ENV"
 
       - name: Setup ccache
         run: |
@@ -221,6 +227,8 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE=${OPENVINO_BUILD_DIR}/dependencies/conan_toolchain.cmake \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_JOB_POOLS:STRING=link_jobs=${LINK_JOBS} \
+            -DCMAKE_JOB_POOL_LINK:STRING=link_jobs \
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} \
             -DCMAKE_INSTALL_PREFIX=${INSTALL_DIR} \
             -S ${OPENVINO_REPO} \
