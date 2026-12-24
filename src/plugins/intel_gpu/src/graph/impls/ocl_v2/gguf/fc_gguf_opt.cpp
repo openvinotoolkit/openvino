@@ -379,7 +379,7 @@ public:
             return PrimitiveImplOCL::execute(deps, instance);
         }
         if (!m_transcode) {
-            m_transcode = std::make_shared<GgufFp16TranscodeKernel>(engine, element::ggufq4k);
+            m_transcode = std::make_shared<GgufFp16TranscodeKernel>(engine, params.get_input_layout(1).data_type);
         }
         const auto& buffers = instance.get_intermediates_memories();
         OPENVINO_ASSERT(buffers.size() == 1, "Missing GGUF oneDNN transcode scratch buffer");
@@ -426,7 +426,7 @@ private:
             !device.supports_fp16 || !device.supports_immad || !is_contiguous_matrix(in) ||
             !is_contiguous_matrix(weights) || !is_contiguous_matrix(out) ||
             !program.get_config().get_use_onednn() || params.is_dynamic() || params.has_fused_primitives() ||
-            in.data_type != element::f16 || out.data_type != element::f16 || weights.data_type != element::ggufq4k ||
+            in.data_type != element::f16 || out.data_type != element::f16 || !gguf_format_flag(weights.data_type) ||
             params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled) {
             return false;
         }
