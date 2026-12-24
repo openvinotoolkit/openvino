@@ -55,6 +55,9 @@ public:
     bool isCommandQueueQosSupported() const override {
         return false;
     }
+    bool isCommandQueueDeviceSyncSupported() const override {
+        return false;
+    }
     bool isExternalMemoryMappingSupported() const override {
         return false;
     }

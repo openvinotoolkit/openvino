@@ -115,6 +115,38 @@ TEST_P(ImportNonLLMBlobTestNPUW, CacheModeOptimizeSpeed) {
     });
 }
 
+// NPUW_WEIGHTS_BANK_NONCOHERENT is UNCACHED, so a blob compiled with one value can be reused for a request with the
+// other: the value given to import_model() must be the one the imported model uses (either direction). Without one,
+// the value restored from the blob stays.
+TEST_P(ImportNonLLMBlobTestNPUW, WeightsBankNoncoherentFollowsImportProperty) {
+    ov::AnyMap wai_props = GetParam();
+    m_props.insert(wai_props.begin(), wai_props.end());
+    m_props["CACHE_MODE"] = "OPTIMIZE_SPEED";
+
+    for (const bool compile_value : {true, false}) {
+        SCOPED_TRACE(compile_value ? "compiled with YES" : "compiled with NO");
+        auto compile_props = m_props;
+        compile_props["NPUW_WEIGHTS_BANK_NONCOHERENT"] = compile_value ? "YES" : "NO";
+        auto compiled = m_core.compile_model(m_ov_model, "NPU", compile_props);
+        std::stringstream blob;
+        compiled.export_model(blob);
+
+        for (const bool import_value : {true, false}) {
+            blob.clear();
+            blob.seekg(0);
+            auto import_props = m_props;
+            import_props["NPUW_WEIGHTS_BANK_NONCOHERENT"] = import_value ? "YES" : "NO";
+            auto imported = m_core.import_model(blob, "NPU", import_props);
+            EXPECT_EQ(import_value, imported.get_property("NPUW_WEIGHTS_BANK_NONCOHERENT").as<bool>());
+        }
+
+        blob.clear();
+        blob.seekg(0);
+        auto imported_default = m_core.import_model(blob, "NPU", m_props);
+        EXPECT_EQ(compile_value, imported_default.get_property("NPUW_WEIGHTS_BANK_NONCOHERENT").as<bool>());
+    }
+}
+
 TEST_P(ImportNonLLMBlobTestNPUW, CacheModeOptimizeSpeedEncrypted) {
     ov::AnyMap wai_props = GetParam();
     m_props.insert(wai_props.begin(), wai_props.end());
