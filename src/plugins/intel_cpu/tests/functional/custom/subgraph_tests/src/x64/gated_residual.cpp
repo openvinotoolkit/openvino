@@ -32,8 +32,8 @@ const ov::test::InputShape kDynCompressedRows{{-1}, {{1}, {17}, {513}, {1}}};
 // leading dims.
 const ov::test::InputShape kDynBatchSeq{{-1, -1}, {{2, 3}, {4, 1}, {3, 7}, {2, 100}, {1, 1}}};
 
-// Decode-sized rows of the u4 GEMV kernel: below and above the row count where k is split too, its largest size, and
-// one row past it (FullyConnected executors).
+// Decode-sized rows of the GEMV kernel: from 1 up to its largest size of 8, and one row past it (FullyConnected
+// executors).
 const ov::test::InputShape kDynDecodeRows{{-1}, {{3}, {8}, {5}, {1}, {9}, {2}}};
 
 // Large-model shape (C=4, D=2560, L=320), rank-2 dynamic rows, kept short because the reference GEMMs are scalar. A
@@ -43,6 +43,10 @@ const ov::test::InputShape kDynLargeRows{{-1}, {{33}, {1}, {1}}};
 // With L <= 64 (one channel chunk) and 9 threads the tile is 1152 rows: a 1029-row remainder buckets to 1280, past the
 // tile, and 1153 is a full tile plus one row.
 const ov::test::InputShape kDynTileRows{{-1}, {{1029}, {1}, {1153}, {1}}};
+
+// The GEMV kernel is asserted only on hosts with native bf16: the bf16 cases need it. The suites that set it use K
+// and group sizes that are multiples of 32.
+const bool kGemvOnHost = ov::with_cpu_x86_bfloat16();
 
 std::vector<ov::AnyMap> inference_precision_configs() {
     std::vector<ov::AnyMap> configs{{{ov::hint::inference_precision.name(), ov::element::f32}}};
@@ -226,6 +230,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedResidualRead,
                                             ::testing::Values(false, true),  // produce_write_gate
                                             ::testing::Values(kDynRows),
                                             ::testing::ValuesIn(inference_precision_configs()),
+                                            ::testing::Values(false),  // expect_gemv
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          GatedResidualLayerCPUTest::getTestCaseName);
 
@@ -236,6 +241,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedResidualWrite,
                                             ::testing::Values(false),  // produce_write_gate
                                             ::testing::Values(kDynRows),
                                             ::testing::ValuesIn(inference_precision_configs()),
+                                            ::testing::Values(false),  // expect_gemv
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          GatedResidualLayerCPUTest::getTestCaseName);
 
@@ -247,6 +253,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedResidualBatchSeqRead,
                                             ::testing::Values(true),  // produce_write_gate
                                             ::testing::Values(kDynBatchSeq),
                                             ::testing::ValuesIn(inference_precision_configs()),
+                                            ::testing::Values(false),  // expect_gemv
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          GatedResidualLayerCPUTest::getTestCaseName);
 
@@ -257,6 +264,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedResidualBatchSeqWrite,
                                             ::testing::Values(false),  // produce_write_gate
                                             ::testing::Values(kDynBatchSeq),
                                             ::testing::ValuesIn(inference_precision_configs()),
+                                            ::testing::Values(false),  // expect_gemv
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          GatedResidualLayerCPUTest::getTestCaseName);
 
@@ -267,6 +275,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedResidualLargeRead,
                                             ::testing::Values(true),  // produce_write_gate
                                             ::testing::Values(kDynLargeRows),
                                             ::testing::ValuesIn(inference_precision_configs()),
+                                            ::testing::Values(kGemvOnHost),  // expect_gemv
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          GatedResidualLayerCPUTest::getTestCaseName);
 
@@ -277,6 +286,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedResidualTileRows,
                                             ::testing::Values(true),  // produce_write_gate
                                             ::testing::Values(kDynTileRows),
                                             ::testing::ValuesIn(tile_configs()),
+                                            ::testing::Values(false),  // expect_gemv
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          GatedResidualLayerCPUTest::getTestCaseName);
 
@@ -287,6 +297,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedResidualCompressed,
                                             ::testing::Values(true),  // produce_write_gate
                                             ::testing::Values(kDynCompressedRows),
                                             ::testing::Values(ov::AnyMap{}),
+                                            ::testing::Values(false),  // expect_gemv
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          GatedResidualLayerCPUTest::getTestCaseName);
 
@@ -297,6 +308,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedResidualCompressedGroup128,
                                             ::testing::Values(true),  // produce_write_gate
                                             ::testing::Values(kDynCompressedRows),
                                             ::testing::ValuesIn(group128_configs),
+                                            ::testing::Values(false),  // expect_gemv
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          GatedResidualLayerCPUTest::getTestCaseName);
 
@@ -307,6 +319,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedResidualCompressedDecodeRows,
                                             ::testing::Values(true),  // produce_write_gate
                                             ::testing::Values(kDynDecodeRows),
                                             ::testing::ValuesIn(inference_precision_configs()),
+                                            ::testing::Values(kGemvOnHost),  // expect_gemv
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          GatedResidualLayerCPUTest::getTestCaseName);
 
@@ -317,6 +330,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedResidualCompressedDqOff,
                                             ::testing::Bool(),  // produce_write_gate
                                             ::testing::Values(kDynDecodeRows),
                                             ::testing::ValuesIn(inference_precision_dq_off_configs()),
+                                            ::testing::Values(kGemvOnHost),  // expect_gemv
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          GatedResidualLayerCPUTest::getTestCaseName);
 
@@ -327,6 +341,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedResidualCompressedNoWriteGate,
                                             ::testing::Values(false),  // produce_write_gate
                                             ::testing::Values(kDynCompressedRows),
                                             ::testing::Values(ov::AnyMap{}),
+                                            ::testing::Values(false),  // expect_gemv
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          GatedResidualLayerCPUTest::getTestCaseName);
 
@@ -337,6 +352,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedResidualCompressedBf16,
                                             ::testing::Values(true),  // produce_write_gate
                                             ::testing::Values(kDynCompressedRows),
                                             ::testing::ValuesIn(bf16_inference_configs()),
+                                            ::testing::Values(false),  // expect_gemv
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          GatedResidualLayerCPUTest::getTestCaseName);
 
@@ -347,6 +363,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedResidualCompressedF16,
                                             ::testing::Values(true),  // produce_write_gate
                                             ::testing::Values(kDynCompressedRows),
                                             ::testing::ValuesIn(f16_inference_configs()),
+                                            ::testing::Values(false),  // expect_gemv
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          GatedResidualLayerCPUTest::getTestCaseName);
 
@@ -357,6 +374,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedResidualCompressedBf16WithoutNative,
                                             ::testing::Values(true),  // produce_write_gate
                                             ::testing::Values(kDynCompressedRows),
                                             ::testing::ValuesIn(bf16_without_native_configs()),
+                                            ::testing::Values(false),  // expect_gemv
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          GatedResidualLayerCPUTest::getTestCaseName);
 

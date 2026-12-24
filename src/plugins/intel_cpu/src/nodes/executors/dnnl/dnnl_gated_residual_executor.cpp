@@ -71,6 +71,7 @@ size_t normalize_rows(size_t m) {
     return m <= kSmallRows ? kSmallRows : utils::normalizeRowsBucket(m);
 }
 
+// GEMV kernel parameters of a projection, or nullopt when the kernel cannot run it.
 std::optional<kernel::jit_gemv_compile_params> describeGemv(const MemoryArgs& args,
                                                             ov::element::Type x_prc,
                                                             size_t n,
@@ -82,17 +83,20 @@ std::optional<kernel::jit_gemv_compile_params> describeGemv(const MemoryArgs& ar
     const auto weights = find_desc(ARG_WEI);
     const auto scales = find_desc(ARG_WEI | ARG_ATTR_SCALES);
     const auto zero_points = find_desc(ARG_WEI | ARG_ATTR_ZERO_POINTS);
-    if (none_of(x_prc, ov::element::bf16, ov::element::f32) || !weights ||
-        weights->getShape().getStaticDims() != VectorDims{n, k}) {
+    // The kernel reads the weights and the decompression parameters as flat arrays.
+    const auto plain = [](const MemoryDescPtr& desc) {
+        return !desc || desc->hasLayoutType(LayoutType::ncsp);
+    };
+    if (!weights || weights->getShape().getStaticDims() != VectorDims{n, k} || !plain(weights) || !plain(scales) ||
+        !plain(zero_points)) {
         return std::nullopt;
     }
     if (x_prc == ov::element::bf16 ? !ov::with_cpu_x86_bfloat16() : !ov::with_cpu_x86_avx512_core()) {
         return std::nullopt;
     }
     kernel::jit_gemv_compile_params jcp;
+    // Float weights leave group_size, scale_prc and the flags at their defaults, so one kernel serves them all.
     jcp.k = k;
-    jcp.k_total = k;
-    jcp.x_row_elems = k;
     jcp.weights_prc = weights->getPrecision();
     jcp.x_prc = x_prc;
     if (any_of(jcp.weights_prc, ov::element::f32, ov::element::f16, ov::element::bf16)) {
@@ -101,8 +105,7 @@ std::optional<kernel::jit_gemv_compile_params> describeGemv(const MemoryArgs& ar
         }
         return kernel::gemv_jit_kernel::supports(jcp) ? std::optional{jcp} : std::nullopt;
     }
-    if (none_of(jcp.weights_prc, ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4) || !scales ||
-        none_of(scales->getPrecision(), ov::element::f32, ov::element::f16, ov::element::bf16)) {
+    if (!scales) {
         return std::nullopt;
     }
     const auto& scale_dims = scales->getShape().getStaticDims();
@@ -328,16 +331,21 @@ void GatedResidualDnnlExecutor::createProjections(const GatedResidualAttrs& attr
     for (const auto& spec : specs) {
         m_gemv_available = m_gemv_available && m_proj[spec.idx].gemv_params.has_value();
     }
+    // f32 sums of the projections stored at a lower precision, for up to max_rows rows.
     size_t partial_floats = 0;
     for (const auto& spec : specs) {
         const auto& p = m_proj[spec.idx];
         partial_floats += p.dst_prc == ov::element::f32 ? 0 : kernel::gemv_jit_kernel::max_rows * p.n;
     }
-    m_gemv_partials.resize(partial_floats);
+    if (m_gemv_available) {
+        m_gemv_partials.resize(partial_floats);
+    }
 }
 
 bool GatedResidualDnnlExecutor::usesGemv(size_t rows) const {
-    return m_gemv_available && rows <= kernel::gemv_jit_kernel::max_rows;
+    // Few rows run the GEMV kernel, which bypasses dynamic quantization of the activations.
+    // No rows before the first update(): the executor then reports the FullyConnected implementation, not the kernel.
+    return m_gemv_available && rows != 0 && rows <= kernel::gemv_jit_kernel::max_rows;
 }
 
 void GatedResidualDnnlExecutor::updateGemv(Projection& p, size_t rows) {
@@ -387,14 +395,14 @@ void GatedResidualDnnlExecutor::executeGemv(std::initializer_list<Projection*> s
     size_t total_tasks = 0;
     size_t scratch_offset = 0;
     for (auto* p : stage) {
-        const auto find_data = [&](int argument) {
-            const auto it = p->args.find(argument);
-            return it == p->args.end() ? nullptr : it->second->getData();
-        };
         auto& job = jobs[job_count++];
         job.p = p;
         OPENVINO_ASSERT(p->gemv_params.has_value(), "GatedResidual: GEMV parameters are missing");
         const auto& jcp = *p->gemv_params;
+        const auto find_data = [&](int argument) {
+            const auto it = p->args.find(argument);
+            return it == p->args.end() ? nullptr : it->second->getData();
+        };
         job.x = p->args.at(ARG_SRC)->getData();
         job.weights = static_cast<const uint8_t*>(find_data(ARG_WEI));
         job.scales = static_cast<const uint8_t*>(find_data(ARG_WEI | ARG_ATTR_SCALES));

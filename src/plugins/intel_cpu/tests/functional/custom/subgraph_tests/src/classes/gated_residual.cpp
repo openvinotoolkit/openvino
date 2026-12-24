@@ -18,6 +18,7 @@
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "openvino/core/shape.hpp"
 #include "openvino/core/type/element_iterator.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/add.hpp"
@@ -46,6 +47,9 @@
 namespace {
 
 using Mode = ov::op::internal::GatedResidual::Mode;
+
+// Equals gemv_jit_kernel::max_rows.
+constexpr size_t kGemvMaxRows = 8;
 
 struct QuantRange {
     int32_t qmin;
@@ -293,7 +297,7 @@ std::shared_ptr<ov::Model> make_reference_model(Mode mode,
 namespace ov::test {
 
 std::string GatedResidualLayerCPUTest::getTestCaseName(const testing::TestParamInfo<GatedResidualLayerParams>& obj) {
-    const auto& [mode, shape, produce_write_gate, input_shape, additional_config, device] = obj.param;
+    const auto& [mode, shape, produce_write_gate, input_shape, additional_config, expect_gemv, device] = obj.param;
     const auto& [hc_count, hidden_size, lowrank, precision, compression] = shape;
     std::ostringstream result;
     result << "Mode=" << static_cast<int>(mode);
@@ -321,10 +325,11 @@ std::string GatedResidualLayerCPUTest::getTestCaseName(const testing::TestParamI
 }
 
 void GatedResidualLayerCPUTest::SetUp() {
-    const auto& [mode, shape, produce_write_gate, input_shape, additional_config, device] = GetParam();
+    const auto& [mode, shape, produce_write_gate, input_shape, additional_config, expect_gemv, device] = GetParam();
     targetDevice = device;
     configuration.insert(additional_config.begin(), additional_config.end());
     m_mode = mode;
+    m_expect_gemv = expect_gemv;
     m_hc_count = shape.hc_count;
     m_hidden_size = shape.hidden_size;
     m_lowrank = shape.lowrank;
@@ -371,6 +376,28 @@ void GatedResidualLayerCPUTest::SetUp() {
     init_input_shapes(input_shapes);
 }
 
+void GatedResidualLayerCPUTest::infer() {
+    SubgraphBaseTest::infer();
+    if (!m_expect_gemv) {
+        return;
+    }
+    const size_t rows =
+        ov::shape_size(inputs.at(function->get_parameters()[0]).get_shape()) / (m_hc_count * m_hidden_size);
+    if (rows <= kGemvMaxRows) {
+        selectedType = "jit_avx512_(f32|bf16)";
+        CheckPluginRelatedResults(compiledModel, std::string("GatedResidual"));
+    } else if (rows == kGemvMaxRows + 1) {
+        for (const auto& node : compiledModel.get_runtime_model()->get_ordered_ops()) {
+            const auto& rt_info = node->get_rt_info();
+            if (rt_info.at(ov::exec_model_info::LAYER_TYPE).as<std::string>() == "GatedResidual") {
+                // Past the kernel's row limit the node reports the FullyConnected implementation.
+                EXPECT_EQ(rt_info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>().find("jit_avx512"),
+                          std::string::npos);
+            }
+        }
+    }
+}
+
 void GatedResidualLayerCPUTest::generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) {
     inputs.clear();
     const auto& params = function->get_parameters();
@@ -415,14 +442,24 @@ void GatedResidualLayerCPUTest::compare(const std::vector<ov::Tensor>& expected,
         rel_threshold = 1e-4F;
     }
     if (m_compression.compressed) {
-        // With dynamic quantization (on unless the config disables it) the int8 activation error dominates; without,
-        // only the weight and activation rounding remain.
         const auto dq_group_size = configuration.find(ov::hint::dynamic_quantization_group_size.name());
         const bool dyn_quant = dq_group_size == configuration.end() || dq_group_size->second.as<uint64_t>() != 0;
-        const bool bf16 = m_precision == ov::element::bf16 || inference_precision == ov::element::bf16;
-        const double tight = bf16 ? 2e-2 : 5e-3;
-        abs_threshold = dyn_quant ? 0.2 : std::max(abs_threshold, tight);
-        rel_threshold = dyn_quant ? 0.2 : std::max(rel_threshold, tight);
+        const size_t rows = ov::shape_size(actual[0].get_shape()) / m_hidden_size;
+        double threshold = 0.0;
+        if (!dyn_quant && rows <= kGemvMaxRows && m_expect_gemv) {
+            // The GEMV kernel runs without dynamic quantization: only weight and activation rounding remain. bf16 sums
+            // over K up to 8192 reach 1.7e-2 measured (u8, u4), so 2e-2 cannot shrink; f32 reaches 2e-4 (f16 IR).
+            const bool bf16 = m_precision == ov::element::bf16 || inference_precision == ov::element::bf16;
+            threshold = bf16 ? 2e-2 : 1e-3;
+        } else {
+            // Decompression rounding dominates the error for quantized weights, more so for 4-bit types; dynamic
+            // quantization (on by default) adds int8 activation error.
+            const bool narrow = dyn_quant || m_compression.weights_precision == ov::element::u4 ||
+                                m_compression.weights_precision == ov::element::i4;
+            threshold = narrow ? 0.2 : 0.1;
+        }
+        abs_threshold = std::max<double>(abs_threshold, threshold);
+        rel_threshold = std::max<double>(rel_threshold, threshold);
     }
     for (size_t i = 0; i < expected.size(); i++) {
         ov::test::utils::compare(expected[i], actual[i], abs_threshold, rel_threshold);

@@ -6,7 +6,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <unordered_map>
 
+#include "emitters/plugin/x64/jit_emitter.hpp"
 #include "jit_kernel_base.hpp"
 #include "openvino/core/type/element_type.hpp"
 
@@ -14,25 +17,22 @@ namespace ov::intel_cpu::kernel {
 
 struct jit_gemv_compile_params {
     size_t rows = 1;                                  // activation rows, 1..8
-    size_t k = 0;                                     // elements per channel processed by one call
-    size_t k_total = 0;                               // elements per channel of the whole weight row, >= k
-    size_t x_row_elems = 0;                           // elements between activation rows, >= k
+    size_t k = 0;                                     // elements per channel (and per activation row)
+    size_t group_size = 0;                            // elements per scale; 0 for float weights (no scales)
     ov::element::Type weights_prc = ov::element::u4;  // f32, f16, bf16, u8, i8, u4 or i4
     ov::element::Type x_prc = ov::element::bf16;      // activations: bf16 or f32
-    size_t group_size = 0;                            // elements per scale; 0 for float weights (no scales)
+    ov::element::Type scale_prc = ov::element::f16;   // f16, bf16 or f32; the default for float weights
     bool scales_per_tensor = false;                   // one scale for the whole matrix (then the zero point too)
     bool has_zero_points = false;                     // of the weights type; else the zero point is 0
     bool zero_points_per_tensor = false;              // one zero point for the whole matrix
-    ov::element::Type scale_prc = ov::element::f16;   // f16, bf16 or f32
 
     [[nodiscard]] size_t hash() const;
     bool operator==(const jit_gemv_compile_params& rhs) const;
 };
 
-// dst[r * dst_stride + j] = sum_k x[r, k] * W[j, k] for `channels` channels j and a range of k, where
-// W = (w - zero point) * scale for integer weights and W = w for float weights. Weights [n, k_total] (4-bit: first
-// element in the low nibble), scales and zero points [n, k_total / group_size] flat; the strides are compile-time
-// constants; the pointers address the first channel and the first k.
+// dst[r * dst_stride + j] = sum_k x[r, k] * W[j, k] for `channels` channels j, where W = (w - zero point) * scale for
+// integer weights and W = w for float weights. Weights [n, k] (4-bit: first element in the low nibble), scales and
+// zero points [n, k / group_size] flat; the strides are compile-time constants; the pointers address the first channel.
 struct jit_gemv_call_args {
     const void* x;               // bf16 or f32 [rows, k]
     const uint8_t* weights;      // first channel
@@ -53,6 +53,7 @@ struct gemv_jit_kernel : public JitKernel<jit_gemv_compile_params, jit_gemv_call
     static constexpr size_t max_rows = 8;
 
     explicit gemv_jit_kernel(const jit_gemv_compile_params& jcp);
+    ~gemv_jit_kernel() override;
 
     // Whether the parameters allow the kernel.
     static bool supports(const jit_gemv_compile_params& jcp);
@@ -69,9 +70,13 @@ private:
     static constexpr int tmp0_reg = 30;
     static constexpr int tmp1_reg = 29;
     static constexpr int mask_reg = 31;
+    static constexpr int iota_reg = 28;  // 4-bit weights: 0..15 as dwords, kept across the loops
     static constexpr int max_block_regs = 29;
 
     void generate() override;
+
+    // Typed loads of the float weights, one emitter per (precision, count), data emitted at the end of generate().
+    std::unordered_map<size_t, std::unique_ptr<jit_emitter>> m_emitters;
 };
 
 enum class gemv_activation : uint8_t {
