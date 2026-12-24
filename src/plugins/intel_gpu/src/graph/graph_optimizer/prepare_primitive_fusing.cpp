@@ -397,8 +397,8 @@ memory::ptr scale_by_power_of_two(program& p, const memory::ptr& values, double 
             const auto value = static_cast<double>(ov::float16::from_bits(static_cast<uint16_t>(bits)));
             const ov::float16 product(static_cast<float>(value * factor));
             table[bits] = product.to_bits();
-            valid[bits] =
-                !std::isfinite(value) || (std::isfinite(static_cast<double>(product)) && (round_subnormals || static_cast<double>(product) == value * factor));
+            valid[bits] = static_cast<uint8_t>(
+                !std::isfinite(value) || (std::isfinite(static_cast<double>(product)) && (round_subnormals || static_cast<double>(product) == value * factor)));
         }
         std::vector<uint16_t> result(layout.get_linear_size());
         {
@@ -525,7 +525,7 @@ void prepare_primitive_fusing::fold_activations_scales(program& p) {
             return false;
         }
         auto& fc_input = fc->get_dependency(0);
-        if (&fc_input != &scale_node && !(fc_input.is_type<reshape>() && &fc_input.get_dependency(0) == &scale_node)) {
+        if (&fc_input != &scale_node && (!fc_input.is_type<reshape>() || &fc_input.get_dependency(0) != &scale_node)) {
             return false;
         }
         auto& weights_node = fc->get_dependency(1);
