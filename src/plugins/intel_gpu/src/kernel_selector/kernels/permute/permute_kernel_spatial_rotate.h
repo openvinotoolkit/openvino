@@ -7,7 +7,8 @@
 #include "permute_kernel_base.h"
 
 namespace kernel_selector {
-// 5D spatial rotations (OV orders [0,1,4,2,3] and [0,1,3,4,2]) on dense bfzyx / bzyxf tensors.
+// 5D spatial rotations (OV orders [0,1,4,2,3] and [0,1,3,4,2]) from dense bfzyx / bzyxf into bzyxf.
+// Planar bfzyx output is left to the existing permute kernels.
 // Each (b, f) spatial block is an R x C row-major matrix that is transposed through local memory.
 class PermuteKernel_spatial_rotate : public PermuteKernelBase {
 public:

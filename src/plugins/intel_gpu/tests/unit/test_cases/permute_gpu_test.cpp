@@ -2942,12 +2942,13 @@ TEST(permute_gpu_dynamic, shape_agnostic_nhwc_to_nchw_fsv16_f16) {
 }
 
 // 5D spatial rotations (OV orders [0,1,4,2,3] / [0,1,3,4,2]) with an optional fused op, checked against a
-// direct index-mapping reference. Broadcast fused Adds must fall back from permute_spatial_rotate.
+// direct index-mapping reference. Broadcast fused Adds and planar output must fall back from permute_spatial_rotate.
 enum class spatial_rotate_fused { none, sigmoid, add_full, add_scalar, add_per_channel };
 
 struct permute_spatial_rotate_params {
     data_types dt;
-    format fmt;
+    format in_fmt;
+    format out_fmt;
     std::vector<uint16_t> order;
     ov::Shape shape;  // b, f, z, y, x
     spatial_rotate_fused fused;
@@ -2987,7 +2988,7 @@ TEST_P(permute_spatial_rotate_test, run) {
 
     topology topo;
     topo.add(input_layout("input", in_l));
-    topo.add(reorder("to_fmt", input_info("input"), p.fmt, p.dt));
+    topo.add(reorder("to_fmt", input_info("input"), p.in_fmt, p.dt));
     topo.add(permute("perm", input_info("to_fmt"), p.order));
     std::string last = "perm";
     if (p.fused == spatial_rotate_fused::sigmoid) {
@@ -3009,14 +3010,14 @@ TEST_P(permute_spatial_rotate_test, run) {
     }
     topo.add(reorder("out", input_info(last), format::bfzyx, data_types::f32));
 
-    // Broadcast fused Adds are rejected by permute_spatial_rotate, so only the other cases force it.
-    const bool expect_rotate = p.fused != spatial_rotate_fused::add_scalar &&
+    // permute_spatial_rotate rejects broadcast fused Adds and planar output, so only the other cases force it.
+    const bool expect_rotate = p.out_fmt == format::bzyxf && p.fused != spatial_rotate_fused::add_scalar &&
                                p.fused != spatial_rotate_fused::add_per_channel;
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::optimize_data(true));
     if (expect_rotate) {
         config.set_property(ov::intel_gpu::force_implementations(
-            ov::intel_gpu::ImplForcingMap{{"perm", {p.fmt, "permute_spatial_rotate", impl_types::ocl}}}));
+            ov::intel_gpu::ImplForcingMap{{"perm", {p.out_fmt, "permute_spatial_rotate", impl_types::ocl}}}));
     }
     network net(engine, topo, config);
     net.set_input_data("input", input);
@@ -3060,17 +3061,20 @@ TEST_P(permute_spatial_rotate_test, run) {
 
 INSTANTIATE_TEST_SUITE_P(permute_spatial_rotate, permute_spatial_rotate_test,
     ::testing::Values(
-        permute_spatial_rotate_params{data_types::f32, format::bfzyx, {0, 1, 4, 2, 3}, {1, 2, 37, 21, 45}, spatial_rotate_fused::none},
-        permute_spatial_rotate_params{data_types::f16, format::bfzyx, {0, 1, 3, 4, 2}, {2, 3, 17, 33, 9}, spatial_rotate_fused::none},
-        permute_spatial_rotate_params{data_types::f16, format::bzyxf, {0, 1, 4, 2, 3}, {1, 1, 40, 32, 64}, spatial_rotate_fused::none},
-        permute_spatial_rotate_params{data_types::f16, format::bzyxf, {0, 1, 3, 4, 2}, {1, 2, 64, 40, 35}, spatial_rotate_fused::sigmoid},
-        permute_spatial_rotate_params{data_types::f32, format::bzyxf, {0, 1, 3, 4, 2}, {2, 2, 5, 7, 3}, spatial_rotate_fused::sigmoid},
+        // planar input -> channels-last output, as for the model-input Transpose
+        permute_spatial_rotate_params{data_types::f32, format::bfzyx, format::bzyxf, {0, 1, 4, 2, 3}, {1, 2, 37, 21, 45}, spatial_rotate_fused::none},
+        permute_spatial_rotate_params{data_types::f16, format::bfzyx, format::bzyxf, {0, 1, 3, 4, 2}, {2, 3, 17, 33, 9}, spatial_rotate_fused::none},
+        permute_spatial_rotate_params{data_types::f16, format::bzyxf, format::bzyxf, {0, 1, 4, 2, 3}, {1, 1, 40, 32, 64}, spatial_rotate_fused::none},
+        permute_spatial_rotate_params{data_types::f16, format::bzyxf, format::bzyxf, {0, 1, 3, 4, 2}, {1, 2, 64, 40, 35}, spatial_rotate_fused::sigmoid},
+        permute_spatial_rotate_params{data_types::f32, format::bzyxf, format::bzyxf, {0, 1, 3, 4, 2}, {2, 2, 5, 7, 3}, spatial_rotate_fused::sigmoid},
         // small spatial, many channels: features are split across work-groups (uneven tail for F=97)
-        permute_spatial_rotate_params{data_types::f16, format::bzyxf, {0, 1, 4, 2, 3}, {1, 512, 3, 5, 7}, spatial_rotate_fused::none},
-        permute_spatial_rotate_params{data_types::f32, format::bfzyx, {0, 1, 3, 4, 2}, {2, 97, 3, 5, 7}, spatial_rotate_fused::sigmoid},
+        permute_spatial_rotate_params{data_types::f16, format::bzyxf, format::bzyxf, {0, 1, 4, 2, 3}, {1, 512, 3, 5, 7}, spatial_rotate_fused::none},
+        permute_spatial_rotate_params{data_types::f32, format::bfzyx, format::bzyxf, {0, 1, 3, 4, 2}, {2, 97, 3, 5, 7}, spatial_rotate_fused::sigmoid},
         // full-sized fused Add (planar addend) stays on permute_spatial_rotate for both rotations
-        permute_spatial_rotate_params{data_types::f16, format::bzyxf, {0, 1, 4, 2, 3}, {1, 3, 20, 33, 40}, spatial_rotate_fused::add_full},
-        permute_spatial_rotate_params{data_types::f32, format::bzyxf, {0, 1, 3, 4, 2}, {2, 2, 9, 35, 17}, spatial_rotate_fused::add_full},
+        permute_spatial_rotate_params{data_types::f16, format::bzyxf, format::bzyxf, {0, 1, 4, 2, 3}, {1, 3, 20, 33, 40}, spatial_rotate_fused::add_full},
+        permute_spatial_rotate_params{data_types::f32, format::bzyxf, format::bzyxf, {0, 1, 3, 4, 2}, {2, 2, 9, 35, 17}, spatial_rotate_fused::add_full},
         // broadcast fused Adds fall back from permute_spatial_rotate
-        permute_spatial_rotate_params{data_types::f16, format::bzyxf, {0, 1, 4, 2, 3}, {1, 3, 20, 33, 40}, spatial_rotate_fused::add_scalar},
-        permute_spatial_rotate_params{data_types::f32, format::bzyxf, {0, 1, 3, 4, 2}, {2, 3, 9, 35, 17}, spatial_rotate_fused::add_per_channel}));
+        permute_spatial_rotate_params{data_types::f16, format::bzyxf, format::bzyxf, {0, 1, 4, 2, 3}, {1, 3, 20, 33, 40}, spatial_rotate_fused::add_scalar},
+        permute_spatial_rotate_params{data_types::f32, format::bzyxf, format::bzyxf, {0, 1, 3, 4, 2}, {2, 3, 9, 35, 17}, spatial_rotate_fused::add_per_channel},
+        // planar output stays on the existing permute kernels
+        permute_spatial_rotate_params{data_types::f16, format::bfzyx, format::bfzyx, {0, 1, 4, 2, 3}, {1, 3, 20, 33, 40}, spatial_rotate_fused::none}));
