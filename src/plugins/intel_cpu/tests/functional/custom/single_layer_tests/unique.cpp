@@ -127,6 +127,24 @@ TEST_P(UniqueLayerTestCPU, CompareWithRefs) {
     CheckPluginRelatedResults(compiledModel, "Unique");
 }
 
+// Few distinct values, so slices often share a prefix with one unique slice and match a later one.
+class UniqueDuplicatedSlicesLayerTestCPU : public UniqueLayerTestCPU {
+protected:
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        const auto& data = function->input(0);
+        inputs.insert({data.get_node_shared_ptr(),
+                       utils::create_and_fill_tensor(data.get_element_type(),
+                                                     targetInputStaticShapes[0],
+                                                     ov::test::utils::InputGenerateData(0, 3))});
+    }
+};
+
+TEST_P(UniqueDuplicatedSlicesLayerTestCPU, CompareWithRefs) {
+    run();
+    CheckPluginRelatedResults(compiledModel, "Unique");
+}
+
 namespace {
 
 const std::vector<ElementType> dataPrecisionSmoke = {ElementType::f32, ElementType::i32};
@@ -221,6 +239,20 @@ INSTANTIATE_TEST_SUITE_P(nightly_static,
                                             ::testing::ValuesIn(flatOrAxis),
                                             ::testing::ValuesIn(sorted),
                                             ::testing::ValuesIn(dataPrecisionNightly),
+                                            ::testing::ValuesIn(getCPUInfo()),
+                                            ::testing::Values(additionalConfig[0])),
+                         UniqueLayerTestCPU::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_duplicated_slices,
+                         UniqueDuplicatedSlicesLayerTestCPU,
+                         ::testing::Combine(::testing::ValuesIn(std::vector<std::vector<InputShape>>{
+                                                {{{}, {{2, 16}}}},
+                                                {{{}, {{3, 32}}}},
+                                                {{{}, {{2, 40, 2}}}},
+                                                {{{-1, -1}, {{2, 16}, {3, 32}, {4, 40}}}}}),
+                                            ::testing::Values(std::tuple<bool, int>{false, 1}),
+                                            ::testing::ValuesIn(sorted),
+                                            ::testing::ValuesIn(dataPrecisionSmoke),
                                             ::testing::ValuesIn(getCPUInfo()),
                                             ::testing::Values(additionalConfig[0])),
                          UniqueLayerTestCPU::getTestCaseName);
