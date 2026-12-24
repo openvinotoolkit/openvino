@@ -17,18 +17,24 @@
 #include <tuple>
 #include <vector>
 
+#include "common_test_utils/ov_test_utils.hpp"
 #include "llm_pass_test_fixture.hpp"
 #include "npuw_transformations/kv_axes_position.hpp"
 #include "npuw_transformations/optimize_lincache_layout.hpp"
 #include "npuw_transformations/reshape_to_static.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/exp.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/negative.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/scatter_update.hpp"
+#include "openvino/op/slice.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
 #include "transformations/common_optimizations/fuse_ssm.hpp"
@@ -325,18 +331,6 @@ protected:
         });
     }
 
-    // Scales one input of every Loop: 2 is the decay dA of a selective scan, 3 the update dBx.
-    static void scale_loop_input(const std::shared_ptr<ov::Model>& model, size_t input_idx) {
-        for (const auto& node : model->get_ordered_ops()) {
-            if (const auto loop = ov::as_type_ptr<ov::op::v5::Loop>(node)) {
-                const auto source = loop->input_value(input_idx);
-                const auto half = ov::op::v0::Constant::create(source.get_element_type(), ov::Shape{}, {0.5f});
-                loop->input(input_idx).replace_source_output(std::make_shared<ov::op::v1::Multiply>(source, half));
-            }
-        }
-        model->validate_nodes_and_infer_types();
-    }
-
     // A partial chunk padded on the left must leave exactly the same conv/ssm state and the same logits as the
     // same tokens processed in a chunk of their own length, for a non-zero carried state.
     static void expect_padded_chunk_matches_unpadded_chunk(const std::shared_ptr<ov::Model>& base,
@@ -425,18 +419,6 @@ TEST_F(MaskLinearAttentionPaddingTest, Mamba2ModelIsRewrittenForAnyChunkLength) 
     }
 }
 
-// Something else updates the state after dBx is added.
-TEST_F(MaskLinearAttentionPaddingTest, Mamba2UpdateAfterTheAddLeavesModelUntouched) {
-    auto model = make_static(stateless(ov::test::npuw::build_mamba2_llm_test_model()), 8u);
-    insert_op_before_back_edge(model, [](const ov::Output<ov::Node>& state) {
-        return std::make_shared<ov::op::v0::Negative>(state);
-    });
-
-    const auto ops_before = model->get_ops().size();
-    EXPECT_FALSE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model));
-    EXPECT_EQ(model->get_ops().size(), ops_before);
-}
-
 TEST_F(MaskLinearAttentionPaddingTest, Mamba2ChunkedPrefillPipelineAppliesThePass) {
     RecordingFactory recorder;
     std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
@@ -450,25 +432,174 @@ TEST_F(MaskLinearAttentionPaddingTest, Mamba2ChunkedPrefillPipelineAppliesThePas
     EXPECT_EQ(count_fusable_ssm_loops(prefill.model), n_ssm);
 }
 
-// dA is not the exponent of the time step, so dt = 0 would not make it 1.
-TEST_F(MaskLinearAttentionPaddingTest, Mamba2DecayNotExpOfTimeStepLeavesModelUntouched) {
-    auto model = make_static(stateless(ov::test::npuw::build_mamba2_llm_test_model()), 8u);
-    scale_loop_input(model, 2u);
+// How the graph around the selective scan of a minimal Mamba2 prefill model differs from the exported one.
+enum class Mamba2Graph {
+    Exported,
+    StateNegatedAfterTheAdd,
+    DecayNotExpOfTimeStep,
+    UpdateNotScaledByTimeStep,
+    DecayTimeStepLosesTheTokenAxis,
+    UpdateTimeStepBroadcastAcrossTokens,
+    UpdateTimeStepGainsAnAxisInFront
+};
 
-    const auto ops_before = model->get_ops().size();
-    EXPECT_FALSE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model));
-    EXPECT_EQ(model->get_ops().size(), ops_before);
+constexpr int64_t kChunk = 4;
+constexpr int64_t kMaskLength = 8;
+constexpr int64_t kHeads = 2;
+constexpr int64_t kHeadDim = 3;
+constexpr int64_t kStateSize = 4;
+
+std::shared_ptr<ov::op::v0::Constant> i64_values(const std::vector<int64_t>& values) {
+    return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{values.size()}, values);
 }
 
-// The time step of dBx cannot be found, so it cannot be masked.
-TEST_F(MaskLinearAttentionPaddingTest, Mamba2UpdateNotScaledByTimeStepLeavesModelUntouched) {
-    auto model = make_static(stateless(ov::test::npuw::build_mamba2_llm_test_model()), 8u);
-    scale_loop_input(model, 3u);
-
-    const auto ops_before = model->get_ops().size();
-    EXPECT_FALSE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model));
-    EXPECT_EQ(model->get_ops().size(), ops_before);
+std::shared_ptr<ov::op::v0::Constant> f32_values(const ov::Shape& shape, float value) {
+    return ov::op::v0::Constant::create(ov::element::f32, shape, {value});
 }
+
+std::shared_ptr<ov::Node> reshaped(const ov::Output<ov::Node>& value, const std::vector<int64_t>& shape) {
+    return std::make_shared<ov::op::v1::Reshape>(value, i64_values(shape), false);
+}
+
+std::shared_ptr<ov::Node> unsqueezed(const ov::Output<ov::Node>& value, int64_t axis) {
+    return std::make_shared<ov::op::v0::Unsqueeze>(value, i64_values({axis}));
+}
+
+// The chunk of kChunk tokens of a Mamba2 layer: dA = exp(dt * A) and dBx = (dt * B) * x are sliced into the Loop.
+// With `masked` the time step is the one the pass is expected to produce.
+std::shared_ptr<ov::Model> make_mamba2_scan_model(Mamba2Graph graph, bool masked = false) {
+    const auto parameter = [](const ov::Shape& shape, const std::string& name, ov::element::Type type) {
+        auto param = std::make_shared<ov::op::v0::Parameter>(type, shape);
+        param->set_friendly_name(name);
+        param->output(0).get_tensor().set_names({name});
+        return param;
+    };
+    const auto L = static_cast<size_t>(kChunk);
+    const auto H = static_cast<size_t>(kHeads);
+    const auto P = static_cast<size_t>(kHeadDim);
+    const auto N = static_cast<size_t>(kStateSize);
+
+    const auto mask = parameter({1, kMaskLength}, "attention_mask", ov::element::i64);
+    const auto dt = parameter({1, L, H}, "dt", ov::element::f32);
+    const auto x = parameter({1, L, H, P}, "x", ov::element::f32);
+    const auto past = parameter({1, H, P, N}, "cache_params.past.ssm.0", ov::element::f32);
+
+    ov::Output<ov::Node> time_step = dt;
+    if (masked) {
+        const auto chunk_mask = std::make_shared<ov::op::v8::Slice>(mask,
+                                                                    i64_values({kMaskLength - kChunk}),
+                                                                    i64_values({kMaskLength}),
+                                                                    i64_values({1}),
+                                                                    i64_values({1}));
+        const auto converted = std::make_shared<ov::op::v0::Convert>(unsqueezed(chunk_mask, 2), ov::element::f32);
+        time_step = std::make_shared<ov::op::v1::Multiply>(dt, converted);
+    }
+
+    ov::Output<ov::Node> decay_time_step = time_step;
+    if (graph == Mamba2Graph::DecayTimeStepLosesTheTokenAxis) {
+        decay_time_step = reshaped(time_step, {1, kHeads, kChunk});
+    }
+    ov::Output<ov::Node> decay =
+        std::make_shared<ov::op::v1::Multiply>(decay_time_step, f32_values(ov::Shape{1}, -0.5f));
+    if (graph != Mamba2Graph::DecayNotExpOfTimeStep) {
+        decay = std::make_shared<ov::op::v0::Exp>(decay);
+    }
+    decay = reshaped(decay, {1, kChunk, kHeads, 1, 1});
+
+    ov::Output<ov::Node> scaled;  // dt * B as [1, L, H, N]
+    if (graph == Mamba2Graph::UpdateNotScaledByTimeStep) {
+        scaled = f32_values({1, L, H, N}, 2.0f);
+    } else if (graph == Mamba2Graph::UpdateTimeStepBroadcastAcrossTokens) {
+        // [1, 1, L * H] * [1, L, L * H]: every token gets the time steps of the whole chunk.
+        const auto flat = reshaped(time_step, {1, 1, kChunk * kHeads});
+        const auto b = f32_values({1, L, L * H}, 2.0f);
+        scaled = reshaped(std::make_shared<ov::op::v1::Multiply>(flat, b), {1, kChunk, kHeads, kStateSize});
+    } else if (graph == Mamba2Graph::UpdateTimeStepGainsAnAxisInFront) {
+        // [1, L, H] is aligned as [1, 1, L, H] with [1, L, 1, H]: the token axis of dt is broadcast away.
+        static_assert(kStateSize == kChunk);
+        const auto b = f32_values({1, L, 1, H}, 2.0f);
+        scaled = reshaped(std::make_shared<ov::op::v1::Multiply>(time_step, b), {1, kChunk, kHeads, kStateSize});
+    } else {
+        const auto b = f32_values({1, L, H, N}, 2.0f);
+        scaled = std::make_shared<ov::op::v1::Multiply>(unsqueezed(time_step, -1), b);
+    }
+    const auto update = std::make_shared<ov::op::v1::Multiply>(unsqueezed(scaled, -2), unsqueezed(x, -1));
+
+    const auto iter = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{});
+    const auto decay_token = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, H, 1, 1});
+    const auto update_token = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, H, P, N});
+    const auto state = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, H, P, N});
+    const auto squeezed = [](const ov::Output<ov::Node>& value) {
+        return std::make_shared<ov::op::v0::Squeeze>(value, i64_values({1}));
+    };
+    const auto decayed = std::make_shared<ov::op::v1::Multiply>(state, squeezed(decay_token));
+    std::shared_ptr<ov::Node> next_state = std::make_shared<ov::op::v1::Add>(decayed, squeezed(update_token));
+    if (graph == Mamba2Graph::StateNegatedAfterTheAdd) {
+        next_state = std::make_shared<ov::op::v0::Negative>(next_state);
+    }
+    const auto keep_going = ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{}, {true});
+    const auto body = std::make_shared<ov::Model>(ov::OutputVector{keep_going, next_state},
+                                                  ov::ParameterVector{iter, decay_token, update_token, state});
+
+    const auto loop =
+        std::make_shared<ov::op::v5::Loop>(i64_values({kChunk}),
+                                           ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{1}, {true}));
+    loop->set_function(body);
+    loop->set_special_body_ports({0, 0});
+    loop->set_sliced_input(decay_token, decay, 0, 1, 1, -1, 1);
+    loop->set_sliced_input(update_token, update, 0, 1, 1, -1, 1);
+    loop->set_merged_input(state, past, next_state);
+    const auto present = loop->get_iter_value(body->get_results().at(1), -1);
+    present.get_tensor().set_names({"cache_params.present.ssm.0"});
+
+    return std::make_shared<ov::Model>(ov::OutputVector{present}, ov::ParameterVector{mask, dt, x, past});
+}
+
+class MaskLinearAttentionPaddingMamba2Test : public TransformationTestsF {
+public:
+    MaskLinearAttentionPaddingMamba2Test() {
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::npuw::MaskLinearAttentionPadding>();
+    }
+};
+
+TEST_F(MaskLinearAttentionPaddingMamba2Test, TimeStepIsMaskedOnBothPaths) {
+    model = make_mamba2_scan_model(Mamba2Graph::Exported);
+    model_ref = make_mamba2_scan_model(Mamba2Graph::Exported, true);
+}
+
+class MaskLinearAttentionPaddingMamba2RejectionTest : public MaskLinearAttentionPaddingMamba2Test,
+                                                      public ::testing::WithParamInterface<Mamba2Graph> {};
+
+TEST_P(MaskLinearAttentionPaddingMamba2RejectionTest, ModelIsLeftUntouched) {
+    model = make_mamba2_scan_model(GetParam());
+}
+
+std::string mamba2_graph_name(const ::testing::TestParamInfo<Mamba2Graph>& info) {
+    const std::vector<std::string> names{"Exported",
+                                         "StateNegatedAfterTheAdd",
+                                         "DecayNotExpOfTimeStep",
+                                         "UpdateNotScaledByTimeStep",
+                                         "DecayTimeStepLosesTheTokenAxis",
+                                         "UpdateTimeStepBroadcastAcrossTokens",
+                                         "UpdateTimeStepGainsAnAxisInFront"};
+    return names.at(static_cast<size_t>(info.param));
+}
+
+INSTANTIATE_TEST_SUITE_P(Graph,
+                         MaskLinearAttentionPaddingMamba2RejectionTest,
+                         ::testing::Values(Mamba2Graph::StateNegatedAfterTheAdd,
+                                           Mamba2Graph::DecayNotExpOfTimeStep,
+                                           Mamba2Graph::UpdateNotScaledByTimeStep,
+                                           Mamba2Graph::DecayTimeStepLosesTheTokenAxis,
+                                           Mamba2Graph::UpdateTimeStepBroadcastAcrossTokens,
+                                           Mamba2Graph::UpdateTimeStepGainsAnAxisInFront),
+                         mamba2_graph_name);
 
 TEST_F(MaskLinearAttentionPaddingTest, GateConvertedBeforeExpIsRecognized) {
     auto base = stateless(ov::test::npuw::build_hybrid_llm_test_model());

@@ -266,20 +266,53 @@ std::optional<SsmSite> match_ssm(const std::shared_ptr<ov::Node>& node) {
     return SsmSite{loop, gate, beta, static_cast<size_t>(seq_dim.get_length()), state};
 }
 
+// True for the ops which only re-lay out their first input.
+bool is_layout_op(const ov::Node* node) {
+    return ov::is_type<opv0::Squeeze>(node) || ov::is_type<ov::op::v15::Squeeze>(node) ||
+           ov::is_type<opv0::Unsqueeze>(node) || ov::is_type<opv1::Reshape>(node) || ov::is_type<opv0::Convert>(node);
+}
+
 // The input reading the value which `input` gets through ops which only re-lay it out.
 ov::Input<ov::Node> skip_layout_ops(const ov::Input<ov::Node>& input) {
     const auto node = input.get_source_output().get_node();
-    if (ov::is_type<opv0::Squeeze>(node) || ov::is_type<ov::op::v15::Squeeze>(node) ||
-        ov::is_type<opv0::Unsqueeze>(node) || ov::is_type<opv1::Reshape>(node) || ov::is_type<opv0::Convert>(node)) {
-        return skip_layout_ops(node->input(0));
+    return is_layout_op(node) ? skip_layout_ops(node->input(0)) : input;
+}
+
+// True when the batch and token axes of `from` are still the two leading axes of `to`.
+bool keeps_token_axes(const ov::Output<ov::Node>& from, const ov::Output<ov::Node>& to) {
+    const auto& source = from.get_partial_shape();
+    const auto& result = to.get_partial_shape();
+    return source.rank().is_static() && result.rank().is_static() && source.size() >= 2 && result.size() >= 2 &&
+           source[0] == result[0] && source[1] == result[1];
+}
+
+// As skip_layout_ops, but stops at an op which moves the elements of a token to another one.
+ov::Input<ov::Node> skip_token_preserving_ops(const ov::Input<ov::Node>& input) {
+    const auto node = input.get_source_output().get_node();
+    if (is_layout_op(node) && keeps_token_axes(node->input_value(0), node->output(0))) {
+        return skip_token_preserving_ops(node->input(0));
     }
     return input;
 }
 
-// The node of type T which `input` reads, looking through the layout ops.
+// The node of type T which `input` reads, looking through the ops which keep every token in its place.
 template <class T>
 std::shared_ptr<T> producer_of(const ov::Input<ov::Node>& input) {
-    return ov::as_type_ptr<T>(skip_layout_ops(input).get_source_output().get_node_shared_ptr());
+    return ov::as_type_ptr<T>(skip_token_preserving_ops(input).get_source_output().get_node_shared_ptr());
+}
+
+// The inputs of an elementwise `product` which have its token axes: a lower rank would be aligned with other axes
+// by the broadcast, and a different leading dimension would be repeated over the tokens.
+std::vector<ov::Input<ov::Node>> token_aligned_factors(const std::shared_ptr<opv1::Multiply>& product) {
+    std::vector<ov::Input<ov::Node>> factors;
+    for (const auto& factor : product->inputs()) {
+        const auto value = factor.get_source_output();
+        if (value.get_partial_shape().rank() == product->get_output_partial_shape(0).rank() &&
+            keeps_token_axes(value, product->output(0))) {
+            factors.push_back(factor);
+        }
+    }
+    return factors;
 }
 
 // The inputs reading the time step dt, which dA = Exp(dt * A) and dBx = (dt * B) * x have in common.
@@ -291,15 +324,15 @@ std::optional<std::pair<ov::Input<ov::Node>, ov::Input<ov::Node>>> find_time_ste
     if (!decay_product || !update_product) {
         return std::nullopt;
     }
-    for (const auto& decay_factor : decay_product->inputs()) {
-        const auto decay_time_step = skip_layout_ops(decay_factor);
-        for (const auto& update_factor : update_product->inputs()) {
+    for (const auto& decay_factor : token_aligned_factors(decay_product)) {
+        const auto decay_time_step = skip_token_preserving_ops(decay_factor);
+        for (const auto& update_factor : token_aligned_factors(update_product)) {
             const auto scaled = producer_of<opv1::Multiply>(update_factor);
             if (!scaled) {
                 continue;
             }
-            for (const auto& factor : scaled->inputs()) {
-                const auto update_time_step = skip_layout_ops(factor);
+            for (const auto& factor : token_aligned_factors(scaled)) {
+                const auto update_time_step = skip_token_preserving_ops(factor);
                 if (update_time_step.get_source_output() == decay_time_step.get_source_output()) {
                     return std::make_pair(decay_time_step, update_time_step);
                 }
@@ -553,6 +586,7 @@ bool ov::npuw::MaskLinearAttentionPadding::run_on_model(const std::shared_ptr<ov
                                                           i64_vector(1),
                                                           i64_vector(1));
     chunk_mask->set_friendly_name("lincache_chunk_mask");
+    ov::copy_runtime_info(attention_mask, chunk_mask);
     const auto valid_tokens = std::make_shared<opv1::ReduceSum>(chunk_mask, i64_const({0, 1}, ov::Shape{2}), false);
     const auto pad = std::make_shared<opv1::Subtract>(i64_scalar(len), valid_tokens);
 
