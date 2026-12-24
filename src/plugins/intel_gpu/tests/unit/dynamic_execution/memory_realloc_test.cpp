@@ -2,22 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "test_utils.h"
-
+#include <algorithm>
+#include <cmath>
+#include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/concatenation.hpp>
+#include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/eltwise.hpp>
+#include <intel_gpu/primitives/fully_connected.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
-#include <intel_gpu/primitives/softmax.hpp>
+#include <intel_gpu/primitives/reduce.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/slice.hpp>
-#include <intel_gpu/primitives/data.hpp>
-
-#include "softmax_inst.h"
+#include <intel_gpu/primitives/softmax.hpp>
 
 #include "program_wrapper.h"
-
-#include <cmath>
-#include <algorithm>
+#include "softmax_inst.h"
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -533,5 +534,40 @@ TEST(memory_reuse_realloc_reset_test, basic_conv_with_padding_reorder) {
     ASSERT_TRUE(reorder_mem->size() <= reorder_mem->get_mem_tracker()->size())
                 << "reorder mem buffer size: " <<  reorder_mem->size() << "bytes is bigger than original size of allocated mem: "
                 << reorder_mem->get_mem_tracker()->size() << "bytes.";
+}
+
+TEST(memory_reuse_realloc_reset_test, fc_fused_operand_keeps_its_output_layout) {
+    auto& engine = get_test_engine();
+
+    auto weights = engine.allocate_memory(layout{ov::PartialShape{16, 16}, data_types::f32, format::bfyx});
+    set_values(weights, std::vector<float>(256, 1.0f));
+    auto input_mem = engine.allocate_memory(layout{ov::PartialShape{4, 16}, data_types::f32, format::bfyx});
+    set_values(input_mem, std::vector<float>(64, -1.0f));
+
+    // the fused operand depends on the FC input, so its output is reallocated after the FC input
+    topology topology(input_layout("input", layout{ov::PartialShape{-1, 16}, data_types::f32, format::bfyx}),
+                      data("weights", weights),
+                      activation("input_abs", input_info("input"), activation_func::abs),
+                      reduce("operand", input_info("input_abs"), reduce_mode::mean, {0}, true),
+                      fully_connected("fc", input_info("input_abs"), "weights"),
+                      eltwise("add", {input_info("fc"), input_info("operand")}, eltwise_mode::sum),
+                      reorder("output", input_info("add"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    network network(engine, topology, config);
+    network.set_input_data("input", input_mem);
+    auto outputs = network.execute();
+
+    ASSERT_FALSE(network.get_primitive("fc")->get_node().get_fused_primitives().empty());
+    // only the first FC input is sized for the FC input alignment
+    ASSERT_EQ(network.get_primitive("operand")->output_memory_ptr()->get_layout().count(), 16);
+
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(outputs.at("output").get_memory(), get_test_stream());
+    for (size_t i = 0; i < 64; ++i) {
+        ASSERT_EQ(output_ptr[i], 17.0f);
+    }
 }
 }  // memory_realloc_tests
