@@ -44,14 +44,14 @@ KERNEL(quantize_input)(
     }
 
     float quan_scale = (float)max_value / 127.f;
-    #if COMPRESSED_WEIGHTS_INT8
+    #if COMPRESSED_WEIGHTS_INT8 || U4_ZP_POST_OP
         int quantized_sum = 0;
     #endif
     for (uint i = 0 ; i < quantize_block ; ++i) {
         input_0 = vload4(0, &input[input_offset + i * 4]);
         float4 buff = convert_float4(input_0) / quan_scale;
         quantized_value = CAT(CAT(convert_, MAKE_VECTOR_TYPE(DQ_TYPE, INPUT_LOAD_SIZE)), _rte)(buff);
-        #if COMPRESSED_WEIGHTS_INT8
+        #if COMPRESSED_WEIGHTS_INT8 || U4_ZP_POST_OP
             quantized_sum += quantized_value[0] + quantized_value[1] + quantized_value[2] + quantized_value[3];
         #endif
         vstore4(quantized_value, 0, &quantized_input[input_offset + i * 4]);
@@ -61,6 +61,9 @@ KERNEL(quantize_input)(
     quan_var[offset * 2] = convert_half(quan_scale);
     #if COMPRESSED_WEIGHTS_INT8
         quan_var[(offset * 2) + 1] = convert_half(quantized_sum);
+    #elif U4_ZP_POST_OP
+        // Keep the signed sum exact in the existing two-byte slot.
+        ((__global short*)quan_var)[offset * 2 + 1] = (short)quantized_sum;
     #endif
 }
 #else  // !FC_KERNEL_DYNAMIC_QUANTIZE
@@ -996,6 +999,10 @@ inline void FUNC(fc_bf_tiled_kernel_default)(
 // Dyc Quantize
 #if USE_SLM && DYNAMIC_QUANTIZE
 
+#define USE_U4_ZP_POST_OP (U4_ZP_POST_OP && !PER_TOKEN_SIZE_DYN_QUANTIZE && \
+                           TILE_IFM_ELEMENTS_SIZE <= QUANTIZE_GROUP_SIZE && \
+                           QUANTIZE_GROUP_SIZE % TILE_IFM_ELEMENTS_SIZE == 0)
+
 #if COMPRESSED_WEIGHTS_INT4
     #define SLM_WEIGHT_TYPE DQ_TYPE
 #else
@@ -1102,6 +1109,9 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
 
     #if COMPRESSED_WEIGHTS_INT8
         INPUT0_TYPE activation_sum[TILE_B] = { };
+    #elif USE_U4_ZP_POST_OP
+        short activation_sum[TILE_B] = { };
+        const __global short* group_sums = (const __global short*)quan_var;
     #endif
 
     #if COMPRESSED_WEIGHTS && DECOMPRESSION_SCALE_GROUPS_NUM == 1 && OUTER_OFM == 1
@@ -1210,6 +1220,9 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
                     //  to use i8 multiplier for int8 weight
                     activation_sum[bi * 2] = quan_var[scale_offset * 2 + 1];
                     activation_sum[bi * 2 + 1] = quan_var[scale_offset * 2 + 1 + scale_pitch * 2];
+                #elif USE_U4_ZP_POST_OP
+                    activation_sum[bi * 2] = group_sums[scale_offset * 2 + 1];
+                    activation_sum[bi * 2 + 1] = group_sums[scale_offset * 2 + 1 + scale_pitch * 2];
                 #endif
                 scale_offset += (scale_pitch * 2);
             #endif
@@ -1221,6 +1234,8 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
                     de_quantize_scale[bi] = quan_var[scale_offset * 2];
                     #if COMPRESSED_WEIGHTS_INT8
                         activation_sum[bi] = quan_var[scale_offset * 2 + 1];
+                    #elif USE_U4_ZP_POST_OP
+                        activation_sum[bi] = group_sums[scale_offset * 2 + 1];
                     #endif
                     scale_offset += scale_pitch;
                 }
@@ -1289,7 +1304,7 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
             // Calculate zero-point and scale only for DQ_DECOMPRESSION_SCALE_POST_OP enabled
             // Calculate weight : w = (w - dzp) * ds
             // if DECOMPRESSION_ZP_TERM is not enabled, then dzp is ACCUMULATOR_VAL_ZERO.
-            #if DECOMPRESSION_ZP_TERM && !COMPRESSED_WEIGHTS_INT8
+            #if DECOMPRESSION_ZP_TERM && !COMPRESSED_WEIGHTS_INT8 && !USE_U4_ZP_POST_OP
                 #if DECOMPRESSION_ZP_SCALAR
                     SLM_WEIGHT_UNPACKED_VEC dzp = (SLM_WEIGHT_UNPACKED_VEC)(DECOMPRESSION_ZP_VALUE);
                     dq_wei_unpacked -= dzp;
@@ -1444,6 +1459,12 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
                             // the activation_sum term and diverges from the per-token path below.
                             float modified_calc_buff = ((float)((int *)(&acc_tmp[fi]))[bi]) - ((float)(wei_zp[fi]) * activation_sum[bi]);
                             ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += (convert_half)(modified_calc_buff * (float)ds * (float)de_quantize_scale[bi]);
+                        #elif USE_U4_ZP_POST_OP
+                            const uint zp_offset = (offset_ofm % DECOMPRESSION_ZP_BATCH_NUM) * DECOMPRESSION_ZP_BATCH_PITCH +
+                                                   ((ni * TILE_IFM_ELEMENTS_SIZE) / DECOMPRESSION_ZP_GROUP_SIZE) * DECOMPRESSION_ZP_FEATURE_PITCH;
+                            const float corrected = fma(-(float)decompression_zp[zp_offset], (float)activation_sum[bi],
+                                                        (float)((int *)(&acc_tmp[fi]))[bi]);
+                            ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += convert_half(corrected * ((float)ds * (float)de_quantize_scale[bi]));
                         #else
                             // Compose DQ and decompression scales before applying them to the accumulator.
                             // This reduces fp16 intermediate overflow risk on the f16 scale path, but it is not
