@@ -926,4 +926,62 @@ TEST_F(TransformationTestsF, FuseGroupedQueryIntoGDN_HeadExpansion_Applied) {
     model_ref = build_grouped_query_gdn_head_expansion_after();
 }
 
+TEST_F(TransformationTestsF, FuseGDNLoop_ShortBodyResults_NotApplied) {
+    auto seq = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 2, 1, 8});
+    auto state = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 2, 8, 8});
+    auto cond = ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{}, {true});
+    auto trip = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+
+    auto body_in = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 2, 8, 8});
+    auto body_res0 = std::make_shared<ov::op::v0::Result>(body_in);
+    auto body_res1 = std::make_shared<ov::op::v0::Result>(body_in);
+    auto body = std::make_shared<ov::Model>(ov::ResultVector{body_res0, body_res1}, ov::ParameterVector{body_in});
+
+    auto loop = std::make_shared<ov::op::v5::Loop>(trip, cond);
+    loop->set_function(body);
+    loop->set_special_body_ports(ov::op::v5::Loop::SpecialBodyPorts{-1, 0});
+    for (int i = 0; i < 9; ++i) {
+        auto p = (i == 7) ? state : seq;
+        auto bp = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, p->get_partial_shape());
+        loop->set_invariant_input(bp, p);
+    }
+    loop->get_iter_value(body_res0->output(0), -1);
+    loop->get_iter_value(body_res1->output(0), -1);
+
+    model = std::make_shared<ov::Model>(ov::OutputVector{loop->output(0), loop->output(1)},
+                                        ov::ParameterVector{seq, state});
+    manager.register_pass<ov::pass::FuseGDNLoop>();
+    model_ref = model->clone();
+}
+
+TEST_F(TransformationTestsF, FuseL2NormIntoGDN_NonScalarEps_NotApplied) {
+    ov::Shape q_shape{1, 2, 2, 8};
+    ov::Shape s_shape{1, 2, 8, 8};
+    ov::Shape g_shape{1, 2, 2};
+    auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, q_shape);
+    auto k = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, q_shape);
+    auto v = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, q_shape);
+    auto st = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, s_shape);
+    auto g = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, g_shape);
+    auto b = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, g_shape);
+
+    auto make_norm = [](const ov::Output<ov::Node>& x) {
+        auto eps = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{2}, {1e-6f, 1e-6f});
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+        auto one = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f});
+        auto sq = std::make_shared<ov::op::v1::Multiply>(x, x);
+        auto sum = std::make_shared<ov::op::v1::ReduceSum>(sq, axis, true);
+        auto add = std::make_shared<ov::op::v1::Add>(sum, eps);
+        auto root = std::make_shared<ov::op::v0::Sqrt>(add);
+        auto inv = std::make_shared<ov::op::v1::Divide>(one, root);
+        return std::make_shared<ov::op::v1::Multiply>(x, inv);
+    };
+
+    auto gdn = std::make_shared<ov::op::internal::GatedDeltaNet>(make_norm(q), make_norm(k), v, st, g, b);
+    model = std::make_shared<ov::Model>(ov::OutputVector{gdn->output(0), gdn->output(1)},
+                                        ov::ParameterVector{q, k, v, st, g, b});
+    manager.register_pass<ov::pass::FuseL2NormIntoGDN>();
+    model_ref = model->clone();
+}
+
 }  // namespace ov::test

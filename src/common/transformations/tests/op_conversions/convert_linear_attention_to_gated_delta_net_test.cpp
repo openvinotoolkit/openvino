@@ -44,6 +44,7 @@ struct GdnCase {
     bool dynamic_decay_rank = false;
     bool dynamic_dv = false;
     bool dynamic_state_rank = false;
+    bool zero_beta_dim = false;
 };
 
 std::shared_ptr<op::v0::Constant> i64(const std::vector<int64_t>& v) {
@@ -67,7 +68,7 @@ ParameterVector make_params(const GdnCase& c) {
     if (c.rule == Rule::GATED || c.rule == Rule::GATED_DELTA)
         params.push_back(p(c.type, decay));
     if (c.rule == Rule::DELTA || c.rule == Rule::GATED_DELTA)
-        params.push_back(p(c.type, {-1, c.seq, c.shared_beta ? 1 : c.kv_heads}));
+        params.push_back(p(c.type, {-1, c.seq, c.zero_beta_dim ? 0 : (c.shared_beta ? 1 : c.kv_heads)}));
     return params;
 }
 
@@ -251,6 +252,10 @@ INSTANTIATE_TEST_SUITE_P(LinearAttention,
                                            with("dynamic_past_state_rank",
                                                 [](GdnCase& c) {
                                                     c.dynamic_state_rank = true;
+                                                }),
+                                           with("zero_beta_dim",
+                                                [](GdnCase& c) {
+                                                    c.zero_beta_dim = true;
                                                 }),
                                            with("dynamic_value_head_size",
                                                 [](GdnCase& c) {
