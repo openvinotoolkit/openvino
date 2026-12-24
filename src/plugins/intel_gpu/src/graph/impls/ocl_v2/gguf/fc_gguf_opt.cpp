@@ -300,11 +300,17 @@ public:
             const std::string format = q8_0 ? "q8_0" : (q6k ? "q6k" : (q5k ? "q5k" : "q4k"));
             if (params.get_input_layout(0).is_dynamic()) {
                 add_stage(decode, params);
-                add_stage(q4k_prefill, params);
-                add_stage(q4k_small_m, params);
-                add_stage(q4k_tail, params);
-                OPENVINO_ASSERT(_order.size() == 4, "[GPU] fc_gguf_opt: missing dynamic Q4_K stage");
-                _kernel_name = "fc_gguf_" + format + "_dynamic";
+                const auto weights = params.get_input_layout(1).get_shape();
+                const auto max_rows = params.get_input_layout(0).get_partial_shape()[0].get_max_length();
+                if (can_execute_gguf_prefill(engine, max_rows == -1 ? 2 : max_rows, weights[0], weights[1], weight_type)) {
+                    add_stage(q4k_prefill, params);
+                    add_stage(q4k_small_m, params);
+                    add_stage(q4k_tail, params);
+                    OPENVINO_ASSERT(_order.size() == 4, "[GPU] fc_gguf_opt: missing dynamic GGUF stage");
+                    _kernel_name = "fc_gguf_" + format + "_dynamic";
+                } else {
+                    _kernel_name = "fc_gguf_" + format + "_sg";
+                }
             } else {
                 const auto rows = params.get_input_layout(0).get_shape()[0];
                 const auto weights = params.get_input_layout(1).get_shape();
@@ -362,8 +368,8 @@ public:
         }
         auto& engine = instance.get_network().get_engine();
         const auto matrix = params.get_input_layout(1).get_shape();
-        if (!m_onednn_desc) {
-            const auto rows = static_cast<dnnl::memory::dim>(params.get_input_layout(0).get_shape()[0]);
+        const auto rows = static_cast<dnnl::memory::dim>(params.get_input_layout(0).get_shape()[0]);
+        if (!m_onednn_desc || m_onednn_rows != rows) {
             const auto channels = static_cast<dnnl::memory::dim>(matrix[0]);
             const auto width = static_cast<dnnl::memory::dim>(matrix[1]);
             using memory = dnnl::memory;
@@ -374,6 +380,7 @@ public:
             if (*m_onednn_desc) {
                 m_onednn = dnnl::matmul(*m_onednn_desc);
             }
+            m_onednn_rows = rows;
         }
         if (!*m_onednn_desc) {
             return PrimitiveImplOCL::execute(deps, instance);
@@ -442,6 +449,7 @@ private:
     }
 
     std::optional<dnnl::matmul::primitive_desc> m_onednn_desc;
+    dnnl::memory::dim m_onednn_rows = 0;
     dnnl::matmul m_onednn;
     std::shared_ptr<GgufFp16TranscodeKernel> m_transcode;
 #endif
@@ -509,10 +517,9 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
         const bool mixed_prefill = rows.is_static() && weight_type == element::ggufq4k &&
                                    engine.get_device_info().gfx_ver.major == 30 &&
                                    (input.data_type == element::f16 || output.data_type == element::f16);
-        const bool sg_fallback = rows.is_static() && fp16_io;
         if (rows != ov::Dimension(1) &&
             (max_rows <= 1 || (!fp16_io && !mixed_prefill) ||
-             (!sg_fallback && !can_execute_gguf_prefill(engine, max_rows, weight_shape[0], weight_shape[1], weight_type)))) {
+             (!fp16_io && !can_execute_gguf_prefill(engine, max_rows, weight_shape[0], weight_shape[1], weight_type)))) {
             return false;
         }
     }

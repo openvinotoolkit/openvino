@@ -1186,13 +1186,15 @@ void check_dynamic_shuffled_stages(element::Type weight_type,
                                    gguf::GgufTensorType gguf_type,
                                    size_t block_bytes,
                                    const std::string& format,
-                                   size_t channels = 128) {
+                                   size_t channels = 128,
+                                   bool sg_only = false) {
     auto& engine = ::tests::get_test_engine();
     constexpr size_t width = 512;
     constexpr size_t max_rows = 289;
-    if (!ocl::can_execute_gguf_prefill(engine, max_rows, channels, width, weight_type)) {
+    if (!ocl::can_execute_gguf_prefill(engine, max_rows, 128, width, weight_type)) {
         GTEST_SKIP() << "Requires FP16 GGUF prefill support for the selected format";
     }
+    ASSERT_EQ(ocl::can_execute_gguf_prefill(engine, max_rows, channels, width, weight_type), !sg_only);
 
     const Shape weight_shape{channels, width};
     const auto weights = make_k_quant_weights(weight_type, gguf_type, block_bytes, weight_shape);
@@ -1223,13 +1225,14 @@ void check_dynamic_shuffled_stages(element::Type weight_type,
         network.set_input_data("input", input);
         const auto output = network.execute().at("fc").get_memory();
         ASSERT_TRUE(instance->get_impl()->is_dynamic());
-        ASSERT_TRUE(network.get_implementation_info("fc").starts_with("fc_gguf_" + format + "_dynamic__"));
+        const bool uses_sg = sg_only || rows == 1;
+        ASSERT_TRUE(network.get_implementation_info("fc").starts_with("fc_gguf_" + format + (sg_only ? "_sg__" : "_dynamic__")));
         const auto dump = instance->get_impl()->get_kernels_dump_info(*instance->get_impl_params());
         const auto& entry = dump.get_entries();
         EXPECT_EQ(entry.find(' '), std::string::npos) << entry;
-        EXPECT_TRUE(entry.starts_with(rows == 1 ? "fc_gguf_" + format + "_sg" : "fc_gguf_gemm_opt")) << entry;
-        EXPECT_EQ(entry.find("small_m") != std::string::npos, rows > 1 && rows <= 64) << entry;
-        EXPECT_EQ(entry.find("tail") != std::string::npos, rows == 288) << entry;
+        EXPECT_TRUE(entry.starts_with(uses_sg ? "fc_gguf_" + format + "_sg" : "fc_gguf_gemm_opt")) << entry;
+        EXPECT_EQ(entry.find("small_m") != std::string::npos, !uses_sg && rows <= 64) << entry;
+        EXPECT_EQ(entry.find("tail") != std::string::npos, !uses_sg && rows == 288) << entry;
         ASSERT_EQ(output->get_layout().get_shape(), (Shape{rows, channels}));
         const cldnn::mem_lock<ov::float16> values(output, network.get_stream());
         for (size_t row = 0; row < rows; ++row) {
@@ -1238,13 +1241,17 @@ void check_dynamic_shuffled_stages(element::Type weight_type,
                 for (size_t index = 0; index < width; ++index) {
                           const auto weight = weights.dense[channel * width + index];
                           dot += static_cast<float>(activation[row * width + index]) *
-                              (rows == 1 ? weight : static_cast<float>(float16(weight)));
+                              (uses_sg ? weight : static_cast<float>(float16(weight)));
                 }
                 ASSERT_EQ(values.data()[row * channels + channel], ov::float16(dot))
                     << "row=" << row << ", channel=" << channel;
             }
         }
     }
+}
+
+TEST(PrepareGGUFWeights, NativeQ4KDynamicShuffledUsesSgWhenPrefillIsUnavailable) {
+    check_dynamic_shuffled_stages(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, "q4k", 48, true);
 }
 
 TEST(PrepareGGUFWeights, NativeQ4KDynamicPrefillSwitchesShuffledStages) {
