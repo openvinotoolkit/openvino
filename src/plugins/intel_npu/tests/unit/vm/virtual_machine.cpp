@@ -418,7 +418,7 @@ TEST_F(VirtualMachineApiTest, CreateMemRefRejectsNegativeDimsCount) {
 }
 
 // Only a rank-0 MemRef may be read with null sizes and strides; a ranked one has values to copy out
-TEST_F(VirtualMachineApiTest, ParseMemRefRejectsNullSizesOrStridesOfRankedMemRef) {
+TEST_F(MemRefApiTest, ParseMemRefRejectsNullSizesOrStridesOfRankedMemRef) {
     std::array<int64_t, 4> data{};
     std::array<int64_t, 1> sizes = {static_cast<int64_t>(data.size())};
     std::array<int64_t, 1> strides = {1};
@@ -457,6 +457,20 @@ TEST_F(VirtualMachineApiTest, ParseMemRefRejectsNullSizesOrStridesOfRankedMemRef
                                       /*pStrides=*/nullptr,
                                       &dimsCount),
               NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER);
+    ASSERT_EQ(npuVMRuntimeParseMemRef(memRef,
+                                      &basePtr,
+                                      &dataPtr,
+                                      &offset,
+                                      parsedSizes.data(),
+                                      parsedStrides.data(),
+                                      &dimsCount),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(basePtr, data.data());
+    EXPECT_EQ(dataPtr, data.data());
+    EXPECT_EQ(offset, 0);
+    EXPECT_EQ(dimsCount, 1);
+    EXPECT_EQ(parsedSizes, sizes);
+    EXPECT_EQ(parsedStrides, strides);
 }
 
 }  // namespace
