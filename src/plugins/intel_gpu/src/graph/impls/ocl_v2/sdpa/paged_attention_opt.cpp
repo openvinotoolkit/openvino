@@ -132,6 +132,15 @@ size_t get_num_k_head_size_partitions(bool is_key_by_channel, int64_t k_head_siz
     return head_size_partition;
 }
 
+inline std::array<uint32_t, 4> get_kv_in_meta(const RuntimeParams& params) {
+    const auto desc = params.typed_desc<paged_attention>();
+    return get_pa_kv_input_meta(params.input_layouts[PagedAttentionInputIdx::KEY],
+                                params.input_layouts[PagedAttentionInputIdx::VALUE],
+                                desc->kv_heads_num,
+                                desc->k_head_size,
+                                desc->v_head_size);
+}
+
 inline std::array<uint32_t, 2> get_q_in_meta(const RuntimeParams& params) {
     const auto desc = params.typed_desc<paged_attention>();
     return get_pa_query_input_meta(params.input_layouts[PagedAttentionInputIdx::QUERY], desc->heads_num, desc->k_head_size);
@@ -1424,6 +1433,11 @@ protected:
         args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 1});
         args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 2});
         args.push_back({ArgumentDescriptor::Types::SCALAR, 0});
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 1});
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 2});
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 3});
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 4});
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 5});
 
         return args;
     }
@@ -1433,7 +1447,7 @@ protected:
             assert(!params.is_dynamic());
             auto& wgs = kd.params.workGroups;
             auto& scalars = kd.params.scalars;
-            scalars.resize(1);
+            scalars.resize(6);
 
             const auto desc = params.typed_desc<paged_attention>();
             auto* rtp = static_cast<PagedAttentionRuntimeParams*>(rt_params);
@@ -1458,8 +1472,19 @@ protected:
                 wgs.local = {1, 1, subgroup_size};
             }
 
+            const auto kv_meta = get_kv_in_meta(params);
             scalars[0].t = ScalarDescriptor::Types::UINT32;
             scalars[0].v.u32 = static_cast<uint32_t>(is_prefill);
+            scalars[1].t = ScalarDescriptor::Types::INT32;
+            scalars[1].v.s32 = rtp->single_seq_past_len;
+            scalars[2].t = ScalarDescriptor::Types::UINT32;
+            scalars[2].v.u32 = kv_meta[0];
+            scalars[3].t = ScalarDescriptor::Types::UINT32;
+            scalars[3].v.u32 = kv_meta[1];
+            scalars[4].t = ScalarDescriptor::Types::UINT32;
+            scalars[4].v.u32 = kv_meta[2];
+            scalars[5].t = ScalarDescriptor::Types::UINT32;
+            scalars[5].v.u32 = kv_meta[3];
         }};
     }
 };
