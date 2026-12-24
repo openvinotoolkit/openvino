@@ -35,8 +35,7 @@ struct sdpa_ocl_config_t {
     int sv_sg_tile_scores = 0;
     int sv_sg_per_wg_values = 0;
     int sv_sg_per_wg_scores = 0;
-    bool large_grf = false;            // compile with 256 GRF (get_build_options())
-    bool grf512 = false;               // compile with 512 GRF instead of 256 (get_build_options()): 16 subgroups per WG at most
+    SDPAOclGrfMode grf_mode = SDPAOclGrfMode::grf_128;  // per-thread GRF intent: 128 / 256 / 512 (get_build_options(), tiling_fits_device())
     bool prefill_pipeline = false;     // PA PREFILL loop changes (add_prefill_pipeline_jit())
     bool v_prefetch = false;           // PA PREFILL V tile prefetch (add_tensor_block_io_jit())
     bool v_prefetch_l3 = false;        // PA PREFILL V tile L3 prefetch (add_tensor_block_io_jit())
@@ -49,6 +48,10 @@ struct sdpa_ocl_config_t {
     bool plain_decode = false;         // plain-SDPA decode tiling: the PREFILL loop flags above apply to that stage too
     bool causal_skip_off = false;      // plain d_max 512 PREFILL: no causal tile skip (add_prefill_pipeline_jit())
     bool v_i8_convert = false;         // per-channel i8 V widened by convert_half4 (V_I8_CONVERT, v_i8_dequant_ch())
+
+    bool large_grf() const {
+        return grf_mode != SDPAOclGrfMode::grf_128;
+    }
 
     int sg_per_wg() const {
         return kq_sg_per_wg_keys * kq_sg_per_wg_queries;
@@ -182,28 +185,28 @@ size_t slm_bytes(const sdpa_ocl_config_t& t, size_t d_max) {
     return (q_slm + s_slm + s_sum + s_max + transpose) * sizeof(uint32_t);
 }
 
-// Per-arch limits the tiling must respect: local memory 64 KiB on xe_hpg, 128 KiB on xe_hpc and Xe2+; 1024 work-items
-// per group on every arch.
+// Per-arch limits the tiling must respect: local memory 64 KiB on xe_hpg, 128 KiB on xe_hpc and Xe2+; work-items per
+// group capped by the per-thread GRF mode (1024 at 128 GRF, 512 at 256 GRF, 256 at 512 GRF on arch >= xe3p).
 size_t max_slm_bytes_for(gpu_arch arch) {
     return arch >= gpu_arch::xe_hpc ? 128 * 1024 : 64 * 1024;
 }
-size_t max_wg_size_for(gpu_arch /*arch*/) {
-    return 1024;
+size_t max_wg_size_for(gpu_arch arch, SDPAOclGrfMode grf_mode) {
+    return sdpa_ocl_max_wg_size(arch, grf_mode);
 }
 
-// Whether the kernel's local memory and work-group fit the device. The one check both choose_config() (asserts)
+// Whether the kernel's local memory, GRF mode and work-group fit the device. The one check both choose_config() (asserts)
 // and supported() (returns false) go through, so an override cannot pass one and fail the other.
 bool tiling_fits_device(gpu_arch arch, size_t d_max, const sdpa_ocl_config_t& t) {
-    if (t.subgroup_size <= 0 || t.sg_per_wg() <= 0) {
+    if (t.subgroup_size <= 0 || t.sg_per_wg() <= 0 || !sdpa_ocl_supports_grf_mode(arch, t.grf_mode)) {
         return false;
     }
     // 512 GRF leaves 2 threads per EU on the Xe3p iGPU (4 on the dGPU), so a workgroup takes at most 16 subgroups (8 EUs per
     // Xe-core) on every Xe3p part.
-    if (t.grf512 && t.sg_per_wg() > 16) {
+    if (t.grf_mode == SDPAOclGrfMode::grf_512 && t.sg_per_wg() > 16) {
         return false;
     }
     const auto wg_size = static_cast<size_t>(t.sg_per_wg()) * static_cast<size_t>(t.subgroup_size);
-    return wg_size <= max_wg_size_for(arch) && slm_bytes(t, d_max) <= max_slm_bytes_for(arch);
+    return wg_size <= max_wg_size_for(arch, t.grf_mode) && slm_bytes(t, d_max) <= max_slm_bytes_for(arch);
 }
 
 // The table tiling per d_max for k_head_size == v_head_size: a 128-key KQ workgroup tile with 16 subgroups,
@@ -221,6 +224,7 @@ sdpa_ocl_config_t choose_config_kq_only(gpu_arch arch, size_t d_max) {
         // xe_hpg (SG8, 256 GRF): 16 x 16 KQ subgroup tiles, 2 query subgroups and as many key subgroups as keep the S*V
         // accumulator at 64 GRF per thread; MICRO_MATH off (its second accumulator doubles that). The S*V split is derived
         // and stays zero when none exists, which solve_tiling() rejects ("xe_hpg bring-up (DG2, SG8)" in the docs).
+        config.grf_mode = SDPAOclGrfMode::grf_256;
         config.kq_sg_tile_keys = 16;
         config.kq_sg_tile_queries = 16;
         if (d_max <= 128) {
@@ -321,7 +325,7 @@ bool solve_xe2_pa_prefill_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdp
     default:
         return false;
     }
-    wide.large_grf = true;
+    wide.grf_mode = SDPAOclGrfMode::grf_256;
     wide.prefill_pipeline = true;
     // d_max 512 takes the L3-only V prefetch (one request per 256 B line) instead of the 64 B block prefetch.
     wide.v_prefetch = d_max <= 256;
@@ -352,7 +356,7 @@ bool solve_xe2_pa_mixed_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool 
     mixed.subgroup_size = static_cast<int>(get_subgroup_size(arch));
     mixed.kq_sg_tile_keys = 16;
     mixed.kq_sg_tile_queries = 32;
-    mixed.large_grf = true;
+    mixed.grf_mode = SDPAOclGrfMode::grf_256;
     bool found = true;
     if (d_max == 128 || (d_max == 256 && !few_heads)) {
         mixed.kq_sg_per_wg_keys = 8;
@@ -389,14 +393,18 @@ struct plain_prefill_shape {
 
 using tiling_stage = SDPAOclTilingStage;
 
-// What a tiling is chosen for: the head sizes' d_max, the stage, and what the stage's tilings read.
+// What a tiling is chosen for: exact head sizes and their d_max, device type, the stage, and what the stage's tilings read.
 struct tiling_request {
+    size_t k_head_size = 0;
+    size_t v_head_size = 0;
     size_t d_max = 0;
     size_t vd_max = 0;
+    device_type dev_type = device_type::integrated_gpu;
     tiling_stage stage = tiling_stage::base;
     bool few_heads = false;     // PA MIXED: a 256-token chunk fills one wave (make_problem())
     bool many_heads = false;    // PA MIXED: Xe3p's 128-query workgroups pay off (sdpa_ocl_pa_mixed_many_heads())
     plain_prefill_shape shape;  // plain SDPA
+    std::optional<SDPAOclGrfMode> grf_override;
 };
 
 // Whether a plain-SDPA PREFILL stage takes the mirror tile: d_max 128, f16 Q / K / V, a static stage with at least one
@@ -423,7 +431,7 @@ bool solve_xe2_plain_mirror_tiling(gpu_arch arch, size_t d_max, size_t vd_max, c
     mirror.kq_sg_tile_queries = 64;
     mirror.kq_sg_per_wg_keys = 16;
     mirror.kq_sg_per_wg_queries = 2;
-    mirror.large_grf = true;
+    mirror.grf_mode = SDPAOclGrfMode::grf_256;
     mirror.prefill_pipeline = true;
     mirror.v_prefetch = true;
     mirror.v_prefetch_l3 = false;
@@ -454,7 +462,7 @@ bool solve_xe2_plain_prefill_d64_tiling(gpu_arch arch, size_t d_max, size_t vd_m
         t.kq_sg_tile_queries = 32;
         t.kq_sg_per_wg_keys = 4;
         t.kq_sg_per_wg_queries = 2;
-        t.large_grf = true;
+        t.grf_mode = SDPAOclGrfMode::grf_256;
         t.noncausal_kq_branch = true;
     }
     t.prefill_pipeline = true;
@@ -496,7 +504,7 @@ bool solve_xe2_plain_prefill_d512_tiling(gpu_arch arch, size_t d_max, size_t vd_
     } else {
         t = choose_config_kq_only(arch, d_max);
     }
-    t.large_grf = true;
+    t.grf_mode = SDPAOclGrfMode::grf_256;
     t.prefill_pipeline = true;
     t.v_prefetch = false;
     t.v_prefetch_l3 = true;
@@ -526,7 +534,7 @@ bool solve_xe2_plain_prefill_i8_tiling(gpu_arch arch, size_t d_max, size_t vd_ma
     t.kq_sg_tile_queries = 32;
     t.kq_sg_per_wg_keys = 4;
     t.kq_sg_per_wg_queries = 1;
-    t.large_grf = true;
+    t.grf_mode = SDPAOclGrfMode::grf_256;
     t.prefill_pipeline = true;
     t.noncausal_kq_branch = true;
     t.micro_math = false;  // plain SDPA never emits MICRO_MATH
@@ -565,7 +573,7 @@ bool solve_xe2_plain_per_channel_d512_tiling(gpu_arch arch,
             return false;
         }
     }
-    t.large_grf = true;
+    t.grf_mode = SDPAOclGrfMode::grf_256;
     t.prefill_pipeline = prefill;
     t.micro_math = false;  // plain SDPA never emits MICRO_MATH
     if (!tiling_fits_device(arch, d_max, t)) {
@@ -602,7 +610,7 @@ bool solve_xe2_plain_decode_tiling(gpu_arch arch, size_t d_max, size_t vd_max, b
     default:
         return false;
     }
-    dec.large_grf = true;
+    dec.grf_mode = SDPAOclGrfMode::grf_256;
     dec.prefill_pipeline = true;
     dec.v_prefetch = true;
     dec.wide_reads = 1;
@@ -643,7 +651,7 @@ bool solve_xe3_plain_d128_tiling(gpu_arch arch, size_t d_max, size_t vd_max, boo
         t.kq_sg_per_wg_queries = 2;
         t.noncausal_kq_branch = true;
     }
-    t.large_grf = true;
+    t.grf_mode = SDPAOclGrfMode::grf_256;
     t.prefill_pipeline = true;
     t.v_prefetch = true;
     t.wide_reads = 1;
@@ -690,10 +698,7 @@ bool solve_xe3_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t&
     }
 }
 
-// Xe3p PA PREFILL at d_max 128 / 256 / 512: 32-key x 32-query subgroup tiles at 512 GRF with the PA PREFILL loop
-// changes, 4 x 4 subgroups (128 keys x 128 queries), or 4 x 2 (128 x 64) at d_max 512, where a 128-query Q_slm alone
-// would fill the local memory. Chosen by sweeps on an Xe3p dGPU, where these workgroups at 512 GRF beat Xe2's
-// 32-subgroup tiles at 256 GRF ("Tuning by arch" in the docs).
+// Generic Xe3p PA tilings. The exact discrete-GPU tilings in solve_xe3p_discrete_tiling() take precedence.
 bool solve_xe3p_pa_prefill_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdpa_ocl_config_t& config) {
     if ((d_max != 128 && d_max != 256 && d_max != 512) || vd_max != d_max) {
         return false;
@@ -705,10 +710,8 @@ bool solve_xe3p_pa_prefill_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sd
     t.kq_sg_tile_queries = 32;
     t.kq_sg_per_wg_keys = 4;
     t.kq_sg_per_wg_queries = d512 ? 2 : 4;
-    t.large_grf = true;  // the fallback when SDPA_OCL_512GRF=0
-    t.grf512 = true;
+    t.grf_mode = SDPAOclGrfMode::grf_512;
     t.prefill_pipeline = true;
-    // d_max 512 takes no V prefetch, and no MICRO_MATH: one S*V accumulator already takes half of the 512 GRF there.
     t.v_prefetch = !d512;
     t.micro_math = !d512;
     t.wide_reads = 1;
@@ -719,10 +722,6 @@ bool solve_xe3p_pa_prefill_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sd
     return true;
 }
 
-// Xe3p PA MIXED at 512 GRF: the widest workgroup query tile whose 256-token chunk gives more than EUs * 2 threads, as
-// MIXED does not split the keys across workgroups. d_max 64 / 128 with many_heads: 16-key x 64-query subgroup tiles,
-// 8 x 2 subgroups (128 x 128). d_max 256 / 512: 16 x 64, 16 x 1 (256 x 64), or 16 x 32, 16 x 1 (256 x 32) with few_heads.
-// The rest keeps Xe2's. Chosen by chunked-prefill sweeps on an Xe3p dGPU ("Tuning by arch" in the docs).
 bool solve_xe3p_pa_mixed_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool few_heads, bool many_heads, sdpa_ocl_config_t& config) {
     if (vd_max != d_max) {
         return false;
@@ -741,9 +740,7 @@ bool solve_xe3p_pa_mixed_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool
     } else {
         return false;
     }
-    t.large_grf = true;  // the fallback when SDPA_OCL_512GRF=0
-    t.grf512 = true;
-    // The u4 page prefetches as on Xe2: V on every tiling, K where two query subgroups read each K page.
+    t.grf_mode = SDPAOclGrfMode::grf_512;
     t.mixed_prefetch_v = true;
     t.mixed_prefetch_k = t.kq_sg_per_wg_queries > 1;
     if (!solve_sv_split(t, vd_max) || !tiling_fits_device(arch, d_max, t)) {
@@ -753,7 +750,6 @@ bool solve_xe3p_pa_mixed_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool
     return true;
 }
 
-// Xe3p's settings, per stage; the rest is Xe3's.
 bool solve_xe3p_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& config) {
     switch (r.stage) {
     case tiling_stage::pa_prefill:
@@ -765,26 +761,219 @@ bool solve_xe3p_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t
     }
 }
 
+// Discrete Xe3p settings, per stage; unset requests fall through to the generic Xe3p, Xe3 and Xe2 tiers.
+// PA PREFILL at exact K/V head size 64 (unless SDPA_OCL_XE3P_PA_D64=0) takes 32-key x 64-query subgroup tiles in 8 x 2
+// subgroups (256 x 128 WG, 16 subgroups = 256 work-items) at 512 GRF with the stage's PA PREFILL loop and wide-read
+// flags. The other head sizes take the generic Xe3p tilings, which are faster on the discrete device.
+// PA MIXED at exact K/V head sizes 96 (unless SDPA_OCL_XE3P_MIXED_D96=0) and 128 (unless SDPA_OCL_XE3P_MIXED_D128=0)
+// with d_max/vd_max 128 takes 16-key x 32-query subgroup tiles in 8 x 2 subgroups (128 x 64 WG, 16 subgroups = 256
+// work-items) at 128 GRF with mixed_prefetch_v/k enabled and S*V solved at vd_max 128; exact K/V head size 256 (unless
+// SDPA_OCL_XE3P_MIXED_D256=0) with d_max/vd_max 256 preserves the existing few_heads geometry (8 x 2 subgroups = 128 x 64
+// WG with mixed_prefetch_k=true when !r.few_heads; 16 x 1 subgroups = 256 x 32 WG with mixed_prefetch_k=false when
+// r.few_heads, both 16-key x 32-query subgroup tiles, mixed_prefetch_v=true and S*V solved at vd_max 256) at 128 GRF.
+// Plain SDPA PREFILL takes its own tilings at exact head sizes 64, 96, unmasked 128 and 256.
+bool solve_xe3p_discrete_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& config) {
+    if (r.dev_type != device_type::discrete_gpu || r.k_head_size != r.v_head_size) {
+        return false;
+    }
+    sdpa_ocl_config_t t;
+    t.subgroup_size = static_cast<int>(get_subgroup_size(arch));
+    if (r.stage == tiling_stage::pa_mixed) {
+        t.kq_sg_per_wg_keys = 8;
+        t.kq_sg_per_wg_queries = 2;
+        switch (r.k_head_size) {
+        case 96:
+            if (r.v_head_size != 96 || r.d_max != 128 || r.vd_max != 128 || env_int("SDPA_OCL_XE3P_MIXED_D96", 1) == 0) {
+                return false;
+            }
+            break;
+        case 128:
+            if (r.v_head_size != 128 || r.d_max != 128 || r.vd_max != 128 || env_int("SDPA_OCL_XE3P_MIXED_D128", 1) == 0) {
+                return false;
+            }
+            break;
+        case 256:
+            if (r.v_head_size != 256 || r.d_max != 256 || r.vd_max != 256 || env_int("SDPA_OCL_XE3P_MIXED_D256", 1) == 0) {
+                return false;
+            }
+            if (r.few_heads) {
+                t.kq_sg_per_wg_keys = 16;
+                t.kq_sg_per_wg_queries = 1;
+            }
+            break;
+        default:
+            return false;
+        }
+        t.kq_sg_tile_keys = 16;
+        t.kq_sg_tile_queries = 32;
+        t.grf_mode = SDPAOclGrfMode::grf_128;
+        t.prefill_pipeline = false;
+        t.v_prefetch = false;
+        t.v_prefetch_l3 = false;
+        t.micro_math = true;
+        t.wide_reads = 0;
+        t.mixed_prefetch_v = true;
+        t.mixed_prefetch_k = t.kq_sg_per_wg_queries > 1;
+        if (!solve_sv_split(t, r.vd_max) || !tiling_fits_device(arch, r.d_max, t)) {
+            return false;
+        }
+        config = t;
+        return true;
+    }
+    if (r.stage == tiling_stage::plain_prefill) {
+        if (!r.shape.f16_qkv || r.shape.i8_per_channel_kv || r.shape.u4_per_channel_kv) {
+            return false;
+        }
+        switch (r.k_head_size) {
+        case 64:
+            if (r.d_max != 64 || r.vd_max != 64 || env_int("SDPA_OCL_XE3P_PLAIN_D64", 1) == 0) {
+                return false;
+            }
+            t.kq_sg_tile_keys = 32;
+            t.kq_sg_tile_queries = 64;
+            t.kq_sg_per_wg_keys = 8;
+            t.kq_sg_per_wg_queries = 2;
+            t.grf_mode = SDPAOclGrfMode::grf_512;
+            t.prefill_pipeline = true;
+            t.v_prefetch = true;
+            t.v_prefetch_l3 = false;
+            t.micro_math = false;
+            t.wide_reads = 1;
+            t.mixed_prefetch_v = false;
+            t.mixed_prefetch_k = false;
+            t.noncausal_kq_branch = true;
+            break;
+        case 96:
+            if (r.d_max != 128 || r.vd_max != 128 || env_int("SDPA_OCL_XE3P_PLAIN_D96", 1) == 0) {
+                return false;
+            }
+            t.kq_sg_tile_keys = 32;
+            t.kq_sg_tile_queries = 64;
+            t.kq_sg_per_wg_keys = 8;
+            t.kq_sg_per_wg_queries = 2;
+            t.grf_mode = SDPAOclGrfMode::grf_512;
+            t.prefill_pipeline = true;
+            t.v_prefetch = true;
+            t.v_prefetch_l3 = false;
+            t.micro_math = false;
+            t.wide_reads = 1;
+            t.mixed_prefetch_v = false;
+            t.mixed_prefetch_k = false;
+            t.noncausal_kq_branch = true;
+            break;
+        case 128:
+            if (r.d_max != 128 || r.vd_max != 128 || r.shape.mask_input || env_int("SDPA_OCL_XE3P_PLAIN_D128", 1) == 0) {
+                return false;
+            }
+            t.kq_sg_tile_keys = 32;
+            t.kq_sg_tile_queries = 64;
+            t.kq_sg_per_wg_keys = 8;
+            t.kq_sg_per_wg_queries = 2;
+            t.grf_mode = SDPAOclGrfMode::grf_512;
+            t.prefill_pipeline = true;
+            t.v_prefetch = true;
+            t.v_prefetch_l3 = false;
+            t.micro_math = false;
+            t.wide_reads = 1;
+            t.mixed_prefetch_v = false;
+            t.mixed_prefetch_k = false;
+            t.noncausal_kq_branch = true;
+            break;
+        case 256:
+            if (r.d_max != 256 || r.vd_max != 256 || env_int("SDPA_OCL_XE3P_PLAIN_D256", 1) == 0) {
+                return false;
+            }
+            t.kq_sg_tile_keys = 32;
+            t.kq_sg_tile_queries = 32;
+            t.kq_sg_per_wg_keys = 8;
+            t.kq_sg_per_wg_queries = 2;
+            t.grf_mode = SDPAOclGrfMode::grf_512;
+            t.prefill_pipeline = true;
+            t.v_prefetch = true;
+            t.v_prefetch_l3 = false;
+            t.micro_math = false;
+            t.wide_reads = 1;
+            t.mixed_prefetch_v = false;
+            t.mixed_prefetch_k = false;
+            t.noncausal_kq_branch = true;
+            break;
+        default:
+            return false;
+        }
+        if (!solve_sv_split(t, r.vd_max) || !tiling_fits_device(arch, r.d_max, t)) {
+            return false;
+        }
+        config = t;
+        return true;
+    }
+    if (r.stage != tiling_stage::pa_prefill) {
+        return false;
+    }
+    switch (r.k_head_size) {
+    case 64:
+        if (r.d_max != 64 || r.vd_max != 64 || env_int("SDPA_OCL_XE3P_PA_D64", 1) == 0) {
+            return false;
+        }
+        t.kq_sg_tile_keys = 32;
+        t.kq_sg_tile_queries = 64;
+        t.kq_sg_per_wg_keys = 8;
+        t.kq_sg_per_wg_queries = 2;
+        t.grf_mode = SDPAOclGrfMode::grf_512;
+        t.prefill_pipeline = true;
+        t.v_prefetch = true;
+        t.v_prefetch_l3 = false;
+        t.micro_math = true;
+        t.wide_reads = 5;
+        t.mixed_prefetch_v = false;
+        t.mixed_prefetch_k = false;
+        break;
+    default:
+        return false;
+    }
+    if (!solve_sv_split(t, r.vd_max) || !tiling_fits_device(arch, r.d_max, t)) {
+        return false;
+    }
+    config = t;
+    return true;
+}
+
 // The tuned arch's setting for the request, else the previous tuned arch's, down to Xe2 ("Tuning by arch" in the docs).
-// A newly tuned arch adds its case above the newest one. False: no tuned setting, so the table tiling.
+// Discrete Xe3p owns exact requests first; the generic Xe3p tier remains the next fallback.
 bool solve_tuned_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& config) {
-    switch (get_tuned_arch(arch)) {
+    bool solved = false;
+    switch (get_tuned_arch(arch, r.dev_type)) {
+    case tuned_arch::xe3p_discrete:
+        if (solve_xe3p_discrete_tiling(arch, r, config)) {
+            solved = true;
+            break;
+        }
+        [[fallthrough]];
     case tuned_arch::xe3p:
         if (solve_xe3p_tiling(arch, r, config)) {
-            return true;
+            solved = true;
+            break;
         }
         [[fallthrough]];
     case tuned_arch::xe3:
         if (solve_xe3_tiling(arch, r, config)) {
-            return true;
+            solved = true;
+            break;
         }
         [[fallthrough]];
     case tuned_arch::xe2:
-        return solve_xe2_tiling(arch, r, config);
+        solved = solve_xe2_tiling(arch, r, config);
+        break;
     case tuned_arch::none:
         return false;
     }
-    return false;
+    if (!solved) {
+        return false;
+    }
+    if (r.grf_override.has_value()) {
+        config.grf_mode = *r.grf_override;
+        return tiling_fits_device(arch, r.d_max, config);
+    }
+    return true;
 }
 
 // The tuned tiling for the request (solve_tuned_tiling()), else the table tiling for d_max with the S*V split re-derived
@@ -800,7 +989,7 @@ bool solve_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& con
     config = choose_config_kq_only(arch, d_max);
     // A tuned table row has its S*V split filled in; the xe_hpg seed leaves it zero when it found none.
     const bool tuned_split = config.sv_sg_tile_values > 0;
-    if (r.stage == tiling_stage::plain_prefill && r.shape.f16_qkv && d_max == 128 && get_tuned_arch(arch) != tuned_arch::none &&
+    if (r.stage == tiling_stage::plain_prefill && r.shape.f16_qkv && d_max == 128 && get_tuned_arch(arch, r.dev_type) != tuned_arch::none &&
         env_int("SDPA_OCL_PLAIN_TABLE_FLAGS", 1) != 0) {
         // The table tile below the mirror threshold still takes the PA PREFILL loop changes; the jit gates keep
         // them off the decode / MIXED stages that share this row.
@@ -809,6 +998,9 @@ bool solve_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& con
         config.wide_reads = 1;
         config.noncausal_kq_branch = true;
     }
+    if (r.grf_override.has_value()) {
+        config.grf_mode = *r.grf_override;
+    }
     if (((vd_max == d_max && tuned_split) || solve_sv_split(config, vd_max)) && tiling_fits_device(arch, d_max, config)) {
         return true;
     }
@@ -816,6 +1008,9 @@ bool solve_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& con
     config.kq_sg_tile_queries = 16;
     config.kq_sg_per_wg_keys = 4;
     config.kq_sg_per_wg_queries = 4;
+    if (r.grf_override.has_value()) {
+        config.grf_mode = *r.grf_override;
+    }
     return solve_sv_split(config, vd_max) && tiling_fits_device(arch, d_max, config);
 }
 
@@ -825,10 +1020,9 @@ bool kq_override_requested() {
 }
 
 void read_kq_override(sdpa_ocl_config_t& config) {
-    // An override takes the 256 / 512 GRF compile and the PREFILL loop changes only from their own switches, and MICRO_MATH
-    // as the table tilings do.
-    config.large_grf = false;
-    config.grf512 = false;
+    // An override takes the 256 / 512 GRF compile and the PREFILL loop changes only from their own switches (xe_hpg
+    // always runs at 256 GRF), and MICRO_MATH as the table tilings do.
+    config.grf_mode = config.subgroup_size == 8 ? SDPAOclGrfMode::grf_256 : SDPAOclGrfMode::grf_128;
     config.prefill_pipeline = false;
     config.v_prefetch = false;
     config.v_prefetch_l3 = false;
@@ -846,19 +1040,35 @@ void read_kq_override(sdpa_ocl_config_t& config) {
     config.kq_sg_per_wg_queries = env_int("SDPA_OCL_KQ_PER_WG_QUERIES", config.kq_sg_per_wg_queries);
 }
 
-// The GRF mode get_build_options() compiles with: the tiling's, or SDPA_OCL_512GRF / SDPA_OCL_256GRF's. Applied after the KQ
-// overrides, so tiling_fits_device() checks the workgroup against this mode. 512 GRF exists from Xe3p on only.
+// Apply GRF environment overrides to the mode used for device-fit checks. A forced 512 mode is Xe3p-only.
 void apply_grf_override(gpu_arch arch, sdpa_ocl_config_t& config) {
-    config.grf512 = arch >= gpu_arch::xe3p && env_int("SDPA_OCL_512GRF", config.grf512 ? 1 : 0) != 0;
-    config.large_grf = env_int("SDPA_OCL_256GRF", config.large_grf ? 1 : 0) != 0;
+    if (env_set("SDPA_OCL_512GRF")) {
+        if (env_int("SDPA_OCL_512GRF", 0) != 0) {
+            config.grf_mode = arch >= gpu_arch::xe3p ? SDPAOclGrfMode::grf_512 : SDPAOclGrfMode::grf_256;
+        } else if (config.grf_mode == SDPAOclGrfMode::grf_512) {
+            config.grf_mode = SDPAOclGrfMode::grf_256;
+        }
+    }
+    if (env_set("SDPA_OCL_256GRF")) {
+        if (env_int("SDPA_OCL_256GRF", 0) != 0 && config.grf_mode != SDPAOclGrfMode::grf_512) {
+            config.grf_mode = SDPAOclGrfMode::grf_256;
+        } else if (env_int("SDPA_OCL_256GRF", 0) == 0 && config.grf_mode == SDPAOclGrfMode::grf_256) {
+            config.grf_mode = SDPAOclGrfMode::grf_128;
+        }
+    }
 }
 
 // choose_config() without the asserts: the tiling for these head sizes with the overrides applied, and whether it exists
 // and fits the device.
-bool resolve_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdpa_ocl_config_t& config) {
+bool resolve_tiling(gpu_arch arch, device_type dev_type, size_t k_head_size, size_t v_head_size, sdpa_ocl_config_t& config) {
+    const size_t d_max = get_d_max(k_head_size);
+    const size_t vd_max = get_d_max(v_head_size);
     tiling_request r;
+    r.k_head_size = k_head_size;
+    r.v_head_size = v_head_size;
     r.d_max = d_max;
     r.vd_max = vd_max;
+    r.dev_type = dev_type;
     if (d_max > 512 || vd_max > 512 || !solve_tiling(arch, r, config)) {
         return false;
     }
@@ -928,8 +1138,8 @@ sdpa_ocl_config_t choose_config(gpu_arch arch, const tiling_request& r) {
                     config.sg_per_wg(),
                     " subgroups of ",
                     config.subgroup_size,
-                    " work-items per group (grf512 ",
-                    config.grf512,
+                    " work-items per group (grf mode ",
+                    static_cast<int>(config.grf_mode),
                     "), over the device limits");
 
     return config;
@@ -1313,7 +1523,7 @@ sdpa_ocl_config_t hpg_pa_prefill_tiling(size_t head_size, bool comp_mixed) {
     t.kq_sg_tile_queries = env_int("SDPA_OCL_HPG_PA_TILE_QUERIES", t.kq_sg_tile_queries);
     t.kq_sg_per_wg_keys = env_int("SDPA_OCL_HPG_PA_PER_WG_KEYS", t.kq_sg_per_wg_keys);
     t.kq_sg_per_wg_queries = env_int("SDPA_OCL_HPG_PA_PER_WG_QUERIES", t.kq_sg_per_wg_queries);
-    t.large_grf = true;
+    t.grf_mode = SDPAOclGrfMode::grf_256;
     t.micro_math = false;  // the kernel has one softmax rounding, sdpa_ocl's default
     t.hpg_pa_prefill = true;
     // The value columns round up to 16 (head 72: 80), a whole S*V subgroup width.
@@ -1379,8 +1589,11 @@ sdpa_ocl_problem make_problem(const kernel_impl_params& params, bool is_prefill,
         return p;
     }
     tiling_request r;
+    r.k_head_size = p.k_head_size;
+    r.v_head_size = p.v_head_size;
     r.d_max = p.d_max;
     r.vd_max = p.vd_max;
+    r.dev_type = info.dev_type;
     if (is_pa) {
         r.stage = is_prefill ? tiling_stage::pa_prefill : tiling_stage::pa_mixed;
     } else {
@@ -1624,7 +1837,7 @@ void add_prefill_pipeline_jit(JitConstants& jit, const jit_inputs& in) {
     jit.make("CAUSAL_TILE_SKIP", env_int("SDPA_OCL_CAUSAL_SKIP", tile_skip));
 }
 
-void add_tiling_jit(JitConstants& jit, const sdpa_ocl_problem& p, bool v_transposed) {
+void add_tiling_jit(JitConstants& jit, const sdpa_ocl_problem& p, bool v_transposed, tuned_arch arch_tier) {
     const auto& t = p.tiling;
     jit.make("DPAS_K", 16);  // f16 and bf16 k16 DPAS both fix KSTEP at 16
     jit.make("DPAS_ROWS", 8);
@@ -1640,6 +1853,9 @@ void add_tiling_jit(JitConstants& jit, const sdpa_ocl_problem& p, bool v_transpo
     jit.make("DKS", "(D_MAX / DPAS_K)");
     jit.make("Q_DWORDS", 8);  // 16 half values per Q KSTEP packed as 8 uint dwords
     jit.make("SUBGROUP_SIZE", t.subgroup_size);
+    const bool gate_inactive_sv =
+        !t.hpg_pa_prefill && sdpa_ocl_gate_inactive_sv_sg(arch_tier, p.v_head_size, t.sv_sg_tile_values, t.sv_sg_per_wg_values, t.subgroup_size);
+    jit.make("GATE_INACTIVE_SV_SG", gate_inactive_sv ? 1 : 0);
     // Negative controls of the SG8 kernels (SDPA_OCL_NEG_SG8=<n>): each value breaks one operand mapping, read or bound on
     // purpose and must fail the tests listed with it in "Debug and bisection switches" in the docs (4, the unaligned-K
     // fallback, must pass). Absent unless asked for, so the default jit (and every SG16 jit) is unchanged.
@@ -1698,9 +1914,11 @@ inline int block2d_env_int(const char* name, int dflt, bool allowed) {
 // after the override, so a forced path on an unaligned surface stays correct.
 void add_tensor_block_io_jit(JitConstants& jit, const jit_inputs& in) {
     const bool allowed = block2d_io_allowed(static_cast<size_t>(in.problem.tiling.subgroup_size));
-    // The transpose read's 16-row geometry needs a subgroup of 16; the head tail is guarded in the kernel.
-    const bool q_2d = in.problem.tiling.subgroup_size == 16 && ov::element::Type(in.q.data_type).size() == 2 && block2d_layout_ok(in.q, in.ldq);
-    jit.make("USE_2D_BLOCK_IO_Q", block2d_env_int("SDPA_OCL_Q_2D", q_2d ? 1 : 0, allowed));
+    // The transpose read's 16-row geometry needs a subgroup of 16; the head tail and the runtime base and pitch are
+    // guarded in the kernel.
+    const auto q_2d = decide_block2d_q(in.q, in.ldq, static_cast<size_t>(in.problem.tiling.subgroup_size));
+    jit.make("USE_2D_BLOCK_IO_Q", q_2d.use_2d);
+    jit.make("BLOCK2D_Q_BASE_FIXUP", q_2d.base_fixup);
 
     // f16 K/V only: the i8 cache takes the 8-bit paths below. A transposed V has its own reader (v_tile_t), so only K
     // decides; the V prefetches and wide V reads stay off for it (they read the [key][value] surface).
@@ -2115,7 +2333,13 @@ void add_strides_jit(JitConstants& jit, const jit_inputs& in) {
     }
 }
 
-void fill_tiling_info(const sdpa_ocl_config_t& config, size_t d_max, SDPAOclTilingInfo& info) {
+void fill_tiling_info(gpu_arch arch,
+                      device_type dev_type,
+                      size_t k_head_size,
+                      size_t v_head_size,
+                      const sdpa_ocl_config_t& config,
+                      size_t d_max,
+                      SDPAOclTilingInfo& info) {
     info.subgroup_size = config.subgroup_size;
     info.sg_per_wg = config.sg_per_wg();
     info.wg_size = config.sg_per_wg() * config.subgroup_size;
@@ -2130,7 +2354,7 @@ void fill_tiling_info(const sdpa_ocl_config_t& config, size_t d_max, SDPAOclTili
     info.kq_wg_tile_keys = config.kq_wg_tile_keys();
     info.kq_wg_tile_queries = config.kq_wg_tile_queries();
     info.slm_bytes = slm_bytes(config, d_max);
-    const bool bits[] = {config.large_grf,
+    const bool bits[] = {config.large_grf(),
                          config.prefill_pipeline,
                          config.v_prefetch,
                          config.v_prefetch_l3,
@@ -2141,12 +2365,39 @@ void fill_tiling_info(const sdpa_ocl_config_t& config, size_t d_max, SDPAOclTili
                          config.plain_decode,
                          config.causal_skip_off,
                          config.v_i8_convert,
-                         config.grf512};
+                         config.grf_mode == SDPAOclGrfMode::grf_512};
     info.flags = 0;
     for (size_t i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
         info.flags |= bits[i] ? (1U << i) : 0U;
     }
     info.wide_reads = config.wide_reads;
+    info.k_head_size = k_head_size;
+    info.v_head_size = v_head_size;
+    info.max_wg_size = max_wg_size_for(arch, config.grf_mode);
+    info.grf_mode = config.grf_mode;
+    info.grf_count = static_cast<int>(config.grf_mode);
+    info.dev_type = dev_type;
+    info.tuned_arch = get_tuned_arch(arch, dev_type);
+}
+
+SDPAOclGrfMode resolve_build_grf_mode(gpu_arch arch, SDPAOclGrfMode tiling_grf) {
+    // xe_hpg always takes 256 GRF: its tiles spill at 128 GRF. On SG16 arches, tilings declare 128 / 256 / 512 GRF,
+    // SDPA_OCL_256GRF=0/1 and SDPA_OCL_512GRF=0/1 override that, and 512 GRF is admitted only on arch >= xe3p.
+    SDPAOclGrfMode mode = arch == gpu_arch::xe_hpg ? SDPAOclGrfMode::grf_256 : tiling_grf;
+    if (arch != gpu_arch::xe_hpg && env_set("SDPA_OCL_256GRF")) {
+        mode = env_int("SDPA_OCL_256GRF", 0) != 0 ? SDPAOclGrfMode::grf_256 : SDPAOclGrfMode::grf_128;
+    }
+    if (env_set("SDPA_OCL_512GRF")) {
+        if (env_int("SDPA_OCL_512GRF", 0) != 0) {
+            mode = arch >= gpu_arch::xe3p ? SDPAOclGrfMode::grf_512 : SDPAOclGrfMode::grf_256;
+        } else if (mode == SDPAOclGrfMode::grf_512) {
+            mode = SDPAOclGrfMode::grf_256;
+        }
+    }
+    if (!sdpa_ocl_supports_grf_mode(arch, mode)) {
+        mode = SDPAOclGrfMode::grf_256;
+    }
+    return mode;
 }
 
 }  // namespace
@@ -2159,15 +2410,9 @@ std::string SDPAOclGenerator::get_build_options(const kernel_impl_params& params
     extra_options += " -Dcl_intel_global_float_atomic";
     extra_options += " -Dcl_intel_subgroup_matrix_multiply_accumulate";
     extra_options += " -Dcl_intel_subgroup_split_matrix_multiply_accumulate";
-    // 256 GRF halves the threads per EU, so only the tilings that ask for it take it ("Tiling" in the docs). xe_hpg always
-    // takes it: its tiles spill at 128 GRF. A grf512 tiling (Xe3p) takes 512 GRF instead. The tiling carries the
-    // SDPA_OCL_256GRF / SDPA_OCL_512GRF overrides (apply_grf_override()).
-    const auto tiling = make_problem(params, m_is_prefill, params.is_dynamic()).tiling;
-    if (tiling.grf512) {
-        extra_options += " -cl-intel-512-GRF-per-thread";
-    } else if (tiling.large_grf || params.get_device_info().arch == gpu_arch::xe_hpg) {
-        extra_options += " -cl-intel-256-GRF-per-thread";
-    }
+    const auto arch = params.get_device_info().arch;
+    const auto grf = resolve_build_grf_mode(arch, make_problem(params, m_is_prefill, params.is_dynamic()).tiling.grf_mode);
+    extra_options += sdpa_ocl_grf_build_option(arch, grf);
 
     return base_options + extra_options;
 }
@@ -2176,7 +2421,7 @@ size_t SDPAOclGenerator::get_query_block_size(const kernel_impl_params& params, 
     return static_cast<size_t>(make_problem(params, is_prefill, params.is_dynamic()).tiling.kq_wg_tile_queries());
 }
 
-bool SDPAOclGenerator::supports_head_sizes(gpu_arch arch, size_t k_head_size, size_t v_head_size) {
+bool SDPAOclGenerator::supports_head_sizes(gpu_arch arch, size_t k_head_size, size_t v_head_size, device_type dev_type) {
     // choose_config() asserts on an unsupported pair, so the bounds come first and the search is replayed
     // non-fatally.
     if (k_head_size == 0 || v_head_size == 0 || k_head_size > 512 || v_head_size > 512) {
@@ -2189,8 +2434,11 @@ bool SDPAOclGenerator::supports_head_sizes(gpu_arch arch, size_t k_head_size, si
     }
     sdpa_ocl_config_t config;
     tiling_request r;
+    r.k_head_size = k_head_size;
+    r.v_head_size = v_head_size;
     r.d_max = d_max;
     r.vd_max = vd_max;
+    r.dev_type = dev_type;
     return solve_tiling(arch, r, config);
 }
 
@@ -2206,16 +2454,50 @@ bool sdpa_ocl_pa_mixed_many_heads(size_t heads, size_t eus) {
     return heads * (256 / 128) * 16 > eus * 2;
 }
 
-bool sdpa_ocl_describe_tiling(gpu_arch arch, size_t k_head_size, size_t v_head_size, SDPAOclTilingInfo& info) {
+bool sdpa_ocl_env_switches_enabled() {
+#    ifdef SDPA_OCL_NO_GETENV
+    return false;
+#    else
+    return true;
+#    endif
+}
+
+bool sdpa_ocl_tiling_fits_device(gpu_arch arch, size_t k_head_size, const SDPAOclTilingInfo& info) {
+    if (k_head_size == 0 || k_head_size > 512) {
+        return false;
+    }
+    const size_t d_max = get_d_max(k_head_size);
+    if (d_max > 512 || info.subgroup_size <= 0 || info.sg_per_wg <= 0 || !sdpa_ocl_supports_grf_mode(arch, info.grf_mode)) {
+        return false;
+    }
+    const size_t expected_wg = static_cast<size_t>(info.sg_per_wg) * static_cast<size_t>(info.subgroup_size);
+    if (info.wg_size <= 0 || static_cast<size_t>(info.wg_size) != expected_wg) {
+        return false;
+    }
+    return expected_wg <= max_wg_size_for(arch, info.grf_mode) && info.slm_bytes <= max_slm_bytes_for(arch);
+}
+
+bool sdpa_ocl_gate_inactive_sv_sg(SDPAOclTunedArch tuned_arch_val, size_t v_head_size, int sv_sg_tile_values, int sv_sg_per_wg_values, int subgroup_size) {
+    if (tuned_arch_val != SDPAOclTunedArch::xe3p_discrete || subgroup_size == 8 || v_head_size != 96 || sv_sg_tile_values <= 0 || sv_sg_per_wg_values <= 0) {
+        return false;
+    }
+    const size_t sv_coverage = static_cast<size_t>(sv_sg_tile_values) * static_cast<size_t>(sv_sg_per_wg_values);
+    if (sv_coverage <= v_head_size) {
+        return false;
+    }
+    return sdpa_ocl_utils::env_int("SDPA_OCL_D96_GATE_INACTIVE_SV", 1) != 0;
+}
+
+bool sdpa_ocl_describe_tiling(gpu_arch arch, size_t k_head_size, size_t v_head_size, SDPAOclTilingInfo& info, device_type dev_type) {
     if (k_head_size == 0 || v_head_size == 0 || k_head_size > 512 || v_head_size > 512) {
         return false;
     }
     const auto d_max = get_d_max(k_head_size);
     sdpa_ocl_config_t config;
-    if (!resolve_tiling(arch, d_max, get_d_max(v_head_size), config)) {
+    if (!resolve_tiling(arch, dev_type, k_head_size, v_head_size, config)) {
         return false;
     }
-    fill_tiling_info(config, d_max, info);
+    fill_tiling_info(arch, dev_type, k_head_size, v_head_size, config, d_max, info);
     return true;
 }
 
@@ -2226,8 +2508,11 @@ bool sdpa_ocl_describe_tiling(gpu_arch arch, const SDPAOclTilingRequest& request
         return false;
     }
     tiling_request r;
+    r.k_head_size = k;
+    r.v_head_size = v;
     r.d_max = get_d_max(k);
     r.vd_max = get_d_max(v);
+    r.dev_type = request.dev_type;
     r.stage = request.stage;
     r.few_heads = request.few_heads;
     r.many_heads = request.many_heads;
@@ -2239,12 +2524,19 @@ bool sdpa_ocl_describe_tiling(gpu_arch arch, const SDPAOclTilingRequest& request
     r.shape.i8_per_channel_kv = request.i8_per_channel_kv;
     r.shape.u4_per_channel_kv = request.u4_per_channel_kv;
     r.shape.v_transposed = request.v_transposed;
+    r.grf_override = request.grf_mode;
     sdpa_ocl_config_t config;
     if (!solve_tiling(arch, r, config)) {
         return false;
     }
-    fill_tiling_info(config, r.d_max, info);
+    fill_tiling_info(arch, request.dev_type, k, v, config, r.d_max, info);
     return true;
+}
+
+bool sdpa_ocl_describe_tiling(const device_info& device, const SDPAOclTilingRequest& request, SDPAOclTilingInfo& info) {
+    auto req = request;
+    req.dev_type = device.dev_type;
+    return sdpa_ocl_describe_tiling(device.arch, req, info);
 }
 
 namespace {
@@ -2305,8 +2597,9 @@ bool SDPAOclGenerator::supported(const kernel_impl_params& params_in) {
     };
 
     // The lane: XMX on xe_hpc and Xe2+ (the 2D block IO kernels) or xe_hpg (the SG8 arms). Every caller already checks it.
-    const auto arch = params.get_device_info().arch;
-    if (!paged_attention::sdpa_ocl_selected(params.get_device_info())) {
+    const auto& dev_info = params.get_device_info();
+    const auto arch = dev_info.arch;
+    if (!paged_attention::sdpa_ocl_selected(dev_info)) {
         return false;
     }
     // xe_hpg serves plain SDPA on an i8 KV cache only (k_tile_dword_i8 / v_tile_gather). A plain int4 cache has no nibble
@@ -2341,7 +2634,7 @@ bool SDPAOclGenerator::supported(const kernel_impl_params& params_in) {
             v_head_size = static_cast<size_t>(v) * packing;
         }
         SDPAOclTilingInfo tiling;
-        if (!sdpa_ocl_describe_tiling(arch, k_head_size, v_head_size, tiling)) {
+        if (!sdpa_ocl_describe_tiling(arch, k_head_size, v_head_size, tiling, dev_info.dev_type)) {
             return false;
         }
     }
@@ -2397,7 +2690,7 @@ JitConstants SDPAOclGenerator::get_jit_constants(const kernel_impl_params& param
     add_sink_qq_bias_jit(jit, in);
     add_micro_math_jit(jit, in);
     add_prefill_pipeline_jit(jit, in);
-    add_tiling_jit(jit, in.problem, SDPABase::has_transposed_v(in.params));
+    add_tiling_jit(jit, in.problem, SDPABase::has_transposed_v(in.params), get_tuned_arch(in.params.get_device_info()));
     add_tensor_block_io_jit(jit, in);
     add_pa_cache_jit(jit, in);
     add_pa_page_read_jit(jit, in);
