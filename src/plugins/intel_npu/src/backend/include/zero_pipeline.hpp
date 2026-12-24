@@ -7,9 +7,9 @@
 #include <vector>
 
 #include "intel_npu/common/igraph.hpp"
+#include "intel_npu/utils/zero/zero_profiling.hpp"
 #include "intel_npu/utils/zero/zero_tensor.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
-#include "zero_profiling.hpp"
 
 namespace intel_npu {
 
@@ -69,7 +69,6 @@ protected:
     std::shared_ptr<EventPool> _event_pool;
     std::vector<std::shared_ptr<Event>> _events;
     bool _sync_output_with_fences = true;
-    uint32_t _extension_version;
     bool _run_inferences_sequentially = false;
     const uint32_t _pipeline_unique_id_per_graph;
 

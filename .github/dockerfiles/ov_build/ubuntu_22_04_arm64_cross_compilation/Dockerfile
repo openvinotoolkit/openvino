@@ -16,7 +16,7 @@ RUN echo 'Acquire::Retries "10";' > /etc/apt/apt.conf && \
 
 # Arm libraries are now in ports.ubuntu.com
 RUN sed -i 's/^deb /deb [arch=amd64] /g' /etc/apt/sources.list
-RUN echo -e "\ndeb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy main universe\ndeb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-updates main universe" >> /etc/apt/sources.list
+RUN echo -e "\ndeb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy main universe\ndeb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-updates main universe\ndeb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-security main universe" >> /etc/apt/sources.list
 
 ENV DEBIAN_FRONTEND="noninteractive" \
     TZ="Europe/London"

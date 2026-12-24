@@ -171,6 +171,7 @@ jobs:
 
   Docker:
     name: Docker
+    timeout-minutes: 30
     runs-on: aks-linux-4-cores-16gb-docker-build-st
     if: ${{ github.repository_owner == 'openvinotoolkit' }}
     container:

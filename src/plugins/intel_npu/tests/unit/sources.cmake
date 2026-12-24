@@ -115,7 +115,6 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_dynamic_pipeline.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_infer_request.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_pipeline.cpp
-    ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_profiling.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_variable_state.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/partitioning/online/compiler.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/partitioning/online/compiler.hpp
