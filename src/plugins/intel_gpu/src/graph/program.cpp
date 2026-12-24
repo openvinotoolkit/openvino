@@ -7,6 +7,7 @@
 #include "intel_gpu/graph/fused_primitive_desc.hpp"
 #include "registry/implementation_manager.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
+#include "intel_gpu/runtime/onednn_support.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/weights_prefetch.hpp"
 #include "openvino/runtime/system_conf.hpp"
@@ -1770,27 +1771,20 @@ void program::set_layout_optimizer_attributes(layout_optimizer& lo) {
     }
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
-#if defined(OV_GPU_VENDOR_NVIDIA)
-    // oneDNN is the main backend on NVIDIA GPUs, so don't check enable_onednn_for_tests
-    if (get_config().get_queue_type() == QueueTypes::in_order) {
-        lo.add_all_onednn_impls_optimization_attribute();
-    }
-#else
-    bool enable_onednn_for_tests = get_config().get_optimize_data() || is_internal_program();
-    auto& engine = get_engine();
-    if (engine.get_device_info().vendor_id == INTEL_VENDOR_ID &&
-        get_config().get_queue_type() == QueueTypes::in_order &&
-        enable_onednn_for_tests) {
-        if (engine.get_device_info().supports_immad) {
+    const auto& info = get_engine().get_device_info();
+    // Programs without optimize_data (mostly unit tests) use OpenCL kernels where the build has them.
+    const bool enable_onednn = get_config().get_optimize_data() || is_internal_program() ||
+                               onednn::is_enabled_without_optimize_data();
+    if (get_config().get_queue_type() == QueueTypes::in_order && enable_onednn) {
+        if (onednn::is_device_supported(info)) {
             lo.add_all_onednn_impls_optimization_attribute();
         } else {
-            if (get_config().get_use_onednn()) {
+            if (info.vendor_id == INTEL_VENDOR_ID && get_config().get_use_onednn()) {
                 lo.enable_onednn_for<lstm_seq>();
                 lo.enable_onednn_for<gru_seq>();
             }
         }
     }
-#endif  // OV_GPU_VENDOR_NVIDIA
 
     // WA: Limit byxf layout to models with few convolutions to avoid excessive reorders (CVS-185041)
     constexpr size_t max_byxf_onednn_conv_count = 5;

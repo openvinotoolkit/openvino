@@ -17,7 +17,7 @@ using namespace cldnn;
 
 const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<concatenation>::get_implementations() {
     static const std::vector<std::shared_ptr<ImplementationManager>> impls = {
-        OV_GPU_CREATE_INSTANCE_ONEDNN(onednn::ConcatenationImplementationManager, shape_types::static_shape, not_in_shape_flow())
+        OV_GPU_CREATE_INSTANCE_ONEDNN_INTEL(onednn::ConcatenationImplementationManager, shape_types::static_shape, not_in_shape_flow())
         OV_GPU_GET_INSTANCE_OCL(concatenation, shape_types::static_shape, not_in_shape_flow())
         OV_GPU_GET_INSTANCE_OCL(concatenation, shape_types::dynamic_shape, not_in_shape_flow())
         OV_GPU_GET_INSTANCE_CPU(concatenation, shape_types::static_shape, in_shape_flow())

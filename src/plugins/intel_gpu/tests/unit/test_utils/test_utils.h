@@ -32,6 +32,7 @@
 #include "intel_gpu/runtime/device_query.hpp"
 #include "intel_gpu/runtime/engine_configuration.hpp"
 #include "intel_gpu/runtime/memory_caps.hpp"
+#include "intel_gpu/runtime/onednn_support.hpp"
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
@@ -50,6 +51,15 @@
 #include <optional>
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
+
+// Call from a test body or SetUp so GTEST_SKIP returns from the caller.
+// Device support does not imply that a particular primitive has a registered manager.
+#define SKIP_IF_NOT_ONEDNN_SUPPORTED(info) \
+    do { \
+        if (!cldnn::onednn::is_device_supported(info)) { \
+            GTEST_SKIP() << "oneDNN is unavailable for this build or device"; \
+        } \
+    } while (false)
 
 namespace tests {
 

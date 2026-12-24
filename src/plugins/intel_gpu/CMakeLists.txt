@@ -141,9 +141,6 @@ if(APPLE)
     add_definitions(-DCL_HPP_TARGET_OPENCL_VERSION=${INTEL_GPU_TARGET_OCL_VERSION})
 endif()
 
-# GPU vendor the plugin is built for (not the vendor of the device found at runtime)
-add_compile_definitions(OV_GPU_VENDOR_${GPU_VENDOR})
-
 set(MAIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
 

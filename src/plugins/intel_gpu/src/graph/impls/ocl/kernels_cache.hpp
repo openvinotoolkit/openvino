@@ -97,8 +97,11 @@ public:
 
 private:
     static std::mutex _mutex;
+    const engine& _engine;  // The engine must outlive this cache.
     const device::ptr _device;
     std::shared_ptr<kernel_builder> _builder;
+    std::once_flag _builder_once;
+    kernel_builder& get_builder();
     std::shared_ptr<ov::threading::ITaskExecutor> _task_executor;
     ExecutionConfig _config;
     uint32_t _prog_id = 0;

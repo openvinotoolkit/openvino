@@ -297,15 +297,12 @@ cldnn::ExecutionConfig get_test_default_config(const cldnn::engine& engine,
                                                 std::initializer_list<ov::AnyMap::value_type> values) {
     ExecutionConfig config(values);
 
-    // Onednn engine currently does NOT support out_of_order
-#ifdef OV_GPU_VENDOR_NVIDIA
-    // oneDNN is the main backend on NVIDIA GPUs
-    config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
-#else
-    if (engine.get_device_info().supports_immad) {
+    // oneDNN requires an in-order queue; without oneDNN, IMMAD devices keep the existing in-order test policy.
+    const auto& info = engine.get_device_info();
+    const bool requires_in_order = onednn::is_device_supported(info) || info.supports_immad;
+    if (requires_in_order) {
         config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
     }
-#endif
 
     if (engine.get_enable_large_allocations()) {
         config.set_property(ov::intel_gpu::hint::enable_large_allocations(true));
@@ -318,13 +315,9 @@ std::shared_ptr<cldnn::engine> create_test_engine() {
     auto ret = cldnn::engine::create(
             cldnn::get_default_engine_type(), cldnn::get_default_runtime_type());
 #ifdef ENABLE_ONEDNN_FOR_GPU
-#ifdef OV_GPU_VENDOR_NVIDIA
-    // oneDNN is the main backend on NVIDIA GPUs
-    ret->create_onednn_engine({});
-#else
-    if (ret->get_device_info().supports_immad)
+    if (onednn::is_device_supported(ret->get_device_info())) {
         ret->create_onednn_engine({});
-#endif
+    }
 #endif
     return ret;
 }
@@ -349,8 +342,9 @@ std::shared_ptr<cldnn::engine> create_test_engine(cldnn::engine_types engine_typ
 
     auto ret = engine::create(engine_type, runtime_type, device);
 #ifdef ENABLE_ONEDNN_FOR_GPU
-    if (ret->get_device_info().supports_immad)
+    if (onednn::is_device_supported(ret->get_device_info())) {
         ret->create_onednn_engine({});
+    }
 #endif
     return ret;
 }
