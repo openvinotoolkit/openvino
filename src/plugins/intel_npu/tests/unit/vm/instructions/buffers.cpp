@@ -678,11 +678,8 @@ TEST_F(OutputShapePredictionTest, PredictOutputShapeOfRankZeroOutputReadsOneEntr
 }
 
 // A rank-0 output holds one element, so any other predicted shape of its [1] buffer is an error.
-TEST_F(VirtualMachineInstructionTest, PredictOutputShapeOfRankZeroOutputRejectsShapeOtherThanOne) {
-    const auto bytecode = makeCopyIntoMemRefParameterBytecode(NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME,
-                                                              /*numElements=*/1,
-                                                              /*storedValue=*/2);
-    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME), NPU_VM_SUCCESS);
+TEST_F(OutputShapePredictionTest, PredictOutputShapeOfRankZeroOutputRejectsShapeOtherThanOne) {
+    ASSERT_NO_FATAL_FAILURE(loadScalarPrediction(2));
 
     int64_t dimsCount = -1;
     EXPECT_EQ(predictRankZeroOutput(engine, dimsCount), NPU_VM_ERROR_OUTPUT_SHAPE_PREDICTION_FAILED);
