@@ -336,6 +336,7 @@ OP_CONVERTER(translate_list_unpack_fx);
 OP_CONVERTER(translate_list_view_fx);
 OP_CONVERTER(translate_div_fx);
 OP_CONVERTER(translate_div_fx_);
+OP_CONVERTER(translate_embedding_bag_fx);
 OP_CONVERTER(translate_eye_fx);
 OP_CONVERTER(translate_fake_quantize_per_channel_affine_fx);
 OP_CONVERTER(translate_fake_quantize_per_tensor_affine_fx);
@@ -900,8 +901,8 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"aten._adaptive_avg_pool2d.default", op::translate_adaptive_avg_pool2d},
         {"aten._adaptive_avg_pool3d.default", op::translate_adaptive_avg_pool3d},
         {"aten._cdist_forward.default", op::translate_cdist},
-        {"aten._embedding_bag.default", op::translate_embedding_bag},
-        {"aten._embedding_bag_forward_only.default", op::translate_embedding_bag},
+        {"aten._embedding_bag.default", op::translate_embedding_bag_fx},
+        {"aten._embedding_bag_forward_only.default", op::translate_embedding_bag_fx},
         {"aten._fake_quantize_learnable_per_channel_affine.default",
          op::translate_fake_quantize_learnable_per_channel_affine},
         {"aten._fake_quantize_per_tensor_affine_cachemask_tensor_qparams.default",

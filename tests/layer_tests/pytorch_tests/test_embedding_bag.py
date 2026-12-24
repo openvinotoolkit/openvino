@@ -365,6 +365,33 @@ class TestEmbeddingBagPaddingIdx(PytorchLayerTest):
             dynamic_shapes=False,
         )
 
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("mode", ["sum", "mean"])
+    @pytest.mark.parametrize("padding_idx", [None, -1, 2])
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_embedding_bag_padding_idx_decomposed_export(
+        self, ie_device, precision, ir_version, mode, padding_idx, packed
+    ):
+        # run_decompositions() replaces aten.embedding_bag with aten._embedding_bag,
+        # where padding_idx=-1 means "no padding" instead of the last embedding.
+        import numpy as np
+        import torch
+        from openvino import compile_model, convert_model
+
+        model, _ = self.create_model(mode, padding_idx, packed)
+        inputs = tuple(
+            torch.from_numpy(value) for value in self._prepare_input("normal", packed)
+        )
+        exported = torch.export.export(model, inputs).run_decompositions()
+        targets = [str(node.target) for node in exported.graph.nodes]
+        assert any(target.startswith("aten._embedding_bag") for target in targets)
+
+        compiled = compile_model(convert_model(exported), ie_device)
+        result = compiled([value.numpy() for value in inputs])[0]
+        np.testing.assert_allclose(result, model(*inputs).numpy(), rtol=1e-4, atol=1e-4)
+
     def create_weighted_model(self, packed=False):
         import torch
         import torch.nn.functional as F

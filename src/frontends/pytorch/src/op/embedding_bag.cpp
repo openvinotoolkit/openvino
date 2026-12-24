@@ -25,7 +25,9 @@
 
 namespace ov::frontend::pytorch::op {
 
-OutputVector translate_embedding_bag(const NodeContext& context) {
+namespace {
+
+OutputVector translate_embedding_bag_common(const NodeContext& context, bool has_padding_idx) {
     num_inputs_check(context, 3, 9);
     // aten::embedding_bag(weight, input, offsets=None, scale_grad_by_freq=False, mode_enum=1, sparse=False,
     // per_sample_weights=None, include_last_offset=False, padding_idx=None)
@@ -45,8 +47,6 @@ OutputVector translate_embedding_bag(const NodeContext& context) {
 
     // padding_idx is relevant to inference as well: padded entries must not
     // contribute to either the reduction or the mean denominator.
-    const bool has_padding_idx = !context.input_is_none(8);
-
     if (!has_padding_idx) {
         // Preserve the original translation when no padding index is supplied.
         if (context.input_is_none(2)) {
@@ -112,10 +112,9 @@ OutputVector translate_embedding_bag(const NodeContext& context) {
 
         auto padding_idx = context.mark_node(ov::op::v0::Constant::create(element::i32, Shape{}, {padding_idx_value}));
         auto is_negative = context.mark_node(std::make_shared<ov::op::v1::Less>(padding_idx, zero));
-        auto normalized_padding_idx = context.mark_node(std::make_shared<ov::op::v1::Select>(
-            is_negative,
-            context.mark_node(std::make_shared<ov::op::v1::Add>(padding_idx, num_embeddings)),
-            padding_idx));
+        auto shifted_padding_idx = context.mark_node(std::make_shared<ov::op::v1::Add>(padding_idx, num_embeddings));
+        auto normalized_padding_idx =
+            context.mark_node(std::make_shared<ov::op::v1::Select>(is_negative, shifted_padding_idx, padding_idx));
 
         auto valid_mask = context.mark_node(std::make_shared<ov::op::v1::NotEqual>(indices, normalized_padding_idx));
         auto valid_mask_i32 = context.mark_node(std::make_shared<ov::op::v0::Convert>(valid_mask, element::i32));
@@ -164,9 +163,9 @@ OutputVector translate_embedding_bag(const NodeContext& context) {
 
             // Construct an integer [num_embeddings, 1] table of ones. Its
             // embedding-bag sum gives the number of non-padding indices per bag.
-            auto num_embeddings_vector = context.mark_node(std::make_shared<ov::op::v0::Unsqueeze>(
-                num_embeddings,
-                context.mark_node(ov::op::v0::Constant::create(element::i32, Shape{1}, {0}))));
+            auto unsqueeze_axis = context.mark_node(ov::op::v0::Constant::create(element::i32, Shape{1}, {0}));
+            auto num_embeddings_vector =
+                context.mark_node(std::make_shared<ov::op::v0::Unsqueeze>(num_embeddings, unsqueeze_axis));
             auto one_dimension = context.mark_node(ov::op::v0::Constant::create(element::i32, Shape{1}, {1}));
             auto count_shape = context.mark_node(
                 std::make_shared<ov::op::v0::Concat>(OutputVector{num_embeddings_vector, one_dimension}, 0));
@@ -201,6 +200,20 @@ OutputVector translate_embedding_bag(const NodeContext& context) {
     // aten::embedding_bag returns a tuple of 4 elements: output, offset2bag, bag_size, max_indices.
     // The last three outputs are not used in torch.nn.EmbeddingBag or torch.nn.functional.embedding_bag.
     return {result, zero, zero, zero};
-};
+}
+
+}  // namespace
+
+OutputVector translate_embedding_bag(const NodeContext& context) {
+    // A negative padding_idx counts from the last row, None means that there is no padding.
+    return translate_embedding_bag_common(context, !context.input_is_none(8));
+}
+
+OutputVector translate_embedding_bag_fx(const NodeContext& context) {
+    // aten._embedding_bag has "int padding_idx=-1", where a negative value means that there is no padding.
+    // PyTorch has already converted negative indices provided by the user to non-negative ones.
+    const bool has_padding_idx = !context.input_is_none(8) && context.const_input<int64_t>(8) >= 0;
+    return translate_embedding_bag_common(context, has_padding_idx);
+}
 
 }  // namespace ov::frontend::pytorch::op
