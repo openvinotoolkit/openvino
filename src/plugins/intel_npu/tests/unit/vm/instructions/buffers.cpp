@@ -622,7 +622,7 @@ TEST_F(VirtualMachineInstructionTest, BufferCopyIntoMemRefParameterMatchesByteco
 
 struct RankZeroBinding {
     const char* name;
-    int64_t elements;
+    std::vector<int64_t> shape;
     npu_vm_result expected;
 };
 
@@ -631,34 +631,29 @@ class RankZeroBindingTest : public VirtualMachineInstructionTest, public testing
 TEST_P(RankZeroBindingTest, OutputBinding) {
     const auto& param = GetParam();
     constexpr int64_t kStoredValue = 0x123456789ABCDEF;
-    const auto bytecode = makeCopyIntoMemRefParameterBytecode(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
-                                                              param.elements,
-                                                              kStoredValue);
+    const bool writesOutput = !param.shape.empty() && param.shape.front() > 0;
+    const auto bytecode = writesOutput ? makeCopyIntoMemRefParameterBytecode(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
+                                                                            param.shape.front(),
+                                                                            kStoredValue)
+                                       : makeBufferParameterBytecode(static_cast<BufferType::RankType>(param.shape.size()),
+                                                                     param.shape);
     ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
 
     int64_t output = 0;
     EXPECT_EQ(inferWithRankZeroOutput(engine, output), param.expected);
-    EXPECT_EQ(output, param.expected == NPU_VM_SUCCESS ? kStoredValue : 0);
+    EXPECT_EQ(output, writesOutput && param.expected == NPU_VM_SUCCESS ? kStoredValue : 0);
 }
 
-constexpr RankZeroBinding rankZeroBindings[] = {
-    {"OneElement", 1, NPU_VM_SUCCESS},
-    {"MultipleElements", 4, NPU_VM_ERROR_INFERENCE_FAILED},
+const RankZeroBinding rankZeroBindings[] = {
+    {"OneElement", {1}, NPU_VM_SUCCESS},
+    {"MultipleElements", {4}, NPU_VM_ERROR_INFERENCE_FAILED},
+    {"Scalar", {}, NPU_VM_SUCCESS},
 };
 
 INSTANTIATE_TEST_SUITE_P(VirtualMachine,
                          RankZeroBindingTest,
                          testing::ValuesIn(rankZeroBindings),
                          [](const testing::TestParamInfo<RankZeroBinding>& info) { return info.param.name; });
-
-// A rank-0 memref also binds to a rank-0 buffer parameter: the ranks match and the buffer holds one element.
-TEST_F(VirtualMachineInstructionTest, RankZeroMemRefBindsToRankZeroBufferParameter) {
-    const auto bytecode = makeBufferParameterBytecode(/*rank=*/0, /*shape=*/{});
-    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
-
-    int64_t output = 0;
-    EXPECT_EQ(inferWithRankZeroOutput(engine, output), NPU_VM_SUCCESS);
-}
 
 // Only a static [1] parameter holds exactly one element, so a rank-0 memref does not bind to a dynamic [?] one.
 TEST_F(VirtualMachineInstructionTest, RankZeroMemRefDoesNotBindToDynamicOneDimBufferParameter) {
