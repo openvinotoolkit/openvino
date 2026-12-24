@@ -5,9 +5,11 @@
 #pragma once
 
 #include <memory>
+#include <string>
 
 #include "intel_npu/utils/logger/logger.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
+#include "intel_npu/utils/zero/zero_mem_types.hpp"
 
 namespace intel_npu {
 
@@ -39,11 +41,13 @@ private:
      * @param alignment Alignment needed for the memory; it must be a multiple of the standard page size
      * @param is_input Optimize reads from this buffer. Specific level zero flags will be used for allocation in case
      * the buffer is intended to be used as an input.
+     * @param info What the memory is used for and its optional name, only reported in the logs.
      */
     ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
             const size_t bytes,
             const size_t alignment,
-            const bool is_input);
+            const bool is_input,
+            const AllocationInfo& info = {});
 
     /**
      * @brief Imports an already allocated memory in the level zero context provided through init_structs.
@@ -54,17 +58,21 @@ private:
      * the buffer is intended to be used as an input.
      * @param standard_allocation If a CPU standard allocation is shared it must be set to true. Otherwise it will try
      * to import DMA-BUF (on Linux) or WIN32 (on Windows) memory.
+     * @param info What the memory is used for and its optional name, only reported in the logs.
      */
     ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
             const void* data,
             const size_t bytes,
             const bool is_input,
-            const bool standard_allocation);
+            const bool standard_allocation,
+            const AllocationInfo& info = {});
 
     /**
      * @brief Return memory id of the allocated memory
      */
     uint64_t id();
+
+    void log_allocation() const;
 
     ~ZeroMem();
 
@@ -74,6 +82,9 @@ private:
     void* _ptr = nullptr;
     size_t _size = 0;
     uint64_t _id = 0;
+    memory_purpose _purpose = memory_purpose::unknown;
+    std::string _name;
+    const char* _alloc_type = "unknown";
 };
 
 /**
