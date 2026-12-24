@@ -6,6 +6,7 @@
 #include "bytecode_builder.hpp"
 #include "npu_bytecode_utils/instructions.hpp"
 #include "npu_bytecode_utils/type_section.hpp"
+#include "parameters.hpp"
 #include "vm_value_helpers.hpp"
 
 #include <gtest/gtest.h>
@@ -389,6 +390,81 @@ TEST_F(VirtualMachineApiTest, CallWithResultsFailsIfBufferResultIsNullAndSizeIsN
     npu_vm_value result = intel_npu::vm::makeBuffer(nullptr, 16);  // Invalid: null data pointer but non-zero size
     EXPECT_EQ(npu_vm_call_with_results(engine, BUFFER_IDENTITY_FUNC_NAME, 1, &arg, 1, &result),
               NPU_VM_ERROR_FUNCTION_CALL_FAILED);
+}
+
+struct DescriptorUpdate {
+    const char* name;
+    bool replacePointer;
+    int64_t offset;
+    int64_t size;
+    int64_t stride;
+    uint32_t expected;
+};
+
+class MemRefUpdateTest : public testing::TestWithParam<DescriptorUpdate> {};
+
+TEST_P(MemRefUpdateTest, OnlyExplicitlyUpdatedFieldsBecomeDirty) {
+    auto change = GetParam();
+    std::array<int64_t, 16> original{}, replacement{};
+    MemRef ref(1);
+    auto handle = reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&ref);
+    int64_t size = 4;
+    int64_t stride = 1;
+    ASSERT_EQ(npuVMRuntimeSetMemRef(handle, original.data(), original.data(), 0, &size, &stride, 1),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    auto* address = change.replacePointer ? replacement.data() : original.data();
+    ASSERT_EQ(npuVMRuntimeSetMemRef(handle, address, address, change.offset,
+                                    change.size ? &change.size : nullptr, change.stride ? &change.stride : nullptr, 1),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(ref.dirtyFlags, change.expected);
+    const void* base = nullptr;
+    const void* data = nullptr;
+    int64_t offset = -1;
+    int64_t rank = 0;
+    ASSERT_EQ(npuVMRuntimeParseMemRef(handle, &base, &data, &offset, &size, &stride, &rank),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(rank, 1);
+    EXPECT_EQ(base, address);
+    EXPECT_EQ(data, address);
+    EXPECT_EQ(offset, change.offset);
+    EXPECT_EQ(size, change.size ? change.size : 4);
+    EXPECT_EQ(stride, change.stride ? change.stride : 1);
+}
+
+constexpr auto pointerBit = static_cast<uint32_t>(MemRef::DirtyFlag::BUFFER_PTR);
+constexpr auto offsetBit = static_cast<uint32_t>(MemRef::DirtyFlag::OFFSET);
+constexpr auto sizeBit = static_cast<uint32_t>(MemRef::DirtyFlag::SIZES);
+constexpr auto strideBit = static_cast<uint32_t>(MemRef::DirtyFlag::STRIDES);
+constexpr DescriptorUpdate updates[] = {
+    {"Pointer", true, 0, 0, 0, pointerBit},
+    {"Shape", false, 0, 3, 0, sizeBit},
+    {"Stride", false, 0, 0, 2, strideBit},
+    {"Offset", false, 1, 0, 0, offsetBit},
+    {"OmitArrays", false, 0, 0, 0, 0},
+    {"ExplicitSameSize", false, 0, 4, 0, sizeBit},
+    {"Combined", true, 1, 3, 2, pointerBit | offsetBit | sizeBit | strideBit},
+};
+INSTANTIATE_TEST_SUITE_P(VirtualMachine, MemRefUpdateTest, testing::ValuesIn(updates),
+                         [](const testing::TestParamInfo<DescriptorUpdate>& info) { return info.param.name; });
+
+TEST(MemRefUpdate, RejectRankMismatchWithoutMutation) {
+    MemRef ref(1);
+    auto handle = reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&ref);
+    std::array<int64_t, 16> storage{};
+    int64_t sizes[] = {4, 2};
+    int64_t strides[] = {1, 4};
+    ASSERT_EQ(npuVMRuntimeSetMemRef(handle, storage.data(), storage.data(), 0, sizes, strides, 1),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    const auto before = ref;
+    EXPECT_EQ(npuVMRuntimeSetMemRef(handle, storage.data() + 1, storage.data() + 1, 1, sizes, strides, 2),
+              NPU_VM_RUNTIME_RESULT_ERROR_UNSUPPORTED_DIM_COUNT);
+    EXPECT_EQ(ref.basePtr, before.basePtr);
+    EXPECT_EQ(ref.data, before.data);
+    EXPECT_EQ(ref.offset, before.offset);
+    EXPECT_EQ(ref.dimsCount, before.dimsCount);
+    EXPECT_EQ(ref.sizes, before.sizes);
+    EXPECT_EQ(ref.strides, before.strides);
+    EXPECT_EQ(ref.dirtyFlags, before.dirtyFlags);
 }
 
 class MemRefApiTest : public VirtualMachineApiTest {
