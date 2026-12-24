@@ -687,7 +687,7 @@ TEST_F(OutputShapePredictionTest, PredictOutputShapeOfRankZeroOutputRejectsShape
 
 // The plugin predicts every output in one call. A rank-0 output keeps rank 0, and the ranked output next to it gets
 // its predicted size and packed stride.
-TEST_F(VirtualMachineInstructionTest, PredictOutputShapeOfRankZeroAndRankedOutputsInOneCall) {
+TEST_F(OutputShapePredictionTest, PredictOutputShapeOfRankZeroAndRankedOutputsInOneCall) {
     constexpr int64_t kRankedOutputDim = 5;
     constexpr int16_t kRankZeroShapeReg = 8;
     constexpr int16_t kRankedShapeReg = 9;
