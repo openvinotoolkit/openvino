@@ -14,6 +14,7 @@
 
 #include "../logging.hpp"
 #include "../util.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
@@ -24,8 +25,10 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/scatter_update.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -52,6 +55,16 @@ struct SsmSite {
     size_t beta_input;                       // Loop input index of the per-token update gate beta
     size_t seq_len;                          // L, the number of tokens of the chunk
     std::shared_ptr<opv0::Parameter> state;  // the past ssm state parameter the recurrence starts from
+};
+
+// The selective-scan Loop of Mamba2: the decay dA = exp(dt * A) and the update dB * x are computed outside
+// of the Loop and sliced per token, the body only computes state * dA + dBx.
+struct Mamba2Site {
+    std::shared_ptr<ov::op::v5::Loop> loop;
+    size_t seq_len;                          // L, the number of tokens of the chunk
+    std::shared_ptr<opv0::Parameter> state;  // the past ssm state parameter the recurrence starts from
+    ov::Input<ov::Node> decay_time_step;     // reads the [B, L, H] time step dt on the way to dA
+    ov::Input<ov::Node> update_time_step;    // reads the same dt on the way to dBx
 };
 
 bool has_name(const ov::descriptor::Tensor& tensor, const char* kind, const std::string& past_or_present) {
@@ -145,6 +158,38 @@ std::shared_ptr<ov::Node> match_beta(const std::shared_ptr<opv0::Parameter>& bet
     return adds_to_decayed_state ? node : nullptr;
 }
 
+struct CarriedState {
+    std::shared_ptr<opv0::Parameter> state;     // the past ssm state parameter of the model
+    std::shared_ptr<opv0::Parameter> state_in;  // the body parameter the state is carried in
+    std::shared_ptr<ov::op::util::SubGraphOp::MergedInputDescription> state_merge;
+};
+
+// The single past ssm state the Loop carries over its iterations, optionally converted on the way in.
+std::optional<CarriedState> find_carried_state(const std::shared_ptr<ov::op::v5::Loop>& loop) {
+    const auto body = loop->get_function();
+    std::shared_ptr<opv0::Parameter> state;
+    std::shared_ptr<opv0::Parameter> state_in;
+    std::shared_ptr<ov::op::util::SubGraphOp::MergedInputDescription> state_merge;
+    for (const auto& desc : loop->get_input_descriptions()) {
+        auto source = loop->input_value(desc->m_input_index);
+        if (ov::is_type<opv0::Convert>(source.get_node())) {
+            source = source.get_node()->input_value(0);
+        }
+        if (is_past_state(source, "ssm")) {
+            if (state) {
+                return std::nullopt;
+            }
+            state = ov::as_type_ptr<opv0::Parameter>(source.get_node_shared_ptr());
+            state_in = body->get_parameters().at(desc->m_body_parameter_index);
+            state_merge = ov::as_type_ptr<ov::op::util::SubGraphOp::MergedInputDescription>(desc);
+        }
+    }
+    if (!state || !state_merge) {
+        return std::nullopt;
+    }
+    return CarriedState{state, state_in, state_merge};
+}
+
 // The recurrence Loop of GatedDeltaNet: q, k, v are sliced as [B,H,L,D] and the two per-token scalars
 // g and beta as [B,H,L]. g and beta are identified by the body, see match_gate and match_beta.
 std::optional<SsmSite> match_ssm(const std::shared_ptr<ov::Node>& node) {
@@ -194,26 +239,13 @@ std::optional<SsmSite> match_ssm(const std::shared_ptr<ov::Node>& node) {
         return std::nullopt;
     }
 
-    std::shared_ptr<opv0::Parameter> state;
-    std::shared_ptr<opv0::Parameter> state_in;
-    std::shared_ptr<ov::op::util::SubGraphOp::MergedInputDescription> state_merge;
-    for (const auto& desc : loop->get_input_descriptions()) {
-        auto source = loop->input_value(desc->m_input_index);
-        if (ov::is_type<opv0::Convert>(source.get_node())) {
-            source = source.get_node()->input_value(0);
-        }
-        if (is_past_state(source, "ssm")) {
-            if (state) {
-                return std::nullopt;
-            }
-            state = ov::as_type_ptr<opv0::Parameter>(source.get_node_shared_ptr());
-            state_in = body->get_parameters().at(desc->m_body_parameter_index);
-            state_merge = ov::as_type_ptr<ov::op::util::SubGraphOp::MergedInputDescription>(desc);
-        }
-    }
-    if (!state || !state_merge) {
+    const auto carried_state = find_carried_state(loop);
+    if (!carried_state) {
         return std::nullopt;
     }
+    const auto& state = carried_state->state;
+    const auto& state_in = carried_state->state_in;
+    const auto& state_merge = carried_state->state_merge;
 
     // Nothing else updates the state after the delta is added: the Add (optionally converted back) is
     // what the next iteration starts from.
@@ -234,13 +266,166 @@ std::optional<SsmSite> match_ssm(const std::shared_ptr<ov::Node>& node) {
     return SsmSite{loop, gate, beta, static_cast<size_t>(seq_dim.get_length()), state};
 }
 
-// True when the sites together consume every past state parameter of the given kind.
-template <class Sites>
-bool covers_all_states(const std::shared_ptr<ov::Model>& model, const char* kind, const Sites& sites) {
-    std::set<const ov::Node*> covered;
-    for (const auto& site : sites) {
-        covered.insert(site.state.get());
+// The input reading the value which `input` gets through ops which only re-lay it out.
+ov::Input<ov::Node> skip_layout_ops(const ov::Input<ov::Node>& input) {
+    const auto node = input.get_source_output().get_node();
+    if (ov::is_type<opv0::Squeeze>(node) || ov::is_type<ov::op::v15::Squeeze>(node) ||
+        ov::is_type<opv0::Unsqueeze>(node) || ov::is_type<opv1::Reshape>(node) || ov::is_type<opv0::Convert>(node)) {
+        return skip_layout_ops(node->input(0));
     }
+    return input;
+}
+
+// The node of type T which `input` reads, looking through the layout ops.
+template <class T>
+std::shared_ptr<T> producer_of(const ov::Input<ov::Node>& input) {
+    return ov::as_type_ptr<T>(skip_layout_ops(input).get_source_output().get_node_shared_ptr());
+}
+
+// The inputs reading the time step dt, which dA = Exp(dt * A) and dBx = (dt * B) * x have in common.
+std::optional<std::pair<ov::Input<ov::Node>, ov::Input<ov::Node>>> find_time_step(const ov::Input<ov::Node>& decay,
+                                                                                  const ov::Input<ov::Node>& update) {
+    const auto exp = producer_of<opv0::Exp>(decay);
+    const auto decay_product = exp ? producer_of<opv1::Multiply>(exp->input(0)) : nullptr;
+    const auto update_product = producer_of<opv1::Multiply>(update);
+    if (!decay_product || !update_product) {
+        return std::nullopt;
+    }
+    for (const auto& decay_factor : decay_product->inputs()) {
+        const auto decay_time_step = skip_layout_ops(decay_factor);
+        for (const auto& update_factor : update_product->inputs()) {
+            const auto scaled = producer_of<opv1::Multiply>(update_factor);
+            if (!scaled) {
+                continue;
+            }
+            for (const auto& factor : scaled->inputs()) {
+                const auto update_time_step = skip_layout_ops(factor);
+                if (update_time_step.get_source_output() == decay_time_step.get_source_output()) {
+                    return std::make_pair(decay_time_step, update_time_step);
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// The selective-scan Loop of Mamba2: the state carried to the next iteration is
+// Add(Multiply(state, dA), dBx), where dA and dBx are per-token slices of two Loop inputs computed from the same
+// time step dt. A token with dt = 0 has dA = 1 and dBx = 0, which is an identity step.
+std::optional<Mamba2Site> match_mamba2(const std::shared_ptr<ov::Node>& node) {
+    const auto loop = ov::as_type_ptr<ov::op::v5::Loop>(node);
+    if (!loop) {
+        return std::nullopt;
+    }
+    const auto carried_state = find_carried_state(loop);
+    if (!carried_state) {
+        return std::nullopt;
+    }
+    const auto& state = carried_state->state;
+    const auto& state_in = carried_state->state_in;
+    const auto& state_merge = carried_state->state_merge;
+    const auto body = loop->get_function();
+
+    std::map<const ov::Node*, std::shared_ptr<ov::op::util::SubGraphOp::SliceInputDescription>> sliced;
+    for (const auto& desc : loop->get_input_descriptions()) {
+        if (const auto slice = ov::as_type_ptr<ov::op::util::SubGraphOp::SliceInputDescription>(desc)) {
+            sliced.emplace(body->get_parameters().at(slice->m_body_parameter_index).get(), slice);
+        }
+    }
+    const auto sliced_input = [&](const ov::Input<ov::Node>& value) {
+        const auto it = sliced.find(skip_layout_ops(value).get_source_output().get_node());
+        return it == sliced.end() ? nullptr : it->second;
+    };
+    const auto is_state_in = [&](const ov::Output<ov::Node>& value) {
+        const auto node = ov::is_type<opv0::Convert>(value.get_node()) ? value.get_node()->input_value(0).get_node()
+                                                                       : value.get_node();
+        return node == state_in.get();
+    };
+
+    const auto carried = body->get_results().at(state_merge->m_body_value_index)->input_value(0).get_node_shared_ptr();
+    const auto updated = ov::as_type_ptr<opv1::Add>(skip_convert_producer(carried));
+    if (!updated) {
+        return std::nullopt;
+    }
+    std::shared_ptr<ov::op::util::SubGraphOp::SliceInputDescription> decay;
+    std::shared_ptr<ov::op::util::SubGraphOp::SliceInputDescription> update;
+    for (size_t decayed_port : {0u, 1u}) {
+        const auto decayed = ov::as_type_ptr<opv1::Multiply>(updated->get_input_node_shared_ptr(decayed_port));
+        const auto update_candidate = sliced_input(updated->input(1 - decayed_port));
+        if (!decayed || !update_candidate) {
+            continue;
+        }
+        for (size_t state_port : {0u, 1u}) {
+            const auto decay_candidate = sliced_input(decayed->input(1 - state_port));
+            if (is_state_in(decayed->input_value(state_port)) && decay_candidate &&
+                decay_candidate != update_candidate) {
+                decay = decay_candidate;
+                update = update_candidate;
+            }
+        }
+    }
+    if (!decay || !update) {
+        return std::nullopt;
+    }
+
+    // Iteration i consumes token i: both are sliced one token at a time from the first one, along the axis 1, and
+    // have the same static number of tokens.
+    const auto& decay_shape = loop->get_input_partial_shape(decay->m_input_index);
+    const auto& update_shape = loop->get_input_partial_shape(update->m_input_index);
+    const auto token_by_token = [](const ov::op::util::SubGraphOp::SliceInputDescription& slice) {
+        return slice.m_start == 0 && slice.m_stride == 1 && slice.m_part_size == 1 && slice.m_end == -1;
+    };
+    if (decay_shape.rank().is_dynamic() || update_shape.rank().is_dynamic() || !token_by_token(*decay) ||
+        !token_by_token(*update)) {
+        return std::nullopt;
+    }
+    const auto decay_axis = ov::util::normalize_axis(decay->m_axis, decay_shape.rank().get_length());
+    const auto update_axis = ov::util::normalize_axis(update->m_axis, update_shape.rank().get_length());
+    if (decay_axis != 1 || update_axis != 1 || decay_shape[1].is_dynamic() || decay_shape[1] != update_shape[1]) {
+        return std::nullopt;
+    }
+    const auto time_step = find_time_step(loop->input(decay->m_input_index), loop->input(update->m_input_index));
+    if (!time_step) {
+        return std::nullopt;
+    }
+    const auto& time_step_shape = time_step->first.get_partial_shape();
+    if (time_step_shape.rank().is_dynamic() || time_step_shape.size() != 3 || time_step_shape[1] != decay_shape[1]) {
+        return std::nullopt;
+    }
+    return Mamba2Site{loop,
+                      static_cast<size_t>(decay_shape[1].get_length()),
+                      state,
+                      time_step->first,
+                      time_step->second};
+}
+
+// value * mask, with the mask converted to the type of the value. One converted mask per type is kept.
+std::shared_ptr<ov::Node> multiply_by_mask(const ov::Output<ov::Node>& value,
+                                           const ov::Output<ov::Node>& mask,
+                                           std::map<ov::element::Type_t, ov::Output<ov::Node>>& mask_by_type) {
+    const auto type = value.get_element_type();
+    auto mask_it = mask_by_type.find(type);
+    if (mask_it == mask_by_type.end()) {
+        ov::Output<ov::Node> converted = mask;
+        if (type != mask.get_element_type()) {
+            converted = std::make_shared<opv0::Convert>(mask, type);
+            ov::copy_runtime_info(mask.get_node_shared_ptr(), converted.get_node_shared_ptr());
+        }
+        mask_it = mask_by_type.emplace(type, converted).first;
+    }
+    return std::make_shared<opv1::Multiply>(value, mask_it->second);
+}
+
+// True when the sites together consume every past state parameter of the given kind.
+template <class... Sites>
+bool covers_all_states(const std::shared_ptr<ov::Model>& model, const char* kind, const Sites&... sites) {
+    std::set<const ov::Node*> covered;
+    const auto cover = [&](const auto& site_list) {
+        for (const auto& site : site_list) {
+            covered.insert(site.state.get());
+        }
+    };
+    (cover(sites), ...);
     for (const auto& param : model->get_parameters()) {
         if (has_name(param->get_output_tensor(0), kind, "past") && covered.count(param.get()) == 0) {
             return false;
@@ -300,17 +485,20 @@ bool ov::npuw::MaskLinearAttentionPadding::run_on_model(const std::shared_ptr<ov
 
     std::vector<ConvSite> conv_sites;
     std::vector<SsmSite> ssm_sites;
+    std::vector<Mamba2Site> mamba2_sites;
     for (const auto& node : model->get_ordered_ops()) {
         if (auto conv = match_conv(node)) {
             conv_sites.push_back(*conv);
         } else if (auto ssm = match_ssm(node)) {
             ssm_sites.push_back(*ssm);
+        } else if (auto mamba2 = match_mamba2(node)) {
+            mamba2_sites.push_back(*mamba2);
         }
     }
-    if (!covers_all_states(model, "conv", conv_sites) || !covers_all_states(model, "ssm", ssm_sites)) {
+    if (!covers_all_states(model, "conv", conv_sites) || !covers_all_states(model, "ssm", ssm_sites, mamba2_sites)) {
         LOG_WARN("MaskLinearAttentionPadding: "
-                 << conv_sites.size() << " conv and " << ssm_sites.size() << " ssm sites do not cover all "
-                 << past_conv_count << " conv and " << past_ssm_count
+                 << conv_sites.size() << " conv and " << ssm_sites.size() + mamba2_sites.size()
+                 << " ssm sites do not cover all " << past_conv_count << " conv and " << past_ssm_count
                  << " ssm states, model left unchanged: a partial prefill chunk may corrupt them");
         return false;
     }
@@ -332,6 +520,13 @@ bool ov::npuw::MaskLinearAttentionPadding::run_on_model(const std::shared_ptr<ov
         }
     }
     for (const auto& site : ssm_sites) {
+        if (!accept_seq_len(site.seq_len)) {
+            LOG_WARN("MaskLinearAttentionPadding: ssm sequence length differs between layers, model left unchanged: a "
+                     "partial prefill chunk may corrupt the states");
+            return false;
+        }
+    }
+    for (const auto& site : mamba2_sites) {
         if (!accept_seq_len(site.seq_len)) {
             LOG_WARN("MaskLinearAttentionPadding: ssm sequence length differs between layers, model left unchanged: a "
                      "partial prefill chunk may corrupt the states");
@@ -389,23 +584,31 @@ bool ov::npuw::MaskLinearAttentionPadding::run_on_model(const std::shared_ptr<ov
         for (const auto& site : ssm_sites) {
             for (const auto input_idx : {site.gate_input, site.beta_input}) {
                 const auto source = site.loop->input_value(input_idx);
-                const auto type = source.get_element_type();
-                auto mask_it = mask_by_type.find(type);
-                if (mask_it == mask_by_type.end()) {
-                    ov::Output<ov::Node> mask = mask_per_token;
-                    if (type != mask.get_element_type()) {
-                        mask = std::make_shared<opv0::Convert>(mask, type);
-                    }
-                    mask_it = mask_by_type.emplace(type, mask).first;
-                }
-                const auto masked = std::make_shared<opv1::Multiply>(source, mask_it->second);
+                const auto masked = multiply_by_mask(source, mask_per_token, mask_by_type);
                 site.loop->input(input_idx).replace_source_output(masked);
             }
         }
     }
 
+    // A padded token gets dt = 0, so dA = exp(dt * A) = 1 and dBx = (dt * B) * x = 0: an identity step, B and x of a
+    // padded token being finite. The Loop is left as it is, so that it can still be replaced by SelectiveSSM.
+    if (!mamba2_sites.empty()) {
+        // [B, L, 1], broadcast over the heads of the [B, L, H] time step.
+        const auto mask_per_token = std::make_shared<opv0::Unsqueeze>(chunk_mask, i64_vector(2));
+        ov::copy_runtime_info(chunk_mask, mask_per_token);
+        std::map<ov::element::Type_t, ov::Output<ov::Node>> mask_by_type;
+        for (auto& site : mamba2_sites) {
+            const auto time_step = site.decay_time_step.get_source_output();
+            const auto masked = multiply_by_mask(time_step, mask_per_token, mask_by_type);
+            ov::copy_runtime_info(time_step.get_node_shared_ptr(), masked);
+            site.decay_time_step.replace_source_output(masked);
+            site.update_time_step.replace_source_output(masked);
+        }
+    }
+
     model->validate_nodes_and_infer_types();
-    LOG_DEBUG("MaskLinearAttentionPadding: " << conv_sites.size() << " conv and " << ssm_sites.size()
+    LOG_DEBUG("MaskLinearAttentionPadding: " << conv_sites.size() << " conv and "
+                                             << ssm_sites.size() + mamba2_sites.size()
                                              << " ssm states are padding-safe (chunk length " << len << ")");
     return true;
 }

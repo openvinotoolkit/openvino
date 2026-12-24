@@ -204,6 +204,23 @@ inline std::shared_ptr<ov::Model> build_hybrid_llm_test_model() {
     return mb.build_llm(cfg);
 }
 
+/// granite-4.0-h-style hybrid: Mamba2 mixer layers interleaved with full attention.
+/// 4 layers → layers 0,2 Mamba2; layers 1,3 full attention.
+inline std::shared_ptr<ov::Model> build_mamba2_llm_test_model() {
+    auto cfg = make_test_model_config();
+    cfg.num_layers = 4;
+    cfg.is_linear_layer = make_mamba_schedule(1);
+    auto mixer = std::make_shared<Mamba2Mixer>();
+    mixer->hidden_size = cfg.hidden_size;
+    mixer->precision = cfg.precision;
+    mixer->weight_fn = cfg.weight;
+    mixer->num_heads = cfg.num_heads;
+    mixer->head_dim = cfg.head_dim;
+    cfg.linear_mixer = mixer;
+    ModelBuilder mb;
+    return mb.build_llm(cfg);
+}
+
 /// LFM2-style hybrid: gated short-conv mixer layers interleaved with full attention.
 /// 4 layers → layers 0,2 short-conv; layers 1,3 full attention.
 inline std::shared_ptr<ov::Model> build_lfm2_llm_test_model() {

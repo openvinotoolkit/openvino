@@ -42,6 +42,11 @@ namespace npuw {
 // [Convert] -> Exp -> Unsqueeze -> Multiply with the carried state, beta only scales the delta that is
 // added to that decayed state, and the sum (optionally converted) is what the next iteration starts from
 // (the GatedDeltaNet layout), so a zero g and beta is an identity step.
+//
+// Mamba2 computes the decay dA = exp(dt * A) and the update dBx = (dt * B) * x outside of its selective-scan Loop
+// and slices both per token, the body carrying Add(Multiply(state, dA), dBx) to the next iteration. The time step dt
+// of a padded token is set to zero, which makes dA = 1 and dBx = 0, an identity step. The Loop is not changed:
+// later passes recognize it and replace it with SelectiveSSM.
 class MaskLinearAttentionPadding : public ov::pass::ModelPass {
 public:
     OPENVINO_MODEL_PASS_RTTI("ov::npuw::MaskLinearAttentionPadding");
