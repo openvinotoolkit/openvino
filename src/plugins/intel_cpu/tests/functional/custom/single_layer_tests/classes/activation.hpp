@@ -34,8 +34,10 @@ public:
 
 protected:
     void SetUp() override;
+    std::vector<ov::Tensor> calculate_refs() override;
 
 private:
+    bool checkMathRounding = false;
     ov::element::Type netPrecision = ov::element::dynamic;
     utils::ActivationTypes activationType = utils::ActivationTypes::None;
 
@@ -43,6 +45,12 @@ private:
         const utils::ActivationTypes& activation_type,
         const ov::element::Type_t& element_type,
         const std::vector<std::pair<ov::PartialShape, std::vector<ov::Shape>>>& input_shapes) const;
+};
+
+class ExpBoundaryLayerCPUTest : public ActivationLayerCPUTest {
+protected:
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
+    void compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) override;
 };
 
 namespace Activation {

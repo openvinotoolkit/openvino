@@ -12,9 +12,7 @@
 
 #include <algorithm>
 #include <any>
-#include <cmath>
 #include <cstddef>
-#include <limits>
 #include <memory>
 #include <vector>
 
@@ -80,27 +78,25 @@ ACLConvolutionExecutor::ACLConvolutionExecutor(const ConvAttrs& attrs,
             fqOutputScale = fq->outputScale();
             fqOutputShift = fq->outputShift();
 
+            // Convolution::canFuse fuses only such FakeQuantize: the destination has a single scale and zero point.
+            OPENVINO_ASSERT(canFoldFakeQuantize(fqInputScale, fqInputShift, fqOutputScale, fqOutputShift),
+                            "ACLConvolutionExecutor: FakeQuantize scales/shifts cannot be folded");
+
             // ACL destination quantization supports only per-tensor scale/shift.
             // For per-channel FQ input scales, move channel-wise ratios to weights scales.
             if (fqInputScale.size() > 1) {
                 const auto baseScale = fqInputScale.front();
-                const bool hasValidBaseScale = std::fabs(baseScale) > std::numeric_limits<float>::epsilon();
-                const bool hasUniformShift = isPerTensorDataWithTolerance(fqInputShift, 0.00005F);
-
-                if (hasValidBaseScale && hasUniformShift) {
-                    std::vector<float> scaleRatios(fqInputScale.size(), 1.0F);
-                    for (std::size_t i = 0; i < fqInputScale.size(); i++) {
-                        scaleRatios[i] = fqInputScale[i] / baseScale;
-                    }
-
-                    multiplyAndBroadcastScales(weightScale, scaleRatios, fqInputScale.size());
-                    fqInputScale = {baseScale};
-                    if (fqInputShift.size() > 1) {
-                        fqInputShift = {fqInputShift.front()};
-                    }
+                std::vector<float> scaleRatios(fqInputScale.size(), 1.0F);
+                for (std::size_t i = 0; i < fqInputScale.size(); i++) {
+                    scaleRatios[i] = fqInputScale[i] / baseScale;
                 }
-            }
 
+                multiplyAndBroadcastScales(weightScale, scaleRatios, fqInputScale.size());
+                fqInputScale = {baseScale};
+            }
+            if (fqInputShift.size() > 1) {
+                fqInputShift = {fqInputShift.front()};
+            }
             foldFakeQuantizeOutputShift(fqInputShift, fqOutputScale, fqOutputShift);
             fqOutputShift.clear();
         } else {

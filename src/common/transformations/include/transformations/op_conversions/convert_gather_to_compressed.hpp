@@ -65,8 +65,9 @@ public:
 class ov::pass::CompressedGatherTransformation : public ov::pass::GraphRewrite {
 public:
     OPENVINO_GRAPH_REWRITE_RTTI("CompressedGatherTransformation");
-    CompressedGatherTransformation() {
-        add_matcher<ov::pass::ConvertGatherToGatherCompressed>();
+    explicit CompressedGatherTransformation(const std::vector<ov::element::Type>& supported_weights_types =
+                                                {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4}) {
+        add_matcher<ov::pass::ConvertGatherToGatherCompressed>(supported_weights_types);
         add_matcher<ov::pass::MoveDecompressionAfterGather>();
     }
 };

@@ -719,6 +719,15 @@ bool Eltwise::created() const {
 
 bool Eltwise::canFuse(const NodePtr& node) const {
     auto isIntegerComputeSupported = [](const Node* node) {
+#if defined(OPENVINO_ARCH_ARM64)
+        if (any_of(node->getAlgorithm(),
+                   Algorithm::EltwiseMinimum,
+                   Algorithm::EltwiseMaximum,
+                   Algorithm::EltwiseNegative,
+                   Algorithm::EltwiseFloor)) {
+            return all_of_values(node->getOriginalInputPrecisions(), ov::element::i32);
+        }
+#endif
         if (none_of(node->getAlgorithm(),
                     Algorithm::EltwiseAdd,
                     Algorithm::EltwiseMultiply,
@@ -750,6 +759,15 @@ bool Eltwise::canFuse(const NodePtr& node) const {
         !EltwiseJitExecutor::supports(eltwise->attrs(), eltwise->getInputShapeAtPort(0).getRank())) {
         return false;
     }
+#    if defined(OPENVINO_ARCH_ARM64)
+    if (all_of_values(eltwise->getOriginalInputPrecisions(), ov::element::i32) &&
+        !EltwiseJitExecutor::supports(eltwise->attrs(),
+                                      eltwise->getInputShapeAtPort(0).getRank(),
+                                      eltwise->getOriginalInputPrecisions())) {
+        // Integer Divide needs the reference executor, including when it follows an integer arithmetic node.
+        return false;
+    }
+#    endif
 #endif
 
     if (any_of(getAlgorithm(),
@@ -1145,6 +1163,14 @@ bool Eltwise::canFuseParent(const NodePtr& parentNode) const {
     }
     const auto& input_precisions = parentNode->getOriginalInputPrecisions();
 
+    const auto src = input_precisions.front();
+    const auto dst = parentNode->getOriginalOutputPrecisionAtPort(0);
+    if ((src == ov::element::i32 && (dst.is_real() || any_of(dst, ov::element::i8, ov::element::u8))) ||
+        (src.is_real() && dst == ov::element::i32)) {
+        // Keep rounding and narrowing at the Convert boundary before eltwise execution.
+        return false;
+    }
+
     return EltwiseJitExecutor::supports(m_attrs, inputShapes.front().getRank(), input_precisions);
 #else
     const auto isSuitableParentNode = [](const Node* parentNode) {
@@ -1163,19 +1189,17 @@ bool Eltwise::canFuseParent(const NodePtr& parentNode) const {
 }
 
 bool Eltwise::canFuseConvert(const NodePtr& convertNode) {
-    if (none_of(convertNode->getOriginalOutputPrecisionAtPort(0),
-                ov::element::i8,
-                ov::element::u8,
-                ov::element::f16,
-                ov::element::bf16,
-                ov::element::f32)) {
+    const auto src = convertNode->getOriginalInputPrecisionAtPort(0);
+    const auto dst = convertNode->getOriginalOutputPrecisionAtPort(0);
+    if (none_of(dst, ov::element::i8, ov::element::u8, ov::element::f16, ov::element::bf16, ov::element::f32)) {
+        return false;
+    }
+    if (src == ov::element::i32 && any_of(dst, ov::element::i8, ov::element::u8)) {
+        // The ARM64 fused store rounds large i32 values through f32 and clamps negative values to zero for u8.
         return false;
     }
     // Convert can be fused into Eltwise only if jit implementation is supported
-    return EltwiseJitExecutor::supports(m_attrs,
-                                        inputShapes.front().getRank(),
-                                        {},
-                                        {convertNode->getOriginalOutputPrecisionAtPort(0)});
+    return EltwiseJitExecutor::supports(m_attrs, inputShapes.front().getRank(), {}, {dst});
 }
 
 }  // namespace ov::intel_cpu::node

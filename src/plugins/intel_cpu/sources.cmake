@@ -994,6 +994,8 @@ set(CPU_PLUGIN_ARM_SRCS
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/convert_reduce_multi_axis.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/convert_reduce_no_keep_dims.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/convert_reduce_no_keep_dims.hpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/deconv_1d_decomposition.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/deconv_1d_decomposition.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/fallback_unsupported_lp_conv.cpp
@@ -1048,8 +1050,14 @@ set(CPU_PLUGIN_AARCH64_SRCS
     ${CPU_SRC_DIR}/emitters/snippets/aarch64/utils.hpp
     ${CPU_SRC_DIR}/emitters/snippets/aarch64/verbose.cpp
     ${CPU_SRC_DIR}/emitters/snippets/aarch64/verbose.hpp
+    ${CPU_SRC_DIR}/nodes/executors/aarch64/int8_convolution_executor.cpp
+    ${CPU_SRC_DIR}/nodes/executors/aarch64/int8_convolution_executor.hpp
+    ${CPU_SRC_DIR}/nodes/executors/aarch64/reduce_f16.cpp
+    ${CPU_SRC_DIR}/nodes/executors/aarch64/reduce_f16.hpp
     ${CPU_SRC_DIR}/nodes/executors/aarch64/subgraph.cpp
     ${CPU_SRC_DIR}/nodes/executors/aarch64/subgraph.hpp
+    ${CPU_SRC_DIR}/nodes/kernels/aarch64/jit_sdot_convolution.cpp
+    ${CPU_SRC_DIR}/nodes/kernels/aarch64/jit_sdot_convolution.hpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/op/gemm_copy_b.cpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/op/gemm_copy_b.hpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/op/gemm_cpu.cpp

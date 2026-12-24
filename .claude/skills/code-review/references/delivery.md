@@ -34,8 +34,4 @@ and its tables are hidden behind that later message.
 3. After the report, end the turn immediately: no further reasoning, planning,
    re-summarizing, or tool calls. To revise, re-emit the full report as the
    final message.
-4. For PR reviews, when write access is available, also publish the report as
-   a single PR review comment and post each confirmed defect as an inline
-   comment at its exact file and line, so findings remain visible regardless of
-   chat rendering.
-5. Do not include secrets or sensitive data in the report or comments.
+4. Do not include secrets or sensitive data in the report or comments.
