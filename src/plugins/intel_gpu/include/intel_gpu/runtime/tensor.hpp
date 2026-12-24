@@ -297,6 +297,12 @@ public:
 
     /// @brief Same as the vector overload, but takes a raw array so callers can avoid a heap allocation.
     tensor(const format& fmt, const value_type* sizes, size_t count, value_type default_size = 1)
+        : tensor(fmt, count, [sizes](size_t i) { return sizes[i]; }, default_size) {}
+
+    /// @brief Builds a tensor from a callable `get_size(i) -> value_type`, where i is the index in fmt.order().
+    /// Needs neither an intermediate buffer nor a limit on the number of dimensions.
+    template <typename SizeGetter, typename = decltype(static_cast<value_type>(std::declval<SizeGetter&>()(size_t{})))>
+    tensor(const format& fmt, size_t count, SizeGetter&& get_size, value_type default_size = 1)
         : tensor(default_size) {
         const auto& in_order = fmt.order();
         const auto& out_order = fmt.internal_order();
@@ -316,7 +322,7 @@ public:
                 throw std::runtime_error("Internal order of a format contains channel which does not appear in external order.");
             }
 
-            _sizes[out_idx] = sizes[in_idx];
+            _sizes[out_idx] = static_cast<value_type>(get_size(in_idx));
         }
     }
 

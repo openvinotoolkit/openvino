@@ -304,20 +304,15 @@ tensor layout::get_tensor() const {
     const auto default_fmt = format::get_default_format(rank, format::is_weights_format(format), format::is_grouped(format));
     const size_t out_rank = default_fmt.dimension();
 
-    // Single allocation: pre-filled with 1 (padding for missing dims), extra trailing dims are dropped
-    std::vector<tensor::value_type> dims(out_rank, 1);
-    const size_t n = std::min(out_rank, shape_rank);
-    if (use_upper_bound) {
-        for (size_t i = 0; i < n; i++) {
-            dims[i] = static_cast<tensor::value_type>(size[i].get_max_length());
+    // Read dimensions straight from `size`: no intermediate buffer, no limit on rank.
+    // Missing dims are padded with 1, extra trailing dims are dropped (the tensor only consumes out_rank values).
+    const auto get_dim = [&](size_t i) -> tensor::value_type {
+        if (i >= shape_rank) {
+            return 1;
         }
-    } else {
-        for (size_t i = 0; i < n; i++) {
-            dims[i] = static_cast<tensor::value_type>(size[i].get_length());
-        }
-    }
-
-    return tensor(default_fmt, dims);
+        return static_cast<tensor::value_type>(use_upper_bound ? size[i].get_max_length() : size[i].get_length());
+    };
+    return tensor(default_fmt, out_rank, get_dim);
 }
 
 template<typename T>
