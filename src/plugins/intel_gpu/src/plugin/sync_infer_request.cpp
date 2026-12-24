@@ -306,6 +306,10 @@ void SyncInferRequest::set_tensor(const ov::Output<const ov::Node>& port, const 
         auto inputs = m_user_inputs.write();
         update_tensors_maps(port_index, *inputs, m_plugin_inputs, tensor);
         m_bound_remote_inputs.erase(port_index);
+        if (auto cache_it = m_input_usm_type_caches.find(port_index); cache_it != m_input_usm_type_caches.end()) {
+            cache_it->second.last_queried_tensor = nullptr;
+            cache_it->second.last_queried_host_ptr = nullptr;
+        }
     } else {
         auto outputs = m_user_outputs.write();
         update_tensors_maps(port_index, *outputs, m_plugin_outputs, tensor);
@@ -330,6 +334,10 @@ void SyncInferRequest::set_tensors_impl(const ov::Output<const ov::Node> port, c
 
     size_t port_index = port_info.idx;
     OPENVINO_ASSERT(m_input_ports_map.count(port_index) != 0, "[GPU] Cannot find input tensors for port ", port, " with index ", port_index);
+    if (auto cache_it = m_input_usm_type_caches.find(port_index); cache_it != m_input_usm_type_caches.end()) {
+        cache_it->second.last_queried_tensor = nullptr;
+        cache_it->second.last_queried_host_ptr = nullptr;
+    }
     const auto& tensor = m_input_ports_map.at(port_index).get_tensor_ptr();
     m_batched_tensors[tensor] = tensors;
 }
@@ -974,6 +982,7 @@ void SyncInferRequest::allocate_inputs() {
     auto inputs = m_user_inputs.write();
     // Reserve up-front to avoid rehashing while the lazy path holds the lock.
     inputs->reserve(m_input_ports_map.size());
+    m_input_usm_type_caches.reserve(m_input_ports_map.size());
 
     for (const auto& it : m_input_ports_map) {
         size_t input_idx = it.first;
@@ -1190,6 +1199,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
 
     auto device_tensor_et = convert_to_supported_device_type(element_type);
     bool convert_needed = is_convert_required(element_type, device_tensor_et);
+    auto& usm_type_cache = m_input_usm_type_caches[input_idx];
 
     if (is_remote_tensor_impl) {
         if (convert_needed) {
@@ -1213,7 +1223,23 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
 
     auto user_tensor_mem_type = cldnn::allocation_type::unknown;
     if (!is_remote_tensor_impl && !is_generic_remote) {
-        user_tensor_mem_type = engine.detect_usm_allocation_type(user_tensor->data());
+        if (is_usm_host_tensor) {
+            user_tensor_mem_type = cldnn::allocation_type::usm_host;
+        } else {
+            const void* host_ptr = user_tensor->data();
+            if (!is_temporary_repacked_input && host_ptr != nullptr) {
+                if (usm_type_cache.last_queried_tensor == user_tensor.get() && usm_type_cache.last_queried_host_ptr == host_ptr) {
+                    user_tensor_mem_type = usm_type_cache.cached_usm_type;
+                } else {
+                    user_tensor_mem_type = engine.detect_usm_allocation_type(host_ptr);
+                    usm_type_cache.last_queried_tensor = user_tensor.get();
+                    usm_type_cache.last_queried_host_ptr = host_ptr;
+                    usm_type_cache.cached_usm_type = user_tensor_mem_type;
+                }
+            } else if (host_ptr != nullptr) {
+                user_tensor_mem_type = engine.detect_usm_allocation_type(host_ptr);
+            }
+        }
     }
 
     auto plugin_tensor_mem_type = cldnn::allocation_type::unknown;

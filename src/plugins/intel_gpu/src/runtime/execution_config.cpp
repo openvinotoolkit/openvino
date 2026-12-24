@@ -409,6 +409,11 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
     if (!is_set_by_user(ov::internal::enable_lp_transformations)) {
         m_enable_lp_transformations = info.supports_imad || info.supports_immad;
     }
+    // discrete GPUs with a lot of memory can keep larger outputs
+    if (!is_set_by_user(ov::intel_gpu::output_reclaim_min_size) && info.dev_type == cldnn::device_type::discrete_gpu &&
+        info.max_global_mem_size >= (32ULL << 30)) {
+        m_output_reclaim_min_size = 512ULL * 1024 * 1024;
+    }
 #ifdef ENABLE_ONEDNN_FOR_GPU
     if (!is_set_by_user(ov::intel_gpu::use_onednn)) {
 #    if defined(OV_GPU_VENDOR_NVIDIA)
