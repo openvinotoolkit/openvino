@@ -469,6 +469,29 @@ TEST(CompilerAdapterFactoryTests, GetCompilerForDescribedDevicePreferPluginDoesN
     EXPECT_EQ(type, CompilerType::PLUGIN);
 }
 
+TEST(CompilerAdapterFactoryTests, GetCompilerForDescribedDeviceCreationFailureDoesNotPreventALaterDevice) {
+    fake_vcl::FakeVcl fake;
+    const CompilerAdapterFactory factory({}, fake.provider());
+
+    // The fake does not look at the descriptor: the failure is scripted and stands for any compiler creation failure.
+    // It is not tied to the device: the real compiler is created for any device ID, and reports an unsupported one
+    // when compiling, which the functional tests cover.
+    fake.failWith(fake_vcl::kCompilerCreate, VCL_RESULT_ERROR_INVALID_ARGUMENT);
+    auto type = CompilerType::PLUGIN;
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompilerForDescribedDevice(type, kOtherPluginDevice),
+                                  ov::Exception,
+                                  "VCL compiler loading failed");
+
+    // The same factory, so the same provider, then creates a compiler for another described device
+    fake.succeed(fake_vcl::kCompilerCreate);
+    type = CompilerType::PLUGIN;
+    EXPECT_NE(factory.getCompilerForDescribedDevice(type, kPluginDevice), nullptr);
+
+    ASSERT_EQ(fake.deviceDescs.size(), 2u);
+    EXPECT_EQ(fake.deviceDescs.front().deviceID, kOtherPluginDevice.deviceId);
+    EXPECT_EQ(fake.deviceDescs.back().deviceID, kPluginDevice.deviceId);
+}
+
 TEST(CompilerAdapterFactoryTests, GetCompilerForDescribedDeviceInvalidCompilerTypeThrowsWithoutInvokingProvider) {
     const CompilerAdapterFactory factory(
         {},

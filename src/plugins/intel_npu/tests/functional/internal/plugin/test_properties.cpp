@@ -22,6 +22,7 @@
 #include "functional_test_utils/ov_plugin_cache.hpp"
 #include "intel_npu/common/command_queue_params.hpp"
 #include "intel_npu/common/compiler_adapter_factory.hpp"
+#include "intel_npu/common/device_helpers.hpp"
 #include "intel_npu/common/igraph.hpp"
 #include "intel_npu/common/npu.hpp"
 #include "intel_npu/config/config.hpp"
@@ -284,6 +285,54 @@ TEST_P(ResolveOnlineDevicePropertiesCacheTests, CachesDeviceLookupForIdenticalAr
     // most recently resolved (deviceId, platform) pair.
     propertiesManager->isPropertySupported(ov::cache_mode.name(), arguments);
     ASSERT_EQ(countOccurrences(logs, notFoundMessage(unknownDeviceId)), 2u);
+}
+
+using ResolveCompilerTypeTests = PropertiesManagerTests;
+
+// Without a device to compile for, only PREFER_PLUGIN resolves to the compiler-in-plugin: an explicit compiler type is
+// kept. resolveCompilerType() checks ov::compilation_device_descriptor first, which must leave this rule unchanged. A
+// DEVICE_ID no device has makes the compilation offline, even with a device present. An unknown property is checked
+// against the resolved compiler, which shows which compiler adapter was created.
+TEST_P(ResolveCompilerTypeTests, OfflineExplicitDriverIsKept) {
+    std::string logs;
+    std::mutex logs_mutex;
+    std::function<void(std::string_view)> log_cb = [&](std::string_view msg) {
+        std::lock_guard<std::mutex> lock(logs_mutex);
+        logs.append(msg);
+        logs.push_back('\n');
+    };
+
+    const ov::AnyMap properties = {{ov::device::id("RESOLVE_COMPILER_TYPE_UNKNOWN_DEVICE")},
+                                   {ov::intel_npu::compiler_type(ov::intel_npu::CompilerType::DRIVER)},
+                                   {"DUMMY_PROPERTY", "DUMMY_VALUE"}};
+
+    {
+        utils::LogCallbackGuard log_callback_guard(log_cb);
+        utils::LoggerLevelGuard logger_level_guard(ov::log::Level::INFO);
+
+        try {
+            propertiesManager->getMergedConfigAndUnknownProperties(properties, ::intel_npu::ConfigMergeMode::Compile);
+        } catch (...) {
+            // The unknown property may be rejected; only the compiler adapter that checked it matters here
+        }
+    }
+
+    ASSERT_NE(logs.find("initialize DriverCompilerAdapter start"), std::string::npos);
+    ASSERT_EQ(logs.find("initialize PluginCompilerAdapter start"), std::string::npos);
+}
+
+// The driver compiler compiles only for the device present in the system, so with ov::compilation_device_descriptor
+// it reports no compiler version. Without a descriptor, the driver compiler of the device does, which shows that the
+// descriptor is what removes it.
+TEST_P(ResolveCompilerTypeTests, DriverCompilerReportsNoCompilerVersionForADescriptor) {
+    const ov::AnyMap driverArguments = {{ov::intel_npu::compiler_type(ov::intel_npu::CompilerType::DRIVER)}};
+    ASSERT_TRUE(propertiesManager->isPropertySupported(ov::intel_npu::compiler_version.name(), driverArguments));
+
+    auto describedDriverArguments = driverArguments;
+    describedDriverArguments[ov::compilation_device_descriptor.name()] =
+        ::intel_npu::utils::serializeDeviceDescriptor({0x643E, 4, 6});
+    EXPECT_FALSE(
+        propertiesManager->isPropertySupported(ov::intel_npu::compiler_version.name(), describedDriverArguments));
 }
 
 using CompatibilityCheckTests = PropertiesManagerTests;
@@ -1331,6 +1380,12 @@ INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
 
 INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
                          ResolveOnlineDevicePropertiesCacheTests,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::Values(std::string{})),
+                         PropertiesManagerTests::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
+                         ResolveCompilerTypeTests,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::Values(std::string{})),
                          PropertiesManagerTests::getTestCaseName);
