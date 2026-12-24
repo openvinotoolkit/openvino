@@ -648,21 +648,13 @@ const RankZeroBinding rankZeroBindings[] = {
     {"OneElement", {1}, NPU_VM_SUCCESS},
     {"MultipleElements", {4}, NPU_VM_ERROR_INFERENCE_FAILED},
     {"Scalar", {}, NPU_VM_SUCCESS},
+    {"DynamicVector", {-1}, NPU_VM_ERROR_INFERENCE_FAILED},
 };
 
 INSTANTIATE_TEST_SUITE_P(VirtualMachine,
                          RankZeroBindingTest,
                          testing::ValuesIn(rankZeroBindings),
                          [](const testing::TestParamInfo<RankZeroBinding>& info) { return info.param.name; });
-
-// Only a static [1] parameter holds exactly one element, so a rank-0 memref does not bind to a dynamic [?] one.
-TEST_F(VirtualMachineInstructionTest, RankZeroMemRefDoesNotBindToDynamicOneDimBufferParameter) {
-    const auto bytecode = makeBufferParameterBytecode(/*rank=*/1, /*shape=*/{-1});
-    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
-
-    int64_t output = 0;
-    EXPECT_EQ(inferWithRankZeroOutput(engine, output), NPU_VM_ERROR_INFERENCE_FAILED);
-}
 
 // The compiler imports a rank-0 network output as a [1] buffer, so output_shape writes a one-entry shape [1] for it.
 // Prediction accepts that and leaves the caller's rank-0 memref unchanged.
