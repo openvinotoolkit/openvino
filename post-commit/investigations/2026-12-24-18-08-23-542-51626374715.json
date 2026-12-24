@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-24-18-08-23-542-51626374715",
+  "timestamp": "2026-12-24T18:08:23Z",
+  "run_id": "51626374715",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51626374715",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "commit_sha": "9eb21f2496492b3f58520cf525070dafaa245dba",
+  "pr_number": "41495",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41495",
+  "author": "michal-miotk",
+  "category": "Network",
+  "title": "LLM accuracy iGPU tests fail at container init: proxy blocks ACR image pull on self-hosted runner",
+  "signature": "error pulling image configuration: download failed after attempts=N: denied: proxy URL filter block page (PolicyID 204) while pulling an Azure Container Registry job container image|Network",
+  "signature_hash": "766337a16d990264",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "LLM accuracy iGPU tests / LLM accuracy GPU tests",
+      "conclusion": "failure",
+      "symptom": "Initialize containers fails: docker pull of openvinogithubactions.azurecr.io/ov_test/ubuntu_24_04_x64_dgpu:pr-41388 is denied by the Intel proxy idcproxy104 (PolicyID 204) on all 3 attempts, so the job ends before any test runs"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because the upstream LLM accuracy iGPU job failed"
+    }
+  ],
+  "key_errors": [
+    "job-159610356810.log:82 2026-12-24T17:45:06.1272826Z error pulling image configuration: download failed after attempts=1: denied: <!DOCTYPE html><html lang='en'> <! Blocked by idcproxy104 with PolicyID: 204 for IP:10.91.181.50 attempting: https://wus2-1-acr-az-dp.azurecr.io/ ... categorized as: Local URLfilter Block",
+    "job-159610356810.log:84 2026-12-24T17:45:06.1403613Z ##[warning]Docker pull failed with exit code 1, back off 1.459 seconds before retry.",
+    "job-159610356810.log:124 2026-12-24T17:45:27.1220448Z ##[error]Docker pull failed with exit code 1",
+    "job-159610356810.log:125 2026-12-24T17:45:27.1321170Z ##[error]Value cannot be null. (Parameter 'ContainerId')",
+    "job-159610356810.log:134 2026-12-24T17:45:27.4593454Z shell-init: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory"
+  ],
+  "root_cause": "The LLM accuracy iGPU job runs on self-hosted runner ov-dmz-20 (runner group intel-gpu, Intel DMZ, all HTTP and HTTPS egress through proxy-dmz.intel.com). Its job container image openvinogithubactions.azurecr.io/ov_test/ubuntu_24_04_x64_dgpu:pr-41388 redirects to wus2-1-acr-az-dp.azurecr.io. The Intel proxy idcproxy104 answered each registry request with an HTML Local URLfilter Block page (PolicyID 204) instead of registry JSON, so docker reported 'error pulling image configuration ... denied'. Docker retried three times with backoff (1.5 s, 4.2 s) and the job then failed in Initialize containers before any test code ran. The null ContainerId, getcwd and failed Upload step errors are consequences of the same failed container start. The Overall_Status job exits 1 only because its upstream job failed. The same signature was recorded earlier today (run 51572164405, runner ov-dmz-15, proxy idcproxy101), so the block is persistent across runners and proxy nodes in the intel-gpu group, not a transient glitch. Commit 9eb21f2 (PR #41495) is docs-only (configurations-intel-gpu.rst and gpu_plugin_with_level_zero.md) and is not implicated.",
+  "reproduction_steps": "N/A from CI data alone. Reproducing needs the same Intel DMZ proxy egress policy used by runner ov-dmz-20. From such a host run: docker pull openvinogithubactions.azurecr.io/ov_test/ubuntu_24_04_x64_dgpu:pr-41388. Expected symptom: the same HTML URLfilter block page instead of a registry manifest.",
+  "recommended_actions": [
+    "Ask Intel DMZ and proxy administrators why idcproxy104 (PolicyID 204, Local URLfilter Block) denies wus2-1-acr-az-dp.azurecr.io and openvinogithubactions.azurecr.io from runner ov-dmz-20 (10.91.181.50), and request an allowlist entry for these registry hosts.",
+    "Check every intel-gpu runner: ov-dmz-15 failed earlier today via idcproxy101 and ov-dmz-20 failed now via idcproxy104, so the policy looks group-wide rather than per runner.",
+    "After egress is allowed, confirm docker pull of openvinogithubactions.azurecr.io/ov_test/ubuntu_24_04_x64_dgpu:pr-41388 succeeds on ov-dmz-20, then re-run the LLM accuracy iGPU job.",
+    "Verify why a master post-commit run pulls the PR-scoped tag pr-41388 (unverified). Tag selection may need review.",
+    "No code change is needed for PR #41495 (docs-only); this failure does not implicate it."
+  ],
+  "prevention_strategies": "Add a registry reachability pre-check on self-hosted runners (docker pull or curl of the registry manifest) that fails fast with a clear proxy-policy message. Alert when a proxy URL filter block page is returned instead of registry JSON. Pin the job image to a tag or digest that is on the runner allowlist.",
+  "historical_context": "Same signature 766337a16d990264 first recorded 2026-12-24T12:40:24Z (run 51572164405, commit 10f782f2, PR #41136, runner ov-dmz-15, proxy idcproxy101). This is occurrence 2, now on a different runner and proxy node in the same intel-gpu group. Earlier LLM accuracy iGPU and GPU failures were Hugging Face 429 rate limits, a different signature. Related but distinct: 2927ab6a0a2f360e (HF hub proxy unreachable) and 9cd22413ebd3589c (internal pip-proxy malformed JSON)."
+}

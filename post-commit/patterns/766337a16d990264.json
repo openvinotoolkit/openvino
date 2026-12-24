@@ -4,16 +4,19 @@
   "signature_hash": "766337a16d990264",
   "title": "LLM accuracy iGPU tests fail at container init: proxy blocks ACR image pull on self-hosted runner",
   "category": "Network",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-24T12:40:24Z",
-  "last_seen": "2026-12-24T12:40:24Z",
+  "last_seen": "2026-12-24T18:08:23Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51626374715",
     "https://github.com/openvinotoolkit/openvino/actions/runs/51572164405"
   ],
   "affected_commits": [
+    "9eb21f2496492b3f58520cf525070dafaa245dba",
     "10f782f2119d1b50274ed94c5acb929a071777bf"
   ],
   "recent_timestamps": [
+    "2026-12-24T18:08:23Z",
     "2026-12-24T12:40:24Z"
   ]
 }
