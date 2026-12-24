@@ -593,9 +593,7 @@ void WeightlessGraph::create_pipeline(const size_t initIndex,
                                            static_cast<const unsigned char*>(data));
     }
 
-    _initsCommandLists.at(initIndex)->appendGraphExecute(
-        static_cast<ze_graph_handle_t>(_initsGraphDesc.at(initIndex)._handle),
-        nullptr);
+    _initsCommandLists.at(initIndex)->appendGraphExecute(_initsGraphDesc.at(initIndex)._handle, nullptr);
 
     _wgLogger.debug("Init Pipeline - initialize completed");
 }
