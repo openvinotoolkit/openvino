@@ -24,6 +24,7 @@ struct DeviceOps {
         add_ops_to_map(ops_mad,  ops, data_types::f32, 1);
         add_ops_to_map(ops_mad,  ops, data_types::f16, 2);
         add_ops_to_map(ops_dpas, ops, data_types::f16, 3);
+        add_ops_to_map(ops_dpas, ops, data_types::bf16, 3);
         add_ops_to_map(ops_dpas, ops, data_types::i8,  4);
         add_ops_to_map(ops_dp4a, ops, data_types::i8,  5);
     }
@@ -95,17 +96,18 @@ static bool is_xe2_or_xe3_family(gpu_arch arch) {
 const DeviceOps xe2_xe3_fallback_ops = { {}, { 1, 16, 32, 128, 256, 0 }, {} };
 
 const std::vector<DeviceOps> device_ops_table = {
-//    | gfx_ver                                 | MAD                   | DPAS (immad)  | DP4A | device_id |
-//    |                                         |  fp64 |  fp32 |  fp16 |  fp16 |  int8 | int8 |           |
-    { { { 0,  0,  0}, {11,  2, MAX_REVISION} }, {     0,     16,     32,      0,      0,     0 }, {} },    // Legacy
-    { { {12,  0,  0}, {12,  9, MAX_REVISION} }, {     0,     16,     32,      0,      0,    64 }, {} },    // TGL, RKL, ADL
-    { { {12, 10,  0}                         }, {     0,     16,     32,      0,      0,    64 }, {} },    // DG1
-    { { {12, 55,  0}, {12, 57, MAX_REVISION} }, {     0,     16,     32,    128,    256,     0 }, {} },    // DG2
-    { { {12, 70,  0}, {12, 71, MAX_REVISION} }, {     0.5,   16,     32,      0,      0,    64 }, {} },    // MTL/ARL-S
-    { { {12, 74,  0}, {12, 74, MAX_REVISION} }, {     0.5,   16,     32,    128,    256,     0 }, {} },    // ARL-H
-    { { {20,  1,  0}, {20,  2, MAX_REVISION} }, {     1,     16,     32,    128,    256,     0 }, {} },    // BMG
-    { { {20,  4,  0}, {20,  4, MAX_REVISION} }, {     1,     16,     32,    128,    256,     0 }, {} },    // LNL
-    { { {30,  0,  0}, {30,  1, MAX_REVISION} }, {     1,     16,     32,    128,    256,     0 }, {} }     // PTL
+    //    | gfx_ver                                 | MAD                   | DPAS (immad)  | DP4A | device_id |
+    //    |                                         |  fp64 |  fp32 |  fp16 |  fp16 |  int8 | int8 |           |
+    {{{0, 0, 0}, {11, 2, MAX_REVISION}}, {0, 16, 32, 0, 0, 0}, {}},           // Legacy
+    {{{12, 0, 0}, {12, 9, MAX_REVISION}}, {0, 16, 32, 0, 0, 64}, {}},         // TGL, RKL, ADL
+    {{{12, 10, 0}}, {0, 16, 32, 0, 0, 64}, {}},                               // DG1
+    {{{12, 55, 0}, {12, 57, MAX_REVISION}}, {0, 16, 32, 128, 256, 0}, {}},    // DG2
+    {{{12, 70, 0}, {12, 71, MAX_REVISION}}, {0.5, 16, 32, 0, 0, 64}, {}},     // MTL/ARL-S
+    {{{12, 74, 0}, {12, 74, MAX_REVISION}}, {0.5, 16, 32, 128, 256, 0}, {}},  // ARL-H
+    {{{20, 1, 0}, {20, 2, MAX_REVISION}}, {1, 16, 32, 128, 256, 0}, {}},      // BMG
+    {{{20, 4, 0}, {20, 4, MAX_REVISION}}, {1, 16, 32, 128, 256, 0}, {}},      // LNL
+    {{{30, 0, 0}, {30, 1, MAX_REVISION}}, {1, 16, 32, 128, 256, 0}, {}},      // PTL
+    {{{35, 11, 0}, {35, 11, MAX_REVISION}}, {8, 16, 32, 512, 1024, 0}, {}}    // CRI
 };
 
 float device::get_gops(data_types dt) const {
