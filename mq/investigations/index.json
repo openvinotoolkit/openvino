@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 718,
+  "total": 719,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7773,6 +7773,17 @@
       "category": "Code Issue",
       "signature_hash": "775671ee3ec5e7e4",
       "pr_number": "41127"
+    },
+    {
+      "investigation_id": "2026-12-24-00-24-01-109-51465958216",
+      "run_id": "51465958216",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51465958216",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-24T00:24:01Z",
+      "title": "Build job fails uploading compile_commands artifact - CreateArtifact ECONNREFUSED",
+      "category": "Network",
+      "signature_hash": "b6957c2b9e09de1c",
+      "pr_number": "37459"
     }
   ]
 }

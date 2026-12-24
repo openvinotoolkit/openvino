@@ -2,12 +2,13 @@
   "schema_version": "1.0",
   "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
   "signature_hash": "b6957c2b9e09de1c",
-  "title": "Artifact upload fails with ECONNREFUSED from GitHub artifact service on self-hosted runners",
+  "title": "Build job fails uploading compile_commands artifact - CreateArtifact ECONNREFUSED",
   "category": "Network",
-  "count": 10,
+  "count": 11,
   "first_seen": "2026-09-29T14:11:01Z",
-  "last_seen": "2026-12-21T16:56:00Z",
+  "last_seen": "2026-12-24T00:24:01Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51465958216",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50833223741",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50018877757",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49521691008",
@@ -19,6 +20,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/48396551002"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/37459",
     "https://github.com/openvinotoolkit/openvino/pull/40578",
     "https://github.com/openvinotoolkit/openvino/pull/41101",
     "https://github.com/openvinotoolkit/openvino/pull/39656",
@@ -30,7 +32,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/40630"
   ],
   "recent_timestamps": [
-    "2026-12-21T16:56:00Z"
+    "2026-12-24T00:24:01Z"
   ],
   "rerun_search_string": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED"
 }

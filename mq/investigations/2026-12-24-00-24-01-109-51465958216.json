@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-24-00-24-01-109-51465958216",
+  "timestamp": "2026-12-24T00:24:01Z",
+  "run_id": "51465958216",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51465958216",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "37459",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/37459",
+  "author": "aobolensk",
+  "category": "Network",
+  "title": "Build job fails uploading compile_commands artifact - CreateArtifact ECONNREFUSED",
+  "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "b6957c2b9e09de1c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Build and packaging succeeded; the Upload compile_commands step failed with ECONNREFUSED from the GitHub artifact service (CreateArtifact)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exited 1 because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-24T00:17:14.0285581Z [VERBOSE] Calling artifact.uploadArtifact with name 'compile_commands_ubuntu_22_04_x86_64', 1 file(s)\n2026-12-24T00:17:14.0494769Z ##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED",
+    "2026-12-24T00:17:45.6573591Z ##[error]Process completed with exit code 1.  (ci/gha_overall_status)"
+  ],
+  "root_cause": "The build itself succeeded: cmake build, install, wheel packaging and the package tarballs all completed. The only failing step, 'Upload compile_commands' (ababushk/upload-artifact), could not reach the GitHub artifact service: CreateArtifact returned ECONNREFUSED after the artifact name and root directory checks passed. This is a transient connectivity failure between the self-hosted runner and the artifact service, unrelated to the PR's code. ci/gha_overall_status failed only because Build / Build failed. The rerunner pattern 'Unable to make request' (errors_to_look_for.json, ticket 135715) matches this line, and the run was already retried automatically (run_attempt 2, in progress, triggering actor github-actions[bot]).",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "No code change is needed; let the automatic retry (attempt 2) complete.",
+    "If this recurs on the same runner pool, check runner connectivity to the GitHub artifact service (ECONNREFUSED on CreateArtifact).",
+    "Optionally make the compile_commands upload non-blocking (continue-on-error) so a transient artifact-service failure does not fail Build / Build."
+  ],
+  "prevention_strategies": "Rely on the workflow rerunner for ECONNREFUSED/'Unable to make request' artifact-service failures; keep the 'Unable to make request' entry in errors_to_look_for.json.",
+  "historical_context": "Pattern b6957c2b9e09de1c (signature 'Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network') was first seen 2026-09-29 and recorded 10 times before this run, most recently in run 50833223741 (2026-12-21). This run is occurrence 11. The same signature was already covered by the rerunner entry 'Unable to make request' (ticket 135715), so no new rerun pattern was proposed."
+}
