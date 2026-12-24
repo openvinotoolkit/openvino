@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 724,
+  "total": 725,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7839,6 +7839,17 @@
       "category": "Infrastructure",
       "signature_hash": "77fe2ddb88ce5801",
       "pr_number": "38520"
+    },
+    {
+      "investigation_id": "2026-12-24-10-10-49-638-51537201312",
+      "run_id": "51537201312",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51537201312",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-24T10:10:49Z",
+      "title": "iGPU tests fail: Docker pull of ACR test image blocked by proxy URL filter",
+      "category": "Infrastructure",
+      "signature_hash": "77fe2ddb88ce5801",
+      "pr_number": "41136"
     }
   ]
 }
