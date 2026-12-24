@@ -2550,48 +2550,54 @@ void jit_erfinv_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
     auto vmm_dst = Vmm(out_vec_idxs[0]);
     // aux0 is xmm0 for SSE41 (blend mask); free during main computation
     auto aux0 = Vmm(aux_vec_idxs[0]);
-    auto aux1 = Vmm(aux_vec_idxs[1]);  // v → exponent → log(v) → w
+    auto aux1 = Vmm(aux_vec_idxs[1]);  // v → e → log(v) → w
     auto aux2 = Vmm(aux_vec_idxs[2]);  // log poly acc → r1 → r2
-    auto aux3 = Vmm(aux_vec_idxs[3]);  // mantissa → h → branch1 poly acc → poly1
-    auto aux4 = Vmm(aux_vec_idxs[4]);  // branch2 poly acc → poly2
+    auto aux3 = Vmm(aux_vec_idxs[3]);  // h → branch1 poly acc → poly1
+    auto aux4 = Vmm(aux_vec_idxs[4]);  // z → branch2 poly acc → poly2
     auto aux5 = Vmm(aux_vec_idxs[5]);  // saved x
 
     // Save x (needed for final multiply after src may be overwritten by dst)
     h->uni_vmovups(aux5, vmm_src);
 
-    // v = 1 - x² (computed as (-x²) + 1.0 via xor+add)
-    h->uni_vmulps(aux1, vmm_src, vmm_src);
-    h->uni_vxorps(aux1, aux1, table_val("sign_mask"));
-    h->uni_vaddps(aux1, aux1, table_val("one"));
+    // v = (1 - x) * (1 + x): 1 - |x| is exact for |x| >= 0.5, while 1 - x * x loses bits near |x| = 1
+    h->uni_vmovups(aux1, table_val("one"));
+    h->uni_vsubps(aux1, aux1, aux5);
+    h->uni_vmovups(aux2, table_val("one"));
+    h->uni_vaddps(aux2, aux2, aux5);
+    h->uni_vmulps(aux1, aux1, aux2);
 
-    // --- Inline log(v): log(v) = (e+1)*ln2 + log(y), y = f/2, f = 1.mantissa ---
-    // Extract biased exponent k = v_bits >> 23 (integer)
+    // Cephes-style logf: v = 2^e * m with m in [sqrt(0.5), sqrt(2)), h = m - 1
+    h->uni_vpaddd(aux1, aux1, table_val("log_reduce_offset"));
     h->uni_vpsrld(aux2, aux1, 23);
-    // aux2 = k - 126 = e+1 as int32 (biased_e = e+127, so e+1 = k-126)
-    h->uni_vpsubd(aux2, aux2, table_val("int126"));
-    // Extract mantissa from aux1 (v bits still intact), compute h = f/2 - 1
-    h->uni_vandps(aux3, aux1, table_val("mantissa_mask"));  // mantissa bits
-    h->uni_vorps(aux3, aux3, table_val("one"));             // f = 1.mantissa ∈ [1, 2)
-    h->uni_vmulps(aux3, aux3, table_val("half"));           // f/2 ∈ [0.5, 1)
-    h->uni_vsubps(aux3, aux3, table_val("one"));            // h = f/2 - 1 ∈ [-0.5, 0)
-    // Convert exponent to float (overwrites v in aux1)
-    h->uni_vcvtdq2ps(aux1, aux2);  // aux1 = (e+1) as float; aux2 freed
+    h->uni_vpsubd(aux2, aux2, table_val("exponent_bias"));
+    h->uni_vandps(aux3, aux1, table_val("mantissa_mask"));
+    h->uni_vpaddd(aux3, aux3, table_val("sqrt_half"));
+    h->uni_vsubps(aux3, aux3, table_val("one"));  // h
+    h->uni_vcvtdq2ps(aux1, aux2);                 // e
+    h->uni_vmovups(aux4, aux3);
+    h->uni_vmulps(aux4, aux4, aux3);  // z = h * h
 
-    // Log polynomial Horner: log(1+h) = h*(1 + h*(p0 + h*(p1 + ... + h*p6)))
-    // Accumulate in aux2 (uses aux3 = h as argument, table_val for coeffs)
-    h->uni_vmovups(aux2, table_val("log_pol6"));
-    h->uni_vfmadd213ps(aux2, aux3, table_val("log_pol5"));
-    h->uni_vfmadd213ps(aux2, aux3, table_val("log_pol4"));
-    h->uni_vfmadd213ps(aux2, aux3, table_val("log_pol3"));
-    h->uni_vfmadd213ps(aux2, aux3, table_val("log_pol2"));
+    // log(1 + h) = h - z / 2 + h * z * P(h)
+    h->uni_vmovups(aux2, table_val("log_pol0"));
     h->uni_vfmadd213ps(aux2, aux3, table_val("log_pol1"));
-    h->uni_vfmadd213ps(aux2, aux3, table_val("log_pol0"));
-    h->uni_vfmadd213ps(aux2, aux3, table_val("one"));  // include constant 1.0 factor
-    h->uni_vmulps(aux2, aux2, aux3);                   // log(1+h) = acc * h; aux3 freed
-
-    // Combine: log(v) = (e+1)*ln2 + log(y); aux1 = (e+1)*ln2 + log(y)
-    h->uni_vfmadd132ps(aux1, aux2, table_val("ln2"));   // aux1 = aux1*ln2 + aux2
-    h->uni_vxorps(aux1, aux1, table_val("sign_mask"));  // w = -log(v); aux2 freed
+    h->uni_vfmadd213ps(aux2, aux3, table_val("log_pol2"));
+    h->uni_vfmadd213ps(aux2, aux3, table_val("log_pol3"));
+    h->uni_vfmadd213ps(aux2, aux3, table_val("log_pol4"));
+    h->uni_vfmadd213ps(aux2, aux3, table_val("log_pol5"));
+    h->uni_vfmadd213ps(aux2, aux3, table_val("log_pol6"));
+    h->uni_vfmadd213ps(aux2, aux3, table_val("log_pol7"));
+    h->uni_vfmadd213ps(aux2, aux3, table_val("log_pol8"));
+    h->uni_vmulps(aux2, aux2, aux3);
+    h->uni_vmulps(aux2, aux2, aux4);
+    h->uni_vmovups(aux0, aux1);
+    h->uni_vmulps(aux0, aux0, table_val("ln2_lo"));
+    h->uni_vaddps(aux2, aux2, aux0);
+    h->uni_vmulps(aux4, aux4, table_val("minus_half"));
+    h->uni_vaddps(aux2, aux2, aux4);
+    h->uni_vaddps(aux2, aux2, aux3);
+    h->uni_vmulps(aux1, aux1, table_val("ln2_hi"));
+    h->uni_vaddps(aux1, aux1, aux2);                    // log(v)
+    h->uni_vxorps(aux1, aux1, table_val("sign_mask"));  // w = -log(v)
 
     // Branch 1: poly1 = Giles poly(w - 2.5), valid for w < 5
     h->uni_vmovups(aux2, aux1);
@@ -2674,26 +2680,30 @@ void jit_erfinv_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
 
 void jit_erfinv_emitter::register_table_entries() {
     push_arg_entry_of("one", CONST_1_F, true);
-    push_arg_entry_of("half", erfinv_f2u(0.5F), true);
     push_arg_entry_of("sign_mask", 0x80000000, true);
     push_arg_entry_of("abs_mask", 0x7fffffff, true);
     push_arg_entry_of("pos_inf", 0x7f800000, true);
     push_arg_entry_of("qnan", 0x7fc00000, true);
     push_arg_entry_of("mantissa_mask", 0x007fffff, true);
-    // bias_mask and "one" are both 0x3f800000; reuse "one" for vorps
-    push_arg_entry_of("int126", 126U, true);  // integer 126 for vpsubd
-    push_arg_entry_of("ln2", 0x3f317218, true);
+    // Cephes logf range reduction and polynomial
+    push_arg_entry_of("log_reduce_offset", 0x004afb0d, true);  // 1.0f - sqrt(0.5f), as bits
+    push_arg_entry_of("sqrt_half", 0x3f3504f3, true);
+    push_arg_entry_of("exponent_bias", 0x0000007f, true);
+    push_arg_entry_of("minus_half", 0xbf000000, true);
+    push_arg_entry_of("ln2_hi", 0x3f318000, true);
+    push_arg_entry_of("ln2_lo", 0xb95e8083, true);
+    push_arg_entry_of("log_pol0", 0x3d9021bb, true);
+    push_arg_entry_of("log_pol1", 0xbdebd1b8, true);
+    push_arg_entry_of("log_pol2", 0x3def251a, true);
+    push_arg_entry_of("log_pol3", 0xbdfe5d4f, true);
+    push_arg_entry_of("log_pol4", 0x3e11e9bf, true);
+    push_arg_entry_of("log_pol5", 0xbe2aae50, true);
+    push_arg_entry_of("log_pol6", 0x3e4cceac, true);
+    push_arg_entry_of("log_pol7", 0xbe7ffffc, true);
+    push_arg_entry_of("log_pol8", 0x3eaaaaaa, true);
     push_arg_entry_of("two_point_five", erfinv_f2u(2.5F), true);
     push_arg_entry_of("three", erfinv_f2u(3.0F), true);
     push_arg_entry_of("five", erfinv_f2u(5.0F), true);
-    // Log polynomial: log(1+h) Taylor coefficients (from softplus emitter)
-    push_arg_entry_of("log_pol0", 0xbf000000, true);  // -1/2
-    push_arg_entry_of("log_pol1", 0x3eaaaa9f, true);  //  1/3
-    push_arg_entry_of("log_pol2", 0xbe800000, true);  // -1/4
-    push_arg_entry_of("log_pol3", 0x3e4ccccd, true);  //  1/5
-    push_arg_entry_of("log_pol4", 0xbe2aaac1, true);  // -1/6
-    push_arg_entry_of("log_pol5", 0x3e12491b, true);  //  1/7
-    push_arg_entry_of("log_pol6", 0xbe000000, true);  // -1/8
     // Giles erfinv branch 1 coefficients (w < 5, poly in w-2.5)
     push_arg_entry_of("e1_c8", 0x32f16588, true);  //  2.81022636e-08
     push_arg_entry_of("e1_c7", 0x34b84b36, true);  //  3.43273939e-07
@@ -2711,7 +2721,7 @@ void jit_erfinv_emitter::register_table_entries() {
     push_arg_entry_of("e2_c5", 0xbb70bde7, true);  // -0.00367342844
     push_arg_entry_of("e2_c4", 0x3bbc127b, true);  //  0.00573950773
     push_arg_entry_of("e2_c3", 0xbbf9c5d7, true);  // -0.0076224613
-    push_arg_entry_of("e2_c2", 0xbc1aa57e, true);  // -0.00943887047
+    push_arg_entry_of("e2_c2", 0x3c1aa57e, true);  //  0.00943887047
     push_arg_entry_of("e2_c1", 0x3f8036db, true);  //  1.00167406
     push_arg_entry_of("e2_c0", 0x40354f7e, true);  //  2.83297682
 }
