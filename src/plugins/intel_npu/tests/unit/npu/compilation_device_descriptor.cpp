@@ -162,6 +162,21 @@ TEST_F(CompilationDeviceDescriptorTests, CompileForDriverOnlyDeviceWithPreferPlu
         "uses the driver compiler");
 }
 
+TEST_F(CompilationDeviceDescriptorTests, PropertyQueriesWithDescriptorAndDriverCompilerListNoCompilerVersion) {
+    // The driver compiler cannot compile for a descriptor, so no compiler version is reported, even when a device
+    // with its driver compiler is present
+    if (!hasDevice(core)) {
+        GTEST_SKIP() << "Without a device, the driver compiler reports no compiler version anyway";
+    }
+    const auto supportedProperties =
+        core.get_property(DEVICE_NPU,
+                          ov::supported_properties,
+                          {ov::compilation_device_descriptor(kDescriptor),
+                           ov::intel_npu::compiler_type(ov::intel_npu::CompilerType::DRIVER)});
+    EXPECT_EQ(std::find(supportedProperties.begin(), supportedProperties.end(), ov::intel_npu::compiler_version.name()),
+              supportedProperties.end());
+}
+
 TEST_F(CompilationDeviceDescriptorTests, QueryWithDescriptorAndPlatformThrows) {
     OV_EXPECT_THROW_HAS_SUBSTRING(
         core.query_model(model,
