@@ -144,9 +144,46 @@ TEST_F(VirtualMachineBufferManagerTest, CreateMultipleBuffers) {
     EXPECT_NE(handle1, handle2);
 }
 
-TEST_F(VirtualMachineBufferManagerTest, CreateZeroSizeThrows) {
-    EXPECT_THROW(manager.create(0), std::invalid_argument);
+struct AllocationBoundary {
+    enum class Result { invalidSize, success, exhausted };
+    const char* name;
+    size_t budget;
+    size_t used;
+    size_t requested;
+    Result result;
+};
+
+class BufferAllocationBoundaryTest : public ::testing::TestWithParam<AllocationBoundary> {};
+
+TEST_P(BufferAllocationBoundaryTest, Create) {
+    const auto& param = GetParam();
+    BufferManager manager(param.budget, makeHostAllocator());
+    if (param.used != 0) {
+        manager.create(param.used);
+    }
+    switch (param.result) {
+    case AllocationBoundary::Result::invalidSize:
+        EXPECT_THROW(manager.create(param.requested), std::invalid_argument);
+        break;
+    case AllocationBoundary::Result::success:
+        EXPECT_NO_THROW(manager.create(param.requested));
+        break;
+    case AllocationBoundary::Result::exhausted:
+        EXPECT_THROW(manager.create(param.requested), std::bad_alloc);
+        break;
+    }
+    const auto allocated = param.result == AllocationBoundary::Result::success ? param.requested : 0;
+    EXPECT_EQ(manager.getCurrentMemorySize(), param.used + allocated);
 }
+
+constexpr AllocationBoundary allocationBoundaries[] = {
+    {"ZeroSize", 1024, 0, 0, AllocationBoundary::Result::invalidSize},
+};
+
+INSTANTIATE_TEST_SUITE_P(VirtualMachine,
+                         BufferAllocationBoundaryTest,
+                         ::testing::ValuesIn(allocationBoundaries),
+                         [](const ::testing::TestParamInfo<AllocationBoundary>& info) { return info.param.name; });
 
 TEST_F(VirtualMachineBufferManagerTest, CreateExactlyMaximumSizeSucceeds) {
     EXPECT_NO_THROW(manager.create(DEFAULT_MAX_MEMORY));
