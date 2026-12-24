@@ -814,7 +814,8 @@ KQuantWeights make_k_quant_weights(element::Type weight_type,
             std::move(dense_weights)};
 }
 
-void check_raw_transcode(element::Type type, gguf::GgufTensorType gguf_type, size_t block_bytes, const Shape& shape) {
+void check_fp16_transcode(element::Type type, gguf::GgufTensorType gguf_type, size_t block_bytes, const Shape& shape,
+                          bool shuffled = false) {
     auto& engine = ::tests::get_test_engine();
     if (engine.runtime_type() != cldnn::runtime_types::ocl || !engine.get_device_info().supports_fp16) {
         GTEST_SKIP() << "Requires an FP16 OpenCL device";
@@ -826,8 +827,16 @@ void check_raw_transcode(element::Type type, gguf::GgufTensorType gguf_type, siz
     auto& stream = engine.get_service_stream();
     const auto copied = raw->copy_from(stream, packed->get_data_ptr(), 0, 0, packed->get_byte_size(), false);
     const auto transcoded = engine.allocate_memory({PartialShape(shape), element::f16, cldnn::format::bfyx}, false);
-    ocl::GgufFp16TranscodeKernel kernel(engine, type);
-    kernel.enqueue_raw(stream, raw, transcoded, {copied})->wait();
+    ocl::GgufFp16TranscodeKernel kernel(engine, type, shuffled);
+    if (shuffled) {
+        copied->wait();
+        cldnn::kernel::ptr shuffle_kernel;
+        auto packed_weights = ocl::upload_shuffled_gguf_weights(engine, raw->get_layout(), type, shape,
+                                                               packed->get_data_ptr(), shuffle_kernel);
+        kernel.enqueue(stream, packed_weights, transcoded, {})->wait();
+    } else {
+        kernel.enqueue(stream, raw, transcoded, {copied})->wait();
+    }
     const cldnn::mem_lock<ov::float16> values(transcoded, stream);
     for (size_t index = 0; index < weights.dense.size(); ++index) {
         ASSERT_EQ(values.data()[index], ov::float16(weights.dense[index])) << index;
@@ -835,19 +844,35 @@ void check_raw_transcode(element::Type type, gguf::GgufTensorType gguf_type, siz
 }
 
 TEST(PrepareGGUFWeights, RawQ4KTranscodeProducesContiguousFp16Weights) {
-    check_raw_transcode(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, {3, 768});
+    check_fp16_transcode(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, {3, 768});
 }
 
 TEST(PrepareGGUFWeights, RawQ5KTranscodeProducesContiguousFp16Weights) {
-    check_raw_transcode(element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, {3, 768});
+    check_fp16_transcode(element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, {3, 768});
 }
 
 TEST(PrepareGGUFWeights, RawQ6KTranscodeProducesContiguousFp16Weights) {
-    check_raw_transcode(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, {3, 768});
+    check_fp16_transcode(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, {3, 768});
 }
 
 TEST(PrepareGGUFWeights, RawQ80TranscodeProducesContiguousFp16Weights) {
-    check_raw_transcode(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, {3, 96});
+    check_fp16_transcode(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, {3, 96});
+}
+
+TEST(PrepareGGUFWeights, ShuffledQ4KTranscodeProducesContiguousFp16Weights) {
+    check_fp16_transcode(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, {48, 768}, true);
+}
+
+TEST(PrepareGGUFWeights, ShuffledQ5KTranscodeProducesContiguousFp16Weights) {
+    check_fp16_transcode(element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, {48, 768}, true);
+}
+
+TEST(PrepareGGUFWeights, ShuffledQ6KTranscodeProducesContiguousFp16Weights) {
+    check_fp16_transcode(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, {48, 768}, true);
+}
+
+TEST(PrepareGGUFWeights, ShuffledQ80TranscodeProducesContiguousFp16Weights) {
+    check_fp16_transcode(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, {48, 768}, true);
 }
 
 void check_native_k_quant_fc(element::Type weight_type,
