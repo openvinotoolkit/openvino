@@ -250,7 +250,6 @@ void ZeroDynamicInferRequest::infer_async() {
         // predicted shapes via allocate_tensor()), so an undersized user output is rejected before any input is
         // copied or the pipeline is created. prepare_outputs() then resizes the Level Zero output buffers to the
         // predicted shapes.
-        allocate_default_inputs();
         predict_output_shapes(_predictedShapes);
         check_tensor_and_predicted_shapes(_predictedShapes);
     }
@@ -259,29 +258,6 @@ void ZeroDynamicInferRequest::infer_async() {
 
     OV_ITT_TASK_NEXT(ZERO_INFER, "push");
     _pipeline->push();
-}
-
-void ZeroDynamicInferRequest::allocate_default_inputs() {
-    for (size_t inputIndex = 0; inputIndex < _metadata.inputs.size(); ++inputIndex) {
-        const IODescriptor& inputDescriptor = _metadata.inputs.at(inputIndex);
-
-        if (inputDescriptor.isMainInputWeights || inputDescriptor.isShapeTensor || inputDescriptor.isStateInput ||
-            is_batched_input(inputIndex)) {
-            // Main input weights are set during "WeightlessGraph::init"; shape tensors and states are allocated in
-            // the constructor; batched inputs require an explicit set_tensors() call. None of these can be left at
-            // a "default" with no buffer at this point.
-            continue;
-        }
-
-        if (get_user_input(inputIndex) == nullptr && get_level_zero_input(inputIndex) == nullptr) {
-            _logger.debug("allocate_default_inputs - allocating default buffer for input left at its default: %s",
-                          inputDescriptor.nodeFriendlyName.c_str());
-            // allocate_tensor() also assigns the new tensor to get_user_input(inputIndex) since it is null, so both
-            // the user-facing and Level Zero input point to the same buffer, same as setup_pipeline() would do
-            // later for a default input.
-            get_level_zero_input(inputIndex) = allocate_tensor(inputIndex, INPUT);
-        }
-    }
 }
 
 void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& predictedShapes) {
