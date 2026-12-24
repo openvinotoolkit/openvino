@@ -2,19 +2,21 @@
   "schema_version": "1.0",
   "signature": "process of log exited with code 3221225477 during test|Code Issue",
   "signature_hash": "23eb12a647ebe41e",
-  "title": "CPU functional tests worker crash (exit 3221225477) in NormalizeL2 bf16 test on Windows",
+  "title": "CPU functional tests worker crash (exit 3221225477) in parallel smoke run on Windows",
   "category": "Code Issue",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-18T10:40:40Z",
-  "last_seen": "2026-12-18T10:40:40Z",
+  "last_seen": "2026-12-24T12:44:03Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51572169466",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50262628897"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41207",
     "https://github.com/openvinotoolkit/openvino/pull/41195"
   ],
   "recent_timestamps": [
-    "2026-12-18T10:40:40Z"
+    "2026-12-24T12:44:03Z"
   ],
   "rerun_search_string": null
 }

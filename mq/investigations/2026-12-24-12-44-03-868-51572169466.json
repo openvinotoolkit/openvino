@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-24-12-44-03-868-51572169466",
+  "timestamp": "2026-12-24T12:44:03Z",
+  "run_id": "51572169466",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51572169466",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41207",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41207",
+  "author": "PatrikStepan",
+  "category": "Code Issue",
+  "title": "CPU functional tests worker crash (exit 3221225477) in parallel smoke run on Windows",
+  "signature": "process of log exited with code 3221225477 during test|Code Issue",
+  "signature_hash": "23eb12a647ebe41e",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "Parallel ov_cpu_func_tests.exe smoke run: worker log_18 exited with 0xC0000005 (3221225477) during smoke_CachingSupportCase_CPU CanLoadFromFileWithoutException; 454 of 577 expected tests started, 123 not run; run declared unsuccessful"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails only because CPU functional tests failed"
+    }
+  ],
+  "key_errors": [
+    "ERROR:test_parallel_runner:Process of log_18.log exited with code 3221225477 during test: smoke_CachingSupportCase_CPU/CompileModelCacheRuntimePropertiesTestBase.CanLoadFromFileWithoutException/device_name=CPU__NUM_STREAMS_2_",
+    "ERROR:test_parallel_runner:Number of tests started in ...\\install\\tests\\temp\\log_18.log: 454. Expected: 577",
+    "ERROR:test_parallel_runner:Not run test test counter is: 123",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "One of the 8 parallel worker processes running ov_cpu_func_tests.exe terminated with STATUS_ACCESS_VIOLATION (0xC0000005, decimal 3221225477) while executing smoke_CachingSupportCase_CPU/CompileModelCacheRuntimePropertiesTestBase.CanLoadFromFileWithoutException. The parallel runner recorded 454 of 577 expected tests as started and 123 as not run, and failed the job. The log has no faulting module, stack or dump, so the crash mechanism is not confirmed. PR 41207 changes only NPU plugin files under src/plugins/intel_npu, and the failing test lives in src/plugins/intel_cpu/tests/functional/shared_tests_instances/behavior/ov_plugin/caching_tests.cpp, which the PR does not touch. The same exit code also crashed a different CPU test (NormalizeL2 bf16) on PR 41195 (pattern 23eb12a647ebe41e, run 50262628897), so the crash recurs across unrelated tests and PRs. That points to the Windows runner or environment, or an intermittent memory-safety defect in the CPU plugin, rather than a regression from this PR. There is no rerun evidence showing it is transient, so it is not classified as Flaky Test and no remediation or rerun candidate is proposed.",
+  "reproduction_steps": "On a Windows x64 host with the CPU functional tests built: run install\\tests\\ov_cpu_func_tests.exe --gtest_filter=\"smoke_CachingSupportCase_CPU/CompileModelCacheRuntimePropertiesTestBase.CanLoadFromFileWithoutException/*\" several times and check for exit code 3221225477. To mirror CI, run install\\tests\\functional_test_utils\\layer_tests_summary\\run_parallel.py with --workers=8 --split_unit=suite and --gtest_filter=*smoke*. Use the CPU caching tests with 8 workers to capture the crashed worker's log.",
+  "recommended_actions": [
+    "Open the interapted log for worker log_18 (uploaded in test-results-functional-cpu for run 51572169466, install/tests/logs/interapted/*.log) and identify the faulting module, exception address and stack",
+    "Enable Windows Error Reporting LocalDumps for ov_cpu_func_tests.exe on the Windows CI runner so the next crash produces a dump",
+    "Rerun the single test CanLoadFromFileWithoutException in isolation on the same runner image to decide between a deterministic and an environment-dependent crash",
+    "Check whether the crash also appears on master for the same job; if it does, route it to the owners of the intel_cpu caching tests",
+    "Do not add a rerun search string or rerun proposal until a second independent occurrence shows the failure is transient"
+  ],
+  "prevention_strategies": "Make worker crashes self-describing: keep crash dumps and the faulting module in the uploaded artifacts, and have the parallel runner name the crashing test together with its module. Add a CI check that flags the same exit code across unrelated tests so that recurring runner-level crashes are escalated early.",
+  "historical_context": "Pattern 23eb12a647ebe41e (signature process of log exited with code 3221225477 during test, Code Issue): first seen 2026-12-18 on run 50262628897 and PR 41195 in smoke_Dynamic_4D/NormalizeL2LayerCPUTest bf16; this run is the second occurrence, now on PR 41207 in smoke_CachingSupportCase_CPU. Related Windows exit-3221225477 crashes are recorded as Flaky Test under patterns 058ea9d678d180f9, 51203fa3d66f0e88, d94e7bf016670e8e (benchmark_app) and 00df33024e43569d, bd9158503c84555c (NPU model hub tests). Same PR, different job: run 51572169384 (ARM64 CPU functional tests, exit code 127, Infrastructure)."
+}
