@@ -103,6 +103,7 @@ set(CPU_FUNC_TESTS_CUSTOM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/embedding_bag_packed.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/embedding_bag_packed_sum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/embedding_segments_sum.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/erfinv_accuracy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/extract_image_patches.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/eye.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/fake_quantize.cpp
