@@ -13,6 +13,14 @@
 #include "fully_connected_inst.h"
 #include "runtime/ocl/ocl_device.hpp"
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+#    include <optional>
+#    include <oneapi/dnnl/dnnl.hpp>
+
+#    include "gguf_weight_transcode.hpp"
+#    include "intel_gpu/runtime/device.hpp"
+#endif
+
 namespace ov::intel_gpu::ocl {
 namespace {
 
@@ -330,8 +338,61 @@ public:
     }
 
     [[nodiscard]] std::unique_ptr<cldnn::primitive_impl> clone() const override {
-        return make_deep_copy<FCGGUFOptImpl>(this);
+        auto copy = make_deep_copy<FCGGUFOptImpl>(this);
+    #ifdef ENABLE_ONEDNN_FOR_GPU
+        copy->m_transcode.reset();
+    #endif
+        return copy;
     }
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    [[nodiscard]] std::vector<cldnn::BufferDescriptor> get_internal_buffer_descs(const RuntimeParams& params) const override {
+        if (can_try_onednn(params)) {
+            return {{params.get_input_layout(1).count(), element::f16}};
+        }
+        return {};
+    }
+
+    [[nodiscard]] cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& deps,
+                                            cldnn::primitive_inst& instance) override {
+        const auto& params = *instance.get_impl_params();
+        auto& stream = instance.get_network().get_stream();
+        if (!can_try_onednn(params) || stream.get_queue_type() != cldnn::QueueTypes::in_order) {
+            return PrimitiveImplOCL::execute(deps, instance);
+        }
+        auto& engine = instance.get_network().get_engine();
+        const auto matrix = params.get_input_layout(1).get_shape();
+        if (!m_onednn_desc) {
+            const auto rows = static_cast<dnnl::memory::dim>(params.get_input_layout(0).get_shape()[0]);
+            const auto channels = static_cast<dnnl::memory::dim>(matrix[0]);
+            const auto width = static_cast<dnnl::memory::dim>(matrix[1]);
+            using memory = dnnl::memory;
+            const memory::desc src({rows, width}, memory::data_type::f16, memory::format_tag::ab);
+            const memory::desc weights({width, channels}, memory::data_type::f16, memory::format_tag::ba);
+            const memory::desc dst({rows, channels}, memory::data_type::f16, memory::format_tag::ab);
+            m_onednn_desc = dnnl::matmul::primitive_desc(engine.get_onednn_engine(), src, weights, dst, {}, true);
+            if (*m_onednn_desc) {
+                m_onednn = dnnl::matmul(*m_onednn_desc);
+            }
+        }
+        if (!*m_onednn_desc) {
+            return PrimitiveImplOCL::execute(deps, instance);
+        }
+        if (!m_transcode) {
+            m_transcode = std::make_shared<GgufFp16TranscodeKernel>(engine, element::ggufq4k);
+        }
+        const auto& buffers = instance.get_intermediates_memories();
+        OPENVINO_ASSERT(buffers.size() == 1, "Missing GGUF oneDNN transcode scratch buffer");
+        const auto scratch = engine.reinterpret_buffer(*buffers.front(), {matrix, element::f16, cldnn::format::bfyx});
+        const auto& fc_inst = static_cast<const cldnn::fully_connected_inst&>(instance);
+        auto src = instance.dep_memory_ptr(0)->get_onednn_memory(m_onednn_desc->src_desc());
+        auto weights = scratch->get_onednn_memory(m_onednn_desc->weights_desc());
+        auto dst = instance.output_memory_ptr()->get_onednn_memory(m_onednn_desc->dst_desc());
+        m_transcode->enqueue_raw(stream, fc_inst.weights_memory(), scratch, deps);
+        m_onednn.execute(stream.get_onednn_stream(), {{DNNL_ARG_SRC, src}, {DNNL_ARG_WEIGHTS, weights}, {DNNL_ARG_DST, dst}});
+        return stream.enqueue_marker({});
+    }
+#endif
 
     [[nodiscard]] std::vector<size_t> get_stages_execution_order(const RuntimeParams& params) const override {
         if (_order.size() == 1) {
@@ -347,6 +408,37 @@ public:
         args.outputs = {instance.output_memory_ptr()};
         return args;
     }
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+private:
+    static bool can_try_onednn(const RuntimeParams& params) {
+        const auto& in = params.get_input_layout(0);
+        const auto& weights = params.get_input_layout(1);
+        const auto& out = params.get_output_layout(0);
+        const auto& program = params.get_program();
+        const auto& engine = program.get_engine();
+        const auto& device = engine.get_device_info();
+        const auto is_contiguous_matrix = [](const cldnn::layout& layout) {
+            return layout.is_static() && layout.get_partial_shape().rank() == 2 && !layout.data_padding &&
+                   layout.format == cldnn::format::bfyx;
+        };
+        if (engine.runtime_type() != cldnn::runtime_types::ocl || device.vendor_id != cldnn::INTEL_VENDOR_ID ||
+            !device.supports_fp16 || !device.supports_immad || !is_contiguous_matrix(in) ||
+            !is_contiguous_matrix(weights) || !is_contiguous_matrix(out) ||
+            !program.get_config().get_use_onednn() || params.is_dynamic() || params.has_fused_primitives() ||
+            in.data_type != element::f16 || out.data_type != element::f16 || weights.data_type != element::ggufq4k ||
+            params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled) {
+            return false;
+        }
+        const auto rows = in.get_shape()[0];
+        const auto matrix = weights.get_shape();
+        return rows > 1 && !can_execute_gguf_prefill(engine, rows, matrix[0], matrix[1], weights.data_type);
+    }
+
+    std::optional<dnnl::matmul::primitive_desc> m_onednn_desc;
+    dnnl::matmul m_onednn;
+    std::shared_ptr<GgufFp16TranscodeKernel> m_transcode;
+#endif
 };
 
 }  // namespace
