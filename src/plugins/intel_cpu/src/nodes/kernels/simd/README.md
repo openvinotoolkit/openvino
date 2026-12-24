@@ -6,6 +6,18 @@ Namespace: `ov::Extensions::Cpu::XARCH::simd`
 resolves to `AVX2`, `AVX512F`, or `ANY` depending on the target ISA of each
 translation unit.)
 
+The framework (`cross_compiled_file` in
+[cross_compiled_func.cmake](../../../../../../../cmake/developer_package/cross_compile/cross_compiled_func.cmake))
+compiles a source once for each architecture in its `ARCH` list that is enabled, and defines the matching
+`HAVE_*` macro (`HAVE_AVX2`, `HAVE_AVX512F`, ...), also for the lower
+architectures. An architecture is built only if its CMake option
+(`ENABLE_AVX2`, `ENABLE_AVX512F`, ...) is on. The headers here choose the ISA
+from these macros, so code outside them that is specific to an instruction set
+must be guarded by the same macros: `mayiuse()` and `with_cpu_x86_*()` describe
+the CPU, not the variant being compiled. Inline functions and templates in
+headers that use SIMD or `HAVE_*` code belong in the `XARCH` namespace, as
+these headers do, so that each variant gets its own copy.
+
 Compile-time abstraction over AVX-512 / AVX2 / scalar.
 `vec<T, i>` wraps the native register. Operators are members, everything
 else is a free function found via ADL.

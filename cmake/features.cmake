@@ -166,7 +166,10 @@ ov_option (ENABLE_MULTI "Enables MULTI Device Plugin" ON)
 ov_option (ENABLE_AUTO "Enables AUTO Device Plugin" ON)
 ov_option (ENABLE_AUTO_BATCH "Enables Auto-Batching Plugin" ON)
 ov_option (ENABLE_HETERO "Enables Hetero Device Plugin" ON)
+ov_option (ENABLE_MP "Enables Model Parallel Plugin" ON)
 ov_option (ENABLE_TEMPLATE "Enable template plugin" ON)
+
+ov_dependent_option (ENABLE_MP_DEBUG_CAPS "enable MP debug capabilities at runtime" ON "ENABLE_DEBUG_CAPS;ENABLE_MP" OFF)
 
 ov_dependent_option (ENABLE_PLUGINS_XML "Generate plugins.xml configuration file or not" OFF "BUILD_SHARED_LIBS" OFF)
 
