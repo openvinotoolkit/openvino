@@ -1387,6 +1387,68 @@ TEST(PrepareGGUFWeights, NativeQ4KDynamicPrefillSwitchesShuffledStages) {
     }
 }
 
+TEST(PrepareGGUFWeights, GpuCompileFusesRawQ4KProjectionsAndPreservesOutputs) {
+    const auto& engine = ::tests::get_test_engine();
+    const auto& device = engine.get_device_info();
+    if (engine.runtime_type() != cldnn::runtime_types::ocl || device.gfx_ver.major != 30 || !device.supports_immad ||
+        !device.supports_fp16 || !device.supports_intel_required_subgroup_size) {
+        GTEST_SKIP() << "Requires the native Xe3 GGUF graph path";
+    }
+    constexpr size_t width = 512;
+    const std::array<size_t, 3> channels{7, 16, 25};
+    auto activation = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{Dimension(1, 8), width});
+    std::vector<KQuantWeights> weights;
+    OutputVector outputs;
+    for (const auto count : channels) {
+        auto values = make_k_quant_weights(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, {count, width});
+        auto projection = std::make_shared<ov::op::v0::MatMul>(activation, values.packed, false, true);
+        projection->set_friendly_name("projection_" + std::to_string(count));
+        outputs.push_back(projection);
+        weights.push_back(std::move(values));
+    }
+    const auto model = std::make_shared<Model>(outputs, ParameterVector{activation});
+    const AnyMap config{enable_profiling(true), ov::hint::inference_precision(element::f16),
+                        ov::hint::dynamic_quantization_group_size(0)};
+    Core core;
+    const auto target = ::tests::get_engine_gpu_device_name();
+    auto compiled = core.compile_model(model, target, config);
+    std::stringstream blob(std::ios::in | std::ios::out | std::ios::binary);
+    compiled.export_model(blob);
+    blob.seekg(0);
+    auto imported = core.import_model(blob, target, config);
+    for (auto executable : {compiled, imported}) {
+        auto request = executable.create_infer_request();
+        for (const size_t rows : {1, 3, 8, 1}) {
+            SCOPED_TRACE(rows);
+            Tensor input(element::f32, {rows, width});
+            auto* values = input.data<float>();
+            for (size_t index = 0; index < input.get_size(); ++index) {
+                values[index] = 0.125f * (static_cast<int>((13 * index + 3 * (index / width)) % 31) - 15);
+            }
+            request.set_input_tensor(input);
+            request.infer();
+            const auto profile = request.get_profiling_info();
+            EXPECT_EQ(std::count_if(profile.begin(), profile.end(), [](const auto& entry) {
+                return entry.status == ProfilingInfo::Status::EXECUTED && entry.exec_type.find("fc_gguf") != std::string::npos;
+            }), 1);
+            for (size_t projection = 0; projection < channels.size(); ++projection) {
+                const auto tensor = request.get_output_tensor(projection);
+                ASSERT_EQ(tensor.get_shape(), (Shape{rows, channels[projection]}));
+                const auto* actual = tensor.data<const float>();
+                for (size_t row = 0; row < rows; ++row) {
+                    for (size_t channel = 0; channel < channels[projection]; ++channel) {
+                        float dot = 0.f;
+                        for (size_t col = 0; col < width; ++col) {
+                            dot += values[row * width + col] * weights[projection].dense[channel * width + col];
+                        }
+                        ASSERT_EQ(actual[row * channels[projection] + channel], dot);
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST(PrepareGGUFWeights, NativeQ5KDynamicPrefillSwitchesShuffledStages) {
     for (const size_t channels : {64, 128, 192}) {
         SCOPED_TRACE(channels);
