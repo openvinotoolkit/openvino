@@ -15,7 +15,6 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/vcl_provider_utils.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/vcl_version_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/config.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/npu/fake_backend_utils.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/flash_attention_tile_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/metadata/metadata_text.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/metadata/metadata_text.hpp
@@ -23,16 +22,21 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npu/metadata/metadata_wrappers.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/offline_compilation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/tools_shape_layout_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/npu/ze_graph_ext_wrappers_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/utils/fake_backend_utils.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/utils/zero_stubs.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/zero_cmd_queue_pool_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_device_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_driver_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/zero_graph_ext_wrappers_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_profiling_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/zero_wrappers_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/accuracy_checked.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/const_offsets_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/device_routed_moe_transform_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/dq_gather_zero_point_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/dq_matmul_cwi_shared_weight_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/dq_matmul_gq2i_zero_point_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/dq_matmul_gqi_act_rank_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/duplicate_shared_kv_concat_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/dynamic_quantize_accuracy_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/failsafe.cpp
@@ -97,6 +101,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/conditional_assignment.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/control_flow.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/conversion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/tiles.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/utils/common.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/utils/common.hpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/span.cpp
@@ -110,7 +115,6 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_dynamic_pipeline.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_infer_request.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_pipeline.cpp
-    ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_profiling.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_variable_state.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/partitioning/online/compiler.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/partitioning/online/compiler.hpp
