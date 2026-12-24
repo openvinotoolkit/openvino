@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -80,7 +81,12 @@ public:
     // Declared outputs of the last converted internal body which are views of its inputs: output index to input id.
     std::map<size_t, size_t> m_body_output_aliases;
 
-    OutputVector convert_node(const NodeContext& context);
+    using NodeVisitor = std::function<void(std::shared_ptr<TorchDecoder>)>;
+
+    /// \brief Converts a node, creates PtFrameworkNode if it is not possible
+    /// \param node_visitor Converts nodes in the scope of context. When provided, it is used to convert the PyTorch
+    /// decomposition of an operation which has no translator.
+    OutputVector convert_node(const NodeContext& context, const NodeVisitor& node_visitor = nullptr);
 
     /// \brief Returns the vLLM PagedAttention state shared across translator calls of this session
     VLLMPagedAttentionState& get_vllm_paged_attention_state() {
@@ -88,6 +94,8 @@ public:
     }
 
 private:
+    OutputVector convert_decomposition(const NodeContext& context, const NodeVisitor& node_visitor);
+
     const frontend::InputModel::Ptr m_input_model;
     const std::unordered_map<std::string, CreatorFunction>& m_translator_map;
     std::shared_ptr<TelemetryExtension> m_telemetry;

@@ -999,6 +999,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"aten.std_mean.correction", op::translate_std_mean_fx},
         {"aten.sum.default", op::translate_sum_fx},
         {"aten.sum.dim_IntList", op::translate_sum_fx},
+        {"aten.sym_numel.default", op::translate_numel},
         {"aten.sym_size.int", op::translate_size},
         {"torch.sym_float", op::translate_sym_float},
         {"aten.tensor_split.indices", op::translate_list_view_fx},

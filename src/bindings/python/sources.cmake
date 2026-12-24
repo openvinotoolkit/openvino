@@ -26,6 +26,7 @@ set(OPENVINO_PYTHON_SOURCE_FILES
     ${CMAKE_CURRENT_LIST_DIR}/src/openvino/frontend/pytorch/gptq.py
     ${CMAKE_CURRENT_LIST_DIR}/src/openvino/frontend/pytorch/inlined_extension.py
     ${CMAKE_CURRENT_LIST_DIR}/src/openvino/frontend/pytorch/module_extension.py
+    ${CMAKE_CURRENT_LIST_DIR}/src/openvino/frontend/pytorch/op_decomposition.py
     ${CMAKE_CURRENT_LIST_DIR}/src/openvino/frontend/pytorch/ov_custom_ops.py
     ${CMAKE_CURRENT_LIST_DIR}/src/openvino/frontend/pytorch/patch_functions.py
     ${CMAKE_CURRENT_LIST_DIR}/src/openvino/frontend/pytorch/patch_model.py
