@@ -370,7 +370,7 @@ int64_t ProgramBuilder::get_result_index(const ov::Output<const ov::Node>& value
     return m_model->get_result_index(value);
 }
 
-void ProgramBuilder::register_weight_sharing_source_buffer(std::shared_ptr<ov::AlignedBuffer> source) {
+void ProgramBuilder::register_weight_sharing_source_buffer(wsh::WeightBuffer source) {
     m_weight_sharing_source_buffers.insert(source);
 }
 

@@ -200,17 +200,6 @@ std::conditional_t<ET == element::nf4 && !std::is_integral_v<U>, float, fundamen
 Strides calc_byte_strides(const Shape& shape, const element::Type& et) {
     return ov::util::can_compute_byte_strides(et, shape) ? ov::util::get_dense_byte_strides(et, shape) : Strides{};
 }
-
-// The weight sharing descriptor is provided by SharedBuffer, so a raw mapping is wrapped like any file backed buffer.
-std::shared_ptr<ov::util::IMutableBuffer> with_weight_sharing_descriptor(
-    std::shared_ptr<ov::util::IMutableBuffer> data) {
-    if (auto mapped = std::dynamic_pointer_cast<ov::MappedMemory>(data)) {
-        return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mapped->data(),
-                                                                                     mapped->size(),
-                                                                                     mapped);
-    }
-    return data;
-}
 }  // namespace
 
 namespace v0 {
@@ -318,7 +307,7 @@ Constant::Constant(const element::Type& type, const Shape& shape, std::shared_pt
     : m_element_type(type),
       m_shape(shape),
       m_byte_strides(calc_byte_strides(m_shape, m_element_type)),
-      m_data(with_weight_sharing_descriptor(std::move(data))),
+      m_data(std::move(data)),
       m_shape_size{ov::shape_size(m_shape)} {
     const auto constant_size = ov::util::get_memory_size_safe(m_element_type, m_shape);
     OPENVINO_ASSERT(constant_size, "Cannot calculate byte size for type: ", m_element_type, " and shape: ", m_shape);
