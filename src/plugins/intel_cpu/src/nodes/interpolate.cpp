@@ -413,7 +413,7 @@ private:
                 sub(reg_loop, 1);
                 jnz(copy_loop_label, T_NEAR);
             }
-            const int tail_num = static_cast<int>(elt_num % vector_step);
+            const auto tail_num = static_cast<int>(elt_num % vector_step);
             if (tail_num) {
                 load(reg_src, vmm_val, tail_num);
                 store(vmm_val, reg_dst, tail_num);
