@@ -4,24 +4,25 @@
   "signature_hash": "3e1b5f493929bf46",
   "title": "NPU Models Tests fail downloading TF Hub Kaggle model - connection refused (WinError 10061)",
   "category": "Network",
-  "count": 4,
+  "count": 5,
   "first_seen": "2026-12-09T19:51:17Z",
-  "last_seen": "2026-12-17T17:03:51Z",
+  "last_seen": "2026-12-24T16:12:32Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51603815430",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50087432741",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50018877757",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48986605003",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48367762123"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41495",
     "https://github.com/openvinotoolkit/openvino/pull/40413",
     "https://github.com/openvinotoolkit/openvino/pull/41101",
     "https://github.com/openvinotoolkit/openvino/pull/40981",
     "https://github.com/openvinotoolkit/openvino/pull/40882"
   ],
   "recent_timestamps": [
-    "2026-12-17T17:03:51Z",
-    "2026-12-17T12:21:12Z"
+    "2026-12-24T16:12:32Z"
   ],
   "rerun_search_string": "No connection could be made"
 }

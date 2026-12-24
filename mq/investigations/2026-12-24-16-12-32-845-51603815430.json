@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-24-16-12-32-845-51603815430",
+  "timestamp": "2026-12-24T16:12:32Z",
+  "run_id": "51603815430",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51603815430",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41495",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41495",
+  "author": "michal-miotk",
+  "category": "Network",
+  "title": "NPU Models Tests fail downloading TF Hub Kaggle model - connection refused (WinError 10061)",
+  "signature": "urlopen error winerror 10061 no connection could be made because the target machine actively refused it|Network",
+  "signature_hash": "3e1b5f493929bf46",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 4000",
+      "conclusion": "failure",
+      "symptom": "Step 'TensorFlow Models Tests - NPU compile-only (convert_model)' fails: esrgan-tf2 model download from www.kaggle.com refused at TCP connect (WinError 10061); 1 failed, 7 passed, 7 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate 'Check status of all jobs' gate exits 1 because NPU Models Tests / 4000 failed"
+    }
+  ],
+  "key_errors": [
+    "E           URLError: <urlopen error [WinError 10061] No connection could be made because the target machine actively refused it>",
+    "install\\tests\\model_hub_tests\\models_hub_common\\multiprocessing_utils.py:73: ProcessError",
+    "FAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-esrgan-tf2-https:\\www.kaggle.com\\models\\kaggle\\esrgan-tf2\\...] - multiprocessing.context.ProcessError",
+    "tensorflow_hub\\compressed_module_resolver.py line 77, in download -> urllib.request.urlopen -> http.client.HTTPSConnection -> raise URLError(err)",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 126.42s (0:02:06) ="
+  ],
+  "root_cause": "test_convert_model_precommit[NPU-esrgan-tf2-...] downloads its model from https://www.kaggle.com through tensorflow_hub's urllib-based resolver inside the test body (models_hub_common/test_convert_model.py:141 -> multiprocessing_run). The TCP connection to kaggle.com was actively refused (WinError 10061) on the self-hosted aks-win-4-cores-8gb-test runner, so the model could not be fetched and the child process raised ProcessError. The refusal happens at TCP connect, so it is most likely runner network egress or an external outage, not NPU plugin code. The PR touches only documentation (configurations-intel-gpu.rst and gpu_plugin_with_level_zero.md). The other 7 tests in the same step passed.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Re-run the failed jobs (automated via remediate_transient_failure for this run).",
+    "Add retry with backoff around TF Hub/Kaggle model downloads in tests/model_hub_tests (or pre-cache models in HF_HUB_CACHE) so one refused connection does not fail the job.",
+    "If recurrence continues (pattern count now 5), check runner egress to www.kaggle.com for the aks-win-4-cores-8gb-test pool."
+  ],
+  "prevention_strategies": "Pre-populate the Hugging Face / TF Hub model cache for NPU model tests, add bounded retries for external model downloads, and keep the rerunner string 'No connection could be made' approved so transient refusals are re-run automatically.",
+  "historical_context": "Pattern 3e1b5f493929bf46 (same signature) was previously seen 4 times, most recently in runs 50087432741 and 50018877757 (PRs 40413, 41101), and before that in runs 48986605003 and 48367762123 (PRs 40981, 40882). Related network signatures: 688d70acdbdfc8ce (getaddrinfo DNS failure in TF Hub/Kaggle downloads, count 5) and dfd265b1c0ea3af5 (EasyOCR DNS failure). The rerun string 'No connection could be made' is already approved in .github/scripts/workflow_rerun/errors_to_look_for.json (line 138), so no new proposal is needed."
+}
