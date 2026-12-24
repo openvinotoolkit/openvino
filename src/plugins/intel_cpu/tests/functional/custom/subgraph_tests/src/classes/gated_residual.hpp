@@ -30,6 +30,8 @@ struct GatedResidualWeightCompression {
     ov::element::Type scale_precision = ov::element::f16;
     // One zero point for the whole tensor (needs has_zero_points); the pass keeps it as it is.
     bool scalar_zero_point = false;
+    // Every weight equals its zero point, with large scales: the decompressed weights must be exactly zero.
+    bool zero_coded = false;
 };
 
 // Shape, precision and compression are bundled because they are not freely combinable: a group size must divide C*D and

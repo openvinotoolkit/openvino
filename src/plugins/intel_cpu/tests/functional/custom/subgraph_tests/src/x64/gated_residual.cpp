@@ -150,6 +150,7 @@ const Compression i4_grouped_nozp_gs128{true, ov::element::i4, false, 128, ov::e
 const Compression u4_grouped_zp_gs64{true, ov::element::u4, true, 64, ov::element::bf16};
 const Compression i8_per_channel_nozp{true, ov::element::i8, false, 0, ov::element::bf16};
 const Compression u4_grouped_scalar_zp_gs128{true, ov::element::u4, true, 128, ov::element::f16, true};
+const Compression u8_zero_coded_gs128{true, ov::element::u8, true, 128, ov::element::f32, false, true};
 
 // Compressed shapes with produce_write_gate=true, which also covers the inject projection.
 const std::vector<GatedResidualShapeParams> compressed_shapes_with_inject{
@@ -197,6 +198,7 @@ const std::vector<GatedResidualShapeParams> compressed_shapes_dq_off{
     {4, 64, 256, ov::element::bf16, kNoCompression},
     {4, 2048, 256, ov::element::f32, u4_grouped_zp_gs128},
     {4, 2048, 256, ov::element::f32, u4_per_channel_zp},
+    {4, 2048, 256, ov::element::f32, u8_zero_coded_gs128},
 };
 const std::vector<ov::AnyMap> group128_configs{{}, {{ov::hint::dynamic_quantization_group_size.name(), uint64_t{0}}}};
 

@@ -64,7 +64,7 @@ struct gemv_jit_kernel : public JitKernel<jit_gemv_compile_params, jit_gemv_call
     explicit gemv_jit_kernel(const jit_gemv_compile_params& jcp);
     ~gemv_jit_kernel() override;
 
-    // Whether the parameters allow the kernel.
+    // Whether the host and the parameters allow the kernel.
     static bool supports(const jit_gemv_compile_params& jcp);
 
 private:

@@ -20,6 +20,7 @@
 #include "jit_kernel_base.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "utils/general_utils.h"
 
 using namespace dnnl::impl::cpu::x64;
@@ -56,14 +57,28 @@ bool jit_gemv_compile_params::operator==(const jit_gemv_compile_params& rhs) con
            zero_points_per_tensor == rhs.zero_points_per_tensor && scale_prc == rhs.scale_prc;
 }
 
-gemv_jit_kernel::gemv_jit_kernel(const jit_gemv_compile_params& jcp)
-    : JitKernel(jit_name(),
-                jcp,
-                jcp.x_prc == ov::element::bf16 || jcp.dst_prc == ov::element::bf16 ? avx512_core_bf16 : avx512_core) {}
+namespace {
+
+cpu_isa_t required_isa(const jit_gemv_compile_params& jcp) {
+    return jcp.x_prc == ov::element::bf16 || jcp.dst_prc == ov::element::bf16 ? avx512_core_bf16 : avx512_core;
+}
+
+// The OV and oneDNN ISA caps are independent: both must allow the ISA.
+bool host_allows(cpu_isa_t isa) {
+    const bool ov_allows = isa == avx512_core_bf16 ? ov::with_cpu_x86_bfloat16() : ov::with_cpu_x86_avx512_core();
+    return ov_allows && mayiuse(isa);
+}
+
+}  // namespace
+
+gemv_jit_kernel::gemv_jit_kernel(const jit_gemv_compile_params& jcp) : JitKernel(jit_name(), jcp, required_isa(jcp)) {}
 
 gemv_jit_kernel::~gemv_jit_kernel() = default;
 
 bool gemv_jit_kernel::supports(const jit_gemv_compile_params& jcp) {
+    if (!host_allows(required_isa(jcp))) {
+        return false;
+    }
     const bool integer =
         jcp.weights_prc.is_integral_number() && ov::intel_cpu::any_of(jcp.weights_prc.bitwidth(), 4U, 8U);
     const bool floating = ov::intel_cpu::any_of(jcp.weights_prc, ov::element::f32, ov::element::f16, ov::element::bf16);
@@ -88,7 +103,6 @@ bool gemv_jit_kernel::supports(const jit_gemv_compile_params& jcp) {
 void gemv_jit_kernel::generate() {
     const auto& jcp = m_jcp;
     OPENVINO_ASSERT(supports(jcp), "gemv_jit_kernel: unsupported parameters");
-    OPENVINO_ASSERT(isValidIsa(m_isa), "gemv_jit_kernel: the host lacks the instruction set of the kernel");
 
     const size_t rows = jcp.rows;
     const bool scaled = jcp.weights_prc.is_integral_number();  // supports() leaves u4, i4, u8 and i8
@@ -194,7 +208,7 @@ void gemv_jit_kernel::generate() {
         }
     };
 
-    // Per group: 4-bit builds the table (v - zero point) * scale, 8-bit keeps scale and zero point * scale.
+    // Per group: 4-bit builds the table (v - zero point) * scale, 8-bit keeps the scale and the integer zero point.
     const auto emit_prepare_group = [&](size_t ch, const block_vregs& m) {
         for (size_t j = 0; j < ch; j++) {
             const Zmm state0(m.state0 + static_cast<int>(j));
@@ -220,8 +234,6 @@ void gemv_jit_kernel::generate() {
                 if (jcp.has_zero_points) {
                     emit_zero_point(j);
                     vpbroadcastd(state1, reg_tmp2.cvt32());
-                    vcvtdq2ps(state1, state1);
-                    vmulps(state1, state1, state0);
                 }
             }
         }
@@ -278,12 +290,11 @@ void gemv_jit_kernel::generate() {
                 } else {
                     vpmovzxbd(dst, bytes_addr(extra_bytes));
                 }
-                vcvtdq2ps(dst, dst);
                 if (jcp.has_zero_points) {
-                    vfmsub213ps(dst, state0, state1);
-                } else {
-                    vmulps(dst, dst, state0);
+                    vpsubd(dst, dst, state1);
                 }
+                vcvtdq2ps(dst, dst);
+                vmulps(dst, dst, state0);
             };
             widen(w, 0);
             if (bf16_x) {

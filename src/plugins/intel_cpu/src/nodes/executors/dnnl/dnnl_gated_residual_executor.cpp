@@ -91,37 +91,30 @@ std::optional<kernel::jit_gemv_compile_params> describeGemv(const MemoryArgs& ar
         !plain(zero_points)) {
         return std::nullopt;
     }
-    if (x_prc == ov::element::bf16 ? !ov::with_cpu_x86_bfloat16() : !ov::with_cpu_x86_avx512_core()) {
-        return std::nullopt;
-    }
+    // Anything the kernel cannot run (float weights with scales, integer weights without) fails supports().
     kernel::jit_gemv_compile_params jcp;
-    // Float weights leave group_size, scale_prc and the flags at their defaults, so one kernel serves them all.
     jcp.k = k;
     jcp.weights_prc = weights->getPrecision();
     jcp.x_prc = x_prc;
-    if (any_of(jcp.weights_prc, ov::element::f32, ov::element::f16, ov::element::bf16)) {
-        if (scales || zero_points) {
+    if (scales) {
+        const auto& dims = scales->getShape().getStaticDims();
+        jcp.scales_per_tensor = shape_size(dims) == 1;
+        size_t groups = 1;
+        if (!jcp.scales_per_tensor) {
+            groups = dims.size() == 2 && dims[0] == n ? dims[1] : 0;
+        }
+        if (groups == 0 || k % groups != 0) {
             return std::nullopt;
         }
-        return kernel::gemv_jit_kernel::supports(jcp) ? std::optional{jcp} : std::nullopt;
+        jcp.group_size = k / groups;
+        jcp.scale_prc = scales->getPrecision();
     }
-    if (!scales) {
-        return std::nullopt;
-    }
-    const auto& scale_dims = scales->getShape().getStaticDims();
-    jcp.scales_per_tensor = shape_size(scale_dims) == 1;
-    if (!jcp.scales_per_tensor &&
-        (scale_dims.size() != 2 || scale_dims[0] != n || scale_dims[1] == 0 || k % scale_dims[1] != 0)) {
-        return std::nullopt;
-    }
-    jcp.group_size = jcp.scales_per_tensor ? k : k / scale_dims[1];
-    jcp.scale_prc = scales->getPrecision();
     if (zero_points) {
-        const auto& zero_point_dims = zero_points->getShape().getStaticDims();
+        const auto& dims = zero_points->getShape().getStaticDims();
         jcp.has_zero_points = true;
-        jcp.zero_points_per_tensor = shape_size(zero_point_dims) == 1;
+        jcp.zero_points_per_tensor = shape_size(dims) == 1;
         if (zero_points->getPrecision() != jcp.weights_prc ||
-            (!jcp.zero_points_per_tensor && (jcp.scales_per_tensor || zero_point_dims != scale_dims))) {
+            (!jcp.zero_points_per_tensor && (!scales || dims != scales->getShape().getStaticDims()))) {
             return std::nullopt;
         }
     }

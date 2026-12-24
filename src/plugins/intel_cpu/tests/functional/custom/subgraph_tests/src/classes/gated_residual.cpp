@@ -129,30 +129,39 @@ ov::Output<ov::Node> make_compressed_weight(size_t n,
     // Scales of 4-bit weights give the projections about unit variance; 8-bit ones are 16 times smaller (16 times more
     // levels). Outputs and gates then sit away from zero, so a wrong nibble order or a lost group scale shows.
     const float unit = 16.0F / static_cast<float>(range.qmax - range.qmin + 1);
-    std::uniform_real_distribution<float> scale_dist(0.01F * unit, 0.05F * unit);
+    std::uniform_real_distribution<float> scale_dist(spec.zero_coded ? 100.0F : 0.01F * unit,
+                                                     spec.zero_coded ? 200.0F : 0.05F * unit);
 
     ov::Tensor weight(spec.weights_precision, ov::Shape{n, groups, group_width});
     std::vector<int32_t> q_values(n * k);
     for (auto& q : q_values) {
         q = q_dist(rng);
     }
-    write_quantized(weight, q_values);
 
     ov::Tensor scale(spec.scale_precision, ov::Shape{n, groups, 1});
     for (size_t i = 0; i < n * groups; i++) {
         write_float(scale, i, scale_dist(rng));
     }
 
-    auto weights_const = std::make_shared<v0::Constant>(weight);
-    ov::Output<ov::Node> decompressed = std::make_shared<v0::Convert>(weights_const, data_type);
+    const ov::Shape zp_shape = spec.scalar_zero_point ? ov::Shape{1} : ov::Shape{n, groups, 1};
+    ov::Tensor zp(spec.weights_precision, zp_shape);
     if (spec.has_zero_points) {
-        const ov::Shape zp_shape = spec.scalar_zero_point ? ov::Shape{1} : ov::Shape{n, groups, 1};
-        ov::Tensor zp(spec.weights_precision, zp_shape);
         std::vector<int32_t> zp_values(ov::shape_size(zp_shape));
         for (auto& z : zp_values) {
             z = q_dist(rng);
         }
         write_quantized(zp, zp_values);
+        if (spec.zero_coded) {
+            for (size_t i = 0; i < n * k; i++) {
+                q_values[i] = zp_values[spec.scalar_zero_point ? 0 : (i / k) * groups + (i % k) / group_width];
+            }
+        }
+    }
+    write_quantized(weight, q_values);
+
+    auto weights_const = std::make_shared<v0::Constant>(weight);
+    ov::Output<ov::Node> decompressed = std::make_shared<v0::Convert>(weights_const, data_type);
+    if (spec.has_zero_points) {
         auto zp_const = std::make_shared<v0::Constant>(zp);
         auto zp_f = std::make_shared<v0::Convert>(zp_const, data_type);
         decompressed = std::make_shared<v1::Subtract>(decompressed, zp_f);
