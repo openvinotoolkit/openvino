@@ -16,6 +16,7 @@
 
 #include "program_wrapper.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -1134,6 +1135,14 @@ TEST(arg_max_min_test, check_second_output_data_type) {
 // Conditions: f16/f32 input, N >= 2, SLM fits
 // =============================================================================
 
+namespace {
+bool topk_radix_device_supported(const cldnn::device_info& info, bool needs_subgroup_reduce);
+}  // namespace
+// Skips a GPU test that forces or expects arg_max_min_topk_radix on a device that rejects it.
+#define SKIP_IF_NO_TOPK_RADIX(engine, top_k)                                     \
+    if (!topk_radix_device_supported((engine).get_device_info(), (top_k) > 256)) \
+    GTEST_SKIP() << "Device lacks the sub-group features required by arg_max_min_topk_radix"
+
 inline ExecutionConfig get_radix_topk_config(const cldnn::engine& engine, format::type fmt = format::bfyx) {
     auto config = get_test_default_config(engine);
     ov::intel_gpu::ImplementationDesc radix_impl = {fmt, "arg_max_min_topk_radix", impl_types::ocl};
@@ -1154,6 +1163,7 @@ TEST(arg_max_gpu_topk_radix, dynamic_f32_dflash_shape_transitions_use_radix) {
     constexpr int32_t vocab_size = 248320;
     constexpr int32_t top_k = 16;
     auto& engine = get_test_engine();
+    SKIP_IF_NO_TOPK_RADIX(engine, top_k);
 
     auto input_layout_dynamic = layout{
         ov::PartialShape{ov::Dimension::dynamic(), ov::Dimension::dynamic(), vocab_size, 1},
@@ -1254,6 +1264,7 @@ TYPED_TEST_SUITE(arg_max_gpu_topk_radix, topk_radix_data_types, topk_radix_type_
 TEST(arg_max_gpu_topk_radix, k_equals_axis_values) {
     auto& engine = get_test_engine();
     const int top_k = 257;
+    SKIP_IF_NO_TOPK_RADIX(engine, top_k);
     auto input = engine.allocate_memory({data_types::f16, format::bfyx, {1, top_k, 1, 1}});
     std::vector<ov::float16> input_values(top_k);
     for (int i = 0; i < top_k; i++) {
@@ -1334,6 +1345,7 @@ void run_topk_radix_value_case(const TopKRadixValueTestParam& p) {
 
 TEST_P(TopKRadixValueTest, values_match) {
     const auto& p = std::get<0>(GetParam());
+    SKIP_IF_NO_TOPK_RADIX(get_test_engine(), p.top_k);
     if (std::get<1>(GetParam()) == data_types::f16)
         run_topk_radix_value_case<ov::float16>(p);
     else
@@ -1384,6 +1396,7 @@ TYPED_TEST(arg_max_gpu_topk_radix, max_large_n_axis_batch) {
     static const int32_t batch_num = 1000;
     auto& engine = get_test_engine();
     const int top_k = 10;
+    SKIP_IF_NO_TOPK_RADIX(engine, top_k);
     auto input = engine.allocate_memory({dt, format::bfyx, {batch_num, 1, 1, 1}});
 
     std::vector<float> input_vec(batch_num);
@@ -1427,6 +1440,7 @@ TYPED_TEST(arg_max_gpu_topk_radix, max_second_output_indices) {
     static const int32_t feature_num = 32;
     auto& engine = get_test_engine();
     const int top_k = 8;
+    SKIP_IF_NO_TOPK_RADIX(engine, top_k);
     auto input = engine.allocate_memory({dt, format::bfyx, {1, feature_num, 1, 1}});
     auto top_k_input = engine.allocate_memory({dt, format::bfyx, {1, 1, 1, 1}});
     auto second_output = engine.allocate_memory({data_types::f32, format::bfyx, {1, top_k, 1, 1}});
@@ -1468,6 +1482,7 @@ TYPED_TEST(arg_max_gpu_topk_radix, max_duplicate_values_tiebreak) {
     const data_types dt = ov::element::from<T>();
     auto& engine = get_test_engine();
     const int top_k = 5;
+    SKIP_IF_NO_TOPK_RADIX(engine, top_k);
     auto input = engine.allocate_memory({dt, format::bfyx, {1, 10, 1, 1}});
     auto top_k_input = engine.allocate_memory({dt, format::bfyx, {1, 1, 1, 1}});
     auto second_output = engine.allocate_memory({data_types::f32, format::bfyx, {1, top_k, 1, 1}});
@@ -1507,6 +1522,7 @@ TYPED_TEST(arg_max_gpu_topk_radix, max_yolov26n_like) {
     static const int32_t feature_num = 8400;
     auto& engine = get_test_engine();
     const int top_k = 300;
+    SKIP_IF_NO_TOPK_RADIX(engine, top_k);
     auto input = engine.allocate_memory({dt, format::bfyx, {1, feature_num, 1, 1}});
 
     std::vector<float> input_vec(feature_num);
@@ -1545,6 +1561,7 @@ TYPED_TEST(arg_max_gpu_topk_radix, max_duplicates_n70_k5_indices_tiebreak) {
     static const int32_t batch_num = 4, feature_num = 70;
     auto& engine = get_test_engine();
     const int top_k = 5;
+    SKIP_IF_NO_TOPK_RADIX(engine, top_k);
     auto input = engine.allocate_memory({dt, format::bfyx, {batch_num, feature_num, 1, 1}});
     auto top_k_input = engine.allocate_memory({dt, format::bfyx, {1, 1, 1, 1}});
     auto second_output = engine.allocate_memory({data_types::f32, format::bfyx, {batch_num, top_k, 1, 1}});
@@ -1600,6 +1617,7 @@ TYPED_TEST(arg_max_gpu_topk_radix, max_n100k_k256_axis_feature) {
     static const int32_t feature_num = 100000;
     auto& engine = get_test_engine();
     const int top_k = 256;
+    SKIP_IF_NO_TOPK_RADIX(engine, top_k);
     const int stride = feature_num / top_k;
     auto input = engine.allocate_memory({dt, format::bfyx, {1, feature_num, 1, 1}});
     auto top_k_input = engine.allocate_memory({dt, format::bfyx, {1, 1, 1, 1}});
@@ -1706,6 +1724,7 @@ TYPED_TEST(arg_max_gpu_topk_radix, byxf_matches_bfyx_reference) {
 
     const int batch_num = 1, feature_num = 384, y_size = 2, x_size = 3;
     const int top_k = 6;
+    SKIP_IF_NO_TOPK_RADIX(engine, top_k);
 
     const std::vector<float> input_vec = make_radix_topk_input(batch_num, feature_num, y_size, x_size, top_k);
 
@@ -1792,6 +1811,25 @@ std::vector<float> topk_radix_rounded(const std::vector<float>& values) {
     return rounded;
 }
 
+// Mirrors the radix kernel's selection requirements (Validate and get_required_device_features_key) on
+// the real device. The device features come from EngineInfo with sub-group emulation enabled, as the
+// plugin sets it up, so sub-group reduce is derived the same way as during kernel selection.
+bool topk_radix_device_supported(const cldnn::device_info& info, bool needs_subgroup_reduce) {
+    kernel_selector::EngineInfo engine_info;
+    engine_info.supports_intel_subgroups = info.supports_intel_subgroups;
+    engine_info.supports_khr_subgroups = info.supports_khr_subgroups;
+    engine_info.enable_sub_groups_emulation = true;
+    kernel_selector::DeviceFeaturesKey required;
+    required.requires_subgroups();
+    required.requires_reqd_subgroup_size();
+    if (needs_subgroup_reduce) {
+        required.requires_subgroup_reduce();
+    }
+    const auto& simd = info.supported_simd_sizes;
+    return engine_info.get_supported_device_features_key().supports(required) && info.supports_intel_required_subgroup_size &&
+           std::find(simd.begin(), simd.end(), 16) != simd.end() && info.max_work_group_size >= 256;
+}
+
 // Runs TopK on `shapes` one after another, with networks built for `network_shape`, and checks that
 // `kernel` ran, that the indices match the reference and that every value is the input element at
 // its index. The kernel is forced unless `force_kernel` is false, which checks the default choice.
@@ -1806,6 +1844,10 @@ void run_topk_radix_case(const ov::PartialShape& network_shape,
                          const std::string& kernel = "arg_max_min_topk_radix",
                          bool force_kernel = true) {
     auto& engine = get_test_engine();
+    // K > 256 may turn on the sub-group aggregation, which needs sub-group reduce.
+    if (kernel == "arg_max_min_topk_radix" && !topk_radix_device_supported(engine.get_device_info(), top_k > 256)) {
+        GTEST_SKIP() << "Device lacks the sub-group features required by " << kernel;
+    }
     const data_types dt = ov::element::from<T>();
 
     auto config = get_test_default_config(engine);
@@ -2011,6 +2053,124 @@ TYPED_TEST(arg_max_gpu_topk_radix, single_stage_ordered_ties) {
         [](size_t rows, size_t row_size) {
             return topk_radix_tied_values(rows, row_size, 8, 5);
         });
+}
+
+// Detection-score-like rows: most values are a few tiny levels that share one or two histogram
+// buckets, so whole sub-groups count the same bucket, and the rest are coarse levels with many ties.
+namespace {
+std::vector<float> topk_radix_score_like_values(size_t rows, size_t row_size, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> dist(0, 4095);
+    std::vector<float> values(rows * row_size);
+    for (auto& value : values) {
+        const int r = dist(rng);
+        value = r < 3700 ? 1e-4f * (1.f + static_cast<float>(r % 8) / 8.f) : static_cast<float>(r % 512) / 512.f;
+    }
+    return values;
+}
+}  // namespace
+
+TYPED_TEST(arg_max_gpu_topk_radix, large_k_nan_and_signed_zero_order) {
+    using T = TypeParam;
+    constexpr int32_t top_k = 300;
+    for (const auto mode : {ov::op::TopKMode::MAX, ov::op::TopKMode::MIN}) {
+        SCOPED_TRACE(mode == ov::op::TopKMode::MAX ? "MAX" : "MIN");
+        const auto generate = [mode](size_t rows, size_t row_size) {
+            auto values = topk_radix_special_values(rows, row_size, mode);
+            for (size_t row = 0; row < rows; ++row) {
+                for (size_t i = 16; i < row_size / 2; ++i) {
+                    values[row * row_size + i] = std::copysign(0.f, i % 2 ? 1.f : -1.f);
+                }
+            }
+            return values;
+        };
+        // K=N selects NaNs in MIN mode; longer rows put zero ties at the selection threshold.
+        for (const int32_t row_size : {top_k, 8400}) {
+            SCOPED_TRACE("row_size=" + std::to_string(row_size));
+            ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<T>(
+                ov::PartialShape{2, row_size, 1, 1}, {{2, row_size, 1, 1}}, 1, mode, top_k, generate));
+        }
+    }
+}
+
+// Large K, single stage: K reaches into the tiny levels, so the K-th value has far more ties than
+// free slots, and the 1024-entry sort runs over all of them.
+TYPED_TEST(arg_max_gpu_topk_radix, large_k_score_like_single_stage) {
+    using T = TypeParam;
+    constexpr int32_t sort_size = 8400;
+    run_topk_radix_case<T>(ov::PartialShape{2, sort_size, 1, 1}, {{2, sort_size, 1, 1}}, 1, ov::op::TopKMode::MAX, 1000, [](size_t rows, size_t row_size) {
+        return topk_radix_score_like_values(rows, row_size, 17);
+    });
+}
+
+// Large K, chunked: every chunk and the merge stage select 1000 values with ties at the K-th value.
+TYPED_TEST(arg_max_gpu_topk_radix, large_k_score_like_chunked) {
+    using T = TypeParam;
+    constexpr int32_t sort_size = 80000;
+    run_topk_radix_case<T>(ov::PartialShape{1, sort_size, 1, 1}, {{1, sort_size, 1, 1}}, 1, ov::op::TopKMode::MAX, 1000, [](size_t rows, size_t row_size) {
+        return topk_radix_score_like_values(rows, row_size, 23);
+    });
+}
+
+// Large non-power-of-two K in MIN mode, where the tiny levels are the winners.
+TYPED_TEST(arg_max_gpu_topk_radix, large_k_score_like_min) {
+    using T = TypeParam;
+    constexpr int32_t sort_size = 8400;
+    run_topk_radix_case<T>(ov::PartialShape{3, sort_size, 1, 1}, {{3, sort_size, 1, 1}}, 1, ov::op::TopKMode::MIN, 300, [](size_t rows, size_t row_size) {
+        return topk_radix_score_like_values(rows, row_size, 29);
+    });
+}
+
+// Small K on long rows, K <= 256: base per-work-item atomics.
+TYPED_TEST(arg_max_gpu_topk_radix, small_k_score_like_no_sub_group_aggregation) {
+    using T = TypeParam;
+    constexpr int32_t sort_size = 40000;
+    run_topk_radix_case<T>(ov::PartialShape{2, sort_size, 1, 1}, {{2, sort_size, 1, 1}}, 1, ov::op::TopKMode::MAX, 8, [](size_t rows, size_t row_size) {
+        return topk_radix_score_like_values(rows, row_size, 31);
+    });
+}
+
+// Many short rows with small and moderate K (K <= 256): the histogram uses the per-work-item loop.
+TYPED_TEST(arg_max_gpu_topk_radix, many_rows_small_k) {
+    using T = TypeParam;
+    constexpr int32_t row_count = 64;
+    constexpr int32_t sort_size = 4096;
+    for (const int32_t top_k : {4, 100}) {
+        SCOPED_TRACE("k=" + std::to_string(top_k));
+        ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<T>(ov::PartialShape{row_count, sort_size, 1, 1},
+                                                       {{row_count, sort_size, 1, 1}},
+                                                       1,
+                                                       ov::op::TopKMode::MAX,
+                                                       top_k,
+                                                       [](size_t rows, size_t row_size) {
+                                                           return topk_radix_random_values(rows, row_size, 37);
+                                                       }));
+        ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<T>(ov::PartialShape{row_count, sort_size, 1, 1},
+                                                       {{row_count, sort_size, 1, 1}},
+                                                       1,
+                                                       ov::op::TopKMode::MAX,
+                                                       top_k,
+                                                       [](size_t rows, size_t row_size) {
+                                                           return topk_radix_score_like_values(rows, row_size, 41);
+                                                       }));
+    }
+}
+
+// Long row just above the gate for K=257 (270000 > 1024 * 257): aggregation is off and PADDED_K=512
+// takes the pair loop of the bitonic sort. K=300 on the same row is aggregated and checks the
+// index-ordered and unordered outputs.
+TYPED_TEST(arg_max_gpu_topk_radix, long_row_k_above_256) {
+    using T = TypeParam;
+    constexpr int32_t sort_size = 270000;
+    const auto generate = [](size_t rows, size_t row_size) {
+        return topk_radix_random_values(rows, row_size, 43);
+    };
+    ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<T>(ov::PartialShape{1, sort_size, 1, 1}, {{1, sort_size, 1, 1}}, 1, ov::op::TopKMode::MAX, 257, generate));
+    for (const auto sort : {ov::op::TopKSortType::SORT_INDICES, ov::op::TopKSortType::NONE}) {
+        SCOPED_TRACE(sort == ov::op::TopKSortType::NONE ? "NONE" : "SORT_INDICES");
+        ASSERT_NO_FATAL_FAILURE(
+            run_topk_radix_case<T>(ov::PartialShape{1, sort_size, 1, 1}, {{1, sort_size, 1, 1}}, 1, ov::op::TopKMode::MAX, 300, generate, sort));
+    }
 }
 
 // NaN ranks above +inf and -0.0 ties with +0.0, in single-stage, chunked and dynamic-rows mode.
@@ -2244,6 +2404,8 @@ TEST(arg_max_gpu_topk_radix, chunk_config_follows_device_rows_and_k) {
         params.engineInfo.maxWorkGroupSize = 256;
         params.engineInfo.maxLocalMemSize = 65536;
         params.engineInfo.maxThreadsPerDevice = c.threads;
+        params.engineInfo.supportedSimdSizes = {8, 16, 32};
+        params.engineInfo.supports_intel_required_subgroup_size = true;
 
         kernel_selector::ArgMaxMinKernelTopKRadix kernel;
         auto kernels_data = kernel.GetKernelsData(params);
@@ -2255,6 +2417,191 @@ TEST(arg_max_gpu_topk_radix, chunk_config_follows_device_rows_and_k) {
             ASSERT_EQ(kd.internalBuffers[1].byte_count, sizeof(uint32_t) * c.chunks * c.top_k * c.rows);
         }
     }
+}
+
+// Sub-group histogram aggregation is compiled in only for K > 256 and sort_size <= 1024 * K, for any row count.
+TEST(arg_max_gpu_topk_radix, sub_group_aggregation_gate) {
+    struct gate_case {
+        size_t rows;
+        size_t sort_size;
+        size_t top_k;
+        bool aggregate;
+    };
+    const std::vector<gate_case> cases = {
+        {1, 8400, 300, true},
+        {8, 80000, 1000, true},
+        {64, 4096, 1000, true},
+        {1, 8400, 256, false},
+        {64, 4096, 100, false},
+        {64, 4096, 4, false},
+        {1, 32000, 4, false},
+        {1, 300000, 257, false},
+        {1, 263168, 257, true},
+        {1, 263169, 257, false},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(std::to_string(c.rows) + "x" + std::to_string(c.sort_size) + " k=" + std::to_string(c.top_k));
+        kernel_selector::arg_max_min_params params;
+        params.inputs[0] =
+            kernel_selector::DataTensor(std::vector<size_t>{c.sort_size, c.rows, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+        params.outputs[0] =
+            kernel_selector::DataTensor(std::vector<size_t>{c.top_k, c.rows, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+        params.argMaxMinAxis = kernel_selector::ArgMaxMinAxis::X;
+        params.argMaxMinOut = kernel_selector::ArgMaxMinOut::MAX;
+        params.argMaxMinSortType = kernel_selector::ArgMaxMinSortType::VALUE;
+        params.topK = static_cast<uint32_t>(c.top_k);
+        params.outputs_num = 1;
+        params.engineInfo.maxWorkGroupSize = 256;
+        params.engineInfo.maxLocalMemSize = 65536;
+        params.engineInfo.maxThreadsPerDevice = 960;
+        params.engineInfo.supportedSimdSizes = {8, 16, 32};
+        params.engineInfo.supports_intel_required_subgroup_size = true;
+
+        kernel_selector::ArgMaxMinKernelTopKRadix kernel;
+        const auto kernels_data = kernel.GetKernelsData(params);
+        ASSERT_EQ(kernels_data.size(), size_t(1));
+        for (const auto& k : kernels_data[0].kernels) {
+            const auto& jit = k.code.kernelString->jit;
+            ASSERT_NE(jit.find(std::string("#define HIST_SG_AGGREGATE ") + (c.aggregate ? "1" : "0")), std::string::npos);
+        }
+    }
+}
+
+// Sub-group reductions are required only when the gate turns aggregation on. The selector checks
+// the required features against the device (kernel_selector_base::GetAllImplementations), so a
+// device without sub-group reduce loses only the aggregated shapes.
+TEST(arg_max_gpu_topk_radix, subgroup_reduce_required_only_with_aggregation) {
+    struct reduce_case {
+        size_t sort_size;
+        size_t top_k;
+        bool needs_reduce;
+    };
+    const std::vector<reduce_case> cases = {
+        {263168, 257, true},
+        {8400, 300, true},
+        {263169, 257, false},
+        {8400, 256, false},
+        {4096, 4, false},
+    };
+    kernel_selector::DeviceFeaturesKey reduce;
+    reduce.requires_subgroup_reduce();
+    // Fake device: sub-groups with a required size, but no sub-group reduce.
+    kernel_selector::DeviceFeaturesKey device_without_reduce;
+    device_without_reduce.enable_subgroups();
+    device_without_reduce.enable_reqd_subgroup_size();
+    for (const auto& c : cases) {
+        SCOPED_TRACE(std::to_string(c.sort_size) + " k=" + std::to_string(c.top_k));
+        kernel_selector::arg_max_min_params params;
+        params.inputs[0] =
+            kernel_selector::DataTensor(std::vector<size_t>{c.sort_size, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+        params.outputs[0] =
+            kernel_selector::DataTensor(std::vector<size_t>{c.top_k, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+        params.argMaxMinAxis = kernel_selector::ArgMaxMinAxis::X;
+        params.argMaxMinOut = kernel_selector::ArgMaxMinOut::MAX;
+        params.argMaxMinSortType = kernel_selector::ArgMaxMinSortType::VALUE;
+        params.topK = static_cast<uint32_t>(c.top_k);
+        params.outputs_num = 1;
+
+        kernel_selector::ArgMaxMinKernelTopKRadix kernel;
+        const auto required = kernel.get_required_device_features_key(params);
+        ASSERT_EQ(required.supports(reduce), c.needs_reduce);
+        ASSERT_EQ(device_without_reduce.supports(required), !c.needs_reduce);
+    }
+}
+
+// The kernel is built for SIMD16 sub-groups and must not be picked on devices without them.
+TEST(arg_max_gpu_topk_radix, rejected_without_simd16) {
+    kernel_selector::arg_max_min_params params;
+    params.inputs[0] = kernel_selector::DataTensor(std::vector<size_t>{8400, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.outputs[0] = kernel_selector::DataTensor(std::vector<size_t>{300, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.argMaxMinAxis = kernel_selector::ArgMaxMinAxis::X;
+    params.argMaxMinOut = kernel_selector::ArgMaxMinOut::MAX;
+    params.argMaxMinSortType = kernel_selector::ArgMaxMinSortType::VALUE;
+    params.topK = 300;
+    params.outputs_num = 1;
+    params.engineInfo.maxWorkGroupSize = 256;
+    params.engineInfo.maxLocalMemSize = 65536;
+    params.engineInfo.supportedSimdSizes = {8};
+    params.engineInfo.supports_intel_required_subgroup_size = true;
+
+    kernel_selector::ArgMaxMinKernelTopKRadix kernel;
+    ASSERT_TRUE(kernel.GetKernelsData(params).empty());
+
+    params.engineInfo.supportedSimdSizes = {8, 16};
+    ASSERT_EQ(kernel.GetKernelsData(params).size(), size_t(1));
+}
+
+TEST(arg_max_gpu_topk_radix, rejected_with_small_work_group) {
+    kernel_selector::arg_max_min_params params;
+    params.inputs[0] = kernel_selector::DataTensor(std::vector<size_t>{8400, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.outputs[0] = kernel_selector::DataTensor(std::vector<size_t>{300, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.argMaxMinAxis = kernel_selector::ArgMaxMinAxis::X;
+    params.argMaxMinOut = kernel_selector::ArgMaxMinOut::MAX;
+    params.argMaxMinSortType = kernel_selector::ArgMaxMinSortType::VALUE;
+    params.topK = 300;
+    params.outputs_num = 1;
+    params.engineInfo.maxWorkGroupSize = 128;
+    params.engineInfo.maxLocalMemSize = 65536;
+    params.engineInfo.supportedSimdSizes = {8, 16};
+    params.engineInfo.supports_intel_required_subgroup_size = true;
+
+    kernel_selector::ArgMaxMinKernelTopKRadix kernel;
+    ASSERT_TRUE(kernel.GetKernelsData(params).empty());
+
+    params.engineInfo.maxWorkGroupSize = 256;
+    ASSERT_EQ(kernel.GetKernelsData(params).size(), size_t(1));
+}
+
+// Without cl_intel_required_subgroup_size, REQD_SUB_GROUP_SIZE expands to nothing and supportedSimdSizes
+// is a default list, so the SIMD16 check alone does not pin the sub-group size.
+TEST(arg_max_gpu_topk_radix, rejected_without_required_subgroup_size) {
+    kernel_selector::arg_max_min_params params;
+    params.inputs[0] = kernel_selector::DataTensor(std::vector<size_t>{8400, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.outputs[0] = kernel_selector::DataTensor(std::vector<size_t>{300, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.argMaxMinAxis = kernel_selector::ArgMaxMinAxis::X;
+    params.argMaxMinOut = kernel_selector::ArgMaxMinOut::MAX;
+    params.argMaxMinSortType = kernel_selector::ArgMaxMinSortType::VALUE;
+    params.topK = 300;
+    params.outputs_num = 1;
+    params.engineInfo.maxWorkGroupSize = 256;
+    params.engineInfo.maxLocalMemSize = 65536;
+    params.engineInfo.supportedSimdSizes = {8, 16, 32};
+    params.engineInfo.supports_intel_required_subgroup_size = false;
+
+    kernel_selector::ArgMaxMinKernelTopKRadix kernel;
+    ASSERT_TRUE(kernel.GetKernelsData(params).empty());
+
+    params.engineInfo.supports_intel_required_subgroup_size = true;
+    ASSERT_EQ(kernel.GetKernelsData(params).size(), size_t(1));
+}
+
+// The selector drops an implementation whose required device features the engine does not report
+// (kernel_selector_base::GetAllImplementations), so the kernel must declare its sub-group needs.
+TEST(arg_max_gpu_topk_radix, requires_subgroup_device_features) {
+    kernel_selector::arg_max_min_params params;
+    params.inputs[0] = kernel_selector::DataTensor(std::vector<size_t>{8400, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.outputs[0] = kernel_selector::DataTensor(std::vector<size_t>{100, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.argMaxMinAxis = kernel_selector::ArgMaxMinAxis::X;
+    params.argMaxMinOut = kernel_selector::ArgMaxMinOut::MAX;
+    params.argMaxMinSortType = kernel_selector::ArgMaxMinSortType::VALUE;
+    params.topK = 100;
+    params.outputs_num = 1;
+
+    kernel_selector::ArgMaxMinKernelTopKRadix kernel;
+    const auto required = kernel.get_required_device_features_key(params);
+    kernel_selector::DeviceFeaturesKey subgroups;
+    subgroups.requires_subgroups();
+    kernel_selector::DeviceFeaturesKey reqd_subgroup_size;
+    reqd_subgroup_size.requires_reqd_subgroup_size();
+    ASSERT_TRUE(required.supports(subgroups));
+    ASSERT_TRUE(required.supports(reqd_subgroup_size));
+
+    params.engineInfo.supports_intel_subgroups = false;
+    params.engineInfo.supports_khr_subgroups = false;
+    ASSERT_FALSE(params.engineInfo.get_supported_device_features_key().supports(required));
+
+    params.engineInfo.supports_intel_subgroups = true;
+    ASSERT_TRUE(params.engineInfo.get_supported_device_features_key().supports(required));
 }
 
 // Verify that arg_max_min_axis is selected over radix for small sort_size and k=1

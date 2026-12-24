@@ -28,6 +28,13 @@ constexpr size_t kMergeBalance = 2;
 constexpr size_t kMinChunkSize = 1024;
 constexpr size_t kMinFewRowsSortSize = 4096;
 constexpr size_t kFewRowsFillDivisor = 2;
+// Sub-group histogram aggregation removes the SLM atomic contention of rows where most values are equal
+// (detection scores), but adds two sub-group reductions per histogram step. With topK <= kMinAggregatedTopK
+// the histogram passes dominate, and on rows without ties that cost was measured up to 16% slower than the
+// per-work-item loop, also on single rows. For sort_size > kMaxAggregatedSortPerTopK * topK it was measured
+// slower on normal-distributed rows (k = 1). Elsewhere each work-item adds its own count.
+constexpr size_t kMinAggregatedTopK = 256;
+constexpr size_t kMaxAggregatedSortPerTopK = 1024;
 
 struct ChunkConfig {
     size_t chunks = 1;
@@ -78,6 +85,13 @@ bool IsSortSizeDynamic(const arg_max_min_params& params) {
         case ArgMaxMinAxis::X: return params.inputs[0].X().is_dynamic;
         default: throw std::invalid_argument("Unsupported axis");
     }
+}
+
+// Sub-group histogram aggregation (HIST_SG_AGGREGATE) is on for K > 256 and sort_size <= 1024 * K.
+// Validate() rejects a dynamic sort size, so it is known here. The gate does not depend on the
+// operation count, so the same JIT and device features serve dynamic rows.
+bool UseSubGroupAggregation(const arg_max_min_params& params) {
+    return params.topK > kMinAggregatedTopK && GetSortSize(params) <= kMaxAggregatedSortPerTopK * params.topK;
 }
 
 // Work-groups of kWgSize work-items that the device keeps resident at once.
@@ -168,6 +182,18 @@ ParamsKey ArgMaxMinKernelTopKRadix::GetSupportedKey() const {
     return k;
 }
 
+DeviceFeaturesKey ArgMaxMinKernelTopKRadix::get_required_device_features_key(const Params& params) const {
+    DeviceFeaturesKey k;
+    k.requires_subgroups();
+    k.requires_reqd_subgroup_size();
+    // The aggregated histogram loop uses sub_group_reduce_min/add.
+    if (UseSubGroupAggregation(static_cast<const arg_max_min_params&>(params))) {
+        k.requires_subgroup_reduce();
+    }
+
+    return k;
+}
+
 bool ArgMaxMinKernelTopKRadix::Validate(const Params& p) const {
     if (!ArgMaxMinKernelBase::Validate(p)) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
@@ -175,8 +201,30 @@ bool ArgMaxMinKernelTopKRadix::Validate(const Params& p) const {
 
     const auto& params = static_cast<const arg_max_min_params&>(p);
 
+    // The kernel is compiled with REQD_SUB_GROUP_SIZE(kSubGroupSize), which expands to nothing without
+    // cl_intel_required_subgroup_size. Without that extension supportedSimdSizes is also a default
+    // list rather than a device query, so require the extension before trusting the SIMD16 check.
+    if (!params.engineInfo.supports_intel_required_subgroup_size) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    if (!IsSIMDSizeSupported(params.engineInfo, kSubGroupSize)) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    // Each row is handled by one work-group of kWgSize work-items (see SetDefault).
+    if (params.engineInfo.maxWorkGroupSize < kWgSize) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
     // Radix approach relies on bit manipulation of the IEEE-754 representation
     if (params.inputs[0].GetDType() != Datatype::F16 && params.inputs[0].GetDType() != Datatype::F32) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    // The chunk config and the HIST_SG_AGGREGATE gate (see GetJitConstants) need the sort size at
+    // compile time. A dynamic sort dimension also reads as size 0 and fails the check below.
+    if (IsSortSizeDynamic(params)) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
@@ -246,6 +294,7 @@ JitConstants ArgMaxMinKernelTopKRadix::GetJitConstants(const arg_max_min_params&
 
     jit.AddConstant(MakeJitConstant("WG_SIZE", kWgSize));
     jit.AddConstant(MakeJitConstant("SUB_GROUP_SIZE", kSubGroupSize));
+    jit.AddConstant(MakeJitConstant("HIST_SG_AGGREGATE", UseSubGroupAggregation(params)));
     jit.AddConstant(MakeJitConstant("NUM_BUCKETS", kNumBuckets));
     jit.AddConstant(MakeJitConstant("BUCKET_GROUP_SIZE", kBucketGroupSize));
     jit.AddConstant(MakeJitConstant("TIE_GROUP_SIZE", kTieGroupSize));
