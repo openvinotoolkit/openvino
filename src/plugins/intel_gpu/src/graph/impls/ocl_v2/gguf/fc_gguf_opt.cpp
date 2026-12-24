@@ -13,6 +13,7 @@
 #include "fc_gguf_shuffle_gen.hpp"
 #include "fully_connected_inst.h"
 #include "gguf_activation_quantize.hpp"
+#include "intel_gpu/primitives/eltwise.hpp"
 #include "runtime/ocl/ocl_device.hpp"
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
@@ -227,18 +228,26 @@ protected:
         jit.make("GG_A_F32", params.get_input_layout(0).data_type == element::f32 ? 1 : 0);
         jit.make("GG_OUT_F32", params.get_output_layout(0).data_type == element::f32 ? 1 : 0);
         jit.make(shuffled_format_define(params.get_input_layout(1).data_type), 1);
-        jit.make("HAS_FUSED_OPS", 0);
-        jit.make("HAS_FUSED_OPS_DECLS", 0);
+        if (params.has_fused_primitives()) {
+            jit.make("OUTPUT_FEATURE_NUM", params.get_output_layout(0).get_shape()[1]);
+            FusedOpsConfiguration config{"", {"bm", "n", "0", "0"}, "dequantized", element::f16};
+            jit.add(make_fused_ops_jit_constants(params, {config}));
+        } else {
+            jit.make("HAS_FUSED_OPS", 0);
+            jit.make("HAS_FUSED_OPS_DECLS", 0);
+        }
         return jit;
     }
 
-    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
-        return {{ArgumentDescriptor::Types::INPUT, 0},
-                {ArgumentDescriptor::Types::INPUT, 1},
-                {ArgumentDescriptor::Types::OUTPUT, 0},
-                {ArgumentDescriptor::Types::SCALAR, 0},
-                {ArgumentDescriptor::Types::SCALAR, 1},
-                {ArgumentDescriptor::Types::SCALAR, 2}};
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
+        Arguments args{{ArgumentDescriptor::Types::INPUT, 0},
+                       {ArgumentDescriptor::Types::INPUT, 1},
+                       {ArgumentDescriptor::Types::OUTPUT, 0},
+                       {ArgumentDescriptor::Types::SCALAR, 0},
+                       {ArgumentDescriptor::Types::SCALAR, 1},
+                       {ArgumentDescriptor::Types::SCALAR, 2}};
+        add_fused_ops_arguments(args, params);
+        return args;
     }
 
     [[nodiscard]] std::string get_build_options(const RuntimeParams& params) const override {
@@ -496,6 +505,9 @@ public:
         cldnn::kernel_arguments_data args;
         args.inputs = {instance.dep_memory_ptr(0), fc_inst.weights_memory()};
         args.outputs = {instance.output_memory_ptr()};
+        for (size_t index = 0; index < instance.get_fused_mem_count(); ++index) {
+            args.fused_op_inputs.push_back(instance.fused_memory(index));
+        }
         const auto& intermediates = instance.get_intermediates_memories();
         args.intermediates.assign(intermediates.begin(), intermediates.end());
         return args;
@@ -601,6 +613,26 @@ bool can_execute_gguf_prefill(const cldnn::engine& engine,
            extensions.find(" cl_intel_subgroup_matrix_multiply_accumulate ") != std::string::npos;
 }
 
+bool FCGGUFOpt::supports_binary_epilogue(const cldnn::program_node& node) {
+    const auto& input = node.get_input_layout(0);
+    const auto& weights = node.get_input_layout(1);
+    const auto& output = node.get_output_layout();
+    const auto is_matrix = [](const cldnn::layout& layout) {
+        return layout.is_static() && layout.get_partial_shape().rank() == 2 && !layout.data_padding &&
+               layout.format == cldnn::format::bfyx;
+    };
+    const auto& fc = node.as<cldnn::fully_connected>();
+    const auto& config = node.get_program().get_config();
+    if (!fc.get_primitive()->gguf_weights_shuffled || weights.data_type != element::ggufq4k ||
+        input.data_type != element::f16 || output.data_type != element::f16 || !is_matrix(input) ||
+        !is_matrix(output) || !is_matrix(weights) || config.get_dynamic_quantization_group_size() == compact_dq_group) {
+        return false;
+    }
+    const auto activation = input.get_shape();
+    const auto matrix = weights.get_shape();
+    return can_execute_gguf_prefill(node.get_program().get_engine(), activation[0], matrix[0], matrix[1]);
+}
+
 bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
     const auto& input = node.get_input_layout(0);
     const auto& weights = node.get_input_layout(1);
@@ -638,8 +670,18 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
             return false;
         }
     }
+    const auto& fused = node.get_fused_primitives();
+    if (!fused.empty()) {
+        if (fused.size() != 1 || !fused.front().is_type<cldnn::eltwise>() || !supports_binary_epilogue(node)) {
+            return false;
+        }
+        const auto binary = fused.front().typed_desc<cldnn::eltwise>();
+        if (!binary->coefficients.empty() || (binary->mode != cldnn::eltwise_mode::sum && binary->mode != cldnn::eltwise_mode::prod)) {
+            return false;
+        }
+    }
     return prim->weights_transposed && prim->weights_layout == op::FcWeightsLayout::NK && !prim->bias.is_valid() &&
-           !prim->decompression_zero_point.is_valid() && prim->hadamard_block == 0 && node.get_fused_primitives().empty() &&
+           !prim->decompression_zero_point.is_valid() && prim->hadamard_block == 0 &&
            activation_shape[0] != ov::Dimension(0) &&
            weight_shape[0] > 0 &&
            weight_shape[1] > 0 &&

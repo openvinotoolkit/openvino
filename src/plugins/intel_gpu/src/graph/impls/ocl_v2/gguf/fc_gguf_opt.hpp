@@ -24,6 +24,7 @@ public:
     explicit FCGGUFOpt(cldnn::shape_types shape_type, cldnn::ValidateFunc validate = nullptr)
         : ImplementationManager(cldnn::impl_types::ocl, shape_type, std::move(validate)) {}
 
+    [[nodiscard]] static bool supports_binary_epilogue(const cldnn::program_node& node);
     [[nodiscard]] bool validate_impl(const cldnn::program_node& node) const override;
     [[nodiscard]] std::unique_ptr<cldnn::primitive_impl> create_impl(const cldnn::program_node& node,
                                                                      const RuntimeParams& params) const override;

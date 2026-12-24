@@ -17,6 +17,8 @@
 #include "common_test_utils/common_utils.hpp"
 #include "graph/impls/ocl_v2/gguf/fc_gguf_opt.hpp"
 #include "graph/impls/ocl_v2/gguf/gguf_activation_quantize.hpp"
+#include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/eltwise.hpp"
 #include "graph/impls/ocl_v2/gguf/gguf_weight_shuffle.hpp"
 #include "graph/impls/ocl_v2/gguf/gguf_weight_transcode.hpp"
 #include "graph/include/primitive_inst.h"
@@ -1204,6 +1206,79 @@ void check_static_shuffled_fc(element::Type output_type,
 
 TEST(PrepareGGUFWeights, NativeQ4KPrefillDispatchesExplicitShuffledWeights) {
     check_static_shuffled_fc(element::f16);
+}
+
+TEST(PrepareGGUFWeights, NativeQ4KPrefillFusesSameShapeBinaryEpilogue) {
+    auto& engine = ::tests::get_test_engine();
+    constexpr size_t rows = 65, width = 512, channels = 128;
+    if (!ocl::can_execute_gguf_prefill(engine, rows, channels, width)) {
+        GTEST_SKIP() << "Requires FP16 GGUF DPAS prefill";
+    }
+    const Shape weight_shape{channels, width};
+    const auto weights = make_k_quant_weights(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, weight_shape);
+    const auto packed = as_type_ptr<Constant>(weights.packed->get_input_node_shared_ptr(0));
+    const cldnn::layout weight_layout{PartialShape(weight_shape), element::ggufq4k, cldnn::format::bfyx};
+    const cldnn::layout input_layout{PartialShape{rows, width}, element::f16, cldnn::format::bfyx};
+    const auto input = engine.allocate_memory(input_layout);
+    std::vector<float16> activation(rows * width);
+    for (size_t index = 0; index < activation.size(); ++index) {
+        activation[index] = float16(0.125f * (static_cast<int>((5 * index + index / width) % 23) - 11));
+    }
+    ::tests::set_values(input, activation);
+    cldnn::kernel::ptr shuffle_kernel;
+    auto shuffled = ocl::upload_shuffled_gguf_weights(engine, weight_layout, element::ggufq4k, weight_shape,
+                                                      packed->get_data_ptr(), shuffle_kernel);
+    std::vector<float16> rounded(rows * channels);
+    for (size_t row = 0; row < rows; ++row) {
+        for (size_t channel = 0; channel < channels; ++channel) {
+            float dot = 0;
+            for (size_t col = 0; col < width; ++col) {
+                dot += static_cast<float>(activation[row * width + col]) *
+                       static_cast<float>(float16(weights.dense[channel * width + col]));
+            }
+            rounded[row * channels + channel] = float16(dot);
+        }
+    }
+    for (const auto mode : {cldnn::eltwise_mode::sum, cldnn::eltwise_mode::prod}) {
+        for (const bool broadcast : {false, true}) {
+            SCOPED_TRACE(static_cast<int>(mode));
+            SCOPED_TRACE(broadcast);
+            const cldnn::layout binary_layout{PartialShape{broadcast ? 1 : rows, channels}, element::f16, cldnn::format::bfyx};
+            auto fc = cldnn::fully_connected("fc", cldnn::input_info("input"), "weights");
+            fc.gguf_weights_shuffled = true;
+            fc.output_data_types = {element::f16};
+            cldnn::topology topology(cldnn::input_layout("input", input_layout), cldnn::data("weights", shuffled), fc,
+                                     cldnn::input_layout("operand", binary_layout),
+                                     cldnn::eltwise("binary", {cldnn::input_info("fc"), cldnn::input_info("operand")}, mode),
+                                     cldnn::activation("output", cldnn::input_info("binary"), cldnn::activation_func::relu));
+            auto config = ::tests::get_test_default_config(engine);
+            config.set_property(allow_new_shape_infer(true));
+            config.set_property(optimize_data(true));
+            config.set_property(ov::hint::dynamic_quantization_group_size(0));
+            const auto network = ::tests::get_network(engine, topology, config, ::tests::get_test_stream_ptr(config), !broadcast);
+            ASSERT_EQ(network->get_program()->get_node("fc").get_fused_primitives().size(), broadcast ? 0 : 1);
+            ASSERT_TRUE(network->get_implementation_info("fc").starts_with("fc_gguf_gemm_q4k__"));
+            network->set_input_data("input", input);
+            for (size_t iteration = 0; iteration < 2; ++iteration) {
+                const auto operand = engine.allocate_memory(binary_layout);
+                std::vector<float16> rhs(binary_layout.count());
+                for (size_t index = 0; index < rhs.size(); ++index) {
+                    rhs[index] = float16(0.125f * (static_cast<int>((index * 3 + index / channels + iteration * 5) % 19) - 9));
+                }
+                ::tests::set_values(operand, rhs);
+                network->set_input_data("operand", operand);
+                const auto result = network->execute().at("output").get_memory();
+                const cldnn::mem_lock<float16> values(result, network->get_stream());
+                ASSERT_EQ(values.size(), rounded.size());
+                for (size_t index = 0; index < values.size(); ++index) {
+                    const float lhs = rounded[index];
+                    const float right = rhs[broadcast ? index % channels : index];
+                    const auto reference = mode == cldnn::eltwise_mode::sum ? lhs + right : lhs * right;
+                    ASSERT_EQ(values.data()[index], float16(std::max(0.f, reference))) << "index=" << index;
+                }
+            }
+        }
+    }
 }
 
 TEST(PrepareGGUFWeights, NativeQ4KPrefillWritesFp32WithoutFp16Rounding) {
