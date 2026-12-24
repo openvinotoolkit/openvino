@@ -10,10 +10,6 @@ inputs:
     description: 'CMake build type for LLVM and Graph Compiler'
     required: false
     default: 'Release'
-  parallel-level:
-    description: 'Number of parallel build jobs'
-    required: false
-    default: '15'
 
 runs:
   using: 'composite'
@@ -22,7 +18,6 @@ runs:
       shell: bash
       env:
         INPUT_BUILD_TYPE: ${{ inputs.build-type }}
-        INPUT_PARALLEL_LEVEL: ${{ inputs.parallel-level }}
       run: |
         if [ "${RUNNER_OS}" = "Windows" ]; then
           ws="$(cygpath -m "${GITHUB_WORKSPACE}")"
@@ -43,7 +38,6 @@ runs:
           echo "GC_DYLINK=OFF"
           echo "GC_CMAKE_ARGS=-DGC_ENABLE_TEST=OFF -DGC_ENABLE_TOOLS=OFF -DGC_ENABLE_ZE=OFF"
           echo "LLVM_BUILD_TARGET=install"
-          echo "GC_PARALLEL_LEVEL=${INPUT_PARALLEL_LEVEL}"
           if [ "${RUNNER_OS}" = "Windows" ]; then
             l0_dir="${llvm_dir}/level_zero"
             echo "LEVEL_ZERO_DIR=${l0_dir}"
@@ -127,7 +121,7 @@ runs:
           -DUSE_Z7=ON \
           -DCMAKE_C_FLAGS_RELEASE="-MT -O2 -Ob2 -DNDEBUG -Qspectre- -WX-" \
           -DCMAKE_CXX_FLAGS_RELEASE="-MT -O2 -Ob2 -DNDEBUG -Qspectre- -WX-"
-        cmake --build "${l0_build}" --target ze_loader --parallel "${GC_PARALLEL_LEVEL}"
+        cmake --build "${l0_build}" --target ze_loader
         mkdir -p "${LEVEL_ZERO_DIR}/lib"
         cmake -E copy_directory "${GC_OV_REPO}/thirdparty/level_zero/level-zero/include" "${LEVEL_ZERO_DIR}/include/level_zero"
         cp "${l0_build}/lib/ze_loader.lib" "${LEVEL_ZERO_DIR}/lib/"
@@ -137,7 +131,6 @@ runs:
       working-directory: ${{ env.GC_REPO }}
       env:
         CMAKE_GENERATOR: 'Ninja'
-        CMAKE_BUILD_PARALLEL_LEVEL: ${{ env.GC_PARALLEL_LEVEL }}
       run: |
         if [ "${RUNNER_OS}" = "Windows" ]; then
           export CC=cl

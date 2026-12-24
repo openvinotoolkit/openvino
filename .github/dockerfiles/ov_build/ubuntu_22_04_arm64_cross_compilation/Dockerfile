@@ -106,7 +106,7 @@ ENV PIP_VERSION="24.0"
 # To cross-compile Python 3.11 we need to first compile it for the host
 RUN curl -O https://www.python.org/ftp/python/3.11.3/Python-3.11.3.tar.xz && \
     tar -xf Python-3.11.3.tar.xz && \
-    cd Python-3.11.3 && ./configure && make -j4 && make altinstall && \
+    cd Python-3.11.3 && ./configure && make -j"$(nproc)" && make altinstall && \
     curl https://bootstrap.pypa.io/get-pip.py | python3.11 - --no-cache-dir pip==${PIP_VERSION} numpy cython crossenv
 
 # Cross-compile Python 3.11 for ARM64
@@ -120,7 +120,7 @@ RUN cd Python-3.11.3 && make distclean && \
     --with-build-python \
     ac_cv_file__dev_ptmx=no \
     ac_cv_file__dev_ptc=no && \
-    make -j4 && make altinstall
+    make -j"$(nproc)" && make altinstall
 
 ENV PATH="$SCCACHE_HOME:$PATH"
 

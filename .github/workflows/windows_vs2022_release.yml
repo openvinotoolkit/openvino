@@ -72,7 +72,6 @@ jobs:
     uses: ./.github/workflows/job_build_windows.yml
     with:
       runner: 'aks-win-16-cores-32gb-build'
-      cmake-build-parallel-level: '15'
       timeout-minutes: 210
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       build-type: 'Release'
@@ -185,6 +184,10 @@ jobs:
           name: test-results-samples
           path: ${{ env.INSTALL_TEST_DIR }}/TEST-samples_smoke_tests.xml
           if-no-files-found: 'warn'
+
+      - name: Configure build parallelism
+        # Read by every cmake --build, nested ones included (e.g. ExternalProject), so do not pass --parallel or -j
+        run: '"CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV'
 
       # Test .bat scripts for samples building
       - name: Build cpp samples (bat)

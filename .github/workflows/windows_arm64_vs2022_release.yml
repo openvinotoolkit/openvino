@@ -60,7 +60,6 @@ jobs:
     uses: ./.github/workflows/job_build_windows.yml
     with:
       runner: 'windows-11-arm'
-      cmake-build-parallel-level: '4'
       timeout-minutes: 300
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       build-type: 'Release'
@@ -138,6 +137,10 @@ jobs:
           set-pip-install-path: 'false'
           self-hosted-runner: 'false'
           use-pip-proxy: 'false'
+
+      - name: Configure build parallelism
+        # Read by every cmake --build, nested ones included (e.g. ExternalProject), so do not pass --parallel or -j
+        run: '"CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV'
 
       # Test with the short names of the arguments
       - name: Build cpp samples
