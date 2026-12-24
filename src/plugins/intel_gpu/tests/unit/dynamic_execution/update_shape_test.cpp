@@ -17,6 +17,7 @@
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/fully_connected.hpp>
+#include <intel_gpu/primitives/reduce.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
 
@@ -647,6 +648,51 @@ TEST(update_shape_test, fc_fused_eltwise_input_from_optimized_reshape) {
                 }
                 ASSERT_NEAR(output_ptr[b * N + n], gate * side, 5e-2f) << "batch " << batch << ", b " << b << ", n " << n;
             }
+        }
+    }
+}
+
+TEST(update_shape_test, shape_info_follows_more_shapes_than_it_keeps) {
+    auto& engine = get_test_engine();
+    // the reduction over the features reads the feature count from shape_info, so stale words change the result
+    topology topology(input_layout("input", layout{ov::PartialShape{-1, -1}, data_types::f32, format::bfyx}),
+                      reduce("output", input_info("input"), reduce_mode::mean, {1}, true));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    network network(engine, topology, config);
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    // enough distinct shapes to replace every device copy and to reuse the staging slots of shape_info,
+    // then shapes that alternate so that a device copy which is still kept is bound again
+    std::vector<int64_t> feature_counts;
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        for (int64_t features = 1; features <= 20; ++features) {
+            feature_counts.push_back(features);
+        }
+    }
+    feature_counts.insert(feature_counts.end(), {3, 5, 3, 5, 20, 3});
+
+    constexpr int64_t batch = 2;
+    for (size_t step = 0; step < feature_counts.size(); ++step) {
+        const auto features = feature_counts[step];
+        auto input_data = rg.generate_random_1d<float>(batch * features, -1, 1);
+        auto input_mem = engine.allocate_memory(layout{ov::PartialShape{batch, features}, data_types::f32, format::bfyx});
+        set_values(input_mem, input_data);
+        network.set_input_data("input", input_mem);
+
+        auto outputs = network.execute();
+        auto output_mem = outputs.at("output").get_memory();
+        cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output_mem, get_test_stream());
+        // the buffer can be preallocated for a larger shape
+        ASSERT_GE(output_ptr.size(), static_cast<size_t>(batch));
+        for (int64_t b = 0; b < batch; ++b) {
+            float sum = 0.f;
+            for (int64_t f = 0; f < features; ++f) {
+                sum += input_data[b * features + f];
+            }
+            ASSERT_NEAR(output_ptr[b], sum / features, 1e-5f) << "step " << step << ", features " << features << ", batch " << b;
         }
     }
 }
