@@ -28,7 +28,7 @@ outputs:
     description: 'Found cache file'
 
 runs:
-  using: 'node20'
+  using: 'node24'
   main: '../dist/restore-only/index.js'
 branding:
   icon: 'archive'

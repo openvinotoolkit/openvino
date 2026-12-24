@@ -10,16 +10,24 @@
 #define BRING_INTO_RANGE(VAL, MAX) \
     clamp((long)VAL < 0l ? (long)VAL + (long)MAX : (long)VAL, 0l, (long)MAX-1l);
 
+// Per-axis arrays are always filled for at least 4 entries (see LOAD_BUFFER) and indexed up to dim 3,
+// so they must not be sized by INPUT0_DIMS alone (out-of-bounds for rank < 4).
+#if INPUT0_DIMS < 4
+#define SS_ARR_SIZE 4
+#else
+#define SS_ARR_SIZE INPUT0_DIMS
+#endif
+
 #if INPUT0_DIMS < 5
 #define LOAD_BUFFER(in_prefix, out_name)  \
-    long out_name[INPUT0_DIMS];           \
+    long out_name[SS_ARR_SIZE];           \
     out_name[0] = in_prefix##_VAL0;       \
     out_name[1] = in_prefix##_VAL1;       \
     out_name[2] = in_prefix##_VAL2;       \
     out_name[3] = in_prefix##_VAL3;
 #else
 #define LOAD_BUFFER(in_prefix, out_name)  \
-    long out_name[INPUT0_DIMS];           \
+    long out_name[SS_ARR_SIZE];           \
     out_name[0] = in_prefix##_VAL0;       \
     out_name[1] = in_prefix##_VAL1;       \
     out_name[2] = in_prefix##_VAL2;       \
@@ -39,10 +47,10 @@ KERNEL(slice_scatter_ref)(OPTIONAL_SHAPE_INFO_ARG
     LOAD_BUFFER(STEP, step_buff);
     LOAD_BUFFER(AXES, axes_buff);
 
-    long slice_step[INPUT0_DIMS];
-    long slice_start[INPUT0_DIMS];
+    long slice_step[SS_ARR_SIZE];
+    long slice_start[SS_ARR_SIZE];
 
-    unroll_for(int i = 0; i < INPUT0_DIMS; ++i) {
+    unroll_for(int i = 0; i < SS_ARR_SIZE; ++i) {
         slice_step[i] = 1;
         slice_start[i] = 0;
     }
@@ -94,5 +102,6 @@ KERNEL(slice_scatter_ref)(OPTIONAL_SHAPE_INFO_ARG
     output[output_index] = updates[updates_index];
 }
 
+#undef SS_ARR_SIZE
 #undef LOAD_BUFFER
 #undef BRING_INTO_RANGE

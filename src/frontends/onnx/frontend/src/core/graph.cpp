@@ -428,6 +428,18 @@ void Graph::set_friendly_names(const Node& onnx_node, const ov::OutputVector& ov
     }
 }
 
+ov::PartialShape Graph::get_declared_shape(const std::string& name) const {
+    const auto& graph = m_model->get_graph();
+    for (const auto* infos : {&graph.output(), &graph.value_info()}) {
+        for (const auto& info : *infos) {
+            if (info.name() == name) {
+                return ValueInfo{info}.get_shape();
+            }
+        }
+    }
+    return ov::PartialShape::dynamic();
+}
+
 const OpsetImports& Graph::get_opset_imports() const {
     return m_model->get_opset_imports();
 }

@@ -12,9 +12,7 @@
 
 #include <algorithm>
 #include <any>
-#include <cmath>
 #include <cstddef>
-#include <limits>
 #include <memory>
 #include <vector>
 
@@ -37,7 +35,8 @@ namespace ov::intel_cpu {
 ACLConvolutionExecutor::ACLConvolutionExecutor(const ConvAttrs& attrs,
                                                const MemoryArgs& memory,
                                                [[maybe_unused]] const ExecutorContext::CPtr& context)
-    : weightScale(attrs.dqScales) {
+    : srcZeroPoint(attrs.inputZeroPoint),
+      weightScale(attrs.dqScales) {
     aclTensorAttrs.hasLayoutTypeNHWC = memory.at(ARG_SRC)->getDescPtr()->hasLayoutType(LayoutType::nspc);
 
     MemoryDescPtr srcMemPtr = memory.at(ARG_SRC_0)->getDescPtr();
@@ -79,27 +78,25 @@ ACLConvolutionExecutor::ACLConvolutionExecutor(const ConvAttrs& attrs,
             fqOutputScale = fq->outputScale();
             fqOutputShift = fq->outputShift();
 
+            // Convolution::canFuse fuses only such FakeQuantize: the destination has a single scale and zero point.
+            OPENVINO_ASSERT(canFoldFakeQuantize(fqInputScale, fqInputShift, fqOutputScale, fqOutputShift),
+                            "ACLConvolutionExecutor: FakeQuantize scales/shifts cannot be folded");
+
             // ACL destination quantization supports only per-tensor scale/shift.
             // For per-channel FQ input scales, move channel-wise ratios to weights scales.
             if (fqInputScale.size() > 1) {
                 const auto baseScale = fqInputScale.front();
-                const bool hasValidBaseScale = std::fabs(baseScale) > std::numeric_limits<float>::epsilon();
-                const bool hasUniformShift = isPerTensorDataWithTolerance(fqInputShift, 0.00005F);
-
-                if (hasValidBaseScale && hasUniformShift) {
-                    std::vector<float> scaleRatios(fqInputScale.size(), 1.0F);
-                    for (std::size_t i = 0; i < fqInputScale.size(); i++) {
-                        scaleRatios[i] = fqInputScale[i] / baseScale;
-                    }
-
-                    multiplyAndBroadcastScales(weightScale, scaleRatios, fqInputScale.size());
-                    fqInputScale = {baseScale};
-                    if (fqInputShift.size() > 1) {
-                        fqInputShift = {fqInputShift.front()};
-                    }
+                std::vector<float> scaleRatios(fqInputScale.size(), 1.0F);
+                for (std::size_t i = 0; i < fqInputScale.size(); i++) {
+                    scaleRatios[i] = fqInputScale[i] / baseScale;
                 }
-            }
 
+                multiplyAndBroadcastScales(weightScale, scaleRatios, fqInputScale.size());
+                fqInputScale = {baseScale};
+            }
+            if (fqInputShift.size() > 1) {
+                fqInputShift = {fqInputShift.front()};
+            }
             foldFakeQuantizeOutputShift(fqInputShift, fqOutputScale, fqOutputShift);
             fqOutputShift.clear();
         } else {
@@ -157,7 +154,7 @@ arm_compute::Status ACLConvolutionExecutor::validateTensorsInfo(const ACLInfos& 
     //            shift is not supported
     // - destination: scale is formed based on requantization FakeQuantize parameters: scale = 1.0 / input scale
     //                shift = input shift. Skipped for f32 dst (dequantize-to-float path).
-    aclMemoryInfos[ACLArgs::ACL_SRC_0]->set_quantization_info(arm_compute::QuantizationInfo(1.0));
+    aclMemoryInfos[ACLArgs::ACL_SRC_0]->set_quantization_info(arm_compute::QuantizationInfo(1.0F, srcZeroPoint));
     aclMemoryInfos[ACLArgs::ACL_WEI]->set_quantization_info(
         weightScale.empty() ? arm_compute::QuantizationInfo(1.0F) : arm_compute::QuantizationInfo(weightScale));
     if (aclMemoryInfos[ACLArgs::ACL_DST]->data_type() != arm_compute::DataType::F32) {

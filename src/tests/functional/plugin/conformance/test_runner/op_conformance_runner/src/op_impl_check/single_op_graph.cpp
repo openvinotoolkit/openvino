@@ -632,6 +632,23 @@ std::shared_ptr<ov::Model> generate(const std::shared_ptr<ov::op::v17::SparseAtt
                                        "SparseAttentionIndexerGraph");
 }
 
+std::shared_ptr<ov::Model> generate(const std::shared_ptr<ov::op::v17::LinearAttention> &node) {
+    const auto f32 = ov::element::f32;
+    ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(f32, ov::PartialShape{1, 4, 4, 16}),
+                               std::make_shared<ov::op::v0::Parameter>(f32, ov::PartialShape{1, 4, 2, 16}),
+                               std::make_shared<ov::op::v0::Parameter>(f32, ov::PartialShape{1, 4, 2, 16}),
+                               std::make_shared<ov::op::v0::Parameter>(f32, ov::PartialShape{1, 2, 16, 16}),
+                               std::make_shared<ov::op::v0::Parameter>(f32, ov::PartialShape{1, 4, 2}),
+                               std::make_shared<ov::op::v0::Parameter>(f32, ov::PartialShape{1, 4, 2})};
+    const auto linearAttentionNode =
+        std::make_shared<ov::op::v17::LinearAttention>(ov::OutputVector(params.begin(), params.end()));
+    ov::ResultVector results;
+    for (const auto &output : linearAttentionNode->outputs()) {
+        results.push_back(std::make_shared<ov::op::v0::Result>(output));
+    }
+    return std::make_shared<ov::Model>(results, params, "LinearAttentionGraph");
+}
+
 std::shared_ptr<ov::Model> generate(const std::shared_ptr<ov::op::v17::SparseAttention> &node) {
     const auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 4, 8, 16});
     const auto key = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 2, 8, 16});

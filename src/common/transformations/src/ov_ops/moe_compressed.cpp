@@ -79,17 +79,17 @@ void MOECompressed::validate_and_infer_types() {
                             num_groups);
         }
     };
-    auto check_zp = [&](size_t zp_idx, const char* name) {
+    auto check_zp = [&](size_t zp_idx, const char* name, bool allow_placeholder = false) {
         if (zp_idx >= get_input_size())
             return;
         // dynamic-typed zp = symmetric placeholder.
         const bool zp_dynamic = get_input_element_type(zp_idx) == ov::element::dynamic;
-        if (m_config.has_zp) {
+        if (m_config.has_zp && !allow_placeholder) {
             OPENVINO_ASSERT(!zp_dynamic,
                             "MOECompressed config.has_zp=true but ",
                             name,
                             " zp input has dynamic element type");
-        } else {
+        } else if (!m_config.has_zp) {
             OPENVINO_ASSERT(zp_dynamic,
                             "MOECompressed config.has_zp=false but ",
                             name,
@@ -147,9 +147,14 @@ void MOECompressed::validate_and_infer_types() {
         check_scale(4, m_config.hidden_size, "GEMM3 gate");
         check_scale(7, m_config.hidden_size, "GEMM3 up");
         check_scale(10, m_config.inter_size, "GEMM3 down");
-        check_zp(5, "GEMM3 gate");
-        check_zp(8, "GEMM3 up");
-        check_zp(11, "GEMM3 down");
+        // A symmetric GEMM keeps its placeholder next to asymmetric ones (e.g. GGUF Q8_0 down with Q4_K gate/up)
+        check_zp(5, "GEMM3 gate", true);
+        check_zp(8, "GEMM3 up", true);
+        check_zp(11, "GEMM3 down", true);
+        OPENVINO_ASSERT(!m_config.has_zp || get_input_element_type(5) != ov::element::dynamic ||
+                            get_input_element_type(8) != ov::element::dynamic ||
+                            get_input_element_type(11) != ov::element::dynamic,
+                        "MOECompressed config.has_zp=true but all GEMM3 zp inputs have dynamic element type");
     } else if (m_config.expert_type == ov::op::internal::MOE::Expert_type::GEMM2_BIAS_SWIGLU_CLAMP &&
                (get_input_size() == expected_gemm2_no_zp || get_input_size() == expected_gemm2_with_zp)) {
         // hidden, routing, topk, gate_up_{w,scale,[zp,]bias}, down_{w,scale,[zp,]bias}.

@@ -4,9 +4,11 @@
 
 #include "intel_npu/common/compiler_adapter_factory.hpp"
 
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include "compiler_impl.hpp"
@@ -19,6 +21,30 @@
 #include "vcl_profiling_decoder.hpp"
 
 namespace intel_npu {
+
+namespace {
+
+// The devices the compiler-in-plugin supports. PREFER_PLUGIN selects the driver compiler for the others.
+// Temporary, until the compiler can tell which devices it supports.
+bool isSupportedByPluginCompiler(const IDevice::DeviceProperties& deviceProperties) {
+    constexpr uint32_t NPU_4000_DEVICE_ID = 0x643E;
+    constexpr uint32_t NPU_5010_DEVICE_ID = 0xB03E;
+    constexpr uint32_t NPU_5020_DEVICE_ID = 0xFD3E;
+    constexpr uint32_t NPU_6010_DEVICE_ID = 0xD71D;
+
+    switch (deviceProperties.deviceId) {
+    case NPU_4000_DEVICE_ID:
+    case NPU_5010_DEVICE_ID:
+    case NPU_5020_DEVICE_ID:
+    case NPU_6010_DEVICE_ID:
+        return true;
+    default:
+        return false;
+    }
+}
+
+}  // namespace
+
 CompilerAdapterFactory::CompilerAdapterFactory(const ov::SoPtr<IEngineBackend>& engineBackend,
                                                const VCLFunctionTableProvider& vclFunctionsProvider,
                                                const std::shared_ptr<OptionSupportCache>& optionSupportCache)
@@ -26,12 +52,11 @@ CompilerAdapterFactory::CompilerAdapterFactory(const ov::SoPtr<IEngineBackend>& 
       _vclFunctionsProvider(vclFunctionsProvider),
       _optionSupportCache(optionSupportCache) {}
 
-std::unique_ptr<ICompilerAdapter> CompilerAdapterFactory::getCompiler(ov::intel_npu::CompilerType& compilerType,
-                                                                      std::string_view platform) const {
-    const auto device = _engineBackend ? _engineBackend->getDevice() : nullptr;
-
+std::unique_ptr<ICompilerAdapter> CompilerAdapterFactory::getCompiler(
+    ov::intel_npu::CompilerType& compilerType,
+    const std::optional<IDevice::DeviceProperties>& deviceProperties) const {
     if (compilerType == ov::intel_npu::CompilerType::PREFER_PLUGIN) {
-        compilerType = resolvePreferPluginCompiler(device, platform);
+        compilerType = resolvePreferPluginCompiler(deviceProperties);
     }
 
     if (compilerType == ov::intel_npu::CompilerType::PLUGIN) {
@@ -41,11 +66,9 @@ std::unique_ptr<ICompilerAdapter> CompilerAdapterFactory::getCompiler(ov::intel_
             OPENVINO_ASSERT(_vclFunctionsProvider != nullptr,
                             "CompilerAdapterFactory requires a way to obtain the VCL entry points");
             functions = _vclFunctionsProvider();
-            const bool onlineCompilation = device && (platform.empty() || device->getName() == platform);
             compiler = std::make_shared<VCLCompilerImpl>(
                 functions,
-                onlineCompilation ? std::optional<IDevice::DeviceProperties>{device->getDeviceProperties()}
-                                  : std::nullopt,
+                deviceProperties,
                 ScopedOptionSupportCache{
                     _optionSupportCache,
                     static_cast<OptionSupportCache::CacheKey>(ov::intel_npu::CompilerType::PLUGIN)});
@@ -67,15 +90,14 @@ std::unique_ptr<ICompilerAdapter> CompilerAdapterFactory::getCompiler(ov::intel_
     }
 
     if (compilerType == ov::intel_npu::CompilerType::DRIVER) {
+        const auto device = _engineBackend ? _engineBackend->getDevice() : nullptr;
         if (device == nullptr) {
             OPENVINO_THROW("Could not find an NPU device. The driver compiler requires a valid device to be present in "
                            "the system.");
         }
 
-        // It is required to check if the device is compatible with the provided platform, as the driver compiler
-        // will be used.
-        auto deviceName = device->getName();
-        if (!platform.empty() && deviceName != platform && deviceName != "AUTO_DETECT") {
+        // The driver compiler compiles for the backend device, which has to be the requested one.
+        if (deviceProperties.has_value() && device->getDeviceProperties().deviceId != deviceProperties->deviceId) {
             OPENVINO_THROW("Could not find a valid NPU device for the provided configuration.");
         }
 
@@ -85,33 +107,35 @@ std::unique_ptr<ICompilerAdapter> CompilerAdapterFactory::getCompiler(ov::intel_
     OPENVINO_THROW("Invalid NPU_COMPILER_TYPE");
 }
 
+std::unique_ptr<ICompilerAdapter> CompilerAdapterFactory::getCompilerForPlatform(
+    ov::intel_npu::CompilerType& compilerType,
+    std::string_view platform) const {
+    // Only the compiler-in-plugin compiles without a device
+    if (compilerType == ov::intel_npu::CompilerType::DRIVER) {
+        OPENVINO_THROW("The driver compiler can only compile for the NPU device present in the system, not for the "
+                       "platform \"",
+                       platform,
+                       "\". Use the compiler-in-plugin for offline compilation.");
+    }
+    Logger::global().debug("Creating the compiler-in-plugin without device data, for platform \"%s\"",
+                           std::string(platform).c_str());
+    return getCompiler(compilerType, std::nullopt);
+}
+
 void CompilerAdapterFactory::decideCompilerType(ov::intel_npu::CompilerType& compilerType,
-                                                const std::shared_ptr<intel_npu::IDevice>& device,
-                                                std::string_view platform) const {
+                                                const IDevice::DeviceProperties& deviceProperties) const {
     if (compilerType != ov::intel_npu::CompilerType::PREFER_PLUGIN) {
         return;
     }
 
-    compilerType = resolvePreferPluginCompiler(device, platform);
-}
-
-ov::intel_npu::CompilerType CompilerAdapterFactory::determineAppropriateCompilerTypeBasedOnPlatform(
-    std::string_view platform) const {
-    if (platform == ov::intel_npu::Platform::NPU4000 || platform == ov::intel_npu::Platform::NPU5010 ||
-        platform == ov::intel_npu::Platform::NPU5020 || platform == ov::intel_npu::Platform::NPU6010) {
-        return ov::intel_npu::CompilerType::PLUGIN;
-    }
-
-    return ov::intel_npu::CompilerType::DRIVER;
+    compilerType = resolvePreferPluginCompiler(deviceProperties);
 }
 
 ov::intel_npu::CompilerType CompilerAdapterFactory::resolvePreferPluginCompiler(
-    const std::shared_ptr<intel_npu::IDevice>& device,
-    std::string_view platform) const {
-    const bool onlineCompilation = device && (platform.empty() || device->getName() == platform);
+    const std::optional<IDevice::DeviceProperties>& deviceProperties) const {
+    const bool onlineCompilation = deviceProperties.has_value();
 
-    if (onlineCompilation &&
-        determineAppropriateCompilerTypeBasedOnPlatform(platform) == ov::intel_npu::CompilerType::DRIVER) {
+    if (onlineCompilation && !isSupportedByPluginCompiler(*deviceProperties)) {
         return ov::intel_npu::CompilerType::DRIVER;
     }
 

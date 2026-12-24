@@ -21,6 +21,7 @@
 #include "deconvolution_inst.h"
 #include "depth_to_space_inst.h"
 #include "dft_inst.h"
+#include "dynamic_quantize_inst.h"
 #include "eltwise_inst.h"
 #include "fully_connected_inst.h"
 #include "gather_inst.h"
@@ -230,7 +231,7 @@ bool layout_optimizer::can_fuse_reorder(program_node& prev, program_node& next, 
         for (auto& fused_op : next.get_fused_primitives()) {
             if (fused_op.is_type<eltwise>()) {
                 auto out_layout = next.get_output_layout();
-                auto add_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(next, fused_op);
+                auto add_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(next, fused_op, onednn_eltwise_fusing_helpers::add_fusing_query::guard_superset);
                 if (add_type == add_fusing_type::sum && prev.get_output_layout().format != out_layout.format) {
                     return false;
                 }
@@ -477,6 +478,20 @@ bool layout_optimizer::can_fuse_reorder_to_prev(program_node& prev, reorder_node
     if (prev_truncates && prev.get_output_layout().data_type != node.get_output_layout().data_type) {
         return false;
     }
+    // The select exemption above holds for its plain kernel only: with fused post-ops the fused-op code converts the result.
+    const bool prev_has_post_ops = std::any_of(prev_fused_prims.begin(), prev_fused_prims.end(), [](const fused_primitive_desc& fd) {
+        return !fd.is_type<reorder>();
+    });
+    if (prev.is_type<select>() && prev_has_post_ops && is_fp_to_int(prev.get_output_layout().data_type, node.get_output_layout().data_type)) {
+        return false;
+    }
+
+    // DynamicQuantize must remain the last fused operation.
+    if (std::any_of(prev.get_fused_primitives().begin(), prev.get_fused_primitives().end(), [](const fused_primitive_desc& fd) {
+            return fd.is_type<dynamic_quantize>();
+        })) {
+        return false;
+    }
 
     // Do not fuse a rank-reducing reorder into a producer whose fused higher-rank
     // eltwise peer cannot be indexed correctly at the reduced rank (inner-spatial
@@ -639,8 +654,8 @@ bool should_use_winograd_2x3_s1(const convolution_node& node,
         && weights_layout.batch() % 64 == 0  // current algorithm is effective for ofm to be multiply of 64
         && !any_not_one(prim->stride)               // stride has to be 1x1 by definition
         && !any_not_one(prim->dilation)             // no support for dilation
-        && all_zeroes(prim->padding_begin)        // no padding supported. padding could makes higher accuracy loss.
-        && all_zeroes(prim->padding_end)          // no padding supported. padding could makes higher accuracy loss.
+        && prim->padding_begin == prim->padding_end  // symmetric padding only: the kernel derives the output size from padding_begin
+        && std::all_of(prim->padding_begin.begin(), prim->padding_begin.end(), [](auto pad) { return pad >= 0; })  // non-negative: kernel pads are unsigned
         && !output_size_handling_enabled            // This condition is weird. Need to revise it and replace with something meaningful
         && (input_layout.count() <= 3000000)        // limit max input size as winograd consumes more memory
         && (input_layout.count() >= 50000)          // limit min input size as winograd is not effective for small input
@@ -1836,10 +1851,6 @@ bool layout_optimizer::is_empty_onednn_impls_optimization_attribute() const {
 
 void layout_optimizer::clear_onednn_impls_optimization_attribute() {
     _optimization_attributes.onednn_impls.clear();
-}
-
-std::map<primitive_type_id, bool> layout_optimizer::get_all_onednn_impls_optimization_attribute() const {
-    return _optimization_attributes.onednn_impls;
 }
 
 bool layout_optimizer::is_format_optimized(const convolution_node& node, const format& format, bool use_weak_restrictions) const {

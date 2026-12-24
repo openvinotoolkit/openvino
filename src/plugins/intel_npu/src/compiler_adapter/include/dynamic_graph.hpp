@@ -9,8 +9,9 @@
 #include <atomic>
 #include <mutex>
 
+#include "intel_npu/common/command_queue_params.hpp"
 #include "intel_npu/common/igraph.hpp"
-#include "intel_npu/common/network_metadata.hpp"
+#include "intel_npu/utils/network_metadata.hpp"
 #include "intel_npu/utils/vm/npu_vm_runtime_api.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
@@ -23,7 +24,14 @@ public:
                  ov::Tensor blob,
                  BlobType blobType = BlobType::BYTECODE);
 
-    std::pair<uint64_t, std::optional<std::vector<uint64_t>>> export_blob(std::ostream& stream) const override;
+    /**
+     * @brief Writes the dynamic schedule to the provided sink, along with some padding for page alignment. The
+     * format is "raw": no additional metadata are written.
+     *
+     * @param sink Where the content is placed
+     * @return The total size written into the stream
+     */
+    uint64_t export_main_blob(const ov::runtime::hsm::SectionSink& sink) const override;
 
     void* get_handle() const override;
 
@@ -58,12 +66,17 @@ public:
 
 private:
     void initialize_impl(const Config& runtimeConfig) override;
+
+    CommandQueueDesc create_command_queue_desc(const CommandQueueParams& commandQueueParams) const;
     bool release_blob();
     void initialize_engine(const Config& config);
     void create_execution_engine(const Config& config);
     void prepare_metadata();
 
     std::shared_ptr<ZeroInitStructsHolder> _zeroInitStruct;
+    // Kept next to the holder, they are what the command queues are created on
+    std::shared_ptr<IContext> _context;
+    std::shared_ptr<IDevice> _device;
 
     NetworkMetadata _metadata;
 
