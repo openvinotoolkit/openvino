@@ -6221,15 +6221,31 @@ INSTANTIATE_TEST_SUITE_P(
     fully_connected_i8_i8_test::PrintToStringParamName
 );
 
+// Only combinations that are not already covered by the 'basic' and 'imad' instantiations
+// (those cover input features {16, 64} x output features {16, 32} and {64} x {64} for bfyx and b_fs_yx_fsv32).
 INSTANTIATE_TEST_SUITE_P(
     mmad,
     fully_connected_i8_i8_test,
     testing::Combine(
         testing::Values(1),
-        testing::Values(16, 43, 64),
+        testing::Values(43),
         testing::Values(1),
         testing::Values(1),
         testing::Values(16, 32, 64),
+        testing::Values(format::bfyx, format::b_fs_yx_fsv32)
+    ),
+    fully_connected_i8_i8_test::PrintToStringParamName
+);
+
+INSTANTIATE_TEST_SUITE_P(
+    mmad_ifm16_ofm64,
+    fully_connected_i8_i8_test,
+    testing::Combine(
+        testing::Values(1),
+        testing::Values(16),
+        testing::Values(1),
+        testing::Values(1),
+        testing::Values(64),
         testing::Values(format::bfyx, format::b_fs_yx_fsv32)
     ),
     fully_connected_i8_i8_test::PrintToStringParamName
@@ -9625,8 +9641,6 @@ using dynamic_fully_connected_gpu_i8_3d = dynamic_fully_connected_gpu<int8_t, in
 
 static const std::vector<ov::Dimension::value_type>
     dyn_batches_full = {1, 2, 4, 7, 8, 9, 15, 16, 31, 32, 33, 47, 48, 49, 58, 63, 64};
-static const std::vector<ov::Dimension::value_type>
-    dyn_batches_smoke = {1, 2, 7, 8, 9, 16, 32, 33, 47, 48, 58};
 
 TEST_P(dynamic_fully_connected_gpu_f32_3d, basic) {
     run_test();
@@ -9639,36 +9653,6 @@ TEST_P(dynamic_fully_connected_gpu_f16_3d, basic) {
 TEST_P(dynamic_fully_connected_gpu_i8_3d, basic) {
     run_test();
 }
-
-INSTANTIATE_TEST_SUITE_P(
-    smoke,
-    dynamic_fully_connected_gpu_f32_3d,
-    ::testing::Combine(
-        ::testing::Values(dyn_batches_smoke),
-        ::testing::Values(10, 32, 42, 53, 64, 128),
-        ::testing::Values(2, 9, 128),
-        ::testing::Values(false, true))
-);
-
-INSTANTIATE_TEST_SUITE_P(
-    smoke,
-    dynamic_fully_connected_gpu_f16_3d,
-    ::testing::Combine(
-        ::testing::Values(dyn_batches_smoke),
-        ::testing::Values(10, 32, 42, 53, 64, 128),
-        ::testing::Values(2, 9, 128),
-        ::testing::Values(false, true))
-);
-
-INSTANTIATE_TEST_SUITE_P(
-    smoke,
-    dynamic_fully_connected_gpu_i8_3d,
-    ::testing::Combine(
-        ::testing::Values(dyn_batches_smoke),
-        ::testing::Values(10, 32, 42, 53, 64, 128),
-        ::testing::Values(2, 9, 128),
-        ::testing::Values(false, true))
-);
 
 INSTANTIATE_TEST_SUITE_P(
     full,

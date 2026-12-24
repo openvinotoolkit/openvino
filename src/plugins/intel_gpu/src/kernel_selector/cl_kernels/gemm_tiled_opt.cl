@@ -28,6 +28,26 @@
     #define BLOCK_WRITE_C(ptr, offset, data) BLOCK_WRITEN(OUTPUT_TYPE, 1, ptr, offset, data)
 #endif // TILE_N > SIMD_WIDTH
 
+// The products of a K tile are accumulated in the input type (c_tile_k).
+#if USE_FP16_ACC
+    // FP16 inputs: each K tile partial sum starts from zero at the native FP16 FMA rate and is merged into
+    // the float running sum (c_tile), so that a long K reduction does not lose the small tile sums.
+    // Precision limits, even when the exact result fits in FP16 (gemm_gpu_tests.fp16_k_tile_accumulation_limit_*):
+    // the terms of a K tile are added at FP16 precision, so a small term after a large one in the same tile is rounded
+    // away, a product below 2^-24 is lost, and a tile partial sum above 65504 overflows to inf.
+    #define K_TILE_ACC_INIT(acc)        ((B_FLOATN)(ACCUMULATOR_VAL_ZERO))
+    #define K_TILE_ACC_MERGE(acc, part) acc += CAT(convert_, ACC_FLOATN)(part)
+    // With SIMD16 and B_VEC_SIZE 2 (TILE_N 32), the float running sums take half of the registers: the compiler then
+    // computes the partial sum of one row at a time, and its two FMA chains stall on the FMA latency. Two rows are
+    // computed together instead, so that four FMA chains are interleaved.
+    #define K_TILE_ROW_PAIRS (SIMD_WIDTH == 16 && B_VEC_SIZE > 1 && !IS_DYNAMIC && !INDIRECT_INPUT0 && \
+                              TRANSPOSE_INPUT0 == TRANSPOSE_X_LAST && TILE_K == SIMD_WIDTH && !TILE_M_NOT_DIVISIBLE && TILE_M % 2 == 0)
+#else // USE_FP16_ACC
+    #define K_TILE_ACC_INIT(acc)        (acc)
+    #define K_TILE_ACC_MERGE(acc, part) acc = (part)
+    #define K_TILE_ROW_PAIRS            0
+#endif // USE_FP16_ACC
+
 inline uint FUNC(get_input0_index_nt)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint w, uint z, uint y, uint x) {
 #if BROADCAST_INPUT0
     DO_BROADCAST_INPUT0
@@ -222,6 +242,14 @@ KERNEL(gemm_tiled_opt)(
     __global OUTPUT_TYPE* d_ptr = output + batch_offset_output;
 
     const uint b_raw_global_id = tile_n_offset + sglid;
+#if !IS_DYNAMIC && TRANSPOSE_INPUT1 == TRANSPOSE_X_LAST
+    #if !N_IS_ALIGNED_WITH_SIMD_TILE && !N_IS_ALIGNED_4BYTE
+    // B rows cannot be read in blocks, so each lane loads its element. The load is unconditional (a lane past N loads
+    // the last element of the row, and its value is replaced by 0), so that no branch waits for the B tile before A is
+    // read, and it uses an index into input1, which needs fewer address registers than a 64-bit pointer per lane.
+    uint b_lane_idx = batch_offset_input1 + min(sglid, (uint)(N - 1 - tile_n_offset));
+    #endif
+#endif
 
 #if INDIRECT_INPUT0 || INDIRECT_INPUT1
 #if INDIRECT_AXIS == 0
@@ -336,7 +364,9 @@ KERNEL(gemm_tiled_opt)(
                     b_tile[b_load_id] = b_raw_global_id > N - 1 ? 0 : b_ptr[sglid];
                 }
         #else
-                b_tile[b_load_id] = b_raw_global_id > N - 1 ? 0 : b_ptr[sglid];
+                const INPUT1_TYPE b_val = input1[b_lane_idx];
+                b_tile[b_load_id] = b_raw_global_id > N - 1 ? 0 : b_val;
+                b_lane_idx += input1_offset;
         #endif
                 b_ptr += input1_offset;
             }
@@ -401,6 +431,38 @@ KERNEL(gemm_tiled_opt)(
 #if IS_DYNAMIC && !INDIRECT_INPUT0 && !INPUT0_HAS_DYNAMIC_PADDING && !INPUT1_HAS_DYNAMIC_PADDING && TRANSPOSE_INPUT0 == TRANSPOSE_X_LAST
         A_FLOATN a_read = (TILE_K_NOT_DIVISIBLE == 0 || K_IS_ALIGNED_4BYTE) ? BLOCK_READ_A(a_ptr, 0): a_ptr[sglid];
 #endif
+#if K_TILE_ROW_PAIRS
+        // Two rows at a time: their FMA chains are interleaved
+        unroll_for (uint dot_id = 0; dot_id < TILE_M; dot_id += 2) {
+            A_FLOATN a_read[2];
+            B_FLOATN c_tile_k[2];
+            unroll_for (uint row = 0; row < 2; row++) {
+    #if K_IS_ALIGNED_4BYTE
+                a_read[row] = BLOCK_READ_A(a_ptr, 0);
+    #else // K_IS_ALIGNED_4BYTE
+                a_read[row] = a_ptr[sglid];
+    #endif // K_IS_ALIGNED_4BYTE
+                a_ptr += input0_offset;
+                c_tile_k[row] = K_TILE_ACC_INIT(c_tile[dot_id + row]);
+            }
+            unroll_for (uint simd_local_id = 0; simd_local_id < SIMD_WIDTH; simd_local_id++) {
+    #if TRANSPOSE_INPUT1 == TRANSPOSE_Y_LAST
+                B_FLOATN b_val;
+                unroll_for (uint b_elem = 0; b_elem < B_VEC_SIZE; ++b_elem) {
+                    b_val[b_elem] = b_tile[b_elem][simd_local_id];
+                }
+    #else // TRANSPOSE_INPUT1 == TRANSPOSE_Y_LAST
+                B_FLOATN b_val = b_tile[simd_local_id];
+    #endif // TRANSPOSE_INPUT1 == TRANSPOSE_Y_LAST
+                unroll_for (uint row = 0; row < 2; row++) {
+                    c_tile_k[row] = mad((INPUT0_TYPE)(sub_group_broadcast(a_read[row], simd_local_id)), b_val, c_tile_k[row]);
+                }
+            }
+            unroll_for (uint row = 0; row < 2; row++) {
+                K_TILE_ACC_MERGE(c_tile[dot_id + row], c_tile_k[row]);
+            }
+        }
+#else // K_TILE_ROW_PAIRS
         unroll_for (uint dot_id = 0; dot_id < tile_m_iterations; dot_id++) {
 #if TRANSPOSE_INPUT0 == TRANSPOSE_X_LAST
     #if IS_DYNAMIC
@@ -425,24 +487,26 @@ KERNEL(gemm_tiled_opt)(
 #endif // IS_DYNAMIC
             a_ptr += input0_offset;
 
+            B_FLOATN c_tile_k = K_TILE_ACC_INIT(c_tile[dot_id]);
             unroll_for (uint subtile_k_id = 0; subtile_k_id < TILE_K / SIMD_WIDTH; subtile_k_id++) {
                 unroll_for (uint simd_local_id = 0; simd_local_id < SIMD_WIDTH; simd_local_id++) {
     #if TILE_K > SIMD_WIDTH
-                    c_tile[dot_id] = mad(ACC_CAST_A(sub_group_broadcast(a_read[subtile_k_id], simd_local_id)),
-                                         ACC_CAST_B(b_tile[subtile_k_id * SIMD_WIDTH + simd_local_id]), c_tile[dot_id]);
+                    c_tile_k = mad((INPUT0_TYPE)(sub_group_broadcast(a_read[subtile_k_id], simd_local_id)),
+                                   b_tile[subtile_k_id * SIMD_WIDTH + simd_local_id], c_tile_k);
     #else // TILE_K > SIMD_WIDTH
                 #if B_VEC_SIZE > 1 && TRANSPOSE_INPUT1 == TRANSPOSE_Y_LAST
                     MAKE_VECTOR_TYPE(INPUT1_TYPE, B_VEC_SIZE) b_tile_tmp;
                     unroll_for (uint b_elem = 0; b_elem < B_VEC_SIZE; ++b_elem) {
                         b_tile_tmp[b_elem] = b_tile[b_elem][simd_local_id];
                     }
-                    c_tile[dot_id] = mad(ACC_CAST_A(sub_group_broadcast(a_read, simd_local_id)), ACC_CAST_B(b_tile_tmp), c_tile[dot_id]);
+                    c_tile_k = mad((INPUT0_TYPE)(sub_group_broadcast(a_read, simd_local_id)), b_tile_tmp, c_tile_k);
                 #else
-                    c_tile[dot_id] = mad(ACC_CAST_A(sub_group_broadcast(a_read, simd_local_id)), ACC_CAST_B(b_tile[simd_local_id]), c_tile[dot_id]);
+                    c_tile_k = mad((INPUT0_TYPE)(sub_group_broadcast(a_read, simd_local_id)), b_tile[simd_local_id], c_tile_k);
                 #endif
     #endif // TILE_K > SIMD_WIDTH
                 }
             }
+            K_TILE_ACC_MERGE(c_tile[dot_id], c_tile_k);
     #if IS_DYNAMIC && !INDIRECT_INPUT0 && !INPUT0_HAS_DYNAMIC_PADDING && !INPUT1_HAS_DYNAMIC_PADDING
         // Read A for next dot_id
         a_read = (dot_id + 1 < tile_m_iterations) ? (TILE_K_NOT_DIVISIBLE == 0 || K_IS_ALIGNED_4BYTE) ? BLOCK_READ_A(a_ptr, 0) : a_ptr[sglid] : 0;
@@ -456,6 +520,7 @@ KERNEL(gemm_tiled_opt)(
             a_tile[dot_id] = input0[a_idx];
 #endif // TRANSPOSE_INPUT0
         } // Loading A tile and tile C calculation end
+#endif // K_TILE_ROW_PAIRS
 
 #if TRANSPOSE_INPUT0 == TRANSPOSE_X_LAST
         a_ptr = a_ptr + input0_offset1 - (input0_offset * tile_m_iterations);
@@ -474,17 +539,19 @@ KERNEL(gemm_tiled_opt)(
     #endif
         // Tile C calculation for TN, TT cases
         unroll_for (uint dot_id = 0; dot_id < tile_m_iterations; dot_id++) {
+            B_FLOATN c_tile_k = K_TILE_ACC_INIT(c_tile[dot_id]);
             unroll_for (uint simd_local_id = 0; simd_local_id < SIMD_WIDTH; simd_local_id++) {
             #if B_VEC_SIZE > 1 && TRANSPOSE_INPUT1 == TRANSPOSE_Y_LAST
                 MAKE_VECTOR_TYPE(INPUT1_TYPE, B_VEC_SIZE) b_tile_tmp;
                 unroll_for (uint b_elem = 0; b_elem < B_VEC_SIZE; ++b_elem) {
                     b_tile_tmp[b_elem] = b_tile[b_elem][simd_local_id];
                 }
-                c_tile[dot_id] = mad(ACC_CAST_A(sub_group_broadcast(a_tile[dot_id], simd_local_id)), ACC_CAST_B(b_tile_tmp), c_tile[dot_id]);
+                c_tile_k = mad((INPUT0_TYPE)(sub_group_broadcast(a_tile[dot_id], simd_local_id)), b_tile_tmp, c_tile_k);
             #else
-                c_tile[dot_id] = mad(ACC_CAST_A(sub_group_broadcast(a_tile[dot_id], simd_local_id)), ACC_CAST_B(b_tile[simd_local_id]), c_tile[dot_id]);
+                c_tile_k = mad((INPUT0_TYPE)(sub_group_broadcast(a_tile[dot_id], simd_local_id)), b_tile[simd_local_id], c_tile_k);
             #endif
             }
+            K_TILE_ACC_MERGE(c_tile[dot_id], c_tile_k);
         } // Tile C calculation for TN, TT cases end
 #endif // !TRANSPOSE_INPUT0
 
@@ -621,18 +688,20 @@ KERNEL(gemm_tiled_opt)(
             // Boundary check: prevent OOB access when K is not tile-aligned
             INPUT0_TYPE a_read = ((K_FULL_ITERATIONS * TILE_K + sglid) < K) ? input0[a_idx] : (INPUT0_TYPE)0;
 
+            B_FLOATN c_tile_k = K_TILE_ACC_INIT(c_tile[dot_id]);
             unroll_for (uint simd_id = 0; simd_id < TILE_K_LEFTOVER; simd_id++) {
             #if B_VEC_SIZE > 1
                 #if TRANSPOSE_INPUT1 == TRANSPOSE_Y_LAST
                 MAKE_VECTOR_TYPE(INPUT1_TYPE, B_VEC_SIZE) b_tile_tmp = {b_tile[0][simd_id], b_tile[1][simd_id]};
-                    c_tile[dot_id] = mad(ACC_CAST_A(sub_group_broadcast(a_read, simd_id)), ACC_CAST_B(b_tile_tmp), c_tile[dot_id]);
+                    c_tile_k = mad((INPUT0_TYPE)(sub_group_broadcast(a_read, simd_id)), b_tile_tmp, c_tile_k);
                 #else
-                    c_tile[dot_id] = mad(ACC_CAST_A(sub_group_broadcast(a_read, simd_id)), ACC_CAST_B(b_tile[simd_id]), c_tile[dot_id]);
+                    c_tile_k = mad((INPUT0_TYPE)(sub_group_broadcast(a_read, simd_id)), b_tile[simd_id], c_tile_k);
                 #endif
             #else
-                c_tile[dot_id] = mad(ACC_CAST_A(sub_group_broadcast(a_read, simd_id)), ACC_CAST_B(b_tile[simd_id]), c_tile[dot_id]);
+                c_tile_k = mad((INPUT0_TYPE)(sub_group_broadcast(a_read, simd_id)), b_tile[simd_id], c_tile_k);
             #endif
             }
+            K_TILE_ACC_MERGE(c_tile[dot_id], c_tile_k);
         } // Loading leftovers of the matrix A and tile C calculation end
     }
     #else // IS_DYNAMIC
@@ -666,7 +735,9 @@ KERNEL(gemm_tiled_opt)(
                     b_tile[b_load_id] = b_raw_global_id > N - 1 ? 0 : b_ptr[sglid];
                 }
         #else
-                b_tile[b_load_id] = b_raw_global_id > N - 1 ? 0 : b_ptr[sglid];
+                const INPUT1_TYPE b_val = input1[b_lane_idx];
+                b_tile[b_load_id] = b_raw_global_id > N - 1 ? 0 : b_val;
+                b_lane_idx += input1_offset;
         #endif
                 b_ptr += input1_offset;
             }
@@ -735,9 +806,13 @@ KERNEL(gemm_tiled_opt)(
         INPUT0_TYPE a_read = ((K_FULL_ITERATIONS * TILE_K + sglid) < K) ? input0[a_idx] : (INPUT0_TYPE)0;
 #endif
 #endif // INDIRECT_INPUT0
+#if TILE_K_LEFTOVER
+        B_FLOATN c_tile_k = K_TILE_ACC_INIT(c_tile[dot_id]);
         unroll_for (uint simd_id = 0; simd_id < TILE_K_LEFTOVER; simd_id++) {
-            c_tile[dot_id] = mad(ACC_CAST_A(sub_group_broadcast(a_read, simd_id)), ACC_CAST_B(b_tile[simd_id]), c_tile[dot_id]);
+            c_tile_k = mad((INPUT0_TYPE)(sub_group_broadcast(a_read, simd_id)), b_tile[simd_id], c_tile_k);
         }
+        K_TILE_ACC_MERGE(c_tile[dot_id], c_tile_k);
+#endif // TILE_K_LEFTOVER
     } // Loading leftovers of the matrix A and tile C calculation end
 #endif // IS_DYNAMIC
 
@@ -891,4 +966,7 @@ KERNEL(gemm_tiled_opt)(
 #undef BLOCK_READ_A
 #undef BLOCK_READ_B
 #undef BLOCK_WRITE_C
+#undef K_TILE_ACC_INIT
+#undef K_TILE_ACC_MERGE
+#undef K_TILE_ROW_PAIRS
 #undef VLOAD
