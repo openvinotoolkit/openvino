@@ -37,7 +37,8 @@ behavior".
 - **Map each new test instance to its cell**, one per `Values`/`Combine` expansion: name
   the implementation it selects. `getPrimitiveType()` and `filterCPUInfo*` depend on the
   host ISA, so the same instance can run another kernel, or nothing, on another host.
-  Flag instances that repeat another instance's cell.
+  Flag an instance as redundant only when another instance covers the same cell and the
+  same shape and layout cases (unaligned sizes, shape changes, layouts).
 - **Give the command for an uncovered cell** instead of asking for more testing: the test
   or `benchmark_app` run with `OV_CPU_MAX_ISA` and `ONEDNN_MAX_CPU_ISA` set to the same
   value for a lower x86 ISA ([max_isa.md](../../../../src/plugins/intel_cpu/docs/debug_capabilities/max_isa.md)),

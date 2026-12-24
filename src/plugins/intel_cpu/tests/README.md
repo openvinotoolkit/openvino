@@ -77,10 +77,13 @@ For transformation unit tests, follow
   or an explicit `functionRefs` built from standard ops.
 - Don't run the fusion manually in `SetUp`, and don't add markup that forces a pattern
   (`keep_const_precision`, a hand-placed `mark_as_decompression`). If the plugin doesn't
-  fuse the pattern by itself on a configuration where the fusion is registered, the
-  pipeline has a defect. Some fusions are registered only for particular hosts and
-  precisions: `MLPFusion` and `QKVProjFusion` need `avx512_core_amx` with the bf16 hint, or
-  `avx512_core_amx_fp16` with the f16 hint. Metadata that frontends or model
+  fuse the pattern by itself on a configuration where the fusion is registered and its
+  callback accepts the node, the pipeline has a defect. Some fusions are registered only
+  for particular hosts and precisions: `MLPFusion` and `QKVProjFusion` need
+  `avx512_core_amx` with the bf16 hint, or `avx512_core_amx_fp16` with the f16 hint.
+  `QKVProjFusion` also declines unless the threads per stream are at least 3 and close to a
+  multiple of 3 (for example 4 or 8 threads are rejected), so a test that pins
+  `ov::inference_num_threads` can see the unfused graph. Metadata that frontends or model
   preparation normally supply is fine when the test reproduces that input contract; for
   example, `CompressFloatConstants` creates the decompression marks.
 - A new entry in `shared_tests_instances/skip_tests_config.cpp` that skips a failing test

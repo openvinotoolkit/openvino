@@ -394,8 +394,6 @@ layouts. For convolution-specific post-op and zero-point mechanisms see
   be hand-unrolled scalar code.
 - When the x86 type mapping or support conditions change, change the ARM executors to match
   or reject explicitly.
-- Add a new ISA, precision, or backend as another `ExecutorImplementation` entry with its own
-  `supports()` predicate, not as another ISA branch in the node.
 
 ## Guidelines for kernels
 

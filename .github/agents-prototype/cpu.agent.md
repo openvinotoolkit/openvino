@@ -67,9 +67,9 @@ SKILL.md lists all step files with their purpose and execution order.
      ops that map to oneDNN primitives.
    - Use `CpuParallel` for multi-threaded execution within executors; see
      [executors/README.md](../../src/plugins/intel_cpu/src/nodes/executors/README.md#cpuparallel-multithreading).
-   - Add a new ISA, precision, or backend as another executor implementation with its own
-     `supports()` predicate, not as an ISA branch in the node; see
-     [Guidelines for executors](../../src/plugins/intel_cpu/src/nodes/executors/README.md#guidelines-for-executors).
+   - ISA dispatch is handled by the `supports()` predicate of the executor implementation,
+     not in the node; see
+     [Concrete executors](../../src/plugins/intel_cpu/src/nodes/executors/README.md#concrete-executors).
 5. Run **Testing** skill:
    - Shared single-layer tests
      (`src/plugins/intel_cpu/tests/functional/shared_tests_instances/single_layer_tests/`).
