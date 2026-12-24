@@ -349,11 +349,12 @@ bool GatedResidualDnnlExecutor::usesGemv(size_t rows) const {
 }
 
 void GatedResidualDnnlExecutor::updateGemv(Projection& p, size_t rows) {
-    const auto cache = m_context->getRuntimeCache();
     OPENVINO_ASSERT(p.gemv_params.has_value(), "GatedResidual: GEMV parameters are missing");
     auto jcp = *p.gemv_params;
     jcp.rows = rows;
-    p.gemv = cache
+    jcp.dst_prc = p.dst_prc;
+    jcp.activation = p.activation;
+    p.gemv = m_context->getRuntimeCache()
                  ->getOrCreate(jcp,
                                [](const kernel::jit_gemv_compile_params& params) {
                                    auto created = std::make_shared<kernel::gemv_jit_kernel>(params);
@@ -361,14 +362,6 @@ void GatedResidualDnnlExecutor::updateGemv(Projection& p, size_t rows) {
                                    return created;
                                })
                  .first;
-    p.epilogue = cache
-                     ->getOrCreate(kernel::jit_gemv_epilogue_compile_params{p.activation, p.dst_prc},
-                                   [](const kernel::jit_gemv_epilogue_compile_params& jcp) {
-                                       auto created = std::make_shared<kernel::gemv_epilogue_jit_kernel>(jcp);
-                                       created->create_kernel();
-                                       return created;
-                                   })
-                     .first;
 }
 
 void GatedResidualDnnlExecutor::executeGemv(std::initializer_list<Projection*> stage, size_t rows) {
@@ -385,12 +378,16 @@ void GatedResidualDnnlExecutor::executeGemv(std::initializer_list<Projection*> s
         float* dot_products;
         size_t tasks;
     };
+    constexpr size_t kMaxStageJobs = 2;
+    // The kernels were compiled in update() for m_rows rows and read exactly that many.
+    OPENVINO_ASSERT(rows == m_rows, "GatedResidual: GEMV row count differs from the compiled kernels");
+    OPENVINO_ASSERT(stage.size() <= kMaxStageJobs, "GatedResidual: too many GEMV projections in a stage");
     const size_t threads = static_cast<size_t>(std::max(1, CpuParallel::get_num_worker_threads()));
     size_t stage_elements = 0;
     for (const auto* p : stage) {
         stage_elements += p->n * p->k;
     }
-    std::array<Job, 2> jobs{};
+    std::array<Job, kMaxStageJobs> jobs{};
     size_t job_count = 0;
     size_t total_tasks = 0;
     size_t scratch_offset = 0;
@@ -437,18 +434,13 @@ void GatedResidualDnnlExecutor::executeGemv(std::initializer_list<Projection*> s
         call.scales = job.scales != nullptr ? job.scales + first * job.scale_stride_bytes : nullptr;
         call.zero_points = job.zero_points;
         call.zero_point_first = first * job.zero_point_groups;
-        call.dst = job.dot_products + first;
+        call.dot = job.dot_products + first;
+        call.dst = job.dst + first * p.dst_prc.size();
         call.channels = count;
-        call.dst_stride_bytes = p.n * sizeof(float);
+        call.dot_stride_bytes = p.n * sizeof(float);
+        call.dst_stride_bytes = p.n * p.dst_prc.size();
+        call.scale = p.activation_scale;
         (*p.gemv)(&call);
-        for (size_t r = 0; r < rows; r++) {
-            const size_t offset = r * p.n + first;
-            kernel::jit_gemv_epilogue_call_args args{job.dot_products + offset,
-                                                     job.dst + offset * p.dst_prc.size(),
-                                                     count,
-                                                     p.activation_scale};
-            (*p.epilogue)(&args);
-        }
     });
 }
 

@@ -9,6 +9,7 @@
 #include <common/c_types_map.hpp>
 #include <common/utils.hpp>
 #include <cpu/x64/cpu_isa_traits.hpp>
+#include <cpu/x64/injectors/injector_utils.hpp>
 #include <cpu/x64/injectors/jit_uni_eltwise_injector.hpp>
 #include <cpu/x64/jit_generator.hpp>
 #include <cstddef>
@@ -30,25 +31,6 @@ namespace {
 
 #define GET_ARG_OFF(field) offsetof(jit_gemv_call_args, field)
 
-bool is_four_bit(const ov::element::Type& prc) {
-    return ov::intel_cpu::any_of(prc, ov::element::u4, ov::element::i4);
-}
-
-bool is_eight_bit(const ov::element::Type& prc) {
-    return ov::intel_cpu::any_of(prc, ov::element::u8, ov::element::i8);
-}
-
-bool is_signed(const ov::element::Type& prc) {
-    return ov::intel_cpu::any_of(prc, ov::element::i4, ov::element::i8);
-}
-
-// Channels processed together for `rows` rows: they share the activation loads.
-size_t channel_block(size_t rows) {
-    // rows * channels accumulators of at most 16 vectors; more channels share every activation load.
-    constexpr size_t kBlocks[gemv_jit_kernel::max_rows] = {6, 4, 4, 3, 3, 2, 2, 2};
-    return kBlocks[rows - 1];
-}
-
 }  // namespace
 
 size_t jit_gemv_compile_params::hash() const {
@@ -57,6 +39,8 @@ size_t jit_gemv_compile_params::hash() const {
     seed = dnnl::impl::hash_combine(seed, k);
     seed = dnnl::impl::hash_combine(seed, weights_prc.hash());
     seed = dnnl::impl::hash_combine(seed, x_prc.hash());
+    seed = dnnl::impl::hash_combine(seed, dst_prc.hash());
+    seed = dnnl::impl::hash_combine(seed, static_cast<size_t>(activation));
     seed = dnnl::impl::hash_combine(seed, group_size);
     seed = dnnl::impl::hash_combine(seed, static_cast<size_t>(scales_per_tensor));
     seed = dnnl::impl::hash_combine(seed, static_cast<size_t>(has_zero_points));
@@ -67,21 +51,25 @@ size_t jit_gemv_compile_params::hash() const {
 
 bool jit_gemv_compile_params::operator==(const jit_gemv_compile_params& rhs) const {
     return rows == rhs.rows && k == rhs.k && weights_prc == rhs.weights_prc && x_prc == rhs.x_prc &&
-           group_size == rhs.group_size && scales_per_tensor == rhs.scales_per_tensor &&
-           has_zero_points == rhs.has_zero_points && zero_points_per_tensor == rhs.zero_points_per_tensor &&
-           scale_prc == rhs.scale_prc;
+           dst_prc == rhs.dst_prc && activation == rhs.activation && group_size == rhs.group_size &&
+           scales_per_tensor == rhs.scales_per_tensor && has_zero_points == rhs.has_zero_points &&
+           zero_points_per_tensor == rhs.zero_points_per_tensor && scale_prc == rhs.scale_prc;
 }
 
 gemv_jit_kernel::gemv_jit_kernel(const jit_gemv_compile_params& jcp)
-    : JitKernel(jit_name(), jcp, jcp.x_prc == ov::element::bf16 ? avx512_core_bf16 : avx512_core) {}
+    : JitKernel(jit_name(),
+                jcp,
+                jcp.x_prc == ov::element::bf16 || jcp.dst_prc == ov::element::bf16 ? avx512_core_bf16 : avx512_core) {}
 
 gemv_jit_kernel::~gemv_jit_kernel() = default;
 
 bool gemv_jit_kernel::supports(const jit_gemv_compile_params& jcp) {
-    const bool integer = is_four_bit(jcp.weights_prc) || is_eight_bit(jcp.weights_prc);
+    const bool integer =
+        jcp.weights_prc.is_integral_number() && ov::intel_cpu::any_of(jcp.weights_prc.bitwidth(), 4U, 8U);
     const bool floating = ov::intel_cpu::any_of(jcp.weights_prc, ov::element::f32, ov::element::f16, ov::element::bf16);
     if ((!integer && !floating) || ov::intel_cpu::none_of(jcp.x_prc, ov::element::bf16, ov::element::f32) ||
-        jcp.rows < 1 || jcp.rows > max_rows || jcp.k == 0 || jcp.k % step_elems_bf16 != 0) {
+        ov::intel_cpu::none_of(jcp.dst_prc, ov::element::bf16, ov::element::f32) || jcp.rows < 1 ||
+        jcp.rows > max_rows || jcp.k == 0 || jcp.k % step_elems_bf16 != 0) {
         return false;
     }
     if (floating) {
@@ -103,10 +91,10 @@ void gemv_jit_kernel::generate() {
     OPENVINO_ASSERT(isValidIsa(m_isa), "gemv_jit_kernel: the host lacks the instruction set of the kernel");
 
     const size_t rows = jcp.rows;
-    const bool four_bit = is_four_bit(jcp.weights_prc);
-    const bool eight_bit = is_eight_bit(jcp.weights_prc);
-    const bool scaled = four_bit || eight_bit;
-    const bool signed_weights = is_signed(jcp.weights_prc);
+    const bool scaled = jcp.weights_prc.is_integral_number();  // supports() leaves u4, i4, u8 and i8
+    const bool four_bit = scaled && jcp.weights_prc.bitwidth() == 4;
+    const bool eight_bit = scaled && jcp.weights_prc.bitwidth() == 8;
+    const bool signed_weights = scaled && jcp.weights_prc.is_signed();
     const bool bf16_x = jcp.x_prc == ov::element::bf16;
     const size_t step = bf16_x ? step_elems_bf16 : step_elems_f32;
     const size_t x_bytes = jcp.x_prc.size();
@@ -115,7 +103,7 @@ void gemv_jit_kernel::generate() {
         return elems * jcp.weights_prc.bitwidth() / 8;
     };
 
-    // Loop structure: groups (one scale and zero point per channel), chunks of a group, unrolled steps of a chunk.
+    // Loops: groups, chunks of a group, unrolled steps of a chunk.
     const size_t groups = scaled && !jcp.scales_per_tensor ? jcp.k / jcp.group_size : 1;
     const size_t group_elems = jcp.k / groups;
     size_t chunk_elems = max_chunk_elems;
@@ -125,7 +113,7 @@ void gemv_jit_kernel::generate() {
     const size_t chunks = group_elems / chunk_elems;
     const size_t steps = chunk_elems / step;
 
-    // Strides between channels. A per-tensor scale or zero point has stride 0 and does not advance with the group.
+    // A per-tensor scale or zero point has stride 0.
     const size_t scale_groups = scaled && !jcp.scales_per_tensor ? jcp.k / jcp.group_size : 0;
     const size_t zero_point_groups = scaled && !jcp.zero_points_per_tensor ? jcp.k / jcp.group_size : 0;
     const size_t scale_stride = scale_groups * scale_bytes;
@@ -133,55 +121,39 @@ void gemv_jit_kernel::generate() {
     const size_t zero_point_advance = zero_point_groups != 0 ? 1 : 0;
     const size_t weight_stride = weight_bytes(jcp.k);
     const size_t x_stride = jcp.k * x_bytes;
-    const size_t block = channel_block(rows);
+    const size_t block = channel_blocks[rows - 1];
 
-    const Reg64 reg_x = r8;
-    const Reg64 reg_w = r9;
-    const Reg64 reg_s = r10;
-    const Reg64 reg_z = r11;
-    const Reg64 reg_dst = r12;
-    const Reg64 reg_channels = r13;
-    const Reg64 reg_dst_stride = r14;
-    const Reg64 reg_zero_point_index = r15;
-    const Reg64 reg_group_count = rbx;
-    const Reg64 reg_chunk_count = rbp;
-    const Reg64 reg_tmp = rax;
-    const Reg64 reg_tmp2 = rsi;
-    const Reg64 reg_dst_row = rdx;
-
-    // Vector map for `ch` channels: accumulators, decoded weights, then the loader state of every channel.
-    struct Map {
-        int acc, w, state0, state1;
-    };
-    const auto map_for = [&](size_t ch) {
-        Map m{};
-        const auto c = static_cast<int>(ch);
-        m.acc = 0;
-        m.w = static_cast<int>(rows * ch);
-        m.state0 = m.w + c;
-        m.state1 = m.state0 + c;
-        OPENVINO_ASSERT(m.state1 + (eight_bit ? c : 0) <= (four_bit ? iota_reg : max_block_regs),
-                        "gemv_jit_kernel: out of vector registers");
-        return m;
-    };
+    const Reg64 reg_x(gpr_x);
+    const Reg64 reg_w(gpr_w);
+    const Reg64 reg_s(gpr_s);
+    const Reg64 reg_z(gpr_z);
+    const Reg64 reg_dot(gpr_dot);
+    const Reg64 reg_channels(gpr_channels);
+    const Reg64 reg_dot_stride(gpr_dot_stride);
+    const Reg64 reg_zero_point_index(gpr_zero_point_idx);
+    const Reg64 reg_group_count(gpr_group_count);
+    const Reg64 reg_chunk_count(gpr_chunk_count);
+    const Reg64 reg_tmp(gpr_tmp);
+    const Reg64 reg_tmp2(gpr_tmp2);
+    const Reg64 reg_tile_row(gpr_tile_row);
 
     preamble();
     mov(reg_x, ptr[abi_param1 + GET_ARG_OFF(x)]);
     mov(reg_w, ptr[abi_param1 + GET_ARG_OFF(weights)]);
     mov(reg_s, ptr[abi_param1 + GET_ARG_OFF(scales)]);
     mov(reg_z, ptr[abi_param1 + GET_ARG_OFF(zero_points)]);
-    mov(reg_dst, ptr[abi_param1 + GET_ARG_OFF(dst)]);
+    mov(reg_dot, ptr[abi_param1 + GET_ARG_OFF(dot)]);
     mov(reg_channels, ptr[abi_param1 + GET_ARG_OFF(channels)]);
-    mov(reg_dst_stride, ptr[abi_param1 + GET_ARG_OFF(dst_stride_bytes)]);
+    mov(reg_dot_stride, ptr[abi_param1 + GET_ARG_OFF(dot_stride_bytes)]);
     mov(reg_zero_point_index, ptr[abi_param1 + GET_ARG_OFF(zero_point_first)]);
     Label l_iota;
     if (four_bit) {
         mov(reg_tmp.cvt32(), nibble_mask);
-        vpbroadcastd(Zmm(mask_reg), reg_tmp.cvt32());
-        vmovdqu32(Zmm(iota_reg), ptr[rip + l_iota]);
+        vpbroadcastd(Zmm(vreg_mask), reg_tmp.cvt32());
+        vmovdqu32(Zmm(vreg_iota), ptr[rip + l_iota]);
     }
 
-    // Scale of channel j and the current group, broadcast to f32 in `dst`.
+    // Scale of channel j as f32, broadcast.
     const auto emit_scale = [&](const Zmm& dst, size_t j) {
         const Address s_addr = ptr[reg_s + static_cast<int>(j * scale_stride)];
         switch (jcp.scale_prc) {
@@ -200,8 +172,7 @@ void gemv_jit_kernel::generate() {
         }
     };
 
-    // Zero point of channel j and the current group as an integer in reg_tmp2. 4-bit zero points are packed two per
-    // byte in flat order, so the nibble follows the parity of the flat index.
+    // Zero point of channel j into reg_tmp2; 4-bit ones are nibble-packed in flat order.
     const auto emit_zero_point = [&](size_t j) {
         lea(reg_tmp, ptr[reg_zero_point_index + static_cast<int>(j * zero_point_groups)]);
         if (four_bit) {
@@ -223,14 +194,13 @@ void gemv_jit_kernel::generate() {
         }
     };
 
-    // Loader, per channel and group. 4-bit: table[v] = (v - zero point) * scale (bf16 for bf16 activations, f32
-    // otherwise). 8-bit: scale and zero point * scale.
-    const auto emit_prepare_group = [&](size_t ch, const Map& m) {
+    // Per group: 4-bit builds the table (v - zero point) * scale, 8-bit keeps scale and zero point * scale.
+    const auto emit_prepare_group = [&](size_t ch, const block_vregs& m) {
         for (size_t j = 0; j < ch; j++) {
             const Zmm state0(m.state0 + static_cast<int>(j));
             const Zmm state1(m.state1 + static_cast<int>(j));
-            const Zmm tmp1(tmp1_reg);
-            const Zmm iota(iota_reg);
+            const Zmm tmp1(vreg_tmp1);
+            const Zmm iota(vreg_iota);
             if (four_bit) {
                 emit_scale(tmp1, j);
                 if (jcp.has_zero_points) {
@@ -257,7 +227,6 @@ void gemv_jit_kernel::generate() {
         }
     };
 
-    // `count` values of `src` precision at reg_w + offset as `dst_prc` (f32, or the stored precision as it is).
     const auto emit_typed_load =
         [&](const Zmm& dst, ov::element::Type src, ov::element::Type dst_prc, int count, int offset) {
             const auto seed = load_emitter_params(src, dst_prc, count).hash();
@@ -268,17 +237,16 @@ void gemv_jit_kernel::generate() {
                                         {static_cast<size_t>(dst.getIdx())});
         };
 
-    // Loader, per step: the values of `step` weights of channel j in natural k order, scale applied.
-    const auto emit_decode = [&](size_t j, size_t s, const Map& m) {
+    // Weights of channel j for step s, in k order, scale applied.
+    const auto emit_decode = [&](size_t j, size_t s, const block_vregs& m) {
         const Zmm w(m.w + static_cast<int>(j));
-        const Zmm tmp0(tmp0_reg);
+        const Zmm tmp0(vreg_tmp0);
         const auto off = static_cast<int>(j * weight_stride + weight_bytes(s * step));
         const auto bytes_addr = [&](size_t extra_bytes) {
             return ptr[reg_w + off + static_cast<int>(extra_bytes)];
         };
         const Zmm state0(m.state0 + static_cast<int>(j));
         const Zmm state1(m.state1 + static_cast<int>(j));
-        // Two f32 halves of 16 values into one register of 32 bf16 (low half from the first argument).
         const auto pack_halves = [&](const Zmm& low, const Zmm& high) {
             vcvtne2ps2bf16(low, high, low);
         };
@@ -292,10 +260,10 @@ void gemv_jit_kernel::generate() {
             }
             if (bf16_x) {
                 vpslld(tmp0, w, nibble_spread_shift);
-                vpternlogd(w, tmp0, Zmm(mask_reg), ternlog_or_and);
+                vpternlogd(w, tmp0, Zmm(vreg_mask), ternlog_or_and);
             } else {
                 vpslld(tmp_low, w_low, nibble_spread_shift);
-                vpternlogd(w_low, tmp_low, Ymm(mask_reg), ternlog_or_and);
+                vpternlogd(w_low, tmp_low, Ymm(vreg_mask), ternlog_or_and);
             }
             if (bf16_x) {
                 vpermw(w, w, state0);
@@ -323,7 +291,6 @@ void gemv_jit_kernel::generate() {
                 pack_halves(w, tmp0);
             }
         } else {
-            // Float weights: a step of `step` values, as bf16 pairs of f32 halves (bf16 activations) or as f32.
             const auto stored = jcp.weights_prc;
             const auto base = static_cast<int>(off);
             if (stored == ov::element::bf16 && bf16_x) {
@@ -342,7 +309,7 @@ void gemv_jit_kernel::generate() {
         }
     };
 
-    // acc (zmm) -> scalar sum stored at [reg_dst_row + 4 * j].
+    // Horizontal sum of acc, stored at [reg_tile_row + 4 * j].
     const auto emit_store_sum = [&](const Zmm& acc, const Zmm& tmp, size_t j) {
         vextractf32x8(Ymm(tmp.getIdx()), acc, 1);
         vaddps(Ymm(acc.getIdx()), Ymm(acc.getIdx()), Ymm(tmp.getIdx()));
@@ -352,11 +319,13 @@ void gemv_jit_kernel::generate() {
         vaddps(Xmm(acc.getIdx()), Xmm(acc.getIdx()), Xmm(tmp.getIdx()));
         vmovshdup(Xmm(tmp.getIdx()), Xmm(acc.getIdx()));
         vaddss(Xmm(acc.getIdx()), Xmm(acc.getIdx()), Xmm(tmp.getIdx()));
-        vmovss(ptr[reg_dst_row + static_cast<int>(j * sizeof(float))], Xmm(acc.getIdx()));
+        vmovss(ptr[reg_tile_row + static_cast<int>(j * sizeof(float))], Xmm(acc.getIdx()));
     };
 
     const auto emit_blocks = [&](size_t ch) {
-        const Map m = map_for(ch);
+        const auto m = block_layout(rows, ch);
+        OPENVINO_ASSERT(m.state1 + (eight_bit ? static_cast<int>(ch) : 0) <= (four_bit ? vreg_iota : vreg_tmp1),
+                        "gemv_jit_kernel: out of vector registers");
         Label l_group;
         Label l_chunk;
         Label l_block;
@@ -412,14 +381,14 @@ void gemv_jit_kernel::generate() {
             jnz(l_group, T_NEAR);
         }
 
-        mov(reg_dst_row, reg_dst);
+        mov(reg_tile_row, reg_dot);
         for (size_t r = 0; r < rows; r++) {
             for (size_t j = 0; j < ch; j++) {
-                emit_store_sum(Zmm(m.acc + static_cast<int>(r * ch + j)), Zmm(tmp0_reg), j);
+                emit_store_sum(Zmm(m.acc + static_cast<int>(r * ch + j)), Zmm(vreg_tmp0), j);
             }
-            add(reg_dst_row, reg_dst_stride);
+            add(reg_tile_row, reg_dot_stride);
         }
-        // Next channel block: the pointers advanced by k elements of the first channel, move them to the next channel.
+        // Move the pointers from the end of channel 0 to the next block.
         add(reg_w, static_cast<int>(ch * weight_stride) - static_cast<int>(weight_bytes(jcp.k)));
         sub(reg_x, static_cast<int>(jcp.k * x_bytes));
         if (scaled) {
@@ -429,19 +398,119 @@ void gemv_jit_kernel::generate() {
                     static_cast<int>(ch * zero_point_groups) - static_cast<int>(groups * zero_point_advance));
             }
         }
-        add(reg_dst, static_cast<int>(ch * sizeof(float)));
+        add(reg_dot, static_cast<int>(ch * sizeof(float)));
         sub(reg_channels, static_cast<int>(ch));
         cmp(reg_channels, static_cast<int>(ch));
         jae(l_block, T_NEAR);
         L(l_done);
     };
 
+    // Phase 2: dst = activation(scale * dot), 16 channels at a time with a masked tail.
+    const auto alg = jcp.activation == gemv_activation::swish ? dnnl::impl::alg_kind::eltwise_swish
+                                                              : dnnl::impl::alg_kind::eltwise_logistic;
+    jit_uni_eltwise_injector_t<avx512_core> injector(this,
+                                                     alg,
+                                                     1.F,
+                                                     0.F,
+                                                     1.F,
+                                                     dnnl::impl::data_type::f32,
+                                                     true,
+                                                     Reg64(gpr_injector_table),
+                                                     Opmask(opmask_injector),
+                                                     true,
+                                                     false,
+                                                     false,
+                                                     true);
+    // Explicit aux vectors keep the injector from spilling.
+    injector_utils::vmm_index_set_t injector_aux;
+    const int injector_aux_count = jit_uni_eltwise_injector_t<avx512_core>::aux_vecs_count(alg, true, 0.F);
+    OPENVINO_ASSERT(vreg_injector_aux_first + injector_aux_count <= vreg_iota,
+                    "gemv_jit_kernel: injector aux overflow");
+    for (int i = 0; i < injector_aux_count; i++) {
+        injector_aux.insert(vreg_injector_aux_first + i);
+    }
+    const auto emit_activation = [&]() {
+        const Reg64 reg_dot_row(gpr_dot_row);
+        const Reg64 reg_out_row(gpr_out_row);
+        const Reg64 reg_count(gpr_count);
+        const Reg64 reg_src(gpr_src);
+        const Reg64 reg_out(gpr_out);
+        const Reg64 reg_dot_step(gpr_dot_step);
+        const Reg64 reg_out_step(gpr_out_step);
+        const Reg64 reg_all_channels(gpr_all_channels);
+        const Reg64 reg_rows_left(gpr_rows_left);
+        const Reg64 reg_mask(gpr_tail_mask);
+        const Reg64 reg_shift(gpr_shift);
+        const Opmask tail(opmask_tail);
+        const Zmm v_val(vreg_value);
+        const Zmm v_scale(vreg_scale);
+        const Zmm v_out(vreg_result);
+        const bool bf16_dst = jcp.dst_prc == ov::element::bf16;
+
+        mov(reg_dot_row, ptr[abi_param1 + GET_ARG_OFF(dot)]);
+        mov(reg_out_row, ptr[abi_param1 + GET_ARG_OFF(dst)]);
+        mov(reg_dot_step, ptr[abi_param1 + GET_ARG_OFF(dot_stride_bytes)]);
+        mov(reg_out_step, ptr[abi_param1 + GET_ARG_OFF(dst_stride_bytes)]);
+        mov(reg_all_channels, ptr[abi_param1 + GET_ARG_OFF(channels)]);
+        vbroadcastss(v_scale, ptr[abi_param1 + GET_ARG_OFF(scale)]);
+        injector.load_table_addr();
+        mov(reg_rows_left, rows);
+
+        Label l_row;
+        Label l_loop;
+        Label l_full;
+        Label l_row_end;
+        L(l_row);
+        mov(reg_count, reg_all_channels);
+        mov(reg_src, reg_dot_row);
+        mov(reg_out, reg_out_row);
+        L(l_loop);
+        test(reg_count, reg_count);
+        jle(l_row_end, T_NEAR);
+        mov(reg_mask.cvt32(), 0xFFFF);
+        cmp(reg_count, static_cast<int>(vec_elems));
+        jae(l_full, T_NEAR);
+        mov(reg_shift, reg_count);
+        mov(reg_mask.cvt32(), 1);
+        shl(reg_mask.cvt32(), cl);
+        dec(reg_mask.cvt32());
+        L(l_full);
+        kmovw(tail, reg_mask.cvt32());
+
+        vmovups(v_val | tail | T_z, ptr[reg_src]);
+        vmulps(v_val, v_val, v_scale);
+        injector.compute_vector_range(v_val.getIdx(), v_val.getIdx() + 1, injector_aux);
+        if (jcp.activation == gemv_activation::twice_sigmoid) {
+            vaddps(v_out, v_val, v_val);
+        } else {
+            vmovaps(v_out, v_val);
+        }
+        if (bf16_dst) {
+            vcvtneps2bf16(Ymm(v_val.getIdx()), v_out);
+            vmovdqu16(ptr[reg_out] | tail, Ymm(v_val.getIdx()));
+            add(reg_out, static_cast<int>(vec_elems * sizeof(uint16_t)));
+        } else {
+            vmovups(ptr[reg_out] | tail, v_out);
+            add(reg_out, static_cast<int>(vec_elems * sizeof(float)));
+        }
+        add(reg_src, static_cast<int>(vec_elems * sizeof(float)));
+        sub(reg_count, static_cast<int>(vec_elems));
+        jmp(l_loop, T_NEAR);
+        L(l_row_end);
+        add(reg_dot_row, reg_dot_step);
+        add(reg_out_row, reg_out_step);
+        dec(reg_rows_left);
+        jnz(l_row, T_NEAR);
+    };
+
     emit_blocks(block);
-    // The channels left over run with a block of their own size, keeping the independent chains.
+    // Leftover channels run with smaller blocks.
     for (size_t rest = block - 1; rest >= 1; rest--) {
         emit_blocks(rest);
     }
+    emit_activation();
     postamble();
+    injector.prepare_table();
     for (const auto& emitter : m_emitters) {
         emitter.second->emit_data();
     }
@@ -456,99 +525,5 @@ void gemv_jit_kernel::generate() {
 }
 
 #undef GET_ARG_OFF
-
-size_t jit_gemv_epilogue_compile_params::hash() const {
-    size_t seed = 0;
-    seed = dnnl::impl::hash_combine(seed, static_cast<size_t>(activation));
-    seed = dnnl::impl::hash_combine(seed, dst_prc.hash());
-    return seed;
-}
-
-bool jit_gemv_epilogue_compile_params::operator==(const jit_gemv_epilogue_compile_params& rhs) const {
-    return activation == rhs.activation && dst_prc == rhs.dst_prc;
-}
-
-gemv_epilogue_jit_kernel::gemv_epilogue_jit_kernel(const jit_gemv_epilogue_compile_params& jcp)
-    : JitKernel(jit_name(), jcp, jcp.dst_prc == ov::element::bf16 ? avx512_core_bf16 : avx512_core) {}
-
-void gemv_epilogue_jit_kernel::generate() {
-    const auto& jcp = m_jcp;
-    OPENVINO_ASSERT(any_of(jcp.dst_prc, ov::element::f32, ov::element::bf16),
-                    "gemv_epilogue_jit_kernel: unsupported precision");
-    OPENVINO_ASSERT(isValidIsa(m_isa), "gemv_epilogue_jit_kernel: the host lacks the instruction set of the kernel");
-    const bool bf16 = jcp.dst_prc == ov::element::bf16;
-    const auto alg = jcp.activation == gemv_activation::swish ? dnnl::impl::alg_kind::eltwise_swish
-                                                              : dnnl::impl::alg_kind::eltwise_logistic;
-
-    const Reg64 reg_src = r8;
-    const Reg64 reg_dst = r9;
-    const Reg64 reg_count = r10;
-    const Reg64 reg_tmp = rdx;
-    const Opmask tail = k1;
-
-    const Zmm v_val(0);
-    const Zmm v_scale(1);
-    const Zmm v_out(2);
-
-    jit_uni_eltwise_injector_t<avx512_core> injector(this,
-                                                     alg,
-                                                     1.F,
-                                                     0.F,
-                                                     1.F,
-                                                     dnnl::impl::data_type::f32,
-                                                     true,
-                                                     Reg64(Operand::RAX),
-                                                     Opmask(2),
-                                                     true,
-                                                     false,
-                                                     true,
-                                                     true);
-
-    preamble();
-    mov(reg_src, ptr[abi_param1 + offsetof(jit_gemv_epilogue_call_args, src)]);
-    mov(reg_dst, ptr[abi_param1 + offsetof(jit_gemv_epilogue_call_args, dst)]);
-    mov(reg_count, ptr[abi_param1 + offsetof(jit_gemv_epilogue_call_args, count)]);
-    vbroadcastss(v_scale, ptr[abi_param1 + offsetof(jit_gemv_epilogue_call_args, scale)]);
-    injector.load_table_addr();
-
-    Label l_loop;
-    Label l_full;
-    Label l_end;
-    L(l_loop);
-    test(reg_count, reg_count);
-    jle(l_end, T_NEAR);
-    mov(reg_tmp.cvt32(), 0xFFFF);
-    cmp(reg_count, static_cast<int>(vec_elems));
-    jae(l_full, T_NEAR);
-    mov(rcx, reg_count);
-    mov(reg_tmp.cvt32(), 1);
-    shl(reg_tmp.cvt32(), cl);
-    dec(reg_tmp.cvt32());
-    L(l_full);
-    kmovw(tail, reg_tmp.cvt32());
-
-    vmovups(v_val | tail | T_z, ptr[reg_src]);
-    vmulps(v_val, v_val, v_scale);
-    injector.compute_vector_range(v_val.getIdx(), v_val.getIdx() + 1);
-    if (jcp.activation == gemv_activation::twice_sigmoid) {
-        vaddps(v_out, v_val, v_val);
-    } else {
-        vmovaps(v_out, v_val);
-    }
-    if (bf16) {
-        vcvtneps2bf16(Ymm(v_val.getIdx()), v_out);
-        vmovdqu16(ptr[reg_dst] | tail, Ymm(v_val.getIdx()));
-        add(reg_dst, static_cast<int>(vec_elems * 2));
-    } else {
-        vmovups(ptr[reg_dst] | tail, v_out);
-        add(reg_dst, static_cast<int>(vec_elems * sizeof(float)));
-    }
-    add(reg_src, static_cast<int>(vec_elems * sizeof(float)));
-    sub(reg_count, static_cast<int>(vec_elems));
-    jmp(l_loop, T_NEAR);
-    L(l_end);
-    postamble();
-    injector.prepare_table();
-}
 
 }  // namespace ov::intel_cpu::kernel

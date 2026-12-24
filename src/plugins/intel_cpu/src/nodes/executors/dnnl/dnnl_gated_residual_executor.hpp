@@ -98,7 +98,6 @@ private:
         size_t part_m = 0;
         std::optional<kernel::jit_gemv_compile_params> gemv_params;
         std::shared_ptr<kernel::gemv_jit_kernel> gemv;
-        std::shared_ptr<kernel::gemv_epilogue_jit_kernel> epilogue;
         kernel::gemv_activation activation = kernel::gemv_activation::swish;
         float activation_scale = 1.0F;
     };
