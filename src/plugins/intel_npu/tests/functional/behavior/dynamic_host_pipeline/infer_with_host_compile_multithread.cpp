@@ -680,74 +680,7 @@ void InferWithHostCompileMultithreadTests::runZeroInputOutputTensorInfer(bool co
 
 TEST_P(InferWithHostCompileMultithreadTests, MT_PerThreadCompileZeroInputOutputTensorInfer) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-
-    constexpr size_t kThreadCount = 4;
-    constexpr size_t kInferLoops = 3;
-    auto referenceModel = createModelByName(selectedModelName);
-    const ov::Shape shapeLarge = makeInputShape(referenceModel, 1, true);
-    const ov::Shape shapeSmall = makeInputShape(referenceModel, 1, false);
-    ov::CompiledModel referenceCompiledModel;
-    try {
-        referenceCompiledModel = core.compile_model(referenceModel, ov::test::utils::DEVICE_TEMPLATE);
-    } catch (const ov::Exception& e) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable" << e.what();;
-    }
-
-    for (bool sharedQueue : {true, false}) {
-        const auto cfg = makeConfig(sharedQueue);
-        std::atomic<size_t> successInferCount{0};
-        std::vector<std::shared_ptr<ov::Model>> models(kThreadCount);
-        std::vector<std::shared_ptr<ov::CompiledModel>> compiledModels(kThreadCount);
-        std::vector<std::shared_ptr<ov::InferRequest>> requests(kThreadCount);
-        std::vector<std::shared_ptr<ov::InferRequest>> referenceRequests(kThreadCount);
-        std::vector<ov::Tensor> inputs(kThreadCount);
-        std::vector<ov::Tensor> outputs(kThreadCount);
-        for (size_t inferIdx = 0; inferIdx < kInferLoops; ++inferIdx) {
-            const bool useAltShape = (inferIdx % 2U) == 1U;
-            const auto& shape = useAltShape ? shapeSmall : shapeLarge;
-            runConcurrentlyAsync(
-                kThreadCount,
-                [this,
-                 &cfg,
-                 &referenceCompiledModel,
-                 &models,
-                 &compiledModels,
-                 &requests,
-                 &referenceRequests,
-                 &inputs,
-                 &outputs,
-                 &shape,
-                 inferIdx](size_t threadIdx) {
-                    if (!models[threadIdx]) {
-                        models[threadIdx] = createModelByName(selectedModelName);
-                        compiledModels[threadIdx] = std::make_shared<ov::CompiledModel>(
-                            core.compile_model(models[threadIdx], target_device, cfg));
-                        requests[threadIdx] =
-                            std::make_shared<ov::InferRequest>(compiledModels[threadIdx]->create_infer_request());
-                        referenceRequests[threadIdx] =
-                            std::make_shared<ov::InferRequest>(referenceCompiledModel.create_infer_request());
-                    }
-                    auto zeroContext = core.get_default_context(target_device);
-                    const int seed = static_cast<int>(100 + threadIdx * 11 + inferIdx);
-                    inputs[threadIdx] = makeZeroInputTensor(zeroContext, models[threadIdx], shape, seed);
-                    outputs[threadIdx] = zeroContext.create_host_tensor(models[threadIdx]->output().get_element_type(),
-                                                                        makeOutputShape(selectedModelName, shape));
-                    requests[threadIdx]->set_tensor(models[threadIdx]->input(), inputs[threadIdx]);
-                    requests[threadIdx]->set_tensor(models[threadIdx]->output(), outputs[threadIdx]);
-                    referenceRequests[threadIdx]->set_input_tensor(0, inputs[threadIdx]);
-                },
-                [&requests](size_t threadIdx) {
-                    requests[threadIdx]->start_async();
-                },
-                [&requests, &referenceRequests, &successInferCount](size_t threadIdx) {
-                    waitAndCompare(*requests[threadIdx], *referenceRequests[threadIdx]);
-                    successInferCount.fetch_add(1, std::memory_order_relaxed);
-                });
-        }
-
-        ASSERT_EQ(successInferCount.load(std::memory_order_relaxed), kThreadCount * kInferLoops)
-            << "Unexpected successful per-thread zero tensor infer count";
-    }
+    runZeroInputOutputTensorInfer(true);
 }
 
 TEST_P(InferWithHostCompileMultithreadTests, MT_CompileAndInferOverlap) {
