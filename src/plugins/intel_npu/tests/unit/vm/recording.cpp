@@ -1,0 +1,109 @@
+#include <gtest/gtest.h>
+
+#include <array>
+
+#include "recording.hpp"
+
+namespace intel_npu::vm {
+namespace {
+class VMRecordingTest : public testing::Test {
+protected:
+    std::array<MemRef, 4> refs{MemRef(0), MemRef(0), MemRef(0), MemRef(0)};
+    std::array<npu_vm_runtime_mem_ref_handle_t, 4> handles{};
+    std::array<int, 4> data{1, 2, 0, 0};
+    npu_vm_runtime_execute_params2_t params{};
+    int resets = 0;
+    int records = 0;
+    int replays = 0;
+    const int* source = nullptr;
+    int* destination = nullptr;
+
+    void bind(size_t index, int& value) {
+        ASSERT_EQ(npuVMRuntimeSetMemRef(handles[index], &value, &value, 0, nullptr, nullptr, 0),
+                  NPU_VM_RUNTIME_RESULT_SUCCESS);
+    }
+
+    void SetUp() override {
+        for (size_t index = 0; index < refs.size(); ++index) {
+            handles[index] = reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&refs[index]);
+            ASSERT_NO_FATAL_FAILURE(bind(index, data[index]));
+        }
+        params.pInputs = handles.data();
+        params.numOfInputs = 2;
+        params.pOutputs = handles.data() + 2;
+        params.numOfOutputs = 2;
+    }
+
+    npu_vm_runtime_result_t runLists(bool reusable = true) {
+        return executeCommandLists(
+            params, recordingRequired(reusable, params), false,
+            [this] {
+                ++resets;
+                return NPU_VM_SUCCESS;
+            },
+            [this] {
+                ++records;
+                source = static_cast<const int*>(refs[1].data);
+                destination = static_cast<int*>(const_cast<void*>(refs[3].data));
+                *destination = *source;
+                return NPU_VM_SUCCESS;
+            },
+            [this] {
+                ++replays;
+                if (!destination || !source) {
+                    return NPU_VM_ERROR_UNKNOWN;
+                }
+                *destination = *source;
+                return NPU_VM_SUCCESS;
+            });
+    }
+};
+
+TEST_F(VMRecordingTest, FirstRecordThenReplayClearsAllDescriptors) {
+    ASSERT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    for (const auto& ref : refs) {
+        EXPECT_EQ(ref.dirtyFlags, 0u);
+    }
+    data[1] = 7;
+    ASSERT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(data[3], 7);
+    EXPECT_EQ(resets, 1);
+    EXPECT_EQ(records, 1);
+    EXPECT_EQ(replays, 1);
+}
+
+TEST_F(VMRecordingTest, OnlySecondInputChanged) {
+    ASSERT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    int replacement = 42;
+    bind(1, replacement);
+    ASSERT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(data[3], replacement);
+    EXPECT_EQ(records, 2);
+    EXPECT_EQ(replays, 0);
+}
+
+TEST_F(VMRecordingTest, OnlySecondOutputChangedThenReused) {
+    ASSERT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    int replacement = 0;
+    bind(3, replacement);
+    data[3] = -1;
+    ASSERT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(replacement, data[1]);
+    data[1] = 11;
+    ASSERT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(replacement, 11);
+    EXPECT_EQ(data[3], -1);
+    EXPECT_EQ(records, 2);
+    EXPECT_EQ(replays, 1);
+}
+
+TEST_F(VMRecordingTest, NonReusableAlwaysRecords) {
+    for (int round = 0; round < 3; ++round) {
+        ASSERT_EQ(runLists(false), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    }
+    EXPECT_EQ(resets, 3);
+    EXPECT_EQ(records, 3);
+    EXPECT_EQ(replays, 0);
+}
+}  // namespace
+}  // namespace intel_npu::vm

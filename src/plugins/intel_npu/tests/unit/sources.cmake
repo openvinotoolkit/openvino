@@ -93,6 +93,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/vm/counting_leaf.hpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/except.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instruction_sizes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/vm/recording.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/arithmetic_float.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/arithmetic_integers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/bitwise.cpp

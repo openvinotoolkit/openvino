@@ -1,11 +1,14 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <vector>
 
 #include "kernel_execution.hpp"
+#include "recording.hpp"
 
 namespace intel_npu::vm {
 namespace {
@@ -197,6 +200,34 @@ TEST_F(KernelSubmissionTest, FailedSubmissionPropagatesWithoutWaiting) {
     ASSERT_EQ(context.submitRecordedCmdLists(), ZE_RESULT_SUCCESS);
     EXPECT_EQ(context.hostSync(), ZE_RESULT_SUCCESS);
     EXPECT_EQ(context.trace.waits, 1);
+}
+
+TEST_F(KernelSubmissionTest, ForceRecordingOnReusableMode) {
+#if defined(NPU_PLUGIN_DEVELOPER_BUILD)
+    const auto* force = std::getenv("NPU_VM_RUNTIME_FORCE_CMD_LIST_RECORDING");
+    if (!force || std::strcmp(force, "YES") != 0) {
+        GTEST_SKIP() << "Requires NPU_VM_RUNTIME_FORCE_CMD_LIST_RECORDING=YES";
+    }
+    ASSERT_NO_FATAL_FAILURE(context.preparePool(false));
+    ASSERT_TRUE(context.initialize(1, 0, 1, false, npu_vm_batch_mode_none, 1));
+    context.trace.created = 0;
+    api->zeFenceCreate = [](ze_command_queue_handle_t queue, const ze_fence_desc_t*, ze_fence_handle_t* fence) {
+        *fence = reinterpret_cast<ze_fence_handle_t>(queue);
+        return ZE_RESULT_SUCCESS;
+    };
+    ze_graph_dditable_ext_t graph{};
+    ASSERT_EQ(context.initializeExecutionObjects(reinterpret_cast<ze_context_handle_t>(&context),
+                                                  reinterpret_cast<ze_device_handle_t>(&context),
+                                                  reinterpret_cast<ze_command_queue_handle_t>(&context.trace),
+                                                  &graph, nullptr, false), ZE_RESULT_SUCCESS);
+    EXPECT_NE(context.getHostSyncFence(), nullptr);
+    EXPECT_FALSE(context.isRecordedCmdListReusable());
+    for (int round = 0; round < 2; ++round) {
+        EXPECT_TRUE(recordingRequired(context.isRecordedCmdListReusable(), context.params));
+    }
+#else
+    GTEST_SKIP() << "Requires NPU_PLUGIN_DEVELOPER_BUILD";
+#endif
 }
 
 TEST_F(KernelSubmissionTest, HostSyncPropagatesFenceFailure) {
