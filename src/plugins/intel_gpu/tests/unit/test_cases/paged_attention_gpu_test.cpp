@@ -3386,7 +3386,7 @@ TEST_P(paged_attention_comp_tm_repeat_test, bit_exact_across_runs) {
 INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_comp_tm_repeat, paged_attention_comp_tm_repeat_test, ::testing::ValuesIn(comp_repeat_cases()));
 
 // ---- f8e4m3 KV cache (docs/sdpa_ocl.md, "FP8 KV cache"). Devices with native e4m3 only.
-// PREFILL / MIXED (sdpa_ocl_fp8) are checked against an exact emulation of the kernel: Q e4m3 hi + lo per query, K / V from the
+// PREFILL / MIXED (sdpa_ocl_fp8) are checked against an exact emulation of the kernel: Q e4m3 hi per query, K / V from the
 // caches the run left behind, online softmax over 128-key tiles with P' = e4m3(f16(exp2(s - max + 8))). GENERATE (sdpa_ocl_decode,
 // f16 math on the dequantized cache) is checked against f32 attention on the same dequantized cache. A sliding window keeps the
 // keys in (query - window, query]; a query in an image group (token_type_ids 1) also keeps every key of its group. The new
@@ -3533,13 +3533,17 @@ TEST_P(paged_attention_fp8_kv_test, matches_emulation) {
                         amax = std::max(amax, std::fabs(static_cast<float>(qrow[d])));
                     const float mq = amax > 0.f ? pa_fp8::f16r(std::fmin(448.f / amax, 65504.f)) : 1.f;
                     const double sq = amax > 0.f ? static_cast<double>(1.f / mq) : 0.0;
-                    // Q = hi + lo with the same multiplier: hi = e4m3(f16(q m)), lo = e4m3(f16(q m - hi)) from the exact product (the
-                    // kernel's fma). Both differences below are exact in double and in float.
+                    // Q = hi = e4m3(f16(q m)), the kernel's default. SDPA_OCL_FP8_Q_LO=1 (debug builds) adds
+                    // lo = e4m3(f16(q m - hi)) from the exact product (the kernel's fma) with the same multiplier; q_lo
+                    // emulates it. Both differences below are exact in double and in float.
+                    constexpr bool q_lo = false;
                     std::vector<double> cq(D);
                     for (int d = 0; d < D; ++d) {
                         const double qm = static_cast<double>(qrow[d]) * static_cast<double>(mq);
                         const double hi = pa_fp8::e4m3_val(pa_fp8::e4m3_enc(pa_fp8::f16r(static_cast<float>(qm)), false));
-                        cq[d] = hi + pa_fp8::e4m3_val(pa_fp8::e4m3_enc(pa_fp8::f16r(static_cast<float>(qm - hi)), false));
+                        const double lo =
+                            pa_fp8::e4m3_val(pa_fp8::e4m3_enc(pa_fp8::f16r(static_cast<float>(qm - hi)), false));
+                        cq[d] = q_lo ? hi + lo : hi;
                     }
                     double m_run = -INFINITY, l = 0.0;
                     for (int k0 = 0; k0 < key_end; k0 += 128) {

@@ -4,9 +4,9 @@
 
 // PagedAttention PREFILL and MIXED on an e4m3 KV cache (docs/sdpa_ocl.md, "FP8 KV cache"). Every key, old or new, is read
 // from the cache pages kv_cache_update has just written, and both matmuls run on e4m3 DPAS:
-//   Q  e4m3 hi + lo per query with one multiplier m = f16(min(448 / amax, 65504)): hi = e4m3(f16(q m)), lo = e4m3(fma(q, m,
-//      -hi)); S takes one DPAS on each (Q_LO 0, a debug switch, keeps hi only). Dequant 1 / m (0 for an all-zero row). Staged
-//      once per workgroup.
+//   Q  e4m3 hi per query with one multiplier m = f16(min(448 / amax, 65504)): hi = e4m3(f16(q m)). Q_LO 1, a debug switch,
+//      adds lo = e4m3(fma(q, m, -hi)), and S takes one DPAS on each. Dequant 1 / m (0 for an all-zero row). Staged once per
+//      workgroup.
 //   K  e4m3 page rows, one f32 dequant scale per token in the comp array after the 16 rows.
 //   P  exp2(s - max + 8) in [0, 256] -> f16 -> e4m3. The row sum carries the same 2^8, so O / l cancels it.
 //   V  e4m3, static scale 1, VNNI-blocked pages (pa_kv_cache_update_ref.cl).

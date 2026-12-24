@@ -2688,8 +2688,8 @@ JitConstants SDPAOclFp8Generator::get_jit_constants(const kernel_impl_params& pa
     jit.make("PSV", t.psv);
     jit.make("SVS", t.svs);
     jit.make("SVV", desc->v_head_size / t.psv);
-    // Q as e4m3 hi + lo (docs/sdpa_ocl.md, "FP8 KV cache"). SDPA_OCL_FP8_Q_LO=0 keeps hi only (debug switch).
-    jit.make("Q_LO", env_int("SDPA_OCL_FP8_Q_LO", 1) != 0 ? 1 : 0);
+    // Q as e4m3 hi only (docs/sdpa_ocl.md, "FP8 KV cache"). SDPA_OCL_FP8_Q_LO=1 adds lo, hi + lo (debug switch).
+    jit.make("Q_LO", env_int("SDPA_OCL_FP8_Q_LO", 0) != 0 ? 1 : 0);
     jit.make("SLIDING_WINDOW_SIZE", desc->sliding_window);
     // Image groups (token_type_ids, gemma-style vision tokens) attend bidirectionally inside the group.
     jit.make("BIDIR_MASK", sdpa_ocl_has_token_type_ids(params) ? 1 : 0);
