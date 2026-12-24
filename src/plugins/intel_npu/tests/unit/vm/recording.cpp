@@ -15,6 +15,9 @@ protected:
     int resets = 0;
     int records = 0;
     int replays = 0;
+    npu_vm_result resetResult = NPU_VM_SUCCESS;
+    npu_vm_result recordResult = NPU_VM_SUCCESS;
+    npu_vm_result replayResult = NPU_VM_SUCCESS;
     const int* source = nullptr;
     int* destination = nullptr;
 
@@ -39,10 +42,13 @@ protected:
             params, recordingRequired(reusable, params), false,
             [this] {
                 ++resets;
-                return NPU_VM_SUCCESS;
+                return resetResult;
             },
             [this] {
                 ++records;
+                if (recordResult != NPU_VM_SUCCESS) {
+                    return recordResult;
+                }
                 source = static_cast<const int*>(refs[1].data);
                 destination = static_cast<int*>(const_cast<void*>(refs[3].data));
                 *destination = *source;
@@ -50,6 +56,9 @@ protected:
             },
             [this] {
                 ++replays;
+                if (replayResult != NPU_VM_SUCCESS) {
+                    return replayResult;
+                }
                 if (!destination || !source) {
                     return NPU_VM_ERROR_UNKNOWN;
                 }
@@ -95,6 +104,52 @@ TEST_F(VMRecordingTest, OnlySecondOutputChangedThenReused) {
     EXPECT_EQ(data[3], -1);
     EXPECT_EQ(records, 2);
     EXPECT_EQ(replays, 1);
+}
+
+TEST_F(VMRecordingTest, RecordingFailurePreservesEveryDirtyFlag) {
+    const auto before = refs;
+    recordResult = NPU_VM_ERROR_INFERENCE_FAILED;
+    EXPECT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN);
+    for (size_t index = 0; index < refs.size(); ++index) {
+        ASSERT_NE(before[index].dirtyFlags, 0u);
+        EXPECT_EQ(refs[index].dirtyFlags, before[index].dirtyFlags);
+    }
+    EXPECT_EQ(data[3], 0);
+    EXPECT_EQ(replays, 0);
+}
+
+TEST_F(VMRecordingTest, RetryRecordsBeforeReplaying) {
+    recordResult = NPU_VM_ERROR_INFERENCE_FAILED;
+    ASSERT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN);
+    recordResult = NPU_VM_SUCCESS;
+    ASSERT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(data[3], data[1]);
+    EXPECT_EQ(records, 2);
+    EXPECT_EQ(replays, 0);
+    data[1] = 21;
+    ASSERT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(data[3], 21);
+    EXPECT_EQ(records, 2);
+    EXPECT_EQ(replays, 1);
+}
+
+TEST_F(VMRecordingTest, FailedReplayDoesNotReportStaleOutputAsSuccess) {
+    ASSERT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    data[1] = 13;
+    replayResult = NPU_VM_ERROR_UNKNOWN;
+    EXPECT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN);
+    EXPECT_NE(data[3], data[1]);
+    EXPECT_EQ(records, 1);
+    EXPECT_EQ(replays, 1);
+}
+
+TEST_F(VMRecordingTest, ResetFailureStopsBeforeRecording) {
+    resetResult = NPU_VM_ERROR_UNKNOWN;
+    ASSERT_EQ(runLists(), NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN);
+    EXPECT_EQ(resets, 1);
+    EXPECT_EQ(records, 0);
+    EXPECT_EQ(replays, 0);
+    EXPECT_TRUE(recordingRequired(true, params));
 }
 
 TEST_F(VMRecordingTest, NonReusableAlwaysRecords) {
