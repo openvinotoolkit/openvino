@@ -72,7 +72,11 @@ INSTANTIATE_TEST_SUITE_P(smoke_OpName,
 ```
 
 **Test naming:** Use the `smoke_` prefix for basic functionality tests,
-`nightly_` for exhaustive tests.
+`nightly_` for exhaustive tests. Which suites CI runs is described in
+[Which tests run in CI](../../../../src/plugins/intel_cpu/tests/README.md#which-tests-run-in-ci).
+
+**Precision:** Configure the test precision following
+[Inference precision in functional tests](../../../../src/plugins/intel_cpu/tests/README.md#inference-precision-in-functional-tests).
 
 ### 2. Custom CPU Single-Layer Tests (Recommended)
 
@@ -106,7 +110,8 @@ namespace test {
 
 using OpNameLayerCPUTestParamSet = std::tuple<
     InputShape,       // Input shape (supports dynamic)
-    ElementType,      // Input element type
+    ElementType,      // Input element type (f32; bf16/f16 come from the hint)
+    ov::AnyMap,       // Inference configuration, e.g. cpu_bf16_plugin_config
     // Op-specific attributes
     CPUSpecificParams  // CPU layout + implementation check
 >;
@@ -118,7 +123,7 @@ class OpNameLayerCPUTest
 public:
     static std::string getTestCaseName(
         const testing::TestParamInfo<OpNameLayerCPUTestParamSet>& obj) {
-        const auto& [shapes, inType, /* attrs, */ cpuParams] = obj.param;
+        const auto& [shapes, inType, config, /* attrs, */ cpuParams] = obj.param;
         std::ostringstream results;
         results << "IS=" << ov::test::utils::partialShape2str({shapes.first}) << "_";
         results << "TS=";
@@ -126,19 +131,23 @@ public:
             results << ov::test::utils::vec2str(item) << "_";
         }
         results << "Prc=" << inType << "_";
+        for (const auto& [key, value] : config) {
+            results << key << "=" << value.as<std::string>() << "_";
+        }
         results << CPUTestsBase::getTestCaseName(cpuParams);
         return results.str();
     }
 
 protected:
     void SetUp() override {
-        const auto& [shapes, _inType, /* attrs, */ cpuParams] = this->GetParam();
+        const auto& [shapes, _inType, config, /* attrs, */ cpuParams] = this->GetParam();
         inType = _inType;
+        configuration = config;
         std::tie(inFmts, outFmts, priority, selectedType) = cpuParams;
         if (selectedType.empty()) {
             selectedType = getPrimitiveType();
         }
-        selectedType = makeSelectedTypeStr(selectedType, inType);
+        selectedType = makeSelectedTypeStr(selectedType, deduce_expected_precision(inType, configuration));
         targetDevice = ov::test::utils::DEVICE_CPU;
         init_input_shapes({shapes});
 
@@ -180,7 +189,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_OpName_Static,
     OpNameLayerCPUTest,
     ::testing::Combine(
         ::testing::ValuesIn(staticShapes4D),
-        ::testing::Values(ElementType::f32, ElementType::bf16),
+        ::testing::Values(ElementType::f32),
+        ::testing::Values(ov::AnyMap{}, cpu_bf16_plugin_config),
         // Op-specific attribute values
         ::testing::Values(cpuParams_nchw, cpuParams_nhwc)),
     OpNameLayerCPUTest::getTestCaseName);
@@ -199,6 +209,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_OpName_Dynamic,
     ::testing::Combine(
         ::testing::ValuesIn(dynamicShapes4D),
         ::testing::Values(ElementType::f32),
+        ::testing::Values(ov::AnyMap{}),
         // Op-specific attribute values
         ::testing::Values(cpuParams_nchw)),
     OpNameLayerCPUTest::getTestCaseName);

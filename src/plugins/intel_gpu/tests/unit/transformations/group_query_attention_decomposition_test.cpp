@@ -8,10 +8,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <optional>
 #include <set>
 #include <vector>
 
+#include "common_test_utils/ov_test_utils.hpp"
 #include "intel_gpu/op/sdpa.hpp"
 #include "intel_gpu/op/stateless_kv.hpp"
 #include "openvino/core/model.hpp"
@@ -26,6 +26,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/select.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/pass/manager.hpp"
@@ -183,26 +184,31 @@ std::shared_ptr<ov::Model> decompose_gqa_model(const GQAConfig& cfg) {
     return model;
 }
 
-void expect_sdpa_kv_not_broadcast(const std::shared_ptr<ov::intel_gpu::op::SDPA>& sdpa) {
-    for (size_t input_index = 1; input_index <= 2; ++input_index) {
-        const auto& kv_shape = sdpa->input_value(input_index).get_partial_shape();
-        ASSERT_TRUE(kv_shape.rank().is_static());
-        ASSERT_GE(kv_shape.rank().get_length(), 2);
-        EXPECT_EQ(kv_shape[1], ov::Dimension(kv_num_heads)) << "SDPA input " << input_index << " has broadcasted KV heads";
-    }
-}
-
 std::shared_ptr<ov::intel_gpu::op::SDPA> get_decomposed_sdpa(const std::shared_ptr<ov::Model>& model) {
-    std::shared_ptr<ov::intel_gpu::op::SDPA> result;
-    for (const auto& node : model->get_ordered_ops()) {
-        EXPECT_FALSE(ov::is_type<ov::op::internal::GroupQueryAttention>(node));
-        if (auto sdpa = ov::as_type_ptr<ov::intel_gpu::op::SDPA>(node)) {
-            result = sdpa;
-        }
+    EXPECT_EQ(count_ops_of_type<ov::op::internal::GroupQueryAttention>(model), 0u);
+    EXPECT_EQ(count_ops_of_type<ov::intel_gpu::op::SDPA>(model), 1u);
+    const auto output_reshape = ov::as_type_ptr<ov::op::v1::Reshape>(model->output(0).get_node()->input_value(0).get_node_shared_ptr());
+    if (!output_reshape) {
+        ADD_FAILURE() << "output(0) does not come from Reshape";
+        return nullptr;
     }
-    EXPECT_NE(result, nullptr);
-    if (result) {
-        expect_sdpa_kv_not_broadcast(result);
+    const auto output_transpose = ov::as_type_ptr<ov::op::v1::Transpose>(output_reshape->input_value(0).get_node_shared_ptr());
+    if (!output_transpose) {
+        ADD_FAILURE() << "output(0) Reshape does not come from Transpose";
+        return nullptr;
+    }
+    const auto result = ov::as_type_ptr<ov::intel_gpu::op::SDPA>(output_transpose->input_value(0).get_node_shared_ptr());
+    if (!result) {
+        ADD_FAILURE() << "output(0) Transpose does not come from SDPA";
+        return nullptr;
+    }
+    for (size_t input_index = 1; input_index <= 2; ++input_index) {
+        const auto& kv_shape = result->input_value(input_index).get_partial_shape();
+        if (kv_shape.rank().is_dynamic() || kv_shape.rank().get_length() < 2) {
+            ADD_FAILURE() << "SDPA input " << input_index << " does not have a static rank >= 2";
+            continue;
+        }
+        EXPECT_EQ(kv_shape[1], ov::Dimension(kv_num_heads)) << "SDPA input " << input_index << " has broadcasted KV heads";
     }
     return result;
 }
@@ -224,92 +230,24 @@ void expect_stateless_kv_cache_connections(const GQAConfig& cfg, const std::shar
     const bool need_qk_output = cfg.qk_output != QKOutput::NONE;
     EXPECT_EQ(parameters[3]->get_partial_shape().is_static(), cfg.static_past_cache);
 
+    EXPECT_EQ(count_ops_of_type<ov::op::internal::GroupQueryAttention>(model), 0u);
+    ASSERT_EQ(count_ops_of_type<ov::intel_gpu::op::StatelessKV>(model), 2u);
+
     std::shared_ptr<ov::intel_gpu::op::SDPA> sdpa;
-    std::vector<std::shared_ptr<ov::intel_gpu::op::StatelessKV>> statelesskvs;
-    for (const auto& node : model->get_ordered_ops()) {
-        if (auto current_sdpa = ov::as_type_ptr<ov::intel_gpu::op::SDPA>(node)) {
-            ASSERT_EQ(sdpa, nullptr);
-            sdpa = current_sdpa;
-        }
-        if (auto stateless_kv = ov::as_type_ptr<ov::intel_gpu::op::StatelessKV>(node)) {
-            statelesskvs.emplace_back(std::move(stateless_kv));
-        }
-    }
-
-    ASSERT_EQ(statelesskvs.size(), 2u);
-
     if (need_qk_output) {
-        ASSERT_EQ(sdpa, nullptr);
+        EXPECT_EQ(count_ops_of_type<ov::intel_gpu::op::SDPA>(model), 0u);
         ASSERT_EQ(model->get_output_size(), 4u);
     } else {
+        sdpa = get_decomposed_sdpa(model);
         ASSERT_NE(sdpa, nullptr);
-        expect_sdpa_kv_not_broadcast(sdpa);
     }
 
-    std::shared_ptr<ov::intel_gpu::op::StatelessKV> key;
-    std::shared_ptr<ov::intel_gpu::op::StatelessKV> value;
-
-    const auto find_sdpa_index = [&](const std::set<ov::Input<ov::Node>>& targets, const auto& self) -> std::optional<size_t> {
-        for (const auto& target : targets) {
-            if (ov::is_type<ov::op::v0::ShapeOf>(target.get_node())) {
-                continue;
-            } else if (target.get_node() == sdpa.get()) {
-                return target.get_index();
-            }
-            if (need_qk_output && target.get_index() == 1) {
-                if (auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(target.get_node()->shared_from_this())) {
-                    return matmul->get_transpose_b() ? 1 : 2;
-                }
-            }
-        }
-        for (const auto& target : targets) {
-            if (ov::is_type<ov::op::v0::ShapeOf>(target.get_node())) {
-                continue;
-            }
-            for (size_t i = 0; i < target.get_node()->get_output_size(); ++i) {
-                const auto targets_ = target.get_node()->get_output_target_inputs(i);
-                const auto result = self(targets_, self);
-                if (result) {
-                    return result;
-                }
-            }
-        }
-        return std::nullopt;
-    };
-
-    const size_t kv_output_index = need_qk_output ? 0 : 1;
-    for (const auto& stateless_kv : statelesskvs) {
-        EXPECT_EQ(stateless_kv->get_sliding_window_cache(), cfg.sliding_window_cache);
-        EXPECT_EQ(stateless_kv->get_window_size(), cfg.local_window_size);
-        const auto sdpa_index = find_sdpa_index(stateless_kv->output(kv_output_index).get_target_inputs(), find_sdpa_index);
-        if (sdpa_index == 1) {
-            ASSERT_EQ(key, nullptr);
-            key = stateless_kv;
-        } else if (sdpa_index == 2) {
-            ASSERT_EQ(value, nullptr);
-            value = stateless_kv;
-        } else {
-            ASSERT_TRUE(sdpa_index == 1 || sdpa_index == 2);
-        }
-    }
-
-    const auto expected_cache_type = cfg.kv_cache_bit_width ? cfg.cache_type : ov::element::f32;
-    EXPECT_EQ(key->output(0).get_element_type(), expected_cache_type);
-    EXPECT_EQ(key->output(1).get_element_type(), expected_cache_type);
-    EXPECT_EQ(value->output(0).get_element_type(), expected_cache_type);
-    EXPECT_EQ(value->output(1).get_element_type(), expected_cache_type);
-
-    // qk reads the full present (output 0, shaped like the cache input); SDPA reads the trimmed view (output 1).
-    if (need_qk_output) {
-        EXPECT_EQ(key->output(0).get_partial_shape().is_static(), parameters[3]->get_partial_shape().is_static());
-        EXPECT_EQ(value->output(0).get_partial_shape().is_static(), parameters[4]->get_partial_shape().is_static());
-    } else {
-        EXPECT_TRUE(key->output(1).get_partial_shape().is_dynamic());
-        EXPECT_TRUE(value->output(1).get_partial_shape().is_dynamic());
-    }
+    const auto present_key_source = model->output(1).get_node()->input_value(0);
+    const auto key = ov::as_type_ptr<ov::intel_gpu::op::StatelessKV>(present_key_source.get_node_shared_ptr());
+    ASSERT_NE(key, nullptr);
+    ASSERT_EQ(present_key_source, key->output(0));
 
     const bool fused_transpose_v = cfg.transpose_v && !need_qk_output;
-    const auto present_key_source = model->output(1).get_node()->input_value(0);
     auto present_value_source = model->output(2).get_node()->input_value(0);
     if (cfg.transpose_v && !fused_transpose_v) {
         // Unfused: the output Transpose is kept, so the cache feeds it.
@@ -320,14 +258,42 @@ void expect_stateless_kv_cache_connections(const GQAConfig& cfg, const std::shar
         EXPECT_THAT(output_transpose_order->cast_vector<int64_t>(), ::testing::ElementsAre(0, 1, 3, 2));
         present_value_source = output_transpose->input_value(0);
     }
-    ASSERT_EQ(present_key_source, key->output(0));
+    const auto value = ov::as_type_ptr<ov::intel_gpu::op::StatelessKV>(present_value_source.get_node_shared_ptr());
+    ASSERT_NE(value, nullptr);
     ASSERT_EQ(present_value_source, value->output(0));
+    ASSERT_NE(key, value);
+
+    const bool fixed_capacity = cfg.static_past_cache && !cfg.query_seqlens && !cfg.sliding_window_cache;
+    const auto expected_growth = fixed_capacity ? ov::intel_gpu::op::StatelessKV::GrowthBehavior::FIXED : ov::intel_gpu::op::StatelessKV::GrowthBehavior::ONNX;
+    for (const auto& stateless_kv : {key, value}) {
+        EXPECT_EQ(stateless_kv->get_growth_behavior(), expected_growth);
+        EXPECT_EQ(stateless_kv->get_sliding_window_cache(), cfg.sliding_window_cache);
+        EXPECT_EQ(stateless_kv->get_window_size(), cfg.local_window_size);
+    }
+    if (fixed_capacity) {
+        EXPECT_EQ(key->output(0).get_partial_shape()[2], ov::Dimension(128));
+    }
+
+    const auto expected_cache_type = cfg.kv_cache_bit_width ? cfg.cache_type : ov::element::f32;
+    EXPECT_EQ(key->output(0).get_element_type(), expected_cache_type);
+    EXPECT_EQ(key->output(1).get_element_type(), expected_cache_type);
+    EXPECT_EQ(value->output(0).get_element_type(), expected_cache_type);
+    EXPECT_EQ(value->output(1).get_element_type(), expected_cache_type);
+
+    EXPECT_TRUE(key->output(1).get_partial_shape().is_dynamic());
+    EXPECT_TRUE(value->output(1).get_partial_shape().is_dynamic());
+
     EXPECT_EQ(key->get_concat_axis(), 2);
     EXPECT_EQ(value->get_concat_axis(), fused_transpose_v ? 3 : 2);
     EXPECT_EQ(key->input_value(0).get_node_shared_ptr(), parameters[3]);
     const auto expect_current_kv = [&](const ov::Output<ov::Node>& current, const std::shared_ptr<ov::Node>& original) {
         if (cfg.kv_cache_bit_width) {
             EXPECT_EQ(current.get_element_type(), cfg.cache_type);
+        } else if (cfg.query_seqlens) {
+            // Padded rows beyond query_seqlens are zeroed: Select(mask, current, 0).
+            const auto select = ov::as_type_ptr<ov::op::v1::Select>(current.get_node_shared_ptr());
+            ASSERT_NE(select, nullptr);
+            EXPECT_EQ(select->input_value(1).get_node_shared_ptr(), original);
         } else {
             EXPECT_EQ(current.get_node_shared_ptr(), original);
         }
@@ -372,7 +338,39 @@ void expect_stateless_kv_cache_connections(const GQAConfig& cfg, const std::shar
         }));
     }
 
+    if (need_qk_output) {
+        // Returns the transpose_b of the attention MatMul that consumes the cache as its second input, or -1 if none.
+        const auto find_matmul_transpose_b = [](const ov::Output<ov::Node>& cache_output) {
+            const auto search = [](const std::set<ov::Input<ov::Node>>& targets, const auto& self) -> int {
+                for (const auto& target : targets) {
+                    if (ov::is_type<ov::op::v0::ShapeOf>(target.get_node())) {
+                        continue;
+                    }
+                    if (target.get_index() == 1) {
+                        if (const auto matmul = ov::as_type<ov::op::v0::MatMul>(target.get_node())) {
+                            return matmul->get_transpose_b() ? 1 : 0;
+                        }
+                    }
+                    for (size_t i = 0; i < target.get_node()->get_output_size(); ++i) {
+                        const int found = self(target.get_node()->get_output_target_inputs(i), self);
+                        if (found >= 0) {
+                            return found;
+                        }
+                    }
+                }
+                return -1;
+            };
+            return search(cache_output.get_target_inputs(), search);
+        };
+        EXPECT_EQ(find_matmul_transpose_b(key->output(1)), 1) << "key cache does not feed the QK MatMul";
+        EXPECT_EQ(find_matmul_transpose_b(value->output(1)), 0) << "value cache does not feed the QK*V MatMul";
+    }
+
     if (sdpa) {
+        if (!expect_restored_v_layout) {
+            EXPECT_EQ(sdpa->input_value(1), key->output(1));
+            EXPECT_EQ(sdpa->input_value(2), value->output(1));
+        }
         if (fused_transpose_v && !expect_restored_v_layout) {
             EXPECT_THAT(sdpa->get_input2_transpose_order(), ::testing::ElementsAre(0, 1, 3, 2));
         } else {
@@ -400,25 +398,18 @@ std::shared_ptr<ov::Model> expect_no_stateless_kv(const GQAConfig& cfg) {
     const bool use_explicit_attention = cfg.softcap > 0.0f || need_qk_output;
     const bool sdpa_kv_dynamic = !cfg.static_past_cache || (cfg.causal && !cfg.sliding_window_cache && !use_explicit_attention);
 
-    std::shared_ptr<ov::intel_gpu::op::SDPA> sdpa;
-    for (const auto& node : model->get_ordered_ops()) {
-        EXPECT_FALSE(ov::is_type<ov::intel_gpu::op::StatelessKV>(node)) << "StatelessKV must not appear for this config";
-        if (auto current_sdpa = ov::as_type_ptr<ov::intel_gpu::op::SDPA>(node)) {
-            EXPECT_EQ(sdpa, nullptr);
-            sdpa = current_sdpa;
-        }
-    }
+    EXPECT_EQ(count_ops_of_type<ov::intel_gpu::op::StatelessKV>(model), 0u) << "StatelessKV must not appear for this config";
 
+    std::shared_ptr<ov::intel_gpu::op::SDPA> sdpa;
     if (use_explicit_attention) {
         // Explicit attention replaces SDPA, so no SDPA op may remain.
-        EXPECT_EQ(sdpa, nullptr);
+        EXPECT_EQ(count_ops_of_type<ov::intel_gpu::op::SDPA>(model), 0u);
         if (need_qk_output) {
             EXPECT_EQ(model->get_output_size(), 4u);
         }
     } else {
-        EXPECT_NE(sdpa, nullptr);
+        sdpa = get_decomposed_sdpa(model);
         if (sdpa) {
-            expect_sdpa_kv_not_broadcast(sdpa);
             const auto num_data_inputs = sdpa->get_input_size() - sdpa->get_compression_inputs_num();
             if (sdpa->get_causal()) {
                 if (cfg.scale != 0.0f) {
@@ -491,27 +482,21 @@ TEST(GQADecompositionTest, padded_query_uses_stateless_kv_present_length) {
 
     const auto model = decompose_gqa_model(cfg);
     const auto parameters = model->get_parameters();
+    expect_stateless_kv_cache_connections(cfg, model);
 
-    std::shared_ptr<ov::intel_gpu::op::SDPA> sdpa;
-    std::vector<std::shared_ptr<ov::intel_gpu::op::StatelessKV>> statelesskvs;
-    for (const auto& node : model->get_ordered_ops()) {
-        if (auto current_sdpa = ov::as_type_ptr<ov::intel_gpu::op::SDPA>(node)) {
-            sdpa = current_sdpa;
-        }
-        if (auto stateless_kv = ov::as_type_ptr<ov::intel_gpu::op::StatelessKV>(node)) {
-            statelesskvs.emplace_back(std::move(stateless_kv));
-        }
-    }
+    const auto sdpa = get_decomposed_sdpa(model);
     ASSERT_NE(sdpa, nullptr);
     EXPECT_TRUE(sdpa->get_causal());
     EXPECT_EQ(sdpa->get_causal_mask_alignment(), ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
 
-    ASSERT_EQ(statelesskvs.size(), 2u);
-    for (const auto& stateless_kv : statelesskvs) {
-        ASSERT_EQ(stateless_kv->get_input_size(), 4u);
-        // Input 2 is the total seqlens (present length); input 3 is query_seqlens as cur_len.
+    ASSERT_EQ(count_ops_of_type<ov::intel_gpu::op::StatelessKV>(model), 2u);
+    for (size_t out_idx : {1u, 2u}) {
+        const auto stateless_kv = ov::as_type_ptr<ov::intel_gpu::op::StatelessKV>(model->output(out_idx).get_node()->input_value(0).get_node_shared_ptr());
+        ASSERT_NE(stateless_kv, nullptr);
+        ASSERT_EQ(stateless_kv->get_input_size(), 5u);
         EXPECT_TRUE(ov::is_type<ov::op::v1::Reshape>(stateless_kv->input_value(2).get_node())) << "StatelessKV present length is not the total seqlens_1d";
-        EXPECT_EQ(stateless_kv->input_value(3).get_node_shared_ptr(), parameters.back()) << "StatelessKV cur_len is not query_seqlens";
+        EXPECT_EQ(stateless_kv->input_value(3).get_node_shared_ptr(), parameters.at(6)) << "StatelessKV total_seq_len is not total_sequence_length";
+        EXPECT_EQ(stateless_kv->input_value(4).get_node_shared_ptr(), parameters.back()) << "StatelessKV cur_len is not query_seqlens";
     }
 }
 
@@ -522,20 +507,9 @@ TEST(GQADecompositionTest, padded_query_fixed_capacity_uses_stateless_kv_present
     cfg.sequence_length = 4;
 
     const auto model = decompose_gqa_model(cfg);
+    expect_stateless_kv_cache_connections(cfg, model);
 
-    std::shared_ptr<ov::intel_gpu::op::SDPA> sdpa;
-    size_t statelesskv_count = 0;
-    for (const auto& node : model->get_ordered_ops()) {
-        if (auto current_sdpa = ov::as_type_ptr<ov::intel_gpu::op::SDPA>(node)) {
-            sdpa = current_sdpa;
-        }
-        if (ov::is_type<ov::intel_gpu::op::StatelessKV>(node)) {
-            ++statelesskv_count;
-        }
-    }
-    EXPECT_EQ(statelesskv_count, 2u);
-
-    ASSERT_NE(sdpa, nullptr);
+    const auto sdpa = get_decomposed_sdpa(model);
     EXPECT_TRUE(sdpa->get_causal());
     EXPECT_EQ(sdpa->get_causal_mask_alignment(), ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
 }
@@ -689,9 +663,6 @@ TEST(GQADecompositionTest, int8_per_channel_kv_fuses_transpose_v_and_keeps_compr
     ASSERT_TRUE(sdpa->get_kv_compressed());
     ASSERT_EQ(sdpa->get_input_size(), 5u);
     EXPECT_EQ(sdpa->get_quantization_attrs().quantization_dt, ov::element::i8);
-    const auto value_cache = ov::as_type_ptr<ov::intel_gpu::op::StatelessKV>(sdpa->input_value(2).get_node_shared_ptr());
-    ASSERT_NE(value_cache, nullptr);
-    EXPECT_EQ(sdpa->input_value(2), value_cache->output(1));
     EXPECT_EQ(sdpa->input_value(4).get_element_type(), ov::element::f16);
     EXPECT_EQ(sdpa->input_value(4).get_partial_shape(), ov::PartialShape({1, kv_num_heads, 1, head_size}));
 }
@@ -752,9 +723,7 @@ TEST(GQADecompositionTest, explicit_scale_causal_uses_lower_right_without_mask) 
     const auto scale = ov::as_type_ptr<ov::op::v0::Constant>(sdpa->input_value(4).get_node_shared_ptr());
     ASSERT_NE(scale, nullptr);
     EXPECT_EQ(scale->cast_vector<float>(), std::vector<float>{0.125f});
-    for (const auto& node : model->get_ordered_ops()) {
-        EXPECT_FALSE(ov::is_type<ov::op::v1::Select>(node)) << "explicit mask subgraph left in the model: " << node->get_friendly_name();
-    }
+    EXPECT_EQ(count_ops_of_type<ov::op::v1::Select>(model), 0u) << "explicit mask subgraph left in the model";
 }
 
 // A local window with an explicit scale is applied natively too.

@@ -6,6 +6,7 @@
 
 #include <fstream>
 #include <numeric>
+#include <optional>
 
 #include "blob_format_importers.hpp"
 #include "compiled_model.hpp"
@@ -40,6 +41,21 @@ constexpr std::string_view NO_BACKEND_MESSAGE = "No backend registered during mo
 constexpr std::string_view NPUW_MODEL_IMPORTED_MESSAGE = "Finished importing the NPUW compiled model";
 constexpr std::string_view FAILED_IMPORT_MODEL_PREFACE = "Could not import the model: ";
 constexpr std::string_view IMPORT_MODEL_UNEXPECTED_FAILURE_MESSAGE = "Unexpected exception while importing the model";
+
+/**
+ * @brief Creates the compiler for the device described by `deviceProperties`, or, without them, the compiler-in-plugin
+ * for `compilationPlatform`.
+ */
+std::unique_ptr<ICompilerAdapter> create_compiler(const CompilerAdapterFactory& factory,
+                                                  ov::intel_npu::CompilerType& compilerType,
+                                                  const std::optional<IDevice::DeviceProperties>& deviceProperties,
+                                                  const std::string& compilationPlatform) {
+    if (deviceProperties.has_value()) {
+        return factory.getCompiler(compilerType, deviceProperties);
+    }
+
+    return factory.getCompilerForPlatform(compilerType, compilationPlatform);
+}
 
 /**
  * @brief Just checks if there is any "WeightlessCacheAttribute" present in the model. In the negative case, an
@@ -297,15 +313,14 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
     std::shared_ptr<IEngineDevice> device = utils::getDeviceById(_backend, deviceId);
 
-    // Determine the final compilation target based on NPU_PLATFORM, determined device name (if any) and the list of
-    // available devices (if any)
+    // Compile online for the device, unless NPU_PLATFORM names another platform
+    const auto platform = _propertiesManager->determinePlatform(localProperties);
+    const auto deviceProperties = utils::getOnlineDeviceProperties(device, platform);
     const auto compilationPlatform =
-        utils::getCompilationPlatform(_backend,
-                                      _propertiesManager->determinePlatform(localProperties),
-                                      device == nullptr ? std::move(deviceId) : device->getName());
+        deviceProperties.has_value() ? std::string() : utils::getOfflinePlatform(platform, deviceId);
 
     ov::intel_npu::CompilerType compilerType = _propertiesManager->determineCompilerType(localProperties);
-    auto compiler = _compilerAdapterFactory->getCompiler(compilerType, compilationPlatform);
+    auto compiler = create_compiler(*_compilerAdapterFactory, compilerType, deviceProperties, compilationPlatform);
 
     localProperties[ov::intel_npu::compiler_type.name()] = compilerType;
     if (!compilationPlatform.empty()) {
@@ -680,13 +695,14 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
     std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
     std::shared_ptr<IEngineDevice> device = utils::getDeviceById(_backend, deviceId);
 
+    // Compile online for the device, unless NPU_PLATFORM names another platform
+    const auto platform = _propertiesManager->determinePlatform(localProperties);
+    const auto deviceProperties = utils::getOnlineDeviceProperties(device, platform);
     const auto compilationPlatform =
-        utils::getCompilationPlatform(_backend,
-                                      _propertiesManager->determinePlatform(localProperties),
-                                      device == nullptr ? std::move(deviceId) : device->getName());
+        deviceProperties.has_value() ? std::string() : utils::getOfflinePlatform(platform, deviceId);
 
     ov::intel_npu::CompilerType compilerType = _propertiesManager->determineCompilerType(localProperties);
-    auto compiler = _compilerAdapterFactory->getCompiler(compilerType, compilationPlatform);
+    auto compiler = create_compiler(*_compilerAdapterFactory, compilerType, deviceProperties, compilationPlatform);
 
     localProperties[ov::intel_npu::compiler_type.name()] = compilerType;
     if (!compilationPlatform.empty()) {
