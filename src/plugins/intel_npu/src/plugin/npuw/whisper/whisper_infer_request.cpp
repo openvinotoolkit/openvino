@@ -13,6 +13,7 @@
 
 namespace {
 
+constexpr uint32_t INPUT_IDS_BATCH_DIM = 0;
 constexpr uint32_t INPUT_IDS_SEQ_LEN_DIM = 1;
 
 }  // namespace
@@ -35,6 +36,8 @@ void ov::npuw::WhisperInferRequest::infer_prefill(ov::SoPtr<ov::ITensor> input_i
 
     // NB: input_ids for whisper: [token, token, pad, pad]
     auto padded_input = m_prefill_request->get_tensor(m_prefill_in_ports.at(m_input_ids_name));
+    OPENVINO_ASSERT(input_ids->get_size() <= padded_input->get_size(),
+                    "NPUW Whisper: input_ids does not fit the prefill model input buffer");
     std::copy_n(input_ids->data<int64_t>(), input_ids->get_size(), padded_input->data<int64_t>());
 
     auto padded_attention_mask = m_prefill_request->get_tensor(m_prefill_in_ports.at("attention_mask"));
@@ -156,6 +159,8 @@ void ov::npuw::WhisperInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_
     }
 
     auto kv_input_ids = m_kvcache_request->get_tensor(m_kvcache_in_ports.at(m_input_ids_name));
+    OPENVINO_ASSERT(input_ids->get_size() <= kv_input_ids->get_size(),
+                    "NPUW Whisper: input_ids does not fit the generate model input buffer");
     std::copy_n(input_ids->data<int64_t>(), input_ids->get_size(), kv_input_ids->data<int64_t>());
 
     auto kv_attn_mask = m_kvcache_request->get_tensor(m_kvcache_in_ports.at("attention_mask"));
@@ -213,7 +218,14 @@ void ov::npuw::WhisperInferRequest::infer() {
     auto encoder_hidden_states = get_tensor(ov::npuw::util::find_port_by_name(inputs, "encoder_hidden_states").value());
     OPENVINO_ASSERT(ov::element::f32 == encoder_hidden_states->get_element_type());
 
-    const auto prompt_length = input_ids->get_shape()[INPUT_IDS_SEQ_LEN_DIM];
+    const auto& input_ids_shape = input_ids->get_shape();
+    OPENVINO_ASSERT(input_ids_shape.size() == 2u, "NPUW Whisper: expected 2D input_ids, got ", input_ids_shape);
+    OPENVINO_ASSERT(input_ids_shape[INPUT_IDS_BATCH_DIM] == 1u,
+                    "NPUW Whisper supports only batch size 1, got ",
+                    input_ids_shape[INPUT_IDS_BATCH_DIM],
+                    " sequences.");
+
+    const auto prompt_length = input_ids_shape[INPUT_IDS_SEQ_LEN_DIM];
     // Sync num_stored_tokens before infer with external updates
     auto& kvcache_desc = m_npuw_llm_compiled_model->m_kvcache_desc;
     kvcache_desc.num_stored_tokens = static_cast<uint32_t>(get_external_stored_tokens());
