@@ -120,6 +120,8 @@ uint32_t query_device_ip_version(const ::sycl::device& device) {
 #endif
 }
 
+}  // namespace
+
 std::optional<pci_bus_info> get_pci_bus_info(const ::sycl::device& device) {
     if (!device.has(::sycl::aspect::ext_intel_pci_address)) {
         return std::nullopt;
@@ -141,6 +143,22 @@ std::optional<pci_bus_info> get_pci_bus_info(const ::sycl::device& device) {
     }
     return pci_bus_info{domain, bus, dev, function};
 }
+
+std::optional<ov::device::UUID> get_device_uuid(const ::sycl::device& device) {
+    if (!device.has(::sycl::aspect::ext_intel_device_info_uuid)) {
+        return std::nullopt;
+    }
+    const auto uuid_bytes = device.get_info<::sycl::ext::intel::info::device::uuid>();
+    static_assert(uuid_bytes.size() == ov::device::UUID::MAX_UUID_SIZE, "");
+    const ov::device::UUID uuid{uuid_bytes};
+    // A UUID of zeros is not provided by the backend
+    if (uuid.uuid == decltype(uuid.uuid){}) {
+        return std::nullopt;
+    }
+    return uuid;
+}
+
+namespace {
 
 device_type get_device_type(const ::sycl::device& device) {
     OPENVINO_SUPPRESS_DEPRECATED_START
@@ -232,14 +250,7 @@ device_info init_device_info(const ::sycl::device& device, const ::sycl::context
         info.supported_simd_sizes = {8, 16, 32};
     }
 
-    bool device_uuid_supported = device.has(::sycl::aspect::ext_intel_device_info_uuid);
-    if (device_uuid_supported) {
-        auto uuid = device.get_info<::sycl::ext::intel::info::device::uuid>();
-        static_assert(uuid.size() == ov::device::UUID::MAX_UUID_SIZE, "");
-        info.uuid.uuid = uuid;
-    } else {
-        std::fill_n(std::begin(info.uuid.uuid), ov::device::UUID::MAX_UUID_SIZE, 0);
-    }
+    info.uuid = get_device_uuid(device).value_or(ov::device::UUID{});
 
     // sycl::aspect::ext_intel_device_info_luid is described in
     // https://github.com/intel/llvm/blob/sycl/sycl/doc/extensions/supported/sycl_ext_intel_device_info.md
