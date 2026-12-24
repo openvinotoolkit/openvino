@@ -30,6 +30,7 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/core/version.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
@@ -55,6 +56,7 @@
 #include "openvino/pass/stateful_to_stateless.hpp"
 #include "openvino/pass/validate.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
+#include "openvino/runtime/internal_properties.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
 #include "ov_ops/moe_compressed.hpp"
 #include "serialization.hpp"
@@ -2748,6 +2750,56 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, ImportReportsVersionMismatchForDiffer
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::LLMCompiledModel::import_model(stream, m_plugin, {}),
                                   ov::Exception,
                                   "NPUW serialized by version 0.3");
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, SharedWeightsContextIsTheWeightsBankContextOfEveryStage) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(build_llm_model(),
+                                                     {{"NPUW_LLM_SHARED_HEAD", "YES"}, {"SHARED_WEIGHTS", "NPU,GPU"}},
+                                                     recorder));
+    ASSERT_NE(compiled, nullptr);
+
+    const auto bank_context = [](const CompileCall& call) {
+        const auto it = call.props.find(ov::internal::model_sharing_context.name());
+        OPENVINO_ASSERT(it != call.props.end(), "Missing the context of the weights bank");
+        return it->second.as<std::shared_ptr<ov::weight_sharing::Context>>();
+    };
+    const auto& prefill = require_call(recorder, "_prefill");
+    const auto& generate = require_call_containing(recorder, "_kv");
+    const auto& head = require_call(recorder, "_lm_head");
+    // REQUIREMENT: with SHARED_WEIGHTS the context of the shared weights is the context of the weights bank shared by
+    // every stage; no other context is passed to the stages
+    const auto context = bank_context(prefill);
+    ASSERT_NE(context, nullptr);
+    EXPECT_EQ(bank_context(generate), context);
+    EXPECT_EQ(bank_context(head), context);
+    for (const auto* call : {&prefill, &generate, &head}) {
+        expect_missing_prop(call->props, "INTERNAL_SHARED_WEIGHTS_CONTEXT");
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, SharedWeightsRejectsDifferentWeightsBanksOfStages) {
+    RecordingFactory recorder;
+    // REQUIREMENT: the weights bank is the only writer of the context of the shared weights: with SHARED_WEIGHTS every
+    // stage must use the same weights bank
+    OV_EXPECT_THROW(
+        create_compiled_model(build_llm_model(),
+                              {{"SHARED_WEIGHTS", "NPU,GPU"},
+                               {"NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_WEIGHTS_BANK", "prefill-bank"}}},
+                               {"NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_WEIGHTS_BANK", "generate-bank"}}}},
+                              recorder),
+        ov::Exception,
+        testing::HasSubstr("SHARED_WEIGHTS requires the same weights bank"));
+
+    // Without SHARED_WEIGHTS different weights banks are allowed
+    RecordingFactory without_shared_weights;
+    EXPECT_NO_THROW(
+        create_compiled_model(build_llm_model(),
+                              {{"NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_WEIGHTS_BANK", "prefill-bank"}}},
+                               {"NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_WEIGHTS_BANK", "generate-bank"}}}},
+                              without_shared_weights));
 }
 
 }  // namespace

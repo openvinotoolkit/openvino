@@ -50,9 +50,7 @@ public:
                                    ov::npuw::weights::op::Subtract128>;
 
     LazyTensor() = default;
-    // weight_sharing_ctx: the context of the shared weights (see op::Const), may be empty
-    LazyTensor(const std::shared_ptr<ov::op::v0::Constant>& const_ptr,
-               const std::shared_ptr<ov::weight_sharing::Context>& weight_sharing_ctx = nullptr);
+    LazyTensor(const std::shared_ptr<ov::op::v0::Constant>& const_ptr);
     LazyTensor(const std::vector<LazyTensor>& to_concat, const std::size_t axis);  // construct from concat
     LazyTensor(const LazyTensor& cw,
                const LazyTensor& cz,
@@ -76,32 +74,13 @@ public:
     std::vector<Transform> get_transformations() const;
     void detach();
 
-    std::shared_ptr<ov::weight_sharing::Context> get_weight_sharing_ctx() const;
-
-    struct Meta;
-    // Allocates the tensor described by a Meta in the given remote context (see Meta::createTensor())
-    struct MetaTensorAllocationStrategy {
-        virtual ~MetaTensorAllocationStrategy() = default;
-        virtual ov::SoPtr<ov::ITensor> operator()(ov::SoPtr<ov::IRemoteContext> ctx, const Meta& meta) const = 0;
-    };
+    // The constant of a LazyTensor which *is* a constant (not a transformation of constants) until detach(),
+    // nullptr otherwise
+    std::shared_ptr<ov::op::v0::Constant> get_constant() const;
 
     struct Meta {
-        Meta() = default;
-        Meta(
-            ov::Shape shape,
-            ov::element::Type type,
-            std::shared_ptr<MetaTensorAllocationStrategy> tensor_alloc_strategy = getDefaultTensorAllocationStrategy());
         ov::Shape shape;
         ov::element::Type type;
-        // Factory dispatcher: creates the tensor with the allocation strategy of this Meta.
-        // The default strategy allocates a host tensor in ctx; a shared Const provides a strategy which imports the
-        // shared weight instead (a WeightSharingTensorView: no allocation, no copy) or, if the import is refused,
-        // falls back to the default strategy.
-        ov::SoPtr<ov::ITensor> createTensor(ov::SoPtr<ov::IRemoteContext> ctx) const;
-
-    private:
-        static std::shared_ptr<MetaTensorAllocationStrategy> getDefaultTensorAllocationStrategy();
-        std::shared_ptr<MetaTensorAllocationStrategy> tensor_allocation_strategy = getDefaultTensorAllocationStrategy();
     };
     Meta eval_meta() const;
 
@@ -125,12 +104,10 @@ public:
     static constexpr std::uint16_t kVersion = 0u;
 
     Const() = default;
-    // A Const is *shared* when its constant is registered in weight_sharing_ctx (the constant's
-    // (source_id, constant_id) is in the weight registry and the constant views exactly the registered region).
-    // A shared Const evaluates to a view over its source (no copy) which owns the source: the source lives as long
-    // as its last user (the constant until detach(), the views stored by the weights bank or by host closures).
-    explicit Const(const std::shared_ptr<ov::op::v0::Constant>& n,
-                   const std::shared_ptr<ov::weight_sharing::Context>& weight_sharing_ctx = nullptr);
+    // A constant viewing a region of its source buffer (a constant with a weight-sharing descriptor, e.g. a shared
+    // weight or a constant of a mapped weights file) evaluates to a view owning the source (no copy): the source lives
+    // as long as its last user.
+    explicit Const(const std::shared_ptr<ov::op::v0::Constant>& n);
     std::size_t hash() const;
     bool operator==(const Const& other) const;
     ov::Tensor eval() const;
@@ -139,12 +116,11 @@ public:
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 
-    bool is_shared() const;
-    std::shared_ptr<ov::weight_sharing::Context> get_weight_sharing_ctx() const;
+    std::shared_ptr<ov::op::v0::Constant> get_constant() const;
 
 private:
-    ov::weight_sharing::WeightBuffer get_shared_source() const;
-    ov::Tensor shared_view() const;
+    // A view of the constant's memory owning `source`
+    ov::Tensor view_of(const ov::weight_sharing::WeightBuffer& source) const;
 
     // Checks the deserialized weight description (type/shape/offset/byte_size) against the
     // size of the weights storage it is about to be read from. Throws if it does not fit.
@@ -165,14 +141,9 @@ private:
     // so during weightless deserialization we can access it.
     mutable ov::Tensor m_copied_if_not_in_model;
 
-    // Shared weight (not serialized, see the constructor). The context is kept after detach(): a shared Const
-    // can still be evaluated through it while its source is alive.
-    std::shared_ptr<ov::weight_sharing::Context> m_weight_sharing_ctx = nullptr;
-    // The source of a shared constant not present in the weights file (no weightless cache attribute): kept for
-    // export (see serialize()), like m_copied_if_not_in_model keeps a copy of a non-shared one.
+    // The source of a constant viewing its source buffer but not present in the weights file (no weightless cache
+    // attribute): kept for export (see serialize()) instead of a copy, like m_copied_if_not_in_model for the others.
     ov::weight_sharing::WeightBuffer m_source_for_export = nullptr;
-    ov::weight_sharing::DataID m_source_id = ov::weight_sharing::invalid_source_id;
-    ov::weight_sharing::DataID m_constant_id = ov::weight_sharing::invalid_constant_id;
     bool m_has_weightless_cache_attr = false;
 };
 

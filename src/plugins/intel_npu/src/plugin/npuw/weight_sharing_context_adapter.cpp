@@ -22,29 +22,48 @@ using ov::npuw::weights::TransformationWeightContextIDMapper;
 using ov::npuw::weights::WeightSharingContextAccessor;
 
 namespace {
-// A buffer over exactly the memory of the shared weight described by `weight_ctx` (the context of one weight, see
-// LazyTensor::get_weight_sharing_ctx()). The buffer owns the source of the weight.
-ov::weight_sharing::WeightBuffer shared_weight_buffer(const ov::weight_sharing::Context& weight_ctx) {
-    NPUW_ASSERT(weight_ctx.m_weight_registry.size() == 1u &&
-                weight_ctx.m_weight_registry.begin()->second.size() == 1u &&
-                "The context of one shared weight is expected");
-    const auto& [source_id, weight_metas] = *weight_ctx.m_weight_registry.begin();
-    const auto& weight_meta = weight_metas.begin()->second;
-    // A runtime source (a copy) or a cache source (a mapped weights file)
-    for (const auto* sources : {&weight_ctx.m_runtime_sources, &weight_ctx.m_cache_sources}) {
-        if (const auto it = sources->find(source_id); it != sources->end()) {
-            auto source = it->second.m_weights.lock();
-            NPUW_ASSERT(source && "The source of a shared weight has been released");
-            NPUW_ASSERT(weight_meta.m_offset <= source->size() &&
-                        weight_meta.m_size <= source->size() - weight_meta.m_offset &&
-                        "A shared weight is out of its source");
-            return std::make_shared<ov::SharedBuffer<ov::weight_sharing::WeightBuffer>>(
-                source->data_as<char>() + weight_meta.m_offset,
-                weight_meta.m_size,
-                source);
-        }
+// The import granularity of Level Zero (intel_npu::utils::STANDARD_PAGE_SIZE), see ov::intel_npu::import_size
+constexpr std::size_t kStandardPageSize = 4096;
+
+// Imports the memory of a shared weight (`weight_buffer`, owning its source) into the NPU: no allocation, no copy.
+// The tensor is a WeightSharingTensorView aggregating the view of the weight (host) and the remote tensor (device).
+// A refused import is not an error: a new host tensor of the remote context, as without weight sharing.
+ov::Tensor import_shared_weight_into_npu(const std::shared_ptr<ov::IRemoteContext>& remote_ctx,
+                                         const ov::element::Type& type,
+                                         const ov::Shape& shape,
+                                         const std::shared_ptr<ov::AlignedBuffer>& weight_buffer,
+                                         const ov::AnyMap& shared_view_params) {
+    const ov::SoPtr<ov::ITensor> shared_view{ov::make_tensor(type, shape, weight_buffer->data()), weight_buffer};
+    NPUW_ASSERT(shared_view->get_byte_size() <= weight_buffer->size() && "A shared weight is out of its buffer");
+    try {
+        // The public remote-context route, so that no level-zero header is needed here.
+        // Level Zero imports only whole standard pages: the imported size must be a multiple of the standard
+        // page size even if the weight is not. The memory up to the next page boundary belongs to the same
+        // allocation: the copied shared sources are padded to whole pages, a file mapping covers whole pages.
+        const std::size_t byte_size = shared_view->get_byte_size();
+        const std::size_t import_size = (byte_size + kStandardPageSize - 1) / kStandardPageSize * kStandardPageSize;
+        ov::AnyMap params = {{ov::intel_npu::mem_type.name(), ov::intel_npu::MemType::CPU_VA},
+                             {ov::intel_npu::mem_handle.name(), static_cast<void*>(weight_buffer->data())},
+                             {ov::intel_npu::import_size.name(), import_size},
+                             {ov::intel_npu::tensor_type.name(), ov::intel_npu::TensorType::INPUT}};
+        LOG_INFO("Importing a shared weight: " << weight_buffer->data() << ", size: " << byte_size
+                                               << ", import size: " << import_size);
+        auto remote = remote_ctx->create_tensor(type, shape, params);
+        // The remote tensor does not own the imported memory: the source of the weight does. A device may keep the
+        // remote tensor longer than the WeightSharingTensorView (set_tensor()): it owns the source as well.
+        auto owner =
+            std::make_shared<std::pair<std::shared_ptr<void>, std::shared_ptr<void>>>(remote._so, weight_buffer);
+        ov::SoPtr<ov::ITensor> remote_tensor{remote._ptr, std::move(owner)};
+        return ov::make_tensor(ov::SoPtr<ov::ITensor>{
+            std::make_shared<ov::npuw::weights::WeightSharingTensorView>(shared_view,
+                                                                         shared_view_params,
+                                                                         std::move(remote_tensor),
+                                                                         std::move(params)),
+            nullptr});
+    } catch (const std::exception& e) {
+        LOG_WARN("[NPUW] could not import a shared weight, falling back to a host tensor allocation: " << e.what());
+        return ov::make_tensor(remote_ctx->create_host_tensor(type, shape));
     }
-    OPENVINO_THROW("The source of a shared weight is not registered in its context");
 }
 
 /* TODO CVS-199040:
@@ -115,15 +134,8 @@ public:
 ov::Tensor ov::npuw::weights::tensor_factory(std::shared_ptr<ov::IRemoteContext> remote_ctx,
                                              const ov::element::Type& type,
                                              const ov::Shape& shape,
-                                             std::shared_ptr<ov::AlignedBuffer> staging_buffer_ptr) {
-    return tensor_factory(std::move(remote_ctx), LazyTensor::Meta(shape, type), std::move(staging_buffer_ptr));
-}
-
-ov::Tensor ov::npuw::weights::tensor_factory(std::shared_ptr<ov::IRemoteContext> remote_ctx,
-                                             const LazyTensor::Meta& meta,
-                                             std::shared_ptr<ov::AlignedBuffer> staging_buffer_ptr) {
-    const auto& type = meta.type;
-    const auto& shape = meta.shape;
+                                             std::shared_ptr<ov::AlignedBuffer> staging_buffer_ptr,
+                                             const ov::AnyMap& shared_view_params) {
     if (!remote_ctx) {
         if (!staging_buffer_ptr) {
             return ov::Tensor(type, shape);
@@ -136,17 +148,18 @@ ov::Tensor ov::npuw::weights::tensor_factory(std::shared_ptr<ov::IRemoteContext>
     const auto& device = remote_ctx->get_device_name();
     if (ov::npuw::util::starts_with(device, "NPU")) {
         // TODO CVS-199039, CVS-199076
-        // Cannot create neither a host tensor from preexisting staging buffer nor a remote tensor for NPU remote
-        // context
-        NPUW_ASSERT(!staging_buffer_ptr && "create_tensor_allocator: NPU remote context cannot use the existing "
-                                           "staging buffer for its host tensor creation");
+        // A host tensor cannot be created from a preexisting staging buffer: a staging buffer is a shared weight,
+        // imported into the device instead
+        if (staging_buffer_ptr) {
+            return import_shared_weight_into_npu(remote_ctx, type, shape, staging_buffer_ptr, shared_view_params);
+        }
     } else if (ov::npuw::util::starts_with(device, "GPU")) {
         // TODO CVS-199039
         NPUW_ASSERT(!staging_buffer_ptr && "create_tensor_allocator: GPU remote context cannot use  the existing "
                                            "staging buffer for its host tensor creation");
     }
 
-    return ov::make_tensor(meta.createTensor(ov::SoPtr<ov::IRemoteContext>{remote_ctx, nullptr}));
+    return ov::make_tensor(remote_ctx->create_host_tensor(type, shape));
 }
 
 ov::Tensor ov::npuw::weights::WeightSharingContextAccessor::tensor_from_shared_buffer(
@@ -295,25 +308,20 @@ ov::weight_sharing::WeightBuffer ov::npuw::weights::WeightSharingContextAccessor
     const element::Type& type,
     const ov::Shape& shape,
     const std::string& device,
-    const std::shared_ptr<ov::weight_sharing::Context>& weight_ctx) {
+    const std::optional<SharedWeight>& shared_weight) {
+    if (!m_context) {
+        return {};
+    }
+
     auto size = ov::util::get_memory_size_safe(type, shape);
     OPENVINO_ASSERT(size.has_value(), "LazyTensor size overflow, uid: ", transformation_uid, " device: ", device);
 
-    if (weight_ctx) {
+    if (shared_weight) {
         // A shared weight is not allocated nor copied: the bank tensor views the shared weight itself. As for the
-        // device path, the uid is mapped to the IDs of the shared weight, so the bank serializes it as its own tensor
-        // (without a context of the accessor: not registered, the buffer is returned all the same).
-        auto weight_buffer = shared_weight_buffer(*weight_ctx);
-        NPUW_ASSERT(weight_buffer->size() == *size && "A shared weight does not match the bank tensor");
-        register_external_shared_weight(transformation_uid,
-                                        device,
-                                        ov::Tensor(type, shape, weight_buffer->data()),
-                                        *weight_ctx);
-        return weight_buffer;
-    }
-
-    if (!m_context) {
-        return {};
+        // device path, the uid is mapped to the IDs of the shared weight, so the bank serializes it as its own tensor.
+        NPUW_ASSERT(shared_weight->buffer->size() == *size && "A shared weight does not match the bank tensor");
+        register_external_shared_weight(transformation_uid, device, type, shape, *shared_weight);
+        return shared_weight->buffer;
     }
 
     auto [existing, context_ids] = ids_mapper.get_or_create_ov_context_ids(transformation_uid);
@@ -347,23 +355,22 @@ ov::npuw::weights::WeightSharingContextAccessor::register_tensor_as_shared_weigh
     UID_Type transformation_uid,
     const std::string& device,
     const ov::Tensor& tensor,
-    const std::shared_ptr<ov::weight_sharing::Context>& weight_ctx) {
+    const std::optional<SharedWeight>& shared_weight) {
     if (!m_context) {
         return {};
     }
 
-    const auto tensor_impl = ov::get_tensor_impl(tensor);
-    if (has_device_tensor(tensor_impl)) {
+    if (has_device_tensor(ov::get_tensor_impl(tensor))) {
         // The imported shared weight holds the data and owns its source: nothing to copy. As on the CPU path, the uid
-        // is mapped to the IDs of the shared weight, so the bank serializes it as its own tensor, from the shared view
-        // of the WeightSharingTensorView (the remote tensor has no host access).
-        NPUW_ASSERT(weight_ctx && "An imported weight must be a shared weight");
-        const auto view = as_weight_sharing_tensor_view(tensor_impl);
+        // is mapped to the IDs of the shared weight, so the bank serializes it as its own tensor (from the context:
+        // the remote tensor has no host access).
+        NPUW_ASSERT(shared_weight && "An imported weight must be a shared weight");
         register_external_shared_weight(transformation_uid,
                                         device,
-                                        ov::make_tensor(view->get_shared_view()),
-                                        *weight_ctx);
-        return shared_weight_buffer(*weight_ctx);
+                                        tensor.get_element_type(),
+                                        tensor.get_shape(),
+                                        *shared_weight);
+        return shared_weight->buffer;
     }
 
     auto [existing, context_ids] = ids_mapper.get_or_create_ov_context_ids(transformation_uid);
@@ -421,68 +428,77 @@ void ov::npuw::weights::WeightSharingContextAccessor::register_transformed_const
               << device << ", counts: " << m_transformed_weights_per_device[device].size());
 }
 
-ov::npuw::weights::TransformationWeightContextIDMapper::WSContextIDs
-ov::npuw::weights::WeightSharingContextAccessor::merge_shared_weight_context(
-    const ov::weight_sharing::Context& weight_ctx) {
-    using namespace ov::weight_sharing;
-    NPUW_ASSERT(weight_ctx.m_weight_registry.size() == 1 && weight_ctx.m_weight_registry.begin()->second.size() == 1 &&
-                "merge_shared_weight_context: the context must hold exactly one weight");
-    const auto& [source_id, weight_metas] = *weight_ctx.m_weight_registry.begin();
-    const auto& [constant_id, weight_meta] = *weight_metas.begin();
-    if (!m_context) {
-        return {source_id, constant_id};
+std::optional<WeightSharingContextAccessor::SharedWeight>
+ov::npuw::weights::WeightSharingContextAccessor::find_shared_weight(
+    const std::shared_ptr<ov::op::v0::Constant>& constant) const {
+    using ov::weight_sharing::Extension;
+    if (!m_context || !constant) {
+        return std::nullopt;
     }
-
-    auto merge_sources = [source_id = source_id](WeightSourceRegistry& to, const WeightSourceRegistry& from) {
-        for (const auto& [from_source_id, from_source] : from) {
-            NPUW_ASSERT(from_source_id == source_id &&
-                        "merge_shared_weight_context: the source does not belong to the merged weight");
-            const auto from_buffer = from_source.m_weights.lock();
-            NPUW_ASSERT(from_buffer && "merge_shared_weight_context: the source of the weight has been released");
-            auto [to_it, inserted] = to.emplace(from_source_id, from_source);
-            if (inserted) {
-                continue;
-            }
-            const auto to_buffer = to_it->second.m_weights.lock();
-            if (!to_buffer) {
-                to_it->second = from_source;
-                continue;
-            }
-            // Different instances may view the same memory (e.g. each constant of a mapping has its own source)
-            OPENVINO_ASSERT(
-                to_buffer->data_as<char>() == from_buffer->data_as<char>() && to_buffer->size() == from_buffer->size(),
-                "Weight source ",
-                from_source_id,
-                " is already registered with a different buffer");
-        }
-    };
-    merge_sources(m_context->m_cache_sources, weight_ctx.m_cache_sources);
-    merge_sources(m_context->m_runtime_sources, weight_ctx.m_runtime_sources);
-    m_context->m_weight_registry[source_id].emplace(constant_id, weight_meta);
-    return {source_id, constant_id};
+    const auto source_id = Extension::get_constant_source_id(*constant);
+    if (source_id == ov::weight_sharing::invalid_source_id) {
+        return std::nullopt;
+    }
+    const auto constant_id = Extension::get_constant_id(*constant);
+    const auto metas = m_context->m_weight_registry.find(source_id);
+    if (metas == m_context->m_weight_registry.end()) {
+        return std::nullopt;
+    }
+    const auto meta = metas->second.find(constant_id);
+    if (meta == metas->second.end() || meta->second.m_size != constant->get_byte_size()) {
+        return std::nullopt;
+    }
+    if (m_context->m_runtime_sources.count(source_id) == 0 && m_context->m_cache_sources.count(source_id) == 0) {
+        return std::nullopt;
+    }
+    // The source is taken from the constant itself, not from the context: the context holds its sources weakly and
+    // its entry may be a different instance viewing the same memory (each constant of a mapping has its own source).
+    // The IDs are not enough: the constant must view exactly the registered region of its source.
+    auto source = Extension::get_constant_source_buffer(*constant);
+    const auto offset = meta->second.m_offset;
+    const auto size = meta->second.m_size;
+    if (!source || offset > source->size() || size > source->size() - offset ||
+        source->data_as<const char>() + offset != static_cast<const char*>(constant->get_data_ptr())) {
+        return std::nullopt;
+    }
+    auto buffer = std::make_shared<ov::SharedBuffer<ov::weight_sharing::WeightBuffer>>(source->data_as<char>() + offset,
+                                                                                       size,
+                                                                                       source);
+    return SharedWeight{{source_id, constant_id}, std::move(source), std::move(buffer)};
 }
 
 void ov::npuw::weights::WeightSharingContextAccessor::register_external_shared_weight(
     UID_Type transformation_uid,
     const std::string& device,
-    const ov::Tensor& view,
-    const ov::weight_sharing::Context& weight_ctx) {
+    const element::Type& type,
+    const ov::Shape& shape,
+    const SharedWeight& shared_weight) {
     if (!m_context) {
         return;
     }
-    const auto context_ids = merge_shared_weight_context(weight_ctx);
+    const auto& context_ids = shared_weight.context_ids;
     ids_mapper.set_mapping(transformation_uid, context_ids);
 
-    // CVS-198039 WeightMetaData has no m_shape: remember the type and shape of the view like for the bank tensors.
-    // The constant must not own the shared memory (the view does not): build it over a non-owning buffer.
+    // The context holds its sources weakly: an expired entry (e.g. a mapped weights file nobody else holds) is
+    // refreshed with the source of the constant, which the bank tensor owns, so that the export finds it.
+    for (auto* sources : {&m_context->m_runtime_sources, &m_context->m_cache_sources}) {
+        if (const auto it = sources->find(context_ids.first); it != sources->end()) {
+            if (it->second.m_weights.expired()) {
+                it->second.m_weights = shared_weight.source;
+            }
+            break;
+        }
+    }
+
+    // CVS-198039 WeightMetaData has no m_shape: remember the type and shape like for the bank tensors.
+    // The constant must not own the shared memory (the bank tensor does): build it over a non-owning buffer.
     auto non_owning_buffer =
-        std::make_shared<ov::SharedBuffer<std::shared_ptr<void>>>(static_cast<char*>(const_cast<void*>(view.data())),
-                                                                  view.get_byte_size(),
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<void>>>(shared_weight.buffer->data_as<char>(),
+                                                                  shared_weight.buffer->size(),
                                                                   std::shared_ptr<void>{});
     m_transformed_weights_per_device[device].erase(transformation_uid);
-    m_transformed_weights_per_device[device].emplace(
-        transformation_uid,
-        ov::op::v0::Constant(view.get_element_type(), view.get_shape(), non_owning_buffer));
+    m_transformed_weights_per_device[device].emplace(transformation_uid,
+                                                     ov::op::v0::Constant(type, shape, non_owning_buffer));
     LOG_DEBUG("WeightSharingContextAccessor::register_external_shared_weight - uid: "
               << transformation_uid << ", device: " << device << ", source id: " << context_ids.first
               << ", constant id: " << context_ids.second);

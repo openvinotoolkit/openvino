@@ -36,12 +36,6 @@ class Plugin;
 
 namespace ov {
 namespace npuw {
-// Internal property: the context of the shared weights (SHARED_WEIGHTS) that LLMCompiledModel gives to its stages.
-// The partitioner gives it to every Const LazyTensor: a Const of a constant registered in it is shared (a view).
-// It is separate from ov::internal::model_sharing_context (the context of the weights bank) and it is not passed to
-// the devices. The name must not contain "NPUW": such properties are parsed as NPUW options.
-inline constexpr const char* shared_weights_context_key = "INTERNAL_SHARED_WEIGHTS_CONTEXT";
-
 class ICompiledModel : public ov::ICompiledModel {
 public:
     static std::shared_ptr<ov::npuw::ICompiledModel> create(const std::shared_ptr<ov::Model>& model,
