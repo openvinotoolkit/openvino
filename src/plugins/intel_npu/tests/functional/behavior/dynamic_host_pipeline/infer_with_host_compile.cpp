@@ -1206,7 +1206,11 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_OutputPtrChange) {
         const ov::Shape shape = makeInputShape(model, 1, true);
         ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
-        // 1st inference: recording expected
+        SCOPED_TRACE(tag);
+        auto zeroCtx = core.get_default_context(target_device);
+        const auto outputShape = makeOutputShape(selectedModelName, shape);
+        auto original = zeroCtx.create_host_tensor(model->output().get_element_type(), outputShape);
+        ctx.reqDynamic.set_output_tensor(original);
         OV_ASSERT_NO_THROW(
             setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, inTensor, tag + "_v2out_first"));
 
@@ -1214,14 +1218,19 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_OutputPtrChange) {
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2out_input_reuse"));
 
         // 3rd inference: set a new output tensor (different pointer, same shape) → recording
-        const auto outputShape = ctx.reqDynamic.get_tensor(model->output()).get_shape();
-        auto zeroCtx = core.get_default_context(target_device);
         auto newOutputTensor = zeroCtx.create_host_tensor(model->output().get_element_type(), outputShape);
+        ASSERT_NE(original.data(), newOutputTensor.data());
         OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), newOutputTensor));
+        const std::vector<unsigned char> sentinel(original.get_byte_size(), 0xa5);
+        std::memcpy(original.data(), sentinel.data(), sentinel.size());
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2out_output_ptr_change"));
+        ASSERT_EQ(ctx.reqDynamic.get_output_tensor().data(), newOutputTensor.data());
+        EXPECT_EQ(std::memcmp(original.data(), sentinel.data(), sentinel.size()), 0);
 
-        // 4th inference: same output tensor again → reuse (validates output dirty bits are cleared)
+        std::memset(newOutputTensor.data(), 0xa5, newOutputTensor.get_byte_size());
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2out_output_ptr_reuse"));
+        EXPECT_EQ(ctx.reqDynamic.get_output_tensor().data(), newOutputTensor.data());
+        EXPECT_EQ(std::memcmp(original.data(), sentinel.data(), sentinel.size()), 0);
     }
 }
 
