@@ -110,6 +110,17 @@ OutputVector translate_get_rows(const NodeContext& context) {
         return rename_outputs_with_suffix({convert_rows(col)}, context.get_name());
     }
 
+    // Batched gather (op_case 5): data [b3, b2, rows, n] and indices [1, b3, b2, k], one row list per batch.
+    if (op_case == 5) {
+        auto batch_indices =
+            std::make_shared<ov::op::v0::Squeeze>(indices, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
+        res = std::make_shared<ov::op::v8::Gather>(data,
+                                                   batch_indices,
+                                                   ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {2}),
+                                                   2);
+        return rename_outputs_with_suffix({convert_rows(res)}, context.get_name());
+    }
+
     if (op_case == 2) {
         // The input comes from a VIEW
         indices = process_view_input(context, 1);

@@ -23,4 +23,5 @@ from openvino.properties import intel_gpu
 from openvino.properties import intel_auto
 from openvino.properties import device
 from openvino.properties import log
+from openvino.properties import mp
 from openvino.properties import streams

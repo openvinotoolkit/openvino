@@ -19,7 +19,10 @@ const std::vector<GatherDecompressionShapeParams> input_shapes = {
     {{128, 256}, {{}, {{256, 256}}}, 1, 0},
     {{128, 256}, {{}, {{256, 256}}}, 1, 0, 16},
 };
-const std::vector<ElementType> weights_precisions = {ov::element::u8, ov::element::u4, ov::element::i4};
+const std::vector<ElementType> weights_precisions = {ov::element::u8,
+                                                     ov::element::u4,
+                                                     ov::element::i4,
+                                                     ov::element::u3};
 const std::vector<ElementType> decompression_precisions = {ov::element::f32};
 const std::vector<ov::test::utils::DecompressionType> decompression_subtract_types = {
     ov::test::utils::DecompressionType::full,
