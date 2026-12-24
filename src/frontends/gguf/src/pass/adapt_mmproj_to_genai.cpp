@@ -20,6 +20,7 @@
 #include "openvino/op/result.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/op/squeeze.hpp"
+#include "pass/keep_activations_in_f32.hpp"
 #include "pass/prune_orphaned_parameters.hpp"
 #include "utils.hpp"
 
@@ -239,6 +240,7 @@ bool AdaptMmprojToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
         return true;
     }
     // Callbacks and layout construction may fail after rewiring the independent clone.
+    const bool keep_f32 = KeepActivationsInF32::requested(model);
     auto adaptation = adapt_mmproj(model->clone(), m_modality, m_layout);
     auto adapted = std::move(adaptation.model);
     auto vision_models = std::move(adaptation.models);
@@ -248,10 +250,14 @@ bool AdaptMmprojToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     for (const auto& [name, encoder] : vision_models) {
         OPENVINO_ASSERT(!name.empty() && encoder, "[GGUF] projector adapter returned an invalid model");
         encoder->validate_nodes_and_infer_types();
+        if (keep_f32)
+            KeepActivationsInF32::mark(encoder);
         primary |= encoder == adapted;
     }
     OPENVINO_ASSERT(primary, "[GGUF] projector adapter omitted its primary model");
     adapted->validate_nodes_and_infer_types();
+    if (keep_f32)
+        KeepActivationsInF32::mark(adapted);
     remove_model_adapters(adapted);
     for (const auto& [name, encoder] : vision_models)
         remove_model_adapters(encoder);

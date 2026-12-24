@@ -9,6 +9,7 @@
 #include <locale>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "builder/api/metadata_store.hpp"
 #include "builder/arch/mmproj_builder.hpp"
@@ -49,6 +50,7 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/pass/serialize.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/rt_info/fused_names_attribute.hpp"
 
 namespace {
@@ -1928,6 +1930,35 @@ TEST_F(GGUFMMProj, MuseGlimmerFramePairFollowsSecondPatchSlab) {
     EXPECT_TRUE(has_input(pooled, "vision.pixel_values_1"));
     EXPECT_TRUE(has_input(pooled, "vision.pool_indices"));
     EXPECT_EQ(additions(pooled), additions(folded));
+
+    // Only the 1.5 encoder exceeds the f16 range, so only its activations are kept in f32.
+    const auto unprotected = [](const std::shared_ptr<ov::Model>& model) {
+        std::unordered_set<const ov::Node*> dependent;
+        size_t activations = 0, missing = 0;
+        for (const auto& node : model->get_ordered_ops()) {
+            bool depends = ov::is_type<ov::op::v0::Parameter>(node);
+            for (const auto& input : node->input_values())
+                depends = depends || dependent.count(input.get_node());
+            if (!depends)
+                continue;
+            dependent.insert(node.get());
+            if (ov::is_type<ov::op::v0::Parameter>(node) || ov::is_type<ov::op::v0::Result>(node) ||
+                !node->get_output_element_type(0).is_real())
+                continue;
+            ++activations;
+            missing += !ov::is_conversion_disabled(node, ov::element::f16);
+        }
+        EXPECT_GT(activations, 0u);
+        return missing;
+    };
+    const std::vector<std::string> precision_key{"gguf_mmproj", "vision.activation_precision"};
+    EXPECT_FALSE(pair->has_rt_info(precision_key));
+    EXPECT_GT(unprotected(pair), 0u);
+    ASSERT_TRUE(pooled->has_rt_info(precision_key));
+    EXPECT_EQ(pooled->get_rt_info<std::string>(precision_key), "f32");
+    EXPECT_EQ(unprotected(pooled), 0u);
+    for (const auto& [name, adapted] : ov::frontend::gguf::adapt_to_genai(pooled))
+        EXPECT_EQ(unprotected(adapted), 0u) << name;
 
     OV_EXPECT_THROW(build("muse-glimmer-1.5", false), ov::Exception, testing::HasSubstr("v.patch_embd.weight.1"));
 

@@ -332,18 +332,25 @@ variable before the process starts to keep the fractional zero points.
 The encoder of `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (same revision) does not fit the f16
 range. The feed-forward down projection of the last block (`v.blk.49.ffn_down.weight`)
 produces values up to about `2e5` in f32, above the f16 maximum of 65504, so with f16 inference
-they become infinite and the following normalization returns NaN. This is the default inference
-precision of the GPU plugin: on an integrated GPU (UHD 770) the embeddings of one 448x448 image
-are NaN, for the file and for its represented-F32 copy (a noise image; the copy also with a
-photo). Compile the projector with `INFERENCE_PRECISION_HINT=f32` on such a device. With it, and
-with `OV_GGUF_Q4_K_ZP_F16=1`, the embeddings of one 448x224 image on the same GPU differ from a
-llama.cpp CPU run on the same file by NMSE `3.6e-3`; with dynamic quantization off as well they
-differ from a llama.cpp CPU run on the F32 copy by `1.6e-5`. The f16 precision also gives finite
-embeddings with the compile property `ACTIVATIONS_SCALE_FACTOR=8`, at a lower accuracy: for one
-448x448 image on the same GPU the F32 copy differs from llama.cpp by NMSE `1.3e-3` (`1.7e-6` in
-f32), and the file with `OV_GGUF_Q4_K_ZP_F16=1` differs from a llama.cpp run on the F32 copy by
-`1.2e-3` with `DYNAMIC_QUANTIZATION_GROUP_SIZE=0` and by `7.0e-2` without it. The `muse-glimmer` 1.0 projector
-(`mmproj-Muse-Glimmer-30B-Q4_K_M.gguf`) has no NaN on the same device with the default precision.
+they become infinite and the following normalization returns NaN. f16 is the default inference
+precision of the GPU plugin.
+
+The frontend therefore keeps the activations of a `muse-glimmer-1.5` projector in f32 on every
+device: the `gguf_mmproj` config carries `vision.activation_precision` = `f32`, and every
+floating-point node that depends on a model input is marked with
+`ov::disable_conversion(node, ov::element::f16)`. Weight subgraphs are not marked. The models
+returned by `adapt_to_genai()` carry the same marks, and the marks are kept in a saved IR. No
+compile property is needed.
+
+Measured on an integrated GPU (UHD 770) with the default properties and
+`OV_GGUF_Q4_K_ZP_F16=1`, against a llama.cpp CPU run on the F32 copy of the file: NMSE `1.2e-5`
+for a 448x448 noise image, `5.5e-5` for a 448x448 photo and `1.6e-5` for a 448x224 noise image.
+The whole execution graph runs in f32, and one 448x448 image takes about 12 s on this device.
+The f16 alternatives were measured on the same device and left out: with
+`ACTIVATIONS_SCALE_FACTOR=8`, or with only the last block kept in f32, the embeddings are finite
+but differ by NMSE `7e-2` to `8e-2`, and by `5e-4` to `2e-3` with
+`DYNAMIC_QUANTIZATION_GROUP_SIZE=0` as well, in about 7 s. The `muse-glimmer` 1.0 projector
+(`mmproj-Muse-Glimmer-30B-Q4_K_M.gguf`) has no NaN with the default precision and is not marked.
 
 ### Legacy export layouts
 

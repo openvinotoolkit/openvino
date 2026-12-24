@@ -303,6 +303,9 @@ public:
         result.config[modality + ".merge"] = std::to_string(c.merge);
         if (c.topology == EncoderTopology::MUSE_GLIMMER)
             result.config["vision.window_size"] = std::to_string(muse_window);
+        // The feed-forward output of the last Muse Glimmer 1.5 block reaches 2e5, beyond F16.
+        if (c.projector == "muse-glimmer-1.5")
+            result.config["vision.activation_precision"] = "f32";
         if (c.topology == EncoderTopology::RESAMPLER) {
             result.config["vision.minicpmv_version"] = std::to_string(c.version);
             result.config["vision.query_count"] = std::to_string(c.queries);
