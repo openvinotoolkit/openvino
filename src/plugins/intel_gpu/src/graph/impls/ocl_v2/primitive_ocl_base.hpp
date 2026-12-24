@@ -168,17 +168,20 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
     [[nodiscard]] virtual cldnn::kernel_arguments_data get_arguments(const cldnn::primitive_inst& instance) const {
         cldnn::kernel_arguments_data args;
 
+        args.inputs.reserve(instance.inputs_memory_count());
         for (size_t i = 0; i < instance.inputs_memory_count(); i++) {
             args.inputs.push_back(instance.input_memory_ptr(i));
         }
 
         if (instance.has_fused_primitives()) {
             size_t count = instance.get_fused_mem_count();
+            args.fused_op_inputs.reserve(count);
             for (size_t i = 0; i < count; i++) {
                 args.fused_op_inputs.push_back(instance.fused_memory(i));
             }
         }
 
+        args.outputs.reserve(instance.outputs_memory_count());
         for (size_t i = 0; i < instance.outputs_memory_count(); i++) {
             args.outputs.push_back(instance.output_memory_ptr(i));
         }

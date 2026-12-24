@@ -4,8 +4,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -125,6 +127,11 @@ std::vector<Case> make_cases() {
         bool_case<::intel_npu::NPUW_ENSURE_COMPATIBILITY>("NPUW_ENSURE_COMPATIBILITY", "YES", true),
         bool_case<::intel_npu::NPUW_FUNCALL_ASYNC>("NPUW_FUNCALL_ASYNC", "YES", true),
         bool_case<::intel_npu::NPUW_UNFOLD_IREQS>("NPUW_UNFOLD_IREQS", "YES", true),
+        bool_case<::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT>("NPUW_WEIGHTS_BANK_NONCOHERENT", "NO", false),
+        bool_case<::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT>("NPUW_WEIGHTS_BANK_NONCOHERENT_yes", "YES", true),
+        Case{"NPUW_WEIGHTS_BANK_NONCOHERENT_default_on", {}, [](const ::intel_npu::Config& cfg) {
+                 EXPECT_TRUE(cfg.get<::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT>());
+             }},
         bool_case<::intel_npu::NPUW_FALLBACK_EXEC>("NPUW_FALLBACK_EXEC", "NO", false),
         bool_case<::intel_npu::NPUW_ACC_CHECK>("NPUW_ACC_CHECK", "YES", true),
         double_case<::intel_npu::NPUW_ACC_THRESH>("NPUW_ACC_THRESH", "0.25", 0.25),
@@ -149,6 +156,8 @@ std::vector<Case> make_cases() {
         enum_case<::intel_npu::NPUW_LLM_GENERATE_MOE_HINT>("NPUW_LLM_GENERATE_MOE_HINT",
                                                            "DEVICE_ROUTED",
                                                            "DEVICE_ROUTED"),
+        enum_case<::intel_npu::NPUW_LLM_PREFILL_MOE_HINT>("NPUW_LLM_PREFILL_MOE_HINT_FUSED", "FUSED", "FUSED"),
+        enum_case<::intel_npu::NPUW_LLM_GENERATE_MOE_HINT>("NPUW_LLM_GENERATE_MOE_HINT_FUSED", "FUSED", "FUSED"),
         bool_case<::intel_npu::NPUW_LLM_GENERATE_PYRAMID>("NPUW_LLM_GENERATE_PYRAMID", "YES", true),
         numeric_case<::intel_npu::NPUW_LLM_PREFILL_CHUNK_SIZE>("NPUW_LLM_PREFILL_CHUNK_SIZE", "256", uint64_t{256}),
         bool_case<::intel_npu::NPUW_LLM_ENABLE_PREFIX_CACHING>("NPUW_LLM_ENABLE_PREFIX_CACHING", "YES", true),
@@ -226,6 +235,145 @@ TEST(NPUWConfigOptionsSmokeTest, ScoringTagsSurviveConfigStringRoundTrip) {
 
     EXPECT_TRUE(restored.get<::intel_npu::NPUW_TEXT_RERANK>());
     EXPECT_TRUE(restored.get<::intel_npu::NPUW_TEXT_EMBED>());
+}
+
+// OPENVINO_NPUW_WC_WEIGHTS mirrors NPUW_WEIGHTS_BANK_NONCOHERENT: an explicitly set property wins over the
+// environment variable, which wins over the default (YES).
+class NoncoherentEnvTest : public ::testing::Test {
+protected:
+    static constexpr const char* kEnv = "OPENVINO_NPUW_WC_WEIGHTS";
+
+    static void setEnv(const char* name, const char* value) {
+#ifdef _WIN32
+        ASSERT_EQ(0, _putenv_s(name, value)) << "failed to set " << name;
+#else
+        ASSERT_EQ(0, setenv(name, value, 1)) << "failed to set " << name;
+#endif
+    }
+
+    static void unsetEnv(const char* name) {
+#ifdef _WIN32
+        ASSERT_EQ(0, _putenv_s(name, "")) << "failed to unset " << name;  // an empty value removes the variable
+#else
+        ASSERT_EQ(0, unsetenv(name)) << "failed to unset " << name;
+#endif
+    }
+
+    // Keep a value inherited from the process environment, so these tests neither depend on nor destroy it
+    void SetUp() override {
+        if (const char* inherited = std::getenv(kEnv)) {
+            m_inherited = inherited;
+        }
+        unsetEnv(kEnv);
+    }
+
+    void TearDown() override {
+        if (m_inherited.has_value()) {
+            setEnv(kEnv, m_inherited->c_str());
+        } else {
+            unsetEnv(kEnv);
+        }
+    }
+
+    std::optional<std::string> m_inherited;
+
+    static bool resolve(const ::intel_npu::Config::ConfigMap& props) {
+        ::intel_npu::Config cfg(make_options_desc());
+        cfg.parseEnvVars();
+        cfg.update(props);
+        return cfg.get<::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT>();
+    }
+};
+
+TEST_F(NoncoherentEnvTest, DefaultWithoutEnvOrProperty) {
+    unsetEnv(kEnv);
+    EXPECT_TRUE(resolve({}));
+}
+
+TEST_F(NoncoherentEnvTest, EnvOnly) {
+    setEnv(kEnv, "0");
+    EXPECT_FALSE(resolve({}));
+    setEnv(kEnv, "1");
+    EXPECT_TRUE(resolve({}));
+}
+
+TEST_F(NoncoherentEnvTest, PropertyOnly) {
+    unsetEnv(kEnv);
+    EXPECT_FALSE(resolve({{"NPUW_WEIGHTS_BANK_NONCOHERENT", "NO"}}));
+}
+
+TEST_F(NoncoherentEnvTest, PropertyOverridesEnv) {
+    setEnv(kEnv, "0");
+    EXPECT_TRUE(resolve({{"NPUW_WEIGHTS_BANK_NONCOHERENT", "YES"}}));
+    setEnv(kEnv, "1");
+    EXPECT_FALSE(resolve({{"NPUW_WEIGHTS_BANK_NONCOHERENT", "NO"}}));
+}
+
+TEST_F(NoncoherentEnvTest, InvalidEnvIsIgnored) {
+    // Not a boolean: ignored with a warning, the default (YES) stays. The previous parser treated it as "off".
+    setEnv(kEnv, "maybe");
+    EXPECT_TRUE(resolve({}));
+}
+
+// Spellings of the common bool parser (case-insensitive). "on" used to count as off in the previous parser.
+TEST_F(NoncoherentEnvTest, CommonBoolSpellings) {
+    for (const char* on : {"YES", "yes", "TRUE", "true", "ON", "on", "1"}) {
+        SCOPED_TRACE(on);
+        setEnv(kEnv, on);
+        EXPECT_TRUE(resolve({{"NPUW_WEIGHTS_BANK_NONCOHERENT", "YES"}}));
+        EXPECT_TRUE(resolve({}));
+    }
+    for (const char* off : {"NO", "no", "FALSE", "false", "OFF", "off", "0"}) {
+        SCOPED_TRACE(off);
+        setEnv(kEnv, off);
+        EXPECT_FALSE(resolve({}));
+    }
+}
+
+// An inherited process setting survives the fixture: TearDown() puts back what SetUp() found
+TEST_F(NoncoherentEnvTest, TearDownRestoresInheritedValue) {
+    setEnv(kEnv, "0");
+    TearDown();
+    const char* after = std::getenv(kEnv);
+    ASSERT_EQ(m_inherited.has_value(), after != nullptr);
+    if (m_inherited.has_value()) {
+        EXPECT_EQ(*m_inherited, std::string(after));
+    }
+}
+
+// All combinations of the environment variable (unset / 0 / 1) and the property (unset / NO / YES).
+// Expected: property if set, else environment variable if set, else the default (YES).
+TEST_F(NoncoherentEnvTest, AllEnvAndPropertyCombinations) {
+    struct Combo {
+        const char* env;       // nullptr = unset
+        const char* property;  // nullptr = unset
+        bool expected;
+    };
+    const Combo combos[] = {
+        {nullptr, nullptr, true},  // neither -> default
+        {nullptr, "NO", false},    // property only
+        {nullptr, "YES", true},    // property only
+        {"0", nullptr, false},     // env only
+        {"1", nullptr, true},      // env only
+        {"0", "NO", false},        // both, same value
+        {"0", "YES", true},        // both, property wins
+        {"1", "NO", false},        // both, property wins
+        {"1", "YES", true},        // both, same value
+    };
+    for (const auto& c : combos) {
+        SCOPED_TRACE(std::string("env=") + (c.env ? c.env : "<unset>") +
+                     " property=" + (c.property ? c.property : "<unset>"));
+        if (c.env) {
+            setEnv(kEnv, c.env);
+        } else {
+            unsetEnv(kEnv);
+        }
+        ::intel_npu::Config::ConfigMap props;
+        if (c.property) {
+            props["NPUW_WEIGHTS_BANK_NONCOHERENT"] = c.property;
+        }
+        EXPECT_EQ(resolve(props), c.expected);
+    }
 }
 
 }  // namespace

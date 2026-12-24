@@ -204,6 +204,7 @@ static constexpr Property<int32_t, ov::PropertyMutability::RW> dump_batch_limit{
 static constexpr Property<std::set<int64_t>, ov::PropertyMutability::RW> dump_iterations{"GPU_DUMP_ITERATIONS"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> host_time_profiling{"GPU_HOST_TIME_PROFILING"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> impls_cache_capacity{"GPU_IMPLS_CACHE_CAPACITY"};
+static constexpr Property<size_t, ov::PropertyMutability::RW> runtime_impl_creation_threads{"GPU_RUNTIME_IMPL_CREATION_THREADS"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> output_reclaim_min_size{"GPU_OUTPUT_RECLAIM_MIN_SIZE"};
 static constexpr Property<bool, ov::PropertyMutability::RW> disable_async_compilation{"GPU_DISABLE_ASYNC_COMPILATION"};
 static constexpr Property<bool, ov::PropertyMutability::RW> disable_runtime_buffer_fusing{"GPU_DISABLE_RUNTIME_BUFFER_FUSING"};
@@ -225,6 +226,7 @@ static constexpr Property<bool, ov::PropertyMutability::RW> disable_runtime_skip
 static constexpr Property<bool, ov::PropertyMutability::RW> asym_dynamic_quantization{"GPU_ASYM_DYNAMIC_QUANTIZATION"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> dynamic_quantization_threshold{"GPU_DYNAMIC_QUANTIZATION_THRESHOLD"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> dynamic_quantization_precomputed_reduction{"GPU_DYNAMIC_QUANTIZATION_PRECOMPUTED_REDUCTION"};
+static constexpr Property<bool, ov::PropertyMutability::RW> dynamic_quantization_fp4_activations{"GPU_DYNAMIC_QUANTIZATION_FP4_ACTIVATIONS"};
 static constexpr Property<uint64_t, PropertyMutability::RW> dynamic_quantization_group_size_max{"GPU_DYNAMIC_QUANTIZATION_GROUP_SIZE_MAX"};
 static constexpr Property<int64_t, PropertyMutability::RW> dynamic_quantization_bisect{"GPU_DYNAMIC_QUANTIZATION_BISECT"};
 static constexpr Property<int64_t, PropertyMutability::RW> dynamic_quantization_single{"GPU_DYNAMIC_QUANTIZATION_SINGLE"};
@@ -246,6 +248,8 @@ static constexpr Property<size_t, ov::PropertyMutability::RW> gr_scratch_limit_m
 static constexpr Property<std::string, ov::PropertyMutability::RW> gr_kernel_selection{"GPU_GR_KERNEL_SELECTION"};
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_types{"GPU_FORCE_FP32_LAYER_TYPES"};
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_names{"GPU_FORCE_FP32_LAYER_NAMES"};
+static constexpr Property<bool, ov::PropertyMutability::RW> qsa_ocl_disable_xmx{"GPU_QSA_OCL_DISABLE_XMX"};
+static constexpr Property<int, ov::PropertyMutability::RW> qsa_score_budget_bytes{"GPU_QSA_SCORE_BUDGET_BYTES"};
 }  // namespace ov::intel_gpu
 
 namespace cldnn {
