@@ -166,11 +166,11 @@ def _bind_device_tensors(req: InferRequest, call_kwargs: dict[ConstOutput, Any])
     """
     import openvino as _ov
     host = {}
-    for port, val in call_kwargs.items():
-        if isinstance(val, _ov.RemoteTensor):
-            req.set_tensor(port.get_any_name(), val)
+    for port, value in call_kwargs.items():
+        if isinstance(value, _ov.RemoteTensor):
+            req.set_tensor(port.get_any_name(), value)
         else:
-            host[port] = val
+            host[port] = value
     return host
 
 

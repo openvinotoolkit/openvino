@@ -263,6 +263,26 @@ def test_gdn_owned_table_growth_keeps_rows():
 
 
 @pytest.mark.precommit
+def test_gdn_owned_rows_survive_binding_cache_clear(monkeypatch):
+    monkeypatch.setattr(side_channel, "_gdn_state", side_channel._GdnOwnedState())
+    side_channel._gdn_state.assign([5, 9], [True, True])
+    side_channel.clear_caches()  # what a weight update's recompile does
+    rows, zero = side_channel._gdn_state.assign([5, 9], [False, False])
+    assert rows == [0, 1]
+    assert zero == [], "requests still running keep their state"
+
+
+@pytest.mark.precommit
+def test_gdn_owned_table_growth_drops_old_wrappers():
+    state = side_channel._GdnOwnedState()
+    conv, rec = state.table("layer", (4, 3), torch.float32, (2, 5, 5), torch.float32, 2)
+    state.ov_tensors[id(conv)] = (conv, "wrapper")
+    state.ov_tensors[id(rec)] = (rec, "wrapper")
+    state.table("layer", (4, 3), torch.float32, (2, 5, 5), torch.float32, conv.shape[0] + 1)
+    assert not state.ov_tensors, "wrappers of the replaced tables must not keep them alive"
+
+
+@pytest.mark.precommit
 def test_int8_lm_head_decompresses_in_the_model_dtype():
     torch.manual_seed(5)
     rows, hidden = 100, 32

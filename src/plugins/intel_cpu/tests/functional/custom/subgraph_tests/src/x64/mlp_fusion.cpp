@@ -87,10 +87,25 @@ protected:
                 return std::make_shared<ov::op::v0::Constant>(
                     ov::test::utils::create_and_fill_tensor(ov::element::bf16, ov::Shape{OC, IC}, in_data));
             };
-            auto gate_proj =
-                std::make_shared<ov::op::v0::MatMul>(src, bf16_const(param.up_size, param.down_size), false, true);
-            auto up_proj =
-                std::make_shared<ov::op::v0::MatMul>(src, bf16_const(param.up_size, param.down_size), false, true);
+            ov::Output<ov::Node> gate_proj, up_proj;
+            if (param.use_combined_gate_up) {
+                auto gate_up_proj = std::make_shared<ov::op::v0::MatMul>(src,
+                                                                         bf16_const(2 * param.up_size, param.down_size),
+                                                                         false,
+                                                                         true);
+                auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {-1});
+                auto lengths = ov::op::v0::Constant::create(ov::element::i64,
+                                                            ov::Shape{2},
+                                                            std::vector<size_t>{param.up_size, param.up_size});
+                auto split = std::make_shared<ov::op::v1::VariadicSplit>(gate_up_proj, axis, lengths);
+                gate_proj = split->output(0);
+                up_proj = split->output(1);
+            } else {
+                gate_proj =
+                    std::make_shared<ov::op::v0::MatMul>(src, bf16_const(param.up_size, param.down_size), false, true);
+                up_proj =
+                    std::make_shared<ov::op::v0::MatMul>(src, bf16_const(param.up_size, param.down_size), false, true);
+            }
             auto gate_act = std::make_shared<ov::op::v4::Swish>(gate_proj);
             auto gate_up = std::make_shared<ov::op::v1::Multiply>(gate_act, up_proj);
             auto output =
@@ -223,7 +238,7 @@ protected:
                 << "Fusion should occur with valid MLP patterns (both normal and swapped cases)";
         }
         if (GetParam().bf16_model)
-            check_weights_from_const(exec_model, "LLMMLP", 1, 3);
+            check_weights_from_const(exec_model, "LLMMLP", 1, GetParam().use_combined_gate_up ? 1 : 3);
     }
 };
 
@@ -286,6 +301,19 @@ const std::vector<LLMMLPFusionParams> mlp_params = {
      false,
      ov::element::bf16,
      ov::element::i32,
+     false,
+     false,
+     true},
+    // bf16 combined gate_up weights without a Reorder
+    {ishape_2d,
+     4096 / 4,
+     11008 / 4,
+     "Swish",
+     false,
+     false,
+     true,
+     ov::element::bf16,
+     ov::element::i64,
      false,
      false,
      true},

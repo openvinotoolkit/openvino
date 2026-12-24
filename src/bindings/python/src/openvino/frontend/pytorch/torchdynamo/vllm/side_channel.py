@@ -83,6 +83,7 @@ _GPU_PA_BLOCK_SIZE = 16
 def _kernel_block_size(compiled: "CompiledModel") -> int:
     return _GPU_PA_BLOCK_SIZE if _on_gpu(compiled) else _PA_BLOCK_SIZE
 
+
 _pa_sliding_window_cache: dict[tuple[int, str], np.ndarray] = {}  # (id(compiled), layer_name) -> np.int32 array
 # (id(compiled), layer_name) -> {meta_layer_name, layer_obj, kv_cache_id}; kv_cache_id invalidates on realloc.
 _pa_layer_static_cache: dict[tuple[int, str], dict[str, Any]] = {}
@@ -245,8 +246,10 @@ def _block_indices(block_table: torch.Tensor, seq_lens: torch.Tensor,
         mask = np.arange(flat_bt.shape[1], dtype=np.int32)[None, :] < bps_np[:, None]
         bi = flat_bt[mask].astype(np.int32, copy=True)
         if kbps_np is not None:
-            expanded = (flat_bt[:, :, None] * ov_ratio + np.arange(ov_ratio, dtype=np.int32)).reshape(rows, -1)
-            bi = expanded[np.arange(expanded.shape[1])[None, :] < kbps_np[:, None]].astype(np.int32, copy=True)
+            expanded = flat_bt[:, :, None] * ov_ratio + np.arange(ov_ratio, dtype=np.int32)
+            expanded = expanded.reshape(rows, -1)
+            in_use = np.arange(expanded.shape[1])[None, :] < kbps_np[:, None]
+            bi = expanded[in_use].astype(np.int32, copy=True)
             bps_np = kbps_np
         elif ov_ratio > 1:
             offsets = np.arange(ov_ratio, dtype=np.int32)[None, :]
@@ -785,6 +788,8 @@ class _GdnOwnedState:
             if entry is not None:
                 conv[: entry[0].shape[0]] = entry[0]
                 rec[: entry[1].shape[0]] = entry[1]
+                for old in entry:  # their OV wrappers would keep the old tables alive
+                    self.ov_tensors.pop(id(old), None)
             entry = self.tables[layer] = (conv, rec)
         return entry
 
@@ -958,4 +963,6 @@ def clear_caches() -> None:
     for cache in (_pa_kv_ovt_cache, _pa_sliding_window_cache, _pa_layer_static_cache, _pa_layout_cache,
                   _gdn_layout_cache, _pa_plan_cache, _pa_block_indices_by_content, _on_gpu_cache):
         cache.clear()
-    _gdn_state.reset()
+    # Only the binding state: the rows hold in-flight requests' state, which a weight update must not drop.
+    _gdn_state.steady = None
+    _gdn_state.shared_by_rows.clear()

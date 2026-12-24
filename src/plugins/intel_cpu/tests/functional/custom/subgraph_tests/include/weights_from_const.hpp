@@ -15,7 +15,7 @@
 namespace ov {
 namespace test {
 
-// The weight inputs (ports first..last) of every node of `layer_type` come straight from Const nodes, without a Reorder.
+// Every `layer_type` node reads its weight ports first..last straight from Const nodes, without a Reorder.
 inline void check_weights_from_const(const std::shared_ptr<const ov::Model>& exec_model,
                                      const std::string& layer_type,
                                      size_t first,

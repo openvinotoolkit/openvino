@@ -133,7 +133,9 @@ def _spill_weights(model: "torch.nn.Module", spill_dir: str) -> int:
     params = [p for p in model.parameters()
               if not p.is_meta and p.is_contiguous() and p.numel() * p.element_size() >= _SPILL_MIN_BYTES]
     # Page-aligned slots, so the freed anonymous copies and the mapped ones line up with pages.
-    sizes = [(p.numel() * p.element_size() + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE for p in params]
+    page = mmap.PAGESIZE
+    nbytes = [p.numel() * p.element_size() for p in params]
+    sizes = [-(-n // page) * page for n in nbytes]
     total = sum(sizes)
     if not total:
         return 0
@@ -1082,6 +1084,8 @@ def _release_baked_weights(model: "torch.nn.Module") -> int:
     if (lm_head is not None and not getattr(model, "_ov_lm_head_on_ov", False)
             and isinstance(getattr(lm_head, "weight", None), torch.Tensor)):
         keep.add(lm_head.weight.untyped_storage().data_ptr())
+    if getattr(model, "_ov_spill_mapping", None) is not None:
+        return 0  # OV_SPILL_DIR: the weights share one file mapping whose pages the OS already reclaims
     freed = 0
     for tensor in itertools.chain(model.parameters(), model.buffers()):
         if tensor.device.type != "cpu" or tensor.is_meta:
@@ -1137,7 +1141,8 @@ def _patch_release_weights() -> None:
     CPUWorker._ov_plugin_release_patched = True
 
 
-# On an iGPU, device memory is host memory: cap the KV cache unless its size is set explicitly.
+# Default KV-cache cap on every GPU, sized for an iGPU, whose device memory is host memory.
+# kv_cache_memory_bytes overrides it.
 _OV_DEFAULT_GPU_KVCACHE_GIB = 1
 
 
@@ -1201,7 +1206,8 @@ def _patch_device_kv_cache() -> None:
         vllm_config = kwargs.get("vllm_config", args[4] if len(args) > 4 else None)
         if _on_ov_gpu(vllm_config):
             from vllm.v1.kv_cache_interface import MambaSpec
-            if any(isinstance(g.kv_cache_spec, MambaSpec) for g in kv_cache_config.kv_cache_groups):
+            groups = getattr(kv_cache_config, "kv_cache_groups", ())
+            if any(isinstance(g.kv_cache_spec, MambaSpec) for g in groups):
                 # Their state shares vLLM's one host pool with the attention layers; Qwen3.5-0.8B grew past 10 GiB
                 # of host memory and hit the system OOM killer (GPU memory is outside the process's cgroup).
                 raise NotImplementedError("OpenVINO vLLM backend: models with Gated DeltaNet / Mamba layers are not "
@@ -1212,7 +1218,7 @@ def _patch_device_kv_cache() -> None:
     _orig_available = CPUWorker.determine_available_memory
 
     def _patched_available(self: Any) -> int:
-        vllm_config = getattr(self, "vllm_config", None)
+        vllm_config = self.vllm_config
         if not _on_ov_gpu(vllm_config):
             return _orig_available(self)
         self.model_runner.warming_up_model()

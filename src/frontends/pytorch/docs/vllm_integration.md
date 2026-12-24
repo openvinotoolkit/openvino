@@ -1,14 +1,16 @@
 # vLLM integration architecture
 
 The `torch.compile` OpenVINO backend can run the per-step forward of vLLM's model runner. vLLM keeps
-scheduling, batching, the KV-cache pool and sampling; OpenVINO executes the model graph, including paged
+scheduling, batching, the KV-cache pool (on CPU) and sampling; OpenVINO executes the model graph, including paged
 attention. This page describes how the pieces fit together for developers of the frontend and the backend.
 Installation, usage, environment variables and troubleshooting are in the
 [user guide](../../../bindings/python/src/openvino/frontend/pytorch/torchdynamo/vllm/README.md).
 
-The integration currently targets CPU: it patches vLLM's CPU model runner and compiles for the OpenVINO CPU
-device, so the CPU-specific details below (the CPU PagedAttention kernel, the CPU compile config) describe that
-path. Support for GPU and NPU will be added in the future.
+The integration patches vLLM's CPU model runner and compiles for the OpenVINO CPU device; the CPU-specific details
+below (the CPU PagedAttention kernel, the CPU compile config) describe that path. On the OpenVINO GPU device, OV
+owns the KV cache in device memory and vLLM's pool is only a size placeholder, see the
+[user guide's GPU section](../../../bindings/python/src/openvino/frontend/pytorch/torchdynamo/vllm/README.md#gpu).
+NPU is not supported.
 
 ## Components
 
@@ -35,10 +37,13 @@ vllm.general_plugins entry point -> plugin.register()
 CPUModelRunner.load_model (patched)
   1. load weights with the SGL kernel disabled; vLLM's own stock torch.compile is skipped for OV runs
   2. options = {"aot_autograd": True, "vllm": True, "model_id": N, "default_float_type": model dtype}
-  3. _own_kv_cache_update: attention layers report forward_includes_kv_cache_update=True
-  4. widen the CPU affinity, raise the dynamo cache limit
-  5. model.forward = torch.compile(model.forward, backend="openvino", options=options)
-  6. optionally compile lm_head on OpenVINO (OV_LM_HEAD=1)
+  3. on CPUs without AMX: allocate the KV pool in OV's precision; OV_SPILL_DIR: move the weights to a file mapping
+  4. _own_kv_cache_update: attention layers report forward_includes_kv_cache_update=True
+  5. widen the CPU affinity, let OV own the GDN state, raise the dynamo cache limit
+  6. model.forward = torch.compile(model.forward, backend="openvino", options=options), token dim dynamic
+  7. compressed embedding lookups; lm_head: fused into the graph (OV_FUSED_HEAD=1), else on OV when
+     OV_LM_HEAD=1 (default on GPU) or tied to an int4 embedding, else torch
+  8. without AMX: logits returned in f32
 
 first forward (and every dynamo re-trace)
   aot_autograd -> fx_openvino -> Partitioner.make_partitions

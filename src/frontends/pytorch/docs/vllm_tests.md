@@ -40,6 +40,11 @@ OV_LAZY_KVCACHE=1 python -m pytest tests/vllm_tests -m precommit -v
 | `test_pa_partitioning.py` | Unit | Attention calls always land in an OV partition; KV-sharing pairs stay together |
 | `test_pa_input_binding.py`, `test_fast_infer.py` | Unit | Side-channel and fast-infer input binding |
 | `test_nncf_loader.py` | Unit | `load_format="nncf_hooks"` for int4 and int8, sym and asym |
+| `test_nncf_moe.py`, `test_int4_embedding.py`, `test_int8_embedding.py`, `test_lm_head_int8.py` | Unit | Compressed MoE experts, embeddings and lm_head |
+| `test_step_overhead.py` | Unit | OV-owned GDN state, fused LM head and sampling, host-thread scoping |
+| `test_dynamo_guards.py`, `test_symbolic_shapes.py` | Unit | Guard filter; one compiled model for all token counts |
+| `test_cpu_precision_match.py`, `test_pinning_warning.py` | Unit | KV pool and logits precision on CPUs without AMX; pinning warning |
+| `test_gpu.py` | End to end | OV GPU device; `nightly` marker, skipped without a GPU, not run in CI |
 | `test_omp_wait_policy.py`, `test_bench_run.py` | Unit | Worker OpenMP environment; benchmark script arguments and timing |
 
 New tests that should run in CI need the `precommit` marker. Prefer unit tests on hand-built FX graphs or

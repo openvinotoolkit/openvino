@@ -206,6 +206,10 @@ struct QKVProjection::Executor : public QKVProjection::ExecutorBase {
                 }
             }
         });
+        // p_raw_weights may point into the f16 copies of bf16 weights, freed on return; the works use wbuffer only.
+        for (auto& work : works) {
+            work.p_raw_weights = nullptr;
+        }
     }
 
     void setM(int M) {
