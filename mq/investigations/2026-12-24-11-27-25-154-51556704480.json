@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-24-11-27-25-154-51556704480",
+  "timestamp": "2026-12-24T11:27:25Z",
+  "run_id": "51556704480",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51556704480",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40043",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40043",
+  "author": "yangwang201911",
+  "category": "Flaky Test",
+  "title": "TestKerasLSTM test_keras_lstm_flags_float32 numerical accuracy mismatch with dropout",
+  "signature": "test keras lstm flags numerical mismatch with dropout float32|Flaky Test",
+  "signature_hash": "a284d27dfee44614",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "1 failed test (test_keras_lstm_flags_float32, CPU, FP32): IE output differs from TF reference by up to 0.107 vs tolerance 1e-4"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Overall status job fails because the TensorFlow Layer Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "[gw5] [ 94%] FAILED install\\tests\\layer_tests\\tensorflow2_keras_tests\\test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32[ ie_device:CPU - precision: - params:{'input_names': ['x'], 'input_shapes': [[4, 8, 3]], 'dropouts': (0.1, 0.3), 'units': 3, 'activation': 'relu', 'use_bias': False, 'recurrent_activation': 'tanh', 'flags': True} ]  (job log line 26638)",
+    "E       AssertionError: Comparing with Framework failed: ie_res={'output_0': array([[-21.983744 , -0.74905634, -3.0658097 ], ...]}; framework_res={'output_0': <tf.Tensor ... array([[-21.98666 , -0.75150615, -3.0635178 ], ...]}  (job log line 26992)",
+    "Max diff is 0.10716617107391357  (captured stdout)",
+    "install\\tests\\layer_tests\\common\\layer_test_class.py:111: AssertionError  (job log line 27001)",
+    "= 1 failed, 2113 passed, 111 skipped, 6 xfailed, 27 xpassed, 261 warnings in 650.66s (0:10:50) =",
+    "##[error]Process completed with exit code 1.  (ci/gha_overall_status_windows, step Check status of all jobs)"
+  ],
+  "root_cause": "The only failing test is test_keras_lstm_flags_float32 (CPU, FP32). Its IE output differs from the TensorFlow reference by up to 0.107 absolute on outputs of magnitude about 20, against an FP32 tolerance of 1e-4. No explicit random seeding was found in the test file, layer_test_class.py or conftest.py, so the Keras LSTM weights and inputs likely differ on each run, which would explain why a fixed absolute tolerance of 1e-4 is exceeded only for some draws. This signature has been recorded 20 times across unrelated PRs (pattern a284d27dfee44614, first seen 2026-08-27), so it predates this change. PR #40043 only edits docs/articles_en files, which cannot affect the TF frontend or the CPU plugin. The exact numeric mechanism is not proven from logs alone.",
+  "reproduction_steps": "Build OpenVINO with the TensorFlow frontend and layer tests enabled, then run: python -m pytest tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py -k test_keras_lstm_flags_float32 (CPU device), repeated about 20 times. The failure is intermittent; look for 'Comparing with Framework failed'.",
+  "recommended_actions": [
+    "Seed the TensorFlow, NumPy and Python random generators at the start of the Keras layer-test comparison so that the failing weight draw is reproducible (tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py and/or tests/layer_tests/common/layer_test_class.py).",
+    "If the failure reproduces with a fixed seed, investigate the CPU LSTM numeric gap for flags=True with dropouts (0.1, 0.3) and use_bias=False, or justify a relative tolerance for this case.",
+    "Track this flaky test under signature a284d27dfee44614; PR #40043 needs no code change for this failure.",
+    "The analysed attempt is 2. The GitHub API shows attempt 3 already in progress when this investigation ran, so no automatic remediation was requested to avoid a duplicate rerun."
+  ],
+  "prevention_strategies": "Seed random generators in layer tests that compare OpenVINO output with framework output under tight tolerances. Prefer tolerances that account for output magnitude (relative plus absolute) over a fixed absolute eps. When a docs-only PR fails a non-docs test, check the flaky-pattern records before attributing the failure to the PR.",
+  "historical_context": "Pattern a284d27dfee44614: the same test (test_keras_lstm_flags_float32, CPU numeric mismatch) has been recorded 20 times, first seen 2026-08-27 and last seen 2026-12-15 (run 49635149452), across roughly 10 PRs. Older pattern 134f01149f41adcc (3 occurrences, 2026-06-26 to 2026-07-01) uses an earlier signature that includes the job name; it was not updated. No fix is recorded in repo memory."
+}
