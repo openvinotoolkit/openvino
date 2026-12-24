@@ -67,6 +67,7 @@ jobs:
     with:
       runner: 'aks-win-32-cores-64gb-build'
       cmake-build-parallel-level: '31'
+      timeout-minutes: 180
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       build-type: 'Debug'
       target-branch: ${{ needs.smart_ci.outputs.target_branch }}

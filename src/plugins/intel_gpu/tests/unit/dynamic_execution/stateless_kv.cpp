@@ -172,6 +172,7 @@ TEST_P(stateless_kv_runtime, output_memory_reuse) {
         stateless_kv_inputs.emplace_back("pos_idx");
     }
     if (has_cur_len) {
+        stateless_kv_inputs.emplace_back("total_seq_len");
         stateless_kv_inputs.emplace_back("cur_seq_len");
     }
     auto stateless_kv_prim = stateless_kv("stateless_kv", stateless_kv_inputs, 2, params.is_seq_len_present_len, -1, params.has_pos_idx);
@@ -187,6 +188,7 @@ TEST_P(stateless_kv_runtime, output_memory_reuse) {
     }
     if (has_cur_len) {
         topology.add(input_layout("cur_seq_len", seq_len_layout));
+        topology.add(input_layout("total_seq_len", seq_len_layout));
     }
     topology.add(stateless_kv_prim);
     topology.add(reorder("result", input_info("stateless_kv", 0), format::bfyx, data_types::f32));
@@ -220,8 +222,11 @@ TEST_P(stateless_kv_runtime, output_memory_reuse) {
         network.set_input_data("pos_idx", pos_idx);
     }
     if (has_cur_len) {
+        auto total_seq_len = engine.allocate_memory(seq_len_layout);
         set_values<int64_t>(cur_seq_len, {params.cur_seq_len});
+        set_values<int64_t>(total_seq_len, {padded_present_len});
         network.set_input_data("cur_seq_len", cur_seq_len);
+        network.set_input_data("total_seq_len", total_seq_len);
     }
     network.set_output_memory("result", past);
 
@@ -295,13 +300,16 @@ struct stateless_kv_swa_runtime_params : stateless_kv_runtime_params {
                                     int64_t cur_seq_len,
                                     bool reuse_present_buffer,
                                     bool use_caching = false,
-                                    bool is_swc = true)
+                                    bool is_swc = true,
+                                    bool should_zero_tail = false)
         : stateless_kv_runtime_params{new_token_len, past_seq_len, cur_seq_len, false, false, use_caching},
           reuse_present_buffer(reuse_present_buffer),
-          is_swc(is_swc) {}
+          is_swc(is_swc),
+          should_zero_tail(should_zero_tail) {}
 
     bool reuse_present_buffer;
     bool is_swc;
+    bool should_zero_tail;
 };
 
 class stateless_kv_swa_runtime : public testing::TestWithParam<stateless_kv_swa_runtime_params> {};
@@ -346,9 +354,11 @@ TEST_P(stateless_kv_swa_runtime, swa_memory) {
 
     std::vector<input_info> stateless_kv_inputs = {input_info("past"), input_info("new_token"), input_info("seq_len")};
     if (has_cur_len) {
+        stateless_kv_inputs.emplace_back("total_seq_len");
         stateless_kv_inputs.emplace_back("cur_seq_len");
     }
-    auto stateless_kv_prim = stateless_kv("stateless_kv", stateless_kv_inputs, 2, params.is_seq_len_present_len, window_size, false, params.is_swc);
+    auto stateless_kv_prim =
+        stateless_kv("stateless_kv", stateless_kv_inputs, 2, params.is_seq_len_present_len, window_size, false, params.is_swc, params.should_zero_tail);
     stateless_kv_prim.num_outputs = 2;
     stateless_kv_prim.output_data_types = {data_types::f32, data_types::f32};
 
@@ -358,6 +368,7 @@ TEST_P(stateless_kv_swa_runtime, swa_memory) {
     topology.add(input_layout("seq_len", seq_len_layout));
     if (has_cur_len) {
         topology.add(input_layout("cur_seq_len", seq_len_layout));
+        topology.add(input_layout("total_seq_len", seq_len_layout));
     }
     topology.add(stateless_kv_prim);
     topology.add(reorder("result", input_info("stateless_kv", 0), format::bfyx, data_types::f32));
@@ -380,8 +391,11 @@ TEST_P(stateless_kv_swa_runtime, swa_memory) {
     network.set_input_data("new_token", new_token);
     network.set_input_data("seq_len", seq_len);
     if (has_cur_len) {
+        auto total_seq_len = engine.allocate_memory(seq_len_layout);
         set_values<int64_t>(cur_seq_len, {params.cur_seq_len});
+        set_values<int64_t>(total_seq_len, {padded_seq_len});
         network.set_input_data("cur_seq_len", cur_seq_len);
+        network.set_input_data("total_seq_len", total_seq_len);
     }
     network.set_output_memory("result", past);
 
@@ -401,10 +415,12 @@ TEST_P(stateless_kv_swa_runtime, swa_memory) {
     ASSERT_EQ(present->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, present_capacity, head_size}));
     ASSERT_EQ(sdpa->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, sdpa_buffer_seq_len, head_size}));
 
-    const auto present_ref = make_token_values(batch, heads, head_size, present_resident_len, present_front_idx, present_resident_len);
-    const auto sdpa_ref = make_token_values(batch, heads, head_size, sdpa_seq_len, sdpa_front_idx, sdpa_seq_len);
-    EXPECT_THAT(read_token_values(present, batch, heads, head_size, present_resident_len), testing::ElementsAreArray(present_ref));
-    EXPECT_THAT(read_token_values(sdpa, batch, heads, head_size, sdpa_seq_len), testing::ElementsAreArray(sdpa_ref));
+    const auto present_copy_len = params.should_zero_tail ? std::min(padded_seq_len - present_front_idx, present_capacity) : present_resident_len;
+    const auto sdpa_copy_len = params.should_zero_tail ? sdpa_buffer_seq_len : sdpa_seq_len;
+    const auto present_ref = make_token_values(batch, heads, head_size, present_copy_len, present_front_idx, present_copy_len);
+    const auto sdpa_ref = make_token_values(batch, heads, head_size, sdpa_copy_len, sdpa_front_idx, sdpa_copy_len);
+    EXPECT_THAT(read_token_values(present, batch, heads, head_size, present_copy_len), testing::ElementsAreArray(present_ref));
+    EXPECT_THAT(read_token_values(sdpa, batch, heads, head_size, sdpa_copy_len), testing::ElementsAreArray(sdpa_ref));
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke,
@@ -437,15 +453,19 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                          stateless_kv_swa_runtime_params{3, 13, -1, true, false, false},
                                          stateless_kv_swa_runtime_params{3, 12, 2, true, false, false},
                                          stateless_kv_swa_runtime_params{3, 12, 2, true, true, false},
-                                         stateless_kv_swa_runtime_params{3, 15, -1, true, false, false},   // non-SWC overflow and grows
-                                         stateless_kv_swa_runtime_params{4, 14, 2, true, false, false},    // non-SWC overflow and grows with padding
-                                         stateless_kv_swa_runtime_params{3, 15, -1, true, true, false}),
+                                         stateless_kv_swa_runtime_params{3, 15, -1, true, false, false},  // non-SWC overflow and grows
+                                         stateless_kv_swa_runtime_params{4, 14, 2, true, false, false},   // non-SWC overflow and grows with padding
+                                         stateless_kv_swa_runtime_params{3, 15, -1, true, true, false},
+                                         stateless_kv_swa_runtime_params{4, 14, 1, true, false, false, true},
+                                         stateless_kv_swa_runtime_params{4, 10, 1, true, false, true, true},
+                                         stateless_kv_swa_runtime_params{4, 14, 1, false, true, true, true},
+                                         stateless_kv_swa_runtime_params{16, 29, 10, false, false, true, true}),
                          [](const testing::TestParamInfo<stateless_kv_swa_runtime_params>& info) {
                              const auto& params = info.param;
                              return std::string{"Past"} + std::to_string(params.seq_len) + "_NewToken" + std::to_string(params.new_token_len) +
                                     (params.cur_seq_len != -1 ? "_Cur" + std::to_string(params.cur_seq_len) : "") +
                                     (params.reuse_present_buffer ? "_ReusePresent" : "_SeparateSDPA") + (params.use_caching ? "_cached" : "") +
-                                    (params.is_swc ? "" : "_NonSWC");
+                                    (params.is_swc ? "" : "_NonSWC") + (params.should_zero_tail ? "_CopyTail" : "");
                          });
 
 TEST(stateless_kv_runtime, swa_runtime_state_refresh) {
@@ -1482,6 +1502,130 @@ TEST(stateless_kv_runtime, growing_caller_view_returns_output_buffer) {
     }
     EXPECT_EQ(device_memory(), memory_after_first_round);
 }
+
+// Each length input is either a constant (visible to compile-time shape inference) or a runtime input (known only at execution).
+// Any mix must build, and give the right result once the runtime inputs are supplied.
+struct stateless_kv_input_kind_params {
+    bool has_cur_len;
+    bool seq_len_const;
+    bool total_seq_len_const;
+    bool cur_len_const;
+    bool static_past;
+};
+
+class stateless_kv_input_kind : public testing::TestWithParam<stateless_kv_input_kind_params> {};
+
+TEST_P(stateless_kv_input_kind, build_and_execute) {
+    const auto& params = GetParam();
+    auto& engine = get_test_engine();
+
+    constexpr int64_t heads = 2;
+    constexpr int64_t head_size = 4;
+    constexpr int64_t capacity = 8;
+    constexpr int64_t present_len = 5;
+    const int64_t new_token_len = params.has_cur_len ? 2 : 1;
+    const int64_t cur_len = params.has_cur_len ? 1 : new_token_len;
+    const int64_t past_len = present_len - cur_len;
+    const int64_t total_len = past_len + new_token_len;
+    const layout past_layout{ov::PartialShape{1, heads, capacity, head_size}, data_types::f32, format::bfyx};
+    const layout token_layout{ov::PartialShape{1, heads, new_token_len, head_size}, data_types::f32, format::bfyx};
+    const layout len_layout{ov::PartialShape{1}, data_types::i64, format::bfyx};
+
+    std::vector<input_info> kv_inputs = {input_info("past"), input_info("new_token"), input_info("seq_len"), input_info("total_seq_len")};
+    if (params.has_cur_len) {
+        kv_inputs.emplace_back("cur_len");
+    }
+    auto prim = stateless_kv("stateless_kv", kv_inputs, 2, true);
+    prim.num_outputs = 2;
+    prim.output_data_types = {data_types::f32, data_types::f32};
+
+    topology topo;
+    topo.add(input_layout("past", params.static_past ? past_layout : layout{ov::PartialShape{1, heads, -1, head_size}, data_types::f32, format::bfyx}));
+    topo.add(input_layout("new_token", token_layout));
+
+    // Constants go into the topology; runtime ones are bound after the network is built.
+    std::vector<std::pair<std::string, memory::ptr>> runtime_inputs;
+    const auto add_len = [&](const std::string& id, int64_t value, bool is_const) {
+        auto mem = engine.allocate_memory(len_layout);
+        set_values<int64_t>(mem, {value});
+        if (is_const) {
+            topo.add(data(id, mem));
+        } else {
+            topo.add(input_layout(id, len_layout));
+            runtime_inputs.emplace_back(id, mem);
+        }
+    };
+    add_len("seq_len", present_len, params.seq_len_const);
+    add_len("total_seq_len", total_len, params.total_seq_len_const);
+    if (params.has_cur_len) {
+        add_len("cur_len", cur_len, params.cur_len_const);
+    }
+    topo.add(prim);
+    topo.add(reorder("result", input_info("stateless_kv", 0), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    std::unique_ptr<network> net;
+    ASSERT_NO_THROW(net = std::make_unique<network>(engine, topo, config));
+
+    auto past = engine.allocate_memory(past_layout);
+    auto new_token = engine.allocate_memory(token_layout);
+    set_values(past, std::vector<float>(past_layout.count(), 1.0f));
+    set_values(new_token, std::vector<float>(token_layout.count(), 3.0f));
+    net->set_input_data("past", past);
+    net->set_input_data("new_token", new_token);
+    for (const auto& [id, mem] : runtime_inputs) {
+        net->set_input_data(id, mem);
+    }
+
+    decltype(net->execute()) outputs;
+    ASSERT_NO_THROW(outputs = net->execute());
+    const auto present = net->get_primitive("stateless_kv")->output_memory_ptr(0);
+    ASSERT_NE(present, nullptr);
+    EXPECT_EQ(present->get_layout().get_partial_shape(), ov::PartialShape({1, heads, capacity, head_size}));
+    std::vector<float> reference(static_cast<size_t>(heads * present_len * head_size));
+    for (int64_t head = 0; head < heads; ++head) {
+        for (int64_t row = 0; row < present_len; ++row) {
+            const auto offset = (head * present_len + row) * head_size;
+            std::fill_n(reference.begin() + offset, head_size, row < past_len ? 1.0f : 3.0f);
+        }
+    }
+    const auto result = outputs.at("result").get_memory();
+    ASSERT_NE(result, nullptr);
+    EXPECT_THAT(read_token_values(result, 1, heads, head_size, present_len), testing::ElementsAreArray(reference));
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         stateless_kv_input_kind,
+                         testing::Values(
+                             // has_cur_len, seq_len_const, total_seq_len_const, cur_len_const, static_past
+                             stateless_kv_input_kind_params{false, false, false, false, false},
+                             stateless_kv_input_kind_params{false, false, false, false, true},
+                             stateless_kv_input_kind_params{false, true, false, false, false},
+                             stateless_kv_input_kind_params{false, true, false, false, true},
+                             stateless_kv_input_kind_params{false, false, true, false, false},
+                             stateless_kv_input_kind_params{false, false, true, false, true},
+                             stateless_kv_input_kind_params{false, true, true, false, false},
+                             stateless_kv_input_kind_params{true, false, false, false, false},
+                             stateless_kv_input_kind_params{true, true, false, false, false},
+                             stateless_kv_input_kind_params{true, true, false, false, true},
+                             stateless_kv_input_kind_params{true, false, true, false, false},
+                             stateless_kv_input_kind_params{true, false, false, true, false},
+                             stateless_kv_input_kind_params{true, false, false, true, true},
+                             stateless_kv_input_kind_params{true, true, true, false, false},
+                             stateless_kv_input_kind_params{true, true, false, true, false},
+                             stateless_kv_input_kind_params{true, false, true, true, false},
+                             stateless_kv_input_kind_params{true, true, true, true, false}),
+                         [](const testing::TestParamInfo<stateless_kv_input_kind_params>& info) {
+                             const auto& p = info.param;
+                             const auto kind = [](bool is_const) {
+                                 return is_const ? "Const" : "Rt";
+                             };
+                             return std::string{"Seq"} + kind(p.seq_len_const) + "_Total" + kind(p.total_seq_len_const) +
+                                    (p.has_cur_len ? std::string{"_Cur"} + kind(p.cur_len_const) : "") + (p.static_past ? "_StaticPast" : "_DynPast");
+                         });
 
 // Compressed KV caches (u8 also carries packed i4, f8e4m3) must have a stateless_kv implementation.
 class stateless_kv_compressed_runtime : public testing::TestWithParam<data_types> {};

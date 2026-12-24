@@ -1,0 +1,126 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include "hsm_reader_handler.hpp"
+
+#include <gtest/gtest.h>
+
+#include <sstream>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "common_test_utils/test_assertions.hpp"
+#include "openvino/runtime/hsm_deferred_writer.hpp"
+
+namespace ov::mp {
+namespace {
+
+using ::testing::HasSubstr;
+
+/// The fields of the metadata of a two-rank blob with one sharded state and one input; a test spoils one of them.
+struct Fields {
+    uint32_t world_size = 2;
+    uint32_t parallelism = static_cast<uint32_t>(Parallelism::TENSOR);
+    uint32_t sharded_states = 1;
+    uint32_t state_replicas = 1;
+    uint32_t device_name_length = 5;
+    uint32_t inputs = 1;
+    uint32_t input_names = 1;
+    size_t size = std::string::npos;  ///< bytes kept of what the fields take
+};
+
+/// The metadata section as export_model() writes it.
+std::string metadata(const Fields& fields) {
+    std::ostringstream out;
+    hsm::write_trivial(out, fields.world_size);
+    hsm::write_trivial(out, fields.parallelism);
+    hsm::write_trivial(out, fields.sharded_states);
+    hsm::write_trivial(out, fields.state_replicas);
+    for (const auto* name : {"GPU.0", "GPU.1"}) {
+        hsm::write_trivial(out, fields.device_name_length);
+        out << name;
+    }
+    hsm::write_string(out, "past_key_values.0.key");
+    hsm::write_trivial(out, fields.inputs);
+    hsm::write_string(out, "input");
+    hsm::write_string(out, "f32");
+    hsm::write_string(out, "[1,?,256]");
+    hsm::write_trivial(out, fields.input_names);
+    hsm::write_string(out, "input_ids");
+    hsm::write_trivial(out, uint32_t{0});  // outputs
+    return out.str().substr(0, fields.size);
+}
+
+/// A blob of `sections`, each one the bytes of the section of `id` with a rank, or none, in its reserved bytes.
+std::string container(const std::vector<std::tuple<hsm::SectionId, uint32_t, std::string>>& sections) {
+    std::stringstream stream;
+    auto writer = runtime::hsm::DeferredWriter::open(stream);
+    for (const auto& [id, rank, bytes] : sections) {
+        const runtime::hsm::SectionTagReserved tag{id.tag, hsm::encode_section_index(rank)};
+        OPENVINO_ASSERT(writer->add_section(id.device, tag, ov::util::as_memory_view(bytes)));
+    }
+    OPENVINO_ASSERT(!writer->finalize());
+    return stream.str();
+}
+
+hsm::Metadata read_metadata(const Fields& fields) {
+    const auto blob = container({{hsm::metadata, 0, metadata(fields)}});
+    const auto reader = runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(blob.data()), blob.size());
+    return read_hsm_metadata(*reader->section(hsm::metadata.device, hsm::metadata.tag));
+}
+
+TEST(HsmReaderHandlerTest, ReadsTheMetadataItsExportWrites) {
+    const auto read = read_metadata(Fields{});
+    EXPECT_EQ(read.world_size, 2u);
+    EXPECT_EQ(read.device_names, (std::vector<std::string>{"GPU.0", "GPU.1"}));
+    EXPECT_EQ(read.sharded_state_ids, std::vector<std::string>{"past_key_values.0.key"});
+    ASSERT_EQ(read.inputs.size(), 1u);
+    EXPECT_EQ(read.inputs[0].shape, (ov::PartialShape{1, -1, 256}));
+    EXPECT_TRUE(read.outputs.empty());
+}
+
+// A cache entry is untrusted input: every count and length is checked before it sizes anything.
+TEST(HsmReaderHandlerTest, RejectsCorruptedMetadata) {
+    const std::vector<std::pair<Fields, std::string>> corrupted{
+        {{1}, "implausible number of ranks"},
+        {{hsm::max_world_size + 1}, "implausible number of ranks"},
+        {{2, static_cast<uint32_t>(Parallelism::PIPELINE)}, "this runtime reads TENSOR blobs only"},
+        {{2, 0, hsm::max_sharded_states + 1}, "implausible number of sharded states"},
+        {{2, 0, 1, 0}, "implausible replication of the states"},
+        {{2, 0, 1, 3}, "implausible replication of the states"},
+        {{2, 0, 1, 1, hsm::max_device_name_length + 1}, "implausible string length"},
+        {{2, 0, 1, 1, 5, hsm::max_ports + 1}, "implausible number of ports"},
+        {{2, 0, 1, 1, 5, 1, hsm::max_port_names + 1}, "implausible number of port names"},
+        {{2, 0, 1, 1, 5, 1, 1, 6}, "truncated compiled blob"},
+    };
+    for (const auto& [fields, reason] : corrupted)
+        OV_EXPECT_THROW(read_metadata(fields), ov::Exception, HasSubstr(reason));
+}
+
+TEST(HsmReaderHandlerTest, RejectsABlobWithoutASectionForEveryRank) {
+    const auto meta = metadata(Fields{});
+    const std::vector<std::pair<std::string, std::string>> broken{
+        {container({{hsm::rank_blob, 0, "rank 0"}}), "missing metadata section"},
+        {container({{hsm::metadata, 0, meta}, {hsm::rank_blob, 1, "rank 1"}}),
+         "does not hold a section for every rank"},
+    };
+    for (const auto& [blob, reason] : broken) {
+        const auto reader = runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(blob.data()), blob.size());
+        HsmReaderHandler sections;
+        reader->read_sections({&sections});
+        OV_EXPECT_THROW(sections.check_structure(), ov::Exception, HasSubstr(reason));
+    }
+}
+
+TEST(HsmReaderHandlerTest, RejectsABlobWithoutRuntimeRequirements) {
+    const auto blob = container({{hsm::metadata, 0, metadata(Fields{})}});
+    const auto reader = runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(blob.data()), blob.size());
+    OV_EXPECT_THROW(check_hsm_runtime_requirements(*reader),
+                    ov::Exception,
+                    HasSubstr("expected one runtime requirements section"));
+}
+
+}  // namespace
+}  // namespace ov::mp
