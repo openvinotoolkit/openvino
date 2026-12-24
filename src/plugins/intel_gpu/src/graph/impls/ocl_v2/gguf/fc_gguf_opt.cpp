@@ -21,6 +21,7 @@
 
 #    include "gguf_weight_transcode.hpp"
 #    include "intel_gpu/runtime/device.hpp"
+#    include "runtime/ocl/ocl_stream.hpp"
 #endif
 
 namespace ov::intel_gpu::ocl {
@@ -416,11 +417,6 @@ public:
             const auto elements = params.get_input_layout(0).count();
             return {{elements, element::i8}, {elements / compact_dq_group, element::f16}};
         }
-#ifdef ENABLE_ONEDNN_FOR_GPU
-        if (can_try_onednn(params)) {
-            return {{params.get_input_layout(1).count(), element::f16}};
-        }
-#endif
         return {};
     }
 
@@ -470,9 +466,8 @@ public:
                 params.get_input_layout(1).data_type,
                 params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled);
         }
-        const auto& buffers = instance.get_intermediates_memories();
-        OPENVINO_ASSERT(buffers.size() == 1, "Missing GGUF oneDNN transcode scratch buffer");
-        const auto scratch = engine.reinterpret_buffer(*buffers.front(), {matrix, element::f16, cldnn::format::bfyx});
+        auto& queue = static_cast<cldnn::ocl::ocl_stream&>(stream);
+        const auto scratch = queue.get_gguf_transcode_scratch({matrix, element::f16, cldnn::format::bfyx});
         const auto& fc_inst = static_cast<const cldnn::fully_connected_inst&>(instance);
         auto src = instance.dep_memory_ptr(0)->get_onednn_memory(m_onednn_desc->src_desc());
         auto weights = scratch->get_onednn_memory(m_onednn_desc->weights_desc());
