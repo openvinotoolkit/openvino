@@ -853,6 +853,25 @@ void network::allocate_primitives() {
             }
             opt_inst->update_output_memory();
         }
+        // Re-point the sum destination after optimized views are bound: a oneDNN sum writer whose reused dep was an optimized view
+        // bound its dst at construction time to the view's private buffer (PO is topological, so writer chains converge in one pass).
+        if (!node->is_dynamic()) {
+            [[maybe_unused]] const bool rebind_ok = _primitives.at(node->id())->rebind_reused_eltw_output();
+#ifndef NDEBUG
+            // after the rebind every static in-place sum writer shares its addend's buffer (the dst must hold the addend)
+            const auto& inst = _primitives.at(node->id());
+            if (rebind_ok && inst->output_aliases_reused_eltw() && inst->outputs_allocated() && !node->get_dependencies().empty()) {
+                const auto idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*node);
+                if (idx >= 0 && onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(*node, idx, eltwise_mode::sum)) {
+                    const auto& dep_inst = _primitives.at(node->get_dependency(static_cast<size_t>(idx)).id());
+                    if (dep_inst->outputs_allocated() && !dep_inst->get_node().can_be_optimized()) {
+                        OPENVINO_ASSERT(get_engine().is_the_same_buffer(inst->output_memory(0), dep_inst->output_memory(0)),
+                                        "[GPU] in-place sum dst of ", node->id(), " is not the buffer of its addend ", dep_inst->id());
+                    }
+                }
+            }
+#endif
+        }
     }
 
     // allocate intermediate buffers
@@ -1641,7 +1660,9 @@ void network::allocate_primitive_instance(const program_node& node) {
         const auto& dependencies = node.get_dependencies();
         return std::any_of(dependencies.begin(), dependencies.end(), [&is_mutable_input](const auto& dep) {
             auto* const dep_node = dep.first;
+            // stateless_kv outputs the user's KV buffer, which may be reallocated at the same address.
             if (dep_node->template is_type<input_layout>() || dep_node->template is_type<mutable_data>() ||
+                dep_node->template is_type<stateless_kv>() ||
                 (dep_node->template is_type<read_value>() && !dep_node->can_be_optimized())) {
                 return true;
             }

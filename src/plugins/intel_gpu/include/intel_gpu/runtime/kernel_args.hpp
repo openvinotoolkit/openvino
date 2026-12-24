@@ -129,6 +129,47 @@ struct kernel_arguments_data {
     const local_memory_args_desc* local_memory_args = nullptr;
 };
 
+/// The slot a buffer argument is bound from, shared by the OpenCL and Level Zero runtimes.
+/// nullptr for a scalar, a local memory size or an index out of range; the slot itself may hold no memory.
+inline const memory::cptr* get_arg_memory(const argument_desc& arg, const kernel_arguments_data& data) {
+    using Types = argument_desc::Types;
+    const auto at = [&arg](const std::vector<memory::cptr>& v) {
+        return arg.index < v.size() ? &v[arg.index] : nullptr;
+    };
+    switch (arg.t) {
+    case Types::INPUT:
+        return at(data.inputs);
+    case Types::INPUT_OF_FUSED_PRIMITIVE:
+        return at(data.fused_op_inputs);
+    case Types::INTERNAL_BUFFER:
+        return at(data.intermediates);
+    case Types::OUTPUT:
+        return at(data.outputs);
+    case Types::WEIGHTS:
+        return &data.weights;
+    case Types::BIAS:
+        return &data.bias;
+    case Types::WEIGHTS_ZERO_POINTS:
+        return &data.weights_zero_points;
+    case Types::ACTIVATIONS_ZERO_POINTS:
+        return &data.activations_zero_points;
+    case Types::COMPENSATION:
+        return &data.compensation;
+    case Types::SCALE_TABLE:
+        return &data.scale_table;
+    case Types::SLOPE:
+        return &data.slope;
+    case Types::CELL:
+        return &data.cell;
+    case Types::SHAPE_INFO:
+        return &data.shape_info;
+    case Types::SCALAR:
+    case Types::LOCAL_MEMORY_SIZE:
+        return nullptr;
+    }
+    return nullptr;
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // KernelString
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
