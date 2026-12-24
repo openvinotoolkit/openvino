@@ -410,10 +410,11 @@ try to use GPU first, and then use CPU if GPU is busy:
 
 .. note::
 
-   In ``CUMULATIVE_THROUGHPUT`` mode, AUTO pins CPU inference threads when CPU is in the device list.
+   In ``CUMULATIVE_THROUGHPUT`` mode, on Linux and Windows, AUTO pins CPU inference threads when CPU is in the device list.
    These threads can compete with the host threads of other devices, such as GPU, and reduce their throughput.
    To mitigate this, set ``ov::hint::enable_cpu_reservation(true)`` for the GPU only, so that the reserved
-   CPU cores are not used by models compiled afterwards in the same process.
+   CPU cores are not used by models compiled afterwards in the same process, until the reserving compiled model is released.
+   The CPU device is then limited to the remaining cores.
    This property is supported only by the CPU and GPU devices, on Linux and Windows.
    Setting it at the top level of ``AUTO`` would also apply it to the CPU, so use ``ov::device::properties``:
 
