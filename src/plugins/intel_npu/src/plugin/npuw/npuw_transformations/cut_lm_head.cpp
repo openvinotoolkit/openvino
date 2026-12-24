@@ -132,19 +132,23 @@ patterns::LMHeadTerminal::LMHeadTerminal(const std::shared_ptr<ov::Node>& matmul
     transpose = opp::wrap_type<ov::op::v1::Transpose>({matmul, opp::any_input()});
     convert = opp::wrap_type<ov::op::v0::Convert>({matmul});
     scale = opp::wrap_type<ov::op::v1::Multiply, ov::op::v1::Divide>({matmul, opp::any_input()});
-    const auto tanh = opp::wrap_type<ov::op::v0::Tanh>({scale});
+    scale2 = opp::wrap_type<ov::op::v1::Multiply, ov::op::v1::Divide>({scale, opp::any_input()});
+    const auto tanh_input = std::make_shared<opp::op::Or>(ov::OutputVector{scale->output(0), scale2->output(0)});
+    const auto tanh = opp::wrap_type<ov::op::v0::Tanh>({tanh_input});
     softcap = opp::wrap_type<ov::op::v1::Multiply>({tanh, opp::any_input()});
     output = std::make_shared<opp::op::Or>(ov::OutputVector{matmul->output(0),
                                                             add->output(0),
                                                             transpose->output(0),
                                                             convert->output(0),
                                                             softcap->output(0),
+                                                            scale2->output(0),
                                                             scale->output(0)});
 }
 
 std::shared_ptr<ov::Node> patterns::LMHeadTerminal::last_op(const ov::pass::pattern::PatternValueMap& values) const {
-    // `scale` must be checked after `softcap`: the scale op is also a part of the softcap chain.
-    for (const auto& p : {add, transpose, convert, softcap, scale}) {
+    // Check from the end of the chain: `scale2` and `scale` are also parts of the softcap chain,
+    // and `scale` is a part of the `scale2` chain.
+    for (const auto& p : {add, transpose, convert, softcap, scale2, scale}) {
         const auto it = values.find(p);
         if (it != values.end()) {
             return it->second.get_node_shared_ptr();
