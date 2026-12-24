@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 270,
+  "total": 271,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2784,6 +2784,17 @@
       "title": "Android C++ unit and func test jobs fail in actions/setup-java: Adoptium API offline returns HTTP 403 HTML page",
       "category": "External Service",
       "signature_hash": "9a60feeb3757a704",
+      "commit_sha": "e818da27874272d66a4b6ebaeff8abf457078134"
+    },
+    {
+      "investigation_id": "2026-12-24-20-37-35-755-51648856115",
+      "run_id": "51648856115",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51648856115",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-24T20:37:35Z",
+      "title": "Windows Samples test_benchmark_app_sub_ms_console_output_only fails on latency unit assertion (us vs ms)",
+      "category": "Flaky Test",
+      "signature_hash": "b878ff5ddae8734f",
       "commit_sha": "e818da27874272d66a4b6ebaeff8abf457078134"
     }
   ]

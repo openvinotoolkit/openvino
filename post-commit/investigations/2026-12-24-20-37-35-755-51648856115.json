@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-24-20-37-35-755-51648856115",
+  "timestamp": "2026-12-24T20:37:35Z",
+  "run_id": "51648856115",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51648856115",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "e818da27874272d66a4b6ebaeff8abf457078134",
+  "pr_number": "41440",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41440",
+  "author": "wkobielx",
+  "category": "Flaky Test",
+  "title": "Windows Samples test_benchmark_app_sub_ms_console_output_only fails on latency unit assertion (us vs ms)",
+  "signature": "sub-ms latency sample test asserts ' us' unit in benchmark_app console output but output reports ' ms' when average latency is not below the 1.0 ms formatter threshold|Flaky Test",
+  "signature_hash": "b878ff5ddae8734f",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "1 failed, 205 passed, 13 skipped: test_benchmark_app_sub_ms_console_output_only[False-Python] asserts ' us' unit in output; run reported Average 2.31 ms (Median 0.01 ms, Max 45.29 ms), so the formatter printed ' ms'"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the Samples job failed"
+    }
+  ],
+  "key_errors": [
+    "[gw0] [ 70%] FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[False-Python]",
+    "tests\\smoke_tests\\test_benchmark_app.py:527: AssertionError",
+    "[ INFO ]    Median:        0.01 ms\n[ INFO ]    Average:       2.31 ms\n[ INFO ]    Min:           0.01 ms\n[ INFO ]    Max:           45.29 ms",
+    "============ 1 failed, 205 passed, 13 skipped in 167.43s (0:02:47) ============"
+  ],
+  "root_cause": "The test runs a trivial relu model on CPU through benchmark_app in sync mode (-nireq 1, -niter 20) and asserts that the console output contains the ' us' unit (line 527 of tests/samples_tests/smoke_tests/test_benchmark_app.py). benchmark_app picks the unit from the average latency: format_console_latency in tools/benchmark_tool/openvino/tools/benchmark/main.py prints microseconds only when avg_latency_ms < 1.0. In this run the median and minimum were 0.01 ms, but one iteration took 45.29 ms (Max), which lifted the average to 2.31 ms, so the output correctly used ' ms' and the assertion failed. The test therefore depends on a single wall-clock outlier in 20 iterations on a shared 4-core Windows runner (aks-win-4-cores-8gb). The commit under test (PR 41440, per its commit message a Windows ARM64 convolution build fix) does not touch benchmark_app or latency reporting, so this is not a regression from the change. This is the same flaky mechanism as sibling pattern 2d113551d2accd3b, which fails the same test on its average < 1.0 assertion.",
+  "reproduction_steps": "N/A. The failure depends on wall-clock outliers on the shared Windows runner. Locally, run pytest tests/samples_tests/smoke_tests/test_benchmark_app.py -k sub_ms_console_output_only repeatedly on a loaded machine and look for runs where the console prints ' ms' instead of ' us'.",
+  "recommended_actions": [
+    "Make the unit check in tests/samples_tests/smoke_tests/test_benchmark_app.py (line 527) consistent with the reported average: expect ' us' only when Average < 1.0 ms, otherwise ' ms', or drop the unit check.",
+    "Alternatively, quarantine test_benchmark_app_sub_ms_console_output_only as flaky until its latency assertions are made robust to single-iteration outliers.",
+    "Track this together with pattern b878ff5ddae8734f (count now 4) and sibling pattern 2d113551d2accd3b (average < 1.0 assertion at line 536). Do not attribute recurrences to PRs that do not touch benchmark_app or the CPU plugin."
+  ],
+  "prevention_strategies": "Avoid asserting output units or absolute sub-millisecond latency on shared CI runners. Assert on output format with both units allowed, or use a dedicated runner or a larger iteration count with a median-based check.",
+  "historical_context": "Pattern b878ff5ddae8734f was first seen 2026-12-07T14:03:49Z. Previous occurrences: runs 50180663347 (2026-12-18), 49374296624 and 47821375288. This run brings the count to 4. The sibling pattern 2d113551d2accd3b (same test, average < 1.0 assertion) has 4 occurrences, most recently run 50870666971 (2026-12-21)."
+}

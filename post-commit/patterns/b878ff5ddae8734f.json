@@ -4,20 +4,22 @@
   "signature_hash": "b878ff5ddae8734f",
   "title": "Windows Samples test_benchmark_app_sub_ms_console_output_only fails on latency unit assertion (us vs ms)",
   "category": "Flaky Test",
-  "count": 3,
+  "count": 4,
   "first_seen": "2026-12-07T14:03:49Z",
-  "last_seen": "2026-12-18T00:49:47Z",
+  "last_seen": "2026-12-24T20:37:35Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51648856115",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50180663347",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49374296624",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47821375288"
   ],
   "affected_commits": [
+    "e818da27874272d66a4b6ebaeff8abf457078134",
     "8c14ee8ae5b163c1f24072a05998a9f380af489b",
     "4d28e1898a9aad08b868f4d3d8f9f0f62b00569d",
     "8d638a073e24319a0dd7cc0eba99d70dc11931e0"
   ],
   "recent_timestamps": [
-    "2026-12-18T00:49:47Z"
+    "2026-12-24T20:37:35Z"
   ]
 }
