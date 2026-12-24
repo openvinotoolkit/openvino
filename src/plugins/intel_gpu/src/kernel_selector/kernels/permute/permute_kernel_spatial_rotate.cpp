@@ -50,7 +50,6 @@ ParamsKey PermuteKernel_spatial_rotate::GetSupportedKey() const {
     k.EnableDifferentTypes();
     k.EnableInputLayout(DataLayout::bfzyx);
     k.EnableInputLayout(DataLayout::bzyxf);
-    k.EnableOutputLayout(DataLayout::bfzyx);
     k.EnableOutputLayout(DataLayout::bzyxf);
     k.EnableTensorOffset();
     k.EnableTensorPitches();
