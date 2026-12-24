@@ -4,22 +4,25 @@
   "signature_hash": "77fe2ddb88ce5801",
   "title": "iGPU tests fail: Docker pull of ACR test image blocked by proxy URL filter",
   "category": "Infrastructure",
-  "count": 4,
+  "count": 5,
   "first_seen": "2026-12-24T06:03:13Z",
-  "last_seen": "2026-12-24T10:10:49Z",
+  "last_seen": "2026-12-24T11:04:10Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51556708676",
     "https://github.com/openvinotoolkit/openvino/actions/runs/51537201312",
     "https://github.com/openvinotoolkit/openvino/actions/runs/51532664062",
     "https://github.com/openvinotoolkit/openvino/actions/runs/51483076965",
     "https://github.com/openvinotoolkit/openvino/actions/runs/51507628072"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41282",
     "https://github.com/openvinotoolkit/openvino/pull/41136",
     "https://github.com/openvinotoolkit/openvino/pull/38520",
     "https://github.com/openvinotoolkit/openvino/pull/41388",
     "https://github.com/openvinotoolkit/openvino/pull/40961"
   ],
   "recent_timestamps": [
+    "2026-12-24T11:04:10Z",
     "2026-12-24T10:10:49Z",
     "2026-12-24T09:43:51Z",
     "2026-12-24T06:22:17Z",

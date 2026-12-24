@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-24-11-04-10-000-51556708676",
+  "timestamp": "2026-12-24T11:04:10Z",
+  "run_id": "51556708676",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51556708676",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41282",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41282",
+  "author": "sungeunk",
+  "category": "Infrastructure",
+  "title": "iGPU tests fail: Docker pull of ACR test image blocked by proxy URL filter",
+  "signature": "error pulling image configuration download failed after attempts denied blocked by proxy urlfilter policy|Infrastructure",
+  "signature_hash": "77fe2ddb88ce5801",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "Initialize containers fails: docker pull of ov_test/ubuntu_22_04_x64_igpu:pr-41388 denied by the proxy on all 3 attempts; the job container never starts"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the iGPU job failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-24T10:18:02.4897004Z error pulling image configuration: download failed after attempts=1: denied: <!DOCTYPE html><html lang=\"en\"> <! Blocked by idcproxy101 with PolicyID: 204 for IP:<redacted> attempting: https://wus2-1-acr-az-dp.azurecr.io/?...&r=ov_test/ubuntu_22_04_x64_igpu",
+    "2026-12-24T10:18:33.7672012Z ##[error]Docker pull failed with exit code 1",
+    "2026-12-24T10:18:33.7815115Z ##[error]Value cannot be null. (Parameter 'ContainerId')"
+  ],
+  "root_cause": "The self-hosted iGPU runner (ov-dmz-03, intel-gpu group) could not pull the job container image openvinogithubactions.azurecr.io/ov_test/ubuntu_22_04_x64_igpu:pr-41388. The image configuration blob request to the ACR data-plane endpoint was rejected by the corporate proxy URL filter (PolicyID 204) with an HTML block page on all 3 pull attempts. Container initialization failed before any test ran, so the PR code (GPU radix TopK BF16 kernels and unit tests) was never executed and is not implicated. This is an environment/network-policy block on the runner, not a code failure.",
+  "reproduction_steps": "N/A (environment-specific proxy block on the self-hosted iGPU runner).",
+  "recommended_actions": [
+    "Infra owners: review the proxy URL-filter block (PolicyID 204) for the ACR data-plane endpoint used by iGPU runners; the same block has now recurred 5 times since 06:03Z today",
+    "No code change is needed for PR 41282; re-run the failed iGPU job (automated remediation requested) or re-queue the PR once the proxy policy is fixed",
+    "Check whether the block is specific to runner ov-dmz-03 / IP 10.91.181.62"
+  ],
+  "prevention_strategies": "Add a runner pre-flight check that pulls the job image and reports a clear infra message when the proxy blocks it; alert runner owners on URL-filter blocks for ACR endpoints; allow-list the ACR data-plane endpoints in the proxy policy.",
+  "historical_context": "Same signature 77fe2ddb88ce5801 recorded earlier today at 06:03:13Z (run 51507628072, PR 40961), 06:22:17Z (run 51483076965, PR 41388), 09:43:51Z (run 51532664062, PR 38520) and 10:10:49Z (run 51537201312, PR 41136). This is the 5th occurrence within about 5 hours; the proxy policy has not been fixed."
+}
