@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <common_test_utils/ov_tensor_utils.hpp>
 #include <condition_variable>
 #include <cstring>
@@ -220,6 +221,10 @@ public:
 
     static void waitAndCompare(ov::InferRequest& reqDynamic, ov::InferRequest& reqReference) {
         reqDynamic.wait();
+        compareWithReference(reqDynamic, reqReference);
+    }
+
+    static void compareWithReference(ov::InferRequest& reqDynamic, ov::InferRequest& reqReference) {
         reqReference.infer();
 
         const auto npuOutputTensor = reqDynamic.get_output_tensor(0);
@@ -709,6 +714,10 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_CompileAndInferOverlap) {
         std::condition_variable cv;
         bool producerDone = false;
         std::exception_ptr producerException;
+        using Clock = std::chrono::steady_clock;
+        std::promise<void> requestReady;
+        auto ready = requestReady.get_future();
+        Clock::time_point compileStart, compileEnd, inferStart, inferEnd;
 
         std::atomic<size_t> nextModelIdx{0};
         std::atomic<size_t> successInferCount{0};
@@ -723,10 +732,14 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_CompileAndInferOverlap) {
              &cv,
              &producerDone,
              &producerException,
+             &requestReady,
+             &inferStart,
+             &inferEnd,
              &nextModelIdx,
              &successInferCount](size_t threadIdx) {
                 while (true) {
                     ov::CompiledModel compiledModel;
+                    bool firstModel = false;
                     {
                         std::unique_lock<std::mutex> lock(mutex);
                         cv.wait(lock, [&compiledModels, &producerDone, &nextModelIdx]() {
@@ -740,6 +753,7 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_CompileAndInferOverlap) {
                             break;
                         }
                         compiledModel = compiledModels[idx];
+                        firstModel = idx == 0;
                     }
 
                     auto reqDynamic = compiledModel.create_infer_request();
@@ -747,8 +761,16 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_CompileAndInferOverlap) {
                     auto input = makeInputTensor(model, shape, static_cast<int>(1 + threadIdx));
                     reqDynamic.set_input_tensor(0, input);
                     reqReference.set_input_tensor(0, input);
+                    if (firstModel) {
+                        requestReady.set_value();
+                        inferStart = Clock::now();
+                    }
                     reqDynamic.start_async();
-                    waitAndCompare(reqDynamic, reqReference);
+                    reqDynamic.wait();
+                    if (firstModel) {
+                        inferEnd = Clock::now();
+                    }
+                    compareWithReference(reqDynamic, reqReference);
                     successInferCount.fetch_add(1, std::memory_order_relaxed);
                 }
             },
@@ -760,6 +782,9 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_CompileAndInferOverlap) {
              &cv,
              &producerDone,
              &producerException,
+             &ready,
+             &compileStart,
+             &compileEnd,
              &producer,
              modelCount](const std::shared_future<void>& start) {
                 producer = std::async(std::launch::async,
@@ -771,12 +796,25 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_CompileAndInferOverlap) {
                                        &cv,
                                        &producerDone,
                                        &producerException,
+                                       &ready,
+                                       &compileStart,
+                                       &compileEnd,
                                        start,
                                        modelCount]() {
                                           start.wait();
                                           try {
                                               for (size_t i = 0; i < modelCount; ++i) {
+                                                  if (i == 1) {
+                                                      if (ready.wait_for(std::chrono::seconds(30)) !=
+                                                          std::future_status::ready) {
+                                                          throw std::runtime_error("First request not ready");
+                                                      }
+                                                      compileStart = Clock::now();
+                                                  }
                                                   auto compiledModel = core.compile_model(model, target_device, cfg);
+                                                  if (i == 1) {
+                                                      compileEnd = Clock::now();
+                                                  }
                                                   {
                                                       std::lock_guard<std::mutex> lock(mutex);
                                                       compiledModels.push_back(compiledModel);
@@ -799,6 +837,8 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_CompileAndInferOverlap) {
             });
         producer.get();
 
+        EXPECT_LT(std::max(inferStart, compileStart), std::min(inferEnd, compileEnd))
+            << "First NPU inference and second compilation did not overlap; shared queue=" << sharedQueue;
         ASSERT_EQ(successInferCount.load(std::memory_order_relaxed), kModelCount)
             << "Each compiled model should be consumed by one overlapping infer worker";
     }
