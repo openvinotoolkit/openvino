@@ -217,6 +217,7 @@ def test_conflicting_enum(proxy_enums, expected_values):
         (props.loaded_from_cache, "LOADED_FROM_CACHE"),
         (props.runtime_requirements, "RUNTIME_REQUIREMENTS"),
         (props.compatibility_check, "COMPATIBILITY_CHECK"),
+        (props.current_device_descriptor, "CURRENT_DEVICE_DESCRIPTOR"),
         (device.full_name, "FULL_DEVICE_NAME"),
         (device.architecture, "DEVICE_ARCHITECTURE"),
         (device.type, "DEVICE_TYPE"),
@@ -574,6 +575,12 @@ def test_properties_ro(ov_property_ro, expected_value):
              (intel_npu.CompilerType.PREFER_PLUGIN, intel_npu.CompilerType.PREFER_PLUGIN),),
         ),
         (props.enable_weightless, "ENABLE_WEIGHTLESS", ((True, True), (False, False))),
+        (
+            props.compilation_device_descriptor,
+            "COMPILATION_DEVICE_DESCRIPTOR",
+            # Only the Python property wrapper is tested: it takes any string, as the plugin validates the value
+            (("descriptor", "descriptor"), ("", "")),
+        ),
         (
             mp.parallelism,
             "MP_PARALLELISM",
