@@ -425,6 +425,10 @@ protected:
     // Specify whether the recorded command list can be reused, which will be queried from the driver
     bool _recordedCmdListReusable = false;
 
+    void forceCommandListRecording() {
+        _recordedCmdListReusable = false;
+    }
+
 public:
     // note: numNetworkArgs will be used in support for mutable command list in the future
     // but currently it is not used.

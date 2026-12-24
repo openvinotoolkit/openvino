@@ -473,14 +473,20 @@ BufferType makeI64BufferType(BufferType::RankType rank, const std::vector<int64_
 }
 
 // Builds bytecode from function, preceded by a helper that pins i64 to type index kElemI64TypeIndex
-std::vector<uint8_t> buildWithI64AtTypeIndexZero(const BytecodeBuilder::FunctionBuilder& function) {
+std::vector<uint8_t> buildWithI64AtTypeIndexZero(const BytecodeBuilder::FunctionBuilder& function,
+                                                 const BytecodeBuilder::FunctionBuilder* second = nullptr) {
     auto elemTypeHolder = BytecodeBuilder::FunctionBuilder("elem_type_holder",
                                                            /*numGeneralRegisters=*/1,
                                                            /*paramTypes=*/{getInt64Type()},
                                                            /*resultTypes=*/{},
                                                            /*isEntrypoint=*/false)
                               .ret();
-    return BytecodeBuilder{}.addFunction(elemTypeHolder).addFunction(function).build();
+    BytecodeBuilder builder;
+    builder.addFunction(elemTypeHolder).addFunction(function);
+    if (second) {
+        builder.addFunction(*second);
+    }
+    return builder.build();
 }
 
 // Builds bytecode whose function funcName takes one i64 buffer parameter of shape [numElements]. The function fills
@@ -679,7 +685,7 @@ TEST_F(OutputShapePredictionTest, RankedOutputsFollowInputsAcrossLargeSmallLarge
     };
     auto prediction = makeCopy(NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME);
     auto inference = makeCopy(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME);
-    const auto bytecode = BytecodeBuilder{}.addFunction(prediction).addFunction(inference).build();
+    const auto bytecode = buildWithI64AtTypeIndexZero(prediction, &inference);
     ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME), NPU_VM_SUCCESS);
     std::array<npu_vm_runtime_mem_ref, 4> refs{npu_vm_runtime_mem_ref(1), npu_vm_runtime_mem_ref(1),
                                                npu_vm_runtime_mem_ref(2), npu_vm_runtime_mem_ref(2)};

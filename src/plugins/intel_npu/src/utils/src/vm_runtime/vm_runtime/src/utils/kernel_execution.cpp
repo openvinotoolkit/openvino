@@ -802,7 +802,7 @@ result_t ExecutionContext::initializeExecutionObjects(ze_context_handle_t contex
     // forcing command list recording should not change _internalHostSyncObjectType
     const char* envVar = std::getenv("NPU_VM_RUNTIME_FORCE_CMD_LIST_RECORDING");
     if (envVar != nullptr && ::intel_npu::OptionParser<bool>::parse(envVar)) {
-        _recordedCmdListReusable = false;
+        forceCommandListRecording();
     }
 #endif
 
