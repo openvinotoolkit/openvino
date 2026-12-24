@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 719,
+  "total": 720,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7783,6 +7783,17 @@
       "title": "Build job fails uploading compile_commands artifact - CreateArtifact ECONNREFUSED",
       "category": "Network",
       "signature_hash": "b6957c2b9e09de1c",
+      "pr_number": "37459"
+    },
+    {
+      "investigation_id": "2026-12-24-01-14-38-000-51465958134",
+      "run_id": "51465958134",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51465958134",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-24T01:14:38Z",
+      "title": "smoke_SparsePA_CPU_InvalidInputs tests fail: invalid input accepted",
+      "category": "Code Issue",
+      "signature_hash": "775671ee3ec5e7e4",
       "pr_number": "37459"
     }
   ]
