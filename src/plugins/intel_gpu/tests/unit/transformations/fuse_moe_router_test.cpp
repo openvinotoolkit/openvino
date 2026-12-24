@@ -161,6 +161,48 @@ TEST_F(TransformationTestsF, FuseMoERouter_unsupported_activation_type) {
     manager.register_pass<FuseMoERouter>(std::vector<ov::element::Type>{ov::element::f16});
 }
 
+// logits -> TopK -> Softmax; fused: logits -> moe_router_fused
+static std::shared_ptr<ov::Model> make_topk_softmax_router(const ov::PartialShape& hidden_shape, size_t num_expert, size_t top_k, bool fused) {
+    const auto hidden_size = hidden_shape[hidden_shape.size() - 1].get_length();
+    auto hidden = std::make_shared<ov::op::v0::Parameter>(element::f32, hidden_shape);
+    auto router_w = op::v0::Constant::create(element::f32, Shape{static_cast<size_t>(hidden_size), num_expert}, {0.2});
+    auto logits = std::make_shared<ov::op::v0::MatMul>(hidden, router_w);
+    ov::Output<ov::Node> weights;
+    ov::Output<ov::Node> indices;
+    if (fused) {
+        const ov::intel_gpu::op::MoERouterFused::Config config{num_expert, top_k, ov::intel_gpu::op::MoERouterFused::RoutingType::SOFTMAX};
+        auto router = std::make_shared<ov::intel_gpu::op::MoERouterFused>(ov::OutputVector{logits}, config);
+        weights = router->output(0);
+        indices = router->output(1);
+    } else {
+        const auto axis = static_cast<int64_t>(hidden_shape.size()) - 1;
+        auto k = op::v0::Constant::create(element::i64, Shape{}, {static_cast<int64_t>(top_k)});
+        auto topk = std::make_shared<ov::op::v11::TopK>(logits, k, axis, ov::op::v11::TopK::Mode::MAX, ov::op::v11::TopK::SortType::SORT_VALUES, element::i32);
+        weights = std::make_shared<ov::op::v8::Softmax>(topk->output(0), axis);
+        indices = topk->output(1);
+    }
+    auto zero = ov::op::v0::Constant::create(element::i32, Shape{1}, {0});
+    auto weights_out = std::make_shared<ov::op::v0::Unsqueeze>(weights, zero);
+    auto indices_out = std::make_shared<ov::op::v0::Unsqueeze>(indices, zero);
+    return std::make_shared<ov::Model>(ov::OutputVector{weights_out, indices_out}, ov::ParameterVector{hidden});
+}
+
+TEST_F(TransformationTestsF, FuseMoERouter_topk_softmax) {
+    model = make_topk_softmax_router({-1, 64}, 32, 4, false);
+    model_ref = make_topk_softmax_router({-1, 64}, 32, 4, true);
+    manager.register_pass<FuseMoERouter>(std::vector<ov::element::Type>{ov::element::f32});
+}
+
+TEST_F(TransformationTestsF, FuseMoERouter_topk_softmax_too_many_experts) {
+    model = make_topk_softmax_router({-1, 64}, 1024, 4, false);
+    manager.register_pass<FuseMoERouter>(std::vector<ov::element::Type>{ov::element::f32});
+}
+
+TEST_F(TransformationTestsF, FuseMoERouter_topk_softmax_3d_logits) {
+    model = make_topk_softmax_router({-1, -1, 64}, 32, 4, false);
+    manager.register_pass<FuseMoERouter>(std::vector<ov::element::Type>{ov::element::f32});
+}
+
 }  // namespace intel_gpu
 }  // namespace test
 }  // namespace ov

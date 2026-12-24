@@ -3405,15 +3405,18 @@ memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_
         return nullptr;
     }
 
+    auto is_device_alloc = [](allocation_type type) {
+        return type == allocation_type::usm_device || type == allocation_type::cl_mem;
+    };
+
     auto device_mem_acc = [&](size_t a, std::pair<primitive_inst*, int32_t> b) {
         if (!b.first->mem_allocated()) {
             return a;
         }
         auto res = a;
         for (size_t i = 0; i < b.first->outputs_memory_count(); ++i) {
-            if (b.first->output_memory(i).get_allocation_type() == allocation_type::usm_device ||
-                b.first->output_memory(i).get_allocation_type() == allocation_type::cl_mem) {
-                return a + b.first->output_memory().size();
+            if (is_device_alloc(b.first->output_memory(i).get_allocation_type())) {
+                res += b.first->output_memory(i).size();
             }
         }
         return res;
@@ -3428,19 +3431,29 @@ memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_
 
     auto total_device_mem_size = std::accumulate(inst_deps.begin(), inst_deps.end(), size_t(0), device_mem_acc);
     for (const auto& output : _outputs) {
-        if (output->get_allocation_type() == allocation_type::usm_device) {
+        if (is_device_alloc(output->get_allocation_type())) {
             total_device_mem_size += output->size();
         }
     }
 
     int64_t available_device_mem_size = engine.get_device_info().max_global_mem_size - total_device_mem_size;
     // TODO: check if this logic is needed
-    // check if there is any device mem input
+    // check if there is any device mem input or output
     if (engine.supports_allocation(allocation_type::usm_device)) {
         for (const auto& dep : inst_deps) {
-            if (dep.first->output_memory_ptr() && dep.first->output_memory_ptr()->get_allocation_type() == allocation_type::usm_device) {
+            const auto dep_port = static_cast<size_t>(std::max<int32_t>(0, dep.second));
+            if (dep.first->outputs_memory_count() > dep_port && dep.first->output_memory_ptr(dep_port) &&
+                is_device_alloc(dep.first->output_memory_ptr(dep_port)->get_allocation_type())) {
                 input_device_mem = true;
                 break;
+            }
+        }
+        if (!input_device_mem) {
+            for (const auto& output : _outputs) {
+                if (output && is_device_alloc(output->get_allocation_type())) {
+                    input_device_mem = true;
+                    break;
+                }
             }
         }
     }
