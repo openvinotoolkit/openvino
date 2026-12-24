@@ -332,6 +332,21 @@ public:
     }
 
 protected:
+    void checkShapePreparationAfterInvalidation() {
+        ASSERT_GE(inputShapes.size(), 2);
+        ASSERT_NE(inputShapes.front(), inputShapes[1]);
+
+        generate_inputs(inputShapes.front());
+        infer();
+
+        reorderNode->redefineOutputMemory({inputShapes[1]});
+        ASSERT_EQ(childEdge->getMemory().getStaticDims(), inputShapes[1]);
+
+        reorderNode->invalidateDynamicPreparationCache();
+        reorderNode->updateShapes();
+        EXPECT_EQ(childEdge->getMemory().getStaticDims(), inputShapes.front());
+    }
+
     void generate_inputs(const std::vector<size_t>& inputShape) {
         parentEdge->getParent()->redefineOutputMemory({inputShape});
         fillData(parentEdge->getMemory(), prec);
@@ -385,6 +400,10 @@ private:
 
 TEST_P(ReorderDynamismCPUTest, CompareResult) {
     Run();
+}
+
+TEST_P(ReorderDynamismCPUTest, ReprepareAfterInvalidation) {
+    checkShapePreparationAfterInvalidation();
 }
 
 const auto reorderCpuTestDynamismParams =

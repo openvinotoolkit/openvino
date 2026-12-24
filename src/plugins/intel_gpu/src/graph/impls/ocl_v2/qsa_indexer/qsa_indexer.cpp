@@ -462,7 +462,6 @@ public:
 
     void update_rt_params(const primitive_inst& instance) override {
         update_stages_flags(instance);
-        qsa::force_stages_refresh(*this);
         auto* rtp = &rt();
 
         const auto& params = *instance.get_impl_params();
