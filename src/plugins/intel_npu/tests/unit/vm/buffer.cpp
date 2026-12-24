@@ -565,19 +565,6 @@ TEST(VirtualMachineBufferManagerLeafTest, RecycleDeallocatesOwnedBuffersWithLeaf
     }
 }
 
-TEST(VirtualMachineBufferManagerLeafTest, RecycleDeallocatesOwnedBuffersWithLeafAllocator2) {
-    AllocCounters counters;
-    BufferManager manager(DEFAULT_BUFFER_MEMORY_LIMIT_BYTES, AnyAllocator{CountingLeaf{&counters}});
-
-    manager.create(/*size=*/64);
-    manager.create(/*size=*/128);
-    ASSERT_EQ(counters.live, 2);
-
-    manager.recycle();
-    EXPECT_EQ(counters.live, 0);
-    EXPECT_EQ(manager.getCurrentMemorySize(), 0u);
-}
-
 TEST(VirtualMachineBufferManagerLeafTest, DestructorDeallocatesOwnedBuffersWithLeafAllocator) {
     AllocCounters counters;
     {
