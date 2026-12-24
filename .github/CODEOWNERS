@@ -182,3 +182,4 @@
 /.claude/skills/ov-gpu-kernel-perf/ @openvinotoolkit/openvino-ie-gpu-maintainers
 /.claude/skills/ov-gpu-kernel-verification/ @openvinotoolkit/openvino-ie-gpu-maintainers
 /src/plugins/intel_gpu/docs/ocl_perf_guide/ @openvinotoolkit/openvino-ie-gpu-maintainers
+/src/plugins/intel_cpu/docs/constant_eviction.md @openvinotoolkit/openvino-ie-cpu-maintainers @openvinotoolkit/openvino-ie-cpu-developers
