@@ -179,16 +179,13 @@ TEST_P(BufferAllocationBoundaryTest, Create) {
 constexpr AllocationBoundary allocationBoundaries[] = {
     {"ZeroSize", 1024, 0, 0, AllocationBoundary::Result::invalidSize},
     {"ExactLimit", 1024, 0, 1024, AllocationBoundary::Result::success},
+    {"OverLimit", 1024, 0, 1025, AllocationBoundary::Result::exhausted},
 };
 
 INSTANTIATE_TEST_SUITE_P(VirtualMachine,
                          BufferAllocationBoundaryTest,
                          ::testing::ValuesIn(allocationBoundaries),
                          [](const ::testing::TestParamInfo<AllocationBoundary>& info) { return info.param.name; });
-
-TEST_F(VirtualMachineBufferManagerTest, CreateExceedingMaximumSizeThrows) {
-    EXPECT_THROW(manager.create(DEFAULT_MAX_MEMORY + 1), std::bad_alloc);
-}
 
 TEST_F(VirtualMachineBufferManagerTest, CreateCumulativeExceedingMaximumSizeThrows) {
     manager.create(DEFAULT_MAX_MEMORY / 2);
