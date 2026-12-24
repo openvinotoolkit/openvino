@@ -6,8 +6,8 @@ pre-compiled OpenVINO graph instead of PyTorch eager / `torch.compile +
 inductor`, while vLLM keeps owning scheduling, paged attention, batching,
 sampling, etc.
 
-The backend currently runs on CPU; support for GPU and NPU will be added in
-the future (see [Device support](#device-support)).
+The backend runs on the OpenVINO CPU and GPU devices; NPU support will be
+added in the future (see [Device support](#device-support)).
 
 No source patches are required. `vllm-cpu` pins its own PyTorch exactly, so
 the install is one `pip install` plus an OpenVINO wheel.
@@ -17,11 +17,12 @@ the install is one `pip install` plus an OpenVINO wheel.
 | Device | Status |
 |---|---|
 | CPU | Supported: vLLM's CPU model runner (`vllm-cpu`) with the OpenVINO CPU device |
-| GPU | Planned, not available yet |
+| GPU | Supported for attention models: vLLM's CPU model runner drives the OpenVINO GPU device, which owns the KV cache (see [GPU](#gpu)). Hybrid models with Gated DeltaNet / Mamba layers are not supported yet |
 | NPU | Planned, not available yet |
 
 Sections that depend on the device, such as the install steps, the
-`block_size` constraint and Precision, describe the CPU path.
+`block_size` constraint and Precision, describe the CPU path; [GPU](#gpu)
+lists what differs there.
 
 ## Requirements
 
@@ -177,6 +178,41 @@ Without a matching `compilation_config` the plugin's gate
 (`compilation_config.backend == "openvino"`) returns False, and vLLM runs its
 normal CPU path; OV is not engaged.
 
+### GPU
+
+Select the device through `inductor_compile_config`, the only free-form dict
+in `compilation_config` (vLLM forwards it nowhere else, so the plugin reads
+it); everything else stays as above, including `block_size=32`. OpenVINO must
+be built with `-DENABLE_INTEL_GPU=ON`.
+
+```python
+compilation_config={
+    "mode": "STOCK_TORCH_COMPILE",
+    "backend": "openvino",
+    "custom_ops": ["none"],
+    "inductor_compile_config": {"device": "GPU"},
+}
+```
+
+What differs from the CPU path:
+
+- OV owns the KV cache: each layer's key/value cache is a GPU `RemoteTensor`
+  allocated from the compiling Core's context, in the layout and precision the
+  GPU plugin picks (`ConvertPagedAttnInputs`; an i8 cache by default). vLLM
+  keeps managing the blocks, but its own pool is a shape-only placeholder on
+  the meta device. To let the plugin pick, the KV-cache Parameters are
+  compiled dynamic-typed, as GenAI's `SDPAToPagedAttention` makes them.
+- KV size: `kv_cache_memory_bytes` (or `VLLM_CPU_KVCACHE_SPACE`) if set, else
+  the free device memory times `gpu_memory_utilization`, capped at 1 GiB
+  (`_OV_DEFAULT_GPU_KVCACHE_GIB`), since an iGPU's memory is host memory.
+- Blocks: the GPU kernel uses 16-token blocks and vLLM's CPU platform only
+  takes multiples of 32, so each vLLM block maps to several GPU blocks; each
+  sequence gets exactly `ceil(seq_len / 16)` of them, since the kernel derives
+  the next write position from that list.
+- `lm_head` runs on OV GPU (`OV_LM_HEAD=1` by default) and returns f32 logits.
+- After vLLM's warmup, the host pages of the torch weights the GPU model baked
+  in are released (`OV_RELEASE_TORCH_WEIGHTS`, below).
+
 ### NNCF int4 checkpoints
 
 Export: compress the HF model with NNCF, save it, and add a
@@ -287,6 +323,7 @@ about 1.3 GiB on Llama-3.2-1B.
 | `OV_SPILL_DIR` | (unset) | Directory on real storage (not tmpfs). When set, the model's weights are moved after loading into one file-backed `MAP_SHARED` mapping of an unlinked temp file there. Anonymous pages can only go to swap, so the torch weights otherwise stay resident next to OV's repacked copies; file-backed pages are written back and dropped under memory pressure, then re-read on demand. f32 models: OV repacks a copy at compile, so the torch copy goes cold and is reclaimable (TinyLlama-1.1B: peak anonymous memory 10.9 -> 6.7 GiB). Half models on CPUs without AMX: OV reads the weights in place, now from the page cache (TinyLlama-1.1B bf16: 7.0 -> 4.9 GiB). Same outputs and decode speed; loading writes the weights once. Does not cover OV's own copies made inside `compile_model`. |
 | `OV_INT8_EMBEDDING` | `0` on CPU, `1` on GPU | When `1` and the checkpoint stores the input embedding as NNCF per-row int8 (loaded with `load_format="nncf_hooks"`), look it up from that u8 table: gather the u8 rows, scales and zero points, then dequantize just those rows with the loader's arithmetic, so the output is bit-identical to the dense lookup. OV keeps the table as a u8 constant, half the size of the dense f16 one (-0.25 GiB of GPU memory on Llama-3.2-1B). Used only while the table still decompresses to the live weight; after a weight update the dense lookup comes back. Not measured on CPU, hence off there. |
 | `OV_INT4_EMBEDDING` | `1` | When the checkpoint stores an input embedding as NNCF grouped int4 (loaded with `load_format="nncf_hooks"`), keep it packed and look it up from that table instead of loading the dense weight (a quarter of the dense f16 size). A `lm_head` tied to it then always runs on OV, compiled int4, even with `OV_LM_HEAD=0`, and weight updates through `finish_weight_update` are refused, since the dense table never exists. Needs tensor parallel size 1. Set `0` to load the embedding dense. |
+| `OV_RELEASE_TORCH_WEIGHTS` | `1` on GPU (no effect on CPU) | After vLLM's warmup has compiled the serving model on an OV GPU device, return the pages of every torch weight that model baked in to the OS (`madvise(MADV_DONTNEED)`): the OV model holds its own copy in device memory, so the host copy is dead weight (TinyLlama-1.1B bf16: host anonymous memory after warmup 2.74 -> 1.00 GiB). Each tensor keeps its object, shape and address, so dynamo's guards and the structural cache still match; weights torch still reads (`lm_head` with `OV_LM_HEAD=0`) and constants of up to `_KEY_CONTENT_NUMEL` elements are kept. Released weights read as zeros, so a later OV compile that would read them raises instead of serving wrong tokens, and so does `finish_weight_update`; `reload_weights` rewrites them and releases again. Set `0` to keep the torch weights. On CPU the OV model may read their memory in place, so it is never applied there. |
 | `OV_DYNAMO_FULL_GUARDS` | `0` | When `0`, the plugin compiles the model's forward with a dynamo `guard_filter_fn` that drops every guard rooted at `self` (weights, submodules, config attributes) and keeps the guards on the forward's inputs and on globals. The weights are baked into the OV model as constants, so those guards can't change which graph runs, but dynamo re-checks them before every step: dropping them cut dynamo's per-step overhead from 2.0 to 0.4 ms on Gemma-4-E2B (14849 -> 1515 guards) and ~0.25 ms on Llama-3.2-1B (4007 -> 250). A change of input rank or dtype still recompiles. Set `1` to keep the full guard set. |
 | `OV_FAST_INFER` | `1` (set by plugin) | Bypass the `_data_dispatch` dict walk in `req.infer()`; use `set_tensor(port, ...)` directly and cache the `ov.Tensor` wrappers and output views per `id(InferRequest)`. Falls back to the slow path on any error. Set `0` to disable. |
 | `OV_INFERENCE_NUM_THREADS` | (auto) | Thread count for OV inference. Overrides OV's automatic detection. |
@@ -433,8 +470,9 @@ beam search, speculative decoding, prefix caching, custom logits processors).
 
 ## Limitations
 
-- Runs on CPU only for now; support for GPU and NPU will be added in the
-  future (see [Device support](#device-support)).
+- Runs on CPU and GPU; NPU support will be added in the future (see
+  [Device support](#device-support)). On GPU, hybrid Gated DeltaNet / Mamba
+  models are not supported yet.
 - `compilation_config["mode"]` must be `STOCK_TORCH_COMPILE`. `VLLM_COMPILE`
   invokes vLLM's own `torch.compile` wrapper and would double-wrap.
 - f16 models execute with bf16 compute, not f16 (see Precision).

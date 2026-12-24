@@ -119,9 +119,10 @@ def build_ov_lm_head(
         logger.debug("[OV plugin] lm_head dtype %s not handled by OV path", weight.dtype)
         return None
     on_cpu = device.startswith("CPU")
-    # The GPU plugin has no bf16: compute in f16 and move bf16 in and out as
-    # f32, which loses nothing on either side of the conversion.
-    io_et = et if on_cpu or et != ov.Type.bf16 else ov.Type.f32
+    # The GPU plugin has no bf16: compute in f16 and move activations in and logits out as f32, which loses nothing.
+    # The logits stay f32: vLLM's sampler upcasts them anyway, and its triton-cpu kernels compile very slowly and out
+    # of memory for half-precision logits on hosts without AMX.
+    io_et = et if on_cpu else ov.Type.f32
     compute_et = et if on_cpu else ov.Type.f16
 
     if nthreads is None:
@@ -149,7 +150,9 @@ def build_ov_lm_head(
     cfg: dict[str, Any] = {"INFERENCE_PRECISION_HINT": compute_et.get_type_name()}
     if nthreads and on_cpu:
         cfg["INFERENCE_NUM_THREADS"] = nthreads
-    compiled = ov.Core().compile_model(model, device, cfg)
+    from openvino.frontend.pytorch.torchdynamo.compile import get_core
+    # The main graph's Core: on GPU both models then share one plugin context.
+    compiled = get_core().compile_model(model, device, cfg)
 
     req = compiled.create_infer_request()
     iport, oport = compiled.inputs[0], compiled.outputs[0]
@@ -171,7 +174,7 @@ def build_ov_lm_head(
         out = torch.from_numpy(np.asarray(out)).clone()
         if io_et == ov.Type.bf16:
             out = out.view(torch.bfloat16)
-        elif io_et != et:
+        elif io_et != et and on_cpu:
             out = out.to(weight.dtype)
         return out + bias if bias is not None else out
 
