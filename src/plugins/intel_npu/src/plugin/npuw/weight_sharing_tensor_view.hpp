@@ -26,8 +26,6 @@ namespace weights {
 // NPUW binds this view to its sub-requests as it is. They are failsafe requests: they keep the view (get_tensor()
 // returns it) and give their device request the tensor for its device. A device request which got the remote tensor
 // returns it from get_tensor(), and IRemoteTensor::data() throws: never read a weight back from a device request.
-// TODO/REVIEW: strangler-fig towards the remote tensors adoption: the host readers replace data() with copy_to()
-// one by one; once none reads data(), the shared view can be dropped and the remote tensor used alone.
 class WeightSharingTensorView;
 
 // The tensor to give to a request running on `device`: the remote tensor of a WeightSharingTensorView if it was

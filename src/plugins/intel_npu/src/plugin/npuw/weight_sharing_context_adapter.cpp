@@ -499,8 +499,6 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
     // The bank tensors are the uids registered per device: the tensors allocated by the bank (source_id = uid + 1,
     // constant_id = 0) and the views of shared weights (register_external_shared_weight(): the IDs of the shared
     // weight).
-    // TODO/REVIEW: the context may hold more weights than the bank uses (e.g. a context given by the caller or shared
-    // by several banks): only the bank tensors are serialized.
     std::map<std::string, std::set<UID_Type>> uids_per_device;
     for (const auto& [device, transformed_weights] : m_transformed_weights_per_device) {
         for (const auto& [uid, transformed_constant] : transformed_weights) {

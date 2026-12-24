@@ -886,7 +886,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // Afterwards each of them lives as long as its users: the views of the weights banks and host closures own their
     // sources, the Const LazyTensors hold them until detach(). A copy used by nobody (e.g. only through a
     // transformation, or copied into the device memory) is released when its last LazyTensor is detached.
-    // TODO/REVIEW: once a GPU consumer of the shared weights exists, keep the copies until it has imported them.
     ov::intel_npu::transformations::SharedWeightsResult shared_weights;
     if (shared_weights_opt.has_value()) {
         // Mutate the model passed to LLMCompiledModel (a clone owned by the plugin) before any stage clone, so that
