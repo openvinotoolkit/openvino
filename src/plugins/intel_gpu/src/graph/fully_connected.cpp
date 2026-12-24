@@ -1,16 +1,20 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-#include "fully_connected_inst.h"
-#include "primitive_type_base.h"
-#include "json_object.h"
-#include <string>
 #include <algorithm>
-#include "utils.hpp"
-#include "swiglu_inst.h"
+#include <string>
 
-#include "matmul_shape_inference.hpp"
+#include "fully_connected_inst.h"
 #include "glu_shape_inference.hpp"
+#include "json_object.h"
+#include "matmul_shape_inference.hpp"
+#include "primitive_type_base.h"
+#include "registry/registry.hpp"
+#include "swiglu_inst.h"
+#include "utils.hpp"
+#if OV_GPU_WITH_OCL
+#    include "impls/ocl_v2/fully_connected_gemv_woq_opt.hpp"
+#endif
 
 namespace cldnn {
 GPU_DEFINE_PRIMITIVE_TYPE_ID(fully_connected)
@@ -358,6 +362,15 @@ kernel_impl_params fully_connected_inst::get_fake_aligned_params(kernel_impl_par
         if (batch_size == 1 && input_shape.back() >= 1024) {
             return std::move(orig_impl_param);
         }
+#if OV_GPU_WITH_OCL
+        // Keep M == 1 unpadded for compressed FCs when gemm_gemv_woq_opt is active so small-K M=1 shapes aren't padded to M=8.
+        const bool forced_gemv_woq = orig_impl_param.prog != nullptr && orig_impl_param.desc != nullptr &&
+                                     ov::intel_gpu::ocl::FullyConnectedGemvWoqOpt::is_forced_node(orig_impl_param.prog->get_config(), orig_impl_param.desc->id);
+        if (batch_size == 1 && prim != nullptr && prim->compressed_weights && !prim->decompression_zero_point_after_scale &&
+            ov::intel_gpu::ocl::FullyConnectedGemvWoqOpt::is_enabled(orig_impl_param.get_device_info(), forced_gemv_woq)) {
+            return std::move(orig_impl_param);
+        }
+#endif
 
         // A 4-bit FC with 2..4 rows has a 128-register gemm kernel (4 columns); padding the rows to 16 sends it
         // to the 256-register systolic kernel, which runs half the hardware threads per EU. Both are oneDNN

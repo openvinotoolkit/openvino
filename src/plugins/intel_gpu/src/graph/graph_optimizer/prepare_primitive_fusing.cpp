@@ -61,6 +61,9 @@
 #if OV_GPU_WITH_CM
 #include "impls/cm/fully_connected_woq_u2.hpp"
 #endif
+#if OV_GPU_WITH_OCL
+#    include "impls/ocl_v2/fully_connected_gemv_woq_opt.hpp"
+#endif
 
 using namespace cldnn;
 
@@ -744,6 +747,14 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             if (node.get_input_layout(1).data_type == data_types::u2 &&
                 ov::intel_gpu::cm::FullyConnectedWoqU2ImplementationManager::accepts_post_op_fusion(node)) {
                 return !node.bias_term();
+            }
+#endif
+#if OV_GPU_WITH_OCL
+            if (!node.is_valid_output_layout()) {
+                node.get_output_layout(false);
+            }
+            if (ov::intel_gpu::ocl::FullyConnectedGemvWoqOpt::accepts_post_op_fusion(node)) {
+                return true;
             }
 #endif
             if (lo.has_all_enabled_onednn_impls_optimization_attribute() && lo.get_preferred_impl_type(node, format::any /*dummy*/) == impl_types::onednn) {
