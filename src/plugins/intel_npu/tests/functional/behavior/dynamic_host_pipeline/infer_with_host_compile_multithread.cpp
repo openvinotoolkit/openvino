@@ -495,7 +495,7 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_MultiCompiledModelsMultiRequests
     constexpr size_t kThreadCount = 4;
     constexpr size_t kModelCount = 3;
     constexpr size_t kRequestsPerModel = 2;
-    constexpr size_t kInferLoops = 3;
+    constexpr size_t kInferLoops = 5;
     auto referenceModel = createModelByName(selectedModelName);
     const ov::Shape shapeLarge = makeInputShape(referenceModel, 1, true);
     const ov::Shape shapeSmall = makeInputShape(referenceModel, 1, false);
@@ -528,7 +528,7 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_MultiCompiledModelsMultiRequests
         std::vector<std::vector<ov::InferRequest>> referenceRequests(kThreadCount);
         std::vector<std::vector<ov::Tensor>> inputs(kThreadCount);
         for (size_t inferIdx = 0; inferIdx < kInferLoops; ++inferIdx) {
-            const bool useAltShape = (inferIdx % 2U) == 1U;
+            const bool useAltShape = inferIdx == 1 || inferIdx >= 3;
             const auto& shape = useAltShape ? shapeSmall : shapeLarge;
             // Non-const on purpose - see the modelCount comment above.
             size_t requestsPerModel = kRequestsPerModel;
@@ -543,6 +543,10 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_MultiCompiledModelsMultiRequests
                  &shape,
                  inferIdx,
                  requestsPerModel](size_t threadIdx) {
+                    const bool reuseBindings = inferIdx >= 3 && (threadIdx % 2 != inferIdx % 2);
+                    if (reuseBindings) {
+                        return;
+                    }
                     if (requests[threadIdx].empty()) {
                         requests[threadIdx].reserve(compiledModels.size() * requestsPerModel);
                         referenceRequests[threadIdx].reserve(compiledModels.size() * requestsPerModel);
