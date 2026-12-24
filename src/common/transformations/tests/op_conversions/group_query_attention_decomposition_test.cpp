@@ -1031,7 +1031,7 @@ std::shared_ptr<Model> make_qk_output_gqa_model(op::internal::GroupQueryAttentio
 }  // namespace
 
 // qk_output takes the explicit attention chain (one Q*K^T MatMul shared by the attention and the scores output,
-// no SDPA, no KV replication) and exposes the scores sliced to total_sequence_length columns.
+// no SDPA, no KV replication) and exposes the scores padded to absolute key columns.
 TEST(GroupQueryAttentionValues, qk_output_uses_explicit_attention_scores) {
     for (const auto mode : {op::internal::GroupQueryAttentionQKOutput::BEFORE_SOFTMAX,
                             op::internal::GroupQueryAttentionQKOutput::AFTER_SOFTMAX}) {
@@ -1041,7 +1041,7 @@ TEST(GroupQueryAttentionValues, qk_output_uses_explicit_attention_scores) {
         EXPECT_EQ(count_ops_of_type<op::v0::MatMul>(model), 2u);
         ASSERT_EQ(model->get_results().size(), 4u);
         const auto scores = model->get_results()[3]->get_input_node_shared_ptr(0);
-        ASSERT_TRUE(is_type<op::v8::Slice>(scores)) << scores;
+        ASSERT_TRUE(is_type<op::v12::Pad>(scores)) << scores;
         const auto source = scores->get_input_node_shared_ptr(0);
         if (mode == op::internal::GroupQueryAttentionQKOutput::AFTER_SOFTMAX) {
             EXPECT_TRUE(is_type<op::v8::Softmax>(source)) << source;
