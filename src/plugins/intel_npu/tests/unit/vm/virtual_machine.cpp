@@ -391,10 +391,20 @@ TEST_F(VirtualMachineApiTest, CallWithResultsFailsIfBufferResultIsNullAndSizeIsN
               NPU_VM_ERROR_FUNCTION_CALL_FAILED);
 }
 
-TEST_F(VirtualMachineApiTest, InferReturnsInvalidNullPointerForNullEngineOrParams) {
-    EXPECT_EQ(npu_vm_infer2(nullptr, nullptr), NPU_VM_ERROR_INVALID_NULL_POINTER);
-    ASSERT_EQ(npu_vm_new_engine(&engine), NPU_VM_SUCCESS);
-    EXPECT_EQ(npu_vm_infer2(engine, nullptr), NPU_VM_ERROR_INVALID_NULL_POINTER);
+class MemRefApiTest : public VirtualMachineApiTest {
+protected:
+    template <typename Params, typename Operation>
+    void checkRequiredArguments(Operation operation) {
+        Params params{};
+        EXPECT_EQ(operation(nullptr, nullptr), NPU_VM_ERROR_INVALID_NULL_POINTER);
+        EXPECT_EQ(operation(nullptr, &params), NPU_VM_ERROR_INVALID_NULL_POINTER);
+        ASSERT_EQ(npu_vm_new_engine(&engine), NPU_VM_SUCCESS);
+        EXPECT_EQ(operation(engine, nullptr), NPU_VM_ERROR_INVALID_NULL_POINTER);
+    }
+};
+
+TEST_F(MemRefApiTest, InferReturnsInvalidNullPointerForNullEngineOrParams) {
+    checkRequiredArguments<npu_vm_runtime_execute_params2_t>(npu_vm_infer2);
 }
 
 TEST_F(VirtualMachineApiTest, PredictOutputShapeReturnsInvalidNullPointerForNullEngineOrParams) {
