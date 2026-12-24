@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -86,8 +88,8 @@ size_t get_batch_size_in_sequences(const std::vector<layout>& input_layouts) {
     return past_lens_shape[0];
 }
 
-// TODO: change xattn_thresh from scaler to memory... once we remove the converter node
-// between parameter node "xattention_threshold.xxx" and paged_attention node.
+// TODO: pass the xattn_thresh memory to the kernels instead of reading it on the host (it is stored per subsequence in the xattn metadata),
+// once we remove the converter node between parameter node "xattention_threshold.xxx" and paged_attention node.
 // The input holds either one threshold shared by all the subsequences, or one threshold per subsequence. The latter is what
 // the scheduler provides: in a mixed batch the subsequences are not equal (e.g. GenAI gives 0.0 to the decode subsequences
 // and the user's threshold to a prefill chunk), so the threshold of subsequence 0 must never stand for the whole batch.
@@ -128,21 +130,46 @@ std::vector<float> get_xattn_thresholds(const kernel_impl_params& params, const 
     OPENVINO_THROW("Unsupported xattention_threshold data type");
 }
 
-// Bypass xattn stages (dense multi-token attention instead) in the following conditions -
-// no subsequence needs a block mask: a subsequence needs one only if it is long enough to compute xattn block_mask
-// (q_len >= STRIDE, shorter tails are silently dropped by the estimation, so their mask is dense anyway) and its own
-// threshold is below 1.0 (a threshold >= 1.0 is dense attention, if bypass is allowed).
+MixedRouteMode get_mixed_route_mode_from_config(const kernel_impl_params& params) {
+    std::string mode = params.get_program().get_config().get_pa_mixed_route_mode();
+    std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (mode == "split") {
+        return MixedRouteMode::SPLIT;
+    }
+
+    return MixedRouteMode::MULTI;
+}
+
+// Bypass xattn stages (dense multi-token attention instead) when no subsequence needs a block mask. A subsequence needs one when
+// - the multi-token kernel processes it (in the split-mixed mode a small-q subsequence goes to pa_small_q, which does not read the mask; a decode
+//   subsequence goes to pa_single_token, and is shorter than STRIDE anyway),
+// - it is long enough to compute xattn block_mask (q_len >= STRIDE, shorter tails are silently dropped by the estimation, so their mask is
+//   dense anyway), and
+// - its own threshold is below 1.0, or the bypass is not allowed.
+// A threshold >= 1.0 is dense attention only when the whole batch is bypassed: otherwise the estimation runs with the stored value
+// (find_block keeps blocks until their cumulative score reaches threshold * total score, accumulated in float).
 bool bypass_xattn(const kernel_impl_params& params) {
     const bool allow_bypass = params.get_program().get_config().get_allow_bypass_xattn();
+    const bool split_mixed =
+        get_paged_attention_stage(params) == PagedAttentionStage::MIXED && get_mixed_route_mode_from_config(params) == MixedRouteMode::SPLIT;
 
     const auto subsequence_begins_mem = params.memory_deps.at(PagedAttentionInputIdx::SUBSEQUENCE_BEGINS);
     mem_lock<int32_t, mem_lock_type::read> subsequence_begins(subsequence_begins_mem, *params.strm);
+    const auto past_lens_mem = params.memory_deps.at(PagedAttentionInputIdx::PAST_LENS);
+    mem_lock<int32_t, mem_lock_type::read> past_lens(past_lens_mem, *params.strm);
     const size_t num_seqs = get_batch_size_in_sequences(params.input_layouts);
     OPENVINO_ASSERT(subsequence_begins.size() > num_seqs, "SUBSEQUENCE_BEGINS must have at least batch_size_in_sequences + 1 values");
+    OPENVINO_ASSERT(past_lens.size() >= num_seqs, "PAST_LENS must have at least batch_size_in_sequences values");
 
     const auto thresholds = get_xattn_thresholds(params, num_seqs);
     for (size_t seq_idx = 0; seq_idx < num_seqs; ++seq_idx) {
         const auto q_len = static_cast<size_t>(std::max<int32_t>(subsequence_begins[seq_idx + 1] - subsequence_begins[seq_idx], 0));
+        const auto past_len = static_cast<size_t>(std::max<int32_t>(past_lens[seq_idx], 0));
+        if (split_mixed && is_small_q_subsequence(q_len, past_len)) {
+            continue;
+        }
         if (q_len < static_cast<size_t>(STRIDE)) {
             continue;
         }

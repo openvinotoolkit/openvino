@@ -1861,6 +1861,134 @@ INSTANTIATE_TEST_SUITE_P(smoke_cm_xattention_per_subsequence_threshold, xattenti
     paged_attention_test_params{ {{512, 0}, {512, 0}}, 4, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{0.2f, 0.9f}, std::vector<int>{128, 128} },
 }));
 
+namespace {
+// A batch of XAttention cases (head 64, 4 q heads / 2 kv heads, f16 cache, block size 128) with one threshold per subsequence.
+paged_attention_test_params xattention_case(std::vector<SubsequenceDescriptor> subsequences, std::vector<float> thresholds) {
+    const auto block_sizes = std::vector<int>(subsequences.size(), 128);
+    return paged_attention_test_params{subsequences,
+                                       4,
+                                       2,
+                                       64,
+                                       64,
+                                       256,
+                                       0,
+                                       DISABLE_CACHE_COMPRESSION,
+                                       ov::internal::CacheQuantMode::BY_TOKEN,
+                                       STATIC_INPUT_PAD,
+                                       DISABLE_SCORES,
+                                       DISABLE_ROTATION,
+                                       DISABLE_FA_V2,
+                                       false,
+                                       0,
+                                       {},
+                                       true,
+                                       std::move(thresholds),
+                                       block_sizes};
+}
+
+paged_attention_test_params expect_bypass(paged_attention_test_params p, bool bypass) {
+    p.expect_xattn_bypass = bypass;
+    return p;
+}
+
+paged_attention_test_params without_bypass(paged_attention_test_params p) {
+    p.allow_bypass_xattn = false;
+    return p;
+}
+
+paged_attention_test_params with_rerun(paged_attention_test_params p, std::vector<float> thresholds) {
+    p.xattention_threshold_rerun = std::move(thresholds);
+    return p;
+}
+
+// The outputs are not compared: only the decision of the case is (the dense reference does not model a block mask on a short chunk).
+paged_attention_test_params multi_route_without_reference(paged_attention_test_params p) {
+    p.mixed_route_mode = "multi";
+    p.run_reference = false;
+    return p;
+}
+
+// The program goes through save / load before it runs, as with a model cache.
+paged_attention_test_params imported_from_cache(paged_attention_test_params p) {
+    p.import_from_cache = true;
+    return p;
+}
+
+// Whether pa_small_q ran, i.e. the route that was taken (the bypass decision above must be made for the same route).
+paged_attention_test_params expect_small_q(paged_attention_test_params p, bool small_q) {
+    p.expect_small_q_kernel = small_q;
+    return p;
+}
+
+// A case that checks the decision and the route together: whether the estimation is bypassed, whether pa_small_q ran.
+paged_attention_test_params route_case(paged_attention_test_params p, bool bypass, bool small_q) {
+    return expect_small_q(expect_bypass(std::move(p), bypass), small_q);
+}
+}  // namespace
+
+// Which batches bypass the estimation stages: only those where no subsequence reads a block mask with a threshold < 1.0. A subsequence
+// reads one only if it goes through the multi-token kernel and has at least STRIDE (16) new tokens; in the split-mixed mode (default)
+// a chunk of up to 16 tokens on top of a past is handled by pa_small_q, which does not read it.
+INSTANTIATE_TEST_SUITE_P(
+    smoke_cm_xattention_threshold_bypass,
+    xattention_test,
+    ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+        // two long prefill chunks, one of them needs the estimation: the batch is not bypassed
+        // and the chunk that asks for dense attention is estimated with 100
+        expect_bypass(xattention_case({{512, 0}, {512, 0}}, {0.5f, 100.f}), false),
+        expect_bypass(xattention_case({{512, 0}, {512, 0}}, {100.f, 0.5f}), false),
+        // both ask for dense attention: bypassed, unless the bypass is not allowed (then the estimation runs with the thresholds >= 1.0)
+        expect_bypass(xattention_case({{512, 0}, {512, 0}}, {100.f, 100.f}), true),
+        expect_bypass(without_bypass(xattention_case({{512, 0}, {512, 0}}, {100.f, 100.f})), false),
+        expect_bypass(without_bypass(xattention_case({{512, 0}}, {100.f})), false),
+        expect_bypass(without_bypass(xattention_case({{512, 0}, {512, 0}}, {0.9f, 0.2f})), false),
+        // 16 new tokens on top of a past (STRIDE == SMALL_Q_THRESHOLD) are not estimated in the split-mixed mode, whatever their threshold is
+        expect_bypass(xattention_case({{512, 0}, {16, 1024 + 34}}, {100.f, 0.0f}), true),
+        expect_bypass(xattention_case({{16, 1024 + 34}, {512, 0}}, {0.0f, 100.f}), true),
+        expect_bypass(xattention_case({{512, 0}, {1, 1024 + 34}, {16, 1024 + 34}}, {100.f, 0.0f, 0.0f}), true),
+        // ... but 16 new tokens without a past are a prefill chunk of the multi-token kernel (the batch is not mixed): estimated
+        expect_bypass(xattention_case({{512, 0}, {16, 0}}, {100.f, 0.0f}), false),
+        // a long prefill chunk that is not dense keeps the batch estimated next to small-q and decode subsequences
+        expect_bypass(xattention_case({{512, 0}, {16, 1024 + 34}, {1, 1024 + 34}}, {0.9f, 0.0f, 0.0f}), false),
+        // in the multi route mode the multi-token kernel processes every subsequence: 16 new tokens on top of a past need the block mask too
+        expect_bypass(multi_route_without_reference(xattention_case({{512, 0}, {16, 1024 + 34}}, {100.f, 0.0f})), false),
+        expect_bypass(multi_route_without_reference(xattention_case({{512, 0}, {16, 1024 + 34}}, {100.f, 100.f})), true),
+    }));
+
+// The thresholds are an input: they can change between two executions of the same network with the same shapes, and the next
+// execution must use the new ones, also for a single-sequence prefill where nothing but the input values changes. The stages
+// that ran are checked for the last execution only, which therefore must not carry those of the first one.
+INSTANTIATE_TEST_SUITE_P(smoke_cm_xattention_threshold_update,
+                         xattention_test,
+                         ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+                             // dense (bypassed) first, then sparse
+                             expect_bypass(with_rerun(xattention_case({{512, 0}}, {100.f}), {0.5f}), false),
+                             // sparse first, then dense (bypassed)
+                             expect_bypass(with_rerun(xattention_case({{512, 0}}, {0.5f}), {100.f}), true),
+                             // sparse with another threshold
+                             expect_bypass(with_rerun(xattention_case({{512, 0}}, {0.9f}), {0.2f}), false),
+                             expect_bypass(with_rerun(xattention_case({{512, 0}}, {0.2f}), {0.9f}), false),
+                             // two prefill chunks
+                             expect_bypass(with_rerun(xattention_case({{512, 0}, {512, 0}}, {100.f, 100.f}), {0.5f, 0.2f}), false),
+                             // a mixed batch: the threshold of the prefill chunk changes
+                             expect_bypass(with_rerun(xattention_case({{1, 1024 + 34}, {512, 0}}, {0.0f, 100.f}), {0.0f, 0.5f}), false),
+                         }));
+
+// The route mode is not serialized, a program loaded from the cache has to route a batch (pa_small_q or the multi-token kernel) and
+// decide its bypass for the same mode as the program it was saved from. The cases without the round trip are the controls.
+INSTANTIATE_TEST_SUITE_P(
+    smoke_cm_xattention_cache_import,
+    xattention_test,
+    ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+        // multi route mode: the 16 new tokens on top of a past go to the multi-token kernel, which reads their block mask (threshold 0.0)
+        route_case(imported_from_cache(multi_route_without_reference(xattention_case({{512, 0}, {16, 1024 + 34}}, {100.f, 0.0f}))), false, false),
+        route_case(multi_route_without_reference(xattention_case({{512, 0}, {16, 1024 + 34}}, {100.f, 0.0f})), false, false),
+        route_case(imported_from_cache(multi_route_without_reference(xattention_case({{512, 0}, {16, 1024 + 34}}, {100.f, 100.f}))), true, false),
+        // split route mode (the default): pa_small_q takes the 16 tokens, and nothing reads a block mask
+        route_case(imported_from_cache(xattention_case({{512, 0}, {16, 1024 + 34}}, {100.f, 0.0f})), true, true),
+        route_case(xattention_case({{512, 0}, {16, 1024 + 34}}, {100.f, 0.0f}), true, true),
+    }));
+
 INSTANTIATE_TEST_SUITE_P(smoke_cm_xattention_block_size_invalid, xattention_invalid_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
     // Abnormal: user does not provide xattention_block_size values
     paged_attention_test_params{ {{1024, 0}}, 2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, true, std::vector<float>{0.9f}, std::nullopt },

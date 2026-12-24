@@ -130,6 +130,17 @@ enum class MixedRouteMode : uint8_t { MULTI = 0, SPLIT = 1 };
 // spec_num = 16 and the Q_head_chunk_size × KV_PARTITION_STEP_NUM register
 // budget that fits the rS tile under -Qxcm_register_file_size.
 constexpr size_t SMALL_Q_THRESHOLD = 16;
+
+// Routing of a subsequence in split-mixed mode: a single new token on top of a past is decoded by pa_single_token, a short chunk on top of a
+// past by pa_small_q, anything else by the multi-token kernel (the only reader of the XAttention block mask).
+constexpr bool is_decode_subsequence(size_t q_len, size_t past_len) {
+    return q_len == 1 && past_len > 0;
+}
+
+constexpr bool is_small_q_subsequence(size_t q_len, size_t past_len) {
+    return q_len > 1 && q_len <= SMALL_Q_THRESHOLD && past_len > 0;
+}
+
 struct PagedAttentionRuntimeParams : public ImplRuntimeParams {
     // common runtime state
     PagedAttentionStage stage;       // Current PA execution stage
@@ -182,7 +193,7 @@ enum PagedAttentionInternBuffIdx {
     XATTN_GEMMQK_EXPSUMS = 5,    // 5: f32 partial exp-sums produced by GEMM-QK stage
     XATTN_BLOCKMASK = 6,         // 6: boolean sparse block mask per q-block / k-block pair
     XATTN_BLOCKMASK_MERGED = 7,  // 7: boolean sparse block mask after q-block merge in post-proc
-    XATTN_SUBSEQ_META = 8,       // 8: i32 per-subsequence metadata table (16 entries per subsequence)
+    XATTN_SUBSEQ_META = 8,       // 8: i32 per-subsequence metadata table (XATTN_META_STRIDE entries per subsequence, see xattn_subseq_meta.hpp)
     XATTN_FIND_WG_MAP = 9,       // 9: i32 pairs [subseq_id, q_block_idx] for find-block dispatch
     XATTN_POST_WG_MAP = 10,      // 10: i32 pairs [subseq_id, merged_q_block_idx] for post-proc dispatch
 #if FIND_DEBUG_ACC
@@ -208,7 +219,10 @@ size_t get_batch_size_in_sequences(const std::vector<layout>& input_layouts);
 
 // XAttention policy helpers.
 std::vector<float> get_xattn_thresholds(const kernel_impl_params& params, size_t num_seqs);
+// Whether the xattn estimation stages are skipped for the inputs of this execution (the multi-token kernel then runs without a block mask).
 bool bypass_xattn(const kernel_impl_params& params);
+// Route mode of the mixed stage (GPU_PA_MIXED_ROUTE_MODE).
+MixedRouteMode get_mixed_route_mode_from_config(const kernel_impl_params& params);
 
 class PagedAttentionGeneratorBase : public KernelGenerator {
 public:
