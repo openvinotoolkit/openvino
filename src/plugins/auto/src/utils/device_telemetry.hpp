@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,12 +28,31 @@ namespace device_monitor {
 
 #ifdef OV_AUTO_ENABLE_IPF
 void gear_changed_callback(const char* path, const char* event, void* context);
+
+// Unit-test seam for the vendored IPF C entry points; a null callback keeps the real client
+// API. The create config argument selects the hosting mode: null = isolated, non-null = the
+// in-process provider_config JSON.
+struct IpfApiOverrides {
+    using CreateFn = int32_t (*)(const char* config, void** handle);
+    using DestroyFn = void (*)(void* handle);
+    using QueryFn = int32_t (*)(void* handle, const char* path, char* buffer, size_t* len);
+    CreateFn create = nullptr;
+    DestroyFn destroy = nullptr;
+    QueryFn query_node = nullptr;
+    QueryFn query_value = nullptr;
+    // Background sampler interval override; 0 keeps the default.
+    uint64_t sampling_interval_ms = 0;
+};
 #endif
 
 class TelemetryClient {
 public:
     TelemetryClient();
     ~TelemetryClient();
+#if defined(MULTIUNITTEST) && defined(OV_AUTO_ENABLE_IPF)
+    // Test-only constructor; see IpfApiOverrides.
+    explicit TelemetryClient(const IpfApiOverrides& overrides);
+#endif
 
     // Whether the telemetry backend (IPF) was initialized, i.e. utilization and low power mode can be queried.
     bool is_available() const;
