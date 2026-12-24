@@ -16,6 +16,7 @@
 #include "common_test_utils/common_utils.hpp"
 #include "graph/impls/ocl_v2/gguf/fc_gguf_opt.hpp"
 #include "graph/impls/ocl_v2/gguf/gguf_weight_shuffle.hpp"
+#include "graph/impls/ocl_v2/gguf/gguf_weight_transcode.hpp"
 #include "graph/include/primitive_inst.h"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
@@ -811,6 +812,42 @@ KQuantWeights make_k_quant_weights(element::Type weight_type,
     const auto packed = std::make_shared<Constant>(weight_type, weight_shape, bytes.data());
     return {std::make_shared<GGUFFileWeight>(packed, weight_shape, gguf_type, "k_quant.weight"),
             std::move(dense_weights)};
+}
+
+void check_raw_transcode(element::Type type, gguf::GgufTensorType gguf_type, size_t block_bytes, const Shape& shape) {
+    auto& engine = ::tests::get_test_engine();
+    if (engine.runtime_type() != cldnn::runtime_types::ocl || !engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "Requires an FP16 OpenCL device";
+    }
+    const auto weights = make_k_quant_weights(type, gguf_type, block_bytes, shape);
+    const auto packed = as_type_ptr<Constant>(weights.packed->get_input_node_shared_ptr(0));
+    ASSERT_TRUE(packed);
+    const auto raw = engine.allocate_memory({PartialShape(shape), type, cldnn::format::bfyx}, false);
+    auto& stream = engine.get_service_stream();
+    const auto copied = raw->copy_from(stream, packed->get_data_ptr(), 0, 0, packed->get_byte_size(), false);
+    const auto transcoded = engine.allocate_memory({PartialShape(shape), element::f16, cldnn::format::bfyx}, false);
+    ocl::GgufFp16TranscodeKernel kernel(engine, type);
+    kernel.enqueue_raw(stream, raw, transcoded, {copied})->wait();
+    const cldnn::mem_lock<ov::float16> values(transcoded, stream);
+    for (size_t index = 0; index < weights.dense.size(); ++index) {
+        ASSERT_EQ(values.data()[index], ov::float16(weights.dense[index])) << index;
+    }
+}
+
+TEST(PrepareGGUFWeights, RawQ4KTranscodeProducesContiguousFp16Weights) {
+    check_raw_transcode(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, {3, 768});
+}
+
+TEST(PrepareGGUFWeights, RawQ5KTranscodeProducesContiguousFp16Weights) {
+    check_raw_transcode(element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, {3, 768});
+}
+
+TEST(PrepareGGUFWeights, RawQ6KTranscodeProducesContiguousFp16Weights) {
+    check_raw_transcode(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, {3, 768});
+}
+
+TEST(PrepareGGUFWeights, RawQ80TranscodeProducesContiguousFp16Weights) {
+    check_raw_transcode(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, {3, 96});
 }
 
 void check_native_k_quant_fc(element::Type weight_type,
