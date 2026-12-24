@@ -118,16 +118,7 @@ size_t get_pa_sg_number_scale_factor(const device_info& info, size_t head_size, 
 }
 
 size_t get_heads_per_wi(const size_t kv_group_size) {
-    if (kv_group_size > 1) {
-        std::vector<size_t> preferable_head_nums = {4, 3, 2};
-        for (const auto& heads_num : preferable_head_nums) {
-            const auto leftovers = kv_group_size % heads_num;
-            if (leftovers == 0 || heads_num - leftovers <= 1) {
-                return heads_num;
-            }
-        }
-    }
-    return 1;
+    return get_pa_heads_per_wi(kv_group_size);
 }
 
 size_t get_num_k_head_size_partitions(bool is_key_by_channel, int64_t k_head_size) {
@@ -139,6 +130,11 @@ size_t get_num_k_head_size_partitions(bool is_key_by_channel, int64_t k_head_siz
         }
     }
     return head_size_partition;
+}
+
+inline std::array<uint32_t, 2> get_q_in_meta(const RuntimeParams& params) {
+    const auto desc = params.typed_desc<paged_attention>();
+    return get_pa_query_input_meta(params.input_layouts[PagedAttentionInputIdx::QUERY], desc->heads_num, desc->k_head_size);
 }
 
 inline size_t get_generate_stage_block_size(size_t head_size) {
@@ -738,6 +734,9 @@ public:
 
         args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});
         add_intermediate_inputs(args, has_scores_output, false, desc->has_score_aggregation);
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 0});
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 1});
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 2});
 
         return args;
     }
@@ -746,6 +745,8 @@ public:
         return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
             assert(!params.is_dynamic());
             auto& wgs = kd.params.workGroups;
+            auto& scalars = kd.params.scalars;
+            scalars.resize(3);
             const auto desc = params.typed_desc<paged_attention>();
             auto* rtp = static_cast<PagedAttentionRuntimeParams*>(rt_params);
 
@@ -759,6 +760,14 @@ public:
             auto sg_scale = get_pa_sg_number_scale_factor(params.get_device_info(), head_size, SDPAStage::SINGLE_TOKEN, get_kv_compressed(params));
             wgs.global = {total_tokens, heads_num, head_size * rtp->num_of_partitions * sg_scale};
             wgs.local = {1, 1, head_size * sg_scale};
+
+            const auto query_meta = get_q_in_meta(params);
+            scalars[0].t = ScalarDescriptor::Types::INT32;
+            scalars[0].v.s32 = rtp->single_seq_past_len;
+            scalars[1].t = ScalarDescriptor::Types::UINT32;
+            scalars[1].v.u32 = query_meta[0];
+            scalars[2].t = ScalarDescriptor::Types::UINT32;
+            scalars[2].v.u32 = query_meta[1];
         }};
     }
 };
@@ -780,6 +789,8 @@ public:
         return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
             assert(!params.is_dynamic());
             auto& wgs = kd.params.workGroups;
+            auto& scalars = kd.params.scalars;
+            scalars.resize(3);
             const auto desc = params.typed_desc<paged_attention>();
             auto* rtp = static_cast<PagedAttentionRuntimeParams*>(rt_params);
 
@@ -793,6 +804,14 @@ public:
             const auto gqa_heads_num = get_gqa_heads_num(heads_num, desc->kv_heads_num);
             wgs.global = {total_tokens, gqa_heads_num, head_size * rtp->num_of_partitions * sg_scale};
             wgs.local = {1, 1, head_size * sg_scale};
+
+            const auto query_meta = get_q_in_meta(params);
+            scalars[0].t = ScalarDescriptor::Types::INT32;
+            scalars[0].v.s32 = rtp->single_seq_past_len;
+            scalars[1].t = ScalarDescriptor::Types::UINT32;
+            scalars[1].v.u32 = query_meta[0];
+            scalars[2].t = ScalarDescriptor::Types::UINT32;
+            scalars[2].v.u32 = query_meta[1];
         }};
     }
 };
@@ -825,6 +844,7 @@ public:
         add_intermediate_inputs(args, has_scores_output, false, desc->has_score_aggregation);
 
         args.push_back({ArgumentDescriptor::Types::SCALAR, 0});  // total_partitions_num
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 1});  // scalar_past_len
 
         return args;
     }
@@ -834,7 +854,7 @@ public:
             assert(!params.is_dynamic());
             auto& wgs = kd.params.workGroups;
             auto& scalars = kd.params.scalars;
-            scalars.resize(1);
+            scalars.resize(2);
 
             const auto desc = params.typed_desc<paged_attention>();
             auto* rtp = static_cast<PagedAttentionRuntimeParams*>(rt_params);
@@ -843,11 +863,15 @@ public:
             const size_t heads_num = desc->heads_num;
             const size_t head_size = desc->v_head_size;
 
+            const size_t local_z = get_pa_finalization_lws(head_size, static_cast<size_t>(params.get_device_info().max_work_group_size));
+
             wgs.global = {total_tokens, heads_num, head_size};
-            wgs.local = {1, 1, subgroup_size};
+            wgs.local = {1, 1, local_z};
 
             scalars[0].t = ScalarDescriptor::Types::UINT32;
             scalars[0].v.u32 = static_cast<uint32_t>(rtp->num_of_partitions);
+            scalars[1].t = ScalarDescriptor::Types::INT32;
+            scalars[1].v.s32 = rtp->single_seq_past_len;
         }};
     }
 };
@@ -1999,7 +2023,19 @@ public:
         kernel_dump_info.clear_entries();
         auto* rt_params = static_cast<PagedAttentionRuntimeParams*>(m_rt_params.get());
         assert(rt_params != nullptr);
-        prepare_internal_buffers(static_cast<paged_attention_inst&>(instance), rt_params->stage, rt_params->use_sdpa_ocl, rt_params->query_block_size);
+        auto& pa_inst = static_cast<paged_attention_inst&>(instance);
+        const int32_t single_seq_past_len =
+            get_single_sequence_past_len(pa_inst.past_lens_memory_ptr(), pa_inst.subsequence_begins_memory_ptr(), rt_params->stage);
+        if (single_seq_past_len != rt_params->single_seq_past_len) {
+            rt_params->single_seq_past_len = single_seq_past_len;
+            for (auto* stage : {&kv_cache_update, &pa_single_token, &pa_gqa_single_token, &pa_single_token_finalization, &pa_sdpa_ocl_decode}) {
+                if (*stage) {
+                    (*stage)->kd.need_dispatch_data_update = true;
+                    (*stage)->kd.need_args_update = true;
+                }
+            }
+        }
+        prepare_internal_buffers(pa_inst, rt_params->stage, rt_params->use_sdpa_ocl, rt_params->query_block_size);
         std::vector<event::ptr> res_event = events;
         if (desc->write_kv_cache) {
             if (has_rotated_blocks) {
