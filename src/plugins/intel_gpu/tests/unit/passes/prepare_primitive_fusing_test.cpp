@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <functional>
 #include <memory>
 
 #include "convolution_inst.h"
@@ -17,12 +18,13 @@
 #include "intel_gpu/primitives/gather_matmul.hpp"
 #include "intel_gpu/primitives/permute.hpp"
 #include "intel_gpu/primitives/pooling.hpp"
+#include "intel_gpu/primitives/rms.hpp"
 #include "intel_gpu/primitives/scatter_update.hpp"
 #include "intel_gpu/runtime/engine.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/matmul.hpp"
-#include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/fake_quantize.hpp"
+#include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
@@ -1628,6 +1630,295 @@ TEST(prepare_primitive_fusing, dont_combine_biases_shared_with_other_users) {
     check_bias1_kept(true);
 }
 
+namespace {
+memory::ptr make_f16_data(const ov::PartialShape& shape, const std::vector<ov::float16>& values) {
+    auto mem = get_test_engine().allocate_memory({shape, data_types::f16, format::bfyx});
+    set_values(mem, values);
+    return mem;
+}
+
+std::vector<ov::float16> read_f16_data(program& prog, const primitive_id& id) {
+    mem_lock<ov::float16, mem_lock_type::read> values(prog.get_node(id).as<data>().get_attached_memory_ptr(), get_test_stream());
+    return {values.begin(), values.end()};
+}
+
+std::vector<ov::float16> scaled(std::vector<ov::float16> values, float factor) {
+    for (auto& value : values) {
+        value = ov::float16(static_cast<float>(value) * factor);
+    }
+    return values;
+}
+
+// The scalar multiplies that ActivationsScaling leaves around an FC of an f16 model:
+// input -> [RMS(gamma) ->] * scale_down [-> Reshape] -> FC(weights [, bias]) [-> * scale_up] -> reorder "out"
+struct scaled_fc_graph {
+    static constexpr int64_t k = 32;
+    static constexpr int64_t n = 16;
+
+    ov::PartialShape input_shape{-1, -1, k};
+    bool with_rms = false;
+    bool with_reshape = false;
+    bool with_bias = false;
+    bool compressed_weights = false;
+    // gamma and weights imported from a weight sharing context
+    bool shared_constants = false;
+    float scale_down = 0.25f;
+    std::optional<float> scale_up;
+    std::vector<ov::float16> gamma;
+    std::vector<ov::float16> weights;
+
+    scaled_fc_graph() {
+        tests::random_generator rg(GET_SUITE_NAME);
+        gamma = rg.generate_random_1d<ov::float16>(k, 0.5, 2);
+        weights = rg.generate_random_1d<ov::float16>(n * k, -1, 1);
+    }
+
+    data constant(const primitive_id& id, const ov::PartialShape& shape, const std::vector<ov::float16>& values) const {
+        data prim(id, make_f16_data(shape, values));
+        prim.shared_weights = shared_constants;
+        return prim;
+    }
+
+    topology build() const {
+        topology topology(input_layout("input", layout{input_shape, data_types::f16, format::bfyx}));
+        input_info x("input");
+        if (with_rms) {
+            topology.add(constant("gamma", ov::PartialShape{k}, gamma), rms("rms", x, input_info("gamma"), 1e-6f));
+            x = input_info("rms");
+        }
+        topology.add(data("scale_down", make_f16_data(ov::PartialShape{1}, {ov::float16(scale_down)})),
+                     eltwise("mul_down", {x, input_info("scale_down")}, eltwise_mode::prod));
+        x = input_info("mul_down");
+        size_t input_rank = input_shape.size();
+        if (with_reshape) {
+            topology.add(reshape("reshape", x, false, {-1, k}, ov::PartialShape{-1, k}));
+            x = input_info("reshape");
+            input_rank = 2;
+        }
+        const primitive_id bias_id = with_bias ? "bias" : "";
+        if (with_bias) {
+            const auto bias_shape = input_rank == 3 ? ov::PartialShape{1, 1, n} : ov::PartialShape{1, n};
+            topology.add(data(bias_id, make_f16_data(bias_shape, std::vector<ov::float16>(n, ov::float16(0.5f)))));
+        }
+        if (compressed_weights) {
+            topology.add(data("weights", get_test_engine().allocate_memory({ov::PartialShape{n, k}, data_types::u8, format::bfyx})),
+                         data("decompression_scale", make_f16_data(ov::PartialShape{n, 1}, std::vector<ov::float16>(n, ov::float16(0.01f)))),
+                         fully_connected("fc", x, "weights", bias_id, "decompression_scale", "", data_types::f16, input_rank, 2));
+        } else {
+            topology.add(constant("weights", ov::PartialShape{n, k}, weights), fully_connected("fc", x, "weights", bias_id, data_types::f16, input_rank, 2));
+        }
+        x = input_info("fc");
+        if (scale_up) {
+            topology.add(data("scale_up", make_f16_data(ov::PartialShape{1}, {ov::float16(*scale_up)})),
+                         eltwise("mul_up", {x, input_info("scale_up")}, eltwise_mode::prod));
+            x = input_info("mul_up");
+        }
+        topology.add(reorder("out", x, format::bfyx, data_types::f32));
+        return topology;
+    }
+};
+
+// The config of an f16 model with ACTIVATIONS_SCALE_FACTOR (left unset if not positive) and the FCs forced to fc_impl
+ExecutionConfig get_activations_scaling_config(float scale_factor, impl_types fc_impl, const std::vector<primitive_id>& fcs = {"fc"}) {
+    ExecutionConfig config = get_test_default_config(get_test_engine());
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    if (scale_factor > 0.f) {
+        config.set_property(ov::hint::activations_scale_factor(scale_factor));
+    }
+    if (fc_impl != impl_types::any) {
+        ov::intel_gpu::ImplForcingMap forcing;
+        for (const auto& fc : fcs) {
+            forcing[fc] = {format::bfyx, "", fc_impl};
+        }
+        config.set_property(ov::intel_gpu::force_implementations(forcing));
+    }
+    return config;
+}
+
+program::ptr run_prepare_primitive_fusing(const topology& topology, const ExecutionConfig& config) {
+    auto prog = program::build_program(get_test_engine(), topology, config, false, true);
+    prog->get_layout_optimizer().set_implementation_forcing(config.get_force_implementations());
+    program_wrapper::apply_opt_pass<prepare_primitive_fusing>(*prog);
+    return prog;
+}
+
+// Runs the topology with ACTIVATIONS_SCALE_FACTOR, which folds the scales folded_ids, and without it, which keeps them all. The FCs
+// fcs are forced to fc_impl; unforced FCs on XMX must run on oneDNN at every shape, as the folds expect.
+void compare_with_unfolded_scales(const std::function<topology()>& build,
+                                  impl_types fc_impl,
+                                  const std::vector<primitive_id>& fcs,
+                                  const std::vector<ov::Shape>& input_shapes,
+                                  const std::vector<primitive_id>& folded_ids) {
+    auto& engine = get_test_engine();
+    // A topology per network: building a program renames the primitives of the output nodes that it removes
+    cldnn::network folded(engine, build(), get_activations_scaling_config(4.f, fc_impl, fcs));
+    cldnn::network unfolded(engine, build(), get_activations_scaling_config(-1.f, fc_impl, fcs));
+    for (const auto& id : folded_ids) {
+        EXPECT_FALSE(has_node(*folded.get_program(), id)) << id;
+    }
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    for (const auto& shape : input_shapes) {
+        SCOPED_TRACE(shape.to_string());
+        auto input = engine.allocate_memory({shape, data_types::f16, format::bfyx});
+        set_values(input, rg.generate_random_1d<ov::float16>(ov::shape_size(shape), -2, 2));
+        folded.set_input_data("input", input);
+        unfolded.set_input_data("input", input);
+        auto outputs = folded.execute();
+        auto outputs_ref = unfolded.execute();
+        if (fc_impl == impl_types::any && engine.get_device_info().supports_immad) {
+            for (auto* node : folded.get_program()->get_processing_order()) {
+                if (node->is_type<fully_connected>()) {
+                    ASSERT_TRUE(folded.get_primitive(node->id())->get_impl()->is_onednn()) << node->id();
+                }
+            }
+        }
+        ASSERT_EQ(outputs.size(), outputs_ref.size());
+        for (const auto& [id, output_ref] : outputs_ref) {
+            mem_lock<float, mem_lock_type::read> output_ptr(outputs.at(id).get_memory(), get_test_stream());
+            mem_lock<float, mem_lock_type::read> output_ref_ptr(output_ref.get_memory(), get_test_stream());
+            ASSERT_EQ(output_ptr.size(), output_ref_ptr.size()) << id;
+            for (size_t i = 0; i < output_ref_ptr.size(); ++i) {
+                ASSERT_NEAR(output_ptr[i], output_ref_ptr[i], 1e-2f * std::max(1.f, std::abs(output_ref_ptr[i]))) << id << ", i = " << i;
+            }
+        }
+    }
+}
+
+void compare_with_unfolded_scales(const scaled_fc_graph& graph,
+                                  impl_types fc_impl,
+                                  const std::vector<ov::Shape>& input_shapes,
+                                  const std::vector<primitive_id>& folded_ids) {
+    const std::function<topology()> build = [&graph] {
+        return graph.build();
+    };
+    compare_with_unfolded_scales(build, fc_impl, {"fc"}, input_shapes, folded_ids);
+}
+}  // namespace
+
+// RMS(x, gamma) * (1 / 4) -> RMS(x, gamma / 4) when every element of gamma / 4 is exact, whatever FC follows
+TEST(prepare_primitive_fusing, fold_activations_scale_into_rms_gamma) {
+    auto& engine = get_test_engine();
+    // A oneDNN FC with a bias keeps the scales around it
+    const auto fc_impl = engine.get_device_info().supports_immad ? impl_types::onednn : impl_types::any;
+    scaled_fc_graph graph;
+    graph.input_shape = ov::PartialShape{1, 7, scaled_fc_graph::k};
+    graph.with_rms = true;
+    graph.with_bias = true;
+    graph.scale_up = 4.f;
+
+    auto prog = run_prepare_primitive_fusing(graph.build(), get_activations_scaling_config(4.f, fc_impl));
+    ASSERT_FALSE(has_node(*prog, "scale_down"));
+    ASSERT_FALSE(prog->get_node("rms").has_fused_primitives());
+    ASSERT_EQ(read_f16_data(*prog, "gamma"), scaled(graph.gamma, 0.25f));
+    ASSERT_TRUE(has_node(*prog, "scale_up"));
+    ASSERT_EQ(read_f16_data(*prog, "weights"), graph.weights);
+    compare_with_unfolded_scales(graph, fc_impl, {{1, 7, scaled_fc_graph::k}}, {"scale_down"});
+
+    // A quarter of 0x0401, the smallest normal f16 plus one ulp, falls between two subnormals
+    graph.gamma[0] = ov::float16::from_bits(0x0401);
+    prog = run_prepare_primitive_fusing(graph.build(), get_activations_scaling_config(4.f, fc_impl));
+    ASSERT_TRUE(has_node(*prog, "scale_down"));
+    ASSERT_EQ(read_f16_data(*prog, "gamma"), graph.gamma);
+}
+
+TEST(prepare_primitive_fusing, dont_fold_activations_scales_without_scale_factor_or_onednn_fc) {
+    auto& engine = get_test_engine();
+    const bool supports_immad = engine.get_device_info().supports_immad;
+    auto check_scales_kept = [&](const scaled_fc_graph& graph, const ExecutionConfig& config) {
+        auto prog = run_prepare_primitive_fusing(graph.build(), config);
+        EXPECT_TRUE(has_node(*prog, "scale_down"));
+        EXPECT_TRUE(has_node(*prog, "scale_up"));
+        if (graph.with_rms) {
+            EXPECT_EQ(read_f16_data(*prog, "gamma"), graph.gamma);
+        }
+        EXPECT_EQ(read_f16_data(*prog, "weights"), graph.weights);
+    };
+
+    scaled_fc_graph graph;
+    graph.with_rms = true;
+    graph.scale_up = 4.f;
+    {
+        SCOPED_TRACE("no activations scale factor");
+        check_scales_kept(graph, get_activations_scaling_config(-1.f, supports_immad ? impl_types::onednn : impl_types::any));
+    }
+    {
+        SCOPED_TRACE("scales that are not powers of two");
+        graph.scale_down = 0.3f;
+        graph.scale_up = 1.f / 0.3f;
+        check_scales_kept(graph, get_activations_scaling_config(4.f, supports_immad ? impl_types::onednn : impl_types::any));
+    }
+    {
+        // The OCL FC kernels may accumulate f16 inputs in half
+        SCOPED_TRACE("OCL FC");
+        scaled_fc_graph ocl_graph;
+        ocl_graph.scale_up = 4.f;
+        check_scales_kept(ocl_graph, get_activations_scaling_config(4.f, supports_immad ? impl_types::ocl : impl_types::any));
+    }
+}
+
+// Under weightless caching or OFFLOAD_RATIO, and for constants imported from a weight sharing context, gamma and the FC weights are not
+// replaced with scaled copies. The scales around an FC are still cancelled: that replaces no constant.
+TEST(prepare_primitive_fusing, dont_fold_activations_scales_into_weightless_or_shared_constants) {
+    auto& engine = get_test_engine();
+    const bool supports_immad = engine.get_device_info().supports_immad;
+    const auto fc_impl = supports_immad ? impl_types::onednn : impl_types::any;
+    auto check_constants_kept = [&](scaled_fc_graph graph, const ExecutionConfig& config) {
+        {
+            SCOPED_TRACE("RMS gamma");
+            // The FC bias keeps the other folds out
+            graph.with_rms = true;
+            graph.with_bias = true;
+            graph.scale_up = 4.f;
+            auto prog = run_prepare_primitive_fusing(graph.build(), config);
+            EXPECT_TRUE(has_node(*prog, "scale_down"));
+            EXPECT_EQ(read_f16_data(*prog, "gamma"), graph.gamma);
+        }
+        if (!supports_immad) {
+            return;
+        }
+        {
+            SCOPED_TRACE("oneDNN FC weights");
+            graph.with_rms = false;
+            graph.with_bias = false;
+            graph.scale_up.reset();
+            auto prog = run_prepare_primitive_fusing(graph.build(), config);
+            EXPECT_TRUE(has_node(*prog, "scale_down"));
+            EXPECT_EQ(read_f16_data(*prog, "weights"), graph.weights);
+        }
+        {
+            SCOPED_TRACE("scales around a oneDNN FC");
+            graph.with_rms = true;
+            graph.scale_up = 4.f;
+            auto prog = run_prepare_primitive_fusing(graph.build(), config);
+            EXPECT_FALSE(has_node(*prog, "scale_down"));
+            EXPECT_FALSE(has_node(*prog, "scale_up"));
+            EXPECT_EQ(read_f16_data(*prog, "gamma"), graph.gamma);
+            EXPECT_EQ(read_f16_data(*prog, "weights"), graph.weights);
+        }
+    };
+
+    {
+        SCOPED_TRACE("weightless caching");
+        auto config = get_activations_scaling_config(4.f, fc_impl);
+        config.set_property(ov::enable_weightless(true));
+        check_constants_kept(scaled_fc_graph(), config);
+    }
+    {
+        SCOPED_TRACE("OFFLOAD_RATIO");
+        auto config = get_activations_scaling_config(4.f, fc_impl);
+        config.set_property(ov::intel_gpu::offload_ratio(50));
+        check_constants_kept(scaled_fc_graph(), config);
+    }
+    {
+        SCOPED_TRACE("weight sharing context");
+        scaled_fc_graph graph;
+        graph.shared_constants = true;
+        check_constants_kept(graph, get_activations_scaling_config(4.f, fc_impl));
+    }
+}
+
 #ifdef ENABLE_ONEDNN_FOR_GPU
 TEST(prepare_primitive_fusing, fuse_prelu_to_onednn_conv_only_with_per_channel_slope) {
     auto& engine = get_test_engine();
@@ -1737,5 +2028,187 @@ TEST(prepare_primitive_fusing, fuse_prelu_to_onednn_conv_after_dynamic_deconv_bi
     OV_ASSERT_NO_THROW(program_wrapper::apply_opt_pass<prepare_primitive_fusing>(*prog));
     ASSERT_TRUE(prog->get_node("deconv").as<deconvolution>().bias_term());
     ASSERT_FALSE(has_node(*prog, "channel_prelu"));
+}
+
+// RMS -> * (1 / 4) -> oneDNN FC -> * 4 of a dynamic LLM: the FC takes the RMS output, both scales go
+TEST(prepare_primitive_fusing, fold_activations_scales_around_onednn_fc) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "The FC scales are folded only around oneDNN FCs";
+    }
+    scaled_fc_graph graph;
+    graph.with_rms = true;
+    graph.scale_up = 4.f;
+
+    auto prog = run_prepare_primitive_fusing(graph.build(), get_activations_scaling_config(4.f, impl_types::onednn));
+    ASSERT_FALSE(has_node(*prog, "scale_down"));
+    ASSERT_FALSE(has_node(*prog, "scale_up"));
+    auto& fc = prog->get_node("fc");
+    ASSERT_EQ(fc.get_dependency(0).id(), "rms");
+    ASSERT_FALSE(fc.has_fused_primitives());
+    ASSERT_FALSE(prog->get_node("rms").has_fused_primitives());
+    ASSERT_EQ(read_f16_data(*prog, "gamma"), graph.gamma);
+    ASSERT_EQ(read_f16_data(*prog, "weights"), graph.weights);
+
+    // Prefill and decode shapes
+    compare_with_unfolded_scales(graph, impl_types::onednn, {{1, 7, scaled_fc_graph::k}, {1, 1, scaled_fc_graph::k}}, {"scale_down", "scale_up"});
+}
+
+// x * (1 / 4) [-> Reshape] -> oneDNN FC(W) -> FC(x, W / 4)
+TEST(prepare_primitive_fusing, fold_activations_scale_into_onednn_fc_weights) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "The FC scales are folded only into oneDNN FCs";
+    }
+    auto check_folded_into_weights = [&](scaled_fc_graph graph) {
+        // A quarter of 0x0401 is rounded to a subnormal, as x * (1 / 4) would be
+        graph.weights[0] = ov::float16::from_bits(0x0401);
+        auto prog = run_prepare_primitive_fusing(graph.build(), get_activations_scaling_config(4.f, impl_types::onednn));
+        ASSERT_FALSE(has_node(*prog, "scale_down"));
+        ASSERT_EQ(read_f16_data(*prog, "weights"), scaled(graph.weights, 0.25f));
+        if (graph.with_rms) {
+            ASSERT_EQ(read_f16_data(*prog, "gamma"), graph.gamma);
+        }
+        compare_with_unfolded_scales(graph, impl_types::onednn, {{1, 7, scaled_fc_graph::k}, {1, 1, scaled_fc_graph::k}}, {"scale_down"});
+    };
+
+    scaled_fc_graph graph;
+    {
+        SCOPED_TRACE("input");
+        check_folded_into_weights(graph);
+    }
+    {
+        SCOPED_TRACE("reshape");
+        graph.with_reshape = true;
+        check_folded_into_weights(graph);
+    }
+    {
+        SCOPED_TRACE("RMS whose gamma cannot take the scale");
+        graph.with_reshape = false;
+        graph.with_rms = true;
+        graph.gamma[0] = ov::float16::from_bits(0x0401);
+        check_folded_into_weights(graph);
+    }
+}
+
+TEST(prepare_primitive_fusing, dont_fold_activations_scales_into_shared_or_compressed_fc_weights) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "The FC scales are folded only around oneDNN FCs";
+    }
+    {
+        SCOPED_TRACE("scale-up that is not the inverse of the scale-down");
+        scaled_fc_graph graph;
+        graph.scale_up = 2.f;
+        auto prog = run_prepare_primitive_fusing(graph.build(), get_activations_scaling_config(4.f, impl_types::onednn));
+        // The scale-down still goes into the weights
+        EXPECT_FALSE(has_node(*prog, "scale_down"));
+        EXPECT_EQ(read_f16_data(*prog, "weights"), scaled(graph.weights, 0.25f));
+        EXPECT_TRUE(has_node(*prog, "scale_up"));
+    }
+    {
+        SCOPED_TRACE("compressed weights");
+        scaled_fc_graph graph;
+        graph.compressed_weights = true;
+        graph.scale_up = 4.f;
+        auto prog = run_prepare_primitive_fusing(graph.build(), get_activations_scaling_config(4.f, impl_types::onednn));
+        EXPECT_TRUE(has_node(*prog, "scale_down"));
+        EXPECT_TRUE(has_node(*prog, "scale_up"));
+    }
+    {
+        SCOPED_TRACE("weights shared by two FCs");
+        const auto k = scaled_fc_graph::k;
+        const auto weights_values = scaled_fc_graph().weights;
+        topology topology(input_layout("input", layout{ov::PartialShape{-1, -1, k}, data_types::f16, format::bfyx}),
+                          data("weights", make_f16_data(ov::PartialShape{scaled_fc_graph::n, k}, weights_values)),
+                          data("scale_down", make_f16_data(ov::PartialShape{1}, {ov::float16(0.25f)})),
+                          data("scale_down2", make_f16_data(ov::PartialShape{1}, {ov::float16(0.25f)})),
+                          eltwise("mul_down", {input_info("input"), input_info("scale_down")}, eltwise_mode::prod),
+                          eltwise("mul_down2", {input_info("input"), input_info("scale_down2")}, eltwise_mode::prod),
+                          fully_connected("fc", input_info("mul_down"), "weights", "", data_types::f16, 3, 2),
+                          fully_connected("fc2", input_info("mul_down2"), "weights", "", data_types::f16, 3, 2),
+                          reorder("out", input_info("fc"), format::bfyx, data_types::f32),
+                          reorder("out2", input_info("fc2"), format::bfyx, data_types::f32));
+        auto prog = run_prepare_primitive_fusing(topology, get_activations_scaling_config(4.f, impl_types::onednn, {"fc", "fc2"}));
+        EXPECT_TRUE(has_node(*prog, "scale_down"));
+        EXPECT_TRUE(has_node(*prog, "scale_down2"));
+        EXPECT_EQ(read_f16_data(*prog, "weights"), weights_values);
+    }
+}
+
+// x * (1 / 4) -> three oneDNN FCs, each followed by * 4, as in front of Q, K and V: all the scales go, unless an FC has a bias
+TEST(prepare_primitive_fusing, fold_activations_scales_around_several_onednn_fcs) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "The FC scales are folded only around oneDNN FCs";
+    }
+    const auto k = scaled_fc_graph::k;
+    const auto n = scaled_fc_graph::n;
+    const std::vector<primitive_id> fcs{"fc0", "fc1", "fc2"};
+    std::vector<std::vector<ov::float16>> weights;
+    tests::random_generator rg(GET_SUITE_NAME);
+    for (size_t i = 0; i < fcs.size(); ++i) {
+        weights.push_back(rg.generate_random_1d<ov::float16>(n * k, -1, 1));
+    }
+    // input (not an RMS, so that gamma cannot take the scale-down) -> * scale_down -> fc<i>(weights<i>) -> * scale_up<i> -> out<i>
+    bool with_bias = false;
+    const std::function<topology()> build = [&] {
+        topology topology(input_layout("input", layout{ov::PartialShape{-1, -1, k}, data_types::f16, format::bfyx}),
+                          data("scale_down", make_f16_data(ov::PartialShape{1}, {ov::float16(0.25f)})),
+                          eltwise("mul_down", {input_info("input"), input_info("scale_down")}, eltwise_mode::prod));
+        for (size_t i = 0; i < fcs.size(); ++i) {
+            const auto idx = std::to_string(i);
+            const primitive_id bias_id = with_bias && i == 1 ? "bias" : "";
+            if (!bias_id.empty()) {
+                topology.add(data(bias_id, make_f16_data(ov::PartialShape{1, 1, n}, std::vector<ov::float16>(n, ov::float16(0.5f)))));
+            }
+            topology.add(data("weights" + idx, make_f16_data(ov::PartialShape{n, k}, weights[i])),
+                         fully_connected(fcs[i], input_info("mul_down"), "weights" + idx, bias_id, data_types::f16, 3, 2),
+                         data("scale_up" + idx, make_f16_data(ov::PartialShape{1}, {ov::float16(4.f)})),
+                         eltwise("mul_up" + idx, {input_info(fcs[i]), input_info("scale_up" + idx)}, eltwise_mode::prod),
+                         reorder("out" + idx, input_info("mul_up" + idx), format::bfyx, data_types::f32));
+        }
+        return topology;
+    };
+    const auto config = get_activations_scaling_config(4.f, impl_types::onednn, fcs);
+
+    auto prog = run_prepare_primitive_fusing(build(), config);
+    EXPECT_FALSE(has_node(*prog, "scale_down"));
+    for (size_t i = 0; i < fcs.size(); ++i) {
+        EXPECT_FALSE(has_node(*prog, "scale_up" + std::to_string(i))) << i;
+        EXPECT_EQ(prog->get_node(fcs[i]).get_dependency(0).id(), "input") << i;
+        EXPECT_EQ(read_f16_data(*prog, "weights" + std::to_string(i)), weights[i]) << i;
+    }
+    compare_with_unfolded_scales(build, impl_types::onednn, fcs, {{1, 7, k}, {1, 1, k}}, {"scale_down", "scale_up0", "scale_up1", "scale_up2"});
+
+    // fc1(x * (1 / 4) + bias) * 4 != fc1(x) + bias
+    with_bias = true;
+    prog = run_prepare_primitive_fusing(build(), config);
+    EXPECT_TRUE(has_node(*prog, "scale_down"));
+    for (size_t i = 0; i < fcs.size(); ++i) {
+        EXPECT_TRUE(has_node(*prog, "scale_up" + std::to_string(i))) << i;
+    }
+}
+
+// The FCs of a dynamic f16 network are not forced: they choose oneDNN on XMX, and the scales fold, at prefill and decode shapes
+TEST(prepare_primitive_fusing, fold_activations_scales_around_unforced_fc) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "The FC scales are folded only around oneDNN FCs";
+    }
+    const std::vector<ov::Shape> input_shapes{{1, 7, scaled_fc_graph::k}, {1, 1, scaled_fc_graph::k}};
+    scaled_fc_graph graph;
+    graph.with_rms = true;
+    graph.scale_up = 4.f;
+    {
+        SCOPED_TRACE("scales around the FC");
+        compare_with_unfolded_scales(graph, impl_types::any, input_shapes, {"scale_down", "scale_up"});
+    }
+    {
+        SCOPED_TRACE("scale-down into the FC weights");
+        graph.with_rms = false;
+        graph.scale_up.reset();
+        compare_with_unfolded_scales(graph, impl_types::any, input_shapes, {"scale_down"});
+    }
 }
 #endif  // ENABLE_ONEDNN_FOR_GPU

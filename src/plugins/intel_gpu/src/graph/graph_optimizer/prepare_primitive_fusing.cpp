@@ -1,10 +1,12 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
+#include <cmath>
 #include <deque>
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -14,6 +16,7 @@
 #include "broadcast_inst.h"
 #include "crop_inst.h"
 #include "cum_sum_inst.h"
+#include "data_inst.h"
 #include "depth_to_space_inst.h"
 #include "dynamic_quantize_inst.h"
 #include "eltwise_inst.h"
@@ -38,6 +41,7 @@
 #include "proposal_inst.h"
 #include "quantize_inst.h"
 #include "reduce_inst.h"
+#include "registry/registry.hpp"
 #include "resample_inst.h"
 #include "reshape_inst.h"
 #include "reverse_sequence_inst.h"
@@ -53,7 +57,6 @@
 #include "space_to_depth_inst.h"
 #include "strided_slice_inst.h"
 #include "swiglu_inst.h"
-#include "registry/registry.hpp"
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #include <impls/onednn/utils.hpp>
 #endif
@@ -121,6 +124,7 @@ void prepare_primitive_fusing::run(program& p) {
     remove_redundant_reshape(p);
     fuse_swiglu(p);
     fuse_bias(p);
+    fold_activations_scales(p);
     fuse_simple_primitives(p);
     fuse_constant_transposes(p);
     optimize_fused_ops(p);
@@ -309,6 +313,251 @@ void prepare_primitive_fusing::fuse_swiglu(program &p) {
             GPU_DEBUG_TRACE_DETAIL << " - gate idx : " << swiglu_prim->gate_idx << std::endl;
             p.fuse_nodes(dep_node, *node, &fusing_history);
             continue;
+        }
+    }
+}
+
+namespace {
+// The value of a single-element f16 / f32 constant.
+std::optional<double> get_scalar_value(program_node& node) {
+    if (!node.is_type<data>() || node.get_output_layout().count() != 1) {
+        return std::nullopt;
+    }
+    auto mem = node.as<data>().get_attached_memory_ptr();
+    auto& stream = node.get_program().get_stream();
+    if (mem->get_layout().data_type == data_types::f16) {
+        mem_lock<ov::float16, mem_lock_type::read> lock{mem, stream};
+        return static_cast<double>(lock[0]);
+    }
+    if (mem->get_layout().data_type == data_types::f32) {
+        mem_lock<float, mem_lock_type::read> lock{mem, stream};
+        return static_cast<double>(lock[0]);
+    }
+    return std::nullopt;
+}
+
+struct scalar_scale {
+    size_t data_idx;
+    double value;
+};
+
+// A multiply x * c by a finite, non-zero scalar constant c that keeps the data type and shape of x, as ActivationsScaling inserts.
+std::optional<scalar_scale> get_scalar_scale(program_node& node) {
+    if (!node.is_type<eltwise>() || node.get_dependencies().size() != 2 || node.is_output() || node.has_fused_primitives()) {
+        return std::nullopt;
+    }
+    const auto& prim = node.as<eltwise>().get_primitive();
+    if (prim->mode != eltwise_mode::prod || !prim->coefficients.empty() || !prim->stride.empty()) {
+        return std::nullopt;
+    }
+    for (size_t const_idx = 0; const_idx < 2; ++const_idx) {
+        const auto value = get_scalar_value(node.get_dependency(const_idx));
+        if (!value) {
+            continue;
+        }
+        const size_t data_idx = 1 - const_idx;
+        const auto in_layout = node.get_input_layout(data_idx);
+        const auto& out_layout = node.get_output_layout();
+        if (node.get_dependency(data_idx).is_constant() || in_layout.data_type != out_layout.data_type ||
+            in_layout.get_partial_shape() != out_layout.get_partial_shape() || !std::isfinite(*value) || *value == 0.0) {
+            return std::nullopt;
+        }
+        return scalar_scale{data_idx, *value};
+    }
+    return std::nullopt;
+}
+
+// A FullyConnected without bias and compressed weights that runs on oneDNN, which accumulates in f32 and applies its post-ops to the
+// accumulator. The OCL FC kernels may accumulate f16 inputs in half.
+bool is_onednn_fc_without_bias(program& p, program_node& node) {
+    if (!node.is_type<fully_connected>() || node.is_output() || node.has_fused_primitives()) {
+        return false;
+    }
+    const auto& fc = node.as<fully_connected>();
+    return !fc.bias_term() && !fc.get_primitive()->compressed_weights &&
+           p.get_layout_optimizer().get_preferred_impl_type(node, format::any /*dummy*/) == impl_types::onednn;
+}
+
+bool is_power_of_two(double value) {
+    int exponent = 0;
+    return std::frexp(std::abs(value), &exponent) == 0.5;
+}
+
+// The f16 / f32 constant `values` times a power of two `factor`, in a new memory. The products are exact, except where they fall into
+// the subnormal range, where they are rounded if `round_subnormals` is set and make the function fail otherwise; so does an overflow.
+memory::ptr scale_by_power_of_two(program& p, const memory::ptr& values, double factor, bool round_subnormals) {
+    const auto& layout = values->get_layout();
+    auto& stream = p.get_stream();
+    memory::ptr scaled;
+    if (layout.data_type == data_types::f16) {
+        // Weights can have millions of elements, while f16 has 65536 values: each value is scaled once.
+        std::vector<uint16_t> table(size_t{1} << 16);
+        std::vector<uint8_t> valid(table.size());
+        for (size_t bits = 0; bits < table.size(); ++bits) {
+            const auto value = static_cast<double>(ov::float16::from_bits(static_cast<uint16_t>(bits)));
+            const ov::float16 product(static_cast<float>(value * factor));
+            table[bits] = product.to_bits();
+            valid[bits] =
+                !std::isfinite(value) || (std::isfinite(static_cast<double>(product)) && (round_subnormals || static_cast<double>(product) == value * factor));
+        }
+        std::vector<uint16_t> result(layout.get_linear_size());
+        {
+            mem_lock<uint16_t, mem_lock_type::read> src{values, stream};
+            for (size_t i = 0; i < result.size(); ++i) {
+                if (valid[src[i]] == 0) {
+                    return nullptr;
+                }
+                result[i] = table[src[i]];
+            }
+        }
+        scaled = p.get_engine().allocate_memory(layout, values->get_allocation_type(), false);
+        scaled->copy_from(stream, result.data(), true);
+    } else if (layout.data_type == data_types::f32) {
+        std::vector<float> result(layout.get_linear_size());
+        {
+            mem_lock<float, mem_lock_type::read> src{values, stream};
+            for (size_t i = 0; i < result.size(); ++i) {
+                const double product = static_cast<double>(src[i]) * factor;
+                result[i] = static_cast<float>(product);
+                if ((std::isfinite(src[i]) && !std::isfinite(result[i])) || (!round_subnormals && static_cast<double>(result[i]) != product)) {
+                    return nullptr;
+                }
+            }
+        }
+        scaled = p.get_engine().allocate_memory(layout, values->get_allocation_type(), false);
+        scaled->copy_from(stream, result.data(), true);
+    }
+    return scaled;
+}
+}  // namespace
+
+// ActivationsScaling (f16 inference with ACTIVATIONS_SCALE_FACTOR > 0) puts a scalar multiply by 1/s in front of every FC and by s
+// behind it, and moves them through the graph. Those that stay next to an FC or an RMS cost hardly any GPU time, but each is a
+// primitive or a fused op that a dynamic model updates whenever its input shapes change, e.g. at each prefill <-> decode switch of an
+// LLM. They are removed here, before the fusions, where the FC or the RMS computes the same values without them.
+void prepare_primitive_fusing::fold_activations_scales(program& p) {
+    if (!(p.get_config().get_activations_scale_factor() > 0.F)) {
+        return;
+    }
+
+    // Removes x * c: its users take x.
+    auto remove_scale = [&p](program_node& scale_node, size_t data_idx, const primitive_id& merged_into) {
+        auto& const_node = scale_node.get_dependency(1 - data_idx);
+        program::remove_connection(const_node, scale_node);
+        p.remove_if_dangling(const_node);
+        p.add_optimized_primitive_info(scale_node.id(), {merged_into});
+        p.extract_and_remove(scale_node);
+    };
+
+    // Rules 2 and 3 replace a constant with a scaled copy. The copy has no weightless cache info, so a weightless blob would store it in
+    // full, and it would duplicate a constant imported from a weight sharing context or offloaded to disk: those constants stay.
+    const auto& config = p.get_config();
+    const bool may_replace_constants = !config.get_enable_weightless() && config.get_offload_ratio() == 0;
+    auto can_replace_constant = [&](program_node& node) {
+        if (!may_replace_constants || !node.is_type<data>() || node.get_users().size() != 1) {
+            return false;
+        }
+        const auto& prim = node.as<data>().get_primitive();
+        return !prim->shared_weights && !prim->skip_device_transfer();
+    };
+
+    // 1. x * c -> FCs, each followed by * (1 / c) only: the FCs take x, the multiplies after them go. c * (1 / c) is exactly 1 only for
+    //    a power of two c, and the oneDNN FCs accumulate in f32: they compute the same outputs from x.
+    auto cancel_around_fcs = [&](program_node& scale_node, const scalar_scale& scale) {
+        std::vector<std::pair<program_node*, scalar_scale>> post_scales;
+        for (auto* fc : scale_node.get_users()) {
+            if (!is_onednn_fc_without_bias(p, *fc) || &fc->get_dependency(0) != &scale_node || fc->get_users().size() != 1) {
+                return false;
+            }
+            auto* post_node = fc->get_users().front();
+            const auto post_scale = get_scalar_scale(*post_node);
+            if (!post_scale || &post_node->get_dependency(post_scale->data_idx) != fc || scale.value * post_scale->value != 1.0) {
+                return false;
+            }
+            post_scales.emplace_back(post_node, *post_scale);
+        }
+        if (post_scales.empty()) {
+            return false;
+        }
+        remove_scale(scale_node, scale.data_idx, post_scales.front().first->get_dependency(post_scales.front().second.data_idx).id());
+        for (auto& [post_node, post_scale] : post_scales) {
+            remove_scale(*post_node, post_scale.data_idx, post_node->get_dependency(post_scale.data_idx).id());
+        }
+        return true;
+    };
+
+    // 2. RMS(x, gamma) * c -> RMS(x, gamma * c), with a new gamma if every element stays exact. Only for a power of two c: the
+    //    RMS then computes x / rms(x) * (gamma * c) in its accumulator type as exactly as it computed x / rms(x) * gamma before.
+    auto fold_into_rms_gamma = [&](program_node& scale_node, const scalar_scale& scale) {
+        auto& rms_node = scale_node.get_dependency(scale.data_idx);
+        if (!rms_node.is_type<rms>() || rms_node.is_output() || rms_node.has_fused_primitives() || rms_node.get_users().size() != 1 ||
+            rms_node.get_dependencies().size() != 2 || !is_power_of_two(scale.value)) {
+            return false;
+        }
+        auto& gamma_node = rms_node.get_dependency(1);
+        if (!can_replace_constant(gamma_node)) {
+            return false;
+        }
+        auto scaled_gamma = scale_by_power_of_two(p, gamma_node.as<data>().get_attached_memory_ptr(), scale.value, false);
+        if (!scaled_gamma) {
+            return false;
+        }
+        auto& new_gamma_node = p.get_or_create(std::make_shared<data>(gamma_node.id() + "_" + scale_node.id(), scaled_gamma));
+        p.replace(gamma_node, new_gamma_node);
+        new_gamma_node.recalc_output_layout(false);
+        remove_scale(scale_node, scale.data_idx, rms_node.id());
+        return true;
+    };
+
+    // 3. x * c [-> Reshape] -> FC(., W) -> FC(x, W * c) for a power of two c: x * (W * c) gives the FC the partial sums of (x * c) * W.
+    //    W * c is exact unless |W * c| is below the normal range of its type (2^-14 in f16). There it is rounded to a subnormal, by at
+    //    most half the smallest one (2^-25 in f16; to zero for |W * c| <= 2^-25), so the term x_i * W_ij * c moves by at most
+    //    2^-25 * |x_i|. The original graph rounded x_i * c in the activation instead.
+    auto fold_into_fc_weights = [&](program_node& scale_node, const scalar_scale& scale) {
+        if (scale_node.get_users().size() != 1 || !is_power_of_two(scale.value)) {
+            return false;
+        }
+        auto* fc = scale_node.get_users().front();
+        if (fc->is_type<reshape>() && fc->get_users().size() == 1) {
+            fc = fc->get_users().front();
+        }
+        if (!is_onednn_fc_without_bias(p, *fc) || fc->get_dependency(0).get_users().size() != 1) {
+            return false;
+        }
+        auto& fc_input = fc->get_dependency(0);
+        if (&fc_input != &scale_node && !(fc_input.is_type<reshape>() && &fc_input.get_dependency(0) == &scale_node)) {
+            return false;
+        }
+        auto& weights_node = fc->get_dependency(1);
+        if (!can_replace_constant(weights_node)) {
+            return false;
+        }
+        auto scaled_weights = scale_by_power_of_two(p, weights_node.as<data>().get_attached_memory_ptr(), scale.value, true);
+        if (!scaled_weights) {
+            return false;
+        }
+        auto& new_weights_node = p.get_or_create(std::make_shared<data>(weights_node.id() + "_" + scale_node.id(), scaled_weights));
+        p.replace(weights_node, new_weights_node);
+        new_weights_node.recalc_output_layout(false);
+        remove_scale(scale_node, scale.data_idx, fc->id());
+        return true;
+    };
+
+    // The candidates are collected by id: cancelling a scale-down removes the scale-ups after its FCs, which come later.
+    std::vector<primitive_id> scale_ids;
+    for (auto* node : p.get_processing_order()) {
+        if (get_scalar_scale(*node)) {
+            scale_ids.push_back(node->id());
+        }
+    }
+    for (const auto& id : scale_ids) {
+        if (!p.has_node(id)) {
+            continue;
+        }
+        auto& node = p.get_node(id);
+        const auto scale = get_scalar_scale(node);
+        if (scale && !cancel_around_fcs(node, *scale) && !fold_into_rms_gamma(node, *scale)) {
+            fold_into_fc_weights(node, *scale);
         }
     }
 }
