@@ -340,55 +340,9 @@ void InferWithHostCompileTests::runDynamicShapeTransition(bool startLarge) {
     EXPECT_THROW(request.set_input_tensor(ov::Tensor(type, {1})), ov::Exception);
 }
 
-// Compile, infer with a small shape, then grow the input shape and verify the dynamic v2 execution path still
-// produces the expected outputs and runtime state transitions.
 TEST_P(InferWithHostCompileTests, CompileAndInferWithIncreasedSize) {
-    // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-
-    auto model = createModelByName(selectedModelName);
-    ScopedLogCapture logCapture;
-
-    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
-    auto setupResult = prepareRuntimeCompareContext(model);
-    if (setupResult.status == RuntimeCompareStatus::fail) {
-        FAIL() << setupResult.message;
-    }
-    if (setupResult.status == RuntimeCompareStatus::skip) {
-        GTEST_SKIP() << setupResult.message;
-    }
-
-    auto& testContext = setupResult.context;
-
-    // Start with the smallest shape allowed by the model's declared bounds.
-    const ov::Shape shape = makeInputShape(model, 1, false);
-
-    ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor,
-                            "CompileAndInferWithIncreasedSize_first");
-
-    logCapture.clear();
-    inferAndCompare(model, testContext.reqDynamic, testContext.reqReference, "CompileAndInferWithIncreasedSize_second");
-
-    ov::Tensor inTensor1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor1,
-                            "CompileAndInferWithIncreasedSize_third");
-
-    logCapture.clear();
-    const ov::Shape shape2 = makeInputShape(model, 1, true);
-
-    ov::Tensor inTensor3 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape2, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor3,
-                            "CompileAndInferWithIncreasedSize_fourth");
+    runDynamicShapeTransition(false);
 }
 
 // Exercise imported Level Zero tensors and verify output correctness and runtime state transitions for host-backed
