@@ -3392,11 +3392,11 @@ void jit_erfinv_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
     const TReg vmm_dst(out_vec_idxs[0]);
     // Register assignments:
     //  aux0 = saved x (live until final multiply)
-    //  aux1 = v bits (copy for exponent extraction) → e+1 int/float → log(v) → w
-    //  aux2 = v bits (for mantissa extraction) → h_log → r1 → r2
-    //  aux3 = log/branch1 poly accumulator → poly1
-    //  aux4 = coeff temp / branch2 acc → poly2
-    //  aux5 = branch2 running result temp
+    //  aux1 = e → w
+    //  aux2 = v → h → r1 → r2
+    //  aux3 = z → poly1
+    //  aux4 = log(v) accumulator → poly2
+    //  aux5 = coefficient temp
     const TReg aux0(aux_vec_idxs[0]);
     const TReg aux1(aux_vec_idxs[1]);
     const TReg aux2(aux_vec_idxs[2]);
@@ -3407,62 +3407,63 @@ void jit_erfinv_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
     // Save x for final sign-carry multiply
     h->mov(aux0.b16, vmm_src.b16);
 
-    // v = 1 - x²: compute in aux2 (bit pattern preserved for mantissa extraction)
-    h->fmul(aux2.s, vmm_src.s, vmm_src.s);  // x²
-    h->fneg(aux2.s, aux2.s);                // -x²
+    // v = (1 - x) * (1 + x): 1 - |x| is exact for |x| >= 0.5, while 1 - x * x loses bits near |x| = 1
     h->ld1r(aux4.s, table_val2("one"));
-    h->fadd(aux2.s, aux2.s, aux4.s);  // v = 1 - x²
+    h->fsub(aux2.s, aux4.s, vmm_src.s);
+    h->fadd(aux4.s, aux4.s, vmm_src.s);
+    h->fmul(aux2.s, aux2.s, aux4.s);
 
-    // Copy v to aux1 for exponent extraction (aux2 keeps v bits for mantissa)
-    h->mov(aux1.b16, aux2.b16);
-
-    // Extract integer biased exponent k = v_bits >> 23, convert to float, subtract 126.0f
-    h->ushr(aux1.s, aux1.s, 23);  // k (int32)
-    h->scvtf(aux1.s, aux1.s);     // k as float
-    h->ld1r(aux4.s, table_val2("float126"));
-    h->fsub(aux1.s, aux1.s, aux4.s);  // (e+1) as float
-
-    // Extract mantissa from aux2 (v bits) and compute h = f/2 - 1
+    // Cephes-style logf: v = 2^e * m with m in [sqrt(0.5), sqrt(2)), h = m - 1
+    h->ld1r(aux4.s, table_val2("log_reduce_offset"));
+    h->add(aux2.s, aux2.s, aux4.s);
+    h->ushr(aux1.s, aux2.s, 23);
+    h->ld1r(aux4.s, table_val2("exponent_bias"));
+    h->sub(aux1.s, aux1.s, aux4.s);
+    h->scvtf(aux1.s, aux1.s);  // e
     h->ld1r(aux4.s, table_val2("mantissa_mask"));
-    h->and_(aux2.b16, aux2.b16, aux4.b16);  // mantissa bits
+    h->and_(aux2.b16, aux2.b16, aux4.b16);
+    h->ld1r(aux4.s, table_val2("sqrt_half"));
+    h->add(aux2.s, aux2.s, aux4.s);  // m
     h->ld1r(aux4.s, table_val2("one"));
-    h->orr(aux2.b16, aux2.b16, aux4.b16);  // f = 1.mantissa ∈ [1, 2)
-    h->ld1r(aux4.s, table_val2("half"));
-    h->fmul(aux2.s, aux2.s, aux4.s);  // f/2 ∈ [0.5, 1)
-    h->ld1r(aux4.s, table_val2("one"));
-    h->fsub(aux2.s, aux2.s, aux4.s);  // h = f/2 - 1 ∈ [-0.5, 0)
+    h->fsub(aux2.s, aux2.s, aux4.s);  // h
+    h->fmul(aux3.s, aux2.s, aux2.s);  // z = h * h
 
-    // Log polynomial Horner: log(1+h) = h*(1+h*(p0+h*(p1+...h*p6)))
-    // Pattern: init aux3 with highest coeff, then for each lower coeff:
-    //          load coeff into aux4, fmla(aux4, aux3, h) = aux4 += aux3*h, mov aux3=aux4
-    h->ld1r(aux3.s, table_val2("log_pol6"));
-    h->ld1r(aux4.s, table_val2("log_pol5"));
-    h->fmla(aux4.s, aux3.s, aux2.s);  // aux4 = p5 + p6*h
-    h->mov(aux3.b16, aux4.b16);
-    h->ld1r(aux4.s, table_val2("log_pol4"));
-    h->fmla(aux4.s, aux3.s, aux2.s);
-    h->mov(aux3.b16, aux4.b16);
-    h->ld1r(aux4.s, table_val2("log_pol3"));
-    h->fmla(aux4.s, aux3.s, aux2.s);
-    h->mov(aux3.b16, aux4.b16);
-    h->ld1r(aux4.s, table_val2("log_pol2"));
-    h->fmla(aux4.s, aux3.s, aux2.s);
-    h->mov(aux3.b16, aux4.b16);
-    h->ld1r(aux4.s, table_val2("log_pol1"));
-    h->fmla(aux4.s, aux3.s, aux2.s);
-    h->mov(aux3.b16, aux4.b16);
+    // log(1 + h) = h - z / 2 + h * z * P(h)
     h->ld1r(aux4.s, table_val2("log_pol0"));
-    h->fmla(aux4.s, aux3.s, aux2.s);
-    h->mov(aux3.b16, aux4.b16);
-    h->ld1r(aux4.s, table_val2("one"));  // constant 1.0 factor
-    h->fmla(aux4.s, aux3.s, aux2.s);
-    h->mov(aux3.b16, aux4.b16);
-    h->fmul(aux3.s, aux2.s, aux3.s);  // log(1+h) = h * poly; aux2 freed
-
-    // Combine: log(v) = (e+1)*ln2 + log(y); then w = -log(v)
-    h->ld1r(aux4.s, table_val2("ln2"));
-    h->fmla(aux3.s, aux1.s, aux4.s);  // aux3 += (e+1)*ln2 = log(v); aux4 freed
-    h->fneg(aux1.s, aux3.s);          // aux1 = w = -log(v); aux3 freed
+    h->ld1r(aux5.s, table_val2("log_pol1"));
+    h->fmla(aux5.s, aux4.s, aux2.s);
+    h->mov(aux4.b16, aux5.b16);
+    h->ld1r(aux5.s, table_val2("log_pol2"));
+    h->fmla(aux5.s, aux4.s, aux2.s);
+    h->mov(aux4.b16, aux5.b16);
+    h->ld1r(aux5.s, table_val2("log_pol3"));
+    h->fmla(aux5.s, aux4.s, aux2.s);
+    h->mov(aux4.b16, aux5.b16);
+    h->ld1r(aux5.s, table_val2("log_pol4"));
+    h->fmla(aux5.s, aux4.s, aux2.s);
+    h->mov(aux4.b16, aux5.b16);
+    h->ld1r(aux5.s, table_val2("log_pol5"));
+    h->fmla(aux5.s, aux4.s, aux2.s);
+    h->mov(aux4.b16, aux5.b16);
+    h->ld1r(aux5.s, table_val2("log_pol6"));
+    h->fmla(aux5.s, aux4.s, aux2.s);
+    h->mov(aux4.b16, aux5.b16);
+    h->ld1r(aux5.s, table_val2("log_pol7"));
+    h->fmla(aux5.s, aux4.s, aux2.s);
+    h->mov(aux4.b16, aux5.b16);
+    h->ld1r(aux5.s, table_val2("log_pol8"));
+    h->fmla(aux5.s, aux4.s, aux2.s);
+    h->mov(aux4.b16, aux5.b16);
+    h->fmul(aux4.s, aux4.s, aux2.s);
+    h->fmul(aux4.s, aux4.s, aux3.s);
+    h->ld1r(aux5.s, table_val2("ln2_lo"));
+    h->fmla(aux4.s, aux1.s, aux5.s);
+    h->ld1r(aux5.s, table_val2("minus_half"));
+    h->fmla(aux4.s, aux3.s, aux5.s);
+    h->fadd(aux4.s, aux4.s, aux2.s);
+    h->ld1r(aux5.s, table_val2("ln2_hi"));
+    h->fmla(aux4.s, aux1.s, aux5.s);  // log(v)
+    h->fneg(aux1.s, aux4.s);          // w = -log(v)
 
     // Branch 1: poly1 = Giles poly(r1), r1 = w - 2.5
     h->ld1r(aux4.s, table_val2("two_point_five"));
@@ -3556,24 +3557,30 @@ void jit_erfinv_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
 
 void jit_erfinv_emitter::register_table_entries() {
     push_arg_entry_of("one", 0x3f800000, true);
-    push_arg_entry_of("half", 0x3f000000, true);
     push_arg_entry_of("sign_mask", 0x80000000, true);
     push_arg_entry_of("abs_mask", 0x7fffffff, true);
     push_arg_entry_of("pos_inf", 0x7f800000, true);
     push_arg_entry_of("qnan", 0x7fc00000, true);
     push_arg_entry_of("mantissa_mask", 0x007fffff, true);
-    push_arg_entry_of("float126", 0x42fc0000, true);  // 126.0f
-    push_arg_entry_of("ln2", 0x3f317218, true);
+    // Cephes logf range reduction and polynomial
+    push_arg_entry_of("log_reduce_offset", 0x004afb0d, true);  // 1.0f - sqrt(0.5f), as bits
+    push_arg_entry_of("sqrt_half", 0x3f3504f3, true);
+    push_arg_entry_of("exponent_bias", 0x0000007f, true);
+    push_arg_entry_of("minus_half", 0xbf000000, true);
+    push_arg_entry_of("ln2_hi", 0x3f318000, true);
+    push_arg_entry_of("ln2_lo", 0xb95e8083, true);
+    push_arg_entry_of("log_pol0", 0x3d9021bb, true);
+    push_arg_entry_of("log_pol1", 0xbdebd1b8, true);
+    push_arg_entry_of("log_pol2", 0x3def251a, true);
+    push_arg_entry_of("log_pol3", 0xbdfe5d4f, true);
+    push_arg_entry_of("log_pol4", 0x3e11e9bf, true);
+    push_arg_entry_of("log_pol5", 0xbe2aae50, true);
+    push_arg_entry_of("log_pol6", 0x3e4cceac, true);
+    push_arg_entry_of("log_pol7", 0xbe7ffffc, true);
+    push_arg_entry_of("log_pol8", 0x3eaaaaaa, true);
     push_arg_entry_of("two_point_five", 0x40200000, true);
     push_arg_entry_of("three", 0x40400000, true);
     push_arg_entry_of("five", 0x40a00000, true);
-    push_arg_entry_of("log_pol0", 0xbf000000, true);
-    push_arg_entry_of("log_pol1", 0x3eaaaa9f, true);
-    push_arg_entry_of("log_pol2", 0xbe800000, true);
-    push_arg_entry_of("log_pol3", 0x3e4ccccd, true);
-    push_arg_entry_of("log_pol4", 0xbe2aaac1, true);
-    push_arg_entry_of("log_pol5", 0x3e12491b, true);
-    push_arg_entry_of("log_pol6", 0xbe000000, true);
     push_arg_entry_of("e1_c8", 0x32f16588, true);
     push_arg_entry_of("e1_c7", 0x34b84b36, true);
     push_arg_entry_of("e1_c6", 0xb66c7357, true);

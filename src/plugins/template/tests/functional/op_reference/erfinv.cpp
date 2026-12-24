@@ -101,12 +101,11 @@ std::vector<ErfInvParams> generateErfInvFloatParams() {
                          std::vector<T>{T(0.999f), T(-0.999f), T(0.9999f), T(-0.9999f)},
                          std::vector<T>{T(2.32675376f), T(-2.32675376f), T(2.75106397f), T(-2.75106397f)}));
     } else if (IN_ET == ov::element::Type_t::f16) {
-        // Use f16-representable values that don't round to ±1
-        params.emplace_back(
-            ErfInvParams(ov::PartialShape{2},
-                         IN_ET,
-                         std::vector<T>{T(0.999f), T(-0.999f)},
-                         std::vector<T>{T(2.32675376f), T(-2.32675376f)}));
+        // 0.999 is stored as 0.9990234375 in f16; expected values are erfinv of that input
+        params.emplace_back(ErfInvParams(ov::PartialShape{2},
+                                         IN_ET,
+                                         std::vector<T>{T(0.9990234375f), T(-0.9990234375f)},
+                                         std::vector<T>{T(2.33203125f), T(-2.33203125f)}));
     }
     // bf16: skip finite high-domain test entirely
 
