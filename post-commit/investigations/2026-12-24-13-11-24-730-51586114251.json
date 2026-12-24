@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-24-13-11-24-730-51586114251",
+  "timestamp": "2026-12-24T13:11:24Z",
+  "run_id": "51586114251",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51586114251",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "c4f9cdb91c405eb578c5dda0404cf9ed85bebfff",
+  "pr_number": "40577",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40577",
+  "author": "ZackyLake",
+  "category": "Network",
+  "title": "Artifact upload fails with FinalizeArtifact ECONNREFUSED after content upload completes",
+  "signature": "Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "0c33a04c2cbe783c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Upload openvino-node NPM package step fails: FinalizeArtifact ECONNREFUSED after the 116177181-byte blob upload completed"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because the Build job failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-24T13:05:20.8333965Z Finalizing artifact upload\n2026-12-24T13:05:20.8556028Z ##[error]Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED\nIf you are using self-hosted runners, please make sure your runner has access to all GitHub endpoints",
+    "2026-12-24T13:05:20.8331755Z SHA256 digest of uploaded artifact is edac0690b2ee108473c3769de0da67b045fa3a6474769c5288ecda1af9c566c8 (blob upload finished at 13:05:20.8329661Z, log file job-159440864000.log)"
+  ],
+  "root_cause": "The 'Upload openvino-node NPM package' step uses the pinned ababushk/upload-artifact action (openvino_node_npm_package, 116177181 bytes). The blob upload completed and the SHA256 digest was computed, but the final FinalizeArtifact call to the GitHub artifact service was refused (ECONNREFUSED). The action itself points at self-hosted runner connectivity to GitHub endpoints, and the job ran on the self-hosted runner aks-linux-16-cores-32gb. The same ECONNREFUSED family appears in other artifact-service signatures (CreateArtifact, ListArtifacts), which points to a transient network or egress problem on the runner pool. No source change in the PR (intel_gpu, common transformations, onnx frontend) touches the failing step.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Re-run the failed Build / Build job. Attempt 2 of this run was already in progress at investigation time; no code change is needed for a transient failure.",
+    "Check egress and connectivity from the aks-linux-16-cores-32gb runner pool to the GitHub Actions artifact service for the window 13:04-13:06 UTC on 2026-12-24, and compare with other ECONNREFUSED artifact failures on the same pool.",
+    "Add bounded retries around the openvino-node NPM package upload (manylinux_2_28.yml, job_build_linux.yml, mac_arm64.yml, job_build_windows.yml). Do not mask it with continue-on-error, because downstream jobs consume this artifact.",
+    "Review the pinned ababushk/upload-artifact fork (SHA ebc7d74ace101c08868aed05dba2aaf274b9a2c7, annotated '# main') for retry behavior and provenance versus the official actions/upload-artifact."
+  ],
+  "prevention_strategies": "Retry transient artifact-service errors (ECONNREFUSED, ECONNRESET, ENOTFOUND on CreateArtifact, FinalizeArtifact, ListArtifacts) in upload and download steps. Track the signature count in the pattern database and raise a runner-connectivity issue when it climbs on one runner pool. Keep artifact upload steps on pinned, reviewed actions.",
+  "historical_context": "Pattern 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED after content upload completes) had 3 earlier occurrences from 2026-11-05 to 2026-12-16 on the Android x64 package upload; this run makes occurrence 4. Pattern b6957c2b9e09de1c (CreateArtifact ECONNREFUSED after tests pass, Upload Test Results) has 5 occurrences, the most recent on 2026-12-23. Pattern 1808e665f1f70825 (ListArtifacts ECONNREFUSED on self-hosted runner) has 3 occurrences, the most recent on 2026-12-14. The pattern records classify all of them as transient network failures; the pattern schema does not record resolutions."
+}
