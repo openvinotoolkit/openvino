@@ -15,6 +15,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/isection_instance_evaluator.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/isection_type_evaluator.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/runtime_requirements.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/schedule_variants.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/section_id.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/section_type.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/single_section_instance_evaluator.hpp
@@ -47,6 +48,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/isection_type_evaluator.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/isection.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/runtime_requirements.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/schedule_variants.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/section_id.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/section_type.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/single_section_instance_evaluator.cpp

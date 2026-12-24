@@ -228,12 +228,13 @@ TEST_P(HSMReadWriteTest, OptionalSectionsIfMissingRuntimeRequirements) {
     ASSERT_FALSE(deferred_writer->finalize());
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
-    HSMSectionsRegistry resulted_registry;
-    std::optional<RuntimeRequirements> runtime_requirements;
-    OV_ASSERT_NO_THROW(std::tie(resulted_registry, runtime_requirements) =
+    hsm::ReadResult read_result;
+    OV_ASSERT_NO_THROW(read_result =
                            hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators));
+    const auto& [resulted_registry, runtime_requirements, evaluation_result] = read_result;
     ASSERT_FALSE(resulted_registry.has_section_of_type(SectionTypeCode::BATCH_SIZE));
     ASSERT_FALSE(runtime_requirements.has_value());
+    ASSERT_FALSE(evaluation_result.has_value());
 }
 
 /**
@@ -254,12 +255,13 @@ TEST_P(HSMReadWriteTest, OptionalSectionsIfIncompatibleRuntimeRequirements) {
     ASSERT_FALSE(deferred_writer->finalize());
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
-    HSMSectionsRegistry resulted_registry;
-    std::optional<RuntimeRequirements> runtime_requirements;
-    OV_ASSERT_NO_THROW(std::tie(resulted_registry, runtime_requirements) =
+    hsm::ReadResult read_result;
+    OV_ASSERT_NO_THROW(read_result =
                            hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators));
+    const auto& [resulted_registry, runtime_requirements, evaluation_result] = read_result;
     ASSERT_FALSE(resulted_registry.has_section_of_type(SectionTypeCode::BATCH_SIZE));
     ASSERT_FALSE(runtime_requirements.has_value());
+    ASSERT_FALSE(evaluation_result.has_value());
 }
 
 /**
@@ -318,7 +320,7 @@ TEST_P(HSMReadWriteTest, RuntimeRequirementsNotPartOfRegistry) {
     hsm::write_to(stream, sections_registry);
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
-    const auto& [registry, runtime_requirements] =
+    const auto& [registry, runtime_requirements, evaluation_result] =
         hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators);
     ASSERT_FALSE(registry.has_section_of_type(SectionTypeCode::RUNTIME_REQUIREMENTS));
 
@@ -327,6 +329,9 @@ TEST_P(HSMReadWriteTest, RuntimeRequirementsNotPartOfRegistry) {
                 CRE({BATCH_SIZE_PTR, ID_0_PTR, CRE::AND_PTR, BATCH_SIZE_PTR, ID_2_PTR}));
     ASSERT_TRUE(runtime_requirements->get_sections_requirements().empty());
     ASSERT_TRUE(runtime_requirements->get_section_id_to_type_mapping().empty());
+
+    ASSERT_TRUE(evaluation_result.has_value());
+    ASSERT_EQ(evaluation_result->final_result, ov::CompatibilityCheck::SUPPORTED);
 }
 
 /**
@@ -344,12 +349,16 @@ TEST_P(HSMReadWriteTest, UnsupportedSectionInstanceSkipped) {
     hsm::write_to(stream, sections_registry);
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
-    HSMSectionsRegistry registry;
-    std::optional<RuntimeRequirements> runtime_requirements;
-    OV_ASSERT_NO_THROW(std::tie(registry, runtime_requirements) =
+    hsm::ReadResult read_result;
+    OV_ASSERT_NO_THROW(read_result =
                            hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators));
+    const auto& [registry, runtime_requirements, evaluation_result] = read_result;
     ASSERT_FALSE(registry.has_section_of_type(SectionTypeCode::IO_LAYOUTS));
     ASSERT_TRUE(runtime_requirements.has_value());
+
+    // The evaluation that led to skipping the section is returned
+    ASSERT_TRUE(evaluation_result.has_value());
+    ASSERT_EQ(evaluation_result->instance_evaluations.at(SectionID(3)), ov::CompatibilityCheck::UNSUPPORTED);
 }
 
 /**
@@ -369,12 +378,16 @@ TEST_P(HSMReadWriteTest, UnsupportedSectionTypeSkipped) {
     hsm::write_to(stream, sections_registry);
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
-    HSMSectionsRegistry registry;
-    std::optional<RuntimeRequirements> runtime_requirements;
-    OV_ASSERT_NO_THROW(std::tie(registry, runtime_requirements) =
+    hsm::ReadResult read_result;
+    OV_ASSERT_NO_THROW(read_result =
                            hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators));
+    const auto& [registry, runtime_requirements, evaluation_result] = read_result;
     ASSERT_FALSE(registry.has_section_of_type(SectionTypeCode::IO_LAYOUTS));
     ASSERT_TRUE(runtime_requirements.has_value());
+
+    // The evaluation that led to skipping the section is returned
+    ASSERT_TRUE(evaluation_result.has_value());
+    ASSERT_FALSE(evaluation_result->type_evaluations.at(SectionTypeCode::IO_LAYOUTS));
 }
 
 /**
@@ -388,7 +401,7 @@ TEST_P(HSMReadWriteTest, NonInlineSection) {
 
     section_readers[SectionTypeCode::IO_LAYOUTS] = IOLayoutsSection::decode;
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
-    const auto& [registry, runtime_requirements] =
+    const auto& [registry, runtime_requirements, evaluation_result] =
         hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators);
 
     auto section = registry.retrieve_unique_section_of_type(SectionTypeCode::IO_LAYOUTS);
@@ -410,10 +423,10 @@ TEST_P(HSMReadWriteTest, OptionalSectionParsingFailure) {
         return std::nullopt;
     };
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
-    HSMSectionsRegistry registry;
-    std::optional<RuntimeRequirements> runtime_requirements;
-    OV_ASSERT_NO_THROW(std::tie(registry, runtime_requirements) =
+    hsm::ReadResult read_result;
+    OV_ASSERT_NO_THROW(read_result =
                            hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators));
+    const auto& [registry, runtime_requirements, evaluation_result] = read_result;
 
     auto section = registry.retrieve_unique_section_of_type(SectionTypeCode::COMPILER_VERSION);
     ASSERT_EQ(std::dynamic_pointer_cast<CompilerVersionSection>(section), nullptr);
@@ -522,7 +535,7 @@ TEST_P(HSMReadWriteTest, MixedCases) {
     hsm::write_to(stream, sections_registry);
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
-    const auto& [registry, runtime_requirements] =
+    const auto& [registry, runtime_requirements, evaluation_result] =
         hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators);
     ASSERT_EQ(registry.count_sections_of_type(SectionTypeCode::IO_LAYOUTS), 2);
     ASSERT_EQ(registry.count_sections_of_type(SectionTypeCode::COMPILER_VERSION), 1);

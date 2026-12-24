@@ -61,6 +61,7 @@ ov_add_test_target(
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/isection.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/isection_type_evaluator.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/runtime_requirements.cpp
+            ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/schedule_variants.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/section_id.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/section_type.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/single_section_instance_evaluator.cpp
@@ -235,6 +236,7 @@ target_sources(${TARGET_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/section_id.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/cre_special_token.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/runtime_requirements.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/schedule_variants.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/sections_string_conversions.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/isection_type_evaluator.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/single_section_instance_evaluator.cpp
