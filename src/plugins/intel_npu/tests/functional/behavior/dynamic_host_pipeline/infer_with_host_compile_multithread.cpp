@@ -360,7 +360,9 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_SingleCompileParallelCreateReque
 
     constexpr size_t kThreadCount = 8;
     auto referenceModel = createModelByName(selectedModelName);
-    const ov::Shape shape = makeInputShape(referenceModel, 1, false);
+    const auto small = makeInputShape(referenceModel, 1, false);
+    const auto large = makeInputShape(referenceModel, 1, true);
+    ASSERT_NE(small, large);
     ov::CompiledModel referenceCompiledModel;
     try {
         referenceCompiledModel = core.compile_model(referenceModel, ov::test::utils::DEVICE_TEMPLATE);
@@ -379,8 +381,9 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_SingleCompileParallelCreateReque
         std::vector<ov::Tensor> inputs(kThreadCount);
         runConcurrentlyAsync(
             kThreadCount,
-            [model, &compiledModel, &referenceCompiledModel, &shape, &requests, &referenceRequests, &inputs](
+            [model, &compiledModel, &referenceCompiledModel, &small, &large, &requests, &referenceRequests, &inputs](
                 size_t threadIdx) {
+                const auto& shape = threadIdx % 2 == 0 ? small : large;
                 requests[threadIdx] = std::make_shared<ov::InferRequest>(compiledModel.create_infer_request());
                 referenceRequests[threadIdx] =
                     std::make_shared<ov::InferRequest>(referenceCompiledModel.create_infer_request());
