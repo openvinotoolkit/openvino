@@ -207,6 +207,8 @@ The following properties are supported (may differ based on current system confi
 | `ov::num_streams`/</br>`NUM_STREAMS` | RW | Sets the per-executor stream/thread limit. Executor layout depends on mode: `AUTO` uses only the task executor; `0` runs `start_async` on the caller thread, uses a single wait executor thread, and disables the callback executor; explicit positive values use separate executors for start, wait, and callback stages, each configured with `num_streams` threads. | `AUTO/`</br>`INT` | `AUTO` |
 | `ov::runtime_requirements`/</br>`RUNTIME_REQUIREMENTS` | RO | Returns a string containing the runtime requirements of the compiled model. The string can be used with `ov::compatibility_check` to check compatibility before import.</br>Throws if no requirements are available for the compiled model (for example weightless models, or Level Zero drivers older than 1.16). | `N/A` | `N/A` |
 | `ov::compatibility_check`/</br>`COMPATIBILITY_CHECK` | RO | Checks whether the current runtime is compatible with a compiled model, using a requirements string passed through `ov::runtime_requirements`. | `SUPPORTED`/</br>`UNSUPPORTED`/</br>`NOT_APPLICABLE` | `NOT_APPLICABLE` |
+| `ov::current_device_descriptor`/</br>`CURRENT_DEVICE_DESCRIPTOR` | RO | Returns the descriptor of the NPU device: an opaque string to pass back through `ov::compilation_device_descriptor`. Supported only when a device is present. See [Compiling for a device descriptor](#compiling-for-a-device-descriptor). | `N/A` | `N/A` |
+| `ov::compilation_device_descriptor`/</br>`COMPILATION_DEVICE_DESCRIPTOR` | RW | Compiles for the device the descriptor was read from, without that device or its driver. See [Compiling for a device descriptor](#compiling-for-a-device-descriptor). | A value read from `ov::current_device_descriptor`, or empty | empty |
 | `ov::optimal_number_of_infer_requests`/</br>`OPTIMAL_NUMBER_OF_INFER_REQUESTS` | RO | Returns the optimal number of inference requests to be used by the application. Depends on the platform version and on ov::hint::performance_mode. Please see the table below. | `N/A` | `N/A` |
 | `ov::range_for_async_infer_requests`/</br>`RANGE_FOR_ASYNC_INFER_REQUESTS` | RO | Returns a tuple (bottom, top, step). </br> Not used by the NPU plugin. | `N/A` | `N/A` |
 | `ov::range_for_streams`/</br>`RANGE_FOR_STREAMS` | RO | Returns a tuple (bottom, top).</br> Not used by the NPU plugin. | `N/A`| `N/A` |
@@ -343,7 +345,7 @@ Note: On Meteor Lake (3720), when the property is set to ``PREFER_PLUGIN`` (by d
 the compiler library integrated in the plugin may not be compatible with driver versions lower than v2565.  
 Users can set ``ov::intel_npu::compiler_type`` to ``PLUGIN`` to force ``Compiler-in-Plugin``, but the blob will fail to execute on incompatible drivers.
 
-If any condition is not met, the plugin automatically falls back to using ``Compiler-In-Driver``.  
+If any condition is not met, the plugin automatically falls back to using ``Compiler-In-Driver``. With ``ov::compilation_device_descriptor`` set, it never falls back, see [Compiling for a device descriptor](#compiling-for-a-device-descriptor).  
 The compiler type used to compile a model can be queried from the resulting ``CompiledModel`` by reading the ``ov::intel_npu::compiler_type`` property.  
 Notes regarding on-device vs offline compilation:
 - For on-device compilation with ``Compiler-In-Plugin``, the plugin queries the platform information from the driver and passes it to the compiler via the device descriptor supplied at compiler creation. With ``Compiler-In-Driver``, the driver provides the same device descriptor to the compiler on the plugin's behalf. Such compiled models are compatible with all the drivers released for that platform.
@@ -366,6 +368,42 @@ This string can later be used before import to check the compatibility of the de
 > Note: `ov::runtime_requirements` is not available for every compiled model. Querying it throws for models without runtime requirements (for example weightless models, or Level Zero drivers older than 1.16); `ov::compatibility_check` returns `NOT_APPLICABLE` in those cases. Before reading the property, the application is recommended to check whether it is present in the model's list of supported properties.
 
 Developers and contributors can find more details on how the plugin handles this data internally (the compile, export, and import flow) in [Runtime Requirements and Compatibility Check](./docs/runtime-requirements.md).
+<br>
+
+### Compiling for a device descriptor
+
+A model can be compiled for an NPU device without the device or its driver being present, in two steps:
+1. While the device is present, read its descriptor and store it:
+```
+    std::string descriptor = core.get_property("NPU", ov::current_device_descriptor);
+```
+2. Later, possibly in another process and on a system with no NPU driver, compile for it and export the blob:
+```
+    auto compiled_model = core.compile_model(model, "NPU", ov::compilation_device_descriptor(descriptor));
+    compiled_model.export_model(blob_stream);
+```
+
+The blob is the one an on-device ``compile_model`` with the same other properties would produce on the device the descriptor was read from, except in the cases listed under the known limitations below. The descriptor selects the device only: all other properties apply as usual, e.g. adding ``ov::intel_npu::tiles(1)`` gives a blob for that device compiled for one tile.
+
+The descriptor carries the device information the plugin hands to the compiler for on-device compilation: the PCI device ID, the device revision (stepping) and the maximum number of tiles. It is opaque: store it and pass it back unchanged. The plugin keeps no state from the read, so the descriptor stays valid in another ``ov::Core`` or process.
+
+Rules:
+- ``ov::current_device_descriptor`` is supported only when a device is present; ``ov::device::id`` selects the device to describe.
+- A value that does not have the exact form the plugin writes, or that no device reports (a device ID of 0 or wider than 16 bits, or no tiles), is rejected, both by ``set_property`` and by ``compile_model``. An empty value means no descriptor, which is the default.
+- When a descriptor is set, it is used even if a device is present: the local device is neither looked up nor bound to the compiled model, which is meant to be exported. ``ov::device::id`` is ignored for compilation. A model loaded from the OpenVINO model cache is the exception, see the known limitations below.
+- ``ov::intel_npu::platform`` cannot be set together with a descriptor: as for on-device compilation, the compiler takes the platform from the device ID in the descriptor. ``AUTO_DETECT`` counts as not set.
+- Only ``Compiler-In-Plugin`` can compile for a descriptor:
+    - ``DRIVER`` is rejected.
+    - ``PLUGIN`` is accepted for any device.
+    - ``PREFER_PLUGIN`` uses ``Compiler-In-Plugin`` and never falls back to ``Compiler-In-Driver``. It is rejected for the devices an on-device compilation serves with ``Compiler-In-Driver`` (3720, and devices the plugin does not know), since the result could not match it. Set ``ov::intel_npu::compiler_type`` to ``PLUGIN`` for them: the blob then matches an on-device compilation with ``PLUGIN``.
+    - Compilation fails if the compiler library is missing. A device the compiler does not support is reported by the compiler. That failure is not remembered: a later compilation with a supported descriptor works.
+- ``query_model`` follows the same rules.
+- ``ov::compilation_device_descriptor`` is part of the OpenVINO model cache key, so compiling one model for several descriptors with ``ov::cache_dir`` set does not mix up the cached blobs.
+
+Known limitations:
+- OpenVINO model cache: when ``ov::cache_dir`` is set, a later ``compile_model`` that finds the blob in the cache imports it for the local device, as for any cached blob. Without a device, the import fails, so the model is compiled again on every call and the cache saves no time. With a device, the compiled model is bound to the local device instead of being meant for export only.
+- NPUW: the NPUW pipelines for LLMs, Flux2 and paged attention pick part of their configuration, e.g. ``NPU_TILES``, from the architecture and the maximum number of tiles of the local device, not from the descriptor. Their result can therefore differ from an on-device compilation on the described device. NPUW is used when ``NPU_USE_NPUW`` is set, and for some models also when it is not set.
+- Weights separation: ``NPU_SEPARATE_WEIGHTS_VERSION=ITERATIVE`` needs the local driver, so it fails with a descriptor even when a device is present. ``ONE_SHOT``, the default with ``Compiler-In-Plugin``, works.
 <br>
 
 ## Stateful models
