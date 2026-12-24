@@ -21,6 +21,7 @@
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
@@ -413,6 +414,35 @@ void InferWithHostCompileTests::checkZeroIO(const std::shared_ptr<ov::Model>& mo
     request.set_output_tensor(replacement);
     ASSERT_NO_FATAL_FAILURE(setInputInferAndCompare(model, request, reference, host, "host_input_zero_output"));
     EXPECT_EQ(request.get_output_tensor().data(), replacement.data());
+}
+
+TEST_P(InferWithHostCompileTests, DynamicInputStaticOutputSkipsPrediction) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    ScopedLogCapture capture;
+    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
+    auto original = createModelByName(selectedModelName);
+    auto input = original->get_parameters().front();
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 1, 2});
+    auto mean = std::make_shared<ov::op::v1::ReduceMean>(input, axes, true);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{mean}, ov::ParameterVector{input});
+    ASSERT_TRUE(model->input().get_partial_shape().is_dynamic());
+    ASSERT_TRUE(model->output().get_partial_shape().is_static());
+    auto setup = prepareRuntimeCompareContext(model);
+    if (setup.status == RuntimeCompareStatus::skip) {
+        GTEST_SKIP() << setup.message;
+    }
+    ASSERT_NE(setup.status, RuntimeCompareStatus::fail) << setup.message;
+    auto& ctx = setup.context;
+    for (bool large : {false, true}) {
+        auto tensor = ov::test::utils::create_and_fill_tensor(ov::element::f32, makeInputShape(original, 1, large), 2, 0);
+        ctx.reqDynamic.set_input_tensor(tensor);
+        ctx.reqReference.set_input_tensor(tensor);
+        capture.clear();
+        ASSERT_NO_FATAL_FAILURE(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, "static_output"));
+        const auto log = capture.str();
+        ASSERT_NE(log.find("execute_vm_runtime - started"), std::string::npos);
+        EXPECT_EQ(log.find("predict_output_shapes - started"), std::string::npos);
+    }
 }
 
 TEST_P(InferWithHostCompileTests, DependentAndIndependentBranches) {

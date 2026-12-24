@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "bytecode_builder.hpp"
+#include "parameters.hpp"
 #include "npu_bytecode_utils/instructions.hpp"
 #include "utils/common.hpp"
 #include "vm_runtime/virtual_machine.h"
@@ -668,6 +669,97 @@ protected:
 
 // The compiler imports a rank-0 network output as a [1] buffer, so output_shape writes a one-entry shape [1] for it.
 // Prediction accepts that and leaves the caller's rank-0 memref unchanged.
+TEST_F(OutputShapePredictionTest, RankedOutputsFollowInputsAcrossLargeSmallLarge) {
+    const Type shape{makeI64BufferType(1, {2})};
+    auto makeCopy = [&](const char* name) {
+        return BytecodeBuilder::FunctionBuilder(name, 4, {shape, shape, shape, shape}, {}, true)
+            .instruction(OpCode::BUFFER_COPY, {2, 0})
+            .instruction(OpCode::BUFFER_COPY, {3, 1})
+            .ret();
+    };
+    auto prediction = makeCopy(NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME);
+    auto inference = makeCopy(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME);
+    const auto bytecode = BytecodeBuilder{}.addFunction(prediction).addFunction(inference).build();
+    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME), NPU_VM_SUCCESS);
+    std::array<npu_vm_runtime_mem_ref, 4> refs{npu_vm_runtime_mem_ref(1), npu_vm_runtime_mem_ref(1),
+                                               npu_vm_runtime_mem_ref(2), npu_vm_runtime_mem_ref(2)};
+    std::array<npu_vm_runtime_mem_ref_handle_t, 4> handles{};
+    for (size_t index = 0; index < handles.size(); ++index) {
+        handles[index] = reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&refs[index]);
+    }
+    npu_vm_runtime_predict_output_shape_params_t2 params{};
+    params.pInputs = handles.data();
+    params.numOfInputs = 2;
+    params.pOutputs = handles.data() + 2;
+    params.numOfOutputs = 2;
+    int64_t length = 2;
+    int64_t stride = 1;
+    for (int64_t width : {64, 3, 64}) {
+        int64_t dimensions[2][2] = {{2, width}, {width, 5}};
+        for (size_t port = 0; port < 2; ++port) {
+            auto* values = dimensions[port];
+            ASSERT_EQ(npuVMRuntimeSetMemRef(handles[port], values, values, 0, &length, &stride, 1),
+                      NPU_VM_RUNTIME_RESULT_SUCCESS);
+        }
+        ASSERT_EQ(npu_vm_predict_output_shape(engine, &params), NPU_VM_SUCCESS);
+        EXPECT_EQ(refs[2].sizes, (std::vector<int64_t>{2, width}));
+        EXPECT_EQ(refs[2].strides, (std::vector<int64_t>{width, 1}));
+        EXPECT_EQ(refs[3].sizes, (std::vector<int64_t>{width, 5}));
+        EXPECT_EQ(refs[3].strides, (std::vector<int64_t>{5, 1}));
+        npu_vm_runtime_mem_ref first(1), second(1);
+        npu_vm_runtime_mem_ref_handle_t outputs[] = {reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&first),
+                                                     reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&second)};
+        int64_t results[2][2]{};
+        for (size_t port = 0; port < 2; ++port) {
+            auto* values = results[port];
+            ASSERT_EQ(npuVMRuntimeSetMemRef(outputs[port], values, values, 0, &length, &stride, 1),
+                      NPU_VM_RUNTIME_RESULT_SUCCESS);
+        }
+        npu_vm_runtime_execute_params2_t execute{};
+        execute.pInputs = handles.data();
+        execute.pOutputs = outputs;
+        execute.numOfInputs = execute.numOfOutputs = 2;
+        ASSERT_EQ(npu_vm_infer2(engine, &execute), NPU_VM_SUCCESS);
+        for (size_t port = 0; port < 2; ++port) {
+            EXPECT_TRUE(std::equal(results[port], results[port] + 2, dimensions[port]));
+        }
+    }
+}
+
+TEST_F(OutputShapePredictionTest, MissingPredictionFunctionLeavesShapeUntouched) {
+    const auto bytecode = makeCopyIntoMemRefParameterBytecode(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME, 1, 9);
+    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
+    npu_vm_runtime_mem_ref output(1);
+    output.sizes[0] = 17;
+    auto handle = reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&output);
+    npu_vm_runtime_predict_output_shape_params_t2 params{};
+    params.numOfOutputs = 1;
+    params.pOutputs = &handle;
+    EXPECT_EQ(npu_vm_predict_output_shape(engine, &params), NPU_VM_ERROR_OUTPUT_SHAPE_PREDICTION_FAILED);
+    EXPECT_EQ(output.sizes[0], 17);
+}
+
+TEST_F(OutputShapePredictionTest, InvalidDescriptorsThenValidPredictionOnSameEngine) {
+    ASSERT_NO_FATAL_FAILURE(loadScalarPrediction(7));
+    npu_vm_runtime_mem_ref output(1);
+    auto handle = reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&output);
+    npu_vm_runtime_predict_output_shape_params_t2 params{};
+    params.pOutputs = &handle;
+    EXPECT_EQ(npu_vm_predict_output_shape(engine, &params), NPU_VM_ERROR_OUTPUT_SHAPE_PREDICTION_FAILED);
+    params.numOfOutputs = 1;
+    params.pOutputs = nullptr;
+    EXPECT_EQ(npu_vm_predict_output_shape(engine, &params), NPU_VM_ERROR_OUTPUT_SHAPE_PREDICTION_FAILED);
+    params.pOutputs = &handle;
+    handle = nullptr;
+    EXPECT_EQ(npu_vm_predict_output_shape(engine, &params), NPU_VM_ERROR_OUTPUT_SHAPE_PREDICTION_FAILED);
+    int64_t rank = -1;
+    EXPECT_EQ(predictRankZeroOutput(engine, rank), NPU_VM_ERROR_OUTPUT_SHAPE_PREDICTION_FAILED);
+    handle = reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&output);
+    ASSERT_EQ(npu_vm_predict_output_shape(engine, &params), NPU_VM_SUCCESS);
+    EXPECT_EQ(output.sizes[0], 7);
+    EXPECT_EQ(output.strides[0], 1);
+}
+
 TEST_F(OutputShapePredictionTest, PredictOutputShapeOfRankZeroOutputReadsOneEntryShape) {
     ASSERT_NO_FATAL_FAILURE(loadScalarPrediction(1));
     for (int run = 0; run < 2; ++run) {
