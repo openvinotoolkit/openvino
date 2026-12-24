@@ -6,6 +6,8 @@
 
 #include "kernel_selector_utils.h"
 
+#include <algorithm>
+
 namespace kernel_selector {
 
 namespace {
@@ -77,7 +79,11 @@ JitConstants ConcatenationKernel_channels_last::GetJitConstants(const concatenat
 
 KernelsData ConcatenationKernel_channels_last::GetKernelsData(const Params& p) const {
     const auto& params = static_cast<const concatenation_params&>(p);
-    if (params.inputs.size() > max_one_kernel_inputs) {
+    // The single launch would be skipped as a whole if any input is empty; per-input kernels skip only that one.
+    const bool has_empty_input = std::any_of(params.inputs.begin(), params.inputs.end(), [](const DataTensor& in) {
+        return in.LogicalSize() == 0;
+    });
+    if (params.inputs.size() > max_one_kernel_inputs || has_empty_input) {
         return GetCommonKernelsData(p);
     }
     if (!Validate(p)) {
