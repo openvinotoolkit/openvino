@@ -2742,17 +2742,10 @@ void jit_is_finite_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
     auto vmm_src = Vmm(in_vec_idxs[0]);
     auto vmm_dst = Vmm(out_vec_idxs[0]);
 
-    h->uni_vandps(vmm_src, vmm_src, table_val("inf"));
-    h->uni_vcmpps(vmm_src, vmm_src, table_val("inf"), 0B00000100);  // NEq
-
-    if (isa == x64::avx2) {
-        h->uni_vandps(vmm_dst, vmm_src, table_val("one"));
-    } else {
-        if (vmm_src.getIdx() != vmm_dst.getIdx()) {
-            h->uni_vmovups(vmm_dst, vmm_src);
-        }
-        h->uni_vandps(vmm_dst, vmm_dst, table_val("one"));
-    }
+    // vmm_src must be preserved: in Snippets it may still be used by other expressions
+    h->uni_vandps(vmm_dst, vmm_src, table_val("inf"));
+    h->uni_vcmpps(vmm_dst, vmm_dst, table_val("inf"), 0B00000100);  // NEq
+    h->uni_vandps(vmm_dst, vmm_dst, table_val("one"));
 }
 
 void jit_is_finite_emitter::emit_impl(const std::vector<size_t>& in_vec_idxs,
@@ -2822,24 +2815,15 @@ void jit_is_inf_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
         auto vmm_src = Vmm(in_vec_idxs[0]);
         auto vmm_dst = Vmm(out_vec_idxs[0]);
 
-        if (detect_positive) {
-            if (detect_negative) {
-                h->uni_vpslld(vmm_src, vmm_src, 1);
-                h->uni_vpsrld(vmm_src, vmm_src, 1);
-            }
-            h->uni_vpcmpeqd(vmm_src, vmm_src, table_val("inf"));
-        } else if (detect_negative) {
-            h->uni_vpcmpeqd(vmm_src, vmm_src, table_val("inf_neg"));
-        }
-
-        if (isa == x64::avx2) {
-            h->uni_vandps(vmm_dst, vmm_src, table_val("one"));
+        // vmm_src must be preserved: in Snippets it may still be used by other expressions
+        if (detect_positive && detect_negative) {
+            h->uni_vpslld(vmm_dst, vmm_src, 1);
+            h->uni_vpsrld(vmm_dst, vmm_dst, 1);
+            h->uni_vpcmpeqd(vmm_dst, vmm_dst, table_val("inf"));
         } else {
-            if (vmm_src.getIdx() != vmm_dst.getIdx()) {
-                h->uni_vmovups(vmm_dst, vmm_src);
-            }
-            h->uni_vandps(vmm_dst, vmm_dst, table_val("one"));
+            h->uni_vpcmpeqd(vmm_dst, vmm_src, detect_positive ? table_val("inf") : table_val("inf_neg"));
         }
+        h->uni_vandps(vmm_dst, vmm_dst, table_val("one"));
     } else {
         auto vmm_dst = Vmm(out_vec_idxs[0]);
         h->uni_vxorps(vmm_dst, vmm_dst, vmm_dst);
@@ -2888,15 +2872,9 @@ void jit_is_nan_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
     auto vmm_src = Vmm(in_vec_idxs[0]);
     auto vmm_dst = Vmm(out_vec_idxs[0]);
 
-    h->uni_vcmpps(vmm_src, vmm_src, vmm_src, 0B00000100);
-    if (isa == x64::avx2) {
-        h->uni_vandps(vmm_dst, vmm_src, table_val("one"));
-    } else {
-        if (vmm_dst.getIdx() != vmm_src.getIdx()) {
-            h->uni_vmovups(vmm_dst, vmm_src);
-        }
-        h->uni_vandps(vmm_dst, vmm_dst, table_val("one"));
-    }
+    // vmm_src must be preserved: in Snippets it may still be used by other expressions
+    h->uni_vcmpps(vmm_dst, vmm_src, vmm_src, 0B00000100);
+    h->uni_vandps(vmm_dst, vmm_dst, table_val("one"));
 }
 
 void jit_is_nan_emitter::emit_impl(const std::vector<size_t>& in_vec_idxs,
