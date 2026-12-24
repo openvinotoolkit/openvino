@@ -137,6 +137,10 @@ public:
 
     RuntimeCompareSetupResult prepareRuntimeCompareContext(const std::shared_ptr<ov::Model>& model);
     void runDynamicShapeTransition(bool startLarge);
+    void checkZeroIO(const std::shared_ptr<ov::Model>& model,
+                     ov::InferRequest& request,
+                     ov::InferRequest& reference,
+                     bool replaceInput);
 
 protected:
     ov::Core core;
@@ -376,75 +380,38 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
     logCapture.clear();
     ov::InferRequest reqDynamic1 = testContext.compiledModel.create_infer_request();
     ov::InferRequest reqReference1 = testContext.referenceCompiledModel.create_infer_request();
-    setInputInferAndCompare(model, reqDynamic1, reqReference1, inTensor, "CompileAndInferWithZeroTensor_second");
+    ASSERT_NO_FATAL_FAILURE(setInputInferAndCompare(model, reqDynamic1, reqReference1, inTensor, "second_request"));
+    testContext.reqDynamic = ov::InferRequest{};
+    checkZeroIO(model, reqDynamic1, reqReference1, true);
+}
 
-    logCapture.clear();
-    auto zeroContext = core.get_default_context(target_device);
-    auto inputTensorForThirdInfer = zeroContext.create_host_tensor(model->input().get_element_type(), shape);
-    auto inputSourceForThirdInfer =
-        ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 50);
-    ASSERT_EQ(inputSourceForThirdInfer.get_byte_size(), inputTensorForThirdInfer.get_byte_size());
-    std::memcpy(inputTensorForThirdInfer.data(),
-                inputSourceForThirdInfer.data(),
-                inputSourceForThirdInfer.get_byte_size());
-    setInputInferAndCompare(model,
-                            reqDynamic1,
-                            reqReference1,
-                            inputTensorForThirdInfer,
-                            "CompileAndInferWithZeroTensor_third");
-
-    logCapture.clear();
-    auto inputHostTensorForForthInfer = zeroContext.create_host_tensor(model->input().get_element_type(), shape);
-    auto hostTensorSourceForForthInfer =
-        ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    ASSERT_EQ(hostTensorSourceForForthInfer.get_byte_size(), inputHostTensorForForthInfer.get_byte_size())
-        << "Source and destination tensors must have identical byte sizes for copy";
-    std::memcpy(inputHostTensorForForthInfer.data(),
-                hostTensorSourceForForthInfer.data(),
-                hostTensorSourceForForthInfer.get_byte_size());
-    setInputInferAndCompare(model,
-                            reqDynamic1,
-                            reqReference1,
-                            inputHostTensorForForthInfer,
-                            "CompileAndInferWithZeroTensor_fourth");
-
-    logCapture.clear();
-    auto outputShape = reqDynamic1.get_tensor(model->output()).get_shape();
-    auto zeroOutputTensorForFifthInfer =
-        zeroContext.create_host_tensor(model->output().get_element_type(), outputShape);
-    auto hostTensorSourceForOutputForFifthInfer =
-        ov::test::utils::create_and_fill_tensor(model->output().get_element_type(), outputShape, 100, 0);
-    ASSERT_EQ(hostTensorSourceForOutputForFifthInfer.get_byte_size(), zeroOutputTensorForFifthInfer.get_byte_size())
-        << "Source and destination tensors must have identical byte sizes for copy";
-    std::memcpy(zeroOutputTensorForFifthInfer.data(),
-                hostTensorSourceForOutputForFifthInfer.data(),
-                hostTensorSourceForOutputForFifthInfer.get_byte_size());
-    OV_ASSERT_NO_THROW(reqDynamic1.set_tensor(model->output(), zeroOutputTensorForFifthInfer));
-    inferAndCompare(model, reqDynamic1, reqReference1, "CompileAndInferWithZeroTensor_fifth");
-
-    logCapture.clear();
-    auto inputTensorForSixthInfer =
-        ov::test::utils::create_and_fill_tensor(model->input().get_element_type(),
-                                                reqDynamic1.get_tensor(model->input()).get_shape(),
-                                                100,
-                                                0);
-
-    auto outputShapeForSixthInfer = reqDynamic1.get_tensor(model->output()).get_shape();
-    auto zeroOutputTensorForSixthInfer =
-        zeroContext.create_host_tensor(model->output().get_element_type(), outputShapeForSixthInfer);
-    auto hostTensorSourceForOutputForSixthInfer =
-        ov::test::utils::create_and_fill_tensor(model->output().get_element_type(), outputShapeForSixthInfer, 100, 0);
-    ASSERT_EQ(hostTensorSourceForOutputForSixthInfer.get_byte_size(), zeroOutputTensorForSixthInfer.get_byte_size())
-        << "Source and destination tensors must have identical byte sizes for copy";
-    std::memcpy(zeroOutputTensorForSixthInfer.data(),
-                hostTensorSourceForOutputForSixthInfer.data(),
-                hostTensorSourceForOutputForSixthInfer.get_byte_size());
-    OV_ASSERT_NO_THROW(reqDynamic1.set_tensor(model->output(), zeroOutputTensorForSixthInfer));
-    setInputInferAndCompare(model,
-                            reqDynamic1,
-                            reqReference1,
-                            inputTensorForSixthInfer,
-                            "CompileAndInferWithZeroTensor_sixth");
+void InferWithHostCompileTests::checkZeroIO(const std::shared_ptr<ov::Model>& model,
+                                          ov::InferRequest& request,
+                                          ov::InferRequest& reference,
+                                          bool replaceInput) {
+    auto context = core.get_default_context(target_device);
+    const auto shape = makeInputShape(model, 1, true);
+    const auto type = model->input().get_element_type();
+    auto input = context.create_host_tensor(type, shape);
+    ov::test::utils::create_and_fill_tensor(type, shape, 100, 50).copy_to(input);
+    ASSERT_NO_FATAL_FAILURE(setInputInferAndCompare(model, request, reference, input, "zero_input"));
+    auto host = ov::test::utils::create_and_fill_tensor(type, shape, 100, 0);
+    if (replaceInput) {
+        auto replacement = context.create_host_tensor(type, shape);
+        ASSERT_NE(input.data(), replacement.data());
+        host.copy_to(replacement);
+        ASSERT_NO_FATAL_FAILURE(setInputInferAndCompare(model, request, reference, replacement, "replace_zero_input"));
+    }
+    const auto outputShape = request.get_output_tensor().get_shape();
+    const auto outputType = model->output().get_element_type();
+    auto output = context.create_host_tensor(outputType, outputShape);
+    request.set_output_tensor(output);
+    ASSERT_NO_FATAL_FAILURE(inferAndCompare(model, request, reference, "zero_io"));
+    auto replacement = context.create_host_tensor(outputType, outputShape);
+    ASSERT_NE(output.data(), replacement.data());
+    request.set_output_tensor(replacement);
+    ASSERT_NO_FATAL_FAILURE(setInputInferAndCompare(model, request, reference, host, "host_input_zero_output"));
+    EXPECT_EQ(request.get_output_tensor().data(), replacement.data());
 }
 
 TEST_P(InferWithHostCompileTests, DynamicBatchUsesOneVMExecution) {
