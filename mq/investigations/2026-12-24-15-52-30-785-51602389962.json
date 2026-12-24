@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-24-15-52-30-785-51602389962",
+  "timestamp": "2026-12-24T15:52:30Z",
+  "run_id": "51602389962",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51602389962",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "39239",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39239",
+  "author": "axinging",
+  "category": "Flaky Test",
+  "title": "smoke/benchmark_app_sub_ms_console_output_only fails when average latency exceeds 1.0ms threshold",
+  "signature": "test_benchmark_app_sub_ms_console_output_only avg latency exceeds 1 0 ms sub millisecond threshold assertionerror|Flaky Test",
+  "signature_hash": "888e75100389da06",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "Samples tests step: test_benchmark_app_sub_ms_console_output_only[False-Python] asserts ' us' in output but Python benchmark_app printed ms because Average latency was 2.29 ms (one 44.12 ms outlier); 1 failed, 205 passed, 13 skipped"
+    },
+    {
+      "name": "Pytorch Layer Tests / PyTorch Layer Tests",
+      "conclusion": "failure",
+      "symptom": "All pytest tests passed (17347 passed) but Upload Test Results step failed: Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 only because the Samples and PyTorch Layer Tests jobs failed"
+    }
+  ],
+  "key_errors": [
+    "tests\\smoke_tests\\test_benchmark_app.py:527: AssertionError (assert ' us' in output)",
+    "[ INFO ]    Median:        0.07 ms / Average:       2.29 ms / Max:           44.12 ms",
+    "FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[False-Python]",
+    "============ 1 failed, 205 passed, 13 skipped in 166.38s (0:02:46) ============",
+    "##[error]Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED",
+    "fatal: unable to access 'https://github.com/openvinotoolkit/openvino/': Failed to connect to github.com port 443 after 2120 ms: Could not connect to server"
+  ],
+  "root_cause": "Two independent transient failures. (1) The Python benchmark_app switches console latency formatting to microseconds only when the average latency is below 1.0 ms (use_console_microseconds in tools/benchmark_tool/openvino/tools/benchmark/main.py). In the failing Windows run the 20-iteration sync run on a trivial Relu model had a median of 0.07 ms but a single 44.12 ms outlier pushed the average to 2.29 ms, so ms formatting was used and the test assertion ' us' in output failed. This is a timing-sensitive test on a shared Windows runner, not related to PR 39239 which only touches NPUW files under src/plugins/intel_npu. (2) The PyTorch Layer Tests job passed all tests but the Upload Test Results step could not reach the GitHub artifact service (ECONNREFUSED), followed by a git fatal connect failure to github.com, i.e. a runner network outage.",
+  "reproduction_steps": "N/A for the network failure. For the flaky test: run pytest tests/samples_tests/smoke_tests/test_benchmark_app.py -k sub_ms_console_output_only repeatedly on a loaded Windows machine; it fails when any single iteration is slow enough to lift the 20-iteration average above 1 ms.",
+  "recommended_actions": [
+    "Re-run the failed jobs; both failures are transient and unrelated to PR 39239.",
+    "Make test_benchmark_app_sub_ms_console_output_only robust to outliers (e.g. use the median, increase -niter, or retry) in tests/samples_tests/smoke_tests/test_benchmark_app.py.",
+    "Track repeated artifact-service ECONNREFUSED failures on the Windows self-hosted runners with the infrastructure team."
+  ],
+  "prevention_strategies": "Avoid asserting on absolute timing-derived output formats in smoke tests running on shared runners; consider retry on artifact upload steps for network resilience.",
+  "historical_context": "Flaky Test pattern 888e75100389da06 has now been seen 8 times since 2026-11-05. Network pattern 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED) has been seen 8 times since 2026-07-16."
+}
