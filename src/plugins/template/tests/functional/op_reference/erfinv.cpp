@@ -41,6 +41,8 @@ public:
         refOutData = {params.refData};
         if (params.inType == ov::element::f32 || params.inType == ov::element::f64) {
             threshold = 2e-5f;
+        } else if (params.inType == ov::element::f16) {
+            threshold = 1e-3f;
         }
     }
     static std::string getTestCaseName(const testing::TestParamInfo<ErfInvParams>& obj) {
@@ -110,12 +112,11 @@ std::vector<ErfInvParams> generateErfInvFloatParams() {
     // bf16: skip finite high-domain test entirely
 
     // Boundary: x=±1 → ±inf
-    params.emplace_back(
-        ErfInvParams(
-            ov::PartialShape{2},
-            IN_ET,
-            std::vector<T>{T(1.0f), T(-1.0f)},
-            std::vector<T>{T(std::numeric_limits<float>::infinity()), T(-std::numeric_limits<float>::infinity())}));
+    params.emplace_back(ErfInvParams(
+        ov::PartialShape{2},
+        IN_ET,
+        std::vector<T>{T(1.0f), T(-1.0f)},
+        std::vector<T>{T(std::numeric_limits<float>::infinity()), T(-std::numeric_limits<float>::infinity())}));
 
     return params;
 }
@@ -134,13 +135,11 @@ std::vector<ErfInvParams> generateErfInvF64Params() {
                                          1.1630871536766741,
                                          -1.1630871536766741}),
         // High domain (w >= 5, |x| >= 0.9966): ±0.999, ±0.9999
-        ErfInvParams(ov::PartialShape{4},
-                     ov::element::f64,
-                     std::vector<double>{0.999, -0.999, 0.9999, -0.9999},
-                     std::vector<double>{2.3267537568654619,
-                                         -2.3267537568654619,
-                                         2.7510639731551110,
-                                         -2.7510639731551110}),
+        ErfInvParams(
+            ov::PartialShape{4},
+            ov::element::f64,
+            std::vector<double>{0.999, -0.999, 0.9999, -0.9999},
+            std::vector<double>{2.3267537568654619, -2.3267537568654619, 2.7510639731551110, -2.7510639731551110}),
         ErfInvParams(
             ov::PartialShape{2},
             ov::element::f64,
