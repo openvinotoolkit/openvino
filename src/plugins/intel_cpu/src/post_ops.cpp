@@ -49,6 +49,7 @@ EltwiseKind getEltwiseKind(const Algorithm alg) {
     case Algorithm::EltwiseSoftSign:
     case Algorithm::EltwiseErfInv:
     case Algorithm::EltwiseLog:
+    case Algorithm::EltwiseIsInf:  // alpha and beta keep detect_negative and detect_positive
         return EltwiseKind::Activation;
     // ScaleShift algorithms
     case Algorithm::EltwiseAdd:
@@ -63,7 +64,6 @@ EltwiseKind getEltwiseKind(const Algorithm alg) {
     case Algorithm::EltwiseMinimum:
     case Algorithm::EltwiseSquaredDifference:
     case Algorithm::EltwiseIsFinite:
-    case Algorithm::EltwiseIsInf:
     case Algorithm::EltwiseIsNaN:
     case Algorithm::EltwiseEqual:
     case Algorithm::EltwiseNotEqual:
@@ -141,8 +141,6 @@ ScaleShiftPostOp::Type convertToScaleShiftOpt(const Algorithm alg) {
         return ScaleShiftPostOp::Type::less_equal;
     case Algorithm::EltwiseIsFinite:
         return ScaleShiftPostOp::Type::is_finite;
-    case Algorithm::EltwiseIsInf:
-        return ScaleShiftPostOp::Type::is_inf;
     case Algorithm::EltwiseIsNaN:
         return ScaleShiftPostOp::Type::is_nan;
     case Algorithm::EltwiseBitwiseAnd:
@@ -211,6 +209,8 @@ ActivationPostOp::Type convertToActivationPostOpt(const Algorithm alg) {
         return ActivationPostOp::Type::erfinv;
     case Algorithm::EltwiseLog:
         return ActivationPostOp::Type::log;
+    case Algorithm::EltwiseIsInf:
+        return ActivationPostOp::Type::is_inf;
     default:
         OPENVINO_THROW("Unexpected eltwise algorithm: ", algToString(alg));
     }
@@ -281,6 +281,8 @@ Algorithm convertToEltwiseAlgorithm(const ActivationPostOp::Type type) {
         return Algorithm::EltwiseErfInv;
     case ActivationPostOp::Type::log:
         return Algorithm::EltwiseLog;
+    case ActivationPostOp::Type::is_inf:
+        return Algorithm::EltwiseIsInf;
     default:
         OPENVINO_THROW("Unsupported ActivationPostOp::Type");
     }
@@ -336,8 +338,6 @@ Algorithm convertToEltwiseAlgorithm(const ScaleShiftPostOp::Type type) {
         return Algorithm::EltwiseLessEqual;
     case ScaleShiftPostOp::Type::is_finite:
         return Algorithm::EltwiseIsFinite;
-    case ScaleShiftPostOp::Type::is_inf:
-        return Algorithm::EltwiseIsInf;
     case ScaleShiftPostOp::Type::is_nan:
         return Algorithm::EltwiseIsNaN;
     case ScaleShiftPostOp::Type::bitwise_and:
