@@ -265,6 +265,90 @@ __kernel void custom(__global const float* values, __global const float* fixed,
     });
 }
 
+// A dynamic custom primitive restores its shape-inference operation through the importing Core, so that Core
+// must have the user extension. These tests cover a Core that doesn't.
+class CustomCacheExtensionAtImport : public CustomCacheBoundary {
+protected:
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(CustomCacheBoundary::SetUp());
+        ASSERT_NO_FATAL_FAILURE(write_custom_config("CacheBoundary",
+                                                    R"(
+__kernel void custom(__global const float* values, __global float* output) {
+    const size_t i = get_global_id(0);
+    output[i] = values[i] + 1.0f;
+})",
+                                                    1,
+                                                    1));
+        auto values = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 4});
+        auto custom = std::make_shared<CacheBoundary>(ov::OutputVector{values}, false);
+        model = std::make_shared<ov::Model>(ov::OutputVector{custom}, ov::ParameterVector{values});
+    }
+
+    ov::AnyMap compile_config() const {
+        return {ov::hint::inference_precision(ov::element::f32), {"CONFIG_FILE", (directory / "custom.xml").string()}};
+    }
+
+    ov::AnyMap cache_config() const {
+        auto config = compile_config();
+        config.insert(ov::cache_dir((directory / "cache").string()));
+        return config;
+    }
+
+    // Exports from a Core that is destroyed before the caller imports
+    std::stringstream export_from_separate_core() const {
+        std::stringstream blob(std::ios::in | std::ios::out | std::ios::binary);
+        ov::Core compiler;
+        compiler.add_extension(std::make_shared<ov::OpExtension<CacheBoundary>>());
+        compiler.compile_model(model, ov::test::utils::DEVICE_GPU, compile_config()).export_model(blob);
+        blob.seekg(0);
+        return blob;
+    }
+
+    // The output shape follows the input batch only through CacheBoundary::validate_and_infer_types()
+    static void check_batches(ov::InferRequest request) {
+        for (const size_t batch : {1, 3, 2}) {
+            const auto input = make_input({batch, 4}, 0.f);
+            request.set_input_tensor(input);
+            request.infer();
+            ASSERT_NO_FATAL_FAILURE(check_output(request.get_output_tensor(), input, 1.f));
+        }
+    }
+
+    std::shared_ptr<ov::Model> model;
+};
+
+TEST_F(CustomCacheExtensionAtImport, smoke_ImportWithoutExtensionThrows) {
+    auto blob = export_from_separate_core();
+    ov::Core importer;
+    // ov::Core wraps every failure in ov::Exception, so match the reason: the shape IR names an unknown opset
+    OV_EXPECT_THROW_HAS_SUBSTRING(importer.import_model(blob, ov::test::utils::DEVICE_GPU, {ov::hint::inference_precision(ov::element::f32)}),
+                                  ov::Exception,
+                                  std::string("unsupported opset: cache_test_extension"));
+}
+
+TEST_F(CustomCacheExtensionAtImport, smoke_CacheWithoutExtensionFallsBackToCompilation) {
+    {
+        ov::Core writer;
+        writer.add_extension(std::make_shared<ov::OpExtension<CacheBoundary>>());
+        auto cold = writer.compile_model(model, ov::test::utils::DEVICE_GPU, cache_config());
+        ASSERT_FALSE(cold.get_property(ov::loaded_from_cache));
+    }
+    {
+        // Positive control: the entry exists and is importable by another Core that has the extension, so a
+        // cache miss can't make the check below pass
+        ov::Core verifier;
+        verifier.add_extension(std::make_shared<ov::OpExtension<CacheBoundary>>());
+        ASSERT_TRUE(verifier.compile_model(model, ov::test::utils::DEVICE_GPU, cache_config()).get_property(ov::loaded_from_cache));
+    }
+    // The model object already holds CacheBoundary nodes, so compiling it needs no registration; the cached blob
+    // can't be imported without one, and the Core recompiles instead of failing (CoreImpl::load_model_from_cache
+    // swallows import errors; see the TODO referencing #54335 there)
+    ov::Core reader;
+    auto compiled = reader.compile_model(model, ov::test::utils::DEVICE_GPU, cache_config());
+    EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+    ASSERT_NO_FATAL_FAILURE(check_batches(compiled.create_infer_request()));
+}
+
 TEST_F(CustomCacheBoundary, smoke_RestoresPrivateAtan2) {
     ASSERT_NO_FATAL_FAILURE(write_custom_config("Atan2",
                                                 R"(
