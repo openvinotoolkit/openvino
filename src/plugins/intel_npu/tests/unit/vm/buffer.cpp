@@ -459,6 +459,32 @@ TEST(VirtualMachineBufferManagerArenaTest, RecycleReusesDeviceMemoryAcrossRounds
     EXPECT_EQ(counters.live, slabsAfterFirst);
 }
 
+TEST(VirtualMachineBufferManagerArenaTest, AlternatingSizesStayWithinWarmAllocation) {
+    AllocCounters counters;
+    {
+        BufferManager manager(DEFAULT_BUFFER_MEMORY_LIMIT_BYTES, makeCountingArena(counters));
+        manager.create(kPage);
+        manager.recycle();
+        const auto warm = counters.allocCalls;
+        ASSERT_GT(warm, 0);
+        for (int round = 0; round < 20; ++round) {
+            SCOPED_TRACE(round);
+            for (size_t bytes : {kPage / 4, kPage, kPage / 2, kPage / 4}) {
+                const auto parent = manager.create(bytes);
+                const auto view = manager.createFromBuffer(parent, 1, bytes - 1);
+                EXPECT_EQ(manager.getCurrentMemorySize(), bytes);
+                manager.recycle();
+                EXPECT_FALSE(manager.exists(parent));
+                EXPECT_FALSE(manager.exists(view));
+                EXPECT_EQ(manager.getCurrentMemorySize(), 0u);
+                EXPECT_EQ(counters.allocCalls, warm);
+                EXPECT_EQ(counters.live, warm);
+            }
+        }
+    }
+    EXPECT_EQ(counters.live, 0);
+}
+
 TEST(VirtualMachineBufferManagerArenaTest, RecycleRetainsUnderlyingSlabsForReuse) {
     AllocCounters counters;
     BufferManager manager(DEFAULT_BUFFER_MEMORY_LIMIT_BYTES, makeCountingArena(counters));
@@ -556,8 +582,11 @@ TEST(VirtualMachineBufferManagerLeafTest, RecycleDeallocatesOwnedBuffersWithLeaf
         ASSERT_EQ(counters.live, 2);
         ASSERT_EQ(manager.getCurrentMemorySize(), 64u + size);
         const auto borrowed = manager.createFromMemory(external.data(), external.size(), Permission::Read);
+        const auto view = manager.createFromBuffer(borrowed, 1, 2);
+        ASSERT_TRUE(manager.exists(view));
         ASSERT_EQ(counters.live, 2);
         manager.recycle();
+        EXPECT_FALSE(manager.exists(view));
         EXPECT_FALSE(manager.exists(borrowed));
         EXPECT_EQ(external, expected);
         EXPECT_EQ(counters.live, 0);

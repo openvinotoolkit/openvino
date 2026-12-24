@@ -1305,6 +1305,48 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_SamePtrSameShape) {
 // where vm_runtime must correctly reset output dirty bits (as opposed to the
 // known bug where it used pInputs instead of pOutputs for output dirty-bit
 // reset — if that bug were present every inference would incorrectly re-record).
+TEST_P(InferWithHostCompileTests, RebindGrownInputAndCycleWorkingSizes) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    auto model = createModelByName(selectedModelName);
+    auto setup = prepareRuntimeCompareContext(model);
+    if (setup.status == RuntimeCompareStatus::skip) {
+        GTEST_SKIP() << setup.message;
+    }
+    ASSERT_NE(setup.status, RuntimeCompareStatus::fail) << setup.message;
+    auto& request = setup.context.reqDynamic;
+    auto& reference = setup.context.reqReference;
+    const auto small = model->input().get_partial_shape().get_min_shape();
+    const auto medium = makeInputShape(model, 1, false);
+    const auto large = makeInputShape(model, 1, true);
+    const auto type = model->input().get_element_type();
+    ov::Tensor input(type, small);
+    auto check = [&](const ov::Shape& shape, int seed) {
+        input.set_shape(shape);
+        auto expected = ov::test::utils::create_and_fill_tensor(type, shape, 100, 0, 1, seed);
+        expected.copy_to(input);
+        request.set_input_tensor(input);
+        reference.set_input_tensor(expected);
+        const auto bound = request.get_input_tensor();
+        ASSERT_EQ(bound.data(), input.data());
+        ASSERT_EQ(bound.get_shape(), shape);
+        ASSERT_EQ(bound.get_strides(), expected.get_strides());
+        ASSERT_NO_FATAL_FAILURE(inferAndCompare(model, request, reference, "cycle"));
+        EXPECT_EQ(request.get_output_tensor().get_shape(), makeOutputShape(selectedModelName, shape));
+    };
+    ASSERT_NO_FATAL_FAILURE(check(small, 1));
+    const auto initial = reinterpret_cast<uintptr_t>(input.data());
+    ASSERT_NO_FATAL_FAILURE(check(large, 2));
+    ASSERT_NE(reinterpret_cast<uintptr_t>(input.data()), initial);
+    ASSERT_NO_FATAL_FAILURE(inferAndCompare(model, request, reference, "reuse_after_growth"));
+    int seed = 3;
+    for (int round = 0; round < 20; ++round) {
+        SCOPED_TRACE(round);
+        for (const auto& shape : {small, large, medium, small}) {
+            ASSERT_NO_FATAL_FAILURE(check(shape, seed++));
+        }
+    }
+}
+
 TEST_P(InferWithHostCompileTests, MemRefReuse_OutputPtrChange) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
