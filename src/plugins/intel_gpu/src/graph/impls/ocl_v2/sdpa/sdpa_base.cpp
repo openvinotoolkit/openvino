@@ -346,7 +346,14 @@ JitConstants SDPABase::get_jit_constants(const kernel_impl_params& params) const
     GPU_DEBUG_TRACE_DETAIL << "broadcast_axis = " << broadcast_axis << ", group_size = " << group_size << std::endl;
     if (broadcast_axis != -1) {
         jit.make("BROADCAST_GROUP_SIZE", group_size);
-        jit.make("DO_BROADCAST_KEY_VALUE", get_broadcast_input_str(params.input_layouts[0].get_rank(), broadcast_axis, group_size));
+        // K and V are indexed in their own transposed layouts, so each divides its own head axis (broadcast_axis is K's).
+        int64_t v_broadcast_axis = broadcast_axis;
+        if (params.is_type<scaled_dot_product_attention>()) {
+            v_broadcast_axis = params.typed_desc<scaled_dot_product_attention>()->input_v_transpose_order[1];
+        }
+        const auto rank = params.input_layouts[0].get_rank();
+        jit.make("DO_BROADCAST_KEY", get_broadcast_input_str(rank, broadcast_axis, group_size));
+        jit.make("DO_BROADCAST_VALUE", get_broadcast_input_str(rank, v_broadcast_axis, group_size));
     } else {
         jit.make("BROADCAST_GROUP_SIZE", 1);
     }
