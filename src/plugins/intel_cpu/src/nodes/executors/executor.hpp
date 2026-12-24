@@ -46,9 +46,10 @@ enum class OperationType : uint8_t {
     MatMul,
     Convolution,
     Eltwise,
-    GatherMatmul,
     GatedDeltaNet,
     GatedResidual,
+    GatherMatmul,
+    GroupedMatMul,
     SelectiveSSM,
     PagedSelectiveSSM
 };

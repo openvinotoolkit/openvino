@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 #pragma once
+#include <utility>
+
 #include "openvino/op/gather_nd.hpp"
 #include "utils.hpp"
 
@@ -37,7 +39,7 @@ std::vector<TRShape> gather_nd_base_shape_infer(const TOp* op, const std::vector
 
         NODE_VALIDATION_CHECK(
             op,
-            cmp::le(indices_tuple_length + op->get_batch_dims(), data_pshape.rank().get_length()),
+            std::cmp_less_equal(indices_tuple_length + op->get_batch_dims(), data_pshape.rank().get_length()),
             "Length of a tuple with indices must not exceed a rank of data tensor excluding batch dimensions.");
         const auto slice_length = data_pshape.size() - indices_tuple_length - batch_dims;
         const auto output_indices_length = indices_pshape.size() - batch_dims - 1;

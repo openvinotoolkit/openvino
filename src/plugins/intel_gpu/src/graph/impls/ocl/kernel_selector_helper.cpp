@@ -4,15 +4,14 @@
 
 #include "kernel_selector_helper.h"
 
-#include <chrono>
 #include <string>
 #include <type_traits>
 #include <vector>
 
 #include "activation_inst.h"
+#include "common_utils/device_queries.hpp"
 #include "dynamic_quantize_inst.h"
 #include "eltwise_inst.h"
-#include "impls/ocl/kernels_cache.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/graph/serialization/layout_serializer.hpp"
 #include "intel_gpu/graph/serialization/polymorphic_serializer.hpp"
@@ -67,185 +66,6 @@ kernel_selector::dev_type get_device_type(cldnn::device_type type) {
 }  // namespace
 
 namespace cldnn {
-
-bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config) {
-    // Even though CM frontend is a component of Intel GPU driver on Windows, the version
-    // may still be incompatible to existing CM kernels.
-    auto* device = e.get_device().get();
-
-    static std::mutex m;
-    std::lock_guard<std::mutex> lock(m);
-
-    static std::map<cldnn::device*, bool> cache;
-    if (cache.find(device) != cache.end()) {
-        return cache.at(device);
-    }
-
-    std::shared_ptr<kernel_selector::KernelString> kernel_string = std::make_shared<kernel_selector::KernelString>();
-    // This program checks if cm sources can be jitted by current IGC version
-    const char* kernel_code = R""""(
-        static_assert(__cplusplus >= 201703L);
-        static_assert(CM_HAS_DPAS);
-        CM_INLINE uint64_t dummy() {
-            return ((uint64_t)0L);
-        }
-        extern "C" _GENX_MAIN_ void cm_check(half *x [[type("svmptr_t")]]) {
-            unsigned int id = cm_linear_global_id();
-        }
-        )"""";
-
-    kernel_string->str = kernel_code;
-    kernel_string->options = " -cmc ";
-    kernel_string->entry_point = "cm_check";
-    kernel_string->batch_compilation = true;
-    kernel_string->language = kernel_language::CM;
-
-    if (device->get_info().arch >= gpu_arch::xe2) {
-        const char* check_lsc_code = R""""(
-            static_assert(CM_HAS_LSC_UNTYPED_2D);
-            lsc::block_2d_desc<uint,1,1,1> b((uint64_t)0UL, 8, 8, 8, 0, 0);
-            )"""";
-        kernel_string->str.append(check_lsc_code);
-    }
-
-    // Add timestamp to avoid IGC uses a cached cm_check kernel.
-    auto timestamp = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-    kernel_string->options += " -DSEED=" + to_string(timestamp);
-
-    try {
-        cldnn::kernel_impl_params dummy_params;
-        auto _kernels_cache_device_query = std::unique_ptr<cldnn::kernels_cache>(new cldnn::kernels_cache(e, config, 0));
-        _kernels_cache_device_query->add_kernels_source(dummy_params, {kernel_string}, false);
-        _kernels_cache_device_query->build_all();
-        cache[device] = true;
-    } catch (std::exception&) {
-        cache[device] = false;
-    }
-    return cache.at(device);
-}
-
-static bool parse_driver_version(const std::string& driver_version, size_t num_components, std::vector<int>& components) {
-    components.assign(num_components, 0);
-    const char* first = driver_version.data();
-    const char* last = driver_version.data() + driver_version.size();
-    for (size_t i = 0; i < num_components; i++) {
-        auto [ptr, ec] = std::from_chars(first, last, components[i]);
-        if (ec != std::errc()) {
-            return false;
-        }
-        if (i + 1 < num_components) {
-            // Expect a '.' separator before the next component
-            if (ptr == last || *ptr != '.') {
-                return false;
-            }
-            first = ptr + 1;
-        }
-    }
-    return true;
-}
-
-static bool driver_version_supports_microkernels(const std::string& driver_version) {
-    std::vector<int> v;
-#ifdef _WIN32
-    if (!parse_driver_version(driver_version, 4, v))
-        return false;
-    return std::tie(v[0], v[1], v[2], v[3]) >= std::make_tuple(31, 0, 101, 6987);
-#else
-    if (!parse_driver_version(driver_version, 3, v)) {
-        return false;
-    }
-    return std::tie(v[0], v[1], v[2]) >= std::make_tuple(24, 22, 29735);
-#endif
-}
-
-bool query_microkernels_supported(cldnn::engine& e, const cldnn::ExecutionConfig& config) {
-    auto* device = e.get_device().get();
-
-    static std::mutex m;
-    std::lock_guard<std::mutex> lock(m);
-    static std::map<cldnn::device*, bool> cache;
-    if (cache.find(device) != cache.end()) {
-        return cache.at(device);
-    }
-
-    // The probe uses Intel specific instructions, so skip it for other vendors.
-    if (e.get_device_info().vendor_id != INTEL_VENDOR_ID) {
-        cache[device] = false;
-        return false;
-    }
-
-    // Fast path mirroring oneDNN's mayiuse_microkernels(): when the driver runtime version is
-    // known to support microkernels, skip building the igc_check probe kernel.
-    if (driver_version_supports_microkernels(e.get_device_info().driver_version)) {
-        cache[device] = true;
-        return true;
-    }
-
-    std::shared_ptr<kernel_selector::KernelString> kernel_string = std::make_shared<kernel_selector::KernelString>();
-    // This program check that all required vISA features are supported by current IGC version
-    const char* kernel_code = R""""(
-        kernel void igc_check() {
-            __asm__ volatile(
-                    ".decl AA0 v_type=G type=ud num_elts=1\n"
-                    ".decl AA1 v_type=G type=ud num_elts=1\n"
-                    ".implicit_PSEUDO_INPUT AA0 offset=256 size=4\n"
-                    ".implicit_PSEUDO_INPUT AA1 offset=256 size=4\n"
-                    "mov (M1_NM,1) AA0(0,0)<1> AA1(0,0)<0;1,0>\n"
-            );
-        }
-        )"""";
-
-    kernel_string->str = kernel_code;
-    kernel_string->options = "";
-    kernel_string->entry_point = "igc_check";
-    kernel_string->batch_compilation = true;
-
-    try {
-        cldnn::kernel_impl_params dummy_params;
-        auto _kernels_cache_device_query = std::unique_ptr<cldnn::kernels_cache>(new cldnn::kernels_cache(e, config, 0));
-        _kernels_cache_device_query->add_kernels_source(dummy_params, {kernel_string}, false);
-        _kernels_cache_device_query->build_all();
-        cache[device] = true;
-    } catch (std::exception&) {
-        cache[device] = false;
-    }
-
-    return cache.at(device);
-}
-
-bool query_register_file_size_option_supported(cldnn::engine& e, const cldnn::ExecutionConfig& config) {
-    auto* device = e.get_device().get();
-    if (device->get_info().arch < gpu_arch::xe3) {
-        return false;
-    }
-
-    static std::mutex m;
-    std::lock_guard<std::mutex> lock(m);
-    static std::map<cldnn::device*, bool> cache;
-    if (cache.find(device) != cache.end()) {
-        return cache.at(device);
-    }
-
-    std::shared_ptr<kernel_selector::KernelString> kernel_string = std::make_shared<kernel_selector::KernelString>();
-    const char* kernel_code = "kernel void reg_file_size_check() {}";
-
-    kernel_string->str = kernel_code;
-    kernel_string->options = "-ze-exp-register-file-size 128";
-    kernel_string->entry_point = "reg_file_size_check";
-    kernel_string->batch_compilation = true;
-
-    try {
-        cldnn::kernel_impl_params dummy_params;
-        auto _kernels_cache_device_query = std::unique_ptr<cldnn::kernels_cache>(new cldnn::kernels_cache(e, config, 0));
-        _kernels_cache_device_query->add_kernels_source(dummy_params, {kernel_string}, false);
-        _kernels_cache_device_query->build_all();
-        cache[device] = true;
-    } catch (std::exception&) {
-        cache[device] = false;
-    }
-
-    return cache.at(device);
-}
 
 kernel_selector::data_type to_data_type(data_types dt) {
     switch (dt) {
@@ -1063,6 +883,16 @@ layout from_weights_tensor(const kernel_selector::weights_tensor& l) {
     return layout(type, format, size);
 }
 
+kernel_selector::base_activation_params get_kernel_selector_activation_params(activation_func activation, const activation_additional_params& params) {
+    // pow() is expensive in OpenCL even for a constant exponent, while x * x gives the same result for exponent 2
+    // (e.g. the Snake activation of vocoders, sin(a * x)^2). Only for callers that give the activation macro a plain value;
+    // convert_fused_ops_to_legacy_activations() does not.
+    if (activation == activation_func::pow && params.a == 2.0F) {
+        return {kernel_selector::activation_function::SQUARE, params.a, params.b};
+    }
+    return {get_kernel_selector_activation_param(activation), params.a, params.b};
+}
+
 kernel_selector::activation_function get_kernel_selector_activation_param(activation_func activation) {
     switch (activation) {
     case cldnn::activation_func::none:
@@ -1188,12 +1018,8 @@ std::shared_ptr<kernel_selector::fuse_params> convert_fuse_params(std::shared_pt
     if (p->type() == activation::type_id()) {
         auto casted = std::dynamic_pointer_cast<ActivationFuseParams>(p);
         auto desc = casted->_desc;
-        kernel_selector::base_activation_params p;
-        p.function = get_kernel_selector_activation_param(desc->activation_function);
-        p.m = desc->additional_params.a;
-        p.n = desc->additional_params.b;
-
-        return std::make_shared<kernel_selector::activation_fuse_params>(p);
+        return std::make_shared<kernel_selector::activation_fuse_params>(
+            get_kernel_selector_activation_params(desc->activation_function, desc->additional_params));
     }
     if (p->type() == depth_to_space::type_id()) {
         return std::make_shared<kernel_selector::depth_to_space_fuse_params>();
@@ -1246,6 +1072,9 @@ void convert_fused_ops_to_legacy_activations(const kernel_impl_params& param_inf
     auto func = op_desc->activation_function;
     auto params = op_desc->additional_params;
 
+    // Not get_kernel_selector_activation_params(): the old kernels call ACTIVATION(expression, ...) with expressions like
+    // `acc + bias` or `my_chunk[output_idx++]`, but SQUARE is `(input*input)`, without parentheses around input, so it would
+    // give the wrong value for the first and read the second twice. pow keeps its own function here.
     activations.push_back({get_kernel_selector_activation_param(func), params.a, params.b});
 }
 
