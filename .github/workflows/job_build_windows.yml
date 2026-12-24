@@ -94,7 +94,7 @@ env:
 
 jobs:
   Build:
-    timeout-minutes: ${{ inputs.target-arch == 'arm64' && 300 || 220 }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
     defaults:
       run:
         shell: pwsh
