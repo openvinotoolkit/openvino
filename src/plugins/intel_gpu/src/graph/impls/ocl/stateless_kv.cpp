@@ -471,7 +471,8 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
                     skip_stage();
                     break;
                 }
-                OPENVINO_ASSERT(!primitive->has_cur_len() || _runtime_state.has_value(), "[GPU] stateless_kv with cur_len requires runtime state");
+                OPENVINO_ASSERT((!primitive->has_cur_len() && !primitive->has_min_present_len) || _runtime_state.has_value(),
+                                "[GPU] stateless_kv with cur_len or min_present_len requires runtime state");
                 const auto concat_offset = _runtime_state ? std::optional<int64_t>(_runtime_state->get_new_in_present_offset()) : get_concat_offset(impl_param);
                 const auto input0_layout = get_concat_input0_layout(impl_param, concat_offset);
                 const auto input1_layout = _runtime_state ? _runtime_state->get_new_input_layout(impl_param.get_input_layout(1), primitive->concat_axis)
