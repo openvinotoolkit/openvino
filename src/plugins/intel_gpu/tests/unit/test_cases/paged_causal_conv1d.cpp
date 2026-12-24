@@ -3,10 +3,13 @@
 //
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/paged_causal_conv1d.hpp>
+#include <intel_gpu/primitives/reshape.hpp>
 #include <numeric>
 #include <vector>
 
@@ -525,5 +528,428 @@ INSTANTIATE_TEST_SUITE_P(
         // `first_hit >= lt_end` branch of the post-range checkpoint loop.
         paged_causal_conv1d_test_params{2100, 1, 64, 7, ov::element::f32, false, false, false, 1, paging_mode::wide_interval}),
     paged_causal_conv1d_gpu_test::PrintToStringParamName);
+
+TEST(paged_causal_conv1d_gpu_single_seq, per_buffer_scalar_meta_only_reads_usm_host) {
+    using ov::intel_gpu::ocl::extract_conv1d_seq0_meta;
+
+    auto& engine = get_test_engine();
+    if (!engine.supports_allocation(allocation_type::usm_host)) {
+        GTEST_SKIP() << "usm_host is not supported on this device";
+    }
+
+    const layout one_i32({1}, data_types::i32, format::bfyx);
+    const layout two_i32({2}, data_types::i32, format::bfyx);
+    const layout three_i32({3}, data_types::i32, format::bfyx);
+    const layout four_i32({4}, data_types::i32, format::bfyx);
+
+    auto subseq_host = engine.allocate_memory(two_i32, allocation_type::usm_host);
+    auto blk_idx_host = engine.allocate_memory(four_i32, allocation_type::usm_host);
+    auto blk_beg_host = engine.allocate_memory(two_i32, allocation_type::usm_host);
+    auto past_host = engine.allocate_memory(one_i32, allocation_type::usm_host);
+    auto cint_host = engine.allocate_memory(one_i32, allocation_type::usm_host);
+
+    set_values<int32_t>(subseq_host, {0, 1});
+    set_values<int32_t>(blk_idx_host, {8, 3, 6, 9});
+    set_values<int32_t>(blk_beg_host, {1, 3});
+    set_values<int32_t>(past_host, {21});
+    set_values<int32_t>(cint_host, {4});
+
+    const std::array<layout, 5> single_layouts = {two_i32, four_i32, two_i32, one_i32, one_i32};
+    const auto all_host = extract_conv1d_seq0_meta({subseq_host, blk_idx_host, blk_beg_host, past_host, cint_host}, single_layouts);
+    EXPECT_EQ(all_host.scalar_meta_mask, 31);
+    EXPECT_EQ(all_host.seq0_token_begin, 0);
+    EXPECT_EQ(all_host.seq0_token_end, 1);
+    EXPECT_EQ(all_host.seq0_blk_begin, 1);
+    EXPECT_EQ(all_host.seq0_blk_span, 2);
+    EXPECT_EQ(all_host.seq0_read_blk, 3);
+    EXPECT_EQ(all_host.seq0_write_blk, 6);
+    EXPECT_EQ(all_host.seq0_past_len, 21);
+    EXPECT_EQ(all_host.seq0_interval, 4);
+
+    auto non_host_blk_idx = engine.supports_allocation(allocation_type::usm_device) ? engine.allocate_memory(four_i32, allocation_type::usm_device)
+                                                                                    : engine.allocate_memory(four_i32, allocation_type::cl_mem);
+    auto non_host_blk_beg =
+        engine.supports_allocation(allocation_type::usm_shared) ? engine.allocate_memory(two_i32, allocation_type::usm_shared) : non_host_blk_idx;
+    auto non_host_cint = engine.supports_allocation(allocation_type::cl_mem) ? engine.allocate_memory(one_i32, allocation_type::cl_mem) : non_host_blk_idx;
+
+    const auto mixed = extract_conv1d_seq0_meta({subseq_host, non_host_blk_idx, non_host_blk_beg, past_host, non_host_cint}, single_layouts);
+    EXPECT_EQ(mixed.scalar_meta_mask, (1 << 0) | (1 << 3));
+    EXPECT_EQ(mixed.seq0_token_begin, 0);
+    EXPECT_EQ(mixed.seq0_token_end, 1);
+    EXPECT_EQ(mixed.seq0_past_len, 21);
+
+    auto subseq_multi = engine.allocate_memory(three_i32, allocation_type::usm_host);
+    set_values<int32_t>(subseq_multi, {0, 1, 2});
+    const std::array<layout, 5> multi_layouts = {three_i32, four_i32, three_i32, two_i32, two_i32};
+    const auto multi_res = extract_conv1d_seq0_meta({subseq_multi, blk_idx_host, blk_beg_host, past_host, cint_host}, multi_layouts);
+    EXPECT_EQ(multi_res.scalar_meta_mask, 0);
+}
+
+TEST(paged_causal_conv1d_gpu_single_seq, usm_host_multi_step_decode_and_prefill) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "fp16 is not supported on this device";
+    }
+    if (!engine.supports_allocation(allocation_type::usm_host)) {
+        GTEST_SKIP() << "usm_host is not supported on this device";
+    }
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    constexpr int32_t hidden_size = 128;
+    constexpr int32_t kernel_size = 4;
+    constexpr int32_t num_blocks = 10;
+
+    const layout dyn_in_layout({-1, hidden_size}, data_types::f16, format::bfyx);
+    const layout dyn_state_layout({-1, hidden_size, kernel_size}, data_types::f16, format::bfyx);
+    const layout weight_layout({hidden_size, 1, kernel_size}, data_types::f16, format::bfyx);
+    const layout bias_layout({hidden_size}, data_types::f16, format::bfyx);
+    const layout dyn_i32_1d({-1}, data_types::i32, format::bfyx);
+
+    paged_causal_conv1d prim("paged_causal_conv1d",
+                             {input_info("input_embeds"),
+                              input_info("conv_state_table"),
+                              input_info("conv_weight"),
+                              input_info("conv_bias"),
+                              input_info("subsequence_begins"),
+                              input_info("block_indices"),
+                              input_info("block_indices_begins"),
+                              input_info("past_lens"),
+                              input_info("cache_interval")});
+    prim.dilation = 1;
+
+    topology topo(input_layout("input_embeds", dyn_in_layout),
+                  input_layout("conv_state_table", dyn_state_layout),
+                  input_layout("conv_weight", weight_layout),
+                  input_layout("conv_bias", bias_layout),
+                  input_layout("subsequence_begins", dyn_i32_1d),
+                  input_layout("block_indices", dyn_i32_1d),
+                  input_layout("block_indices_begins", dyn_i32_1d),
+                  input_layout("past_lens", dyn_i32_1d),
+                  input_layout("cache_interval", dyn_i32_1d),
+                  prim);
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::hint::enable_kernels_reuse(true));
+    auto prog = program::build_program(engine, topo, config);
+    auto net = network::allocate_network(engine, prog);
+    auto net_secondary = network::allocate_network(engine, prog);
+
+    auto state_mem = engine.allocate_memory(layout({num_blocks, hidden_size, kernel_size}, data_types::f16, format::bfyx));
+    auto weight_mem = engine.allocate_memory(weight_layout);
+    auto bias_mem = engine.allocate_memory(bias_layout);
+
+    auto ref_state = rg.generate_random_1d<ov::float16>(state_mem->count(), -1.0f, 1.0f, 256);
+    auto conv_weight = rg.generate_random_1d<ov::float16>(weight_mem->count(), -1.0f, 1.0f, 256);
+    auto conv_bias = rg.generate_random_1d<ov::float16>(bias_mem->count(), -0.5f, 0.5f, 256);
+    set_values(state_mem, ref_state);
+    set_values(weight_mem, conv_weight);
+    set_values(bias_mem, conv_bias);
+
+    // Phase 1: K=4 prefill (T=64) with usm_host metadata and checkpointing.
+    {
+        constexpr int32_t prefill_tokens = 64;
+        auto in_pre_mem = engine.allocate_memory(layout({prefill_tokens, hidden_size}, data_types::f16, format::bfyx));
+        auto in_pre = rg.generate_random_1d<ov::float16>(in_pre_mem->count(), -1.0f, 1.0f, 256);
+        set_values(in_pre_mem, in_pre);
+
+        auto subseq_pre = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx), allocation_type::usm_host);
+        auto blk_idx_pre = engine.allocate_memory(layout({5}, data_types::i32, format::bfyx), allocation_type::usm_host);
+        auto blk_beg_pre = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx), allocation_type::usm_host);
+        auto past_pre = engine.allocate_memory(layout({1}, data_types::i32, format::bfyx), allocation_type::usm_host);
+        auto cint_pre = engine.allocate_memory(layout({1}, data_types::i32, format::bfyx), allocation_type::usm_host);
+
+        std::vector<int32_t> subseq_begins = {0, prefill_tokens};
+        std::vector<int32_t> blk_indices = {0, 1, 2, 3, 4};
+        std::vector<int32_t> blk_begins = {0, 5};
+        std::vector<int32_t> past_lens = {0};
+        std::vector<int32_t> cache_interval = {16};
+
+        set_values(subseq_pre, subseq_begins);
+        set_values(blk_idx_pre, blk_indices);
+        set_values(blk_beg_pre, blk_begins);
+        set_values(past_pre, past_lens);
+        set_values(cint_pre, cache_interval);
+
+        net->set_input_data("input_embeds", in_pre_mem);
+        net->set_input_data("conv_state_table", state_mem);
+        net->set_input_data("conv_weight", weight_mem);
+        net->set_input_data("conv_bias", bias_mem);
+        net->set_input_data("subsequence_begins", subseq_pre);
+        net->set_input_data("block_indices", blk_idx_pre);
+        net->set_input_data("block_indices_begins", blk_beg_pre);
+        net->set_input_data("past_lens", past_pre);
+        net->set_input_data("cache_interval", cint_pre);
+
+        auto out_mem = net->execute().at("paged_causal_conv1d").get_memory();
+
+        std::vector<ov::float16> ref_out;
+        paged_causal_conv1d_gpu_test::run_reference(in_pre,
+                                                    conv_weight,
+                                                    conv_bias,
+                                                    ref_state,
+                                                    subseq_begins,
+                                                    blk_indices,
+                                                    blk_begins,
+                                                    past_lens,
+                                                    cache_interval,
+                                                    hidden_size,
+                                                    kernel_size,
+                                                    1,
+                                                    ref_out);
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_lock(out_mem, net->get_stream());
+        for (size_t i = 0; i < ref_out.size(); ++i) {
+            ASSERT_NEAR(static_cast<float>(out_lock[i]), static_cast<float>(ref_out[i]), 0.03f) << "prefill i=" << i;
+        }
+    }
+
+    // Phase 2: Multi-step T=1 decode with in-place usm_host metadata mutation (no set_input_data / no shape change),
+    // interleaved with a secondary stream network sharing the same program with enable_kernels_reuse(true).
+    auto in_dec_mem = engine.allocate_memory(layout({1, hidden_size}, data_types::f16, format::bfyx));
+    auto subseq_dec = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx), allocation_type::usm_host);
+    auto blk_idx_dec = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx), allocation_type::usm_host);
+    auto blk_beg_dec = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx), allocation_type::usm_host);
+    auto past_dec = engine.allocate_memory(layout({1}, data_types::i32, format::bfyx), allocation_type::usm_host);
+    auto cint_dec = engine.allocate_memory(layout({1}, data_types::i32, format::bfyx), allocation_type::usm_host);
+
+    set_values<int32_t>(subseq_dec, {0, 1});
+    set_values<int32_t>(blk_idx_dec, {4, 5});
+    set_values<int32_t>(blk_beg_dec, {0, 2});
+    set_values<int32_t>(past_dec, {64});
+    set_values<int32_t>(cint_dec, {4});
+
+    net->set_input_data("input_embeds", in_dec_mem);
+    net->set_input_data("conv_state_table", state_mem);
+    net->set_input_data("conv_weight", weight_mem);
+    net->set_input_data("conv_bias", bias_mem);
+    net->set_input_data("subsequence_begins", subseq_dec);
+    net->set_input_data("block_indices", blk_idx_dec);
+    net->set_input_data("block_indices_begins", blk_beg_dec);
+    net->set_input_data("past_lens", past_dec);
+    net->set_input_data("cache_interval", cint_dec);
+
+    auto state_mem_s1 = engine.allocate_memory(layout({num_blocks, hidden_size, kernel_size}, data_types::f16, format::bfyx));
+    auto ref_state_s1 = rg.generate_random_1d<ov::float16>(state_mem_s1->count(), -1.0f, 1.0f, 256);
+    set_values(state_mem_s1, ref_state_s1);
+    auto in_dec_s1 = engine.allocate_memory(layout({1, hidden_size}, data_types::f16, format::bfyx));
+    auto subseq_s1 = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx), allocation_type::usm_host);
+    auto blk_idx_s1 = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx), allocation_type::usm_host);
+    auto blk_beg_s1 = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx), allocation_type::usm_host);
+    auto past_s1 = engine.allocate_memory(layout({1}, data_types::i32, format::bfyx), allocation_type::usm_host);
+    auto cint_s1 = engine.allocate_memory(layout({1}, data_types::i32, format::bfyx), allocation_type::usm_host);
+    set_values<int32_t>(subseq_s1, {0, 1});
+    set_values<int32_t>(blk_idx_s1, {1, 2});
+    set_values<int32_t>(blk_beg_s1, {0, 2});
+    set_values<int32_t>(past_s1, {12});
+    set_values<int32_t>(cint_s1, {4});
+
+    net_secondary->set_input_data("input_embeds", in_dec_s1);
+    net_secondary->set_input_data("conv_state_table", state_mem_s1);
+    net_secondary->set_input_data("conv_weight", weight_mem);
+    net_secondary->set_input_data("conv_bias", bias_mem);
+    net_secondary->set_input_data("subsequence_begins", subseq_s1);
+    net_secondary->set_input_data("block_indices", blk_idx_s1);
+    net_secondary->set_input_data("block_indices_begins", blk_beg_s1);
+    net_secondary->set_input_data("past_lens", past_s1);
+    net_secondary->set_input_data("cache_interval", cint_s1);
+
+    for (int32_t step = 0; step < 4; ++step) {
+        auto in_step = rg.generate_random_1d<ov::float16>(hidden_size, -1.0f, 1.0f, 256);
+        auto in_step_s1 = rg.generate_random_1d<ov::float16>(hidden_size, -1.0f, 1.0f, 256);
+        {
+            cldnn::mem_lock<ov::float16, mem_lock_type::write> lk0(in_dec_mem, net->get_stream());
+            std::copy(in_step.begin(), in_step.end(), lk0.begin());
+            cldnn::mem_lock<ov::float16, mem_lock_type::write> lk1(in_dec_s1, net_secondary->get_stream());
+            std::copy(in_step_s1.begin(), in_step_s1.end(), lk1.begin());
+        }
+
+        auto* blk_ptr = static_cast<int32_t*>(blk_idx_dec->buffer_ptr());
+        auto* past_ptr = static_cast<int32_t*>(past_dec->buffer_ptr());
+        blk_ptr[0] = 4 + step;
+        blk_ptr[1] = 5 + step;
+        past_ptr[0] = 64 + step;
+
+        auto* blk_ptr_s1 = static_cast<int32_t*>(blk_idx_s1->buffer_ptr());
+        auto* past_ptr_s1 = static_cast<int32_t*>(past_s1->buffer_ptr());
+        blk_ptr_s1[0] = 1 + step;
+        blk_ptr_s1[1] = 2 + step;
+        past_ptr_s1[0] = 12 + step;
+
+        auto out_mem = net->execute().at("paged_causal_conv1d").get_memory();
+        auto out_mem_s1 = net_secondary->execute().at("paged_causal_conv1d").get_memory();
+
+        std::vector<ov::float16> ref_out;
+        paged_causal_conv1d_gpu_test::run_reference(in_step,
+                                                    conv_weight,
+                                                    conv_bias,
+                                                    ref_state,
+                                                    {0, 1},
+                                                    {4 + step, 5 + step},
+                                                    {0, 2},
+                                                    {64 + step},
+                                                    {4},
+                                                    hidden_size,
+                                                    kernel_size,
+                                                    1,
+                                                    ref_out);
+
+        std::vector<ov::float16> ref_out_s1;
+        paged_causal_conv1d_gpu_test::run_reference(in_step_s1,
+                                                    conv_weight,
+                                                    conv_bias,
+                                                    ref_state_s1,
+                                                    {0, 1},
+                                                    {1 + step, 2 + step},
+                                                    {0, 2},
+                                                    {12 + step},
+                                                    {4},
+                                                    hidden_size,
+                                                    kernel_size,
+                                                    1,
+                                                    ref_out_s1);
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_lock(out_mem, net->get_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_lock_s1(out_mem_s1, net_secondary->get_stream());
+        for (size_t i = 0; i < ref_out.size(); ++i) {
+            ASSERT_NEAR(static_cast<float>(out_lock[i]), static_cast<float>(ref_out[i]), 0.03f) << "step=" << step << " i=" << i;
+            ASSERT_NEAR(static_cast<float>(out_lock_s1[i]), static_cast<float>(ref_out_s1[i]), 0.03f) << "s1 step=" << step << " i=" << i;
+        }
+    }
+
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> state_lock(state_mem, net->get_stream());
+    for (size_t i = 0; i < ref_state.size(); ++i) {
+        ASSERT_NEAR(static_cast<float>(state_lock[i]), static_cast<float>(ref_state[i]), 0.03f) << "state i=" << i;
+    }
+}
+
+TEST(paged_causal_conv1d_gpu_single_seq, fused_swish_through_unsqueeze_reshape) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "fp16 is not supported on this device";
+    }
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    constexpr int32_t hidden_size = 256;
+    constexpr int32_t kernel_size = 4;
+    const bool use_usm_host = engine.supports_allocation(allocation_type::usm_host);
+    auto alloc_host_meta = [&](const layout& l) {
+        return use_usm_host ? engine.allocate_memory(l, allocation_type::usm_host) : engine.allocate_memory(l);
+    };
+
+    const layout dyn_in_layout({-1, hidden_size}, data_types::f16, format::bfyx);
+    const layout dyn_state_layout({-1, hidden_size, kernel_size}, data_types::f16, format::bfyx);
+    const layout weight_layout({hidden_size, 1, kernel_size}, data_types::f16, format::bfyx);
+    const layout bias_layout({hidden_size}, data_types::f16, format::bfyx);
+    const layout dyn_i32_1d({-1}, data_types::i32, format::bfyx);
+
+    paged_causal_conv1d prim("paged_causal_conv1d",
+                             {input_info("input_embeds"),
+                              input_info("conv_state_table"),
+                              input_info("conv_weight"),
+                              input_info("conv_bias"),
+                              input_info("subsequence_begins"),
+                              input_info("block_indices"),
+                              input_info("block_indices_begins"),
+                              input_info("past_lens"),
+                              input_info("cache_interval")});
+    prim.dilation = 1;
+
+    topology topo(input_layout("input_embeds", dyn_in_layout),
+                  input_layout("conv_state_table", dyn_state_layout),
+                  input_layout("conv_weight", weight_layout),
+                  input_layout("conv_bias", bias_layout),
+                  input_layout("subsequence_begins", dyn_i32_1d),
+                  input_layout("block_indices", dyn_i32_1d),
+                  input_layout("block_indices_begins", dyn_i32_1d),
+                  input_layout("past_lens", dyn_i32_1d),
+                  input_layout("cache_interval", dyn_i32_1d),
+                  prim,
+                  reshape("rsh_unsqueeze", input_info("paged_causal_conv1d"), false, {-1, hidden_size, 1}, ov::PartialShape{-1, hidden_size, 1}),
+                  activation("silu", input_info("rsh_unsqueeze"), activation_func::swish, {1.0f, 0.0f}),
+                  reshape("rsh_out", input_info("silu"), false, {-1, 1, hidden_size}, ov::PartialShape{-1, 1, hidden_size}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    auto net = get_network(engine, topo, config, get_test_stream_ptr(), false);
+
+    const auto conv_inst = net->get_primitive("paged_causal_conv1d");
+    ASSERT_NE(conv_inst, nullptr);
+    ASSERT_TRUE(conv_inst->get_node().has_fused_primitives());
+    ASSERT_EQ(conv_inst->get_impl()->m_manager->get_type_info(), ov::intel_gpu::ocl::PagedCausalConv1DOpt::get_type_info_static());
+
+    auto state_mem = engine.allocate_memory(layout({6, hidden_size, kernel_size}, data_types::f16, format::bfyx));
+    auto weight_mem = engine.allocate_memory(weight_layout);
+    auto bias_mem = engine.allocate_memory(bias_layout);
+
+    auto ref_state = rg.generate_random_1d<ov::float16>(state_mem->count(), -1.0f, 1.0f, 256);
+    auto conv_weight = rg.generate_random_1d<ov::float16>(weight_mem->count(), -1.0f, 1.0f, 256);
+    auto conv_bias = rg.generate_random_1d<ov::float16>(bias_mem->count(), -0.5f, 0.5f, 256);
+    set_values(state_mem, ref_state);
+    set_values(weight_mem, conv_weight);
+    set_values(bias_mem, conv_bias);
+
+    // Exercises GenAI mixed mode (ONLY subsequence_begins is usm_host, others are device memory)
+    // across vec4 prefill (tokens=256), scalar prefill (tokens=48), and T=1 fast decode (tokens=1).
+    int32_t cur_past = 0;
+    int32_t cur_blk = 0;
+    for (int32_t tokens : {256, 48, 1}) {
+        const int32_t rd_blk = cur_blk;
+        const int32_t wr_blk = cur_blk + 1;
+        cur_blk++;
+        auto in_mem = engine.allocate_memory(layout({tokens, hidden_size}, data_types::f16, format::bfyx));
+        auto in_vec = rg.generate_random_1d<ov::float16>(in_mem->count(), -1.0f, 1.0f, 256);
+        set_values(in_mem, in_vec);
+
+        auto subseq_mem = alloc_host_meta(layout({2}, data_types::i32, format::bfyx));
+        auto blk_idx_mem = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx));
+        auto blk_beg_mem = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx));
+        auto past_mem = engine.allocate_memory(layout({1}, data_types::i32, format::bfyx));
+        auto cint_mem = engine.allocate_memory(layout({1}, data_types::i32, format::bfyx));
+
+        set_values<int32_t>(subseq_mem, {0, tokens});
+        set_values<int32_t>(blk_idx_mem, {rd_blk, wr_blk});
+        set_values<int32_t>(blk_beg_mem, {0, 2});
+        set_values<int32_t>(past_mem, {cur_past});
+        set_values<int32_t>(cint_mem, {0});
+
+        net->set_input_data("input_embeds", in_mem);
+        net->set_input_data("conv_state_table", state_mem);
+        net->set_input_data("conv_weight", weight_mem);
+        net->set_input_data("conv_bias", bias_mem);
+        net->set_input_data("subsequence_begins", subseq_mem);
+        net->set_input_data("block_indices", blk_idx_mem);
+        net->set_input_data("block_indices_begins", blk_beg_mem);
+        net->set_input_data("past_lens", past_mem);
+        net->set_input_data("cache_interval", cint_mem);
+
+        auto out_mem = net->execute().at("rsh_out").get_memory();
+
+        std::vector<ov::float16> ref_conv;
+        paged_causal_conv1d_gpu_test::run_reference(in_vec,
+                                                    conv_weight,
+                                                    conv_bias,
+                                                    ref_state,
+                                                    {0, tokens},
+                                                    {rd_blk, wr_blk},
+                                                    {0, 2},
+                                                    {cur_past},
+                                                    {0},
+                                                    hidden_size,
+                                                    kernel_size,
+                                                    1,
+                                                    ref_conv);
+        cur_past += tokens;
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_lock(out_mem, get_test_stream());
+        ASSERT_EQ(out_mem->get_layout().count(), ref_conv.size());
+        for (size_t i = 0; i < ref_conv.size(); ++i) {
+            const float x = static_cast<float>(ref_conv[i]);
+            const float expected = x / (1.0f + std::exp(-x));
+            ASSERT_NEAR(static_cast<float>(out_lock[i]), expected, 0.03f) << "tokens=" << tokens << " i=" << i;
+        }
+    }
+}
 
 }  // namespace

@@ -23,6 +23,12 @@ public:
     explicit FuseMoESigmoidRouter(const std::vector<ov::element::Type>& supported_activation_types);
 };
 
+class FuseMoETopKSoftmaxRouter : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("FuseMoETopKSoftmaxRouter");
+    explicit FuseMoETopKSoftmaxRouter(const std::vector<ov::element::Type>& supported_activation_types);
+};
+
 /// GraphRewrite that applies Mixture of Experts routing subgraph fusion
 class FuseMoERouter : public ov::pass::GraphRewrite {
 public:
