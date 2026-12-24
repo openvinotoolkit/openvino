@@ -643,24 +643,13 @@ TEST_P(RankZeroBindingTest, OutputBinding) {
 
 constexpr RankZeroBinding rankZeroBindings[] = {
     {"OneElement", 1, NPU_VM_SUCCESS},
+    {"MultipleElements", 4, NPU_VM_ERROR_INFERENCE_FAILED},
 };
 
 INSTANTIATE_TEST_SUITE_P(VirtualMachine,
                          RankZeroBindingTest,
                          testing::ValuesIn(rankZeroBindings),
                          [](const testing::TestParamInfo<RankZeroBinding>& info) { return info.param.name; });
-
-// A rank-0 memref holds one element, so it does not bind to a parameter with more elements.
-TEST_F(VirtualMachineInstructionTest, RankZeroMemRefDoesNotBindToMultiElementBufferParameter) {
-    const auto bytecode = makeCopyIntoMemRefParameterBytecode(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
-                                                              /*numElements=*/4,
-                                                              /*storedValue=*/1);
-    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
-
-    int64_t output = 0;
-    EXPECT_EQ(inferWithRankZeroOutput(engine, output), NPU_VM_ERROR_INFERENCE_FAILED);
-    EXPECT_EQ(output, 0);
-}
 
 // A rank-0 memref also binds to a rank-0 buffer parameter: the ranks match and the buffer holds one element.
 TEST_F(VirtualMachineInstructionTest, RankZeroMemRefBindsToRankZeroBufferParameter) {
