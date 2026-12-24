@@ -407,10 +407,8 @@ TEST_F(MemRefApiTest, InferReturnsInvalidNullPointerForNullEngineOrParams) {
     checkRequiredArguments<npu_vm_runtime_execute_params2_t>(npu_vm_infer2);
 }
 
-TEST_F(VirtualMachineApiTest, PredictOutputShapeReturnsInvalidNullPointerForNullEngineOrParams) {
-    EXPECT_EQ(npu_vm_predict_output_shape(nullptr, nullptr), NPU_VM_ERROR_INVALID_NULL_POINTER);
-    ASSERT_EQ(npu_vm_new_engine(&engine), NPU_VM_SUCCESS);
-    EXPECT_EQ(npu_vm_predict_output_shape(engine, nullptr), NPU_VM_ERROR_INVALID_NULL_POINTER);
+TEST_F(MemRefApiTest, PredictOutputShapeReturnsInvalidNullPointerForNullEngineOrParams) {
+    checkRequiredArguments<npu_vm_runtime_predict_output_shape_params_t2>(npu_vm_predict_output_shape);
 }
 
 TEST_F(VirtualMachineApiTest, CreateMemRefRejectsNegativeDimsCount) {
