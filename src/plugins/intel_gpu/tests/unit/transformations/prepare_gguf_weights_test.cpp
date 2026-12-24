@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <sstream>
 #include <string>
@@ -15,6 +16,7 @@
 
 #include "common_test_utils/common_utils.hpp"
 #include "graph/impls/ocl_v2/gguf/fc_gguf_opt.hpp"
+#include "graph/impls/ocl_v2/gguf/gguf_activation_quantize.hpp"
 #include "graph/impls/ocl_v2/gguf/gguf_weight_shuffle.hpp"
 #include "graph/impls/ocl_v2/gguf/gguf_weight_transcode.hpp"
 #include "graph/include/primitive_inst.h"
@@ -840,6 +842,52 @@ void check_fp16_transcode(element::Type type, gguf::GgufTensorType gguf_type, si
     const cldnn::mem_lock<ov::float16> values(transcoded, stream);
     for (size_t index = 0; index < weights.dense.size(); ++index) {
         ASSERT_EQ(values.data()[index], ov::float16(weights.dense[index])) << index;
+    }
+}
+
+TEST(PrepareGGUFWeights, ActivationQuantizationMatchesIndependentInt8Reference) {
+    auto& engine = ::tests::get_test_engine();
+    if (engine.runtime_type() != cldnn::runtime_types::ocl || !engine.get_device_info().supports_fp16 ||
+        engine.get_device_info().max_work_group_size < 256) {
+        GTEST_SKIP() << "Requires FP16 OpenCL and 256 work items per group";
+    }
+    constexpr size_t rows = 4;
+    constexpr size_t width = 2048;
+    auto& stream = engine.get_service_stream();
+    for (const auto configured_group : {size_t{0}, size_t{256}, size_t{128}}) {
+        SCOPED_TRACE(configured_group);
+        const auto group = configured_group == 0 ? width : configured_group;
+        const auto groups = width / group;
+        const Shape activation_shape{rows, width};
+        auto input = engine.allocate_memory({activation_shape, element::f16, cldnn::format::bfyx});
+        auto quantized = engine.allocate_memory({activation_shape, element::i8, cldnn::format::bfyx});
+        auto scales = engine.allocate_memory({Shape{rows, groups}, element::f16, cldnn::format::bfyx});
+        std::vector<float16> activation(rows * width);
+        for (size_t row = 0; row < rows; ++row) {
+            for (size_t col = 0; col < width; ++col) {
+                const auto magnitude = static_cast<float>((13 * col + 7 * row + 5 * (col / group)) % 31);
+                const std::array<float, rows> values{0.f, magnitude / 16.f, -magnitude / 4.f,
+                                                     (magnitude - 17.f) / 16384.f};
+                activation[row * width + col] = float16(values[row]);
+            }
+        }
+        const auto copied = input->copy_from(stream, activation.data(), false);
+        ocl::GgufActivationQuantizeKernel kernel(engine, width, configured_group);
+        kernel.enqueue(stream, input, quantized, scales, {copied})->wait();
+        const cldnn::mem_lock<int8_t> actual_quantized(quantized, stream);
+        const cldnn::mem_lock<float16> actual_scales(scales, stream);
+        for (size_t offset = 0; offset < activation.size(); offset += group) {
+            float maximum = static_cast<float>(float16(0.003f));
+            for (size_t index = offset; index < offset + group; ++index)
+                maximum = std::max(maximum, std::abs(static_cast<float>(activation[index])));
+            const auto inverse = static_cast<float>(float16(127.f / maximum));
+            ASSERT_EQ(actual_scales.data()[offset / group], float16(1.f / inverse));
+            for (size_t index = offset; index < offset + group; ++index) {
+                const auto rounded = std::nearbyint(static_cast<float>(activation[index]) * inverse);
+                const auto expected = static_cast<int>(std::clamp(rounded, -128.f, 127.f));
+                ASSERT_EQ(static_cast<int>(actual_quantized.data()[index]), expected) << "index=" << index;
+            }
+        }
     }
 }
 
