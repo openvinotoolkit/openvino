@@ -65,7 +65,7 @@ jobs:
   Docker:
     needs: Smart_CI
     timeout-minutes: 30
-    runs-on: aks-linux-4-cores-16gb-docker-build-st
+    runs-on: aks-linux-4-cores-16gb-docker-build
     container:
       image: openvinogithubactions.azurecr.io/docker_build:0.2
       volumes:
@@ -100,7 +100,7 @@ jobs:
     if: ${{ !needs.smart_ci.outputs.skip_workflow }}
     uses: ./.github/workflows/job_build_linux.yml
     with:
-      runner: 'aks-linux-16-cores-32gb-st'
+      runner: 'aks-linux-16-cores-32gb'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       event-name: ${{ github.event_name }}
@@ -130,7 +130,7 @@ jobs:
     if: ${{ github.event_name != 'schedule' }}
     uses: ./.github/workflows/job_cxx_unit_tests.yml
     with:
-      runner: 'aks-linux-4-cores-16gb-st'
+      runner: 'aks-linux-4-cores-16gb'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       os: 'ubuntu_24_04'
@@ -141,7 +141,7 @@ jobs:
     if: ${{ github.event_name != 'schedule' }}
     uses: ./.github/workflows/job_debian_packages.yml
     with:
-      runner: 'aks-linux-4-cores-16gb-st'
+      runner: 'aks-linux-4-cores-16gb'
       image: 'openvinogithubactions.azurecr.io/dockerhub/ubuntu:24.04'
 
   Samples:
@@ -149,7 +149,7 @@ jobs:
     if: fromJSON(needs.smart_ci.outputs.affected_components).samples && github.event_name != 'schedule'
     uses: ./.github/workflows/job_samples_tests.yml
     with:
-      runner: 'aks-linux-4-cores-16gb-st'
+      runner: 'aks-linux-4-cores-16gb'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
 
@@ -159,7 +159,7 @@ jobs:
     if: ${{ github.event_name != 'schedule' }}
     uses: ./.github/workflows/job_python_unit_tests.yml
     with:
-      runner: 'aks-linux-4-cores-16gb-st'
+      runner: 'aks-linux-4-cores-16gb'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       python-version: '3.12'
@@ -170,7 +170,7 @@ jobs:
     if: ${{ github.event_name != 'schedule' }}
     uses: ./.github/workflows/job_python_api_tests.yml
     with:
-      runner: 'aks-linux-4-cores-16gb-st'
+      runner: 'aks-linux-4-cores-16gb'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       python-version: '3.12'
@@ -238,7 +238,7 @@ jobs:
     if: ${{ github.event_name != 'schedule' }}
     uses: ./.github/workflows/job_pytorch_layer_tests.yml
     with:
-      runner: 'aks-linux-4-cores-16gb-st'
+      runner: 'aks-linux-4-cores-16gb'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       python-version: '3.12'
@@ -249,7 +249,7 @@ jobs:
     if: ${{ github.event_name != 'schedule' }}
     uses: ./.github/workflows/job_pytorch_fx_layer_tests.yml
     with:
-      runner: 'aks-linux-4-cores-16gb-st'
+      runner: 'aks-linux-4-cores-16gb'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       python-version: '3.12'
@@ -262,7 +262,7 @@ jobs:
     if: ${{ github.event_name != 'schedule' && fromJSON(needs.smart_ci.outputs.affected_components).PyTorch_FE.test }}
     uses: ./.github/workflows/job_vllm_tests.yml
     with:
-      runner: 'aks-linux-16-cores-32gb-st'
+      runner: 'aks-linux-16-cores-32gb'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       python-version: '3.12'
@@ -273,7 +273,7 @@ jobs:
     if: ${{ github.event_name != 'schedule' }}
     uses: ./.github/workflows/job_jax_layer_tests.yml
     with:
-      runner: 'aks-linux-4-cores-16gb-st'
+      runner: 'aks-linux-4-cores-16gb'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       python-version: '3.12'
@@ -284,7 +284,7 @@ jobs:
     if: ${{ github.event_name != 'schedule' }}
     uses: ./.github/workflows/job_tensorflow_layer_tests.yml
     with:
-      runner: 'aks-linux-4-cores-16gb-st'
+      runner: 'aks-linux-4-cores-16gb'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       python-version: '3.12'
@@ -294,7 +294,7 @@ jobs:
     needs: [ Build, Smart_CI, Docker ]
     uses: ./.github/workflows/job_tokenizers.yml
     with:
-      runner: 'aks-linux-4-cores-16gb-st'
+      runner: 'aks-linux-4-cores-16gb'
       shell: bash
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
@@ -314,7 +314,7 @@ jobs:
     needs: [ Build, Smart_CI, Docker, Openvino_tokenizers ]
     uses: ./.github/workflows/job_genai.yml
     with:
-      runner: 'aks-linux-4-cores-16gb-st'
+      runner: 'aks-linux-4-cores-16gb'
       shell: bash
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
