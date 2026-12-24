@@ -3556,6 +3556,51 @@ class TestConvertModelDynamo:
         with pytest.raises(Error, match="incompatible with example_input shape"):
             convert_model(torch.nn.ReLU(), example_input=torch.ones(2, 3), input=PartialShape([4, 3]), dynamo=True)
 
+    @pytest.mark.parametrize("input_shape", [PartialShape.dynamic(), [PartialShape.dynamic()]])
+    def test_dynamic_rank_partial_shape_input_raises_static_rank_error(self, input_shape):
+        from openvino import convert_model
+        from openvino.tools.ovc.error import Error
+
+        with pytest.raises(Error, match="requires an input shape with a static rank"):
+            convert_model(torch.nn.ReLU(), example_input=torch.ones(2, 3), input=input_shape, dynamo=True)
+
+    @pytest.mark.parametrize("input_kind", ["partial_shape", "list_partial_shape", "shape"])
+    def test_scalar_shape_input_validated_before_export(self, input_kind, monkeypatch):
+        from openvino import Shape, convert_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+        from openvino.tools.ovc.error import Error
+
+        shapes = {
+            "partial_shape": PartialShape([]),
+            "list_partial_shape": [PartialShape([])],
+            "shape": Shape([]),
+        }
+
+        def fail_if_exported(*args, **kwargs):
+            raise AssertionError("torch.export should not run for incompatible scalar input shape")
+
+        monkeypatch.setattr(TorchFXPythonDecoder, "from_model", classmethod(fail_if_exported))
+        with pytest.raises(Error, match="incompatible with example_input shape"):
+            convert_model(torch.nn.ReLU(), example_input=torch.ones(2, 3), input=shapes[input_kind], dynamo=True)
+
+    def test_scalar_partial_shape_input_with_scalar_example(self):
+        from openvino import convert_model
+
+        converted = convert_model(
+            torch.nn.ReLU(),
+            example_input=torch.tensor(1.0),
+            input=PartialShape([]),
+            dynamo=True,
+        )
+        assert converted.input(0).get_partial_shape() == PartialShape([])
+
+    @pytest.mark.parametrize("empty_input", ["", [], (), {}])
+    def test_empty_input_spec_normalized_to_none(self, empty_input):
+        from openvino import convert_model
+
+        converted = convert_model(torch.nn.ReLU(), example_input=torch.ones(2, 3), input=empty_input, dynamo=True)
+        assert converted.input(0).get_partial_shape() == PartialShape([2, 3])
+
     def test_torchscript_failure_suggests_dynamo(self, monkeypatch):
         from openvino import convert_model
 
