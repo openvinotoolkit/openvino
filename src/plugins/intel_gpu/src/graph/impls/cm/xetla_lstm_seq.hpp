@@ -6,6 +6,7 @@
 #include <memory>
 #include <utility>
 
+#include "common_utils/device_queries.hpp"
 #include "intel_gpu/runtime/layout.hpp"
 #include "lstm_seq_inst.h"
 #include "openvino/op/util/rnn_cell_base.hpp"

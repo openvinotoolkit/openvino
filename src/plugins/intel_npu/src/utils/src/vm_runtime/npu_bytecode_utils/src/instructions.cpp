@@ -112,6 +112,7 @@ std::optional<size_t> getStaticInstructionSize(OpCode opcode) {
             {OpCode::CONVERT_F64_TO_I64, OPCODE_SIZE + 2 * OPERAND_SIZE},     // opcode + dst + src
             {OpCode::CONVERT_F64_TO_F32, OPCODE_SIZE + 2 * OPERAND_SIZE},     // opcode + dst + src
             {OpCode::BUFFER_COPY, OPCODE_SIZE + 2 * OPERAND_SIZE},            // opcode + dst + src
+            {OpCode::GET_DEVICE_TILE_COUNT, OPCODE_SIZE + OPERAND_SIZE},      // opcode + dst
     };
 
     const auto it = staticInstructionSizes.find(opcode);

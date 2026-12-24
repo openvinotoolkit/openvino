@@ -18,7 +18,7 @@ struct GetNotNegative {
 
     template <class V>
     T operator()(const V v) const {
-        NODE_VALIDATION_CHECK(m_op, cmp::ge(v, 0), "OneHot depth value can't be negative.");
+        NODE_VALIDATION_CHECK(m_op, v >= 0, "OneHot depth value can't be negative.");
         return static_cast<T>(v);
     }
 };
