@@ -8,6 +8,7 @@
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/concatenation.hpp>
@@ -471,6 +472,30 @@ static void verify_erfinv_tail(data_types precision, float input, float expected
   EXPECT_NEAR(-expected, outputs[1], tolerance);
 }
 
+// ErfInv fused into a preceding eltwise goes through the fused_ops jitter.
+static void verify_erfinv_fused_tail(float input, float expected, float tolerance) {
+  auto& engine = get_test_engine();
+  layout in_layout{data_types::f32, format::bfyx, {1, 1, 1, 2}};
+  auto data_memory = engine.allocate_memory(in_layout);
+  auto zero_memory = engine.allocate_memory(in_layout);
+  set_values<float>(data_memory, {input, -input});
+  set_values<float>(zero_memory, {0.0f, 0.0f});
+
+  topology topology(
+      input_layout("input", data_memory->get_layout()),
+      data("zero", zero_memory),
+      eltwise("sum", {input_info("input"), input_info("zero")}, eltwise_mode::sum),
+      activation("erfinv", input_info("sum"), activation_func::erfinv));
+  network network(engine, topology, get_test_default_config(engine));
+  network.set_input_data("input", data_memory);
+  auto outputs = network.execute();
+
+  auto output_memory = outputs.at("erfinv").get_memory();
+  cldnn::mem_lock<float> output_ptr(output_memory, get_test_stream());
+  EXPECT_NEAR(expected, output_ptr[0], tolerance);
+  EXPECT_NEAR(-expected, output_ptr[1], tolerance);
+}
+
 static void verify_erfinv_special_values(data_types precision) {
   const std::vector<float> erfinv_special_inputs = {0.0f, 1.0f, -1.0f, 1.5f};
 
@@ -490,6 +515,10 @@ TEST(activation_f32_fw_gpu, erfinv_basic_bfyx) {
 
 TEST(activation_f32_fw_gpu, erfinv_tail) {
     helpers::verify_erfinv_tail(data_types::f32, 0.999f, 2.32675624f, 1e-4f);
+}
+
+TEST(activation_f32_fw_gpu, erfinv_fused_tail) {
+    helpers::verify_erfinv_fused_tail(0.999f, 2.32675624f, 1e-4f);
 }
 
 TEST(activation_f32_fw_gpu, erfinv_special_values) {
