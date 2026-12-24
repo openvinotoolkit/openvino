@@ -4,6 +4,7 @@
 
 #include <algorithm>
 
+#include "dynamic_quantize_inst.h"
 #include "mvn/mvn_kernel_base.h"
 #include "mvn/mvn_kernel_selector.h"
 #include "mvn_inst.h"
@@ -37,6 +38,10 @@ struct mvn_impl : typed_primitive_impl_ocl<mvn> {
         const auto& primitive = impl_param.typed_desc<mvn>();
         auto params = get_default_params<kernel_selector::mvn_params>(impl_param, is_shape_agnostic);
 
+        for (size_t i = 1; i < impl_param.output_layouts.size(); ++i) {
+            params.outputs.push_back(convert_data_tensor(impl_param.get_output_layout(i)));
+        }
+
         params.mvnMode = primitive->across_channels() ? kernel_selector::mvn_mode::ACROSS_CHANNELS
                                                       : kernel_selector::mvn_mode::WITHIN_CHANNELS;
         params.mvnNormalizeVariance = primitive->normalize_variance;
@@ -44,6 +49,24 @@ struct mvn_impl : typed_primitive_impl_ocl<mvn> {
 
         params.mvnEpsMode = primitive->eps_inside_sqrt ? kernel_selector::mvn_eps_mode::INSIDE_SQRT
                                                        : kernel_selector::mvn_eps_mode::OUTSIDE_SQRT;
+        params.unfused_output_dt = to_data_type(primitive->output_data_types[0].value_or(impl_param.get_input_layout(0).data_type));
+
+        if (impl_param.has_fused_primitives()) {
+            const auto dq_it = std::find_if(impl_param.fused_desc.begin(), impl_param.fused_desc.end(), [](const fused_primitive_desc& f) {
+                return f.is_type<dynamic_quantize>();
+            });
+            if (dq_it != impl_param.fused_desc.end()) {
+                params.unfused_output_dt = to_data_type(dq_it->input_layout.data_type);
+                if (impl_param.prog != nullptr && impl_param.prog->has_node(primitive->id)) {
+                    const auto& mvn_node = impl_param.prog->get_node(primitive->id);
+                    params.dq_dynamic_node = mvn_node.is_dynamic();
+                    if (mvn_node.is_dynamic()) {
+                        // the same threshold as the output layouts, see mvn_inst::calc_output_layouts
+                        params.dq_skip_threshold = get_dynamic_quantization_skip_threshold(mvn_node).value_or(0);
+                    }
+                }
+            }
+        }
         return params;
     }
 

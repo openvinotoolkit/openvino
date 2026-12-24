@@ -12,6 +12,7 @@
 #include "activation_inst.h"
 #include "batch_to_space_inst.h"
 #include "broadcast_inst.h"
+#include "condition_inst.h"
 #include "crop_inst.h"
 #include "cum_sum_inst.h"
 #include "depth_to_space_inst.h"
@@ -27,6 +28,7 @@
 #include "gemm_inst.h"
 #include "group_normalization_inst.h"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "loop_inst.h"
 #include "lora_inst.h"
 #include "lrn_inst.h"
 #include "mvn_inst.h"
@@ -49,6 +51,7 @@
 #include "scatter_nd_update_inst.h"
 #include "scatter_update_inst.h"
 #include "select_inst.h"
+#include "shape_of_inst.h"
 #include "shuffle_channels_inst.h"
 #include "softmax_inst.h"
 #include "space_to_batch_inst.h"
@@ -240,6 +243,29 @@ void prepare_primitive_fusing::fuse_reorders(program &p) {
     }
 }
 
+// Equal partial shapes do not prove equal shapes: a dynamic dimension of a broadcasting eltwise can be 1 in one input only.
+// Returns true if the shape of the given input is the output shape for any runtime value of the dynamic dimensions.
+static bool defines_eltwise_output_shape(const eltwise_node& node, size_t input_index) {
+    const auto target = node.get_input_layout(input_index).get_partial_shape();
+    for (size_t i = 0; i < node.get_primitive()->input.size(); i++) {
+        if (i == input_index) {
+            continue;
+        }
+        const auto other = node.get_input_layout(i).get_partial_shape();
+        if (other.size() != target.size()) {
+            return false;
+        }
+        for (size_t d = 0; d < target.size(); d++) {
+            const bool other_is_one = other[d].is_static() && other[d].get_length() == 1;
+            const bool target_is_not_one = target[d].is_static() && target[d].get_length() != 1;
+            if (!other_is_one && !target_is_not_one) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void prepare_primitive_fusing::fuse_swiglu(program &p) {
     bool disable_fc_swiglu_fusion = GPU_DEBUG_VALUE_OR(p.get_config().get_disable_fc_swiglu_fusion(), false);
     // Apply only for high performant GPU
@@ -255,7 +281,7 @@ void prepare_primitive_fusing::fuse_swiglu(program &p) {
     while (itr != p.get_processing_order().end()) {
         auto node_itr = itr++;
         const auto& node = (*node_itr);
-        if (!node->is_type<swiglu>()) {
+        if (!node->is_type<swiglu>() || node->has_fused_primitives()) {
             continue;
         }
 
@@ -639,11 +665,459 @@ void prepare_primitive_fusing::fuse_bias(program &p) {
     }
 }
 
+// Fusion rules of the block quantizer (one sub group per block) in the fused MVN and RMS kernels. It serves
+// static shapes with a fixed group size only.
+static bool can_fuse_block_dynamic_quantize(program& p, program_node& input_data, dynamic_quantize_node& dq_node) {
+    const bool base_is_rms = input_data.is_type<rms>();
+    // Both fused kernels read unpadded rows, so a padded base node has no fused impl.
+    const auto unpadded = [](const layout& l) {
+        const auto& pad = l.get_padding();
+        return !static_cast<bool>(pad) && !pad.is_dynamic();
+    };
+
+    const auto dq_prim = dq_node.get_primitive();
+    const auto& attrs = dq_prim->attrs;
+    if (base_is_rms) {
+        // Incompatible with feature axis.
+        const auto rms_prim = input_data.as<rms>().get_primitive();
+        if (rms_prim->axis != static_cast<int64_t>(input_data.get_output_layout().get_rank()) - 1 && rms_prim->axis != -1) {
+            return false;
+        }
+    } else {
+        // The fused kernel normalizes one row per work group; the DQ row must be that row.
+        const auto mvn_prim = input_data.as<mvn>().get_primitive();
+        const auto out_layout = input_data.get_output_layout();
+        const auto in_layout = input_data.get_input_layout(0);
+        const auto mvn_declared_dt = mvn_prim->output_data_types[0].value_or(in_layout.data_type);
+        const auto row_size = mvn_prim->reduction_row_size(out_layout.get_partial_shape());
+        // Reject mixed-type MVN (e.g., f32 MVN with an f16 post-op or output type) because the fused
+        // kernel caches and quantizes in the MVN activation type rather than the DQ input type.
+        if (!mvn_prim->normalize_variance || out_layout.is_dynamic() || out_layout.format != format::bfyx || mvn_declared_dt != in_layout.data_type ||
+            out_layout.data_type != in_layout.data_type || row_size == 0 || row_size != dq_prim->innermost_size || !unpadded(out_layout) ||
+            !unpadded(in_layout)) {
+            return false;
+        }
+    }
+
+    // The fused path must reproduce the standalone dynamic_quantize math.
+    if (attrs.quantization_type != ov::op::internal::DynamicQuantize::QuantizationType::Symmetric || attrs.quantization_dt != ov::element::i8 ||
+        attrs.scale_dt != ov::element::f16) {
+        return false;
+    }
+
+    // Every quantization block has to be a part of exactly one normalized row.
+    const auto rank = dq_prim->input_size;
+    const auto row_size = dq_prim->innermost_size;
+    const uint64_t group_size = attrs.group_sizes.back();
+    // The RMS kernel addresses the row as dim 1, so only ranks 2 and 3 work.
+    const bool rank_is_served = base_is_rms ? (rank == 2 || rank == 3) : true;
+    // Other axes need one scale per batch element; the fused kernel has one row index.
+    const bool other_axes_are_alone = std::all_of(attrs.group_sizes.begin(), attrs.group_sizes.end() - 1, [](uint64_t g) {
+        return g == 1;
+    });
+    if (!rank_is_served || !other_axes_are_alone || row_size == 0 || group_size < 32 || group_size > row_size || row_size % group_size != 0) {
+        return false;
+    }
+    // Fused kernels write scales flat, so only identity scales_zp_output_order may fuse.
+    for (size_t i = 0; i < attrs.scales_zp_output_order.size(); ++i) {
+        if (attrs.scales_zp_output_order[i] != i) {
+            return false;
+        }
+    }
+
+    // Keep 16/64 in sync with the block dispatch of mvn_kernel_bfyx_opt.cpp and rms_kernel_bfyx_opt.cpp.
+    const size_t subgroup_size = 16;
+    const size_t max_items_num = 64;
+    const auto& device_info = p.get_engine().get_device_info();
+    const auto in_layout = input_data.get_input_layout(0);
+    // The reduction needs 2 local-memory elements per work item, in the input type.
+    const auto local_mem_per_wi = 2 * ov::element::Type(in_layout.data_type).size();
+    const auto max_lws = std::min<uint64_t>(device_info.max_work_group_size, device_info.max_local_mem_size / local_mem_per_wi);
+    if (group_size % subgroup_size != 0) {
+        return false;
+    }
+
+    if (!base_is_rms) {
+        const size_t blocks = row_size / group_size;
+        for (size_t blocks_per_subgroup = 1; blocks_per_subgroup <= blocks; ++blocks_per_subgroup) {
+            if (blocks % blocks_per_subgroup == 0 && (blocks / blocks_per_subgroup) * subgroup_size <= max_lws &&
+                blocks_per_subgroup * (group_size / subgroup_size) <= max_items_num) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Mirrors RMSKernelBfyxOpt::Validate so the fused node always gets an impl.
+    const auto rms_output = input_data.get_output_layout();
+    const auto rms_prim = input_data.as<rms>().get_primitive();
+    const auto rms_declared_dt = rms_prim->output_data_types[0].value_or(in_layout.data_type);
+    const auto lws = (row_size / group_size) * subgroup_size;
+    // Keep mixed-precision RMS unfused: the fused kernel stages in the input type rather than
+    // RMS's declared output type.
+    return !rms_output.is_dynamic() && rms_output.format == format::bfyx && in_layout.format == format::bfyx && rms_declared_dt == in_layout.data_type &&
+           rms_output.data_type == in_layout.data_type && unpadded(rms_output) && unpadded(in_layout) && group_size / subgroup_size <= max_items_num &&
+           lws <= max_lws;
+}
+
+// True when the block quantizer takes the dynamic quantize that follows the RMS, directly or after the elementwise
+// operations which become RMS post-ops. It has no residual input, so the residual add then stays a separate node.
+static bool is_followed_by_block_dynamic_quantize(program& p, program_node& rms_node) {
+    program_node* node = &rms_node;
+    while (node->get_users().size() == 1) {
+        auto* user = node->get_users().front();
+        if (user->is_type<dynamic_quantize>()) {
+            auto& dq_node = user->as<dynamic_quantize>();
+            const auto& group_sizes = dq_node.get_primitive()->attrs.group_sizes;
+            return !rms_node.is_dynamic() && !dq_node.is_dynamic() && !group_sizes.empty() && group_sizes.back() != UINT64_MAX &&
+                   can_fuse_block_dynamic_quantize(p, rms_node, dq_node);
+        }
+        if (!user->is_type<eltwise>() && !user->is_type<activation>()) {
+            break;
+        }
+        node = user;
+    }
+    return false;
+}
+
 void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
     bool recalc_processing_order = false;
     std::map<primitive_id, std::vector<std::pair<primitive_id, size_t>>> fusing_history;
 
     auto& lo = p.get_layout_optimizer();
+
+    const size_t disable_post_ops_val = GPU_DEBUG_VALUE_OR(p.get_config().get_disable_post_ops_fusions(), 0);
+    if (disable_post_ops_val == 0 || disable_post_ops_val == 14) {
+        for (auto reverse = p.get_processing_order().rbegin(); reverse != p.get_processing_order().rend(); ++reverse) {
+            auto* current = *reverse;
+            if (current->is_input() || current->is_constant() || current->in_shape_of_subgraph || current->get_outputs_count() != 1) {
+                continue;
+            }
+            const bool is_shape_candidate =
+                current->is_type<rms>() || current->is_type<mvn>() || current->is_type<activation>() ||
+                (current->is_type<eltwise>() && current->as<eltwise>().get_primitive()->stride.empty() &&
+                 cldnn::one_of(current->as<eltwise>().get_primitive()->mode, {eltwise_mode::sum, eltwise_mode::prod, eltwise_mode::sub, eltwise_mode::div})) ||
+                (current->is_type<reorder>() && current->as<reorder>().is_simple_reorder());
+            if (!is_shape_candidate) {
+                continue;
+            }
+
+            std::vector<program_node*> shape_users;
+            bool has_non_shape_user = current->is_output();
+            for (auto* user : current->get_users()) {
+                if (user->is_type<shape_of>() && user->get_dependencies().size() == 1 &&
+                    user->get_dependency_with_port(0) == std::make_pair(current, int32_t{0})) {
+                    shape_users.push_back(user);
+                } else {
+                    has_non_shape_user = true;
+                }
+            }
+            if (shape_users.empty() || !has_non_shape_user) {
+                continue;
+            }
+
+            const layout output_layout = current->get_output_layout(false, 0);
+            if (!output_layout.get_partial_shape().rank().is_static()) {
+                continue;
+            }
+            const size_t dependency_limit = std::min<size_t>(current->is_type<eltwise>() ? 2 : 1, current->get_dependencies().size());
+            std::pair<program_node*, int32_t> target_dependency{nullptr, 0};
+            for (size_t dependency_index = 0; dependency_index < dependency_limit; ++dependency_index) {
+                auto [dependency, dependency_port] = current->get_dependency_with_port(dependency_index);
+                if (dependency->is_constant()) {
+                    continue;
+                }
+                const layout dependency_layout = dependency->get_output_layout(false, static_cast<size_t>(dependency_port));
+                if (dependency_layout.get_partial_shape() == output_layout.get_partial_shape() &&
+                    (!current->is_type<eltwise>() || defines_eltwise_output_shape(current->as<eltwise>(), dependency_index)) &&
+                    cldnn::one_of(dependency_layout.format, {format::bfyx, format::byxf, format::bfzyx, format::bfwzyx, format::bfuwzyx, format::bfvuwzyx}) &&
+                    cldnn::one_of(dependency_layout.data_type,
+                                  {data_types::f32,
+                                   data_types::f16,
+                                   data_types::bf16,
+                                   data_types::u8,
+                                   data_types::i8,
+                                   data_types::i32,
+                                   data_types::i64,
+                                   data_types::f8e4m3,
+                                   data_types::f8e5m2})) {
+                    target_dependency = {dependency, dependency_port};
+                    break;
+                }
+            }
+            if (target_dependency.first == nullptr) {
+                continue;
+            }
+
+            for (auto* shape_user : shape_users) {
+                shape_user->replace_dependency(0, target_dependency, false);
+                if (!shape_user->desc->input.empty()) {
+                    shape_user->desc->input[0] = input_info(target_dependency.first->id(), target_dependency.second);
+                }
+            }
+        }
+
+        auto reorder_iterator = p.get_processing_order().begin();
+        while (reorder_iterator != p.get_processing_order().end()) {
+            auto* current = *reorder_iterator++;
+            if (!current->is_type<reorder>() || current->is_output() || current->is_constant() || current->in_shape_of_subgraph ||
+                current->get_dependencies().size() != 1 || current->has_fused_primitives()) {
+                continue;
+            }
+            auto& reorder_node = current->as<reorder>();
+            if (!reorder_node.is_simple_reorder() || !reorder_node.have_user_with_type<dynamic_quantize>()) {
+                continue;
+            }
+            auto [input_ptr, input_port] = reorder_node.get_dependency_with_port(0);
+            if (input_port != 0 || (!input_ptr->is_type<rms>() && !input_ptr->is_type<mvn>())) {
+                continue;
+            }
+            auto& normalization = *input_ptr;
+            if (normalization.is_output() || normalization.is_constant() || normalization.in_shape_of_subgraph || normalization.get_users().size() != 1 ||
+                normalization.get_outputs_count() != 1) {
+                continue;
+            }
+
+            const auto old_output_layout = normalization.get_output_layout(false, 0);
+            const auto new_output_layout = reorder_node.get_output_layout(false, 0);
+            if (old_output_layout.format != new_output_layout.format || !cldnn::one_of(old_output_layout.format, {format::bfyx, format::bfzyx}) ||
+                old_output_layout.get_partial_shape() != new_output_layout.get_partial_shape() || old_output_layout.data_padding ||
+                old_output_layout.data_padding.is_dynamic() || new_output_layout.data_padding || new_output_layout.data_padding.is_dynamic() ||
+                !cldnn::one_of(old_output_layout.data_type, {data_types::f16, data_types::bf16, data_types::f32}) ||
+                !cldnn::one_of(new_output_layout.data_type, {data_types::f16, data_types::bf16, data_types::f32}) ||
+                (!lo.can_fuse_reorder_to_prev(normalization, reorder_node, old_output_layout.format, new_output_layout.format) &&
+                 !reorder_node.only_precision_changed())) {
+                continue;
+            }
+
+            auto replacement_layout = new_output_layout;
+            normalization.set_output_layout(replacement_layout, false);
+            if (normalization.type()->has_impl_for(normalization)) {
+                fused_primitive_desc fused_reorder(reorder_node.get_primitive());
+                fused_reorder.f_param = reorder_node.get_fuse_params();
+                fused_reorder.total_num_deps = reorder_node.get_dependencies().size();
+                fused_reorder.input_layout = old_output_layout;
+                fused_reorder.output_layouts = {new_output_layout};
+                normalization.add_fused_primitive(fused_reorder);
+                reorder_node.can_be_optimized(true);
+                p.add_optimized_primitive_info(reorder_node.id(), {normalization.id()});
+                p.extract_and_remove(reorder_node);
+            } else {
+                auto old_layout = old_output_layout;
+                normalization.set_output_layout(old_layout, false);
+            }
+        }
+    }
+
+    if (disable_post_ops_val == 0) {
+        bool need_recalc_after_add_rms = false;
+        auto rms_itr = p.get_processing_order().begin();
+        while (rms_itr != p.get_processing_order().end()) {
+            auto* current = *rms_itr++;
+            if (!current->is_type<rms>() || current->is_constant() || current->in_shape_of_subgraph) {
+                continue;
+            }
+            auto& rms_node = current->as<rms>();
+            const auto rms_prim = rms_node.get_primitive();
+            if (rms_prim->has_residual_input || is_followed_by_block_dynamic_quantize(p, rms_node)) {
+                continue;
+            }
+
+            const bool only_simple_reorder_fused =
+                std::all_of(rms_node.get_fused_primitives().begin(), rms_node.get_fused_primitives().end(), [](const fused_primitive_desc& fused) {
+                    return fused.is_type<reorder>() && !fused.has_outer_dep();
+                });
+            if (!only_simple_reorder_fused) {
+                continue;
+            }
+
+            const size_t expected_dependencies = rms_prim->elementwise_affine ? 2 : 1;
+            if (rms_node.get_dependencies().size() != expected_dependencies) {
+                continue;
+            }
+            if (rms_prim->elementwise_affine) {
+                if (!rms_node.get_dependency(1).is_constant()) {
+                    continue;
+                }
+                const layout gamma_layout = rms_node.get_input_layout(1);
+                if (!gamma_layout.is_static() || gamma_layout.data_padding || gamma_layout.data_padding.is_dynamic() ||
+                    (gamma_layout.count() != 1 && gamma_layout.count() < 16)) {
+                    continue;
+                }
+            }
+
+            const layout rms_input_layout = rms_node.get_input_layout(0);
+            const layout rms_output_layout = rms_node.get_output_layout(false, 0);
+            const ov::PartialShape rms_shape = rms_input_layout.get_partial_shape();
+            if (!rms_shape.rank().is_static() || rms_shape.size() < 1 || rms_shape.size() > 5) {
+                continue;
+            }
+            const int64_t rank = static_cast<int64_t>(rms_shape.size());
+            const int64_t norm_axis = rms_prim->axis < 0 ? rms_prim->axis + rank : rms_prim->axis;
+            if (norm_axis != rank - 1 || !rms_shape[rank - 1].is_static()) {
+                continue;
+            }
+            const int64_t data_size = rms_shape[rank - 1].get_length();
+            if (data_size < 16 || !cldnn::one_of(rms_input_layout.format, {format::bfyx, format::bfzyx}) ||
+                rms_output_layout.format != rms_input_layout.format ||
+                !cldnn::one_of(rms_input_layout.data_type, {data_types::f16, data_types::bf16, data_types::f32}) || rms_input_layout.data_padding ||
+                rms_input_layout.data_padding.is_dynamic() || rms_output_layout.data_padding || rms_output_layout.data_padding.is_dynamic()) {
+                continue;
+            }
+
+            auto [input_ptr, input_port] = rms_node.get_dependency_with_port(0);
+            if (input_port != 0 || !input_ptr->is_type<eltwise>()) {
+                continue;
+            }
+            auto& add_node = input_ptr->as<eltwise>();
+            const auto add_prim = add_node.get_primitive();
+            if (add_prim->mode != eltwise_mode::sum || add_node.get_dependencies().size() != 2 || add_node.has_fused_primitives() ||
+                !add_prim->coefficients.empty() || !add_prim->stride.empty() || add_node.is_output() || add_node.is_constant() ||
+                add_node.in_shape_of_subgraph || (rms_prim->elementwise_affine && &rms_node.get_dependency(1) == &add_node)) {
+                continue;
+            }
+
+            auto [left_node, left_port] = add_node.get_dependency_with_port(0);
+            auto [right_node, right_port] = add_node.get_dependency_with_port(1);
+            if (left_node->is_constant() || right_node->is_constant()) {
+                continue;
+            }
+
+            const layout left_layout = left_node->get_output_layout(false, static_cast<size_t>(left_port));
+            const layout right_layout = right_node->get_output_layout(false, static_cast<size_t>(right_port));
+            const layout sum_layout = add_node.get_output_layout(false, 0);
+            if (left_layout.data_type != rms_input_layout.data_type || right_layout.data_type != rms_input_layout.data_type ||
+                sum_layout.data_type != rms_input_layout.data_type || left_layout.format != rms_input_layout.format ||
+                right_layout.format != rms_input_layout.format || sum_layout.format != rms_input_layout.format || sum_layout.get_partial_shape() != rms_shape ||
+                left_layout.data_padding || left_layout.data_padding.is_dynamic() || right_layout.data_padding || right_layout.data_padding.is_dynamic() ||
+                sum_layout.data_padding || sum_layout.data_padding.is_dynamic()) {
+                continue;
+            }
+
+            const auto& left_shape = left_layout.get_partial_shape();
+            const auto& right_shape = right_layout.get_partial_shape();
+            if (!left_shape.rank().is_static() || !right_shape.rank().is_static() || left_shape.size() != rms_shape.size() ||
+                right_shape.size() != rms_shape.size() || !left_shape[rank - 1].is_static() || left_shape[rank - 1].get_length() != data_size ||
+                !right_shape[rank - 1].is_static() || right_shape[rank - 1].get_length() != data_size) {
+                continue;
+            }
+            const bool left_matches = left_shape == rms_shape;
+            const bool right_matches = right_shape == rms_shape;
+            if (!left_matches && !right_matches) {
+                continue;
+            }
+            if (!(left_matches && right_matches)) {
+                if (rank < 2) {
+                    continue;
+                }
+                const auto& broadcast_shape = left_matches ? right_shape : left_shape;
+                bool prefix_matches = true;
+                for (int64_t dimension = 0; dimension < rank - 1; ++dimension) {
+                    const auto& source_dim = broadcast_shape[dimension];
+                    const auto& target_dim = rms_shape[dimension];
+                    const bool same_dim = source_dim.compatible(target_dim) && (source_dim.is_static() == target_dim.is_static());
+                    const bool broadcast_one = source_dim.is_static() && source_dim.get_length() == 1;
+                    if (!same_dim && !broadcast_one) {
+                        prefix_matches = false;
+                        break;
+                    }
+                }
+                if (!prefix_matches) {
+                    continue;
+                }
+            }
+            if (!left_matches && right_matches) {
+                std::swap(left_node, right_node);
+                std::swap(left_port, right_port);
+            }
+
+            const bool single_user = add_node.get_users().size() == 1 && add_node.get_users().front() == &rms_node;
+            const bool emit_sum = !single_user;
+            const auto& sum_shape = sum_layout.get_partial_shape();
+            auto can_parent_absorb_sum = [&sum_shape](program_node* parent, int32_t port) -> bool {
+                if (parent == nullptr || port != 0 || parent->get_outputs_count() != 1 || parent->get_users().size() != 1 || parent->is_output() ||
+                    parent->is_constant() || parent->in_shape_of_subgraph) {
+                    return false;
+                }
+                const auto parent_shape = parent->get_output_layout(false, static_cast<size_t>(port)).get_partial_shape();
+                if (!sum_shape.rank().is_static() || !parent_shape.rank().is_static() || sum_shape.rank() != parent_shape.rank()) {
+                    return false;
+                }
+                for (size_t dimension = 0; dimension < sum_shape.size(); ++dimension) {
+                    if (sum_shape[dimension].is_static() && parent_shape[dimension].is_static()) {
+                        if (sum_shape[dimension].get_length() != parent_shape[dimension].get_length()) {
+                            return false;
+                        }
+                    } else if (!sum_shape[dimension].is_static() && parent_shape[dimension].is_static() && parent_shape[dimension].get_length() == 1) {
+                        return false;
+                    }
+                }
+                const auto& fused = parent->get_fused_primitives();
+                if (std::any_of(fused.begin(), fused.end(), [parent](const fused_primitive_desc& descriptor) {
+                        return descriptor.is_type<dynamic_quantize>() || (parent->is_type<fully_connected>() && descriptor.is_type<swiglu>());
+                    })) {
+                    return false;
+                }
+                return parent->is_type<fully_connected>() || parent->is_type<convolution>() || parent->is_type<deconvolution>() || parent->is_type<gemm>() ||
+                       parent->is_type<rms>() || parent->is_type<mvn>() || parent->is_type<swiglu>();
+            };
+            auto can_parent_absorb_in_place_sum = [&can_parent_absorb_sum](program_node* parent, int32_t port) -> bool {
+                return can_parent_absorb_sum(parent, port) &&
+                       (parent->is_type<fully_connected>() || parent->is_type<convolution>() || parent->is_type<deconvolution>() || parent->is_type<gemm>());
+            };
+            if (emit_sum) {
+                if (rms_node.is_output() || (data_size % 16) != 0) {
+                    continue;
+                }
+                const bool has_control_flow_user = std::any_of(add_node.get_users().begin(), add_node.get_users().end(), [](const program_node* user) {
+                    return user->is_type<loop>() || user->is_type<condition>();
+                });
+                if (has_control_flow_user || can_parent_absorb_sum(left_node, left_port) || can_parent_absorb_sum(right_node, right_port)) {
+                    continue;
+                }
+            } else if (can_parent_absorb_in_place_sum(left_node, left_port) || can_parent_absorb_in_place_sum(right_node, right_port)) {
+                continue;
+            }
+
+            const auto add_id = add_node.id();
+            const auto saved_sum_layout = sum_layout;
+            rms_node.replace_dependency(0, {left_node, left_port}, false);
+            rms_node.dependencies.push_back({right_node, right_port});
+            right_node->users.push_back(&rms_node);
+            rms_node.fuse_residual_input(input_info(left_node->id(), left_port), input_info(right_node->id(), right_port), emit_sum);
+
+            if (emit_sum) {
+                std::vector<layout> fused_outputs{rms_output_layout, saved_sum_layout};
+                rms_node.set_output_layouts(fused_outputs, false);
+                const std::list<program_node*> remaining_users(add_node.users);
+                for (auto* user : remaining_users) {
+                    for (size_t dep_idx = 0; dep_idx < user->dependencies.size(); ++dep_idx) {
+                        if (user->dependencies[dep_idx].first == &add_node) {
+                            user->replace_dependency(dep_idx, {&rms_node, 1}, false);
+                        }
+                    }
+                    for (auto& input : user->desc->input) {
+                        if (input.pid == add_id) {
+                            input = input_info(rms_node.id(), 1);
+                        }
+                    }
+                }
+                need_recalc_after_add_rms = true;
+            }
+
+            p.add_optimized_primitive_info(add_id, {rms_node.id()});
+            while (!add_node.get_dependencies().empty()) {
+                auto& dependency = add_node.get_dependency(add_node.get_dependencies().size() - 1);
+                program::remove_connection(dependency, add_node);
+            }
+            p.remove_if_dangling(add_node);
+            rms_node.recalc_output_layouts(false);
+        }
+
+        if (need_recalc_after_add_rms) {
+            p.get_processing_order().calc_processing_order(p);
+        }
+    }
 
     const auto supports_immad = p.get_engine().get_device_info().supports_immad;
     auto has_fused_dynamic_quantize = [](const program_node& n) {
@@ -1356,42 +1830,26 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 if (has_fused_dynamic_quantize(*parents[i].first)) {
                     continue;
                 }
-                can_fuse_parents[i] = (parents[i].first->is_type<convolution>() &&
-                                       conv_supports_fusings(parents[i].first->as<convolution>())) ||
-                                      (parents[i].first->is_type<mvn>() &&
-                                       mvn_supports_fusings(parents[i].first->as<mvn>(),
-                                                            { parents[parents.size() - 1 - i].first->get_output_layout() })) ||
-                                      (parents[i].first->is_type<group_normalization>()) ||
-                                      (parents[i].first->is_type<rms>()) ||
-                                      (parents[i].first->is_type<deconvolution>()) ||
-                                      (parents[i].first->is_type<permute>()) ||
-                                      (parents[i].first->is_type<resample>()) ||
-                                      (parents[i].first->is_type<space_to_depth>()) ||
-                                      (parents[i].first->is_type<fully_connected>() &&
-                                       fc_supports_fusings(parents[i].first->as<fully_connected>())) ||
-                                      (parents[i].first->is_type<gemm>() &&
-                                       gemm_supports_fusings(parents[i].first->as<gemm>())) ||
-                                      (parents[i].first->is_type<batch_to_space>()) ||
-                                      (parents[i].first->is_type<space_to_batch>()) ||
-                                      (parents[i].first->is_type<eltwise>() &&
-                                       eltwise_supports_fusings(parents[i].first->as<eltwise>())) ||
-                                      (parents[i].first->is_type<gather_nd>()) ||
-                                      (parents[i].first->is_type<gather_elements>()) ||
-                                      (parents[i].first->is_type<scatter_nd_update>()) ||
-                                      (parents[i].first->is_type<scatter_elements_update>()) ||
-                                      (parents[i].first->is_type<pooling>()) ||
-                                      (parents[i].first->is_type<depth_to_space>() &&
-                                       dts_supports_fusings(parents[i].first->as<depth_to_space>())) ||
-                                      (parents[i].first->is_type<gather>()) ||
-                                      (parents[i].first->is_type<reduce>() &&
-                                       reduce_supports_fusings(parents[i].first->as<reduce>())) ||
-                                      (parents[i].first->is_type<lrn>()) ||
-                                      (parents[i].first->is_type<lora>() &&
-                                       lora_supports_fusings(parents[i].first->as<lora>())) ||
-                                       (parents[i].first->is_type<broadcast>() &&
-                                       broadcast_supports_fusings(parents[i].first->as<broadcast>())) ||
-                                      (parents[i].first->is_type<select>() &&
-                                       select_supports_fusings(parents[i].first->as<select>(), node, *parents[parents.size() - 1 - i].first));
+                can_fuse_parents[i] =
+                    (parents[i].first->is_type<convolution>() && conv_supports_fusings(parents[i].first->as<convolution>())) ||
+                    (parents[i].first->is_type<mvn>() &&
+                     mvn_supports_fusings(parents[i].first->as<mvn>(), {parents[parents.size() - 1 - i].first->get_output_layout()})) ||
+                    (parents[i].first->is_type<group_normalization>()) || (parents[i].first->is_type<rms>()) || (parents[i].first->is_type<deconvolution>()) ||
+                    (parents[i].first->is_type<permute>()) || (parents[i].first->is_type<resample>()) || (parents[i].first->is_type<space_to_depth>()) ||
+                    (parents[i].first->is_type<fully_connected>() && fc_supports_fusings(parents[i].first->as<fully_connected>())) ||
+                    (parents[i].first->is_type<gemm>() && gemm_supports_fusings(parents[i].first->as<gemm>())) ||
+                    (parents[i].first->is_type<batch_to_space>()) || (parents[i].first->is_type<space_to_batch>()) ||
+                    (parents[i].first->is_type<eltwise>() && eltwise_supports_fusings(parents[i].first->as<eltwise>())) ||
+                    (parents[i].first->is_type<gather_nd>()) || (parents[i].first->is_type<gather_elements>()) ||
+                    (parents[i].first->is_type<scatter_nd_update>()) || (parents[i].first->is_type<scatter_elements_update>()) ||
+                    (parents[i].first->is_type<pooling>()) ||
+                    (parents[i].first->is_type<depth_to_space>() && dts_supports_fusings(parents[i].first->as<depth_to_space>())) ||
+                    (parents[i].first->is_type<gather>()) || (parents[i].first->is_type<reduce>() && reduce_supports_fusings(parents[i].first->as<reduce>())) ||
+                    (parents[i].first->is_type<lrn>()) || (parents[i].first->is_type<lora>() && lora_supports_fusings(parents[i].first->as<lora>())) ||
+                    (parents[i].first->is_type<broadcast>() && broadcast_supports_fusings(parents[i].first->as<broadcast>())) ||
+                    (parents[i].first->is_type<select>() &&
+                     select_supports_fusings(parents[i].first->as<select>(), node, *parents[parents.size() - 1 - i].first)) ||
+                    parents[i].first->is_type<swiglu>();
             }
 
             // Disable fusion to a node on constant path when second input is in data flow
@@ -1709,10 +2167,32 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 14)
                     return;
             }
-            auto& input_data = dynamic_quantize_node.get_dependency(0);
-            const bool base_is_rms = input_data.is_type<rms>();
-            if (has_fused_dynamic_quantize(input_data) || (!base_is_rms && !input_data.is_type<mvn>()) || input_data.get_users().size() != 1 ||
-                input_data.get_dependencies().empty()) {
+            auto [input_ptr, input_port] = dynamic_quantize_node.get_dependency_with_port(0);
+            auto& input_data = *input_ptr;
+            const bool is_rms_parent = input_data.is_type<rms>();
+            const bool is_mvn_parent = input_data.is_type<mvn>();
+            if ((!is_rms_parent && !is_mvn_parent) || input_port != 0 || input_data.get_dependencies().empty()) {
+                return;
+            }
+            if (is_rms_parent && input_data.as<rms>().get_primitive()->emit_residual_sum) {
+                if (input_data.is_output()) {
+                    return;
+                }
+                bool has_port0_dq_user = false;
+                for (const auto* user : input_data.get_users()) {
+                    for (const auto& dependency : user->get_dependencies()) {
+                        if (dependency.first == &input_data && dependency.second == 0) {
+                            if (user != &dynamic_quantize_node && !user->is_type<shape_of>()) {
+                                return;
+                            }
+                            has_port0_dq_user = user == &dynamic_quantize_node || has_port0_dq_user;
+                        }
+                    }
+                }
+                if (!has_port0_dq_user) {
+                    return;
+                }
+            } else if (input_data.get_users().size() != 1) {
                 return;
             }
 
@@ -1720,30 +2200,54 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 return;
             }
 
-            // Both fused kernels read unpadded rows, so a padded base node has no fused impl.
-            const auto unpadded = [](const layout& l) {
-                const auto& pad = l.get_padding();
-                return !static_cast<bool>(pad) && !pad.is_dynamic();
-            };
+            // Static graphs with a fixed group size use the block quantizer, which has no residual input or sum output.
+            // Per-token quantization, dynamic-shape graphs with group size 128 and MXFP8 follow the rules below.
+            const auto& dq_attrs = dynamic_quantize_node.get_primitive()->attrs;
+            if (dq_attrs.quantization_dt == ov::element::i8 && !dynamic_quantize_node.is_dynamic() && !input_data.is_dynamic() &&
+                !dq_attrs.group_sizes.empty() && dq_attrs.group_sizes.back() != UINT64_MAX) {
+                const bool is_residual_rms =
+                    is_rms_parent && (input_data.as<rms>().get_primitive()->has_residual_input || input_data.as<rms>().get_primitive()->emit_residual_sum);
+                if (!is_residual_rms && can_fuse_block_dynamic_quantize(p, input_data, dynamic_quantize_node)) {
+                    p.fuse_nodes(input_data, dynamic_quantize_node, &fusing_history);
+                }
+                return;
+            }
 
-            if (base_is_rms) {
-                // Incompatible with feature axis.
+            if (is_rms_parent) {
                 const auto rms_prim = input_data.as<rms>().get_primitive();
-                if (rms_prim->axis != static_cast<int64_t>(input_data.get_output_layout().get_rank()) - 1 && rms_prim->axis != -1) {
+                const auto& input_shape = input_data.get_input_layout(0).get_partial_shape();
+                if (input_shape.rank().is_dynamic() || input_shape.size() < 1) {
                     return;
                 }
-            } else {
-                // The fused kernel normalizes one row per work group; the DQ row must be that row.
+                const int64_t rank = static_cast<int64_t>(input_shape.size());
+                const int64_t normalization_axis = rms_prim->axis < 0 ? rms_prim->axis + rank : rms_prim->axis;
+                if (normalization_axis != rank - 1) {
+                    return;
+                }
+            } else if (is_mvn_parent) {
                 const auto mvn_prim = input_data.as<mvn>().get_primitive();
-                const auto out_layout = input_data.get_output_layout();
-                const auto in_layout = input_data.get_input_layout(0);
-                const auto mvn_declared_dt = mvn_prim->output_data_types[0].value_or(in_layout.data_type);
-                const auto row_size = mvn_prim->reduction_row_size(out_layout.get_partial_shape());
-                // Reject mixed-type MVN (e.g., f32 MVN with an f16 post-op or output type) because the fused
-                // kernel caches and quantizes in the MVN activation type rather than the DQ input type.
-                if (!mvn_prim->normalize_variance || out_layout.is_dynamic() || out_layout.format != format::bfyx || mvn_declared_dt != in_layout.data_type ||
-                    out_layout.data_type != in_layout.data_type || row_size == 0 || row_size != dynamic_quantize_node.get_primitive()->innermost_size ||
-                    !unpadded(out_layout) || !unpadded(in_layout)) {
+                const auto in_pshape = input_data.get_input_layout(0).get_partial_shape();
+                if (in_pshape.rank().is_dynamic() || in_pshape.size() < 2 || in_pshape.size() > 4) {
+                    return;
+                }
+                const int64_t rank = static_cast<int64_t>(in_pshape.size());
+                auto axes = mvn_prim->reduction_axes;
+                for (auto& a : axes) {
+                    if (a < 0) {
+                        a += rank;
+                    }
+                }
+                bool valid_mvn_axes = false;
+                if (rank == 2) {
+                    valid_mvn_axes = (axes.size() == 1 && axes[0] == 1);
+                } else if (rank == 3) {
+                    valid_mvn_axes = !mvn_prim->across_channels() && (axes.size() == 1 && axes[0] == 2);
+                } else if (rank == 4) {
+                    valid_mvn_axes = !mvn_prim->across_channels() && !mvn_prim->requires_alignment(in_pshape) && in_pshape[2].is_static() &&
+                                     in_pshape[2].get_length() == 1 && std::find(axes.begin(), axes.end(), int64_t{3}) != axes.end() &&
+                                     std::find(axes.begin(), axes.end(), int64_t{0}) == axes.end();
+                }
+                if (!valid_mvn_axes) {
                     return;
                 }
             }
@@ -1751,100 +2255,244 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             auto dyn_quan_prim = dynamic_quantize_node.get_primitive();
             auto attrs = dyn_quan_prim->attrs;
 
-            bool is_mxfp8 = attrs.scale_dt == ov::element::f8e8m0 &&
-                            (attrs.quantization_dt == ov::element::f8e4m3 || attrs.quantization_dt == ov::element::f8e5m2) && attrs.group_sizes.back() == 32;
-            // The MXFP8 payload is emitted by the fused RMS kernel only.
-            const bool is_mxfp8_over_rms = is_mxfp8 && base_is_rms;
+            bool is_mxfp8 = is_rms_parent && attrs.scale_dt == ov::element::f8e8m0 &&
+                            (attrs.quantization_dt == ov::element::f8e4m3 || attrs.quantization_dt == ov::element::f8e5m2) && !attrs.group_sizes.empty() &&
+                            attrs.group_sizes.back() == 32;
 
-            // The fused path must reproduce the standalone dynamic_quantize math.
-            const bool is_sym_i8 = attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Symmetric &&
-                                   attrs.quantization_dt == ov::element::i8 && attrs.scale_dt == ov::element::f16;
-            bool is_sym_i8_over_mvn = is_sym_i8 && !base_is_rms;
-            bool is_sym_i8_over_rms = is_sym_i8 && base_is_rms;
+            bool is_int8_sym = false;
+            if (!is_mxfp8) {
+                const auto& norm_in_layout = input_data.get_input_layout(0);
+                const auto& act_layout = input_data.get_output_layout();
+                dynamic_quantize_node.get_output_layouts();
+                const auto& dq_out_layout = std::as_const(dynamic_quantize_node).get_output_layout(0);
+                const auto pshape = act_layout.get_partial_shape();
+                const bool is_dyn = dynamic_quantize_node.is_dynamic() || input_data.is_dynamic();
+                const auto unfused_dt = act_layout.data_type;
 
-            if (!is_mxfp8_over_rms && !is_sym_i8_over_mvn && !is_sym_i8_over_rms) {
-                return;
-            }
-
-            if (is_sym_i8_over_mvn || is_sym_i8_over_rms) {
-                // Every quantization block has to be a part of exactly one normalized row.
-                const auto rank = dyn_quan_prim->input_size;
-                const auto row_size = dyn_quan_prim->innermost_size;
-                const uint64_t group_size = attrs.group_sizes.back();
-                // The RMS kernel addresses the row as dim 1, so only ranks 2 and 3 work.
-                const bool rank_is_served = base_is_rms ? (rank == 2 || rank == 3) : true;
-                // Other axes need one scale per batch element; the fused kernel has one row index.
-                const bool other_axes_are_alone = std::all_of(attrs.group_sizes.begin(),
-                                                              attrs.group_sizes.end() - 1,
-                                                              [](uint64_t g) { return g == 1; });
-                if (!rank_is_served || !other_axes_are_alone || row_size == 0 ||
-                    group_size < 32 || group_size == std::numeric_limits<uint64_t>::max() ||
-                    group_size > row_size || row_size % group_size != 0) {
-                    return;
-                }
-                // Fused kernels write scales flat, so only identity scales_zp_output_order may fuse.
-                bool scales_order_is_identity = true;
-                for (size_t i = 0; i < attrs.scales_zp_output_order.size(); ++i) {
-                    if (attrs.scales_zp_output_order[i] != i) {
-                        scales_order_is_identity = false;
+                bool dq_outputs_unpadded = true;
+                for (size_t out_i = 0; out_i < dynamic_quantize_node.get_outputs_count(); ++out_i) {
+                    const auto& out_lay = std::as_const(dynamic_quantize_node).get_output_layout(out_i);
+                    if (out_lay.data_padding || out_lay.data_padding.is_dynamic()) {
+                        dq_outputs_unpadded = false;
                         break;
                     }
                 }
-                if (!scales_order_is_identity) {
-                    return;
+
+                const bool plain_unpadded =
+                    cldnn::one_of(norm_in_layout.format, {format::bfyx, format::bfzyx}) && cldnn::one_of(act_layout.format, {format::bfyx, format::bfzyx}) &&
+                    cldnn::one_of(dq_out_layout.format, {format::bfyx, format::bfzyx}) &&
+                    (!is_dyn || (norm_in_layout.format == format::bfyx && act_layout.format == format::bfyx && dq_out_layout.format == format::bfyx &&
+                                 (pshape.size() == 2 || pshape.size() == 3 || (is_mvn_parent && pshape.size() == 4)))) &&
+                    norm_in_layout.get_partial_shape() == pshape && !norm_in_layout.data_padding && !norm_in_layout.data_padding.is_dynamic() &&
+                    !act_layout.data_padding && !act_layout.data_padding.is_dynamic() && dq_outputs_unpadded &&
+                    cldnn::one_of(norm_in_layout.data_type, {data_types::f16, data_types::bf16, data_types::f32}) &&
+                    (is_dyn ? cldnn::one_of(unfused_dt, {data_types::f16, data_types::bf16})
+                            : cldnn::one_of(unfused_dt, {data_types::f16, data_types::bf16, data_types::f32}));
+
+                const int64_t data_size =
+                    (pshape.rank().is_static() && pshape.rank().get_length() > 0 && pshape.rbegin()->is_static()) ? pshape.rbegin()->get_length() : 0;
+
+                bool valid_gamma = true;
+                if (is_rms_parent && input_data.as<rms>().get_primitive()->elementwise_affine) {
+                    if (input_data.get_dependencies().size() < 2) {
+                        valid_gamma = false;
+                    } else {
+                        const auto& gamma_layout = input_data.get_input_layout(1);
+                        if (!gamma_layout.is_static() || gamma_layout.data_padding || gamma_layout.data_padding.is_dynamic() ||
+                            (gamma_layout.count() != 1 && gamma_layout.count() < 16)) {
+                            valid_gamma = false;
+                        }
+                    }
                 }
-                if (!base_is_rms) {
-                    // No fallback without a block layout; keep 16/64 in sync with
-                    // get_dq_split/get_max_lws in mvn_kernel_bfyx_opt.cpp.
-                    const size_t subgroup_size = 16;
-                    const size_t max_items_num = 64;
-                    const auto& device_info = p.get_engine().get_device_info();
-                    // The reduction needs 2 local-memory elements per work item, in the input type.
-                    const auto local_mem_per_wi = 2 * ov::element::Type(input_data.get_input_layout(0).data_type).size();
-                    const auto max_lws = std::min<uint64_t>(device_info.max_work_group_size,
-                                                            device_info.max_local_mem_size / local_mem_per_wi);
-                    const size_t blocks = row_size / group_size;
-                    bool has_block_layout = false;
-                    if (group_size % subgroup_size == 0) {
-                        for (size_t blocks_per_subgroup = 1; blocks_per_subgroup <= blocks; ++blocks_per_subgroup) {
-                            if (blocks % blocks_per_subgroup != 0) {
-                                continue;
+
+                bool valid_fused_ops = true;
+                for (const auto& f : input_data.get_fused_primitives()) {
+                    if (f.is_type<reorder>()) {
+                        const auto reorder_primitive = f.typed_desc<reorder>();
+                        if (reorder_primitive->has_surface_input() || !reorder_primitive->subtract_per_feature.empty() || f.has_outer_dep() ||
+                            f.output_layouts.empty() || f.input_layout.format != act_layout.format || f.get_output_layout().format != act_layout.format ||
+                            f.input_layout.get_partial_shape() != pshape || f.get_output_layout().get_partial_shape() != pshape ||
+                            f.get_output_layout().data_padding || f.get_output_layout().data_padding.is_dynamic() ||
+                            !cldnn::one_of(f.get_output_layout().data_type, {data_types::f16, data_types::bf16, data_types::f32})) {
+                            valid_fused_ops = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (!f.is_type<eltwise>() && !f.is_type<activation>()) {
+                        valid_fused_ops = false;
+                        break;
+                    }
+                    if (f.output_layouts.empty() || !cldnn::one_of(f.get_output_layout().data_type, {data_types::f16, data_types::bf16, data_types::f32}) ||
+                        f.get_output_layout().data_padding || f.get_output_layout().data_padding.is_dynamic()) {
+                        valid_fused_ops = false;
+                        break;
+                    }
+                    if (f.has_outer_dep()) {
+                        for (size_t dep_i = 0; dep_i < f.deps.size(); ++dep_i) {
+                            const size_t in_idx = static_cast<size_t>(f.outer_dep_start_idx) + dep_i;
+                            if (in_idx >= input_data.get_dependencies().size()) {
+                                valid_fused_ops = false;
+                                break;
                             }
-                            if ((blocks / blocks_per_subgroup) * subgroup_size > max_lws) {
-                                continue;
+                            const auto& dep_layout = input_data.get_input_layout(in_idx);
+                            const auto& dep_pshape = dep_layout.get_partial_shape();
+                            if (dep_pshape.rank().is_dynamic() || dep_layout.data_padding || dep_layout.data_padding.is_dynamic() ||
+                                !cldnn::one_of(dep_layout.format, {format::bfyx, format::bfzyx})) {
+                                valid_fused_ops = false;
+                                break;
                             }
-                            if (blocks_per_subgroup * (group_size / subgroup_size) <= max_items_num) {
-                                has_block_layout = true;
+                            const bool is_static_scalar = dep_layout.is_static() && dep_layout.count() == 1;
+                            if (!is_static_scalar) {
+                                if (dep_layout.format != act_layout.format || dep_pshape.size() != pshape.size() || dep_pshape.size() == 0) {
+                                    valid_fused_ops = false;
+                                    break;
+                                }
+                                const size_t last_d = pshape.size() - 1;
+                                if (!dep_pshape[last_d].is_static() || (dep_pshape[last_d].get_length() != 1 && dep_pshape[last_d].get_length() != data_size)) {
+                                    valid_fused_ops = false;
+                                    break;
+                                }
+                                for (size_t d = 0; d < last_d; ++d) {
+                                    if (pshape[d].is_dynamic()) {
+                                        if (dep_pshape[d].is_static() && dep_pshape[d].get_length() == 1) {
+                                            continue;
+                                        }
+                                        if (!pshape[d].compatible(dep_pshape[d])) {
+                                            valid_fused_ops = false;
+                                            break;
+                                        }
+                                    } else if (!dep_pshape[d].is_static() ||
+                                               (dep_pshape[d].get_length() != 1 && dep_pshape[d].get_length() != pshape[d].get_length())) {
+                                        valid_fused_ops = false;
+                                        break;
+                                    }
+                                }
+                                if (!valid_fused_ops) {
+                                    break;
+                                }
+                            }
+                        }
+                        if (!valid_fused_ops) {
+                            break;
+                        }
+                    }
+                }
+
+                bool all_users_fc = !dynamic_quantize_node.get_users().empty();
+                size_t rows_per_token = 1;
+                bool rows_per_token_set = false;
+                std::vector<const program_node*> quantized_fc_users;
+                for (const auto& user : dynamic_quantize_node.get_users()) {
+                    const fully_connected_node* fc_user = nullptr;
+                    bool through_reshape = false;
+                    if (user->is_type<fully_connected>()) {
+                        fc_user = &user->as<fully_connected>();
+                    } else if (user->is_type<reshape>() && user->get_users().size() == 1 && user->get_users().front()->is_type<fully_connected>()) {
+                        fc_user = &user->get_users().front()->as<fully_connected>();
+                        through_reshape = true;
+                    } else {
+                        all_users_fc = false;
+                        break;
+                    }
+
+                    bool consumes_quantized_output = false;
+                    for (const auto& dependency : user->get_dependencies()) {
+                        if (dependency.first == &dynamic_quantize_node && dependency.second == 0) {
+                            consumes_quantized_output = true;
+                            break;
+                        }
+                    }
+                    if (consumes_quantized_output) {
+                        quantized_fc_users.push_back(fc_user);
+                        size_t user_rows_per_token = 1;
+                        if (through_reshape && data_size > 0) {
+                            size_t fc_input_width = 0;
+                            const auto& fc_input_shape = fc_user->get_input_layout(0).get_partial_shape();
+                            if (fc_input_shape.rank().is_static() && fc_input_shape.size() >= 2 && fc_input_shape.rbegin()->is_static()) {
+                                fc_input_width = static_cast<size_t>(fc_input_shape.rbegin()->get_length());
+                            } else if (fc_user->get_dependencies().size() > 1) {
+                                const auto weight_width = ov::intel_gpu::op::fc_weight_dims(fc_user->get_input_layout(1).get_partial_shape(),
+                                                                                            fc_user->get_primitive()->weights_layout)
+                                                              .K;
+                                if (weight_width.is_static()) {
+                                    fc_input_width = static_cast<size_t>(weight_width.get_length());
+                                }
+                            }
+                            const size_t quantized_width = static_cast<size_t>(data_size);
+                            if (fc_input_width > quantized_width && fc_input_width % quantized_width == 0) {
+                                user_rows_per_token = fc_input_width / quantized_width;
+                            }
+                        }
+                        if (!rows_per_token_set) {
+                            rows_per_token = user_rows_per_token;
+                            rows_per_token_set = true;
+                        } else if (rows_per_token != user_rows_per_token) {
+                            all_users_fc = false;
+                            break;
+                        }
+                    }
+                }
+
+                bool valid_skip_policy = false;
+                if (is_dyn) {
+                    valid_skip_policy = all_users_fc;
+                } else {
+                    size_t input_batch = act_layout.batch();
+                    if (act_layout.format == format::bfyx && pshape.size() != 2) {
+                        input_batch = act_layout.batch() * act_layout.feature();
+                    }
+                    // A static graph has no runtime skip, so small batches stay unfused.
+                    valid_skip_policy = !all_users_fc || quantized_fc_users.empty() ||
+                                        input_batch > get_dynamic_quantization_skip_threshold(quantized_fc_users) * rows_per_token;
+                }
+
+                const bool valid_precomp_reduction = !attrs.precomputed_reduction || (!attrs.group_sizes.empty() && attrs.group_sizes.back() == 128 &&
+                                                                                      attrs.precomputed_reduction_dt == ov::element::i32);
+                const bool valid_gs =
+                    !attrs.group_sizes.empty() && (attrs.group_sizes.back() == 128 || (attrs.group_sizes.back() == UINT64_MAX && !attrs.precomputed_reduction));
+                const bool valid_attrs = attrs.quantization_dt == ov::element::i8 && attrs.scale_dt == ov::element::f16 &&
+                                         attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Symmetric &&
+                                         attrs.output_storage_type == ov::op::internal::DynamicQuantize::OutputStorageType::Planar &&
+                                         !attrs.group_sizes.empty() &&
+                                         std::all_of(attrs.group_sizes.begin(),
+                                                     attrs.group_sizes.end() - 1,
+                                                     [](uint64_t g) {
+                                                         return g == 1;
+                                                     }) &&
+                                         valid_gs && valid_precomp_reduction;
+
+                bool valid_tiling = data_size >= 128 && (data_size % 128) == 0;
+                if (valid_tiling) {
+                    const auto& dev_info = p.get_engine().get_device_info();
+                    const size_t in_elem_bytes = ov::element::Type(norm_in_layout.data_type).size();
+                    const size_t max_lws =
+                        std::min<size_t>(dev_info.max_work_group_size,
+                                         in_elem_bytes > 0 ? (dev_info.max_local_mem_size / (2 * in_elem_bytes)) : dev_info.max_work_group_size);
+                    const size_t groups_128 = static_cast<size_t>(data_size) / 128;
+                    if (is_mvn_parent) {
+                        const bool is_per_token = !attrs.group_sizes.empty() && attrs.group_sizes.back() == UINT64_MAX;
+                        const size_t mvn_lws = (is_per_token && (data_size % 256) == 0 && max_lws >= 256) ? 256 : 128;
+                        const size_t mvn_iters = static_cast<size_t>(data_size) / mvn_lws;
+                        valid_tiling = dev_info.supports_work_group_collective_functions && max_lws >= 128 && mvn_iters >= 1 && mvn_iters <= 64;
+                    } else {
+                        const size_t max_sg = std::min<size_t>({size_t{32}, groups_128, max_lws / 16});
+                        bool found_sg = false;
+                        for (size_t num_sg = max_sg; num_sg >= 1; --num_sg) {
+                            if ((groups_128 % num_sg) == 0 && (groups_128 / num_sg) * 8 <= 64) {
+                                found_sg = true;
                                 break;
                             }
                         }
-                    }
-                    if (!has_block_layout) {
-                        return;
+                        valid_tiling = found_sg;
                     }
                 }
-                if (base_is_rms) {
-                    // Mirrors RMSKernelBfyxOpt::Validate so the fused node always gets an impl.
-                    const size_t subgroup_size = 16;
-                    const size_t max_items_num = 64;
-                    const auto rms_output = input_data.get_output_layout();
-                    const auto rms_input = input_data.get_input_layout(0);
-                    const auto rms_prim = input_data.as<rms>().get_primitive();
-                    const auto rms_declared_dt = rms_prim->output_data_types[0].value_or(rms_input.data_type);
-                    // lws = row/group_size * 16 must fit get_max_lws in rms_kernel_bfyx_opt.cpp.
-                    const auto lws = (row_size / group_size) * subgroup_size;
-                    const auto& device_info = p.get_engine().get_device_info();
-                    const auto local_mem_per_wi = 2 * ov::element::Type(rms_input.data_type).size();
-                    const auto max_lws = std::min<uint64_t>(device_info.max_work_group_size,
-                                                            device_info.max_local_mem_size / local_mem_per_wi);
-                    // Keep mixed-precision RMS unfused: the fused kernel stages in the input type rather than
-                    // RMS's declared output type.
-                    if (rms_output.is_dynamic() || rms_output.format != format::bfyx || rms_input.format != format::bfyx ||
-                        rms_declared_dt != rms_input.data_type || rms_output.data_type != rms_input.data_type || !unpadded(rms_output) ||
-                        !unpadded(rms_input) || group_size % subgroup_size != 0 || group_size / subgroup_size > max_items_num || lws > max_lws) {
-                        return;
-                    }
-                }
+
+                is_int8_sym = plain_unpadded && valid_gamma && valid_skip_policy && valid_fused_ops && valid_attrs && valid_tiling;
+            }
+
+            if (!is_mxfp8 && !is_int8_sym) {
+                return;
             }
 
             p.fuse_nodes(input_data, dynamic_quantize_node, &fusing_history);

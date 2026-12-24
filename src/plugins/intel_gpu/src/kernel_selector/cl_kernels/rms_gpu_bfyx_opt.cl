@@ -7,19 +7,80 @@
 #include "include/batch_headers/sub_group_block_write.cl"
 #include "include/batch_headers/bf16_utils.cl"
 
-// Check alignment restrictions for using block writes on output.
+#ifndef HAS_PADDING
+#define HAS_PADDING 0
+#endif
+#ifndef HAS_OUTPUT_PADDING
+#define HAS_OUTPUT_PADDING 0
+#endif
+#ifndef HAS_RESIDUAL_INPUT
+#define HAS_RESIDUAL_INPUT 0
+#endif
+#ifndef EMIT_RESIDUAL_SUM
+#define EMIT_RESIDUAL_SUM 0
+#endif
+#ifndef DQ_MODE_MXFP8
+#define DQ_MODE_MXFP8 0
+#endif
+#ifndef DQ_MODE_INT8_GS128
+#define DQ_MODE_INT8_GS128 0
+#endif
+#ifndef DQ_MODE_INT8_PER_TOKEN
+#define DQ_MODE_INT8_PER_TOKEN 0
+#endif
+#ifndef DQ_HAS_PRECOMPUTED_REDUCTION
+#define DQ_HAS_PRECOMPUTED_REDUCTION 0
+#endif
+#ifndef DQ_SKIP_THRESHOLD
+#define DQ_SKIP_THRESHOLD 0
+#endif
+#ifndef UNFUSED_OUTPUT_IS_FP
+#define UNFUSED_OUTPUT_IS_FP 0
+#endif
+#ifndef UNFUSED_OUTPUT_TYPE_SIZE
+#define UNFUSED_OUTPUT_TYPE_SIZE 0
+#endif
+#ifndef UNFUSED_OUTPUT_IS_BF16
+#define UNFUSED_OUTPUT_IS_BF16 0
+#endif
+#ifndef OUTPUT1_IS_FP
+#define OUTPUT1_IS_FP 0
+#endif
+#ifndef OUTPUT1_TYPE_SIZE
+#define OUTPUT1_TYPE_SIZE 0
+#endif
+#ifndef OUTPUT1_IS_BF16
+#define OUTPUT1_IS_BF16 0
+#endif
+#define DQ_USE_FP16_QUANT (UNFUSED_OUTPUT_IS_FP && UNFUSED_OUTPUT_TYPE_SIZE == 2 && !UNFUSED_OUTPUT_IS_BF16 && \
+                           OUTPUT1_IS_FP && OUTPUT1_TYPE_SIZE == 2 && !OUTPUT1_IS_BF16)
+#ifndef LWS_IS_STATIC
+#define LWS_IS_STATIC 0
+#endif
+
+// Check alignment restrictions for using block writes on output (kept for MXFP8 compatibility).
 #define USE_BLOCK_WRITE (((OUTPUT_TYPE_SIZE * OUTPUT_FEATURE_PITCH) & 0xF) == 0)
 
 #if HAS_DYNAMIC_QUANTIZE
 #include "include/dynamic_quantize_utils.cl"
 #define NORMALIZED_TYPE float
 #define TO_NORMALIZED_TYPE(x) convert_float(x)
+// Fused post-ops leave their result in the quantize input type, which holds raw bits for bf16.
+#define RMS_FUSED_OPS_VALUE DECODE_UNFUSED_OUTPUT_COMPUTE_TYPE(FUSED_OPS_RESULT)
 #else
 #define NORMALIZED_TYPE OUTPUT_TYPE
 #define TO_NORMALIZED_TYPE(x) TO_OUTPUT_TYPE(x)
+#define RMS_FUSED_OPS_VALUE FUSED_OPS_RESULT
 #endif
 
-// DQ_I8_GROUP_SIZE requires a fused dynamic quantize and compiles out the mxfp8 paths below.
+// Set for the block and MXFP8 quantizers: the post ops see the RMS result in the unfused RMS storage type.
+#ifdef DQ_FUSED_IN_TYPE
+#define RMS_FUSED_IN_VALUE(x) TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_IN_COMPUTE_TYPE(TO_DQ_FUSED_IN_TYPE(x)))
+#else
+#define RMS_FUSED_IN_VALUE(x) (x)
+#endif
+
+// DQ_I8_GROUP_SIZE requires a fused dynamic quantize and compiles out the other write paths.
 #if defined(DQ_I8_GROUP_SIZE) && !HAS_DYNAMIC_QUANTIZE
 #error "DQ_I8_GROUP_SIZE requires a fused dynamic quantize"
 #endif
@@ -29,6 +90,14 @@
 
 // gamma may have a different data type than the input
 #define TO_GAMMA_ACC_TYPE(v) CAT(convert_, ACCUMULATOR_TYPE)(DECODE_INPUT1_COMPUTE_TYPE(v))
+
+#define RMS_INPUT_BLOCK_READ_N(N, ptr, offset) CAT(DT_INPUT_BLOCK_READ, N)(ptr, offset)
+#define RMS_GAMMA_BLOCK_READ_N(N, ptr, offset) BLOCK_READN(INPUT1_TYPE, N, ptr, offset)
+#define RMS_TO_GAMMA_ACC_N(N, x) CAT(convert_, MAKE_VECTOR_TYPE(ACCUMULATOR_TYPE, N))(DECODE_INPUT1_COMPUTE_VECTOR_TYPE(x, N))
+#define RMS_TO_ACC_N(N, x) TO_ACCUMULATOR_VECTOR_TYPE(x, N)
+#define RMS_FROM_ACC_N(N, x) TO_INPUT0_VECTOR_TYPE(x, N)
+#define RMS_OUTPUT_BLOCK_WRITE_N(N, ptr, offset, val) CAT(DT_OUTPUT_BLOCK_WRITE, N)(ptr, offset, val)
+
 #if SUBGROUP_BLOCK_SIZE == 1
 #define BLOCK_READ(ptr, offset) DT_INPUT_BLOCK_READ(ptr, offset)
 #define GAMMA_BLOCK_READ(ptr, offset) BLOCK_READN(INPUT1_TYPE, 1, ptr, offset)
@@ -47,6 +116,88 @@
 #define NORMALIZED_VEC_TYPE MAKE_VECTOR_TYPE(NORMALIZED_TYPE, SUBGROUP_BLOCK_SIZE)
 #endif
 
+#if ELEMENTWISE_AFFINE
+#if RMS_GAMMA_IS_SCALAR
+#define RMS_LOAD_GAMMA_N(N)
+#define RMS_MUL_GAMMA_ELEM * gamma_scalar
+#else
+#define RMS_LOAD_GAMMA_N(N) \
+    MAKE_VECTOR_TYPE(ACCUMULATOR_TYPE, N) vec_gamma = \
+        RMS_TO_GAMMA_ACC_N(N, RMS_GAMMA_BLOCK_READ_N(N, gamma, subgroup_offset + i * SUB_GROUP_SIZE));
+#define RMS_MUL_GAMMA_ELEM * vec_gamma[j]
+#endif
+#else
+#define RMS_LOAD_GAMMA_N(N)
+#define RMS_MUL_GAMMA_ELEM
+#endif
+
+#if HAS_FUSED_OPS && !RMS_FEATURE_AXIS
+#define RMS_APPLY_FUSED_OPS \
+    LAST_DIM = subgroup_offset + get_sub_group_local_id() + (i + j) * SUB_GROUP_SIZE; \
+    FUSED_OPS; \
+    normalized = RMS_FUSED_OPS_VALUE;
+#else
+#define RMS_APPLY_FUSED_OPS
+#endif
+
+#if HAS_RESIDUAL_INPUT
+#if EMIT_RESIDUAL_SUM
+#define RMS_READ_BLOCK_N(N)                                                                                     \
+    do {                                                                                                        \
+        const uint _in_sub_off = subgroup_offset + i * SUB_GROUP_SIZE;                                          \
+        const uint _base_off = input_data_offset + _in_sub_off;                                                 \
+        MAKE_VECTOR_TYPE(ACCUMULATOR_TYPE, N) vec_tmp =                                                         \
+            RMS_TO_ACC_N(N, RMS_INPUT_BLOCK_READ_N(N, input, _base_off)) +                                      \
+            RMS_TO_ACC_N(N, RMS_INPUT_BLOCK_READ_N(N, residual, residual_data_offset + _in_sub_off));           \
+        BLOCK_WRITEN(INPUT0_TYPE, N, residual_sum_out, _base_off, RMS_FROM_ACC_N(N, vec_tmp));                  \
+        unroll_for (int j = 0; j < (N); j++) {                                                                  \
+            ACCUMULATOR_TYPE tmp = vec_tmp[j];                                                                  \
+            rms += tmp * tmp;                                                                                   \
+            data[i + j] = tmp;                                                                                  \
+        }                                                                                                       \
+    } while (0)
+#else
+#define RMS_READ_BLOCK_N(N)                                                                                     \
+    do {                                                                                                        \
+        const uint _in_sub_off = subgroup_offset + i * SUB_GROUP_SIZE;                                          \
+        MAKE_VECTOR_TYPE(ACCUMULATOR_TYPE, N) vec_tmp =                                                         \
+            RMS_TO_ACC_N(N, RMS_INPUT_BLOCK_READ_N(N, input, input_data_offset + _in_sub_off)) +                \
+            RMS_TO_ACC_N(N, RMS_INPUT_BLOCK_READ_N(N, residual, residual_data_offset + _in_sub_off));           \
+        unroll_for (int j = 0; j < (N); j++) {                                                                  \
+            ACCUMULATOR_TYPE tmp = vec_tmp[j];                                                                  \
+            rms += tmp * tmp;                                                                                   \
+            data[i + j] = tmp;                                                                                  \
+        }                                                                                                       \
+    } while (0)
+#endif
+#else
+#define RMS_READ_BLOCK_N(N)                                                                                     \
+    do {                                                                                                        \
+        MAKE_VECTOR_TYPE(ACCUMULATOR_TYPE, N) vec_tmp =                                                         \
+            RMS_TO_ACC_N(N, RMS_INPUT_BLOCK_READ_N(N, input, input_data_offset + subgroup_offset + i * SUB_GROUP_SIZE)); \
+        unroll_for (int j = 0; j < (N); j++) {                                                                  \
+            ACCUMULATOR_TYPE tmp = vec_tmp[j];                                                                  \
+            rms += tmp * tmp;                                                                                   \
+            data[i + j] = tmp;                                                                                  \
+        }                                                                                                       \
+    } while (0)
+#endif
+
+#define RMS_WRITE_BLOCK_N(N)                                                                                    \
+    do {                                                                                                        \
+        MAKE_VECTOR_TYPE(NORMALIZED_TYPE, N) vec_tmp;                                                           \
+        RMS_LOAD_GAMMA_N(N)                                                                                     \
+        unroll_for (int j = 0; j < (N); j++) {                                                                  \
+            NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i + j] RMS_MUL_GAMMA_ELEM);              \
+            RMS_APPLY_FUSED_OPS                                                                                 \
+            vec_tmp[j] = normalized;                                                                            \
+        }                                                                                                       \
+        RMS_OUTPUT_BLOCK_WRITE_N(N, output, output_data_offset + subgroup_offset + i * SUB_GROUP_SIZE, vec_tmp); \
+    } while (0)
+
+#if LWS_IS_STATIC
+__attribute__((reqd_work_group_size(LWS, 1, 1)))
+#endif
 REQD_SUB_GROUP_SIZE(SUB_GROUP_SIZE)
 KERNEL(rms_gpu_bfyx_opt)(
     OPTIONAL_SHAPE_INFO_ARG
@@ -54,12 +205,18 @@ KERNEL(rms_gpu_bfyx_opt)(
 #if ELEMENTWISE_AFFINE
     const __global INPUT1_TYPE* gamma,
 #endif
+#if HAS_RESIDUAL_INPUT
+    const __global INPUT0_TYPE* residual,
+#endif
     __global OUTPUT_TYPE* output
     #if HAS_DYNAMIC_QUANTIZE
         , __global OUTPUT1_TYPE* scale
+        #if DQ_HAS_PRECOMPUTED_REDUCTION
+            , __global OUTPUT2_TYPE* precomp_reduction
+        #endif
     #endif
-    #if defined(GENERATE_PRECOMPUTED_REDUCTION)
-        , __global OUTPUT2_TYPE* precomputed_reduction
+    #if EMIT_RESIDUAL_SUM
+        , __global INPUT0_TYPE* residual_sum_out
     #endif
     #if HAS_FUSED_OPS_DECLS
         , FUSED_OPS_DECLS
@@ -100,8 +257,44 @@ KERNEL(rms_gpu_bfyx_opt)(
         #endif
 
         const uint input_data_offset = FUNC_CALL(get_input_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, f_idx, 0, z_idx, y_idx, x_idx);
+        #if HAS_RESIDUAL_INPUT
+            const uint res_b = (RESIDUAL_BATCH_NUM == 1) ? 0u : b_idx;
+            const uint res_f = (RESIDUAL_FEATURE_NUM == 1) ? 0u : f_idx;
+            const uint res_z = (RESIDUAL_SIZE_Z == 1) ? 0u : z_idx;
+            const uint res_y = (RESIDUAL_SIZE_Y == 1) ? 0u : y_idx;
+            const uint residual_data_offset = RESIDUAL_GET_INDEX(res_b, res_f, res_z, res_y, x_idx);
+        #endif
     #elif !RMS_FEATURE_AXIS
         const uint input_data_offset = data_idx * data_size;
+        #if HAS_RESIDUAL_INPUT
+            uint residual_data_offset = input_data_offset;
+            #if INPUT_RANK == 2
+                if (RESIDUAL_BATCH_NUM != INPUT0_BATCH_NUM) {
+                    residual_data_offset = ((RESIDUAL_BATCH_NUM == 1) ? 0u : data_idx) * data_size;
+                }
+            #elif INPUT_RANK == 3
+                if (RESIDUAL_BATCH_NUM != INPUT0_BATCH_NUM || RESIDUAL_FEATURE_NUM != INPUT0_FEATURE_NUM) {
+                    const uint f_i = data_idx % INPUT0_FEATURE_NUM;
+                    const uint b_i = data_idx / INPUT0_FEATURE_NUM;
+                    const uint rb = (RESIDUAL_BATCH_NUM == 1) ? 0u : b_i;
+                    const uint rf = (RESIDUAL_FEATURE_NUM == 1) ? 0u : f_i;
+                    residual_data_offset = (rb * RESIDUAL_FEATURE_NUM + rf) * data_size;
+                }
+            #elif INPUT_RANK >= 4
+                if (RESIDUAL_BATCH_NUM != INPUT0_BATCH_NUM || RESIDUAL_FEATURE_NUM != INPUT0_FEATURE_NUM ||
+                    RESIDUAL_SIZE_Z != INPUT0_SIZE_Z || RESIDUAL_SIZE_Y != INPUT0_SIZE_Y) {
+                    const uint y_i = data_idx % INPUT0_SIZE_Y;
+                    const uint z_i = (data_idx / INPUT0_SIZE_Y) % INPUT0_SIZE_Z;
+                    const uint f_i = (data_idx / (INPUT0_SIZE_Y * INPUT0_SIZE_Z)) % INPUT0_FEATURE_NUM;
+                    const uint b_i = data_idx / (INPUT0_SIZE_Y * INPUT0_SIZE_Z * INPUT0_FEATURE_NUM);
+                    const uint rb = (RESIDUAL_BATCH_NUM == 1) ? 0u : b_i;
+                    const uint rf = (RESIDUAL_FEATURE_NUM == 1) ? 0u : f_i;
+                    const uint rz = (RESIDUAL_SIZE_Z == 1) ? 0u : z_i;
+                    const uint ry = (RESIDUAL_SIZE_Y == 1) ? 0u : y_i;
+                    residual_data_offset = (((rb * RESIDUAL_FEATURE_NUM + rf) * RESIDUAL_SIZE_Z + rz) * RESIDUAL_SIZE_Y + ry) * data_size;
+                }
+            #endif
+        #endif
     #endif
 
 #if !RMS_FEATURE_AXIS
@@ -117,25 +310,57 @@ KERNEL(rms_gpu_bfyx_opt)(
 
     uint i = 0;
 #if !RMS_FEATURE_AXIS
-    if (workers_per_data > SUB_GROUP_SIZE)
+    const bool can_block_read = !HAS_PADDING && (workers_per_data >= SUB_GROUP_SIZE) &&
+        (!EMIT_RESIDUAL_SUM || (((data_size * INPUT0_TYPE_SIZE) & 0xF) == 0)) &&
+        (INPUT_RANK == 1 ||
+         (((data_size * INPUT0_TYPE_SIZE) & 0xF) == 0) ||
+         (workers_per_data > SUB_GROUP_SIZE && (((data_size * INPUT0_TYPE_SIZE) & 0x3) == 0)));
+    if (can_block_read)
     {
+#if DQ_MODE_MXFP8
         for (; i < items_num - (items_num % SUBGROUP_BLOCK_SIZE); i += SUBGROUP_BLOCK_SIZE)
         {
-            ACC_TYPE vec_tmp = TO_ACC_TYPE(BLOCK_READ(input, input_data_offset + subgroup_offset + i * get_sub_group_size()));
+            const uint in_sub_offset = subgroup_offset + i * get_sub_group_size();
+            const uint mxfp_offset = input_data_offset + in_sub_offset;
+            #if HAS_RESIDUAL_INPUT
+                ACC_TYPE vec_tmp = TO_ACC_TYPE(BLOCK_READ(input, mxfp_offset)) +
+                                   TO_ACC_TYPE(BLOCK_READ(residual, residual_data_offset + in_sub_offset));
+                #if EMIT_RESIDUAL_SUM
+                BLOCK_WRITEN(INPUT0_TYPE, SUBGROUP_BLOCK_SIZE, residual_sum_out, mxfp_offset, RMS_FROM_ACC_N(SUBGROUP_BLOCK_SIZE, vec_tmp));
+                #endif
+            #else
+                ACC_TYPE vec_tmp = TO_ACC_TYPE(BLOCK_READ(input, mxfp_offset));
+            #endif
 #if SUBGROUP_BLOCK_SIZE == 1
-            rms += native_powr(vec_tmp, 2);
+            rms += vec_tmp * vec_tmp;
             data[i] = vec_tmp;
 #else
             unroll_for (int j = 0; j < SUBGROUP_BLOCK_SIZE; j++)
             {
                 ACCUMULATOR_TYPE tmp = vec_tmp[j];
-                rms += native_powr(tmp, 2);
+                rms += tmp * tmp;
                 data[i + j] = tmp;
             }
 #endif
         }
+#else
+        for (; i + 8 <= items_num; i += 8)
+        {
+            RMS_READ_BLOCK_N(8);
+        }
+        if (i + 4 <= items_num)
+        {
+            RMS_READ_BLOCK_N(4);
+            i += 4;
+        }
+        if (i + 2 <= items_num)
+        {
+            RMS_READ_BLOCK_N(2);
+            i += 2;
+        }
+#endif
     }
-    #endif
+#endif
 
     for (; i < items_num; i++)
     {
@@ -144,9 +369,19 @@ KERNEL(rms_gpu_bfyx_opt)(
         const uint input_idx = FUNC_CALL(get_input_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, f_idx, 0, z_idx, y_idx, x_idx);
         ACCUMULATOR_TYPE tmp = TO_ACCUMULATOR_TYPE(input[input_idx]);
     #else
-        ACCUMULATOR_TYPE tmp = TO_ACCUMULATOR_TYPE(input[input_data_offset + subgroup_offset + get_sub_group_local_id() + i * get_sub_group_size()]);
+        const uint in_elem_offset = subgroup_offset + get_sub_group_local_id() + i * get_sub_group_size();
+        const uint elem_offset = input_data_offset + in_elem_offset;
+        #if HAS_RESIDUAL_INPUT
+        ACCUMULATOR_TYPE tmp = TO_ACCUMULATOR_TYPE(input[elem_offset]) +
+                               TO_ACCUMULATOR_TYPE(residual[residual_data_offset + in_elem_offset]);
+        #if EMIT_RESIDUAL_SUM
+        residual_sum_out[elem_offset] = TO_INPUT0_TYPE(tmp);
+        #endif
+        #else
+        ACCUMULATOR_TYPE tmp = TO_ACCUMULATOR_TYPE(input[elem_offset]);
+        #endif
     #endif
-        rms += native_powr(tmp, 2);
+        rms += tmp * tmp;
         data[i] = tmp;
     }
 
@@ -157,38 +392,45 @@ KERNEL(rms_gpu_bfyx_opt)(
         const uint input_idx = FUNC_CALL(get_input_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, f_idx, 0, z_idx, y_idx, x_idx);
         ACCUMULATOR_TYPE tmp = TO_ACCUMULATOR_TYPE(input[input_idx]);
 #else
-        ACCUMULATOR_TYPE tmp = TO_ACCUMULATOR_TYPE(input[input_data_offset + workers_per_data * items_num + in_data_idx]);
+        const uint in_elem_offset = workers_per_data * items_num + in_data_idx;
+        const uint elem_offset = input_data_offset + in_elem_offset;
+        #if HAS_RESIDUAL_INPUT
+        ACCUMULATOR_TYPE tmp = TO_ACCUMULATOR_TYPE(input[elem_offset]) +
+                               TO_ACCUMULATOR_TYPE(residual[residual_data_offset + in_elem_offset]);
+        #if EMIT_RESIDUAL_SUM
+        residual_sum_out[elem_offset] = TO_INPUT0_TYPE(tmp);
+        #endif
+        #else
+        ACCUMULATOR_TYPE tmp = TO_ACCUMULATOR_TYPE(input[elem_offset]);
+        #endif
 #endif
-        rms += native_powr(tmp, 2);
+        rms += tmp * tmp;
         data[items_num] = tmp;
     }
 
     rms = sub_group_reduce_add(rms);
 
-    if (get_sub_group_local_id() == 0)
-        slm_buf[get_sub_group_id()] = rms;
+    if (workers_per_data <= SUB_GROUP_SIZE) {
+        rms = rsqrt(rms / data_size + EPSILON);
+    } else {
+        if (get_sub_group_local_id() == 0)
+            slm_buf[get_sub_group_id()] = rms;
 
-    // Not always pow2 sub groups: halve from the largest pow2 <= count, skip out-of-range pairs.
-    const uint num_sub_groups = get_num_sub_groups();
-    uint slm_offset = 1;
-    while (slm_offset < num_sub_groups)
-        slm_offset *= 2;
-
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (slm_offset /= 2; slm_offset > 0; slm_offset /= 2) {
-        if (in_data_idx < slm_offset && in_data_idx + slm_offset < num_sub_groups) {
-            slm_buf[in_data_idx] += slm_buf[in_data_idx + slm_offset];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (get_sub_group_id() == 0) {
+            ACCUMULATOR_TYPE sg_sum = ACCUMULATOR_VAL_ZERO;
+            for (uint s = get_sub_group_local_id(); s < get_num_sub_groups(); s += SUB_GROUP_SIZE) {
+                sg_sum += slm_buf[s];
+            }
+            sg_sum = sub_group_reduce_add(sg_sum);
+            if (get_sub_group_local_id() == 0) {
+                slm_buf[0] = rsqrt(sg_sum / data_size + EPSILON);
+            }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
-    }
 
-    if (in_data_idx == 0) {
-        rms = slm_buf[0] / data_size;
-        slm_buf[0] = native_powr(sqrt(rms + EPSILON), -1);
+        rms = slm_buf[0];
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    rms = slm_buf[0];
 
 #if ELEMENTWISE_AFFINE && RMS_GAMMA_IS_SCALAR
     const ACCUMULATOR_TYPE gamma_scalar = TO_GAMMA_ACC_TYPE(gamma[0]);
@@ -197,12 +439,12 @@ KERNEL(rms_gpu_bfyx_opt)(
     #if HAS_FUSED_OPS && !RMS_FEATURE_AXIS
         uint b, f, z, y, x;
         #if INPUT_RANK == 1
-            f = z = y = x = 1;
+            f = z = y = x = 0;
         #elif INPUT_RANK == 2
-            z = y = x = 1;
+            z = y = x = 0;
             b = data_idx;
         #elif INPUT_RANK == 3
-            x = 1;
+            z = x = 0;
             f = data_idx % OUTPUT_FEATURE_NUM;
             b = data_idx / OUTPUT_FEATURE_NUM;
         #else
@@ -216,6 +458,9 @@ KERNEL(rms_gpu_bfyx_opt)(
 
     i = 0;
 #if !RMS_FEATURE_AXIS && !defined(DQ_I8_GROUP_SIZE)
+    const bool can_block_write = can_block_read && !HAS_OUTPUT_PADDING &&
+        (INPUT_RANK == 1 || (((data_size * OUTPUT_TYPE_SIZE) & 0xF) == 0));
+#if DQ_MODE_MXFP8
     if ((workers_per_data > SUB_GROUP_SIZE) && USE_BLOCK_WRITE)
     {
         for (; i < items_num - (items_num % SUBGROUP_BLOCK_SIZE); i += SUBGROUP_BLOCK_SIZE)
@@ -240,19 +485,12 @@ KERNEL(rms_gpu_bfyx_opt)(
             NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i]);
 #endif
             #if HAS_FUSED_OPS
-                #if HAS_DYNAMIC_QUANTIZE
-                    normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_IN_COMPUTE_TYPE(TO_DQ_FUSED_IN_TYPE(normalized)));
-                #endif
+                normalized = RMS_FUSED_IN_VALUE(normalized);
                 FUSED_OPS;
-                #if HAS_DYNAMIC_QUANTIZE
-                    normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(FUSED_OPS_RESULT));
-                #else
-                    normalized = FUSED_OPS_RESULT;
-                #endif
+                normalized = RMS_FUSED_OPS_VALUE;
             #endif
             vec_tmp = normalized;
 #else // SUBGROUP_BLOCK_SIZE == 1
-#if HAS_DYNAMIC_QUANTIZE
 #if SUBGROUP_BLOCK_SIZE == 2
 #define NUM_SCALES_PER_SUBGROUP 1
 #elif SUBGROUP_BLOCK_SIZE == 4
@@ -260,10 +498,9 @@ KERNEL(rms_gpu_bfyx_opt)(
 #elif SUBGROUP_BLOCK_SIZE == 8
 #define NUM_SCALES_PER_SUBGROUP 4
 #endif
-                // 32 consecutive elements in tmp[0] && tmp[1] etc, assuming SIMD16
-                MAKE_VECTOR_TYPE(NORMALIZED_TYPE, NUM_SCALES_PER_SUBGROUP) max_values = DQ_MAX_SEARCH_INIT_VAL;
-                MAKE_VECTOR_TYPE(float, NUM_SCALES_PER_SUBGROUP) tmp_scales;
-            #endif // HAS_DYNAMIC_QUANTIZE
+            // 32 consecutive elements in tmp[0] && tmp[1] etc, assuming SIMD16
+            MAKE_VECTOR_TYPE(NORMALIZED_TYPE, NUM_SCALES_PER_SUBGROUP) max_values = DQ_MAX_SEARCH_INIT_VAL;
+            MAKE_VECTOR_TYPE(float, NUM_SCALES_PER_SUBGROUP) tmp_scales;
             unroll_for (int j = 0; j < SUBGROUP_BLOCK_SIZE; j++) {
 #if ELEMENTWISE_AFFINE
 #if RMS_GAMMA_IS_SCALAR
@@ -275,23 +512,14 @@ KERNEL(rms_gpu_bfyx_opt)(
                 NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i + j]);
 #endif
                 #if HAS_FUSED_OPS
-                    #if HAS_DYNAMIC_QUANTIZE
-                        normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_IN_COMPUTE_TYPE(TO_DQ_FUSED_IN_TYPE(normalized)));
-                    #endif
+                    normalized = RMS_FUSED_IN_VALUE(normalized);
                     LAST_DIM = subgroup_offset + get_sub_group_local_id() + (i + j) * get_sub_group_size();
                     FUSED_OPS;
-                    #if HAS_DYNAMIC_QUANTIZE
-                        normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(FUSED_OPS_RESULT));
-                    #else
-                        normalized = FUSED_OPS_RESULT;
-                    #endif
+                    normalized = RMS_FUSED_OPS_VALUE;
                 #endif
-                #if HAS_DYNAMIC_QUANTIZE
-                    max_values[j / 2] = fmax(max_values[j / 2], fabs(normalized));
-                #endif
+                max_values[j / 2] = fmax(max_values[j / 2], fabs(normalized));
                 vec_tmp[j] = normalized;
             }
-#if HAS_DYNAMIC_QUANTIZE
             unroll_for (int j = 0; j < NUM_SCALES_PER_SUBGROUP; ++j) {
                 max_values[j] = sub_group_reduce_max(max_values[j]);
                 tmp_scales[j] = DQ_COMPUTE_MXFP_SCALE(max_values[j]);
@@ -304,18 +532,180 @@ KERNEL(rms_gpu_bfyx_opt)(
                 vec_tmp[j] *= tmp_scales[j / 2];
             }
             BLOCK_WRITE(output, output_data_offset + subgroup_offset + i * get_sub_group_size(), DQ_CAST_TO_OUTPUT_TYPE_N(SUBGROUP_BLOCK_SIZE, vec_tmp));
-#endif // HAS_DYNAMIC_QUANTIZE
 #endif // SUBGROUP_BLOCK_SIZE == 1
-            #if !(HAS_DYNAMIC_QUANTIZE)
-                BLOCK_WRITE(output, output_data_offset + subgroup_offset + i * get_sub_group_size(), vec_tmp);
-            #endif // !(HAS_DYNAMIC_QUANTIZE)
+        }
+    }
+#elif DQ_MODE_INT8_GS128
+    #if DQ_SKIP_THRESHOLD > 0
+    if (get_global_size(1) <= DQ_SKIP_THRESHOLD) {
+        __global ushort* unfused_out = (__global ushort*)output;
+        for (; i + 8 <= items_num; i += 8) {
+            RMS_LOAD_GAMMA_N(8)
+            float8 norm_vec;
+            unroll_for (int j = 0; j < 8; ++j) {
+                NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i + j] RMS_MUL_GAMMA_ELEM);
+                RMS_APPLY_FUSED_OPS
+                norm_vec[j] = normalized;
+            }
+            const uint base_elem = output_data_offset + subgroup_offset + i * SUB_GROUP_SIZE;
+            #if UNFUSED_OUTPUT_IS_BF16
+            _sub_group_block_write_us8(unfused_out + base_elem, _convert_bfloat168_as_ushort8(norm_vec));
+            #else
+            _sub_group_block_write_us8(unfused_out + base_elem, as_ushort8(convert_half8(norm_vec)));
+            #endif
+        }
+        return;
+    }
+    #endif
+    if (can_block_write)
+    {
+        for (; i + 8 <= items_num; i += 8)
+        {
+            RMS_LOAD_GAMMA_N(8)
+            float8 norm_vec;
+            float grp_max = (float)DQ_I8_MIN_ABS_MAX;
+            unroll_for (int j = 0; j < 8; j++) {
+                NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i + j] RMS_MUL_GAMMA_ELEM);
+                RMS_APPLY_FUSED_OPS
+                grp_max = fmax(grp_max, fabs(normalized));
+                norm_vec[j] = normalized;
+            }
+            grp_max = sub_group_reduce_max(grp_max);
+            const uint base_elem = output_data_offset + subgroup_offset + i * SUB_GROUP_SIZE;
+            #if DQ_USE_FP16_QUANT
+            half max_h = fmax(DQ_I8_MIN_ABS_MAX, convert_half(grp_max));
+            half q_scale_h = DQ_I8_SCALE(half, max_h);
+            char8 q_vec = convert_char8_sat_rte(convert_half8(norm_vec) * q_scale_h);
+            #else
+            const float q_scale = DQ_I8_SCALE(float, grp_max);
+            char8 q_vec = convert_char8_sat_rte(norm_vec * q_scale);
+            #endif
+            _sub_group_block_write_uc8((__global uchar*)output + base_elem, as_uchar8(q_vec));
+            #if DQ_HAS_PRECOMPUTED_REDUCTION
+            int red = 0;
+            DQ_SUM_N(8, q_vec, red)
+            red = sub_group_reduce_add(red);
+            #endif
+            if (get_sub_group_local_id() == 0) {
+                const uint scale_output_idx = base_elem / 128;
+                #if DQ_USE_FP16_QUANT
+                scale[scale_output_idx] = 1.0h / q_scale_h;
+                #else
+                scale[scale_output_idx] = TO_OUTPUT1_TYPE(grp_max / (float)DQ_I8_MAX_VAL);
+                #endif
+                #if DQ_HAS_PRECOMPUTED_REDUCTION
+                precomp_reduction[scale_output_idx] = red;
+                #endif
+            }
+        }
+    }
+#elif DQ_MODE_INT8_PER_TOKEN
+    #if DQ_SKIP_THRESHOLD > 0
+    if (get_global_size(1) <= DQ_SKIP_THRESHOLD) {
+        __global ushort* unfused_out = (__global ushort*)output;
+        for (; i + 8 <= items_num; i += 8) {
+            RMS_LOAD_GAMMA_N(8)
+            float8 norm_vec;
+            unroll_for (int j = 0; j < 8; ++j) {
+                NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i + j] RMS_MUL_GAMMA_ELEM);
+                RMS_APPLY_FUSED_OPS
+                norm_vec[j] = normalized;
+            }
+            const uint base_elem = output_data_offset + subgroup_offset + i * SUB_GROUP_SIZE;
+            #if UNFUSED_OUTPUT_IS_BF16
+            _sub_group_block_write_us8(unfused_out + base_elem, _convert_bfloat168_as_ushort8(norm_vec));
+            #else
+            _sub_group_block_write_us8(unfused_out + base_elem, as_ushort8(convert_half8(norm_vec)));
+            #endif
+        }
+        return;
+    }
+    #endif
+    if (can_block_write)
+    {
+        float local_max = (float)DQ_I8_MIN_ABS_MAX;
+        for (; i + 8 <= items_num; i += 8)
+        {
+            RMS_LOAD_GAMMA_N(8)
+            unroll_for (int j = 0; j < 8; j++) {
+                NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i + j] RMS_MUL_GAMMA_ELEM);
+                RMS_APPLY_FUSED_OPS
+                data[i + j] = normalized;
+                local_max = fmax(local_max, fabs(normalized));
+            }
+        }
+        float row_max = sub_group_reduce_max(local_max);
+        if (workers_per_data > SUB_GROUP_SIZE) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (get_sub_group_local_id() == 0) {
+                slm_buf[get_sub_group_id()] = row_max;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (get_sub_group_id() == 0) {
+                float sg_max = (float)DQ_I8_MIN_ABS_MAX;
+                for (uint s = get_sub_group_local_id(); s < get_num_sub_groups(); s += SUB_GROUP_SIZE) {
+                    sg_max = fmax(sg_max, slm_buf[s]);
+                }
+                sg_max = sub_group_reduce_max(sg_max);
+                if (get_sub_group_local_id() == 0) {
+                    slm_buf[0] = sg_max;
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            row_max = slm_buf[0];
+        }
+        #if DQ_USE_FP16_QUANT
+        half max_h = fmax(DQ_I8_MIN_ABS_MAX, convert_half(row_max));
+        half q_scale_h = DQ_I8_SCALE(half, max_h);
+        for (uint k = 0; k + 8 <= items_num; k += 8) {
+            float8 norm_vec = (float8)(data[k + 0], data[k + 1], data[k + 2], data[k + 3],
+                                       data[k + 4], data[k + 5], data[k + 6], data[k + 7]);
+            char8 q_vec = convert_char8_sat_rte(convert_half8(norm_vec) * q_scale_h);
+            _sub_group_block_write_uc8(
+                (__global uchar*)output + output_data_offset + subgroup_offset + k * SUB_GROUP_SIZE,
+                as_uchar8(q_vec));
+        }
+        if (in_data_idx == 0) {
+            scale[data_idx] = 1.0h / q_scale_h;
+        }
+        #else
+        const float q_scale = DQ_I8_SCALE(float, row_max);
+        for (uint k = 0; k + 8 <= items_num; k += 8) {
+            float8 norm_vec = (float8)(data[k + 0], data[k + 1], data[k + 2], data[k + 3],
+                                       data[k + 4], data[k + 5], data[k + 6], data[k + 7]);
+            char8 q_vec = convert_char8_sat_rte(norm_vec * q_scale);
+            _sub_group_block_write_uc8(
+                (__global uchar*)output + output_data_offset + subgroup_offset + k * SUB_GROUP_SIZE,
+                as_uchar8(q_vec));
+        }
+        if (in_data_idx == 0) {
+            scale[data_idx] = TO_OUTPUT1_TYPE(row_max / (float)DQ_I8_MAX_VAL);
+        }
+        #endif
+    }
+#else
+    if (can_block_write)
+    {
+        for (; i + 8 <= items_num; i += 8)
+        {
+            RMS_WRITE_BLOCK_N(8);
+        }
+        if (i + 4 <= items_num)
+        {
+            RMS_WRITE_BLOCK_N(4);
+            i += 4;
+        }
+        if (i + 2 <= items_num)
+        {
+            RMS_WRITE_BLOCK_N(2);
+            i += 2;
         }
     }
 #endif
+#endif
 
 #if !defined(DQ_I8_GROUP_SIZE)
-    // Leftovers are finished element-wise below; the i8 pass has its own loops.
-#if HAS_DYNAMIC_QUANTIZE
+#if DQ_MODE_MXFP8
     int iters_per_scale = 2;
     if (LWS == 8) { // LWS at least 8 with current assumptions
         iters_per_scale = 4;
@@ -345,20 +735,14 @@ KERNEL(rms_gpu_bfyx_opt)(
         NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i]);
 #endif
         #if HAS_FUSED_OPS
-        #if HAS_DYNAMIC_QUANTIZE
-            normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_IN_COMPUTE_TYPE(TO_DQ_FUSED_IN_TYPE(normalized)));
-        #endif
+            normalized = RMS_FUSED_IN_VALUE(normalized);
         #if !RMS_FEATURE_AXIS
             LAST_DIM = subgroup_offset + get_sub_group_local_id() + i * get_sub_group_size();
         #endif
             FUSED_OPS;
-            #if HAS_DYNAMIC_QUANTIZE
-                normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(FUSED_OPS_RESULT));
-            #else
-                normalized = FUSED_OPS_RESULT;
-            #endif
+            normalized = RMS_FUSED_OPS_VALUE;
         #endif
-        #if HAS_DYNAMIC_QUANTIZE
+        #if DQ_MODE_MXFP8
             int cache_idx = i % iters_per_scale;
             cache[cache_idx] = normalized;
             max_value = fmax(max_value, fabs(normalized));
@@ -386,7 +770,7 @@ KERNEL(rms_gpu_bfyx_opt)(
                 }
                 max_value = DQ_MAX_SEARCH_INIT_VAL;
             }
-        #else
+        #elif !(HAS_DYNAMIC_QUANTIZE)
             #if RMS_FEATURE_AXIS
                 output[output_idx] = normalized;
             #else
@@ -412,7 +796,7 @@ KERNEL(rms_gpu_bfyx_opt)(
             NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i]);
         #endif
         #if HAS_FUSED_OPS
-            normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_IN_COMPUTE_TYPE(TO_DQ_FUSED_IN_TYPE(normalized)));
+            normalized = RMS_FUSED_IN_VALUE(normalized);
             LAST_DIM = dq_idx;
             FUSED_OPS;
             const DQ_FUSED_OUT_COMPUTE_TYPE dq_val = DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(FUSED_OPS_RESULT);
@@ -425,7 +809,7 @@ KERNEL(rms_gpu_bfyx_opt)(
         }
         const DQ_FUSED_OUT_COMPUTE_TYPE block_scale =
             (DQ_FUSED_OUT_COMPUTE_TYPE)QUANT_OUTPUT_MAX / sub_group_reduce_max(block_max);
-#if defined(GENERATE_PRECOMPUTED_REDUCTION)
+#if DQ_HAS_PRECOMPUTED_REDUCTION
         // The asymmetric weight path needs the sum of the quantized values of the block.
         int block_reduction = 0;
 #endif
@@ -434,18 +818,18 @@ KERNEL(rms_gpu_bfyx_opt)(
             const DQ_FUSED_OUT_COMPUTE_TYPE dq_val = TO_DQ_FUSED_OUT_COMPUTE_TYPE(data[i]);
             const OUTPUT_TYPE quantized = CAT(CAT(convert_, OUTPUT_TYPE), _rte)(dq_val * block_scale);
             output[output_data_offset + dq_idx] = quantized;
-        #if defined(GENERATE_PRECOMPUTED_REDUCTION)
+        #if DQ_HAS_PRECOMPUTED_REDUCTION
             block_reduction += (int)quantized;
         #endif
         }
-#if defined(GENERATE_PRECOMPUTED_REDUCTION)
+#if DQ_HAS_PRECOMPUTED_REDUCTION
         block_reduction = sub_group_reduce_add(block_reduction);
 #endif
         if (get_sub_group_local_id() == 0) {
             // Blocks are numbered in sub group order; each sub group owns one.
             scale[data_idx * NUM_QUANT_GROUPS + get_sub_group_id()] = DQ_COMPUTE_OUTPUT_SCALE(block_scale);
-        #if defined(GENERATE_PRECOMPUTED_REDUCTION)
-            precomputed_reduction[data_idx * NUM_QUANT_GROUPS + get_sub_group_id()] = TO_OUTPUT2_TYPE(block_reduction);
+        #if DQ_HAS_PRECOMPUTED_REDUCTION
+            precomp_reduction[data_idx * NUM_QUANT_GROUPS + get_sub_group_id()] = TO_OUTPUT2_TYPE(block_reduction);
         #endif
         }
     }
@@ -477,7 +861,7 @@ KERNEL(rms_gpu_bfyx_opt)(
             LAST_DIM = workers_per_data * items_num + in_data_idx;
         #endif
             FUSED_OPS;
-            normalized = FUSED_OPS_RESULT;
+            normalized = RMS_FUSED_OPS_VALUE;
         #endif
 #if !(HAS_DYNAMIC_QUANTIZE) // DQ never enters this path and causes compilation error because of unsupported cast.
     #if RMS_FEATURE_AXIS
@@ -488,6 +872,16 @@ KERNEL(rms_gpu_bfyx_opt)(
 #endif
     }
 }
+#undef RMS_WRITE_BLOCK_N
+#undef RMS_READ_BLOCK_N
+#undef RMS_APPLY_FUSED_OPS
+#undef RMS_MUL_GAMMA_ELEM
+#undef RMS_LOAD_GAMMA_N
+#undef RMS_OUTPUT_BLOCK_WRITE_N
+#undef RMS_TO_ACC_N
+#undef RMS_TO_GAMMA_ACC_N
+#undef RMS_GAMMA_BLOCK_READ_N
+#undef RMS_INPUT_BLOCK_READ_N
 #undef USE_BLOCK_WRITE
 #undef BLOCK_READ
 #undef GAMMA_BLOCK_READ
