@@ -6,6 +6,7 @@
 """vLLM general plugin (`vllm.general_plugins`) wiring torch.compile(backend="openvino") into the CPU runner."""
 
 import contextlib
+import glob
 import itertools
 import logging
 import os
@@ -67,6 +68,94 @@ def _find_lm_head(model: "torch.nn.Module") -> "torch.nn.Module | None":
 def _model_device(model: Any) -> str:
     """The OV device the model's forward is compiled for."""
     return str((getattr(model, "_ov_compile_options", None) or {}).get("device", "CPU"))
+
+
+def _ov_cpu_precisions(model_dtype: Any) -> "tuple[torch.dtype, torch.dtype] | None":
+    """(compute, KV cache) torch dtypes OV CPU uses for a `model_dtype` model, or None for a non-float one."""
+    import torch
+    from openvino.frontend.pytorch.torchdynamo.vllm import preset
+    to_et = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
+    if model_dtype not in to_et:
+        return None
+    config = preset.effective_precision_config(to_et[model_dtype])
+    to_torch = {et: dt for dt, et in to_et.items()}
+    compute, kv = to_torch.get(config["INFERENCE_PRECISION_HINT"]), to_torch.get(config["KV_CACHE_PRECISION"])
+    return (compute, kv) if compute is not None and kv is not None else None
+
+
+def _match_kv_cache_dtype(model: "torch.nn.Module", dtype: "torch.dtype") -> int:
+    """Give auto-dtype attention layers a `dtype` KV cache; return how many changed.
+
+    Otherwise vLLM allocates its pool in the model dtype, PA can't alias it and binds a private zero-filled copy.
+    """
+    from vllm.model_executor.layers.attention.attention import Attention
+    changed = 0
+    for module in model.modules():
+        if (isinstance(module, Attention) and module.kv_cache_dtype == "auto"
+                and module.kv_cache_torch_dtype != dtype):
+            module.kv_cache_torch_dtype = dtype
+            changed += 1
+    return changed
+
+
+def _float_logits(model: "torch.nn.Module", dtype: "torch.dtype") -> None:
+    """Return `dtype` logits from compute_logits.
+
+    Without AMX, OV computes half models in f32, and vLLM's triton-cpu sampler kernels compile very slowly and
+    out of memory for half-precision logits; vLLM eager hits the same as soon as logprobs are requested.
+    """
+    orig = model.compute_logits
+
+    def compute_logits(*args: Any, **kwargs: Any) -> Any:
+        logits = orig(*args, **kwargs)
+        return logits.to(dtype) if logits is not None and logits.dtype != dtype else logits
+
+    model.compute_logits = compute_logits
+
+
+# Parameters below this stay where they are; spilling them saves nothing.
+_SPILL_MIN_BYTES = 1 << 20
+
+
+def _spill_weights(model: "torch.nn.Module", spill_dir: str) -> int:
+    """Move the model's weights into one file-backed MAP_SHARED mapping (OV_SPILL_DIR); return the bytes moved.
+
+    Anonymous pages can only go to swap, so the torch weights stay resident next to OV's repacked copies. File-backed
+    pages are reclaimable: the kernel writes them back and drops them under pressure, then re-reads on demand. With f32
+    weights OV repacks a copy and the torch one goes cold; with half weights on CPU OV reads them in place, now from the
+    page cache. The file is unlinked at once, so it goes away with the process. spill_dir must be real storage, not
+    tmpfs.
+    """
+    import mmap
+    import tempfile
+
+    import torch
+    params = [p for p in model.parameters()
+              if not p.is_meta and p.is_contiguous() and p.numel() * p.element_size() >= _SPILL_MIN_BYTES]
+    # Page-aligned slots, so the freed anonymous copies and the mapped ones line up with pages.
+    sizes = [(p.numel() * p.element_size() + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE for p in params]
+    total = sum(sizes)
+    if not total:
+        return 0
+    fd, path = tempfile.mkstemp(dir=spill_dir, prefix=f"ov-vllm-weights-{os.getpid()}-")
+    try:
+        os.unlink(path)
+        os.ftruncate(fd, total)
+        mapping = mmap.mmap(fd, total, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    finally:
+        os.close(fd)
+    buffer = torch.frombuffer(mapping, dtype=torch.uint8)
+    offset = 0
+    with torch.no_grad():
+        for param, size in zip(params, sizes):
+            nbytes = param.numel() * param.element_size()
+            slot = buffer[offset:offset + nbytes].view(param.dtype).view(param.shape)
+            slot.copy_(param.data)
+            param.data = slot
+            offset += size
+    # The tensors only borrow the mapping's memory.
+    model._ov_spill_mapping = mapping
+    return total
 
 
 def _int8_lm_head_source(model: Any, weight: "torch.Tensor") -> "tuple[Any, Any, Any] | None":
@@ -387,6 +476,19 @@ def _patch_cpu_model_runner() -> None:
             options["default_float_type"] = _model_dtype
         options.update(_ov_user_options(self.vllm_config))
 
+        precisions = _ov_cpu_precisions(_model_dtype) if str(options.get("device", "CPU")).startswith("CPU") else None
+        if precisions is not None and precisions[1] != _model_dtype:
+            if (n_kv := _match_kv_cache_dtype(self.model, precisions[1])):
+                logger.info("[OV plugin] KV cache allocated in %s to match OV PagedAttention (%d layers)",
+                            precisions[1], n_kv)
+
+        if (spill_dir := os.environ.get("OV_SPILL_DIR")):
+            try:
+                moved = _spill_weights(self.model, spill_dir)
+                logger.warning("[OV plugin] %.2f GiB of weights spilled to %s (file-backed)", moved / 2**30, spill_dir)
+            except Exception as _e:
+                logger.warning("[OV plugin] weight spill to %s failed, weights stay in memory: %s", spill_dir, _e)
+
         from openvino.frontend.pytorch.torchdynamo.vllm import owns_kv_cache_update
         if owns_kv_cache_update(options):
             try:
@@ -449,6 +551,12 @@ def _patch_cpu_model_runner() -> None:
             _install_ov_lm_head(self.model)
         # After the fused-head hooks, so the scope also covers their host-side sampling.
         _scope_mrv2_host_threads()
+        import torch
+        # Last: the fused head replaces compute_logits while compiling.
+        if (precisions is not None and precisions[0] == torch.float32 and _model_dtype != torch.float32
+                and hasattr(self.model, "compute_logits")):
+            _float_logits(self.model, torch.float32)
+            logger.info("[OV plugin] logits returned in float32 (OV computes the %s model in f32)", _model_dtype)
 
     CPUModelRunner.load_model = patched_load_model
     CPUModelRunner._ov_plugin_patched = True
@@ -643,11 +751,45 @@ def _apply_default_env() -> None:
             logger.debug("[OV plugin] %s=%s (default)", key, value)
 
 
+def _parse_cpulist(text: str) -> set[int]:
+    """CPU ids of a sysfs cpulist such as "0-3,8-11"."""
+    cpus: set[int] = set()
+    for part in text.strip().split(","):
+        if part:
+            lo, _, hi = part.partition("-")
+            cpus.update(range(int(lo), int(hi or lo) + 1))
+    return cpus
+
+
+def _numa_nodes_spanned(allowed: set[int]) -> int | None:
+    """Number of NUMA nodes `allowed` touches, or None if sysfs can't tell."""
+    try:
+        nodes = glob.glob("/sys/devices/system/node/node[0-9]*/cpulist")
+        spanned = 0
+        for path in nodes:
+            with open(path) as f:
+                spanned += bool(_parse_cpulist(f.read()) & allowed)
+        return spanned or None
+    except (OSError, ValueError):
+        return None
+
+
 def _warn_if_unpinned() -> None:
     """Warn when the process is not pinned: threads on several NUMA nodes cut decode memory bandwidth."""
     try:
         allowed = os.sched_getaffinity(0)
     except (AttributeError, OSError):
+        return
+    # A single-node machine (laptop, one-socket workstation) has nothing to pin to.
+    spanned = _numa_nodes_spanned(allowed)
+    if spanned is not None:
+        if spanned > 1:
+            logger.warning(
+                "[OV plugin] process spans %d NUMA nodes (%d cores visible). For best decode throughput, "
+                "launch with `taskset -c 0-N` or `numactl --cpunodebind=0 --membind=0` to pin to a single "
+                "NUMA node.",
+                spanned, len(allowed),
+            )
         return
     ncpus = os.cpu_count() or 0
     if ncpus and len(allowed) >= ncpus:
