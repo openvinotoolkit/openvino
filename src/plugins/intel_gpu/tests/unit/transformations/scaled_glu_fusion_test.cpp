@@ -21,6 +21,7 @@
 #include "openvino/op/result.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/op/variadic_split.hpp"
+#include "ov_ops/type_relaxed.hpp"
 #include "transformations/common_optimizations/shared_ops_optimization.hpp"
 
 using namespace ov;
@@ -144,6 +145,24 @@ TEST_F(ScaledGLUFusionTest, GeluTanh) {
 // The swiglu kernels compute scale * up in FP32, which f32 data kept in an f16 model may overflow, e.g. 4 * 1e38.
 TEST_F(ScaledGLUFusionTest, F32Data) {
     model = make_scaled_glu(PartialShape{-1, -1, 8192}, 0, ov::op::v0::Constant::create(element::f32, Shape{}, {4.0F}));
+}
+
+// A TypeRelaxed Multiply can scale f16 data by an f32 scale, e.g. 1e38, whose FP32 product with up in the swiglu kernels
+// overflows.
+TEST_F(ScaledGLUFusionTest, F32ScaleTypeRelaxed) {
+    // The attributes comparator reports the TypeVector attributes of TypeRelaxed nodes as an error even for equal nodes.
+    comparator.disable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    auto data = std::make_shared<ov::op::v0::Parameter>(element::f16, PartialShape{-1, -1, 8192});
+    auto axis = ov::op::v0::Constant::create(element::i64, Shape{}, {-1});
+    auto lengths = ov::op::v0::Constant::create(element::i64, Shape{2}, {4096, 4096});
+    auto split = std::make_shared<ov::op::v1::VariadicSplit>(data, axis, lengths);
+    auto scale = ov::op::v0::Constant::create(element::f32, Shape{}, {1e38F});
+    auto gate = std::make_shared<ov::op::TypeRelaxed<ov::op::v1::Multiply>>(std::vector<element::Type>{element::f16, element::f16},
+                                                                            std::vector<element::Type>{element::f16},
+                                                                            split->output(0),
+                                                                            ov::op::TemporaryReplaceOutputType(scale, element::f16).get());
+    auto mul = std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v4::Swish>(gate), split->output(1));
+    model = std::make_shared<ov::Model>(ResultVector{std::make_shared<ov::op::v0::Result>(mul)}, ParameterVector{data});
 }
 
 // The swiglu kernel applies only a positive scalar scale.

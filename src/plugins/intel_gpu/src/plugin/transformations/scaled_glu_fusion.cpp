@@ -64,15 +64,16 @@ ScaledGLUFusion::ScaledGLUFusion() {
                });
     };
 
-    // Only f16 data, which ActivationsScaling leaves with an f16 scale: the swiglu kernels compute scale * up in FP32,
-    // which f16 values and an f16 scale cannot overflow. f32 data, even converted from f16, has an f32 scale.
+    // Only f16 data and an f16 scale, as ActivationsScaling leaves them: the swiglu kernels compute scale * up in FP32,
+    // which f16 values and an f16 scale cannot overflow. f32 data, even converted from f16, has an f32 scale, and a
+    // TypeRelaxed Multiply can take an f32 scale for f16 data.
     auto data_m = any_input(type_matches(ov::element::f16));
     auto axis_m = wrap_type<ov::op::v0::Constant>();
     auto split_lengths_m = wrap_type<ov::op::v0::Constant>();
     auto split_m = wrap_type<ov::op::v1::VariadicSplit>({data_m, axis_m, split_lengths_m}, split_in_halves);
     split_m->set_output_size(2);
 
-    auto scale_m = wrap_type<ov::op::v0::Constant>(positive_scalar);
+    auto scale_m = wrap_type<ov::op::v0::Constant>(type_matches(ov::element::f16) && positive_scalar);
     auto gate_scale_m = wrap_type<ov::op::v1::Multiply>({split_m->output(0), scale_m}, keeps_rank);
     auto swish_m = wrap_type<ov::op::v4::Swish>({gate_scale_m});
     auto gelu_m = wrap_type<ov::op::v7::Gelu>({gate_scale_m});
