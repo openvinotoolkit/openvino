@@ -2431,11 +2431,11 @@ TEST(reorder_gpu, basic_convert_f8e5m2_f32_f8e5m2) {
     }
     for (int i = 0xFA; i < 0xFD; ++i)
     {
-        ASSERT_TRUE(std::isnan(output_ptr[i]) && !std::signbit(output_ptr[i]));
+        ASSERT_TRUE(std::isnan(output_ptr[i]) && !std::signbit(static_cast<float>(output_ptr[i])));
     }
     for (int i = 0xFD; i < 0x100; ++i)
     {
-        ASSERT_TRUE(std::isnan(output_ptr[i]) && std::signbit(output_ptr[i]));
+        ASSERT_TRUE(std::isnan(output_ptr[i]) && std::signbit(static_cast<float>(output_ptr[i])));
     }
 }
 

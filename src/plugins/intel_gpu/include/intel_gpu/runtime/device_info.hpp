@@ -113,6 +113,7 @@ struct device_info {
     bool supports_image;                        ///< Does engine support images (CL_DEVICE_IMAGE_SUPPORT cap).
     bool supports_intel_planar_yuv;             ///< Does engine support cl_intel_planar_yuv extension.
     bool supports_work_group_collective_functions; ///< Does engine support CL_DEVICE_WORK_GROUP_COLLECTIVE_FUNCTIONS_SUPPORT.
+    bool supports_opencl_c_2_0 = false;            ///< Does the compiler support OpenCL C 2.0.
 
     bool supports_imad;                         ///< Does engine support int8 mad.
     bool supports_immad;                        ///< Does engine support int8 multi mad.
@@ -133,6 +134,7 @@ struct device_info {
     uint32_t vendor_id;                         ///< Vendor ID
     std::string dev_name;                       ///< Device ID string
     std::string driver_version;                 ///< Version of OpenCL driver
+    std::string platform_vendor;                ///< Vendor of the OpenCL platform used for compilation.
 
     device_type dev_type;                       ///< Defines type of current GPU device (integrated or discrete)
 

@@ -20,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -52,6 +53,45 @@
 
 namespace cldnn {
 namespace ocl {
+
+void query_opencl_compiler_info(cl_device_id device, device_info& info) {
+    info.supports_opencl_c_2_0 = false;
+    info.supports_work_group_collective_functions = false;
+    info.platform_vendor.clear();
+
+    cl_platform_id platform = nullptr;
+    if (clGetDeviceInfo(device, CL_DEVICE_PLATFORM, sizeof(platform), &platform, nullptr) == CL_SUCCESS && platform != nullptr) {
+        size_t vendor_size = 0;
+        if (clGetPlatformInfo(platform, CL_PLATFORM_VENDOR, 0, nullptr, &vendor_size) == CL_SUCCESS && vendor_size > 0) {
+            std::vector<char> vendor(vendor_size, '\0');
+            if (clGetPlatformInfo(platform, CL_PLATFORM_VENDOR, vendor_size, vendor.data(), nullptr) == CL_SUCCESS) {
+                info.platform_vendor = vendor.data();
+            }
+        }
+    }
+
+    size_t version_size = 0;
+    if (clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_VERSION, 0, nullptr, &version_size) == CL_SUCCESS && version_size > 0) {
+        std::vector<char> version(version_size, '\0');
+        unsigned int major = 0;
+        unsigned int minor = 0;
+        if (clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_VERSION, version_size, version.data(), nullptr) == CL_SUCCESS) {
+            std::istringstream version_stream(version.data());
+            std::string opencl;
+            std::string c;
+            char dot = 0;
+            if (version_stream >> opencl >> c >> major >> dot >> minor && opencl == "OpenCL" && c == "C" && dot == '.') {
+                info.supports_opencl_c_2_0 = major == 2;
+            }
+        }
+    }
+
+    cl_bool supports_collectives = CL_FALSE;
+    if (clGetDeviceInfo(device, CL_DEVICE_WORK_GROUP_COLLECTIVE_FUNCTIONS_SUPPORT, sizeof(supports_collectives), &supports_collectives, nullptr) ==
+        CL_SUCCESS) {
+        info.supports_work_group_collective_functions = supports_collectives == CL_TRUE;
+    }
+}
 
 namespace {
 
@@ -206,18 +246,7 @@ device_info init_device_info(const cl::Device& device, const cl::Context& contex
 
     info.supports_queue_families = extensions.find("cl_intel_command_queue_families ") != std::string::npos;
 
-    auto query_device_bool = [&](cl_device_info param) -> bool {
-        cl_bool value = CL_FALSE;
-        try {
-            if (device.getInfo(param, &value) != CL_SUCCESS) {
-                return false;
-            }
-        } catch (const cl::Error&) {
-            return false;
-        }
-        return value == CL_TRUE;
-    };
-    info.supports_work_group_collective_functions = query_device_bool(CL_DEVICE_WORK_GROUP_COLLECTIVE_FUNCTIONS_SUPPORT);
+    query_opencl_compiler_info(device.get(), info);
 
     if (info.supports_intel_required_subgroup_size) {
         info.supported_simd_sizes = device.getInfo<CL_DEVICE_SUB_GROUP_SIZES_INTEL>();

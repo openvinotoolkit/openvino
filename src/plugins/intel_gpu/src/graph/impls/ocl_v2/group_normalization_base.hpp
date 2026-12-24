@@ -4,11 +4,16 @@
 
 #pragma once
 
+#include "intel_gpu/runtime/device_info.hpp"
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
 
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 namespace ov::intel_gpu::ocl {
+
+inline bool supports_group_normalization_work_group_collectives(const device_info& info) {
+    return info.supports_opencl_c_2_0 || info.supports_work_group_collective_functions;
+}
 
 struct GroupNormalizationBase : public ImplementationManager {
     explicit GroupNormalizationBase(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, std::move(vf)) {}

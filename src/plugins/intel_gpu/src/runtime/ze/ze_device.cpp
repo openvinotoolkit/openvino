@@ -3,14 +3,16 @@
 //
 
 #include "ze_device.hpp"
-#include "ze_common.hpp"
-#include "ze_ocl_interop.hpp"
-#include "level_zero/zex_common.h"
 
-#include "level_zero/ze_intel_gpu.h"
-#include <vector>
 #include <algorithm>
 #include <cassert>
+#include <vector>
+
+#include "level_zero/ze_intel_gpu.h"
+#include "level_zero/zex_common.h"
+#include "ocl/ocl_device.hpp"
+#include "ze_common.hpp"
+#include "ze_ocl_interop.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -256,8 +258,8 @@ device_info init_device_info(ze_driver_handle_t driver, ze_device_handle_t devic
     info.supports_leo = ze_ocl_interop::get_instance().check_support(device);
     info.supports_external_memmap_sysmem = supports_external_memmap_sysmem;
 
-    // FIXME: Could not find how to retrieve those from ZE
     info.supports_work_group_collective_functions = false;
+    info.supports_opencl_c_2_0 = false;
     info.supports_intel_planar_yuv = false;
     info.supports_khr_subgroups = true;
     info.supports_intel_subgroups = true;
@@ -266,6 +268,10 @@ device_info init_device_info(ze_driver_handle_t driver, ze_device_handle_t devic
     info.supports_intel_required_subgroup_size = true;
     // queue families correspond to ZE cmd queue ordinal and index
     info.supports_queue_families = true;
+
+    if (info.supports_leo) {
+        ocl::query_opencl_compiler_info(ocl_interop.find_ocl_device(device), info);
+    }
 
     if (supports_ip_version) {
         info.ip_version = ip_version_properties.ipVersion;

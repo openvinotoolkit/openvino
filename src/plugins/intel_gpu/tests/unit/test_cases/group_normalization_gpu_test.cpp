@@ -305,6 +305,9 @@ TEST(group_normalization, input_bfyx_output_fsv16) {
 
 TEST(group_normalization, basic_b_fs_yx_fsv16) {
     auto& engine = get_test_engine();
+    if (!ov::intel_gpu::ocl::supports_group_normalization_work_group_collectives(engine.get_device_info())) {
+        GTEST_SKIP() << "The optimized GroupNormalization kernel requires work-group collectives";
+    }
 
     const ov::Shape input_shape = {1, 128, 256, 256};
     const ov::Shape param_shape = {128, 1, 1, 1};
@@ -379,6 +382,9 @@ TEST(group_normalization, basic_b_fs_yx_fsv16) {
 
 TEST(group_normalization, basic_b_fs_yx_fsv16_fused) {
     auto& engine = get_test_engine();
+    if (!ov::intel_gpu::ocl::supports_group_normalization_work_group_collectives(engine.get_device_info())) {
+        GTEST_SKIP() << "The optimized GroupNormalization kernel requires work-group collectives";
+    }
 
     const ov::Shape input_shape = {1, 128, 256, 256};
     const ov::Shape param_shape = {128, 1, 1, 1};
@@ -453,6 +459,9 @@ TEST(group_normalization, basic_b_fs_yx_fsv16_fused) {
 // This covers the case where FUSED_OP0_LOAD indexes a separate tensor using (b),(f),(y),(x).
 TEST(group_normalization, basic_b_fs_yx_fsv16_fused_eltwise_sum) {
     auto& engine = get_test_engine();
+    if (!ov::intel_gpu::ocl::supports_group_normalization_work_group_collectives(engine.get_device_info())) {
+        GTEST_SKIP() << "The optimized GroupNormalization kernel requires work-group collectives";
+    }
 
     const ov::Shape input_shape = {1, 32, 64, 64};
     const ov::Shape param_shape = {32, 1, 1, 1};
@@ -541,6 +550,9 @@ TEST(group_normalization, basic_b_fs_yx_fsv16_fused_eltwise_sum) {
 // This matches the SegNext model pattern: GroupNorm -> Add -> ReLU.
 TEST(group_normalization, basic_b_fs_yx_fsv16_fused_eltwise_sum_relu) {
     auto& engine = get_test_engine();
+    if (!ov::intel_gpu::ocl::supports_group_normalization_work_group_collectives(engine.get_device_info())) {
+        GTEST_SKIP() << "The optimized GroupNormalization kernel requires work-group collectives";
+    }
 
     const ov::Shape input_shape = {1, 32, 33, 17};  // Non-power-of-2 spatial dims to stress y/x derivation and CHUNK_SIZE tail handling
     const ov::Shape param_shape = {32, 1, 1, 1};
@@ -656,6 +668,7 @@ struct gn_ref_params {
     bool rank1_sb;  // scale and bias of shape [C] instead of [1, C, 1, 1]
     gn_fused fused;
     gn_dist dist;
+    bool force_local_reduction = false;
 };
 
 // Values exactly representable in dt, so the f32 reference sees the same input as the kernel.
@@ -694,8 +707,8 @@ std::shared_ptr<primitive_inst> gn_ref_find_inst(network& net) {
 }
 
 // Replaces the impl of a static gn with the ref impl.
-void gn_ref_swap_impl(network& net, primitive_inst& inst) {
-    ov::intel_gpu::ocl::GroupNormalizationRef ref_manager(shape_types::any);
+void gn_ref_swap_impl(network& net, primitive_inst& inst, bool force_local_reduction) {
+    ov::intel_gpu::ocl::GroupNormalizationRef ref_manager(shape_types::any, nullptr, force_local_reduction);
     ASSERT_TRUE(ref_manager.validate(inst.get_node()));
     const auto params = *inst.get_impl_params();
     auto ref_impl = ref_manager.create(inst.get_node(), params);
@@ -796,7 +809,7 @@ TEST_P(group_normalization_ref_gpu_test, accuracy) {
     ASSERT_EQ(in_l.data_padding, p.in_pad);
     ASSERT_EQ(inst->get_node().get_fused_primitives().size(), static_cast<size_t>(has_sum) + static_cast<size_t>(has_relu));
     if (p.swap) {
-        ASSERT_NO_FATAL_FAILURE(gn_ref_swap_impl(net, *inst));
+        ASSERT_NO_FATAL_FAILURE(gn_ref_swap_impl(net, *inst, p.force_local_reduction));
     }
 
     tests::random_generator rg{"group_normalization_ref_gpu_test_" + p.name};
@@ -929,6 +942,7 @@ const std::vector<gn_ref_params> gn_ref_cases = {
     // Empty batch in the middle run.
     {"dyn_rank6_f16_empty_batch", {{2, 24, 2, 2, 3, 3}, {0, 24, 2, 2, 3, 3}, {3, 24, 1, 2, 3, 4}}, 6, format::bfwzyx, padding(), padding(), dt_f16, dt_f16, dt_f16, true, false, false, gn_fused::none, gn_dist::uniform},
     {"dyn_rank6_f16_to_f32_g1", {{2, 12, 2, 3, 3, 5}, {3, 12, 1, 2, 3, 4}}, 1, format::bfwzyx, padding(), padding(), dt_f16, dt_f32, dt_f32, true, false, false, gn_fused::none, gn_dist::uniform},
+    {"smoke_local_fallback", {{1, 32, 8, 8}}, 4, format::bfyx, padding(), padding(), dt_f32, dt_f32, dt_f32, false, true, false, gn_fused::none, gn_dist::uniform, true},
 };
 // clang-format on
 

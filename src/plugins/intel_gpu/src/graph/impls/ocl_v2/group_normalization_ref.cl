@@ -35,6 +35,22 @@ inline uint FUNC(group_element_index)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f_beg
     return INPUT_INDEX(b, f, w, z, y, x);
 }
 
+#if !GROUP_NORM_USE_WORK_GROUP_COLLECTIVES
+inline float FUNC(reduce_add)(__local float* partial, uint lid, float value) {
+    partial[lid] = value;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint stride = LWS / 2; stride > 0; stride >>= 1) {
+        if (lid < stride) {
+            partial[lid] += partial[lid + stride];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float result = partial[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return result;
+}
+#endif
+
 // Computes the statistics of each (b, group) for the normalize stage:
 //   mean_buf[b * NUM_GROUPS + g]    = mean of the group
 //   inv_std_buf[b * NUM_GROUPS + g] = 1 / sqrt(variance + EPSILON)
@@ -54,6 +70,10 @@ KERNEL(calc_stats)(
     const uint f_begin = g * CHANNELS_PER_GROUP;
     const uint n = CHANNELS_PER_GROUP * SPATIAL_SIZE;
 
+#if !GROUP_NORM_USE_WORK_GROUP_COLLECTIVES
+    __local float partial[LWS];
+#endif
+
     // Only for empty tensors. The condition is uniform in the work-group.
     if (n == 0 || b >= INPUT0_BATCH_NUM)
         return;
@@ -70,7 +90,11 @@ KERNEL(calc_stats)(
         comp = (t - sum) - y;
         sum = t;
     }
+#if GROUP_NORM_USE_WORK_GROUP_COLLECTIVES
     const float approx_mean = work_group_reduce_add(sum) / n;
+#else
+    const float approx_mean = FUNC_CALL(reduce_add)(partial, lid, sum) / n;
+#endif
 
     // Pass 2: d = x - approx_mean, mean = approx_mean + sum(d) / n, variance = (sum(d^2) - sum(d)^2 / n) / n
     // Corrected two-pass: the second pass also sums the deviations. That sum is zero in exact arithmetic,
@@ -89,8 +113,13 @@ KERNEL(calc_stats)(
         d_sum = t;
         sq_sum = fma(d, d, sq_sum);
     }
+#if GROUP_NORM_USE_WORK_GROUP_COLLECTIVES
     d_sum = work_group_reduce_add(d_sum);
     sq_sum = work_group_reduce_add(sq_sum);
+#else
+    d_sum = FUNC_CALL(reduce_add)(partial, lid, d_sum);
+    sq_sum = FUNC_CALL(reduce_add)(partial, lid, sq_sum);
+#endif
     const float mean = approx_mean + d_sum / n;
     // d_sum * d_sum can overflow while sq_sum is finite, so divide by n first.
     const float variance = fmax((sq_sum - d_sum * (d_sum / n)) / n, 0.0f);

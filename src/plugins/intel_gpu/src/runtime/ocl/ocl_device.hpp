@@ -10,6 +10,8 @@
 namespace cldnn {
 namespace ocl {
 
+void query_opencl_compiler_info(cl_device_id device, device_info& info);
+
 struct ocl_device : public device {
 public:
     using ptr = std::shared_ptr<ocl_device>;
