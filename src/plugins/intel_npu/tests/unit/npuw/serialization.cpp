@@ -1948,7 +1948,7 @@ TEST(SerializationTest, OVTypes_LazyTensor_weightless_group_major_f32_roundtrip)
         auto mapped = ov::load_mmap_object(weights_file.path);
         ASSERT_NE(mapped, nullptr);
         auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
-        restored.read_weight(WeightsContext(weights, weights_file.path.string(), {}, {}));
+        restored.read_weight(ImportWeightsContext{true, weights, weights_file.path.string(), {}, {}});
     }
 
     expect_lazy_tensor_transform_types_equal(fresh, restored);
