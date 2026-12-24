@@ -46,7 +46,7 @@ bool ConcatenationKernel_channels_last::Validate(const Params& p) const {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
     const auto& params = static_cast<const concatenation_params&>(p);
-    if (params.has_dynamic_tensors() || params.axis != ConcatAxis::FEATURE || !params.activations.empty()) {
+    if (params.has_dynamic_tensors() || params.axis != ConcatAxis::FEATURE) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
     const auto& out = params.outputs[0];

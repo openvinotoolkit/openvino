@@ -12,7 +12,7 @@
 
 #define COPY_CHANNELS(src, src_idx, dst_idx, NUM, VEC)                                  \
     unroll_for (uint f = 0; f < (NUM); f += (VEC))                                      \
-        CAT(vstore, VEC)(CAT(vload, VEC)(0, (src) + (src_idx) + f), 0, output + (dst_idx) + f);
+        CAT(vstore, VEC)(ACTIVATION(CAT(vload, VEC)(0, (src) + (src_idx) + f), ACTIVATION_PARAMS), 0, output + (dst_idx) + f);
 
 #define IN_IDX(i)   (CAT(CAT(INPUT, i), _OFFSET) + b * CAT(CAT(INPUT, i), _BATCH_PITCH) + s * CAT(CAT(INPUT, i), _FEATURE_NUM))
 
