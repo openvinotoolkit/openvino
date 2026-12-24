@@ -3,11 +3,12 @@
 //
 
 #pragma once
-#include <cstring>
-#include <iostream>
+#include <cstdint>
 #include <filesystem>
+#include <iostream>
 
 #include "intel_gpu/runtime/execution_config.hpp"
+
 namespace ov::intel_gpu {
 
 // Verbose log levels:

@@ -2,14 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "pass_manager.h"
-#include "program_helpers.h"
-#include "loop_inst.h"
-#include "condition_inst.h"
-
-#include <iterator>
+#include <list>
+#include <utility>
 #include <vector>
-#include <memory>
+
+#include "condition_inst.h"
+#include "intel_gpu/graph/program.hpp"
+#include "intel_gpu/primitives/condition.hpp"
+#include "intel_gpu/primitives/loop.hpp"
+#include "intel_gpu/primitives/primitive.hpp"
+#include "loop_inst.h"
+#include "pass_manager.h"
+#include "program_node.h"
 
 using namespace cldnn;
 

@@ -22,6 +22,7 @@
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/lru_cache.hpp"
 #include "intel_gpu/runtime/memory.hpp"
+#include "intel_gpu/runtime/memory_pool.hpp"
 #include "intel_gpu/runtime/tensor_accessor.hpp"
 #include "intel_gpu/runtime/utils.hpp"
 #include "kernel_dump_info.hpp"

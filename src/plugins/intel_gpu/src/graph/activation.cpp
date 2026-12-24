@@ -2,12 +2,24 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "activation_inst.h"
-#include "primitive_type_base.h"
-#include "intel_gpu/runtime/error_handler.hpp"
-#include "json_object.h"
+#include "intel_gpu/primitives/activation.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
+
+#include "activation_inst.h"
+#include "intel_gpu/graph/kernel_impl_params.hpp"
+#include "intel_gpu/graph/network.hpp"
+#include "intel_gpu/primitives/primitive.hpp"
+#include "intel_gpu/runtime/error_handler.hpp"
+#include "intel_gpu/runtime/layout.hpp"
+#include "json_object.h"
+#include "openvino/core/type/element_type.hpp"
+#include "primitive_type_base.h"
 
 namespace cldnn {
 GPU_DEFINE_PRIMITIVE_TYPE_ID(activation)

@@ -4,12 +4,14 @@
 
 #pragma once
 
-#include "ocl_common.hpp"
-#include "ocl_base_event.hpp"
-
-#include <vector>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
-#include <list>
+#include <vector>
+
+#include "intel_gpu/runtime/event.hpp"
+#include "ocl_base_event.hpp"
+#include "ocl_common.hpp"
 
 namespace cldnn {
 namespace ocl {

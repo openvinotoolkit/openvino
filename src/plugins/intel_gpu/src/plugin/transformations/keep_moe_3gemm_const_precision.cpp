@@ -4,14 +4,23 @@
 
 #include "keep_moe_3gemm_const_precision.hpp"
 
+#include <initializer_list>
 #include <memory>
 
-#include "ov_ops/moe_compressed.hpp"
+#include "openvino/core/node.hpp"
+#include "openvino/core/node_output.hpp"
+#include "openvino/core/node_vector.hpp"
+#include "openvino/core/type.hpp"
+#include "openvino/core/type/element_type.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/moe.hpp"
+#include "openvino/pass/pattern/matcher.hpp"
+#include "openvino/pass/pattern/op/label.hpp"
+#include "openvino/pass/pattern/op/op.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
-#include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "ov_ops/moe_compressed.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
-#include "transformations/utils/utils.hpp"
 
 namespace ov::intel_gpu {
 using namespace ov::pass::pattern;

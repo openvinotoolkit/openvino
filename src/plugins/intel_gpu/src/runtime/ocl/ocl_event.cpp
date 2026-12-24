@@ -3,13 +3,21 @@
 //
 
 #include "ocl_event.hpp"
-#include "intel_gpu/runtime/debug_configuration.hpp"
 
-#include <cassert>
+#include <algorithm>
+#include <chrono>
 #include <iostream>
-#include <vector>
 #include <list>
 #include <map>
+#include <utility>
+#include <vector>
+
+#include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/profiling.hpp"
+#include "intel_gpu/runtime/utils.hpp"
+#include "ocl/ocl_base_event.hpp"
+#include "ocl/ocl_common.hpp"
+#include "openvino/core/except.hpp"
 
 using namespace cldnn;
 using namespace ocl;

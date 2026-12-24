@@ -4,8 +4,13 @@
 
 #pragma once
 
-#include "convolution_kernel_base.h"
 #include <vector>
+
+#include "common_types.h"
+#include "convolution_kernel_base.h"
+#include "kernel_selector_common.h"
+#include "kernel_selector_params.h"
+#include "tensor_type.h"
 
 namespace kernel_selector {
 

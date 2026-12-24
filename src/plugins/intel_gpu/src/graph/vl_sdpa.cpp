@@ -2,9 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "vl_sdpa_inst.h"
-#include "primitive_type_base.h"
+#include "intel_gpu/primitives/vl_sdpa.hpp"
+
+#include <memory>
+#include <sstream>
+#include <string>
+
+#include "intel_gpu/graph/network.hpp"
+#include "intel_gpu/primitives/primitive.hpp"
 #include "json_object.h"
+#include "primitive_type_base.h"
+#include "program_node.h"
+#include "vl_sdpa_inst.h"
 
 namespace cldnn {
 GPU_DEFINE_PRIMITIVE_TYPE_ID(vl_sdpa);

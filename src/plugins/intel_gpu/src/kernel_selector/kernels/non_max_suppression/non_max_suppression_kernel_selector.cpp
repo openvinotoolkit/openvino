@@ -3,6 +3,8 @@
 //
 
 #include "non_max_suppression_kernel_selector.h"
+
+#include "common_types.h"
 #include "non_max_suppression_kernel_ref.h"
 
 namespace kernel_selector {

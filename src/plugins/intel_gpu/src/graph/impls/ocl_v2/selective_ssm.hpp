@@ -5,9 +5,17 @@
 #pragma once
 
 #include <array>
-#include <memory>
+#include <cassert>
+#include <cstddef>
 #include <utility>
+#include <vector>
 
+#include "intel_gpu/graph/kernel_impl_params.hpp"
+#include "intel_gpu/primitives/implementation_desc.hpp"
+#include "intel_gpu/runtime/format.hpp"
+#include "intel_gpu/runtime/layout.hpp"
+#include "intel_gpu/runtime/utils.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
 #include "selective_ssm_inst.h"

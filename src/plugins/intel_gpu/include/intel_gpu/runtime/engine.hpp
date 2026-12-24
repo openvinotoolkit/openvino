@@ -4,30 +4,30 @@
 
 #pragma once
 
-#include "device.hpp"
-#include "event.hpp"
-#include "kernel.hpp"
-#include "memory_caps.hpp"
-#include "memory_pool.hpp"
-#include "layout.hpp"
-#include "execution_config.hpp"
-#include "engine_configuration.hpp"
-#include "kernel_builder.hpp"
-#include "openvino/runtime/intel_gpu/remote_properties.hpp"
-
-#include <memory>
-#include <set>
-#include <utility>
-#include <string>
+#include <array>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+
+#include "device.hpp"
+#include "engine_configuration.hpp"
+#include "execution_config.hpp"
+#include "intel_gpu/runtime/device_info.hpp"
+#include "intel_gpu/runtime/memory.hpp"
+#include "intel_gpu/runtime/stream.hpp"
+#include "kernel_builder.hpp"
+#include "layout.hpp"
+#include "memory_caps.hpp"
+#include "openvino/runtime/intel_gpu/remote_properties.hpp"
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #include <oneapi/dnnl/dnnl.hpp>
 #endif
 
 namespace cldnn {
-
-class stream;
 
 using memory_ptr = std::shared_ptr<memory>;
 using stream_ptr = std::shared_ptr<stream>;

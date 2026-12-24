@@ -4,8 +4,11 @@
 
 #pragma once
 
-#include "openvino/runtime/iasync_infer_request.hpp"
+#include <memory>
+
 #include "intel_gpu/plugin/sync_infer_request.hpp"
+#include "openvino/runtime/iasync_infer_request.hpp"
+#include "openvino/runtime/threading/itask_executor.hpp"
 
 namespace ov::intel_gpu {
 
