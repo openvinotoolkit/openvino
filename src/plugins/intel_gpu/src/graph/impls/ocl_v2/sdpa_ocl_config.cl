@@ -424,6 +424,17 @@
 #if PLAIN_V_U4_PERMUTED && !((sv_value_blocks % 2) == 0 || (sv_value_blocks == 1 && (sv_sg_per_wg_values % 2) == 0))
 #  error "sdpa_ocl.cl: the permuted 4-bit V reads need value blocks that pair into 32-column windows"
 #endif
+// Inactive S*V subgroup gate (discrete Xe3p exact V_HEAD_SIZE == 96 when the S*V value split overhangs V_HEAD_SIZE,
+// unless SDPA_OCL_D96_GATE_INACTIVE_SV=0): subgroups whose first value column sg_j0_sv is already at/past V_HEAD_SIZE
+// hold no valid output columns under contiguous column mapping (!PLAIN_V_U4_PERMUTED).
+#ifndef GATE_INACTIVE_SV_SG
+#  define GATE_INACTIVE_SV_SG 0
+#endif
+#if GATE_INACTIVE_SV_SG && !PLAIN_V_U4_PERMUTED && !SG8
+#  define SV_ACTIVE (sg_j0_sv < (size_t)V_HEAD_SIZE)
+#else
+#  define SV_ACTIVE 1
+#endif
 // The 32-column window of value block cd (the read covers it) and the block's half of it.
 #define V_U4_WINDOW(sg_j0, cd) ((((int)(sg_j0) + (cd) * SUBGROUP_SIZE) / (2 * SUBGROUP_SIZE)) * (2 * SUBGROUP_SIZE))
 #define V_U4_PARITY(sg_j0, cd) ((((int)(sg_j0) / SUBGROUP_SIZE) + (cd)) & 1)
@@ -575,11 +586,18 @@
 #  endif
 #endif
 
+#ifndef BLOCK2D_Q_BASE_FIXUP
+#  define BLOCK2D_Q_BASE_FIXUP 0
+#endif
+
 // SG8 tripwires: each is a spot that compiles on SG8 but is silently wrong there.
 #if SUBGROUP_SIZE != 16
 #  if USE_2D_BLOCK_IO_Q || USE_2D_BLOCK_IO_KV || USE_2D_BLOCK_IO_A || USE_2D_BLOCK_IO_K_I8 || USE_2D_BLOCK_IO_V_I8 || \
       USE_2D_BLOCK_IO_K_PA || USE_2D_BLOCK_IO_V_PA || USE_2D_BLOCK_IO_K_PA_I8 || USE_2D_BLOCK_IO_V_PA_I8
 #    error "sdpa_ocl.cl SG8: 2D block IO needs a 16-wide subgroup; the host must force every USE_2D_BLOCK_IO_* to 0 (plan S5)"
+#  endif
+#  if BLOCK2D_Q_BASE_FIXUP
+#    error "sdpa_ocl.cl SG8: the Q base fixup is for 2D block reads"
 #  endif
 // SG8 MIXED reads every compressed page with the SG8 gathers: pa_k_tile_q_gather (i8 BY_TOKEN / BY_CHANNEL and u4, with
 // the per-channel comp read next to the bytes) and pa_v_tile_q_gather. The 1D page reads are 16-lane block reads
@@ -593,6 +611,9 @@
 // fixup is block2d only.
 #  if IS_PA_MIXED && PA_CUR_KV_F16 && BLOCK2D_KV_CUR_BASE_FIXUP
 #    error "sdpa_ocl.cl SG8: the Kc / Vc base fixup is for 2D block reads"
+#  endif
+#  if GATE_INACTIVE_SV_SG
+#    error "sdpa_ocl.cl SG8: GATE_INACTIVE_SV_SG is for discrete Xe3p SG16 only"
 #  endif
 #endif
 
