@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "error pulling image configuration: download failed after attempts=N: denied: proxy URL filter block page (PolicyID 204) while pulling an Azure Container Registry job container image|Network",
+  "signature_hash": "766337a16d990264",
+  "title": "LLM accuracy iGPU tests fail at container init: proxy blocks ACR image pull on self-hosted runner",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-24T12:40:24Z",
+  "last_seen": "2026-12-24T12:40:24Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51572164405"
+  ],
+  "affected_commits": [
+    "10f782f2119d1b50274ed94c5acb929a071777bf"
+  ],
+  "recent_timestamps": [
+    "2026-12-24T12:40:24Z"
+  ]
+}
