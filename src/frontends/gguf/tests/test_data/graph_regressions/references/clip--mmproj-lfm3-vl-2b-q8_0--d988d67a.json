@@ -1,7 +1,7 @@
 {
   "models": {
     "vision_embeddings": {
-      "graph_sha256": "54ef48722546d852ca0520895f93ec270694a93370e47848b1cd1e7d53a34d89",
+      "graph_sha256": "bffc9d6c51001333df3ba40e8c587052bf8a8f7db1563cbe7f3d8c916da9f70f",
       "ops": [
         ["Add","opset1",97],
         ["Broadcast","opset3",13],
