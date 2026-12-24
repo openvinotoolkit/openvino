@@ -11217,6 +11217,112 @@ TEST(fully_connected_onednn_gpu, deterministic_impl_when_accuracy_is_prioritized
         }
     }
 }
+
+// When a fused op is invalid for the runtime shapes (primitive_inst::is_valid_fusion), a dynamic FC runs an unfused subgraph, a program of
+// its own: it must keep the parent's precision and execution mode hints, so that its f32 oneDNN FC keeps the deterministic request of an
+// f32 or ACCURACY parent. Here the fused product's other input has two rows, so one input row makes it broadcast the FC output.
+TEST(fully_connected_onednn_gpu, unfused_subgraph_keeps_deterministic_impl_when_accuracy_is_prioritized) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "oneDNN fully_connected requires a device with immad";
+
+    const int64_t k = 1024, n = 64, rows = 2;
+    tests::random_generator rg(GET_SUITE_NAME);
+    const int resolution = 1 << 20;
+    auto w = rg.generate_random_1d<float>(n * k, -1.0f, 1.0f, resolution);
+    auto d = rg.generate_random_1d<float>(rows * n, -1.0f, 1.0f, resolution);
+    auto x_fused = rg.generate_random_1d<float>(rows * k, -1.0f, 1.0f, resolution);
+    auto x_unfused = rg.generate_random_1d<float>(k, -1.0f, 1.0f, resolution);
+    auto weights_mem = engine.allocate_memory({{n, k}, data_types::f32, format::bfyx});
+    auto dep_mem = engine.allocate_memory({{rows, n}, data_types::f32, format::bfyx});
+    auto fused_input_mem = engine.allocate_memory({{rows, k}, data_types::f32, format::bfyx});
+    auto unfused_input_mem = engine.allocate_memory({{1, k}, data_types::f32, format::bfyx});
+    set_values(weights_mem, w);
+    set_values(dep_mem, d);
+    set_values(fused_input_mem, x_fused);
+    set_values(unfused_input_mem, x_unfused);
+
+    // Reference in double of (x * w^T) * d, with the input rows broadcast to `rows`; the f32 dot product error bound as above, scaled by |d|
+    auto check_output = [&](const std::vector<float>& out, const std::vector<float>& x) {
+        const int64_t x_rows = static_cast<int64_t>(x.size()) / k;
+        ASSERT_GE(out.size(), static_cast<size_t>(rows * n));
+        for (int64_t i = 0; i < rows; ++i) {
+            const int64_t xi = x_rows == 1 ? 0 : i;
+            for (int64_t j = 0; j < n; ++j) {
+                double sum = 0.0, abs_sum = 0.0;
+                for (int64_t kk = 0; kk < k; ++kk) {
+                    const double p = static_cast<double>(x[xi * k + kk]) * w[j * k + kk];
+                    sum += p;
+                    abs_sum += std::abs(p);
+                }
+                const double dij = d[i * n + j];
+                const double tol = std::sqrt(static_cast<double>(k)) * std::numeric_limits<float>::epsilon() * abs_sum * std::abs(dij);
+                ASSERT_NEAR(out[i * n + j], sum * dij, tol) << "at (" << i << ", " << j << ")";
+            }
+        }
+    };
+
+    struct test_case {
+        std::string name;
+        ov::AnyMap properties;
+        bool deterministic;
+    };
+    const std::vector<test_case> cases = {
+        {"default", {}, false},
+        {"f32_inference_precision", {ov::hint::inference_precision(ov::element::f32)}, true},
+        // Makes the inference precision dynamic
+        {"accuracy_execution_mode", {ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY)}, true},
+        // Only the execution mode asks for the deterministic implementations here
+        {"accuracy_execution_mode_f16_inference_precision",
+         {ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY), ov::hint::inference_precision(ov::element::f16)},
+         true},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        topology topology(input_layout("input", layout{ov::PartialShape{-1, k}, data_types::f32, format::bfyx}),
+                          data("weights", weights_mem),
+                          data("dep", dep_mem),
+                          fully_connected("fc", input_info("input"), "weights"),
+                          eltwise("eltw", {input_info("fc"), input_info("dep")}, eltwise_mode::prod),
+                          // An output is never fused, so the product gets a user
+                          pooling("pool", input_info("eltw"), pooling_mode::max, {1, 1}, {1, 1}),
+                          reorder("out", input_info("pool"), format::bfyx, data_types::f32));
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_user_property(c.properties);
+        network net(engine, topology, config);
+        const auto fc_inst = net.get_primitive("fc");
+        ASSERT_FALSE(fc_inst->get_impl_params()->fused_desc.empty()) << "the product did not fuse into the fc";
+
+        auto run = [&](const memory::ptr& input) {
+            net.set_input_data("input", input);
+            auto outputs = net.execute();
+            cldnn::mem_lock<float, mem_lock_type::read> out(outputs.at("out").get_memory(), get_test_stream());
+            return std::vector<float>(out.data(), out.data() + out.size());
+        };
+
+        ASSERT_NO_FATAL_FAILURE(check_output(run(fused_input_mem), x_fused));
+        ASSERT_FALSE(fc_inst->use_unfused_subgraph()) << "with as many input rows as the product's other input, the fusion is valid";
+
+        ASSERT_NO_FATAL_FAILURE(check_output(run(unfused_input_mem), x_unfused));
+        ASSERT_TRUE(fc_inst->use_unfused_subgraph()) << "a broadcasting fused product must run the unfused subgraph";
+        // The subgraph shares the parent's compilation context: take the impl compiled for this shape, if one was compiled in the background
+        net.get_program()->get_compilation_context().wait_all();
+        ASSERT_NO_FATAL_FAILURE(check_output(run(unfused_input_mem), x_unfused));
+        ASSERT_TRUE(fc_inst->use_unfused_subgraph());
+
+        auto subgraph = PrimitiveInstTestHelper::get_unfused_subgraph(fc_inst);
+        ASSERT_NE(subgraph, nullptr);
+        // The subgraph does not inherit force_implementations: check that oneDNN was chosen, else the attribute would not matter
+        auto* impl = dynamic_cast<cldnn::onednn::typed_primitive_onednn_impl<cldnn::fully_connected>*>(subgraph->get_primitive("fc")->get_impl());
+        ASSERT_NE(impl, nullptr) << "the fc of the unfused subgraph is not a oneDNN primitive implementation";
+        ASSERT_FALSE(impl->is_dynamic());
+        ASSERT_NE(impl->_attrs, nullptr);
+        EXPECT_EQ(impl->_attrs->get_deterministic(), c.deterministic);
+    }
+}
 #endif  // ENABLE_ONEDNN_FOR_GPU
 
 #ifdef ENABLE_ONEDNN_FOR_GPU

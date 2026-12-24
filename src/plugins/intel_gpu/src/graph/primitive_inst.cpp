@@ -3878,10 +3878,14 @@ cldnn::network::ptr primitive_inst::get_unfused_subgraph() {
             added_prim_ids.push_back(prim->id);
         }
 
+        // The oneDNN attributes (deterministic implementations, accumulation mode) follow the precision and execution mode hints
+        // of the program config, so the subgraph takes the parent's final values
         ExecutionConfig subgraph_config{ov::intel_gpu::allow_static_input_reorder(true),
                                         ov::intel_gpu::allow_new_shape_infer(true),
                                         ov::enable_profiling(get_network().get_config().get_enable_profiling()),
-                                        ov::intel_gpu::use_onednn(get_network().get_config().get_use_onednn())};
+                                        ov::intel_gpu::use_onednn(get_network().get_config().get_use_onednn()),
+                                        ov::hint::inference_precision(get_network().get_config().get_inference_precision()),
+                                        ov::hint::execution_mode(get_network().get_config().get_execution_mode())};
         // set_property() doesn't mark the option as set by user, so finalize() would re-enable oneDNN for iGPU/dGPU with immad support
         // even if it was disabled for the parent network (e.g. due to an external out-of-order queue). The subgraph shares the stream
         // of the parent network, hence it must not use oneDNN impls if the parent doesn't.
