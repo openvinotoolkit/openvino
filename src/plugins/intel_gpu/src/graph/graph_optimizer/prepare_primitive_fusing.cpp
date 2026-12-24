@@ -1116,7 +1116,8 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
 
             should_fuse |= input.is_type<lora>() && lora_supports_fusings(input.as<lora>());
 
-            bool legacy_fusion = activation_node.get_dependencies().size() == 1 &&
+            const bool gguf_fc = input.is_type<fully_connected>() && ov::element::is_gguf_block(input.get_input_layout(1).data_type);
+            bool legacy_fusion = !gguf_fc && activation_node.get_dependencies().size() == 1 &&
                                  !input.can_be_optimized() &&
                                  !activation_node.is_constant() &&
                                  !activation_node.has_fused_primitives() &&

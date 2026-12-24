@@ -31,12 +31,14 @@
 #include "openvino/core/model.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/swish.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "ov_ops/gather_compressed.hpp"
@@ -1206,6 +1208,60 @@ void check_static_shuffled_fc(element::Type output_type,
 
 TEST(PrepareGGUFWeights, NativeQ4KPrefillDispatchesExplicitShuffledWeights) {
     check_static_shuffled_fc(element::f16);
+}
+
+TEST(PrepareGGUFWeights, GpuNativePrefillKeepsUnsupportedSwishSeparate) {
+    auto& engine = ::tests::get_test_engine();
+    constexpr size_t rows = 65, channels = 128, width = 512;
+    if (engine.get_device_info().gfx_ver.major != 30 ||
+        !ocl::can_execute_gguf_prefill(engine, rows, channels, width, element::ggufq6k) ||
+        !ocl::can_execute_gguf_prefill(engine, rows, channels, width, element::ggufq80)) {
+        GTEST_SKIP() << "Requires Xe3 FP16 GGUF DPAS prefill";
+    }
+    Core core;
+    const AnyMap properties{enable_profiling(true), ov::hint::inference_precision(element::f16),
+                            ov::hint::dynamic_quantization_group_size(0), num_streams(1)};
+    Tensor input(element::f32, {rows, width});
+    for (size_t index = 0; index < input.get_size(); ++index) {
+        input.data<float>()[index] = (static_cast<int>((5 * index + index / width) % 23) - 11) / 1024.f;
+    }
+    for (const auto type : {element::ggufq6k, element::ggufq80}) {
+        SCOPED_TRACE(type);
+        const bool q6 = type == element::ggufq6k;
+        const auto weights = make_k_quant_weights(type, q6 ? gguf::GGUF_TYPE_Q6_K : gguf::GGUF_TYPE_Q8_0,
+                                                  q6 ? 210 : 34, {channels, width});
+        const auto activation = std::make_shared<ov::op::v0::Parameter>(element::f32, input.get_shape());
+        const auto matmul = std::make_shared<ov::op::v0::MatMul>(activation, weights.packed, false, true);
+        const auto rounded = std::make_shared<ov::op::v0::Convert>(matmul, element::f16);
+        const auto swish = std::make_shared<ov::op::v4::Swish>(rounded);
+        swish->set_friendly_name("standalone_swish");
+        const auto run = [&](const Output<Node>& output) {
+            const auto model = std::make_shared<Model>(OutputVector{output}, ParameterVector{activation});
+            auto request = core.compile_model(model, "GPU", properties).create_infer_request();
+            request.set_input_tensor(input);
+            request.infer();
+            return request;
+        };
+        auto reference = run(rounded);
+        auto actual = run(swish);
+        const auto profile = actual.get_profiling_info();
+        const auto executed = [&](const auto& predicate) {
+            return std::any_of(profile.begin(), profile.end(), [&](const auto& entry) {
+                return entry.status == ProfilingInfo::Status::EXECUTED && predicate(entry);
+            });
+        };
+        EXPECT_TRUE(executed([](const auto& entry) { return entry.exec_type.find("fc_gguf_gemm_") != std::string::npos; }));
+        EXPECT_TRUE(executed([](const auto& entry) { return entry.node_name == "standalone_swish"; }));
+        const auto output = actual.get_output_tensor();
+        const auto fc_output = reference.get_output_tensor();
+        ASSERT_EQ(output.get_shape(), fc_output.get_shape());
+        for (size_t index = 0; index < output.get_size(); ++index) {
+            const float value = fc_output.data<const float16>()[index];
+            const float expected = float16(value / (1.f + std::exp(-value)));
+            ASSERT_NEAR(output.data<const float16>()[index], expected, std::max(0.001f, std::abs(expected) * 0.003f))
+                << "index=" << index;
+        }
+    }
 }
 
 TEST(PrepareGGUFWeights, NativeQ4KPrefillFusesSameShapeBinaryEpilogue) {
