@@ -255,12 +255,38 @@ bool GatedDeltaNetReplayImplManager::validate_impl(const program_node& node) con
             (i == 11 && type != ov::element::i32)) {
             return false;
         }
+        if (i < 10) {
+            const auto& shape = layout.get_partial_shape();
+            if (shape.rank() != 4 || shape[2].is_dynamic() || shape[3].is_dynamic() || shape[2].get_length() <= 0 || shape[3].get_length() <= 0) {
+                return false;
+            }
+        }
     }
-    const auto shape_inputs = {0, 1, 2, 4};
-    return std::ranges::all_of(shape_inputs, [&node](size_t input) {
-        const auto& shape = node.get_input_layout(input).get_partial_shape();
-        return shape.rank() == 4 && shape[2].is_static() && shape[3].is_static() && shape[2].get_length() > 0 && shape[3].get_length() > 0;
-    });
+
+    const auto shape = [&node](size_t input) -> const ov::PartialShape& {
+        return node.get_input_layout(input).get_partial_shape();
+    };
+    const auto hv = shape(2)[2].get_length();
+    const auto& dk = shape(1)[3];
+    const auto& dv = shape(2)[3];
+    const auto& gate_width = shape(4)[3];
+    if (hv % shape(0)[2].get_length() != 0 || hv % shape(1)[2].get_length() != 0 || (gate_width != 1 && gate_width != dk)) {
+        return false;
+    }
+    if (shape(0)[3] != dk || shape(3)[1] != hv || shape(3)[2] != dv || shape(3)[3] != dk ||
+        shape(4)[2] != hv || shape(5)[2] != hv || shape(5)[3] != 1 ||
+        shape(6)[2] != shape(1)[2] || shape(6)[3] != dk ||
+        shape(7)[2] != hv || shape(7)[3] != dv ||
+        shape(8)[2] != hv || shape(8)[3] != gate_width || shape(9)[2] != hv || shape(9)[3] != 1) {
+        return false;
+    }
+
+    const auto valid_output = [&node, &shape](size_t output, size_t type_input, size_t shape_input) {
+        const auto& layout = node.get_output_layout(output);
+        return layout.format == format::bfyx && layout.data_type == node.get_input_layout(type_input).data_type &&
+               layout.get_partial_shape().rank() == 4 && layout.get_partial_shape().compatible(shape(shape_input));
+    };
+    return valid_output(0, 0, 2) && valid_output(1, 3, 3);
 }
 
 std::unique_ptr<primitive_impl> GatedDeltaNetReplayImplManager::create_impl(const program_node& node, const RuntimeParams& params) const {

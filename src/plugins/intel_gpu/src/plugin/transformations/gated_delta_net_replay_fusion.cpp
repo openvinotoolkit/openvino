@@ -259,6 +259,7 @@ GatedDeltaNetReplayFusion::GatedDeltaNetReplayFusion() {
         }
         fused->set_friendly_name(live->get_friendly_name());
         copy_runtime_info(matched_nodes, fused);
+        // Preserve FP32 recurrent state between inferences, including under an FP16 inference hint.
         ov::disable_conversion(fused, element::f16);
         live->output(0).replace(fused->output(0));
         root->output(0).replace(fused->output(1));
