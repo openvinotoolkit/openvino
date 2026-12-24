@@ -137,6 +137,7 @@ public:
 
     RuntimeCompareSetupResult prepareRuntimeCompareContext(const std::shared_ptr<ov::Model>& model);
     void runDynamicShapeTransition(bool startLarge);
+    void checkRankZeroScale(bool scalarFirst);
     void checkZeroIO(const std::shared_ptr<ov::Model>& model,
                      ov::InferRequest& request,
                      ov::InferRequest& reference,
@@ -1424,7 +1425,8 @@ std::array<ShapeDims, 3> makeQkvDims(const AttentionDims& dims) {
 // returnDoubledScale the model also returns the scale times two as a second output.
 std::shared_ptr<ov::Model> makeUnboundedAttentionModel(const AttentionDims& dims,
                                                        const ov::Shape& scaleShape,
-                                                       bool returnDoubledScale) {
+                                                       bool returnDoubledScale,
+                                                       bool scalarFirst = false) {
     ov::ParameterVector params;
     for (const auto& shapeDims : makeQkvDims(dims)) {
         ov::PartialShape shape;
@@ -1448,6 +1450,9 @@ std::shared_ptr<ov::Model> makeUnboundedAttentionModel(const AttentionDims& dims
     if (returnDoubledScale) {
         const auto two = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {2.0f});
         outputs.push_back(std::make_shared<ov::op::v1::Multiply>(params[3], two));
+        if (scalarFirst) {
+            std::swap(outputs.front(), outputs.back());
+        }
     }
     return std::make_shared<ov::Model>(outputs, params, "UnboundedAttention");
 }
@@ -1548,11 +1553,21 @@ TEST_P(InferWithHostCompileUnboundedTests, ImportAndInferWithUnboundedDimensions
 // unbounded SDPA output makes the plugin predict the shapes of all outputs, so the rank-0 output also goes through
 // output shape prediction. Infer at two sizes of the unbounded dims and compare every output with the reference.
 TEST_P(InferWithHostCompileUnboundedTests, CompileAndInferWithRankZeroScaleInputAndOutput) {
-    // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    for (bool scalarFirst : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "scalarFirst=" << scalarFirst);
+        ASSERT_NO_FATAL_FAILURE(checkRankZeroScale(scalarFirst));
+        if (IsSkipped()) {
+            return;
+        }
+    }
+}
 
+void InferWithHostCompileTests::checkRankZeroScale(bool scalarFirst) {
     const auto& dims = getAttentionDims(selectedModelName);
-    const auto model = makeUnboundedAttentionModel(dims, ov::Shape{}, true);
+    const auto model = makeUnboundedAttentionModel(dims, ov::Shape{}, true, scalarFirst);
+    const size_t scalarIndex = scalarFirst ? 0 : 1;
+    ASSERT_EQ(model->output(scalarIndex).get_partial_shape(), ov::PartialShape(ov::Shape{}));
 
     // The decomposed MatMul-Softmax-MatMul chain does not support unbounded dims, only the fused attention kernel.
     configuration[ov::intel_npu::compilation_mode_params.name()] = "decompose-attention=false";
@@ -1577,7 +1592,7 @@ TEST_P(InferWithHostCompileUnboundedTests, CompileAndInferWithRankZeroScaleInput
         OV_ASSERT_NO_THROW(testContext.reqDynamic.infer());
         OV_ASSERT_NO_THROW(testContext.reqReference.infer());
 
-        const auto doubledScaleOutput = testContext.reqDynamic.get_output_tensor(1);
+        const auto doubledScaleOutput = testContext.reqDynamic.get_output_tensor(scalarIndex);
         ASSERT_EQ(doubledScaleOutput.get_shape(), ov::Shape{}) << "run " << run;
         EXPECT_EQ(static_cast<float>(doubledScaleOutput.data<ov::float16>()[0]), 2.0f * scaleValues[run])
             << "run " << run;
