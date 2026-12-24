@@ -226,7 +226,15 @@ void ov::npuw::failsafe::InferRequest::infer() {
                     m_request->set_tensor(inner_port_locked(binding.first), binding.second);
                 }
             }
-            m_request->infer();
+            // Run the device request with start_async() + wait(), not with infer().
+            // Some device requests refuse infer(): an NPU model compiled with NPU_RUN_INFERENCES_SEQUENTIALLY (NPUW
+            // turns it on for NPUW_UNFOLD_IREQS) runs only through start_async(). Since every NPUW submodel is wrapped
+            // here, a single NPU device included, infer() failed with "Only start async is supported when
+            // RUN_INFERENCES_SEQUENTIALLY is enabled!", and with a second device it silently fell back to it.
+            // start_async() + wait() works for every request, and wait() still throws the device error, so the
+            // fallback below keeps working.
+            m_request->start_async();
+            m_request->wait();
             need_rebind = false;
             return;
         } catch (...) {
