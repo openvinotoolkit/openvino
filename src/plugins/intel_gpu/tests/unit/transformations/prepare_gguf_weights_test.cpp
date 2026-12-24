@@ -1224,7 +1224,7 @@ TEST(PrepareGGUFWeights, NativeQ80DynamicPrefillSwitchesShuffledStages) {
     }
 }
 
-TEST(PrepareGGUFWeights, GpuCompileDynamicFlattenedProjectionUsesShuffledWeights) {
+void check_flattened_projection_uses_shuffled_weights(bool dynamic) {
     auto& engine = ::tests::get_test_engine();
     const auto& device = engine.get_device_info();
     constexpr size_t width = 512;
@@ -1235,7 +1235,8 @@ TEST(PrepareGGUFWeights, GpuCompileDynamicFlattenedProjectionUsesShuffledWeights
     }
 
     const auto weights = make_k_quant_weights(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, {channels, width});
-    auto input = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{-1, 1, 1, width});
+    const auto input_shape = dynamic ? PartialShape{-1, 1, 1, width} : PartialShape{2, 1, 33, width};
+    auto input = std::make_shared<ov::op::v0::Parameter>(element::f32, input_shape);
     auto projection = std::make_shared<ov::op::v0::MatMul>(input, weights.packed, false, true);
     auto model = std::make_shared<Model>(OutputVector{projection}, ParameterVector{input});
     model->set_rt_info(Types{gguf::GGUF_TYPE_Q4_K}, "quantized_types");
@@ -1243,9 +1244,12 @@ TEST(PrepareGGUFWeights, GpuCompileDynamicFlattenedProjectionUsesShuffledWeights
     auto request = core.compile_model(model, "GPU", enable_profiling(true), ov::hint::inference_precision(element::f16))
                        .create_infer_request();
     size_t input_seed = 0;
-    for (const size_t rows : {1, 65, 1}) {
-        SCOPED_TRACE(rows);
-        Tensor activation(element::f32, {rows, 1, 1, width});
+    const auto shapes = dynamic ? std::vector<Shape>{{1, 1, 1, width}, {65, 1, 1, width}, {1, 1, 1, width}}
+                                : std::vector<Shape>{input_shape.to_shape()};
+    for (const auto& shape : shapes) {
+        SCOPED_TRACE(shape);
+        const auto rows = shape[0] * shape[2];
+        Tensor activation(element::f32, shape);
         auto* values = activation.data<float>();
         for (size_t index = 0; index < activation.get_size(); ++index) {
             values[index] = 0.25f * (static_cast<int>((index + input_seed) % 23) - 11);
@@ -1258,12 +1262,13 @@ TEST(PrepareGGUFWeights, GpuCompileDynamicFlattenedProjectionUsesShuffledWeights
         for (const auto& entry : profile) {
             implementations += entry.node_name + ": " + entry.exec_type + "\n";
         }
-        EXPECT_TRUE(std::any_of(profile.begin(), profile.end(), [](const auto& entry) {
-            return entry.status == ProfilingInfo::Status::EXECUTED && entry.exec_type.starts_with("fc_gguf_q4k_dynamic__");
+        const auto expected_impl = dynamic ? "fc_gguf_q4k_dynamic__" : "fc_gguf_gemm_q4k__";
+        EXPECT_TRUE(std::any_of(profile.begin(), profile.end(), [expected_impl](const auto& entry) {
+            return entry.status == ProfilingInfo::Status::EXECUTED && entry.exec_type.starts_with(expected_impl);
         })) << implementations;
         const auto output = request.get_output_tensor();
         ASSERT_EQ(output.get_element_type(), element::f32);
-        ASSERT_EQ(output.get_shape(), (Shape{rows, 1, 1, channels}));
+        ASSERT_EQ(output.get_shape(), (Shape{shape[0], 1, shape[2], channels}));
         for (size_t row = 0; row < rows; ++row) {
             for (size_t channel = 0; channel < channels; ++channel) {
                 float dot = 0.f;
@@ -1275,6 +1280,14 @@ TEST(PrepareGGUFWeights, GpuCompileDynamicFlattenedProjectionUsesShuffledWeights
             }
         }
     }
+}
+
+TEST(PrepareGGUFWeights, GpuCompileDynamicFlattenedProjectionUsesShuffledWeights) {
+    check_flattened_projection_uses_shuffled_weights(true);
+}
+
+TEST(PrepareGGUFWeights, GpuCompileStaticFlattenedProjectionUsesShuffledWeights) {
+    check_flattened_projection_uses_shuffled_weights(false);
 }
 
 void check_native_q4k_shuffled_graph(bool with_gemm) {
