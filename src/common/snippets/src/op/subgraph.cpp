@@ -470,6 +470,9 @@ void Subgraph::data_flow_transformations(
     }
 
     ov::snippets::pass::Manager manager(pass_config, "SnippetsDataFlowManager");
+    // EliminateConvert doesn't remove Convert between Parameter and Result. Snippets rely on this to create Loop there.
+    // It must be run before Canonicalization, which may insert RankNormalization between Parameter and Convert.
+    manager.register_pass<ov::pass::EliminateConvert>();
     manager.register_pass<snippets::pass::Canonicalization>(blocked_input_shapes);
     manager.register_pass<snippets::pass::AlignElementTypes>(input_precisions, output_precisions);
 
@@ -488,7 +491,6 @@ void Subgraph::data_flow_transformations(
     manager.register_pass<snippets::pass::PropagatePrecision>(m_generator->get_target_machine());
     manager.register_pass<ov::pass::ConstantFolding>();
     manager.register_pass<snippets::pass::ConvertConstantsToScalars>();
-    manager.register_pass<ov::pass::EliminateConvert>();
 
     manager.register_positioned_passes(backend_passes);
     manager.run_passes(body_ptr());
