@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include "common_test_utils/ov_test_utils.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/ceiling.hpp"
@@ -15,6 +16,7 @@
 #include "openvino/op/floor.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/gather_elements.hpp"
+#include "openvino/op/logical_and.hpp"
 #include "openvino/op/max_pool.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/pad.hpp"
@@ -26,6 +28,7 @@
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/tile.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/runtime/tensor.hpp"
 #include "ov_ops/type_relaxed.hpp"
 
 using namespace ov;
@@ -803,4 +806,68 @@ TEST_F(SharedTransformationTestsF, TopologicalOrder) {
         auto output = std::make_shared<v0::Concat>(OutputVector{concat, concat_0}, 0);
         model_ref = std::make_shared<ov::Model>(OutputVector{output}, ParameterVector{data});
     }
+}
+
+TEST_F(SharedTransformationTestsF, DeduplicateAliasedBooleanConstants_SharedStorage) {
+    const std::vector<char> values{0, 1, 1, 0};
+    {
+        ov::Tensor tensor(element::boolean, Shape{2, 2});
+        std::copy(values.begin(), values.end(), tensor.data<char>());
+        auto const_0 = std::make_shared<v0::Constant>(tensor);
+        auto const_1 = std::make_shared<v0::Constant>(tensor);
+        for (const auto& c : {const_0, const_1}) {
+            c->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+                ov::WeightlessCacheAttribute(4, 128, element::boolean);
+            c->get_rt_info()["topological_sort_op_depends_on"] = false;
+        }
+        const_0->get_rt_info()["topological_sort_weight"] = int64_t{1};
+        const_1->get_rt_info()["topological_sort_weight"] = int64_t{2};
+
+        auto data = std::make_shared<v0::Parameter>(element::boolean, PartialShape{2, 2});
+        auto slice_0 = make_slice(const_0, 0, 1, 1, 0);
+        auto slice_1 = make_slice(const_1, 0, 1, 1, 0);
+        auto and_0 = std::make_shared<v1::LogicalAnd>(data, slice_0);
+        auto and_1 = std::make_shared<v1::LogicalAnd>(data, slice_1);
+        auto concat = std::make_shared<v0::Concat>(OutputVector{and_0, and_1}, 0);
+        model = std::make_shared<ov::Model>(OutputVector{concat}, ParameterVector{data});
+        manager.register_pass<ov::pass::DeduplicateAliasedBooleanConstants>();
+    }
+    {
+        auto constant = v0::Constant::create(element::boolean, Shape{2, 2}, values);
+        auto data = std::make_shared<v0::Parameter>(element::boolean, PartialShape{2, 2});
+        auto and_0 = std::make_shared<v1::LogicalAnd>(data, make_slice(constant, 0, 1, 1, 0));
+        auto and_1 = std::make_shared<v1::LogicalAnd>(data, make_slice(constant, 0, 1, 1, 0));
+        auto concat = std::make_shared<v0::Concat>(OutputVector{and_0, and_1}, 0);
+        model_ref = std::make_shared<ov::Model>(OutputVector{concat}, ParameterVector{data});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::CONSUMERS_COUNT);
+}
+
+TEST_F(SharedTransformationTestsF, DeduplicateAliasedBooleanConstants_DifferentLayoutOrMetadata) {
+    // same memory, but different rt_info, shape or strides: constants and their consumers stay separate
+    ov::Tensor tensor(element::boolean, Shape{4});
+    const std::vector<char> values{0, 1, 0, 1};
+    std::copy(values.begin(), values.end(), tensor.data<char>());
+    ov::Tensor reshaped_view(element::boolean, Shape{2, 2}, tensor.data());
+    ov::Tensor dense_view(element::boolean, Shape{2}, tensor.data());
+    ov::Tensor strided_view(element::boolean, Shape{2}, tensor.data(), Strides{2});
+    auto make_model = [&] {
+        auto const_0 = std::make_shared<v0::Constant>(tensor);
+        auto const_1 = std::make_shared<v0::Constant>(tensor);
+        auto const_2 = std::make_shared<v0::Constant>(reshaped_view);
+        auto const_3 = std::make_shared<v0::Constant>(dense_view);
+        auto const_4 = std::make_shared<v0::Constant>(strided_view);
+        auto const_5 = std::make_shared<v0::Constant>(tensor);
+        const_1->get_rt_info()["custom_marker"] = true;
+        const_5->output(0).get_rt_info()["custom_marker"] = true;
+        OutputVector outputs;
+        for (const auto& c : {const_0, const_1, const_2, const_3, const_4, const_5})
+            outputs.push_back(make_reshape(c, {-1}));
+        return std::make_shared<ov::Model>(std::make_shared<v0::Concat>(outputs, 0), ParameterVector{});
+    };
+    model = make_model();
+    manager.register_pass<ov::pass::DeduplicateAliasedBooleanConstants>();
+    model_ref = make_model();
+    comparator.enable(FunctionsComparator::CmpValues::CONSUMERS_COUNT);
 }

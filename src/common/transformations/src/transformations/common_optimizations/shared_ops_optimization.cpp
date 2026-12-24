@@ -4,12 +4,16 @@
 
 #include "transformations/common_optimizations/shared_ops_optimization.hpp"
 
+#include <typeinfo>
+
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/util/sub_graph_base.hpp"
+#include "transformations/rt_info/fused_names_attribute.hpp"
 #include "transformations/utils/utils.hpp"
 
 using namespace std;
@@ -135,6 +139,93 @@ bool shared_node_optimization(const shared_ptr<Model>& model) {
     return rewritten;
 }
 
+constexpr char topology_dependency_key[] = "topological_sort_op_depends_on";
+constexpr char topology_weight_key[] = "topological_sort_weight";
+
+bool can_merge_constant_rt_info(const ov::RTMap& lhs, const ov::RTMap& rhs) {
+    static const std::string fused_names_key = ov::FusedNames::get_type_info_static();
+    static const std::string weightless_key = ov::WeightlessCacheAttribute::get_type_info_static();
+    // Replacement merges FusedNames and invalidates the derived symbolic-sort
+    // metadata. Other unknown metadata may affect how a consumer uses the Constant.
+    const auto only_known_attributes = [&](const ov::RTMap& rt_info) {
+        return std::all_of(rt_info.begin(), rt_info.end(), [&](const ov::RTMap::value_type& item) {
+            return (item.first == fused_names_key && item.second.is<ov::FusedNames>()) ||
+                   (item.first == topology_dependency_key && item.second.is<bool>()) ||
+                   (item.first == topology_weight_key && item.second.is<int64_t>()) ||
+                   (item.first == weightless_key && item.second.is<ov::WeightlessCacheAttribute>());
+        });
+    };
+    if (!only_known_attributes(lhs) || !only_known_attributes(rhs))
+        return false;
+    const auto lhs_attr = lhs.find(weightless_key);
+    const auto rhs_attr = rhs.find(weightless_key);
+    if (lhs_attr == lhs.end() || rhs_attr == rhs.end())
+        return lhs_attr == lhs.end() && rhs_attr == rhs.end();
+    const auto& l = lhs_attr->second.as<ov::WeightlessCacheAttribute>();
+    const auto& r = rhs_attr->second.as<ov::WeightlessCacheAttribute>();
+    return l.original_size == r.original_size && l.bin_offset == r.bin_offset && l.original_dtype == r.original_dtype;
+}
+
+struct ConstantKey {
+    const void* data;
+    Shape shape;
+    Strides strides;
+
+    bool operator==(const ConstantKey& other) const {
+        return data == other.data && shape == other.shape && strides == other.strides;
+    }
+};
+
+struct ConstantKeyHash {
+    size_t operator()(const ConstantKey& key) const {
+        return std::hash<const void*>()(key.data);
+    }
+};
+
+// The data pointer, shape and byte strides identify boolean aliases without reading the weights.
+bool shared_boolean_constant_optimization(const shared_ptr<Model>& model) {
+    bool rewritten = false;
+    std::unordered_map<ConstantKey, std::vector<std::shared_ptr<v0::Constant>>, ConstantKeyHash> groups;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (auto multi_subgraph_op = ov::as_type_ptr<op_util::MultiSubGraphOp>(op)) {
+            for (const auto& sub_graph : multi_subgraph_op->get_functions()) {
+                if (sub_graph)
+                    rewritten = shared_boolean_constant_optimization(sub_graph) || rewritten;
+            }
+        } else if (auto constant = ov::as_type_ptr<v0::Constant>(op)) {
+            const auto output = constant->output(0);
+            if (output.get_element_type() != element::boolean || typeid(*constant) != typeid(v0::Constant) ||
+                constant->get_byte_size() == 0 || !constant->get_control_dependents().empty() ||
+                !constant->get_control_dependencies().empty() || !output.get_rt_info().empty() ||
+                !output.get_tensor().get_rt_info().empty())
+                continue;
+            ConstantKey key{constant->get_data_ptr(), output.get_shape(), constant->get_strides()};
+            if (key.data)
+                groups[std::move(key)].push_back(std::move(constant));
+        }
+    }
+    for (auto& group : groups) {
+        auto& constants = group.second;
+        std::vector<bool> merged(constants.size(), false);
+        for (size_t i = 0; i < constants.size(); ++i) {
+            if (merged[i])
+                continue;
+            const auto& root = constants[i];
+            for (size_t j = i + 1; j < constants.size(); ++j) {
+                if (merged[j] || !can_merge_constant_rt_info(root->get_rt_info(), constants[j]->get_rt_info()))
+                    continue;
+                if (replace_output_update_name(constants[j]->output(0), root->output(0))) {
+                    root->get_rt_info().erase(topology_dependency_key);
+                    root->get_rt_info().erase(topology_weight_key);
+                    merged[j] = true;
+                    rewritten = true;
+                }
+            }
+        }
+    }
+    return rewritten;
+}
+
 bool shape_of_upgrade(const shared_ptr<Model>& model) {
     bool rewritten = false;
     for (const auto& op : model->get_ordered_ops()) {
@@ -163,4 +254,9 @@ bool pass::SharedOpOptimization::run_on_model(const shared_ptr<Model>& model) {
     bool rewritten = shape_of_upgrade(model);
     rewritten = shared_node_optimization(model) || rewritten;
     return rewritten;
+}
+
+bool pass::DeduplicateAliasedBooleanConstants::run_on_model(const shared_ptr<Model>& model) {
+    RUN_ON_FUNCTION_SCOPE(DeduplicateAliasedBooleanConstants);
+    return shared_boolean_constant_optimization(model);
 }
