@@ -34,7 +34,7 @@ const ov::test::InputShape kDynBatchSeq{{-1, -1}, {{2, 3}, {4, 1}, {3, 7}, {2, 1
 
 // Decode-sized rows of the GEMV kernel: from 1 up to its largest size of 8, and one row past it (FullyConnected
 // executors).
-const ov::test::InputShape kDynDecodeRows{{-1}, {{3}, {8}, {5}, {1}, {9}, {2}}};
+const ov::test::InputShape kDynDecodeRows{{-1}, {{3}, {8}, {5}, {1}, {9}, {2}, {4}, {6}, {7}}};
 
 // Large-model shape (C=4, D=2560, L=320), rank-2 dynamic rows, kept short because the reference GEMMs are scalar. A
 // prefill-sized chunk first, then decode.

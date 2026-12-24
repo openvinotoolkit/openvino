@@ -25,7 +25,7 @@ struct jit_gemv_compile_params {
     size_t rows = 1;                                  // activation rows, 1..8
     size_t k = 0;                                     // elements per channel (and per activation row)
     size_t group_size = 0;                            // elements per scale; 0 for float weights (no scales)
-    ov::element::Type weights_prc = ov::element::u4;  // f32, f16, bf16, u8, i8, u4 or i4
+    ov::element::Type weights_prc = ov::element::u4;  // f32, bf16, u8, i8, u4 or i4
     ov::element::Type x_prc = ov::element::bf16;      // activations: bf16 or f32
     ov::element::Type scale_prc = ov::element::f16;   // f16, bf16 or f32; the default for float weights
     ov::element::Type dst_prc = ov::element::f32;     // f32 or bf16

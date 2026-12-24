@@ -19,6 +19,7 @@
 #include "emitters/plugin/x64/jit_load_store_emitters.hpp"
 #include "jit_kernel_base.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "utils/general_utils.h"
@@ -81,7 +82,7 @@ bool gemv_jit_kernel::supports(const jit_gemv_compile_params& jcp) {
     }
     const bool integer =
         jcp.weights_prc.is_integral_number() && ov::intel_cpu::any_of(jcp.weights_prc.bitwidth(), 4U, 8U);
-    const bool floating = ov::intel_cpu::any_of(jcp.weights_prc, ov::element::f32, ov::element::f16, ov::element::bf16);
+    const bool floating = ov::intel_cpu::any_of(jcp.weights_prc, ov::element::f32, ov::element::bf16);
     if ((!integer && !floating) || ov::intel_cpu::none_of(jcp.x_prc, ov::element::bf16, ov::element::f32) ||
         ov::intel_cpu::none_of(jcp.dst_prc, ov::element::bf16, ov::element::f32) || jcp.rows < 1 ||
         jcp.rows > max_rows || jcp.k == 0 || jcp.k % step_elems_bf16 != 0) {
@@ -114,7 +115,7 @@ void gemv_jit_kernel::generate() {
     const size_t x_bytes = jcp.x_prc.size();
     const size_t scale_bytes = jcp.scale_prc.size();
     const auto weight_bytes = [&](size_t elems) {
-        return elems * jcp.weights_prc.bitwidth() / 8;
+        return ov::util::get_memory_size(jcp.weights_prc, elems);
     };
 
     // Loops: groups, chunks of a group, unrolled steps of a chunk.

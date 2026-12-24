@@ -40,6 +40,7 @@
 #    include "nodes/kernels/x64/rms_kernel.hpp"
 #    include "onednn/iml_type_mapper.h"
 #    include "openvino/core/except.hpp"
+#    include "openvino/core/memory_util.hpp"
 #    include "openvino/core/shape.hpp"
 #    include "openvino/core/type/element_type.hpp"
 #    include "openvino/op/gated_residual.hpp"
@@ -398,7 +399,7 @@ void GatedResidualDnnlExecutor::executeGemv(std::initializer_list<Projection*> s
         job.scales = static_cast<const uint8_t*>(find_data(ARG_WEI | ARG_ATTR_SCALES));
         job.zero_points = static_cast<const uint8_t*>(find_data(ARG_WEI | ARG_ATTR_ZERO_POINTS));
         const size_t groups = jcp.group_size == 0 ? 0 : jcp.k / jcp.group_size;
-        job.weight_stride_bytes = jcp.k * jcp.weights_prc.bitwidth() / 8;
+        job.weight_stride_bytes = ov::util::get_memory_size(jcp.weights_prc, jcp.k);
         job.scale_stride_bytes = jcp.scales_per_tensor ? 0 : groups * jcp.scale_prc.size();
         job.zero_point_groups = jcp.zero_points_per_tensor ? 0 : groups;
         job.dst = static_cast<uint8_t*>(p->args.at(ARG_DST)->getData());
