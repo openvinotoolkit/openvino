@@ -620,20 +620,35 @@ TEST_F(VirtualMachineInstructionTest, BufferCopyIntoMemRefParameterMatchesByteco
     EXPECT_EQ(output.at(0), kStoredValue);
 }
 
-// The compiler imports a rank-0 network IO as a [1] buffer, while the plugin describes the user tensor with rank 0.
-// extractMemRef binds that memref to the [1] parameter and reads it as one element.
-TEST_F(VirtualMachineInstructionTest, RankZeroMemRefBindsToOneElementBufferParameter) {
-    constexpr int64_t kStoredValue = 0x123456789ABCDEF;
+struct RankZeroBinding {
+    const char* name;
+    int64_t elements;
+    npu_vm_result expected;
+};
 
+class RankZeroBindingTest : public VirtualMachineInstructionTest, public testing::WithParamInterface<RankZeroBinding> {};
+
+TEST_P(RankZeroBindingTest, OutputBinding) {
+    const auto& param = GetParam();
+    constexpr int64_t kStoredValue = 0x123456789ABCDEF;
     const auto bytecode = makeCopyIntoMemRefParameterBytecode(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
-                                                              /*numElements=*/1,
+                                                              param.elements,
                                                               kStoredValue);
     ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
 
     int64_t output = 0;
-    EXPECT_EQ(inferWithRankZeroOutput(engine, output), NPU_VM_SUCCESS);
-    EXPECT_EQ(output, kStoredValue);
+    EXPECT_EQ(inferWithRankZeroOutput(engine, output), param.expected);
+    EXPECT_EQ(output, param.expected == NPU_VM_SUCCESS ? kStoredValue : 0);
 }
+
+constexpr RankZeroBinding rankZeroBindings[] = {
+    {"OneElement", 1, NPU_VM_SUCCESS},
+};
+
+INSTANTIATE_TEST_SUITE_P(VirtualMachine,
+                         RankZeroBindingTest,
+                         testing::ValuesIn(rankZeroBindings),
+                         [](const testing::TestParamInfo<RankZeroBinding>& info) { return info.param.name; });
 
 // A rank-0 memref holds one element, so it does not bind to a parameter with more elements.
 TEST_F(VirtualMachineInstructionTest, RankZeroMemRefDoesNotBindToMultiElementBufferParameter) {
