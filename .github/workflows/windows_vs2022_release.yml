@@ -73,6 +73,7 @@ jobs:
     with:
       runner: 'aks-win-16-cores-32gb-build'
       cmake-build-parallel-level: '15'
+      timeout-minutes: 210
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       build-type: 'Release'
       target-branch: ${{ needs.smart_ci.outputs.target_branch }}
@@ -688,7 +689,7 @@ jobs:
           if-no-files-found: 'error'
 
   GPU_Unit_Tests:
-    name: GPU unit tests
+    name: GPU unit tests PTL
     needs: [ Build, Smart_CI ]
     if: ${{ github.event_name != 'merge_group' && fromJSON(needs.smart_ci.outputs.affected_components).GPU }}
     # CM tests (*cm_*) run only in the scheduled job and are excluded everywhere else.

@@ -107,6 +107,9 @@
 # OpenVINO Hetero plugin:
 /src/plugins/hetero/ @openvinotoolkit/openvino-hetero-maintainers
 
+# OpenVINO MP (Model Parallel) plugin:
+/src/plugins/mp/ @openvinotoolkit/openvino-mp-maintainers
+
 # OpenVINO Template plugin:
 /src/plugins/template/ @openvinotoolkit/openvino-ie-template-maintainers
 
@@ -147,6 +150,7 @@
 /docs/CMakeLists.txt @openvinotoolkit/openvino-ie-maintainers
 /**/*.rst  @openvinotoolkit/openvino-docs-maintainers
 /**/*.md  @openvinotoolkit/openvino-docs-maintainers
+/src/plugins/intel_cpu/**/*.md @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-cpu-maintainers
 /**/*.svg  @openvinotoolkit/openvino-docs-maintainers
 /docs/openvino-workflow/model-preparation/ @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ovc-maintainers
 /docs/openvino-workflow/running-inference/ @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-maintainers
@@ -176,6 +180,7 @@
 /.claude/skills/ov-public-api-review/ @openvinotoolkit/openvino-ngraph-maintainers @openvinotoolkit/openvino-ie-maintainers
 /.claude/skills/code-review/references/transformations.md @openvinotoolkit/openvino-ie-transformations-maintainers
 /.claude/skills/code-review/references/plugins.md @openvinotoolkit/openvino-ie-maintainers
+/.claude/skills/code-review/references/cpu.md @openvinotoolkit/openvino-ie-cpu-maintainers
 /.claude/skills/code-review/references/bindings.md @openvinotoolkit/openvino-ie-python-api-maintainers @openvinotoolkit/openvino-c-api-maintainers @openvinotoolkit/openvino-js-api-maintainers
 /.claude/skills/code-review/references/ci.md @openvinotoolkit/openvino-ci-maintainers
 /.claude/skills/ov-gpu-kernel-design/ @openvinotoolkit/openvino-ie-gpu-maintainers
