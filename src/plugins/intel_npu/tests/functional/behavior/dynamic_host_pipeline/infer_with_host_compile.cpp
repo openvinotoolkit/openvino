@@ -268,6 +268,28 @@ TEST_P(InferWithHostCompileTests, CompileAndImportAndInfer) {
     OV_ASSERT_NO_THROW(reqDynamic.infer());
 }
 
+// Import from an ov::Tensor instead of a stream. The plugin then wraps the dynamic schedule into a read-only view
+// tensor over the given blob, which must be accessed only through const accessors by the DynamicGraph.
+TEST_P(InferWithHostCompileTests, CompileAndImportFromTensorAndInfer) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    auto model = createModelByName(selectedModelName);
+
+    ov::CompiledModel compiledModel;
+    OV_ASSERT_NO_THROW(compiledModel = core.compile_model(model, target_device, configuration));
+
+    std::stringstream modelStream;
+    OV_ASSERT_NO_THROW(compiledModel.export_model(modelStream));
+    // Must outlive the imported model, the schedule is not copied
+    const std::string blobStr = modelStream.str();
+    const ov::Tensor blobTensor(ov::element::u8, ov::Shape{blobStr.size()}, blobStr.data());
+
+    ov::InferRequest reqDynamic;
+    ov::CompiledModel importedModel;
+    OV_ASSERT_NO_THROW(importedModel = core.import_model(blobTensor, target_device));
+    OV_ASSERT_NO_THROW(reqDynamic = importedModel.create_infer_request());
+    OV_ASSERT_NO_THROW(reqDynamic.infer());
+}
+
 // Compile, infer with a large shape, then shrink the input shape and verify the dynamic v2 execution path still
 // produces the expected outputs and runtime state transitions.
 TEST_P(InferWithHostCompileTests, CompileAndInferWithDecreasedSize) {
@@ -1394,17 +1416,31 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_OutputPtrChange) {
 
 using InferWithDefaultHostCompileTests = InferWithHostCompileTests;
 
-inline bool isByteCodeBlob(const std::string& blob) {
-    const size_t headerSize = std::min(blob.size(), size_t{20});
-    const std::string_view header(blob.data(), headerSize);
+namespace {
+
+bool hasByteCodeBlob(std::istream& hsmContainer) {
+    const std::optional<ov::Tensor> schedule = ov::test::utils::extractDynamicSchedule(hsmContainer);
+    if (!schedule.has_value()) {
+        return false;
+    }
+
+    const size_t headerSize = std::min(schedule->get_byte_size(), size_t{20});
+    const std::string_view header(schedule->data<const char>(), headerSize);
     return header.find("NPUByte\x00") != std::string_view::npos;
 };
 
-inline bool isElfBlob(const std::string& blob) {
-    const size_t headerSize = std::min(blob.size(), size_t{20});
-    const std::string_view header(blob.data(), headerSize);
+bool hasElfBlob(std::istream& hsmContainer) {
+    const std::optional<ov::Tensor> schedule = ov::test::utils::extractELFMainSchedule(hsmContainer);
+    if (!schedule.has_value()) {
+        return false;
+    }
+
+    const size_t headerSize = std::min(schedule->get_byte_size(), size_t{20});
+    const std::string_view header(schedule->data<const char>(), headerSize);
     return header.find("ELF\x00") != std::string_view::npos;
 };
+
+}  // namespace
 
 TEST_P(InferWithDefaultHostCompileTests, CompileDynamicModelWithNoHostCompileMode) {
     // Skip test according to plugin specific disabledTestPatterns() (if any)
@@ -1424,9 +1460,9 @@ TEST_P(InferWithDefaultHostCompileTests, CompileDynamicModelWithNoHostCompileMod
     }
 
     if (hasOnlyDynamicBatch(selectedModelName)) {
-        ASSERT_TRUE(isElfBlob(modelStream.str())) << "Expected exported model to be an ELF blob";
+        ASSERT_TRUE(hasElfBlob(modelStream)) << "Expected exported model to be an ELF blob";
     } else {
-        ASSERT_TRUE(isByteCodeBlob(modelStream.str())) << "Expected exported model to be a bytecode";
+        ASSERT_TRUE(hasByteCodeBlob(modelStream)) << "Expected exported model to be a bytecode";
     }
 
     ov::InferRequest reqDynamic;
@@ -1479,8 +1515,7 @@ const std::vector<ov::AnyMap> defaultHostCompileconfigs = {
     },
 };
 
-const std::vector<std::string> defaultHCModelNames = {"ESPCN_x2_DynN_H504xW672_NCHW",
-                                                      "ESPCN_x2_DynNHW_H504xW672_NCHW"};
+const std::vector<std::string> defaultHCModelNames = {"ESPCN_x2_DynN_H504xW672_NCHW", "ESPCN_x2_DynNHW_H504xW672_NCHW"};
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferWithDefaultHostCompileTests,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),

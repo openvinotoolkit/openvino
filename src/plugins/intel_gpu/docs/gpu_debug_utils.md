@@ -183,6 +183,14 @@ Tag naming convention: a short string literal of lowercase letters and digits on
 |---|---|---|
 | `dynquan` | Dynamic quantization of fully connected activations | `3` |
 
+## Verbose logs of concurrent threads
+
+The lines of `GPU_DEBUG_<level>` statements from threads that log at the same time can be mixed. Code that logs from several threads at once, such as the ranks of a model-parallel model, uses `GPU_DEBUG_THREAD_SAFE_<level>` with the same levels instead: a line is written whole once it ends, also when several statements of one thread build it.
+
+```cpp
+GPU_DEBUG_THREAD_SAFE_INFO << "[GPU][MP] group ready: " << world_size << " ranks" << std::endl;
+```
+
 ## Why was dynamic quantization (not) applied?
 
 Dynamic quantization quantizes the activation of a fully connected (FC) layer with compressed (4/8-bit) weights to int8 at runtime, so that the matmul runs in int8. It is enabled by default, but the plugin decides per -FC and per-inference whether to use it. Every decision is logged with the `dynquan` tag:

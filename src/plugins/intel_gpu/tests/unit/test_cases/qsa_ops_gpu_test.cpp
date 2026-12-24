@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <intel_gpu/primitives/crop.hpp>
@@ -2124,7 +2125,44 @@ struct dynamic_step {
     route r;
 };
 
-void run_dynamic_pair_test(bool paged, const split_dims& d, const std::vector<dynamic_step>& steps, float rtol, float atol = 2e-3f, bool caching = false) {
+std::map<std::string, memory::ptr> input_buffers(network& net) {
+    std::map<std::string, memory::ptr> buffers;
+    for (const auto& id : net.get_input_ids()) {
+        buffers[id] = net.get_primitive(id)->output_memory_ptr();
+    }
+    return buffers;
+}
+
+/// Copies the inputs just set on `net` into the buffers of `prev` where the layout is unchanged and binds those buffers
+/// again, as the plugin binds the same buffers on every inference. It binds a new view of each, as
+/// RemoteTensorImpl::get_memory() does.
+size_t rebind_previous_buffers(network& net, const std::map<std::string, memory::ptr>& prev) {
+    size_t rebound = 0;
+    for (const auto& [id, old_mem] : prev) {
+        auto new_mem = net.get_primitive(id)->output_memory_ptr();
+        if (!old_mem || !new_mem || old_mem == new_mem || old_mem->get_layout() != new_mem->get_layout()) {
+            continue;
+        }
+        old_mem->copy_from(net.get_stream(), *new_mem, true);
+        net.set_input_data(id, net.get_engine().reinterpret_buffer(*old_mem, old_mem->get_layout()));
+        rebound++;
+    }
+    return rebound;
+}
+
+enum class InputBuffers {
+    Fresh,      ///< new buffers on every call
+    Reuse,      ///< the buffers of the previous call wherever the layout is unchanged
+    Alternate,  ///< the buffers of the call before the previous one: two live buffer sets of one layout take turns
+};
+
+void run_dynamic_pair_test(bool paged,
+                           const split_dims& d,
+                           const std::vector<dynamic_step>& steps,
+                           float rtol,
+                           float atol = 2e-3f,
+                           bool caching = false,
+                           InputBuffers buffers = InputBuffers::Fresh) {
     if (!qsa_ops_available()) {
         GTEST_SKIP() << "Intel subgroup extensions are not supported on this device";
     }
@@ -2133,6 +2171,9 @@ void run_dynamic_pair_test(bool paged, const split_dims& d, const std::vector<dy
     std::unique_ptr<network> net;
     const primitive_impl* indexer_impl = nullptr;
     const primitive_impl* attn_impl = nullptr;
+    // The buffers of the last two calls, oldest first: holding them keeps both sets alive
+    std::deque<std::map<std::string, memory::ptr>> bound_history;
+    size_t rebound_total = 0;
     for (const auto& step : steps) {
         SCOPED_TRACE("past_len=" + std::to_string(step.past_len) + " q_len=" + std::to_string(step.q_len));
         const auto ref = make_split_reference(rg, d, step.past_len, step.q_len, Positions::Sequential);
@@ -2140,9 +2181,22 @@ void run_dynamic_pair_test(bool paged, const split_dims& d, const std::vector<dy
         if (paged) {
             const auto in = paged_inputs_from_reference(ref);
             if (net) {
+                std::map<std::string, memory::ptr> prev;
+                if (buffers == InputBuffers::Reuse) {
+                    prev = input_buffers(*net);
+                } else if (buffers == InputBuffers::Alternate && bound_history.size() == 2) {
+                    prev = bound_history.front();
+                }
                 set_paged_inputs(engine, *net, in, Stage::Pair, true);
+                rebound_total += rebind_previous_buffers(*net, prev);
             } else {
                 net = build_paged_network(engine, in, Stage::Pair, true, caching);
+            }
+            if (buffers == InputBuffers::Alternate) {
+                bound_history.push_back(input_buffers(*net));
+                if (bound_history.size() > 2) {
+                    bound_history.pop_front();
+                }
             }
         } else {
             dense_in = dense_inputs_from_reference(ref);
@@ -2176,6 +2230,11 @@ void run_dynamic_pair_test(bool paged, const split_dims& d, const std::vector<dy
         expect_route(paged, gpu, step.r);
         validate_pair(ref, gpu, atol, rtol);
     }
+    if (buffers == InputBuffers::Reuse) {
+        EXPECT_GT(rebound_total, 0U) << "no call bound the input buffers of the previous call again";
+    } else if (buffers == InputBuffers::Alternate) {
+        EXPECT_GT(rebound_total, 0U) << "no call bound the input buffers of the call before the previous one";
+    }
 }
 
 // Paged past_lens live in GPU memory, so its non-GQA decode always takes split + reduce;
@@ -2200,6 +2259,51 @@ TEST(qsa_ops_gpu_test, gqa_paged_pair_dynamic_shapes_reuse_one_network) {
 
 TEST(qsa_ops_gpu_test, gqa_dense_pair_dynamic_shapes_reuse_one_network) {
     run_dynamic_pair_test(false, gqa_dims(), gqa_dynamic_steps, 3e-3f);
+}
+
+// The plugin binds the same input buffers on every inference. Decode steps with the shapes of the previous step keep the
+// dispatch data of the QSA stages; they must still read the new values (past_lens, caches) from them.
+TEST(qsa_ops_gpu_test, paged_pair_decode_steps_reuse_input_buffers) {
+    run_dynamic_pair_test(true,
+                          split_dims{},
+                          {{0, 37, fused_scalar}, {37, 1, decode_split}, {38, 1, decode_split}, {39, 1, decode_split}},
+                          2e-3F,
+                          2e-3F,
+                          false,
+                          InputBuffers::Reuse);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_pair_decode_steps_reuse_input_buffers) {
+    run_dynamic_pair_test(true,
+                          gqa_dims(),
+                          {{2051, 17, dpas_gqa}, {2068, 1, decode_gqa}, {2069, 1, decode_gqa}, {2070, 1, decode_gqa}},
+                          3e-3F,
+                          2e-3F,
+                          false,
+                          InputBuffers::Reuse);
+}
+
+// Decode steps with the same shapes which bind another live buffer of the same layout, then the first one again: the stages
+// must read the buffers bound for each step.
+TEST(qsa_ops_gpu_test, paged_pair_decode_steps_alternate_input_buffers) {
+    run_dynamic_pair_test(
+        true,
+        split_dims{},
+        {{0, 37, fused_scalar}, {37, 1, decode_split}, {38, 1, decode_split}, {39, 1, decode_split}, {40, 1, decode_split}, {41, 1, decode_split}},
+        2e-3F,
+        2e-3F,
+        false,
+        InputBuffers::Alternate);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_pair_decode_steps_alternate_input_buffers) {
+    run_dynamic_pair_test(true,
+                          gqa_dims(),
+                          {{2051, 17, dpas_gqa}, {2068, 1, decode_gqa}, {2069, 1, decode_gqa}, {2070, 1, decode_gqa}, {2071, 1, decode_gqa}},
+                          3e-3F,
+                          2e-3F,
+                          false,
+                          InputBuffers::Alternate);
 }
 
 // ---------------------------------------------------------------------------

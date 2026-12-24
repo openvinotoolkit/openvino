@@ -31,6 +31,8 @@ target_sources(${TARGET_NAME}
     ${SHAPE_INFER_INCLUDE_DIR}/broadcast_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/bucketize_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/col2im_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/collective_all_reduce_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/collective_gather_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/compare.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/concat_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/convolution_backprop_shape_inference.hpp
