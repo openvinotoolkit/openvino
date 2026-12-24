@@ -9503,6 +9503,64 @@ TEST_F(fully_connected_gpu_tests, dynamic_multi_inference_multiple_shapes_cached
     this->test_dynamic_multi_inference_multiple_shapes(true);
 }
 
+TEST(fully_connected_gpu, slm_dynamic_quantize_u4_fractional_zero_point) {
+    auto& engine = get_test_engine();
+    const auto& device = engine.get_device_info();
+    if (device.dev_type != device_type::integrated_gpu || !device.supports_fp16) {
+        GTEST_SKIP() << "SLM dynamic quantization requires an integrated GPU with FP16 support";
+    }
+
+    constexpr int batch = 241;
+    constexpr int input_features = 256;
+    constexpr int output_features = 64;
+    constexpr int weight_groups = 2;
+    auto input = engine.allocate_memory({{batch, 1, input_features}, data_types::f16, format::bfyx});
+    auto weights = engine.allocate_memory({{output_features, input_features}, data_types::u4, format::bfyx});
+    auto scales = engine.allocate_memory({{output_features, weight_groups}, data_types::f16, format::bfyx});
+    auto zero_points = engine.allocate_memory({{output_features, weight_groups}, data_types::f16, format::bfyx});
+
+    std::vector<ov::float16> activations(batch * input_features);
+    for (int row = 0; row < batch; ++row) {
+        std::fill_n(activations.begin() + row * input_features, input_features, ov::float16(row % 2 == 0 ? 1.f : -1.f));
+    }
+    std::vector<ov::float16> scale_values(output_features * weight_groups);
+    std::vector<ov::float16> zp_values(output_features * weight_groups);
+    for (int feature = 0; feature < output_features; ++feature) {
+        scale_values[feature * weight_groups] = ov::float16(0.25f);
+        scale_values[feature * weight_groups + 1] = ov::float16(0.5f);
+        zp_values[feature * weight_groups] = ov::float16(6.5f);
+        zp_values[feature * weight_groups + 1] = ov::float16(7.25f);
+    }
+    set_values(input, activations);
+    set_values(weights, std::vector<uint8_t>(output_features * input_features / 2, 0x88));
+    set_values(scales, scale_values);
+    set_values(zero_points, zp_values);
+
+    topology topology(input_layout("input", {ov::PartialShape{-1, 1, input_features}, data_types::f16, format::bfyx}),
+                      data("weights", weights),
+                      data("scales", scales),
+                      data("zero_points", zero_points),
+                      fully_connected("fc", input_info("input"), "weights", "", "scales", "zero_points", data_types::f16, 3, 2));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true), ov::intel_gpu::optimize_data(true));
+    config.set_user_property(ov::hint::dynamic_quantization_group_size(32), ov::intel_gpu::use_onednn(false));
+    config.set_property(
+        ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", {format::bfyx, "fully_connected_gpu_bf_tiled", impl_types::ocl}}}));
+
+    network net(engine, topology, config);
+    net.set_input_data("input", input);
+    auto outputs = net.execute();
+    ASSERT_EQ(outputs.size(), 1u);
+    ASSERT_GE(net.get_primitive("fc")->get_impl()->get_kernels().size(), 3u);
+
+    const cldnn::mem_lock<ov::float16, mem_lock_type::read> output(outputs.at("fc").get_memory(), get_test_stream());
+    ASSERT_EQ(output.size(), static_cast<size_t>(batch * output_features));
+    // The two K groups contribute 48 each. Rounding their zero points would give 128 in total.
+    for (size_t i = 0; i < output.size(); ++i) {
+        ASSERT_NEAR(static_cast<float>(output[i]), (i / output_features) % 2 == 0 ? 96.f : -96.f, 0.25f) << "Output index " << i;
+    }
+}
+
 TEST_F(fully_connected_gpu_tests, compressed_int8_dynamic_quantize_grouped_wzp_test) {
     this->test_comp_weight_scale_zp(false, 160, 1024, 1024, 32, 32, 32, WzpMode::AsymmetricNonScalar, WeightMode::Bit8, TargetDevice::SkipDgpu);
 }

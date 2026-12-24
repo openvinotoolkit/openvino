@@ -865,6 +865,16 @@ JitConstants FullyConnected_bf_tiled::GetJitConstants(const fully_connected_para
 
     // Validated perf gain, Dynamic quantize force enable SCALE_POST_OP for char type multiplication
     if (should_dynamic_quantize(params)) {
+        if (weights_dt == WeightsType::UINT4 && quantize_grp_size == min_quantize_grp_size &&
+            params.inputs[0].GetDType() == Datatype::F16 && params.has_decompression_zp &&
+            params.decompression_zero_point.GetDType() == Datatype::F16) {
+            const auto groups = params.decompression_zero_point.Feature().v;
+            const auto k = get_input_bf_size(params).second;
+            if (groups > 1 && k % groups == 0 && (k / groups) % quantize_grp_size == 0 &&
+                get_scale_group_size(params) % quantize_grp_size == 0) {
+                jit.AddConstant(MakeJitConstant("U4_ZP_POST_OP", 1));
+            }
+        }
         jit.AddConstant(MakeJitConstant("DYNAMIC_QUANTIZE", 1));
         jit.AddConstant(MakeJitConstant("DQ_DECOMPRESSION_SCALE_POST_OP", 1));
         jit.AddConstant(MakeJitConstant("QUANTIZE_GROUP_SIZE", quantize_grp_size));
