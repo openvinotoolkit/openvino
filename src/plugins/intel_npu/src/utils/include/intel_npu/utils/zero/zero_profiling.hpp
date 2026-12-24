@@ -6,74 +6,59 @@
 
 #include <level_zero/ze_api.h>
 #include <ze_graph_ext.h>
+#include <ze_graph_profiling_ext.h>
 
+#include <chrono>
 #include <climits>
-#include <exception>
-#include <map>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
 
-#include "intel_npu/common/igraph.hpp"
-#include "intel_npu/config/options.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
-#include "intel_npu/utils/zero/zero_init.hpp"
+#include "intel_npu/utils/zero/icontext.hpp"
+#include "intel_npu/utils/zero/idevice.hpp"
+#include "intel_npu/utils/zero/iext_tables.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"
 #include "openvino/runtime/profiling_info.hpp"
 
 namespace intel_npu {
 namespace zeroProfiling {
 
-using LayerStatistics = std::vector<ov::ProfilingInfo>;
-
-template <typename Query>
-LayerStatistics getModelLayerStatistics(const IGraph& graph, const Query& query) {
-    if (!graph.has_profiling_decoder()) {
-        return query.getLayerStatistics();
-    }
-
-    try {
-        // Level Zero provides raw profiling bytes; the graph's decoder converts them to layer statistics.
-        return graph.process_profiling_output(query.template getData<uint8_t>());
-    } catch (const std::exception& ex) {
-        Logger::global().warning(
-            "getModelLayerStatistics - graph profiling decoder failed, falling back to level-zero layer "
-            "statistics: %s",
-            ex.what());
-        return query.getLayerStatistics();
-    }
-}
-
 constexpr uint32_t POOL_SIZE = 1;
 
 struct ProfilingPool {
-    ProfilingPool(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
-                  const std::shared_ptr<IGraph>& graph,
-                  uint32_t profiling_count)
-        : _init_structs(init_structs),
-          _graph(graph),
-          _profiling_count(profiling_count) {}
+    // The pool is made on the graph with the given handle, it needs only the profiling table of the driver. The graph
+    // must outlive the pool.
+    ProfilingPool(const std::shared_ptr<IContext>& context,
+                  const std::shared_ptr<ze_graph_profiling_dditable_ext_curr_t>& profiling_ext,
+                  void* graph_handle,
+                  uint32_t profiling_count);
     ProfilingPool(const ProfilingPool&) = delete;
     ProfilingPool& operator=(const ProfilingPool&) = delete;
     bool create();
 
     ~ProfilingPool();
 
-    std::shared_ptr<ZeroInitStructsHolder> _init_structs;
-    std::shared_ptr<IGraph> _graph;
+    // The context is kept to outlive the pool created on it
+    std::shared_ptr<IContext> _context;
+    std::shared_ptr<ze_graph_profiling_dditable_ext_curr_t> _profiling_ext;
+    const ze_graph_handle_t _graph_handle;
     const uint32_t _profiling_count;
 
     ze_graph_profiling_pool_handle_t _handle = nullptr;
 };
 
 struct ProfilingQuery {
-    ProfilingQuery(const std::shared_ptr<ZeroInitStructsHolder>& init_structs, uint32_t index)
-        : _init_structs(init_structs),
-          _index(index) {}
+    ProfilingQuery(const std::shared_ptr<IContext>& context, const std::shared_ptr<IDevice>& device, uint32_t index);
     ProfilingQuery(const ProfilingQuery&) = delete;
     ProfilingQuery& operator=(const ProfilingQuery&) = delete;
     void create(const std::shared_ptr<ProfilingPool>& profiling_pool);
-    ze_graph_profiling_query_handle_t getHandle() const {
+    void* getHandle() const {
         return _handle;
     }
-    LayerStatistics getLayerStatistics() const;
+    // The layers of the profiling data, after the profiling version of the driver was checked
+    std::vector<ze_profiling_layer_info> getLayerInfo() const;
     template <class ProfilingData>
     std::vector<ProfilingData> getData() const;
     ~ProfilingQuery();
@@ -83,7 +68,10 @@ private:
     void getProfilingProperties(ze_device_profiling_data_properties_t* properties) const;
     void verifyProfilingProperties() const;
 
-    std::shared_ptr<ZeroInitStructsHolder> _init_structs;
+    // The context and the device are kept to outlive the query created on them
+    std::shared_ptr<IContext> _context;
+    std::shared_ptr<IDevice> _device;
+    std::shared_ptr<ze_graph_profiling_dditable_ext_curr_t> _profiling_ext;
     const uint32_t _index;
 
     std::shared_ptr<ProfilingPool> _profiling_pool = nullptr;
@@ -93,17 +81,17 @@ private:
 
 extern template std::vector<uint8_t> ProfilingQuery::getData<uint8_t>() const;
 
-using NpuInferStatistics = std::vector<ov::ProfilingInfo>;
-
 struct NpuInferProfiling final {
-    explicit NpuInferProfiling(const std::shared_ptr<ZeroInitStructsHolder>& init_structs, ov::log::Level loglevel);
+    NpuInferProfiling(const std::shared_ptr<IContext>& context,
+                      const std::shared_ptr<IDevice>& device,
+                      ov::log::Level loglevel);
     NpuInferProfiling(const NpuInferProfiling&) = delete;
     NpuInferProfiling& operator=(const NpuInferProfiling&) = delete;
     NpuInferProfiling(NpuInferProfiling&&) = delete;
     NpuInferProfiling& operator=(NpuInferProfiling&&) = delete;
 
     void sampleNpuTimestamps();
-    NpuInferStatistics getNpuInferStatistics() const;
+    std::vector<ov::ProfilingInfo> getNpuInferStatistics() const;
 
     ~NpuInferProfiling();
 
@@ -112,7 +100,8 @@ struct NpuInferProfiling final {
     void* npu_ts_infer_end = 0;
 
 private:
-    std::shared_ptr<ZeroInitStructsHolder> _init_structs;
+    // The context is kept to outlive the buffers allocated on it
+    std::shared_ptr<IContext> _context;
     ov::log::Level _loglevel;
     Logger _logger;
     ze_device_properties_t _dev_properties = {};

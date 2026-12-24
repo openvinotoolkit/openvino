@@ -155,6 +155,7 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/op/istft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/less.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/less_eq.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/log_softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/logical_and.cpp
