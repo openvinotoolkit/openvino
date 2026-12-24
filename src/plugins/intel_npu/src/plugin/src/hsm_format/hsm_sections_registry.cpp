@@ -4,6 +4,8 @@
 
 #include "hsm_format/hsm_sections_registry.hpp"
 
+#include <algorithm>
+
 #include "hsm_format/runtime_requirements.hpp"
 
 namespace {
@@ -50,6 +52,25 @@ SectionID HSMSectionsRegistry::register_section(const std::shared_ptr<ISection>&
     m_logger.debug("Registered section %s", section_type_and_id_to_string(section_type, section_id).data());
 
     return section_id;
+}
+
+void HSMSectionsRegistry::remove_section(const SectionID& id) {
+    const auto search_result = m_ids_to_sections.find(id);
+    OPENVINO_ASSERT(search_result != m_ids_to_sections.end(),
+                    "No section is registered under the section ID ",
+                    id.get_value());
+    const std::shared_ptr<ISection> section = search_result->second;
+
+    m_write_queue.erase(std::remove(m_write_queue.begin(), m_write_queue.end(), section), m_write_queue.end());
+    auto& sections_of_type = m_types_to_sections.at(section->get_type());
+    sections_of_type.erase(std::remove(sections_of_type.begin(), sections_of_type.end(), section),
+                           sections_of_type.end());
+    if (sections_of_type.empty()) {
+        m_types_to_sections.erase(section->get_type());
+    }
+    m_ids_to_sections.erase(search_result);
+
+    m_logger.debug("Removed section %s", section_type_and_id_to_string(section->get_type(), id).data());
 }
 
 std::shared_ptr<ISection> HSMSectionsRegistry::retrieve_section(const SectionID& id) const {

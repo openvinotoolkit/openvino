@@ -241,3 +241,34 @@ TEST_F(HSMSectionsRegistryTest, NormalRegistryRuntimeRequirements) {
     reference_cre.append_to_expression(mock_tokens);
     ASSERT_TRUE(result_cre == reference_cre);
 }
+
+TEST_F(HSMSectionsRegistryTest, RemoveSection) {
+    HSMSectionsRegistry registry;
+    const auto first_section = std::make_shared<BatchSizeSection>(0);
+    const auto second_section = std::make_shared<BatchSizeSection>(0);
+    const auto third_section = std::make_shared<CompilerVersionSection>(0);
+    const SectionID first_id = registry.register_section(first_section);
+    registry.register_section(second_section);
+    const SectionID third_id = registry.register_section(third_section);
+
+    OV_ASSERT_NO_THROW(registry.remove_section(first_id));
+    ASSERT_EQ(registry.retrieve_section(first_id), nullptr);
+    ASSERT_EQ(registry.retrieve_unique_section_of_type(SectionTypeCode::BATCH_SIZE), second_section);
+    ASSERT_EQ(registry.get_write_queue(), (std::vector<std::shared_ptr<ISection>>{second_section, third_section}));
+
+    OV_ASSERT_NO_THROW(registry.remove_section(third_id));
+    ASSERT_FALSE(registry.has_section_of_type(SectionTypeCode::COMPILER_VERSION));
+    ASSERT_FALSE(registry.get_content_summary().contains(SectionTypeCode::COMPILER_VERSION));
+
+    // The IDs of removed sections are not handed out again
+    ASSERT_NE(registry.register_section(std::make_shared<BatchSizeSection>(0)), third_id);
+}
+
+TEST_F(HSMSectionsRegistryTest, RemoveMissingSection) {
+    HSMSectionsRegistry registry;
+    OV_EXPECT_THROW(registry.remove_section(0), ov::Exception, _);
+
+    const SectionID id = registry.register_section(std::make_shared<BatchSizeSection>(0));
+    OV_ASSERT_NO_THROW(registry.remove_section(id));
+    OV_EXPECT_THROW(registry.remove_section(id), ov::Exception, _);
+}

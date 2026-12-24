@@ -27,11 +27,12 @@ CompilerAdapterFactory::CompilerAdapterFactory(const ov::SoPtr<IEngineBackend>& 
       _optionSupportCache(optionSupportCache) {}
 
 std::unique_ptr<ICompilerAdapter> CompilerAdapterFactory::getCompiler(ov::intel_npu::CompilerType& compilerType,
-                                                                      std::string_view platform) const {
+                                                                      std::string_view platform,
+                                                                      bool offlineCompilation) const {
     const auto device = _engineBackend ? _engineBackend->getDevice() : nullptr;
 
     if (compilerType == ov::intel_npu::CompilerType::PREFER_PLUGIN) {
-        compilerType = resolvePreferPluginCompiler(device, platform);
+        compilerType = resolvePreferPluginCompiler(device, platform, offlineCompilation);
     }
 
     if (compilerType == ov::intel_npu::CompilerType::PLUGIN) {
@@ -41,7 +42,8 @@ std::unique_ptr<ICompilerAdapter> CompilerAdapterFactory::getCompiler(ov::intel_
             OPENVINO_ASSERT(_vclFunctionsProvider != nullptr,
                             "CompilerAdapterFactory requires a way to obtain the VCL entry points");
             functions = _vclFunctionsProvider();
-            const bool onlineCompilation = device && (platform.empty() || device->getName() == platform);
+            const bool onlineCompilation =
+                !offlineCompilation && device && (platform.empty() || device->getName() == platform);
             compiler = std::make_shared<VCLCompilerImpl>(
                 functions,
                 onlineCompilation ? std::optional<IDevice::DeviceProperties>{device->getDeviceProperties()}
@@ -61,12 +63,20 @@ std::unique_ptr<ICompilerAdapter> CompilerAdapterFactory::getCompiler(ov::intel_
                                      ex.what());
         }
 
-        return std::make_unique<PluginCompilerAdapter>(_engineBackend ? _engineBackend->getInitStructs() : nullptr,
-                                                       compiler,
-                                                       profilingDecoder);
+        // No driver objects for a compilation target: its result must not depend on the device that happens to be
+        // attached, so no graph is loaded into the driver - the compiled model can only be exported, and the device
+        // picks the blob that fits it at import.
+        return std::make_unique<PluginCompilerAdapter>(
+            _engineBackend && !offlineCompilation ? _engineBackend->getInitStructs() : nullptr,
+            compiler,
+            profilingDecoder);
     }
 
     if (compilerType == ov::intel_npu::CompilerType::DRIVER) {
+        OPENVINO_ASSERT(!offlineCompilation,
+                        "ov::compilation_target requires the plugin compiler: the driver compiler cannot resolve "
+                        "compilation targets. Remove NPU_COMPILER_TYPE=DRIVER or use ov::intel_npu::platform instead.");
+
         if (device == nullptr) {
             OPENVINO_THROW("Could not find an NPU device. The driver compiler requires a valid device to be present in "
                            "the system.");
@@ -92,7 +102,7 @@ void CompilerAdapterFactory::decideCompilerType(ov::intel_npu::CompilerType& com
         return;
     }
 
-    compilerType = resolvePreferPluginCompiler(device, platform);
+    compilerType = resolvePreferPluginCompiler(device, platform, false);
 }
 
 ov::intel_npu::CompilerType CompilerAdapterFactory::determineAppropriateCompilerTypeBasedOnPlatform(
@@ -107,8 +117,12 @@ ov::intel_npu::CompilerType CompilerAdapterFactory::determineAppropriateCompiler
 
 ov::intel_npu::CompilerType CompilerAdapterFactory::resolvePreferPluginCompiler(
     const std::shared_ptr<intel_npu::IDevice>& device,
-    std::string_view platform) const {
-    const bool onlineCompilation = device && (platform.empty() || device->getName() == platform);
+    std::string_view platform,
+    bool isCompilationTarget) const {
+    // A compilation target is offline by definition, even when it names the attached device's platform: the driver
+    // compiler would build for that one device instead of every device of the platform.
+    const bool onlineCompilation =
+        !isCompilationTarget && device && (platform.empty() || device->getName() == platform);
 
     if (onlineCompilation &&
         determineAppropriateCompilerTypeBasedOnPlatform(platform) == ov::intel_npu::CompilerType::DRIVER) {

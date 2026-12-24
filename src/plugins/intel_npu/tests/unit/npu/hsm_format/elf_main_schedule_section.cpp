@@ -112,14 +112,31 @@ TEST_F(ELFMainScheduleSectionTest, CompatibilityReqsSubexpression) {
 }
 
 /**
- * @brief The "encode" function should throw if it holds a tensor. This is an invalid state. "encode" can only be called
- * when the object holds a "graph".
+ * @brief The main schedule of a schedule variant that is not imported is held as a tensor, and exported again as it
+ * is, encrypted if requested.
  */
-TEST_F(ELFMainScheduleSectionTest, InvalidStateWrite) {
+TEST_F(ELFMainScheduleSectionTest, ImportedScheduleWrite) {
     const std::shared_ptr<ELFMainScheduleSection> section = create_section_using_dummy_content();
-    std::ostringstream stream;
 
-    OV_EXPECT_THROW(section->encode(create_generic_section_sink(stream)), ov::Exception, _);
+    std::ostringstream plain_stream;
+    OV_ASSERT_NO_THROW(section->encode(create_generic_section_sink(plain_stream)));
+    ASSERT_EQ(plain_stream.str(), COMPILER_SCHEDULE_CONTENT);
+
+    section->set_encryption_callback(ov::util::codec_xor);
+    std::ostringstream encrypted_stream;
+    OV_ASSERT_NO_THROW(section->encode(create_generic_section_sink(encrypted_stream)));
+    ASSERT_EQ(encrypted_stream.str(), ov::util::codec_xor(std::string(COMPILER_SCHEDULE_CONTENT)));
+}
+
+/**
+ * @brief Without a graph, the requirements of the schedule are the ones found in the imported compiled model.
+ */
+TEST_F(ELFMainScheduleSectionTest, ImportedScheduleRequirements) {
+    const std::shared_ptr<ELFMainScheduleSection> section = create_section_using_dummy_content();
+    ASSERT_FALSE(section->get_individual_runtime_requirements().has_value());
+
+    section->set_individual_runtime_requirements("[npu=6010;t=4]");
+    ASSERT_EQ(section->get_individual_runtime_requirements(), std::optional<std::string>("[npu=6010;t=4]"));
 }
 
 TEST_F(ELFMainScheduleSectionTest, DecryptThrowsIfMissingCallback) {

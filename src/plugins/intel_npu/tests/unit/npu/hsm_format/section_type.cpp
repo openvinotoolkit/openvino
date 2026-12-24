@@ -24,6 +24,7 @@ constexpr std::string_view IO_LAYOUTS_SECTION_NAME = "IO_LAYOUTS";
 constexpr std::string_view BATCH_SIZE_SECTION_NAME = "BATCH_SIZE";
 constexpr std::string_view ENCRYPTED_SCHEDULES_FLAG_SECTION_NAME = "ENCRYPTED_SCHEDULES_FLAG";
 constexpr std::string_view COMPILER_VERSION_SECTION_NAME = "COMPILER_VERSION";
+constexpr std::string_view SCHEDULE_VARIANTS_SECTION_NAME = "SCHEDULE_VARIANTS";
 
 constexpr std::string_view RUNTIME_REQUIREMENTS_SECTION_NAME_LOWER = "runtime_requirements";
 constexpr std::string_view ELF_MAIN_SCHEDULE_SECTION_NAME_LOWER = "elf_main_schedule";
@@ -55,6 +56,7 @@ TEST_F(SectionTypeTest, SectionTypeCodesRemainedUnchanged) {
     ASSERT_EQ(static_cast<uint32_t>(SectionTypeCode::BATCH_SIZE), CORE_TAG_ID_RANGE_END + 6);
     ASSERT_EQ(static_cast<uint32_t>(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG), CORE_TAG_ID_RANGE_END + 7);
     ASSERT_EQ(static_cast<uint32_t>(SectionTypeCode::COMPILER_VERSION), CORE_TAG_ID_RANGE_END + 8);
+    ASSERT_EQ(static_cast<uint32_t>(SectionTypeCode::SCHEDULE_VARIANTS), CORE_TAG_ID_RANGE_END + 9);
 }
 
 TEST_F(SectionTypeTest, CreateAllSectionTypeUsingCorrectCode) {
@@ -68,6 +70,7 @@ TEST_F(SectionTypeTest, CreateAllSectionTypeUsingCorrectCode) {
     ASSERT_EQ(SectionType(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG).get_code(),
               SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG);
     ASSERT_EQ(SectionType(SectionTypeCode::COMPILER_VERSION).get_code(), SectionTypeCode::COMPILER_VERSION);
+    ASSERT_EQ(SectionType(SectionTypeCode::SCHEDULE_VARIANTS).get_code(), SectionTypeCode::SCHEDULE_VARIANTS);
 }
 
 TEST_F(SectionTypeTest, EqualOperator) {
@@ -99,6 +102,7 @@ TEST_F(SectionTypeTest, ToStringAllKnownTypes) {
     ASSERT_EQ(SectionType(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG).to_string(),
               ENCRYPTED_SCHEDULES_FLAG_SECTION_NAME);
     ASSERT_EQ(SectionType(SectionTypeCode::COMPILER_VERSION).to_string(), COMPILER_VERSION_SECTION_NAME);
+    ASSERT_EQ(SectionType(SectionTypeCode::SCHEDULE_VARIANTS).to_string(), SCHEDULE_VARIANTS_SECTION_NAME);
     ASSERT_EQ(SectionType(SectionTypeCode::UNKNOWN).to_string(), "UNKNOWN");
 }
 
@@ -116,6 +120,8 @@ TEST_F(SectionTypeTest, ValidFromStringUpperCased) {
     ASSERT_EQ(SectionType::from_string(ENCRYPTED_SCHEDULES_FLAG_SECTION_NAME),
               SectionType(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG));
     ASSERT_EQ(SectionType::from_string(COMPILER_VERSION_SECTION_NAME), SectionType(SectionTypeCode::COMPILER_VERSION));
+    ASSERT_EQ(SectionType::from_string(SCHEDULE_VARIANTS_SECTION_NAME),
+              SectionType(SectionTypeCode::SCHEDULE_VARIANTS));
 }
 
 TEST_F(SectionTypeTest, ValidFromStringLowerCased) {

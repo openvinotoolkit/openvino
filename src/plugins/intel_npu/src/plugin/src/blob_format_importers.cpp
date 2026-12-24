@@ -4,6 +4,8 @@
 
 #include "blob_format_importers.hpp"
 
+#include <algorithm>
+
 #include "compiler_option_support_helper.hpp"
 #include "hsm_format/batch_size_section.hpp"
 #include "hsm_format/compiler_schedule_instance_evaluator.hpp"
@@ -14,6 +16,7 @@
 #include "hsm_format/isection.hpp"
 #include "hsm_format/read_write.hpp"
 #include "hsm_format/runtime_requirements.hpp"
+#include "hsm_format/schedule_variants.hpp"
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/common/parser_factory.hpp"
 #include "intel_npu/config/options.hpp"
@@ -464,8 +467,10 @@ public:
                                const Config& config)
         : IBlobFormatImporter(original_model, backend, config, Logger("HSMFormatImporter", config.get<LOG_LEVEL>())),
           m_tensor_source(tensor_source) {
-        std::tie(m_hsm_sections_registry, m_runtime_requirements) =
+        hsm::ReadResult read_result =
             hsm::read_from(base_reader, get_section_readers(), {}, create_instance_evaluators(option_helper));
+        m_hsm_sections_registry = std::move(read_result.registry);
+        m_runtime_requirements = std::move(read_result.runtime_requirements);
 
         if (!m_runtime_requirements.has_value()) {
             // This runtime requirements object contains more than the compiler requirements. But we need it only for
@@ -475,6 +480,7 @@ public:
                 "requirements will be provided upon querying the compiled model property or exporting the model");
         }
 
+        select_schedule_variant(read_result.evaluation_result);
         verify_valid_sections();
     }
 
@@ -485,17 +491,16 @@ public:
         OPENVINO_ASSERT(m_graph, "Invalid state");
 
         // Moving forward, the "Graph" object will manage the ownership of the compiler schedules
-        auto elf_main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(
-            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
+        auto elf_main_schedule_section = get_main_schedule_section();
 
         if (elf_main_schedule_section) {
-            auto init_schedules_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
-                m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
+            auto init_schedules_section = get_init_schedules_section();
 
             elf_main_schedule_section->set_graph(m_graph);
             if (init_schedules_section) {
                 init_schedules_section->set_graph(m_graph);
             }
+            keep_other_schedule_variants();
         } else {
             auto dynamic_schedule_section = std::dynamic_pointer_cast<DynamicScheduleSection>(
                 m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
@@ -520,6 +525,7 @@ private:
             {SectionTypeCode::BATCH_SIZE, BatchSizeSection::decode},
             {SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG, EncryptedSchedulesFlagSection::decode},
             {SectionTypeCode::COMPILER_VERSION, CompilerVersionSection::decode},
+            {SectionTypeCode::SCHEDULE_VARIANTS, ScheduleVariantsSection::decode},
         };
     }
 
@@ -537,9 +543,54 @@ private:
     }
 
     /**
+     * @brief If the compiled model holds several variants of its schedules (e.g. one per device variant of the platform
+     * it was compiled for), picks the one to import.
+     * @details The variants the compiled model cannot run on this device are dropped first, see @ref
+     * drop_incomplete_schedule_variants. The preferred remaining variant evaluated as supported is then imported, see
+     * @ref pick_schedule_variant. The sections of the remaining variants stay in the registry, so that exporting the
+     * compiled model again writes them back.
+     * @param evaluation_result The evaluation of the runtime requirements of the compiled model, if any.
+     */
+    void select_schedule_variant(const std::optional<RuntimeRequirementsEvaluationResult>& evaluation_result) {
+        const std::vector<ScheduleVariant> variants = drop_incomplete_schedule_variants(m_hsm_sections_registry);
+        if (variants.empty()) {
+            // A single variant, or none that can run: checked by "verify_valid_sections"
+            return;
+        }
+
+        const size_t picked = pick_schedule_variant(variants, evaluation_result);
+        m_picked_variant = variants.at(picked);
+
+        const SectionID& main_schedule_id = m_picked_variant->main_schedule_id;
+        const std::string main_schedule_name =
+            section_type_and_id_to_string(SectionTypeCode::ELF_MAIN_SCHEDULE, main_schedule_id);
+        const std::string requirements = get_schedule_requirements(main_schedule_id).value_or("");
+        const bool is_supported = evaluation_result.has_value() &&
+                                  evaluation_result->instance_evaluations.contains(main_schedule_id) &&
+                                  evaluation_result->instance_evaluations.at(main_schedule_id) ==
+                                      ov::CompatibilityCheck::SUPPORTED;
+        if (is_supported) {
+            m_logger.info("Importing schedule variant %zu/%zu, the preferred one supported by the device: %s %s",
+                          picked + 1,
+                          variants.size(),
+                          main_schedule_name.c_str(),
+                          requirements.c_str());
+        } else {
+            m_logger.warning("Could not determine which schedule variant the device supports. Importing schedule "
+                             "variant %zu/%zu, the preferred one: %s %s",
+                             picked + 1,
+                             variants.size(),
+                             main_schedule_name.c_str(),
+                             requirements.c_str());
+        }
+    }
+
+    /**
      * @brief Checks if the type and count of sections are aligned with the expectations of the format.
      * @details Expectations:
-     *   * The compiled model doesn't contain more than one section of any type
+     *   * The compiled model doesn't contain more than one section of any type, apart from the ELF main and init
+     * schedules of its schedule variants (see @ref ScheduleVariantsSection)
+     *   * Every ELF main and init schedule belongs to a schedule variant, if the compiled model holds several
      *   * Either an @ref ELFMainScheduleSection (with or without init schedules) or a @ref DynamicScheduleSection
      * (without any init schedule) exists
      */
@@ -556,10 +607,105 @@ private:
                             (has_dynamic_schedule && !has_elf_main_schedule && !has_init_schedules),
                         "Found an unsupported combination of compiler schedules within the blob");
 
+        const std::shared_ptr<ScheduleVariantsSection> variants_section =
+            find_schedule_variants_section(m_hsm_sections_registry);
         for (const auto& [section_type, count] : m_hsm_sections_registry.get_content_summary()) {
+            if (variants_section != nullptr && (section_type == SectionTypeCode::ELF_MAIN_SCHEDULE ||
+                                                section_type == SectionTypeCode::ELF_INIT_SCHEDULES)) {
+                continue;
+            }
             OPENVINO_ASSERT(count <= 1,
                             "Multiple instances of the same section type found inside the blob. This feature is not "
                             "supported yet.");
+        }
+
+        if (variants_section != nullptr) {
+            const std::vector<ScheduleVariant>& variants = variants_section->get_variants();
+            const size_t variants_with_init_schedules =
+                std::count_if(variants.begin(), variants.end(), [](const ScheduleVariant& variant) {
+                    return variant.init_schedules_id.has_value();
+                });
+            OPENVINO_ASSERT(
+                m_hsm_sections_registry.count_sections_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) == variants.size() &&
+                    m_hsm_sections_registry.count_sections_of_type(SectionTypeCode::ELF_INIT_SCHEDULES) ==
+                        variants_with_init_schedules,
+                "Found compiler schedules that do not belong to any schedule variant within the blob");
+        }
+    }
+
+    /**
+     * @return The ELF main schedule section of the imported schedule variant, or nullptr if there is none.
+     */
+    std::shared_ptr<ELFMainScheduleSection> get_main_schedule_section() const {
+        const std::shared_ptr<ISection> section =
+            m_picked_variant.has_value()
+                ? m_hsm_sections_registry.retrieve_section(m_picked_variant->main_schedule_id)
+                : m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE);
+        return std::dynamic_pointer_cast<ELFMainScheduleSection>(section);
+    }
+
+    /**
+     * @return The ELF init schedules section of the imported schedule variant, or nullptr if there is none.
+     */
+    std::shared_ptr<ELFInitSchedulesSection> get_init_schedules_section() const {
+        if (!m_picked_variant.has_value()) {
+            return std::dynamic_pointer_cast<ELFInitSchedulesSection>(
+                m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
+        }
+        if (!m_picked_variant->init_schedules_id.has_value()) {
+            return nullptr;
+        }
+        return std::dynamic_pointer_cast<ELFInitSchedulesSection>(
+            m_hsm_sections_registry.retrieve_section(m_picked_variant->init_schedules_id.value()));
+    }
+
+    /**
+     * @return The individual runtime requirements of the given section, as found in the imported compiled model.
+     */
+    std::optional<std::string> get_schedule_requirements(const SectionID& id) const {
+        if (!m_runtime_requirements.has_value()) {
+            return std::nullopt;
+        }
+        const std::map<SectionID, std::string> sections_requirements =
+            m_runtime_requirements->get_sections_requirements();
+        const auto requirements = sections_requirements.find(id);
+        return requirements != sections_requirements.end() ? std::make_optional(requirements->second) : std::nullopt;
+    }
+
+    /**
+     * @brief Prepares the schedules of the variants that have not been imported to be exported again, as they are.
+     * @details They keep the requirements found in the imported compiled model, as well as the tensor the compiled
+     * model was imported from, if their schedules are views into it.
+     */
+    void keep_other_schedule_variants() {
+        if (!m_picked_variant.has_value()) {
+            return;
+        }
+
+        const bool payload_was_encrypted = is_encryption_flag_true(m_hsm_sections_registry);
+        for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::ELF_MAIN_SCHEDULE)) {
+            if (section->get_id() == m_picked_variant->main_schedule_id) {
+                continue;
+            }
+            const auto main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(section);
+            OPENVINO_ASSERT(main_schedule_section);
+            main_schedule_section->set_individual_runtime_requirements(
+                get_schedule_requirements(section->get_id().value()));
+            if (!payload_was_encrypted && m_tensor_source) {
+                main_schedule_section->retain_schedule_owner(m_tensor_source);
+            }
+        }
+
+        if (payload_was_encrypted || !m_tensor_source) {
+            return;
+        }
+        for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::ELF_INIT_SCHEDULES)) {
+            if (section->get_id() == m_picked_variant->init_schedules_id) {
+                continue;
+            }
+            const auto init_schedules_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(section);
+            OPENVINO_ASSERT(init_schedules_section);
+            init_schedules_section->retain_schedules_owner(m_tensor_source);
         }
     }
 
@@ -596,16 +742,21 @@ private:
             return;
         }
 
-        auto main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(
-            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
-        OPENVINO_ASSERT(main_schedule_section, MISSING_MAIN_SCHEDULE_MESSAGE);
+        OPENVINO_ASSERT(m_hsm_sections_registry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE),
+                        MISSING_MAIN_SCHEDULE_MESSAGE);
 
-        m_logger.debug("Decrypting the compiler main schedule");
-        main_schedule_section->decrypt(decryption_callback);
+        // The schedules of all variants are decrypted, so that exporting the compiled model again writes them all
+        // consistently, whatever its encryption callback
+        for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::ELF_MAIN_SCHEDULE)) {
+            auto main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(section);
+            OPENVINO_ASSERT(main_schedule_section);
+            m_logger.debug("Decrypting the compiler main schedule");
+            main_schedule_section->decrypt(decryption_callback);
+        }
 
-        auto init_schedules_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
-            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
-        if (init_schedules_section) {
+        for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::ELF_INIT_SCHEDULES)) {
+            auto init_schedules_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(section);
+            OPENVINO_ASSERT(init_schedules_section);
             m_logger.debug("Decrypting the compiler init schedules");
             init_schedules_section->decrypt(decryption_callback);
         }
@@ -614,8 +765,7 @@ private:
     ov::Tensor extract_main_schedule() const override {
         const bool payload_was_encrypted = is_encryption_flag_true(m_hsm_sections_registry);
 
-        const auto main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(
-            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
+        const auto main_schedule_section = get_main_schedule_section();
         if (main_schedule_section) {
             // If `import_model(ov::Tensor)` was called, then we may want to keep the original tensor source alive. We
             // do so by attaching its shared pointer to the view tensors corresponding to compiler schedules.
@@ -632,8 +782,7 @@ private:
     }
 
     std::optional<std::vector<ov::Tensor>> extract_init_schedules() const override {
-        const auto init_schedules_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
-            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
+        const auto init_schedules_section = get_init_schedules_section();
         if (!init_schedules_section) {
             return std::nullopt;
         }
@@ -680,27 +829,31 @@ private:
             return std::nullopt;
         }
 
-        // Look for the runtime requirements of the ELF main/dynamic schedule. The checks performed previously
-        // should already guarantee that only one instance of these section types exists
-        const std::map<SectionID, std::string> sections_requirements =
-            m_runtime_requirements->get_sections_requirements();
-        const std::unordered_map<SectionID, SectionType> section_id_to_type_mapping =
-            m_runtime_requirements->get_section_id_to_type_mapping();
-
-        for (const auto& [section_id, section_requirements] : sections_requirements) {
-            if (section_id_to_type_mapping.at(section_id) == SectionType(SectionTypeCode::ELF_MAIN_SCHEDULE) ||
-                section_id_to_type_mapping.at(section_id) == SectionType(SectionTypeCode::DYNAMIC_SCHEDULE)) {
-                // Strip the "[]" if applicable
-                const size_t section_requirements_size = section_requirements.size();
-                if (section_requirements_size >= BRACKETS_SIZE && section_requirements.at(0) == OPEN_BRACKET &&
-                    section_requirements.at(section_requirements_size - 1) == CLOSE_BRACKET) {
-                    return section_requirements.substr(1, section_requirements_size - 2);
-                }
-                return section_requirements;
-            }
+        // Look for the runtime requirements of the imported ELF main/dynamic schedule. The checks performed previously
+        // should already guarantee that only one instance of these section types exists within the registry, apart
+        // from the schedule variants.
+        std::shared_ptr<ISection> schedule_section = get_main_schedule_section();
+        if (schedule_section == nullptr) {
+            schedule_section =
+                m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE);
+        }
+        if (schedule_section == nullptr) {
+            return std::nullopt;
         }
 
-        return std::nullopt;
+        const std::optional<std::string> section_requirements =
+            get_schedule_requirements(schedule_section->get_id().value());
+        if (!section_requirements.has_value()) {
+            return std::nullopt;
+        }
+
+        // Strip the "[]" if applicable
+        const size_t section_requirements_size = section_requirements->size();
+        if (section_requirements_size >= BRACKETS_SIZE && section_requirements->at(0) == OPEN_BRACKET &&
+            section_requirements->at(section_requirements_size - 1) == CLOSE_BRACKET) {
+            return section_requirements->substr(1, section_requirements_size - 2);
+        }
+        return section_requirements;
     }
 
     std::optional<BlobType> extract_blob_type() const override {
@@ -715,6 +868,10 @@ private:
     HSMSectionsRegistry m_hsm_sections_registry;
     std::optional<RuntimeRequirements> m_runtime_requirements;
     std::shared_ptr<ov::Tensor> m_tensor_source;
+    /**
+     * @brief The schedule variant to import, if the compiled model holds several, see @ref select_schedule_variant.
+     */
+    std::optional<ScheduleVariant> m_picked_variant;
 };
 
 }  // namespace
