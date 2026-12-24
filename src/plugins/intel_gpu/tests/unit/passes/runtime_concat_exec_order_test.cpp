@@ -7,6 +7,7 @@
 // "Before the ordering pass" baselines are produced on the test side (restoring the old processing order / flags), never by a source switch.
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <map>
 #include <memory>
@@ -22,6 +23,8 @@
 #include "intel_gpu/primitives/eltwise.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
+#include "intel_gpu/primitives/shape_of.hpp"
+#include "intel_gpu/primitives/softmax.hpp"
 #include "intel_gpu/runtime/compilation_context.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "pass_manager.h"
@@ -970,3 +973,197 @@ INSTANTIATE_TEST_SUITE_P(runtime_concat_exec_order,
                          [](const ::testing::TestParamInfo<std::string>& info) {
                              return info.param;
                          });
+
+// A dynamic concat whose only user is shape_of is optimized for a different reason than runtime in-place:
+// mark_runtime_skippable_nodes sets can_be_optimized for the shape-only skip (no runtime_skippable), because the
+// value is never read. It needs no predecessor reordering, and its flag must not be confused with the in-place one.
+// With only can_be_optimized() checked, the ordering pass would cancel it, turning a shape-only computation into a
+// real concat kernel. Without that pass (the old build_exec_order), in1 would be added to _exec_order twice.
+// Both must be guarded: the skip must survive and each predecessor must appear exactly once.
+TEST(runtime_concat_exec_order, shape_only_concat_keeps_its_skip) {
+    auto& eng = get_test_engine();
+    topology t;
+    t.add(input_layout("in1", dyn_layout()));
+    t.add(input_layout("in2", dyn_layout()));
+    // Give in1 a second user so that the predecessor checks also fail if the concat is read as runtime-optimized.
+    t.add(eltwise("X", {input_info("in1"), input_info("in1")}, eltwise_mode::sum));
+    t.add(concatenation("C", {input_info("in1"), input_info("in2")}, 1));
+    t.add(shape_of("S", input_info("C"), data_types::i32));
+    t.add(reorder("outX", input_info("X"), format::bfyx, data_types::f32));
+    auto prog = program::build_program(eng, t, make_cfg(eng, QueueTypes::in_order, {"S", "outX"}), false, false);
+    ASSERT_NE(prog, nullptr);
+
+    const auto& c = prog->get_node("C");
+    EXPECT_TRUE(c.can_be_optimized()) << "shape-only concat lost its skip";
+    ASSERT_FALSE(c.is_runtime_skippable()) << "shape-only concat is not a runtime in-place concat";
+    ASSERT_FALSE(is_runtime_optimized_concat(&c));
+
+    network net(prog, 0);
+    const auto ids = net.get_executed_primitive_ids();
+    EXPECT_TRUE(check_exec_order(prog->get_processing_order(), ids).ok());
+    EXPECT_EQ(count_id(ids, "in1"), 1u) << join(ids);
+    EXPECT_EQ(count_id(ids, "in2"), 1u) << join(ids);
+
+    const std::vector<std::pair<ov::Shape, ov::Shape>> rounds = {
+        {{1, 8, 4, 4}, {1, 16, 4, 4}},
+        {{1, 16, 4, 4}, {1, 8, 4, 4}},
+        {{2, 8, 4, 4}, {2, 24, 4, 4}},
+    };
+    int seed = 1;
+    for (const auto& r : rounds) {
+        const auto d1 = make_ints(ov::shape_size(r.first), seed);
+        const auto d2 = make_ints(ov::shape_size(r.second), seed + 1);
+        net.set_input_data("in1", make_input(eng, r.first, d1));
+        net.set_input_data("in2", make_input(eng, r.second, d2));
+        auto outs = net.execute();
+        EXPECT_TRUE(net.get_primitive("C")->can_be_optimized());
+        auto out = read_out_f32(net, outs, "outX");
+        ASSERT_EQ(out.size(), d1.size());
+        for (size_t i = 0; i < d1.size(); i++) {
+            ASSERT_EQ(out[i], 2 * d1[i]) << "outX[" << i << "]";
+        }
+        // S must describe the (unexecuted) concat: [batch, f1 + f2, h, w].
+        auto sm = outs.at("S").get_memory();
+        ASSERT_EQ(net.get_output_layout("S").count(), 4u);
+        mem_lock<int32_t> lock(sm, get_test_stream());
+        ASSERT_EQ(lock[0], static_cast<int32_t>(r.first[0]));
+        ASSERT_EQ(lock[1], static_cast<int32_t>(r.first[1] + r.second[1]));
+        ASSERT_EQ(lock[2], static_cast<int32_t>(r.first[2]));
+        ASSERT_EQ(lock[3], static_cast<int32_t>(r.first[3]));
+        seed += 2;
+    }
+}
+
+// Single-user predecessors of a concat that is optimized only for the shape-only skip must stay ordinary nodes: they are not
+// postponed to right before the concat and the processing order is left untouched. Softmax predecessors keep
+// prepare_buffer_fusing from making the concat a real in-place concat (a softmax cannot write into a padded concat slot), so
+// the concat is optimized only through the shape-only skip. With reorder predecessors it would become a real in-place concat.
+TEST(runtime_concat_exec_order, shape_only_concat_does_not_postpone_single_user_predecessors) {
+    auto& eng = get_test_engine();
+    topology t;
+    t.add(input_layout("in1", dyn_layout()));
+    t.add(input_layout("in2", dyn_layout()));
+    t.add(input_layout("in3", dyn_layout()));
+    t.add(softmax("P1", input_info("in1"), 1));
+    t.add(softmax("P2", input_info("in2"), 1));
+    t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+    t.add(shape_of("S", input_info("C"), data_types::i32));
+    t.add(reorder("outZ", input_info("in3"), format::bfyx, data_types::f32));
+    const std::vector<std::string> outputs = {"S", "outZ"};
+
+    auto pre = build_staged(eng, t, make_cfg(eng, QueueTypes::in_order, outputs), nullptr, upto::compile);
+    auto& c0 = pre->get_node("C");
+    ASSERT_TRUE(c0.can_be_optimized());
+    ASSERT_FALSE(c0.is_runtime_skippable());
+    EXPECT_FALSE(is_runtime_optimized_concat(&c0));
+    EXPECT_FALSE(is_allowed_pred(&pre->get_node("P1")));
+    EXPECT_FALSE(is_allowed_pred(&pre->get_node("P2")));
+    const auto po_before = po_ids(*pre);
+    program_wrapper::apply_opt_pass<order_runtime_concat_predecessors>(*pre);
+    EXPECT_EQ(po_ids(*pre), po_before);
+    EXPECT_TRUE(pre->get_node("C").can_be_optimized());
+
+    auto prog = build_staged(eng, t, make_cfg(eng, QueueTypes::in_order, outputs));
+    auto& c = prog->get_node("C");
+    ASSERT_TRUE(c.can_be_optimized());
+    ASSERT_FALSE(c.is_runtime_skippable());
+    EXPECT_FALSE(is_allowed_pred(&prog->get_node("P1")));
+    EXPECT_FALSE(is_allowed_pred(&prog->get_node("P2")));
+
+    network net(prog, 0);
+    const auto ids = net.get_executed_primitive_ids();
+    EXPECT_EQ(ids, po_ids(*prog, true)) << join(ids);
+    EXPECT_TRUE(check_exec_order(prog->get_processing_order(), ids).ok());
+
+    const std::vector<std::pair<ov::Shape, ov::Shape>> rounds = {
+        {{1, 8, 4, 4}, {1, 16, 4, 4}},
+        {{1, 16, 4, 4}, {1, 8, 4, 4}},
+        {{2, 8, 4, 4}, {2, 24, 4, 4}},
+    };
+    int seed = 1;
+    for (const auto& r : rounds) {
+        const auto d1 = make_ints(ov::shape_size(r.first), seed);
+        const auto d2 = make_ints(ov::shape_size(r.second), seed + 1);
+        const auto d3 = make_ints(ov::shape_size(r.first), seed + 2);
+        net.set_input_data("in1", make_input(eng, r.first, d1));
+        net.set_input_data("in2", make_input(eng, r.second, d2));
+        net.set_input_data("in3", make_input(eng, r.first, d3));
+        auto outs = net.execute();
+        EXPECT_TRUE(net.get_primitive("C")->can_be_optimized());
+        auto outz = read_out_f32(net, outs, "outZ");
+        ASSERT_EQ(outz.size(), d3.size());
+        for (size_t i = 0; i < d3.size(); i++) {
+            ASSERT_EQ(outz[i], d3[i]) << "outZ[" << i << "]";
+        }
+        mem_lock<int32_t> lock(outs.at("S").get_memory(), get_test_stream());
+        ASSERT_EQ(lock[0], static_cast<int32_t>(r.first[0]));
+        ASSERT_EQ(lock[1], static_cast<int32_t>(r.first[1] + r.second[1]));
+        ASSERT_EQ(lock[2], static_cast<int32_t>(r.first[2]));
+        ASSERT_EQ(lock[3], static_cast<int32_t>(r.first[3]));
+        seed += 3;
+    }
+}
+
+// Cascade: the inner concat is a real runtime in-place concat (optimized and runtime-skippable), the outer one only feeds shape_of.
+// The outer concat must keep its shape-only skip; it must not be cancelled because its dependency is a runtime in-place concat.
+TEST(runtime_concat_exec_order, shape_only_outer_concat_keeps_its_skip_over_runtime_inplace_inner_concat) {
+    auto& eng = get_test_engine();
+    // Same cascade as cascade_topology(), but the outer concat feeds shape_of instead of an output reorder.
+    topology tc;
+    for (const auto* in : {"in1", "in2", "in3"}) {
+        tc.add(input_layout(in, dyn_layout()));
+    }
+    tc.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
+    tc.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
+    tc.add(reorder("P3", input_info("in3"), format::bfyx, data_types::f16));
+    tc.add(concatenation("C1", {input_info("P1"), input_info("P2")}, 1));
+    tc.add(concatenation("C", {input_info("C1"), input_info("P3")}, 1));
+    tc.add(shape_of("S", input_info("C"), data_types::i32));
+    tc.add(reorder("outP3", input_info("P3"), format::bfyx, data_types::f32));
+
+    auto prog = build_staged(eng, tc, make_cfg(eng, QueueTypes::in_order, {"S", "outP3"}));
+    auto& c1 = prog->get_node("C1");
+    auto& c = prog->get_node("C");
+    if (!(c1.can_be_optimized() && c1.is_runtime_skippable())) {
+        GTEST_SKIP() << "the inner concat was not made a runtime in-place concat in this configuration: NOT covered";
+    }
+    EXPECT_TRUE(c.can_be_optimized()) << "outer shape-only concat lost its skip";
+    EXPECT_FALSE(c.is_runtime_skippable());
+    EXPECT_TRUE(c1.can_be_optimized());
+    EXPECT_TRUE(c1.is_runtime_skippable());
+    EXPECT_TRUE(is_allowed_pred(&prog->get_node("P1")));
+    EXPECT_TRUE(is_allowed_pred(&prog->get_node("P2")));
+    EXPECT_FALSE(is_allowed_pred(&prog->get_node("P3")));
+
+    network net(prog, 0);
+    const auto ids = net.get_executed_primitive_ids();
+    for (const auto* id : {"P1", "P2", "P3", "C1", "C"}) {
+        EXPECT_LE(count_id(ids, id), 1u) << id << " in " << join(ids);
+    }
+    EXPECT_TRUE(check_exec_order(prog->get_processing_order(), ids).ok());
+
+    const std::vector<std::array<size_t, 3>> rounds = {{8, 16, 8}, {16, 8, 24}, {8, 8, 8}};
+    int seed = 1;
+    for (const auto& f : rounds) {
+        const ov::Shape s1{1, f[0], 4, 4}, s2{1, f[1], 4, 4}, s3{1, f[2], 4, 4};
+        const auto d1 = make_ints(ov::shape_size(s1), seed);
+        const auto d2 = make_ints(ov::shape_size(s2), seed + 1);
+        const auto d3 = make_ints(ov::shape_size(s3), seed + 2);
+        net.set_input_data("in1", make_input(eng, s1, d1));
+        net.set_input_data("in2", make_input(eng, s2, d2));
+        net.set_input_data("in3", make_input(eng, s3, d3));
+        auto outs = net.execute();
+        EXPECT_TRUE(net.get_primitive("C")->can_be_optimized());
+        auto outp = read_out_f32(net, outs, "outP3");
+        ASSERT_EQ(outp.size(), d3.size());
+        for (size_t i = 0; i < d3.size(); i++) {
+            ASSERT_EQ(outp[i], d3[i]) << "outP3[" << i << "]";
+        }
+        mem_lock<int32_t> lock(outs.at("S").get_memory(), get_test_stream());
+        ASSERT_EQ(lock[0], 1);
+        ASSERT_EQ(lock[1], static_cast<int32_t>(f[0] + f[1] + f[2]));
+        ASSERT_EQ(lock[2], 4);
+        ASSERT_EQ(lock[3], 4);
+        seed += 3;
+    }
+}

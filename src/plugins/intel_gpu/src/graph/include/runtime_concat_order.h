@@ -22,9 +22,11 @@
 namespace cldnn {
 namespace runtime_concat_order {
 
-// A concat whose in-place fusion is decided at runtime.
+// A concat whose in-place fusion is decided at runtime. This must match the gate in
+// primitive_inst::do_runtime_in_place_concat(), which also requires runtime_skippable: can_be_optimized() is also set
+// for a shape-only skip (all users are shape_of), and that is a different reason to not execute.
 inline bool is_runtime_optimized_concat(const program_node* node) {
-    return node->is_dynamic() && node->is_type<concatenation>() && node->can_be_optimized();
+    return node->is_dynamic() && node->is_type<concatenation>() && node->can_be_optimized() && node->is_runtime_skippable();
 }
 
 // Nodes that appear in network::_exec_order (data and dependency-free mutable_data are skipped).
