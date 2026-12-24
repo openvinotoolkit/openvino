@@ -162,6 +162,7 @@ set(PUBLIC_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/istft.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/less.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/less_eq.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/op/linear_attention.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/log.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/log_softmax.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/logical_and.hpp

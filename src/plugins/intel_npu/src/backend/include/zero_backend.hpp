@@ -17,8 +17,8 @@ public:
     ZeroEngineBackend();
     ~ZeroEngineBackend() override = default;
 
-    const std::shared_ptr<IDevice> getDevice() const override;
-    const std::shared_ptr<IDevice> getDevice(const std::string&) const override;
+    const std::shared_ptr<IEngineDevice> getDevice() const override;
+    const std::shared_ptr<IEngineDevice> getDevice(const std::string&) const override;
     const std::string getName() const override {
         return "LEVEL0";
     }
@@ -40,7 +40,7 @@ public:
 private:
     std::shared_ptr<ZeroInitStructsHolder> _initStruct;
 
-    std::map<std::string, std::shared_ptr<IDevice>> _devices{};
+    std::map<std::string, std::shared_ptr<IEngineDevice>> _devices{};
     Logger _logger;
 };
 

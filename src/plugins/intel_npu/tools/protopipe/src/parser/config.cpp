@@ -847,7 +847,7 @@ static ScenarioGraph buildGraph(const std::vector<OpDesc>& op_descs,
             }
             auto& dep_set = deps_it->second;
             // NB: Check if such connection already exists
-            auto is_inserted = deps_it->second.emplace(tags[i - 1]).second;
+            auto is_inserted = dep_set.emplace(tags[i - 1]).second;
             if (!is_inserted) {
                 THROW_ERROR("Connection between \"" << tags[i - 1] << "\" and \"" << tags[i]
                                                     << "\" operations already exists!");

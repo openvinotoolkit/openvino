@@ -51,8 +51,18 @@ public:
         return *this;
     }
 
+    MemBandwidthPressureBuilder& total_light_gemms(int value) {
+        _tolerance.total_light_gemms = value;
+        return *this;
+    }
+
     MemBandwidthPressureBuilder& total_light_convs(int value) {
         _tolerance.total_light_convs = value;
+        return *this;
+    }
+
+    MemBandwidthPressureBuilder& total_heavy_convs(int value) {
+        _tolerance.total_heavy_convs = value;
         return *this;
     }
 
@@ -336,6 +346,139 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_low_lp_share_keeps_m
     EXPECT_EQ(config.modelPreferThreadsLatency, 24);
 }
 
+TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_dense_conv_profile_keeps_static) {
+    const std::vector<std::vector<int>> proc_type_table = {{16, 4, 8, 4, 0, 0, 0}};
+    for (const auto& tolerance : {
+             MemBandwidthPressureBuilder{}
+                 .total_nodes(930)
+                 .total_convs(121)
+                 .total_light_convs(30)
+                 .ratio_compute_convs(0.487603F)
+                 .ratio_mem_limited_convs(0.090909F)
+                 .ratio_mem_limited_adds(0.172131F)
+                 .max_mem_tolerance(0.0846281F)
+                 .build(),
+             MemBandwidthPressureBuilder{}
+                 .total_nodes(930)
+                 .total_convs(120)
+                 .total_gemms(1)
+                 .total_light_convs(21)
+                 .ratio_compute_convs(0.491667F)
+                 .ratio_mem_limited_convs(0.1F)
+                 .ratio_mem_limited_adds(0.196721F)
+                 .max_mem_tolerance(0.0816327F)
+                 .build(),
+         }) {
+        Config config;
+        configure_x86_hybrid_threads(config, proc_type_table, tolerance, false, false);
+        EXPECT_EQ(config.tbbPartitioner, TbbPartitioner::STATIC);
+        EXPECT_EQ(config.modelPreferThreadsLatency, 12);
+    }
+}
+
+TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_int8_conv_profiles_keep_static) {
+    const std::vector<std::vector<int>> proc_type_table = {{16, 4, 8, 4, 0, 0, 0}};
+    for (const auto& tolerance : {
+             MemBandwidthPressureBuilder{}
+                 .total_nodes(702)
+                 .total_convs(53)
+                 .total_gemms(1)
+                 .total_light_convs(1)
+                 .ratio_compute_convs(0.320755F)
+                 .ratio_mem_limited_convs(0.0F)
+                 .ratio_mem_limited_adds(0.4F)
+                 .max_mem_tolerance(0.326531F)
+                 .build(),
+             MemBandwidthPressureBuilder{}
+                 .total_nodes(298)
+                 .total_convs(21)
+                 .total_light_convs(1)
+                 .ratio_compute_convs(0.666667F)
+                 .ratio_mem_limited_convs(0.0F)
+                 .ratio_mem_limited_adds(0.380952F)
+                 .max_mem_tolerance(0.284024F)
+                 .build(),
+         }) {
+        Config config;
+        configure_x86_hybrid_threads(config, proc_type_table, tolerance, true, false);
+        EXPECT_EQ(config.tbbPartitioner, TbbPartitioner::STATIC);
+        EXPECT_EQ(config.modelPreferThreadsLatency, 12);
+    }
+}
+
+TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_unaffected_vision_profiles_keep_auto) {
+    const std::vector<std::vector<int>> proc_type_table = {{16, 4, 8, 4, 0, 0, 0}};
+    for (const auto& tolerance : {
+             MemBandwidthPressureBuilder{}
+                 .total_nodes(311)
+                 .total_convs(27)
+                 .total_heavy_convs(25)
+                 .ratio_compute_convs(0.962963F)
+                 .ratio_mem_limited_convs(0.037037F)
+                 .ratio_mem_limited_adds(0.953488F)
+                 .max_mem_tolerance(0.0058F)
+                 .build(),
+             MemBandwidthPressureBuilder{}
+                 .total_nodes(438)
+                 .total_convs(35)
+                 .total_heavy_convs(32)
+                 .ratio_compute_convs(0.742857F)
+                 .ratio_mem_limited_convs(0.257143F)
+                 .ratio_mem_limited_adds(1.0F)
+                 .max_mem_tolerance(0.0005F)
+                 .build(),
+         }) {
+        Config config;
+        configure_x86_hybrid_threads(config, proc_type_table, tolerance, false, false);
+        EXPECT_EQ(config.tbbPartitioner, TbbPartitioner::AUTO);
+        EXPECT_EQ(config.modelPreferThreadsLatency, 16);
+    }
+}
+
+TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_ratio_profiles_are_scale_independent) {
+    const std::vector<std::vector<int>> proc_type_table = {{16, 4, 8, 4, 0, 0, 0}};
+    const auto scaled_dense_profile = MemBandwidthPressureBuilder{}
+                                         .total_nodes(1860)
+                                         .total_convs(242)
+                                         .total_light_convs(60)
+                                         .ratio_compute_convs(0.8F)
+                                         .ratio_mem_limited_convs(0.1F)
+                                         .ratio_mem_limited_adds(0.29F)
+                                         .max_mem_tolerance(0.05F)
+                                         .build();
+    const auto scaled_int8_profile = MemBandwidthPressureBuilder{}
+                                         .total_nodes(1404)
+                                         .total_convs(106)
+                                         .total_light_convs(2)
+                                         .ratio_compute_convs(0.8F)
+                                         .ratio_mem_limited_convs(0.1F)
+                                         .ratio_mem_limited_adds(0.5F)
+                                         .max_mem_tolerance(0.05F)
+                                         .build();
+
+    Config dense_config;
+    configure_x86_hybrid_threads(dense_config, proc_type_table, scaled_dense_profile, false, false);
+    EXPECT_EQ(dense_config.tbbPartitioner, TbbPartitioner::STATIC);
+
+    Config int8_config;
+    configure_x86_hybrid_threads(int8_config, proc_type_table, scaled_int8_profile, true, false);
+    EXPECT_EQ(int8_config.tbbPartitioner, TbbPartitioner::STATIC);
+}
+
+TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_ratio_profiles_reject_zero_denominators) {
+    const std::vector<std::vector<int>> proc_type_table = {{16, 4, 8, 4, 0, 0, 0}};
+    const auto zero_convs = MemBandwidthPressureBuilder{}
+                                .total_nodes(100)
+                                .ratio_compute_convs(0.5F)
+                                .ratio_mem_limited_adds(0.1F)
+                                .max_mem_tolerance(0.01F)
+                                .build();
+
+    Config config;
+    configure_x86_hybrid_threads(config, proc_type_table, zero_convs, true, false);
+    EXPECT_EQ(config.tbbPartitioner, TbbPartitioner::AUTO);
+}
+
 TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_high_lp_share_generic_all_core_auto_case) {
     Config config;
     std::vector<std::vector<int>> proc_type_table = {{16, 4, 8, 4, 0, 0, 0}};
@@ -519,6 +662,182 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_low_lp_share_residua
     EXPECT_EQ(config.modelPreferThreadsLatency, 24);
 }
 
+TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_high_tolerance_non_light_conv_fp32_all_cores_auto) {
+    // iisa-v1-fp32-ox: preserve the floating-point all-core optimization.
+    const auto tolerance = MemBandwidthPressureBuilder{}
+                               .total_nodes(1208)
+                               .total_gemms(3)
+                               .total_convs(78)
+                               .total_light_convs(0)
+                               .ratio_compute_convs(27.0f / 78.0f)
+                               .max_mem_tolerance(192.0f)
+                               .build();
+    for (const auto& proc_type_table :
+         std::vector<std::vector<std::vector<int>>>{{{16, 4, 8, 4, 0, 0, 0}}, {{28, 8, 16, 4, 0, 0, 0}}}) {
+        Config config;
+        configure_x86_hybrid_threads(config, proc_type_table, tolerance, false, false);
+
+        EXPECT_EQ(config.modelPreferThreadsLatency, proc_type_table[0][ALL_PROC]);
+        EXPECT_EQ(config.tbbPartitioner, TbbPartitioner::AUTO);
+    }
+}
+
+TEST_F(ModelPreferThreadsIntegrationTest,
+       direct_x86_hybrid_high_tolerance_non_light_conv_int8_keeps_main_and_efficient) {
+    // crnn-tf INT8 matches the same metrics profile, but must keep the original policy.
+    const auto tolerance = MemBandwidthPressureBuilder{}
+                               .total_nodes(139)
+                               .total_gemms(1)
+                               .total_convs(7)
+                               .total_light_convs(0)
+                               .ratio_compute_convs(6.0f / 7.0f)
+                               .max_mem_tolerance(10.24f)
+                               .build();
+    for (const auto& proc_type_table :
+         std::vector<std::vector<std::vector<int>>>{{{16, 4, 8, 4, 0, 0, 0}}, {{28, 8, 16, 4, 0, 0, 0}}}) {
+        Config config;
+        configure_x86_hybrid_threads(config, proc_type_table, tolerance, true, false);
+
+        EXPECT_EQ(config.modelPreferThreadsLatency,
+                  proc_type_table[0][MAIN_CORE_PROC] + proc_type_table[0][EFFICIENT_CORE_PROC]);
+        EXPECT_EQ(config.tbbPartitioner, TbbPartitioner::STATIC);
+    }
+}
+
+TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_light_fp_low_pressure_uses_main_cores) {
+    Config config;
+    const std::vector<std::vector<int>> proc_type_table = {{16, 4, 8, 4, 0, 0, 0}};
+    const auto tolerance = MemBandwidthPressureBuilder{}
+                               .total_nodes(100)
+                               .total_gemms(0)
+                               .total_convs(20)
+                               .total_light_convs(19)
+                               .ratio_compute_convs(0.5f)
+                               .ratio_mem_limited_convs(0.0f)
+                               .ratio_mem_limited_gemms(0.0f)
+                               .ratio_mem_limited_adds(0.0f)
+                               .max_mem_tolerance(5.0f)
+                               .build();
+
+    configure_x86_hybrid_threads(config, proc_type_table, tolerance, false, false);
+
+    EXPECT_EQ(config.modelPreferThreadsLatency, proc_type_table[0][MAIN_CORE_PROC]);
+    EXPECT_EQ(config.tbbPartitioner, TbbPartitioner::STATIC);
+}
+
+TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_light_fp_low_pressure_profile_boundaries) {
+    const std::vector<std::vector<int>> proc_type_table = {{16, 4, 8, 4, 0, 0, 0}};
+    const auto base_tolerance = MemBandwidthPressureBuilder{}
+                                    .total_nodes(100)
+                                    .total_gemms(0)
+                                    .total_convs(20)
+                                    .total_light_convs(19)
+                                    .ratio_compute_convs(0.5f)
+                                    .ratio_mem_limited_convs(0.0f)
+                                    .ratio_mem_limited_gemms(0.0f)
+                                    .ratio_mem_limited_adds(0.0f)
+                                    .max_mem_tolerance(5.0f)
+                                    .build();
+    std::vector<ov::MemBandwidthPressure> near_misses;
+
+    auto below_tolerance = base_tolerance;
+    below_tolerance.max_mem_tolerance = 4.49f;
+    near_misses.push_back(below_tolerance);
+
+    auto unknown_tolerance = base_tolerance;
+    unknown_tolerance.max_mem_tolerance = ov::MemBandwidthPressure::UNKNOWN;
+    near_misses.push_back(unknown_tolerance);
+
+    auto memory_limited_conv = base_tolerance;
+    memory_limited_conv.ratio_mem_limited_convs = 0.01f;
+    near_misses.push_back(memory_limited_conv);
+
+    auto memory_limited_gemm = base_tolerance;
+    memory_limited_gemm.ratio_mem_limited_gemms = 0.01f;
+    near_misses.push_back(memory_limited_gemm);
+
+    auto memory_limited_add = base_tolerance;
+    memory_limited_add.ratio_mem_limited_adds = 0.01f;
+    near_misses.push_back(memory_limited_add);
+
+    auto all_compute = base_tolerance;
+    all_compute.ratio_compute_convs = 1.0f;
+    near_misses.push_back(all_compute);
+
+    auto light_conv_ratio_boundary = base_tolerance;
+    light_conv_ratio_boundary.total_light_convs = 18;
+    near_misses.push_back(light_conv_ratio_boundary);
+
+    for (size_t i = 0; i < near_misses.size(); ++i) {
+        SCOPED_TRACE(i);
+        Config config;
+        configure_x86_hybrid_threads(config, proc_type_table, near_misses[i], false, false);
+
+        EXPECT_EQ(config.modelPreferThreadsLatency,
+                  proc_type_table[0][MAIN_CORE_PROC] + proc_type_table[0][EFFICIENT_CORE_PROC]);
+        EXPECT_EQ(config.tbbPartitioner, TbbPartitioner::STATIC);
+    }
+}
+
+TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_low_compute_low_add_pressure_static) {
+    const std::vector<std::vector<int>> proc_type_table = {{28, 8, 16, 4, 0, 0, 0}};
+    auto tolerance = MemBandwidthPressureBuilder{}
+                         .total_nodes(100)
+                         .total_convs(20)
+                         .ratio_compute_convs(0.05f)
+                         .ratio_mem_limited_convs(0.30f)
+                         .ratio_mem_limited_adds(0.10f)
+                         .max_mem_tolerance(0.12f)
+                         .build();
+
+    Config config;
+    configure_x86_hybrid_threads(config, proc_type_table, tolerance, false, false);
+
+    EXPECT_EQ(config.modelPreferThreadsLatency,
+              proc_type_table[0][MAIN_CORE_PROC] + proc_type_table[0][EFFICIENT_CORE_PROC]);
+    EXPECT_EQ(config.tbbPartitioner, TbbPartitioner::STATIC);
+
+    Config no_lp_config;
+    configure_x86_hybrid_threads(no_lp_config, {{24, 8, 16, 0, 0, 0, 0}}, tolerance, false, false, true);
+    EXPECT_EQ(no_lp_config.modelPreferThreadsLatency, 24);
+    EXPECT_EQ(no_lp_config.tbbPartitioner, TbbPartitioner::AUTO);
+
+    tolerance.ratio_mem_limited_convs = 0.40f;
+    Config near_miss_config;
+    configure_x86_hybrid_threads(near_miss_config, proc_type_table, tolerance, false, false);
+    EXPECT_EQ(near_miss_config.tbbPartitioner, TbbPartitioner::AUTO);
+}
+
+TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_light_gemm_dominant_static) {
+    const std::vector<std::vector<int>> proc_type_table = {{28, 8, 16, 4, 0, 0, 0}};
+    auto tolerance = MemBandwidthPressureBuilder{}
+                         .total_nodes(100)
+                         .total_convs(20)
+                         .total_gemms(24)
+                         .total_light_gemms(24)
+                         .ratio_compute_convs(1.0f)
+                         .ratio_mem_limited_adds(0.10f)
+                         .max_mem_tolerance(5.0f)
+                         .build();
+
+    Config config;
+    configure_x86_hybrid_threads(config, proc_type_table, tolerance, false, false);
+
+    EXPECT_EQ(config.modelPreferThreadsLatency,
+              proc_type_table[0][MAIN_CORE_PROC] + proc_type_table[0][EFFICIENT_CORE_PROC]);
+    EXPECT_EQ(config.tbbPartitioner, TbbPartitioner::STATIC);
+
+    Config no_lp_config;
+    configure_x86_hybrid_threads(no_lp_config, {{24, 8, 16, 0, 0, 0, 0}}, tolerance, false, false, true);
+    EXPECT_EQ(no_lp_config.modelPreferThreadsLatency, 24);
+    EXPECT_EQ(no_lp_config.tbbPartitioner, TbbPartitioner::AUTO);
+
+    tolerance.total_light_gemms = 23;
+    Config near_miss_config;
+    configure_x86_hybrid_threads(near_miss_config, proc_type_table, tolerance, false, false);
+    EXPECT_EQ(near_miss_config.tbbPartitioner, TbbPartitioner::AUTO);
+}
+
 TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_ht_adjustment) {
     Config config;
     std::vector<std::vector<int>> proc_type_table = {{16, 8, 0, 0, 8, 0, 0}};
@@ -531,7 +850,7 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_ht_adjustment) {
     EXPECT_GE(config.modelPreferThreadsThroughput, 1);
 }
 
-#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+#    if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 TEST_F(ModelPreferThreadsIntegrationTest, isa_threshold_multiplier_preserves_baseline_mappings) {
     EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::sse41), ThreadPreferenceConstants::ISA_THRESHOLD_SSE41);
     EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx2), ThreadPreferenceConstants::ISA_THRESHOLD_AVX2);
@@ -539,7 +858,8 @@ TEST_F(ModelPreferThreadsIntegrationTest, isa_threshold_multiplier_preserves_bas
                     ThreadPreferenceConstants::ISA_THRESHOLD_AVX2);
     EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx512_core_vnni),
                     ThreadPreferenceConstants::ISA_THRESHOLD_VNNI);
-    EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx2_vnni), ThreadPreferenceConstants::ISA_THRESHOLD_VNNI);
+    EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx2_vnni),
+                    ThreadPreferenceConstants::ISA_THRESHOLD_VNNI);
     EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx2_vnni_2),
                     ThreadPreferenceConstants::ISA_THRESHOLD_VNNI);
     EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx512_core_amx),
@@ -549,9 +869,9 @@ TEST_F(ModelPreferThreadsIntegrationTest, isa_threshold_multiplier_preserves_bas
     EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::isa_default),
                     ThreadPreferenceConstants::ISA_THRESHOLD_AVX2);
 }
-#endif
+#    endif
 
-#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+#    if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_isa_threshold_boundaries) {
     const std::vector<std::vector<int>> proc_type_table = {{16, 16, 0, 0, 0, 0, 0}};
     const auto configure = [&](float max_mem_tolerance, float mem_threshold) {
@@ -584,7 +904,7 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_isa_threshold_bo
     EXPECT_EQ(unknown_avx512_config.modelPreferThreadsThroughput, 1);
     EXPECT_EQ(unknown_amx_config.modelPreferThreadsThroughput, 1);
 }
-#endif
+#    endif
 
 TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_lp_auto_case) {
     Config config;
