@@ -714,6 +714,10 @@ std::string network::get_primitive_info(const primitive_id& id) const {
     return node.type()->to_string(node);
 }
 
+bool network::is_node_shape_infer_dep(const primitive_id& id) const {
+    return find_primitive(id)->get_node().is_shape_infer_dep();
+}
+
 bool network::does_node_need_lockable_output(const primitive_id& id) const {
     auto prim_inst = find_primitive(id);
 
