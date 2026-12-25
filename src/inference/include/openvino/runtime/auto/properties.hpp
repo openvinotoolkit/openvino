@@ -34,15 +34,16 @@ static constexpr Property<bool> enable_runtime_fallback{"ENABLE_RUNTIME_FALLBACK
  * @brief auto device setting that compiles the model for the remaining candidate devices, including CPU, in the
  * background after the actual device is ready, to populate their cache blobs for faster device switching and for a
  * later compile_model call. It does not switch the current compiled model to another device.
- * Disables ov::intel_auto::enable_startup_fallback and ov::intel_auto::enable_runtime_fallback, so a warmed CPU
- * cache blob is only consumed by compile_model calls that select CPU.
+ * Disables ov::intel_auto::enable_startup_fallback and ov::intel_auto::enable_runtime_fallback; a warmed CPU blob
+ * is then consumed only when CPU is selected, by a later compile_model call or by the dynamic device selection of
+ * this compiled model.
  * Requires ov::cache_dir or ov::cache_path: compiling the model throws when no candidate device has one.
  * Every candidate must have a cache location and must support model caching. A device listed in
  * ov::device::priorities or in the device string which does not makes compiling the model throw; an
  * AUTO-discovered one is dropped from the candidates, and the option has no effect when none is left.
- * Ignored in cumulative throughput mode, when no other candidate than the actual device remains, or when
- * ov::cache_blob_id is set; the candidate checks happen after the cache validation above, so a compilation without
- * any cache location still throws.
+ * Ignored in cumulative throughput mode or when ov::cache_blob_id is set. It is also ignored when no other
+ * candidate than the actual device remains, but the cache validation above runs first, so a compilation without any
+ * cache location still throws.
  * Failures of the background compilation are logged as warnings.
  * In dynamic device selection, only the active device keeps its compiled model; an inactive device is reloaded from
  * the cache (or recompiled if no blob exists) when selected again.

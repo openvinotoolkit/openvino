@@ -35,9 +35,9 @@ class CacheManager;
 //     - the device does not support model caching -> skip, compiling it would write no blob;
 //     - otherwise call core->compile_model(): Core imports a valid cached blob or compiles and writes a new one;
 //       the resulting compiled model is dropped immediately. The host load of non-CPU devices is reduced: GPU gets
-//       low host priority, and the compile threads are limited to hardware threads - 2 (at least 1) via
-//       compilation_num_threads. CPU is compiled with the user's config unchanged. A config change that would alter
-//       the cache key is not applied.
+//       low host priority, and the compile threads are limited via compilation_num_threads to all but two hardware
+//       threads, or a quarter of them when the CPU runs the inference on the actual device. CPU is compiled with
+//       the user's config unchanged. A config change that would alter the cache key is not applied.
 //     A failure on one device is logged and does not affect the other devices or the user's compiled model.
 //  3. stop() (owning compiled model destroyed) skips the not yet started devices and waits for the compilation in
 //     flight, so the core and the model are not used after the owner is gone.
@@ -88,6 +88,8 @@ private:
     std::filesystem::path m_model_path;
     std::string m_log_tag;
     std::vector<DeviceInformation> m_devices;
+    // The device selected for execution; the warm-up shares its cores when it is the CPU.
+    std::string m_actual_device;
     std::string m_compiling_device;
     std::set<std::string> m_claimed_devices;
     DeviceLoadedCheck m_is_device_loaded;

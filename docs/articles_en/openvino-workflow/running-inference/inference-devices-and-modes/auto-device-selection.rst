@@ -253,7 +253,8 @@ string; plain ``AUTO`` uses its usual eligible devices.
 * When active, disables ``ov::intel_auto::enable_startup_fallback`` and ``ov::intel_auto::enable_runtime_fallback``
   at initialization, even if startup retries later remove all warm-up candidates. This may increase first-inference
   latency and prevents retrying a failed inference on another device. Because the startup-fallback CPU helper is
-  disabled, a warmed CPU cache blob is only consumed by later ``compile_model`` calls that select CPU.
+  disabled, a warmed CPU cache blob is consumed only when CPU is selected: by a later ``compile_model`` call, or by
+  the dynamic device selection of the running model.
 * Failures of the background compilation are logged as warnings; a failure to snapshot the model is reported by
   ``compile_model``. Core reuses compatible cache blobs and may rebuild invalid ones.
 * In dynamic per-inference device selection, only the active device keeps its compiled model. An inactive device is

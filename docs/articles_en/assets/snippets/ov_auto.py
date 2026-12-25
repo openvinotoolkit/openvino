@@ -206,5 +206,4 @@ def main():
     if "GPU" not in core.available_devices:
         return 0
     part0()
-    part1()
     part8()

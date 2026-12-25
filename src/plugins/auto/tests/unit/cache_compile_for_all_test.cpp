@@ -330,6 +330,48 @@ TEST_F(AutoCachePrecompileTest, precompileLimitsHostThreadsOfOtherCandidates) {
     EXPECT_EQ(cpu_config.at("WARMUP_TEST_SENTINEL").as<std::string>(), "1");
 }
 
+TEST_F(AutoCachePrecompileTest, precompileUsesSmallThreadBudgetWhenCpuInfers) {
+    set_global_cache("test_cache_dir");
+    // The last device is selected as the actual one, so the CPU runs the inference here.
+    set_devices({"GPU.0", cpu_device});
+    ON_CALL(*core, get_property(StrEq(cpu_device), StrEq(ov::supported_properties.name()), _))
+        .WillByDefault(Return(ov::Any(std::vector<ov::PropertyName>{ov::inference_num_threads})));
+    on_compile(cpu_device, [this]() -> ov::SoPtr<ov::ICompiledModel> {
+        return {mockIExeNetActual, {}};
+    });
+    std::mutex configs_mutex;
+    ov::AnyMap gpu_config;
+    std::atomic<int> compiled{0};
+    auto precompile_compiled_model = make_compiled_model();
+    ON_CALL(*core,
+            compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
+                          ::testing::Matcher<const std::string&>(StrEq("GPU.0")),
+                          _))
+        .WillByDefault(::testing::Invoke(
+            [&](const std::shared_ptr<const ov::Model>&,
+                const std::string&,
+                const ov::AnyMap& compile_config) {
+                {
+                    std::lock_guard<std::mutex> lock(configs_mutex);
+                    gpu_config = compile_config;
+                }
+                compiled++;
+                return ov::SoPtr<ov::ICompiledModel>{precompile_compiled_model, {}};
+            }));
+    config.insert(ov::intel_auto::compile_for_all(true));
+
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    ASSERT_TRUE(wait_until([&] {
+        return compiled.load() == 1;
+    }));
+    // The CPU inference keeps the warm-up to a quarter of the hardware threads, at least one.
+    const int expected = std::max(1, static_cast<int>(std::thread::hardware_concurrency()) / 4);
+    std::lock_guard<std::mutex> lock(configs_mutex);
+    ASSERT_EQ(gpu_config.count(ov::compilation_num_threads.name()), 1u);
+    EXPECT_EQ(gpu_config.at(ov::compilation_num_threads.name()).as<int>(), expected);
+}
+
 TEST_F(AutoCachePrecompileTest, precompilesCpuWhenItIsTheOnlyOtherCandidate) {
     set_global_cache("test_cache_dir");
     set_devices({cpu_device, actual_device});

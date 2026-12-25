@@ -40,7 +40,9 @@ std::map<std::string, std::string> get_cache_key(const ov::ICore& core,
 }
 
 // Lowers the host-side cost of the background compilation without changing the cache key.
-ov::AnyMap make_precompile_config(const ov::ICore& core, const DeviceInformation& device) {
+ov::AnyMap make_precompile_config(const ov::ICore& core,
+                                  const DeviceInformation& device,
+                                  const std::string& actual_device) {
     std::vector<ov::PropertyName> supported;
     try {
         supported = core.get_property(device.device_name, ov::supported_properties);
@@ -54,9 +56,14 @@ ov::AnyMap make_precompile_config(const ov::ICore& core, const DeviceInformation
     // ov::inference_num_threads is deliberately not set: it may change the exported graph (e.g. fusion decisions
     // depend on the thread count) without being part of the cache key.
     if (ov::util::contains(supported, ov::compilation_num_threads.name())) {
-        // Leave one thread for inference and one for other workloads, but use at least one thread.
-        const int warmup_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 2);
-        LOG_DEBUG("cache warm-up for device %s uses %d threads", device.device_name.c_str(), warmup_threads);
+        // A CPU inference keeps the warm-up to a quarter of the hardware threads; other cases may use all but two
+        // threads (one for inference, one for other workloads), never fewer than one.
+        const int hw_threads = static_cast<int>(std::thread::hardware_concurrency());
+        const bool cpu_infers = ov::DeviceIDParser(actual_device).get_device_name() == "CPU";
+        const int warmup_threads = std::max(1, cpu_infers ? hw_threads / 4 : hw_threads - 2);
+        LOG_DEBUG("cache warm-up for device %s proposes %d compilation threads",
+                  device.device_name.c_str(),
+                  warmup_threads);
         config.emplace(ov::compilation_num_threads(warmup_threads));
     }
     if (config.size() == device.config.size()) {
@@ -107,6 +114,7 @@ void CachePrecompiler::start(const std::string& actual_device,
         }
         m_state = State::Idle;
         m_devices = std::move(devices);
+        m_actual_device = actual_device;
         m_is_device_loaded = std::move(is_device_loaded);
         LOG_INFO_TAG("start cache pre-compilation for %lu device(s)", static_cast<unsigned long>(m_devices.size()));
     }
@@ -165,7 +173,7 @@ void CachePrecompiler::run() {
         const auto begin = std::chrono::steady_clock::now();
         try {
             if (auto core = m_core.lock()) {
-                const auto config = make_precompile_config(*core, device);
+                const auto config = make_precompile_config(*core, device, m_actual_device);
                 const auto cache_location =
                     CacheManager::get_cache_location(*core, config, device.device_name);
                 if (m_is_device_loaded && m_is_device_loaded(device.device_name)) {
