@@ -107,8 +107,42 @@ const std::vector<ClampTransformationTestValues> testValues = {
     {LayerTransformation::createParamsU8I8(),
      // ActualValues
      {ov::element::u8, {{ov::element::f32}, {128.f}, {3.f}}},
-     // ExpectedValues
-     {ov::element::u8, {{}, {}, {}}, ov::element::f32, {{}, {128.f}, {3.f}}}},
+     // ExpectedValues: not transformed, mapped clamp bounds (128, 131.33) are not integral (issue #41134)
+     {ov::element::u8, {{ov::element::f32}, {128.f}, {3.f}}, ov::element::f32, {{}, {}, {}}}},
+    // U8 per tensor quantization, mapped upper bound just below a grid point:
+    // 10 / 5.0001 + 128 = 129.99996. Not transformed: truncating the bound in
+    // an integer Clamp would change the quantized result (issue #41134 review).
+    {LayerTransformation::createParamsU8I8(),
+     // ActualValues
+     {ov::element::u8, {{ov::element::f32}, {128.f}, {5.0001f}}},
+     // ExpectedValues: not transformed, floating-point Clamp is kept
+     {ov::element::u8, {{ov::element::f32}, {128.f}, {5.0001f}}, ov::element::f32, {{}, {}, {}}}},
+    // U8 per tensor quantization, mapped bounds exactly on the grid:
+    // 0 / 5 + 128 = 128 and 10 / 5 + 128 = 130. Transformed as before.
+    {LayerTransformation::createParamsU8I8(),
+     // ActualValues
+     {ov::element::u8, {{ov::element::f32}, {128.f}, {5.f}}},
+     // ExpectedValues: transformed, dequantization moved after Clamp
+     {ov::element::u8, {{}, {}, {}}, ov::element::f32, {{}, {128.f}, {5.f}}}},
+    // U8 per tensor quantization, mapped upper bound within 1e-6 above a
+    // grid point but not reconstructing the bound: 10 / 8e7 + 128 =
+    // 128.000000125, and grid value 128 reconstructs 0, not 10. This is the
+    // fixture-bound equivalent of scale 1e6, zero point 128, Clip(0, 0.125).
+    // Not transformed: a fixed quantized-domain tolerance is not
+    // scale-invariant (issue #41134 review).
+    {LayerTransformation::createParamsU8I8(),
+     // ActualValues
+     {ov::element::u8, {{ov::element::f32}, {128.f}, {8e7f}}},
+     // ExpectedValues: not transformed, floating-point Clamp is kept
+     {ov::element::u8, {{ov::element::f32}, {128.f}, {8e7f}}, ov::element::f32, {{}, {}, {}}}},
+    // U8 per tensor quantization, mapped upper bound off a grid point only
+    // by representation error: 10 / 0.1f + 128 = 227.9999985, and grid
+    // value 228 reconstructs 10 in f32. Transformed as before.
+    {LayerTransformation::createParamsU8I8(),
+     // ActualValues
+     {ov::element::u8, {{ov::element::f32}, {128.f}, {0.1f}}},
+     // ExpectedValues: transformed, dequantization moved after Clamp
+     {ov::element::u8, {{}, {}, {}}, ov::element::f32, {{}, {128.f}, {0.1f}}}},
     // U8 per tensor quantization
     {LayerTransformation::createParamsU8I8(),
      // ActualValues
@@ -116,9 +150,9 @@ const std::vector<ClampTransformationTestValues> testValues = {
       {{ov::element::f32}, {{128.f}, ov::element::f32, {}, false, 1, ov::element::u8, true}, {3.f}}},
      // ExpectedValues
      {ov::element::u8,
-      {{}, {}, {}},
+      {{ov::element::f32}, {{128.f}, ov::element::f32, {}, false, 1, ov::element::u8, true}, {3.f}},
       ov::element::f32,
-      {{}, {{128.f}, ov::element::f32, {}, false, 1, ov::element::u8, true}, {3.f}}}},
+      {{}, {}, {}}}},
     // I8 per tensor quantization
     {LayerTransformation::createParamsI8I8(),
      {ov::element::i8, {{ov::element::f32}, {128.f}, {-5.f}}},
@@ -134,11 +168,11 @@ const std::vector<ClampTransformationTestValues> testValues = {
     // U8 without subtract
     {LayerTransformation::createParamsU8I8(),
      {ov::element::u8, {{ov::element::f32}, {}, {3.f}}},
-     {ov::element::u8, {{}, {}, {}}, ov::element::f32, {{}, {}, {3.f}}}},
+     {ov::element::u8, {{ov::element::f32}, {}, {3.f}}, ov::element::f32, {{}, {}, {}}}},
     // I8 without subtract
     {LayerTransformation::createParamsI8I8(),
      {ov::element::i8, {{ov::element::f32}, {}, {3.f}}},
-     {ov::element::i8, {{}, {}, {}}, ov::element::f32, {{}, {}, {3.f}}}},
+     {ov::element::i8, {{ov::element::f32}, {}, {3.f}}, ov::element::f32, {{}, {}, {}}}},
     // U8 per channel quantization with different values
     {LayerTransformation::createParamsU8I8(),
      {ov::element::u8, {{ov::element::f32}, {{128.f, 0.f, 128.f / 2}}, {{3.f, 1.f, 2.f}}}},
@@ -158,18 +192,18 @@ const std::vector<ClampTransformationTestValues> testValues = {
      {ov::element::u8, {{ov::element::f32}, {{128.f, 128.f, 128.f}}, {{3.f, 3.f, 3.f}}}},
      {
          ov::element::u8,
-         {{}, {}, {}},
+         {{ov::element::f32}, {{128.f, 128.f, 128.f}}, {{3.f, 3.f, 3.f}}},
          ov::element::f32,
-         {{}, {{128.f, 128.f, 128.f}}, {{3.f, 3.f, 3.f}}},
+         {{}, {}, {}},
      }},
     // I8 per channel quantization with the same values
     {LayerTransformation::createParamsI8I8(),
      {ov::element::i8, {{ov::element::f32}, {{128.f, 128.f, 128.f}}, {{3.f, 3.f, 3.f}}}},
      {
          ov::element::i8,
-         {{}, {}, {}},
+         {{ov::element::f32}, {{128.f, 128.f, 128.f}}, {{3.f, 3.f, 3.f}}},
          ov::element::f32,
-         {{}, {{128.f, 128.f, 128.f}}, {{3.f, 3.f, 3.f}}},
+         {{}, {}, {}},
      }},
     // U8 asymmetric quantization
     {LayerTransformation::createParamsU8I8().setSupportAsymmetricQuantization(true),
