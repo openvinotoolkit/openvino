@@ -5,6 +5,7 @@
 import numpy as np
 import pytest
 import torch
+from packaging import version
 
 from pytorch_layer_test_class import PytorchLayerTest
 
@@ -252,7 +253,10 @@ class TestMask_IndexPut(PytorchLayerTest):
     @pytest.mark.nightly
     @pytest.mark.precommit
     def test_index_put_masked_fill(self, ie_device, precision, ir_version):
-        self._test(self.aten_index_put_mask2(), "aten::index_put_", ie_device, precision,
+        kind = "aten::index_put_"
+        if version.parse(torch.__version__) >= version.parse("2.15.0"):
+            kind = "aten::masked_fill_"
+        self._test(self.aten_index_put_mask2(), kind, ie_device, precision,
                    ir_version, trace_model=True, use_convert_model=True)
 
 
