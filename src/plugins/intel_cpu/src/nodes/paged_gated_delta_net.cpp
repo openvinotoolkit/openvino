@@ -59,16 +59,6 @@ void PagedGatedDeltaNet::initSupportedPrimitiveDescriptors() {
     addSupportedPrimDesc(inPortConfigs, outPortConfigs, impl_desc_type::ref_any);
 }
 
-void PagedGatedDeltaNet::createPrimitive() {
-    const auto queryDims = getInputShapeAtPort(0).getDims();
-    auto headSize = *(queryDims.end() - 1);
-    const auto numWorkerThreads = context->getCpuParallel()->get_num_worker_threads();
-    auto newMemDesc = std::make_shared<CpuBlockedMemoryDesc>(
-        ov::element::f32,
-        ov::intel_cpu::Shape{static_cast<size_t>(numWorkerThreads), 3 * headSize});
-    m_tmpInpBuffer = context->getScratchPad()->createScratchPadMem(newMemDesc);
-}
-
 void PagedGatedDeltaNet::execute([[maybe_unused]] const dnnl::stream& strm) {
     auto originalInputNumber = getOriginalInputsNumber();
     std::vector<MemoryPtr> inputs(originalInputNumber);
@@ -93,7 +83,21 @@ void PagedGatedDeltaNet::execute([[maybe_unused]] const dnnl::stream& strm) {
     PlainTensor cache_interval(inputs[10]);
     PlainTensor output_attn(output);
 
-    auto* temp_buffer = m_tmpInpBuffer->getDataAs<float>();
+    // From the stream's scratchpad: shared with the other nodes, grown to the largest request, and bounded because
+    // the kernel stages at most paged_gdn_chunk_tokens tokens at a time.
+    const size_t scratch_floats =
+        ov::Extensions::Cpu::paged_gdn_scratch_floats(query.m_dims[0],
+                                                      subsequence_begins.m_dims[0] - 1,
+                                                      query.m_dims[1],
+                                                      query.m_dims[2],
+                                                      value.m_dims[1],
+                                                      value.m_dims[2],
+                                                      context->getCpuParallel()->get_num_worker_threads());
+    if (!m_scratch || m_scratch_floats < scratch_floats) {
+        m_scratch = context->getScratchPad()->createScratchPadMem(
+            std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32, ov::intel_cpu::Shape{scratch_floats}));
+        m_scratch_floats = scratch_floats;
+    }
 
     recurrent_linear_attn_paged(query,
                                 key,
@@ -110,7 +114,7 @@ void PagedGatedDeltaNet::execute([[maybe_unused]] const dnnl::stream& strm) {
                                 m_k_l2_norm_eps,
                                 m_use_qk_l2norm,
                                 output_attn,
-                                temp_buffer,
+                                m_scratch->getDataAs<float>(),
                                 context->getCpuParallel());
 }
 

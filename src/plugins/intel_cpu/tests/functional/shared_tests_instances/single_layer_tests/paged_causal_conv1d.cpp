@@ -79,6 +79,12 @@ std::vector<PagedCausalConv1DLayerParams> paged_conv1d_test_cases = {
     {8, 4, true, {{4, 2, 3}}, {{3, 2, 5}}, ov::element::f32, "CPU", /*dilation=*/3},
     // AVX2/AVX512 fast-path num_taps=3, dilation=2 -> window=5, dynamic shapes
     {32, 3, true, {{2}, {5, 3}, {1, 1, 1, 1}}, {{1}, {2, 0}, {1, 1, 1, 1}}, ov::element::f32, "CPU", /*dilation=*/2},
+
+    // --- Ring path (>= 16 tokens per sequence): channel tail, and dilation with a window wider than the taps ---
+    {100, 4, true, {{20, 33}}, {{16, 5}}, ov::element::f32, "CPU"},
+    {100, 4, true, {{20, 33}}, {{16, 5}}, ov::element::f16, "CPU"},
+    {100, 4, true, {{20, 33}}, {{16, 5}}, ov::element::bf16, "CPU"},
+    {40, 4, true, {{32}}, {{8}}, ov::element::f32, "CPU", /*dilation=*/3},
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_PagedCausalConv1D,

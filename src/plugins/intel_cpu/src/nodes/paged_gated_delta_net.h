@@ -32,8 +32,6 @@ public:
         return false;
     }
 
-    void createPrimitive() override;
-
     void executeDynamicImpl(const dnnl::stream& strm) override {
         execute(strm);
     }
@@ -42,7 +40,8 @@ public:
     static bool isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept;
 
 private:
-    MemoryPtr m_tmpInpBuffer = nullptr;
+    MemoryPtr m_scratch = nullptr;
+    size_t m_scratch_floats = 0;
     bool m_use_qk_l2norm = false;
     float m_q_l2_norm_eps = 1e-6F;
     float m_k_l2_norm_eps = 1e-6F;
