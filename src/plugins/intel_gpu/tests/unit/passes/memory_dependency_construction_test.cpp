@@ -128,6 +128,33 @@ TEST_F(memory_dependency_construction, lora_restricts_main_flow_in_both_directio
     expect_dependencies(root, {user});
 }
 
+// A lora node inserts its dependency 0 directly into the restriction set of the requester, without folding a view to its owner. When that
+// dependency is a static can_be_optimized view v of an owner Y, the later request for v returns early because v is already present, so Y never reaches
+// the set. This pins the present behaviour; the class-level view-owner closure exists to add Y back for the members of a promoted class.
+TEST_F(memory_dependency_construction, lora_dependency_zero_is_inserted_without_folding_the_view_to_its_owner) {
+    auto* y = add_node("y");
+    auto* v = add_node("v", {y});
+    v->can_be_optimized(true);
+    ASSERT_FALSE(v->is_runtime_skippable());
+    std::vector<input_info> inputs(5, input_info(v->id()));
+    auto* lora_node = &prog.get_or_create(std::make_shared<lora>("lora", inputs, false));
+    lora_node->set_unique_id();
+    for (size_t i = 0; i < inputs.size(); ++i)
+        prog.add_connection(*v, *lora_node, 0);
+    auto* p = add_node("p");
+    auto* control = add_node("control");
+
+    pass.add_memory_dependency(p, lora_node);
+    pass.add_memory_dependency(p, v);
+    expect_dependencies(p, {v, lora_node});
+    EXPECT_FALSE(p->has_memory_dependency(static_cast<uint32_t>(y->get_unique_id()))) << "the owner of the view is missing from the set";
+
+    // Without the lora request the same view request folds to the owner.
+    pass.add_memory_dependency(control, v);
+    EXPECT_TRUE(control->has_memory_dependency(static_cast<uint32_t>(y->get_unique_id())));
+    EXPECT_TRUE(control->has_memory_dependency(static_cast<uint32_t>(v->get_unique_id())));
+}
+
 TEST_F(memory_dependency_construction, dense_restrictions_keep_immediate_membership) {
     std::vector<program_node*> nodes;
     for (size_t i = 0; i < 192; ++i)
