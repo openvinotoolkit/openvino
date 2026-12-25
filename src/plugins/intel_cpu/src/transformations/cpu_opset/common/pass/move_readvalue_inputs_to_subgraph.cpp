@@ -47,8 +47,7 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
         NodeVector subgraph_nodes;
         std::unordered_set<std::shared_ptr<ov::Node>> visited_path_to_output;  // Cache nodes which connect to Output.
         std::unordered_set<std::shared_ptr<ov::Node>> visited_path_to_rv;  // Cache nodes which connect to ReadValue.
-        NodeVector inputs = {};
-        OutputVector outputs = {};
+        OutputVector inputs = {};
 
         // DFS, Check if current node's final successor is only ReadValue.
         std::function<void(std::shared_ptr<ov::Node>, bool&)> dfs = [&](const std::shared_ptr<ov::Node>& node,
@@ -66,15 +65,16 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
                 return;
             }
 
+            const auto users = node->get_users();
+
             // node is Output
-            if (node->get_output_target_inputs(0).empty()) {
+            if (users.empty()) {
                 found_output = true;
                 return;
             }
 
             bool any_child_on_output_path = false;
-            for (const auto& child : node->get_output_target_inputs(0)) {
-                auto son = child.get_node()->shared_from_this();
+            for (const auto& son : users) {
                 if (son == readvalue) {
                     continue;
                 }
@@ -92,9 +92,16 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
             }
         };
 
-        std::function<void(std::shared_ptr<ov::Node>)> reverse_dfs = [&](const std::shared_ptr<ov::Node>& node) {
+        auto add_input = [&](const ov::Output<ov::Node>& value) {
+            if (std::find(inputs.begin(), inputs.end(), value) == inputs.end()) {
+                inputs.emplace_back(value);
+            }
+        };
+
+        std::function<void(const ov::Output<ov::Node>&)> reverse_dfs = [&](const ov::Output<ov::Node>& value) {
+            const auto node = value.get_node_shared_ptr();
             if (visited_path_to_output.find(node) != visited_path_to_output.end()) {
-                inputs.emplace_back(node);
+                add_input(value);
                 return;
             }
 
@@ -103,7 +110,7 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
             }
 
             if (ov::op::util::is_parameter(node)) {
-                inputs.emplace_back(node);
+                add_input(value);
                 return;
             }
 
@@ -112,7 +119,7 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
             dfs(node, found_output);
 
             if (found_output) {
-                inputs.emplace_back(node);
+                add_input(value);
                 visited_path_to_output.emplace(std::shared_ptr<ov::Node>(node));
                 return;
             }
@@ -123,12 +130,12 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
             subgraph_nodes.emplace_back(node);
 
             for (size_t i = 0; i < node->get_input_size(); i++) {
-                reverse_dfs(node->get_input_node_shared_ptr(i));
+                reverse_dfs(node->input_value(i));
             }
         };
 
         // Reverse DFS ReadValue, find all suitable nodes and move them to subgraph_nodes.
-        reverse_dfs(readvalue->get_input_node_shared_ptr(0));
+        reverse_dfs(readvalue->input_value(0));
 
         if (inputs.empty() || subgraph_nodes.empty()) {
             return false;
@@ -137,10 +144,9 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
         // Subgraph's input
         auto params = ParameterVector{};
         for (const auto& inp : inputs) {
-            auto param =
-                std::make_shared<ov::op::v0::Parameter>(inp->get_element_type(), inp->get_output_partial_shape(0));
+            auto param = std::make_shared<ov::op::v0::Parameter>(inp.get_element_type(), inp.get_partial_shape());
             params.push_back(param);
-            for (const auto& child : inp->get_output_target_inputs(0)) {
+            for (const auto& child : inp.get_target_inputs()) {
                 auto it = std::find(subgraph_nodes.begin(), subgraph_nodes.end(), child.get_node()->shared_from_this());
                 if (it != subgraph_nodes.end()) {
                     child.replace_source_output(param);
@@ -156,7 +162,7 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
         auto new_rv = std::make_shared<ov::intel_cpu::ReadValueWithSubgraph>(readvalue->get_variable(), func);
 
         for (size_t i = 0; i < inputs.size(); i++) {
-            new_rv->set_input(inputs[i]->output(0), params[i]);
+            new_rv->set_input(inputs[i], params[i]);
         }
         new_rv->set_output(output);
 

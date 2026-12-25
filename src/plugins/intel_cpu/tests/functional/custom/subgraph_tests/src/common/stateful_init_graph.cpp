@@ -7,6 +7,7 @@
 #include "common_test_utils/node_builders/constant.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "utils/cpu_test_utils.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
@@ -389,6 +390,77 @@ TEST_P(InitGraphStatefulConcatModel, CompareWithRefs) {
     run();
 }
 
+// Split, one output of which is used by the init graph only and the other one by the main graph only.
+//
+//           input
+//             |
+//           Split
+//          /     \
+//     Multiply    |
+//         |       |
+//     ReadValue ..|.......
+//      /     \    |      .
+//     |       Add-+      .
+//     |      /   \       .
+//     |  Result   \      .
+//     +---------- Assign .
+class InitGraphStatefulSplitModel : public InitGraphStatefulModelBase {
+public:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        const auto& [_inputShapes, directPair] = this->GetParam();
+        inputShapes = _inputShapes;
+        init_input_shapes(inputShapes);
+        auto input = std::make_shared<ov::op::v0::Parameter>(netPrc, inputDynamicShapes[0]);
+        auto split =
+            std::make_shared<ov::op::v1::Split>(input, ov::op::v0::Constant::create(ov::element::i32, {}, {1}), 2);
+
+        // init_graph
+        auto multiply = std::make_shared<ov::op::v1::Multiply>(split->output(init_port()),
+                                                               ov::op::v0::Constant::create(netPrc, {1}, {2.0f}));
+
+        statePrc = netPrc;
+        auto variable = std::make_shared<ov::op::util::Variable>(
+            ov::op::util::VariableInfo{split->get_output_partial_shape(0), statePrc, "var_split"});
+
+        auto read = std::make_shared<ov::op::v6::ReadValue>(multiply, variable);
+        std::shared_ptr<ov::Node> add = std::make_shared<ov::op::v1::Add>(read, split->output(1 - init_port()));
+        auto assign = std::make_shared<ov::op::v6::Assign>(directPair ? read : add, variable);
+        auto res = std::make_shared<ov::op::v0::Result>(add);
+        function =
+            std::make_shared<ov::Model>(ov::ResultVector({res}), ov::SinkVector({assign}), ov::ParameterVector{input});
+    }
+
+    void check_init_graph_node() override {
+        CheckNumberOfNodesWithType(compiledModel, "Split", 1);
+    }
+
+    ov::Shape get_state_shape(size_t i) override {
+        const auto& shape = inputShapes[0].second[i];
+        return {shape[0], shape[1] / 2};
+    }
+
+protected:
+    virtual size_t init_port() const {
+        return 0;
+    }
+};
+
+TEST_P(InitGraphStatefulSplitModel, CompareWithRefs) {
+    run();
+}
+
+class InitGraphStatefulSplitSecondOutputModel : public InitGraphStatefulSplitModel {
+protected:
+    size_t init_port() const override {
+        return 1;
+    }
+};
+
+TEST_P(InitGraphStatefulSplitSecondOutputModel, CompareWithRefs) {
+    run();
+}
+
 class InitGraphStatefulConcatMatMulModel : public InitGraphStatefulConcatModel {
 protected:
     bool withMatMul() const override {
@@ -675,6 +747,30 @@ INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
                          InitGraphStatefulConcatModel,
                          testParamsConcat_smoke,
                          InitGraphStatefulConcatModel::getTestCaseName);
+
+const std::vector<std::vector<InputShape>> inputShapesSplit = {
+    {
+        // Dynamic shape
+        {{-1, 8}, {{2, 8}, {3, 8}, {2, 8}}},
+    },
+    {
+        // Static shape
+        {{2, 8}, {{2, 8}}},
+    },
+};
+
+const auto testParamsSplit_smoke =
+    ::testing::Combine(::testing::ValuesIn(inputShapesSplit), ::testing::ValuesIn(readValueAssginDirectPair));
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulSplitModel,
+                         testParamsSplit_smoke,
+                         InitGraphStatefulSplitModel::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulSplitSecondOutputModel,
+                         testParamsSplit_smoke,
+                         InitGraphStatefulSplitSecondOutputModel::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
                          InitGraphStatefulConcatMatMulModel,
