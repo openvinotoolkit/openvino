@@ -22,6 +22,8 @@ class TRANSFORMATIONS_API SoftPlusFusion;
  * @ingroup ov_transformation_common_api
  * @brief SoftPlusFusion transformation replaces group of
  * operations: log(exp(x) + 1) to SoftPlus op.
+ * The single-element constant must be scalar or have rank no greater than the known input rank.
+ * The Add output partial shape must equal the Exp input partial shape, preserving broadcast dimensions.
  */
 class ov::pass::SoftPlusFusion : public ov::pass::MatcherPass {
 public:
