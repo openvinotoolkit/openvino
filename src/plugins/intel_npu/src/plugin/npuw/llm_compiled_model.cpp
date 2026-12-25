@@ -297,7 +297,8 @@ void convert_prefill_inputs_to_f16(std::shared_ptr<ov::Model>& model, const ov::
 
 void split_llm_properties(const ov::AnyMap& properties, ov::AnyMap& llm_properties, ov::AnyMap& other_properties) {
     for (auto it = properties.begin(); it != properties.end(); ++it) {
-        if (it->first.find("NPUW_LLM") != it->first.npos || it->first.find("NPUW_WHISPER") != it->first.npos) {
+        if (it->first.find("NPUW_LLM") != it->first.npos || it->first.find("NPUW_WHISPER") != it->first.npos ||
+            it->first.find("NPUW_TEXT_RERANK") != it->first.npos) {
             llm_properties.insert(*it);
         } else {
             other_properties.insert(*it);
@@ -779,6 +780,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         m_eos_token_id = m_cfg.get<::intel_npu::NPUW_WHISPER_EOS_TOKEN>();
     }
 
+    m_is_text_rerank = m_cfg.get<::intel_npu::NPUW_TEXT_RERANK>();
+
     m_is_eagle = use_eagle_key.value_or(false).as<bool>() == true;
     if (m_is_eagle) {
         LOG_INFO("Eagle3 speculative decoding mode enabled");
@@ -874,10 +877,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
 
     auto use_text_embed_key = pop_option(other_props, std::string("NPUW_TEXT_EMBED"));
     m_is_embedding = use_text_embed_key.value_or(false).as<bool>() == true;
-
-    // The rerank tag only gates the batched wrapper at the entry point. Pop it here
-    // so it stays out of the submodel configs, like the embed tag above.
-    pop_option(other_props, std::string("NPUW_TEXT_RERANK"));
 
     if (m_is_embedding) {
         if (m_attention_mask_is_4d_float) {
@@ -1147,12 +1146,13 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // Create generate model variants with different sizes.
     // A bidirectional encoder embedding model has no autoregressive generate step (no KV cache,
     // no single-token decode), so the seq_len=1 generate graph is invalid for it and must not be
-    // built/compiled. Only the (whole-sequence) prefill model is used at inference time.
+    // built/compiled. A reranker only reads the logits of its prefill. Both use only the prefill
+    // model at inference time.
     std::vector<std::shared_ptr<ov::Model>> generate_model_variants;
-    if (!m_is_encoder_embedding) {
+    if (!m_is_encoder_embedding && !m_is_text_rerank) {
         generate_model_variants = create_generate_model_variants(kvcache_model, axes, whisper_lhs_seq_size);
     } else {
-        LOG_DEBUG("Encoder embedding model: skipping generate model variants (prefill-only).");
+        LOG_DEBUG("Prefill-only model: skipping generate model variants.");
     }
 
     if (lm_head_model) {
@@ -1975,6 +1975,7 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::deserial
         // Deserialize config
         stream & compiled->m_cfg;
         compiled->implement_properties();
+        compiled->m_is_text_rerank = compiled->m_cfg.get<::intel_npu::NPUW_TEXT_RERANK>();
 
         // Deserialize KV cache model variants
         stream & compiled->m_kvcache_sizes;
@@ -1992,9 +1993,10 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::deserial
                         ") does not match generate variant count (",
                         num_variants,
                         ").");
-        // Mirrors create_sync_infer_request(): only the encoder embedding request runs without generate variants.
+        // The encoder embedding request and a reranker run without generate variants.
         const bool is_prefill_only =
-            !compiled->m_is_whisper && compiled->m_is_embedding && compiled->m_is_encoder_embedding;
+            !compiled->m_is_whisper &&
+            ((compiled->m_is_embedding && compiled->m_is_encoder_embedding) || compiled->m_is_text_rerank);
         OPENVINO_ASSERT(num_variants > 0 || is_prefill_only,
                         "NPUW blob: no generate variants for a model that requires them.");
 
@@ -2137,7 +2139,7 @@ bool ov::npuw::LLMCompiledModel::can_continue_prefill() const {
     if (m_enable_prefix_caching) {
         return false;  // the hash prefix cache restores full prompts, not deltas
     }
-    if (m_is_whisper || m_is_embedding || m_is_eagle) {
+    if (m_is_whisper || m_is_embedding || m_is_text_rerank || m_is_eagle) {
         return false;  // out of scope pipelines
     }
     if (m_attention_mask_is_4d_float) {
