@@ -43,13 +43,42 @@ size_t get_vec_size(const RuntimeParams& params) {
     }
 
     if (desc->config.is_qwen) {
-        auto count = desc->config.head_cnt * std::max(desc->config.rotary_ndims / 2UL, desc->config.head_size - desc->config.rotary_ndims);
+        // One work item per VEC_SIZE rotated pairs of a head; the same items copy the unrotated tail.
+        auto count = desc->config.head_cnt * (desc->config.rotary_ndims / 2UL);
         if (count % vec_size != 0) {
             vec_size = 1;
         }
     }
 
     return vec_size;
+}
+
+// RotateHalf and RotateInterleaved take the head width from the data: fusions such as RoPEFusionGPTNEOX leave
+// config.head_size unset, and RoPEFusionIOSlicing keeps it while widening the input to the whole head.
+void add_head_size_jit(const RuntimeParams& params, JitConstants& jit) {
+    const auto& config = params.typed_desc<rope>()->config;
+    bool has_tail = config.head_size > config.rotary_ndims;
+    if (config.is_qwen || config.is_chatglm || config.is_ltx_video) {
+        jit.make("HEAD_SIZE", config.head_size);
+    } else {
+        const auto& out_shape = params.get_output_layout(0).get_partial_shape();
+        const auto& head_dim = out_shape[out_shape.size() - 1];
+        if (head_dim.is_static()) {
+            jit.make("HEAD_SIZE", head_dim.get_length());
+            has_tail = static_cast<size_t>(head_dim.get_length()) > config.rotary_ndims;
+        } else {
+            // The shape-agnostic kernel serves every head width, so it copies whatever tail the runtime shape has.
+            // The last axis of a rank-3 RoPE (support_3d_rope) is Y in bfyx.
+            jit.make("HEAD_SIZE", out_shape.size() == 3 ? "OUTPUT_SIZE_Y" : "OUTPUT_SIZE_X");
+            has_tail = true;
+        }
+    }
+    if (has_tail) {
+        jit.make("ENABLE_IO_COPY", true);
+        if (params.get_input_layout(0).data_type != params.get_output_layout(0).data_type) {
+            jit.make("IO_COPY_CONVERT", true);
+        }
+    }
 }
 
 // On a device with sub-groups (see use_rms_sub_group()), heads of at most this many work items reduce the fused RMSNorm
@@ -83,15 +112,11 @@ protected:
         auto desc = params.typed_desc<rope>();
 
         auto in_l = params.input_layouts[0];
-        jit.make("HEAD_SIZE", desc->config.head_size);
+        add_head_size_jit(params, jit);
         jit.make("ROTARY_NDIMS", desc->config.rotary_ndims);
         jit.make("HALF_ROTARY_NDIMS", desc->config.rotary_ndims / 2);
         jit.make("COS_SIN_TABLE_OFFSET", (desc->config.cos_sin_ndims == (desc->config.rotary_ndims / 2)) ? 0 : desc->config.rotary_ndims / 2);
         jit.make("HEAD_COUNT", desc->config.head_cnt);
-
-        if (desc->config.head_size > desc->config.rotary_ndims) {
-            jit.make("ENABLE_IO_COPY", true);
-        }
 
         if (desc->gather_rank > 0) {
             jit.make("ENABLE_GATHER", true);
@@ -198,7 +223,7 @@ protected:
                 if (cfg.is_qwen) {
                     auto b = extract_channel(ChannelName::BATCH, in_l);
                     auto f = extract_channel(ChannelName::FEATURE, in_l);
-                    wgs.global = {b, f, cfg.head_cnt * std::max(cfg.rotary_ndims / 2UL, cfg.head_size - cfg.rotary_ndims) / vec_size};
+                    wgs.global = {b, f, cfg.head_cnt * (cfg.rotary_ndims / 2UL) / vec_size};
                 } else if (cfg.is_chatglm) {
                     auto b = extract_channel(ChannelName::BATCH, in_l);
                     auto f = extract_channel(ChannelName::FEATURE, in_l);
