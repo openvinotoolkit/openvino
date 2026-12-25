@@ -906,6 +906,21 @@ TEST(FrontEndConvertTrickyModels, dynpart_negative_num_partitions) {
     }
 }
 
+TEST(FrontEndConvertTrickyModels, const_tensor_content_mismatch_rejected_before_allocation) {
+    // the declared [2^31-1, 2^31-1] f32 shape cannot be allocated, so this fails with bad_alloc if checked late
+    shared_ptr<Model> model = nullptr;
+    try {
+        model = convert_model("const_tensor_content_mismatch_huge/const_tensor_content_mismatch_huge.pbtxt");
+        FAIL() << "Const with tensor_content not matching its shape must throw OpConversionFailure.";
+    } catch (const OpConversionFailure& error) {
+        std::string error_message = error.what();
+        ASSERT_TRUE(error_message.find("tensor_content") != std::string::npos);
+        ASSERT_EQ(model, nullptr);
+    } catch (...) {
+        FAIL() << "Const with tensor_content not matching its shape failed with unexpected exception type.";
+    }
+}
+
 TEST(FrontEndConvertTrickyModels, dynpart_overflow_num_partitions) {
     shared_ptr<Model> model = nullptr;
     try {
