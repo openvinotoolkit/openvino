@@ -239,14 +239,41 @@ std::string MakeSnapshot(float cpu_utilization) {
     return R"({"Performance": {"CPUUtilization": )" + std::to_string(cpu_utilization) + R"(}, "Status": "Online"})";
 }
 
+// Sets an env var for the scope, restoring the previous value on destruction.
 struct ScopedEnvVar {
     explicit ScopedEnvVar(const char* name, const char* value) : m_name(name) {
-        ::setenv(m_name, value, 1);
+        if (const char* old = std::getenv(m_name)) {
+            m_old = old;  // copy: _putenv_s may invalidate pointers into the environment block
+            m_has_old = true;
+        }
+        SetValue(m_name, value);
     }
     ~ScopedEnvVar() {
-        ::unsetenv(m_name);
+        if (m_has_old) {
+            SetValue(m_name, m_old.c_str());
+        } else {
+            UnsetValue(m_name);
+        }
+    }
+
+private:
+    static void SetValue(const char* name, const char* value) {
+#if defined(_WIN32)
+        _putenv_s(name, value);
+#else
+        ::setenv(name, value, 1);
+#endif
+    }
+    static void UnsetValue(const char* name) {
+#if defined(_WIN32)
+        _putenv_s(name, "");
+#else
+        ::unsetenv(name);
+#endif
     }
     const char* m_name;
+    std::string m_old;
+    bool m_has_old = false;
 };
 
 }  // namespace
