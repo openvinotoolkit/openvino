@@ -64,6 +64,8 @@ mkdir build && cd build
 cmake -G "Ninja Multi-Config" -DENABLE_SYSTEM_PUGIXML=ON -DENABLE_SYSTEM_SNAPPY=ON -DENABLE_SYSTEM_PROTOBUF=ON ..
 ```
 > **NOTE**: By default OpenVINO CMake scripts try to introspect the system and enable all possible functionality based on that. You can look at the CMake output and see warnings, which show that some functionality is turned off and the corresponding reason, guiding what to do to install additionally to enable unavailable functionality. Additionally, you can change CMake options to enable / disable some functionality, add / remove compilation flags, provide custom version of dependencies like TBB, PugiXML, Protobuf. For more information, see [CMake Options for Custom Compilation](./cmake_options_for_custom_compilation.md).
+>
+> **NOTE**: On Apple Silicon (arm64), ad-hoc code signing is disabled by default for shared libraries (`-Wl,-no_adhoc_codesign`) unless `-DENABLE_WHEEL=ON` or `-DOV_FORCE_ADHOC_SIGN=ON` is set. If you build without `ENABLE_WHEEL=ON` and load OpenVINO shared libraries locally (e.g., via a separate wheel build using `OpenVINODeveloperPackage_DIR`), pass `-DOV_FORCE_ADHOC_SIGN=ON` at CMake configure time.
 4. (CMake build) Build OpenVINO project:
 ```sh
 cmake --build . --config Release --parallel $(sysctl -n hw.ncpu)
