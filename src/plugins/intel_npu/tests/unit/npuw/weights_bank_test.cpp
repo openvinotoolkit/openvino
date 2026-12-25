@@ -10,7 +10,6 @@
 #include <limits>
 #include <memory>
 #include <sstream>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -36,6 +35,15 @@ public:
 
     const TransformationWeightContextIDMapper& get_ids_mapper() const {
         return ids_mapper;
+    }
+};
+
+class TestWeightSharingContextAccessor : public ov::npuw::weights::WeightSharingContextAccessor {
+public:
+    using WeightSharingContextAccessor::WeightSharingContextAccessor;
+
+    void set_shared_source(UID_Type uid, UID_Type owner_uid) {
+        ids_mapper.set_shared_source(uid, owner_uid);
     }
 };
 
@@ -154,18 +162,70 @@ TEST(TransformationWeightContextIDMapperTest, RegistersContextIDsInBothDirection
     EXPECT_EQ(mapper.get_or_create_ov_context_ids(42), std::make_tuple(true, context_ids));
     EXPECT_THROW(mapper.set_ov_context_ids(42), ov::Exception);
     EXPECT_EQ(mapper.get_ov_context_ids(42), context_ids);
-    EXPECT_THROW(mapper.get_transformation_uid({43, 0}), std::out_of_range);
+    EXPECT_THROW(mapper.get_transformation_uid({43, 0}), ov::Exception);
 }
 
 TEST(TransformationWeightContextIDMapperTest, RejectsUnknownIDsAndInvalidConversions) {
     TransformationWeightContextIDMapper mapper;
     EXPECT_FALSE(mapper.get_ov_context_ids(42).has_value());
-    EXPECT_THROW(mapper.get_transformation_uid({43, 0}), std::out_of_range);
+    EXPECT_THROW(mapper.get_transformation_uid({43, 0}), ov::Exception);
+    EXPECT_THROW(mapper.get_transformation_uid({0, 0}), ov::Exception);
+    EXPECT_THROW(mapper.get_transformation_uid({std::numeric_limits<ov::weight_sharing::DataID>::max(), 0}),
+                 ov::Exception);
     EXPECT_THROW(mapper.set_ov_context_ids(-1), ov::Exception);
     EXPECT_THROW(mapper.set_transformation_uid({0, 0}), ov::Exception);
     EXPECT_THROW(mapper.set_transformation_uid({std::numeric_limits<ov::weight_sharing::DataID>::max(), 0}),
                  ov::Exception);
     EXPECT_FALSE(mapper.get_ov_context_ids(42).has_value());
+}
+
+TEST(TransformationWeightContextIDMapperTest, MapsViewsToTheOriginalSource) {
+    TransformationWeightContextIDMapper mapper;
+    mapper.set_shared_source(3, 0);
+    mapper.set_shared_source(4, 3);
+    mapper.set_shared_source(3, 0);
+
+    const auto owner_ids = mapper.get_ov_context_ids(0);
+    ASSERT_TRUE(owner_ids);
+    EXPECT_EQ(mapper.get_ov_context_ids(3), owner_ids);
+    EXPECT_EQ(mapper.get_ov_context_ids(4), owner_ids);
+    EXPECT_EQ(mapper.get_transformation_uid(*owner_ids), 0);
+    EXPECT_FALSE(mapper.get_shared_source_owner(0));
+    EXPECT_EQ(mapper.get_shared_source_owner(3), 0);
+    EXPECT_EQ(mapper.get_shared_source_owner(4), 0);
+    EXPECT_FALSE(mapper.get_shared_source_owner(99));
+    EXPECT_TRUE(mapper.get_registered_shared_views().empty());
+    mapper.mark_shared_view_registered(4);
+    mapper.mark_shared_view_registered(3);
+    mapper.mark_shared_view_registered(3);
+    EXPECT_EQ(mapper.get_transformation_uid(*owner_ids), 0);
+    EXPECT_EQ(mapper.set_ov_context_ids(0), *owner_ids);
+    const auto registered_views = mapper.get_registered_shared_views();
+    ASSERT_EQ(registered_views.size(), 1u);
+    EXPECT_EQ(registered_views.at(*owner_ids), (std::set<UID_Type>{3, 4}));
+    EXPECT_THROW(mapper.mark_shared_view_registered(0), ov::Exception);
+    EXPECT_THROW(mapper.mark_shared_view_registered(99), ov::Exception);
+    EXPECT_THROW(mapper.set_shared_source(3, 9), ov::Exception);
+    EXPECT_FALSE(mapper.get_ov_context_ids(9));
+    EXPECT_THROW(mapper.set_shared_source(0, 3), ov::Exception);
+    EXPECT_THROW(mapper.set_shared_source(-1, 0), ov::Exception);
+    EXPECT_EQ(mapper.get_ov_context_ids(3), owner_ids);
+
+    mapper.set_shared_source(1, 42);
+    mapper.mark_shared_view_registered(1);
+    const auto second_owner_ids = mapper.get_ov_context_ids(42);
+    ASSERT_TRUE(second_owner_ids);
+    EXPECT_EQ(mapper.get_transformation_uid(*second_owner_ids), 42);
+    EXPECT_EQ(mapper.get_shared_source_owner(1), 42);
+    EXPECT_EQ(mapper.get_registered_shared_views().at(*second_owner_ids), (std::set<UID_Type>{1}));
+
+    const auto max_uid = std::numeric_limits<UID_Type>::max();
+    mapper.set_shared_source(2, max_uid);
+    mapper.mark_shared_view_registered(2);
+    const auto max_owner_ids = mapper.get_ov_context_ids(max_uid);
+    ASSERT_TRUE(max_owner_ids);
+    EXPECT_EQ(mapper.get_transformation_uid(*max_owner_ids), max_uid);
+    EXPECT_EQ(mapper.get_shared_source_owner(2), max_uid);
 }
 
 TEST(WeightSharingContextAccessorTest, HasNoTransformationBufferWithoutContext) {
@@ -178,6 +238,47 @@ TEST(WeightSharingContextAccessorTest, HasNoTransformationBufferWithoutMapping) 
     ov::npuw::weights::WeightSharingContextAccessor accessor(context);
     EXPECT_FALSE(accessor.has_transformation_buffer(42));
     EXPECT_TRUE(context->m_runtime_sources.empty());
+}
+
+TEST(WeightSharingContextAccessorTest, SharedSourceRequiresAndReusesMatchingOwner) {
+    auto context = std::make_shared<ov::weight_sharing::Context>();
+    TestWeightSharingContextAccessor accessor(context);
+    accessor.set_shared_source(1, 0);
+    EXPECT_THROW(accessor.request_shared_weight_source_buffer(1, ov::element::f32, {2, 2}, "NPU"), ov::Exception);
+    EXPECT_TRUE(context->m_runtime_sources.empty());
+
+    ov::Tensor owner(ov::element::f32, {4});
+    const auto buffer = accessor.register_tensor_as_shared_weight_source(0, "NPU", owner);
+    ASSERT_TRUE(buffer);
+    ov::Tensor view(ov::element::f32, {2, 2}, owner.data());
+    EXPECT_EQ(accessor.register_tensor_as_shared_weight_source(1, "NPU", view), buffer);
+    EXPECT_EQ(accessor.request_shared_weight_source_buffer(1, ov::element::f32, {2, 2}, "NPU"), buffer);
+    EXPECT_EQ(context->m_runtime_sources.size(), 1u);
+
+    ov::Tensor different(ov::element::f32, {2, 2});
+    EXPECT_THROW(accessor.register_tensor_as_shared_weight_source(1, "NPU", different), ov::Exception);
+    EXPECT_THROW(accessor.request_shared_weight_source_buffer(1, ov::element::i32, {2, 2}, "NPU"), ov::Exception);
+    EXPECT_THROW(accessor.request_shared_weight_source_buffer(1, ov::element::f32, {3}, "NPU"), ov::Exception);
+    EXPECT_THROW(accessor.request_shared_weight_source_buffer(1, ov::element::f32, {2, 2}, "GPU"), ov::Exception);
+    EXPECT_EQ(context->m_runtime_sources.size(), 1u);
+
+    accessor.set_shared_source(3, 2);
+    ov::Tensor packed_owner(ov::element::u4, {4});
+    accessor.register_tensor_as_shared_weight_source(2, "NPU", packed_owner);
+    ov::Tensor packed_wrong_count(ov::element::u4, {3}, packed_owner.data());
+    ASSERT_EQ(packed_owner.get_byte_size(), packed_wrong_count.get_byte_size());
+    EXPECT_THROW(accessor.register_tensor_as_shared_weight_source(3, "NPU", packed_wrong_count), ov::Exception);
+    EXPECT_THROW(accessor.request_shared_weight_source_buffer(3, ov::element::u4, {3}, "NPU"), ov::Exception);
+    EXPECT_EQ(context->m_runtime_sources.size(), 2u);
+}
+
+TEST(WeightSharingContextAccessorTest, SerializationRejectsUntrackedRuntimeSources) {
+    auto context = std::make_shared<ov::weight_sharing::Context>();
+    ov::npuw::weights::WeightSharingContextAccessor accessor(context);
+    context->m_runtime_sources.emplace(17, ov::weight_sharing::WeightSource{"NPU", {}});
+    std::stringstream output;
+    auto stream = ov::npuw::orc::Stream::writer(output);
+    EXPECT_THROW(accessor.serialize_native_format(stream), ov::Exception);
 }
 
 TEST_P(WeightsBankTest, EvaluationUpdatesRuntimeWeightSources) {
