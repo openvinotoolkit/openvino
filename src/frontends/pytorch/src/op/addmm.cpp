@@ -6,11 +6,13 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert_like.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "utils.hpp"
 
@@ -26,8 +28,24 @@ OutputVector translate_addmm_common(const NodeContext& context, const Output<Nod
     auto mm = context.mark_node(std::make_shared<v0::MatMul>(m1, m2));
     auto beta_converted = context.mark_node(std::make_shared<v1::ConvertLike>(beta, input));
     auto alpha_converted = context.mark_node(std::make_shared<v1::ConvertLike>(alpha, mm));
-    auto input_beta = context.mark_node(std::make_shared<v1::Multiply>(input, beta_converted));
-    auto mm_alpha = context.mark_node(std::make_shared<v1::Multiply>(mm, alpha_converted));
+
+    auto masked_term = [&](const Output<Node>& x, const Output<Node>& coef) -> Output<Node> {
+        auto zero = context.mark_node(v0::Constant::create(element::f32, Shape{}, {0.0f}));
+        auto zero_like = context.mark_node(std::make_shared<v1::ConvertLike>(zero, coef));
+        auto is_zero = context.mark_node(std::make_shared<v1::Equal>(coef, zero_like));
+        auto zero_x = context.mark_node(v0::Constant::create(element::f32, Shape{}, {0.0f}));
+        auto zero_x_like = context.mark_node(std::make_shared<v1::ConvertLike>(zero_x, x));
+        auto scaled = context.mark_node(std::make_shared<v1::Multiply>(x, coef));
+        return context.mark_node(std::make_shared<v1::Select>(is_zero, zero_x_like, scaled));
+    };
+
+    auto input_beta = masked_term(input, beta_converted);
+    Output<Node> mm_alpha;
+    if (normalize_op_type(context.get_op_type()) == "aten::addmm") {
+        mm_alpha = masked_term(mm, alpha_converted);
+    } else {
+        mm_alpha = context.mark_node(std::make_shared<v1::Multiply>(mm, alpha_converted));
+    }
     return {context.mark_node(std::make_shared<v1::Add>(input_beta, mm_alpha))};
 };
 }  // namespace
