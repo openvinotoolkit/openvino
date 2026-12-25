@@ -189,6 +189,13 @@ std::shared_ptr<device_clock_sync> make_device_clock(const ocl_engine& engine, c
     return clock->is_valid() ? clock : nullptr;
 }
 
+SyncMethods get_expected_sync_method_for_queue(const ExecutionConfig& config, QueueTypes queue_type) {
+    if (config.get_enable_profiling()) {
+        return SyncMethods::events;
+    }
+    return queue_type == QueueTypes::out_of_order ? SyncMethods::barriers : SyncMethods::none;
+}
+
 }  // namespace
 
 ocl_stream::ocl_stream(const ocl_engine& engine, const ExecutionConfig& config)
@@ -200,9 +207,6 @@ ocl_stream::ocl_stream(const ocl_engine& engine, const ExecutionConfig& config)
     queue_builder.set_profiling(config.get_enable_profiling());
     queue_builder.set_out_of_order(m_queue_type == QueueTypes::out_of_order);
 
-    OPENVINO_ASSERT(m_sync_method != SyncMethods::none || m_queue_type == QueueTypes::in_order,
-                    "[GPU] Unexpected sync method (none) is specified for out_of_order queue");
-
     bool priorty_extensions = engine.extension_supported("cl_khr_priority_hints") && engine.extension_supported("cl_khr_create_command_queue");
     queue_builder.set_priority_mode(config.get_queue_priority(), priorty_extensions);
 
@@ -213,14 +217,19 @@ ocl_stream::ocl_stream(const ocl_engine& engine, const ExecutionConfig& config)
     queue_builder.set_supports_queue_families(queue_families_extension);
 
     _command_queue = queue_builder.build(context, device);
+    m_queue_type = detect_queue_type(_command_queue.get());
+    m_sync_method = get_expected_sync_method_for_queue(config, m_queue_type);
+    OPENVINO_ASSERT(m_sync_method != SyncMethods::none || m_queue_type == QueueTypes::in_order,
+                    "[GPU] Unexpected sync method (none) is specified for out_of_order queue");
     _device_clock = make_device_clock(_engine, config);
 }
 
 ocl_stream::ocl_stream(const ocl_engine& engine, const ExecutionConfig& config, void* handle)
-    : stream(ocl_stream::detect_queue_type(handle), stream::get_expected_sync_method(config)),
+    : stream(ocl_stream::detect_queue_type(handle), SyncMethods::none),
       _engine(engine) {
     auto* casted_handle = static_cast<cl_command_queue>(handle);
     _command_queue = ocl_queue_type(casted_handle, true);
+    m_sync_method = get_expected_sync_method_for_queue(config, m_queue_type);
     _device_clock = make_device_clock(_engine, config);
 }
 

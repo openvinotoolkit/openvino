@@ -1,16 +1,36 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-#include "test_utils/test_utils.h"
-
-#include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/arg_max_min.hpp>
+#include <intel_gpu/primitives/input_layout.hpp>
+
+#if defined(OV_GPU_WITH_OCL_RT)
+#    include "runtime/ocl/ocl_engine.hpp"
+#    include "runtime/ocl/ocl_stream.hpp"
+#endif
+#include "test_utils/test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
 using namespace std;
 
 namespace {
+#if defined(OV_GPU_WITH_OCL_RT)
+cl_command_queue_properties get_queue_properties(cl_command_queue queue) {
+    cl_command_queue_properties properties = 0;
+    EXPECT_EQ(clGetCommandQueueInfo(queue, CL_QUEUE_PROPERTIES, sizeof(properties), &properties, nullptr), CL_SUCCESS);
+    return properties;
+}
+
+void expect_stream_matches_queue(const stream& stream, cl_command_queue queue) {
+    const auto properties = get_queue_properties(queue);
+    const auto queue_type = (properties & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) ? QueueTypes::out_of_order : QueueTypes::in_order;
+    EXPECT_EQ(stream.get_queue_type(), queue_type);
+    const auto expected_sync_method = queue_type == QueueTypes::out_of_order ? SyncMethods::barriers : SyncMethods::none;
+    EXPECT_EQ(stream.get_sync_method(), expected_sync_method);
+}
+#endif  // OV_GPU_WITH_OCL_RT
+
 // Run some topology too see if command queue does work correctly
 // Coppied from arg_max_gpu.base test.
 void exexute_network(cldnn::engine& engine, const ExecutionConfig& cfg, bool is_caching_test=false) {
@@ -61,6 +81,46 @@ void exexute_network(cldnn::engine& engine, const ExecutionConfig& cfg, bool is_
     }
 }
 }  // namespace
+
+#if defined(OV_GPU_WITH_OCL_RT)
+TEST(command_queue_test, created_stream_matches_queue_properties) {
+    auto engine = engine::create(engine_types::ocl, runtime_types::ocl);
+    ExecutionConfig cfg({ov::intel_gpu::queue_type(QueueTypes::out_of_order)});
+    auto stream = engine->create_stream(cfg);
+    auto& ocl_engine = dynamic_cast<const ocl::ocl_engine&>(*engine);
+    auto& ocl_stream = dynamic_cast<const ocl::ocl_stream&>(*stream);
+
+    const auto queue_properties = get_queue_properties(ocl_stream.get_cl_queue().get());
+    const auto device_properties = ocl_engine.get_cl_device().getInfo<CL_DEVICE_QUEUE_PROPERTIES>();
+    const bool supports_out_of_order = device_properties & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE;
+    EXPECT_EQ((queue_properties & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) != 0, supports_out_of_order);
+    expect_stream_matches_queue(*stream, ocl_stream.get_cl_queue().get());
+}
+
+TEST(command_queue_test, caller_owned_stream_matches_queue_properties) {
+    auto engine = engine::create(engine_types::ocl, runtime_types::ocl);
+    auto& ocl_engine = dynamic_cast<const ocl::ocl_engine&>(*engine);
+    const auto device_properties = ocl_engine.get_cl_device().getInfo<CL_DEVICE_QUEUE_PROPERTIES>();
+    const bool supports_out_of_order = device_properties & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE;
+
+    cl_int error = CL_SUCCESS;
+#if CL_TARGET_OPENCL_VERSION >= 200
+    const cl_queue_properties caller_queue_properties = static_cast<cl_queue_properties>(supports_out_of_order ? CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE : 0);
+    const cl_queue_properties properties[] = {CL_QUEUE_PROPERTIES, caller_queue_properties, 0};
+    cl_command_queue raw_queue = clCreateCommandQueueWithProperties(ocl_engine.get_cl_context().get(), ocl_engine.get_cl_device().get(), properties, &error);
+#else
+    const auto caller_queue_properties = supports_out_of_order ? CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE : 0;
+    cl_command_queue raw_queue = clCreateCommandQueue(ocl_engine.get_cl_context().get(), ocl_engine.get_cl_device().get(), caller_queue_properties, &error);
+#endif
+    ASSERT_EQ(error, CL_SUCCESS);
+    cl::CommandQueue caller_queue(raw_queue, false);
+
+    const auto requested_queue_type = supports_out_of_order ? QueueTypes::in_order : QueueTypes::out_of_order;
+    ExecutionConfig cfg({ov::intel_gpu::queue_type(requested_queue_type)});
+    auto stream = engine->create_stream(cfg, caller_queue.get());
+    expect_stream_matches_queue(*stream, caller_queue.get());
+}
+#endif  // OV_GPU_WITH_OCL_RT
 
 TEST(command_queue_test, test_priority_hints) {
     auto engine = engine::create(engine_types::ocl, runtime_types::ocl);
