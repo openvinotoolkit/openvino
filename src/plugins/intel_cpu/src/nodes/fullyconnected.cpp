@@ -52,6 +52,7 @@
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
 #if defined(OPENVINO_ARCH_X86_64)
+#    include "transformations/cpu_opset/x64/pass/fp8_activation_quant_fc.hpp"
 #    include "transformations/rt_info/disable_precision_conversion.hpp"
 #    include "utils/precision_support.h"
 #endif
@@ -166,6 +167,9 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
 
         const auto weightsPrecision = op->get_input_element_type(WEIGHTS);
         if (any_of(weightsPrecision, ov::element::f8e4m3, ov::element::f8e5m2)) {
+            // Native f8 x f8 matmul keeps the fp8 weights for f32 / bf16 / f16 activations: the FC quantizes them
+            // with the static scale of the model or per token at runtime (see Fp8ActivationQuantizationFC).
+            const bool fp8Native = hasFp8NativeMatmulSupport() && config.fcDynamicQuantizationGroupSize != 0;
             // No f32 x fp8 kernel, so the constant is folded unless the activations end up bf16/f16.
             // f32 counts as bf16 under the bf16 hint (enforced later) unless the node is excluded from it.
             auto activationPrecision = op->get_input_element_type(DATA);
@@ -174,7 +178,10 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
                 !ov::is_conversion_disabled(op, ov::element::f32, ov::element::bf16)) {
                 activationPrecision = ov::element::bf16;
             }
-            if (!hasFp8WeightsDecompressionSupport(activationPrecision)) {
+            if (!fp8Native && !hasFp8WeightsDecompressionSupport(activationPrecision)) {
+                return false;
+            }
+            if (fp8Native && !any_of(activationPrecision, ov::element::f32, ov::element::bf16, ov::element::f16)) {
                 return false;
             }
             // Grouped scales over IC are rejected by oneDNN for fp8 weights
@@ -323,6 +330,20 @@ FullyConnected::FullyConnected(const std::shared_ptr<ov::Node>& op, const GraphC
         mapArgToInput(m_atoi, ARG_WEI | ARG_ATTR_SCALES, WEIGHT_SCALES);
         mapArgToInput(m_atoi, ARG_WEI | ARG_ATTR_ZERO_POINTS, WEIGHT_ZERO_POINTS);
         algorithm = Algorithm::FullyConnectedCompressed;
+#if defined(OPENVINO_ARCH_X86_64)
+        // static fp8 activation quantization moved into the FC (native f8 x f8 matmul only). It is applied whenever
+        // present: an imported model keeps the choice made at compile time, even with another DQ group size.
+        if (const auto quantization = getFp8StaticSrcQuantization(op)) {
+            // The src is the unquantized x: only the native fp8 FC applies the quantization. E.g. a compiled model
+            // imported with a group size of 0 must not run the FC on x without it. (A model compiled on another ISA
+            // is already rejected by the import.)
+            OPENVINO_ASSERT(hasFp8NativeMatmulSupport() && context->getConfig().fcDynamicQuantizationGroupSize != 0,
+                            "FullyConnected ",
+                            getName(),
+                            ": the static fp8 src quantization requires the native fp8 matmul");
+            attrs.fp8StaticSrcQuant = {quantization->type, quantization->scale, quantization->dequantScale};
+        }
+#endif
     } else if (ov::is_type<const ov::op::internal::FullyConnectedQuantizedLegacy>(op)) {
         mapArgToInput(m_atoi, ARG_DST_DEQ_SCALE, 3);
         algorithm = Algorithm::FullyConnectedQuantizedLegacy;
@@ -552,6 +573,16 @@ bool FullyConnected::canFuse(const NodePtr& node) const {
             }
         }
     }
+#if defined(OPENVINO_ARCH_X86_64)
+    // The static fp8 src quantization in the FC is applied by the native fp8 FC executor only, which has no fp8 dst:
+    // any other executor would compute FC(x) without the quantization and its dequantization scale.
+    if (any_of(attrs.fp8StaticSrcQuant.type, ov::element::f8e4m3, ov::element::f8e5m2)) {
+        const auto& outPrecisions = node->getOriginalOutputPrecisions();
+        if (!outPrecisions.empty() && any_of(outPrecisions[0], ov::element::f8e4m3, ov::element::f8e5m2)) {
+            return false;
+        }
+    }
+#endif
     return canFuseSimpleOperation(node);
 }
 

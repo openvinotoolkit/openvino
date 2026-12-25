@@ -64,6 +64,14 @@ bool hasFp8WeightsDecompressionSupport([[maybe_unused]] ov::element::Type activa
 #endif
 }
 
+bool hasFp8NativeMatmulSupport() {
+#if defined(OPENVINO_ARCH_X86_64)
+    return dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx10_2_amx_2);
+#else
+    return false;
+#endif
+}
+
 ov::element::Type defaultFloatPrecision() {
     if (hasHardwareSupport(ov::element::f16)) {
         return ov::element::f16;

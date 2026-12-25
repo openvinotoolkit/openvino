@@ -319,6 +319,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/nodes/inverse.hpp
     ${CPU_SRC_DIR}/nodes/istft.cpp
     ${CPU_SRC_DIR}/nodes/istft.h
+    ${CPU_SRC_DIR}/nodes/kernels/dynamic_quant/quant_fp8.cpp
+    ${CPU_SRC_DIR}/nodes/kernels/dynamic_quant/quant_fp8.hpp
     ${CPU_SRC_DIR}/nodes/kernels/gated_residual_mix.cpp
     ${CPU_SRC_DIR}/nodes/kernels/gated_residual_mix.hpp
     ${CPU_SRC_DIR}/nodes/kernels/jit_eltwise_common.cpp
@@ -754,6 +756,8 @@ set(CPU_PLUGIN_ACL_SRCS
 )
 
 set(CPU_PLUGIN_X64_SRCS
+    ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_fp8_matmul_executor.cpp
+    ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_fp8_matmul_executor.hpp
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_gated_residual_executor.cpp
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_gated_residual_executor.hpp
     ${CPU_SRC_DIR}/nodes/executors/gated_residual_implementations.cpp
@@ -869,6 +873,8 @@ set(CPU_PLUGIN_X64_SRCS
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_kernel_base.hpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_matmul_small.cpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_matmul_small.hpp
+    ${CPU_SRC_DIR}/nodes/kernels/x64/jit_quant_fp8_kernel.cpp
+    ${CPU_SRC_DIR}/nodes/kernels/x64/jit_quant_fp8_kernel.hpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_uni_eltwise_generic.cpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_uni_eltwise_generic.hpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/mlp_kernel.cpp
@@ -908,6 +914,8 @@ set(CPU_PLUGIN_X64_SRCS
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/op/sparse_attention_with_kv_cache.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/pass/convert_to_interaction.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/pass/convert_to_interaction.hpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/x64/pass/fp8_activation_quant_fc.cpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/x64/pass/fp8_activation_quant_fc.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/pass/mlp_fusion.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/pass/mlp_fusion.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/x64/pass/qkv_proj_fusion.cpp

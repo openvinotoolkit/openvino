@@ -44,6 +44,10 @@
 #    include "onednn/iml_type_mapper.h"
 #endif
 
+#if defined(OPENVINO_ARCH_X86_64)
+#    include "nodes/executors/dnnl/dnnl_fp8_matmul_executor.hpp"
+#endif
+
 #if defined(OV_CPU_WITH_KLEIDIAI)
 #    include "nodes/executors/kleidiai/kleidiai_mm.hpp"
 #endif
@@ -168,12 +172,32 @@ static const TypeMapping dnnlMatMulTypeMapping {
     {{_any, _any, _any, _any},                                {just<f32>(), just<f32>(), just<f32>(), just<f32>()}},
     // @todo explicitly cover configuration limitations for oneDNN on ARM
 };
+
+// Native f8 x f8 matmul: src and weights keep their precision, the f32 / bf16 / f16 src is quantized to fp8 by the
+// executor (dynamic or static scale, see Fp8ActivationQuantizationFC).
+static const TypeMapping dnnlMatMulFp8TypeMapping {
+    // {src, wei, bia, dst}                                   pt<src, wei, bias, dst>
+    {{_f32 | _bf16 | _f16, _f8e4m3 | _f8e5m2, _any, _any},    {bypass(), bypass(), use<0>(), use<0>()}},
+    {{_any, _any, _any, _any},                                {just<f32>(), just<f32>(), just<f32>(), just<f32>()}},
+};
 // clang-format on
 
+// Native f8 x f8 matmul with fp8 weights: the executor quantizes the src to fp8 at runtime (with the static scale of
+// the model or dynamically)
+[[maybe_unused]] static inline bool useFp8NativeMatmul(const FCConfig& config) {
+    if (!hasFp8NativeMatmulSupport() || config.attrs.dynamicQuantizationGroupSize == 0 ||
+        !any_of(weiType(config), f8e4m3, f8e5m2)) {
+        return false;
+    }
+    return any_of(srcType(config), f32, bf16, f16);
+}
+
 [[maybe_unused]] static inline bool noWeightsDecompression(const FCConfig& config) {
-    // fp8 weights are decompressed by dnnl::matmul rather than by the dnnl FC primitive
+    // fp8 weights are decompressed by dnnl::matmul rather than by the dnnl FC primitive, or consumed as is by
+    // the native fp8 matmul
     const bool fp8Decompression = any_of(weiType(config), f8e4m3, f8e5m2) &&
-                                  DnnlMatMulPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config));
+                                  (DnnlMatMulPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config)) ||
+                                   useFp8NativeMatmul(config));
     return !fp8Decompression &&
            !DnnlFCPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config), config.attrs.modelType);
 }
@@ -415,6 +439,61 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
             AcceptsAnyShape<FCAttrs>,
             CreateDefault<MatMulKleidiAIExecutor, FCAttrs>{}
             )
+        OV_CPU_INSTANCE_DNNL_X64(
+            "fullyconnected_dnnl_matmul_fp8",
+            ExecutorType::Dnnl,
+            OperationType::MatMul,
+            // supports
+            [](const FCConfig& config) -> bool {
+                VERIFY(useFp8NativeMatmul(config), UNSUPPORTED_SRC_WEI_PRECISIONS);
+                // the type mapping turns any other dst (e.g. u8 / i8 of a fused FakeQuantize) into a float one
+                VERIFY(none_of(dstType(config), f8e4m3, f8e5m2), UNSUPPORTED_DST_PRECISIONS);
+                VERIFY(weiRank(config) == 2U, UNSUPPORTED_WEI_RANK);
+                VERIFY(noSparseDecompression(config), UNSUPPORTED_SPARSE_WEIGHTS);
+                return true;
+            },
+            // createOptimalConfig
+            [](const FCConfig& config) -> std::optional<executor::Config<FCAttrs>> {
+                return createOptimalConfigCommon(config,
+                                                 dnnlMatMulFp8TypeMapping,
+                                                 dnnlFCLayoutConfig,
+                                                 fcMappingNotation);
+            },
+            // Every shape is accepted: f32 activations have no other fp8 executor to fall back to, all the
+            // restrictions are checked by FullyConnected::isSupportedCompressedOperation() and supports().
+            AcceptsAnyShape<FCAttrs>,
+            // create
+            [](const FCAttrs& attrs,
+               const MemoryArgs& memory,
+               const ExecutorContext::CPtr& context) -> ExecutorPtr {
+                const bool hasBias = !memory.at(ARG_BIAS)->getDesc().empty();
+                MatMulAttrs matMulAttrs {
+                    false,
+                    true,
+                    hasBias,
+                    attrs.weightsNonTransposed,
+                    false,
+                    true,
+                    true,
+                    0,
+                    {},
+                    attrs.postOps
+                };
+                // f32 / bf16 / f16 src: quantized by the executor, with the static scale of the model or dynamically.
+                // Dynamic: the fp8 weights have per-OC scales, so one activation scale per token (group = IC).
+                DnnlFp8MatMulExecutor::SrcQuantization quantization;
+                if (any_of(attrs.fp8StaticSrcQuant.type, f8e4m3, f8e5m2)) {
+                    quantization.type = attrs.fp8StaticSrcQuant.type;
+                    quantization.scale = attrs.fp8StaticSrcQuant.scale;
+                    matMulAttrs.fp8SrcScale = attrs.fp8StaticSrcQuant.dequantScale;
+                } else {
+                    // the weights memory is [OC, IC]
+                    quantization.type = f8e4m3;
+                    quantization.groupSize = memory.at(ARG_WEI)->getDescPtr()->getShape().getStaticDims().back();
+                    matMulAttrs.dynamicQuantizationGroupSize = quantization.groupSize;
+                }
+                return std::make_shared<DnnlFp8MatMulExecutor>(matMulAttrs, quantization, memory, context);
+            })
         OV_CPU_INSTANCE_DNNL(
             "matmul_dnnl",
             ExecutorType::Dnnl,

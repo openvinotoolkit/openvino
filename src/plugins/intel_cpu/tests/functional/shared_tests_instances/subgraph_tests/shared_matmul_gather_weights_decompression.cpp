@@ -5,6 +5,7 @@
 #include "shared_test_classes/subgraph/shared_matmul_gather_weights_decompression.hpp"
 
 #include "common_test_utils/test_constants.hpp"
+#include "utils/precision_support.h"
 
 using namespace ov::test;
 
@@ -37,6 +38,26 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatmulAndGatherSharedWeightsDecompression,
                                             ::testing::ValuesIn(decompression_precisions),
                                             ::testing::Values(ov::test::utils::DecompressionType::full),
                                             ::testing::ValuesIn(decompression_subtract_types),
+                                            ::testing::Values(true)),
+                         SharedMatmulAndGatherWeightsDecompression::getTestCaseName);
+
+// fp8 embedding tied with lm_head (AMX-FP8 only): GatherCompressed keeps the f8 dictionary, the MatMul runs as a native
+// fp8 FC on the same f8 constant (per-OC scales)
+std::vector<ElementType> weights_precisions_fp8() {
+    if (!ov::intel_cpu::hasFp8NativeMatmulSupport()) {
+        return {};
+    }
+    return {ov::element::f8e4m3, ov::element::f8e5m2};
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_MatmulAndGatherSharedWeightsDecompression_fp8,
+                         SharedMatmulAndGatherWeightsDecompression,
+                         ::testing::Combine(::testing::Values(utils::DEVICE_CPU),
+                                            ::testing::Values(input_shapes[0]),
+                                            ::testing::ValuesIn(weights_precisions_fp8()),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::test::utils::DecompressionType::full),
+                                            ::testing::Values(ov::test::utils::DecompressionType::empty),
                                             ::testing::Values(true)),
                          SharedMatmulAndGatherWeightsDecompression::getTestCaseName);
 

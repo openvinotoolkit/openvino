@@ -10,6 +10,7 @@
 #include "common_test_utils/subgraph_builders/weights_decompression_builders.hpp"
 #include "openvino/runtime/intel_cpu/properties.hpp"
 #include "u3_symmetric_zero_point.hpp"
+#include "utils/precision_support.h"
 
 using namespace CPUTestUtils;
 
@@ -118,6 +119,16 @@ void MatmulWeightsDecompression::SetUp() {
     if (inference_precision_hint == ov::element::f16) {
         abs_threshold = 0.2;
     }
+
+#if defined(OPENVINO_ARCH_X86_64)
+    // Native fp8 matmul: the activations are quantized to f8e4m3 (one scale per token), whose relative rounding
+    // error (up to 2^-4 per element) dominates; measured max relative error on the outputs is ~2%.
+    if (dyn_quant_enabled && ov::intel_cpu::hasFp8NativeMatmulSupport() &&
+        (weights_precision == ov::element::f8e4m3 || weights_precision == ov::element::f8e5m2)) {
+        abs_threshold = 0.2;
+        rel_threshold = 0.03;
+    }
+#endif
 
     ElementType netType = ov::element::f32;
     inType = outType = netType;

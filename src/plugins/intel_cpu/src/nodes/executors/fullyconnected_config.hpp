@@ -9,6 +9,7 @@
 
 #include "config.h"
 #include "executor_config.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "post_ops.hpp"
 
 namespace ov::intel_cpu {
@@ -19,6 +20,13 @@ struct FCAttrs {
     bool sparseWeights = false;
     uint64_t dynamicQuantizationGroupSize = 0;
     bool constantWeights = true;
+    // Native fp8 static quantization in the FC (see Fp8ActivationQuantizationFC): q = fp8(src * scale) of type,
+    // dequantized by dequantScale. Inactive when type is dynamic.
+    struct Fp8StaticSrcQuantization {
+        ov::element::Type type = ov::element::dynamic;
+        float scale = 0.0F;
+        float dequantScale = 0.0F;
+    } fp8StaticSrcQuant;
 
     ov::intel_cpu::Config::ModelType modelType = ov::intel_cpu::Config::ModelType::Unknown;
 
