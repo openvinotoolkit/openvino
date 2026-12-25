@@ -201,6 +201,18 @@ install(DIRECTORY ${OV_EXT_ROOT}/include/openvino/extension
         COMPONENT runtime_extension
         FILES_MATCHING PATTERN "*.hpp")
 
+# The packages only carry the components registered with ov_cpack_add_component(): without this the component is never
+# packed, although its files are installed. DEB / RPM have no package definition for the extension yet (package name,
+# dependencies, lintian), so they keep excluding it; the archive generators carry it.
+if(COMMAND ov_cpack_add_component)
+    if(CPACK_GENERATOR MATCHES "^(DEB|RPM)$")
+        set(OV_CPACK_COMP_RUNTIME_EXTENSION_EXCLUDE_ALL EXCLUDE_FROM_ALL CACHE INTERNAL "")
+    else()
+        unset(OV_CPACK_COMP_RUNTIME_EXTENSION_EXCLUDE_ALL CACHE)
+    endif()
+    ov_cpack_add_component(runtime_extension HIDDEN DEPENDS ${OV_CPACK_COMP_CORE})
+endif()
+
 include(CMakePackageConfigHelpers)
 set(OV_EXT_PACKAGE_DIR ${CMAKE_CURRENT_BINARY_DIR}/package)
 file(WRITE ${OV_EXT_PACKAGE_DIR}/OpenVINORuntimeExtensionConfig.cmake
