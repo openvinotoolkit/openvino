@@ -74,7 +74,8 @@ typedef enum _npu_vm_runtime_version_t {
     NPU_VM_RUNTIME_VERSION_1_0 = ZE_MAKE_VERSION(1, 0),           ///< version 1.0
     NPU_VM_RUNTIME_VERSION_1_1 = ZE_MAKE_VERSION(1, 1),           ///< version 1.1
     NPU_VM_RUNTIME_VERSION_2_0 = ZE_MAKE_VERSION(2, 0),           ///< version 2.0
-    NPU_VM_RUNTIME_VERSION_CURRENT = NPU_VM_RUNTIME_VERSION_2_0,  ///< latest known version
+    NPU_VM_RUNTIME_VERSION_2_1 = ZE_MAKE_VERSION(2, 1),           ///< version 2.1
+    NPU_VM_RUNTIME_VERSION_CURRENT = NPU_VM_RUNTIME_VERSION_2_1,  ///< latest known version
     NPU_VM_RUNTIME_VERSION_FORCE_UINT32 = 0x7fffffff,
 } npu_vm_runtime_version_t;
 
@@ -341,6 +342,27 @@ NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRun
 NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeHostSync(
         npu_vm_runtime_handle_t hRuntime,          ///< [in] handle of VM runtime object
         npu_vm_runtime_execute_params2_t* pParams  ///< [in] pointer to v2 execution parameters
+);
+
+///////////////////////////////////////////////////////////////////////////////
+/// @brief Validates the compatibility string (v2.1)
+/// @details Validates the compatibility string from compiler with the compatibility string from VM runtime and Level Zero version
+///          The npu, t, elf and mi attributes are validated by the driver through zeDeviceValidateRuntimeRequirements.
+NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeValidateRuntimRequirements  (
+        npu_vm_runtime_handle_t hRuntime,          ///< [in] handle of VM runtime object
+        ze_device_handle_t device,                 ///< [in] Level Zero device the blob is validated against
+        const char* pCompatibilityString  ///< [in] pointer to compatibility string
+);
+
+///////////////////////////////////////////////////////////////////////////////
+/// @brief Returns compatibility string (v2.1)
+/// @details Creates a compatibility string with pCompatibilityString, vm runtime version and level zero version
+///          according to the given compatibilty string from compiler.
+NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeGetRuntimRequirements  (
+        npu_vm_runtime_handle_t hRuntime,          ///< [in] handle of VM runtime object
+        const char* compatibilityString,           ///< [in] pointer to compatibility string
+        char* pVMRuntimeCompatibilityString,       ///< [out][optional] buffer for the compatibility string, null to query the size
+        uint32_t* pCompatibilityStringSize         ///< [in,out] buffer size on input, required size with null terminator on output
 );
 
 #if defined(__cplusplus)
