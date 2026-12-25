@@ -7,15 +7,19 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/tanh.hpp"
 #include "openvino/pass/manager.hpp"
 #include "npuw_transformations/insert_vocab_sub128.hpp"
 #include "partitioning/patterns/opt.hpp"
@@ -293,5 +297,102 @@ TEST(OptPatterns, UnmarkedSub128_DoesNotPreserveConsts) {
 
     EXPECT_TRUE(to_keep.empty());
 }
+
+// ─────────────────────────────────────────────
+// Logits softcapping after the vocabulary MatMul (NPUW_MM_GATED):
+//   MatMul -> Scale x N -> Tanh -> Multiply -> Result
+// The first scale is a Divide, the others are Multiply. One or two scales are supported.
+// ─────────────────────────────────────────────
+void append_softcap_tail(const std::shared_ptr<ov::Model>& model, std::size_t num_scales) {
+    const auto scalar = [](float v) {
+        return ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {v});
+    };
+    const auto result = model->get_results().front();
+    ov::Output<ov::Node> out = result->input_value(0);
+    for (std::size_t i = 1; i < num_scales; ++i) {
+        out = std::make_shared<ov::op::v1::Multiply>(out, scalar(0.5f));
+    }
+    out = std::make_shared<ov::op::v1::Divide>(out, scalar(30.0f));
+    out = std::make_shared<ov::op::v0::Tanh>(out);
+    out = std::make_shared<ov::op::v1::Multiply>(out, scalar(30.0f));
+    result->input(0).replace_source_output(out);
+    model->validate_nodes_and_infer_types();
+}
+
+class PreserveConstDictMatMulSoftcapTest : public ::testing::TestWithParam<std::size_t> {
+public:
+    static std::string getTestCaseName(const ::testing::TestParamInfo<std::size_t>& info) {
+        return "Scales" + std::to_string(info.param);
+    }
+
+protected:
+    // Only one or two scales before Tanh are an LM head tail.
+    bool expect_match() const {
+        return GetParam() <= 2;
+    }
+};
+
+TEST_P(PreserveConstDictMatMulSoftcapTest, Asymm) {
+    const ov::Shape weight_shape{32, 16};
+    const ov::Shape scale_shape{32, 1};
+    auto [qweight, qzerop, qcoeff, model] =
+        build_asymm_matmul_subgraph(weight_shape, ov::element::u8, weight_shape, scale_shape, /*transpose_b=*/true);
+    append_softcap_tail(model, GetParam());
+
+    ResultNodes to_keep;
+    ov::pass::Manager manager;
+    using namespace ov::npuw::patterns::opt;
+    Context ctx(model, 0);
+    ctx.mm_gate = true;
+    manager.register_pass<PreserveConstDictMatMulAsymm>(std::ref(ctx), std::ref(to_keep));
+    manager.run_passes(model);
+
+    EXPECT_EQ(to_keep.size(), expect_match() ? 3u : 0u);
+}
+
+TEST_P(PreserveConstDictMatMulSoftcapTest, FP8) {
+    // Const(W:f8) -> Convert(f16) -> Multiply(S) -> Convert(f32) -> MatMul -> Result
+    auto qweight = std::make_shared<ov::op::v0::Constant>(ov::element::f8e4m3, ov::Shape{32, 16}, 0);
+    auto qcoeff = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{32, 1}, 1.0f);
+    auto cvtw = std::make_shared<ov::op::v0::Convert>(qweight, ov::element::f16);
+    auto mul = std::make_shared<ov::op::v1::Multiply>(cvtw, qcoeff);
+    auto cvtm = std::make_shared<ov::op::v0::Convert>(mul, ov::element::f32);
+    auto act = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16});
+    auto mm = std::make_shared<ov::op::v0::MatMul>(act, cvtm, false, true);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(mm)},
+                                             ov::ParameterVector{act});
+    append_softcap_tail(model, GetParam());
+
+    ResultNodes to_keep;
+    ov::pass::Manager manager;
+    using namespace ov::npuw::patterns::opt;
+    Context ctx(model, 0);
+    ctx.mm_gate = true;
+    manager.register_pass<PreserveConstDictMatMulFP8>(std::ref(ctx), std::ref(to_keep));
+    manager.run_passes(model);
+
+    EXPECT_EQ(to_keep.size(), expect_match() ? 2u : 0u);
+}
+
+TEST_P(PreserveConstDictMatMulSoftcapTest, SliceLastMatmulMultiply) {
+    auto act = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 8, 16});
+    auto weights = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{32, 16}, 0.0f);
+    auto mm = std::make_shared<ov::op::v0::MatMul>(act, weights, false, true);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(mm)},
+                                             ov::ParameterVector{act});
+    append_softcap_tail(model, GetParam());
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::npuw::patterns::opt::SliceLastMatmulMultiply>();
+    manager.run_passes(model);
+
+    // The MatMul reads only the last token.
+    EXPECT_EQ(ov::is_type<ov::op::v8::Slice>(mm->input_value(0).get_node()), expect_match());
+}
+
+INSTANTIATE_TEST_SUITE_P(LogitsTail,
+                         PreserveConstDictMatMulSoftcapTest,
+                         ::testing::Values(1, 2, 3),
+                         PreserveConstDictMatMulSoftcapTest::getTestCaseName);
 
 }  // namespace

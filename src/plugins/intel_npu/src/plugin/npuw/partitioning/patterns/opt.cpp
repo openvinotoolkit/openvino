@@ -2220,10 +2220,11 @@ PreserveConstDictMatMulAsymm::PreserveConstDictMatMulAsymm(Context::Ref ctx,
     auto qmm = opp::wrap_type<ov::op::v0::MatMul>({qmmi, qcvtm});
     std::shared_ptr<Node> qres;
 
-    // MatMul -> Divide -> Tanh -> Multiply -> Result
+    // MatMul -> Multiply|Divide [-> Multiply|Divide] -> Tanh -> Multiply -> Result
     if (ctx.get().mm_gate) {
         auto div = opp::wrap_type<ov::op::v1::Multiply, ov::op::v1::Divide>({qmm, opp::any_input()});
-        auto tanh = opp::wrap_type<ov::op::v0::Tanh>({div});
+        auto div2 = opp::optional<ov::op::v1::Multiply, ov::op::v1::Divide>({div, opp::any_input()});
+        auto tanh = opp::wrap_type<ov::op::v0::Tanh>({div2});
         auto matmul_multiply = opp::wrap_type<ov::op::v1::Multiply>({tanh, opp::any_input()});
 
         auto matmul_or =
@@ -2280,10 +2281,11 @@ PreserveConstDictMatMulFP8::PreserveConstDictMatMulFP8(Context::Ref ctx, Preserv
     auto qmmi = opp::any_input();
     auto qmm = opp::wrap_type<ov::op::v0::MatMul>({qmmi, optional_cvt});
     std::shared_ptr<Node> qres;
-    // // MatMul -> Divide -> Tanh -> Multiply -> Result
+    // MatMul -> Multiply|Divide [-> Multiply|Divide] -> Tanh -> Multiply -> Result
     if (ctx.get().mm_gate) {
         auto div = opp::wrap_type<ov::op::v1::Multiply, ov::op::v1::Divide>({qmm, opp::any_input()});
-        auto tanh = opp::wrap_type<ov::op::v0::Tanh>({div});
+        auto div2 = opp::optional<ov::op::v1::Multiply, ov::op::v1::Divide>({div, opp::any_input()});
+        auto tanh = opp::wrap_type<ov::op::v0::Tanh>({div2});
         auto matmul_multiply = opp::wrap_type<ov::op::v1::Multiply>({tanh, opp::any_input()});
 
         auto matmul_or =
@@ -2431,8 +2433,10 @@ SliceLastMatmulTranspose::SliceLastMatmulTranspose() {
 
 SliceLastMatmulMultiply::SliceLastMatmulMultiply() {
     auto matmul = opp::wrap_type<ov::op::v0::MatMul>({opp::any_input(), opp::any_input()});
+    // MatMul -> Multiply|Divide [-> Multiply|Divide] -> Tanh -> Multiply -> Result
     auto div = opp::wrap_type<ov::op::v1::Multiply, ov::op::v1::Divide>({matmul, opp::any_input()});
-    auto tanh = opp::wrap_type<ov::op::v0::Tanh>({div});
+    auto div2 = opp::optional<ov::op::v1::Multiply, ov::op::v1::Divide>({div, opp::any_input()});
+    auto tanh = opp::wrap_type<ov::op::v0::Tanh>({div2});
     auto multiply = opp::wrap_type<ov::op::v1::Multiply>({tanh, opp::any_input()});
     auto res = opp::wrap_type<ov::op::v0::Result>({multiply});
 

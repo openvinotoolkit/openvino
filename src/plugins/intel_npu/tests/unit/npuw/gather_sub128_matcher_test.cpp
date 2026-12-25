@@ -228,7 +228,27 @@ bool run_host_gather(const std::shared_ptr<ov::Model>& model, ov::npuw::patterns
     return rewrite.run_on_model(model);
 }
 
-enum class VocabMatMulTerminal { Add, Transpose, Convert, Gated, Divide };
+// Gated:       MatMul -> Divide -> Tanh -> Multiply
+// ScaledGated: MatMul -> Multiply -> Divide -> Tanh -> Multiply (logits multiplier before softcapping)
+enum class VocabMatMulTerminal { Add, Transpose, Convert, Gated, ScaledGated, Divide };
+
+std::string vocab_matmul_terminal_name(const ::testing::TestParamInfo<VocabMatMulTerminal>& info) {
+    switch (info.param) {
+    case VocabMatMulTerminal::Add:
+        return "Add";
+    case VocabMatMulTerminal::Transpose:
+        return "Transpose";
+    case VocabMatMulTerminal::Convert:
+        return "Convert";
+    case VocabMatMulTerminal::Gated:
+        return "Gated";
+    case VocabMatMulTerminal::ScaledGated:
+        return "ScaledGated";
+    case VocabMatMulTerminal::Divide:
+        return "Divide";
+    }
+    return "Unknown";
+}
 
 std::shared_ptr<ov::Model> make_vocab_matmul_model(bool convert_before_matmul,
                                                    std::optional<VocabMatMulTerminal> terminal = std::nullopt,
@@ -264,9 +284,14 @@ std::shared_ptr<ov::Model> make_vocab_matmul_model(bool convert_before_matmul,
         output = std::make_shared<ov::opset10::Transpose>(matmul, order);
     } else if (terminal == VocabMatMulTerminal::Convert) {
         output = std::make_shared<ov::opset10::Convert>(matmul, ov::element::f32);
-    } else if (terminal == VocabMatMulTerminal::Gated) {
+    } else if (terminal == VocabMatMulTerminal::Gated || terminal == VocabMatMulTerminal::ScaledGated) {
+        ov::Output<ov::Node> logits = matmul;
+        if (terminal == VocabMatMulTerminal::ScaledGated) {
+            auto logits_multiplier = ov::opset10::Constant::create(ov::element::f32, ov::Shape{}, {0.5f});
+            logits = std::make_shared<ov::opset10::Multiply>(matmul, logits_multiplier);
+        }
         auto divisor = ov::opset10::Constant::create(ov::element::f32, ov::Shape{}, {2.0f});
-        auto div = std::make_shared<ov::opset10::Divide>(matmul, divisor);
+        auto div = std::make_shared<ov::opset10::Divide>(logits, divisor);
         auto tanh = std::make_shared<ov::opset10::Tanh>(div);
         auto multiplier = ov::opset10::Constant::create(ov::element::f32, ov::Shape{}, {2.0f});
         output = std::make_shared<ov::opset10::Multiply>(tanh, multiplier);
@@ -613,12 +638,14 @@ TEST_P(DetectVocabSharingTerminalTest, DetectsSharedVocabularyThroughLmHeadTermi
 }
 
 INSTANTIATE_TEST_SUITE_P(LmHeadTerminal,
-                       DetectVocabSharingTerminalTest,
-                       ::testing::Values(VocabMatMulTerminal::Add,
-                                         VocabMatMulTerminal::Transpose,
-                                         VocabMatMulTerminal::Convert,
-                                         VocabMatMulTerminal::Divide,
-                                         VocabMatMulTerminal::Gated));
+                         DetectVocabSharingTerminalTest,
+                         ::testing::Values(VocabMatMulTerminal::Add,
+                                           VocabMatMulTerminal::Transpose,
+                                           VocabMatMulTerminal::Convert,
+                                           VocabMatMulTerminal::Divide,
+                                           VocabMatMulTerminal::Gated,
+                                           VocabMatMulTerminal::ScaledGated),
+                         vocab_matmul_terminal_name);
 
 // InsertVocabSub128 marks every LM head that it matches. Thus detection must stop for a model with
 // more than one LM head, else an extra head with its own u8 vocabulary is marked too.
@@ -935,24 +962,7 @@ TEST(InsertVocabSub128Test, SkipsPretransposedLayout) {
     }
 }
 
-class InsertVocabSub128LmHeadTerminalTest : public ::testing::TestWithParam<VocabMatMulTerminal> {
-public:
-    static std::string getTestCaseName(const ::testing::TestParamInfo<VocabMatMulTerminal>& info) {
-        switch (info.param) {
-        case VocabMatMulTerminal::Add:
-            return "Add";
-        case VocabMatMulTerminal::Transpose:
-            return "Transpose";
-        case VocabMatMulTerminal::Convert:
-            return "Convert";
-        case VocabMatMulTerminal::Gated:
-            return "Gated";
-        case VocabMatMulTerminal::Divide:
-            return "Divide";
-        }
-        return "Unknown";
-    }
-};
+class InsertVocabSub128LmHeadTerminalTest : public ::testing::TestWithParam<VocabMatMulTerminal> {};
 
 TEST_P(InsertVocabSub128LmHeadTerminalTest, InsertsSub128BeforeLmHeadTerminal) {
     const auto model = make_vocab_matmul_model(false, GetParam());
@@ -968,8 +978,9 @@ INSTANTIATE_TEST_SUITE_P(LmHeadTerminal,
                                            VocabMatMulTerminal::Transpose,
                                            VocabMatMulTerminal::Convert,
                                            VocabMatMulTerminal::Gated,
+                                           VocabMatMulTerminal::ScaledGated,
                                            VocabMatMulTerminal::Divide),
-                         InsertVocabSub128LmHeadTerminalTest::getTestCaseName);
+                         vocab_matmul_terminal_name);
 
 TEST(InsertVocabSub128LmHeadTerminalTest, SkipsManuallyAddedOutput) {
     const auto model = make_vocab_matmul_model(false);
