@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-25-06-43-15-203-51736552583",
+  "timestamp": "2026-12-25T06:43:15Z",
+  "run_id": "51736552583",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51736552583",
+  "workflow_name": "Android",
+  "pr_number": "39730",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39730",
+  "author": "Akihiro-Tabuchi",
+  "category": "External Service",
+  "title": "Android CXX tests fail in Set up Java 17 - Adoptium API offline (HTTP 403)",
+  "signature": "adoptium api temporarily offline|External Service",
+  "signature_hash": "c65806ce0bb09ec5",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "CXX_Func_Tests",
+      "conclusion": "failure",
+      "symptom": "Set up Java 17 (actions/setup-java) failed: HTTP 403 from api.adoptium.net, which returned the 'API temporarily offline' page"
+    },
+    {
+      "name": "CXX_Unit_Tests",
+      "conclusion": "failure",
+      "symptom": "Set up Java 17 (actions/setup-java) failed: HTTP 403 from api.adoptium.net, which returned the 'API temporarily offline' page"
+    },
+    {
+      "name": "ci/gha_overall_status_android",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exited 1 because the two CXX test jobs failed"
+    }
+  ],
+  "key_errors": [
+    "##[error]HTTP 403: Permission denied or access restricted.\n##[error]<!doctype html>\n<title>Adoptium API temporarily offline</title>\n<h1>API temporarily offline</h1>\n<p>We have temporarily taken <code>api.adoptium.net</code> offline as a precaution while we investigate a security incident.</p>",
+    "##[error]Process completed with exit code 1. (ci/gha_overall_status_android, Check status of all jobs)"
+  ],
+  "root_cause": "actions/setup-java@v6.3.0 (Set up Java 17, android.yml lines 413 and 509) resolves the latest Temurin JDK via api.adoptium.net. The Adoptium API was offline at the time of the run (security incident). The API returned HTTP 403 with an HTML maintenance page, which made the step fail. Both CXX_Func_Tests and CXX_Unit_Tests then failed before any test ran, and the aggregate status job failed on them. The PR changes only GPU plugin sources and cmake/features.cmake, so the failure is not caused by the PR.",
+  "reproduction_steps": "N/A (external outage; not reproducible while api.adoptium.net is offline). To confirm later: curl -sI https://api.adoptium.net/ and check for HTTP 403 or an HTML body.",
+  "recommended_actions": [
+    "Retry the merge-queue run once api.adoptium.net is back online (remediate_transient_failure re-runs only the failed jobs).",
+    "Track the Adoptium incident; if it persists, consider pinning Java 17 via a cached or pre-installed JDK in the Android runner image, or set setup-java to a mirror.",
+    "No change to PR #39730 is needed."
+  ],
+  "prevention_strategies": "Pin or cache the JDK in the Android image so CI does not depend on api.adoptium.net at job time. Add the Adoptium offline message to errors_to_look_for.json (after human review) so the rerunner retries these failures automatically.",
+  "historical_context": "No existing pattern matches Adoptium or setup-java failures. Related but different infrastructure 403s (blob storage, FinalizeArtifact, ListArtifacts, logs inaccessible) are tracked under Infrastructure, for example 602c52a223d7ebfe, 8c601606d23367b1, 94ac5e158bc45b5a and 724272b6bb94e4b5."
+}

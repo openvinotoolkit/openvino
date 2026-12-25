@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 731,
+  "total": 732,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7916,6 +7916,17 @@
       "category": "Network",
       "signature_hash": "3e1b5f493929bf46",
       "pr_number": "41495"
+    },
+    {
+      "investigation_id": "2026-12-25-06-43-15-203-51736552583",
+      "run_id": "51736552583",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51736552583",
+      "workflow_name": "Android",
+      "timestamp": "2026-12-25T06:43:15Z",
+      "title": "Android CXX tests fail in Set up Java 17 - Adoptium API offline (HTTP 403)",
+      "category": "External Service",
+      "signature_hash": "c65806ce0bb09ec5",
+      "pr_number": "39730"
     }
   ]
 }
