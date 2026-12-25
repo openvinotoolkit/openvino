@@ -17,6 +17,15 @@ from openvino.tools.ovc.cli_parser import input_to_input_cut_info, parse_inputs,
 from openvino.tools.ovc.error import Error
 
 
+def _is_torchscript_available(torch_module=None):
+    if torch_module is None:
+        torch_module = sys.modules.get("torch")
+    if torch_module is None:
+        return False
+    jit = getattr(torch_module, "jit", None)
+    return hasattr(jit, "script") and hasattr(jit, "load")
+
+
 def extract_module_extensions(args):
     from openvino.frontend.pytorch.module_extension import ModuleExtension
     extensions = args.get('extension', []) or []
@@ -183,10 +192,16 @@ def _build_dynamic_shapes(inputs, input_specs=None, input_names=None, input_alia
         spec = input_specs[assigned[i]] if assigned[i] is not None else None
         if isinstance(leaf, torch.Tensor) and spec is not None and spec.shape is not None:
             if not spec.shape.rank.is_static:
-                raise Error("torch.export requires an input shape with a static rank; use dynamo=False otherwise.")
+                msg = "torch.export requires an input shape with a static rank"
+                if _is_torchscript_available(torch):
+                    msg += "; use dynamo=False otherwise"
+                raise Error(msg + ".")
             if not spec.shape.compatible(PartialShape(list(leaf.shape))):
-                raise Error(f"Input shape {spec.shape} is incompatible with example_input shape {list(leaf.shape)}. "
-                            "Provide a matching example_input or use dynamo=False.")
+                msg = (f"Input shape {spec.shape} is incompatible with example_input shape {list(leaf.shape)}. "
+                       "Provide a matching example_input")
+                if _is_torchscript_available(torch):
+                    msg += " or use dynamo=False"
+                raise Error(msg + ".")
         ss = spec_shapes[assigned[i]] if assigned[i] is not None else None
         flat_dim_specs.append(_dims_for_tensor(leaf, ss))
 
@@ -219,15 +234,20 @@ def get_pytorch_decoder(model, example_inputs, args):
             raise RuntimeError("NNCF models produced by nncf<2.6 are not "
                                "supported directly. Please upgrade nncf or "
                                "export to ONNX first.")
+    torchscript_available = _is_torchscript_available(torch)
     dynamo = args.get("dynamo", False)
     if dynamo and isinstance(model, getattr(torch.jit, "ScriptFunction", ())):
-        raise Error("torch.export does not support torch.jit.ScriptFunction; pass dynamo=False to use TorchScript.")
+        if torchscript_available:
+            raise Error("torch.export does not support torch.jit.ScriptFunction; pass dynamo=False to use TorchScript.")
+        raise Error("torch.export does not support torch.jit.ScriptFunction.")
     use_dynamo = dynamo and isinstance(model, torch.nn.Module)
     is_exported = TorchFXPythonDecoder is not None and isinstance(model, torch.export.ExportedProgram)
     is_exported_decoder = getattr(model, "_is_exported_program", False)
     inputs = prepare_torch_inputs(example_inputs, preserve_lists=use_dynamo or is_exported or is_exported_decoder)
     if use_dynamo and inputs is None:
-        raise Error("example_input is required when dynamo=True; pass dynamo=False to use TorchScript.")
+        if torchscript_available:
+            raise Error("example_input is required when dynamo=True; pass dynamo=False to use TorchScript.")
+        raise Error("example_input is required to convert a PyTorch model with torch.export.")
     elif use_dynamo and (TorchFXPythonDecoder is None or not hasattr(getattr(torch.export, "Dim", None), "AUTO")):
         raise Error("torch.export conversion requires PyTorch >= 2.6; pass dynamo=False to use TorchScript.")
 
@@ -266,8 +286,11 @@ def get_pytorch_decoder(model, example_inputs, args):
             leaves, _ = tree_flatten(inputs)
             tensor_ids = [id(leaf) for leaf in leaves if isinstance(leaf, torch.Tensor)]
             if len(tensor_ids) != len(set(tensor_ids)):
-                raise Error("example_input contains the same tensor in multiple positions; torch.export can "
-                            "specialize these inputs as aliases. Provide separate tensors or use dynamo=False.")
+                msg = ("example_input contains the same tensor in multiple positions; torch.export can "
+                       "specialize these inputs as aliases. Provide separate tensors")
+                if torchscript_available:
+                    msg += " or use dynamo=False"
+                raise Error(msg + ".")
             input_names = None
             shape_inputs = inputs
             if input_specs and any(spec.name for spec in input_specs):
@@ -329,6 +352,11 @@ def get_pytorch_decoder(model, example_inputs, args):
                            for spec in input_specs if spec.name in input_aliases):
                         raise Error("Input names changed during torch.export. Use positional inputs instead.")
         else:
+            if not torchscript_available:
+                raise Error(
+                    "TorchScript conversion (dynamo=False) is not supported with PyTorch >= 2.16, "
+                    "which removed TorchScript. Use convert_model(model, example_input=...) with torch.export instead."
+                )
             decoder = TorchScriptPythonDecoder(
                 model,
                 example_input=inputs,
@@ -348,12 +376,14 @@ def get_pytorch_decoder(model, example_inputs, args):
     return args
 
 
-def _is_pytorch_zip(path):
-    """Check if a file looks like a PyTorch archive (TorchScript or ExportedProgram).
+def _classify_pytorch_zip(path):
+    """Classify a file as a PyTorch archive kind: 'exported', 'torchscript', 'pickle', or None.
 
-    Both formats are ZIP archives with specific internal entries.
-    This lightweight check avoids expensive torch.jit.load / torch.export.load
-    calls (and their warnings/side effects) on non-PyTorch files.
+    PyTorch archives are ZIP files with specific internal entries. This lightweight
+    check avoids expensive torch.jit.load / torch.export.load calls (and their
+    warnings/side effects) on non-PyTorch files. All entries are scanned so
+    'exported' always takes priority over 'torchscript' / 'pickle' (a legacy
+    ExportedProgram may contain both serialized_*.json and data.pkl/constants.pkl).
     """
     import zipfile
     # Maximum bytes to read from the "archive_format" entry. The expected
@@ -363,17 +393,16 @@ def _is_pytorch_zip(path):
     _ARCHIVE_FORMAT_MAX_BYTES = 16
     try:
         if not zipfile.is_zipfile(path):
-            return False
+            return None
+        has_constants_pkl = False
+        has_data_pkl = False
         with zipfile.ZipFile(path, 'r') as zf:
             for info in zf.infolist():
                 name = info.filename
                 basename = name.rsplit('/', 1)[-1] if '/' in name else name
-                # TorchScript archives contain data.pkl and constants.pkl
-                if basename == 'data.pkl' or basename == 'constants.pkl':
-                    return True
                 # Older ExportedProgram format (PyTorch ≤2.6)
                 if basename.startswith('serialized_') and basename.endswith('.json'):
-                    return True
+                    return "exported"
                 # Newer PT2 archive format (PyTorch ≥2.7): contains an
                 # "archive_format" entry whose content is b"pt2". Reject
                 # entries with unexpected uncompressed size up-front and
@@ -386,12 +415,26 @@ def _is_pytorch_zip(path):
                         with zf.open(info, 'r') as fh:
                             data = fh.read(_ARCHIVE_FORMAT_MAX_BYTES)
                         if data == b'pt2':
-                            return True
+                            return "exported"
                     except Exception:
                         pass
-            return False
+                # TorchScript archives contain data.pkl and constants.pkl
+                if basename == 'constants.pkl':
+                    has_constants_pkl = True
+                elif basename == 'data.pkl':
+                    has_data_pkl = True
+            if has_constants_pkl:
+                return "torchscript"
+            if has_data_pkl:
+                return "pickle"
+            return None
     except Exception:
-        return False
+        return None
+
+
+def _is_pytorch_zip(path):
+    """Check if a file looks like a PyTorch archive (TorchScript or ExportedProgram)."""
+    return _classify_pytorch_zip(path) is not None
 
 
 def get_pytorch_decoder_for_model_on_disk(argv, args):
@@ -411,7 +454,8 @@ def get_pytorch_decoder_for_model_on_disk(argv, args):
     # that contain PyTorch-specific entries. This avoids importing torch,
     # emitting misleading warnings, and running pickle-based deserialization
     # on non-PyTorch files (e.g. ONNX, TF, TFLite).
-    if not _is_pytorch_zip(input_model):
+    zip_kind = _classify_pytorch_zip(input_model)
+    if zip_kind is None:
         return False
 
     try:
@@ -423,10 +467,17 @@ def get_pytorch_decoder_for_model_on_disk(argv, args):
         # Mirror the broad-except pattern used in convert_impl.py.
         return False
 
+    has_jit_load = hasattr(getattr(torch, "jit", None), "load")
+    if not has_jit_load and zip_kind == "torchscript":
+        raise Error(
+            f"Cannot load TorchScript model '{input_model}' with PyTorch >= 2.16, which removed torch.jit.load. "
+            "Load it with PyTorch < 2.16 or save the model with torch.export.save() instead."
+        )
+
     inputs = prepare_torch_inputs(example_inputs)
     # SECURITY: torch.jit.load / torch.export.load unpickle, so a malicious
     # archive can execute arbitrary code. Mitigations:
-    #   1. _is_pytorch_zip() above rejects anything that isn't a ZIP with
+    #   1. _classify_pytorch_zip() above rejects anything that isn't a ZIP with
     #      PyTorch-specific entries, shrinking the attack surface.
     #   2. input_model comes from the OVC CLI / Python API; the trust
     #      boundary is the caller, who already has code-exec on this host.
@@ -434,20 +485,21 @@ def get_pytorch_decoder_for_model_on_disk(argv, args):
     #      weights_only / safe mode for TorchScript / older PT2 archives.
     log.warning("Loading PyTorch model from '%s'. PyTorch archives are deserialized via pickle; only load model files you trust.", input_model)
 
-    # attempt to load scripted model
-    try:
-        model = torch.jit.load(input_model) # nosec B614 - see note above
-        model.eval()
-        decoder = TorchScriptPythonDecoder(
-            model,
-            example_input=inputs,
-            shared_memory=args.get("share_weights", True),
-            module_extensions=extract_module_extensions(args))
-        argv.input_model = decoder
-        argv.framework = 'pytorch'
-        return True
-    except Exception:
-        pass
+    if has_jit_load:
+        # attempt to load scripted model
+        try:
+            model = torch.jit.load(input_model) # nosec B614 - see note above
+            model.eval()
+            decoder = TorchScriptPythonDecoder(
+                model,
+                example_input=inputs,
+                shared_memory=args.get("share_weights", True),
+                module_extensions=extract_module_extensions(args))
+            argv.input_model = decoder
+            argv.framework = 'pytorch'
+            return True
+        except Exception:
+            pass
 
     # attempt to load exported model
     try:
@@ -549,7 +601,8 @@ def default_dynamo(model):
 
 def can_suggest_dynamo(model, args):
     torch = sys.modules.get("torch")
-    return (torch is not None and not args.get("dynamo", False) and isinstance(model, torch.nn.Module)
+    return (torch is not None and _is_torchscript_available(torch) and not args.get("dynamo", False)
+            and isinstance(model, torch.nn.Module)
             and not isinstance(model, getattr(torch.jit, "ScriptModule", ())))
 
 
