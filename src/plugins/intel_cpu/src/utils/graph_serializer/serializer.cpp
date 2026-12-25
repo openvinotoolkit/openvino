@@ -13,6 +13,8 @@
 #include <ostream>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "cpu/platform.hpp"
 #include "openvino/core/model.hpp"
@@ -30,9 +32,9 @@ namespace ov::intel_cpu {
 
 class WeightlessWriter : public util::ConstantWriter {
 public:
-    explicit WeightlessWriter(util::ConstantWriter& other) : util::ConstantWriter(other), m_offset{} {}
-
-    WeightlessWriter(std::ostream& bin_file) : util::ConstantWriter(bin_file), m_offset{} {}
+    explicit WeightlessWriter(util::ConstantWriter& other)
+        : util::ConstantWriter(other),
+          m_writer(get_shared_writer(other)) {}
 
     WeightlessWriter::FilePosition write([[maybe_unused]] const char* ptr,
                                          size_t size,
@@ -47,10 +49,14 @@ public:
             offset = m_offset;
             m_offset += size;
         } else {
-            offset = util::ConstantWriter::write(ptr, size, new_size, compress_to_fp16, src_type, ptr_is_temporary);
+            offset = m_writer.get().write(ptr, size, new_size, compress_to_fp16, src_type, ptr_is_temporary);
         }
 
         return offset;
+    }
+
+    WeightlessWriter::FilePosition write(const std::vector<std::string_view>& chunks, size_t& new_size) override {
+        return m_writer.get().write(chunks, new_size);
     }
 
     void skip_weights(bool skip_weights) {
@@ -58,7 +64,14 @@ public:
     }
 
 private:
-    WeightlessWriter::FilePosition m_offset;
+    static util::ConstantWriter& get_shared_writer(util::ConstantWriter& writer) {
+        auto* weightless_writer = dynamic_cast<WeightlessWriter*>(&writer);
+        return weightless_writer ? weightless_writer->m_writer.get() : writer;
+    }
+
+    // Each node has its own serializer. They all share this writer, which stores identical constants only once.
+    std::reference_wrapper<util::ConstantWriter> m_writer;
+    WeightlessWriter::FilePosition m_offset{};
     bool m_skip_weights = false;
 };
 

@@ -45,6 +45,12 @@ ConstantWriter::FilePosition ConstantWriter::write(const char* ptr,
     const auto fp16_data = compress_to_fp16 ? compress_data_to_fp16(ptr, size, src_type, new_size) : nullptr;
     const auto data_ptr = compress_to_fp16 ? fp16_data.get() : ptr;
 
+    const auto alignment = compress_to_fp16 ? element::f16.size() : src_type.size();
+    // the same bytes may have been written for a type with a smaller alignment
+    const auto is_aligned = [&](FilePosition offset) {
+        return align_padding_size(alignment, static_cast<size_t>(m_blob_offset + offset)) == 0;
+    };
+
     HashValue hash = 0;
     if (m_enable_compression) {
         // This hash is weak (but efficient). For example current hash algorithms gives
@@ -56,13 +62,13 @@ ConstantWriter::FilePosition ConstantWriter::write(const char* ptr,
         const auto found = m_hash_to_file_positions.equal_range(hash);
         // iterate over all matches of the key in the multimap
         for (auto it = found.first; it != found.second; ++it) {
-            if (it->second.size == size && memcmp(ptr, it->second.ptr, size) == 0) {
+            if (it->second.size == size && is_aligned(it->second.offset) && memcmp(ptr, it->second.ptr, size) == 0) {
                 return it->second.offset;
             }
         }
     }
 
-    pad_to_alignment(m_binary_output.get(), compress_to_fp16 ? element::f16.size() : src_type.size());
+    pad_to_alignment(m_binary_output.get(), alignment);
     const FilePosition aligned_pos = m_binary_output.get().tellp();
     const FilePosition offset = aligned_pos - m_blob_offset;
 
