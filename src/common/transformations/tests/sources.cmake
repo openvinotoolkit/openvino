@@ -35,6 +35,7 @@ set(COMMON_OPTIMIZATIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/concat_reduce_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/concat_to_broadcast_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/constants_reduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/conv_mul_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/conv_to_binary_conv.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/convert_compression_only_to_legacy_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/convert_convertlike.cpp

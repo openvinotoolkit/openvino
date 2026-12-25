@@ -4,6 +4,8 @@
 
 #include "transformations/common_optimizations/conv_mul_fusion.hpp"
 
+#include <algorithm>
+
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
@@ -12,6 +14,7 @@
 #include "openvino/op/group_conv.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/utils/utils.hpp"
@@ -27,17 +30,24 @@ ConvolutionMultiplyFusion::ConvolutionMultiplyFusion() {
     auto input = pattern::any_input();
     auto weights = pattern::any_input(ov::pass::pattern::has_static_dim(0) /* has OIYX layout */);
     auto conv = pattern::wrap_type<v1::Convolution>({input, weights}, pattern::consumers_count(1));
+    auto transpose =
+        pattern::wrap_type<v1::Transpose>({conv, pattern::wrap_type<v0::Constant>()}, pattern::consumers_count(1));
+    auto conv_or_transpose = std::make_shared<pattern::op::Or>(OutputVector{conv, transpose});
     auto mul_const = pattern::wrap_type<v0::Constant>(pattern::has_static_shape());
-    auto mul = pattern::wrap_type<v1::Multiply>({conv, mul_const});
+    auto mul = pattern::wrap_type<v1::Multiply>({conv_or_transpose, mul_const});
 
-    matcher_pass_callback callback = [conv, input, weights, mul, mul_const](pattern::Matcher& m) -> bool {
+    matcher_pass_callback callback = [conv, input, weights, transpose, mul, mul_const](pattern::Matcher& m) -> bool {
         const auto& pattern_to_output = m.get_pattern_value_map();
 
         const auto& m_weights = pattern_to_output.at(weights);
         const auto& m_const = pattern_to_output.at(mul_const);
         const auto& m_input = pattern_to_output.at(input);
         const auto& m_conv = pattern_to_output.at(conv).get_node_shared_ptr();
-        const auto& m_mul = pattern_to_output.at(mul).get_node_shared_ptr();
+        const auto m_mul = ov::as_type_ptr<v1::Multiply>(pattern_to_output.at(mul).get_node_shared_ptr());
+        const auto transpose_it = pattern_to_output.find(transpose);
+        const auto m_transpose = transpose_it == pattern_to_output.end()
+                                     ? nullptr
+                                     : ov::as_type_ptr<v1::Transpose>(transpose_it->second.get_node_shared_ptr());
 
         const auto& channel_dim = m_weights.get_partial_shape()[0].get_length();
         const auto& weights_rank = m_weights.get_partial_shape().rank().get_length();
@@ -45,13 +55,28 @@ ConvolutionMultiplyFusion::ConvolutionMultiplyFusion() {
 
         bool is_scalar_multiplier(shape_size(const_shape) == 1);
 
-        // Check that constant has shape [1, C, 1, 1] where the number of 1 is equal to
-        // the number of spatial dimensions or it's a scalar. That means that Constant
-        // applied per channel and can be fused into Convolution weights.
-        // Also Constant shape rank must be less or equal Convolution output shape
-        // otherwise fusion will break output broadcasting
+        // Only scalar or channel-wise scaling can be folded into the weights.
+        auto channel_axis = size_t{1};
+        if (m_transpose) {
+            if (m_mul->get_autob() != op::AutoBroadcastType::NUMPY || !m_conv->get_control_dependencies().empty() ||
+                !m_conv->get_control_dependents().empty() || !m_transpose->get_control_dependencies().empty() ||
+                !m_transpose->get_control_dependents().empty()) {
+                return false;
+            }
+            const auto order =
+                ov::as_type_ptr<v0::Constant>(m_transpose->get_input_node_shared_ptr(1))->cast_vector<int64_t>();
+            // With an empty order Transpose reverses the dimensions.
+            if (order.empty()) {
+                channel_axis = weights_rank - 2;
+            } else {
+                const auto channel = std::find(order.begin(), order.end(), 1);
+                if (order.size() != static_cast<size_t>(weights_rank) || channel == order.end())
+                    return false;
+                channel_axis = std::distance(order.begin(), channel);
+            }
+        }
         auto expected_shape = Shape(weights_rank, 1);
-        expected_shape[1] = channel_dim;
+        expected_shape[channel_axis] = channel_dim;
 
         if (!op_util::check_for_broadcast(expected_shape, const_shape)) {
             return false;
@@ -73,11 +98,19 @@ ConvolutionMultiplyFusion::ConvolutionMultiplyFusion() {
         // Multiply convolution weights with aligned Constant values
         auto weights_multiply = std::make_shared<v1::Multiply>(m_weights, final_const);
 
-        // Replace Convolution->Multiply with Convolution with new inputs
         auto new_conv = m_conv->clone_with_new_inputs({m_input, weights_multiply});
-        new_conv->set_friendly_name(m_mul->get_friendly_name());
-        copy_runtime_info({m_conv, m_mul}, {new_conv, final_const.get_node_shared_ptr(), weights_multiply});
-        replace_node(m_mul, new_conv);
+        NodeVector sources{m_conv, m_mul};
+        NodeVector replacements{new_conv, final_const.get_node_shared_ptr(), weights_multiply};
+        auto replacement = new_conv;
+        if (m_transpose) {
+            new_conv->set_friendly_name(m_conv->get_friendly_name());
+            replacement = m_transpose->clone_with_new_inputs({new_conv, m_transpose->input_value(1)});
+            sources.push_back(m_transpose);
+            replacements.push_back(replacement);
+        }
+        replacement->set_friendly_name(m_mul->get_friendly_name());
+        copy_runtime_info(sources, replacements);
+        replace_node(m_mul, replacement);
         return true;
     };
 
