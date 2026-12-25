@@ -9,6 +9,7 @@
 #include <locale>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "builder/api/metadata_store.hpp"
 #include "builder/arch/mmproj_builder.hpp"
@@ -49,6 +50,7 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/pass/serialize.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/rt_info/fused_names_attribute.hpp"
 
 namespace {
@@ -1592,6 +1594,9 @@ INSTANTIATE_TEST_SUITE_P(VisionEncoders,
                                            std::make_pair("muse-glimmer", "vision.patch_size"),
                                            std::make_pair("muse-glimmer", "vision.window_size"),
                                            std::make_pair("muse-glimmer", "vision.merge"),
+                                           std::make_pair("muse-glimmer-1.5", "vision.patch_size"),
+                                           std::make_pair("muse-glimmer-1.5", "vision.window_size"),
+                                           std::make_pair("muse-glimmer-1.5", "vision.merge"),
                                            std::make_pair("qwen3vl_merger", "clip.vision.embedding_length"),
                                            std::make_pair("qwen3vl_merger", "clip.vision.attention.head_count")));
 
@@ -1880,6 +1885,90 @@ TEST_F(GGUFMMProj, Qwen25OmniResolvesProjectorPerModality) {
         EXPECT_TRUE(std::any_of(inputs.begin(), inputs.end(), [&](const ov::Output<ov::Node>& input) {
             return input.get_names().count(name);
         })) << name;
+    }
+}
+
+TEST_F(GGUFMMProj, MuseGlimmerFramePairFollowsSecondPatchSlab) {
+    const auto build = [&](const std::string& projector,
+                           bool second_slab,
+                           const std::vector<uint64_t>& slab = {2, 2, 3, 8}) {
+        writer = ov_gguf_test::GgufWriter{};
+        writer.kv_str("general.architecture", "clip");
+        writer.kv_bool("clip.use_gelu", true);
+        encoder("vision", projector);
+        if (second_slab)
+            weight("v.patch_embd.weight.1", slab);
+        weight("mm.0.weight", {32, 10});
+        weight("mm.1.weight", {10, 10});
+        weight("mm.2.weight", {10, 6});
+        return convert();
+    };
+    const auto has_input = [](const std::shared_ptr<ov::Model>& model, const std::string& name) {
+        const auto& inputs = model->inputs();
+        return std::any_of(inputs.begin(), inputs.end(), [&](const ov::Output<ov::Node>& input) {
+            return input.get_names().count(name) != 0;
+        });
+    };
+    const auto additions = [](const std::shared_ptr<ov::Model>& model) {
+        const auto ops = model->get_ops();
+        return std::count_if(ops.begin(), ops.end(), [](const std::shared_ptr<ov::Node>& node) {
+            return ov::is_type<ov::op::v1::Add>(node);
+        });
+    };
+
+    const auto folded = build("muse-glimmer", false);
+    EXPECT_FALSE(has_input(folded, "vision.pixel_values_1"));
+    EXPECT_FALSE(has_input(folded, "vision.pool_indices"));
+
+    // The frame pair replaces the patch bias: one Add for the second slab, none for the bias.
+    const auto pair = build("muse-glimmer", true);
+    EXPECT_TRUE(has_input(pair, "vision.pixel_values_1"));
+    EXPECT_FALSE(has_input(pair, "vision.pool_indices"));
+    EXPECT_EQ(additions(pair), additions(folded));
+
+    const auto pooled = build("muse-glimmer-1.5", true);
+    EXPECT_TRUE(has_input(pooled, "vision.pixel_values_1"));
+    EXPECT_TRUE(has_input(pooled, "vision.pool_indices"));
+    EXPECT_EQ(additions(pooled), additions(folded));
+
+    // Only the 1.5 encoder exceeds the f16 range, so only its activations are kept in f32.
+    const auto unprotected = [](const std::shared_ptr<ov::Model>& model) {
+        std::unordered_set<const ov::Node*> dependent;
+        size_t activations = 0, missing = 0;
+        for (const auto& node : model->get_ordered_ops()) {
+            bool depends = ov::is_type<ov::op::v0::Parameter>(node);
+            for (const auto& input : node->input_values())
+                depends = depends || dependent.count(input.get_node());
+            if (!depends)
+                continue;
+            dependent.insert(node.get());
+            if (ov::is_type<ov::op::v0::Parameter>(node) || ov::is_type<ov::op::v0::Result>(node) ||
+                !node->get_output_element_type(0).is_real())
+                continue;
+            ++activations;
+            missing += !ov::is_conversion_disabled(node, ov::element::f16);
+        }
+        EXPECT_GT(activations, 0u);
+        return missing;
+    };
+    const std::vector<std::string> precision_key{"gguf_mmproj", "vision.activation_precision"};
+    EXPECT_FALSE(pair->has_rt_info(precision_key));
+    EXPECT_GT(unprotected(pair), 0u);
+    ASSERT_TRUE(pooled->has_rt_info(precision_key));
+    EXPECT_EQ(pooled->get_rt_info<std::string>(precision_key), "f32");
+    EXPECT_EQ(unprotected(pooled), 0u);
+    for (const auto& [name, adapted] : ov::frontend::gguf::adapt_to_genai(pooled))
+        EXPECT_EQ(unprotected(adapted), 0u) << name;
+
+    OV_EXPECT_THROW(build("muse-glimmer-1.5", false), ov::Exception, testing::HasSubstr("v.patch_embd.weight.1"));
+
+    // A second slab of another shape would broadcast or fail at inference.
+    for (const std::vector<uint64_t>& slab : {std::vector<uint64_t>{2, 2, 3, 1}, {1, 1, 3, 8}, {2, 2, 1, 8}}) {
+        for (const std::string projector : {"muse-glimmer", "muse-glimmer-1.5"}) {
+            OV_EXPECT_THROW(build(projector, true, slab),
+                            ov::Exception,
+                            testing::HasSubstr("must have the shape of v.patch_embd.weight"));
+        }
     }
 }
 
@@ -2319,6 +2408,9 @@ TEST_P(GGUFMMProjDynamicAccuracy, ReusesCompiledModelAcrossGrids) {
 INSTANTIATE_TEST_SUITE_P(Reference,
                          GGUFMMProjDynamicAccuracy,
                          ::testing::Values("muse-glimmer",
+                                           "muse-glimmer_pair",
+                                           "muse-glimmer-1.5",
+                                           "muse-glimmer-1.5_video",
                                            "inkling2v",
                                            "qwen2.5vl_merger_grids",
                                            "resampler_grids",
@@ -2491,7 +2583,7 @@ TEST_P(GGUFMMProjGenAIVisionLayout, MatchesSourceGraph) {
             }
             actual =
                 infer(models.at("vision_embeddings"), {{"pixel_values", values}, {"image_position_ids", positions}});
-        } else if (projector == "muse-glimmer") {
+        } else if (projector == "muse-glimmer" || projector == "muse-glimmer-1.5") {
             const size_t dim = 3 * patch * patch;
             ov::Tensor values(ov::element::f32, {count, dim});
             for (size_t i = 0; i < count; ++i)
@@ -2600,6 +2692,7 @@ INSTANTIATE_TEST_SUITE_P(Reference,
                                            "gemma4v_one_sided",
                                            "gemma4uv",
                                            "muse-glimmer",
+                                           "muse-glimmer-1.5",
                                            "qwen3vl_merger",
                                            "lfm2",
                                            "lfm2_no_norm"));

@@ -87,6 +87,7 @@ constexpr ProjectorTopology projector_catalog[] = {
     {"vision", "phi4", EncoderTopology::PHI4},
     {"vision", "lfm2", EncoderTopology::LFM2, 0, ProjectorLayout::Image},
     {"vision", "muse-glimmer", EncoderTopology::MUSE_GLIMMER, 0, ProjectorLayout::WindowedPatches},
+    {"vision", "muse-glimmer-1.5", EncoderTopology::MUSE_GLIMMER, 0, ProjectorLayout::WindowedPatches},
     {"vision", "inkling2v", EncoderTopology::INKLING2},
     {"vision", "gemma4v", EncoderTopology::GEMMA4, RMS_NORM, ProjectorLayout::PaddedPatches},
     {"vision", "gemma4uv", EncoderTopology::UNIFIED_VISION, 0, ProjectorLayout::PaddedPatches},
@@ -302,6 +303,9 @@ public:
         result.config[modality + ".merge"] = std::to_string(c.merge);
         if (c.topology == EncoderTopology::MUSE_GLIMMER)
             result.config["vision.window_size"] = std::to_string(muse_window);
+        // The feed-forward output of the last Muse Glimmer 1.5 block reaches 2e5, beyond F16.
+        if (c.projector == "muse-glimmer-1.5")
+            result.config["vision.activation_precision"] = "f32";
         if (c.topology == EncoderTopology::RESAMPLER) {
             result.config["vision.minicpmv_version"] = std::to_string(c.version);
             result.config["vision.query_count"] = std::to_string(c.queries);
@@ -573,15 +577,20 @@ private:
         return concat(a, b);
     }
     // Resizes a square [side*side, width] learned position table to the grid of `like`; NCHW result.
+    // `transposed` reads the table with its two axes exchanged.
     GgufValue resize_square_table(const GgufValue& table,
                                   const GgufValue& like,
                                   int64_t width,
                                   int interpolation_mode,
-                                  const char* family) {
+                                  const char* family,
+                                  bool transposed = false) {
         const int64_t side = int64_t(std::sqrt(double(table.ne(1))));
         OPENVINO_ASSERT(side * side == table.ne(1), "[GGUF] ", family, " position table must be square");
+        std::vector<int64_t> to_nchw{0, 3, 1, 2};
+        if (transposed)
+            std::swap(to_nchw[2], to_nchw[3]);
         return g.node("GGML_OP_UPSCALE",
-                      {transpose(reshape(table, {1, side, side, width}), {0, 3, 1, 2}), like},
+                      {transpose(reshape(table, {1, side, side, width}), std::move(to_nchw)), like},
                       0,
                       {{"resize_like", true}, {"interpolation_mode", interpolation_mode}});
     }
@@ -974,10 +983,30 @@ private:
     GgufValue muse_glimmer_vision(const EncoderConfig& c) {
         auto pixels = g.add_input("vision.pixel_values", ov::element::f32, {1, 3, -1, -1});
         auto spatial = convolution(pixels, "v.patch_embd.weight", c.patch);
-        auto x = patch_embeddings(spatial, c.width);
+        const bool pooled = c.projector == "muse-glimmer-1.5";
+        const bool temporal = pooled || g.tensors().has("v.patch_embd.weight.1");
+        if (temporal) {
+            // One kernel slab per frame of a pair; a still image is its own second frame.
+            const auto first_slab = g.tensors().require("v.patch_embd.weight");
+            const auto second_slab = g.tensors().require("v.patch_embd.weight.1");
+            for (size_t axis = 0; axis < 4; ++axis) {
+                OPENVINO_ASSERT(second_slab.ne(axis) == first_slab.ne(axis),
+                                "[GGUF] Muse Glimmer v.patch_embd.weight.1 must have the shape of v.patch_embd.weight");
+            }
+            auto second = g.add_input("vision.pixel_values_1", ov::element::f32, {1, 3, -1, -1});
+            spatial = add(spatial, convolution(second, second_slab, c.patch));
+        }
+        // As in llama.cpp, the frame pair path has no patch bias.
+        auto x = patch_embeddings(spatial, c.width, !temporal);
         auto table = g.tensors().require("v.position_embd.weight");
-        table = resize_square_table(table, spatial, c.width, 1, "Muse Glimmer");
-        x = add(x, reshape(transpose(table, {0, 2, 3, 1}), {1, 1, -1, c.width}));
+        // As in llama.cpp, the 1.0 table is resized with height and width exchanged and then read in
+        // raster order: the transposed table resized to the grid, read column by column.
+        const bool exchanged = !pooled;
+        table = resize_square_table(table, spatial, c.width, 1, "Muse Glimmer", exchanged);
+        std::vector<int64_t> to_tokens{0, 2, 3, 1};
+        if (exchanged)
+            std::swap(to_tokens[1], to_tokens[2]);
+        x = add(x, reshape(transpose(table, std::move(to_tokens)), {1, 1, -1, c.width}));
         x = gather_rows(x, "patch_indices");
         auto pos_x = index_input("position_x"), pos_y = index_input("position_y");
         muse_window = int64_t(std::sqrt(double(g.tensors().require("v.position_embd.weight").ne(1))));
@@ -985,6 +1014,11 @@ private:
         auto mask = g.add_input("vision.window_mask", ov::element::f32, {-1, 1, 1, muse_window * muse_window});
         x = vit(x, c, {}, pos_x, mask, pos_y);
         x = gather_rows(x, "output_indices");
+        if (pooled) {
+            // Mean of four source patches per cell: a 2x2 block for video, one patch four times for an image.
+            x = transpose(reshape(gather_rows(x, "pool_indices"), {1, -1, 4, c.width}));
+            x = reshape(g.node("GGML_OP_MEAN", {x}), {1, 1, -1, c.width});
+        }
         x = gather_rows(x, "merge_indices");
         // Channel-outer pixel shuffle: each channel's spatial neighbours stay together.
         x = reshape(x, {1, -1, c.merge * c.merge, c.width});

@@ -81,11 +81,16 @@ def index_row(values):
     return np.asarray(values, np.int32).reshape(1, 1, 1, -1)
 
 
-def muse_glimmer_indices(height, width, window, merge=2):
+def muse_glimmer_indices(height, width, window, merge=2, pool=None):
     """Encoder inputs matching clip.cpp's Muse Glimmer window and shuffle ordering. Every window is
-    padded to window^2 slots that repeat its first patch and are masked out as keys."""
-    if min(height, width, window, merge) <= 0 or height % merge or width % merge:
+    padded to window^2 slots that repeat its first patch and are masked out as keys. With `pool`
+    (Muse Glimmer 1.5: 1 for images, 2 for video) `pool_indices` lists four source patches for
+    every cell of the pooled grid and the shuffle runs over that grid."""
+    scale = merge * (pool or 1)
+    if min(height, width, window, merge) <= 0 or height % scale or width % scale:
         raise ValueError("Muse Glimmer grid must be positive and divisible by its merge size")
+    if pool not in (None, 1, 2):
+        raise ValueError("Muse Glimmer pooling factor must be 1 or 2")
     groups = [[y * width + x
                for y in range(wy, min(wy + window, height))
                for x in range(wx, min(wx + window, width))]
@@ -96,10 +101,16 @@ def muse_glimmer_indices(height, width, window, merge=2):
     inverse = np.empty(height * width, np.int32)
     inverse[order[valid]] = np.flatnonzero(valid)
     rows, cols = np.divmod(order, width)
+    pooled = {}
+    if pool:
+        pooled["pool_indices"] = index_row([(y * pool + k // 2 % pool) * width + x * pool + k % pool
+                                            for y in range(height // pool) for x in range(width // pool)
+                                            for k in range(4)])
     return {"patch_indices": index_row(order), "output_indices": index_row(inverse),
             "position_x": index_row(cols + 1), "position_y": index_row(rows + 1),
-            "merge_indices": index_row(merge_window_order(height, width, merge)),
-            "window_mask": np.where(valid, 0, -np.inf).astype(np.float32).reshape(len(groups), 1, 1, slots)}
+            "merge_indices": index_row(merge_window_order(height // (pool or 1), width // (pool or 1), merge)),
+            "window_mask": np.where(valid, 0, -np.inf).astype(np.float32).reshape(len(groups), 1, 1, slots),
+            **pooled}
 
 
 def inkling_vision_indices(rows, cols, merge):
@@ -114,7 +125,7 @@ WHISPER_AUDIO = {"qwen2a", "ultravox", "voxtral", "musicflamingo", "meralion", "
 
 FIXED_VISION = {"gemma3", "idefics3", "internvl", "janus_pro", "mlp"}
 DYNAMIC_VISION = {"lfm2", "gemma4v", "gemma4uv", "pixtral", "qwen2vl_merger", "qwen2.5vl_merger", "qwen3vl_merger",
-                  "muse-glimmer", "inkling2v"}
+                  "muse-glimmer", "muse-glimmer-1.5", "inkling2v"}
 
 
 def lfm2_audio_positions(frames, width):
@@ -184,9 +195,14 @@ def checkpoint_inputs(metadata, modality, width, height=None, seed=42):
     elif projector in {"gemma4v", "gemma4uv", "pixtral"}:
         rows, cols = np.indices((gh, gw))
         feeds.update({"vision.position_x": index_row(cols), "vision.position_y": index_row(rows)})
-    elif projector == "muse-glimmer":
+    elif projector in {"muse-glimmer", "muse-glimmer-1.5"}:
+        # A still image: Muse Glimmer 1.5 takes it as both frames of a pair, without pooling.
+        temporal = projector == "muse-glimmer-1.5"
+        if temporal:
+            feeds["vision.pixel_values_1"] = pixels
         feeds.update({"vision." + name: value for name, value in muse_glimmer_indices(
-            gh, gw, int(metadata["vision.window_size"]), int(metadata["vision.merge"])).items()})
+            gh, gw, int(metadata["vision.window_size"]), int(metadata["vision.merge"]),
+            pool=1 if temporal else None).items()})
     else:
         # Qwen: a still image is a repeated temporal pair, grouped into 2x2 merge windows.
         order = np.array(merge_window_order(gh, gw), np.int32)

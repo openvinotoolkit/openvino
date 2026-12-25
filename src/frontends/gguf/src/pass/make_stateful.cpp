@@ -23,6 +23,7 @@
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/group_conv.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/read_value.hpp"
 #include "openvino/op/reshape.hpp"
@@ -32,6 +33,7 @@
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/variable.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/label.hpp"
@@ -254,6 +256,86 @@ std::unordered_set<const ov::Node*> kv_concats_read_by_sdpa(const std::shared_pt
     return concats;
 }
 
+// The attention translator repeats the K/V heads after the Transpose to [B, H, L, S]:
+// cache -> [type alignment] -> Transpose -> Unsqueeze -> Broadcast or Multiply -> Reshape -> SDPA.
+// The CPU plugin's StatefulSDPAFusion matches Concat -> head repeat -> [type alignment] -> Transpose -> SDPA,
+// so for a state the repeat is moved back before the Transpose.
+void repeat_heads_before_transpose(const std::shared_ptr<ov::Node>& cache) {
+    using namespace ov::op;
+    const auto single_consumer = [](const std::shared_ptr<ov::Node>& node) -> std::shared_ptr<ov::Node> {
+        const auto consumers = node->output(0).get_target_inputs();
+        return consumers.size() == 1 ? consumers.begin()->get_node()->shared_from_this() : nullptr;
+    };
+    std::vector<std::shared_ptr<ov::Node>> readers;
+    for (const auto& input : cache->output(0).get_target_inputs()) {
+        if (input.get_index() == 0)
+            readers.push_back(input.get_node()->shared_from_this());
+    }
+    for (auto reader : readers) {
+        std::shared_ptr<ov::Node> align;
+        if (ov::is_type_any_of<v1::ConvertLike, v0::Convert>(reader)) {
+            align = reader;
+            reader = single_consumer(align);
+        }
+        const auto transpose = ov::as_type_ptr<v1::Transpose>(reader);
+        if (!transpose || !ov::op::util::has_constant_value(transpose->get_input_node_shared_ptr(1),
+                                                            std::vector<int64_t>{0, 2, 1, 3}))
+            continue;
+        const auto unsqueeze = ov::as_type_ptr<v0::Unsqueeze>(single_consumer(transpose));
+        if (!unsqueeze ||
+            !ov::op::util::has_constant_value(unsqueeze->get_input_node_shared_ptr(1), std::vector<int64_t>{2}))
+            continue;
+        const auto repeat = single_consumer(unsqueeze);
+        if (!repeat)
+            continue;
+        const auto broadcast = ov::as_type_ptr<v3::Broadcast>(repeat);
+        if (broadcast ? broadcast->get_broadcast_spec().m_type != ov::op::BroadcastType::BIDIRECTIONAL
+                      : !ov::is_type<v1::Multiply>(repeat))
+            continue;
+        const size_t data_port = repeat->get_input_node_shared_ptr(0) == unsqueeze ? 0 : 1;
+        const auto factor = ov::as_type_ptr<v0::Constant>(repeat->get_input_node_shared_ptr(1 - data_port));
+        const auto reshape = ov::as_type_ptr<v1::Reshape>(single_consumer(repeat));
+        if (!factor || !reshape)
+            continue;
+        const auto& merged = reshape->get_output_partial_shape(0);
+        if (merged.rank().is_dynamic() || merged.size() != 4 || merged[1].is_dynamic() || merged[3].is_dynamic())
+            continue;
+
+        // Only the repeat axis may differ from 1: [1, 1, factor, 1, 1]. It moves from 2 to 3 together with
+        // the head axis.
+        std::shared_ptr<v0::Constant> new_factor;
+        if (broadcast) {
+            auto target = factor->cast_vector<int64_t>();
+            if (target.size() != 5 || target[0] != 1 || target[1] != 1 || target[3] != 1 || target[4] != 1)
+                continue;
+            std::swap(target[2], target[3]);
+            new_factor = v0::Constant::create(factor->get_element_type(), factor->get_shape(), target);
+        } else {
+            auto shape = factor->get_shape();
+            if (shape.size() != 5 || shape[0] != 1 || shape[1] != 1 || shape[3] != 1 || shape[4] != 1)
+                continue;
+            std::swap(shape[2], shape[3]);
+            new_factor = std::make_shared<v0::Constant>(factor->get_element_type(), shape, factor->get_data_ptr());
+        }
+
+        // The same nodes are rewired, so that none of them stays a reader of the cache.
+        const auto consumers = reshape->output(0).get_target_inputs();
+        unsqueeze->input(0).replace_source_output(cache);
+        unsqueeze->input(1).replace_source_output(v0::Constant::create(ov::element::i64, ov::Shape{}, {3}));
+        repeat->input(1 - data_port).replace_source_output(new_factor);
+        reshape->input(1).replace_source_output(
+            v0::Constant::create(ov::element::i64,
+                                 {4},
+                                 std::vector<int64_t>{0, 0, merged[1].get_length(), merged[3].get_length()}));
+        for (auto consumer : consumers)
+            consumer.replace_source_output(transpose);
+        if (align) {
+            align->input(0).replace_source_output(reshape);
+        } else {
+            transpose->input(0).replace_source_output(reshape);
+        }
+    }
+}
 }  // namespace
 
 const std::string& gguf_recurrent_states_key() {
@@ -506,6 +588,7 @@ bool GGUFMakeStateful::run_on_model(const std::shared_ptr<ov::Model>& model) {
         // Every remaining consumer of the write (attention's read of the cache) now reads the grown
         // Concat instead.
         ov::replace_node(write, concat);
+        repeat_heads_before_transpose(concat);
         model->add_variables({var});
 
         params_to_remove.push_back(cache_param);

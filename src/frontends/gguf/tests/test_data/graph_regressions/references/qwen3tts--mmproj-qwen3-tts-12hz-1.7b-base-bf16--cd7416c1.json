@@ -86,7 +86,7 @@
       }
     },
     "audio_generation_predictor": {
-      "graph_sha256": "97e9392d55c6321f3e48fe0f3a790d2a7170b9df17958c2cf91da896d00f8ce3",
+      "graph_sha256": "e47ba0cd07fdf3fbd42743100c2a1ad6bb61c416e2a044a278599968c3792018",
       "ops": [
         ["Add","opset1",855],
         ["Broadcast","opset3",158],

@@ -32,15 +32,22 @@
 #include "openvino/frontend/gguf/set_rows_op.hpp"
 #include "openvino/op/abs.hpp"
 #include "openvino/op/assign.hpp"
+#include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/negative.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/read_value.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/scatter_update.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
 
 using namespace ov_gguf_test;
 
@@ -488,6 +495,76 @@ TEST(GGUFExtensions, GGUFMakeStatefulRecurrentRewriteIsIdempotent) {
     EXPECT_FALSE(pass.run_on_model(model));
     EXPECT_EQ(model->get_variables().size(), 1);
     EXPECT_EQ(model->get_sinks().size(), 1);
+}
+
+// The attention translator repeats the K/V heads after the Transpose (cache -> [ConvertLike] -> Transpose ->
+// Unsqueeze -> Broadcast -> Reshape -> SDPA). For a state the pass restores Concat -> head repeat ->
+// [ConvertLike] -> Transpose -> SDPA, the form CPU's stateful_sdpa_fusion matches.
+TEST(GGUFExtensions, GGUFMakeStatefulMovesHeadRepeatBeforeTranspose) {
+    using namespace ov::op;
+    const auto constant_of = [](const std::shared_ptr<ov::Node>& node, size_t port) {
+        const auto constant = ov::as_type_ptr<v0::Constant>(node->get_input_node_shared_ptr(port));
+        return constant ? constant->cast_vector<int64_t>() : std::vector<int64_t>{};
+    };
+    for (const bool with_convert_like : {false, true}) {
+        SCOPED_TRACE(with_convert_like);
+        auto q = ov::test::utils::make_param(ov::element::f16, ov::PartialShape{1, 4, -1, 4}, "q");
+        auto data = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, -1, 2, 4});
+        auto idx = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, 1, 1, -1});
+        auto cache = ov::test::utils::make_param(ov::element::f16, ov::PartialShape{1, -1, 2, 4}, "cache");
+        auto set_rows = std::make_shared<SetRows>(data, idx, cache);
+        auto cache_result = std::make_shared<v0::Result>(set_rows);
+        ov::OutputVector kv;
+        for (size_t i = 0; i < 2; ++i) {
+            ov::Output<ov::Node> read = set_rows;
+            if (with_convert_like)
+                read = std::make_shared<v1::ConvertLike>(read, q);
+            auto moved =
+                std::make_shared<v1::Transpose>(read, v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
+            auto unsqueeze = std::make_shared<v0::Unsqueeze>(moved, v0::Constant::create(ov::element::i64, {}, {2}));
+            auto broadcast =
+                std::make_shared<v3::Broadcast>(unsqueeze,
+                                                v0::Constant::create(ov::element::i64, {5}, {1, 1, 2, 1, 1}),
+                                                ov::op::BroadcastType::BIDIRECTIONAL);
+            kv.push_back(std::make_shared<v1::Reshape>(broadcast,
+                                                       v0::Constant::create(ov::element::i64, {4}, {0, 4, -1, 4}),
+                                                       true));
+        }
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, kv[0], kv[1], false);
+        auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<v0::Result>(sdpa), cache_result},
+                                                 ov::ParameterVector{q, data, idx, cache});
+
+        pass::GGUFMakeStateful pass;
+        ASSERT_TRUE(pass.run_on_model(model));
+
+        std::shared_ptr<ov::Node> concat;
+        for (const size_t port : {1, 2}) {
+            const auto transpose = sdpa->get_input_node_shared_ptr(port);
+            ASSERT_TRUE(ov::is_type<v1::Transpose>(transpose)) << transpose->get_type_name();
+            EXPECT_EQ(constant_of(transpose, 1), (std::vector<int64_t>{0, 2, 1, 3}));
+            EXPECT_EQ(transpose->get_output_partial_shape(0), ov::PartialShape({1, 4, -1, 4}));
+            auto reshape = transpose->get_input_node_shared_ptr(0);
+            if (with_convert_like) {
+                ASSERT_TRUE(ov::is_type<v1::ConvertLike>(reshape)) << reshape->get_type_name();
+                reshape = reshape->get_input_node_shared_ptr(0);
+            }
+            ASSERT_TRUE(ov::is_type<v1::Reshape>(reshape)) << reshape->get_type_name();
+            EXPECT_EQ(constant_of(reshape, 1), (std::vector<int64_t>{0, 0, 4, 4}));
+            const auto broadcast = reshape->get_input_node_shared_ptr(0);
+            ASSERT_TRUE(ov::is_type<v3::Broadcast>(broadcast));
+            EXPECT_EQ(constant_of(broadcast, 1), (std::vector<int64_t>{1, 1, 1, 2, 1}));
+            const auto unsqueeze = broadcast->get_input_node_shared_ptr(0);
+            ASSERT_TRUE(ov::is_type<v0::Unsqueeze>(unsqueeze));
+            EXPECT_EQ(constant_of(unsqueeze, 1), (std::vector<int64_t>{3}));
+            concat = unsqueeze->get_input_node_shared_ptr(0);
+            ASSERT_TRUE(ov::is_type<v0::Concat>(concat));
+        }
+        // No node of the old order reads the cache.
+        for (const auto& reader : concat->output(0).get_target_inputs()) {
+            const auto node = reader.get_node()->shared_from_this();
+            EXPECT_TRUE((ov::is_type_any_of<v0::Unsqueeze, v6::Assign, v0::Result>(node))) << node->get_type_name();
+        }
+    }
 }
 
 TEST(GGUFExtensions, GGUFMakeStatefulNormalizesCausalConvCache) {

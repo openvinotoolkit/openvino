@@ -58,6 +58,13 @@ The default decoder graph mirrors the llama.cpp backend interface:
 | `inp_kv_idx`, `token_len_per_seq` | KV write slots and per-sequence length, when the graph consumes them |
 | `cache_k_*`, `cache_v_*`, recurrent states | Previous cache/state, returned as matching outputs |
 
+The caches of the native builder keep the ggml layout `[1,T,kv_heads,head]`. With fewer key/value heads
+than query heads, the stateless graph transposes each cache to `[1,kv_heads,T,head]` and then repeats the
+heads in front of the attention. The opposite order (repeat, then Transpose) gives a wrong attention
+output in the GPU plugin for the stateless graph (seen with the default F16 inference on an integrated
+UHD 770). `GGUFMakeStateful` puts the repeat back before the Transpose, the form the CPU plugin fuses
+into its attention with a KV cache; on the same GPU the stateful graph gave the output of the CPU.
+
 `qwen4exp` declares all of its caches as recurrent states: head-major `qsa_cache_k_l*` /
 `qsa_cache_v_l*` `[1,kv_heads,keys,head]` grown by concatenation, the QSAIndexer states
 `qsa_block_keys_l*` (one pooled key per complete block), `qsa_pending_keys_l*` and
