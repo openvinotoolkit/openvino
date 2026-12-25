@@ -64,6 +64,7 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/gated_residual.hpp"
+#include "openvino/op/grid_sample.hpp"
 #include "openvino/op/group_conv.hpp"
 #include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/matmul.hpp"
@@ -167,6 +168,7 @@
 #include "transformations/op_conversions/unique_decomposition.hpp"
 #include "transformations/opset_conversions/convert_opset2_to_opset1.hpp"
 #include "transformations/paged_attention/convert_pagedattn_inputs.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
 #include "transformations/rt_info/original_precision_attribute.hpp"
 #include "transformations/smart_reshape/matmul_sr.hpp"
@@ -611,6 +613,12 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     // It cannot be static data, because it may be difference for different inferencePrecision
     const auto precisions = get_convert_precisions();
     if (config.inferencePrecision == ov::element::f16) {
+        // 5D GridSample runs on the core reference, which has no f16 evaluate.
+        for (const auto& op : model->get_ordered_ops()) {
+            if (ov::is_type<ov::op::v9::GridSample>(op) && op->get_input_partial_shape(0).rank() == 5) {
+                ov::disable_conversion(op, ov::element::f16);
+            }
+        }
         precisions_map fp_convert_precision_map = {{ov::element::f32, ov::element::f16}};
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
         type_to_fuse_map fuse_map = {};
