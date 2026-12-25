@@ -14,6 +14,7 @@
 #include <tuple>
 #include <vector>
 
+#include "../../weight_sharing_tensor_view.hpp"
 #include "openvino/runtime/iasync_infer_request.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/isync_infer_request.hpp"
@@ -23,6 +24,9 @@ namespace ov::npuw::failsafe {
 
 class InferRequest;
 
+// Every NPUW sub-request is a failsafe request, a single device included: it selects the tensor of a shared weight
+// (WeightSharingTensorView) for the device it runs on. The device changes on a fallback: the remote tensor imported
+// into the NPU must not reach the CPU.
 class CompiledModel final : public ov::ICompiledModel {
 public:
     using Factory = std::function<ov::SoPtr<ov::ICompiledModel>(const std::string& device)>;
@@ -102,6 +106,12 @@ private:
     };
 
     void ensure_inner_request_locked() const;
+    // The port of the inner request matching a port of this request
+    ov::Output<const ov::Node> inner_port_locked(const ov::Output<const ov::Node>& port) const;
+    // Binds the tensor to the inner request; a shared weight is given as the tensor for the active device
+    void set_inner_tensor_locked(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) const;
+    // The tensor bound to the port: the WeightSharingTensorView of a shared weight, the inner request's one otherwise
+    ov::SoPtr<ov::ITensor> get_tensor_locked(const ov::Output<const ov::Node>& port) const;
     PortKey port_key_locked(const ov::Output<const ov::Node>& port) const;
     bool is_output_port_locked(const ov::Output<const ov::Node>& port) const;
 
@@ -109,6 +119,8 @@ private:
     mutable std::mutex m_mutex;
     mutable std::shared_ptr<ov::IAsyncInferRequest> m_request;
     mutable std::size_t m_generation = std::numeric_limits<std::size_t>::max();
+    // The shared weights set to this request: the inner request may hold their remote tensors instead
+    std::map<PortKey, ov::SoPtr<ov::ITensor>> m_weight_sharing_views;
 };
 
 }  // namespace ov::npuw::failsafe

@@ -6,6 +6,8 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <variant>
@@ -32,6 +34,30 @@ using ov::npuw::weights::LazyTensor;
 
 namespace ov {
 namespace npuw {
+namespace weights {}  // namespace weights
+}  // namespace npuw
+}  // namespace ov
+
+namespace {
+// The source buffer of a constant viewing a region of it (a constant with a weight-sharing descriptor, e.g. a shared
+// weight or a constant of a mapped weights file), nullptr for any other constant
+ov::weight_sharing::WeightBuffer get_constant_source(const ov::op::v0::Constant& constant) {
+    auto source = ov::weight_sharing::Extension::get_constant_source_buffer(constant);
+    if (!source) {
+        return nullptr;
+    }
+    const auto begin = reinterpret_cast<std::uintptr_t>(source->data());
+    const auto data = reinterpret_cast<std::uintptr_t>(constant.get_data_ptr());
+    const auto byte_size = constant.get_byte_size();
+    if (data < begin || byte_size > source->size() || data - begin > source->size() - byte_size) {
+        return nullptr;
+    }
+    return source;
+}
+}  // namespace
+
+namespace ov {
+namespace npuw {
 namespace weights {
 namespace op {
 Const::Const(const std::shared_ptr<ov::op::v0::Constant>& n) : m_node(n) {
@@ -43,7 +69,11 @@ Const::Const(const std::shared_ptr<ov::op::v0::Constant>& n) : m_node(n) {
     std::optional<ov::weight_sharing::WeightOriginMetaData> origin_metadata =
         ov::weight_sharing::Extension::get_constant_origin(*m_node);
     if (origin_metadata) {
+        m_has_weightless_cache_attr = true;
         m_offset = origin_metadata->m_offset;
+    } else if (auto source = get_constant_source(*m_node)) {
+        // Not in the weights file: keep the source for export instead of a copy, serialize() writes a view of it
+        m_source_for_export = std::move(source);
     } else {
         // See the comment in serialize() for more details
         LOG_WARN("Some pattern introduced a new Constant node not present in the original weights file. We need to "
@@ -87,9 +117,26 @@ void Const::validate_weight_range(std::size_t weights_size) const {
                     "[NPU] ORC weight offset/size out of range");
 }
 
+std::shared_ptr<ov::op::v0::Constant> Const::get_constant() const {
+    return m_node;
+}
+
+ov::Tensor Const::view_of(const ov::weight_sharing::WeightBuffer& source) const {
+    auto view = ov::make_tensor(m_cached_type, m_cached_shape, const_cast<void*>(m_cached_ptr));
+    return ov::make_tensor(ov::SoPtr<ov::ITensor>{view, source});
+}
+
 ov::Tensor Const::eval() const {
     if (m_node) {
+        // A constant viewing its source (e.g. a shared weight): a view owning the source, no copy
+        if (auto source = get_constant_source(*m_node)) {
+            return view_of(source);
+        }
         return ov::npuw::util::copy_tensor_from_const(m_node);
+    }
+
+    if (m_source_for_export) {
+        return view_of(m_source_for_export);
     }
 
     // Weightless import case. Mmmap CPU weight on demand to avoid allocating all weights at once.
@@ -557,11 +604,19 @@ void Const::serialize(ov::npuw::orc::Stream& stream) {
         m_cached_type = ov::element::Type(type_str);
     }
 
-    bool contains_weight = static_cast<bool>(m_copied_if_not_in_model);
+    ov::Tensor weight_to_write;
+    if (stream.output()) {
+        weight_to_write = m_copied_if_not_in_model;
+        if (!weight_to_write && m_source_for_export) {
+            // A constant viewing its source keeps no copy (see the constructor): write a view of it
+            weight_to_write = view_of(m_source_for_export);
+        }
+    }
+    bool contains_weight = static_cast<bool>(weight_to_write);
     stream & contains_weight;
     if (contains_weight) {
         if (stream.output()) {
-            stream & m_copied_if_not_in_model;
+            stream & weight_to_write;
             m_copied_if_not_in_model = ov::Tensor();
         } else {
             stream & m_read_from_bin;
@@ -873,6 +928,17 @@ void LazyTensor::detach() {
     if (m_impl) {
         m_impl->detach();
     }
+}
+
+std::shared_ptr<ov::op::v0::Constant> LazyTensor::get_constant() const {
+    if (!m_impl) {
+        return nullptr;
+    }
+    // Only a LazyTensor which *is* a Const answers: a transformation of constants is a new tensor
+    if (const auto* constant = std::get_if<op::Const>(&m_impl->m_transform)) {
+        return constant->get_constant();
+    }
+    return nullptr;
 }
 
 std::size_t LazyTensor::Hash::operator()(const LazyTensor& lt) const {

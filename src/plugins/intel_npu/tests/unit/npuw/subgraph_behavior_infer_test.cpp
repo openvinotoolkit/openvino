@@ -57,7 +57,8 @@ struct BehaviorHits {
 
 struct EvaluationLog {
     std::mutex mutex;
-    std::map<const ov::ICompiledModel*, std::vector<const ov::ISyncInferRequest*>> executions;
+    // Keyed by the runtime model: the same for a device compiled model and the failsafe model wrapping it
+    std::map<const ov::Model*, std::vector<const ov::ISyncInferRequest*>> executions;
     std::atomic<size_t> pending{0};
 };
 
@@ -397,7 +398,7 @@ void FakeSubInferRequest::infer() {
             outputs.push_back(ov::make_tensor(ov::ISyncInferRequest::get_tensor(port)));
         OPENVINO_ASSERT(compiled->get_runtime_model()->evaluate(outputs, inputs), "Test model evaluation failed");
         std::lock_guard<std::mutex> lock(log->mutex);
-        log->executions[compiled.get()].push_back(this);
+        log->executions[compiled->get_runtime_model().get()].push_back(this);
         return;
     }
     for (const auto& output : get_compiled_model()->outputs()) {
@@ -619,7 +620,7 @@ TEST_P(MoEWeightChainDispatchTest, MoESparseDispatchPreservesScoresUpstreamInput
             std::vector<const ov::ISyncInferRequest*> result;
             std::lock_guard<std::mutex> lock(evaluation->mutex);
             for (const auto* submodel : expert_models) {
-                const auto& calls = evaluation->executions[submodel];
+                const auto& calls = evaluation->executions[submodel->get_runtime_model().get()];
                 result.insert(result.end(), calls.begin(), calls.end());
             }
             return result;
@@ -1068,7 +1069,7 @@ TEST_F(SubgraphBehaviorInferTest, PyramidSelectionFollowsHistorySizeStateSetThro
 
     const auto executed = [&](const ov::ICompiledModel* variant) {
         std::lock_guard<std::mutex> lock(evaluation->mutex);
-        const auto it = evaluation->executions.find(variant);
+        const auto it = evaluation->executions.find(variant->get_runtime_model().get());
         return it != evaluation->executions.end() && !it->second.empty();
     };
     const auto run = [&]() {
