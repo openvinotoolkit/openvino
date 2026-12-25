@@ -6,16 +6,22 @@
 
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "../llm_compiled_model_utils.hpp"
 #include "intel_npu/config/config.hpp"
+#include "intel_npu/config/npuw.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/model.hpp"
 
 namespace ov::npuw::moe {
 
 bool is_moe_model(const std::shared_ptr<ov::Model>& model, const ::intel_npu::Config& cfg);
+
+void apply_moe_config(ov::AnyMap& stage_config,
+                      ::intel_npu::npuw::llm::MoEHint moe_hint,
+                      const std::string& stage_name);
 
 // Collapse the tiled-MoE expert subgraph into MOECompressed ops (MoEHint::FUSED).
 // Must run on a still-dynamic model, before ReshapeToStatic. Throws if any expert block remains unfused.
