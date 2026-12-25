@@ -9,6 +9,9 @@
 #include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
+#include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/eltwise.hpp"
+#include "intel_gpu/primitives/reorder.hpp"
 #include "concatenation_inst.h"
 #include "crop_inst.h"
 #include "data_inst.h"
@@ -100,6 +103,62 @@ TEST(add_required_reorders, prevent_input_dt_changing_for_convs) {
     ASSERT_NE(prog, nullptr);
     ASSERT_TRUE(prog->has_node("conv1"));
     ASSERT_EQ(prog->get_node("conv1").get_input_layout(0).data_type, data_types::u8);
+}
+
+// The same producer feeds an eltwise through both inputs and both inputs need a dimension-aligning reorder: the reorder is created once and
+// both inputs are connected to it.
+TEST(add_required_reorders, same_producer_on_two_eltwise_inputs_shares_one_reorder) {
+    auto& engine = get_test_engine();
+    const layout in_l{ov::PartialShape{1, 32, 32, 32}, data_types::f32, format::bfyx};
+    auto input_mem = engine.allocate_memory(in_l);
+    std::vector<float> in_data(in_l.count());
+    for (size_t i = 0; i < in_data.size(); ++i) {
+        in_data[i] = static_cast<float>(static_cast<int>(i % 11) - 5);
+    }
+    set_values(input_mem, in_data);
+
+    topology t;
+    t.add(input_layout("in", in_l));
+    t.add(activation("Y", input_info("in"), activation_func::abs));
+    // two identical reorders of Y are merged; one of them is a network output
+    t.add(reorder("R1", input_info("Y"), format::bfzyx, data_types::f32));
+    t.add(reorder("R2", input_info("Y"), format::bfzyx, data_types::f32));
+    t.add(activation("U", input_info("R2"), activation_func::abs));
+    t.add(eltwise("Z", {input_info("U"), input_info("U")}, eltwise_mode::sum, data_types::f16));
+    t.add(eltwise("P", {input_info("U"), input_info("U")}, eltwise_mode::prod, data_types::f16));
+    t.add(concatenation("H", {input_info("Z"), input_info("P")}, 1));
+    t.add(activation("A", input_info("H"), activation_func::abs));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"R1", "A"}));
+    program::ptr prog;
+    ASSERT_NO_THROW(prog = program::build_program(engine, t, config, false, false));
+    ASSERT_NE(prog, nullptr);
+
+    auto& z = prog->get_node("Z");
+    ASSERT_EQ(z.get_dependencies().size(), 2u);
+    auto& aligned = z.get_dependency(0);
+    ASSERT_TRUE(aligned.is_type<reorder>()) << "the eltwise inputs were not aligned by a reorder: the test does not reach the case";
+    EXPECT_EQ(&z.get_dependency(1), &aligned) << "both inputs of the eltwise must be connected to the same reorder";
+
+    network net(prog, 0);
+    net.set_input_data("in", input_mem);
+    auto outputs = net.execute();
+    auto out_mem = outputs.at("A").get_memory();
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    ASSERT_EQ(out_ptr.size(), 2 * in_data.size());
+    // concatenation along the feature axis: |2|x|| for Z then (|x|)^2 for P, per batch / spatial position
+    const size_t plane = 32 * 32;
+    for (size_t c = 0; c < 32; ++c) {
+        for (size_t i = 0; i < plane; ++i) {
+            const float x = std::abs(in_data[c * plane + i]);
+            EXPECT_EQ(static_cast<float>(out_ptr[c * plane + i]), 2.f * x) << "Z channel " << c << " element " << i;
+            EXPECT_EQ(static_cast<float>(out_ptr[(32 + c) * plane + i]), x * x) << "P channel " << c << " element " << i;
+        }
+    }
 }
 
 TEST(add_required_reorders, prevent_users_invalidation) {
