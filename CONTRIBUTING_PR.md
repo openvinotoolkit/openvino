@@ -5,6 +5,40 @@
    changes get the highest chance of being merged.
 
 
+## Before You Start
+
+Before writing code, check that nobody is already working on the same thing
+and that `master` does not already have it:
+
+```sh
+gh issue view <issue_number> --repo openvinotoolkit/openvino --comments
+gh pr list --repo openvinotoolkit/openvino --state open --search "<issue_number> in:body"
+gh pr list --repo openvinotoolkit/openvino --state open --search "<short area keywords>"
+gh search issues --repo openvinotoolkit/openvino "<short area keywords>"
+git log --oneline -S "<function or class name>" upstream/master
+```
+
+In the `git` commands in this file, `upstream` is the remote that points to
+`openvinotoolkit/openvino`. If it is missing (a clone of your fork has only
+`origin`), add it:
+`git remote add upstream https://github.com/openvinotoolkit/openvino.git`.
+Then run `git fetch upstream`. If the fetch fails, do not run the `git` history
+checks and report them as skipped.
+
+* If an open or draft PR already addresses the same problem, do not open
+  another one. Review, test, or comment on the existing PR instead.
+* If someone in the issue already said they are working on it, coordinate with
+  them before starting.
+* If your approach is materially different, link the existing work and explain
+  what your change adds.
+* Work tracked only in internal trackers is not visible to these searches.
+* A backport of a fix already in `master` to a release branch is an exception.
+* AI agents: if these checks find overlapping work, stop and report it to the
+  user with the links instead of writing code, unless the user confirms to
+  continue. If the checks cannot be run, for example without GitHub access, say
+  that they were not done.
+
+
 ## General Rules of a Good Pull Request
 
 * Create your own fork of the repository and use it to create PRs. 
@@ -53,6 +87,22 @@ Regardless of the automated tests, you should ensure the quality of your changes
      and results in the "Details" section of the [PR template](./.github/pull_request_template.md).
    * If a test is not applicable or cannot be run on your available platform,
      please explain why and identify any remaining validation needs.
+* Learn from past reviews of the code you change. Reviewers tend to repeat the
+  same comments on the same parts of the code, so check what they said last time:
+   * Find recent PRs that changed the same code: run
+     ``git log --oneline -n 20 upstream/master -- <file>`` (merged PR numbers
+     appear as ``(#NNNNN)`` in the subject) and
+     ``git blame -L <start>,<end> upstream/master -- <file>`` for the exact lines
+     you change. For in-flight work, run
+     ``gh pr list --repo openvinotoolkit/openvino --state all --search "<file or symbol>"``.
+   * Read the reviewer feedback on the most relevant few:
+     ``gh pr view <number> --repo openvinotoolkit/openvino --comments`` for the
+     conversation and ``gh api --paginate repos/openvinotoolkit/openvino/pulls/<number>/comments``
+     for inline review comments.
+   * Note recurring reviewer requests and frequent mistakes for this area, check
+     your change against each one, and fix the matches before requesting review.
+     If your change follows or departs from an earlier review decision, link that
+     PR in the description.
 * For performance or accuracy fixes, please provide before-and-after
   performance and accuracy data for the affected workloads, using a
   comparable baseline and configuration. Include the baseline revision,
