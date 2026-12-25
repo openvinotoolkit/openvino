@@ -124,6 +124,35 @@ INSTANTIATE_TEST_SUITE_P(smoke_TestNumpyBroadcastEvaluate,
                         BroadcastLayerTest,
                         numpyBroadcastEvaluateParams,
                         BroadcastLayerTest::getTestCaseName);
+
+// EMPTY TENSORS
+const std::vector<std::vector<ov::Shape>> empty_shapes_numpy = {{{1, 0, 4}}, {{0, 4}}};
+const std::vector<std::vector<size_t>> empty_target_shapes_numpy = {{3, 0, 4}};
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_TestNumpyBroadcastEmpty,
+    BroadcastLayerTest,
+    ::testing::Combine(::testing::ValuesIn(empty_target_shapes_numpy),
+                       ::testing::Values(ov::AxisSet{}),
+                       ::testing::Values(ov::op::BroadcastType::NUMPY),
+                       ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(empty_shapes_numpy)),
+                       ::testing::Values(ov::element::f32, ov::element::i32),
+                       ::testing::Values(ov::test::utils::DEVICE_CPU)),
+    BroadcastLayerTest::getTestCaseName);
+
+const std::vector<ov::test::InputShape> dynamic_non_empty_to_empty_8d = {
+    {{-1, -1, -1, -1, -1, -1, -1, -1}, {{1, 2, 1, 2, 1, 2, 1, 2}}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_TestNumpyBroadcastDynamicNonEmptyToEmpty8D,
+                         BroadcastLayerTest,
+                         ::testing::Combine(::testing::Values(std::vector<size_t>{0, 2, 2, 2, 2, 2, 2, 2}),
+                                            ::testing::Values(ov::AxisSet{}),
+                                            ::testing::Values(ov::op::BroadcastType::NUMPY),
+                                            ::testing::Values(dynamic_non_empty_to_empty_8d),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                         BroadcastLayerTest::getTestCaseName);
 // END NUMPY MODE //////////////////////////////////////
 
 // BIDIRECTIONAL MODE //////////////////////////////////
@@ -234,6 +263,21 @@ const auto explicitBroadcast3DInputParams = ::testing::Combine(
 );
 
 INSTANTIATE_TEST_SUITE_P(smoke_TestExplicitBroadcast3D, BroadcastLayerTest, explicitBroadcast3DInputParams, BroadcastLayerTest::getTestCaseName);
+
+// EMPTY TENSORS
+const std::vector<std::vector<ov::Shape>> empty_shapes_explicit = {{{0, 4}}};
+const std::vector<std::vector<size_t>> empty_target_shapes_explicit = {{2, 0, 4}};
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_TestExplicitBroadcastEmpty,
+    BroadcastLayerTest,
+    ::testing::Combine(::testing::ValuesIn(empty_target_shapes_explicit),
+                       ::testing::Values(ov::AxisSet{1, 2}),
+                       ::testing::Values(ov::op::BroadcastType::EXPLICIT),
+                       ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(empty_shapes_explicit)),
+                       ::testing::Values(ov::element::f32),
+                       ::testing::Values(ov::test::utils::DEVICE_CPU)),
+    BroadcastLayerTest::getTestCaseName);
 // END EXPLICIT MODE ///////////////////////////////////
 
 }  // namespace
