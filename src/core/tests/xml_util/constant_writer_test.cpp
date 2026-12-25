@@ -89,6 +89,28 @@ TEST(ConstantWriterTest, identical_constants_are_deduplicated) {
     EXPECT_EQ(static_cast<size_t>(bin.tellp()), a.size()) << "duplicate constant must not be re-written";
 }
 
+TEST(ConstantWriterTest, deduplicated_constant_is_aligned) {
+    std::stringstream bin;
+    ov::util::ConstantWriter writer(bin, /*enable_compression=*/true);
+    size_t new_size = 0;
+
+    constexpr std::array<uint8_t, 1> spacer = {0xAB};
+    constexpr std::array<uint8_t, 4> data = {1, 2, 3, 4};
+    writer.write(reinterpret_cast<const char*>(spacer.data()), spacer.size(), new_size, false, element::u8);
+    const auto off_u8 =
+        writer.write(reinterpret_cast<const char*>(data.data()), data.size(), new_size, false, element::u8);
+    EXPECT_EQ(off_u8, 1);
+
+    // the bytes at offset 1 are the same, but i32 needs an alignment of 4
+    const auto off_i32 =
+        writer.write(reinterpret_cast<const char*>(data.data()), data.size(), new_size, false, element::i32);
+    EXPECT_EQ(off_i32, 8);
+
+    const auto off_i32_duplicate =
+        writer.write(reinterpret_cast<const char*>(data.data()), data.size(), new_size, false, element::i32);
+    EXPECT_EQ(off_i32_duplicate, off_i32);
+}
+
 // Alignment padding inserted before each write() matches the element type's own size.
 TEST(ConstantWriterTest, alignment_padding_matches_element_size) {
     std::stringstream bin;
