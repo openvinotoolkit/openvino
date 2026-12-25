@@ -19,6 +19,7 @@
 #include "intel_gpu/primitives/crop.hpp"
 #include "intel_gpu/primitives/external_op.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
+#include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/runtime/extension_registry.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
@@ -324,6 +325,49 @@ TEST(external_op_dense_io, padding_is_not_folded_into_the_kernel_output) {
             // A tolerance absorbs the layout-dependent floating-point rounding of the OpenCL convolution.
             ASSERT_NEAR(ext_values[i], ref_values[i], 1e-4f) << id << " index " << i;
         }
+    }
+}
+
+// The reorder that produces the input of the kernel stays a real reorder: remove_redundant_reorders() may not reinterpret
+// an fsv16 buffer as bfyx when every user of the reorder reads dense tensors, because it merges the feature padding that a
+// dense reader cannot handle. The topology keeps the graph optimizer reachable (the producer is forced to OpenCL and a
+// convolution shares the fsv16 buffer), so the guard, not the layout choice, has to keep the kernel dense.
+TEST(external_op_dense_io, fsv16_reorder_feeding_the_kernel_is_not_reinterpreted) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto& engine = get_test_engine();
+    const layout in_layout{{1, 20, 1, 1}, data_types::f32, format::bfyx};
+    auto input = engine.allocate_memory(in_layout);
+    set_values(input, rg.generate_random_1d<float>(in_layout.count(), -1, 1));
+    auto weights = engine.allocate_memory({{20, 20, 1, 1}, data_types::f32, format::bfyx});
+    set_values(weights, rg.generate_random_1d<float>(20 * 20, -1, 1));
+
+    topology topology;
+    topology.add(input_layout("input", in_layout));
+    topology.add(data("weights", weights));
+    topology.add(reorder("to_fsv16", input_info("input"), format::b_fs_yx_fsv16, data_types::f32));
+    topology.add(activation("producer", input_info("to_fsv16"), activation_func::relu));
+    topology.add(convolution("conv", input_info("to_fsv16"), "weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
+    topology.add(copy_op("ext", input_info("producer")));
+
+    ExecutionConfig config = make_config(engine, false);
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"producer", {format::b_fs_yx_fsv16, "", impl_types::ocl}}}));
+    network network(make_program(engine, topology, config, make_ext_ctx()));
+    network.set_input_data("input", input);
+    auto outputs = network.execute();
+
+    // Without the guard the reorder is reinterpreted, the producer is fed a padded fsv16 buffer and the kernel rejects it.
+    const auto& ext = network.get_program()->get_node("ext");
+    EXPECT_FALSE(ext.get_input_layout(0).data_padding);
+    if (ext.get_dependency(0).is_type<reorder>()) {
+        EXPECT_FALSE(ext.get_dependency(0).can_be_optimized()) << "the reorder feeding the kernel was reinterpreted";
+    }
+
+    const auto in_values = read(input);
+    const auto out_values = read(outputs.at("ext").get_memory());
+    ASSERT_EQ(out_values.size(), in_values.size());
+    for (size_t i = 0; i < in_values.size(); ++i) {
+        ASSERT_FLOAT_EQ(out_values[i], std::max(in_values[i], 0.0f)) << "index " << i;
     }
 }
 
