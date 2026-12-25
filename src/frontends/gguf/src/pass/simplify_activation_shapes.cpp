@@ -34,6 +34,7 @@
 #include "ov_ops/gather_matmul.hpp"
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/rms_fusion.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
 #include "transformations/symbolic_transformations/utils.hpp"
 #include "transformations/utils/utils.hpp"
@@ -210,6 +211,7 @@ bool SimplifyActivationShapes::run_on_model(const std::shared_ptr<ov::Model>& mo
             continue;
         ov::Output<ov::Node> result;
         ov::NodeVector created;
+        bool reused_existing = false;
         const auto lower = [&](const ov::Output<ov::Node>& input) -> ov::Output<ov::Node> {
             if (!activation_shape(input.get_partial_shape()))
                 return input;
@@ -228,6 +230,7 @@ bool SimplifyActivationShapes::run_on_model(const std::shared_ptr<ov::Model>& mo
             const auto value = unwrapped(reshape->input_value(0));
             if (same_shape(value.get_partial_shape(), reduced_shape(shape))) {
                 result = value;
+                reused_existing = true;
             } else {
                 const bool reduced_input = activation_shape(reshape->get_input_partial_shape(0));
                 if (reshape->get_special_zero() && !reduced_input)
@@ -277,6 +280,14 @@ bool SimplifyActivationShapes::run_on_model(const std::shared_ptr<ov::Model>& mo
         restored->set_friendly_name(node->get_friendly_name());
         created.insert(created.end(), {result.get_node_shared_ptr(), restored});
         ov::copy_runtime_info({node, result.get_node_shared_ptr()}, created);
+        // DisablePrecisionConversion is non-copyable and dropped by copy_runtime_info; preserve it
+        // on the simplified replacement op so FP32 guards survive shape simplification.
+        if (!reused_existing) {
+            if (const auto dpc = node->get_rt_info().find(ov::DisablePrecisionConversion::get_type_info_static());
+                dpc != node->get_rt_info().end()) {
+                result.get_node_shared_ptr()->get_rt_info().insert(*dpc);
+            }
+        }
         ov::replace_node(node, restored);
         changed = true;
     }
