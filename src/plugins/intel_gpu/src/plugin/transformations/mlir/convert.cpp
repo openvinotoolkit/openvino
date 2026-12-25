@@ -110,14 +110,13 @@ void dropUnusedInputArgs(mlir::func::FuncOp func, size_t numInputs, SmallVector<
     assert(mlir::succeeded(result) && "Failed to erase unused function arguments");
 }
 
-// Whether a function argument of `type` can be passed in the physical dimension `order`:
-// it must have a static shape.
+// Whether a function argument can use the requested physical dimension order.
 bool is_supported_order(MemRefType type, ArrayRef<int64_t> order) {
     OPENVINO_ASSERT(order.size() == static_cast<size_t>(type.getRank()) && mlir::isPermutationVector(order),
                     "[GPU] MLIR: physical order request doesn't match the function argument type");
-    // Static shapes only: a dynamic shape would need dynamic strides (strided<[?, 1, ?]>), which the current
-    // graph-compiler pipeline can't handle yet. This is not a fundamental limitation.
-    return type.hasStaticShape();
+    // The XeGPU backend requires static strides for reordered inputs.
+    // The portable OpenCL backend requires contiguous memrefs.
+    return (GC_ENABLE_IGC || !GC_ENABLE_OCL) && type.hasStaticShape();
 }
 
 // Builds a memref type with the dimensions of `type` stored in `order` (only the strides change).

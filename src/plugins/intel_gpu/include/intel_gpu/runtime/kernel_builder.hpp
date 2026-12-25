@@ -14,8 +14,9 @@ namespace cldnn {
 
 /// @brief Defines possible kernel formats
 enum class KernelFormat {
-    SOURCE,     ///< source code format
-    NATIVE_BIN, ///< device native binary format
+    SOURCE,      ///< source code format
+    NATIVE_BIN,  ///< device native binary format
+    SPIRV,       ///< SPIR-V intermediate language
 };
 
 /// @brief Interface for building the GPU kernels. Implementations must be thread-safe to support case where multiple threads use single builder.
