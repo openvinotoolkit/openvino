@@ -125,7 +125,10 @@ TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckCoreStreamsHasHigherPriori
 
     ov::CompiledModel compiledModel = ie.compile_model(model, deviceName);
     OV_ASSERT_NO_THROW(value = compiledModel.get_property(ov::num_streams));
-    ASSERT_EQ(streams, value);
+    // A cgroup can provide fewer inference threads than physical cores. Each stream needs at least one.
+    const auto threads = compiledModel.get_property(ov::inference_num_threads);
+    ASSERT_GT(threads, 0);
+    ASSERT_EQ(std::min(streams, threads), value);
 }
 
 TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckModelStreamsHasHigherPriorityThanLatencyHint) {
@@ -140,7 +143,9 @@ TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckModelStreamsHasHigherPrior
     ov::CompiledModel compiledModel = ie.compile_model(model, deviceName, config);
 
     OV_ASSERT_NO_THROW(value = compiledModel.get_property(ov::num_streams));
-    ASSERT_EQ(streams, value);
+    const auto threads = compiledModel.get_property(ov::inference_num_threads);
+    ASSERT_GT(threads, 0);
+    ASSERT_EQ(std::min(streams, threads), value);
 }
 
 TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckModelStreamsHasHigherPriorityThanThroughputHint) {
