@@ -111,7 +111,6 @@ jobs:
       build-type: 'Release'
       build-variant: 'vs2022_mlir'
       target-branch: ${{ github.base_ref || github.ref_name }}
-      cmake-build-parallel-level: '15'
       build-graph-compiler: true
       graph-compiler-ref: ${{ inputs.graph-compiler-ref }}
       build-contrib: false
