@@ -27,6 +27,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "utils/general_utils.h"
 
 using namespace dnnl;
@@ -67,6 +68,7 @@ void MatMulSmallExecutor::prepare_binary_args(const DnnlPrimitiveAttrs& primAttr
 }
 
 bool MatMulSmallExecutor::supports(const MatMulConfig& config) {
+    VERIFY(ov::with_cpu_x86_avx2() && mayiuse(cpu::x64::avx2), "AVX2 is required for small MatMul JIT");
     VERIFY(noSparseDecompression(config), UNSUPPORTED_SPARSE_WEIGHTS);
     VERIFY(noWeightsDecompression(config), UNSUPPORTED_WEIGHTS_DECOMPRESSION);
 
@@ -109,8 +111,6 @@ bool MatMulSmallExecutor::update(const MemoryArgs& memory) {
             std::make_shared<jit_uni_matmul_small_kernel_f32<cpu::x64::avx512_core>>(jcp, *dnnlPrimitiveAttr);
     } else if (mayiuse(cpu::x64::avx2)) {
         m_matmul_kernel = std::make_shared<jit_uni_matmul_small_kernel_f32<cpu::x64::avx2>>(jcp, *dnnlPrimitiveAttr);
-    } else if (mayiuse(cpu::x64::sse41)) {
-        m_matmul_kernel = std::make_shared<jit_uni_matmul_small_kernel_f32<cpu::x64::sse41>>(jcp, *dnnlPrimitiveAttr);
     } else {
         OPENVINO_THROW("Can't create jit jit_uni_matmul_small_kernel_f32 kernel");
     }

@@ -35,6 +35,14 @@
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "utils/general_utils.h"
 
+#if defined(OPENVINO_ARCH_X86_64)
+#    include <cstdint>
+
+#    include "openvino/core/shape.hpp"
+#    include "openvino/reference/irdft.hpp"
+#    include "openvino/reference/rdft.hpp"
+#endif
+
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 #    include "cpu/x64/cpu_isa_traits.hpp"
 #    include "openvino/core/parallel.hpp"
@@ -170,6 +178,28 @@ void RDFT::execute([[maybe_unused]] const dnnl::stream& strm) {
     auto* inputPtr = inputMem.getDataAs<float>();
     auto* outputPtr = outputMem.getDataAs<float>();
 
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!mayiuse(cpu::x64::avx2)) {
+        const std::vector<float> inputData(inputPtr, inputPtr + ov::shape_size(inputShape));
+        const std::vector<int64_t> referenceAxes(axes.begin(), axes.end());
+        auto fftShape = outputShape;
+        if (inverse) {
+            fftShape.push_back(2);
+            ov::reference::irdft(inputData,
+                                 inputShape,
+                                 referenceAxes,
+                                 outputPtr,
+                                 fftShape,
+                                 outputShape,
+                                 outputShape[axes.back()]);
+        } else {
+            fftShape[axes.back()] = signalSizes.back() == -1 ? inputShape[axes.back()] : signalSizes.back();
+            ov::reference::rdft(inputData, inputShape, referenceAxes, fftShape, outputPtr);
+        }
+        return;
+    }
+#endif
+
     auto rank = inputShape.size() - static_cast<size_t>(inverse);
 
     const auto& inputStrides = inputMem.getDescWithType<BlockedMemoryDesc>()->getStrides();
@@ -236,6 +266,11 @@ void RDFT::prepareParams() {
         }
     }
 
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!mayiuse(cpu::x64::avx2)) {
+        return;
+    }
+#endif
     const auto& outputShape = getChildEdgeAt(0)->getMemory().getStaticDims();
     twiddles = executor->generateTwiddles(signalSizes, outputShape, axes, context->getCpuParallel());
 }
@@ -930,13 +965,6 @@ struct RDFTJitExecutor : public RDFTExecutor {
             if (primDesc) {
                 primDesc->setImplementationType(jit_avx2);
             }
-        } else if (mayiuse(cpu::x64::sse41)) {
-            rdftKernel = std::make_unique<jit_dft_kernel_f32<cpu::x64::sse41>>(isInverse, rdftType);
-            dftKernel = std::make_unique<jit_dft_kernel_f32<cpu::x64::sse41>>(isInverse, complex_to_complex);
-            vlen = cpu_isa_traits_t<cpu::x64::sse41>::vlen;
-            if (primDesc) {
-                primDesc->setImplementationType(jit_sse42);
-            }
         } else {
             OPENVINO_THROW("Can't create RDFT kernel");
         }
@@ -1212,7 +1240,7 @@ void RDFT::createPrimitive() {
         std::shared_ptr<RDFTExecutor> executor;
         NodeDesc* primDesc = getSelectedPrimitiveDescriptor();
 #if defined(OPENVINO_ARCH_X86_64)
-        if (mayiuse(cpu::x64::sse41)) {
+        if (mayiuse(cpu::x64::avx2)) {
             executor = std::make_shared<RDFTJitExecutor>(key.isInverse, primDesc);
             return executor;
         }
@@ -1234,7 +1262,7 @@ std::shared_ptr<RDFTExecutor> RDFTExecutor::build(bool inverse, NodeDesc* primDe
 #if defined(OPENVINO_ARCH_X86_64)
     using namespace dnnl::impl;
     using namespace dnnl::impl::cpu::x64;
-    if (mayiuse(cpu::x64::sse41)) {
+    if (mayiuse(cpu::x64::avx2)) {
         executor = std::make_shared<RDFTJitExecutor>(inverse, primDesc);
         return executor;
     }

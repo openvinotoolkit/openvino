@@ -73,6 +73,11 @@ protected:
         constAxes = _constAxes;
         constSignalSizes = _constSignalSizes;
         std::tie(inFmts, outFmts, priority, selectedType) = cpuParams;
+    #if defined(OPENVINO_ARCH_X86_64)
+        if (!ov::with_cpu_x86_avx2()) {
+            selectedType = "ref_any";
+        }
+    #endif
         selectedType = makeSelectedTypeStr(selectedType, precision);
         targetDevice = ov::test::utils::DEVICE_CPU;
 
@@ -186,8 +191,6 @@ CPUSpecificParams getCPUSpecificParams() {
         return CPUSpecificParams{{}, {}, {"jit_avx512"}, "jit_avx512"};
     } else if (ov::with_cpu_x86_avx2()) {
         return CPUSpecificParams{{}, {}, {"jit_avx2"}, "jit_avx2"};
-    } else if (ov::with_cpu_x86_sse42()) {
-        return CPUSpecificParams{{}, {}, {"jit_sse42"}, "jit_sse42"};
     } else {
         return CPUSpecificParams{{}, {}, {"ref"}, "ref"};
     }

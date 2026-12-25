@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "low_precision_transformations/fully_connected_transformation.hpp"
+
+#include <tuple>
 #include <vector>
 
-#include "low_precision_transformations/fully_connected_transformation.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "utils/precision_support.h"
 
 using namespace LayerTestsDefinitions;
 
@@ -66,13 +69,31 @@ const std::vector<FullyConnectedParams> activations = {
     },
 };
 
-INSTANTIATE_TEST_SUITE_P(smoke_LPT, FullyConnectedTransformation,
-    ::testing::Combine(
-        ::testing::ValuesIn(netPrecisions),
-        ::testing::ValuesIn(shapes),
-        ::testing::Values(ov::test::utils::DEVICE_CPU),
-        ::testing::ValuesIn({ov::element::i8/*, ov::element::u8*/}),
-        ::testing::ValuesIn(activations),
-        ::testing::Values("")),
-    FullyConnectedTransformation::getTestCaseName);
+const auto cpuActivations = [] {
+    auto values = activations;
+    if (!ov::intel_cpu::hasAvx2Support()) {
+        for (auto& value : values) {
+            if (value.originalLayersNames == "fullyconnected") {
+                value.originalLayersNames = "fullyconnected_original,fullyconnected";
+            } else if (value.originalLayersNames == "fullyconnected/dequantizationmultiply,add,relu") {
+                value.originalLayersNames = "fullyconnected," + value.originalLayersNames;
+            }
+        }
+    }
+    return values;
+}();
+
+INSTANTIATE_TEST_SUITE_P(smoke_LPT,
+                         FullyConnectedTransformation,
+                         ::testing::Combine(::testing::ValuesIn(netPrecisions),
+                                            ::testing::ValuesIn(shapes),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                            ::testing::ValuesIn({ov::element::i8 /*, ov::element::u8*/}),
+                                            ::testing::ValuesIn(cpuActivations),
+                                            ::testing::Values("")),
+                         [](const auto& info) {
+                             auto originalInfo = info;
+                             std::get<4>(originalInfo.param) = activations.at(info.index % activations.size());
+                             return FullyConnectedTransformation::getTestCaseName(originalInfo);
+                         });
 }  // namespace
