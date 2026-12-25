@@ -52,6 +52,10 @@ namespace pass {
  *                                         |
  *                                         v
  *                                        ...
+ *
+ * SDPAToPagedAttention turns every token into a batch entry, so the length L of the [B, L, ...] inputs is the number of
+ * recurrent updates per token. If L is static and not 1, subsequence_begins, la.past_lens and la.cache_interval are
+ * multiplied by L, as PagedGatedDeltaNet handles one update per row. A dynamic L is taken as one update per token.
  */
 class TRANSFORMATIONS_API PagedGatedDeltaNetFusion : public ov::pass::MatcherPass {
 public:
