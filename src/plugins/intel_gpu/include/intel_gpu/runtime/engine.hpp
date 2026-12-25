@@ -146,6 +146,9 @@ public:
     /// @note It contains information about current memory usage
     std::map<std::string, uint64_t> get_memory_statistics() const;
 
+    /// The same, summed over every live engine on @p device, whichever context created it.
+    static std::map<std::string, uint64_t> get_device_memory_statistics(device::ptr device);
+
     /// Adds @p bytes count to currently used memory size of the specified allocation @p type
     void add_memory_used(uint64_t bytes, allocation_type type);
 
@@ -212,6 +215,9 @@ protected:
 
     std::array<std::atomic<uint64_t>, static_cast<size_t>(allocation_type::max_value)> _memory_usage_data{};
     std::array<std::atomic<uint64_t>, static_cast<size_t>(allocation_type::max_value)> _peak_memory_usage_data{};
+
+private:
+    static void register_engine(const std::shared_ptr<engine>& created);
 };
 
 }  // namespace cldnn

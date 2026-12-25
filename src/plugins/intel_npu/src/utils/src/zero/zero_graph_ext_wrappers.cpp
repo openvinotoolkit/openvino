@@ -18,6 +18,9 @@
 #include "openvino/core/partial_shape.hpp"
 
 namespace {
+
+constexpr size_t NULL_TERMINATOR_SIZE = 1;
+
 // Level Zero fixed-width name buffers are not guaranteed to be NUL-terminated by a malicious/compromised
 // driver or compiler; scanning them as C strings (e.g. via std::string's implicit constructor) can read
 // past the end of the buffer. Require an in-array terminator before building the string.
@@ -36,6 +39,7 @@ std::string safeStringFromFixedBuffer(const char* buffer,
     }
     return std::string(buffer);
 }
+
 }  // namespace
 
 namespace intel_npu {
@@ -198,6 +202,8 @@ GraphDescriptor::GraphDescriptor(ze_graph_handle_t handle, bool memoryPersistent
 
 ZeroGraphExtWrappers::ZeroGraphExtWrappers(const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct)
     : _zeroInitStruct(zeroInitStruct),
+      _context(zeroInitStruct->getZeroContext()),
+      _device(zeroInitStruct->getZeroDevice()),
       _graphExtVersion(zeroInitStruct->getGraphDdiTable().version()),
       _logger("NPUZeroGraphExtWrappers", Logger::global().level()) {
     _logger.info("Graph ext version used by zero wrapper: %d.%d",
@@ -348,9 +354,10 @@ void ZeroGraphExtWrappers::initializeGraph(const GraphDescriptor& graphDescripto
 
 void ZeroGraphExtWrappers::initializeGraphThroughCommandList(ze_graph_handle_t graphHandle) const {
     _logger.debug("initializeGraphThroughCommandList init start - create graphCommandList");
-    CommandList graphCommandList(_zeroInitStruct);
+    CommandList graphCommandList(_context, _device);
     _logger.debug("initializeGraphThroughCommandList - get commandQueue");
-    const auto graphCommandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct, CommandQueueDesc{});
+    const auto graphCommandQueue =
+        ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, CommandQueueDesc{});
 
     _logger.debug("initializeGraphThroughCommandList - create fence");
     Fence fence(graphCommandQueue);
@@ -711,18 +718,20 @@ std::optional<std::string> ZeroGraphExtWrappers::getCompatibilityDescriptor(ze_g
         return std::nullopt;
     }
 
-    if (size > descriptor.size()) {
-        _logger.warning("zeDeviceGetRuntimeRequirements returned inconsistent size: %zu > %zu",
+    if (size != descriptor.size()) {
+        _logger.warning("zeDeviceGetRuntimeRequirements returned inconsistent size: %zu != %zu",
                         size,
                         descriptor.size());
         return std::nullopt;
     }
 
-    size_t outSize = size;
-    if (outSize > 0 && descriptor[outSize - 1] == '\0') {
-        --outSize;
+    if (descriptor.back() == '\0') {
+        if (size == NULL_TERMINATOR_SIZE) {
+            return std::nullopt;
+        }
+
+        descriptor.erase(descriptor.end() - 1);
     }
-    descriptor.resize(outSize);
 
     _logger.debug("Fetched runtime requirements from driver: %s", descriptor.c_str());
 

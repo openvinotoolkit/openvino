@@ -18,10 +18,12 @@ ZeroCmdQueuePool& ZeroCmdQueuePool::getInstance() {
     return *instance;
 }
 
-std::shared_ptr<CommandQueue> ZeroCmdQueuePool::getCommandQueue(
-    const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
-    const CommandQueueDesc& command_queue_desc) {
-    ZeroCmdQueueKey key{init_structs->getContext(), init_structs->getDevice(), command_queue_desc};
+std::shared_ptr<CommandQueue> ZeroCmdQueuePool::getCommandQueue(const std::shared_ptr<IContext>& context,
+                                                                const std::shared_ptr<IDevice>& device,
+                                                                const CommandQueueDesc& command_queue_desc) {
+    ZeroCmdQueueKey key{static_cast<ze_context_handle_t>(context->getHandle()),
+                        static_cast<ze_device_handle_t>(device->getHandle()),
+                        command_queue_desc};
 
     std::lock_guard<std::mutex> lock(_mutex);
     auto it = _pool.find(key);
@@ -33,7 +35,7 @@ std::shared_ptr<CommandQueue> ZeroCmdQueuePool::getCommandQueue(
     }
 
     auto weak_self = weak_from_this();
-    auto new_obj = std::shared_ptr<CommandQueue>(new CommandQueue(init_structs, command_queue_desc),
+    auto new_obj = std::shared_ptr<CommandQueue>(new CommandQueue(context, device, command_queue_desc),
                                                  [weak_self, key](CommandQueue* ptr) {
                                                      if (auto pool = weak_self.lock()) {
                                                          std::lock_guard<std::mutex> lock(pool->_mutex);

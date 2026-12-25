@@ -47,6 +47,12 @@ private:
         const std::vector<std::pair<ov::PartialShape, std::vector<ov::Shape>>>& input_shapes) const;
 };
 
+class ExpBoundaryLayerCPUTest : public ActivationLayerCPUTest {
+protected:
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
+    void compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) override;
+};
+
 namespace Activation {
 
 const std::vector<size_t> activationShapes();

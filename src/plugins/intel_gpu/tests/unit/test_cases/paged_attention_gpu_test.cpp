@@ -2270,9 +2270,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens, paged_attention
     // KV group sizes 5 and 7 span several work-items, the last one holding leftover heads
     make_gqa_multi_tokens_params({{8, 300}}, 10, 2, 32),
     make_gqa_multi_tokens_params({{8, 300}}, 14, 2, 64),
-    // Controls: a single partition, and enough subgroups for every head
+    // Control: a single partition (the multi-partition control with enough subgroups is the group-size-3 case above)
     make_gqa_multi_tokens_params({{8, 35}}, 6, 2, 32),
-    make_gqa_multi_tokens_params({{8, 300}}, 6, 2, 64),
 
     // Sharp softmax per cache layout: with the plain data a misread K or a permuted V head dim stays within tolerance.
     // Every cache precision on the Xe2+ sdpa_ocl lane.

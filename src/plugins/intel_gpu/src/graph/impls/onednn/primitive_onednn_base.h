@@ -94,13 +94,46 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
         return check_binary_mul_inplace_post_op(expected, onednn_idx);
     }
 
-private:
-    bool check_binary_mul_inplace_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const {
+    bool post_op_structure_matches(const std::vector<post_op_kind>& expected) const override {
+        if (!_attrs) {
+            return false;
+        }
+        return structure_matches(_attrs->get_post_ops(), expected);
+    }
+
+    bool is_sum_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const override {
+        if (!_attrs) {
+            return false;
+        }
         const dnnl::post_ops post_ops = _attrs->get_post_ops();
+        return onednn_idx < static_cast<size_t>(post_ops.len()) && structure_matches(post_ops, expected) &&
+               post_ops.kind(static_cast<int>(onednn_idx)) == dnnl::primitive::kind::sum;
+    }
+
+    bool has_compiled_post_op_chain() const override {
+        return _attrs != nullptr;
+    }
+
+    std::vector<size_t> compiled_sum_post_op_slots() const override {
+        std::vector<size_t> res;
+        if (!_attrs) {
+            return res;
+        }
+        const dnnl::post_ops post_ops = _attrs->get_post_ops();
+        for (int i = 0; i < post_ops.len(); i++) {
+            if (post_ops.kind(i) == dnnl::primitive::kind::sum) {
+                res.push_back(static_cast<size_t>(i));
+            }
+        }
+        return res;
+    }
+
+private:
+    // The compiled chain must have exactly the structure the node-side list describes; otherwise an index into that list
+    // would address a different compiled slot (the impl cache key does not cover the oneDNN post-op structure).
+    static bool structure_matches(const dnnl::post_ops& post_ops, const std::vector<post_op_kind>& expected) {
         const auto len = static_cast<size_t>(post_ops.len());
-        // The compiled chain must have exactly the structure the node-side list describes; otherwise an index into that list
-        // would address a different compiled slot (the impl cache key does not cover the oneDNN post-op structure).
-        if (expected.size() != len || onednn_idx >= len) {
+        if (expected.size() != len) {
             return false;
         }
         for (size_t i = 0; i < len; i++) {
@@ -129,6 +162,15 @@ private:
             default:
                 return false;
             }
+        }
+        return true;
+    }
+
+    bool check_binary_mul_inplace_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const {
+        const dnnl::post_ops post_ops = _attrs->get_post_ops();
+        const auto len = static_cast<size_t>(post_ops.len());
+        if (onednn_idx >= len || !structure_matches(post_ops, expected)) {
+            return false;
         }
         if (post_ops.kind(static_cast<int>(onednn_idx)) != dnnl::primitive::kind::binary) {
             return false;
@@ -282,6 +324,7 @@ public:
             {
                 const kernel_impl_params* impl_params = reinterpret_cast<kernel_impl_params*>(ib.getKernelImplParams());
                 const std::vector<cldnn::fused_primitive_desc_onednn>& fused_desc = impl_params->fused_desc_onednn;
+                const std::vector<size_t> slot_to_list_idx = compiled_slot_list_indices(fused_desc);
                 dnnl::post_ops _post_ops;
                 int post_ops_len;
 
@@ -329,13 +372,16 @@ public:
                         dnnl::algorithm aalgorithm = dnnl::algorithm::undef;
                         ib >> make_data(&aalgorithm, sizeof(dnnl::algorithm));
 
-                        if (!fused_desc.at(idx).dims.empty()) {
-                            _post_ops.append_binary(aalgorithm,
-                                dnnl::memory::desc(fused_desc.at(idx).dims, fused_desc.at(idx).dt, fused_desc.at(idx).tag));
+                        // `idx` is the compiled slot; the node-side list can hold entries (`optimized`) that occupy no slot.
+                        OPENVINO_ASSERT(static_cast<size_t>(idx) < slot_to_list_idx.size(),
+                                        "[GPU] the compiled post-op chain has more slots than the frozen oneDNN post-op list describes");
+                        const auto& fused = fused_desc.at(slot_to_list_idx[idx]);
+                        if (!fused.dims.empty()) {
+                            _post_ops.append_binary(aalgorithm, dnnl::memory::desc(fused.dims, fused.dt, fused.tag));
                         } else {
-                            dnnl::memory::desc md = fused_desc.at(idx).flatten
-                                ? onednn::layout_to_memory_desc_flatten(impl_params->get_input_layout(fused_desc.at(idx).mem_dep), fused_desc.at(idx).tag)
-                                : onednn::layout_to_memory_desc(impl_params->get_input_layout(fused_desc.at(idx).mem_dep), fused_desc.at(idx).tag);
+                            dnnl::memory::desc md = fused.flatten
+                                                        ? onednn::layout_to_memory_desc_flatten(impl_params->get_input_layout(fused.mem_dep), fused.tag)
+                                                        : onednn::layout_to_memory_desc(impl_params->get_input_layout(fused.mem_dep), fused.tag);
 
                             _post_ops.append_binary(aalgorithm, md);
                         }
