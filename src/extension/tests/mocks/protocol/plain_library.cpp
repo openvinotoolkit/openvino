@@ -4,8 +4,9 @@
 
 // A library that defines no extension entry point of its own: it exists to check that the loader only accepts the entry
 // points of the library it opens, never one a dependency library exports (on Linux the loader sees the symbol tables of
-// the whole dependency closure). The library links ov_runtime_ext_mock_dependency, a well-formed mock that does export
-// them, so the symbol lookup of the process finds the entry point in this library's handle while nothing here defines it.
+// the whole dependency closure). The library links the extension library of the build, which does export them and is kept
+// in the dependency list with --no-as-needed (src/extension/tests/CMakeLists.txt), so the symbol lookup of the process
+// finds the entry point through this library's handle while nothing here defines it.
 
 int ov_runtime_ext_mock_plain_library_marker() {
     return 0;
