@@ -336,7 +336,7 @@ load the compressed model later for faster time to first inference.
 
 .. tip::
 
-   Models optimized with with NNCF or Optimum Intel can be used with
+   Models optimized with NNCF or Optimum Intel can be used with
    :doc:`OpenVINO GenAI <../../openvino-workflow-generative/inference-with-genai>`.
 
 
