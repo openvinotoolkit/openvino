@@ -105,27 +105,23 @@ std::string slice_inst::to_string(slice_node const& node) {
 }
 
 void slice_inst::update_shape_info_tensor(const kernel_impl_params& params) {
-    if (!_shape_info_memory) {
-        allocate_shape_info_memory();
-    }
+    write_shape_info_with([&](int32_t* shape_info_ptr) {
+        size_t offset = 0;
+        const SliceKernelRefNeededInputs inputs = SliceKernelRefNeededInputs::Create(*_node);
 
-    mem_lock<int32_t> lock(_shape_info_memory, _network.get_stream());
-    auto* shape_info_ptr = lock.data();
-    size_t offset = 0;
-    const SliceKernelRefNeededInputs inputs = SliceKernelRefNeededInputs::Create(*_node);
-
-    for (auto idx : inputs.GetNeededInputIndexes()) {
-        GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for input[" << idx << "]" << std::endl;
-        const auto& node_in_lay = get_node().get_input_layout(idx);
-        const auto& runtime_in_lay = params.input_layouts[idx];
-        fill_shape_info_data(runtime_in_lay, node_in_lay, shape_info_ptr, offset);
-    }
-    for (size_t i = 0; i < get_node().get_output_layouts().size(); i++) {
-        GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for output[" << i << "]" << std::endl;
-        const auto& node_out_lay = get_node().get_output_layout(i);
-        const auto& runtime_out_lay = params.output_layouts[i];
-        fill_shape_info_data(runtime_out_lay, node_out_lay, shape_info_ptr, offset);
-    }
+        for (auto idx : inputs.GetNeededInputIndexes()) {
+            GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for input[" << idx << "]" << std::endl;
+            const auto& node_in_lay = get_node().get_input_layout(idx);
+            const auto& runtime_in_lay = params.input_layouts[idx];
+            fill_shape_info_data(runtime_in_lay, node_in_lay, shape_info_ptr, offset);
+        }
+        for (size_t i = 0; i < get_node().get_output_layouts().size(); i++) {
+            GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for output[" << i << "]" << std::endl;
+            const auto& node_out_lay = get_node().get_output_layout(i);
+            const auto& runtime_out_lay = params.output_layouts[i];
+            fill_shape_info_data(runtime_out_lay, node_out_lay, shape_info_ptr, offset);
+        }
+    });
 }
 
 } // namespace cldnn
