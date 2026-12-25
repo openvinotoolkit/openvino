@@ -43,7 +43,8 @@ protected:
         const ov::element::Type expected_weights_prec = std::get<2>(test_param);
         // Without immad, GroupedMatMul is decomposed and the FullyConnected zero point follows the inference precision,
         // or the decompression precision when the inference precision is dynamic.
-        ov::element::Type expected_zp_prec = expected_weights_prec;
+        // oneDNN has no u3 zero points, so they are converted to u8.
+        ov::element::Type expected_zp_prec = expected_weights_prec == ov::element::u3 ? ov::element::Type(ov::element::u8) : expected_weights_prec;
         if (!immad_supported()) {
             const auto inference_prec = compiledModel.get_property(ov::hint::inference_precision);
             expected_zp_prec = inference_prec == ov::element::dynamic ? std::get<3>(test_param) : inference_prec;
@@ -84,6 +85,9 @@ protected:
 
 TEST_P(GroupedMatMulCompressedLayerTest_GPU, Inference) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (std::get<2>(GetParam()) == ov::element::u3 && !immad_supported()) {
+        GTEST_SKIP() << "Compressed u3 weights require a systolic GPU (HW_MATMUL capability)";
+    }
     run();
     check_results();
 }
@@ -114,7 +118,9 @@ const std::vector<GroupedMatMulShapeParams> shapes_2d_3d_static = {
     {{ov::PartialShape{10, 256}, {{10, 256}}}, {8, 512, 256}, TokensPerExpert{{3, 0, 4, 0, 0, 2, 1, 0}}},
 };
 
-const std::vector<ov::element::Type> weights_precisions = {ov::element::u8, ov::element::u4};
+const std::vector<ov::element::Type> weights_precisions = {ov::element::u8, ov::element::u4, ov::element::u3};
+// f32 activations decompose 2Dx3D GroupedMatMul and decompress its weights at runtime. The plugin has no kernel for that with u3.
+const std::vector<ov::element::Type> weights_precisions_f32_activations = {ov::element::u8, ov::element::u4};
 const std::vector<ov::element::Type> decompression_precisions = {ov::element::f16};
 const std::vector<DecompressionType> subtract_types = {DecompressionType::full, DecompressionType::empty};
 
@@ -185,6 +191,40 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_2d3d,
                                             ::testing::Values(ov::AnyMap{})),
                          GroupedMatMulCompressedLayerTest_GPU::getTestCaseName);
 
+// A per-tensor zero point is supported for u3 weights only. For other types, check inference and the uncompressed
+// primitive without asserting compressed weight metadata.
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_ScalarZeroPoint_2d3d,
+                         GroupedMatMulCompressedLayerTest,
+                         ::testing::Combine(::testing::ValuesIn(shapes_2d_3d),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::u8, ov::element::u4),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::scalar),
+                                            ::testing::Values(true),
+                                            ::testing::Values(-1, 128),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU),
+                                            ::testing::Values(expected_primitive("GroupedMatMul", "")),
+                                            ::testing::Values(ov::AnyMap{})),
+                         GroupedMatMulCompressedLayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_ScalarZeroPoint_u3_2d3d,
+                         GroupedMatMulCompressedLayerTest_GPU,
+                         ::testing::Combine(::testing::ValuesIn(shapes_2d_3d),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::u3),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::scalar),
+                                            ::testing::Values(true),
+                                            ::testing::Values(-1, 128),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU),
+                                            ::testing::Values(std::string("GroupedMatMulCompressed")),
+                                            ::testing::Values(ov::AnyMap{})),
+                         GroupedMatMulCompressedLayerTest_GPU::getTestCaseName);
+
 INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_2d3d_static,
                          GroupedMatMulCompressedLayerTest_GPU,
                          ::testing::Combine(::testing::ValuesIn(shapes_2d_3d_static),
@@ -237,7 +277,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_f32_2d3d,
                          GroupedMatMulCompressedLayerTest_GPU,
                          ::testing::Combine(::testing::ValuesIn(shapes_2d_3d),
                                             ::testing::Values(ov::element::f32),
-                                            ::testing::ValuesIn(weights_precisions),
+                                            ::testing::ValuesIn(weights_precisions_f32_activations),
                                             ::testing::ValuesIn(decompression_precisions),
                                             ::testing::Values(ov::element::f16),
                                             ::testing::Values(DecompressionType::full),
@@ -257,7 +297,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_DynamicPrecision_f32_2d3
                          GroupedMatMulCompressedLayerTest_GPU,
                          ::testing::Combine(::testing::ValuesIn(shapes_2d_3d),
                                             ::testing::Values(ov::element::f32),
-                                            ::testing::ValuesIn(weights_precisions),
+                                            ::testing::ValuesIn(weights_precisions_f32_activations),
                                             ::testing::ValuesIn(decompression_precisions),
                                             ::testing::Values(ov::element::f16),
                                             ::testing::Values(DecompressionType::full),
@@ -274,7 +314,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_DynamicPrecision_f32_2d3
                          GroupedMatMulCompressedLayerTest_GPU,
                          ::testing::Combine(::testing::ValuesIn(shapes_2d_3d),
                                             ::testing::Values(ov::element::f32),
-                                            ::testing::ValuesIn(weights_precisions),
+                                            ::testing::ValuesIn(weights_precisions_f32_activations),
                                             ::testing::ValuesIn(decompression_precisions),
                                             ::testing::Values(ov::element::f16),
                                             ::testing::Values(DecompressionType::full),

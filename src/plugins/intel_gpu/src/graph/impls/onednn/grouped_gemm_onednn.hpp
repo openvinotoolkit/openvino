@@ -43,6 +43,7 @@ struct GroupedMatmulImplementationManager : public ImplementationManager {
             ov::element::i8,
             ov::element::u4,
             ov::element::i4,
+            ov::element::u3,
         };
 
         static const std::vector<ov::element::Type_t> supported_offset_types = {

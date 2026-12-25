@@ -24,6 +24,7 @@
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/util/container_util.hpp"
 #include "ov_ops/grouped_matmul_compressed.hpp"
 #include "transformations/rt_info/disable_constant_folding.hpp"
 
@@ -45,6 +46,7 @@ struct ConvertGMMToCompressedParams {
     DecompressionType multiply_type;
     DecompressionType subtract_type;
     bool expect_match = true;  // false: the pass is expected to leave the GroupedMatMul untouched
+    ov::element::TypeVector convert_zp_types_to_u8 = {};
 };
 
 constexpr size_t G_EXPERTS = 4;
@@ -86,6 +88,10 @@ public:
         result << "multiply=" << dt_name(p.multiply_type) << "_";
         result << "subtract=" << dt_name(p.subtract_type) << "_";
         result << "expect_match=" << p.expect_match << "_";
+        result << "zp_to_u8=";
+        for (const auto& type : p.convert_zp_types_to_u8) {
+            result << type << "_";
+        }
         result << "idx=" << obj.index;
         return result.str();
     }
@@ -130,7 +136,8 @@ protected:
                 // The predicate receives the IC group size (the whole IC for per-channel constants)
                 EXPECT_EQ(gs, expected_group_size);
                 return true;
-            });
+            },
+            p.convert_zp_types_to_u8);
     }
 
 private:
@@ -193,6 +200,9 @@ private:
         auto src_wei = source_constant(sub ? sub->input_value(0) : mul->input_value(0));
         auto src_scale = source_constant(mul->input_value(1));
         auto src_zp = sub ? source_constant(sub->input_value(1)) : nullptr;
+        if (src_zp && ov::util::contains(p.convert_zp_types_to_u8, src_zp->get_element_type())) {
+            src_zp = ov::op::v0::Constant::create(ov::element::u8, src_zp->get_shape(), src_zp->cast_vector<uint8_t>());
+        }
         OPENVINO_ASSERT(!p.has_transpose || perm_const);
 
         // Expected layout is derived from the test parameters, not from the pass logic:
@@ -278,6 +288,13 @@ const auto params = std::vector<ConvertGMMToCompressedParams>{
     {ov::element::u4,  64,  256,  64,  true,  true,  false, DT::full, DT::full},
     {ov::element::u4,  64,  256,  64,  true,  true,  false, DT::full, DT::scalar},
     {ov::element::u4,  64,  256,  64,  true,  false, true,  DT::full, DT::empty},
+    // zero points of a listed type are converted to u8 whatever their shape, and are kept as is otherwise
+    {ov::element::u3,  128, 256,  64,  false, true,  false, DT::full, DT::full,   true, {ov::element::u3}},
+    {ov::element::u3,  128, 256,  64,  false, true,  false, DT::full, DT::scalar, true, {ov::element::u3}},
+    {ov::element::u3,  -1,  256,  64,  false, true,  false, DT::full, DT::full,   true, {ov::element::u3}},
+    {ov::element::u3,  128, 256,  64,  false, false, true,  DT::full, DT::full,   true, {ov::element::u3}},
+    {ov::element::u3,  128, 256,  64,  false, false, false, DT::full, DT::scalar, true, {ov::element::u3}},
+    {ov::element::u4,  128, 256,  64,  false, true,  false, DT::full, DT::full,   true, {ov::element::u3}},
     // clang-format on
 };
 

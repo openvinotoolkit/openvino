@@ -22,7 +22,7 @@ namespace cldnn {
 ///   output  : [total_tokens, N]
 ///
 /// The primitive also supports a compressed weights variant, in which mat_b is a
-/// low-precision (u4/i4/u8/i8) constant and additional inputs carry the per-group
+/// low-precision (u3/u4/i4/u8/i8) constant and additional inputs carry the per-group
 /// dequantization scale (and optional zero-point). At runtime, the oneDNN impl
 /// consumes the compressed weight directly via primitive attribute scales / zero-points.
 struct grouped_matmul : public primitive_base<grouped_matmul> {
