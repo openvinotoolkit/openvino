@@ -23,12 +23,42 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/read_value.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/op/util/op_types.hpp"
+#include "openvino/op/util/variable_extension.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/cpu_opset/common/op/read_value_with_subgraph.hpp"
 #include "transformations/utils/utils.hpp"
+
+namespace {
+// ReadValue, or an operation like Loop with a state in its body
+bool has_state(const std::shared_ptr<ov::Node>& node) {
+    if (std::dynamic_pointer_cast<ov::op::util::VariableExtension>(node)) {
+        return true;
+    }
+    const auto multi_subgraph = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(node);
+    if (!multi_subgraph) {
+        return false;
+    }
+    const auto& bodies = multi_subgraph->get_functions();
+    return std::any_of(bodies.begin(), bodies.end(), [](const std::shared_ptr<ov::Model>& body) {
+        const auto ops = body->get_ops();
+        return std::any_of(ops.begin(), ops.end(), has_state);
+    });
+}
+
+bool depends_on_state(const std::shared_ptr<ov::Node>& node, std::unordered_set<ov::Node*>& visited) {
+    if (!visited.insert(node.get()).second) {
+        return false;
+    }
+    const auto values = node->input_values();
+    return has_state(node) || std::any_of(values.begin(), values.end(), [&](const ov::Output<ov::Node>& value) {
+               return depends_on_state(value.get_node_shared_ptr(), visited);
+           });
+}
+}  // namespace
 
 ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
     MATCHER_SCOPE(MoveReadValueInputsToSubgraph);
@@ -71,8 +101,8 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
 
             const auto users = node->get_users();
 
-            // node is Output
-            if (users.empty()) {
+            // node is Output, or stays in the main graph like an Output
+            if (users.empty() || has_state(node)) {
                 found_output = true;
                 return;
             }
@@ -113,7 +143,8 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
                 return;
             }
 
-            if (ov::op::util::is_parameter(node)) {
+            // The states belong to the model, so another state can only be an input of the subgraph
+            if (ov::op::util::is_parameter(node) || has_state(node)) {
                 add_input(value);
                 return;
             }
@@ -143,7 +174,9 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
 
         // Constant paths which are also used outside of the subgraph
         const auto first_const_path = std::stable_partition(inputs.begin(), inputs.end(), [](const auto& input) {
-            return !ov::op::util::is_on_path<ov::op::v0::Constant>(input);
+            std::unordered_set<ov::Node*> visited;
+            return !ov::op::util::is_on_path<ov::op::v0::Constant>(input) ||
+                   depends_on_state(input.get_node_shared_ptr(), visited);
         });
         const OutputVector const_paths(first_const_path, inputs.end());
         inputs.erase(first_const_path, inputs.end());

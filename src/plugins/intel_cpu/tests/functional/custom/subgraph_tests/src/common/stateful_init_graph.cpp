@@ -10,6 +10,7 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/loop.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/fake_convert.hpp"
 #include "openvino/op/multiply.hpp"
@@ -541,6 +542,154 @@ TEST_P(InitGraphStatefulSplitSecondOutputModel, CompareWithRefs) {
     run();
 }
 
+// The init graph of a state depends on another state, which has no other consumer, and on the initial value of this
+// other state.
+//
+//             input
+//            /     \
+//       Multiply  Multiply
+//        /    |       |
+//       | ReadValue_a...Assign_a
+//       |     |
+//       | Multiply
+//        \   /
+//         Add
+//          |
+//     ReadValue_b
+//       /    \
+//     Add  Multiply
+//      |      |
+//   Result Assign_b
+class InitGraphStatefulChainedStatesModel : public InitGraphStatefulModelBase {
+public:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        inputShapes = std::get<0>(this->GetParam());
+        init_input_shapes(inputShapes);
+        statePrc = netPrc;
+        auto input = std::make_shared<ov::op::v0::Parameter>(netPrc, inputDynamicShapes[0]);
+        auto make_variable = [&](const std::string& name) {
+            return std::make_shared<ov::op::util::Variable>(
+                ov::op::util::VariableInfo{inputDynamicShapes[0], statePrc, name});
+        };
+        auto multiply = [&](const std::shared_ptr<ov::Node>& node, float value) {
+            return std::make_shared<ov::op::v1::Multiply>(node, ov::op::v0::Constant::create(netPrc, {1}, {value}));
+        };
+
+        auto init_a = multiply(input, 2.0f);
+        auto variable_a = make_variable("var_a");
+        auto read_a = std::make_shared<ov::op::v6::ReadValue>(get_init_value(init_a), variable_a);
+        auto assign_a = std::make_shared<ov::op::v6::Assign>(multiply(input, 5.0f), variable_a);
+        // the state is read before it is written, even though the assigned value does not depend on it
+        assign_a->add_control_dependency(read_a);
+
+        auto variable_b = make_variable("var_b");
+        auto init_b = std::make_shared<ov::op::v1::Add>(multiply(read_a, 3.0f), init_a);
+        auto read_b = std::make_shared<ov::op::v6::ReadValue>(init_b, variable_b);
+        auto assign_b = std::make_shared<ov::op::v6::Assign>(multiply(read_b, 1.5f), variable_b);
+
+        auto add = std::make_shared<ov::op::v1::Add>(read_b, ov::op::v0::Constant::create(netPrc, {1}, {1.0f}));
+        auto res = std::make_shared<ov::op::v0::Result>(add);
+        function = std::make_shared<ov::Model>(ov::ResultVector({res}),
+                                               ov::SinkVector({assign_a, assign_b}),
+                                               ov::ParameterVector{input});
+    }
+
+    void run() override {
+        prepare();
+        // the second state is initialized from the value written to the first one by the previous inference
+        for (const auto* reset_name : {"", "var_b", "", "var_a", "var_b"}) {
+            for (auto* request : {&inferRequest, &inferRequestRef}) {
+                for (auto&& state : request->query_state()) {
+                    if (state.get_name() == reset_name) {
+                        state.reset();
+                    }
+                }
+            }
+            generate_inputs(targetStaticShapes.front());
+            validate();
+        }
+    }
+
+    void check_init_graph_node() override {
+        EXPECT_EQ(inferRequest.query_state().size(), 2);
+    }
+
+    ov::Shape get_state_shape(size_t i) override {
+        return inputShapes[0].second[i];
+    }
+
+protected:
+    virtual std::shared_ptr<ov::Node> get_init_value(const std::shared_ptr<ov::Node>& value) {
+        return value;
+    }
+};
+
+TEST_P(InitGraphStatefulChainedStatesModel, CompareWithRefs) {
+    run();
+}
+
+// The first state depends on constants only, but it is still not a constant.
+class InitGraphStatefulChainedConstantStateModel : public InitGraphStatefulChainedStatesModel {
+protected:
+    std::shared_ptr<ov::Node> get_init_value([[maybe_unused]] const std::shared_ptr<ov::Node>& value) override {
+        return utils::make_constant(netPrc, targetStaticShapes.front().front());
+    }
+};
+
+TEST_P(InitGraphStatefulChainedConstantStateModel, CompareWithRefs) {
+    run();
+}
+
+// The init graph depends on a Loop, which has a state in its body and no other consumer.
+class InitGraphStatefulLoopStateModel : public InitGraphStatefulChainedStatesModel {
+public:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        inputShapes = std::get<0>(this->GetParam());
+        init_input_shapes(inputShapes);
+        statePrc = netPrc;
+        const auto& shape = inputDynamicShapes[0];
+        auto make_variable = [&](const std::string& name) {
+            return std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{shape, statePrc, name});
+        };
+
+        auto body_input = std::make_shared<ov::op::v0::Parameter>(netPrc, shape);
+        auto variable_a = make_variable("var_a");
+        auto read_a = std::make_shared<ov::op::v6::ReadValue>(body_input, variable_a);
+        auto body_add = std::make_shared<ov::op::v1::Add>(read_a, body_input);
+        auto assign_a = std::make_shared<ov::op::v6::Assign>(body_add, variable_a);
+        auto body_output = std::make_shared<ov::op::v0::Result>(body_add);
+        auto condition =
+            std::make_shared<ov::op::v0::Result>(ov::op::v0::Constant::create(ov::element::boolean, {}, {true}));
+        auto body = std::make_shared<ov::Model>(ov::ResultVector{body_output, condition},
+                                                ov::SinkVector{assign_a},
+                                                ov::ParameterVector{body_input});
+
+        auto input = std::make_shared<ov::op::v0::Parameter>(netPrc, shape);
+        auto loop = std::make_shared<ov::op::v5::Loop>(ov::op::v0::Constant::create(ov::element::i32, {}, {2}),
+                                                       ov::op::v0::Constant::create(ov::element::boolean, {}, {true}));
+        loop->set_function(body);
+        loop->set_special_body_ports({-1, 1});
+        loop->set_invariant_input(body_input, input);
+        auto init = std::make_shared<ov::op::v1::Multiply>(loop->get_iter_value(body_output, -1),
+                                                           ov::op::v0::Constant::create(netPrc, {1}, {3.0f}));
+
+        auto variable_b = make_variable("var_b");
+        auto read_b = std::make_shared<ov::op::v6::ReadValue>(init, variable_b);
+        auto add = std::make_shared<ov::op::v1::Add>(read_b, input);
+        auto assign_b = std::make_shared<ov::op::v6::Assign>(add, variable_b);
+        auto res = std::make_shared<ov::op::v0::Result>(add);
+        function = std::make_shared<ov::Model>(ov::ResultVector{res},
+                                               ov::SinkVector{assign_b, loop},
+                                               ov::ParameterVector{input});
+    }
+};
+
+TEST_P(InitGraphStatefulLoopStateModel, CompareWithRefs) {
+    run();
+}
+
 class InitGraphStatefulConcatMatMulModel : public InitGraphStatefulConcatModel {
 protected:
     bool withMatMul() const override {
@@ -877,6 +1026,33 @@ INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
                          InitGraphStatefulSplitSecondOutputModel,
                          testParamsSplit_smoke,
                          InitGraphStatefulSplitSecondOutputModel::getTestCaseName);
+
+const std::vector<std::vector<InputShape>> inputShapesChainedStates = {
+    {
+        // Dynamic shape
+        {{-1, 8}, {{2, 8}}},
+    },
+    {
+        // Static shape
+        {{2, 8}, {{2, 8}}},
+    },
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulChainedStatesModel,
+                         ::testing::Combine(::testing::ValuesIn(inputShapesChainedStates), ::testing::Values(false)),
+                         InitGraphStatefulChainedStatesModel::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulChainedConstantStateModel,
+                         ::testing::Combine(::testing::ValuesIn(inputShapesChainedStates), ::testing::Values(false)),
+                         InitGraphStatefulChainedConstantStateModel::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulLoopStateModel,
+                         ::testing::Combine(::testing::Values(inputShapesChainedStates.back()),
+                                            ::testing::Values(false)),
+                         InitGraphStatefulLoopStateModel::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
                          InitGraphStatefulConcatMatMulModel,
