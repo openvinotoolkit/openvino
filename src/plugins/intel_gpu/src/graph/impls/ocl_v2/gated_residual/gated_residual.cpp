@@ -545,12 +545,27 @@ protected:
         jit.add(float_constant("GR_EPS", desc.epsilon));
     }
 
-    /// Arguments of the single-dispatch READ kernels: residual, norm weight, W_down, W_up [, their scales and zero points]
-    /// [, W_inject [, its scale and zero point]], mixed [, write gate], num_rows. `pd`: the f16 scratch copies of the compressed
-    /// weights are read; `gate`: the kernel computes the write gate.
-    [[nodiscard]] static Arguments read_arguments(const gated_residual& desc, const GrOp::ReadLayout& layout, GrWType wtype, bool pd, bool gate) {
+    /// Arguments of the single-dispatch READ kernels: residual [, Y, write_gate_in, residual_out], norm weight, W_down, W_up
+    /// [, their scales and zero points] [, W_inject [, its scale and zero point]], mixed [, write gate], num_rows. `pd`: the f16
+    /// scratch copies of the compressed weights are read; `gate`: the kernel computes the write gate.
+    [[nodiscard]] static Arguments read_arguments(const gated_residual& desc,
+                                                  const GrOp::ReadLayout& layout,
+                                                  GrWType wtype,
+                                                  bool pd,
+                                                  bool gate,
+                                                  bool fused_write = false,
+                                                  size_t input_count = 0) {
         using Idx = GrOp::ReadInputIdx;
-        Arguments args = {gr_residual_arg(desc), gr_input(Idx::NORM_WEIGHT)};
+        Arguments args;
+        if (fused_write) {
+            args.push_back(gr_input(Idx::RESIDUAL));
+            args.push_back(gr_input(GrOp::sublayer_y_idx(desc.mode, input_count)));
+            args.push_back(gr_input(GrOp::write_gate_idx(desc.mode, input_count)));
+            args.push_back(gr_output(GrOp::residual_output_idx(desc.produce_write_gate)));
+        } else {
+            args.push_back(gr_residual_arg(desc));
+        }
+        args.push_back(gr_input(Idx::NORM_WEIGHT));
         if (pd) {
             args.push_back(gr_scratch(GatedResidualInternalBufIdx::WD_F16));
             args.push_back(gr_scratch(GatedResidualInternalBufIdx::WU_F16));
@@ -680,8 +695,10 @@ protected:
             slm_gain = 1;
         }
         jit.make("GR_RD_SLM_GAIN", slm_gain);
-        // the predequantized W_down scratch is written in the K32 tile layout (GrDequantGenerator, packed)
+        // the predequantized W_down / W_up scratch are written in packed K32 tile layouts (GrDequantGenerator)
         jit.make("GR_WD_PACKED", m_pd ? 1 : 0);
+        jit.make("GR_WU_PACKED", m_pd ? 1 : 0);
+        jit.make("GR_RD_FUSED_WRITE", desc->mode == gated_residual::Mode::WRITE_READ ? 1 : 0);
         if (m_q) {
             const auto wtype = gr_weight_type(params);
             add_wq_format_constants(jit, params);
@@ -702,7 +719,14 @@ protected:
     }
 
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
-        return read_arguments(*params.typed_desc<gated_residual>(), gr_read_layout(params), m_q ? gr_weight_type(params) : GrWType::f16, m_pd, gate(params));
+        const auto desc = params.typed_desc<gated_residual>();
+        return read_arguments(*desc,
+                              gr_read_layout(params),
+                              m_q ? gr_weight_type(params) : GrWType::f16,
+                              m_pd,
+                              gate(params),
+                              desc->mode == gated_residual::Mode::WRITE_READ,
+                              params.get_input_layout_size());
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
@@ -712,6 +736,12 @@ protected:
             }
             const auto desc = params.typed_desc<gated_residual>();
             const size_t num_rows = rows_of(params, *desc);
+            if (desc->mode == gated_residual::Mode::WRITE_READ) {
+                const size_t input_count = params.get_input_layout_size();
+                OPENVINO_ASSERT(params.get_input_layout(GrOp::sublayer_y_idx(desc->mode, input_count)).count() == num_rows * desc->hidden_size &&
+                                    params.get_input_layout(GrOp::write_gate_idx(desc->mode, input_count)).count() == num_rows * desc->hc_count,
+                                "[GPU][OCL] gated_residual (WRITE): sub-layer output and write gate must have one row per residual row");
+            }
             auto& wgs = kd.params.workGroups;
             wgs.global = {gr_wg_size * gr_sg, std::max<size_t>(1, gr_div_up(num_rows, gr_read_dpas_tm)), 1};
             wgs.local = {gr_wg_size * gr_sg, 1, 1};
@@ -1251,19 +1281,19 @@ protected:
 // ---------------------------------------------------------------------------
 class GrDequantGenerator : public GrGenerator {
 public:
-    /// `packed`: W_down in the K32 tile layout the single READ kernel reads (GR_DQ_PACKED in gr_common.cl); the pipeline's DOWN_PROJ
-    /// reads the row-major one.
-    explicit GrDequantGenerator(bool down, bool packed = false)
+    /// `packed`: 0 = row-major; 1 = W_down K32 tile layout; 2 = W_up (dt, branch, K32) tile layout for gr_read_dpas_pd.
+    explicit GrDequantGenerator(bool down, int packed = 0)
         : GrGenerator("gr_common", suffix(down, packed), /*large_grf=*/false),
           m_down(down),
-          m_packed(packed) {
-        OPENVINO_ASSERT(down || !packed, "[GPU][OCL] gated_residual: only W_down has a packed scratch layout");
-    }
+          m_packed(packed) {}
 
 protected:
-    static const char* suffix(bool down, bool packed) {
-        if (packed) {
+    static const char* suffix(bool down, int packed) {
+        if (packed == 1) {
             return "down_pk";
+        }
+        if (packed == 2) {
+            return "up_pk";
         }
         return down ? "down" : "up";
     }
@@ -1286,7 +1316,7 @@ protected:
         auto jit = GrGenerator::get_jit_constants(params);
         const auto g = geometry(params, m_down);
         jit.make("GR_DEQUANT_WEIGHTS", 1);
-        jit.make("GR_DQ_PACKED", m_packed ? 1 : 0);
+        jit.make("GR_DQ_PACKED", m_packed);
         add_wq_format_constants(jit, params);
         jit.make("GR_DQ_N", g.n);
         jit.make("GR_DQ_K", g.k);
@@ -1308,17 +1338,19 @@ protected:
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
         return DispatchDataFunc{[down = m_down](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
-            // one subgroup per 16 rows x kch columns
+            // one subgroup per 16 rows x kch columns; pack up to 16 subgroups per work-group
             const auto g = geometry(params, down);
+            const size_t n_tiles = g.n / 16;
+            const size_t lws_tiles = largest_divisor_up_to(n_tiles, 16);
             auto& wgs = kd.params.workGroups;
-            wgs.global = {g.n / 16 * gr_sg, g.k / g.kch, 1};
-            wgs.local = {gr_sg, 1, 1};
+            wgs.global = {n_tiles * gr_sg, g.k / g.kch, 1};
+            wgs.local = {lws_tiles * gr_sg, 1, 1};
         }};
     }
 
 private:
     bool m_down;
-    bool m_packed;
+    int m_packed;
 };
 
 /// Dequantizes the compressed W_inject into the f16 scratch matrix WI_F16, see gr_common.cl.
@@ -1353,9 +1385,10 @@ protected:
         return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
             // one work-item per element of W_inject [C, C*D]
             const auto desc = params.typed_desc<gated_residual>();
+            const size_t total = desc->hc_count * desc->hc_count * desc->hidden_size;
             auto& wgs = kd.params.workGroups;
-            wgs.global = {desc->hc_count * desc->hc_count * desc->hidden_size, 1, 1};
-            wgs.local = {gr_sg, 1, 1};
+            wgs.global = {total, 1, 1};
+            wgs.local = {largest_divisor_up_to(total, 256), 1, 1};
         }};
     }
 };
@@ -1387,9 +1420,10 @@ public:
     Stage::Ptr gr_down_proj_gemv1 = make_stage<GrDownGemv1Generator>();
     Stage::Ptr gr_up_proj_gemv1 = make_stage<GrUpGemv1Generator>();
     // compressed weights dequantized into f16 scratch by gr_dq_*, then the f16 kernels on the scratch (see gr_pd_min_rows)
-    Stage::Ptr gr_dq_down = make_stage<GrDequantGenerator>(true);
-    Stage::Ptr gr_dq_down_packed = make_stage<GrDequantGenerator>(true, true);  // for gr_read_dpas_pd
-    Stage::Ptr gr_dq_up = make_stage<GrDequantGenerator>(false);
+    Stage::Ptr gr_dq_down = make_stage<GrDequantGenerator>(true, 0);
+    Stage::Ptr gr_dq_down_packed = make_stage<GrDequantGenerator>(true, 1);  // for gr_read_dpas_pd
+    Stage::Ptr gr_dq_up = make_stage<GrDequantGenerator>(false, 0);
+    Stage::Ptr gr_dq_up_packed = make_stage<GrDequantGenerator>(false, 2);  // for gr_read_dpas_pd
     Stage::Ptr gr_down_proj_pd = make_stage<GrDownProjGenerator>(GrTier::wide, false, true);
     Stage::Ptr gr_down_proj_pd_mid = make_stage<GrDownProjGenerator>(GrTier::mid, false, true);
     Stage::Ptr gr_down_proj_pd_decode = make_stage<GrDownProjGenerator>(GrTier::decode, false, true);
@@ -1430,9 +1464,14 @@ public:
         return stages;
     }
 
-    /// Whether the READ stages apply a WRITE_READ's WRITE themselves: the decode DOWN_PROJs that fold RBAR in.
+    /// Whether the READ stages apply a WRITE_READ's WRITE themselves: the decode DOWN_PROJs that fold RBAR in,
+    /// or the single-kernel gr_read_dpas path (GR_RD_FUSED_WRITE).
     static bool read_applies_write(const RuntimeParams& params, size_t rows) {
-        return can_use_dpas_gr_read(params) && (gr_gemv1(params, rows) || gr_fused_rbar(params, read_plan(params, rows)));
+        if (!can_use_dpas_gr_read(params)) {
+            return false;
+        }
+        const auto p = read_plan(params, rows);
+        return gr_gemv1(params, rows) || gr_fused_rbar(params, p) || p.single;
     }
 
     std::vector<Stage::Ptr*> read_stages_for(const RuntimeParams& params, size_t rows) {
@@ -1445,9 +1484,9 @@ public:
         const auto p = read_plan(params, rows);
         std::vector<Stage::Ptr*> stages;
         if (p.pd) {
-            // the single kernel reads W_down in the packed tile layout, the pipeline's DOWN_PROJ the row-major one
+            // the single kernel reads W_down and W_up in packed K32 tile layouts; the pipeline reads row-major
             stages.push_back(p.single ? &gr_dq_down_packed : &gr_dq_down);
-            stages.push_back(&gr_dq_up);
+            stages.push_back(p.single ? &gr_dq_up_packed : &gr_dq_up);
         }
         if (p.dq_inject) {
             stages.push_back(&gr_dq_inject);
