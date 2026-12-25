@@ -415,3 +415,5 @@ IE_GPU.onnx_model_max_unpool_2d_opset9
 IE_GPU.onnx_model_max_unpool_2d_opset22
 IE_GPU.onnx_model_max_unpool
 
+# GPU requires constant axes for static DFT. CPU and INTERPRETER cover the runtime-axis case.
+IE_GPU.onnx_model_dft_20_axis_input
