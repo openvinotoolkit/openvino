@@ -18,9 +18,15 @@
  #include <numeric>
 
 #include "intel_gpu/runtime/compilation_context.hpp"
+#include "intel_gpu/runtime/device.hpp"
 #include "gemm_inst.h"
 #include "permute_inst.h"
 #include "layout_optimizer.h"
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+#include "graph/impls/onednn/gemm_onednn.hpp"
+#include "graph/impls/onednn/primitive_onednn_base.h"
+#endif
 
 #include <cstddef>
 #include <algorithm>
@@ -791,6 +797,143 @@ public:
             }
         }
     }
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    template <typename T>
+    void test_dynamic_multi_inference_different_shape_onednn(bool is_caching_test, data_types data_type) {
+        auto& engine = get_test_engine();
+
+        if (!engine.get_device_info().supports_immad)
+            GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+        auto in1_dyn_layout = layout{ov::PartialShape{1, 1, ov::Dimension(1, 10), 4}, data_type, format::bfyx};
+        auto in1_actual_layout1 = layout{ov::PartialShape{1, 1, 3, 4}, data_type, format::bfyx};
+        auto in1_actual_layout2 = layout{ov::PartialShape{1, 1, 4, 4}, data_type, format::bfyx};
+        auto in2_dyn_layout = layout{ov::PartialShape{4, ov::Dimension(1, 10)}, data_type, format::bfyx};
+        auto in2_actual_layout = layout{ov::PartialShape{4, 1}, data_type, format::bfyx};
+        auto input1_1 = engine.allocate_memory(in1_actual_layout1);
+        auto input1_2 = engine.allocate_memory(in1_actual_layout2);
+        auto input2 = engine.allocate_memory(in2_actual_layout);
+
+        const auto make_values = [](std::initializer_list<float> values) {
+            std::vector<T> result;
+            result.reserve(values.size());
+            for (auto value : values)
+                result.emplace_back(value);
+            return result;
+        };
+        set_values(input1_1, make_values({1.f, -2.f, 3.f, -4.f, 5.f, 6.f, 1.f, 2.f, 3.f, 3.f, 2.f, -1.f}));
+        set_values(input1_2, make_values({-1.f, 2.f, -3.f, 4.f, 5.f, 6.f, -1.f, 2.f,
+                                           3.f, -3.f, 2.f, 1.f, 1.f, 2.f, -5.f, 6.f}));
+        set_values(input2, make_values({2.f, 5.f, -4.f, -7.f}));
+
+        topology topology;
+        topology.add(input_layout("input1", in1_dyn_layout),
+                     input_layout("input2", in2_dyn_layout),
+                     gemm("gemm", {input_info("input1"), input_info("input2")}, data_type, false, false, 1.0f, 0.0f, 4, 2));
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::use_onednn(true));
+        config.set_property(ov::intel_gpu::force_implementations(
+            ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "", impl_types::onednn}}}));
+        auto network = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
+
+        auto execute_and_check = [&](const memory::ptr& input1, size_t expected_size, const std::vector<float>& expected) {
+            network->set_input_data("input1", input1);
+            network->set_input_data("input2", input2);
+            auto outputs = network->execute();
+
+            auto impl = network->get_primitive("gemm")->get_impl();
+            ASSERT_NE(impl, nullptr);
+            ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
+            ASSERT_EQ(impl->m_manager->get_shape_type(), shape_types::dynamic_shape);
+            ASSERT_TRUE(impl->is_dynamic());
+
+            auto output = outputs.at("gemm").get_memory();
+            mem_lock<T, mem_lock_type::read> output_ptr(output, get_test_stream());
+            ASSERT_EQ(output_ptr.size(), expected_size);
+            for (size_t i = 0; i < expected.size(); ++i)
+                ASSERT_NEAR(static_cast<float>(output_ptr[i]), expected[i], data_type == data_types::bf16 ? 0.1f : 0.01f);
+        };
+
+        execute_and_check(input1_1, 3, {8.f, 22.f, 20.f});
+        execute_and_check(input1_2, 4, {-8.f, 30.f, -24.f, -10.f});
+    }
+
+    void test_dynamic_multi_inference_different_shape_onednn_bias(bool is_caching_test, size_t weight_rank) {
+        auto& engine = get_test_engine();
+
+        if (!engine.get_device_info().supports_immad)
+            GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+        const auto data_type = data_types::f16;
+        auto input1_dyn_layout = layout{ov::PartialShape{1, 1, ov::Dimension(1, 10), 4}, data_type, format::bfyx};
+        auto input1_layout1 = layout{ov::PartialShape{1, 1, 3, 4}, data_type, format::bfyx};
+        auto input1_layout2 = layout{ov::PartialShape{1, 1, 2, 4}, data_type, format::bfyx};
+        auto input2_layout = weight_rank == 2 ? layout{ov::PartialShape{4, 2}, data_type, format::bfyx}
+                                              : layout{ov::PartialShape{1, 1, 4, 2}, data_type, format::bfyx};
+        auto bias_layout = weight_rank == 2 ? layout{ov::PartialShape{2}, data_type, format::bfyx}
+                                            : layout{ov::PartialShape{1, 2}, data_type, format::bfyx};
+
+        auto input1_1 = engine.allocate_memory(input1_layout1);
+        auto input1_2 = engine.allocate_memory(input1_layout2);
+        auto input2 = engine.allocate_memory(input2_layout);
+        auto bias1 = engine.allocate_memory(bias_layout);
+        auto bias2 = engine.allocate_memory(bias_layout);
+
+        set_values(input1_1, std::vector<ov::float16>{1.f, 2.f, 0.f, -1.f, 2.f, 0.f, 1.f, 3.f, -1.f, 1.f, 2.f, 0.f});
+        set_values(input1_2, std::vector<ov::float16>{0.f, 1.f, 2.f, 1.f, 1.f, -1.f, 0.f, 2.f});
+        set_values(input2, std::vector<ov::float16>{1.f, 2.f, 0.f, 1.f, -1.f, 0.f, 2.f, -1.f});
+        set_values(bias1, std::vector<ov::float16>{1.f, 2.f});
+        set_values(bias2, std::vector<ov::float16>{-3.f, 4.f});
+
+        topology topology;
+        topology.add(input_layout("input1", input1_dyn_layout),
+                     input_layout("input2", input2_layout),
+                     input_layout("bias", bias_layout),
+                     gemm("gemm",
+                          {input_info("input1"), input_info("input2"), input_info("bias")},
+                          data_type,
+                          false,
+                          false,
+                          1.0f,
+                          1.0f,
+                          4,
+                          weight_rank));
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::use_onednn(true));
+        config.set_property(ov::intel_gpu::force_implementations(
+            ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "", impl_types::onednn}}}));
+        auto network = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
+
+        auto execute_and_check = [&](const memory::ptr& input1, const memory::ptr& bias, const std::vector<float>& expected) {
+            network->set_input_data("input1", input1);
+            network->set_input_data("input2", input2);
+            network->set_input_data("bias", bias);
+            auto outputs = network->execute();
+
+            auto impl = network->get_primitive("gemm")->get_impl();
+            ASSERT_NE(impl, nullptr);
+            ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
+            ASSERT_EQ(impl->m_manager->get_shape_type(), shape_types::dynamic_shape);
+            ASSERT_TRUE(impl->is_dynamic());
+
+            auto output = outputs.at("gemm").get_memory();
+            mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+            ASSERT_EQ(output_ptr.size(), expected.size());
+            for (size_t i = 0; i < expected.size(); ++i)
+                ASSERT_NEAR(static_cast<float>(output_ptr[i]), expected[i], 0.01f);
+        };
+
+        execute_and_check(input1_1, bias1, {0.f, 7.f, 8.f, 3.f, -2.f, 1.f});
+        execute_and_check(input1_2, bias2, {-3.f, 4.f, 2.f, 3.f});
+    }
+#endif
 
     void test_dynamic_multi_inference_different_shape(bool is_caching_test) {
         auto& engine = get_test_engine();
@@ -2109,6 +2252,910 @@ TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape) {
     this->test_dynamic_multi_inference_different_shape(false);
 }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+TEST_F(gemm_gpu_tests, dynamic_onednn_concurrent_scratchpad) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    constexpr size_t m = 64, k = 128, n = 128;
+    const layout dynamic_input{ov::PartialShape{1, 1, ov::Dimension(1, 128), k}, data_types::f16, format::bfyx};
+    const layout input_layout_value{ov::PartialShape{1, 1, m, k}, data_types::f16, format::bfyx};
+    const layout weights_layout{ov::PartialShape{1, 1, k, n}, data_types::f16, format::bfyx};
+    topology topology(input_layout("input", dynamic_input),
+                      input_layout("weights", weights_layout),
+                      gemm("gemm", {input_info("input"), input_info("weights")},
+                           data_types::f16, false, false, 1.f, 0.f, 4, 4));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "", impl_types::onednn}}}));
+    auto prog = program::build_program(engine, topology, config);
+    cldnn::network network0(prog, 0);
+    cldnn::network network1(prog, 1);
+    auto input0 = engine.allocate_memory(input_layout_value);
+    auto input1 = engine.allocate_memory(input_layout_value);
+    auto weights = engine.allocate_memory(weights_layout);
+    set_values(input0, std::vector<ov::float16>(m * k, ov::float16(1.f)));
+    set_values(input1, std::vector<ov::float16>(m * k, ov::float16(2.f)));
+    set_values(weights, std::vector<ov::float16>(k * n, ov::float16(1.f)));
+    network0.set_input_data("input", input0);
+    network1.set_input_data("input", input1);
+    network0.set_input_data("weights", weights);
+    network1.set_input_data("weights", weights);
+
+    for (size_t iteration = 0; iteration < 10; ++iteration) {
+        auto outputs0 = network0.execute();
+        auto outputs1 = network1.execute();
+        auto output0 = outputs0.at("gemm").get_memory();
+        auto output1 = outputs1.at("gemm").get_memory();
+        for (auto* network : {&network0, &network1}) {
+            auto* impl = network->get_primitive("gemm")->get_impl();
+            ASSERT_NE(impl, nullptr);
+            ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
+            ASSERT_EQ(impl->m_manager->get_shape_type(), shape_types::dynamic_shape);
+            auto* onednn_impl = dynamic_cast<onednn::typed_primitive_onednn_impl<gemm>*>(impl);
+            ASSERT_NE(onednn_impl, nullptr);
+            EXPECT_EQ(onednn_impl->_pd.get_primitive_attr().get_scratchpad_mode(), dnnl::scratchpad_mode::user);
+        }
+        const auto& scratchpad0 = network0.get_primitive("gemm")->get_intermediates_memories();
+        const auto& scratchpad1 = network1.get_primitive("gemm")->get_intermediates_memories();
+        ASSERT_EQ(scratchpad0.size(), scratchpad1.size());
+        if (!scratchpad0.empty()) {
+            EXPECT_NE(scratchpad0[0]->buffer_ptr(), scratchpad1[0]->buffer_ptr());
+        }
+        mem_lock<ov::float16, mem_lock_type::read> result0(output0, network0.get_stream());
+        mem_lock<ov::float16, mem_lock_type::read> result1(output1, network1.get_stream());
+        ASSERT_EQ(result0.size(), m * n);
+        ASSERT_EQ(result1.size(), m * n);
+        for (size_t i = 0; i < m * n; ++i) {
+            EXPECT_FLOAT_EQ(static_cast<float>(result0[i]), static_cast<float>(k));
+            EXPECT_FLOAT_EQ(static_cast<float>(result1[i]), static_cast<float>(2 * k));
+        }
+    }
+}
+
+TEST_F(gemm_gpu_tests, dynamic_onednn_rejects_static_params) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const layout dynamic_matrix{ov::PartialShape{1, 1, ov::Dimension(1, 10), 2}, data_types::f16, format::bfyx};
+    const layout matrix{ov::PartialShape{1, 1, 2, 2}, data_types::f16, format::bfyx};
+    topology topology(input_layout("input0", dynamic_matrix),
+                      input_layout("input1", matrix),
+                      gemm("gemm", {input_info("input0"), input_info("input1")},
+                           data_types::f16, false, false, 1.f, 0.f, 4, 4));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto prog = program::build_program(engine, topology, config, false, true);
+    const auto& node = prog->get_node("gemm");
+    auto params = *node.get_kernel_impl_params();
+    ASSERT_TRUE(params.is_dynamic());
+    params.input_layouts[0] = matrix;
+    params.output_layouts[0] = matrix;
+    ASSERT_FALSE(params.is_dynamic());
+    ASSERT_TRUE(node.get_fused_primitives().empty());
+
+    const onednn::GemmImplementationManager manager(shape_types::dynamic_shape);
+    EXPECT_EQ(manager.create_impl(node, params), nullptr);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_onednn_validates_bias_beta) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const layout dynamic_matrix{ov::PartialShape{1, 1, ov::Dimension(1, 10), 4}, data_types::f16, format::bfyx};
+    const layout weights{ov::PartialShape{4, 2}, data_types::f16, format::bfyx};
+    const layout bias{ov::PartialShape{2}, data_types::f16, format::bfyx};
+    const onednn::GemmImplementationManager manager(shape_types::dynamic_shape);
+
+    const auto validate = [&](bool with_bias, float beta) {
+        topology topology;
+        topology.add(input_layout("input0", dynamic_matrix));
+        topology.add(input_layout("input1", weights));
+
+        std::vector<input_info> gemm_inputs{input_info("input0"), input_info("input1")};
+        if (with_bias) {
+            topology.add(input_layout("bias", bias));
+            gemm_inputs.emplace_back("bias");
+        }
+        topology.add(gemm("gemm", gemm_inputs, data_types::f16, false, false, 1.f, beta, 4, 2));
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::use_onednn(true));
+        auto prog = program::build_program(engine, topology, config, false, true);
+        return manager.validate_impl(prog->get_node("gemm"));
+    };
+
+    EXPECT_TRUE(validate(false, 0.f));
+    EXPECT_TRUE(validate(true, 1.f));
+    EXPECT_FALSE(validate(false, 1.f));
+    EXPECT_FALSE(validate(true, 0.5f));
+}
+
+TEST_F(gemm_gpu_tests, onednn_gemm_ignores_bias_when_beta_is_zero) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const data_types data_type = data_types::f16;
+    const layout bias_layout{ov::PartialShape{2}, data_type, format::bfyx};
+    const auto run_case = [&](const layout& input0_layout, const layout& input1_layout, bool is_caching_test) {
+        topology topology(input_layout("input0", input0_layout),
+                          input_layout("input1", input1_layout),
+                          input_layout("bias", bias_layout),
+                          gemm("gemm",
+                               {input_info("input0"), input_info("input1"), input_info("bias")},
+                               data_type,
+                               false,
+                               false,
+                               1.f,
+                               0.f,
+                               2,
+                               2));
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::use_onednn(true));
+        config.set_property(ov::intel_gpu::force_implementations(
+            ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "", impl_types::onednn}}}));
+        auto network = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
+
+        const layout actual_layout{ov::PartialShape{2, 2}, data_type, format::bfyx};
+        auto input0 = engine.allocate_memory(actual_layout);
+        auto input1 = engine.allocate_memory(actual_layout);
+        auto bias = engine.allocate_memory(bias_layout);
+        set_values(input0, std::vector<ov::float16>{1.f, 2.f, 3.f, 4.f});
+        set_values(input1, std::vector<ov::float16>{5.f, 6.f, 7.f, 8.f});
+        set_values(bias, std::vector<ov::float16>{100.f, 200.f});
+        network->set_input_data("input0", input0);
+        network->set_input_data("input1", input1);
+        network->set_input_data("bias", bias);
+
+        auto impl = network->get_primitive("gemm")->get_impl();
+        ASSERT_NE(impl, nullptr);
+        ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
+
+        auto outputs = network->execute();
+        auto output = outputs.at("gemm").get_memory();
+        mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+        const std::vector<float> expected{19.f, 22.f, 43.f, 50.f};
+        ASSERT_EQ(output_ptr.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+            EXPECT_FLOAT_EQ(static_cast<float>(output_ptr[i]), expected[i]) << "at " << i;
+    };
+
+    const layout static_input{ov::PartialShape{2, 2}, data_type, format::bfyx};
+    run_case(static_input, static_input, false);
+    run_case(static_input, static_input, true);
+    if (info.vendor_id != INTEL_VENDOR_ID) {
+        run_case(layout{ov::PartialShape{2, ov::Dimension(1, 4)}, data_type, format::bfyx},
+                 layout{ov::PartialShape{ov::Dimension(1, 4), 2}, data_type, format::bfyx},
+                 false);
+    }
+}
+
+TEST_F(gemm_gpu_tests, gemm_zero_reduction_with_bias) {
+    auto& engine = get_test_engine();
+
+    const data_types data_type = data_types::f16;
+    const layout input0_static{ov::PartialShape{2, 0}, data_type, format::bfyx};
+    const layout input1_static{ov::PartialShape{0, 3}, data_type, format::bfyx};
+    const layout input0_dynamic{ov::PartialShape{2, ov::Dimension(0, 4)}, data_type, format::bfyx};
+    const layout input1_dynamic{ov::PartialShape{ov::Dimension(0, 4), 3}, data_type, format::bfyx};
+    const layout input0_transposed_dynamic{ov::PartialShape{ov::Dimension(0, 4), 2}, data_type, format::bfyx};
+    const layout input1_transposed_dynamic{ov::PartialShape{3, ov::Dimension(0, 4)}, data_type, format::bfyx};
+    const layout bias_layout{ov::PartialShape{3}, data_type, format::bfyx};
+
+    const auto run_case = [&](const layout& input0_layout,
+                              const layout& input1_layout,
+                              bool has_bias,
+                              float beta,
+                              const std::vector<float>& expected,
+                              bool transpose_inputs = false) {
+        topology topology;
+        topology.add(input_layout("input0", input0_layout));
+        topology.add(input_layout("input1", input1_layout));
+
+        std::vector<input_info> gemm_inputs{input_info("input0"), input_info("input1")};
+        if (has_bias) {
+            topology.add(input_layout("bias", bias_layout));
+            gemm_inputs.emplace_back("bias");
+        }
+        if (transpose_inputs) {
+            const std::vector<int64_t> transpose_order{1, 0};
+            topology.add(gemm("gemm", gemm_inputs, data_type, transpose_order, transpose_order, {}, 1.f, beta));
+        } else {
+            topology.add(gemm("gemm", gemm_inputs, data_type, false, false, 1.f, beta, 2, 2));
+        }
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::use_onednn(true));
+        auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+        memory::ptr bias;
+        if (has_bias) {
+            bias = engine.allocate_memory(bias_layout);
+            set_values(bias, std::vector<ov::float16>{1.f, 2.f, 3.f});
+            network->set_input_data("bias", bias);
+        }
+
+        const auto check_output = [&](const std::vector<float>& values) {
+            auto outputs = network->execute();
+            auto output = outputs.at("gemm").get_memory();
+            mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+            ASSERT_EQ(output_ptr.size(), values.size());
+            for (size_t i = 0; i < values.size(); ++i)
+                EXPECT_FLOAT_EQ(static_cast<float>(output_ptr[i]), values[i]) << "at " << i;
+        };
+
+        if (input0_layout.is_dynamic()) {
+            const layout input0_nonempty{ov::PartialShape{2, 2}, data_type, format::bfyx};
+            const layout input1_nonempty{transpose_inputs ? ov::PartialShape{3, 2} : ov::PartialShape{2, 3},
+                                         data_type,
+                                         format::bfyx};
+            auto input0 = engine.allocate_memory(input0_nonempty);
+            auto input1 = engine.allocate_memory(input1_nonempty);
+            set_values(input0, std::vector<ov::float16>(4, 0.f));
+            set_values(input1, std::vector<ov::float16>(6, 0.f));
+            network->set_input_data("input0", input0);
+            network->set_input_data("input1", input1);
+            check_output(expected);
+        }
+
+        const layout input0_actual{transpose_inputs ? ov::PartialShape{0, 2} : ov::PartialShape{2, 0}, data_type, format::bfyx};
+        const layout input1_actual{transpose_inputs ? ov::PartialShape{3, 0} : ov::PartialShape{0, 3}, data_type, format::bfyx};
+        auto input0 = engine.allocate_memory(input0_actual);
+        auto input1 = engine.allocate_memory(input1_actual);
+        network->set_input_data("input0", input0);
+        network->set_input_data("input1", input1);
+
+        check_output(expected);
+        auto impl = network->get_primitive("gemm")->get_impl();
+        ASSERT_NE(impl, nullptr);
+        if (has_bias && beta != 0.0f) {
+            EXPECT_EQ(impl->m_manager->get_impl_type(), impl_types::ocl);
+        }
+    };
+
+    run_case(input0_static, input1_static, true, 1.f, {1.f, 2.f, 3.f, 1.f, 2.f, 3.f});
+    run_case(input0_dynamic, input1_dynamic, true, 1.f, {1.f, 2.f, 3.f, 1.f, 2.f, 3.f});
+    run_case(input0_dynamic, input1_dynamic, false, 0.f, {0.f, 0.f, 0.f, 0.f, 0.f, 0.f});
+    run_case(input0_dynamic, input1_dynamic, true, 0.f, {0.f, 0.f, 0.f, 0.f, 0.f, 0.f});
+    run_case(input0_transposed_dynamic,
+             input1_transposed_dynamic,
+             true,
+             1.f,
+             {1.f, 2.f, 3.f, 1.f, 2.f, 3.f},
+             true);
+    run_case(layout{ov::PartialShape{0, 2}, data_type, format::bfyx},
+             layout{ov::PartialShape{3, 0}, data_type, format::bfyx},
+             true,
+             1.f,
+             {1.f, 2.f, 3.f, 1.f, 2.f, 3.f},
+             true);
+}
+
+TEST_F(gemm_gpu_tests, gemm_zero_reduction_indirect_with_bias) {
+    auto& engine = get_test_engine();
+    const data_types data_type = data_types::f16;
+    const std::vector<int64_t> input0_order{0, 2, 3, 1};
+    const std::vector<int64_t> input1_order{0, 1, 3, 2};
+
+    topology topology;
+    topology.add(input_layout("input0", layout{ov::PartialShape::dynamic(4), data_type, format::bfyx}),
+                 input_layout("input1", layout{ov::PartialShape::dynamic(4), data_type, format::bfyx}),
+                 input_layout("bias", layout{ov::PartialShape{3}, data_type, format::bfyx}),
+                 input_layout("beam_table", layout{ov::PartialShape::dynamic(4), data_types::i32, format::bfyx}),
+                 gemm("gemm",
+                      {input_info("input0"), input_info("input1"), input_info("bias")},
+                      input_info("beam_table"),
+                      data_type,
+                      input0_order,
+                      input1_order,
+                      {},
+                      true,
+                      false,
+                      0,
+                      1.0f,
+                      1.0f));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+    auto input0 = engine.allocate_memory(layout{ov::PartialShape{2, 0, 1, 2}, data_type, format::bfyx});
+    auto input1 = engine.allocate_memory(layout{ov::PartialShape{2, 1, 3, 0}, data_type, format::bfyx});
+    auto bias = engine.allocate_memory(layout{ov::PartialShape{3}, data_type, format::bfyx});
+    auto beam_table = engine.allocate_memory(layout{ov::PartialShape{2, 0, 1, 1}, data_types::i32, format::bfyx});
+    set_values(bias, std::vector<ov::float16>{1.f, 2.f, 3.f});
+    network->set_input_data("input0", input0);
+    network->set_input_data("input1", input1);
+    network->set_input_data("bias", bias);
+    network->set_input_data("beam_table", beam_table);
+
+    auto outputs = network->execute();
+    const auto& output = outputs.at("gemm").get_memory();
+    mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+    const std::vector<float> expected{1.f, 2.f, 3.f, 1.f, 2.f, 3.f,
+                                      1.f, 2.f, 3.f, 1.f, 2.f, 3.f};
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(static_cast<float>(output_ptr[i]), expected[i]) << "at " << i;
+    }
+
+    auto impl = network->get_primitive("gemm")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    EXPECT_EQ(impl->m_manager->get_impl_type(), impl_types::ocl);
+    EXPECT_EQ(impl->m_manager->get_shape_type(), shape_types::dynamic_shape);
+}
+
+TEST_F(gemm_gpu_tests, gemm_zero_reduction_legacy_rank_inputs_with_bias) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const data_types data_type = data_types::f16;
+    const layout input0_layout{ov::PartialShape{2, 0, 1, 1}, data_type, format::bfyx};
+    const layout input1_layout{ov::PartialShape{0, 3, 1, 1}, data_type, format::bfyx};
+    const layout bias_layout{ov::PartialShape{2, 3, 1, 1}, data_type, format::bfyx};
+
+    topology topology(input_layout("input0", input0_layout),
+                      input_layout("input1", input1_layout),
+                      input_layout("bias", bias_layout),
+                      gemm("gemm",
+                           {input_info("input0"), input_info("input1"), input_info("bias")},
+                           data_type,
+                           false,
+                           false,
+                           1.f,
+                           1.f,
+                           2,
+                           2));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto prog = program::build_program(engine, topology, config, false, true);
+    const auto& node = prog->get_node("gemm");
+    const onednn::GemmImplementationManager manager(shape_types::static_shape);
+    EXPECT_FALSE(manager.validate_impl(node));
+
+    const layout nonempty_input0{ov::PartialShape{2, 2, 1, 1}, data_type, format::bfyx};
+    const layout nonempty_input1{ov::PartialShape{2, 3, 1, 1}, data_type, format::bfyx};
+    cldnn::topology nonempty_topology(input_layout("input0", nonempty_input0),
+                                      input_layout("input1", nonempty_input1),
+                                      input_layout("bias", bias_layout),
+                                      gemm("gemm",
+                                           {input_info("input0"), input_info("input1"), input_info("bias")},
+                                           data_type,
+                                           false,
+                                           false,
+                                           1.f,
+                                           1.f,
+                                           2,
+                                           2));
+    auto nonempty_prog = program::build_program(engine, nonempty_topology, config, false, true);
+    EXPECT_TRUE(manager.validate_impl(nonempty_prog->get_node("gemm")));
+
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+    network->set_input_data("input0", engine.allocate_memory(input0_layout));
+    network->set_input_data("input1", engine.allocate_memory(input1_layout));
+    auto bias = engine.allocate_memory(bias_layout);
+    set_values(bias, std::vector<ov::float16>{1.f, 2.f, 3.f, 4.f, 5.f, 6.f});
+    network->set_input_data("bias", bias);
+
+    const auto outputs = network->execute();
+    const auto impl = network->get_primitive("gemm")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    EXPECT_EQ(impl->m_manager->get_impl_type(), impl_types::ocl);
+
+    const auto output = outputs.at("gemm").get_memory();
+    mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+    const std::vector<float> expected{1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i)
+        EXPECT_FLOAT_EQ(static_cast<float>(output_ptr[i]), expected[i]) << "at " << i;
+}
+
+TEST_F(gemm_gpu_tests, gemm_zero_reduction_legacy_rank1_input_with_bias) {
+    auto& engine = get_test_engine();
+    const data_types data_type = data_types::f16;
+    const layout input0_layout{ov::PartialShape{0, 1, 1, 1}, data_type, format::bfyx};
+    const layout input1_layout{ov::PartialShape{0, 3}, data_type, format::bfyx};
+    const layout bias_layout{ov::PartialShape{1, 3}, data_type, format::bfyx};
+
+    topology topology(input_layout("input0", input0_layout),
+                      input_layout("input1", input1_layout),
+                      input_layout("bias", bias_layout),
+                      gemm("gemm",
+                           {input_info("input0"), input_info("input1"), input_info("bias")},
+                           data_type,
+                           false,
+                           false,
+                           1.f,
+                           1.f,
+                           1,
+                           2));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+    const auto& node = network->get_program()->get_node("gemm");
+    const auto transformed_inputs =
+        gemm_inst::transform_input_layouts(node.as<gemm>().get_primitive(),
+                                           {input0_layout, input1_layout, bias_layout},
+                                           false);
+    ASSERT_EQ(transformed_inputs[0].get_partial_shape(), ov::PartialShape({1, 1, 1, 0}));
+
+    auto bias = engine.allocate_memory(bias_layout);
+    set_values(bias, std::vector<ov::float16>{1.f, 2.f, 3.f});
+    network->set_input_data("bias", bias);
+    network->set_input_data("input0", engine.allocate_memory(input0_layout));
+    network->set_input_data("input1", engine.allocate_memory(input1_layout));
+    const auto outputs = network->execute();
+    const auto output = outputs.at("gemm").get_memory();
+    cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> output_ptr(output, get_test_stream());
+    const std::vector<float> expected{1.f, 2.f, 3.f};
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(static_cast<float>(output_ptr[i]), expected[i]);
+    }
+}
+
+TEST_F(gemm_gpu_tests, gemm_zero_reduction_with_unallocated_input_and_bias) {
+    auto& engine = get_test_engine();
+
+    const data_types data_type = data_types::f16;
+    const layout input0_dynamic{ov::PartialShape{2, ov::Dimension(0, 4)}, data_type, format::bfyx};
+    const layout input1_dynamic{ov::PartialShape{ov::Dimension(0, 4), 3}, data_type, format::bfyx};
+    const layout bias_layout{ov::PartialShape{3}, data_type, format::bfyx};
+
+    topology topology;
+    topology.add(input_layout("input0", input0_dynamic));
+    topology.add(activation("empty_input0", input_info("input0"), activation_func::relu));
+    topology.add(input_layout("input1", input1_dynamic));
+    topology.add(input_layout("bias", bias_layout));
+    topology.add(gemm("gemm",
+                      {input_info("empty_input0"), input_info("input1"), input_info("bias")},
+                      data_type,
+                      false,
+                      false,
+                      1.f,
+                      1.f,
+                      2,
+                      2));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+    const layout input0_actual{ov::PartialShape{2, 0}, data_type, format::bfyx};
+    const layout input1_actual{ov::PartialShape{0, 3}, data_type, format::bfyx};
+    network->set_input_data("input0", engine.allocate_memory(input0_actual));
+    network->set_input_data("input1", engine.allocate_memory(input1_actual));
+
+    auto bias = engine.allocate_memory(bias_layout);
+    set_values(bias, std::vector<ov::float16>{1.f, 2.f, 3.f});
+    network->set_input_data("bias", bias);
+
+    auto empty_input0 = network->get_primitive("empty_input0");
+    // Simulate an empty producer whose output was never allocated.
+    empty_input0->clear_output_memory();
+    ASSERT_EQ(empty_input0->output_memory_ptr(), nullptr);
+
+    const auto outputs = network->execute();
+    ASSERT_EQ(empty_input0->output_memory_ptr(), nullptr);
+    const auto output = outputs.at("gemm").get_memory();
+    mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+    const std::vector<float> expected{1.f, 2.f, 3.f, 1.f, 2.f, 3.f};
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i)
+        EXPECT_FLOAT_EQ(static_cast<float>(output_ptr[i]), expected[i]) << "at " << i;
+
+    const auto impl = network->get_primitive("gemm")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    EXPECT_EQ(impl->m_manager->get_impl_type(), impl_types::ocl);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_onednn_rejects_dynamic_input_padding) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const ov::PartialShape shape{1, 1, ov::Dimension(1, 10), 4};
+    const padding dynamic_padding{{0, 0, 0, 0}, {0, 0, 0, 0}, padding::DynamicDimsMask("1000")};
+    const onednn::GemmImplementationManager manager(shape_types::dynamic_shape);
+
+    for (int padded_input = -1; padded_input < 2; ++padded_input) {
+        SCOPED_TRACE(padded_input);
+        const layout input0{shape, data_types::f16, format::bfyx, padded_input == 0 ? dynamic_padding : padding{}};
+        const layout input1{shape, data_types::f16, format::bfyx, padded_input == 1 ? dynamic_padding : padding{}};
+        topology topology(input_layout("input0", input0),
+                          input_layout("input1", input1),
+                          gemm("gemm", {input_info("input0"), input_info("input1")},
+                               data_types::f16, false, true, 1.f, 0.f, 4, 4));
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::use_onednn(true));
+        auto prog = program::build_program(engine, topology, config, false, true);
+        const auto& node = prog->get_node("gemm");
+
+        if (padded_input >= 0) {
+            const auto& input_padding = node.get_input_layout(padded_input).data_padding;
+            ASSERT_FALSE(static_cast<bool>(input_padding));
+            ASSERT_TRUE(input_padding.is_dynamic());
+        }
+        EXPECT_EQ(manager.validate_impl(node), padded_input == -1);
+    }
+}
+
+TEST_F(gemm_gpu_tests, onednn_rejects_bias_padding) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const std::vector<padding> paddings{
+        {},
+        padding{{0, 0, 0, 0}, {0, 0, 0, 1}},
+        padding{{0, 0, 0, 1}, {0, 0, 0, 0}},
+        padding{{0, 0, 0, 0}, {0, 0, 0, 0}, padding::DynamicDimsMask("1000")}};
+    for (const auto shape_type : {shape_types::static_shape, shape_types::dynamic_shape}) {
+        SCOPED_TRACE(shape_type == shape_types::static_shape ? "static" : "dynamic");
+        const ov::PartialShape input_shape = shape_type == shape_types::static_shape
+                                                 ? ov::PartialShape{1, 1, 2, 2}
+                                                 : ov::PartialShape{1, 1, ov::Dimension(1, 3), 2};
+        const layout input{input_shape, data_types::f16, format::bfyx};
+        const layout weights{ov::PartialShape{1, 1, 2, 2}, data_types::f16, format::bfyx};
+        const onednn::GemmImplementationManager manager(shape_type);
+
+        for (size_t i = 0; i < paddings.size(); ++i) {
+            SCOPED_TRACE(i);
+            const layout bias{ov::PartialShape{1, 1, 2, 2}, data_types::f16, format::bfyx, paddings[i]};
+            topology topology(input_layout("input", input),
+                              input_layout("weights", weights),
+                              input_layout("bias", bias),
+                              gemm("gemm", {input_info("input"), input_info("weights"), input_info("bias")},
+                                   data_types::f16, false, false, 1.f, 1.f, 4, 4));
+            auto config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+            config.set_property(ov::intel_gpu::use_onednn(true));
+            auto prog = program::build_program(engine, topology, config, false, true);
+            const auto& node = prog->get_node("gemm");
+            auto params = *node.get_kernel_impl_params();
+
+            EXPECT_EQ(manager.validate_impl(node), i == 0);
+            if (i != 0) {
+                EXPECT_EQ(manager.create_impl(node, params), nullptr);
+                if (shape_type == shape_types::dynamic_shape) {
+                    params.input_layouts[2].data_padding = {};
+                    EXPECT_EQ(manager.create_impl(node, params), nullptr);
+                }
+            } else {
+                for (size_t j : {1, 3}) {
+                    params.input_layouts[2].data_padding = paddings[j];
+                    EXPECT_EQ(manager.create_impl(node, params), nullptr);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(gemm_gpu_tests, onednn_padded_bias_falls_back) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const layout matrix{ov::PartialShape{1, 1, 2, 2}, data_types::f16, format::bfyx};
+    const std::vector<padding> paddings{
+        padding{{0, 0, 0, 0}, {0, 0, 0, 1}},
+        padding{{0, 0, 0, 1}, {0, 0, 0, 0}}};
+    for (bool dynamic : {false, true}) {
+        SCOPED_TRACE(dynamic ? "dynamic" : "static");
+        for (const auto& bias_padding : paddings) {
+            const layout input_dynamic{dynamic ? ov::PartialShape{1, 1, ov::Dimension(1, 3), 2}
+                                               : matrix.get_partial_shape(),
+                                       data_types::f16,
+                                       format::bfyx};
+            const layout bias_layout{matrix.get_partial_shape(), data_types::f16, format::bfyx, bias_padding};
+            auto input = engine.allocate_memory(matrix);
+            auto weights = engine.allocate_memory(matrix);
+            auto bias = engine.allocate_memory(bias_layout);
+            set_values(input, std::vector<ov::float16>{1.f, 2.f, 3.f, 4.f});
+            set_values(weights, std::vector<ov::float16>{1.f, 0.f, 0.f, 1.f});
+            {
+                mem_lock<ov::float16> bias_ptr(bias, get_test_stream());
+                const std::vector<ov::float16> values{1.f, 2.f, 10.f, 20.f};
+                for (int y = 0; y < 2; ++y) {
+                    for (int x = 0; x < 2; ++x) {
+                        bias_ptr[bias_layout.get_linear_offset(tensor{{0, 0, x, y}, 0})] = values[y * 2 + x];
+                    }
+                }
+            }
+
+            topology topology(input_layout("input", input_dynamic),
+                              input_layout("weights", matrix),
+                              input_layout("bias", bias_layout),
+                              gemm("gemm", {input_info("input"), input_info("weights"), input_info("bias")},
+                                   data_types::f16, false, false, 1.f, 1.f, 4, 4));
+            auto config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+            config.set_property(ov::intel_gpu::use_onednn(true));
+            auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+            network->set_input_data("input", input);
+            network->set_input_data("weights", weights);
+            network->set_input_data("bias", bias);
+            auto outputs = network->execute();
+
+            auto impl = network->get_primitive("gemm")->get_impl();
+            ASSERT_NE(impl, nullptr);
+            EXPECT_NE(impl->m_manager->get_impl_type(), impl_types::onednn);
+            auto output = outputs.at("gemm").get_memory();
+            mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+            const std::vector<float> expected{2.f, 4.f, 13.f, 24.f};
+            ASSERT_EQ(output_ptr.size(), expected.size());
+            for (size_t i = 0; i < expected.size(); ++i)
+                EXPECT_FLOAT_EQ(static_cast<float>(output_ptr[i]), expected[i]);
+        }
+    }
+}
+
+TEST_F(gemm_gpu_tests, onednn_unsupported_bias_format_falls_back) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const layout matrix{ov::PartialShape{1, 1, 2, 2}, data_types::f16, format::bfyx};
+    const layout bias_layout{matrix.get_partial_shape(), data_types::f16, format::b_fs_yx_fsv16};
+    auto input = engine.allocate_memory(matrix);
+    auto weights = engine.allocate_memory(matrix);
+    auto bias = engine.allocate_memory(bias_layout);
+    set_values(input, std::vector<ov::float16>{1.f, 2.f, 3.f, 4.f});
+    set_values(weights, std::vector<ov::float16>{1.f, 0.f, 0.f, 1.f});
+    {
+        mem_lock<ov::float16> bias_ptr(bias, get_test_stream());
+        const std::vector<ov::float16> values{1.f, 2.f, 10.f, 20.f};
+        for (int y = 0; y < 2; ++y) {
+            for (int x = 0; x < 2; ++x) {
+                bias_ptr[bias_layout.get_linear_offset(tensor{{0, 0, x, y}, 0})] = values[y * 2 + x];
+            }
+        }
+    }
+
+    topology topology(input_layout("input", matrix),
+                      input_layout("weights", matrix),
+                      input_layout("bias", bias_layout),
+                      gemm("gemm", {input_info("input"), input_info("weights"), input_info("bias")},
+                           data_types::f16, false, false, 1.f, 1.f, 4, 4));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+    network->set_input_data("input", input);
+    network->set_input_data("weights", weights);
+    network->set_input_data("bias", bias);
+
+    const auto outputs = network->execute();
+    const auto impl = network->get_primitive("gemm")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    EXPECT_NE(impl->m_manager->get_impl_type(), impl_types::onednn);
+
+    const auto output = outputs.at("gemm").get_memory();
+    mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+    const std::vector<float> expected{2.f, 4.f, 13.f, 24.f};
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i)
+        EXPECT_FLOAT_EQ(static_cast<float>(output_ptr[i]), expected[i]);
+}
+
+TEST_F(gemm_gpu_tests, onednn_padded_rank1_bias_falls_back) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const data_types data_type = data_types::f16;
+    const layout input_layout_0{ov::PartialShape{2, 3}, data_type, format::bfyx};
+    const layout input_layout_1{ov::PartialShape{3, 3}, data_type, format::bfyx};
+    const std::vector<ov::Dimension::value_type> lower_padding{1};
+    const std::vector<ov::Dimension::value_type> upper_padding{1};
+    const padding bias_padding{lower_padding, upper_padding};
+    const layout bias_layout{ov::PartialShape{3}, data_type, format::bfyx, bias_padding};
+    auto gemm_primitive = gemm("gemm",
+                               {input_info("input0"), input_info("input1"), input_info("bias")},
+                               data_type,
+                               false,
+                               false,
+                               1.f,
+                               1.f,
+                               2,
+                               2);
+    auto gemm_primitive_ptr = std::make_shared<gemm>(gemm_primitive);
+    topology topology(input_layout("input0", input_layout_0),
+                      input_layout("input1", input_layout_1),
+                      input_layout("bias", bias_layout),
+                      gemm_primitive);
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+    auto input0 = engine.allocate_memory(input_layout_0);
+    auto input1 = engine.allocate_memory(input_layout_1);
+    auto bias = engine.allocate_memory(bias_layout);
+    set_values(input0, std::vector<ov::float16>{1.f, 2.f, 3.f, 4.f, 5.f, 6.f});
+    set_values(input1, std::vector<ov::float16>{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f});
+    {
+        mem_lock<ov::float16> bias_ptr(bias, get_test_stream());
+        const std::vector<ov::float16> values{10.f, 20.f, 30.f};
+        for (size_t i = 0; i < values.size(); ++i) {
+            bias_ptr[bias_layout.get_linear_offset(tensor{{static_cast<int32_t>(i), 0, 0, 0}, 0})] = values[i];
+        }
+    }
+    network->set_input_data("input0", input0);
+    network->set_input_data("input1", input1);
+    network->set_input_data("bias", bias);
+
+    auto impl = network->get_primitive("gemm")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    ASSERT_NE(impl->m_manager->get_impl_type(), impl_types::onednn);
+
+    auto outputs = network->execute();
+    auto output = outputs.at("gemm").get_memory();
+    mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+    const std::vector<float> expected{11.f, 22.f, 33.f, 14.f, 25.f, 36.f};
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(static_cast<float>(output_ptr[i]), expected[i]) << "at " << i;
+    }
+
+    auto dynamic_mask = padding::DynamicDimsMask{};
+    dynamic_mask.set(0);
+    const std::vector<ov::Dimension::value_type> dynamic_upper_padding{2};
+    const layout dynamic_mask_bias_layout{ov::PartialShape{3},
+                                          data_type,
+                                          format::bfyx,
+                                          padding{lower_padding, dynamic_upper_padding, dynamic_mask}};
+    const auto transformed_layouts = gemm_inst::transform_input_layouts(
+        gemm_primitive_ptr, {input_layout_0, input_layout_1, dynamic_mask_bias_layout}, false);
+    ASSERT_EQ(transformed_layouts[2].get_partial_shape(), ov::PartialShape({1, 1, 1, 3}));
+    EXPECT_EQ(transformed_layouts[2].data_padding._lower_size[3], 1);
+    EXPECT_EQ(transformed_layouts[2].data_padding._upper_size[3], 2);
+    EXPECT_TRUE(transformed_layouts[2].data_padding._dynamic_dims_mask[3]);
+    EXPECT_FALSE(transformed_layouts[2].data_padding._dynamic_dims_mask[0]);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_onednn_implementation_vendor_selection) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    topology topology;
+    topology.add(input_layout("input1", layout{ov::PartialShape{1, 1, ov::Dimension(1, 10), 4}, data_types::f16, format::bfyx}),
+                 input_layout("input2", layout{ov::PartialShape{4, ov::Dimension(1, 10)}, data_types::f16, format::bfyx}),
+                 gemm("gemm", {input_info("input1"), input_info("input2")}, data_types::f16, false, false, 1.0f, 0.0f, 4, 2));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto prog = program::build_program(engine, topology, config, false, true);
+    const auto& node = prog->get_node("gemm");
+    const auto supported = node.type()->get_supported_implementations(node);
+    const auto has_impl = [&](impl_types type, shape_types shape) {
+        return std::any_of(supported.begin(), supported.end(), [&](const std::shared_ptr<ImplementationManager>& impl) {
+            return impl->get_impl_type() == type && impl->get_shape_type() == shape;
+        });
+    };
+
+    EXPECT_TRUE(has_impl(impl_types::onednn, shape_types::static_shape));
+    EXPECT_EQ(has_impl(impl_types::onednn, shape_types::dynamic_shape), info.vendor_id != INTEL_VENDOR_ID);
+    EXPECT_TRUE(has_impl(impl_types::ocl, shape_types::static_shape));
+    EXPECT_TRUE(has_impl(impl_types::ocl, shape_types::dynamic_shape));
+}
+
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn) {
+    this->test_dynamic_multi_inference_different_shape_onednn<ov::float16>(false, data_types::f16);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_bf16_onednn) {
+    this->test_dynamic_multi_inference_different_shape_onednn<ov::bfloat16>(false, data_types::bf16);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_mixed_batch_dims_f16_onednn) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const auto data_type = data_types::f16;
+    auto src_dynamic_layout =
+        layout{ov::PartialShape{ov::Dimension(1, 4), 1, ov::Dimension(1, 4), 2}, data_type, format::bfyx};
+    auto src_layout1 = layout{ov::PartialShape{2, 1, 2, 2}, data_type, format::bfyx};
+    auto src_layout2 = layout{ov::PartialShape{3, 1, 1, 2}, data_type, format::bfyx};
+    auto weights_layout = layout{ov::PartialShape{2, 2}, data_type, format::bfyx};
+
+    auto src1 = engine.allocate_memory(src_layout1);
+    auto src2 = engine.allocate_memory(src_layout2);
+    auto weights = engine.allocate_memory(weights_layout);
+    set_values(src1, std::vector<ov::float16>{1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f});
+    set_values(src2, std::vector<ov::float16>{3.f, 2.f, 1.f, 0.f, 4.f, 5.f});
+    set_values(weights, std::vector<ov::float16>{1.f, 2.f, 3.f, 4.f});
+
+    topology topology;
+    topology.add(input_layout("src", src_dynamic_layout),
+                 input_layout("weights", weights_layout),
+                 gemm("gemm", {input_info("src"), input_info("weights")}, data_type, false, false, 1.f, 0.f, 4, 2));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "", impl_types::onednn}}}));
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+    const auto execute_and_check = [&](const memory::ptr& src, const std::vector<float>& expected) {
+        network->set_input_data("src", src);
+        network->set_input_data("weights", weights);
+        auto outputs = network->execute();
+
+        auto impl = network->get_primitive("gemm")->get_impl();
+        ASSERT_NE(impl, nullptr);
+        ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
+        ASSERT_EQ(impl->m_manager->get_shape_type(), shape_types::dynamic_shape);
+        ASSERT_TRUE(impl->is_dynamic());
+
+        auto output_mem = outputs.at("gemm").get_memory();
+        mem_lock<ov::float16, mem_lock_type::read> output(output_mem, get_test_stream());
+        ASSERT_EQ(output.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+            ASSERT_NEAR(static_cast<float>(output[i]), expected[i], 0.01f);
+    };
+
+    execute_and_check(src1, {7.f, 10.f, 15.f, 22.f, 23.f, 34.f, 31.f, 46.f});
+    execute_and_check(src2, {9.f, 14.f, 1.f, 2.f, 19.f, 28.f});
+}
+
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_cached) {
+    this->test_dynamic_multi_inference_different_shape_onednn<ov::float16>(true, data_types::f16);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_bf16_onednn_cached) {
+    this->test_dynamic_multi_inference_different_shape_onednn<ov::bfloat16>(true, data_types::bf16);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_bias) {
+    this->test_dynamic_multi_inference_different_shape_onednn_bias(false, 2);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_bias_cached) {
+    this->test_dynamic_multi_inference_different_shape_onednn_bias(true, 2);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_bias_rank4_weights) {
+    this->test_dynamic_multi_inference_different_shape_onednn_bias(false, 4);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_bias_rank4_weights_cached) {
+    this->test_dynamic_multi_inference_different_shape_onednn_bias(true, 4);
+}
+#endif
+
 TEST_F(gemm_gpu_tests, transpose_matmul_dynamic_1d_f16) {
     this->test_transpose_matmul_f16(1, true, false, /*BMKN*/{19, 37, 23, 29}, /*input0_order*/{0}, /*input1_order*/{1, 0});
 }
@@ -2133,6 +3180,215 @@ TEST_F(gemm_gpu_tests, transpose_matmul_1d_weight_static) {
 TEST_F(gemm_gpu_tests, transpose_matmul_1d_weight_dynamic) {
     // Dynamic shape variant of 1D weight transpose test
     this->test_transpose_matmul_1d_weight(true, 1200);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_gemm_1d_weights_with_1d_bias) {
+    auto& engine = get_test_engine();
+
+    const layout input0_dynamic{ov::PartialShape{ov::Dimension(1, 3), 3}, data_types::f32, format::bfyx};
+    const layout weights_layout{ov::PartialShape{3}, data_types::f32, format::bfyx};
+    const layout bias_dynamic{ov::PartialShape{ov::Dimension(1, 3)}, data_types::f32, format::bfyx};
+
+    topology topology(input_layout("input0", input0_dynamic),
+                      input_layout("weights", weights_layout),
+                      input_layout("bias", bias_dynamic),
+                      gemm("gemm",
+                           {input_info("input0"), input_info("weights"), input_info("bias")},
+                           data_types::f32,
+                           false,
+                           false,
+                           1.f,
+                           1.f,
+                           2,
+                           1));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "gemm_ref", impl_types::ocl}}}));
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+    const auto execute_and_check = [&](const ov::Shape& input_shape,
+                                       const ov::Shape& bias_shape,
+                                       const std::vector<float>& input_data,
+                                       const std::vector<float>& bias_data,
+                                       const std::vector<float>& expected) {
+        auto input = engine.allocate_memory(layout{ov::PartialShape(input_shape), data_types::f32, format::bfyx});
+        auto bias = engine.allocate_memory(layout{ov::PartialShape(bias_shape), data_types::f32, format::bfyx});
+        auto weights = engine.allocate_memory(layout{ov::PartialShape{3}, data_types::f32, format::bfyx});
+        set_values(input, input_data);
+        set_values(weights, std::vector<float>{1.f, 2.f, 3.f});
+        set_values(bias, bias_data);
+
+        network->set_input_data("input0", input);
+        network->set_input_data("weights", weights);
+        network->set_input_data("bias", bias);
+        auto outputs = network->execute();
+
+        auto output = outputs.at("gemm").get_memory();
+        mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+        ASSERT_EQ(output_ptr.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            ASSERT_FLOAT_EQ(output_ptr[i], expected[i]) << "at " << i;
+        }
+    };
+
+    execute_and_check({2, 3}, {2}, {1.f, 2.f, 3.f, 4.f, 5.f, 6.f}, {10.f, 100.f}, {24.f, 132.f});
+    execute_and_check({3, 3}, {3}, {0.f, 1.f, 2.f, -1.f, -2.f, -3.f, 3.f, 2.f, 1.f},
+                      {5.f, 20.f, 30.f}, {13.f, 6.f, 40.f});
+}
+
+TEST_F(gemm_gpu_tests, dynamic_gemm_batched_vector_with_bias) {
+    auto& engine = get_test_engine();
+    const auto run_case = [&](bool vector_weights, bool broadcast_bias) {
+        const ov::PartialShape vector_shape{4};
+        const ov::PartialShape matrix_shape = vector_weights ? ov::PartialShape{ov::Dimension(1, 2), 3, 4}
+                                                              : ov::PartialShape{ov::Dimension(1, 2), 4, 3};
+        const layout input0_dynamic{vector_weights ? matrix_shape : vector_shape, data_types::f32, format::bfyx};
+        const layout input1_dynamic{vector_weights ? vector_shape : matrix_shape, data_types::f32, format::bfyx};
+        const ov::PartialShape bias_shape = broadcast_bias ? ov::PartialShape{3}
+                                                            : ov::PartialShape{ov::Dimension(1, 2), 3};
+        const layout bias_dynamic{bias_shape, data_types::f32, format::bfyx};
+
+        topology topology(input_layout("input0", input0_dynamic),
+                          input_layout("input1", input1_dynamic),
+                          input_layout("bias", bias_dynamic),
+                          gemm("gemm",
+                               {input_info("input0"), input_info("input1"), input_info("bias")},
+                               data_types::f32,
+                               false,
+                               false,
+                               1.f,
+                               1.f,
+                               vector_weights ? 3 : 1,
+                               vector_weights ? 1 : 3));
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::force_implementations(
+            ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "gemm_ref", impl_types::ocl}}}));
+        auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+        for (size_t batch : {1, 2}) {
+            const ov::Shape matrix_actual = vector_weights ? ov::Shape{batch, 3, 4} : ov::Shape{batch, 4, 3};
+            auto input0 = engine.allocate_memory(
+                layout{ov::PartialShape(vector_weights ? matrix_actual : ov::Shape{4}), data_types::f32, format::bfyx});
+            auto input1 = engine.allocate_memory(
+                layout{ov::PartialShape(vector_weights ? ov::Shape{4} : matrix_actual), data_types::f32, format::bfyx});
+            const ov::Shape bias_actual = broadcast_bias ? ov::Shape{3} : ov::Shape{batch, 3};
+            auto bias = engine.allocate_memory(layout{ov::PartialShape(bias_actual), data_types::f32, format::bfyx});
+            set_values(input0, std::vector<float>(vector_weights ? batch * 12 : 4, 1.f));
+            set_values(input1, std::vector<float>(vector_weights ? 4 : batch * 12, 1.f));
+            std::vector<float> bias_values{1.f, 2.f, 3.f, 10.f, 20.f, 30.f};
+            bias_values.resize(broadcast_bias ? 3 : batch * 3);
+            set_values(bias, bias_values);
+
+            network->set_input_data("input0", input0);
+            network->set_input_data("input1", input1);
+            network->set_input_data("bias", bias);
+            auto outputs = network->execute();
+            auto output = outputs.at("gemm").get_memory();
+            mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+            ASSERT_EQ(output_ptr.size(), batch * 3);
+            for (size_t i = 0; i < batch * 3; ++i)
+                ASSERT_FLOAT_EQ(output_ptr[i], 4.f + bias_values[broadcast_bias ? i % 3 : i])
+                    << "batch " << batch << ", element " << i;
+        }
+    };
+
+    run_case(true, false);
+    run_case(false, false);
+    run_case(true, true);
+    run_case(false, true);
+}
+
+TEST_F(gemm_gpu_tests, gemm_auto_selection_broadcast_bias_uses_reference_kernel) {
+    auto& engine = get_test_engine();
+    const data_types data_type = data_types::f32;
+    const layout matrix_layout{ov::PartialShape{2, 2}, data_type, format::bfyx};
+    const layout bias_layout{ov::PartialShape{2}, data_type, format::bfyx};
+    topology topology(input_layout("input0", matrix_layout),
+                      input_layout("input1", matrix_layout),
+                      input_layout("bias", bias_layout),
+                      gemm("gemm",
+                           {input_info("input0"), input_info("input1"), input_info("bias")},
+                           data_type,
+                           false,
+                           false,
+                           1.f,
+                           1.f,
+                           2,
+                           2));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network network(engine, topology, config);
+
+    auto input0 = engine.allocate_memory(matrix_layout);
+    auto input1 = engine.allocate_memory(matrix_layout);
+    auto bias = engine.allocate_memory(bias_layout);
+    set_values(input0, std::vector<float>{0.f, 0.f, 0.f, 0.f});
+    set_values(input1, std::vector<float>{0.f, 0.f, 0.f, 0.f});
+    set_values(bias, std::vector<float>{10.f, 20.f});
+    network.set_input_data("input0", input0);
+    network.set_input_data("input1", input1);
+    network.set_input_data("bias", bias);
+
+    const auto impl = network.get_primitive("gemm")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    EXPECT_EQ(impl->get_kernel_name(), "gemm_ref");
+
+    const auto outputs = network.execute();
+    const auto output = outputs.at("gemm").get_memory();
+    mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+    const std::vector<float> expected{10.f, 20.f, 10.f, 20.f};
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(output_ptr[i], expected[i]) << "at " << i;
+    }
+}
+
+TEST_F(gemm_gpu_tests, gemm_rank2_matrix_bias_in_bfyx_is_right_aligned) {
+    auto& engine = get_test_engine();
+    const data_types data_type = data_types::f32;
+    const layout input_layout_0{ov::PartialShape{2, 3}, data_type, format::bfyx};
+    const layout input_layout_1{ov::PartialShape{3, 3}, data_type, format::bfyx};
+    const layout bias_layout{ov::PartialShape{2, 3, 1, 1}, data_type, format::bfyx};
+    topology topology(input_layout("input0", input_layout_0),
+                      input_layout("input1", input_layout_1),
+                      input_layout("bias", bias_layout),
+                      gemm("gemm",
+                           {input_info("input0"), input_info("input1"), input_info("bias")},
+                           data_type,
+                           false,
+                           false,
+                           1.f,
+                           1.f,
+                           2,
+                           2));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "gemm_ref", impl_types::ocl}}}));
+    network network(engine, topology, config);
+
+    auto input0 = engine.allocate_memory(input_layout_0);
+    auto input1 = engine.allocate_memory(input_layout_1);
+    auto bias = engine.allocate_memory(bias_layout);
+    set_values(input0, std::vector<float>{1.f, 2.f, 3.f, 4.f, 5.f, 6.f});
+    set_values(input1, std::vector<float>{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f});
+    set_values(bias, std::vector<float>{10.f, 20.f, 30.f, 40.f, 50.f, 60.f});
+    network.set_input_data("input0", input0);
+    network.set_input_data("input1", input1);
+    network.set_input_data("bias", bias);
+
+    const auto outputs = network.execute();
+    const auto output = outputs.at("gemm").get_memory();
+    mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+    const std::vector<float> expected{11.f, 22.f, 33.f, 44.f, 55.f, 66.f};
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(output_ptr[i], expected[i]) << "at " << i;
+    }
 }
 
 TEST_F(gemm_gpu_tests, transpose_matmul_dynamic_2d_f16) {
@@ -3524,6 +4780,9 @@ public:
         network.set_input_data("input2", input2_mem);
 
         auto outputs = network.execute();
+        auto gemm_implementation = network.get_primitive("gemm")->get_impl();
+        ASSERT_NE(gemm_implementation, nullptr);
+        EXPECT_FALSE(gemm_implementation->is_dynamic());
 
         auto output_mem = outputs.at("reorder").get_memory();
         auto output_layout = outputs.at("reorder").get_layout();
@@ -3660,6 +4919,9 @@ public:
         network.set_input_data("input2", input2_mem);
 
         auto outputs = network.execute();
+        auto gemm_implementation = network.get_primitive("gemm")->get_impl();
+        ASSERT_NE(gemm_implementation, nullptr);
+        EXPECT_FALSE(gemm_implementation->is_dynamic());
 
         auto output_mem = outputs.at("reorder").get_memory();
         auto output_layout = outputs.at("reorder").get_layout();
@@ -3717,6 +4979,339 @@ TEST_F(gemm_onednn, dynamic_padding_n_dim_only) {
 
 TEST_F(gemm_onednn, dynamic_padding_input_transpose) {
     this->test_dynamic_padding_transpose();
+}
+
+TEST_F(gemm_onednn, dynamic_lower_spatial_padding_uses_ocl) {
+    auto& engine = get_test_engine();
+
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const ov::Shape input0_shape = {1, 1, 3, 4};
+    const ov::Shape input1_shape = {1, 1, 4, 3};
+    const padding input0_padding{{0, 0, 1, 0}, {0, 0, 0, 0}};
+    const std::vector<ov::float16> input0_values{1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f, 12.f};
+    const std::vector<ov::float16> input1_values{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f};
+    const std::vector<float> expected{1.f, 2.f, 3.f, 5.f, 6.f, 7.f, 9.f, 10.f, 11.f};
+
+    topology topology;
+    topology.add(input_layout("input0",
+                              layout{{-1, -1, -1, -1}, data_types::f16, format::bfyx, input0_padding}),
+                 input_layout("input1", layout{{-1, -1, -1, -1}, data_types::f16, format::bfyx}),
+                 gemm("gemm", {input_info("input0"), input_info("input1")}, data_types::f16));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network network(engine, topology, config);
+    auto input0 = engine.allocate_memory(
+        layout{ov::PartialShape(input0_shape), data_types::f16, format::bfyx, input0_padding});
+    auto input1 = engine.allocate_memory(layout{ov::PartialShape(input1_shape), data_types::f16, format::bfyx});
+    {
+        cldnn::mem_lock<ov::float16, mem_lock_type::write> input0_ptr(input0, get_test_stream());
+        std::fill(input0_ptr.begin(), input0_ptr.end(), ov::float16{0.f});
+        size_t value_index = 0;
+        const auto& input0_layout = input0->get_layout();
+        for (tensor::value_type y = 0; y < 3; ++y) {
+            for (tensor::value_type x = 0; x < 4; ++x) {
+                const auto offset = input0_layout.get_linear_offset(tensor{{0, 0, x, y}, 0});
+                input0_ptr[offset] = input0_values[value_index++];
+            }
+        }
+    }
+    set_values(input1, input1_values);
+    network.set_input_data("input0", input0);
+    network.set_input_data("input1", input1);
+
+    const auto execute_and_check = [&]() {
+        auto outputs = network.execute();
+        const auto output = outputs.at("gemm").get_memory();
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+        ASSERT_EQ(output_ptr.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            ASSERT_FLOAT_EQ(static_cast<float>(output_ptr[i]), expected[i]) << "Output index " << i;
+        }
+    };
+
+    execute_and_check();
+    network.get_program()->get_compilation_context().wait_all();
+    execute_and_check();
+
+    const auto impl = network.get_primitive("gemm")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::ocl);
+}
+
+TEST_F(gemm_onednn, dynamic_runtime_padding_falls_back_to_ocl) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const ov::Shape input0_shape{1, 1, 3, 4};
+    const ov::Shape input1_shape{1, 1, 4, 3};
+    const ov::Shape bias_shape{1, 1, 3, 3};
+    const padding lower_spatial_padding{{0, 0, 1, 0}, {0, 0, 0, 0}};
+    const std::vector<ov::float16> input0_values{1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f, 12.f};
+    const std::vector<ov::float16> input1_values{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f};
+    const std::vector<ov::float16> bias_values{1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f};
+    for (const int padded_input : {0, 2}) {
+        SCOPED_TRACE(padded_input == 0 ? "matrix input" : "bias");
+
+        topology topology;
+        topology.add(input_layout("input0",
+                                  layout{{1, 1, ov::Dimension(1, 3), 4}, data_types::f16, format::bfyx}),
+                     input_layout("input1", layout{ov::PartialShape(input1_shape), data_types::f16, format::bfyx}),
+                     input_layout("bias", layout{{1, 1, ov::Dimension(1, 3), 3}, data_types::f16, format::bfyx}),
+                     gemm("gemm",
+                          {input_info("input0"), input_info("input1"), input_info("bias")},
+                          data_types::f16,
+                          false,
+                          false,
+                          1.f,
+                          1.f,
+                          4,
+                          4));
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::use_onednn(true));
+        auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+        const ov::Shape input0_initial_shape{1, 1, 2, 4};
+        const ov::Shape bias_initial_shape{1, 1, 2, 3};
+        auto input0_initial = engine.allocate_memory(
+            layout{ov::PartialShape(input0_initial_shape), data_types::f16, format::bfyx});
+        auto input0_target = engine.allocate_memory(
+            layout{ov::PartialShape(input0_shape), data_types::f16, format::bfyx});
+        auto input1 = engine.allocate_memory(layout{ov::PartialShape(input1_shape), data_types::f16, format::bfyx});
+        auto bias_initial = engine.allocate_memory(
+            layout{ov::PartialShape(bias_initial_shape), data_types::f16, format::bfyx});
+        auto bias_target = engine.allocate_memory(
+            layout{ov::PartialShape(bias_shape), data_types::f16, format::bfyx});
+        set_values(input0_initial, std::vector<ov::float16>(input0_values.begin(), input0_values.begin() + 8));
+        set_values(input0_target, input0_values);
+        set_values(input1, input1_values);
+        set_values(bias_initial, std::vector<ov::float16>(bias_values.begin(), bias_values.begin() + 6));
+        set_values(bias_target, bias_values);
+        network->set_input_data("input0", input0_initial);
+        network->set_input_data("input1", input1);
+        network->set_input_data("bias", bias_initial);
+
+        const auto execute_and_read = [&]() {
+            const auto outputs = network->execute();
+            const auto output = outputs.at("gemm").get_memory();
+            mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+            std::vector<float> values(output_ptr.size());
+            for (size_t i = 0; i < values.size(); ++i)
+                values[i] = static_cast<float>(output_ptr[i]);
+            return values;
+        };
+
+        execute_and_read();
+        const auto& node = network->get_program()->get_node("gemm");
+        const auto onednn_manager = node.type()->get_best_impl(impl_types::onednn, shape_types::static_shape);
+        ASSERT_NE(onednn_manager, nullptr);
+        auto padded_params = *network->get_primitive("gemm")->get_impl_params();
+        padded_params.input_layouts[padded_input == 0 ? 0 : 2] =
+            layout{ov::PartialShape(padded_input == 0 ? input0_shape : bias_shape),
+                   data_types::f16,
+                   format::bfyx,
+                   lower_spatial_padding};
+        EXPECT_FALSE(onednn_manager->support_shapes(padded_params));
+
+        network->set_input_data("input0", input0_target);
+        network->set_input_data("bias", bias_target);
+        const auto expected = execute_and_read();
+
+        network->set_input_data("input0", input0_initial);
+        network->set_input_data("bias", bias_initial);
+        execute_and_read();
+
+        auto padded_memory = engine.allocate_memory(
+            layout{ov::PartialShape(padded_input == 0 ? input0_shape : bias_shape),
+                   data_types::f16,
+                   format::bfyx,
+                   lower_spatial_padding});
+        const auto& padded_values = padded_input == 0 ? input0_values : bias_values;
+        {
+            mem_lock<ov::float16> padded_ptr(padded_memory, get_test_stream());
+            std::fill(padded_ptr.begin(), padded_ptr.end(), ov::float16{0.f});
+            const auto& padded_layout = padded_memory->get_layout();
+            const size_t height = padded_input == 0 ? input0_shape[2] : bias_shape[2];
+            const size_t width = padded_input == 0 ? input0_shape[3] : bias_shape[3];
+            for (size_t y = 0; y < height; ++y) {
+                for (size_t x = 0; x < width; ++x) {
+                    const auto offset = padded_layout.get_linear_offset(
+                        tensor{{0, 0, static_cast<tensor::value_type>(x), static_cast<tensor::value_type>(y)}, 0});
+                    padded_ptr[offset] = padded_values[y * width + x];
+                }
+            }
+        }
+        network->set_input_data("input0", padded_input == 0 ? padded_memory : input0_target);
+        network->set_input_data("bias", padded_input == 2 ? padded_memory : bias_target);
+
+        const auto actual = execute_and_read();
+        ASSERT_TRUE(network->get_primitive("gemm")->get_impl_params()->get_input_layout(padded_input == 0 ? 0 : 2).data_padding);
+        ASSERT_EQ(actual.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+            EXPECT_FLOAT_EQ(actual[i], expected[i]) << "at " << i;
+        ASSERT_EQ(network->get_primitive("gemm")->get_impl()->m_manager->get_impl_type(), impl_types::ocl);
+    }
+}
+
+TEST_F(gemm_onednn, static_upper_spatial_padding_uses_onednn) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+    }
+
+    const ov::PartialShape matrix_shape{1, 1, 2, 2};
+    const padding upper_x_padding{{0, 0, 0, 0}, {0, 0, 0, 1}};
+    auto input = engine.allocate_memory(layout{matrix_shape, data_types::bf16, format::bfyx});
+    auto weights = engine.allocate_memory(layout{matrix_shape, data_types::bf16, format::bfyx, upper_x_padding});
+    set_values(input, std::vector<ov::bfloat16>{1.f, 2.f, 3.f, 4.f});
+    {
+        cldnn::mem_lock<ov::bfloat16, mem_lock_type::write> weights_ptr(weights, get_test_stream());
+        std::fill(weights_ptr.begin(), weights_ptr.end(), ov::bfloat16{0.f});
+        const auto& weights_layout = weights->get_layout();
+        const std::vector<ov::bfloat16> logical_weights{1.f, 0.f, 0.f, 1.f};
+        size_t value_index = 0;
+        for (tensor::value_type y = 0; y < 2; ++y) {
+            for (tensor::value_type x = 0; x < 2; ++x) {
+                const auto offset = weights_layout.get_linear_offset(tensor{{0, 0, x, y}, 0});
+                weights_ptr[offset] = logical_weights[value_index++];
+            }
+        }
+    }
+
+    topology topology(input_layout("input", layout{matrix_shape, data_types::bf16, format::bfyx}),
+                      data("weights", weights),
+                      gemm("gemm",
+                           {input_info("input"), input_info("weights")},
+                           data_types::bf16,
+                           false,
+                           false,
+                           1.0f,
+                           0.0f,
+                           4,
+                           4));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+
+    auto outputs = network.execute();
+    const auto impl = network.get_primitive("gemm")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
+
+    const auto output = outputs.at("gemm").get_memory();
+    cldnn::mem_lock<ov::bfloat16, mem_lock_type::read> output_ptr(output, get_test_stream());
+    const std::vector<float> expected{1.f, 2.f, 3.f, 4.f};
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_FLOAT_EQ(static_cast<float>(output_ptr[i]), expected[i]) << "Output index " << i;
+    }
+}
+
+TEST_F(gemm_onednn, static_upper_spatial_padding_with_byxf_is_rejected_by_onednn) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+    }
+
+    const ov::PartialShape matrix_shape{1, 1, 2, 2};
+    const padding upper_x_padding{{0, 0, 0, 0}, {0, 0, 0, 1}};
+    topology topology(input_layout("input", layout{matrix_shape, data_types::f16, format::byxf}),
+                      input_layout("weights", layout{matrix_shape, data_types::f16, format::byxf, upper_x_padding}),
+                      gemm("gemm", {input_info("input"), input_info("weights")}, data_types::f16, false, false, 1.f, 0.f, 4, 4));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto prog = program::build_program(engine, topology, config, false, true);
+    const auto& node = prog->get_node("gemm");
+
+    const onednn::GemmImplementationManager manager(shape_types::static_shape);
+    EXPECT_FALSE(manager.validate_impl(node));
+    EXPECT_FALSE(node.can_use(impl_types::onednn));
+}
+
+TEST_F(gemm_onednn, static_upper_spatial_padding_with_rank_mismatch_uses_ocl) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+    }
+
+    const ov::PartialShape input_shape{1, 1, 1, 2, 2};
+    const ov::PartialShape weights_shape{1, 1, 2, 2};
+    const padding upper_x_padding{{0, 0, 0, 0}, {0, 0, 0, 1}};
+    const layout input_data_layout{input_shape, data_types::f16, format::bfzyx};
+    const layout weights_layout{weights_shape, data_types::f16, format::bfyx, upper_x_padding};
+    auto input = engine.allocate_memory(input_data_layout);
+    auto weights = engine.allocate_memory(weights_layout);
+    set_values(input, std::vector<ov::float16>{1.f, 2.f, 3.f, 4.f});
+    {
+        cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::write> weights_ptr(weights, get_test_stream());
+        std::fill(weights_ptr.begin(), weights_ptr.end(), ov::float16{0.f});
+        for (tensor::value_type y = 0; y < 2; ++y) {
+            for (tensor::value_type x = 0; x < 2; ++x) {
+                const auto offset = weights_layout.get_linear_offset(tensor{{0, 0, x, y}, 0});
+                weights_ptr[offset] = 1.f;
+            }
+        }
+    }
+
+    topology topology(input_layout("input", input_data_layout),
+                      data("weights", weights),
+                      gemm("gemm",
+                           {input_info("input"), input_info("weights")},
+                           data_types::f16,
+                           false,
+                           false,
+                           1.f,
+                           0.f,
+                           5,
+                           4));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+    network->set_input_data("input", input);
+
+    const auto outputs = network->execute();
+    const auto impl = network->get_primitive("gemm")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    EXPECT_EQ(impl->m_manager->get_impl_type(), impl_types::ocl);
+
+    const auto output = outputs.at("gemm").get_memory();
+    cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> output_ptr(output, get_test_stream());
+    const std::vector<float> expected{3.f, 3.f, 7.f, 7.f};
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(static_cast<float>(output_ptr[i]), expected[i]) << "Output index " << i;
+    }
+}
+TEST_F(gemm_onednn, static_lower_feature_and_upper_spatial_padding_uses_ocl) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown) {
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+    }
+
+    const ov::PartialShape matrix_shape{1, 1, 2, 2};
+    const padding mixed_padding{{0, 1, 0, 0}, {0, 0, 0, 1}};
+    topology topology(
+        input_layout("input", layout{matrix_shape, data_types::f16, format::bfyx}),
+        input_layout("weights", layout{matrix_shape, data_types::f16, format::bfyx, mixed_padding}),
+        gemm("gemm", {input_info("input"), input_info("weights")}, data_types::f16, false, false, 1.f, 0.f, 4, 4));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto prog = program::build_program(engine, topology, config, false, true);
+    const auto& node = prog->get_node("gemm");
+
+    const onednn::GemmImplementationManager manager(shape_types::static_shape);
+    EXPECT_FALSE(manager.validate_impl(node));
+    EXPECT_TRUE(node.can_use(impl_types::ocl));
 }
 
 template <typename gemm_params, typename input0_type, typename input1_type, typename input2_type, typename output_type, typename accumulator_type>

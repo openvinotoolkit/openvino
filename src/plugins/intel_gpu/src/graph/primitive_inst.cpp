@@ -2040,7 +2040,8 @@ void primitive_inst::update_impl(bool use_async_compilation) {
     }
 
     // Assume that we have already picked optimal impl
-    if (!get_flag(ExecutionFlags::SHAPE_CHANGED) && _impl && _impl->is_dynamic() && !use_async_compilation) {
+    if (!get_flag(ExecutionFlags::SHAPE_CHANGED) && _impl && _impl->is_dynamic() && !use_async_compilation &&
+        _impl->m_manager->support_shapes(*_impl_params)) {
         GPU_DEBUG_TRACE_DETAIL << id() << " Skip impl update: shape not changed, optimal static impl is used" << std::endl;
         unset_flag(ExecutionFlags::IMPL_CHANGED);
         return;
@@ -4125,7 +4126,7 @@ std::shared_ptr<primitive_impl> ImplementationsFactory::get_primitive_impl_for_p
     // 1. If we have static impl in the cache - use it
     if (lookup_static_impl) {
         auto cached_impl = m_static_impls_cache.get(updated_params);
-        if (cached_impl) {
+        if (cached_impl && cached_impl->m_manager->support_shapes(updated_params)) {
             return cached_impl->clone();
         }
     }

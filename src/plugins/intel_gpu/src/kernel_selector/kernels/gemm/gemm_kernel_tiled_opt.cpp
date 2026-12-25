@@ -416,6 +416,9 @@ KernelsData GemmKernelTiledOpt::GetKernelsData(const Params& params) const {
     size_t num_kernels = params.is_shape_agnostic ? 4 : 1;
     auto dispatchData = SetDefault(prim_params);
     KernelData k_data = KernelData::Default<gemm_params>(params, num_kernels);
+    for (auto& kernel : k_data.kernels) {
+        kernel.skip_execution = ShouldSkipKernelExecution(prim_params);
+    }
     GetUpdateDispatchDataFunc(k_data);
     auto cldnn_jit = GetJitConstants(prim_params);
     for (size_t i = 0; i < num_kernels; i++) {
@@ -475,6 +478,22 @@ bool GemmKernelTiledOpt::Validate(const Params& params) const {
     }
 
     const auto& gmm_params = static_cast<const gemm_params&>(params);
+
+    const bool has_bias = gmm_params.inputs.size() == 4 || (gmm_params.inputs.size() == 3 && !gmm_params.indirect_input0 && !gmm_params.indirect_input1);
+    if (has_bias && gmm_params.beta != 0.0f && gmm_params.zero_k_may_be_empty) {
+        DO_NOT_USE_THIS_KERNEL(params.layerID);
+    }
+
+    if (has_bias && gmm_params.beta != 0.0f) {
+        const auto bias_x = gmm_params.inputs[2].X();
+        const auto bias_y = gmm_params.inputs[2].Y();
+        const auto output_x = gmm_params.outputs[0].X();
+        const auto output_y = gmm_params.outputs[0].Y();
+        if (bias_x.is_dynamic || bias_y.is_dynamic || output_x.is_dynamic || output_y.is_dynamic || bias_x.v != output_x.v ||
+            bias_y.v != output_y.v) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+    }
 
     if (gmm_params.outputs[0].PitchesDifferFromLogicalDims()) {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
@@ -566,7 +585,7 @@ void GemmKernelTiledOpt::GetUpdateDispatchDataFunc(KernelData& kd) const {
                 kd.kernels[i].params.workGroups.global = dispatchData.gws;
                 kd.kernels[i].params.workGroups.local = dispatchData.lws;
                 if (execute_kernel_idx == i) {
-                    kd.kernels[i].skip_execution = KernelData::SkipKernelExecution(prim_params);
+                    kd.kernels[i].skip_execution = ShouldSkipKernelExecution(prim_params);
                 } else {
                     kd.kernels[i].skip_execution = true;
                 }
