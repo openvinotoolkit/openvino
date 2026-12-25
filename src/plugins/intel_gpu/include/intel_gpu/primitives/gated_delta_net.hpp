@@ -47,6 +47,9 @@ struct gated_delta_net : public primitive_base<gated_delta_net> {
         seed = hash_combine(seed, fuse_qk_l2norm);
         seed = hash_combine(seed, q_l2_norm_eps);
         seed = hash_combine(seed, k_l2_norm_eps);
+        if (has_replay()) {
+            seed = hash_combine(seed, grouped_heads);
+        }
         return seed;
     }
 
@@ -57,8 +60,8 @@ struct gated_delta_net : public primitive_base<gated_delta_net> {
 
         auto rhs_casted = downcast<const gated_delta_net>(rhs);
         return k_head_size == rhs_casted.k_head_size && v_head_size == rhs_casted.v_head_size && k_heads_num == rhs_casted.k_heads_num &&
-               v_heads_num == rhs_casted.v_heads_num && fuse_qk_l2norm == rhs_casted.fuse_qk_l2norm &&
-               q_l2_norm_eps == rhs_casted.q_l2_norm_eps && k_l2_norm_eps == rhs_casted.k_l2_norm_eps;
+               v_heads_num == rhs_casted.v_heads_num && fuse_qk_l2norm == rhs_casted.fuse_qk_l2norm && q_l2_norm_eps == rhs_casted.q_l2_norm_eps &&
+               k_l2_norm_eps == rhs_casted.k_l2_norm_eps && (!has_replay() || grouped_heads == rhs_casted.grouped_heads);
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -70,6 +73,9 @@ struct gated_delta_net : public primitive_base<gated_delta_net> {
         ob << fuse_qk_l2norm;
         ob << q_l2_norm_eps;
         ob << k_l2_norm_eps;
+        if (has_replay()) {
+            ob << grouped_heads;
+        }
     }
 
     void load(BinaryInputBuffer& ib) override {
@@ -81,6 +87,13 @@ struct gated_delta_net : public primitive_base<gated_delta_net> {
         ib >> fuse_qk_l2norm;
         ib >> q_l2_norm_eps;
         ib >> k_l2_norm_eps;
+        if (has_replay()) {
+            ib >> grouped_heads;
+        }
+    }
+
+    bool has_replay() const {
+        return input_size() == 12;
     }
 
     size_t k_head_size = 0;
@@ -90,6 +103,7 @@ struct gated_delta_net : public primitive_base<gated_delta_net> {
     bool fuse_qk_l2norm = false;
     float q_l2_norm_eps = 1e-6F;
     float k_l2_norm_eps = 1e-6F;
+    bool grouped_heads = true;
 };
 
 }  // namespace cldnn

@@ -4,10 +4,16 @@
 
 #include "openvino/op/gated_delta_net.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <sstream>
+
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
 #include "common_test_utils/test_common.hpp"
+#include "gated_delta_net_replay_model.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/runtime/core.hpp"
@@ -116,5 +122,114 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedDeltaNetStatic,
                          GatedDeltaNetStaticTest,
                          ::testing::Combine(::testing::ValuesIn(static_shapes), ::testing::Values(ov::element::f32), ::testing::Values(false, true)),
                          GatedDeltaNetStaticTest::getTestCaseName);
+
+struct ReplayTestParams {
+    int64_t dk;
+    int64_t dv;
+    bool interleaved;
+    bool dynamic;
+};
+
+class GatedDeltaNetReplayTest : public testing::WithParamInterface<ReplayTestParams>, public ov::test::TestsCommon {
+public:
+    static std::string get_test_case_name(const testing::TestParamInfo<ReplayTestParams>& info) {
+        const auto& [dk, dv, interleaved, dynamic] = info.param;
+        std::ostringstream name;
+        name << "Dk" << dk << "_Dv" << dv << (interleaved ? "_Interleaved" : "_Grouped") << (dynamic ? "_Dynamic" : "_Static");
+        return name.str();
+    }
+
+protected:
+    static void infer(ov::InferRequest& request, const ov::TensorVector& inputs, bool expect_replay) {
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            request.set_input_tensor(i, inputs[i]);
+        }
+        request.infer();
+
+        const auto profiling = request.get_profiling_info();
+        const auto used_replay = std::ranges::any_of(profiling, [](const ov::ProfilingInfo& info) {
+            return info.status == ov::ProfilingInfo::Status::EXECUTED && info.exec_type.starts_with("ocl::gated_delta_net::replay");
+        });
+        EXPECT_EQ(used_replay, expect_replay);
+    }
+
+    static void compare_replay(const ov::Model& model,
+                               ov::InferRequest& fused,
+                               ov::InferRequest& unfused,
+                               size_t tokens,
+                               const std::vector<int32_t>& counts) {
+        ov::TensorVector inputs;
+        for (size_t i = 0; i < model.get_parameters().size(); ++i) {
+            const auto& param = model.get_parameters()[i];
+            auto shape = param->get_partial_shape();
+            if (i < 11) {
+                shape[0] = counts.size();
+            }
+            if (i < 6 && i != 3) {
+                shape[1] = tokens;
+            }
+
+            auto& tensor = inputs.emplace_back(param->get_element_type(), shape.to_shape());
+            if (i < 10) {
+                auto* data = tensor.data<float>();
+                for (size_t j = 0; j < tensor.get_size(); ++j) {
+                    data[j] = 0.2f * std::sin(static_cast<float>(j % 97) * 0.17f + static_cast<float>(i));
+                }
+            }
+        }
+        std::copy(counts.begin(), counts.end(), inputs[10].data<int32_t>());
+        for (const int32_t commit : {0, 1}) {
+            SCOPED_TRACE(testing::Message() << "B=" << counts.size() << " T=" << tokens << " commit_live=" << commit);
+            inputs[11].data<int32_t>()[0] = commit;
+            infer(fused, inputs, true);
+            infer(unfused, inputs, false);
+            for (size_t i = 0; i < 2; ++i) {
+                ov::test::utils::compare(unfused.get_output_tensor(i), fused.get_output_tensor(i), 1e-4, 1e-4);
+            }
+        }
+    }
+};
+
+TEST_P(GatedDeltaNetReplayTest, CompareWithUnfused) {
+    ov::Core core;
+    if (core.get_property("GPU", ov::intel_gpu::runtime_type) != "OCL") {
+        GTEST_SKIP() << "GDN replay fusion requires the OpenCL runtime";
+    }
+
+    const auto& [dk, dv, interleaved, dynamic] = GetParam();
+    const ov::Dimension batch = dynamic ? -1 : 5;
+    const ov::Dimension tokens = dynamic ? -1 : 3;
+    using ov::test::intel_gpu::make_gated_delta_net_replay_model;
+    using ov::test::intel_gpu::ReplayPattern;
+    const auto model = make_gated_delta_net_replay_model(batch, tokens, dk, dv, interleaved).model;
+    const auto reference = make_gated_delta_net_replay_model(batch, tokens, dk, dv, interleaved, ReplayPattern::expose_pending_attention).model;
+
+    const ov::AnyMap config{ov::hint::inference_precision(ov::element::f32), ov::enable_profiling(true)};
+    auto compiled = core.compile_model(model, "GPU", config);
+    auto fused = compiled.create_infer_request();
+    auto unfused = core.compile_model(reference, "GPU", config).create_infer_request();
+    const auto pending = static_cast<int32_t>(model->input(6).get_partial_shape()[1].get_length());
+    const std::vector<int32_t> counts{-1, 0, pending / 2, pending, pending + 3};
+
+    compare_replay(*model, fused, unfused, 3, counts);
+    if (dynamic) {
+        compare_replay(*model, fused, unfused, 1, {1, pending - 1});
+    }
+    if (dynamic && dk == 128) {
+        std::stringstream blob;
+        compiled.export_model(blob);
+        auto imported = core.import_model(blob, "GPU", config).create_infer_request();
+        compare_replay(*model, imported, unfused, 3, counts);
+        compare_replay(*model, imported, unfused, 1, {1, pending - 1});
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_GatedDeltaNetReplay,
+                         GatedDeltaNetReplayTest,
+                         ::testing::Values(ReplayTestParams{128, 16, false, false},
+                                           ReplayTestParams{128, 16, true, true},
+                                           ReplayTestParams{64, 16, false, true},
+                                           ReplayTestParams{128, 17, true, false}),
+                         GatedDeltaNetReplayTest::get_test_case_name);
 
 }  // namespace

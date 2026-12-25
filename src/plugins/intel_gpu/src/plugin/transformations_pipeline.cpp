@@ -125,6 +125,7 @@
 #include "plugin/transformations/fuse_moe_router_scale.hpp"
 #include "plugin/transformations/fuse_paged_gdn_gates.hpp"
 #include "plugin/transformations/fuse_rms_rope.hpp"
+#include "plugin/transformations/gated_delta_net_replay_fusion.hpp"
 #include "plugin/transformations/gated_residual_fusion.hpp"
 #include "plugin/transformations/group_query_attention_decomposition.hpp"
 #include "plugin/transformations/increase_position_ids_precision.hpp"
@@ -1113,6 +1114,12 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         ov::pass::Manager manager("Plugin:GPU");
         auto pass_config = manager.get_pass_config();
         manager.set_per_pass_validation(false);
+
+        // Match the replay graph before precision conversion or constant folding.
+        if (m_context->get_engine().runtime_type() == cldnn::runtime_types::ocl &&
+            device_info.supports_intel_subgroups && config.get_activations_scale_factor() <= 0.F) {
+            manager.register_pass<ov::intel_gpu::GatedDeltaNetReplayFusion>();
+        }
 
         // Transformation of SDPA to VLSDPA for QWen2.x-VL,
         // Note: this should be applied before TransposeFusion.

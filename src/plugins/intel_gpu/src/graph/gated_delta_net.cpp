@@ -24,7 +24,30 @@ std::vector<layout> gated_delta_net_inst::calc_output_layouts(const gated_delta_
     const auto& desc = impl_param.typed_desc<gated_delta_net>();
     const auto& all_inputs = node.get_input_layouts();
     const auto num_outputs = desc->output_size();
-    OPENVINO_ASSERT(all_inputs.size() == 6, "gated_delta_net's must have 6 inputs");
+    const bool replay = desc->has_replay();
+    OPENVINO_ASSERT(all_inputs.size() == (replay ? 12 : 6), "Unexpected gated_delta_net input count");
+    OPENVINO_ASSERT(!replay || num_outputs == 2, "GatedDeltaNet replay requires two outputs");
+
+    if (replay) {
+        const auto& value = impl_param.get_input_layout(2);
+        const auto& state = impl_param.get_input_layout(3);
+        const auto& value_shape = value.get_partial_shape();
+        const auto& batch = value_shape[0];
+        const auto& live = value_shape[1];
+        const auto& pending = impl_param.get_input_layout(6).get_partial_shape()[1];
+        const ov::Dimension nonempty(1, -1);
+        OPENVINO_ASSERT(batch.compatible(nonempty) && live.compatible(nonempty), "GatedDeltaNet replay requires a nonempty live batch");
+        for (size_t i = 0; i < 10; ++i) {
+            const auto& shape = impl_param.get_input_layout(i).get_partial_shape();
+            OPENVINO_ASSERT(shape[0].compatible(batch) && (i == 3 || shape[1].compatible(i < 6 ? live : pending)),
+                            "GatedDeltaNet replay input shape mismatch at input ",
+                            i);
+        }
+        const auto& counts = impl_param.get_input_layout(10).get_partial_shape();
+        OPENVINO_ASSERT(counts[0].compatible(batch), "GatedDeltaNet replay requires one count per sequence");
+        return {layout(value.get<ShapeType>(), impl_param.get_input_layout(0).data_type, value.format),
+                layout(state.get<ShapeType>(), state.data_type, state.format)};
+    }
 
     ov::op::internal::GatedDeltaNet op;
 
