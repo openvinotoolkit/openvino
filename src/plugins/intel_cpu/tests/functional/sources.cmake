@@ -22,6 +22,7 @@ set(CPU_FUNC_TESTS_ARM64_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/arm/activation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/arm/comparison.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/arm/extremum.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/arm/snippets_is_inf_is_finite.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/instances/common/eltwise_chain.cpp
 )
 
