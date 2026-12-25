@@ -706,6 +706,72 @@ TEST_P(MoEWeightChainDispatchTest, MoESparseDispatchPreservesScoresUpstreamInput
 
 INSTANTIATE_TEST_SUITE_P(PlainAndOffsetWeights, MoEWeightChainDispatchTest, ::testing::Bool());
 
+TEST_F(SubgraphBehaviorInferTest, MoeScaleOptionsReadBackConfiguredStageValues) {
+    auto plugin = std::make_shared<TestPlugin>();
+    auto core = make_core(plugin);
+    plugin->set_core(core);
+
+    auto defaults = std::make_shared<ov::npuw::CompiledModel>(build_static_llm_model(), plugin, base_props());
+    EXPECT_FALSE(defaults->get_property("NPUW_MOE_SCALE_GM").as<bool>());
+    EXPECT_FALSE(defaults->get_property("NPUW_MOE_SCALE_GM_F32").as<bool>());
+
+    for (const bool group_major : {false, true}) {
+        for (const bool group_major_f32 : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "group_major=" << group_major << " f32=" << group_major_f32);
+            auto props = base_props();
+            props["NPUW_MOE_SCALE_GM"] = group_major ? "YES" : "NO";
+            props["NPUW_MOE_SCALE_GM_F32"] = group_major_f32 ? "YES" : "NO";
+            auto compiled = std::make_shared<ov::npuw::CompiledModel>(build_static_llm_model(), plugin, props);
+
+            EXPECT_EQ(compiled->get_property("NPUW_MOE_SCALE_GM").as<bool>(), group_major);
+            EXPECT_EQ(compiled->get_property("NPUW_MOE_SCALE_GM_F32").as<bool>(), group_major_f32);
+            EXPECT_ANY_THROW(compiled->set_property({{"NPUW_MOE_SCALE_GM", "YES"}}));
+            EXPECT_ANY_THROW(compiled->set_property({{"NPUW_MOE_SCALE_GM_F32", "YES"}}));
+        }
+    }
+}
+
+TEST_F(SubgraphBehaviorInferTest, LlmMoeScaleReadBackIsScopedToPrefill) {
+    auto plugin = std::make_shared<TestPlugin>();
+    auto core = make_core(plugin);
+    plugin->set_core(core);
+
+    std::vector<std::pair<std::string, std::shared_ptr<ov::npuw::CompiledModel>>> stages;
+    ov::npuw::LLMCompiledModel::CompiledModelFactory factory =
+        [&](const std::shared_ptr<ov::Model>& model,
+            const std::shared_ptr<const ov::IPlugin>& stage_plugin,
+            const ov::AnyMap& props) {
+            auto stage = std::make_shared<ov::npuw::CompiledModel>(model, stage_plugin, props);
+            stages.emplace_back(model->get_friendly_name(), stage);
+            return stage;
+        };
+    const ov::AnyMap props{
+        {"NPUW_LLM", "YES"},
+        {"NPUW_DEVICES", "CPU"},
+        {"NPUW_LLM_MAX_PROMPT_LEN", "128"},
+        {"NPUW_LLM_MIN_RESPONSE_LEN", "64"},
+        {"NPUW_LLM_SHARED_HEAD", "NO"},
+        {"NPUW_ONLINE_PIPELINE", "NONE"},
+        {"NPUW_FOLD", "NO"},
+        {"NPUW_DQ", "NO"},
+        {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_MOE_SCALE_GM", "NO"}, {"NPUW_MOE_SCALE_GM_F32", "NO"}}},
+        {"++NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_MOE_SCALE_GM", "YES"}, {"NPUW_MOE_SCALE_GM_F32", "YES"}}},
+    };
+    ov::npuw::LLMCompiledModel llm(build_llm_test_model(), plugin, props, factory);
+
+    EXPECT_FALSE(llm.get_property("NPUW_MOE_SCALE_GM").as<bool>());
+    EXPECT_FALSE(llm.get_property("NPUW_MOE_SCALE_GM_F32").as<bool>());
+    bool saw_generate = false;
+    for (const auto& [name, stage] : stages) {
+        if (name.find("_kv") != std::string::npos) {
+            saw_generate = true;
+            EXPECT_TRUE(stage->get_property("NPUW_MOE_SCALE_GM").as<bool>());
+            EXPECT_TRUE(stage->get_property("NPUW_MOE_SCALE_GM_F32").as<bool>());
+        }
+    }
+    EXPECT_TRUE(saw_generate);
+}
+
 TEST_F(SubgraphBehaviorInferTest, SdpaBehaviorCanOverrideStaticLlmSubgraphExecution) {
     auto baseline_model = build_static_llm_model();
     ASSERT_GT(count_sdpa_nodes(baseline_model), 0u) << "The synthesized LLM model must contain SDPA nodes";
