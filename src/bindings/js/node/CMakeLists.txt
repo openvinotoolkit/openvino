@@ -108,7 +108,8 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
 ov_set_install_rpath(${PROJECT_NAME}
     ${OV_CPACK_RUNTIMEDIR} ${OV_CPACK_RUNTIMEDIR})
 
-ov_add_clang_format_target(${PROJECT_NAME}_clang FOR_TARGETS ${PROJECT_NAME})
+ov_add_clang_format_target(${PROJECT_NAME}_clang FOR_TARGETS ${PROJECT_NAME}
+                           EXCLUDE_PATTERNS "/win_delay_load_hook\\.cc$")
 
 ov_cpack_add_component(${OV_CPACK_COMP_NPM} HIDDEN)
 
