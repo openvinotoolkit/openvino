@@ -62,6 +62,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/gated_residual.hpp"
 #include "openvino/op/group_conv.hpp"
@@ -607,6 +608,21 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     for (const auto& type_info : node::Math::getSupportedTypeInfos()) {
         type_to_fuse.emplace(type_info, preserve_math_original_precision);
     }
+    // u32 is executed as i32, so a divisor of 2^31 or more is seen as negative and floor division then rounds
+    // a quotient in (-1, 0) down to -1. For unsigned operands the quotient is never negative, so floor and
+    // truncation give the same result: switch to truncation before the element type is changed.
+    auto drop_pythondiv_for_unsigned = [](const std::shared_ptr<ov::Node>& node,
+                                          const precisions_map& precisions) -> bool {
+        auto divide = ov::as_type_ptr<ov::op::v1::Divide>(node);
+        const auto& type = node->get_output_element_type(0);
+        if (!divide || !divide->is_pythondiv() || !type.is_integral_number() || type.is_signed() ||
+            precisions.find(type) == precisions.end()) {
+            return false;
+        }
+        divide->set_is_pythondiv(false);
+        return true;
+    };
+    type_to_fuse.emplace(ov::op::v1::Divide::get_type_info_static(), drop_pythondiv_for_unsigned);
 
     // It cannot be static data, because it may be difference for different inferencePrecision
     const auto precisions = get_convert_precisions();
