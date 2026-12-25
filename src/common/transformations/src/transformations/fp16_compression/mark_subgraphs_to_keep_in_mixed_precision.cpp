@@ -63,6 +63,26 @@ namespace v8 = ov::op::v8;
 namespace ov::pass {
 
 namespace {
+constexpr char stop_propagate_up_rt_info_key[] = "stop_propagate_up";
+}  // namespace
+
+void detail::mark_stop_propagate_up(ov::Input<ov::Node> input) {
+    input.get_rt_info().emplace(stop_propagate_up_rt_info_key, true);
+}
+
+bool detail::is_stop_propagate_up(const ov::Input<ov::Node>& input) {
+    const auto& rt_info = input.get_rt_info();
+    return !rt_info.empty() && rt_info.count(stop_propagate_up_rt_info_key);
+}
+
+void detail::erase_stop_propagate_up(ov::Input<ov::Node> input) {
+    auto& rt_info = input.get_rt_info();
+    if (!rt_info.empty()) {
+        rt_info.erase(stop_propagate_up_rt_info_key);
+    }
+}
+
+namespace {
 
 void mark_reduceop_path(const std::shared_ptr<Node>& node) {
     node->get_rt_info().emplace("reduceop_path", true);
@@ -129,6 +149,8 @@ public:
             bool has_marked_output = false;
             for (const auto& output : node->outputs()) {
                 for (const auto& out_inputs : output.get_target_inputs()) {
+                    if (detail::is_stop_propagate_up(out_inputs))
+                        continue;
                     if (out_inputs.get_element_type().is_real() &&
                         is_conversion_disabled(out_inputs.get_node()->shared_from_this(), element::f16)) {
                         has_marked_output = true;
@@ -483,6 +505,9 @@ bool MarkSugraphsToKeepInMixedPrecision::run_on_model(const shared_ptr<ov::Model
     // The parent's matchers also mark the bodies, so the temporary markers are erased in every body, parent first
     auto erase_temporary_markers_recursively = [&]() {
         for (auto& node : m->get_ops()) {
+            for (const auto& input : node->inputs()) {
+                detail::erase_stop_propagate_up(input);
+            }
             erase_reduceop_path(node);
             erase_fq_path(node);
             erase_range_path(node);
