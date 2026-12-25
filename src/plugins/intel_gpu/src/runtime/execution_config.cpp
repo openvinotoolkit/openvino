@@ -284,12 +284,14 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
             m_max_kernels_per_batch = 4;
         }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
         // Allow using onednn for models with LSTMSequence op as it's much more performant than existing ocl impl
         // Onednn only support on Gen12 (XeLP) and later architectures
         if ((ov::is_type<ov::op::v5::LSTMSequence>(op) || ov::is_type<ov::op::v5::GRUSequence>(op)) &&
             info.arch >= cldnn::gpu_arch::xe_lp) {
             m_use_onednn = true;
         }
+#endif
 
         if (auto multi_subgraph_op = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(op)) {
             for (const auto& sub_graph : multi_subgraph_op->get_functions()) {
