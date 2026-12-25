@@ -115,7 +115,7 @@ OutputVector translate_split_with_sizes(const NodeContext& context) {
         }
         auto rank = std::get<1>(get_shape_rank(context, data, true));
         dim = normalize_axis(context, dim, rank);
-        data = complex->get_input_source_output(0);
+        data = complex->get_data();
     }
 
     auto split = context.mark_node(std::make_shared<v1::VariadicSplit>(data, dim, split_lengths));

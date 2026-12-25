@@ -100,6 +100,51 @@ class TestSliceComplex(PytorchLayerTest):
                    kwargs_to_prepare_input={"params": params})
 
 
+class TestSliceSplitComplex(PytorchLayerTest):
+    # torch.complex is converted to a ComplexTypeMark with separate real and imaginary inputs
+    def _prepare_input(self):
+        return (self.random.randn(16, 3), self.random.randn(16, 3))
+
+    def create_model(self, start, end, step, dim):
+        class aten_slice_dim0(torch.nn.Module):
+            def __init__(self, start, end, step):
+                super().__init__()
+                self.start = start
+                self.end = end
+                self.step = step
+
+            def forward(self, x, y):
+                x = torch.complex(x, y)
+                x = x[self.start: self.end: self.step]
+                return torch.view_as_real(x)
+
+        class aten_slice_dim1(torch.nn.Module):
+            def __init__(self, start, end, step):
+                super().__init__()
+                self.start = start
+                self.end = end
+                self.step = step
+
+            def forward(self, x, y):
+                x = torch.complex(x, y)
+                x = x[:, self.start: self.end: self.step]
+                return torch.view_as_real(x)
+
+        model_class = aten_slice_dim0 if dim == 0 else aten_slice_dim1
+        return model_class(start, end, step), ["aten::complex", "aten::slice"]
+
+    @pytest.mark.parametrize(("start", "end", "step", "dim"), [(0, -1, 1, 0),
+                                                               (2, 7, 3, 0),
+                                                               (-7, 15, 2, 0),
+                                                               (1, 3, 1, 1),
+                                                               (0, -1, 2, 1)])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_slice_split_complex(self, start, end, step, dim, ie_device, precision, ir_version):
+        self._test(*self.create_model(start, end, step, dim), ie_device, precision, ir_version)
+
+
 class TestSliceAndSqueeze(PytorchLayerTest):
     def _prepare_input(self):
         return (self.random.randn(1, 1, 32),)
