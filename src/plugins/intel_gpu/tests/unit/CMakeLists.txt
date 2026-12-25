@@ -83,6 +83,11 @@ ov_add_test_target(
         ${GPU_UNIT_TESTS_CHECK_SOURCES_EXCLUDE_FILES}
 )
 
+# Without CM the graph has no CM backend: the paged attention tests then report no CM (check_cm_available()) and skip.
+if(ENABLE_CM_FOR_GPU)
+    target_compile_definitions(${TARGET_NAME} PRIVATE ENABLE_CM_FOR_GPU)
+endif()
+
 ov_set_threading_interface_for(${TARGET_NAME})
 ov_gpu_set_runtime_interface_for(${TARGET_NAME} RUNTIME ${OV_GPU_TESTS_RT})
 
