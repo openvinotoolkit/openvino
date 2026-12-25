@@ -5,6 +5,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include <cstring>
+
 #ifdef _WIN32
 #    define stat _stat
 #else
@@ -125,31 +127,42 @@ std::string ModelCache::compute_hash(const std::string& model_str,
 
     // tensor data
     if (tensor) {
-        seed = hash_combine(seed, tensor.get_size());
+        OPENVINO_ASSERT(tensor.get_element_type() != element::string,
+                        "ModelCache::compute_hash does not support string tensors.");
+        const size_t byte_size = tensor.get_byte_size();
+        seed = hash_combine(seed, byte_size);
 
-        auto ptr = static_cast<const size_t*>(tensor.data());
-        size_t size = tensor.get_size() / sizeof(size_t);
+        const auto* byte_ptr = byte_size > 0 ? static_cast<const uint8_t*>(tensor.data()) : nullptr;
+        OPENVINO_ASSERT(byte_size == 0 || byte_ptr != nullptr,
+                        "Tensor data pointer must not be null for non-empty tensor.");
+        const size_t size = byte_size / sizeof(size_t);
 
         // 10MB block size in size_t
         const size_t block_size = 10000000 / sizeof(size_t);
-        size_t blocks_num = size / block_size;
+        const size_t blocks_num = size / block_size;
         std::vector<uint64_t> block_hashes(blocks_num + 1, 0);
 
         ov::parallel_for(blocks_num, [&](size_t block_idx) {
             uint64_t local_hash = 0;
-            auto local_ptr = ptr + block_size * block_idx;
+            const auto* local_ptr = byte_ptr + block_size * block_idx * sizeof(size_t);
             for (size_t i = 0; i < block_size; i++) {
-                local_hash = hash_combine(local_hash, local_ptr[i]);
+                size_t word = 0;
+                std::memcpy(&word, local_ptr + i * sizeof(size_t), sizeof(size_t));
+                local_hash = hash_combine(local_hash, word);
             }
             block_hashes[block_idx] = local_hash;
         });
 
         {
             uint64_t local_hash = 0;
-            auto local_ptr = ptr + block_size * blocks_num;
-            auto elements_left = size - block_size * blocks_num;
-            for (size_t i = 0; i < elements_left; i++) {
-                local_hash = hash_combine(local_hash, local_ptr[i]);
+            const auto elements_left = size - block_size * blocks_num;
+            if (elements_left > 0) {
+                const auto* local_ptr = byte_ptr + block_size * blocks_num * sizeof(size_t);
+                for (size_t i = 0; i < elements_left; i++) {
+                    size_t word = 0;
+                    std::memcpy(&word, local_ptr + i * sizeof(size_t), sizeof(size_t));
+                    local_hash = hash_combine(local_hash, word);
+                }
             }
             block_hashes[blocks_num] = local_hash;
         }
@@ -158,11 +171,13 @@ std::string ModelCache::compute_hash(const std::string& model_str,
             seed = hash_combine(seed, hash);
         }
 
-        auto size_done = size * sizeof(size_t);
-        auto ptr_left = static_cast<const uint8_t*>(tensor.data()) + size_done;
-        size_t size_left = tensor.get_size() - size_done;
-        for (size_t i = 0; i < size_left; i++)
-            seed = hash_combine(seed, ptr_left[i]);
+        const auto size_done = size * sizeof(size_t);
+        const size_t size_left = byte_size - size_done;
+        if (size_left > 0) {
+            const auto* ptr_left = byte_ptr + size_done;
+            for (size_t i = 0; i < size_left; i++)
+                seed = hash_combine(seed, ptr_left[i]);
+        }
     }
 
     // compile options
