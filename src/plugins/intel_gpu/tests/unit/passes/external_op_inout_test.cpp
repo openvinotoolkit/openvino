@@ -892,7 +892,7 @@ protected:
     }
 
     ov::intel_gpu::ExtensionContext ext_ctx() const {
-        return {m_registry, {}};
+        return {m_registry, {}, {}};
     }
 
     cldnn::program::ptr build_program(const topology& topology,
@@ -1168,7 +1168,7 @@ TEST(external_op_alias_graph, read_value_output_is_the_variable_memory_and_assig
     ExecutionConfig cfg = get_test_default_config(engine);
     cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     cfg.set_property(ov::intel_gpu::optimize_data(true));
-    auto program = cldnn::program::build_program(engine, topology, cfg, false, false, false, ov::intel_gpu::ExtensionContext{registry, {}});
+    auto program = cldnn::program::build_program(engine, topology, cfg, false, false, false, ov::intel_gpu::ExtensionContext{registry, {}, {}});
     auto net = std::make_shared<cldnn::network>(program);
     ASSERT_TRUE(net->get_primitive("state")->can_be_optimized());
     ov::intel_gpu::VariableStateInfo var_info{"alias_var", lay};

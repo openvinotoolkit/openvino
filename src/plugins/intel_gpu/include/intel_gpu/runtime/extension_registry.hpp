@@ -25,9 +25,11 @@ ext::GpuArch to_ext_gpu_arch(cldnn::gpu_arch arch);
 ext::DeviceCaps make_ext_device_caps(const cldnn::device_info& info, bool use_cm, bool cm_jit_supported);
 
 /// @brief Fails fast when the final config (defaults + user properties) requests runtime extension passes but the
-/// extensions could not be bound. Compilations that do not request extension passes are unaffected by a broken
-/// extension. The single check of every entry point that can run extension passes (compile / import / query_model and the
-/// batch size heuristics that transform the model).
+/// registered pass set may be incomplete: an extension failed to bind (it may have declared passes) or a pass name is
+/// claimed by several extensions. A kernel conflict is not a pass problem and does not fail this check: the affected
+/// kernels are unavailable and report it where they are used. Compilations that do not request extension passes are
+/// unaffected by a broken extension. The single check of every entry point that can run extension passes (compile /
+/// import / query_model and the batch size heuristics that transform the model).
 void validate_extension_registry(const cldnn::ExecutionConfig& config, const ExtensionContext& ext_ctx);
 
 /**
@@ -37,7 +39,9 @@ void validate_extension_registry(const cldnn::ExecutionConfig& config, const Ext
  * in bind(). Binding is transactional per extension: an extension that fails to bind or registers a pass name twice
  * leaves no partial entry behind and does not affect the healthy ones. An operation type or provider id claimed by
  * several extensions is conflicted: no extension serves it and conflict_error() reports it, the other entries of those
- * extensions stay usable. The
+ * extensions stay usable. A pass name claimed by several extensions makes all the passes of the involved extensions
+ * unavailable, while their kernels stay usable: no load order wins. A conflict is resolved independently of the load
+ * order. The
  * registry keeps the extension objects alive for as long as it is referenced (e.g. by a compiled model) and implements
  * no registration interface, so it cannot be modified after creation.
  */
@@ -47,8 +51,12 @@ public:
 
     /// @brief Builds a registry snapshot of the healthy extensions. Returns nullptr if nothing was committed: no GPU
     /// extension is given or every one of them failed. `*error` (if not null) describes every failing extension, also
-    /// when the returned registry is not null; without failures it is left untouched.
-    static Ptr create(const std::vector<ov::Extension::Ptr>& extensions, std::string* error = nullptr);
+    /// when the returned registry is not null; without failures it is left untouched. `*pass_error` (if not null) is set
+    /// the same way, but only when the registered pass set may be incomplete (a failed binding or a pass name claimed by
+    /// several extensions); it stays untouched otherwise.
+    static Ptr create(const std::vector<ov::Extension::Ptr>& extensions,
+                      std::string* error = nullptr,
+                      std::string* pass_error = nullptr);
 
     std::shared_ptr<const ext::IGpuKernelProvider> find_provider(const ov::DiscreteTypeInfo& op_type) const;
     std::shared_ptr<const ext::IGpuKernelProvider> find_provider(const std::string& provider_id) const;

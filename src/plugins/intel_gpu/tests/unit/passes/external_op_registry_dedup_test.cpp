@@ -345,19 +345,98 @@ TEST(extension_registry, three_way_conflict_names_every_claimant) {
     EXPECT_NE(registry->find_provider(ov::DiscreteTypeInfo{"OpHealthy", "test"}), nullptr);
 }
 
-// The same pass name registered by two extensions: the second extension is rejected together with its kernels.
-TEST(extension_registry, same_pass_name_rejects_the_extension) {
+// The same pass name claimed by two extensions: neither claims it. Every pass of both extensions is dropped (the passes of
+// one extension may depend on each other), their kernels stay usable, and the outcome does not depend on the load order.
+TEST(extension_registry, same_pass_name_disables_the_passes_of_both_and_keeps_their_kernels) {
+    for (const bool reversed : {false, true}) {
+        Counters c1, c2, c3;
+        std::vector<ov::Extension::Ptr> exts{
+            std::make_shared<MockExtAlpha>("OpA@ve1", "OpA", std::vector<std::string>{"pass.same"}, c1),
+            std::make_shared<MockExtBeta>("OpB@ve1", "OpB", std::vector<std::string>{"pass.same", "pass.b"}, c2)};
+        if (reversed) {
+            std::swap(exts[0], exts[1]);
+        }
+        exts.push_back(std::make_shared<MockExtGamma>("OpC@ve1", "OpC", std::vector<std::string>{"pass.c"}, c3));
+
+        std::string error;
+        const auto registry = GpuExtensionRegistry::create(exts, &error);
+        ASSERT_NE(registry, nullptr) << error;
+        EXPECT_NE(error.find("pass.same"), std::string::npos) << error;
+        EXPECT_NE(registry->find_provider(std::string("OpA@ve1")), nullptr);
+        EXPECT_NE(registry->find_provider(std::string("OpB@ve1")), nullptr);
+        // The counters of the dropped passes are reset as well: no pass of either extension may run.
+        c1.passes_registered = c2.passes_registered = 0;
+        run_registered_passes(registry, c3);
+        EXPECT_EQ(c1.passes_registered + c2.passes_registered, 0);
+        EXPECT_EQ(c3.passes_registered, 1);
+    }
+}
+
+// A kernel conflict is a kernel-only diagnostic: it never affects the passes of the extensions involved, so a compilation
+// that enables the extension passes is not rejected because of it (the kernels are unavailable and fail where they are
+// used, with the conflict message).
+TEST(extension_registry, kernel_conflict_keeps_the_passes_of_the_extensions_involved) {
+    Counters c1, c2, c3;
+    auto a = std::make_shared<MockExtension>("Op@ve1", "OpA", std::vector<std::string>{"pass.A"}, c1);
+    auto b = std::make_shared<MockExtension>("Op@ve1", "OpB", std::vector<std::string>{"pass.B"}, c2);
+    auto healthy = std::make_shared<MockExtension>("OpC@ve1", "OpC", std::vector<std::string>{"pass.C"}, c3);
+
+    std::string error, pass_error = "untouched";
+    const auto registry = GpuExtensionRegistry::create({a, b, healthy}, &error, &pass_error);
+    ASSERT_NE(registry, nullptr) << error;
+    EXPECT_EQ(registry->find_provider(std::string("Op@ve1")), nullptr);
+    EXPECT_EQ(pass_error, "untouched") << "a kernel conflict is not a pass conflict: " << pass_error;
+    EXPECT_EQ(run_registered_passes(registry, c1), 1);
+    EXPECT_EQ(c2.passes_registered, 1);
+    EXPECT_EQ(c3.passes_registered, 1);
+}
+
+// A pass name clash leaves the registered pass set incomplete: `pass_error` reports it, so that a compilation that
+// enables the extension passes fails fast instead of running with unintended semantics.
+TEST(extension_registry, pass_name_clash_is_reported_as_a_pass_error) {
     Counters c1, c2;
     auto a = std::make_shared<MockExtension>("OpA@ve1", "OpA", std::vector<std::string>{"pass.same"}, c1);
     auto b = std::make_shared<MockExtension>("OpB@ve1", "OpB", std::vector<std::string>{"pass.same"}, c2);
 
-    std::string error;
-    const auto registry = GpuExtensionRegistry::create({a, b}, &error);
+    std::string error, pass_error;
+    const auto registry = GpuExtensionRegistry::create({a, b}, &error, &pass_error);
     ASSERT_NE(registry, nullptr) << error;
-    EXPECT_NE(error.find("pass.same"), std::string::npos) << error;
-    EXPECT_EQ(c2.binds, 1);
-    EXPECT_NE(registry->find_provider(std::string("OpA@ve1")), nullptr);
-    EXPECT_EQ(registry->find_provider(std::string("OpB@ve1")), nullptr) << "a rejected extension must not be bound";
+    EXPECT_NE(pass_error.find("pass.same"), std::string::npos) << pass_error;
+    EXPECT_NE(error.find(pass_error), std::string::npos) << "the pass error is part of the binding diagnostics: " << error;
+}
+
+// The extension passes are enabled: a kernel conflict does not stop a compilation (the healthy passes run and the
+// conflicted kernels fail where they are used), while a pass conflict fails it fast with the reason.
+TEST(extension_registry, pass_enabled_compilation_ignores_a_kernel_conflict) {
+    ov::Core core;
+    if (!has_gpu(core)) {
+        GTEST_SKIP() << "No GPU device available";
+    }
+    Counters c1, c2, c3;
+    core.add_extension(std::make_shared<MockExtAlpha>("Op@ve1", "Op", std::vector<std::string>{}, c1));
+    core.add_extension(std::make_shared<MockExtBeta>("Op@ve1", "Op", std::vector<std::string>{}, c2));
+    core.add_extension(std::make_shared<MockExtGamma>("P@ve1", "P", std::vector<std::string>{"pass.P"}, c3));
+
+    const std::string device = tests::get_engine_gpu_device_name();
+    EXPECT_NO_THROW(core.compile_model(make_identity_model(),
+                                       device,
+                                       ov::AnyMap{ov::hint::inference_precision(ov::element::f32),
+                                                  ov::internal::enable_runtime_extension_passes(true)}));
+    EXPECT_GT(c3.passes_registered, 0);
+}
+
+// An extension that cannot be bound may have declared passes: the registered pass set is then incomplete as well.
+TEST(extension_registry, failed_binding_is_reported_as_a_pass_error) {
+    Counters c1, c2;
+    auto thrower = std::make_shared<MockExtension>("OpA@ve1", "OpA", std::vector<std::string>{"pass.A"}, c1);
+    thrower->throw_on_bind = true;
+    auto healthy = std::make_shared<MockExtension>("OpB@ve1", "OpB", std::vector<std::string>{"pass.B"}, c2);
+
+    std::string error, pass_error;
+    const auto registry = GpuExtensionRegistry::create({thrower, healthy}, &error, &pass_error);
+    ASSERT_NE(registry, nullptr) << error;
+    EXPECT_NE(pass_error.find("injected binder exception"), std::string::npos) << pass_error;
+    EXPECT_NE(run_registered_passes(registry, c2), 0);
 }
 
 // R30-7: an extension that fails after registering entries leaves no partial residue and does not stop the others.

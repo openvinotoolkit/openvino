@@ -142,7 +142,7 @@ ExecutionConfig make_config(engine& engine, bool has_conv = true) {
 }
 
 ov::intel_gpu::ExtensionContext make_ext_ctx() {
-    return {ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()}), {}};
+    return {ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()}), {}, {}};
 }
 
 program::ptr make_program(engine& engine, const topology& topology, const ExecutionConfig& config, ov::intel_gpu::ExtensionContext ext_ctx) {
@@ -467,7 +467,7 @@ ExecutionConfig make_probe_config(engine& engine, const std::shared_ptr<const IG
 }
 
 ov::intel_gpu::ExtensionContext make_probe_ext_ctx(const std::shared_ptr<const IGpuKernelProvider>& provider) {
-    return {ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<InferProbeExtension>(provider)}), {}};
+    return {ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<InferProbeExtension>(provider)}), {}, {}};
 }
 
 }  // namespace

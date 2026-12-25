@@ -31,8 +31,10 @@ private:
     mutable std::shared_ptr<const GpuExtensionRegistry> m_extension_registry;
     // Why the last snapshot attempt failed (empty if binding succeeded or nothing is loaded).
     mutable std::string m_extension_registry_error;
-    /// @brief Returns the registry snapshot together with the reason it is incomplete (empty on success); both are read
-    /// under the same lock, so they always describe the same binding attempt.
+    // The subset of the error above that makes the registered pass set incomplete (empty if it is complete).
+    mutable std::string m_extension_registry_pass_error;
+    /// @brief Returns the registry snapshot together with the reasons it is incomplete (empty on success); all of them are
+    /// read under the same lock, so they always describe the same binding attempt.
     ExtensionContext get_extension_context() const;
     ExecutionConfig get_config_for_device(const std::string& device_id) const;
 

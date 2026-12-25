@@ -167,7 +167,7 @@ network::ptr build_scripted_network(engine& engine,
                                     const topology& topology,
                                     const ExecutionConfig& config,
                                     const std::shared_ptr<const IGpuKernelProvider>& provider) {
-    ov::intel_gpu::ExtensionContext ext_ctx{ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<ScriptedExtension>(provider)}), {}};
+    ov::intel_gpu::ExtensionContext ext_ctx{ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<ScriptedExtension>(provider)}), {}, {}};
     return network::allocate_network(engine, program::build_program(engine, topology, config, false, false, false, std::move(ext_ctx)), false, true);
 }
 

@@ -377,16 +377,19 @@ ExtensionContext Plugin::get_extension_context() const {
     const auto epoch = core->get_extensions_epoch();
     if (epoch != m_extension_registry_epoch) {
         m_extension_registry_error.clear();
-        m_extension_registry = GpuExtensionRegistry::create(core->get_extensions_copy(), &m_extension_registry_error);
+        m_extension_registry_pass_error.clear();
+        m_extension_registry = GpuExtensionRegistry::create(core->get_extensions_copy(),
+                                                            &m_extension_registry_error,
+                                                            &m_extension_registry_pass_error);
         if (!m_extension_registry_error.empty()) {
             OPENVINO_WARN("[GPU] Runtime extension binding failed: ", m_extension_registry_error);
         }
         m_extension_registry_epoch = epoch;
     }
-    // Copied under the same lock as the snapshot, so the two always describe the same binding attempt. A runtime
-    // extension that cannot be bound does not fail this call (the binding failure is logged via OPENVINO_WARN once per
-    // epoch); callers check validate_extension_registry() once the user properties are applied.
-    return {m_extension_registry, m_extension_registry_error};
+    // Copied under the same lock as the snapshot, so they always describe the same binding attempt. A runtime extension
+    // that cannot be bound does not fail this call (the binding failure is logged via OPENVINO_WARN once per epoch);
+    // callers check validate_extension_registry() once the user properties are applied.
+    return {m_extension_registry, m_extension_registry_error, m_extension_registry_pass_error};
 }
 
 ExecutionConfig Plugin::get_config_for_device(const std::string& device_id) const {

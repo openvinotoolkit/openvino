@@ -56,9 +56,10 @@ ext::DeviceCaps make_ext_device_caps(const cldnn::device_info& info, bool use_cm
 }
 
 void validate_extension_registry(const cldnn::ExecutionConfig& config, const ExtensionContext& ext_ctx) {
-    if (config.get_enable_runtime_extension_passes() && !ext_ctx.error.empty()) {
-        OPENVINO_THROW("[GPU] Runtime extension passes are enabled (ENABLE_RUNTIME_EXTENSION_PASSES) but binding failed: ",
-                       ext_ctx.error);
+    if (config.get_enable_runtime_extension_passes() && !ext_ctx.pass_error.empty()) {
+        OPENVINO_THROW("[GPU] Runtime extension passes are enabled (ENABLE_RUNTIME_EXTENSION_PASSES) but the registered "
+                       "pass set is incomplete: ",
+                       ext_ctx.pass_error);
     }
 }
 
@@ -190,18 +191,30 @@ std::string bind_extension(const ext::GpuExtension& extension, Staging& staging)
 
 GpuExtensionRegistry::GpuExtensionRegistry() = default;
 
-GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Extension::Ptr>& extensions, std::string* error) {
+GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Extension::Ptr>& extensions,
+                                                      std::string* error,
+                                                      std::string* pass_error) {
     if (extensions.empty()) {
         return nullptr;
     }
     std::shared_ptr<GpuExtensionRegistry> registry(new GpuExtensionRegistry());
     std::unordered_set<const ov::Extension*> seen_extensions;
     std::vector<std::string> errors;
+    // The subset of `errors` that says that the registered pass set may be incomplete: a failed binding (the extension
+    // may have declared passes) or a pass name claimed by several extensions.
+    std::vector<std::string> pass_errors;
     // Kernels of the extensions that were committed, in load order, with the index of the extension that registered
     // them. Conflicts are resolved over this whole set once every extension has been scanned, so the outcome never
     // depends on the load order.
     std::vector<KernelClaim> claims;
     std::vector<std::string> extension_names;
+    // One entry per committed extension, in load order: its content hash and staged passes. The passes are committed only
+    // after every extension has been bound, because whether a pass name is claimed twice is known only then.
+    struct CommittedPasses {
+        const char* content_hash = nullptr;
+        std::vector<ext::GpuPassDescriptor> passes;
+    };
+    std::vector<CommittedPasses> committed_passes;
     for (const auto& ext : extensions) {
         auto ext_obj = ext;
         if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
@@ -221,19 +234,9 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
         // Bind into a staging area first: a failing extension must not leave anything behind in the registry.
         Staging staging;
         if (auto bind_error = bind_extension(*gpu_ext, staging); !bind_error.empty()) {
-            errors.push_back("runtime extension " + ext_name + " " + bind_error);
-            continue;
-        }
-
-        // A pass name claimed twice rejects the whole extension: passes are not keyed by an operation.
-        const auto pass_clash = std::find_if(staging.passes.begin(), staging.passes.end(), [&registry](const ext::GpuPassDescriptor& pass) {
-            return std::any_of(registry->m_passes.begin(), registry->m_passes.end(), [&pass](const RegisteredPass& committed) {
-                return committed.name == pass.name;
-            });
-        });
-        if (pass_clash != staging.passes.end()) {
-            errors.push_back("runtime extension " + ext_name + " conflicts with an already bound extension: pass '" + pass_clash->name +
-                             "' is already registered by another extension");
+            const std::string message = "runtime extension " + ext_name + " " + bind_error;
+            errors.push_back(message);
+            pass_errors.push_back(message);
             continue;
         }
 
@@ -244,10 +247,36 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
         for (auto& kernel : staging.kernels) {
             claims.push_back({kernel.op_type, kernel.provider_id, std::move(kernel.provider), ext_index});
         }
-        for (auto& pass : staging.passes) {
-            registry->m_passes.push_back({gpu_ext->content_hash(), pass.name, pass.stage, pass.priority, std::move(pass.register_fn)});
-        }
+        committed_passes.push_back({gpu_ext->content_hash(), std::move(staging.passes)});
         registry->m_owners.push_back(ext);
+    }
+
+    // Passes are not keyed by an operation, so a pass name claimed by several extensions has no owner: every pass of
+    // each involved extension is dropped (the passes of one extension may depend on each other) while its kernels stay
+    // usable. The claimants are collected over every committed extension first, so no load order wins.
+    std::map<std::string, std::vector<size_t>> pass_claimants;
+    for (size_t i = 0; i < committed_passes.size(); ++i) {
+        for (const auto& pass : committed_passes[i].passes) {
+            add_claimant(pass_claimants[pass.name], i);
+        }
+    }
+    std::set<size_t> without_passes;
+    for (const auto& entry : pass_claimants) {
+        if (entry.second.size() > 1) {
+            without_passes.insert(entry.second.begin(), entry.second.end());
+            const std::string message = "pass '" + entry.first + "' is registered by runtime extensions " +
+                                        join_claimants(entry.second, extension_names) + ": none of their passes is used";
+            errors.push_back(message);
+            pass_errors.push_back(message);
+        }
+    }
+    for (size_t i = 0; i < committed_passes.size(); ++i) {
+        if (without_passes.count(i) != 0) {
+            continue;
+        }
+        for (auto& pass : committed_passes[i].passes) {
+            registry->m_passes.push_back({committed_passes[i].content_hash, pass.name, pass.stage, pass.priority, std::move(pass.register_fn)});
+        }
     }
 
     // Resolve the conflicts over every committed kernel. An operation type or a provider id claimed by several
@@ -319,12 +348,18 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
         registry->m_by_id.emplace(claim.provider_id, claim.provider);
     }
 
-    if (error != nullptr && !errors.empty()) {
+    const auto join_errors = [](const std::vector<std::string>& messages) {
         std::string joined;
-        for (const auto& e : errors) {
+        for (const auto& e : messages) {
             joined += (joined.empty() ? "" : "; ") + e;
         }
-        *error = joined;
+        return joined;
+    };
+    if (error != nullptr && !errors.empty()) {
+        *error = join_errors(errors);
+    }
+    if (pass_error != nullptr && !pass_errors.empty()) {
+        *pass_error = join_errors(pass_errors);
     }
     // Only a registry without a single healthy extension is withheld; failures of the others are reported in `error`.
     if (registry->m_owners.empty()) {
