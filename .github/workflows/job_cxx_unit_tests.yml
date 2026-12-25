@@ -293,24 +293,29 @@ jobs:
           ${{ env.SOURCE_COMMAND }} ${{ env.SETUPVARS }}
           ${{ env.INSTALL_TEST_DIR }}/ov_hetero_func_tests --gtest_print_time=1 --gtest_output=xml:${{ env.INSTALL_TEST_DIR }}/TEST-OVHeteroFuncTests.xml --gtest_filter="*smoke*" --gtest_filter=-"nightly*"
 
-      # R30-4: the runtime extension gates. The tests component of the package carries <install>/tests/tests: the test
-      # binaries, the sample extension MODULE (the file the tests load by path), the check scripts, ops.yaml and a
-      # CTestTestfile that runs `ctest -L OV_EXT` from there against the library of the package
-      # (runtime/lib/<arch>/libopenvino_runtime_extension.so, found through RPATH). The checks write their __pycache__
-      # next to themselves, so the step works in its directory; the source-level gates that need the OpenVINO tree or
-      # git (purity, public API diff, version-script link) stay in the build. A build without
-      # ENABLE_OV_RUNTIME_EXTENSION has no such directory and the step is skipped.
-      # One ctest run is the whole extension matrix: every test binary installed next to the gates
-      # (functional, unit, prev SPI, and UT-DEVAPI when a developer API operation header is built) and every
-      # Python gate is registered there with the OV_EXT label, so the JUnit report of the run is the report of all of
-      # them: no test binary is run outside ctest.
+      # R30-4: the runtime extension gates of the package. <install>/tests/tests holds the test binaries, the mocks they
+      # load (OV_EXT_MOCK_DIR and the sample libraries, see the CTestTestfile) and a Testfile that runs `ctest -L OV_EXT`
+      # from there against the library of the package (runtime/lib/<arch>/libopenvino_runtime_extension.so); the step
+      # needs neither the build tree nor a source checkout. The checks write their __pycache__ next to themselves, so the
+      # run works in its directory.
+      # The source-level gates (op completeness, purity, public API, version-script link, sources_hash coverage) need the
+      # OpenVINO tree and run in the build job (job_build_linux.yml, label OV_EXT_SOURCE).
+      # One ctest run is the whole extension matrix: every test binary installed next to the gates (functional, unit, prev
+      # SPI, and UT-DEVAPI when a developer API operation header is built) is registered there with the OV_EXT label, so
+      # the JUnit report of the run is the report of all of them: no test binary is run outside ctest.
+      # A package built without ENABLE_OV_RUNTIME_EXTENSION carries no gates and the step is a no-op; with the option on,
+      # a missing directory fails the step instead of passing silently.
       - name: Runtime extension tests
-        if: ${{ runner.os == 'Linux' && hashFiles('install/tests/tests/CTestTestfile.cmake') != '' }}
-        working-directory: ${{ env.INSTALL_TEST_DIR }}/tests
+        if: ${{ runner.os == 'Linux' }}
         run: |
+          if [ ! -f "${{ env.INSTALL_TEST_DIR }}/tests/tests/CTestTestfile.cmake" ]; then
+            echo "the package carries no runtime extension gates (build without ENABLE_OV_RUNTIME_EXTENSION)"
+            exit 0
+          fi
           ${{ env.SOURCE_COMMAND }} ${{ env.SETUPVARS }}
+          cd ${{ env.INSTALL_TEST_DIR }}/tests/tests
           export PYTHONDONTWRITEBYTECODE=1
-          ctest -L OV_EXT --output-on-failure \
+          ctest -L OV_EXT --no-tests=error --output-on-failure \
                 --output-junit ${{ env.INSTALL_TEST_DIR }}/TEST-OVRuntimeExtension.xml
 
       - name: Upload Test Results

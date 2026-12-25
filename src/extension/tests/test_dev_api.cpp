@@ -9,7 +9,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <sstream>
 
 #include "openvino/core/model.hpp"
@@ -35,6 +37,15 @@ bool has_gpu(ov::Core& core) {
         }
     }
     return false;
+}
+
+/// The extension library this test links. The gates of an installed package hand it over through the environment (see
+/// ov_ext_gates.CTestfile.in), so the same binary runs against the library of the package it was installed into.
+std::filesystem::path library_path() {
+    if (const char* env = std::getenv("OV_EXT_LIBRARY_PATH"); env != nullptr && *env != '\0') {
+        return std::filesystem::path(env);
+    }
+    return std::filesystem::path(OV_EXT_LIBRARY_PATH);
 }
 
 }  // namespace
@@ -83,7 +94,7 @@ TEST(RuntimeExtensionDevApi, SerializeAndReadBack) {
 
     // The same library (linked by this test) is loaded by path: the instance is shared.
     ov::Core core;
-    core.add_extension(OV_EXT_LIBRARY_PATH);
+    core.add_extension(library_path());
     auto model = core.read_model(xml.str(), weights);
 
     std::shared_ptr<ExtScaleAdd> found;
@@ -103,7 +114,7 @@ TEST(RuntimeExtensionDevApi, InferOnGpu) {
     if (!has_gpu(core)) {
         GTEST_SKIP() << "No GPU device available";
     }
-    core.add_extension(OV_EXT_LIBRARY_PATH);
+    core.add_extension(library_path());
 
     auto compiled =
         core.compile_model(make_model(2.0f, 0.5f, true), "GPU", ov::hint::inference_precision(ov::element::f32));

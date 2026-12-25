@@ -431,8 +431,8 @@ TEST(RuntimeExtensionRegistry, FailureAfterThePinIsCachedAndNeverRetried) {
 
 TEST(RuntimeExtensionRegistry, SameExtensionFromTwoCopiesIsRefusedBeforeThePin) {
     // Two files with the same content (two different inodes) that report the same extension_name.
-    const std::filesystem::path first{OV_EXT_DUPLICATE_A_PATH};
-    const std::filesystem::path second{OV_EXT_DUPLICATE_B_PATH};
+    const auto first = mock_library("duplicate_a");
+    const auto second = mock_library("duplicate_b");
     ASSERT_NE(first, second);
     ov::Core core;
     ASSERT_NO_THROW(core.add_extension(first));

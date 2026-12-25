@@ -13,6 +13,7 @@
 // executable reads them back through the ov_runtime_ext_mock_* accessors of the library under test.
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -75,6 +76,19 @@ void attempt_reentrant_load(const char* path) noexcept {
         std::lock_guard<std::mutex> lock(g_error_mutex);
         g_reentrant_error = "unexpected non-standard exception";
     }
+}
+
+/// The library the reentrant load opens, by the name of the file MOCK_REENTRANT_PATH points at. The gates of an
+/// installed package hand the directory of the mocks over in OV_EXT_MOCK_DIR (ov_ext_gates.CTestfile.in), so the mock
+/// looks the file up there instead of in the build tree the macro names.
+const char* reentrant_path() {
+    static const std::string path = [] {
+        const std::filesystem::path built{MOCK_REENTRANT_PATH};
+        const char* dir = std::getenv("OV_EXT_MOCK_DIR");
+        return (dir != nullptr && *dir != '\0') ? (std::filesystem::path(dir) / built.filename()).string()
+                                                 : built.string();
+    }();
+    return path.c_str();
 }
 
 #endif
@@ -233,7 +247,7 @@ OPENVINO_EXTENSION_C_API int32_t ov_query_runtime_extension(OvRuntimeExtensionIn
 
 OPENVINO_EXTENSION_C_API int32_t ov_create_runtime_extensions(OvRuntimeExtensionPayload* payload) noexcept {
     count_create_call();
-    attempt_reentrant_load(MOCK_REENTRANT_PATH);
+    attempt_reentrant_load(reentrant_path());
     return payload ? mock_create_impl(payload) : OV_EXT_STATUS_INVALID_ARGUMENT;
 }
 

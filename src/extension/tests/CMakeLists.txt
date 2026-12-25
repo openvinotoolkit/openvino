@@ -157,6 +157,9 @@ add_executable(${TEST_TARGET}
 target_link_libraries(${TEST_TARGET} PRIVATE gtest_main openvino::runtime openvino::runtime::dev openvino::util)
 add_dependencies(${TEST_TARGET} ${TARGET_NAME} ${OV_EXT_MOCK_TARGETS})
 
+# The paths of the build tree below are defaults: every one of them can be replaced at run time by an environment
+# variable of the same name (test_utils.hpp, extension_library()), which is how the installed gates point the same
+# binary at the package it runs from (ov_ext_gates.CTestfile.in).
 target_compile_definitions(${TEST_TARGET} PRIVATE
     ${OV_EXT_PREV_RELEASE_VERSION_DEFINITIONS}
     OV_EXT_LIBRARY_PATH="$<TARGET_FILE:${TARGET_NAME}>"
@@ -164,8 +167,6 @@ target_compile_definitions(${TEST_TARGET} PRIVATE
     OV_EXT_SAMPLE_LIBRARY_PATH="$<TARGET_FILE:${SAMPLE_TARGET}>"
     OV_EXT_SAMPLE_A_PATH="$<TARGET_FILE:ov_ext_sample_a>"
     OV_EXT_SAMPLE_B_PATH="$<TARGET_FILE:ov_ext_sample_b>"
-    OV_EXT_DUPLICATE_A_PATH="$<TARGET_FILE:ov_runtime_ext_mock_duplicate_a>"
-    OV_EXT_DUPLICATE_B_PATH="$<TARGET_FILE:ov_runtime_ext_mock_duplicate_b>"
     OV_EXT_MOCK_DIR="${CMAKE_CURRENT_BINARY_DIR}/mocks"
     OV_EXT_MOCK_PREFIX="${CMAKE_SHARED_MODULE_PREFIX}"
     OV_EXT_MOCK_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}"
@@ -282,37 +283,49 @@ endif()
 # The extension gates next to the tests they check, with the same layout as the build tree, so that
 # `ctest -L OV_EXT` in <ov package>/tests/tests runs them unchanged (the CI job job_cxx_unit_tests.yml does that).
 # OV_EXT_GATES_INSTALL_DIR is defined above, before the conditional targets that install into it.
-# Not ${TARGET_NAME}: the shared library is installed by the runtime_extension component next to libopenvino.
-install(TARGETS ${SAMPLE_TARGET}
-        RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
-        LIBRARY DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
-        COMPONENT tests EXCLUDE_FROM_ALL)
+# What the installed gates need: the test binaries, every mock (including the sample MODULE and its variants, the way
+# they sit in <build>/mocks) and the check scripts. What they do not need stays out of the package: the extension library
+# is installed by the runtime_extension component next to libopenvino, and the source-level checks (op completeness, the
+# sources_hash coverage test, the purity rules) need the OpenVINO tree, so they run in the build tree
+# (`ctest -L OV_EXT_SOURCE`, job_build_linux.yml).
+# The mocks are MODULE libraries: LIBRARY is their only artifact destination on Unix (RUNTIME is the one of a shared
+# library on a DLL platform, which a MODULE library never is), and naming DESTINATION for the artifact a target does not
+# have moves the target to the default component.
 install(TARGETS ${TEST_TARGET} ${UNIT_TEST_TARGET}
         RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
+install(TARGETS ${OV_EXT_MOCK_TARGETS}
+        LIBRARY DESTINATION ${OV_EXT_GATES_INSTALL_DIR}/mocks COMPONENT tests EXCLUDE_FROM_ALL)
 if(TARGET ${PREV_TEST_TARGET})
     install(TARGETS ${PREV_TEST_TARGET}
             RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
 endif()
-install(DIRECTORY ${OV_EXT_ROOT}/tools DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests
-        FILES_MATCHING PATTERN "*.py")
-install(DIRECTORY ${OV_EXT_ROOT}/cmake DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests
-        FILES_MATCHING PATTERN "*.py")
-# The registry is the input of check_op_completeness.py and check_exports.py; with it the package is
-# self-contained: a build that ships an operation must keep the two in step.
-install(FILES ${OV_EXT_ROOT}/ops.yaml DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests)
-# The installed gates check the library of the package (runtime/lib/<arch>), not a copy next to the tests.
-set(INSTALLED_EXTENSION_LIBRARY "./../../../runtime/lib/${OV_EXT_INSTALL_ARCH_SUBDIR}/${CMAKE_SHARED_LIBRARY_PREFIX}${TARGET_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}")
-# UT-DEVAPI is installed here only when it is built: the gate is emitted under the same condition, so a package without
-# the binary has no test for it and a package with it runs it under ctest -L OV_EXT (no separate CI step).
+# The check script of the installed gates, in its own directory as in the build tree, with the modules it imports (the
+# registry parser it shares with the op completeness check). ops.yaml is the input of check_exports.py.
+install(PROGRAMS ${OV_EXT_ROOT}/tools/check_exports.py ${OV_EXT_ROOT}/tools/check_op_completeness.py
+        DESTINATION ${OV_EXT_GATES_INSTALL_DIR}/tools COMPONENT tests EXCLUDE_FROM_ALL)
+install(FILES ${OV_EXT_ROOT}/ops.yaml DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
+# The gates check the library of the package (runtime/lib/<arch>), not a copy next to the tests. The path of the library
+# relative to the gates directory is computed here, never written by hand; the absolute prefix is resolved when a package
+# is installed (ov_ext_install_testfile.cmake), the same way install() does.
+file(RELATIVE_PATH OV_EXT_GATES_TO_LIBDIR "/_/${OV_EXT_GATES_INSTALL_DIR}" "/_/${OV_EXT_INSTALL_LIBDIR}")
+set(OV_EXT_LIB_NAME "${CMAKE_SHARED_LIBRARY_PREFIX}${TARGET_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+# $<TARGET_FILE_NAME> is not expanded by configure_file: the names of the MODULE mocks are composed instead.
+set(OV_EXT_SAMPLE_FILE "${CMAKE_SHARED_MODULE_PREFIX}openvino_runtime_extension${CMAKE_SHARED_MODULE_SUFFIX}")
+set(OV_EXT_SAMPLE_A_FILE "${CMAKE_SHARED_MODULE_PREFIX}ov_ext_sample_a${CMAKE_SHARED_MODULE_SUFFIX}")
+set(OV_EXT_SAMPLE_B_FILE "${CMAKE_SHARED_MODULE_PREFIX}ov_ext_sample_b${CMAKE_SHARED_MODULE_SUFFIX}")
+install(SCRIPT ${CMAKE_CURRENT_BINARY_DIR}/tests/install_testfile.cmake COMPONENT tests EXCLUDE_FROM_ALL)
+# UT-DEVAPI is part of the installed gates only when it is built, under the same condition as its binary, so a package
+# without the binary has no test for it and a package with it runs it under ctest -L OV_EXT (no separate CI step).
 if(TARGET ${DEVAPI_TEST_TARGET})
-    set(OV_EXT_DEVAPI_TEST_BLOCK "add_test(ov_ext_devapi_tests ./ov_runtime_extension_devapi_tests)\nset_tests_properties(ov_ext_devapi_tests PROPERTIES LABELS \"OV_EXT\")")
+    set(OV_EXT_DEVAPI_TEST_BLOCK "add_test(ov_ext_devapi_tests ./ov_runtime_extension_devapi_tests)\nset_tests_properties(ov_ext_devapi_tests PROPERTIES LABELS \"OV_EXT\" ENVIRONMENT \"\${OV_EXT_ENV}\")")
 else()
     set(OV_EXT_DEVAPI_TEST_BLOCK "# UT-DEVAPI: not built in this configuration (no developer API operation header)")
 endif()
 set(OV_EXT_DEVAPI_TEST_PROPERTIES "# UT-DEVAPI properties are set next to its add_test()")
+# The prefix is written by the install script: a package can be installed anywhere, so the paths the gates hand to the
+# tests are only final there. The placeholder is spelled without '@' because configure_file() would replace it too.
+set(OV_EXT_INSTALL_PREFIX_PLACEHOLDER "OV_EXT_INSTALL_PREFIX_PLACEHOLDER")
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ov_ext_gates.CTestfile.in
                ${CMAKE_CURRENT_BINARY_DIR}/tests/CTestTestfile.cmake @ONLY)
-# A module with the name of the shipped library: the sample extension (see above), installed next to the gates.
-install(FILES $<TARGET_FILE:${SAMPLE_TARGET}> DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests)
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/tests/CTestTestfile.cmake DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
-        COMPONENT tests)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ov_ext_install_testfile.cmake.in
+               ${CMAKE_CURRENT_BINARY_DIR}/tests/install_testfile.cmake @ONLY)

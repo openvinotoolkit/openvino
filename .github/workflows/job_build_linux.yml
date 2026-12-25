@@ -260,6 +260,22 @@ jobs:
         id: cmake_build_openvino
         run: cmake --build ${BUILD_DIR} --parallel ${CMAKE_BUILD_PARALLEL_LEVEL} --config ${{ env.CMAKE_BUILD_TYPE }} -- --quiet
 
+      # R11 and R2: the extension gates that need this source tree, and the report of them in logs that are never skipped
+      # silently: --no-tests=error fails when the option is on but the label is gone. The public API check is run on its
+      # own: it returns 77 when the base revision cannot be resolved (a shallow clone), and here that is a failure, not a
+      # skip. It only constrains changes under src/extension, so other pull requests are not affected.
+      - name: Runtime extension source gates
+        run: |
+          grep -q '^ENABLE_OV_RUNTIME_EXTENSION:[A-Z]*=ON' "${BUILD_DIR}/CMakeCache.txt" || { echo "ENABLE_OV_RUNTIME_EXTENSION is off in this configuration: no source gates"; exit 0; }
+          ctest --test-dir "${BUILD_DIR}" -L OV_EXT_SOURCE --no-tests=error --output-on-failure
+          BASE_SHA="${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}"
+          if [ -n "${BASE_SHA}" ]; then
+            git -C "${OPENVINO_REPO}" fetch --no-tags --depth=1 origin "${BASE_SHA}"
+            if [ -n "$(git -C "${OPENVINO_REPO}" diff --name-only "${BASE_SHA}" HEAD -- src/extension)" ]; then
+              python3 "${OPENVINO_REPO}/src/extension/tools/check_purity.py" --public-api "${BASE_SHA}"
+            fi
+          fi
+
       - name: Show sccache stats
         run: ${SCCACHE_PATH} --show-stats
 
