@@ -341,14 +341,9 @@ endif()
 # is installed by the runtime_extension component next to libopenvino, and the source-level checks (op completeness, the
 # sources_hash coverage test, the purity rules) need the OpenVINO tree, so they run in the build tree
 # (`ctest -L OV_EXT_SOURCE`, job_build_linux.yml).
-# The mocks are MODULE libraries: LIBRARY is their artifact destination on Unix, RUNTIME on a DLL platform (a MODULE
-# library has no import library there). Naming DESTINATION for an artifact kind a target does not produce would move the
-# target to the default component, which each platform lists only for the artifact it has.
-if(WIN32)
-    set(OV_EXT_MOCK_ARTIFACT_DESTINATION RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR}/mocks)
-else()
-    set(OV_EXT_MOCK_ARTIFACT_DESTINATION LIBRARY DESTINATION ${OV_EXT_GATES_INSTALL_DIR}/mocks)
-endif()
+# The mocks are MODULE libraries: CMake requires LIBRARY DESTINATION for a MODULE target on every platform (a RUNTIME
+# DESTINATION alone fails to configure, Windows included), and it is the artifact kind they are installed under.
+set(OV_EXT_MOCK_ARTIFACT_DESTINATION LIBRARY DESTINATION ${OV_EXT_GATES_INSTALL_DIR}/mocks)
 install(TARGETS ${TEST_TARGET} ${UNIT_TEST_TARGET}
         RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
 install(TARGETS ${OV_EXT_MOCK_TARGETS}
@@ -385,9 +380,14 @@ else()
     set(OV_EXT_DEVAPI_TEST_BLOCK "# UT-DEVAPI: not built in this configuration (no developer API operation header)")
 endif()
 set(OV_EXT_DEVAPI_TEST_PROPERTIES "# UT-DEVAPI properties are set next to its add_test()")
-# The Testfile of the gates is installed as it is: every path in it is resolved from the directory ctest processes it in,
-# so it holds no prefix of the runner that built the package and a moved package still works.
+# Every path in the Testfile of the gates is resolved from the directory ctest processes it in, so it holds no prefix of
+# the runner that built the package and a moved package still works. The paths do not depend on the configuration, but
+# the variables they are composed from may: on Ninja Multi-Config OV_EXT_INSTALL_BINDIR holds a $<CONFIG> (archive.cmake),
+# which configure_file copies literally. The template is configured into a staging file and file(GENERATE) expands it per
+# configuration; that output carries a head comment, which is accepted for a CTestTestfile.cmake.
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ov_ext_gates.CTestfile.in
-               ${CMAKE_CURRENT_BINARY_DIR}/tests/CTestTestfile.cmake @ONLY)
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/tests/CTestTestfile.cmake
+               ${CMAKE_CURRENT_BINARY_DIR}/ov_ext_gates.CTestfile.staging @ONLY)
+file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/tests/$<CONFIG>/CTestTestfile.cmake
+              INPUT ${CMAKE_CURRENT_BINARY_DIR}/ov_ext_gates.CTestfile.staging)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/tests/$<CONFIG>/CTestTestfile.cmake
         DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
