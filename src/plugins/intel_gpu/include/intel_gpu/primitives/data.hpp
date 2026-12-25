@@ -366,6 +366,10 @@ private:
 public:
     std::shared_ptr<weightless_cache_manager> cache_info;
 
+    /// @brief Whether mem is imported from a weight sharing context, i.e. shared with other models or devices: a pass that replaces
+    /// the data with a copy breaks the sharing.
+    bool shared_weights = false;
+
     size_t hash() const override {
         size_t seed = primitive::hash();
         seed = hash_combine(seed, id);
