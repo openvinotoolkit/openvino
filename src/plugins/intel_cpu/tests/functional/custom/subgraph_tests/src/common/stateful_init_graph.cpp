@@ -405,6 +405,60 @@ TEST_P(InitGraphStatefulConcatMatMulModel, CompareWithRefs) {
     run();
 }
 
+// ReadValue consumed by a Concat with dynamic shapes, which requests the ReadValue memory descriptor before it is
+// defined.
+//
+//   input_0  input_1
+//      |        |
+//      |     Multiply
+//      |        |
+//      |    ReadValue ..........
+//       \      /               .
+//        Concat                .
+//        /    \                .
+//    Result  Assign ............
+class InitGraphStatefulConcatConsumerModel : public InitGraphStatefulModelBase {
+public:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        configuration.insert({"SNIPPETS_MODE", "DISABLE"});
+        inputShapes = std::get<0>(this->GetParam());
+        init_input_shapes(inputShapes);
+        ov::ParameterVector input_params;
+        for (auto&& shape : inputDynamicShapes) {
+            input_params.push_back(std::make_shared<ov::op::v0::Parameter>(netPrc, shape));
+        }
+
+        // init_graph
+        auto init =
+            std::make_shared<ov::op::v1::Multiply>(input_params[1], ov::op::v0::Constant::create(netPrc, {1}, {2.0f}));
+
+        statePrc = netPrc;
+        auto variable = std::make_shared<ov::op::util::Variable>(
+            ov::op::util::VariableInfo{inputDynamicShapes[1], statePrc, "var_concat_consumer"});
+
+        auto read = std::make_shared<ov::op::v6::ReadValue>(init, variable);
+        auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{read, input_params[0]}, 1);
+        auto assign = std::make_shared<ov::op::v6::Assign>(concat, variable);
+        auto res = std::make_shared<ov::op::v0::Result>(concat);
+        function = std::make_shared<ov::Model>(ov::ResultVector({res}), ov::SinkVector({assign}), input_params);
+    }
+
+    void check_init_graph_node() override {
+        CheckNumberOfNodesWithType(compiledModel, "Eltwise", 0);
+    }
+
+    ov::Shape get_state_shape(size_t i) override {
+        auto shape = inputShapes[1].second[i];
+        shape[1] += 1;
+        return shape;
+    }
+};
+
+TEST_P(InitGraphStatefulConcatConsumerModel, CompareWithRefs) {
+    run();
+}
+
 // ReadValueWithSubgraph have different precision.
 //
 //         input[fp32]
@@ -681,6 +735,18 @@ INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
                          testParamsConcat_smoke,
                          InitGraphStatefulConcatMatMulModel::getTestCaseName);
 
+
+const std::vector<std::vector<InputShape>> inputShapesConcatConsumer = {
+    {
+        {{-1, -1, 8}, {{1, 10, 8}, {1, 1, 8}, {2, 4, 8}}},
+        {{-1, -1, 8}, {{1, 2, 8}, {1, 5, 8}, {2, 3, 8}}},
+    },
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulConcatConsumerModel,
+                         ::testing::Combine(::testing::ValuesIn(inputShapesConcatConsumer), ::testing::Values(false)),
+                         InitGraphStatefulConcatConsumerModel::getTestCaseName);
 
 const std::vector<std::vector<InputShape>> inputShapesDiffPrecision = {
     {
