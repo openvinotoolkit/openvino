@@ -492,7 +492,19 @@ def get_input_output_names(ports):
 def get_node_names(ports):
     return [port.node.friendly_name for port in ports]
 
-def get_data_shapes_map(data_shape_string, input_names):
+def resolve_input_name(name, ports):
+    # Same lookup order as parameter_name_to_tensor_name() in the C++ benchmark_app:
+    # any tensor name first, then the node friendly name
+    input_names = get_input_output_names(ports)
+    for port, input_name in zip(ports, input_names):
+        if name in port.get_names():
+            return input_name
+    for port, input_name in zip(ports, input_names):
+        if name == port.node.friendly_name:
+            return input_name
+    raise Exception(f"Provided I/O name \"{name}\" is not found neither in tensor names nor in nodes names.")
+
+def get_data_shapes_map(data_shape_string, input_names, ports=None):
     # Parse parameter string like "input0[shape1][shape2],input1[shape1]" or "[shape1][shape2]" (applied to all inputs)
     return_value = {}
     if data_shape_string:
@@ -503,7 +515,9 @@ def get_data_shapes_map(data_shape_string, input_names):
                 input_name = match[:match.find('[')]
                 shapes = re.findall(r'\[(.*?)\]', match[len(input_name):])
                 if input_name:
-                    return_value[input_name] = list(PartialShape(shape_str) for shape_str in shapes)
+                    if ports is not None:
+                        input_name = resolve_input_name(input_name, ports)
+                    return_value.setdefault(input_name, []).extend(PartialShape(shape_str) for shape_str in shapes)
                 else:
                     data_shapes = list(PartialShape(shape_str) for shape_str in shapes)
                     num_inputs, num_shapes = len(input_names), len(data_shapes)
@@ -519,7 +533,7 @@ def get_data_shapes_map(data_shape_string, input_names):
 
 
 
-def parse_input_parameters(parameter_string, input_names):
+def parse_input_parameters(parameter_string, input_names, ports=None):
     # Parse parameter string like "input0[value0],input1[value1]" or "[value]" (applied to all inputs)
     return_value = {}
     if parameter_string:
@@ -528,6 +542,10 @@ def parse_input_parameters(parameter_string, input_names):
             for match in matches:
                 input_name, value = match
                 if input_name != '':
+                    if ports is not None:
+                        input_name = resolve_input_name(input_name, ports)
+                    if input_name in return_value:
+                        raise Exception(f"Multiple values are provided for input '{input_name}' in '{parameter_string}'.")
                     return_value[input_name] = value
                 else:
                     return_value  = { k:value for k in input_names }
@@ -537,7 +555,7 @@ def parse_input_parameters(parameter_string, input_names):
     return return_value
 
 
-def parse_scale_or_mean(parameter_string, input_info):
+def parse_scale_or_mean(parameter_string, input_info, ports=None):
     # Parse parameter string like "input0[value0],input1[value1]" or "[value]" (applied to all inputs)
     return_value = {}
     if parameter_string:
@@ -547,6 +565,8 @@ def parse_scale_or_mean(parameter_string, input_info):
                 input_name, value = match
                 f_value = np.array(value.split(",")).astype(float)
                 if input_name != '':
+                    if ports is not None:
+                        input_name = resolve_input_name(input_name, ports)
                     return_value[input_name] = f_value
                 else:
                     for input in input_info:
@@ -634,9 +654,9 @@ class AppInputInfo:
 def get_inputs_info(shape_string, data_shape_string, layout_string, batch_size, scale_string, mean_string, inputs):
     input_names = get_input_output_names(inputs)
     input_node_names = get_node_names(inputs)
-    shape_map = parse_input_parameters(shape_string, input_names)
-    data_shape_map = get_data_shapes_map(data_shape_string, input_names)
-    layout_map = parse_input_parameters(layout_string, input_names)
+    shape_map = parse_input_parameters(shape_string, input_names, inputs)
+    data_shape_map = get_data_shapes_map(data_shape_string, input_names, inputs)
+    layout_map = parse_input_parameters(layout_string, input_names, inputs)
     batch_size = Dimension(batch_size)
     reshape = False
     batch_found = False
@@ -653,17 +673,12 @@ def get_inputs_info(shape_string, data_shape_string, layout_string, batch_size, 
         if info.name in shape_map:
             info.partial_shape = PartialShape(shape_map[info.name])
             reshape = True
-        elif info.node_name in shape_map:
-            info.partial_shape = PartialShape(shape_map[info.node_name])
-            reshape = True
         else:
             info.partial_shape = inputs[i].partial_shape
 
         # Layout
         if info.name in layout_map:
             info.layout = Layout(layout_map[info.name])
-        elif info.node_name in layout_map:
-            info.layout = Layout(layout_map[info.node_name])
         elif inputs[i].node.layout != Layout():
             info.layout = inputs[i].node.layout
         else:
@@ -706,9 +721,8 @@ def get_inputs_info(shape_string, data_shape_string, layout_string, batch_size, 
                             "You may specify layout explicitly using -layout option.")
 
         # Data shape
-        if (info.name in data_shape_map or info.node_name in data_shape_map) and info.is_dynamic:
-            used_name = info.name if info.name in data_shape_map else info.node_name
-            for p_shape in data_shape_map[used_name]:
+        if info.name in data_shape_map and info.is_dynamic:
+            for p_shape in data_shape_map[info.name]:
                 if p_shape.is_dynamic:
                     raise Exception(f"Data shape always should be static, {str(p_shape)} is dynamic.")
                 elif info.partial_shape.compatible(p_shape):
@@ -716,24 +730,20 @@ def get_inputs_info(shape_string, data_shape_string, layout_string, batch_size, 
                 else:
                     raise Exception(f"Data shape '{str(p_shape)}' provided for input '{info.name}' "
                                     f"is not compatible with partial shape '{str(info.partial_shape)}' for this input.")
-        elif info.name in data_shape_map or input_node_names[i] in data_shape_map:
+        elif info.name in data_shape_map:
             logger.warning(f"Input '{info.name}' has static shape. Provided data shapes for this input will be ignored.")
 
         input_info.append(info)
 
     # Update scale and mean
-    scale_map = parse_scale_or_mean(scale_string, input_info)
-    mean_map = parse_scale_or_mean(mean_string, input_info)
+    scale_map = parse_scale_or_mean(scale_string, input_info, inputs)
+    mean_map = parse_scale_or_mean(mean_string, input_info, inputs)
 
     for input in input_info:
         if input.name in scale_map:
             input.scale = scale_map[input.name]
-        elif input.node_name in scale_map:
-            input.scale = scale_map[input.node_name]
         if input.name in mean_map:
             input.mean = mean_map[input.name]
-        elif input.node_name in mean_map:
-            input.mean = mean_map[input.node_name]
 
     return input_info, reshape
 
