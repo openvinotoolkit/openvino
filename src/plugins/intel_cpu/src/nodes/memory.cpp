@@ -717,7 +717,16 @@ void MemoryInput::initOptimalPrimitiveDescriptor() {
         std::vector<Input::OutputConfig> graphOutputConfig;
         for (auto&& portConfig : config.outConfs) {
             auto desc = portConfig.getMemDesc();
-            graphOutputConfig.emplace_back(desc, inPlace);
+            const auto& bodyShape = body->get_results().front()->get_input_partial_shape(0);
+            shareSubgraphOutput = desc->isDefined() || bodyShape.is_dynamic();
+            if (shareSubgraphOutput) {
+                graphOutputConfig.emplace_back(desc, inPlace);
+            } else {
+                // nodes with static shapes never resize their output memory, so they can't write to the state memory
+                constexpr bool relaxedCheck = true;
+                graphOutputConfig.emplace_back(desc->cloneWithNewDims(bodyShape.to_shape(), relaxedCheck),
+                                               Input::InPlaceMode::None);
+            }
         }
 
         // configure the inner graph to get the information about output memory descriptors
@@ -786,14 +795,15 @@ void MemoryInput::initOptimalPrimitiveDescriptor() {
 // 3. MemoryInput with subgraph (ReadValueWithSubgraph)
 // -----------------------------------------------------
 //
-//   registerToAllocationContext() wires edges so data never copies across boundaries:
+//   registerToAllocationContext() wires edges so data is not copied across boundaries when the shapes allow it:
 //
 //   outer parent edge[i]  --sharedMemFrom-->  subGraph input node[i] child edges
 //   outer child  edge[i]  <--sharedMemFrom--  subGraph output node[i] parent edge
 //
 //   Resulting zero-copy flow (the in-place boundary nodes create own Memory objects over the memory blocks of the
 //   outer edges, one per port, so the outer graph reshapes don't affect the descriptors and the oneDNN memory
-//   objects cached by the subgraph nodes):
+//   objects cached by the subgraph nodes). The subgraph output is copied when its shape is static while the state shape
+//   is dynamic (the output then has its own memory), or when both are dynamic but differ (a Reorder is inserted):
 //
 //   [outer parent nodes]
 //          |  outer parent edge (owns memory)
@@ -855,7 +865,7 @@ int MemoryInput::registerToAllocationContext(int offset, AllocationContext& cont
     CPU_NODE_ASSERT(subGraph->outputsNumber() <= getChildEdges().size(),
                     "Number of inner graph's outputs must be not greater than number of node outputs");
 
-    for (size_t i = 0; i < subGraph->outputsNumber(); i++) {
+    for (size_t i = 0; shareSubgraphOutput && i < subGraph->outputsNumber(); i++) {
         auto childEdge = getChildEdgeAt(i);
         auto outputEdge = subGraph->getOutputNodeByIndex(i)->getParentEdgeAt(0);
         CPU_NODE_ASSERT(outputEdge->getStatus() == Edge::Status::Uninitialized,
