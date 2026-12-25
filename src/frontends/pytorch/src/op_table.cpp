@@ -118,6 +118,8 @@ OP_CONVERTER(translate_fill_diagonal);
 OP_CONVERTER(translate_flatten);
 OP_CONVERTER(translate_flip);
 OP_CONVERTER(translate_floor_divide);
+OP_CONVERTER(translate_fmax);
+OP_CONVERTER(translate_fmin);
 OP_CONVERTER(translate_fmod);
 OP_CONVERTER(translate_frobenius_norm);
 OP_CONVERTER(translate_full);
@@ -575,6 +577,8 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::floor_", op::inplace_op<op::translate_1to1_match_1_inputs<opset10::Floor>>},
         {"aten::floor_divide", op::translate_floor_divide},
         {"aten::floordiv", op::translate_floor_divide},
+        {"aten::fmax", op::translate_fmax},
+        {"aten::fmin", op::translate_fmin},
         {"aten::fmod", op::translate_fmod},
         {"aten::frobenius_norm", op::translate_frobenius_norm},
         {"aten::full", op::translate_full},
