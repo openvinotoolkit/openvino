@@ -5,6 +5,7 @@
 #include "common/verbose.hpp"
 
 #include <node.h>
+#include <oneapi/dnnl/dnnl.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -112,7 +113,10 @@ void Verbose::printInfo() {
     };
 
     auto getFormatAndDims = [](const MemoryDescPtr& desc) -> std::pair<std::string, std::string> {
-        if (DnnlExtensionUtils::ElementTypeToDataType(desc->getPrecision(), DnnlExtensionUtils::nothrow_tag{})) {
+        const auto dataType =
+            DnnlExtensionUtils::ElementTypeToDataType(desc->getPrecision(), DnnlExtensionUtils::nothrow_tag{})
+                .value_or(dnnl::memory::data_type::undef);
+        if (dataType != dnnl::memory::data_type::undef) {
             if (auto dnnl_desc = MemoryDescUtils::convertToDnnlMemoryDesc(desc)->getDnnlDesc()) {
                 using namespace dnnl::impl;
                 auto fmt_str = md2fmt_str("", dnnl_desc.get(), format_kind_t::dnnl_format_kind_undef);

@@ -40,6 +40,8 @@ public:
     static dnnl::memory::data_type ElementTypeToDataType(const ov::element::Type& elementType,
                                                          throw_tag tag = throw_tag{});
 
+    // Returns undef for NF4 (plugin-only) and dynamic precision, or nullopt for
+    // unmapped types. A populated optional alone does not imply oneDNN support.
     static std::optional<dnnl::memory::data_type> ElementTypeToDataType(const ov::element::Type& elementType,
                                                                         nothrow_tag tag) noexcept;
 
