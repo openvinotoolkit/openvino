@@ -97,7 +97,9 @@
 #    include "snippets/lowered/pass/init_loops.hpp"
 #    include "snippets/lowered/pass/insert_buffers.hpp"
 #    include "snippets/lowered/pass/insert_loops.hpp"
+#    include "snippets/pass/defer_softmax_normalization.hpp"
 #    include "snippets/pass/fuse_transpose_brgemm.hpp"
+#    include "snippets/pass/softmax_decomposition.hpp"
 #    include "transformations/snippets/common/pass/enforce_precision.hpp"
 #    include "transformations/snippets/x64/pass/brgemm_to_brgemm_cpu.hpp"
 #    include "transformations/snippets/x64/pass/eliminate_brgemm_copy_b.hpp"
@@ -641,6 +643,12 @@ Subgraph::DataFlowPasses Subgraph::getDataFlowPasses() {
         SNIPPETS_REGISTER_PASS_RELATIVE_X86_64(Place::After,
                                                pass::EnforcePrecision,
                                                ov::snippets::pass::FuseTransposeBrgemm);
+    }
+
+    if (context->getConfig().snippetsDeferSoftmaxNormalization && has_domain_sensitive_ops()) {
+        SNIPPETS_REGISTER_PASS_RELATIVE_X86_64(Place::After,
+                                               ov::snippets::pass::SoftmaxDecomposition,
+                                               ov::snippets::pass::DeferSoftmaxNormalization);
     }
 
     SNIPPETS_REGISTER_PASS_RELATIVE_X86_64(Place::Before,
