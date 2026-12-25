@@ -1148,6 +1148,19 @@ bool gguf_moe_prefill_transcode_enabled() {
     return enabled;
 }
 
+size_t gguf_moe_default_batched_gemv_threshold() {
+    static const size_t threshold = []() -> size_t {
+        const auto* env = std::getenv("OV_GPU_GGUF_MOE_BATCHED_GEMV_THRESHOLD");
+        if (env == nullptr || *env < '1' || *env > '9') {
+            return 32;
+        }
+        char* end = nullptr;
+        const auto value = std::strtoul(env, &end, 10);
+        return *end == '\0' && value <= 1024 ? value : 32;
+    }();
+    return threshold;
+}
+
 struct GgufMoeTranscodeArena {
     struct Buffers {
         std::array<memory::ptr, gguf_moe_projections.size()> weights;
@@ -1933,7 +1946,9 @@ public:
 
         batched_gemv_threshold = config.get_moe_batched_gemv_threshold();
         if (batched_gemv_threshold == 0) {
-            if (decode_impl == MoeGemmImpl::int3_batched_gemv) {
+            if (cur_moe->_gguf_sg_weights) {
+                batched_gemv_threshold = gguf_moe_default_batched_gemv_threshold();
+            } else if (decode_impl == MoeGemmImpl::int3_batched_gemv) {
                 // The u3 GEMV loses to the grouped GEMM much earlier than the other GEMVs
                 batched_gemv_threshold = MoE3GemmInt3Gemv::get_default_threshold(params);
             } else if (prefill_impl == MoeGemmImpl::grouped_gemm && gpu_mask_gen_max_tokens == kGroupedGpuMaskGenMaxTokens && routed_weights_are_4bit(params)) {
