@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include "base_reference_test.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/convolution.hpp"
 
 using namespace reference_tests;
@@ -66,6 +67,35 @@ struct ConvolutionBackpropParams {
           dialations(dialations),
           outPadding(outPadding) {}
 
+    template <class IT>
+    ConvolutionBackpropParams(const Shape& inputShape,
+                              const Shape& filterShape,
+                              const Shape& outputShape,
+                              const element::Type& iType,
+                              const std::vector<IT>& iValues,
+                              const std::vector<IT>& filterValues,
+                              const std::vector<IT>& oValues,
+                              const Strides& strides,
+                              const CoordinateDiff& padBegin,
+                              const CoordinateDiff& padEnd,
+                              const Strides& dialations,
+                              const CoordinateDiff& outPadding,
+                              const std::vector<int64_t>& constantOutputShape)
+        : ConvolutionBackpropParams(inputShape,
+                                    filterShape,
+                                    outputShape,
+                                    iType,
+                                    iValues,
+                                    filterValues,
+                                    oValues,
+                                    strides,
+                                    padBegin,
+                                    padEnd,
+                                    dialations,
+                                    outPadding) {
+        this->constantOutputShape = constantOutputShape;
+    }
+
     Shape inputShape;
     Shape filterShape;
     Shape outputShape;
@@ -80,6 +110,7 @@ struct ConvolutionBackpropParams {
     ov::CoordinateDiff padEnd;
     ov::Strides dialations;
     ov::CoordinateDiff outPadding;
+    std::vector<int64_t> constantOutputShape;  // spatial output_shape input, not set if empty
 };
 
 class ReferenceConvolutionBackpropLayerTest : public testing::TestWithParam<ConvolutionBackpropParams>,
@@ -104,6 +135,10 @@ public:
         result << "padEnd=" << param.padEnd << "_";
         result << "dialations=" << param.dialations << "_";
         result << "outPadding=" << param.outPadding;
+        if (!param.constantOutputShape.empty()) {
+            result << "_constantOutputShape="
+                   << Shape(param.constantOutputShape.begin(), param.constantOutputShape.end());
+        }
         return result.str();
     }
 
@@ -113,6 +148,22 @@ private:
 
         const auto in = std::make_shared<op::v0::Parameter>(params.inType, params.inputShape);
         const auto filter = std::make_shared<op::v0::Parameter>(params.inType, params.filterShape);
+        if (!params.constantOutputShape.empty()) {
+            const auto output_shape = op::v0::Constant::create(element::i64,
+                                                               Shape{params.constantOutputShape.size()},
+                                                               params.constantOutputShape);
+            const auto ConvolutionBackprop = std::make_shared<op::v1::ConvolutionBackpropData>(in,
+                                                                                               filter,
+                                                                                               output_shape,
+                                                                                               params.strides,
+                                                                                               params.padBegin,
+                                                                                               params.padEnd,
+                                                                                               params.dialations,
+                                                                                               auto_pad,
+                                                                                               params.outPadding);
+            return std::make_shared<ov::Model>(OutputVector{ConvolutionBackprop}, ParameterVector{in, filter});
+        }
+
         const auto ConvolutionBackprop = std::make_shared<op::v1::ConvolutionBackpropData>(in,
                                                                                            filter,
                                                                                            params.strides,
@@ -3593,6 +3644,158 @@ std::vector<ConvolutionBackpropParams> generateConvolutionBackpropUintParams() {
     return convolutionBackpropParams;
 }
 
+template <element::Type_t IN_ET>
+std::vector<ConvolutionBackpropParams> generateConvolutionBackpropTinyOutputParams() {
+    using T = typename element_type_traits<IN_ET>::value_type;
+
+    return {
+        // output_shape 0 or 1 is smaller than the size given by the pads
+        ConvolutionBackpropParams(Shape{1, 1, 4},
+                                  Shape{1, 1, 3},
+                                  Shape{1, 1, 0},
+                                  IN_ET,
+                                  std::vector<T>{1, 2, 3, 4},
+                                  std::vector<T>{1, 1, 1},
+                                  std::vector<T>{},
+                                  {2},
+                                  {0},
+                                  {0},
+                                  {1},
+                                  {0},
+                                  {0}),
+        ConvolutionBackpropParams(Shape{1, 1, 4},
+                                  Shape{1, 1, 3},
+                                  Shape{1, 1, 1},
+                                  IN_ET,
+                                  std::vector<T>{1, 2, 3, 4},
+                                  std::vector<T>{1, 1, 1},
+                                  std::vector<T>{1},
+                                  {2},
+                                  {0},
+                                  {0},
+                                  {1},
+                                  {0},
+                                  {1}),
+        ConvolutionBackpropParams(Shape{1, 1, 4},
+                                  Shape{1, 1, 3},
+                                  Shape{1, 1, 1},
+                                  IN_ET,
+                                  std::vector<T>{1, 2, 3, 4},
+                                  std::vector<T>{1, 1, 1},
+                                  std::vector<T>{5},
+                                  {2},
+                                  {4},
+                                  {5},
+                                  {1},
+                                  {0},
+                                  {1}),
+        ConvolutionBackpropParams(Shape{1, 1, 4, 4},
+                                  Shape{1, 1, 3, 3},
+                                  Shape{1, 1, 0, 0},
+                                  IN_ET,
+                                  std::vector<T>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+                                  std::vector<T>{1, 1, 1, 1, 1, 1, 1, 1, 1},
+                                  std::vector<T>{},
+                                  {2, 2},
+                                  {0, 0},
+                                  {0, 0},
+                                  {1, 1},
+                                  {0, 0},
+                                  {0, 0}),
+        ConvolutionBackpropParams(Shape{1, 1, 4, 4},
+                                  Shape{1, 1, 3, 3},
+                                  Shape{1, 1, 1, 1},
+                                  IN_ET,
+                                  std::vector<T>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+                                  std::vector<T>{1, 1, 1, 1, 1, 1, 1, 1, 1},
+                                  std::vector<T>{1},
+                                  {2, 2},
+                                  {0, 0},
+                                  {0, 0},
+                                  {1, 1},
+                                  {0, 0},
+                                  {1, 1}),
+        ConvolutionBackpropParams(Shape{1, 1, 4, 4},
+                                  Shape{1, 1, 3, 3},
+                                  Shape{1, 1, 9, 1},
+                                  IN_ET,
+                                  std::vector<T>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+                                  std::vector<T>{1, 1, 1, 1, 1, 1, 1, 1, 1},
+                                  std::vector<T>{1, 1, 6, 5, 14, 9, 22, 13, 13},
+                                  {2, 2},
+                                  {0, 0},
+                                  {0, 0},
+                                  {1, 1},
+                                  {0, 0},
+                                  {9, 1}),
+        ConvolutionBackpropParams(
+            Shape{1, 1, 2, 2, 2},
+            Shape{1, 1, 3, 3, 3},
+            Shape{1, 1, 0, 0, 0},
+            IN_ET,
+            std::vector<T>{1, 2, 3, 4, 5, 6, 7, 8},
+            std::vector<T>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+            std::vector<T>{},
+            {2, 2, 2},
+            {0, 0, 0},
+            {0, 0, 0},
+            {1, 1, 1},
+            {0, 0, 0},
+            {0, 0, 0}),
+        ConvolutionBackpropParams(
+            Shape{1, 1, 2, 2, 2},
+            Shape{1, 1, 3, 3, 3},
+            Shape{1, 1, 1, 1, 1},
+            IN_ET,
+            std::vector<T>{1, 2, 3, 4, 5, 6, 7, 8},
+            std::vector<T>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+            std::vector<T>{1},
+            {2, 2, 2},
+            {0, 0, 0},
+            {0, 0, 0},
+            {1, 1, 1},
+            {0, 0, 0},
+            {1, 1, 1}),
+        ConvolutionBackpropParams(
+            Shape{1, 1, 2, 2, 2},
+            Shape{1, 1, 3, 3, 3},
+            Shape{1, 1, 5, 1, 1},
+            IN_ET,
+            std::vector<T>{1, 2, 3, 4, 5, 6, 7, 8},
+            std::vector<T>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+            std::vector<T>{1, 1, 6, 5, 5},
+            {2, 2, 2},
+            {0, 0, 0},
+            {0, 0, 0},
+            {1, 1, 1},
+            {0, 0, 0},
+            {5, 1, 1}),
+        // input and filter of size 1 on the spatial axis, pads still apply
+        ConvolutionBackpropParams(Shape{1, 1, 1},
+                                  Shape{1, 1, 1},
+                                  Shape{1, 1, 2},
+                                  IN_ET,
+                                  std::vector<T>{5},
+                                  std::vector<T>{1},
+                                  std::vector<T>{0, 5},
+                                  {1},
+                                  {-1},
+                                  {0},
+                                  {1}),
+        ConvolutionBackpropParams(Shape{1, 1, 1},
+                                  Shape{1, 1, 1},
+                                  Shape{1, 1, 0},
+                                  IN_ET,
+                                  std::vector<T>{5},
+                                  std::vector<T>{1},
+                                  std::vector<T>{},
+                                  {1},
+                                  {1},
+                                  {0},
+                                  {1}),
+    };
+}
+
 std::vector<ConvolutionBackpropParams> generateConvolutionBackpropCombinedParams() {
     const std::vector<std::vector<ConvolutionBackpropParams>> convolutionBackpropTypeParams{
         generateConvolutionBackpropFloatParams<element::Type_t::f64>(),
@@ -3607,6 +3810,18 @@ std::vector<ConvolutionBackpropParams> generateConvolutionBackpropCombinedParams
         generateConvolutionBackpropUintParams<element::Type_t::u32>(),
         generateConvolutionBackpropUintParams<element::Type_t::u16>(),
         generateConvolutionBackpropUintParams<element::Type_t::u8>(),
+        generateConvolutionBackpropTinyOutputParams<element::Type_t::f64>(),
+        generateConvolutionBackpropTinyOutputParams<element::Type_t::f32>(),
+        generateConvolutionBackpropTinyOutputParams<element::Type_t::f16>(),
+        generateConvolutionBackpropTinyOutputParams<element::Type_t::bf16>(),
+        generateConvolutionBackpropTinyOutputParams<element::Type_t::i64>(),
+        generateConvolutionBackpropTinyOutputParams<element::Type_t::i32>(),
+        generateConvolutionBackpropTinyOutputParams<element::Type_t::i16>(),
+        generateConvolutionBackpropTinyOutputParams<element::Type_t::i8>(),
+        generateConvolutionBackpropTinyOutputParams<element::Type_t::u64>(),
+        generateConvolutionBackpropTinyOutputParams<element::Type_t::u32>(),
+        generateConvolutionBackpropTinyOutputParams<element::Type_t::u16>(),
+        generateConvolutionBackpropTinyOutputParams<element::Type_t::u8>(),
     };
     std::vector<ConvolutionBackpropParams> combinedParams;
 

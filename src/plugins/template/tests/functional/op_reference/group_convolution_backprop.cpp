@@ -69,7 +69,10 @@ struct GroupConvolutionBackpropDataOutShapeParams {
                                                const Strides& strides,
                                                const Strides& dialations,
                                                const Shape& constantOutputShape,
-                                               const std::vector<int64_t>& constantOutputShapeData)
+                                               const std::vector<int64_t>& constantOutputShapeData,
+                                               const op::PadType& autoPad = op::PadType::SAME_UPPER,
+                                               const CoordinateDiff& padBegin = {},
+                                               const CoordinateDiff& padEnd = {})
         : inputShape(inputShape),
           filterShape(filterShape),
           outputShape(outputShape),
@@ -82,7 +85,10 @@ struct GroupConvolutionBackpropDataOutShapeParams {
           strides(strides),
           dialations(dialations),
           constantOutputShape(constantOutputShape),
-          constantOutputShapeData(constantOutputShapeData) {}
+          constantOutputShapeData(constantOutputShapeData),
+          autoPad(autoPad),
+          padBegin(padBegin),
+          padEnd(padEnd) {}
 
     Shape inputShape;
     Shape filterShape;
@@ -97,6 +103,9 @@ struct GroupConvolutionBackpropDataOutShapeParams {
     ov::Strides dialations;
     Shape constantOutputShape;
     std::vector<int64_t> constantOutputShapeData;
+    op::PadType autoPad;
+    ov::CoordinateDiff padBegin;
+    ov::CoordinateDiff padEnd;
 };
 
 class ReferenceGroupConvolutionBackpropDataLayerTest
@@ -178,13 +187,17 @@ public:
         result << "strides=" << param.strides << "_";
         result << "dialations=" << param.dialations << "_";
         result << "constantOutputShape=" << param.constantOutputShape;
+        if (param.autoPad == op::PadType::EXPLICIT) {
+            // cases added for tiny outputs differ only in the requested size and the pads
+            result << "_constantOutputShapeData="
+                   << Shape(param.constantOutputShapeData.begin(), param.constantOutputShapeData.end());
+            result << "_padBegin=" << param.padBegin << "_padEnd=" << param.padEnd;
+        }
         return result.str();
     }
 
 private:
     static std::shared_ptr<Model> CreateFunction(const GroupConvolutionBackpropDataOutShapeParams& params) {
-        const op::PadType auto_pad{op::PadType::SAME_UPPER};
-
         const auto in = std::make_shared<op::v0::Parameter>(params.inType, params.inputShape);
         const auto filter = std::make_shared<op::v0::Parameter>(params.inType, params.filterShape);
         auto output_shape = std::make_shared<op::v0::Constant>(element::i64,
@@ -195,8 +208,10 @@ private:
                                                                    filter,
                                                                    output_shape,
                                                                    params.strides,
+                                                                   params.padBegin,
+                                                                   params.padEnd,
                                                                    params.dialations,
-                                                                   auto_pad);
+                                                                   params.autoPad);
         return std::make_shared<ov::Model>(OutputVector{GroupConvolutionBackpropData}, ParameterVector{in, filter});
     }
 };
@@ -487,6 +502,145 @@ std::vector<GroupConvolutionBackpropDataOutShapeParams> generateGroupConvolution
                                                    {1, 1},
                                                    {2},
                                                    {1, 14}),
+        // --------------------- output_shape 0 or 1, EXPLICIT pads ----------------------------------------
+        GroupConvolutionBackpropDataOutShapeParams(Shape{1, 2, 4},
+                                                   Shape{2, 1, 1, 3},
+                                                   Shape{1, 2, 0},
+                                                   IN_ET,
+                                                   std::vector<T>{1, 2, 3, 4, 5, 6, 7, 8},
+                                                   std::vector<T>{1, 1, 1, 1, 1, 1},
+                                                   std::vector<T>{},
+                                                   {2},
+                                                   {1},
+                                                   {1},
+                                                   {0},
+                                                   op::PadType::EXPLICIT,
+                                                   {0},
+                                                   {0}),
+        GroupConvolutionBackpropDataOutShapeParams(Shape{1, 2, 4},
+                                                   Shape{2, 1, 1, 3},
+                                                   Shape{1, 2, 1},
+                                                   IN_ET,
+                                                   std::vector<T>{1, 2, 3, 4, 5, 6, 7, 8},
+                                                   std::vector<T>{1, 1, 1, 1, 1, 1},
+                                                   std::vector<T>{1, 5},
+                                                   {2},
+                                                   {1},
+                                                   {1},
+                                                   {1},
+                                                   op::PadType::EXPLICIT,
+                                                   {0},
+                                                   {0}),
+        GroupConvolutionBackpropDataOutShapeParams(
+            Shape{1, 2, 4, 4},
+            Shape{2, 1, 1, 3, 3},
+            Shape{1, 2, 0, 0},
+            IN_ET,
+            std::vector<T>{1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16,
+                           17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32},
+            std::vector<T>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+            std::vector<T>{},
+            {2, 2},
+            {1, 1},
+            {2},
+            {0, 0},
+            op::PadType::EXPLICIT,
+            {0, 0},
+            {0, 0}),
+        GroupConvolutionBackpropDataOutShapeParams(
+            Shape{1, 2, 4, 4},
+            Shape{2, 1, 1, 3, 3},
+            Shape{1, 2, 1, 1},
+            IN_ET,
+            std::vector<T>{1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16,
+                           17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32},
+            std::vector<T>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+            std::vector<T>{1, 17},
+            {2, 2},
+            {1, 1},
+            {2},
+            {1, 1},
+            op::PadType::EXPLICIT,
+            {0, 0},
+            {0, 0}),
+        GroupConvolutionBackpropDataOutShapeParams(
+            Shape{1, 2, 4, 4},
+            Shape{2, 1, 1, 3, 3},
+            Shape{1, 2, 9, 1},
+            IN_ET,
+            std::vector<T>{1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16,
+                           17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32},
+            std::vector<T>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+            std::vector<T>{1, 1, 6, 5, 14, 9, 22, 13, 13, 17, 17, 38, 21, 46, 25, 54, 29, 29},
+            {2, 2},
+            {1, 1},
+            {2},
+            {9, 1},
+            op::PadType::EXPLICIT,
+            {0, 0},
+            {0, 0}),
+        GroupConvolutionBackpropDataOutShapeParams(
+            Shape{1, 2, 2, 2, 2},
+            Shape{2, 1, 1, 3, 3, 3},
+            Shape{1, 2, 0, 0, 0},
+            IN_ET,
+            std::vector<T>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+            std::vector<T>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                           1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+            std::vector<T>{},
+            {2, 2, 2},
+            {1, 1, 1},
+            {3},
+            {0, 0, 0},
+            op::PadType::EXPLICIT,
+            {0, 0, 0},
+            {0, 0, 0}),
+        GroupConvolutionBackpropDataOutShapeParams(
+            Shape{1, 2, 2, 2, 2},
+            Shape{2, 1, 1, 3, 3, 3},
+            Shape{1, 2, 1, 1, 1},
+            IN_ET,
+            std::vector<T>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+            std::vector<T>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                           1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+            std::vector<T>{1, 9},
+            {2, 2, 2},
+            {1, 1, 1},
+            {3},
+            {1, 1, 1},
+            op::PadType::EXPLICIT,
+            {0, 0, 0},
+            {0, 0, 0}),
+        GroupConvolutionBackpropDataOutShapeParams(
+            Shape{1, 2, 2, 2, 2},
+            Shape{2, 1, 1, 3, 3, 3},
+            Shape{1, 2, 5, 1, 1},
+            IN_ET,
+            std::vector<T>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+            std::vector<T>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                           1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+            std::vector<T>{1, 1, 6, 5, 5, 9, 9, 22, 13, 13},
+            {2, 2, 2},
+            {1, 1, 1},
+            {3},
+            {5, 1, 1},
+            op::PadType::EXPLICIT,
+            {0, 0, 0},
+            {0, 0, 0}),
+        GroupConvolutionBackpropDataOutShapeParams(Shape{1, 2, 1},
+                                                   Shape{2, 1, 1, 1},
+                                                   Shape{1, 2, 2},
+                                                   IN_ET,
+                                                   std::vector<T>{5, 7},
+                                                   std::vector<T>{1, 1},
+                                                   std::vector<T>{0, 5, 0, 7},
+                                                   {1},
+                                                   {1},
+                                                   {1},
+                                                   {2},
+                                                   op::PadType::EXPLICIT,
+                                                   {-1},
+                                                   {0}),
     };
     return groupConvolutionBackpropDataOutShapeParams;
 }
