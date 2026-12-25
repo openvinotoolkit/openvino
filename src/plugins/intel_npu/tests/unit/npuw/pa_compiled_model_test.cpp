@@ -60,7 +60,7 @@ TEST(PAVariantConfig, PartitionsThePAOpsOffNPU) {
     EXPECT_EQ(str(config, "NPUW_ONLINE_AVOID"), "Op:PagedAttentionExtension/NPU");
     EXPECT_EQ(str(config, "NPUW_ONLINE_KEEP_BLOCKS_TAGGED"), "pa");
     EXPECT_EQ(str(config, "NPUW_FOLD"), "YES");
-    EXPECT_EQ(str(config, "NPUW_ONLINE_NO_FOLD"), "pa");
+    EXPECT_EQ(config.count("NPUW_ONLINE_NO_FOLD"), 0u);
     EXPECT_EQ(str(config, "NPUW_WEIGHTS_BANK"), "bank0");
     EXPECT_EQ(str(config, "NPU_COMPILATION_MODE_PARAMS"),
               "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm");
@@ -73,7 +73,7 @@ TEST(PAVariantConfig, SendsThePAOpsToTheGPUWithF32Links) {
     EXPECT_EQ(str(config, "NPUW_DEVICES"), "NPU,GPU");
     EXPECT_EQ(str(config, "NPUW_ONLINE_AVOID"), "Op:PagedAttentionExtension/NPU");
     EXPECT_EQ(str(config, "NPUW_F16IC"), "NO");
-    EXPECT_EQ(str(config, "NPUW_ONLINE_NO_FOLD"), "pa");
+    EXPECT_EQ(config.count("NPUW_ONLINE_NO_FOLD"), 0u);
 }
 
 TEST(PAVariantConfig, TreatsAnIndexedGPUAsAGPU) {
@@ -358,6 +358,40 @@ TEST(PAVariantModel, ConvertsBF16WeightsOnce) {
     for (const auto& node : model->get_ordered_ops()) {
         EXPECT_NE(node->get_output_element_type(0), ov::element::bf16) << node->get_friendly_name();
     }
+}
+
+// A sliding window computed from Constants, as in the local layers of Gemma-3,
+// reaches the PA op as a Constant, as the devices take it.
+TEST(PAVariantModel, FoldsTheSettingsOfThePAOps) {
+    const auto pa_model = make_pipeline_pa_model();
+    std::shared_ptr<ov::Node> pa_op;
+    for (const auto& node : pa_model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            pa_op = node;
+            break;
+        }
+    }
+    ASSERT_NE(pa_op, nullptr);
+    pa_op->input(ov::npuw::util::PAInput::SlidingWindow)
+        .replace_source_output(
+            std::make_shared<ov::op::v1::Multiply>(ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {-256}),
+                                                   ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {-2})));
+    const auto model = PACompiledModel::prepare_variant_model(pa_model);
+
+    std::size_t pa_ops = 0;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::PagedAttentionExtension>(node) ||
+            node->get_friendly_name() != pa_op->get_friendly_name()) {
+            continue;
+        }
+        ++pa_ops;
+        const auto window = ov::as_type_ptr<ov::op::v0::Constant>(
+            node->get_input_node_shared_ptr(ov::npuw::util::PAInput::SlidingWindow));
+        ASSERT_NE(window, nullptr);
+        const auto values = window->cast_vector<int32_t>();
+        EXPECT_EQ(values, std::vector<int32_t>{512});
+    }
+    EXPECT_EQ(pa_ops, 1u);
 }
 
 // How a request is fed beyond what the CB pipeline does.

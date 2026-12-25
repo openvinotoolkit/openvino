@@ -22,15 +22,18 @@
 #include "logging.hpp"
 #include "npuw_transformations/gpu_dynamic_pa_tokens.hpp"
 #include "npuw_transformations/pa_variant_layout.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/util/op_types.hpp"
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "partitioning/traits.hpp"
 #include "transformations/convert_precision.hpp"
 #include "util.hpp"
 #include "v1/subgraph_pipeline.hpp"
@@ -266,6 +269,24 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
     for (const auto& key : cache_keys) {
         config[key] = dynamic_model->get_property(key);
     }
+    // A folded PA block keeps a setting as a Constant only if it is tiny. The
+    // larger ones, ALiBi slopes or sinks of many heads, would become inputs,
+    // which no device takes, so such a model compiles every PA block as it is.
+    const auto ops = parts.body->get_ordered_ops();
+    if (std::any_of(ops.begin(), ops.end(), [](const std::shared_ptr<ov::Node>& node) {
+            if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+                return false;
+            }
+            for (std::size_t i = ov::npuw::util::PAInput::Scale; i < node->get_input_size(); ++i) {
+                const auto setting = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(i));
+                if (setting && !ov::npuw::partitioning::traits::is_tiny_shape(setting->get_shape())) {
+                    return true;
+                }
+            }
+            return false;
+        })) {
+        config[std::string(::intel_npu::NPUW_ONLINE_NO_FOLD::key())] = std::string("pa");
+    }
     SemiStaticModels compiled;
     for (const auto chunk_size : kChunkSizes) {
         const auto variant = derive_pa_semi_static_model(parts.body, chunk_size);
@@ -293,6 +314,23 @@ std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::prepare_variant_model(
     // the next one puts another weight there. NPUW converts bf16 weights that
     // way, so they are converted here, once, as the NPUW LLM path does.
     ov::pass::ConvertPrecision(ov::element::bf16, ov::element::f16).run_on_model(model);
+
+    // The devices take some PA settings only as Constants: a GPU its sliding
+    // window, ALiBi slopes and sinks, the CPU its sinks. A model may compute
+    // them from Constants, as Gemma-3 does for the window of its local layers.
+    for (const auto& node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            continue;
+        }
+        for (std::size_t i = util::PAInput::Scale; i < node->get_input_size(); ++i) {
+            if (ov::op::util::is_constant(node->get_input_node_ptr(i))) {
+                continue;
+            }
+            if (const auto value = ov::util::get_constant_from_source(node->input_value(i))) {
+                node->input(i).replace_source_output(value);
+            }
+        }
+    }
 
     ov::npuw::PAVariantLayout().run_on_model(model);
     return model;
@@ -346,12 +384,6 @@ ov::AnyMap ov::npuw::PACompiledModel::make_variant_config(const ov::AnyMap& prop
     auto config = util::get_default_common_config(npudesc);
     config.erase(std::string(::intel_npu::NPUW_SLICE_OUT::key()));
     config[std::string(::intel_npu::NPUW_DEVICES::key())] = "NPU," + pa_device;
-    // Every PA block is compiled as it is. Folded, a block would take the
-    // settings that differ between layers as inputs, and a model with sliding
-    // window attention (Gemma-3) computes the window in some layers and has a
-    // Constant in the others. A GPU also builds a PA op only with Constant
-    // settings. PA blocks hold no weights, so the copies are cheap.
-    config[std::string(::intel_npu::NPUW_ONLINE_NO_FOLD::key())] = std::string("pa");
     if (is_gpu(pa_device)) {
         // GPU workaround. At f16 the GPU drops the convert F16IC puts on an
         // f16 input and adds a residual in place into the input buffer, which

@@ -637,6 +637,50 @@ TEST(OnlinePartitioningTest, Partitioning_Avoids_Pipeline_None) {
     EXPECT_EQ(ens.groups.size(), 3);
 }
 
+// Isolated blocks that read tiny Constants of other values are not alike, as a
+// folded function would take those Constants as inputs: the PA ops of a model
+// with sliding window attention in some layers only, which read other windows.
+TEST(OnlinePartitioningTest, Partitioning_RepeatedBlocks_SplitIsolatedByConstantValues) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 8});
+    std::shared_ptr<ov::Node> x = input;
+    std::vector<std::shared_ptr<ov::Node>> read_half, read_two;
+    for (int i = 0; i < 6; ++i) {
+        const bool two = i % 3 == 2;
+        auto setting = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {two ? 2.0f : 0.5f});
+        auto add = std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v0::Relu>(x), setting);
+        (two ? read_two : read_half).push_back(add);
+        x = add;
+    }
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(x)},
+                                             ov::ParameterVector{input});
+
+    auto snap = std::make_shared<ov::npuw::online::Snapshot>(model);
+    ov::npuw::online::PassContext ctx;
+    ctx.isolates = {{ov::npuw::online::PatternType::OP, "Add", "test"}};
+    ctx.keep_block_tags = {"test"};
+    snap->setCtx(ctx);
+    snap->buildGraph();
+    snap->earlyAvoids();
+    snap->earlyRegroup();
+    snap->repeatedBlocks();
+
+    const auto& node_to_group = *snap->getNodeToGroupMap();
+    const auto repeated = [&](const std::shared_ptr<ov::Node>& node) {
+        return node_to_group.at(node)->repeated();
+    };
+    const auto half_kind = repeated(read_half.front());
+    const auto two_kind = repeated(read_two.front());
+    ASSERT_NE(half_kind, nullptr);
+    ASSERT_NE(two_kind, nullptr);
+    EXPECT_NE(half_kind, two_kind);
+    for (const auto& node : read_half) {
+        EXPECT_EQ(repeated(node), half_kind);
+    }
+    for (const auto& node : read_two) {
+        EXPECT_EQ(repeated(node), two_kind);
+    }
+}
+
 TEST(OnlinePartitioningTest, IsRegularIOCaseWhenNoRB) {
     bool expected_result = false;
 
