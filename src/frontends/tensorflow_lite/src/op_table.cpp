@@ -66,7 +66,7 @@ std::map<std::string, CreatorFunction> get_supported_ops() {
         {"DEPTHWISE_CONV_2D", DEQUANTIZE_INPUTS(depthwise_conv2d)},
         {"DEQUANTIZE", DEQUANTIZE_INPUTS(dequantize)},
         {"DIV", translate_binary_op_with_activation<opset10::Divide>},
-        // DYNAMIC_UPDATE_SLICE
+        {"DYNAMIC_UPDATE_SLICE", DEQUANTIZE_INPUTS(dynamic_update_slice)},
         {"ELU", DEQUANTIZE_INPUTS(translate_elu_op)},
         {"EMBEDDING_LOOKUP", DEQUANTIZE_INPUTS(embedding_lookup)},
         // EMBEDDING_LOOKUP_SPARSE
