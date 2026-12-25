@@ -225,9 +225,11 @@ public:
 
 /**
  * @ingroup ov_transformation_common_api
- * @brief EliminateSliceBeforeGatherElements eliminates slice before GElements if slicing from 0
- * It is valid since GatherElements doesn't support negative indices and Slice won't affect
- * indexing of elements in the original tensor that GatherElements would like to take
+ * @brief EliminateSliceBeforeGatherElements eliminates zero-start, unit-step Slice before GatherElements
+ * when the Slice can change only the gather axis. Slice of other dimensions is kept, since it may be required to
+ * match the indices shape, unless each such data dimension is provably equal to the indices dimension (statically or
+ * by symbol) or unchanged by the Slice. Removing a Slice on the gather axis preserves the results only for
+ * non-negative indices, since negative indices are counted from the end of the gather dimension.
  */
 class ov::pass::EliminateSliceBeforeGatherElements : public ov::pass::MatcherPass {
 public:
