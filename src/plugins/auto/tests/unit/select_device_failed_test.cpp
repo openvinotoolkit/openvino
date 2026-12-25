@@ -163,7 +163,11 @@ TEST_P(AutoLoadFailedTest, LoadCNNetWork) {
         .Times(loadSuccessCount);
     // only logged by AUTO after a compile
     EXPECT_CALL(*mockIExeNet.get(), get_property(StrEq(ov::loaded_from_cache.name()))).Times(AnyNumber());
-    EXPECT_CALL(*mockIExeNet.get(), create_infer_request()).Times(loadSuccessCount * 2);
+    // read once by AUTO from the first compiled model
+    EXPECT_CALL(*mockIExeNet.get(), get_property(StrEq(ov::model_name.name()))).Times(AnyNumber());
+    // a single device is passthrough: its model is only held, no worker request is created
+    EXPECT_CALL(*mockIExeNet.get(), create_infer_request())
+        .Times(deviceConfigs.size() == 1 ? 0 : loadSuccessCount * 2);
     if (continueRun) {
         OV_ASSERT_NO_THROW(plugin->compile_model(model, config));
     } else {
@@ -393,8 +397,8 @@ TEST_F(AutoLowPowerDeviceFailedTest, NoFallbackWhenLowPowerDeviceCompileFails) {
     ON_CALL(*plugin, select_device(Property(&std::vector<DeviceInformation>::size, Eq(3)), _, _, _, _))
         .WillByDefault(Return(gpuDevice));
 
-    config.insert(ov::device::priorities(std::string(ov::test::utils::DEVICE_GPU) + ",OTHER," +
-                                         ov::test::utils::DEVICE_CPU));
+    config.insert(
+        ov::device::priorities(std::string(ov::test::utils::DEVICE_GPU) + ",OTHER," + ov::test::utils::DEVICE_CPU));
     config.insert(ov::intel_auto::low_power_device(std::string(ov::test::utils::DEVICE_GPU)));
     // THROUGHPUT keeps per inference device selection off, which has its own fallback
     config.insert(ov::hint::performance_mode(ov::hint::PerformanceMode::THROUGHPUT));

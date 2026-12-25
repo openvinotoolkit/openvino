@@ -30,6 +30,7 @@ namespace ov::intel_cpu {
 inline ov::Output<ov::Node> append_mul_add_fq_tail(ov::pass::pattern::op::Block* block,
                                                    const ov::Output<ov::Node>& gemm,
                                                    bool require_int_fq_output,
+                                                   const ov::pass::pattern::op::Predicate& bias_predicate,
                                                    bool optional_swish_allowed = false) {
     using namespace ov::pass::pattern;
 
@@ -37,7 +38,7 @@ inline ov::Output<ov::Node> append_mul_add_fq_tail(ov::pass::pattern::op::Block*
     auto bias_const = wrap_type<ov::op::v0::Constant>([](const ov::Output<ov::Node>& output) {
         return !type_matches(ov::element::i32)(output);
     });
-    auto add = wrap_type<ov::op::v1::Add>({multiply, bias_const});
+    auto add = wrap_type<ov::op::v1::Add>({multiply, bias_const}, bias_predicate);
     auto fq_parent = optional_swish_allowed ? optional<ov::op::v4::Swish>({add}) : add;
 
     ov::pass::pattern::op::Predicate predicate = require_int_fq_output

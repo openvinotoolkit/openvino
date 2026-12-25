@@ -13,7 +13,7 @@
 
 namespace intel_npu {
 
-Graph::Graph(const std::shared_ptr<ZeGraphExtWrappers>& zeGraphExt,
+Graph::Graph(const std::shared_ptr<ZeroGraphExtWrappers>& zeGraphExt,
              const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct,
              const GraphDescriptor& graphDesc,
              NetworkMetadata metadata,
@@ -24,6 +24,9 @@ Graph::Graph(const std::shared_ptr<ZeGraphExtWrappers>& zeGraphExt,
     : IGraph(),
       _zeGraphExt(zeGraphExt),
       _zeroInitStruct(zeroInitStruct),
+      // there is no init struct when there is no driver, then the graph is only exported
+      _context(zeroInitStruct ? zeroInitStruct->getZeroContext() : nullptr),
+      _device(zeroInitStruct ? zeroInitStruct->getZeroDevice() : nullptr),
       _graphDesc(graphDesc),
       _metadata(std::move(metadata)),
       _blob(std::move(blob)),
@@ -66,6 +69,42 @@ void Graph::set_workload_type(const ov::WorkloadType workloadType) {
     _commandQueueDesc.setWorkload(zeWorkloadType);
 }
 
+void Graph::set_qos(const ov::QoS qos) {
+    OPENVINO_ASSERT(_zeroInitStruct, "Driver is not initialized");
+
+    std::lock_guard<std::mutex> lock(_commandQueueDescMutex);
+    auto zeQos = zeroUtils::toZeQueueQos(qos);
+
+    // If the graph already holds a command queue, that queue is the one used for execution,
+    // so the QoS must be applied directly on it.
+    if (_commandQueue) {
+        // When shared common queue is disabled, QoS is set per command queue.
+        // Update the existing queue if it has already been created.
+        _commandQueue->setQos(zeQos);
+        return;
+    }
+
+    // Otherwise, the command queue is not created yet. Update the command queue descriptor,
+    // since it will be used to create the command queue later.
+    _commandQueueDesc.setQos(zeQos);
+}
+
+ov::QoSInfo Graph::get_qos_info() const {
+    OPENVINO_ASSERT(_zeroInitStruct, "Driver is not initialized");
+    OPENVINO_ASSERT(init_completed(), "QOS info is available only after the graph is initialized");
+
+    std::lock_guard<std::mutex> lock(_commandQueueDescMutex);
+
+    // If the graph holds a command queue, that queue is the one used for execution, so query it directly.
+    // Otherwise, the shared queue matching the current descriptor is used; get it from the pool.
+    const auto commandQueue =
+        _commandQueue ? _commandQueue
+                      : ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, _commandQueueDesc);
+
+    auto zeQosProperties = commandQueue->getQos();
+    return ov::QoSInfo{zeroUtils::toOVQos(zeQosProperties.qos), static_cast<bool>(zeQosProperties.isOverridden)};
+}
+
 void Graph::set_model_priority(const ov::hint::Priority modelPriority) {
     OPENVINO_ASSERT(_zeroInitStruct, "Driver is not initialized");
 
@@ -90,7 +129,7 @@ void Graph::set_model_priority(const ov::hint::Priority modelPriority) {
         }
 
         _commandQueueDesc.setPriority(zeModelPriority);
-        _commandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct, _commandQueueDesc);
+        _commandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, _commandQueueDesc);
     }
 
     // Otherwise, the command queue is not created yet. Update the command queue descriptor,
@@ -102,57 +141,65 @@ void* Graph::get_handle() const {
     return _graphDesc._handle;
 }
 
-std::pair<uint64_t, std::optional<std::vector<uint64_t>>> Graph::export_blob(std::ostream& stream) const {
-    const uint8_t* blobPtr = nullptr;
-    size_t blobSize;
-    std::vector<uint8_t> blobVec;  // plugin needs to keep a copy of the blob for older drivers
+std::tuple<uint64_t, uint64_t, std::optional<uint32_t>> Graph::write_blob(
+    const std::variant<const GraphDescriptor, const ov::Tensor>& graphDescriptorOrTensor,
+    const ov::runtime::hsm::SectionSink& sink,
+    const bool computeHash) const {
+    uint64_t blobSize;
+    const uint8_t* blobRawPtr = nullptr;
+    std::vector<uint8_t> blob;
 
-    if (_blobIsReleased) {
-        OPENVINO_THROW("Model was imported and released after initialization. Model export is not allowed anymore.");
-    }
-
-    if (_blob == std::nullopt) {
+    if (const GraphDescriptor* graphDescriptor = std::get_if<const GraphDescriptor>(&graphDescriptorOrTensor)) {
         OPENVINO_ASSERT(_zeGraphExt != nullptr, "Zero compiler adapter wasn't initialized");
+
         // when compiling the model using Compiler in Driver, the blob is handled by the driver
-        _zeGraphExt->getGraphBinary(_graphDesc, blobVec, blobPtr, blobSize);
-    } else {  // in all other cases, the blob is handled by the plugin
-        blobPtr = static_cast<const uint8_t*>(_blob->data());
-        blobSize = _blob->get_byte_size();
+        _zeGraphExt->getGraphBinary(*graphDescriptor, blob, blobRawPtr, blobSize);
+    } else {
+        const auto& blobTensor = std::get<const ov::Tensor>(graphDescriptorOrTensor);
+
+        // in all other cases, the blob is handled by the plugin
+        blobRawPtr = static_cast<const uint8_t*>(blobTensor.data());
+        blobSize = blobTensor.get_byte_size();
     }
 
     if (blobSize > static_cast<decltype(blobSize)>(std::numeric_limits<std::streamsize>::max())) {
         OPENVINO_THROW("Blob size is too large to be represented on a std::streamsize!");
     }
-    stream.write(reinterpret_cast<const char*>(blobPtr), static_cast<std::streamsize>(blobSize));
+    sink(ov::util::MemoryView(reinterpret_cast<const std::byte*>(blobRawPtr), blobSize));
 
-    if (!stream) {
-        _logger.error("Write blob to stream failed. Blob is broken!");
-        return std::make_pair(0, std::nullopt);
-    }
-
-    if (_logger.level() >= ov::log::Level::INFO) {
-        std::uint32_t result = 1171117u;
-        for (const uint8_t* it = blobPtr; it != blobPtr + blobSize; ++it) {
-            result = ((result << 7) + result) + static_cast<uint32_t>(*it);
+    std::optional<uint32_t> blobHash = std::nullopt;
+    if (computeHash) {
+        blobHash = 1171117u;
+        for (const uint8_t* it = blobRawPtr; it != blobRawPtr + blobSize; ++it) {
+            blobHash = ((blobHash.value() << 7) + blobHash.value()) + static_cast<uint32_t>(*it);
         }
-        _logger.info("Blob size: %zu, hash: %x", blobSize, result);
     }
 
-    size_t size = utils::align_size_to_standard_page_size(blobSize);
-    size_t paddingSize = size - blobSize;
+    size_t sizeWithPadding = utils::align_size_to_standard_page_size(blobSize);
+    size_t paddingSize = sizeWithPadding - blobSize;
     if (paddingSize > 0) {
-        std::fill_n(std::ostream_iterator<char>(stream), paddingSize, 0);
-
-        if (!stream) {
-            _logger.error("Write padding to stream failed. Blob is broken!");
-            return std::make_pair(0, std::nullopt);
-        }
-
-        _logger.info("Blob size with padding: %zu", size);
+        const std::vector<uint8_t> padding(paddingSize, 0);
+        sink(ov::util::as_memory_view(padding));
     }
 
+    return {blobSize, sizeWithPadding, blobHash};
+}
+
+uint64_t Graph::export_main_blob(const ov::runtime::hsm::SectionSink& sink) const {
+    OPENVINO_ASSERT(!_blobIsReleased,
+                    "Attempted to export a compiled model that was already released as an optimization");
+
+    const auto [size, sizeWithPadding, hash] =
+        _blob.has_value() ? write_blob(_blob.value(), sink, _logger.level() >= ov::log::Level::INFO)
+                          : write_blob(_graphDesc, sink, _logger.level() >= ov::log::Level::INFO);
+
+    if (hash.has_value()) {
+        _logger.info("Main blob size: %zu, hash: %x", size, hash.value());
+    }
+
+    _logger.info("Main blob size with padding: %zu", sizeWithPadding);
     _logger.info("Write blob to stream successfully.");
-    return std::make_pair(size, std::nullopt);
+    return sizeWithPadding;
 }
 
 std::vector<ov::ProfilingInfo> Graph::process_profiling_output(const std::vector<uint8_t>& profData) const {
@@ -179,6 +226,36 @@ void Graph::set_argument_value_with_strides(uint32_t id, const void* data, const
     _zeGraphExt->setGraphArgumentValueWithStrides(_graphDesc, id, data, strides);
 }
 
+CommandQueueDesc Graph::create_command_queue_desc(const CommandQueueParams& commandQueueParams) const {
+    uint32_t commandQueueOptions = 0;
+    if (commandQueueParams.turbo && _zeroInitStruct->getCommandQueueDdiTable().version() >= ZE_MAKE_VERSION(1, 0)) {
+        _logger.debug("Set ZE_NPU_COMMAND_QUEUE_OPTION_TURBO in command queue options");
+        commandQueueOptions = commandQueueOptions | ZE_NPU_COMMAND_QUEUE_OPTION_TURBO;
+    }
+    if (commandQueueParams.runInferencesSequentially) {
+        if (_zeroInitStruct->getCommandQueueDdiTable().version() >= ZE_MAKE_VERSION(1, 1)) {
+            _logger.debug("Set ZE_NPU_COMMAND_QUEUE_OPTION_DEVICE_SYNC in command queue options");
+            commandQueueOptions = commandQueueOptions | ZE_NPU_COMMAND_QUEUE_OPTION_DEVICE_SYNC;
+        } else {
+            OPENVINO_ASSERT(!commandQueueParams.sharedCommonQueue,
+                            "RUN_INFERENCES_SEQUENTIALLY requires a command queue with device-sync support when "
+                            "SHARED_COMMON_QUEUE is enabled");
+        }
+    }
+
+    return CommandQueueDesc{
+        zeroUtils::toZeQueuePriority(commandQueueParams.modelPriority),
+        commandQueueParams.workloadType.has_value()
+            ? zeroUtils::toZeQueueWorkloadType(commandQueueParams.workloadType.value())
+            : std::nullopt,
+        commandQueueParams.qos.has_value() ? std::optional(zeroUtils::toZeQueueQos(commandQueueParams.qos.value()))
+                                           : std::nullopt,
+        commandQueueOptions,
+        this,
+        commandQueueParams.sharedCommonQueue,
+    };
+}
+
 void Graph::initialize_impl(const Config& config) {
     _logger.debug("Graph initialize start");
 
@@ -187,36 +264,13 @@ void Graph::initialize_impl(const Config& config) {
         return;
     }
 
-    bool sharedCommonQueue = config.get<SHARED_COMMON_QUEUE>();
-    uint32_t commandQueueOptions = 0;
-    if (config.get<TURBO>() && _zeroInitStruct->getCommandQueueDdiTable().version() >= ZE_MAKE_VERSION(1, 0)) {
-        _logger.debug("Set ZE_NPU_COMMAND_QUEUE_OPTION_TURBO in command queue options");
-        commandQueueOptions = commandQueueOptions | ZE_NPU_COMMAND_QUEUE_OPTION_TURBO;
-    }
-    if (config.get<RUN_INFERENCES_SEQUENTIALLY>()) {
-        if (_zeroInitStruct->getCommandQueueDdiTable().version() >= ZE_MAKE_VERSION(1, 1)) {
-            _logger.debug("Set ZE_NPU_COMMAND_QUEUE_OPTION_DEVICE_SYNC in command queue options");
-            commandQueueOptions = commandQueueOptions | ZE_NPU_COMMAND_QUEUE_OPTION_DEVICE_SYNC;
-        } else {
-            OPENVINO_ASSERT(!sharedCommonQueue,
-                            "RUN_INFERENCES_SEQUENTIALLY requires a command queue with device-sync support when "
-                            "SHARED_COMMON_QUEUE is enabled");
-        }
-    }
-
     {
         std::lock_guard<std::mutex> lock(_commandQueueDescMutex);
-        _commandQueueDesc = CommandQueueDesc{
-            zeroUtils::toZeQueuePriority(config.get<MODEL_PRIORITY>()),
-            config.has<WORKLOAD_TYPE>() ? zeroUtils::toZeQueueWorkloadType(config.get<WORKLOAD_TYPE>()) : std::nullopt,
-            commandQueueOptions,
-            this,
-            sharedCommonQueue,
-        };
+        _commandQueueDesc = create_command_queue_desc(CommandQueueParams::from_config(config));
 
-        if (sharedCommonQueue == false) {
+        if (_commandQueueDesc.sharedCommonQueue() == false) {
             // Keep it alive per compiled model when the shared common queue feature is disabled.
-            _commandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct, _commandQueueDesc);
+            _commandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, _commandQueueDesc);
         }
     }
 

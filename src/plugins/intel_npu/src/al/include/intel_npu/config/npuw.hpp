@@ -44,6 +44,19 @@ void registerNPUWOptions(OptionsDesc& desc);
 void registerNPUWLLMOptions(OptionsDesc& desc);
 void registerNPUWKokoroOptions(OptionsDesc& desc);
 
+// Environment variables that mirror NPUW options. They are applied by Config::parseEnvVars() and an explicitly set
+// property takes precedence over them. Options not listed here have no environment variable.
+// Boolean values are parsed by the common option parser: YES/TRUE/ON/1 and NO/FALSE/OFF/0 (case-insensitive). Any other
+// value is ignored with a warning and the option keeps its default. OPENVINO_NPUW_WC_WEIGHTS used to treat every value
+// except empty/1/true/yes as "off", so e.g. "on" now enables the option and an unrecognised value no longer disables
+// it.
+inline std::string_view npuwEnvVar(std::string_view key) {
+    if (key == "NPUW_WEIGHTS_BANK_NONCOHERENT") {
+        return "OPENVINO_NPUW_WC_WEIGHTS";
+    }
+    return "";
+}
+
 #define DEFINE_NPUW_SIMPLE_OPT(Name, Type, DefaultValue, KeyLiteral) \
     struct Name final : OptionBase<Name, Type> {                     \
         static std::string_view key() {                              \
@@ -56,6 +69,10 @@ void registerNPUWKokoroOptions(OptionsDesc& desc);
                                                                      \
         static OptionMode mode() {                                   \
             return OptionMode::RunTime;                              \
+        }                                                            \
+                                                                     \
+        static std::string_view envVar() {                           \
+            return npuwEnvVar(KeyLiteral);                           \
         }                                                            \
     };
 
@@ -91,7 +108,7 @@ namespace llm {
 enum class PrefillHint { DYNAMIC, STATIC };
 enum class GenerateHint { FAST_COMPILE, BEST_PERF };
 enum class AttentionHint { DYNAMIC, STATIC, PYRAMID, HFA };
-enum class MoEHint { DENSE, HOST_ROUTED, DEVICE_ROUTED };
+enum class MoEHint { DENSE, HOST_ROUTED, DEVICE_ROUTED, FUSED };
 }  // namespace llm
 }  // namespace npuw
 
@@ -266,6 +283,8 @@ struct NPUWStringEnumOptionTraits<::intel_npu::npuw::llm::MoEHint> {
             return ValueType::HOST_ROUTED;
         } else if (val == "DEVICE_ROUTED") {
             return ValueType::DEVICE_ROUTED;
+        } else if (val == "FUSED") {
+            return ValueType::FUSED;
         }
         OPENVINO_THROW("Unsupported MoE hint provided: ", val);
     }
@@ -278,6 +297,8 @@ struct NPUWStringEnumOptionTraits<::intel_npu::npuw::llm::MoEHint> {
             return "HOST_ROUTED";
         case ValueType::DEVICE_ROUTED:
             return "DEVICE_ROUTED";
+        case ValueType::FUSED:
+            return "FUSED";
         default:
             OPENVINO_THROW("Can't convert provided MoE hint : ", int(val), " to string.");
         }
