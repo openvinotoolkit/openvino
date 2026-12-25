@@ -21,7 +21,6 @@ using LocalStreamHandles = std::shared_ptr<std::map<std::filesystem::path, std::
 /// \brief  Helper class used to load tensor data from external files
 class TensorExternalData {
 public:
-    TensorExternalData(const TensorProto& tensor);
     TensorExternalData(const std::string& location, size_t offset, size_t size);
 
     /// \brief      Load external data from tensor passed to constructor
@@ -84,7 +83,6 @@ private:
     std::string m_data_location{};
     uint64_t m_offset = 0;
     uint64_t m_data_length = 0;
-    std::string m_sha1_digest{};
 };
 
 /*

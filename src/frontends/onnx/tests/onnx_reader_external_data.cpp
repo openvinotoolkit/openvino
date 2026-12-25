@@ -296,6 +296,22 @@ TEST_P(OnnxFeMmapFixture, onnx_external_invalid_up_dir_path) {
     }
 }
 
+TEST_P(OnnxFeMmapFixture, onnx_external_invalid_up_dir_path_after_valid_location) {
+    try {
+        const auto path =
+            test::utils::getModelFromTestModelZoo(string(TEST_ONNX_MODELS_DIRNAME) +
+                                                  "external_data/external_data_valid_and_up_dir_locations.onnx");
+        Core core;
+        core.set_property(enable_mmap(GetParam()));
+        core.read_model(path);
+        FAIL() << "Incorrect path to external data not detected";
+    } catch (const Exception& ex) {
+        EXPECT_PRED_FORMAT2(testing::IsSubstring, string("which is outside the base directory"), ex.what());
+    } catch (...) {
+        FAIL() << "Importing onnx model failed for unexpected reason";
+    }
+}
+
 TEST_P(OnnxFeMmapFixture, onnx_external_invalid_data_length) {
     try {
         const auto path = test::utils::getModelFromTestModelZoo(string(TEST_ONNX_MODELS_DIRNAME) +

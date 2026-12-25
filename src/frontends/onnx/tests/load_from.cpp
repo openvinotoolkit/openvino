@@ -10,7 +10,6 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
@@ -194,32 +193,10 @@ TEST(FrontEndInputModel, InitializersAreNotModelInputs) {
 
 namespace {
 
-// Exercise both the default and explicit iterator setting, as well as the legacy fallback.
-class ONNXInMemoryLoadTest : public testing::TestWithParam<std::tuple<const char*, bool>> {
+class ONNXInMemoryLoadTest : public testing::TestWithParam<bool> {
 protected:
-    std::optional<std::string> previous_iterator_setting;
-
-    static int set_iterator_setting(const char* value) {
-#ifdef _WIN32
-        return _putenv_s("ONNX_ITERATOR", value ? value : "");
-#else
-        return value ? setenv("ONNX_ITERATOR", value, 1) : unsetenv("ONNX_ITERATOR");
-#endif
-    }
-
-    void SetUp() override {
-        if (const auto value = std::getenv("ONNX_ITERATOR")) {
-            previous_iterator_setting = value;
-        }
-        ASSERT_EQ(set_iterator_setting(std::get<0>(GetParam())), 0);
-    }
-
-    void TearDown() override {
-        EXPECT_EQ(set_iterator_setting(previous_iterator_setting ? previous_iterator_setting->c_str() : nullptr), 0);
-    }
-
     bool enable_mmap() const {
-        return std::get<1>(GetParam());
+        return GetParam();
     }
 
     static std::filesystem::path model_path(const std::string& name) {
@@ -307,7 +284,7 @@ protected:
     }
 };
 
-TEST_P(ONNXInMemoryLoadTest, selects_iterator_or_legacy_and_owns_stream_data) {
+TEST_P(ONNXInMemoryLoadTest, uses_iterator_and_owns_stream_data) {
     FrontEndManager manager;
     auto frontend = std::make_shared<ov::frontend::onnx::FrontEnd>();
     InputModel::Ptr input_model;
@@ -322,7 +299,6 @@ TEST_P(ONNXInMemoryLoadTest, selects_iterator_or_legacy_and_owns_stream_data) {
         ASSERT_NE(input_model, nullptr);
     }
 
-    // Explicit GraphIterator input always uses the new importer, independently of ONNX_ITERATOR.
     auto iterator = std::make_shared<ov::frontend::onnx::GraphIteratorProto>(ov::frontend::onnx::Internal_Stream);
     iterator->initialize(model_path("add_abc_initializers.onnx"));
     iterator->reset();
@@ -330,8 +306,7 @@ TEST_P(ONNXInMemoryLoadTest, selects_iterator_or_legacy_and_owns_stream_data) {
     ASSERT_NE(iterator_model, nullptr);
     const auto& loaded_model = *input_model;
     const auto& explicit_iterator_model = *iterator_model;
-    EXPECT_EQ(typeid(loaded_model) == typeid(explicit_iterator_model),
-              ov::frontend::onnx::tests::is_graph_iterator_enabled());
+    EXPECT_EQ(typeid(loaded_model), typeid(explicit_iterator_model));
 
     check_initializer_model(frontend->convert(input_model));
 }
@@ -435,7 +410,7 @@ TEST_P(ONNXInMemoryLoadTest, applies_conversion_extension_to_stream) {
     test_case.run();
 }
 
-TEST_P(ONNXInMemoryLoadTest, selects_iterator_or_legacy_and_copies_model_proto) {
+TEST_P(ONNXInMemoryLoadTest, uses_iterator_and_copies_model_proto) {
     FrontEndManager manager;
     auto frontend = std::make_shared<ov::frontend::onnx::FrontEnd>();
     InputModel::Ptr input_model;
@@ -708,9 +683,6 @@ TEST_P(ONNXInMemoryLoadTest, converts_loss_with_optional_ignore_index) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(ONNX,
-                         ONNXInMemoryLoadTest,
-                         testing::Combine(testing::Values(static_cast<const char*>(nullptr), "1", "0"),
-                                          testing::Bool()));
+INSTANTIATE_TEST_SUITE_P(ONNX, ONNXInMemoryLoadTest, testing::Bool());
 
 }  // namespace

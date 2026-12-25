@@ -5,6 +5,7 @@
 #include "translate_session.hpp"
 
 #include "core/null_node.hpp"
+#include "core/place.hpp"
 #include "core/tensor.hpp"
 #include "input_model.hpp"
 #include "onnx_framework_node.hpp"
@@ -13,7 +14,6 @@
 #include "openvino/frontend/onnx/graph_iterator.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "ops_bridge.hpp"
-#include "place.hpp"
 
 using namespace ov::frontend::onnx;
 
@@ -159,7 +159,8 @@ std::shared_ptr<ov::Node> TranslateSession::create_const_or_param(
                                                        input_tensor->get_partial_shape());
         m_parameters.push_back(std::dynamic_pointer_cast<ov::op::v0::Parameter>(node));
     }
-    node->set_friendly_name(name);
+    const auto tensor_names = input_tensor->get_names();
+    node->set_friendly_name(tensor_names.empty() ? name : tensor_names.front());
     m_tensor_values[name] = node->get_default_output();
     // Copy the ONNX tensor name into the output's name set; skip empty (unnamed) tensors.
     if (!name.empty()) {
@@ -254,6 +255,35 @@ void TranslateSession::translate_op_and_store_outputs(const std::shared_ptr<Deco
     }
 }
 
+void TranslateSession::apply_edited_names(
+    const std::shared_ptr<OpPlace>& op_place,
+    const std::shared_ptr<DecoderBaseOperation>& op_decoder,
+    const std::map<std::string, std::shared_ptr<TensorONNXPlace>>& tensor_places) {
+    const auto& decoder_op_name = op_decoder->get_op_name();
+    const auto op_names = op_place->get_names();
+    const auto& op_name = op_names.empty() ? decoder_op_name : op_names.front();
+    for (size_t i = 0; i < op_decoder->get_output_size(); ++i) {
+        const auto& tensor_name = op_decoder->get_output_tensor_name(i);
+        const auto value_it = m_tensor_values.find(tensor_name);
+        const auto place_it = tensor_places.find(tensor_name);
+        if (tensor_name.empty() || value_it == m_tensor_values.end() || place_it == tensor_places.end()) {
+            continue;
+        }
+        auto& value = value_it->second;
+        const auto place_names = place_it->second->get_names();
+        auto names = value.get_names();
+        names.erase(tensor_name);
+        names.insert(place_names.begin(), place_names.end());
+        value.set_names(names);
+
+        const auto& new_tensor_name = place_names.empty() ? tensor_name : place_names.front();
+        const auto& node = value.get_node_shared_ptr();
+        if (node->get_friendly_name() == (decoder_op_name.empty() ? tensor_name : decoder_op_name)) {
+            node->set_friendly_name(op_name.empty() ? new_tensor_name : op_name);
+        }
+    }
+}
+
 void TranslateSession::translate_graph(const ov::frontend::InputModel::Ptr& input_model,
                                        std::shared_ptr<ov::Model>& ov_model) {
     const auto model_onnx = std::dynamic_pointer_cast<unify::InputModel>(input_model);
@@ -269,7 +299,13 @@ void TranslateSession::translate_graph(const ov::frontend::InputModel::Ptr& inpu
         }
     };
 
-    std::vector<std::pair<std::string, std::shared_ptr<ov::frontend::onnx::TensorONNXPlace>>> graph_outputs;
+    // Tensor name of the model, name of the Result, place of an output that carries initializer data.
+    struct GraphOutput {
+        std::string key;
+        std::string name;
+        std::shared_ptr<ov::frontend::onnx::TensorONNXPlace> data_place;
+    };
+    std::vector<GraphOutput> graph_outputs;
 
     auto materialize_inputs_and_translate = [&](const std::shared_ptr<onnx::DecoderBaseOperation>& op_decoder,
                                                 auto&& resolve_input_place) {
@@ -285,10 +321,11 @@ void TranslateSession::translate_graph(const ov::frontend::InputModel::Ptr& inpu
         translate_op_and_store_outputs(op_decoder, telemetry);
     };
 
-    // Record a declared output as (name, data_place); keep the place only if it carries initializer data.
-    auto collect_graph_output = [&](const std::string& name,
+    // Record a declared output; keep the place only if it carries initializer data.
+    auto collect_graph_output = [&](const std::string& key,
+                                    const std::string& name,
                                     const std::shared_ptr<ov::frontend::onnx::TensorONNXPlace>& data_place) {
-        graph_outputs.emplace_back(name, data_place && place_has_data(*data_place) ? data_place : nullptr);
+        graph_outputs.push_back({key, name, data_place && place_has_data(*data_place) ? data_place : nullptr});
     };
 
     if (!model_onnx->is_loaded()) {
@@ -363,10 +400,13 @@ void TranslateSession::translate_graph(const ov::frontend::InputModel::Ptr& inpu
         for (const auto& discovered : discovered_outputs) {
             // Re-fetch from the still-alive decoder; the loop may have advanced (and freed) other decoders.
             const auto& info = discovered.tensor_decoder->get_tensor_info();
-            collect_graph_output(discovered.tensor_name, tensor_has_data(info) ? make_transient_place(info) : nullptr);
+            collect_graph_output(discovered.tensor_name,
+                                 discovered.tensor_name,
+                                 tensor_has_data(info) ? make_transient_place(info) : nullptr);
         }
     } else {
         auto& all_tensor_places = model_onnx->get_tensor_places();
+        const bool names_edited = model_onnx->has_edited_names();
 
         // inputs
         m_parameters.reserve(model_onnx->get_inputs().size());
@@ -374,7 +414,7 @@ void TranslateSession::translate_graph(const ov::frontend::InputModel::Ptr& inpu
             const auto input_tensor = std::dynamic_pointer_cast<ov::frontend::onnx::TensorONNXPlace>(input);
             FRONT_END_GENERAL_CHECK(input_tensor != nullptr,
                                     "Inputs of ov::frontend::onnx::InputModel must be TensorONNXPlace instances");
-            create_const_or_param(input_tensor->get_names()[0], input_tensor, true);
+            create_const_or_param(input_tensor->get_operation_name(), input_tensor, true);
         }
 
         // operations
@@ -387,6 +427,9 @@ void TranslateSession::translate_graph(const ov::frontend::InputModel::Ptr& inpu
                 FRONT_END_GENERAL_CHECK(place_it != all_tensor_places.end(), "Tensor place not found in a graph");
                 return place_it->second;
             });
+            if (names_edited) {
+                apply_edited_names(op_place, op_decoder, all_tensor_places);
+            }
             report_progress(++completed, op_places.size());
         }
 
@@ -395,30 +438,32 @@ void TranslateSession::translate_graph(const ov::frontend::InputModel::Ptr& inpu
             const auto tensor = std::dynamic_pointer_cast<ov::frontend::onnx::TensorONNXPlace>(output);
             FRONT_END_GENERAL_CHECK(tensor != nullptr,
                                     "Outputs of ov::frontend::onnx::InputModel must be TensorONNXPlace instances");
-            const auto name = tensor->get_names()[0];
-            const auto place_it = all_tensor_places.find(name);
-            collect_graph_output(name, place_it != all_tensor_places.end() ? place_it->second : nullptr);
+            const auto& key = tensor->get_operation_name();
+            const auto place_it = all_tensor_places.find(key);
+            collect_graph_output(key,
+                                 tensor->get_names()[0],
+                                 place_it != all_tensor_places.end() ? place_it->second : nullptr);
         }
     }
 
     results.reserve(graph_outputs.size());
     for (const auto& graph_output : graph_outputs) {
-        const auto& name = graph_output.first;
-        const auto& data_place = graph_output.second;
-        if (!m_tensor_values.count(name)) {
+        const auto& key = graph_output.key;
+        const auto& data_place = graph_output.data_place;
+        if (!m_tensor_values.count(key)) {
             if (data_place) {
-                create_const_or_param(name, data_place);
+                create_const_or_param(key, data_place);
             } else {
-                const auto parent_value = lookup_tensor(name);
+                const auto parent_value = lookup_tensor(key);
                 FRONT_END_GENERAL_CHECK(parent_value.get_node() != nullptr,
                                         "Output tensor \"",
-                                        name,
+                                        key,
                                         "\" was declared as a graph output but is not produced by any operation, "
                                         "is not an initializer, and cannot be resolved from a parent scope.");
-                m_tensor_values.emplace(name, parent_value);
+                m_tensor_values.emplace(key, parent_value);
             }
         }
-        add_result(name, m_tensor_values[name], results);
+        add_result(graph_output.name, m_tensor_values[key], results);
     }
 
     ov_model = std::make_shared<ov::Model>(results, m_parameters, "onnx_Frontend_IR");

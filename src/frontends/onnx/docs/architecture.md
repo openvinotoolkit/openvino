@@ -11,6 +11,7 @@ flowchart TB
         direction TB
         load_impl["load_impl"]
         convert["convert"]
+        convert_partially["convert_partially"]
         decode["decode"]
         add_extension["add_extension"]
         fe_name["get_name"]
@@ -21,8 +22,6 @@ flowchart TB
         set_tensor_name["set_name_for_tensor"]
         others["other editing capabilities..."]
         set_pt_shape["set_partial_shape"]
-        add_output["add_output"]
-        extract_sub["extract_subgraph"]
     end
 
     subgraph extension [ov::Extension]
@@ -32,21 +31,26 @@ flowchart TB
         others2["others..."]
     end
 
+    graph_iterator[GraphIterator]
     proto([onnx/protobuf libs])
     ov_model[ov::Model]
-    ov_model_partial[ov::Model represented via ONNXFrameworkNodes]
+    ov_model_partial[ov::Model with ONNXFrameworkNodes for operations without a translator]
+    ov_model_decoded[ov::Model before the normalization passes of the frontend]
     onnx_name[onnx]
     true_false[true/false]
 
     fw_model--as stream/as path-->load_impl
-    load_impl--ParseFromIstream-->proto
-    proto--ModelProto-->load_impl
+    load_impl-->graph_iterator
+    graph_iterator--ParseFromIstream-->proto
+    proto--ModelProto-->graph_iterator
 
-    load_impl-->input_model
+    graph_iterator-->input_model
     input_model-->convert
+    input_model-->convert_partially
     input_model-->decode
     convert-->ov_model
-    decode-->ov_model_partial
+    decode-->ov_model_decoded
+    convert_partially-->ov_model_partial
     extension-->add_extension
     fe_name-->onnx_name
 ```

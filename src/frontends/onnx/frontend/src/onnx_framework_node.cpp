@@ -9,10 +9,6 @@ std::shared_ptr<ov::Node> ONNXFrameworkNode::clone_with_new_inputs(const ov::Out
     return std::make_shared<ONNXFrameworkNode>(m_node, inputs);
 }
 
-std::shared_ptr<ov::Node> ONNXSubgraphFrameworkNode::clone_with_new_inputs(const ov::OutputVector& inputs) const {
-    return std::make_shared<ONNXSubgraphFrameworkNode>(m_node, m_models, inputs);
-}
-
 std::shared_ptr<ov::Node> NotSupportedONNXNode::clone_with_new_inputs(const ov::OutputVector& inputs) const {
     const auto& attrs = get_attrs();
     return std::make_shared<NotSupportedONNXNode>(inputs,

@@ -30,17 +30,4 @@ ov::element::Type_t onnx_to_ov_data_type(const TensorProto_DataType& onnx_type);
 ///
 TensorProto_DataType ov_to_onnx_data_type(const ov::element::Type_t& ov_type);
 
-/// \brief Returns true if a OpenVINO data type is mapped to an ONNX data type.
-///
-/// \param ov_type An element of  ov::element::Type_t enum class which determines a OpenVINO data
-/// type.
-///
-bool is_supported_ov_type(const ov::element::Type_t& ov_type);
-
-/// \brief Returns OpenVINO PartialShape based on onnx_shape.
-///
-/// \param onnx_shape A shape of tensor represented in ONNX way.
-///
-PartialShape onnx_to_ov_shape(const TensorShapeProto& onnx_shape);
-
 }  // namespace ov::frontend::onnx::common

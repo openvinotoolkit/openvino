@@ -43,17 +43,6 @@ tests:
       cpu: "-sv --backend=CPU -k 'not gpu and not cuda and not npu_ and not zoo' --ignore=${TESTS_DIR}/onnx/test_python/test_zoo_models.py --ignore=${TESTS_DIR}/onnx/tests/tests_python/test_zoo_models.py"
       gpu: "-sv --backend=GPU -k 'not cuda and not npu_ and not zoo' --ignore=${TESTS_DIR}/onnx/test_python/test_zoo_models.py --ignore=${TESTS_DIR}/onnx/tests/tests_python/test_zoo_models.py"
 
-  - name: onnx_python_legacy_iterator
-    kind: pytest
-    profiles: [cpu, gpu]
-    target: "${TESTS_DIR}/onnx"
-    env:
-      cpu: "TEST_DEVICE=CPU ONNX_ITERATOR=0"
-      gpu: "TEST_DEVICE=GPU ONNX_ITERATOR=0"
-    args:
-      cpu: "-sv --backend=CPU -k 'not gpu and not cuda and not npu_ and not zoo' --ignore=${TESTS_DIR}/onnx/test_python/test_zoo_models.py --ignore=${TESTS_DIR}/onnx/tests/tests_python/test_zoo_models.py"
-      gpu: "-sv --backend=GPU -k 'not cuda and not npu_ and not zoo' --ignore=${TESTS_DIR}/onnx/test_python/test_zoo_models.py --ignore=${TESTS_DIR}/onnx/tests/tests_python/test_zoo_models.py"
-
   - name: ovc_unit
     kind: pytest
     profiles: [cpu]

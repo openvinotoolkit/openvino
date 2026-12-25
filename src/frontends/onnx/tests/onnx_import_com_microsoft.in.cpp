@@ -11971,7 +11971,7 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_la_linear_ignored_gates) {
          0.839782f, -0.850008f, -0.648175f, 0.652370f,  -0.455446f, -0.084401f, 0.081635f,  0.931568f,
          0.244593f, 0.128479f,  0.617219f,  -0.468077f, -0.898962f, -0.477398f, 0.080058f,  0.832612f,
          0.761821f, 0.309048f,  0.434679f,  0.781694f,  0.437329f,  0.085642f,  0.004133f,  -0.114622f});
-    // The rule ignores decay and beta; the legacy importer prunes them from the model, the iterator keeps them.
+    // The rule ignores decay and beta; they stay inputs of the converted model.
     if (model->get_parameters().size() > 4) {
         test_case.add_input<float>(
             Shape{1, 3, 8},

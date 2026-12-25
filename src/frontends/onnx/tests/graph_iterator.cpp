@@ -335,9 +335,6 @@ TEST(FrontEndGraphIteratorTest, handles_sequence_value_info) {
 // nodes are not in topological order. This tests the case where a Loop node
 // references an outer tensor that is produced by a node defined after the Loop.
 TEST(FrontEndGraphIteratorTest, topological_sort_loop_with_unsorted_graph) {
-    if (!ov::frontend::onnx::tests::is_graph_iterator_enabled()) {
-        GTEST_SKIP() << "This test requires GraphIterator (ONNX_ITERATOR=1)";
-    }
     const std::string model_name = "controlflow/loop_with_unsorted_graph.onnx";
     const auto model_path =
         ov::util::path_join({ov::test::utils::getExecutableDirectory(), TEST_ONNX_MODELS_DIRNAME, model_name});
@@ -378,9 +375,6 @@ static std::shared_ptr<ov::Model> load_and_convert(const std::string& rel_model_
 
 // Linear chain in reverse order — sort must completely reorder.
 TEST(FrontEndGraphIteratorTest, topological_sort_reverse_chain) {
-    if (!ov::frontend::onnx::tests::is_graph_iterator_enabled()) {
-        GTEST_SKIP() << "This test requires GraphIterator (ONNX_ITERATOR=1)";
-    }
     std::shared_ptr<ov::Model> model;
     ASSERT_NO_THROW(model = load_and_convert("topological_sort/reverse_chain.onnx"));
     ASSERT_NE(model, nullptr);
@@ -395,9 +389,6 @@ TEST(FrontEndGraphIteratorTest, topological_sort_reverse_chain) {
 
 // Diamond pattern (unsorted) — multiple valid orderings exist.
 TEST(FrontEndGraphIteratorTest, topological_sort_diamond_unsorted) {
-    if (!ov::frontend::onnx::tests::is_graph_iterator_enabled()) {
-        GTEST_SKIP() << "This test requires GraphIterator (ONNX_ITERATOR=1)";
-    }
     std::shared_ptr<ov::Model> model;
     ASSERT_NO_THROW(model = load_and_convert("topological_sort/diamond_unsorted.onnx"));
     ASSERT_NE(model, nullptr);
@@ -412,9 +403,6 @@ TEST(FrontEndGraphIteratorTest, topological_sort_diamond_unsorted) {
 
 // Unsorted node depends on initializer — initializers must be treated as known.
 TEST(FrontEndGraphIteratorTest, topological_sort_initializer_dependency) {
-    if (!ov::frontend::onnx::tests::is_graph_iterator_enabled()) {
-        GTEST_SKIP() << "This test requires GraphIterator (ONNX_ITERATOR=1)";
-    }
     std::shared_ptr<ov::Model> model;
     ASSERT_NO_THROW(model = load_and_convert("topological_sort/initializer_dep_unsorted.onnx"));
     ASSERT_NE(model, nullptr);
@@ -441,9 +429,6 @@ static std::pair<ov::frontend::FrontEnd::Ptr, ov::frontend::InputModel::Ptr> loa
 
 // Select a single output out of three.
 TEST(FrontEndGraphIteratorTest, override_all_outputs_select_single) {
-    if (!ov::frontend::onnx::tests::is_graph_iterator_enabled()) {
-        GTEST_SKIP() << "This test requires GraphIterator (ONNX_ITERATOR=1)";
-    }
     auto [fe, input_model] = load_split_model();
     ASSERT_NE(input_model, nullptr);
 
@@ -468,9 +453,6 @@ TEST(FrontEndGraphIteratorTest, override_all_outputs_select_single) {
 
 // Select two outputs out of three (subset).
 TEST(FrontEndGraphIteratorTest, override_all_outputs_select_subset) {
-    if (!ov::frontend::onnx::tests::is_graph_iterator_enabled()) {
-        GTEST_SKIP() << "This test requires GraphIterator (ONNX_ITERATOR=1)";
-    }
     auto [fe, input_model] = load_split_model();
     ASSERT_NE(input_model, nullptr);
 
@@ -495,9 +477,6 @@ TEST(FrontEndGraphIteratorTest, override_all_outputs_select_subset) {
 
 // Reverse the order of all three outputs.
 TEST(FrontEndGraphIteratorTest, override_all_outputs_reorder) {
-    if (!ov::frontend::onnx::tests::is_graph_iterator_enabled()) {
-        GTEST_SKIP() << "This test requires GraphIterator (ONNX_ITERATOR=1)";
-    }
     auto [fe, input_model] = load_split_model();
     ASSERT_NE(input_model, nullptr);
 
@@ -521,9 +500,6 @@ TEST(FrontEndGraphIteratorTest, override_all_outputs_reorder) {
 
 // Passing a place from a different model should throw NotImplementedFailure.
 TEST(FrontEndGraphIteratorTest, override_all_outputs_invalid_place_throws) {
-    if (!ov::frontend::onnx::tests::is_graph_iterator_enabled()) {
-        GTEST_SKIP() << "This test requires GraphIterator (ONNX_ITERATOR=1)";
-    }
     auto [fe, input_model] = load_split_model();
     ASSERT_NE(input_model, nullptr);
 
@@ -539,9 +515,6 @@ TEST(FrontEndGraphIteratorTest, override_all_outputs_invalid_place_throws) {
 
 // Passing an empty output list should throw a general check failure.
 TEST(FrontEndGraphIteratorTest, override_all_outputs_empty_throws) {
-    if (!ov::frontend::onnx::tests::is_graph_iterator_enabled()) {
-        GTEST_SKIP() << "This test requires GraphIterator (ONNX_ITERATOR=1)";
-    }
     auto [fe, input_model] = load_split_model();
     ASSERT_NE(input_model, nullptr);
 
@@ -885,9 +858,6 @@ protected:
 };
 
 TEST_P(FrontEndConvertIteratorEquivalence, matches_two_pass_place_graph) {
-    if (!ov::frontend::onnx::tests::is_graph_iterator_enabled()) {
-        GTEST_SKIP() << "This test requires GraphIterator (ONNX_ITERATOR=1)";
-    }
     const auto path =
         ov::util::path_join({ov::test::utils::getExecutableDirectory(), TEST_ONNX_MODELS_DIRNAME, GetParam()});
 
