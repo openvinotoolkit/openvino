@@ -92,16 +92,23 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/ops/moe_scatter_reduce_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/add_onednn_optimization_attributes_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/add_required_reorders_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/alias_analysis_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/alias_validation_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/basic_memory_dependencies_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/clamp_fp16_output_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/concat_holder_pool_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/dynamic_concat_holder_pool_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/fuse_primitives_with_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/handle_reshape.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f12_f14_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f8_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_external_buffer_predicate_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_sum_into_view_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_conflict_resolution_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/kernels_cache_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/mark_shape_of_subgraphs_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/memory_mode_legacy_neutral_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/mark_state_init_subgraphs_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/memory_dependency_construction_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/memory_pool_stale_user_records_test.cpp
@@ -118,6 +125,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/reorder_inputs_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/reorder_transfer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/select_preferred_formats_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/sum_root_pool_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/test_module_fusing_reorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/trim_to_outputs_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_infer/activation_si_test.cpp

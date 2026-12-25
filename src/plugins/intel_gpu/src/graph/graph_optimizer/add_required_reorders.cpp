@@ -282,7 +282,14 @@ void add_required_reorders::run(program& p) {
                                         (usr->is_in_shape_of_subgraph() && (out_layout.data_type != dep_layout.data_type));
                 required_reorder &= !eltwise_node.need_align_for_numpy_broadcast(dep_layout);
                 if (required_reorder) {
-                    auto new_reorder = std::make_shared<reorder>(dep.id() + "_reorder_" + usr->id(), dep.id(), out_layout.format, out_layout.data_type);
+                    const auto reorder_id = dep.id() + "_reorder_" + usr->id();
+                    if (p.has_node(reorder_id) && dep.get_outputs_count() == 1) {
+                        // The same single-output producer feeds this eltwise through more than one input: reuse the reorder inserted for the
+                        // previous input instead of inserting a second node with the same id.
+                        usr->replace_dependency(i, p.get_node(reorder_id));
+                        continue;
+                    }
+                    auto new_reorder = std::make_shared<reorder>(reorder_id, dep.id(), out_layout.format, out_layout.data_type);
                     auto& new_reorder_node = p.get_or_create(new_reorder);
                     p.add_intermediate(new_reorder_node, *usr, dep);
                     new_reorder_node.recalc_output_layouts(false);

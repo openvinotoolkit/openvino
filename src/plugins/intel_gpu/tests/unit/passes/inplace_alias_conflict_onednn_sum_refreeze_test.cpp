@@ -23,6 +23,7 @@
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/arg_max_min.hpp"
 #include "intel_gpu/primitives/concatenation.hpp"
 #include "intel_gpu/primitives/convolution.hpp"
 #include "intel_gpu/primitives/data.hpp"
@@ -144,6 +145,7 @@ struct refreeze_graph {
     std::vector<std::string> custom_outputs;  // empty: the sink reorder is the only output
     std::vector<std::pair<std::string, layout>> inputs;
     bool new_shape_infer = true;
+    bool unified = false;                  // memory_optimization_mode=unified_pool (port-aware owner walk of the multi-output port cases)
     bool int_in1 = false;                  // in1 holds integer values: the f16 -> i8 input reorders of the OCL and oneDNN paths round fractions differently
     std::vector<std::string> extra_probe;  // node ids whose output buffer is compared after execute() (not network outputs)
     // Host memory of the `data` primitives, kept to rebuild from the same topology more than once (see keep_data_alive()).
@@ -172,6 +174,9 @@ using hook_t = std::function<void(program&)>;
 program::ptr build_staged(engine& eng, const refreeze_graph& g, const hook_t& hook, QueueTypes q = QueueTypes::in_order) {
     keep_data_alive(g);
     auto cfg = opt_config(eng, g.forced, g.custom_outputs, q, g.new_shape_infer);
+    if (g.unified) {
+        cfg.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::unified_pool));
+    }
     auto prog = program::build_program(eng, g.t, cfg, /*is_internal=*/false, /*no_optimizations=*/true);
     program_wrapper::pre_optimize_graph(*prog, false);
     program_wrapper::run_graph_compilation(*prog);
@@ -1183,42 +1188,63 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, control_group_in_order) {
     expect_inplace_consistent(*prog, net.get(), "W", dep, true);
 }
 
-TEST(inplace_alias_conflict_onednn_sum_refreeze, out_of_order_request_runs_in_order_when_onednn_is_enabled) {
+// ExecutionConfig::finalize_impl forces the in-order queue whenever oneDNN is on, so a oneDNN sum never meets an
+// out-of-order queue. The OOOQ *request* below is therefore forced back to in_order; the behaviour must equal the in_order variant.
+TEST(inplace_alias_conflict_onednn_sum_refreeze_queue_type, oooq_request_is_forced_in_order_with_onednn) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
     int32_t dep = -1;
-    {
+    size_t entries_in_order = 0;
+    for (const auto q : {QueueTypes::in_order, QueueTypes::out_of_order}) {
         std::shared_ptr<network> net;
-        auto prog = run_and_compare(
-            eng,
-            g,
-            [&](program& p) {
-                dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx;
-            },
-            "out_of_order request, in-place sum",
-            QueueTypes::out_of_order,
-            {},
-            &net);
-        ASSERT_EQ(prog->get_config().get_queue_type(), QueueTypes::in_order) << "oneDNN enabled: the requested out_of_order queue must be forced to in_order";
+        auto prog = run_and_compare(eng, g, [&](program& p) { dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx; }, "queue_type_request",
+                                    q, {}, &net);
+        EXPECT_EQ(prog->get_config().get_queue_type(), QueueTypes::in_order) << "oneDNN forces the in-order queue (requested "
+                                                                                << (q == QueueTypes::in_order ? "in_order" : "out_of_order") << ")";
         expect_inplace_consistent(*prog, net.get(), "W", dep, true);
+        const size_t n_entries = count_inplace_entries(prog->get_node("W"));
+        if (q == QueueTypes::in_order) {
+            entries_in_order = n_entries;
+        } else {
+            EXPECT_EQ(n_entries, entries_in_order) << "forced-in_order result differs from the in_order variant";
+        }
     }
-    {
+    size_t downgraded_in_order = 0;
+    for (const auto q : {QueueTypes::in_order, QueueTypes::out_of_order}) {
         std::shared_ptr<network> net;
-        auto prog = run_and_compare(
-            eng,
-            g,
-            [&](program& p) {
-                dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx;
-                p.get_node("X").set_output(true);
-            },
-            "out_of_order request, downgrade",
-            QueueTypes::out_of_order,
-            {"X"},
-            &net);
-        ASSERT_EQ(prog->get_config().get_queue_type(), QueueTypes::in_order);
+        auto prog = run_and_compare(eng, g, [&](program& p) {
+            dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx;
+            p.get_node("X").set_output(true);
+        }, "oooq_request_downgrade", q, {"X"}, &net);
+        EXPECT_EQ(prog->get_config().get_queue_type(), QueueTypes::in_order);
         expect_inplace_consistent(*prog, net.get(), "W", dep, false);
+        const size_t n_entries = count_inplace_entries(prog->get_node("W"));
+        if (q == QueueTypes::in_order) {
+            downgraded_in_order = n_entries;
+        } else {
+            EXPECT_EQ(n_entries, downgraded_in_order);
+        }
     }
+}
+
+// A genuine out-of-order queue needs use_onednn(false) set as a *user* property (see finalize_impl). Then no oneDNN impl exists, hence no
+// frozen in-place sum / mul entry anywhere, and the result still matches the reference. Does not need a oneDNN device.
+TEST(inplace_alias_conflict_onednn_sum_refreeze_queue_type, true_oooq_without_onednn_has_no_inplace_sum) {
+    auto& eng = get_test_engine();
+    auto g = build_base(eng);
+    g.forced["W"] = impl_desc(impl_types::ocl);
+    auto cfg = opt_config(eng, g.forced, g.custom_outputs, QueueTypes::out_of_order, g.new_shape_infer);
+    cfg.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
+    auto prog = program::build_program(eng, g.t, cfg);
+    ASSERT_EQ(prog->get_config().get_queue_type(), QueueTypes::out_of_order) << "construction not formed: queue was not kept out_of_order";
+    for (auto* n : prog->get_processing_order()) {
+        EXPECT_EQ(count_inplace_entries(*n), 0u) << n->id();
+        EXPECT_FALSE(n->get_selected_impl() && n->get_selected_impl()->is_onednn()) << n->id();
+    }
+    network net(prog, 0);
+    auto res = run_net(net, eng, g);
+    expect_match(res, run_reference(eng, g), "true_oooq_without_onednn");
 }
 
 // =============================================================================================================================
@@ -1760,5 +1786,159 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, concat_slot_rule_alone_downgrad
 // byte size, which prepare_primitive_fusing does not fuse as an outer dependency on the available primitives. The decision function
 // covers it (frozen_sum_downgrade_reason, dep_port_not_zero) and the Debug assertion in primitive_inst::rebind_reused_eltw_output makes the case
 // loud if it ever becomes reachable.
+
+
+// =============================================================================================================================
+// Multi-output producers. M = arg_max_min with two f16 {32,16} outputs (values on port 0, "indices" on port 1).
+//   (1) the sum dependency is reached at port k > 0;
+//   (2) the writer reads another port of the same producer that the sum dependency comes from (the owner equality is node-only, the
+//       start_port makes the owner walk follow the port the consumer actually reads);
+//   (3) another port of the sum dependency's producer is an in-place concat slot (the runtime ignores ports for concat slots).
+// In every case the four sides must agree; here all of them must say "binary_add" (no in-place sum).
+// =============================================================================================================================
+namespace {
+
+void add_multi_output_producer(engine& eng, topology& t, const std::string& id, const std::string& in) {
+    auto k = eng.allocate_memory(layout{ov::PartialShape{1}, data_types::i32, format::bfyx});
+    set_values<int32_t>(k, {16});
+    t.add(cldnn::data(id + "_k", k));
+    auto arg = arg_max_min(id, {input_info(in), input_info(id + "_k")}, ov::op::TopKMode::MAX, 16, 1, ov::op::TopKSortType::SORT_VALUES,
+                           false, false, data_types::f16, 2);
+    arg.output_paddings = {padding(), padding()};
+    arg.output_data_types = {optional_data_type{data_types::f16}, optional_data_type{data_types::f16}};
+    t.add(arg);
+}
+
+refreeze_graph build_multi_output(engine& eng, int variant) {
+    refreeze_graph g;
+    g.unified = true;
+    auto& t = g.t;
+    t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
+    t.add(input_layout("in3", layout{kShape, data_types::f16, format::bfyx}));
+    g.inputs = {{"in1", layout{kShape, data_types::f16, format::bfyx}}, {"in3", layout{kShape, data_types::f16, format::bfyx}}};
+    add_multi_output_producer(eng, t, "M", "in3");
+    t.add(data("wW", make_fc_weights(eng, 16, 16, 0)));
+    // variant 1: sum dependency (M,1); variant 2: sum dependency (M,0) while W reads (M,1); variant 3: sum dependency (M,0), (M,1) is a concat slot
+    if (variant != 2) {
+        t.add(fully_connected("W", input_info("in1"), "wW"));
+    }
+    if (variant == 2) {
+        // W reads (M,1) through the no-op view V1 and sums into (M,0): the owner check must still see that the writer reads the dependency's owner M
+        t.add(strided_slice("V1", input_info("M", 1), {0, 0}, {32, 16}, {1, 1}, {}, {1, 1}, {}, {}, {}, ov::Shape{32, 16}));
+        t.add(fully_connected("W2", input_info("V1"), "wW"));
+        t.add(eltwise("S", {input_info("W2"), input_info("M", 0)}, eltwise_mode::sum));
+        g.forced.emplace("W2", impl_desc(impl_types::onednn));
+    } else {
+        if (variant == 3) {
+            // the sum dependency is a single-user no-op view V of (M,0); (M,1) is the concat slot
+            t.add(strided_slice("V", input_info("M", 0), {0, 0}, {32, 16}, {1, 1}, {}, {1, 1}, {}, {}, {}, ov::Shape{32, 16}));
+            t.add(eltwise("S", {input_info("W"), input_info("V")}, eltwise_mode::sum));
+        } else {
+            t.add(eltwise("S", {input_info("W"), input_info("M", 1)}, eltwise_mode::sum));
+        }
+    }
+    if (variant == 3) {
+        t.add(data("wX", make_fc_weights(eng, 16, 16, 1)));
+        t.add(fully_connected("X", input_info("in1"), "wX"));
+        t.add(concatenation("C", {input_info("M", 1), input_info("X")}, 0));
+        t.add(reorder("out_C", input_info("C"), format::bfyx, data_types::f32));
+        g.forced.emplace("X", impl_desc(impl_types::ocl));
+        g.forced.emplace("C", impl_desc(impl_types::ocl));
+        g.outs.push_back("out_C");
+    }
+    // the writer must not feed the network output directly (a sum into a user-visible buffer is rejected for that reason alone)
+    t.add(data("wZ", make_fc_weights(eng, 16, 16, 2)));
+    t.add(fully_connected("Z", input_info("S"), "wZ"));
+    g.forced.emplace("Z", impl_desc(impl_types::ocl));
+    t.add(reorder("out_S", input_info("Z"), format::bfyx, data_types::f32));
+    g.outs.push_back("out_S");
+    if (variant != 2) {
+        g.forced.emplace("W", impl_desc(impl_types::onednn));
+    }
+    return g;
+}
+
+// the node that carries the fused sum
+std::string sum_writer(program& p, const refreeze_graph& g) {
+    (void)g;
+    // the fused node can take the id of a fused output reorder, so search by content
+    for (auto* n : p.get_processing_order()) {
+        if (n->is_type<fully_connected>() && fused_op_of_mode(*n, eltwise_mode::sum) != nullptr) {
+            return n->id();
+        }
+    }
+    return {};
+}
+
+void check_multi_output_case(int variant) {
+    REFREEZE_SKIP_IF_NO_IMMAD();
+    auto& eng = get_test_engine();
+    auto g = build_multi_output(eng, variant);
+    // variant 3: the pipeline never makes a multi-output predecessor an in-place concat slot (padding support), so the concat is turned into
+    // an in-place one by hand AFTER the oneDNN freeze (the frozen decision is a sum), before post_optimize_graph / the freeze-time re-check.
+    bool frozen_sum_before = false;
+    hook_t hook;
+    if (variant == 3) {
+        hook = [&](program& p) {
+            for (auto* n : p.get_processing_order()) {
+                if (n->is_type<fully_connected>() && fused_op_of_mode(*n, eltwise_mode::sum) != nullptr) {
+                    const auto* op = fused_op_of_mode(*n, eltwise_mode::sum);
+                    frozen_sum_before = fusing::is_frozen_inplace_post_op(*n, op->outer_dep_start_idx, eltwise_mode::sum);
+                    // the live predicate before the divergence: sum (so the rejection below is attributable to the concat slot)
+                    EXPECT_EQ(fusing::get_add_fusing_type(*n, *op), add_fusing_type::sum) << "vacuity: sum before C becomes in-place";
+                }
+            }
+            p.get_node("C").can_be_optimized(true);
+        };
+    }
+    auto prog = build_staged(eng, g, hook);
+    const std::string flags = dump_flags(*prog);
+    const std::string w_id = sum_writer(*prog, g);
+    if (w_id.empty() && variant == 2) {
+        GTEST_SKIP() << "the eltwise is not fused when the FC reads the same multi-output producer (fusing refuses): this port case is uncovered\n" << flags;
+    }
+    ASSERT_FALSE(w_id.empty()) << "vacuity: the eltwise sum must be fused into an FC\n" << flags;
+    auto& w = prog->get_node(w_id);
+    const auto* op = fused_op_of_mode(w, eltwise_mode::sum);
+    ASSERT_NE(op, nullptr);
+    if (variant == 3) {
+        ASSERT_TRUE(prog->get_node("C").can_be_optimized()) << "vacuity: C must be an in-place concat\n" << flags;
+        ASSERT_TRUE(frozen_sum_before) << "vacuity: the freeze must have chosen sum\n" << flags;
+        // the freeze-time re-check downgraded it with the live reason
+        EXPECT_NE(fusing::frozen_sum_downgrade_reason(w, op->outer_dep_start_idx), reason_t::none);
+    }
+    // exact live predicate rejects the in-place sum, and all four sides agree on "not in place"
+    if (variant == 1) {
+        // the structural predicate does not look at the port; the freeze-time re-check rejects a sum whose dependency is read at port k>0
+        EXPECT_EQ(fusing::frozen_sum_downgrade_reason(w, op->outer_dep_start_idx), reason_t::dep_port_not_zero) << flags;
+    } else {
+        EXPECT_NE(fusing::get_add_fusing_type(w, *op), add_fusing_type::sum) << flags;
+    }
+    expect_inplace_consistent(*prog, nullptr, w_id, op->outer_dep_start_idx, /*expect_inplace=*/false);
+    if (variant == 3) {
+        return;  // the manually forced in-place concat is not executable: program-level checks only
+    }
+    auto net = std::make_shared<network>(prog, 0);
+    auto res = run_net(*net, eng, g);
+    auto g_ref = build_multi_output(eng, variant);  // fresh topology: the optimized program above may rewrite shared primitives
+    auto ref = run_reference(eng, g_ref);
+    expect_match(res, ref, "multi_output_port_variant" + std::to_string(variant));
+}
+
+}  // namespace
+
+TEST(inplace_alias_conflict_onednn_sum_refreeze_port, sum_dependency_at_nonzero_port_is_not_in_place) {
+    check_multi_output_case(1);
+}
+
+TEST(inplace_alias_conflict_onednn_sum_refreeze_port, writer_reading_another_port_of_the_dependency_producer_is_not_in_place) {
+    check_multi_output_case(2);
+}
+
+// With the port-aware owner walk the dependency (M,0) resolves to M, which is not a concat; the in-place concat slot sits on port 1 of M.
+// get_add_fusing_type must still reject (conservative: multi-output node that is a slot of an in-place concat on any port).
+TEST(inplace_alias_conflict_onednn_sum_refreeze_port, other_port_that_is_a_concat_slot_rejects_sum) {
+    check_multi_output_case(3);
+}
 
 #endif  // ENABLE_ONEDNN_FOR_GPU

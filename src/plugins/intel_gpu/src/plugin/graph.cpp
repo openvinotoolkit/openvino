@@ -143,9 +143,22 @@ Graph::Graph(cldnn::BinaryInputBuffer &ib, const RemoteContextImpl::Ptr& context
 
     IstreamAttributeVisitor<cldnn::BinaryInputBuffer> visitor(ib);
     m_config.visit_attributes(visitor);
+    // The memory optimization mode is not part of the cache key: the blob must run with the mode it was compiled with.
+    // The unified_pool analysis assumes the in-order queue the blob was compiled for, so the queue type is part of the blob contract as well.
+    const auto blob_memory_mode = m_config.get_memory_optimization_mode();
+    const auto blob_queue = m_config.get_queue_type();
     m_config.set_user_property(config.get_user_properties()); // Copy user properties if those were modified on import call
     m_config.set_user_property({ov::hint::model(std::shared_ptr<const ov::Model>(nullptr))});
     m_config.finalize(context.get(), nullptr);
+    // An import property or the environment (applied in finalize) can request another mode or queue type than the ones the blob was compiled with.
+    OPENVINO_ASSERT(m_config.get_memory_optimization_mode() == blob_memory_mode,
+                    "[GPU] The compiled blob was built with GPU_MEMORY_OPTIMIZATION_MODE=", blob_memory_mode,
+                    " but ", m_config.get_memory_optimization_mode(),
+                    " is requested at import (through an import property or the environment); recompile the model.");
+    OPENVINO_ASSERT(blob_memory_mode != ov::intel_gpu::MemoryOptMode::unified_pool || m_config.get_queue_type() == blob_queue,
+                    "[GPU] The compiled blob was built with the memory optimization mode unified_pool and queue type ", blob_queue,
+                    " but queue type ", m_config.get_queue_type(),
+                    " is requested at import (through an import property or the environment); recompile the model.");
 
     auto imported_prog = std::make_shared<cldnn::program>(get_engine(), m_config);
     // Not passing MODEL_PTR through m_config because values in m_config are immutable after config finalization.

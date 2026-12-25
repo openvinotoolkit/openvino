@@ -442,6 +442,16 @@ public:
     bool has_inner_networks() const;
     void allocate_internal_buffers(bool reset = true);
 
+    // Where the output buffer of (node, port) comes from. POOL_AS_ROOT / ZERO_ALLOC_MEMBER are decided by the serialized class-level
+    // flags only; DIRECT / LEGACY_POOL keep the pre-existing runtime predicate (`!can_share_buffer || runtime_cbo || is_output`), where
+    // runtime_cbo is impl_params.can_be_optimized() (it flips per iteration for dynamic nodes). With default flags the result is identical
+    // to the old inline predicate.
+    enum class alloc_route { LEGACY_POOL, DIRECT, POOL_AS_ROOT, ZERO_ALLOC_MEMBER };
+    static alloc_route allocation_route(const program_node& node, size_t port, bool runtime_cbo);
+    // A layout a pooled dynamic holder (and its slot predecessors) may have: no padding in any dimension and a non-blocked format.
+    // `_dynamic_dims_mask` alone is not padding.
+    static bool holder_layout_is_plain(const layout& l);
+
     static memory::ptr allocate_output(engine& engine,
                                        memory_pool& pool,
                                        const program_node& node,
@@ -601,6 +611,12 @@ protected:
     void update_impl(bool use_async_compilation);
     bool try_bind_remote_permute_output(const layout& actual_layout);
     void realloc_if_needed(bool prev_execution_skipped = false);
+    // True for a promoted dynamic in-place concat holder (concatenation && is_dynamic && is_pool_class_root && can_share_buffer && !is_output).
+    bool is_dynamic_pool_class_holder() const;
+    // Restore the slot binding of every predecessor after the holder output buffer may have changed. old_block: _outputs[0] before
+    // realloc_outputs() ran (may be null).
+    void rebind_concat_slots(const memory::ptr& old_block);
+    bool _enqueued_this_round = false;  // set in execute() when a kernel is enqueued, cleared in reset_flags(); read by rebind_concat_slots
     void realloc_outputs(bool prev_execution_skipped = false);
     void realloc_outputs_for_stateless_kv();
     void realloc_intermediates();

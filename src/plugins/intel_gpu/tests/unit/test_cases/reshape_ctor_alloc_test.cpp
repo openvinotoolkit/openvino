@@ -51,7 +51,6 @@ TEST(reshape_ctor_alloc, non_optimized_static_reshape_allocates_output_once) {
     network net(prog, 0);
     const auto cur1 = used_device_total(*eng);
     const auto peak = eng->get_max_used_device_memory();
-    std::cout << "[reshape_ctor_alloc] cur0=" << cur0 << " cur1=" << cur1 << " peak=" << peak << " out_bytes=" << out_bytes << std::endl;
     ASSERT_GE(cur1, cur0 + out_bytes) << "the reshape output must be allocated at construction";
     EXPECT_LT(peak - cur1, out_bytes) << "construction peak exceeds the footprint by a whole output block: the reshape output was allocated twice";
 }
