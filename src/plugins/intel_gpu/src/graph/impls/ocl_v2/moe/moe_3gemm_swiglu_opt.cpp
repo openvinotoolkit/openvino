@@ -3035,32 +3035,46 @@ public:
                 // OTD: unique experts > capacity → explicit fallback to per-expert loop
                 return exec_per_expert_onednn_linear(events, stream, instance, scratch);
             }
-            // Non-OTD path: build mask from original expert IDs
-            expert_mask_cpu expert_mask;
-            get_expert_mask_from_gpu(config, batch_mem_ptr, stream, expert_mask, token_num);
+            // Non-OTD path: build mask directly via 2-pass counting sort (avoids per-expert vector allocations).
+            const int total_pairs = static_cast<int>(token_num) * max_topk;
+            std::vector<int32_t> topk_buf(total_pairs);
+            batch_mem_ptr->copy_to(stream, topk_buf.data(), 0, 0, topk_buf.size() * sizeof(int32_t), true);
 
-            int tokens_iter = 0;
-            int experts_iter = 0;
+            std::vector<int32_t> expert_counts(num_total_experts, 0);
+            for (int i = 0; i < total_pairs; i++) {
+                const int32_t expert_no = topk_buf[i];
+                if (expert_no < 0 || expert_no >= num_total_experts) {
+                    OPENVINO_THROW("expert_no ", expert_no, " exceed max_expert_num ", num_total_experts);
+                }
+                ++expert_counts[expert_no];
+            }
+
+            std::vector<int32_t> write_pos(num_total_experts, 0);
             int32_t running_offset = 0;
+            int experts_iter = 0;
             for (int e = 0; e < num_total_experts; e++) {
-                auto n = static_cast<int32_t>(expert_mask.batch[e].size());
+                write_pos[e] = running_offset;
+                const int32_t n = expert_counts[e];
                 running_offset += n;
                 grouped_offsets_cpu[e] = running_offset;  // exclusive end of expert e
                 if (n > 0) {
-                    tokens_lens_per_expert_cpu[experts_iter] = n;
-                    ++experts_iter;
+                    tokens_lens_per_expert_cpu[experts_iter++] = n;
                     ++num_actually_used_experts;
-                    for (size_t j = 0; j < expert_mask.batch[e].size(); j++) {
-                        row_lut_cpu[expert_mask.topk[e][j]] = tokens_iter;
-                        tokens_per_expert_cpu[tokens_iter++] = expert_mask.batch[e][j];
-                    }
+                }
+            }
+
+            for (int b = 0; b < static_cast<int>(token_num); b++) {
+                const int base = b * max_topk;
+                for (int t = 0; t < max_topk; t++) {
+                    const int32_t expert_no = topk_buf[base + t];
+                    const int32_t pos = write_pos[expert_no]++;
+                    row_lut_cpu[base + t] = pos;
+                    tokens_per_expert_cpu[pos] = b;
                 }
             }
         }
 
         int total_gathered_tokens = static_cast<int>(token_num) * max_topk;
-
-        intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]->copy_from(stream, row_lut_cpu.data(), 0, 0, row_lut_cpu.size() * sizeof(row_lut_cpu[0]), true);
 
         // Compute actual max tokens assigned to any single expert.
         int max_tokens_per_expert = 0;
@@ -3072,9 +3086,13 @@ public:
                                << ", max_tokens_per_expert=" << max_tokens_per_expert << ", num_actually_used_experts=" << num_actually_used_experts
                                << std::endl;
 
-        // Upload metadata: token list for gather, end-offsets for OneDNN. row_lut was uploaded above.
+        // Upload metadata: row_lut for scatter_reduce, token list for gather, end-offsets for OneDNN.
+        // On an in-order queue, waiting on the final copy guarantees the preceding two host buffers are also done.
+        const bool sync_each_upload = stream.get_queue_type() != QueueTypes::in_order || grouped_offsets_cpu.empty();
+        intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]
+            ->copy_from(stream, row_lut_cpu.data(), 0, 0, row_lut_cpu.size() * sizeof(row_lut_cpu[0]), sync_each_upload);
         intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT]
-            ->copy_from(stream, tokens_per_expert_cpu.data(), 0, 0, tokens_per_expert_cpu.size() * sizeof(tokens_per_expert_cpu[0]), true);
+            ->copy_from(stream, tokens_per_expert_cpu.data(), 0, 0, tokens_per_expert_cpu.size() * sizeof(tokens_per_expert_cpu[0]), sync_each_upload);
         intermediates_memories[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS]
             ->copy_from(stream, grouped_offsets_cpu.data(), 0, 0, grouped_offsets_cpu.size() * sizeof(grouped_offsets_cpu[0]), true);
         size_t int3_tile_count = 0;
@@ -3125,13 +3143,18 @@ public:
                                              size_t rows) const {
         constexpr size_t simd = MoE3GemmDynQuan::SIMD;
         const size_t groups = rows * dyn_quan_groups(proj);
+        const size_t max_lws_groups = std::min<size_t>(16, instance.get_impl_params()->get_device_info().max_work_group_size / simd);
+        size_t lws_groups = std::min(groups, max_lws_groups);
+        while (lws_groups > 1 && groups % lws_groups != 0) {
+            --lws_groups;
+        }
         return execute_stage({ret_event},
                              instance,
                              proj == MoE3GemmDynQuan::Projection::DOWN ? *dyn_quan_quantize_down : *dyn_quan_quantize_gate_up,
                              {input},
                              {quantized, scales},
                              {groups * simd, 1, 1},
-                             {simd, 1, 1});
+                             {lws_groups * simd, 1, 1});
     }
 
     // moe_gather_ref: copies the token row of each gathered row into output, rows sorted by expert
