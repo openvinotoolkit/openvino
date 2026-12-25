@@ -191,6 +191,7 @@ set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/custom_shape_infer/strided_slice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/custom_shape_infer/transpose.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/custom_shape_infer/unsqueeze.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/nodes/executors/dnnl/matmul_dynamic_impl_type_test.cpp
 )
 
 set(CPU_UNIT_TESTS_X64_SRCS
