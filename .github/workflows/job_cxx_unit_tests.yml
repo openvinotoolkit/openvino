@@ -294,7 +294,7 @@ jobs:
           ${{ env.INSTALL_TEST_DIR }}/ov_hetero_func_tests --gtest_print_time=1 --gtest_output=xml:${{ env.INSTALL_TEST_DIR }}/TEST-OVHeteroFuncTests.xml --gtest_filter="*smoke*" --gtest_filter=-"nightly*"
 
       # R30-4: the runtime extension gates of the package. <install>/tests/tests holds the test binaries, the mocks they
-      # load (OV_EXT_MOCK_DIR and the sample libraries, see the CTestTestfile) and a Testfile that runs `ctest -L OV_EXT`
+      # load (OV_EXT_MOCK_DIR and the sample libraries, see the CTestTestfile) and a Testfile that runs the OV_EXT gates
       # from there against the library of the package (runtime/lib/<arch>/libopenvino_runtime_extension.so); the step
       # needs neither the build tree nor a source checkout. The checks write their __pycache__ next to themselves, so the
       # run works in its directory.
@@ -304,19 +304,42 @@ jobs:
       # SPI, and UT-DEVAPI when a developer API operation header is built) is registered there with the OV_EXT label, so
       # the JUnit report of the run is the report of all of them: no test binary is run outside ctest.
       # A package built without ENABLE_OV_RUNTIME_EXTENSION carries no gates and the step is a no-op; with the option on,
-      # a missing directory fails the step instead of passing silently.
+      # a missing directory fails the step instead of passing silently. --no-tests=error fails a lost label the same way.
+      # Every platform that builds the extension runs the gates: ctest must be found on the Unix runners.
       - name: Runtime extension tests
-        if: ${{ runner.os == 'Linux' }}
+        if: ${{ runner.os != 'Windows' }}
         run: |
           if [ ! -f "${{ env.INSTALL_TEST_DIR }}/tests/tests/CTestTestfile.cmake" ]; then
             echo "the package carries no runtime extension gates (build without ENABLE_OV_RUNTIME_EXTENSION)"
             exit 0
           fi
+          command -v ctest > /dev/null || { echo "::error::ctest is required to run the runtime extension gates"; exit 1; }
           ${{ env.SOURCE_COMMAND }} ${{ env.SETUPVARS }}
           cd ${{ env.INSTALL_TEST_DIR }}/tests/tests
           export PYTHONDONTWRITEBYTECODE=1
           ctest -L OV_EXT --no-tests=error --output-on-failure \
                 --output-junit ${{ env.INSTALL_TEST_DIR }}/TEST-OVRuntimeExtension.xml
+
+      # The same gates on Windows: the binaries, the mocks and the CTestTestfile are the same, the environment differs.
+      - name: Runtime extension tests (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $gates = "${{ env.INSTALL_TEST_DIR }}/tests/tests"
+          if (-not (Test-Path "$gates/CTestTestfile.cmake")) {
+            Write-Host "the package carries no runtime extension gates (build without ENABLE_OV_RUNTIME_EXTENSION)"
+            exit 0
+          }
+          if (-not (Get-Command ctest -ErrorAction SilentlyContinue)) {
+            Write-Output "::error::ctest is required to run the runtime extension gates"
+            exit 1
+          }
+          & "${{ env.SETUPVARS }}"
+          Push-Location $gates
+          $env:PYTHONDONTWRITEBYTECODE = 1
+          ctest -L OV_EXT --no-tests=error --output-on-failure `
+                --output-junit "${{ env.INSTALL_TEST_DIR }}/TEST-OVRuntimeExtension.xml"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Test Results
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main

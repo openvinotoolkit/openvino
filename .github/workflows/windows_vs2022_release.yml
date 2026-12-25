@@ -91,6 +91,7 @@ jobs:
             -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
             -DFETCHCONTENT_BASE_DIR="C:\fcc\ninja_multi_config"
+            -DENABLE_OV_RUNTIME_EXTENSION=ON
 
   Samples:
     needs: [ Build, Smart_CI ]

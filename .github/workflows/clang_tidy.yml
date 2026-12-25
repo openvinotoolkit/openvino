@@ -131,6 +131,8 @@ jobs:
       sccache-prefix: ubuntu24_x86_64_Release_itt_faster_build_clang_tidy
       build-target: openvino_intel_cpu_plugin
       compile-commands-artifact: compile_commands_clang_tidy_x86_64
+      # The runtime extension is built in the same configuration, so that its sources are analyzed too.
+      cmake-extra-args: '-DENABLE_OV_RUNTIME_EXTENSION=ON'
       build-extra-args: '--quiet -k 0'
 
   Build-aarch64:

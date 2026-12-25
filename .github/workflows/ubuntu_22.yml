@@ -167,6 +167,7 @@ jobs:
             -DCPACK_GENERATOR=TGZ
             -DENABLE_WHEEL=ON
             -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+            -DENABLE_OV_RUNTIME_EXTENSION=ON
 
   Debian_Packages:
     name: Debian Packages
