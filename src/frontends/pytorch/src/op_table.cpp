@@ -270,6 +270,7 @@ OP_CONVERTER(translate_size);
 OP_CONVERTER(translate_slice);
 OP_CONVERTER(translate_softmax);
 OP_CONVERTER(translate_sort);
+OP_CONVERTER(translate_sparse_mm);
 OP_CONVERTER(translate_split_with_sizes);
 OP_CONVERTER(translate_square);
 OP_CONVERTER(translate_squeeze);
@@ -286,6 +287,7 @@ OP_CONVERTER(translate_t);
 OP_CONVERTER(translate_mT);
 OP_CONVERTER(translate_take_along_dim);
 OP_CONVERTER(translate_to);
+OP_CONVERTER(translate_to_sparse);
 OP_CONVERTER(translate_topk);
 OP_CONVERTER(translate_transformer_encoder_layer_fwd);
 OP_CONVERTER(translate_transpose);
@@ -418,6 +420,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::_pad_packed_sequence", op::translate_pad_packed_sequence},
         {"aten::_set_item", op::translate_set_item},
         {"aten::_shape_as_tensor", op::translate_shape_as_tensor},
+        {"aten::_sparse_mm", op::translate_sparse_mm},
         {"aten::_transformer_encoder_layer_fwd", op::translate_transformer_encoder_layer_fwd},
         {"aten::_unique2", op::translate_unique2},
         {"aten::_upsample_bicubic2d_aa", op::translate_upsample_bicubic2d_aa},
@@ -806,6 +809,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         // aten::tensor_split - Supported in limited set of patterns
         {"aten::tile", op::translate_1to1_match_2_inputs<opset10::Tile>},
         {"aten::to", op::translate_to},
+        {"aten::to_sparse", op::translate_to_sparse},
         {"aten::topk", op::translate_topk},
         {"aten::transpose", op::quantizable_op<op::translate_transpose>},
         {"aten::tril", op::translate_tril},
