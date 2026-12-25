@@ -362,4 +362,144 @@ TEST(CompilerAdapterFactoryTests, GetCompilerInvalidCompilerTypeThrowsWithoutInv
     OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompiler(type, kPluginDevice), ov::Exception, "Invalid NPU_COMPILER_TYPE");
 }
 
+// The tests named *ForDescribedDevice compile for a device given by ov::compilation_device_descriptor, which only the
+// compiler-in-plugin can serve.
+TEST(CompilerAdapterFactoryTests, GetCompilerForDescribedDevicePreferPluginPassesTheDescribedDevice) {
+    fake_vcl::FakeVcl fake;
+    const CompilerAdapterFactory factory({}, fake.provider());
+
+    auto type = CompilerType::PREFER_PLUGIN;
+    EXPECT_NE(factory.getCompilerForDescribedDevice(type, kPluginDevice), nullptr);
+    EXPECT_EQ(type, CompilerType::PLUGIN);
+    ASSERT_EQ(fake.deviceDescs.size(), 1u);
+    EXPECT_EQ(fake.deviceDescs[0].deviceID, kPluginDevice.deviceId);
+    EXPECT_EQ(fake.deviceDescs[0].tileCount, kPluginDevice.numSlices);
+}
+
+TEST(CompilerAdapterFactoryTests, GetCompilerForDescribedDevicePrefersTheDescribedDeviceToTheBackendDevice) {
+    fake_vcl::FakeVcl fake;
+    const CompilerAdapterFactory factory(backendWith(kOtherPluginDevice), fake.provider());
+
+    auto type = CompilerType::PLUGIN;
+    EXPECT_NE(factory.getCompilerForDescribedDevice(type, kPluginDevice), nullptr);
+    ASSERT_EQ(fake.deviceDescs.size(), 1u);
+    EXPECT_EQ(fake.deviceDescs[0].deviceID, kPluginDevice.deviceId);
+}
+
+TEST(CompilerAdapterFactoryTests, GetCompilerForDescribedDevicePreferPluginIgnoresADriverOnlyBackendDevice) {
+    fake_vcl::FakeVcl fake;
+    const CompilerAdapterFactory factory(backendWith(kDriverOnlyDevice), fake.provider());
+
+    auto type = CompilerType::PREFER_PLUGIN;
+    EXPECT_NE(factory.getCompilerForDescribedDevice(type, kPluginDevice), nullptr);
+    EXPECT_EQ(type, CompilerType::PLUGIN);
+    ASSERT_EQ(fake.deviceDescs.size(), 1u);
+    EXPECT_EQ(fake.deviceDescs[0].deviceID, kPluginDevice.deviceId);
+}
+
+TEST(CompilerAdapterFactoryTests, GetCompilerForDescribedDeviceRejectsDriverWithoutInvokingProvider) {
+    const CompilerAdapterFactory factory(
+        backendWith(kPluginDevice),
+        vcl_provider::forbidden("A described device with the driver compiler must not request VCL entry points"));
+
+    auto decided = CompilerType::DRIVER;
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.decideCompilerTypeForDescribedDevice(decided, kPluginDevice),
+                                  ov::Exception,
+                                  "The driver compiler can only compile for the NPU device present in the system");
+
+    // Even for the device present in the system, as the driver compiler would compile for that very device
+    auto type = CompilerType::DRIVER;
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompilerForDescribedDevice(type, kPluginDevice),
+                                  ov::Exception,
+                                  "The driver compiler can only compile for the NPU device present in the system");
+}
+
+TEST(CompilerAdapterFactoryTests, GetCompilerForDescribedDevicePreferPluginRejectsDriverOnlyDevices) {
+    const CompilerAdapterFactory factory(
+        {},
+        vcl_provider::forbidden("A rejected PREFER_PLUGIN must not request VCL entry points"));
+    for (const auto& deviceProperties : {kDriverOnlyDevice, kUnknownDevice}) {
+        auto decided = CompilerType::PREFER_PLUGIN;
+        OV_EXPECT_THROW_HAS_SUBSTRING(factory.decideCompilerTypeForDescribedDevice(decided, deviceProperties),
+                                      ov::Exception,
+                                      "uses the driver compiler");
+
+        auto type = CompilerType::PREFER_PLUGIN;
+        OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompilerForDescribedDevice(type, deviceProperties),
+                                      ov::Exception,
+                                      "uses the driver compiler");
+    }
+}
+
+TEST(CompilerAdapterFactoryTests, GetCompilerForDescribedDeviceExplicitPluginServesDriverOnlyDevices) {
+    for (const auto& deviceProperties : {kDriverOnlyDevice, kUnknownDevice}) {
+        fake_vcl::FakeVcl fake;
+        const CompilerAdapterFactory factory({}, fake.provider());
+
+        auto type = CompilerType::PLUGIN;
+        EXPECT_NE(factory.getCompilerForDescribedDevice(type, deviceProperties), nullptr);
+        ASSERT_EQ(fake.deviceDescs.size(), 1u);
+        EXPECT_EQ(fake.deviceDescs[0].deviceID, deviceProperties.deviceId);
+    }
+}
+
+TEST(CompilerAdapterFactoryTests, DecideCompilerTypeForDescribedDeviceDoesNotInvokeProvider) {
+    const CompilerAdapterFactory factory(
+        backendWith(kPluginDevice),
+        vcl_provider::forbidden(
+            "Resolving the compiler type for a described device must not request VCL entry points"));
+
+    auto type = CompilerType::PREFER_PLUGIN;
+    factory.decideCompilerTypeForDescribedDevice(type, kPluginDevice);
+    EXPECT_EQ(type, CompilerType::PLUGIN);
+
+    type = CompilerType::PLUGIN;
+    factory.decideCompilerTypeForDescribedDevice(type, kDriverOnlyDevice);
+    EXPECT_EQ(type, CompilerType::PLUGIN);
+}
+
+// Online, an unavailable provider falls back to the driver compiler of the backend device
+TEST(CompilerAdapterFactoryTests, GetCompilerForDescribedDevicePreferPluginDoesNotFallBackToDriver) {
+    const CompilerAdapterFactory factory(backendWith(kPluginDevice), vcl_provider::unavailable());
+
+    auto type = CompilerType::PREFER_PLUGIN;
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompilerForDescribedDevice(type, kPluginDevice),
+                                  ov::Exception,
+                                  "VCL compiler loading failed");
+    EXPECT_EQ(type, CompilerType::PLUGIN);
+}
+
+TEST(CompilerAdapterFactoryTests, GetCompilerForDescribedDeviceCreationFailureDoesNotPreventALaterDevice) {
+    fake_vcl::FakeVcl fake;
+    const CompilerAdapterFactory factory({}, fake.provider());
+
+    // The fake does not look at the descriptor: the failure is scripted. kUnknownDevice has an ID no NPU has, to make
+    // clear that it stands for a descriptor the compiler cannot create a compiler for.
+    fake.failWith(fake_vcl::kCompilerCreate, VCL_RESULT_ERROR_INVALID_ARGUMENT);
+    auto type = CompilerType::PLUGIN;
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompilerForDescribedDevice(type, kUnknownDevice),
+                                  ov::Exception,
+                                  "VCL compiler loading failed");
+
+    // The same factory, so the same provider, then creates a compiler for a valid described device
+    fake.succeed(fake_vcl::kCompilerCreate);
+    type = CompilerType::PLUGIN;
+    EXPECT_NE(factory.getCompilerForDescribedDevice(type, kPluginDevice), nullptr);
+
+    ASSERT_EQ(fake.deviceDescs.size(), 2u);
+    EXPECT_EQ(fake.deviceDescs.front().deviceID, kUnknownDevice.deviceId);
+    EXPECT_EQ(fake.deviceDescs.back().deviceID, kPluginDevice.deviceId);
+}
+
+TEST(CompilerAdapterFactoryTests, GetCompilerForDescribedDeviceInvalidCompilerTypeThrowsWithoutInvokingProvider) {
+    const CompilerAdapterFactory factory(
+        {},
+        vcl_provider::forbidden("An invalid compiler type must not request VCL entry points"));
+    auto type = static_cast<CompilerType>(999);
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompilerForDescribedDevice(type, kPluginDevice),
+                                  ov::Exception,
+                                  "Invalid NPU_COMPILER_TYPE");
+}
+
 }  // namespace

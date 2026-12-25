@@ -42,6 +42,21 @@ std::optional<IDevice::DeviceProperties> getOnlineDeviceProperties(const std::sh
 std::string getOfflinePlatform(const std::string_view platform, const std::string_view deviceId);
 
 /**
+ * @brief Writes the device descriptor of a device: the text form of its properties, as exposed by
+ * ov::current_device_descriptor.
+ * @details The form is "npu.v1:deviceId=0x<hex>,subdeviceId=<decimal>,numSlices=<decimal>", with lower-case hex
+ * digits and no leading zeros. It does not depend on the locale.
+ */
+std::string serializeDeviceDescriptor(const IDevice::DeviceProperties& deviceProperties);
+
+/**
+ * @brief Reads a device descriptor written by serializeDeviceDescriptor().
+ * @throws ov::Exception if the text is not exactly in the form serializeDeviceDescriptor() writes, or if it has
+ * values no device reports: a device ID of 0 or wider than 16 bits, or no slices.
+ */
+IDevice::DeviceProperties parseDeviceDescriptor(const std::string_view descriptor);
+
+/**
  * @brief Gets the device by its ID.
  */
 std::shared_ptr<IEngineDevice> getDeviceById(const ov::SoPtr<IEngineBackend>& engineBackend,
@@ -53,6 +68,13 @@ IDevice::Uuid getDeviceUuid(const ov::SoPtr<IEngineBackend>& engineBackend, cons
 ov::device::LUID getDeviceLUID(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);
 uint32_t getSteppingNumber(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);
 uint32_t getMaxTiles(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);
+
+/**
+ * @brief Gets the device descriptor of the specified device, see serializeDeviceDescriptor().
+ * @throws ov::Exception if no device with the given name is available, or if the device reports values that
+ * parseDeviceDescriptor() rejects, as the descriptor could not be passed back.
+ */
+std::string getDeviceDescriptor(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);
 uint64_t getDeviceAllocMemSize(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);
 uint64_t getDeviceTotalMemSize(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);
 std::string getDeviceName(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);

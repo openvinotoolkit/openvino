@@ -43,13 +43,19 @@ constexpr std::string_view FAILED_IMPORT_MODEL_PREFACE = "Could not import the m
 constexpr std::string_view IMPORT_MODEL_UNEXPECTED_FAILURE_MESSAGE = "Unexpected exception while importing the model";
 
 /**
- * @brief Creates the compiler for the device described by `deviceProperties`, or, without them, the compiler-in-plugin
- * for `compilationPlatform`.
+ * @brief Creates the compiler-in-plugin for the device given by ov::compilation_device_descriptor, if `targetDevice`
+ * has it. Otherwise creates the compiler for the device described by `deviceProperties`, or, without them, the
+ * compiler-in-plugin for `compilationPlatform`.
  */
 std::unique_ptr<ICompilerAdapter> create_compiler(const CompilerAdapterFactory& factory,
                                                   ov::intel_npu::CompilerType& compilerType,
+                                                  const std::optional<IDevice::DeviceProperties>& targetDevice,
                                                   const std::optional<IDevice::DeviceProperties>& deviceProperties,
                                                   const std::string& compilationPlatform) {
+    if (targetDevice.has_value()) {
+        return factory.getCompilerForDescribedDevice(compilerType, targetDevice.value());
+    }
+
     if (deviceProperties.has_value()) {
         return factory.getCompiler(compilerType, deviceProperties);
     }
@@ -131,6 +137,7 @@ void register_options(const ov::SoPtr<intel_npu::IEngineBackend>& backend, intel
     REGISTER_OPTION(COMPILER_TYPE);
     REGISTER_OPTION(COMPILER_VERSION);
     REGISTER_OPTION(PLATFORM);
+    REGISTER_OPTION(COMPILATION_DEVICE_DESCRIPTOR);
     REGISTER_OPTION(CREATE_EXECUTOR);
     REGISTER_OPTION(DYNAMIC_SHAPE_TO_STATIC);
     REGISTER_OPTION(PROFILING_TYPE);
@@ -308,19 +315,35 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         return ov::npuw::ICompiledModel::create(model->clone(), shared_from_this(), npuwProperties);
     }
 
-    // DEVICE_ID can be passed both as an index and as a platform name.
-    // Identify the right device object to be taken into account when the target compilation platform is determined
-    std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
-    std::shared_ptr<IEngineDevice> device = utils::getDeviceById(_backend, deviceId);
+    // A device descriptor selects the device to compile for, as the local device does for online compilation. The local
+    // device is then neither looked up nor bound to the compiled model. As online, NPU_PLATFORM is not set: the
+    // compiler derives the platform from the device ID in the descriptor.
+    const auto targetDevice = _propertiesManager->determineCompilationTargetDevice(localProperties);
 
-    // Compile online for the device, unless NPU_PLATFORM names another platform
-    const auto platform = _propertiesManager->determinePlatform(localProperties);
-    const auto deviceProperties = utils::getOnlineDeviceProperties(device, platform);
-    const auto compilationPlatform =
-        deviceProperties.has_value() ? std::string() : utils::getOfflinePlatform(platform, deviceId);
+    std::shared_ptr<IEngineDevice> device;
+    std::optional<IDevice::DeviceProperties> deviceProperties;
+    std::string compilationPlatform;
+    if (targetDevice.has_value()) {
+        _logger.info("Compiling for the described device %s",
+                     utils::serializeDeviceDescriptor(targetDevice.value()).c_str());
+    } else {
+        // DEVICE_ID can be passed both as an index and as a platform name.
+        // Identify the right device object to be taken into account when the target compilation platform is
+        // determined
+        std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
+        device = utils::getDeviceById(_backend, deviceId);
+
+        // Compile online for the device, unless NPU_PLATFORM names another platform
+        const auto platform = _propertiesManager->determinePlatform(localProperties);
+        deviceProperties = utils::getOnlineDeviceProperties(device, platform);
+        if (!deviceProperties.has_value()) {
+            compilationPlatform = utils::getOfflinePlatform(platform, deviceId);
+        }
+    }
 
     ov::intel_npu::CompilerType compilerType = _propertiesManager->determineCompilerType(localProperties);
-    auto compiler = create_compiler(*_compilerAdapterFactory, compilerType, deviceProperties, compilationPlatform);
+    auto compiler =
+        create_compiler(*_compilerAdapterFactory, compilerType, targetDevice, deviceProperties, compilationPlatform);
 
     localProperties[ov::intel_npu::compiler_type.name()] = compilerType;
     if (!compilationPlatform.empty()) {
@@ -692,17 +715,26 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
 
     auto localProperties = properties;
 
-    std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
-    std::shared_ptr<IEngineDevice> device = utils::getDeviceById(_backend, deviceId);
+    // A device descriptor selects the device to query for, as in compile_model()
+    const auto targetDevice = _propertiesManager->determineCompilationTargetDevice(localProperties);
 
-    // Compile online for the device, unless NPU_PLATFORM names another platform
-    const auto platform = _propertiesManager->determinePlatform(localProperties);
-    const auto deviceProperties = utils::getOnlineDeviceProperties(device, platform);
-    const auto compilationPlatform =
-        deviceProperties.has_value() ? std::string() : utils::getOfflinePlatform(platform, deviceId);
+    std::optional<IDevice::DeviceProperties> deviceProperties;
+    std::string compilationPlatform;
+    if (!targetDevice.has_value()) {
+        std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
+        std::shared_ptr<IEngineDevice> device = utils::getDeviceById(_backend, deviceId);
+
+        // Compile online for the device, unless NPU_PLATFORM names another platform
+        const auto platform = _propertiesManager->determinePlatform(localProperties);
+        deviceProperties = utils::getOnlineDeviceProperties(device, platform);
+        if (!deviceProperties.has_value()) {
+            compilationPlatform = utils::getOfflinePlatform(platform, deviceId);
+        }
+    }
 
     ov::intel_npu::CompilerType compilerType = _propertiesManager->determineCompilerType(localProperties);
-    auto compiler = create_compiler(*_compilerAdapterFactory, compilerType, deviceProperties, compilationPlatform);
+    auto compiler =
+        create_compiler(*_compilerAdapterFactory, compilerType, targetDevice, deviceProperties, compilationPlatform);
 
     localProperties[ov::intel_npu::compiler_type.name()] = compilerType;
     if (!compilationPlatform.empty()) {
