@@ -4,18 +4,41 @@
 
 #include "openvino/op/if.hpp"
 
+#include <algorithm>
+
 #include "core/graph.hpp"
 #include "core/operator_set.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/frontend/exception.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
 #include "translate_session.hpp"
 using namespace ov::op;
 
 namespace ov::frontend::onnx::ai_onnx::opset_1 {
 
 namespace detail {
+static ov::Output<ov::Node> normalize_if_condition(const ov::Output<ov::Node>& condition) {
+    const auto& shape = condition.get_partial_shape();
+    if (shape.rank().is_static()) {
+        if (shape.rank().get_length() <= 1) {
+            return condition;
+        }
+        FRONT_END_GENERAL_CHECK(std::all_of(shape.begin(),
+                                           shape.end(),
+                                           [](const ov::Dimension& dim) {
+                                               return dim.compatible(ov::Dimension{1});
+                                           }),
+                                "ONNX If condition must contain exactly one element. Got shape ",
+                                shape);
+    }
+
+    // Reshaping to a scalar requires exactly one element at runtime.
+    const auto scalar_shape = v0::Constant::create(ov::element::i64, ov::Shape{0}, std::vector<int64_t>{});
+    return std::make_shared<v1::Reshape>(condition, scalar_shape, false);
+}
+
 ov::OutputVector if_legacy(const ov::frontend::onnx::Node& node) {
     const auto& ng_inputs = node.get_ov_inputs();
     FRONT_END_GENERAL_CHECK(ng_inputs.size() == 1, "If operator takes only one input");
@@ -32,7 +55,7 @@ ov::OutputVector if_legacy(const ov::frontend::onnx::Node& node) {
     auto else_branch =
         std::make_shared<ov::Model>(else_subgraph->get_ov_outputs(), else_params, else_subgraph->get_name());
 
-    auto if_node = std::make_shared<v8::If>(ng_inputs.at(0));
+    auto if_node = std::make_shared<v8::If>(normalize_if_condition(ng_inputs.at(0)));
     if_node->set_then_body(then_branch);
     if_node->set_else_body(else_branch);
 
@@ -72,7 +95,7 @@ ov::OutputVector if_op(const ov::frontend::onnx::Node& node) {
     const auto& ng_inputs = node.get_ov_inputs();
     FRONT_END_GENERAL_CHECK(ng_inputs.size() == 1, "If operator takes only one input");
 
-    auto if_node = std::make_shared<v8::If>(ng_inputs[0]);
+    auto if_node = std::make_shared<v8::If>(normalize_if_condition(ng_inputs[0]));
 
     auto then_branch = node.get_attribute_value<std::shared_ptr<ov::Model>>("then_branch", nullptr);
     FRONT_END_GENERAL_CHECK(then_branch != nullptr, "Missing 'then_branch' attribute");
