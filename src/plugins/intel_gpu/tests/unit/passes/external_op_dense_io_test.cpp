@@ -83,7 +83,7 @@ public:
     }
 };
 
-// A copy provider that records the views it gets in infer_outputs().
+// A copy provider that records the views it gets in infer_outputs() and in make_stages().
 class InferProbeProvider final : public IGpuKernelProvider {
 public:
     std::string provider_id() const override {
@@ -103,6 +103,10 @@ public:
         return m_copy.infer_outputs(view);
     }
     std::vector<StageSpec> make_stages(const NodeView& view) const override {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stage_views.push_back(view);
+        }
         return m_copy.make_stages(view);
     }
     void dispatch(uint32_t stage_idx, const RuntimeView& view, DispatchSpec& out) const override {
@@ -114,10 +118,16 @@ public:
         return m_views;
     }
 
+    std::vector<NodeView> stage_views() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_stage_views;
+    }
+
 private:
     CopyProvider m_copy;
     mutable std::mutex m_mutex;
     mutable std::vector<NodeView> m_views;
+    mutable std::vector<NodeView> m_stage_views;
 };
 
 class InferProbeExtension final : public GpuExtension {
@@ -332,7 +342,9 @@ TEST(external_op_dense_io, padding_is_not_folded_into_the_kernel_output) {
 // The reorder that produces the input of the kernel stays a real reorder: remove_redundant_reorders() may not reinterpret
 // an fsv16 buffer as bfyx when every user of the reorder reads dense tensors, because it merges the feature padding that a
 // dense reader cannot handle. The topology keeps the graph optimizer reachable (the producer is forced to OpenCL and a
-// convolution shares the fsv16 buffer), so the guard, not the layout choice, has to keep the kernel dense.
+// convolution shares the fsv16 buffer); with the guard in place the reorder feeding the kernel is never reinterpreted, so
+// it reaches the kernel as a reorder node, which is asserted unconditionally (a conditional check would pass unnoticed
+// once the topology stopped producing it).
 TEST(external_op_dense_io, fsv16_reorder_feeding_the_kernel_is_not_reinterpreted) {
     tests::random_generator rg(GET_SUITE_NAME);
     auto& engine = get_test_engine();
@@ -357,12 +369,13 @@ TEST(external_op_dense_io, fsv16_reorder_feeding_the_kernel_is_not_reinterpreted
     network.set_input_data("input", input);
     auto outputs = network.execute();
 
-    // Without the guard the reorder is reinterpreted, the producer is fed a padded fsv16 buffer and the kernel rejects it.
+    // Without the guard the reorder is reinterpreted (can_be_optimized), the producer is fed a padded fsv16 buffer and the
+    // kernel rejects it.
     const auto& ext = network.get_program()->get_node("ext");
     EXPECT_FALSE(ext.get_input_layout(0).data_padding);
-    if (ext.get_dependency(0).is_type<reorder>()) {
-        EXPECT_FALSE(ext.get_dependency(0).can_be_optimized()) << "the reorder feeding the kernel was reinterpreted";
-    }
+    ASSERT_TRUE(ext.get_dependency(0).is_type<reorder>())
+        << "the kernel must read through the reorder of the fsv16 buffer, got " << ext.get_dependency(0).id();
+    EXPECT_FALSE(ext.get_dependency(0).can_be_optimized()) << "the reorder feeding the kernel was reinterpreted";
 
     const auto in_values = read(input);
     const auto out_values = read(outputs.at("ext").get_memory());
@@ -527,4 +540,32 @@ TEST(external_op_infer_outputs, view_has_device_and_no_outputs_dynamic_shape) {
     }
     EXPECT_TRUE(saw16);
     EXPECT_TRUE(saw24);
+}
+
+// The SPI contract of a dynamic node: make_stages() is called once, for the node parameters, and sees a dynamic dimension
+// as -1 (the same value validate() rejects and TensorDesc::static_dim() refuses to read). A stage therefore cannot be
+// built for a run-time extent; such an extent has to travel as a scalar from dispatch(). This characterization test locks
+// the host behavior: it is green when the stages are built from the node params and red if a path builds them from a
+// run-time static shape instead.
+TEST(external_op_stages, dynamic_node_sees_minus_one_in_make_stages) {
+    auto& engine = get_test_engine();
+    const auto provider = std::make_shared<InferProbeProvider>();
+    topology topology;
+    topology.add(input_layout("x", {ov::PartialShape{1, -1}, data_types::f32, format::bfyx}));
+    topology.add(external_op("ext", {input_info("x")}, "InferProbe@test", {}, 1, {data_types::f32}, {}));
+
+    network network(make_program(engine, topology, make_probe_config(engine, provider), make_probe_ext_ctx(provider)));
+    for (const int64_t n : {16, 24}) {
+        auto x = engine.allocate_memory({ov::PartialShape{1, n}, data_types::f32, format::bfyx});
+        set_values(x, std::vector<float>(static_cast<size_t>(n), 2.0f));
+        network.set_input_data("x", x);
+        network.execute();
+    }
+
+    const auto stage_views = provider->stage_views();
+    ASSERT_FALSE(stage_views.empty());
+    for (const auto& view : stage_views) {
+        ASSERT_FALSE(view.inputs.empty());
+        EXPECT_EQ(view.inputs.at(0).dims, (std::vector<int64_t>{1, -1})) << "make_stages() saw a run-time static shape";
+    }
 }
