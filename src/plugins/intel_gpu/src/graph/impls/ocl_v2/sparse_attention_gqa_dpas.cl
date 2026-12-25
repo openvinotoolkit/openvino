@@ -822,21 +822,23 @@ KERNEL(sparse_attention_gqa_dpas)(QSA_ATT_INPUT_ARGS,
 
     // Never store the padded heads: that would overwrite the next KV group or token.
 #if QSA_GQA_SPLIT
+    // partial_acc / partial_ml are always [rows, Hq, P, *], matching sparse_attention_split_reduce.cl.
+#    define GQA_SPLIT_ROW(h) (entry * HQ + head_base + (h))
     if (worker == 0 && lane < HEADS) {
         // The reduce pass expects natural-log maxima; scores here are in log2 units.
-        const uint prow = GQA_OUT_ROW(lane) * P + part;
+        const uint prow = GQA_SPLIT_ROW(lane) * P + part;
         partial_ml[prow * 2] = running_max * 0.6931471805599453f;
         partial_ml[prow * 2 + 1] = running_sum;
     }
     unroll_for (uint h = 0; h < GQA_HEADS; h++) {
 #    if GQA_VE == 1
-        __global uint* dst = (__global uint*)(partial_acc + (GQA_OUT_ROW(h) * P + part) * DV + worker * QSA_XDV);
+        __global uint* dst = (__global uint*)(partial_acc + (GQA_SPLIT_ROW(h) * P + part) * DV + worker * QSA_XDV);
         unroll_for (uint t = 0; t < GQA_VT; t++) {
             BLOCK_WRITEN(float, 1, dst, t * 16, ro[h / 8][t][h % 8]);
         }
 #    else
         // Tile c E + q holds column c * 16 E + E lane + q: each lane stores its E adjacent columns.
-        __global float* dst = partial_acc + (GQA_OUT_ROW(h) * P + part) * DV + worker * QSA_XDV;
+        __global float* dst = partial_acc + (GQA_SPLIT_ROW(h) * P + part) * DV + worker * QSA_XDV;
         unroll_for (uint c = 0; c < GQA_VNC; c++) {
 #        if GQA_VE == 2
             vstore2((float2)(ro[h / 8][2 * c][h % 8], ro[h / 8][2 * c + 1][h % 8]), c * 16 + lane, dst);
