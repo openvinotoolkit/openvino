@@ -81,7 +81,9 @@ protected:
             if (modelPrecision == ElementType::bf16) {
                 modelPrecision = ElementType::f32;
             }
-            selectedType = makeSelectedTypeStr(selectedType, modelPrecision);
+            // The plugin reports u8 primitives as I8
+            selectedType =
+                makeSelectedTypeStr(selectedType, modelPrecision == ElementType::u8 ? ElementType::i8 : modelPrecision);
         }
 
         ov::ParameterVector params;
@@ -214,6 +216,18 @@ INSTANTIATE_TEST_SUITE_P(smoke_static,
                                             ::testing::ValuesIn(getCPUInfo()),
                                             ::testing::Values(additionalConfig[0])),
                          UniqueLayerTestCPU::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_static_8bit,
+    UniqueLayerTestCPU,
+    ::testing::Combine(::testing::ValuesIn(std::vector<std::vector<InputShape>>{{{{}, {{40, 2}}}},
+                                                                                {{{}, {{5, 5, 5}}}}}),
+                       ::testing::ValuesIn(std::vector<std::tuple<bool, int>>{{false, 0}, {false, 1}}),
+                       ::testing::ValuesIn(sorted),
+                       ::testing::Values(ElementType::i8, ElementType::u8),
+                       ::testing::ValuesIn(getCPUInfo()),
+                       ::testing::Values(additionalConfig[0])),
+    UniqueLayerTestCPU::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(nightly_static,
                          UniqueLayerTestCPU,

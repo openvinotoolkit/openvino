@@ -231,8 +231,6 @@ const std::vector<std::regex>& disabled_test_patterns() {
             std::regex(R"(.*InterpolateCubic_Layout_Test.*)"),
             // Issue: 163171
             std::regex(R"(.*CPUDetectionOutputDynamic3InLargeTensor.*)"),
-            // Issue: 163168
-            std::regex(R"(.*UniqueLayerTestCPU.*)"),
             // Issue: 163175
             std::regex(R"(.*GridSampleLayerTestCPU.*dataPrc=i8.*)"),
             std::regex(R"(.*GridSampleLayerTestCPU.*dataPrc=bf16.*)"),
@@ -455,7 +453,6 @@ const std::vector<std::regex>& disabled_test_patterns() {
             std::regex(R"(nightly_/NmsRotatedOpTest.CompareWithRefs/IS=\(\[\?.\?.5\]_\[\?.\?.\?\]\)_TS=\{\(7.35.5\)_\(7.30.35\)\}_\{\(7.35.5\)_\(7.100.35\)\}_\{\(7.35.5\)_\(7.133.35\)\}__BoxPrc=f16_MaxPrc=i64_ThrPrc=f16_OutPrc=i64_MaxBox=10_IouThr=0.5_ScoreThr=0.4_SortDesc=False_Clockwise=True_ConstIn=\{True,True,True,True,True\}_Device=CPU)"),
             // Accuracy problem
             std::regex(R"(.*InterpolateCubic_Layout_Test.*)"),
-            std::regex(R"(.*nightly_(static|dynamic)/UniqueLayerTestCPU.*dataPrc=i8.*)"),
             std::regex(R"(.*smoke_Interpolate_Basic/InterpolateLayerTest.Inference/IS=\(\[\]\)_TS=\{\(1.4.6.6\)\}_TS=\(1.4.8.8\)_InterpolateMode=cubic_ShapeCalcMode=sizes_CoordinateTransformMode=tf_half_pixel_for_nn_NearestMode=round_prefer_floor_cube_coef=-0.75_Antialias=0_PB=\(0.0.0.0\)_PE=\(0.0.1.1\)_Axes=\(0.1.2.3\)_Scales=\(1.1.1.33333.1.33333\)_netType=f32_trgDev=CPU.*)"),
             std::regex(R"(.*smoke_MaxPool_ExplicitPad_CeilRounding.*K\(3.3\)_S\(\d.2\).*PE\(0.2\).*)"),
             // Incorrect number of input or output memory formats
