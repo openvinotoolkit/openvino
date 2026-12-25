@@ -262,9 +262,121 @@ protected:
     }
 };
 
+using GatherEmptyIndicesCPUParams = std::tuple<ov::element::Type, bool>;  // indices precision, is dynamic
+
+class GatherEmptyIndicesCPU : public testing::WithParamInterface<GatherEmptyIndicesCPUParams>,
+                              virtual public ov::test::SubgraphBaseTest,
+                              public CPUTestsBase {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<GatherEmptyIndicesCPUParams>& obj) {
+        const auto& [indicesPrecision, isDynamic] = obj.param;
+        std::ostringstream result;
+        result << "indicesPrc=" << indicesPrecision << "_dynamic=" << (isDynamic ? "True" : "False");
+        return result.str();
+    }
+
+protected:
+    void SetUp() override {
+        const auto& [indicesPrecision, isDynamic] = this->GetParam();
+        targetDevice = ov::test::utils::DEVICE_CPU;
+        if (isDynamic) {
+            axis = 1;
+            init_input_shapes({{{}, {{3, 2}}}, {{-1}, {{2}, {0}, {2}}}});
+        } else {
+            axis = 0;
+            init_input_shapes({{{}, {{3, 2}}}, {{}, {{0}}}});
+        }
+
+        auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
+        auto indices = std::make_shared<ov::op::v0::Parameter>(indicesPrecision, inputDynamicShapes[1]);
+        data->set_friendly_name("data");
+        indices->set_friendly_name("indices");
+        auto axisNode = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {axis});
+        auto gatherNode = std::make_shared<ov::op::v8::Gather>(data, indices, axisNode);
+        function =
+            create_ov_model(ov::element::f32, ov::ParameterVector{data, indices}, gatherNode, "GatherEmptyIndicesCPU");
+        selectedType = CPUTestsBase::any_type;
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        const auto& params = function->get_parameters();
+        const auto& dataShape = targetInputStaticShapes[0];
+        const auto& indicesShape = targetInputStaticShapes[1];
+
+        ov::Tensor dataTensor{ov::element::f32, dataShape};
+        auto* data = dataTensor.data<float>();
+        for (size_t i = 0; i < ov::shape_size(dataShape); ++i) {
+            data[i] = static_cast<float>(i + 1);
+        }
+
+        ov::Tensor indicesTensor{params[1]->get_element_type(), indicesShape};
+        const size_t indicesCount = ov::shape_size(indicesShape);
+        if (indicesTensor.get_element_type() == ov::element::i32) {
+            auto* indices = indicesTensor.data<int32_t>();
+            for (size_t i = 0; i < indicesCount; ++i) {
+                indices[i] = axis == 1 ? static_cast<int32_t>((i + 1) % 2) : static_cast<int32_t>(i % 3);
+            }
+        } else {
+            auto* indices = indicesTensor.data<int64_t>();
+            for (size_t i = 0; i < indicesCount; ++i) {
+                indices[i] = axis == 1 ? static_cast<int64_t>((i + 1) % 2) : static_cast<int64_t>(i % 3);
+            }
+        }
+
+        inputs.insert({params[0], dataTensor});
+        inputs.insert({params[1], indicesTensor});
+    }
+
+    int64_t axis = 0;
+};
+
 TEST_P(GatherLayerTestCPU, CompareWithRefs) {
     run();
     CheckPluginRelatedResults(compiledModel, "Gather");
+}
+
+TEST_P(GatherEmptyIndicesCPU, static_empty_indices_compile_and_infer) {
+    if (std::get<1>(this->GetParam())) {
+        GTEST_SKIP() << "Static indices only";
+    }
+    run();
+    CheckPluginRelatedResults(compiledModel, "Gather");
+    const auto output = inferRequest.get_output_tensor(0);
+    EXPECT_EQ(output.get_shape(), (ov::Shape{0, 2}));
+    EXPECT_EQ(ov::shape_size(output.get_shape()), 0u);
+}
+
+TEST_P(GatherEmptyIndicesCPU, dynamic_nonempty_empty_nonempty_indices) {
+    if (!std::get<1>(this->GetParam())) {
+        GTEST_SKIP() << "Dynamic indices only";
+    }
+    compile_model();
+    CheckPluginRelatedResults(compiledModel, "Gather");
+
+    auto request = compiledModel.create_infer_request();
+    auto infer_with_indices = [&](const ov::Shape& indicesShape) {
+        generate_inputs({ov::Shape{3, 2}, indicesShape});
+        for (const auto& input : inputs) {
+            request.set_tensor(input.first, input.second);
+        }
+        request.infer();
+        return request.get_output_tensor(0);
+    };
+
+    const auto nonemptyOutput = infer_with_indices({2});
+    ASSERT_EQ(nonemptyOutput.get_shape(), (ov::Shape{3, 2}));
+    const auto emptyOutput = infer_with_indices({0});
+    ASSERT_EQ(emptyOutput.get_shape(), (ov::Shape{3, 0}));
+    const auto finalOutput = infer_with_indices({2});
+    ASSERT_EQ(finalOutput.get_shape(), (ov::Shape{3, 2}));
+
+    const std::vector<float> expected = {2.f, 1.f, 4.f, 3.f, 6.f, 5.f};
+    const auto* actual = finalOutput.data<float>();
+    ASSERT_NE(nullptr, actual);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(expected[i], actual[i]) << "at index " << i;
+    }
 }
 
 TEST_P(GatherInPlaceLayerTestCPU, CompareWithRefs) {
@@ -1060,6 +1172,11 @@ INSTANTIATE_TEST_SUITE_P(smoke_static_empty_const_indices,
                                             ::testing::Values(ElementType::f32),
                                             ::testing::Values(CPUSpecificParams{{}, {}, {}, "ref_any"})),
                          GatherInPlaceLayerTestCPU::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_empty_indices_i32,
+                         GatherEmptyIndicesCPU,
+                         ::testing::Combine(::testing::Values(ElementType::i32), ::testing::Values(false, true)),
+                         GatherEmptyIndicesCPU::getTestCaseName);
 
 }  // namespace
 }  // namespace test
