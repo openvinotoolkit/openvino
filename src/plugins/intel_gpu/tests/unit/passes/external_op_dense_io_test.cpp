@@ -23,6 +23,7 @@
 #include "intel_gpu/runtime/extension_registry.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
+#include "openvino/core/except.hpp"
 #include "random_generator.hpp"
 #include "reorder_inst.h"
 #include "test_utils.h"
@@ -369,6 +370,15 @@ TEST(external_op_dense_io, fsv16_reorder_feeding_the_kernel_is_not_reinterpreted
     for (size_t i = 0; i < in_values.size(); ++i) {
         ASSERT_FLOAT_EQ(out_values[i], std::max(in_values[i], 0.0f)) << "index " << i;
     }
+}
+
+// A provider that reads a dimension where it must be known (a JIT define of make_stages()) gets an exception instead of a
+// placeholder, so that a dynamic dimension cannot silently become 0 or -1 in a define.
+TEST(external_op_stages, static_dim_rejects_a_dynamic_dimension) {
+    const TensorDesc d{ov::element::f32, {1, -1}};
+    EXPECT_EQ(d.static_dim(0), 1);
+    EXPECT_THROW(d.static_dim(1), ov::Exception);
+    EXPECT_THROW(d.static_dim(2), ov::Exception);
 }
 
 // Per-extension isolation: when two extensions claim the same operation type / provider id, that key is conflicted (the

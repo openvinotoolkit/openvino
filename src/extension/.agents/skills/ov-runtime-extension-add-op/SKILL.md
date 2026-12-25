@@ -162,6 +162,14 @@ Methods and their meaning:
 | `dispatch(stage, RuntimeView, DispatchSpec&)` | `gws`, `lws`, `scalars` (all shapes static here) |
 | optional `internal_buffers`, `execution_order`, `host_read_inputs`, `dispatch_depends_on_values` | scratch buffers (shape/attr dependent only), multi-stage order, small host-read inputs |
 
+Dynamic shapes: for a node with a dynamic dimension the plugin builds the
+stages of `make_stages()` once and reuses them for every later shape. Kernel
+sources, JIT defines, build options and `args` must therefore not depend on a
+dynamic dimension: pass such an extent as a runtime scalar from `dispatch()` and
+read it with `TensorDesc::static_dim()` where it must be known (it throws instead
+of yielding 0 for a `-1`). A provider that cannot work shape-agnostically returns
+`false` from `validate()` for that view.
+
 Rules (R4, R10): providers only see `NodeView`/`RuntimeView` (serializable, so
 the impl can be rebuilt on cache import); no global mutable state; keep
 geometry/dispatch math in pure functions so it is testable without a GPU.

@@ -37,6 +37,13 @@
    `#include` fails the build); only OpenCL C is supported.
 8. **GPU tests**: provider logic test + GPU vs reference test (static, dynamic,
    cache round trip with `ov::loaded_from_cache == true`).
+   **Dynamic shapes**: for a node with a dynamic dimension the plugin builds
+   the stages of `make_stages()` once and reuses them for every later shape, so
+   kernel sources, JIT defines, build options and argument lists must not depend
+   on a dynamic dimension. Pass such an extent as a runtime scalar from
+   `dispatch()` and read it with `TensorDesc::static_dim()` where it must be
+   known (it throws instead of yielding 0 for a `-1`); a provider that cannot
+   work shape-agnostically must return `false` from `validate()` for that view.
 9. Run `tools/check_op_completeness.py` and `tools/check_purity.py --all`, or
    `ctest -L OV_EXT` in the build directory (also runs the `sources_hash`
    coverage test).

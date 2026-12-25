@@ -73,6 +73,12 @@ struct TensorDesc {
         }
         return true;
     }
+    /// @brief A dimension that must be known where it is read (e.g. a JIT define in make_stages()).
+    /// Throws for a dynamic or out-of-range dimension instead of yielding a placeholder.
+    int64_t static_dim(size_t i) const {
+        OPENVINO_ASSERT(i < dims.size() && dims[i] >= 0, "TensorDesc: dimension ", i, " is not static");
+        return dims[i];
+    }
     size_t element_count() const {
         size_t n = 1;
         for (auto d : dims) {
@@ -321,6 +327,10 @@ public:
     }
 
     /// @brief Kernels of the implementation for this node instance.
+    /// @details For a node with dynamic dimensions (-1 in `view`) the plugin builds the stages once and reuses them
+    /// for every later shape. Sources, defines, build options and argument lists must therefore not depend on a
+    /// dynamic dimension: pass such extents as scalars from dispatch(). A provider that cannot do so must return
+    /// false from validate() for that view.
     virtual std::vector<StageSpec> make_stages(const NodeView& view) const = 0;
 
     /// @brief Internal buffers for one execution. Sizes must depend on shapes and attributes only:
