@@ -302,9 +302,10 @@ Field semantics:
 ## Tests
 
 Each layer ([ARCHITECTURE.md § Layers](ARCHITECTURE.md#layers)) is tested where it lives: the MP plugin's two binaries under `tests/`
-test the transformations and the plugin and name no device; the collective contract is a shared
+test the transformations and the plugin, the plugin on mock rank devices on the host; the collective contract is a shared
 suite every device plugin runs for itself; the GPU's collectives have their
-own suites in intel_gpu.
+own suites in intel_gpu. Whatever MP relies on in a device plugin is a guarantee of the contract and
+is checked by that suite, so no device plugin's tests depend on MP.
 
 ### `ov_mp_unit_tests`
 
@@ -367,17 +368,18 @@ What a device plugin taking MP ranks guarantees, in the order of the test file:
 | Area                 | The device plugin                                                                                                       |
 |----------------------|-------------------------------------------------------------------------------------------------------------------------|
 | MP context creation  | creates an MP context from the contract parameters without waiting for the other ranks, and rejects a wrong device, an unknown backend (naming it and the valid ones), an unknown parameter or a missing group |
-| Compile and import   | compiles and imports rank models with the context; a collective needs an MP context and the context's rank and world size |
+| Compile and import   | compiles and imports rank models with the context, also with a Gather and from a view of a larger buffer (with `caching_with_mmap`); a collective needs an MP context and the context's rank and world size |
 | Binding              | binds collectives only through the context: the MP parameters are not a compile config                                 |
 | Collective ops       | runs the ops as their contract says: AllReduce within tolerance and bitwise equal on all ranks, other reduce ops and groups exact or refused, ids unique, ranks at different collectives fail the call, the Gather on the root or refused, graph order over many inferences |
-| Queries              | answers `MP_COMMUNICATION_BACKENDS` / `MP_COMMUNICATION_SUPPORT` without throwing, consistently with what the contexts accept; a refusal names the backend asked for |
+| Queries              | lists the MP queries in its internal supported properties; answers `MP_COMMUNICATION_BACKENDS` / `MP_COMMUNICATION_SUPPORT` without throwing, consistently with what the contexts accept; a refusal names the backend asked for; a device named without an id is its default device; `ov::device::uuid` is one for all the names of a device and differs between devices (MP locks devices by it) |
 | Channels             | refuses a model whose streams do not fit the context's channels                                                        |
 | Timeout              | times out the setup and a call the peers never join, fails the peers of a rank that fails before a collective at once, and keeps the group failed afterwards |
 | Host tensors         | reads host tensors of any rank's context on every rank                                                                 |
 | Constants            | takes constants that are views of a host buffer as copies, never reading the buffer in place after compilation         |
-| Device tensors       | reads and writes the rank's own device tensors in place                                                                |
-| Memory accounting    | counts the collectives' memory in `MP_DEVICE_MEMORY` before the first inference, and bounds it: a payload larger than a fixed staging buffer is still reduced exactly |
-| Caches               | reports through `MP_CACHE_GROUPS` of a compiled rank model the cache inputs it reads, the tokens per block and the bytes of a block; nothing for a model without caches |
+| Device tensors       | reads and writes the rank's own device tensors in place; copies tensors of the context in blocks at offsets: from host, within one tensor, into a prefix of a bigger one |
+| Memory accounting    | counts the collectives' memory and the tensors of the context in `MP_DEVICE_MEMORY` before the first inference, and bounds it: a payload larger than a fixed staging buffer is still reduced exactly |
+| Caches               | reports through `MP_CACHE_GROUPS` of a compiled rank model the cache inputs it reads, the tokens per block and the bytes of a block; nothing for a model without caches; runs a rank's paged attention on caches allocated on its context, prefill and decode |
+| Rank models          | keeps the states of a rank model per rank (read, set from host, reset); runs a row-parallel int4 projection with a residual while the sequence length changes |
 
 ### intel_gpu
 
@@ -415,16 +417,13 @@ OV_MP_TEST_MODELS=/path/a.xml:/path/b.xml ./ov_mp_unit_tests --gtest_filter='TPA
 ./ov_gpu_unit_tests --gtest_filter='TPCollectivesTest.RingAndHalvingAgree'
 ./ov_gpu_func_tests --gtest_filter='*MPCollectiveContractTest*:*GPUMPContextTest*'
 
-# Parametrized suites carry the parameter in the name: world2/3/4, f16/f32, ranks=2/3/4.
+# Parametrized suites carry the parameter in the name: world2/3/4, ranks=2/3/4.
 ./ov_mp_func_tests --gtest_filter='*world4*'
-./ov_mp_func_tests --gtest_filter='TP/TPAccuracyTest.*/world2_f16'
+./ov_mp_func_tests --gtest_filter='TP/TPAccuracyTest.*/world2'
 
 # Chasing something intermittent:
 ./ov_mp_func_tests --gtest_filter='*world4*' --gtest_repeat=20 --gtest_break_on_failure
 ```
-
-Do not run the unit and the functional binaries in one command: a crashed
-collective may leave the devices in a state the next binary inherits.
 
 The binaries are set up differently, which matters when a run fails to
 start at all:

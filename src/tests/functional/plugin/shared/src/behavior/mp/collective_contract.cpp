@@ -6,22 +6,35 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <future>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <sstream>
 
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/assign.hpp"
 #include "openvino/op/collective_all_reduce.hpp"
 #include "openvino/op/collective_gather.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/read_value.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/util/mp_collective_base.hpp"
+#include "openvino/op/util/variable.hpp"
+#include "openvino/runtime/attention_cache.hpp"
+#include "openvino/runtime/internal_properties.hpp"
+#include "openvino/runtime/iremote_tensor.hpp"
+#include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
 #include "openvino/runtime/properties.hpp"
 
@@ -90,6 +103,40 @@ void expect_same_bits(Requests& requests) {
         EXPECT_EQ(std::memcmp(other.data(), first.data(), first.get_byte_size()), 0)
             << "rank " << rank << " differs from rank 0";
     }
+}
+
+/// x -> CollectiveGather along the last axis -> result, for `rank` of `world_size`.
+std::shared_ptr<ov::Model> make_gather_model(uint32_t rank, uint32_t world_size, const ov::Shape& shape) {
+    auto x = make_input(shape);
+    auto gather = std::make_shared<CollectiveGather>(x, rank, world_size, 0, 0, -1);
+    return std::make_shared<ov::Model>(ov::OutputVector{gather}, ov::ParameterVector{x});
+}
+
+/// The root's output of a Gather along the last axis: row by row, the slices of the ranks side by side.
+std::vector<float> gathered(const std::vector<ov::Tensor>& inputs) {
+    const auto& shape = inputs.front().get_shape();
+    const size_t slice = shape.back();
+    const size_t rows = ov::shape_size(shape) / slice;
+    std::vector<float> root;
+    for (size_t row = 0; row < rows; ++row)
+        for (const auto& input : inputs)
+            root.insert(root.end(),
+                        input.data<const float>() + row * slice,
+                        input.data<const float>() + (row + 1) * slice);
+    return root;
+}
+
+/// Columns [first, first + count) of a [rows, columns] tensor.
+ov::Tensor columns(const ov::Tensor& tensor, size_t first, size_t count) {
+    const auto& shape = tensor.get_shape();
+    ov::Tensor part(ov::element::f32, {shape[0], count});
+    for (size_t row = 0; row < shape[0]; ++row)
+        std::copy_n(tensor.data<const float>() + row * shape[1] + first, count, part.data<float>() + row * count);
+    return part;
+}
+
+bool lists(const std::vector<ov::PropertyName>& properties, const std::string& name) {
+    return std::find(properties.begin(), properties.end(), name) != properties.end();
 }
 
 }  // namespace
@@ -186,6 +233,18 @@ MPCollectiveContractTest::Requests MPCollectiveContractTest::compile_allreduce(C
             return make_allreduce_model(rank, ranks());
         },
         config);
+}
+
+std::vector<std::string> MPCollectiveContractTest::export_ranks(
+    const std::function<std::shared_ptr<ov::Model>(uint32_t)>& make_model) {
+    auto contexts = create_contexts();
+    std::vector<std::string> blobs;
+    for (uint32_t rank = 0; rank < ranks(); ++rank) {
+        std::stringstream blob;
+        m_core.compile_model(make_model(rank), contexts[rank]).export_model(blob);
+        blobs.push_back(blob.str());
+    }
+    return blobs;
 }
 
 void MPCollectiveContractTest::expect_exact_sum(Requests& requests) {
@@ -305,21 +364,58 @@ TEST_P(MPCollectiveContractTest, RanksReduceThroughTheirContexts) {
 }
 
 TEST_P(MPCollectiveContractTest, ImportedRanksReduceThroughFreshContexts) {
-    std::vector<std::string> blobs;
-    {
-        auto contexts = create_contexts();
-        for (uint32_t rank = 0; rank < ranks(); ++rank) {
-            auto compiled = m_core.compile_model(make_allreduce_model(rank, ranks()), contexts[rank]);
-            std::stringstream blob;
-            compiled.export_model(blob);
-            blobs.push_back(blob.str());
-        }
-    }
+    const auto blobs = export_ranks([this](uint32_t rank) {
+        return make_allreduce_model(rank, ranks());
+    });
     auto contexts = create_contexts();
     Requests requests;
     for (uint32_t rank = 0; rank < ranks(); ++rank) {
         std::stringstream blob(blobs[rank]);
         requests.push_back(m_core.import_model(blob, contexts[rank]).create_infer_request());
+    }
+    expect_exact_sum(requests);
+}
+
+TEST_P(MPCollectiveContractTest, ImportedRanksGatherThroughFreshContexts) {
+    const ov::Shape shape{4, 128};
+    const auto make_model = [&](uint32_t rank) {
+        return make_gather_model(rank, ranks(), shape);
+    };
+    if (!supports_collectives(make_model(0)))
+        GTEST_SKIP() << "the device does not implement CollectiveGather";
+    const auto blobs = export_ranks(make_model);
+    auto contexts = create_contexts();
+    Requests requests;
+    std::vector<ov::Tensor> inputs;
+    for (uint32_t rank = 0; rank < ranks(); ++rank) {
+        std::stringstream blob(blobs[rank]);
+        requests.push_back(m_core.import_model(blob, contexts[rank]).create_infer_request());
+        inputs.push_back(exact_input(rank, shape));
+        requests.back().set_input_tensor(inputs.back());
+    }
+    run_ranks(requests);
+    expect_values(requests[0].get_output_tensor(), gathered(inputs), 0.0f, 0);
+}
+
+// A device that imports from tensors reads a rank's blob as a view into a bigger buffer: the section of the MP
+// blob that holds it.
+TEST_P(MPCollectiveContractTest, ImportedRanksFromViewsOfALargerBufferReduce) {
+    if (!lists(m_core.get_property(m_device_type, ov::internal::supported_properties),
+               ov::internal::caching_with_mmap.name()))
+        GTEST_SKIP() << "the device imports from streams only";
+    const auto blobs = export_ranks([this](uint32_t rank) {
+        return make_allreduce_model(rank, ranks());
+    });
+    constexpr size_t padding = 64;
+    std::vector<ov::Tensor> buffers;
+    auto contexts = create_contexts();
+    Requests requests;
+    for (uint32_t rank = 0; rank < ranks(); ++rank) {
+        const auto& blob = blobs[rank];
+        buffers.emplace_back(ov::element::u8, ov::Shape{padding + blob.size() + padding});
+        std::memcpy(buffers.back().data<uint8_t>() + padding, blob.data(), blob.size());
+        const ov::Tensor section(buffers.back(), {padding}, {padding + blob.size()});
+        requests.push_back(m_core.import_model(section, contexts[rank]).create_infer_request());
     }
     expect_exact_sum(requests);
 }
@@ -412,12 +508,8 @@ TEST_P(MPCollectiveContractTest, RanksAtDifferentCollectivesFailTheCall) {
 TEST_P(MPCollectiveContractTest, GatherConcatenatesOnTheRootOrIsRejected) {
     for (const ov::Shape& shape : {ov::Shape{2, 3, 128}, ov::Shape{4, 128}, ov::Shape{1, 512}}) {
         SCOPED_TRACE(shape.to_string());
-        const size_t slice = shape.back();
-        const size_t rows = ov::shape_size(shape) / slice;
         const auto make_model = [&](uint32_t rank) {
-            auto x = make_input(shape);
-            auto gather = std::make_shared<CollectiveGather>(x, rank, ranks(), 0, 0, -1);
-            return std::make_shared<ov::Model>(ov::OutputVector{gather}, ov::ParameterVector{x});
+            return make_gather_model(rank, ranks(), shape);
         };
         auto contexts = create_contexts();
         if (!supports_collectives(make_model(0))) {
@@ -431,15 +523,7 @@ TEST_P(MPCollectiveContractTest, GatherConcatenatesOnTheRootOrIsRejected) {
             requests[rank].set_input_tensor(inputs.back());
         }
         run_ranks(requests);
-
-        // Row by row: the slices of ranks 0..N-1 side by side.
-        std::vector<float> root;
-        for (size_t row = 0; row < rows; ++row)
-            for (const auto& input : inputs)
-                root.insert(root.end(),
-                            input.data<const float>() + row * slice,
-                            input.data<const float>() + (row + 1) * slice);
-        expect_values(requests[0].get_output_tensor(), root, 0.0f, 0);
+        expect_values(requests[0].get_output_tensor(), gathered(inputs), 0.0f, 0);
         for (size_t rank = 1; rank < m_world_size; ++rank)
             EXPECT_EQ(requests[rank].get_output_tensor().get_shape(), shape) << "rank " << rank;
     }
@@ -495,6 +579,42 @@ TEST_P(MPCollectiveContractTest, CollectivesRunInGraphOrderAcrossManyInferences)
 }
 
 // ---- Queries and backend names ----
+
+// MP takes a device plugin that does not list these for one without collectives.
+TEST_P(MPCollectiveContractTest, ListsTheQueriesOfTheContractInItsInternalProperties) {
+    const auto internal = m_core.get_property(m_device_type, ov::internal::supported_properties);
+    for (const auto* name : {ov::mp::internal::communication_support.name(),
+                             ov::mp::internal::communication_backends.name(),
+                             ov::mp::internal::device_memory.name()})
+        EXPECT_TRUE(lists(internal, name)) << name;
+}
+
+// A device named without an id is the default device, the first one listed: in a group the same as its full
+// name, and next to its full name the same device twice.
+TEST_P(MPCollectiveContractTest, ADeviceWithoutAnIdIsTheDefaultDevice) {
+    auto aliased = m_devices;
+    aliased[0] = m_device_type;
+    EXPECT_EQ(backends(aliased), backends(m_devices));
+    EXPECT_EQ(support(aliased, ov::mp::auto_backend), support(m_devices, ov::mp::auto_backend));
+    const std::vector<std::string> twice{m_device_type, m_devices[0]};
+    const std::vector<std::string> repeated{m_devices[0], m_devices[0]};
+    EXPECT_EQ(backends(twice), backends(repeated));
+    EXPECT_EQ(support(twice, ov::mp::auto_backend).empty(), support(repeated, ov::mp::auto_backend).empty());
+}
+
+// MP locks a device by its uuid: one for all the names of a device, another for every other device.
+TEST_P(MPCollectiveContractTest, EveryDeviceHasItsOwnUuid) {
+    const auto uuid = [&](const std::string& device) {
+        return ov::Any(m_core.get_property(device, ov::device::uuid)).as<std::string>();
+    };
+    std::vector<std::string> uuids;
+    for (const auto& device : m_devices) {
+        ASSERT_NO_THROW(uuids.push_back(uuid(device))) << device;
+        for (size_t other = 0; other + 1 < uuids.size(); ++other)
+            EXPECT_NE(uuids.back(), uuids[other]) << device << " and " << m_devices[other];
+    }
+    EXPECT_EQ(uuid(m_device_type), uuids.front());
+}
 
 TEST_P(MPCollectiveContractTest, AnswersTheQueriesWithoutThrowing) {
     const auto valid = backends(m_devices);
@@ -715,6 +835,47 @@ TEST_P(MPCollectiveContractTest, APayloadLargerThanTheStagingIsReducedExactly) {
     expect_exact_sum(requests);
 }
 
+// MP reports the memory left for the caches it allocates on the contexts from the used device memory.
+TEST_P(MPCollectiveContractTest, DeviceMemoryCountsTheTensorsOfTheContext) {
+    constexpr size_t floats = size_t{4} << 20;
+    auto contexts = create_contexts();
+    const auto before = device_memory(m_core, m_devices[0]).used;
+    {
+        auto tensor = contexts[0].create_tensor(ov::element::f32, {floats}, {});
+        EXPECT_GE(device_memory(m_core, m_devices[0]).used, before + floats * sizeof(float));
+    }
+    EXPECT_EQ(device_memory(m_core, m_devices[0]).used, before);
+}
+
+// The caches MP allocates on the contexts are copied in blocks at byte offsets, the way MP zeroes, grows and
+// copies them: host blocks in, one block onto another in place, a prefix into a bigger tensor.
+TEST_P(MPCollectiveContractTest, TensorsOfTheContextAreCopiedInBlocks) {
+    const ov::Shape cache{4, 2, 16, 8};
+    const ov::Shape block{1, 2, 16, 8};
+    auto contexts = create_contexts();
+    const auto tensor = ov::get_tensor_impl(contexts[0].create_tensor(ov::element::f32, cache, {}));
+    auto& remote = dynamic_cast<ov::IRemoteTensor&>(*tensor._ptr);
+    const size_t block_bytes = remote.get_strides().front();
+    for (size_t index = 0; index < cache[0]; ++index) {
+        const auto host = ov::make_tensor(ov::element::f32, block);
+        std::fill_n(static_cast<float*>(host->data()), host->get_size(), static_cast<float>(index + 1));
+        remote.copy_from(host, 0, index * block_bytes, block);
+    }
+    remote.copy_to(tensor._ptr, 0, 3 * block_bytes, block);
+    const auto grown = ov::get_tensor_impl(contexts[0].create_tensor(ov::element::f32, {6, 2, 16, 8}, {}));
+    remote.copy_to(grown._ptr, 0, 0, cache);
+
+    for (const auto& [name, copy] : {std::make_pair("the cache", tensor), std::make_pair("the grown cache", grown)}) {
+        const auto host = ov::make_tensor(ov::element::f32, copy->get_shape());
+        dynamic_cast<ov::IRemoteTensor&>(*copy._ptr).copy_to(host);
+        const auto* data = static_cast<const float*>(host->data());
+        const std::vector<float> expected{1, 2, 3, 1};
+        for (size_t index = 0; index < expected.size(); ++index)
+            for (size_t i = 0; i < ov::shape_size(block); ++i)
+                ASSERT_EQ(data[index * ov::shape_size(block) + i], expected[index]) << name << ", block " << index;
+    }
+}
+
 // ---- Caches the orchestrator allocates ----
 
 TEST_P(MPCollectiveContractTest, ReportsNoCacheGroupsForAModelWithoutCaches) {
@@ -723,6 +884,318 @@ TEST_P(MPCollectiveContractTest, ReportsNoCacheGroupsForAModelWithoutCaches) {
     const auto groups =
         compiled.get_property(ov::mp::internal::cache_groups.name()).as<std::vector<ov::AttentionCache::GroupInfo>>();
     EXPECT_TRUE(groups.empty()) << groups.size() << " cache groups";
+}
+
+constexpr size_t pa_head_size = 16;
+constexpr size_t pa_group = 2;  // query heads per KV head
+constexpr size_t pa_out_features = 32;
+
+/// Paged attention over `kv_heads` KV heads, then the projection [pa_out_features, query features] -- reduced
+/// over the group when `world_size` is more than one. Its inputs are named; the cache inputs are left open.
+std::shared_ptr<ov::Model> make_paged_attention_model(size_t kv_heads,
+                                                      const std::vector<float>& o_proj,
+                                                      uint32_t rank,
+                                                      uint32_t world_size) {
+    const auto q_features = static_cast<int64_t>(kv_heads * pa_group * pa_head_size);
+    const auto kv_features = static_cast<int64_t>(kv_heads * pa_head_size);
+    ov::ParameterVector parameters;
+    const auto parameter = [&](const std::string& name, const ov::element::Type& type, const ov::PartialShape& shape) {
+        parameters.push_back(std::make_shared<ov::op::v0::Parameter>(type, shape));
+        parameters.back()->set_friendly_name(name);
+        parameters.back()->output(0).set_names({name});
+        return parameters.back();
+    };
+    const auto tokens = ov::Dimension::dynamic();
+    const auto i32_scalar = [](int32_t value) {
+        return ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {value});
+    };
+    const auto empty = [](const ov::element::Type& type) {
+        return ov::op::v0::Constant::create(type, ov::Shape{0}, std::vector<int32_t>{});
+    };
+    const ov::OutputVector arguments{
+        parameter("query", ov::element::f32, {tokens, q_features}),
+        parameter("key", ov::element::f32, {tokens, kv_features}),
+        parameter("value", ov::element::f32, {tokens, kv_features}),
+        parameter("key_cache.0", ov::element::dynamic, ov::PartialShape::dynamic(4)),
+        parameter("value_cache.0", ov::element::dynamic, ov::PartialShape::dynamic(4)),
+        parameter("past_lens", ov::element::i32, {-1}),
+        parameter("subsequence_begins", ov::element::i32, {-1}),
+        parameter("block_indices", ov::element::i32, {-1}),
+        parameter("block_indices_begins", ov::element::i32, {-1}),
+        ov::op::v0::Constant::create(ov::element::f32, {}, {1.0f / std::sqrt(static_cast<float>(pa_head_size))}),
+        i32_scalar(0),  // sliding window
+        empty(ov::element::f32),
+        parameter("max_context_len", ov::element::i32, {}),
+        empty(ov::element::i32),
+        empty(ov::element::i32),
+        empty(ov::element::i32),
+        empty(ov::element::f32),
+        empty(ov::element::f32),
+        i32_scalar(0),
+        i32_scalar(0),
+        empty(ov::element::f32),  // sinks
+        i32_scalar(0),
+        empty(ov::element::i32),
+        empty(ov::element::i32),
+        empty(ov::element::i32),
+        empty(ov::element::i32),  // token type ids
+        empty(ov::element::u8),
+        empty(ov::element::i32)};
+    auto attention = std::make_shared<ov::op::PagedAttentionExtension>(arguments);
+    attention->get_rt_info()["num_k_heads"] = kv_heads;
+    attention->get_rt_info()["num_v_heads"] = kv_heads;
+    attention->get_rt_info()["k_head_size"] = pa_head_size;
+    attention->get_rt_info()["v_head_size"] = pa_head_size;
+    std::shared_ptr<ov::Node> output = std::make_shared<ov::op::v0::MatMul>(
+        attention->output(0),
+        ov::op::v0::Constant::create(ov::element::f32, {pa_out_features, static_cast<size_t>(q_features)}, o_proj),
+        false,
+        true);
+    if (world_size > 1)
+        output = std::make_shared<CollectiveAllReduce>(output, rank, world_size, 0, 0, ReduceOp::SUM);
+    return std::make_shared<ov::Model>(ov::OutputVector{output}, parameters);
+}
+
+// A state next to a collective is each rank's own: read, written from host memory (as MP slices it) and reset.
+TEST_P(MPCollectiveContractTest, StatesOfARankModelAreReadWrittenAndReset) {
+    auto contexts = create_contexts();
+    auto requests = compile(contexts, [&](uint32_t rank) {
+        auto x = make_input();
+        auto reduce = std::make_shared<CollectiveAllReduce>(x, rank, ranks(), 0, 0, ReduceOp::SUM);
+        auto variable = std::make_shared<ov::op::util::Variable>(
+            ov::op::util::VariableInfo{ov::PartialShape{1, elements}, ov::element::f32, "total"});
+        auto past = std::make_shared<ov::op::v6::ReadValue>(
+            ov::op::v0::Constant::create(ov::element::f32, {1, elements}, {0.0f}),
+            variable);
+        auto total = std::make_shared<ov::op::v1::Add>(past, reduce);
+        auto assign = std::make_shared<ov::op::v6::Assign>(total, variable);
+        return std::make_shared<ov::Model>(ov::OutputVector{total}, ov::SinkVector{assign}, ov::ParameterVector{x});
+    });
+    const auto factor = static_cast<float>(m_world_size * (m_world_size + 1) / 2);
+    const auto sum = [&](size_t i) {
+        return factor * static_cast<float>(i % 7);
+    };
+    const auto infer_after = [&](const std::function<float(size_t)>& past) {
+        for (size_t rank = 0; rank < m_world_size; ++rank)
+            requests[rank].set_input_tensor(exact_input(rank));
+        run_ranks(requests);
+        std::vector<float> expected(elements);
+        for (size_t i = 0; i < elements; ++i)
+            expected[i] = past(i) + sum(i);
+        for (size_t rank = 0; rank < m_world_size; ++rank)
+            expect_values(requests[rank].get_output_tensor(), expected, 0.0f, rank);
+    };
+    const auto fill = [](float value) {
+        ov::Tensor tensor(ov::element::f32, {1, elements});
+        std::fill_n(tensor.data<float>(), tensor.get_size(), value);
+        return tensor;
+    };
+
+    infer_after([](size_t) {
+        return 0.0f;
+    });
+    infer_after(sum);
+    std::vector<float> twice(elements);
+    for (size_t i = 0; i < elements; ++i)
+        twice[i] = 2 * sum(i);
+    for (size_t rank = 0; rank < m_world_size; ++rank) {
+        auto states = requests[rank].query_state();
+        ASSERT_EQ(states.size(), 1u) << "rank " << rank;
+        expect_values(states[0].get_state(), twice, 0.0f, rank);
+        states[0].set_state(fill(10.0f));
+    }
+    infer_after([](size_t) {
+        return 10.0f;
+    });
+    for (auto& request : requests)
+        request.reset_state();
+    infer_after([](size_t) {
+        return 0.0f;
+    });
+}
+
+// A row-parallel projection the way MP cuts one: each rank holds its input features of an int4 weight and
+// reduces its partial sum, a residual is added after, and the sequence length changes from call to call.
+TEST_P(MPCollectiveContractTest, ARowParallelInt4ProjectionFollowsTheSequenceLength) {
+    constexpr size_t in_features = 96;  // divides over 2, 3 and 4 ranks
+    constexpr size_t out_features = 64;
+    const size_t shard = in_features / m_world_size;
+    const auto weight = [](size_t o, size_t i) {
+        return static_cast<uint8_t>((o * 7 + i * 3) % 16);
+    };
+    const auto scale = [](size_t o) {
+        return 0.01f * static_cast<float>(1 + o % 3);
+    };
+    const auto activation = [](size_t token, size_t i) {
+        return 0.25f * static_cast<float>((token * 3 + i) % 5) - 0.5f;
+    };
+    const auto residual_of = [](size_t token, size_t o) {
+        return 0.5f * static_cast<float>((token + o) % 3);
+    };
+
+    auto contexts = create_contexts();
+    auto requests = compile(contexts, [&](uint32_t rank) {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32,
+                                                         ov::PartialShape{1, -1, static_cast<int64_t>(shard)});
+        auto residual =
+            std::make_shared<ov::op::v0::Parameter>(ov::element::f32,
+                                                    ov::PartialShape{1, -1, static_cast<int64_t>(out_features)});
+        std::vector<uint8_t> weights;
+        std::vector<float> scales;
+        for (size_t o = 0; o < out_features; ++o) {
+            for (size_t i = 0; i < shard; ++i)
+                weights.push_back(weight(o, rank * shard + i));
+            scales.push_back(scale(o));
+        }
+        auto decompressed = std::make_shared<ov::op::v1::Multiply>(
+            std::make_shared<ov::op::v1::Subtract>(
+                std::make_shared<ov::op::v0::Convert>(
+                    ov::op::v0::Constant::create(ov::element::u4, {out_features, shard}, weights),
+                    ov::element::f32),
+                std::make_shared<ov::op::v0::Convert>(
+                    ov::op::v0::Constant::create(ov::element::u4, {}, std::vector<uint8_t>{8}),
+                    ov::element::f32)),
+            ov::op::v0::Constant::create(ov::element::f32, {out_features, 1}, scales));
+        auto partial = std::make_shared<ov::op::v0::MatMul>(x, decompressed, false, true);
+        auto reduce = std::make_shared<CollectiveAllReduce>(partial, rank, ranks(), 0, 0, ReduceOp::SUM);
+        auto output = std::make_shared<ov::op::v1::Add>(reduce, residual);
+        return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{x, residual});
+    });
+
+    for (const size_t tokens : {16, 1, 5}) {
+        SCOPED_TRACE(std::to_string(tokens) + " tokens");
+        ov::Tensor residual(ov::element::f32, {1, tokens, out_features});
+        std::vector<float> expected(tokens * out_features);
+        for (size_t token = 0; token < tokens; ++token) {
+            for (size_t o = 0; o < out_features; ++o) {
+                float value = residual_of(token, o);
+                for (size_t i = 0; i < in_features; ++i)
+                    value += activation(token, i) * (static_cast<float>(weight(o, i)) - 8.0f) * scale(o);
+                residual.data<float>()[token * out_features + o] = residual_of(token, o);
+                expected[token * out_features + o] = value;
+            }
+        }
+        for (size_t rank = 0; rank < m_world_size; ++rank) {
+            ov::Tensor x(ov::element::f32, {1, tokens, shard});
+            for (size_t token = 0; token < tokens; ++token)
+                for (size_t i = 0; i < shard; ++i)
+                    x.data<float>()[token * shard + i] = activation(token, rank * shard + i);
+            requests[rank].set_input_tensor(0, x);
+            requests[rank].set_input_tensor(1, residual);
+        }
+        run_ranks(requests);
+        // A device may compute in f16 and quantize the activations of an int4 projection (GPU does it dynamically),
+        // so the result is near, not exact: 1% of the largest output.
+        float largest = 0.0f;
+        for (const auto value : expected)
+            largest = std::max(largest, std::abs(value));
+        for (size_t rank = 0; rank < m_world_size; ++rank)
+            expect_values(requests[rank].get_output_tensor(), expected, 0.01f * largest, rank);
+        expect_same_bits(requests);
+    }
+}
+
+// A rank's paged attention: the device reports the cache of the rank model, the cache is allocated on the rank's
+// context, and a prefill, then a decode step over the rank's heads, projected and reduced, give what the whole
+// model gives on one device.
+TEST_P(MPCollectiveContractTest, PagedAttentionOfARankRunsOnTheCacheOfItsContext) {
+    const size_t kv_heads = m_world_size;
+    const size_t q_features = kv_heads * pa_group * pa_head_size;
+    const size_t rank_q_features = pa_group * pa_head_size;
+    std::vector<float> o_proj(pa_out_features * q_features);
+    for (size_t o = 0; o < pa_out_features; ++o)
+        for (size_t i = 0; i < q_features; ++i)
+            o_proj[o * q_features + i] = 0.05f * static_cast<float>((o * 13 + i * 7) % 11) - 0.25f;
+    // Pinned, so that neither side compresses the cache: a quantized cache rounds the two runs differently.
+    const ov::AnyMap config{ov::hint::kv_cache_precision(ov::element::f16)};
+
+    auto whole = m_core.compile_model(make_paged_attention_model(kv_heads, o_proj, 0, 1), m_devices[0], config);
+    auto contexts = create_contexts();
+    auto requests = compile(
+        contexts,
+        [&](uint32_t rank) {
+            std::vector<float> part(pa_out_features * rank_q_features);
+            for (size_t o = 0; o < pa_out_features; ++o)
+                std::copy_n(o_proj.begin() + o * q_features + rank * rank_q_features,
+                            rank_q_features,
+                            part.begin() + o * rank_q_features);
+            return make_paged_attention_model(1, part, rank, ranks());
+        },
+        config);
+
+    // The cache of each model, as MP reads and allocates it: one group of the two cache inputs.
+    constexpr size_t steps_tokens = 6;
+    auto whole_request = whole.create_infer_request();
+    std::vector<int32_t> table;
+    const auto allocate = [&](const ov::CompiledModel& compiled, ov::InferRequest& request, ov::RemoteContext context) {
+        const auto groups = compiled.get_property(ov::mp::internal::cache_groups.name())
+                                .as<std::vector<ov::AttentionCache::GroupInfo>>();
+        ASSERT_EQ(groups.size(), 1u);
+        const auto& group = groups[0];
+        EXPECT_EQ(group.kind, ov::AttentionCache::GroupInfo::Kind::KEY_VALUE);
+        ASSERT_GT(group.block_size, 0u);
+        ASSERT_EQ(group.tensors.size(), 2u);
+        const size_t needed = (steps_tokens + group.block_size - 1) / group.block_size;
+        size_t block_bytes = 0;
+        for (const auto& tensor : group.tensors) {
+            EXPECT_TRUE(tensor.name == "key_cache.0" || tensor.name == "value_cache.0") << tensor.name;
+            EXPECT_EQ(tensor.layer, 0u) << tensor.name;
+            auto shape = tensor.shape;
+            shape[0] = static_cast<int64_t>(needed + 2);
+            block_bytes += ov::shape_size(shape.to_shape()) / (needed + 2) * tensor.element_type.size();
+            request.set_tensor(tensor.name, context.create_tensor(tensor.element_type, shape.to_shape(), {}));
+        }
+        EXPECT_EQ(group.block_size_in_bytes, block_bytes);
+        // Blocks 2.. hold the sequence, so that a block index is not its position.
+        table.resize(needed);
+        std::iota(table.begin(), table.end(), 2);
+    };
+    allocate(whole, whole_request, m_core.get_default_context(m_devices[0]));
+    for (size_t rank = 0; rank < m_world_size; ++rank)
+        allocate(requests[rank].get_compiled_model(), requests[rank], contexts[rank]);
+
+    int32_t past = 0;
+    for (const size_t tokens : {size_t{5}, size_t{1}}) {
+        SCOPED_TRACE(std::to_string(past) + " cached tokens");
+        const auto query = random_input(static_cast<uint32_t>(past + 1), {tokens, q_features});
+        const auto key = random_input(static_cast<uint32_t>(past + 2), {tokens, kv_heads * pa_head_size});
+        const auto value = random_input(static_cast<uint32_t>(past + 3), {tokens, kv_heads * pa_head_size});
+        const auto i32 = [](const std::vector<int32_t>& values) {
+            ov::Tensor tensor(ov::element::i32, {values.size()});
+            std::copy(values.begin(), values.end(), tensor.data<int32_t>());
+            return tensor;
+        };
+        const auto set_step = [&](ov::InferRequest& request) {
+            request.set_tensor("past_lens", i32({past}));
+            request.set_tensor("subsequence_begins", i32({0, static_cast<int32_t>(tokens)}));
+            request.set_tensor("block_indices", i32(table));
+            request.set_tensor("block_indices_begins", i32({0, static_cast<int32_t>(table.size())}));
+            ov::Tensor context_len(ov::element::i32, {});
+            *context_len.data<int32_t>() = past + static_cast<int32_t>(tokens);
+            request.set_tensor("max_context_len", context_len);
+        };
+        set_step(whole_request);
+        whole_request.set_tensor("query", query);
+        whole_request.set_tensor("key", key);
+        whole_request.set_tensor("value", value);
+        whole_request.infer();
+        for (size_t rank = 0; rank < m_world_size; ++rank) {
+            set_step(requests[rank]);
+            requests[rank].set_tensor("query", columns(query, rank * rank_q_features, rank_q_features));
+            requests[rank].set_tensor("key", columns(key, rank * pa_head_size, pa_head_size));
+            requests[rank].set_tensor("value", columns(value, rank * pa_head_size, pa_head_size));
+        }
+        run_ranks(requests);
+
+        const auto reference = whole_request.get_output_tensor();
+        const std::vector<float> expected(reference.data<const float>(),
+                                          reference.data<const float>() + reference.get_size());
+        // The cache is f16 and the ranks round their partial projections before the sum.
+        for (size_t rank = 0; rank < m_world_size; ++rank)
+            expect_values(requests[rank].get_output_tensor(), expected, 2e-2f, rank);
+        expect_same_bits(requests);
+        past += static_cast<int32_t>(tokens);
+    }
 }
 
 }  // namespace

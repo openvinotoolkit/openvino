@@ -38,7 +38,7 @@ std::string metadata(const Fields& fields) {
     hsm::write_trivial(out, fields.parallelism);
     hsm::write_trivial(out, fields.sharded_states);
     hsm::write_trivial(out, fields.state_replicas);
-    for (const auto* name : {"GPU.0", "GPU.1"}) {
+    for (const auto* name : {"DEV.0", "DEV.1"}) {
         hsm::write_trivial(out, fields.device_name_length);
         out << name;
     }
@@ -74,7 +74,7 @@ hsm::Metadata read_metadata(const Fields& fields) {
 TEST(HsmReaderHandlerTest, ReadsTheMetadataItsExportWrites) {
     const auto read = read_metadata(Fields{});
     EXPECT_EQ(read.world_size, 2u);
-    EXPECT_EQ(read.device_names, (std::vector<std::string>{"GPU.0", "GPU.1"}));
+    EXPECT_EQ(read.device_names, (std::vector<std::string>{"DEV.0", "DEV.1"}));
     EXPECT_EQ(read.sharded_state_ids, std::vector<std::string>{"past_key_values.0.key"});
     ASSERT_EQ(read.inputs.size(), 1u);
     EXPECT_EQ(read.inputs[0].shape, (ov::PartialShape{1, -1, 256}));

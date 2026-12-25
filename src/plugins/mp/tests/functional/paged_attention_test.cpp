@@ -54,8 +54,8 @@ std::vector<int32_t> block_range(size_t first, size_t count) {
 
 class TPPagedAttentionTest : public ::testing::Test {
 protected:
-    /// The cache precision is pinned to f16 rather than left to the plugin,
-    /// which would compress it to int8. Quantization is a step function, so the
+    /// The cache precision is pinned to f16 rather than left to the rank device,
+    /// which may compress it to int8. Quantization is a step function, so the
     /// last-bit difference between a sharded and an unsharded reduction lands
     /// on a different level and the two runs diverge for a reason that has
     /// nothing to do with sharding.
@@ -394,7 +394,7 @@ TEST_F(TPPagedAttentionTest, MatchesSingleDeviceOnAPrefill) {
     parallel.infer();
 
     // Splitting a reduction across devices reorders the additions, so the two
-    // results differ in the last bits; f16 activations set the floor.
+    // results differ in the last bits; the f16 cache sets the floor.
     ov::test::utils::compare(to_host(reference.get_output_tensor(0)),
                              to_host(parallel.get_output_tensor(0)),
                              1e-2,

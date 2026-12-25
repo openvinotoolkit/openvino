@@ -145,7 +145,7 @@ TEST_P(TPRankPassesTest, LocalizesThePagedAttentionHeadCounts) {
     for (size_t rank = 0; rank < world_size; ++rank) {
         const auto attention = paged_attention(models[rank]);
         ASSERT_NE(attention, nullptr);
-        // The GPU plugin reads the KV head count from here; the cache sizing pass reads the value entry.
+        // The device plugin reads the KV head count from here; the cache sizing pass reads the value entry.
         const auto& rt_info = attention->get_rt_info();
         for (const char* key : {"num_k_heads", "num_v_heads"}) {
             const auto entry = rt_info.find(key);

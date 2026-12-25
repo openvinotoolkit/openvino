@@ -63,6 +63,8 @@ protected:
                      const std::function<std::shared_ptr<ov::Model>(uint32_t)>& make_model,
                      const ov::AnyMap& config = {});
     Requests compile_allreduce(Contexts& contexts, const ov::AnyMap& config = {});
+    /// The blobs of `make_model(rank)` compiled on every rank's context; the contexts are gone when it returns.
+    std::vector<std::string> export_ranks(const std::function<std::shared_ptr<ov::Model>(uint32_t)>& make_model);
     /// Runs every rank on its exact input and checks the exact sum on every rank.
     void expect_exact_sum(Requests& requests);
     /// Whether query_model reports every collective of `model` supported, which compilation then has to agree with.

@@ -523,7 +523,7 @@ inline std::shared_ptr<ov::Model> make_block_with_lm_head(const BlockConfig& con
 ///   * the operands are flattened with a fully relative `[0, -1]` and the
 ///     result is restored with `[0, 1, -1, ShapeOf(key)[-1]]`, so no head count
 ///     is written in the graph;
-///   * the head counts live in the op's rt_info instead, and the GPU plugin
+///   * the head counts live in the op's rt_info instead, and the device plugin
 ///     reads them from there.
 ///
 /// The cache parameters are left open in shape and precision, as the converted
@@ -537,7 +537,7 @@ inline std::shared_ptr<ov::Model> make_paged_attention_block(const BlockConfig& 
     // Tokens come first and the batch axis sits second, which is the layout a
     // converted model carries: continuous batching flattens every sequence of
     // a step into one token run. It also makes the `[0, -1]` flattening below
-    // produce a static head dimension, which is what the GPU plugin reads the
+    // produce a static head dimension, which is where a device plugin reads the
     // query head count from.
     auto data = std::make_shared<ov::op::v0::Parameter>(
         ov::element::f32,
