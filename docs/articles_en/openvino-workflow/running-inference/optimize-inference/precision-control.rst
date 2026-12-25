@@ -40,6 +40,9 @@ may lower the accuracy for performance reasons (**PERFORMANCE mode**)
   ``f16``, the network will execute in ``f16``. Similarly, if the model is created for ``f32``,
   the network will execute in ``f32``.
   Additionally, :ref:`Dynamic Quantization <enabling-runtime-optimizations>` is disabled in this mode.
+  On GPU, the KV cache is also kept uncompressed (``f16``) in this mode unless ``ov::hint::kv_cache_precision``
+  is set explicitly. It takes about 2x the memory of an ``i8`` cache and about 4x that of a ``u4`` cache,
+  so fewer paged attention blocks fit into the same cache size.
 * In **PERFORMANCE mode**, the device can convert to smaller data types and apply other
   optimizations that may have some impact on accuracy rates, although we still try to
   minimize accuracy loss and may use mixed precision execution in some cases.

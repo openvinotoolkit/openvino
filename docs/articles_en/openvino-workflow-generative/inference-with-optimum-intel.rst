@@ -303,6 +303,8 @@ includes **Dynamic quantization** of activations of 4/8-bit quantized MatMuls an
 
      For GPU, KV-cache quantization is enabled by default on platforms without XMX support, and can be disabled by setting KV_CACHE_PRECISION to ``undefined``.
 
+     For GPU, KV-cache quantization is also disabled when ``EXECUTION_MODE_HINT`` is set to ``ACCURACY``, unless KV_CACHE_PRECISION is set explicitly. The ``f16`` cache needs about 2x the memory of ``u8`` and about 4x that of ``u4``, so fewer paged attention blocks fit into the same ``cache_size``.
+
 
 Working with Models Tuned with LoRA
 #########################################
