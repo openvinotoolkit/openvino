@@ -22,6 +22,24 @@
     #define CALC_UNIT_BLOCK_READ UNIT_BLOCK_READ2
 #endif
 
+// ACCUMULATE_FP32: accumulate in float and round to UNIT_TYPE once, after the bias. Without it every filter tap of the
+// IFM * FILTER_SIZE reduction is added in half, which loses accuracy on devices that run this kernel instead of oneDNN.
+#if ACCUMULATE_FP32
+    // the input block is converted once, when it is read, instead of once per filter tap
+    #define IN_ACC_TYPE float
+    #if NUM_CALC_UNIT_SIZE == 1
+        #define CALC_ACC_TYPE float
+        #define TO_CALC_ACC_TYPE(x) convert_float(x)
+    #else
+        #define CALC_ACC_TYPE float2
+        #define TO_CALC_ACC_TYPE(x) convert_float2(x)
+    #endif
+#else
+    #define IN_ACC_TYPE UNIT_TYPE
+    #define CALC_ACC_TYPE CALC_UNIT_TYPE
+    #define TO_CALC_ACC_TYPE(x) (x)
+#endif
+
 REQD_SUB_GROUP_SIZE(SUB_GROUP_SIZE)
 __attribute__((reqd_work_group_size(1, 1, SUB_GROUP_SIZE)))
 KERNEL(convolution_gpu_bfyx_os_iyx_osv32)(
@@ -46,11 +64,11 @@ KERNEL(convolution_gpu_bfyx_os_iyx_osv32)(
     const uint feature_idx = fmg * OSV_SIZE + lid;
     const uint input0_physical_len = INPUT0_BATCH_PITCH * (INPUT0_PAD_BEFORE_BATCH_NUM + INPUT0_BATCH_NUM + INPUT0_PAD_AFTER_BATCH_NUM);
 
-    UNIT_TYPE in[IN_BLOCK_ARRAY_SIZE];
-    CALC_UNIT_TYPE out[OUTPUT_BLOCK_WIDTH * OUTPUT_BLOCK_HEIGHT];
+    IN_ACC_TYPE in[IN_BLOCK_ARRAY_SIZE];
+    CALC_ACC_TYPE out[OUTPUT_BLOCK_WIDTH * OUTPUT_BLOCK_HEIGHT];
 
     unroll_for (int i = 0; i < (OUTPUT_BLOCK_WIDTH * OUTPUT_BLOCK_HEIGHT); ++i) {
-        out[i] = UNIT_VAL_ZERO;
+        out[i] = (CALC_ACC_TYPE)(0);
     }
 
     uint in_addr = batch_idx * INPUT0_BATCH_PITCH + INPUT0_OFFSET_WITH_PADDING +
@@ -123,18 +141,25 @@ KERNEL(convolution_gpu_bfyx_os_iyx_osv32)(
         unroll_for (uint kr = 0; kr < FILTER_SIZE_Y; ++kr) {
             unroll_for (uint kc = 0; kc < FILTER_SIZE_X; ++kc) {
                 CALC_UNIT_TYPE w = CALC_UNIT_BLOCK_READ(weights, weight_addr);
+#if ACCUMULATE_FP32
+                const CALC_ACC_TYPE w_acc = TO_CALC_ACC_TYPE(w);
+#endif
                 unroll_for (uint br=0; br<OUTPUT_BLOCK_HEIGHT; ++br) {
                     uint y_pos = br * STRIDE_SIZE_Y + kr * DILATION_SIZE_Y;
                     unroll_for (uint bc=0; bc<OUTPUT_BLOCK_WIDTH; ++bc) {
                         uint x_pos = bc * STRIDE_SIZE_X + kc * DILATION_SIZE_X;
                         #if IN_BLOCK_WIDTH != SUB_GROUP_SIZE
-                            UNIT_TYPE val = sub_group_broadcast(in[((y_pos * IN_BLOCK_WIDTH) + x_pos) / SUB_GROUP_SIZE],
+                            IN_ACC_TYPE val = sub_group_broadcast(in[((y_pos * IN_BLOCK_WIDTH) + x_pos) / SUB_GROUP_SIZE],
                                                                 ((y_pos * IN_BLOCK_WIDTH) + x_pos) % SUB_GROUP_SIZE);
                         #else
-                            UNIT_TYPE val = sub_group_broadcast(in[y_pos], x_pos);
+                            IN_ACC_TYPE val = sub_group_broadcast(in[y_pos], x_pos);
                         #endif
 
+#if ACCUMULATE_FP32
+                        out[br * OUTPUT_BLOCK_WIDTH + bc] = mad(w_acc, (CALC_ACC_TYPE)(val), out[br * OUTPUT_BLOCK_WIDTH + bc]);
+#else
                         out[br * OUTPUT_BLOCK_WIDTH + bc] = mad(w, val, out[br * OUTPUT_BLOCK_WIDTH + bc]);
+#endif
                     }
                 }
                 weight_addr += OSV_SIZE; // weights must be stored in just the right SIMD swizzled format for this to work, see host code for details.
@@ -157,7 +182,7 @@ KERNEL(convolution_gpu_bfyx_os_iyx_osv32)(
             #else
                 unsigned bias_index = feature_idx - lid;
                 CALC_UNIT_TYPE bias_read = CALC_UNIT_BLOCK_READ(bias, (feature_idx - lid));
-                out[r * OUTPUT_BLOCK_WIDTH + c] += bias_read;
+                out[r * OUTPUT_BLOCK_WIDTH + c] += TO_CALC_ACC_TYPE(bias_read);
             #endif
         }
     }
@@ -180,9 +205,9 @@ KERNEL(convolution_gpu_bfyx_os_iyx_osv32)(
                     for (uint c = 0; c < OUTPUT_BLOCK_WIDTH; c++) {
                         if (oc + c < OUTPUT_SIZE_X) {
                             #if NUM_CALC_UNIT_SIZE == 1
-                                UNIT_TYPE dst = out[r * OUTPUT_BLOCK_WIDTH + c];
+                                UNIT_TYPE dst = TO_UNIT_TYPE(out[r * OUTPUT_BLOCK_WIDTH + c]);
                             #else
-                                UNIT_TYPE dst = out[r * OUTPUT_BLOCK_WIDTH + c][fid];
+                                UNIT_TYPE dst = TO_UNIT_TYPE(out[r * OUTPUT_BLOCK_WIDTH + c][fid]);
                             #endif
                             #if HAS_FUSED_OPS
                                 uint feature_num = feature_idx + SUB_GROUP_SIZE * fid;
