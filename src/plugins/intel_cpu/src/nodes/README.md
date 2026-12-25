@@ -39,6 +39,7 @@ are called by the graph in roughly this order — once at compile time
 | `execute(strm)` | per inference (static) | Pure virtual. Run the computation. |
 | `executeDynamicImpl(strm)` | per inference (dynamic) | Run under dynamic shapes; usually delegates to `execute(strm)`. |
 | `needShapeInfer()` | per inference | Override if the output shape depends on input **data**, not just input shapes. |
+| `updatesDependOnInputsOnly()` | graph build | Opt in to skipping `needShapeInfer()` / `needPrepareParams()` while the inputs are unchanged (see [Dynamic shapes](#dynamic-shapes)). |
 
 `isSupportedOperation(op, errorMessage)` is a `static noexcept` method used both by
 the constructor and by the graph to decide whether the node can handle a given
@@ -104,6 +105,13 @@ Dynamic shapes are mandatory for CPU nodes. The relevant overrides:
   the relevant inputs against cached values and return `true` when they changed
   (see `SegmentMax` for an example).
 - `createPrimitive()` — allocate the kernel after shapes are resolved.
+- `updatesDependOnInputsOnly()` — return `true` only if `updateShapes()` and `updateDynamicParams()` do nothing and
+  the output shapes stay the same while the input shapes, and the values of the inputs in the shape-inference port
+  mask, are unchanged (for a node with internal dynamism: the output shapes it sets in `execute()` depend on the input
+  shapes only). The graph then calls them only when a graph input or a producer changed; a node whose shape or
+  parameters depend on any other state (values of inputs outside the port mask, outputs it chooses at run time, its
+  own counters) must keep the default `false`. Derived classes inherit the answer: restrict it to the node types it
+  was checked for (`Input` returns `true` for `Type::Input` / `Type::Output` only).
 
 ```cpp
 bool OpName::needShapeInfer() const {

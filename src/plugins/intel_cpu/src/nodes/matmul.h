@@ -25,6 +25,9 @@ namespace ov::intel_cpu::node {
 
 class MatMul : public Node {
 public:
+    [[nodiscard]] bool updatesDependOnInputsOnly() const override {
+        return true;
+    }
     MatMul(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context);
 
     void getSupportedDescriptors() override {}

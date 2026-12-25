@@ -62,6 +62,17 @@ SyncInferRequest::SyncInferRequest(CompiledModelHolder compiled_model)
         m_output_ports_map[output_index] = outputs[output_index];
     }
     create_infer_request();
+
+    auto port_info = [](std::size_t index, const ov::Output<const ov::Node>& port, ov::SoPtr<ov::ITensor>* tensor) {
+        const bool dynamic = port.get_partial_shape().is_dynamic();
+        return PortInfo{index, port.get_element_type(), dynamic, dynamic ? ov::Shape{} : port.get_shape(), tensor};
+    };
+    for (std::size_t input_index = 0; input_index < inputs.size(); input_index++) {
+        m_input_ports.push_back(port_info(input_index, inputs[input_index], &get_tensor_ptr(inputs[input_index])));
+    }
+    for (std::size_t output_index = 0; output_index < outputs.size(); output_index++) {
+        m_output_ports.push_back(port_info(output_index, outputs[output_index], nullptr));
+    }
 }
 
 void SyncInferRequest::create_infer_request() {
@@ -80,22 +91,20 @@ void SyncInferRequest::create_infer_request() {
 }
 
 void SyncInferRequest::redefine_memory_for_input_nodes(Graph& graph) {
-    for (const auto& input_port : m_input_ports_map) {
-        auto inputNode = graph.getInputNodeByIndex(input_port.first);
-        OPENVINO_ASSERT(inputNode, "CPU execution graph doesn't contain input node with index: ", input_port.first);
+    for (const auto& input : m_input_ports) {
+        auto inputNode = graph.getInputNodeByIndex(input.index);
+        OPENVINO_ASSERT(inputNode, "CPU execution graph doesn't contain input node with index: ", input.index);
         if (inputNode->isDynamicNode()) {
-            const auto& tensor = get_tensor_ptr(input_port.second);
-            inputNode->redefineOutputMemory({tensor->get_shape()});
+            inputNode->redefineOutputMemory({(*input.tensor)->get_shape()});
         }
     }
 }
 
 void SyncInferRequest::update_external_tensor_ptrs() {
     // Update it due to batched_tensors case will update input tensor
-    for (const auto& input : m_input_ports_map) {
-        if (m_input_external_ptr.find(input.first) != m_input_external_ptr.end()) {
-            const auto& tensor = get_tensor_ptr(input.second);
-            m_input_external_ptr[input.first] = tensor;
+    for (const auto& input : m_input_ports) {
+        if (m_input_external_ptr.find(input.index) != m_input_external_ptr.end()) {
+            m_input_external_ptr[input.index] = *input.tensor;
         }
     }
 }
@@ -604,9 +613,8 @@ void SyncInferRequest::init_tensor(const std::size_t& port_index, const ov::ISyn
 }
 
 void SyncInferRequest::push_input_data(Graph& graph) {
-    for (auto& input : m_input_ports_map) {
-        const auto& tensor = get_tensor_ptr(input.second);
-        graph.PushInputData(input.first, tensor);
+    for (const auto& input : m_input_ports) {
+        graph.PushInputData(input.index, *input.tensor);
     }
 }
 
@@ -663,35 +671,33 @@ void SyncInferRequest::sub_streams_infer() {
 
 void SyncInferRequest::check_tensors() const {
     // more lightweight and straight forward version specific for cpu
-    auto check_tensor =
-        [](const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor, const std::string_view& type) {
-            OPENVINO_ASSERT(tensor);
-            OPENVINO_ASSERT(port.get_element_type() == tensor->get_element_type(),
-                            "The tensor element type is not corresponding with output element type (",
-                            tensor->get_element_type(),
-                            " != ",
-                            port.get_element_type());
+    auto check_tensor = [](const PortInfo& port, const ov::SoPtr<ov::ITensor>& tensor, const std::string_view& type) {
+        OPENVINO_ASSERT(tensor);
+        OPENVINO_ASSERT(port.type == tensor->get_element_type(),
+                        "The tensor element type is not corresponding with output element type (",
+                        tensor->get_element_type(),
+                        " != ",
+                        port.type);
 
-            const bool is_dynamic = port.get_partial_shape().is_dynamic();
-            OPENVINO_ASSERT(is_dynamic || port.get_shape() == tensor->get_shape(),
-                            "The ",
-                            type,
-                            " tensor size is not equal to the model ",
-                            type,
-                            " type: got ",
-                            tensor->get_shape(),
-                            " expecting ",
-                            port.get_shape(),
-                            ".");
-            // we don't need to perform null check, the plugin graph will do it for us
-        };
+        OPENVINO_ASSERT(port.dynamic || port.shape == tensor->get_shape(),
+                        "The ",
+                        type,
+                        " tensor size is not equal to the model ",
+                        type,
+                        " type: got ",
+                        tensor->get_shape(),
+                        " expecting ",
+                        port.shape,
+                        ".");
+        // we don't need to perform null check, the plugin graph will do it for us
+    };
 
-    for (auto&& item : m_input_ports_map) {
-        check_tensor(item.second, get_tensor_ptr(item.second), "input");
+    for (const auto& input : m_input_ports) {
+        check_tensor(input, *input.tensor, "input");
     }
 
-    for (auto&& item : m_output_ports_map) {
-        check_tensor(item.second, m_outputs.at(item.first), "output");
+    for (const auto& output : m_output_ports) {
+        check_tensor(output, m_outputs.at(output.index), "output");
     }
 }
 

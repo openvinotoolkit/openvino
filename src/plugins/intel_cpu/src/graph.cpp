@@ -1379,6 +1379,110 @@ VecMemoryDescs Graph::getOutputMemoryDescriptors() const {
     return result;
 }
 
+void Graph::ShapeUpdatePlan::build(const std::vector<NodePtr>& executableNodes,
+                                   const std::vector<NodePtr>& inputNodes,
+                                   const std::vector<NodePtr>& outputNodes) {
+    // only dynamic nodes are updated, so only they are tracked as children
+    std::unordered_map<const Node*, size_t> execIndices;
+    for (size_t i = 0; i < executableNodes.size(); i++) {
+        if (executableNodes[i]->isDynamicNode()) {
+            execIndices.emplace(executableNodes[i].get(), i);
+        }
+    }
+    auto appendChildren = [&execIndices](const NodePtr& node, std::vector<size_t>& children) {
+        const auto first = children.size();
+        for (const auto& weakEdge : node->getChildEdges()) {
+            const auto edge = weakEdge.lock();
+            OPENVINO_ASSERT(edge, "Node ", node->getName(), " contains empty child edge");
+            const auto it = execIndices.find(edge->getChild().get());
+            if (it != execIndices.end()) {
+                children.push_back(it->second);
+            }
+        }
+        std::sort(children.begin() + first, children.end());
+        children.erase(std::unique(children.begin() + first, children.end()), children.end());
+    };
+
+    m_flags.assign(executableNodes.size(), 0);
+    m_childrenBegin.assign(1, 0);
+    m_children.clear();
+    for (size_t i = 0; i < executableNodes.size(); i++) {
+        const auto& node = executableNodes[i];
+        if (node->isDynamicNode()) {
+            m_flags[i] = Dynamic;
+            if (!node->updatesDependOnInputsOnly()) {
+                m_flags[i] |= AlwaysUpdate | AlwaysPropagate;
+            } else if (!node->hasInternalDynamism() && node->outputShapeDataDependency()) {
+                m_flags[i] |= AlwaysUpdate;
+            }
+        }
+        appendChildren(node, m_children);
+        m_childrenBegin.push_back(m_children.size());
+    }
+
+    // updateShapes() of a producer fetches the memory of its output edges again. Memory blocks can be swapped between
+    // inferences outside of the update walk: the output blocks by the infer request, the state buffers by the memory
+    // nodes, the edges of inner graphs by their nodes. So update always the producers of dynamic outputs and the
+    // producers of the nodes that did not opt in (and the nodes they are in place with).
+    std::vector<NodePtr> producers;
+    for (const auto& output : outputNodes) {
+        if (output && output->isDynamicNode()) {
+            producers.push_back(output->getParentEdgeAt(0)->getParent());
+        }
+    }
+    for (size_t i = 0; i < executableNodes.size(); i++) {
+        if ((m_flags[i] & AlwaysPropagate) != 0) {
+            for (size_t port = 0; port < executableNodes[i]->getParentEdges().size(); port++) {
+                producers.push_back(executableNodes[i]->getParentEdgeAt(port)->getParent());
+            }
+        }
+    }
+    std::unordered_set<const Node*> visited;
+    while (!producers.empty()) {
+        const auto node = producers.back();
+        producers.pop_back();
+        if (!visited.insert(node.get()).second) {
+            continue;
+        }
+        const auto it = execIndices.find(node.get());
+        if (it != execIndices.end()) {
+            m_flags[it->second] |= AlwaysUpdate;
+        }
+        if (node->isInPlace()) {
+            for (size_t port = 0; port < node->getParentEdges().size(); port++) {
+                producers.push_back(node->getParentEdgeAt(port)->getParent());
+            }
+        }
+    }
+
+    m_inputs.clear();
+    for (const auto& input : inputNodes) {
+        if (input && input->isDynamicNode() && !input->getChildEdges().empty()) {
+            DynamicInput dynamicInput{input, {}, {}};
+            appendChildren(input, dynamicInput.children);
+            m_inputs.push_back(std::move(dynamicInput));
+        }
+    }
+
+    m_update.assign(executableNodes.size(), 0);
+    m_built = true;
+}
+
+void Graph::ShapeUpdatePlan::begin(bool full) {
+    for (size_t i = 0; i < m_flags.size(); i++) {
+        m_update[i] = full ? (m_flags[i] & Dynamic) : (m_flags[i] & AlwaysUpdate);
+    }
+    for (auto& input : m_inputs) {
+        const auto& dims = input.node->getDstMemoryAtPort(0)->getShape().getDims();
+        if (full || dims != input.lastDims) {
+            input.lastDims = dims;
+            for (const auto child : input.children) {
+                m_update[child] = 1;
+            }
+        }
+    }
+}
+
 void Graph::InferStatic(SyncInferRequest* request, int numaId) {
     for (const auto& node : m_executableGraphNodes) {
         ExecuteNodeWithCatch(node, request, numaId);
@@ -1389,22 +1493,25 @@ namespace {
 
 class UpdateNodesSeq {
 public:
-    explicit UpdateNodesSeq(std::vector<NodePtr>& executableGraphNodes)
-        : m_executableGraphNodes(executableGraphNodes) {}
+    UpdateNodesSeq(std::vector<NodePtr>& executableGraphNodes, Graph::ShapeUpdatePlan& plan)
+        : m_executableGraphNodes(executableGraphNodes),
+          m_plan(plan) {}
 
     void operator()(size_t stopIndx) {
         for (; prepareCounter < stopIndx; ++prepareCounter) {
-            const auto& node = m_executableGraphNodes[prepareCounter];
-            if (node->isDynamicNode()) {
-                node->updateShapes();
-                node->updateDynamicParams();
+            if (!m_plan.needsUpdate(prepareCounter)) {
+                continue;
             }
+            const auto& node = m_executableGraphNodes[prepareCounter];
+            m_plan.updated(prepareCounter, node->updateShapes());
+            node->updateDynamicParams();
         }
     }
 
 private:
     size_t prepareCounter = 0;
     std::vector<NodePtr>& m_executableGraphNodes;
+    Graph::ShapeUpdatePlan& m_plan;
 };
 
 #if (OV_THREAD == OV_THREAD_SEQ)
@@ -1416,14 +1523,14 @@ using UpdateNodes = UpdateNodesSeq;
 
 class UpdateNodesBase {
 public:
-    explicit UpdateNodesBase(std::vector<NodePtr>& executableGraphNodes)
-        : m_executableGraphNodes(executableGraphNodes) {}
+    UpdateNodesBase(std::vector<NodePtr>& executableGraphNodes, Graph::ShapeUpdatePlan& plan)
+        : m_executableGraphNodes(executableGraphNodes),
+          m_plan(plan) {}
     void updateShapes(size_t node_indx, size_t stop_indx) {
         try {
             for (size_t i = node_indx; i < stop_indx; i++) {
-                const auto& node = m_executableGraphNodes[i];
-                if (node->isDynamicNode()) {
-                    node->updateShapes();
+                if (m_plan.needsUpdate(i)) {
+                    m_plan.updated(i, m_executableGraphNodes[i]->updateShapes());
                 }
                 m_prepareCounter.store(i, std::memory_order_release);
             }
@@ -1439,15 +1546,16 @@ public:
         size_t local_counter = node_indx;
         while (true) {
             const bool completion = m_completion.load(std::memory_order_acquire);
-            const size_t prepareCounter = m_prepareCounter.load(std::memory_order_relaxed);
+            const size_t prepareCounter = m_prepareCounter.load(std::memory_order_acquire);
             if (completion && local_counter == prepareCounter) {
                 break;
             }
             while (local_counter < prepareCounter) {
-                const auto& node = m_executableGraphNodes[local_counter++];
-                if (node->isDynamicNode()) {
-                    node->updateDynamicParams();
+                // the plan entries below prepareCounter are final: only the shape updates of earlier nodes set them
+                if (m_plan.needsUpdate(local_counter)) {
+                    m_executableGraphNodes[local_counter]->updateDynamicParams();
                 }
+                local_counter++;
             }
         }
     }
@@ -1456,6 +1564,7 @@ protected:
     std::atomic<size_t> m_prepareCounter{0};
     std::atomic<bool> m_completion{false};
     std::vector<NodePtr>& m_executableGraphNodes;
+    Graph::ShapeUpdatePlan& m_plan;
 };
 
 // NOLINTBEGIN(misc-include-cleaner) tbb has multiple implicit includes, which are not supposed to be included directly
@@ -1628,19 +1737,22 @@ public:
     OV_ITT_SCOPED_TASK_BASE(ittScope, (node)->perfCounters().execute); \
     DEBUG_LOG(*(node));
 
-inline void Graph::ExecuteNode(const NodePtr& node, SyncInferRequest* request, int numaId) const {
+inline void Graph::ExecuteNode(const NodePtr& node, SyncInferRequest* request, int numaId, bool inputsUpdated) const {
     if (request) {
         request->throw_if_canceled();
     }
 
-    node->execute(m_stream, numaId);
+    node->execute(m_stream, numaId, inputsUpdated);
 }
 
-inline void Graph::ExecuteNodeWithCatch(const NodePtr& node, SyncInferRequest* request, int numaId) const {
+inline void Graph::ExecuteNodeWithCatch(const NodePtr& node,
+                                        SyncInferRequest* request,
+                                        int numaId,
+                                        bool inputsUpdated) const {
     VERBOSE_PERF_DUMP_ITT_DEBUG_LOG(itt::domains::ov_op_cpu_exec, node, getConfig());
 
     try {
-        ExecuteNode(node, request, numaId);
+        ExecuteNode(node, request, numaId, inputsUpdated);
     } catch (const ov::Cancelled&) {
         throw;
     } catch (const std::exception& exp) {
@@ -1656,7 +1768,10 @@ void Graph::InferDynamic(SyncInferRequest* request, int numaId, UpdateStrategy&&
             std::forward<UpdateStrategy>(update)(stopIndx);
 
             for (; inferCounter < stopIndx; ++inferCounter) {
-                ExecuteNodeWithCatch(m_executableGraphNodes[inferCounter], request, numaId);
+                ExecuteNodeWithCatch(m_executableGraphNodes[inferCounter],
+                                     request,
+                                     numaId,
+                                     m_shapeUpdatePlan.needsUpdate(inferCounter));
             }
         } catch (...) {
             // Preparation may have changed node state, but cached input shapes are updated only after execution.
@@ -1689,12 +1804,26 @@ void Graph::Infer(SyncInferRequest* request) {
 
     m_context->allocateMemory();
 
+    if (any_of(status, Status::ReadyDynamic, Status::ReadyDynamicSeq)) {
+        if (!m_shapeUpdatePlan.built()) {
+            m_shapeUpdatePlan.build(m_executableGraphNodes, inputNodes, outputNodes);
+        }
+        // Released memory has to be fetched again by all the nodes. The count is shared with the inner graphs, which
+        // run after the outer graph has allocated the memory again.
+        const size_t releases = m_context->memoryReleaseCount();
+        m_shapeUpdatePlan.begin(m_updateAllNodes || releases != m_memoryReleaseCount);
+        m_memoryReleaseCount = releases;
+        m_updateAllNodes = true;  // until this inference succeeds
+    }
+
     switch (status) {
     case Status::ReadyDynamic:
-        InferDynamic(request, numaId, UpdateNodes(m_executableGraphNodes));
+        InferDynamic(request, numaId, UpdateNodes(m_executableGraphNodes, m_shapeUpdatePlan));
+        m_updateAllNodes = false;
         break;
     case Status::ReadyDynamicSeq:
-        InferDynamic(request, numaId, UpdateNodesSeq(m_executableGraphNodes));
+        InferDynamic(request, numaId, UpdateNodesSeq(m_executableGraphNodes, m_shapeUpdatePlan));
+        m_updateAllNodes = false;
         break;
     case Status::ReadyStatic:
         InferStatic(request, numaId);
