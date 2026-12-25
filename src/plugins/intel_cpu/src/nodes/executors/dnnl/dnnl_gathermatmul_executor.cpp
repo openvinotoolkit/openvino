@@ -77,6 +77,11 @@ GatherMatmulDnnlExecutor::GatherMatmulDnnlExecutor(const GatherMatmulAttrs& attr
     // repacked to it); createGemm() sets the row count.
     gemv.key.weights_md = m_gemvImpl->get_weights_md();
     m_gemmKey = std::make_shared<const InnerProductKey>(std::move(gemv.key));
+    if (!m_bf16AmxMode) {
+        InnerProductKey key = *m_gemmKey;
+        key.concurrent = true;
+        m_rowGemvImpl = getOrCreateInnerProduct(key);
+    }
 
     // NOLINTNEXTLINE(cppcoreguidelines-prefer-member-initializer): depends on the GEMV primitive created above
     m_implType = m_gemvImpl->get_impl_type();
@@ -171,22 +176,25 @@ bool GatherMatmulDnnlExecutor::initExpertParallel(size_t K,
     // execute() runs exactly this many slots, so a slot index always names a valid region, whatever number of
     // threads the parallel region gets.
     const auto slots = static_cast<size_t>(parallel_get_max_threads());
-    // One stream per slot, and one set of GEMM arguments per slot and task height, made here so that execute()
-    // makes none. A slot runs on one thread at a time.
-    if (m_epSlots != slots || m_epStreams.size() != slots) {
-        m_epStreams.clear();
-        m_epStreams.reserve(slots);
-        m_epArgs.clear();
-        m_epArgs.reserve(slots * kTaskHeights);
-        for (size_t slot = 0; slot < slots; slot++) {
-            m_epStreams.push_back(get_single_thread_stream(m_context->getEngine()));
-            for (const auto& gemm : m_epGemms) {
-                m_epArgs.push_back(gemm->make_single_thread_args());
-            }
-        }
-        m_epSlots = slots;
+    // The one-core GEMMs come from the runtime cache, so nodes with the same key share them. Each GEMM keeps the
+    // arguments and the stream of every slot, and reserve_single_thread_slots() creates only the missing ones, so
+    // execute() creates none.
+    for (const auto& gemm : m_epGemms) {
+        gemm->reserve_single_thread_slots(slots);
     }
+    m_epSlots = slots;
     return m_epSlots > 0;
+}
+
+utils::InnerProductPtr GatherMatmulDnnlExecutor::getOrCreateInnerProduct(const InnerProductKey& key) const {
+    const auto& eng = m_context->getEngine();
+    const auto threadPool = m_context->getThreadPool();
+    utils::InnerProductPtr impl;
+    std::tie(impl, std::ignore) =
+        m_context->getRuntimeCache()->getOrCreate(key, [&eng, &threadPool](const InnerProductKey& k) {
+            return std::make_shared<InnerProduct>(eng, threadPool, k);
+        });
+    return impl;
 }
 
 utils::InnerProductPtr GatherMatmulDnnlExecutor::createGemm(size_t rows, bool single_thread) const {
@@ -196,14 +204,7 @@ utils::InnerProductPtr GatherMatmulDnnlExecutor::createGemm(size_t rows, bool si
                                     key.src_md.get_data_type(),
                                     dnnl::memory::format_tag::ab);
     key.single_thread = single_thread;
-    const auto& eng = m_context->getEngine();
-    const auto threadPool = m_context->getThreadPool();
-    utils::InnerProductPtr gemm;
-    std::tie(gemm, std::ignore) =
-        m_context->getRuntimeCache()->getOrCreate(key, [&eng, &threadPool](const InnerProductKey& k) {
-            return std::make_shared<InnerProduct>(eng, threadPool, k);
-        });
-    return gemm;
+    return getOrCreateInnerProduct(key);
 }
 
 void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
@@ -278,29 +279,51 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
         std::unordered_map<size_t, utils::InnerProductPtr> gemmBySize;
         // On AMX a GEMM is cheap even for a few rows; elsewhere experts with fewer rows run per-row GEMV.
         const size_t min_rows_for_gemm = m_bf16AmxMode ? 1 : 4;
+        // Few rows: per-row GEMV is cheaper than gathering, padding, and scattering them for a GEMM.
+        // A decode step of N requests is M = N, so most experts get one or two rows. Such a GEMV is too small to
+        // keep all threads busy, so several run at once, ordered by expert. oneDNN may still split each of them.
+        struct GemvRow {
+            size_t gather_axis_index;
+            int32_t row_id;
+            int32_t batch_index;
+        };
+        std::vector<GemvRow> gemv_rows;
         for (size_t gather_axis_index = 0; gather_axis_index < gather_axis_size; gather_axis_index++) {
             const size_t num_valid_rows = elements_per_gather_indx[gather_axis_index];
-            if (0 == num_valid_rows) {
-                continue;
+            if (num_valid_rows < min_rows_for_gemm) {
+                for (size_t m = 0; m < num_valid_rows; ++m) {
+                    const auto& [row_id, batch_index] = gather_idx_map[gather_axis_index * M + m];
+                    gemv_rows.push_back({gather_axis_index, row_id, batch_index});
+                }
+            }
+        }
+        if (!gemv_rows.empty()) {
+            const auto gemv_tasks =
+                std::min(gemv_rows.size(), static_cast<size_t>(cpu_parallel->get_num_worker_threads()));
+            m_rowGemvImpl->reserve_arg_sets(gemv_tasks);
+            cpu_parallel->parallel_for(gemv_tasks, [&](size_t task) {
+                size_t begin = 0;
+                size_t end = 0;
+                ov::splitter(gemv_rows.size(), gemv_tasks, task, begin, end);
+                for (size_t i = begin; i < end; i++) {
+                    const auto& row = gemv_rows[i];
+                    m_rowGemvImpl->exec(task,
+                                        src_offset(row.batch_index, row.row_id),
+                                        dst_offset(row.batch_index, row.row_id),
+                                        wei_offset(row.gather_axis_index),
+                                        bias_offset(row.gather_axis_index),
+                                        scale_offset(row.gather_axis_index),
+                                        zp_offset(row.gather_axis_index));
+                }
+            });
+        }
+        for (size_t gather_axis_index = 0; gather_axis_index < gather_axis_size; gather_axis_index++) {
+            const size_t num_valid_rows = elements_per_gather_indx[gather_axis_index];
+            if (num_valid_rows < min_rows_for_gemm) {
+                continue;  // ran as GEMVs above
             }
             OPENVINO_ASSERT(num_valid_rows <= M_size,
                             "GatherMatmul: a gather index received more rows than the input has");
-
-            // Few rows: per-row GEMV is cheaper than gathering, padding, and scattering them for a GEMM.
-            // A decode step of N requests is M = N, so most experts get one or two rows.
-            if (num_valid_rows < min_rows_for_gemm) {
-                for (size_t m = 0; m < num_valid_rows; ++m) {
-                    const auto row_id = gather_idx_map[gather_axis_index * M + m].first;
-                    const auto batch_index = gather_idx_map[gather_axis_index * M + m].second;
-                    m_gemvImpl->exec(src_offset(batch_index, row_id),
-                                     dst_offset(batch_index, row_id),
-                                     wei_offset(gather_axis_index),
-                                     bias_offset(gather_axis_index),
-                                     scale_offset(gather_axis_index),
-                                     zp_offset(gather_axis_index));
-                }
-                continue;
-            }
 
             // Size the GEMM to the rows routed to this gather index (rounded up by normalizeRowsBucket), not to
             // the full input length: with top-k routing most rows of a full-length GEMM are zero padding.
@@ -397,8 +420,12 @@ void GatherMatmulDnnlExecutor::executeExpertParallel(const MemoryArgs& memory,
 
     OPENVINO_ASSERT(m_tmpInpBuffer && m_tmpInpBuffer->getSize() >= m_epSlots * m_epSlotBytes,
                     "GatherMatmul: the expert-parallel work areas are not allocated");
-    OPENVINO_ASSERT(m_epStreams.size() == m_epSlots && m_epArgs.size() == m_epSlots * kTaskHeights,
-                    "GatherMatmul: the expert-parallel streams and arguments are not allocated");
+    OPENVINO_ASSERT(std::all_of(m_epGemms.begin(),
+                                m_epGemms.end(),
+                                [this](const utils::InnerProductPtr& gemm) {
+                                    return gemm->single_thread_slots() >= m_epSlots;
+                                }),
+                    "GatherMatmul: the one-core GEMMs have fewer slots than the expert-parallel path runs");
     auto* const regions = m_tmpInpBuffer->getDataAs<uint8_t>();
 
     std::atomic<size_t> next_task{0};
@@ -406,7 +433,6 @@ void GatherMatmulDnnlExecutor::executeExpertParallel(const MemoryArgs& memory,
         uint8_t* const input = regions + slot * m_epSlotBytes;
         uint8_t* const output = input + m_epInBytes;
         uint8_t* const scratchpad = output + m_epOutBytes;
-        const auto& stream = m_epStreams[slot];
         for (size_t t = next_task.fetch_add(1); t < m_epTasks.size(); t = next_task.fetch_add(1)) {
             const auto& task = m_epTasks[t];
             const size_t height = utils::normalizeRowsBucket(task.rows);
@@ -420,8 +446,7 @@ void GatherMatmulDnnlExecutor::executeExpertParallel(const MemoryArgs& memory,
                     std::memset(dst_row, 0, K_size * element_size);
                 }
             }
-            m_epGemms[height_index]->exec_single_thread(stream,
-                                                        m_epArgs[slot * kTaskHeights + height_index],
+            m_epGemms[height_index]->exec_single_thread(slot,
                                                         input,
                                                         output,
                                                         wei_offset(task.gather_index),

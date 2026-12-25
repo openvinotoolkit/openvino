@@ -35,6 +35,7 @@ public:
     [[nodiscard]] impl_desc_type implType() const override;
 
 private:
+    [[nodiscard]] utils::InnerProductPtr getOrCreateInnerProduct(const utils::InnerProductKey& key) const;
     // The GEMM for an input of the given number of rows, from m_gemmKey through the runtime cache. With
     // single_thread, a one-core GEMM that runs on the calling thread with a caller-provided scratchpad.
     [[nodiscard]] utils::InnerProductPtr createGemm(size_t rows, bool single_thread = false) const;
@@ -61,6 +62,8 @@ private:
     MemoryPtr m_zpMemory;
 
     utils::InnerProductPtr m_gemvImpl;
+    // The same GEMV for M > 1, run for several rows at once. Not created in bf16 AMX mode, which runs no GEMVs.
+    utils::InnerProductPtr m_rowGemvImpl;
     // Key of the GEMMs run for M > 1 (experts with enough rows), each sized to the rows routed to its gather index
     // instead of the full input length. createGemm() sets the row count.
     std::shared_ptr<const utils::InnerProductKey> m_gemmKey;
@@ -80,16 +83,13 @@ private:
         size_t rows;
     };
 
-    // Expert-parallel path (bf16 AMX). One one-core GEMM per task height (16, 32, 48, 64 rows), and m_epSlots work
-    // areas of m_epSlotBytes in m_tmpInpBuffer: input rows, then output rows, then the GEMM scratchpad. Each slot
-    // also has its own single-thread stream in m_epStreams and, for every task height, its own GEMM arguments in
-    // m_epArgs[slot * number of heights + height index], built once so that a task only sets the data pointers.
+    // Expert-parallel path (bf16 AMX). One one-core GEMM per task height (16, 32, 48, 64 rows), from the runtime
+    // cache, and m_epSlots work areas of m_epSlotBytes in m_tmpInpBuffer: input rows, then output rows, then the GEMM
+    // scratchpad. The cached GEMMs keep the stream and the arguments of each slot (reserve_single_thread_slots()).
     // m_epTasks is reused by every execute() call; update() reserves its largest size.
     bool m_expertParallelOk = false;
     bool m_epGemmsTried = false;
     std::vector<utils::InnerProductPtr> m_epGemms;
-    std::vector<dnnl::stream> m_epStreams;
-    std::vector<utils::InnerProduct::Args> m_epArgs;
     std::vector<ExpertTask> m_epTasks;
     size_t m_epSlots = 0;
     size_t m_epSlotBytes = 0;

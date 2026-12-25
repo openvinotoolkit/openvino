@@ -39,8 +39,11 @@ struct InnerProductKey {
     VectorDims zp_shape;
     dnnl::memory::data_type zp_dt = dnnl::memory::data_type::f32;
     size_t src_dyn_quant_group_size = 0;
+    // For callers that run exec(arg_set, ...) from several threads at once: each argument set gets its own
+    // scratchpad.
+    bool concurrent = false;
     // One-core mode: the primitive is built for a single thread and takes its scratchpad from the caller, so
-    // several callers can run it at the same time on different threads (see exec_single_thread()).
+    // several threads can run it at the same time, each with its own slot (see exec_single_thread()).
     bool single_thread = false;
 
     [[nodiscard]] size_t hash() const;
@@ -66,38 +69,41 @@ public:
 
     InnerProduct& operator=(InnerProduct&&) = delete;
 
-    void exec(void* src, void* dst, void* weight, void* bias = nullptr, void* scale = nullptr, void* zp = nullptr);
-
-    // The arguments of one exec_single_thread() caller, built once by make_single_thread_args() with empty data
-    // handles. `memory` owns the oneDNN memory objects. `c_args` holds the same objects in the form that
-    // dnnl_primitive_execute() takes, so exec_single_thread() only sets the data handles and allocates nothing
-    // (the C++ primitive::execute() builds a new argument vector on every call).
-    struct Args {
-        std::unordered_map<int, dnnl::memory> memory;
-        std::vector<dnnl_exec_arg_t> c_args;
-    };
-
-    // Arguments for a one-core inner product (key.single_thread): source, destination, weights, and the bias,
-    // scales, zero points and scratchpad when the primitive has them.
-    [[nodiscard]] Args make_single_thread_args() const;
-
-    // Size of the scratchpad that a one-core inner product needs. Zero for a full-machine inner product.
-    [[nodiscard]] size_t scratchpad_size() const {
-        return m_scratch_md.get_size();
+    void exec(void* src, void* dst, void* weight, void* bias = nullptr, void* scale = nullptr, void* zp = nullptr) {
+        exec(0, src, dst, weight, bias, scale, zp);
     }
 
-    // Runs a one-core inner product on the calling thread. Several threads may run the same object at the same
-    // time when each one passes its own args (from make_single_thread_args()), its own stream (from
-    // get_single_thread_stream()) and its own scratchpad of scratchpad_size() bytes.
-    void exec_single_thread(const dnnl::stream& stream,
-                            Args& args,
+    // Concurrent calls (InnerProductKey::concurrent) need an argument set each (memory handles and
+    // scratchpad): the caller of exec(arg_set, ...) owns that set for the duration of the call.
+    void reserve_arg_sets(size_t arg_sets);
+    void exec(size_t arg_set, void* src, void* dst, void* weight, void* bias, void* scale, void* zp);
+
+    // One-core inner product (InnerProductKey::single_thread): makes sure that `slots` threads can run it at the same
+    // time. Each slot has its own arguments and its own single-thread stream. The object comes from the runtime cache,
+    // so all the nodes with the same key share the slots, and the call creates only the missing ones. Not
+    // thread-safe: call it before the parallel region.
+    void reserve_single_thread_slots(size_t slots);
+
+    [[nodiscard]] size_t single_thread_slots() const {
+        return m_slots.size();
+    }
+
+    // Size of the scratchpad that the caller gives exec_single_thread(). Zero for a full-machine inner product.
+    [[nodiscard]] size_t scratchpad_size() const {
+        return m_single_thread ? m_scratchpad_md.get_size() : 0;
+    }
+
+    // Runs a one-core inner product on the calling thread with the arguments and the stream of `slot`. Several
+    // threads may run the same object at the same time when each one uses its own slot (below
+    // single_thread_slots()) and its own scratchpad of scratchpad_size() bytes.
+    void exec_single_thread(size_t slot,
                             void* src,
                             void* dst,
                             void* weight,
                             void* bias,
                             void* scale,
                             void* zp,
-                            void* scratch) const;
+                            void* scratch);
 
     [[nodiscard]] dnnl::memory::desc get_weights_md() const {
         return m_wei_md;
@@ -116,12 +122,7 @@ private:
     void init_w_scales(const VectorDims& scale_shape);
     void init_w_zp(const VectorDims& zp_shape, dnnl::memory::data_type data_type);
 
-    static std::unordered_map<int, dnnl::memory> make_args(dnnl::memory& src,
-                                                           dnnl::memory& dst,
-                                                           dnnl::memory& weight,
-                                                           dnnl::memory& bias,
-                                                           dnnl::memory& scale,
-                                                           dnnl::memory& zp);
+    [[nodiscard]] std::unordered_map<int, dnnl::memory> make_args() const;
 
     dnnl::engine m_eng;
     dnnl::stream m_stream;
@@ -132,9 +133,21 @@ private:
     dnnl::memory::desc m_bias_md;
     dnnl::memory::desc m_scale_md;
     dnnl::memory::desc m_zp_md;
-    dnnl::memory::desc m_scratch_md;
+    dnnl::memory::desc m_scratchpad_md;
     dnnl::primitive_attr m_attr;
-    std::unordered_map<int, dnnl::memory> m_args;
+    std::vector<std::unordered_map<int, dnnl::memory>> m_args;
+
+    // The arguments and the stream of one exec_single_thread() slot. `memory` owns the oneDNN memory objects, with
+    // empty data handles. `c_args` holds the same objects in the form that dnnl_primitive_execute() takes, so
+    // exec_single_thread() only sets the data handles and allocates nothing (the C++ primitive::execute() builds
+    // a new argument vector on every call).
+    struct SingleThreadSlot {
+        std::unordered_map<int, dnnl::memory> memory;
+        std::vector<dnnl_exec_arg_t> c_args;
+        dnnl::stream stream;
+    };
+    std::vector<SingleThreadSlot> m_slots;
+    bool m_single_thread = false;
     impl_desc_type m_impl_type = impl_desc_type::unknown;
 };
 
