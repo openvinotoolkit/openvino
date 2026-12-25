@@ -27,7 +27,32 @@ SoftPlusFusion::SoftPlusFusion() {
     auto input = pattern::any_input();
     auto exp = std::make_shared<v0::Exp>(input);
     auto add_constant = pattern::wrap_type<v0::Constant>(pattern::type_matches_any({element::f32, element::f16}));
-    auto add = std::make_shared<ov::op::v1::Add>(exp, add_constant);
+    const auto preserves_input_shape = pattern::op::Predicate(
+        [](const Output<Node>& output) {
+            const auto* add_node = output.get_node();
+            auto exp_node = ov::as_type_ptr<v0::Exp>(add_node->input_value(0).get_node_shared_ptr());
+            auto constant = ov::as_type_ptr<v0::Constant>(add_node->input_value(1).get_node_shared_ptr());
+            if (!exp_node || !constant) {
+                exp_node = ov::as_type_ptr<v0::Exp>(add_node->input_value(1).get_node_shared_ptr());
+                constant = ov::as_type_ptr<v0::Constant>(add_node->input_value(0).get_node_shared_ptr());
+            }
+            if (!exp_node || !constant)
+                return false;
+
+            // A single-element tensor can still introduce leading broadcast dimensions.
+            const auto& input_shape = exp_node->get_input_partial_shape(0);
+            const auto input_rank = input_shape.rank();
+            const auto constant_rank = constant->get_shape().size();
+            if (constant_rank != 0 &&
+                (input_rank.is_dynamic() || static_cast<size_t>(input_rank.get_length()) < constant_rank)) {
+                return false;
+            }
+
+            // Non-NUMPY broadcasting can also refine the inferred input shape.
+            return input_shape == output.get_partial_shape();
+        },
+        "preserves_softplus_input_shape");
+    auto add = pattern::wrap_type<ov::op::v1::Add>({exp, add_constant}, preserves_input_shape);
     auto log = std::make_shared<v0::Log>(add);
 
     matcher_pass_callback callback = [=](pattern::Matcher& m) {
