@@ -926,3 +926,20 @@ def test_string_constant_with_shared_memory():
 def test_string_constant_not_encodable(value):
     with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
         ops.constant(value)
+
+
+@pytest.mark.parametrize(
+    "make_node",
+    [
+        lambda value: ops.constant(value, None),
+        lambda value: ops.constant(value, None, name="const"),
+        lambda value: ops.constant(value, None, "const"),
+        lambda value: ops.constant(value, dtype=None),
+    ],
+)
+def test_constant_with_explicit_none_dtype(make_node):
+    value = np.array([1.5, 2.5], dtype=np.float32)
+    node = make_node(value)
+    assert node.get_type_name() == "Constant"
+    assert node.get_element_type() == Type.f32
+    assert np.array_equal(node.data, value)
