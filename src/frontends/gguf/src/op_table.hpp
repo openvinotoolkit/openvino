@@ -114,6 +114,7 @@ GGUF_OP_CONVERTER(translate_solve_tri);
 GGUF_OP_CONVERTER(translate_ssm_conv);
 GGUF_OP_CONVERTER(translate_ssm_scan);
 GGUF_OP_CONVERTER(translate_gated_delta_net);
+GGUF_OP_CONVERTER(translate_gated_delta_net_loop);
 
 GGUF_OP_CONVERTER(translate_weight);
 

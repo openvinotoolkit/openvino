@@ -12,6 +12,10 @@
 
 namespace ov::frontend::gguf {
 
+/// Override GGML_OP_GATED_DELTA_NET with a public Loop for IR export.
+/// Register on the GGUF frontend before conversion. Other internal operations are unaffected.
+GGUF_FRONTEND_API ov::Extension::Ptr make_gated_delta_net_decomposition();
+
 struct LoadOptions {
     bool include_mtp_draft = false;
 };
