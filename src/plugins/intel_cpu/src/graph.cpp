@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "allocation_context.hpp"
+#include "constant_eviction.hpp"
 #include "cpu_memory.h"
 #include "cpu_types.h"
 #include "dnnl_extension_utils.h"
@@ -51,6 +52,7 @@
 #include "node.h"
 #include "nodes/common/cpu_memcpy.h"
 #include "nodes/convert.h"
+#include "nodes/fullyconnected.h"
 #include "nodes/input.h"
 #include "nodes/memory.hpp"
 #include "nodes/paged_attn.h"
@@ -380,6 +382,85 @@ static std::tuple<std::vector<NodePtr>, std::vector<size_t>> ExtractExecutableNo
     return std::make_tuple(std::move(executableGraphNodes), std::move(executableSyncNodesInds));
 }
 
+// Address ranges of the constants the graph can still read once its constant nodes have run.
+static ConstantEvictionPlan::AddressRanges constantRangesStillRead(const std::vector<NodePtr>& graphNodes) {
+    const auto overlaps = [](const IMemory& memory, uintptr_t begin, uintptr_t end) {
+        const auto data = reinterpret_cast<uintptr_t>(memory.getData());
+        return end > data && begin < data + memory.getSize();
+    };
+    ConstantEvictionPlan::AddressRanges live;
+    for (const auto& node : graphNodes) {
+        const auto* input = dynamic_cast<const node::Input*>(node.get());
+        const auto* constant = input ? input->getConstantOp() : nullptr;
+        if (!constant || !constant->get_byte_size()) {
+            continue;
+        }
+        const auto begin = reinterpret_cast<uintptr_t>(constant->get_data_ptr());
+        const auto end = begin + constant->get_byte_size();
+        const auto& edges = node->getChildEdges();
+        const bool read = std::any_of(edges.begin(), edges.end(), [&](const auto& weakEdge) {
+            const auto edge = weakEdge.lock();
+            if (!edge) {
+                return true;
+            }
+            // The Input node may have copied the constant; the copy does not read the original.
+            if (!overlaps(*edge->getMemoryPtr(), begin, end)) {
+                return false;
+            }
+            const auto consumer = edge->getChild();
+            // Constant nodes run once, at graph creation, and are skipped at inference.
+            if (!consumer->isConstant() || !consumer->isExecutable()) {
+                return true;
+            }
+            const auto& outputs = consumer->getChildEdges();
+            return std::any_of(outputs.begin(), outputs.end(), [&](const auto& weakOutput) {
+                const auto output = weakOutput.lock();
+                return !output || overlaps(*output->getMemoryPtr(), begin, end);
+            });
+        });
+        if (read) {
+            live.emplace_back(begin, end);
+        }
+    }
+    ConstantEvictionPlan::coalesce(live);
+    return live;
+}
+
+static void evictReleasedInputs(const Node& node, ConstantEvictionPlan& eviction, bool afterDynamicUpdate = false) {
+    if (node.isConstant()) {
+        return;
+    }
+    const auto* fullyConnected = afterDynamicUpdate ? dynamic_cast<const node::FullyConnected*>(&node) : nullptr;
+    const bool preparationSkipped = fullyConnected != nullptr && !fullyConnected->isExecutable();
+    for (size_t port = 0; port < node.getParentEdges().size(); ++port) {
+        const bool released = node.isInputReleased(port);
+        const bool deferred = preparationSkipped && fullyConnected->canReleaseInputAfterPreparation(port);
+        if (!released && !deferred) {
+            continue;
+        }
+        const auto edge = node.getParentEdgeAt(port);
+        const auto* input = dynamic_cast<const node::Input*>(edge->getParent().get());
+        const auto* constant = input ? input->getConstantOp() : nullptr;
+        if (!constant || input->getChildEdges().size() != 1) {
+            continue;
+        }
+        // Checked per port: a Convolution with a fused Sum is in-place on the sum input, not on its weights.
+        const auto& outConfs = node.getSelectedPrimitiveDescriptor()->getConfig().outConfs;
+        const auto inPort = static_cast<int>(port);
+        const bool aliased = node.inPlaceInputPort(inPort) >= 0 ||
+                             std::any_of(outConfs.begin(), outConfs.end(), [inPort](const auto& conf) {
+                                 return conf.inPlace() == inPort;
+                             });
+        if (!aliased) {
+            if (released) {
+                eviction.onInputReleased(*constant, *edge->getMemoryPtr());
+            } else {
+                eviction.deferInput(*constant, *edge->getMemoryPtr());
+            }
+        }
+    }
+}
+
 void Graph::Init(const std::shared_ptr<const ov::Model>& model,
                  const GraphContext::CPtr& context,
                  const std::vector<node::Input::InputConfig>& inputConfigs,
@@ -405,6 +486,15 @@ void Graph::Activate() {
     Allocate();
 
     CreatePrimitivesAndExecConstants();
+    if (m_constantEviction) {
+        if (m_constantEviction->hasMappingsToSweep()) {
+            m_constantEviction->evictUnread(constantRangesStillRead(graphNodes));
+        }
+        // A static graph prepares no node again.
+        if (m_constantEviction->done() || IsStatic()) {
+            m_constantEviction.reset();
+        }
+    }
 
 #ifndef CPU_DEBUG_CAPS
     for (auto& graphNode : graphNodes) {
@@ -571,6 +661,9 @@ void Graph::CreatePrimitivesAndExecConstants() const {
             OV_ITT_SCOPE(FIRST_INFERENCE, itt::domains::ov_intel_cpu_LT, node->profiling.createPrimitive);
             DEBUG_LOG(*node);
             node->createPrimitive();
+        }
+        if (m_constantEviction) {
+            evictReleasedInputs(*node, *m_constantEviction);
         }
 
         if (!node->isConstant() || !node->isExecutable()) {
@@ -1389,8 +1482,9 @@ namespace {
 
 class UpdateNodesSeq {
 public:
-    explicit UpdateNodesSeq(std::vector<NodePtr>& executableGraphNodes)
-        : m_executableGraphNodes(executableGraphNodes) {}
+    UpdateNodesSeq(std::vector<NodePtr>& executableGraphNodes, ConstantEvictionPlan* eviction)
+        : m_executableGraphNodes(executableGraphNodes),
+          m_eviction(eviction) {}
 
     void operator()(size_t stopIndx) {
         for (; prepareCounter < stopIndx; ++prepareCounter) {
@@ -1398,6 +1492,9 @@ public:
             if (node->isDynamicNode()) {
                 node->updateShapes();
                 node->updateDynamicParams();
+                if (m_eviction) {
+                    evictReleasedInputs(*node, *m_eviction, true);
+                }
             }
         }
     }
@@ -1405,6 +1502,7 @@ public:
 private:
     size_t prepareCounter = 0;
     std::vector<NodePtr>& m_executableGraphNodes;
+    ConstantEvictionPlan* m_eviction;
 };
 
 #if (OV_THREAD == OV_THREAD_SEQ)
@@ -1416,8 +1514,9 @@ using UpdateNodes = UpdateNodesSeq;
 
 class UpdateNodesBase {
 public:
-    explicit UpdateNodesBase(std::vector<NodePtr>& executableGraphNodes)
-        : m_executableGraphNodes(executableGraphNodes) {}
+    UpdateNodesBase(std::vector<NodePtr>& executableGraphNodes, ConstantEvictionPlan* eviction)
+        : m_executableGraphNodes(executableGraphNodes),
+          m_eviction(eviction) {}
     void updateShapes(size_t node_indx, size_t stop_indx) {
         try {
             for (size_t i = node_indx; i < stop_indx; i++) {
@@ -1447,6 +1546,9 @@ public:
                 const auto& node = m_executableGraphNodes[local_counter++];
                 if (node->isDynamicNode()) {
                     node->updateDynamicParams();
+                    if (m_eviction) {
+                        evictReleasedInputs(*node, *m_eviction, true);
+                    }
                 }
             }
         }
@@ -1456,6 +1558,7 @@ protected:
     std::atomic<size_t> m_prepareCounter{0};
     std::atomic<bool> m_completion{false};
     std::vector<NodePtr>& m_executableGraphNodes;
+    ConstantEvictionPlan* m_eviction;
 };
 
 // NOLINTBEGIN(misc-include-cleaner) tbb has multiple implicit includes, which are not supposed to be included directly
@@ -1690,11 +1793,11 @@ void Graph::Infer(SyncInferRequest* request) {
     m_context->allocateMemory();
 
     switch (status) {
-    case Status::ReadyDynamic:
-        InferDynamic(request, numaId, UpdateNodes(m_executableGraphNodes));
+    case Status::ReadyDynamic:  // NOLINT(bugprone-branch-clone) UpdateNodes is UpdateNodesSeq in SEQ builds
+        InferDynamic(request, numaId, UpdateNodes(m_executableGraphNodes, m_constantEviction.get()));
         break;
     case Status::ReadyDynamicSeq:
-        InferDynamic(request, numaId, UpdateNodesSeq(m_executableGraphNodes));
+        InferDynamic(request, numaId, UpdateNodesSeq(m_executableGraphNodes, m_constantEviction.get()));
         break;
     case Status::ReadyStatic:
         InferStatic(request, numaId);
@@ -1703,6 +1806,13 @@ void Graph::Infer(SyncInferRequest* request) {
         OPENVINO_ASSERT(IsReady(),
                         "Wrong state of the ov::intel_cpu::Graph. Topology is not ready: ",
                         static_cast<int>(status));
+    }
+
+    if (m_constantEviction) {
+        m_constantEviction->finishInference();
+        if (m_constantEviction->done()) {
+            m_constantEviction.reset();
+        }
     }
 
     if (infer_count != -1) {

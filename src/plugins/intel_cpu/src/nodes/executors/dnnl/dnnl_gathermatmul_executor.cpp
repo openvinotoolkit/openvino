@@ -293,6 +293,16 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
     }
 }
 
+bool GatherMatmulDnnlExecutor::usesIndependentWeights(const IMemory& original) const {
+    if (!m_weightsMemory || !m_weightsMemory->getSize() || !original.getSize()) {
+        return false;
+    }
+    const auto packed = reinterpret_cast<uintptr_t>(m_weightsMemory->getData());
+    const auto source = reinterpret_cast<uintptr_t>(original.getData());
+    return packed != 0U && source != 0U &&
+           (packed < source ? source - packed >= m_weightsMemory->getSize() : packed - source >= original.getSize());
+}
+
 impl_desc_type GatherMatmulDnnlExecutor::implType() const {
     return m_implType;
 }

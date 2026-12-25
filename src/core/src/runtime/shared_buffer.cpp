@@ -50,10 +50,11 @@ public:
     }
     std::shared_ptr<AlignedBuffer> get_source_buffer() const override {
         if (auto mmap = m_mem.lock()) {
-            return std::make_shared<ov::SharedBuffer<std::shared_ptr<void>>>(mmap->data(),
-                                                                             mmap->size(),
-                                                                             mmap,
-                                                                             create_base_descriptor(m_id, 0, nullptr));
+            return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(
+                mmap->data(),
+                mmap->size(),
+                mmap,
+                create_base_descriptor(m_id, 0, nullptr));
         }
         return nullptr;
     }

@@ -31,6 +31,9 @@ public:
     bool needPrepareParams() const override {
         return false;
     }
+    bool isInputReleased(size_t port) const override {
+        return m_executor && port >= 1 && port <= 3;
+    }
     void createPrimitive() override;
     void executeDynamicImpl(const dnnl::stream& strm) override {
         execute(strm);

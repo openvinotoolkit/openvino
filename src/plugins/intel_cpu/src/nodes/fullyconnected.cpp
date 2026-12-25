@@ -829,6 +829,44 @@ void FullyConnected::createPrimitive() {
     Node::createPrimitive();
 }
 
+bool FullyConnected::isInputReleased(size_t port) const {
+    return canReleaseInputAfterPreparation(port) && !privateWeightCache->empty();
+}
+
+bool FullyConnected::canReleaseInputAfterPreparation(size_t port) const {
+    if (port != WEIGHTS) {
+        return false;
+    }
+    if (!isDynamicNode()) {
+        return true;
+    }
+
+    if (context->getConfig().modelType != Config::ModelType::LLM) {
+        return false;
+    }
+
+    // Exclude switches to or from Conv1x1 across all legal input shapes.
+    if (!factory->hasSuitableImplementation(OperationType::Convolution)) {
+        return true;
+    }
+
+    const auto& weightsDesc = memory.at(ARG_WEI)->getDesc();
+    if (!weightsDesc.getShape().isStatic()) {
+        return false;
+    }
+    const auto& weightDims = weightsDesc.getShape().getStaticDims();
+    if (weightsDesc.getCurrentMemSize() >= fcConv1x1WeightSizeLimit ||
+        !fcConv1x1SupportsChannels(weightDims[1], weightDims[0])) {
+        return true;
+    }
+
+    const auto& inputShape = getInputShapeAtPort(DATA);
+    const auto widthAxis = inputShape.getRank() - 2;
+    const auto minWidth = inputShape.getMinDims()[widthAxis];
+    const auto maxWidth = inputShape.getMaxDims()[widthAxis];
+    return (minWidth != Shape::UNDEFINED_DIM && minWidth > fcConv1x1MaxWidth) || maxWidth < fcConv1x1MinWidth;
+}
+
 ov::element::Type FullyConnected::getRuntimePrecision() const {
     std::vector<ov::element::Type> srcTypes;
     // Don't take bias precision into account

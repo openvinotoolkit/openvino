@@ -28,6 +28,7 @@
 
 #include "compiled_model.h"
 #include "config.h"
+#include "constant_eviction.hpp"
 #include "cpu_streams_calculation.hpp"
 #include "graph_context.h"
 #include "internal_properties.hpp"
@@ -43,6 +44,7 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/sparse_attention.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/runtime/common.hpp"
 #include "openvino/runtime/hsm_reader.hpp"
@@ -337,7 +339,7 @@ void Plugin::calculate_streams(Config& conf, const std::shared_ptr<ov::Model>& m
 }
 
 static Config::ModelType getModelType(const std::shared_ptr<const Model>& model) {
-    if (op::util::has_op_with_type<op::v13::ScaledDotProductAttention>(model)) {
+    if (op::util::has_op_with_type<op::v13::ScaledDotProductAttention, op::v17::SparseAttention>(model)) {
         if (!model->get_variables().empty()) {
             return Config::ModelType::LLM;
         }
@@ -390,6 +392,12 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     conf.applyRtInfo(cloned_model);
     conf.readProperties(config, modelType);
 
+    std::shared_ptr<ConstantEvictionPlan> constantEviction;
+    if (ConstantEvictionPlan::isEnabled()) {
+        constantEviction = std::make_shared<ConstantEvictionPlan>();
+        constantEviction->registerMappings(*model);
+    }
+
     Transformations transformations(cloned_model, conf);
 
     transformations.UpToLpt();
@@ -439,7 +447,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         }
     }
 #endif
-    return std::make_shared<CompiledModel>(cloned_model, shared_from_this(), conf, false);
+    return std::make_shared<CompiledModel>(cloned_model, shared_from_this(), conf, false, nullptr, constantEviction);
 }
 
 void Plugin::set_property(const ov::AnyMap& config) {

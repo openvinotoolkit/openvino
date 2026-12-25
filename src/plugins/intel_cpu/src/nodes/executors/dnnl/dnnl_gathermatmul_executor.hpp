@@ -29,6 +29,7 @@ public:
     bool update(const MemoryArgs& memory) override;
     void execute(const MemoryArgs& memory) override;
     [[nodiscard]] impl_desc_type implType() const override;
+    [[nodiscard]] bool usesIndependentWeights(const IMemory& original) const;
 
 private:
     [[nodiscard]] utils::InnerProductPtr getOrCreateInnerProduct(const utils::InnerProductKey& key) const;

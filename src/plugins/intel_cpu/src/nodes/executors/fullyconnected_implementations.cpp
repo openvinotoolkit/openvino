@@ -290,12 +290,9 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                 const auto& weightsSize = memory.at(ARG_WEI)->getDesc().getCurrentMemSize();
                 // Disable Conv1x1 when weight size >= 16M to avoid different weight layout when having different input
                 // activation shapes. As a consuquence, peak memory consumption in LLM can be decreased.
-                VERIFY(weightsSize < (16 * 1 << 20), " weights size is to big");
-                const bool width_in_range = widthInConv >= 2 && widthInConv <= 3136;
-                const bool k_in_range = K >= 96 && K <= 4096;
-                const bool n_in_range = N >= 96 && N <= K * 4;
-                const bool all_conditions_met = width_in_range && k_in_range && n_in_range;
-                VERIFY(all_conditions_met, HEURISTICS_MISMATCH);
+                VERIFY(weightsSize < fcConv1x1WeightSizeLimit, " weights size is to big");
+                const bool width_in_range = widthInConv >= fcConv1x1MinWidth && widthInConv <= fcConv1x1MaxWidth;
+                VERIFY(width_in_range && fcConv1x1SupportsChannels(K, N), HEURISTICS_MISMATCH);
 
                 return true;
             },
