@@ -50,11 +50,13 @@ void release_pages(const void* ptr, size_t bytes) {
 
 #ifdef _WIN32
 // Units are written once to an unbuffered file and read back for every pass with overlapped I/O that bypasses the page
-// cache. A reader thread fills the slots in unit order: it waits until the slot is no longer read by the compute queue,
-// reads the unit (straight into the slot, or into pinned staging that is then copied to a device slot) and sets the user
-// event the compute queue waits for.
+// cache. Reads straight into host slots wait until the compute queue no longer reads the slot. Reads into pinned staging
+// run ahead in unit order, into the next pass too, and a staging buffer is copied to its device slot once the slot is free.
+// The reader thread sets the user event the host waits for before the unit's first kernel.
 struct state::file_source {
     static constexpr size_t chunk = 4 * 1024 * 1024;
+    // Two units keep the SSD busy while the third is copied to the device.
+    static constexpr size_t staging_count = 3;
 
     struct job {
         size_t unit;
@@ -86,7 +88,7 @@ struct state::file_source {
     std::vector<memory::ptr> slots;
     std::vector<memory::ptr> staging;  // empty when the reads go straight into the slots
     stream::ptr copy_stream;
-    std::vector<std::vector<OVERLAPPED>> io;  // per slot, per read
+    std::vector<std::vector<OVERLAPPED>> io;  // per staging buffer (or slot), per read
     std::vector<std::vector<HANDLE>> io_events;
     char* export_buffer = nullptr;  // sector-aligned copy of one unit for export
     size_t export_unit = SIZE_MAX;
@@ -157,27 +159,32 @@ struct state::file_source {
         done.notify_all();
     }
 
-    char* target(size_t slot) const {
-        return static_cast<char*>((staging.empty() ? slots[slot] : staging[slot])->buffer_ptr());
+    char* target(size_t index) const {
+        return static_cast<char*>((staging.empty() ? slots[index] : staging[index])->buffer_ptr());
     }
 
     bool issue(const job& j) {
-        if (!host_tier[j.unit].empty()) {
+        return issue(j.unit, j.slot);
+    }
+
+    // Starts the reads of `unit` into staging (or slot) `index`.
+    bool issue(size_t unit, size_t index) {
+        if (!host_tier[unit].empty()) {
             return true;
         }
-        char* dst = target(j.slot);
-        const auto& ops = reads[j.unit];
+        char* dst = target(index);
+        const auto& ops = reads[unit];
         for (size_t i = 0; i < ops.size(); ++i) {
-            auto& o = io[j.slot][i];
+            auto& o = io[index][i];
             o = {};
             o.Offset = static_cast<DWORD>(ops[i].offset);
             o.OffsetHigh = static_cast<DWORD>(ops[i].offset >> 32);
-            o.hEvent = io_events[j.slot][i];
+            o.hEvent = io_events[index][i];
             if (!ReadFile(ops[i].file, dst + ops[i].slot_offset, static_cast<DWORD>(ops[i].bytes), nullptr, &o) && GetLastError() != ERROR_IO_PENDING) {
                 fail("ReadFile error " + std::to_string(GetLastError()));
                 for (size_t k = 0; k < i; ++k) {
                     DWORD ignored = 0;
-                    GetOverlappedResult(ops[k].file, &io[j.slot][k], &ignored, TRUE);
+                    GetOverlappedResult(ops[k].file, &io[index][k], &ignored, TRUE);
                 }
                 return false;
             }
@@ -185,33 +192,52 @@ struct state::file_source {
         return true;
     }
 
+    // Waits for every read of `unit` into `index`, so that none is still writing into the buffer after an error.
+    bool finish(size_t unit, size_t index) {
+        if (!host_tier[unit].empty()) {
+            return true;
+        }
+        const auto& ops = reads[unit];
+        bool ok = true;
+        for (size_t i = 0; i < ops.size(); ++i) {
+            DWORD got = 0;
+            if (!GetOverlappedResult(ops[i].file, &io[index][i], &got, TRUE) || got < ops[i].need) {
+                fail("read error " + std::to_string(GetLastError()));
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
     bool complete(const job& j) {
+        return complete(j, j.slot);
+    }
+
+    // Copies `j.unit`, read into `index`, to its device slot once the slot is free (or only waits for the reads when they went
+    // straight into the slot).
+    bool complete(const job& j, size_t index) {
         if (!host_tier[j.unit].empty()) {
+            if (j.slot_free) {
+                j.slot_free->wait();
+            }
             for (const auto& segment : host_tier[j.unit]) {
                 slots[j.slot]->copy_from(*copy_stream, *segment.host, 0, segment.offset, segment.host->size(), false);
             }
             copy_stream->finish();
             return true;
         }
-        // Every read is waited for, so that none is still writing into the slot after an error.
-        const auto& ops = reads[j.unit];
-        bool ok = true;
-        for (size_t i = 0; i < ops.size(); ++i) {
-            DWORD got = 0;
-            if (!GetOverlappedResult(ops[i].file, &io[j.slot][i], &got, TRUE) || got < ops[i].need) {
-                fail("read error " + std::to_string(GetLastError()));
-                ok = false;
-            }
-        }
-        if (!ok) {
+        if (!finish(j.unit, index)) {
             return false;
         }
-        char* dst = target(j.slot);
+        char* dst = target(index);
         for (const auto& c : copies[j.unit]) {
             std::memcpy(dst + c.slot_offset, c.source, c.size);
         }
         if (!staging.empty()) {
-            slots[j.slot]->copy_from(*copy_stream, *staging[j.slot], 0, 0, sizes[j.unit], true);
+            if (j.slot_free) {
+                j.slot_free->wait();
+            }
+            slots[j.slot]->copy_from(*copy_stream, *staging[index], 0, 0, sizes[j.unit], true);
         }
         return true;
     }
@@ -255,7 +281,78 @@ struct state::file_source {
         return export_buffer + offset;
     }
 
+    // Reads ahead in unit order, wrapping into the next pass, while staging buffers are free; posts only gate the copies.
+    void run_ahead() {
+        struct ahead {
+            size_t unit, buffer;
+            bool ok;
+        };
+        std::deque<ahead> reading;
+        size_t next_unit = SIZE_MAX;
+        size_t next_buffer = 0;
+        auto drain = [&] {
+            for (const auto& a : reading) {
+                if (a.ok) {
+                    finish(a.unit, a.buffer);
+                }
+            }
+            reading.clear();
+        };
+        std::unique_lock<std::mutex> lock(mutex);
+        while (true) {
+            wake.wait(lock, [&] {
+                return stop || !queue.empty() || (next_unit != SIZE_MAX && reading.size() < staging.size());
+            });
+            if (stop) {
+                break;
+            }
+            // First pass, or a pass that did not run to the end: restart the reads at the posted unit.
+            if (!queue.empty() && (reading.empty() ? next_unit : reading.front().unit) != queue.front().unit) {
+                lock.unlock();
+                drain();
+                lock.lock();
+                next_unit = queue.front().unit;
+            }
+            while (next_unit != SIZE_MAX && reading.size() < staging.size()) {
+                const size_t unit = next_unit;
+                const size_t buffer = next_buffer;
+                const bool healthy = error.empty();
+                lock.unlock();
+                const bool ok = healthy && issue(unit, buffer);
+                lock.lock();
+                reading.push_back({unit, buffer, ok});
+                next_unit = (unit + 1) % reads.size();
+                next_buffer = (buffer + 1) % staging.size();
+            }
+            if (queue.empty()) {
+                continue;
+            }
+            // A post that arrived while reads were issued is checked against the reads at the top of the loop.
+            if (reading.front().unit != queue.front().unit) {
+                continue;
+            }
+            job j = std::move(queue.front());
+            queue.pop_front();
+            const auto a = reading.front();
+            reading.pop_front();
+            lock.unlock();
+            if (a.ok) {
+                complete(j, a.buffer);
+            }
+            // Set even after an error so that nothing waits forever; the error is reported to the host.
+            mark_ready(j.ready);
+            lock.lock();
+        }
+        // Reads that were issued must finish before the buffers and the OVERLAPPED structures go away.
+        lock.unlock();
+        drain();
+    }
+
     void run() {
+        if (!staging.empty()) {
+            run_ahead();
+            return;
+        }
         std::deque<job> in_flight;
         std::unique_lock<std::mutex> lock(mutex);
         while (true) {
@@ -572,7 +669,7 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
     auto& engine = p.get_engine();
     if (!direct) {
         const layout staging_layout{ov::PartialShape{static_cast<int64_t>(slot_bytes)}, data_types::u8, format::bfyx};
-        for (size_t i = 0; i < s.slots.size(); ++i) {
+        for (size_t i = 0; i < state::file_source::staging_count; ++i) {
             file->staging.push_back(engine.allocate_memory(staging_layout, allocation_type::usm_host, false));
         }
         ExecutionConfig copy_config;
@@ -583,8 +680,9 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
     for (const auto& ops : file->reads) {
         max_reads = std::max(max_reads, ops.size());
     }
-    file->io.assign(s.slots.size(), std::vector<OVERLAPPED>(max_reads));
-    file->io_events.assign(s.slots.size(), std::vector<HANDLE>(max_reads));
+    const size_t io_buffers = std::max(s.slots.size(), file->staging.size());
+    file->io.assign(io_buffers, std::vector<OVERLAPPED>(max_reads));
+    file->io_events.assign(io_buffers, std::vector<HANDLE>(max_reads));
     for (auto& events : file->io_events) {
         for (auto& e : events) {
             e = CreateEventW(nullptr, TRUE, FALSE, nullptr);

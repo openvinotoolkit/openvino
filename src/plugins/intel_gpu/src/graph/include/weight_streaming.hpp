@@ -176,6 +176,7 @@ private:
     std::map<std::string, size_t> finals;    // node id -> unit that is no longer read after the node
     std::vector<event::ptr> last_use;
     std::vector<event::ptr> ready;
+    std::vector<bool> prefetched;  // unit of the next pass already submitted at the end of this one
 };
 
 // Decoder modules whose constants are placed in host memory; their folded constants have to stay there too.

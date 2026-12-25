@@ -486,6 +486,7 @@ memory::ptr state::export_source(const std::string& id, const layout& layout, en
 void state::prepare(const std::vector<exec_node>& exec_order) {
     last_use.resize(slots.size());
     ready.resize(slots.size());
+    prefetched.assign(slots.size(), false);
     std::map<size_t, std::string> last_user;
     std::vector<bool> seen(units.size(), false);
     std::optional<size_t> current;
@@ -556,7 +557,11 @@ void state::begin_pass(stream& compute) {
     OPENVINO_ASSERT(compute.get_queue_type() == QueueTypes::in_order, "[GPU] Weight streaming requires an in-order queue");
     if (asynchronous()) {
         for (size_t u = 0; u < std::min(slots.size(), units.size()); ++u) {
-            submit(u, compute);
+            if (prefetched[u]) {
+                prefetched[u] = false;
+            } else {
+                submit(u, compute);
+            }
         }
     }
 }
@@ -591,6 +596,19 @@ void state::after_exec(const std::string& node_id, stream& compute) {
     OPENVINO_ASSERT(last_use[slot], "[GPU] Weight streaming: no compute marker");
     if (unit_index + slots.size() < units.size()) {
         submit(unit_index + slots.size(), compute);
+    } else if (file && slots[0]->get_allocation_type() == allocation_type::usm_device) {
+        // The staging reader has read ahead into the next pass; posting its first units now lets their copies overlap the
+        // tail of this pass. The reader takes the units in post order, so they are posted in unit order after the last one.
+        if (unit_index + 1 == units.size()) {
+            for (size_t next = 0; next < std::min(slots.size(), units.size()); ++next) {
+                submit(next, compute);
+                prefetched[next] = true;
+            }
+        }
+    } else if (copy_stream && !prefetched[slot]) {
+        // Unit `slot` of the next pass maps to this slot; constants do not change between passes.
+        submit(slot, compute);
+        prefetched[slot] = true;
     }
 }
 
