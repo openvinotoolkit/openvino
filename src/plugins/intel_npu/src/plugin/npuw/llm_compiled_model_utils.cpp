@@ -23,6 +23,7 @@
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
+#include "openvino/util/common_util.hpp"
 
 bool ov::npuw::util::has_input(const std::shared_ptr<ov::Model>& model, const std::string& name) {
     auto inputs = model->inputs();
@@ -48,6 +49,20 @@ std::shared_ptr<ov::Node> ov::npuw::util::find_kv_cache_concat(const std::shared
         return nullptr;
     }
     return concat_node->shared_from_this();
+}
+
+void ov::npuw::util::add_keep_block_tag(ov::AnyMap& config, const std::string& tag) {
+    const auto keep_key = "NPUW_ONLINE_KEEP_BLOCKS_TAGGED";
+    const auto keep = config.find(keep_key);
+    if (keep == config.end() || keep->second.as<std::string>().empty()) {
+        config[keep_key] = tag;
+        return;
+    }
+    const auto value = keep->second.as<std::string>();
+    const auto tags = ov::util::split(value);
+    if (std::find(tags.begin(), tags.end(), tag) == tags.end()) {
+        keep->second = value + "," + tag;
+    }
 }
 
 bool ov::npuw::util::is_encoder_embedding_model(const std::shared_ptr<ov::Model>& model) {

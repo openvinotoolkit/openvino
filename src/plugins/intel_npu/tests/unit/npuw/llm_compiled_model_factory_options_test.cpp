@@ -1511,6 +1511,91 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, HfaAttentionHintsEnableAttentionIsola
     }
 }
 
+std::shared_ptr<ov::Model> build_llm_model_with_attention_layers(size_t num_layers) {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.num_layers = num_layers;
+    return ov::test::npuw::build_llm_test_model(cfg);
+}
+
+// Compiles a chunked-prefill model and returns NPUW_ONLINE_KEEP_BLOCKS_TAGGED of the prefill
+// stage, or an empty string if the option is not set.
+std::string prefill_keep_block_tags(size_t num_layers, const ov::AnyMap& extra_props) {
+    ov::AnyMap props{{"NPUW_LLM", "YES"},
+                     {"NPUW_LLM_MAX_PROMPT_LEN", "128"},
+                     {"NPUW_LLM_MIN_RESPONSE_LEN", "64"},
+                     {"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+                     {"NPUW_LLM_PREFILL_CHUNK_SIZE", "64"}};
+    for (const auto& [key, value] : extra_props) {
+        props[key] = value;
+    }
+    RecordingFactory recorder;
+    ov::npuw::LLMCompiledModel compiled(build_llm_model_with_attention_layers(num_layers),
+                                        std::make_shared<NullPlugin>(),
+                                        props,
+                                        recorder.make_factory());
+    const auto* prefill = recorder.find_suffix("_prefill");
+    OPENVINO_ASSERT(prefill != nullptr, "Missing prefill compile call");
+    const auto it = prefill->props.find("NPUW_ONLINE_KEEP_BLOCKS_TAGGED");
+    return it == prefill->props.end() ? std::string{} : it->second.as<std::string>();
+}
+
+TEST(LLMHfaAttentionKeepTagTest, AddedWhenAttentionLayersAreBelowKeepBlocks) {
+    EXPECT_EQ(prefill_keep_block_tags(4, {{"NPUW_LLM_PREFILL_ATTENTION_HINT", "HFA"}}), "attn");
+}
+
+TEST(LLMHfaAttentionKeepTagTest, NotAddedWhenAttentionLayersReachKeepBlocks) {
+    EXPECT_EQ(prefill_keep_block_tags(5, {{"NPUW_LLM_PREFILL_ATTENTION_HINT", "HFA"}}), "");
+}
+
+TEST(LLMHfaAttentionKeepTagTest, NotAddedForSingleAttentionLayer) {
+    // A single block never forms a repeated group, so the tag cannot keep it
+    EXPECT_EQ(prefill_keep_block_tags(1, {{"NPUW_LLM_PREFILL_ATTENTION_HINT", "HFA"}}), "");
+}
+
+TEST(LLMHfaAttentionKeepTagTest, NotAddedForPyramidAttention) {
+    EXPECT_EQ(prefill_keep_block_tags(4, {{"NPUW_LLM_PREFILL_ATTENTION_HINT", "PYRAMID"}}), "");
+}
+
+TEST(LLMHfaAttentionKeepTagTest, FollowsConfiguredKeepBlocks) {
+    EXPECT_EQ(
+        prefill_keep_block_tags(2, {{"NPUW_LLM_PREFILL_ATTENTION_HINT", "HFA"}, {"NPUW_ONLINE_KEEP_BLOCKS", "2"}}),
+        "");
+    EXPECT_EQ(prefill_keep_block_tags(5,
+                                      {{"NPUW_LLM_PREFILL_ATTENTION_HINT", "HFA"},
+                                       {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_ONLINE_KEEP_BLOCKS", "6"}}}}),
+              "attn");
+}
+
+TEST(LLMHfaAttentionKeepTagTest, AppendedToUserTags) {
+    EXPECT_EQ(prefill_keep_block_tags(
+                  4,
+                  {{"NPUW_LLM_PREFILL_ATTENTION_HINT", "HFA"}, {"NPUW_ONLINE_KEEP_BLOCKS_TAGGED", "custom"}}),
+              "custom,attn");
+    EXPECT_EQ(prefill_keep_block_tags(
+                  4,
+                  {{"NPUW_LLM_PREFILL_ATTENTION_HINT", "HFA"}, {"NPUW_ONLINE_KEEP_BLOCKS_TAGGED", "attn,custom"}}),
+              "attn,custom");
+}
+
+TEST(LLMHfaAttentionKeepTagTest, AddedWhenHfaIsSelectedAutomatically) {
+    auto plugin = std::make_shared<ArchAwarePlugin>("5010", 3, (8 << 16) | 3);
+    auto core = attach_mock_core_with_npu_device(plugin);
+    ov::AnyMap props{{"NPUW_LLM", "YES"}, {"NPUW_LLM_MAX_PROMPT_LEN", "4096"}, {"NPUW_LLM_MIN_RESPONSE_LEN", "64"}};
+    RecordingFactory recorder;
+    ov::npuw::LLMCompiledModel compiled(build_llm_model_with_attention_layers(4),
+                                        plugin,
+                                        props,
+                                        recorder.make_factory());
+    EXPECT_EQ(compiled.get_property("NPUW_LLM_PREFILL_ATTENTION_HINT").as<std::string>(), "HFA");
+    const auto* prefill = recorder.find_suffix("_prefill");
+    ASSERT_NE(prefill, nullptr);
+    ASSERT_EQ(prefill->props.count("NPUW_ONLINE_KEEP_BLOCKS_TAGGED"), 1u);
+    EXPECT_EQ(prefill->props.at("NPUW_ONLINE_KEEP_BLOCKS_TAGGED").as<std::string>(), "attn");
+    const auto* generate = recorder.find_contains("_kv");
+    ASSERT_NE(generate, nullptr);
+    EXPECT_EQ(generate->props.count("NPUW_ONLINE_KEEP_BLOCKS_TAGGED"), 0u);
+}
+
 TEST_F(LLMCompiledModelFactoryOptionsTest, MoeModelKeepsHostRoutedStageIntegration) {
     RecordingFactory recorder;
     std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
