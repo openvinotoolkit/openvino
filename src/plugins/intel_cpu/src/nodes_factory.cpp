@@ -140,6 +140,7 @@
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "nodes/fake_quantize.h"
 #    include "nodes/paged_attn.h"
+#    include "nodes/rms_norm.h"
 #endif
 
 namespace ov::intel_cpu {
@@ -285,6 +286,7 @@ Node::NodesFactory::NodesFactory() : Factory("NodesFactory") {
 #elif defined(OPENVINO_ARCH_ARM64)
     INTEL_CPU_NODE(FakeQuantize, Type::FakeQuantize);
     INTEL_CPU_NODE(PagedAttention, Type::PagedAttention);
+    INTEL_CPU_NODE(RMSNorm, Type::RMS);
 #endif
 }
 
