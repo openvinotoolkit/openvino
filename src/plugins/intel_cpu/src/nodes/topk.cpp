@@ -2032,6 +2032,12 @@ bool TopK::needShapeInfer() const {
     return inputShapesModified() || src_k != top_k;
 }
 
+bool TopK::isExecutable() const {
+    // An input that is empty along `axis` still has K elements there in the output, so skip the node only when both
+    // sides are empty. Otherwise prepareParams() runs and rejects an invalid K instead of leaving the output unwritten.
+    return !hasEmptyInputTensors() || !hasEmptyOutputTensors();
+}
+
 bool TopK::needPrepareParams() const {
     const int src_k = getSrcDataAtPortAs<int>(TOPK_K)[0];
     return inputShapesModified() || top_k != src_k;
@@ -2076,21 +2082,17 @@ void TopK::prepareParams() {
     src_dims = srcMemPtr->getDesc().getShape().getDims();
     dst_dims = dstMemPtr->getDesc().getShape().getDims();
 
-    if (isDynamicNode()) {
-        const int src_k = getSrcDataAtPortAs<int>(TOPK_K)[0];
-        if (top_k != src_k) {
-            top_k = src_k;
-        }
-    } else {
-        top_k = getSrcDataAtPortAs<int>(TOPK_K)[0];
-    }
-    CPU_NODE_ASSERT(top_k >= 1, "K (", top_k, ") must be greater or equal to 1.");
-    CPU_NODE_ASSERT(static_cast<size_t>(top_k) <= src_dims[axis],
+    // Validate K before storing it: if a check fails, top_k keeps its old value, so needPrepareParams() stays true
+    // and the next inference with the same invalid K throws again instead of executing with stale parameters.
+    const int src_k = getSrcDataAtPortAs<int>(TOPK_K)[0];
+    CPU_NODE_ASSERT(src_k >= 1, "K (", src_k, ") must be greater or equal to 1.");
+    CPU_NODE_ASSERT(static_cast<size_t>(src_k) <= src_dims[axis],
                     "K (",
-                    top_k,
+                    src_k,
                     ") exceeds the axis dimension (",
                     src_dims[axis],
                     ").");
+    top_k = src_k;
 
     if (jit_mode) {
         if (!preset_params_done) {
