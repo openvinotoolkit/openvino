@@ -75,7 +75,8 @@ float16::float16(float value) {
         return;
     }
     int16_t biased_exp_16 = (biased_exp_field_32 >> 23) - 127 + 15;
-    // In the normalized_16 realm, subnormal values are rounded below after restoring the hidden 1
+    // Normalized rounding is gated on biased_exp_16 > 0 so subnormal-range values follow the dedicated subnormal
+    // rounding path below.
     if (biased_exp_16 > 0 && ((frac & rhalf_16) == rodd_16 || (frac & rnorm_16) != 0)) {
         frac += reven_16;
         if (0 != (frac & emask_16)) {
