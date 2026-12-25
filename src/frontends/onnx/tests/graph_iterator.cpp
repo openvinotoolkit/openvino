@@ -26,6 +26,7 @@
 #include "load_from.hpp"
 #include "onnx_utils.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/identity.hpp"
 #include "utils.hpp"
 
 class SimpleIterator : public ov::frontend::onnx::GraphIterator {
@@ -966,8 +967,10 @@ TEST_P(DropoutTrainingModeTest, validates_training_mode) {
     if (expected_error.empty()) {
         const auto converted_model = frontend->convert(input_model);
         ASSERT_NE(converted_model, nullptr);
-        EXPECT_EQ(converted_model->output(0).get_node()->input_value(0),
-                  converted_model->get_parameters().at(0)->output(0));
+        const auto dropout_output = converted_model->output(0).get_node()->input_value(0);
+        ASSERT_TRUE(ov::is_type<ov::op::v16::Identity>(dropout_output.get_node()));
+        EXPECT_EQ(dropout_output.get_node()->input_value(0), converted_model->get_parameters().at(0)->output(0));
+        EXPECT_EQ(converted_model->input(0).get_names(), std::unordered_set<std::string>({"X"}));
         return;
     }
     try {
