@@ -429,12 +429,20 @@ class PytorchLayerTest:
                 if quantized_ops:
                     assert 'quant_size' in kwargs, "quant size must be specified for quantized_ops flag"
                     quant_size = kwargs['quant_size']
+            # Opt-in: integer outputs must match exactly. np.isclose with a relative tolerance accepts
+            # large integers that lost precision, e.g. a value rounded through f32 and cast back to i64.
+            exact_integer_compare = kwargs.get('exact_integer_compare', False)
             for i in range(len(infer_res)):
                 cur_fw_res = flatten_fw_res[i].contiguous().numpy(force=True) if isinstance(
                     flatten_fw_res[i], torch.Tensor) else flatten_fw_res[i]
                 if np.array(cur_fw_res).size == 0:
                     continue
                 cur_ov_res = infer_res[compiled.output(i)]
+                if exact_integer_compare and np.issubdtype(np.asarray(cur_fw_res).dtype, np.integer):
+                    if not np.array_equal(cur_ov_res, cur_fw_res):
+                        is_ok = False
+                        print("Exact integer comparison failed:\nOV:  {}\nRef: {}".format(cur_ov_res, cur_fw_res))
+                    continue
                 n_is_not_close = np.array(cur_fw_res).size - np.isclose(cur_ov_res, cur_fw_res,
                                                                         atol=fw_eps,
                                                                         rtol=fw_eps, equal_nan=True).sum()
