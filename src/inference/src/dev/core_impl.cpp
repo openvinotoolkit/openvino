@@ -993,6 +993,7 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
     std::string instance_key = device_name;
     // Set for a dispatch group: the renaming its winner must adopt before anything addresses ids.
     std::optional<std::map<std::string, std::string>> dispatch_id_map;
+    std::optional<size_t> dispatch_winner;
 
     PluginDescriptor desc;
     {
@@ -1012,7 +1013,7 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
                             device_id.empty() ? "" : "." + device_id,
                             "\". Please check the plugins registry and device drivers.");
             instance_key = device_name + '#' + std::to_string(*winner);
-            dispatch_id_map = dispatch_device_id_map_unsafe(device_name, *winner);
+            dispatch_winner = *winner;
             if (*winner != 0)
                 std::swap(desc.m_candidates[0], desc.m_candidates[*winner]);
         }
@@ -1020,6 +1021,9 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
         auto it_plugin = m_plugins.find(instance_key);
         if (it_plugin != m_plugins.end())
             return it_plugin->second;
+
+         if (dispatch_winner)
+            dispatch_id_map = dispatch_device_id_map_unsafe(device_name, *dispatch_winner);
     }
 
     if (instance_key != device_name)
