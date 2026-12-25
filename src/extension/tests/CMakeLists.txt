@@ -226,6 +226,8 @@ install(TARGETS ${TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE
 #
 # The gates install directory is defined here (and not with the other install() rules below): the two conditional targets
 # install into it, and a package gate (ctest -L OV_EXT) can only see a binary that is next to its CTestTestfile.cmake.
+# tests/tests keeps the layout of the build tree: the install() rules of the gates below use the directory as their
+# destination, not a path of the OpenVINO package.
 #
 set(OV_EXT_GATES_INSTALL_DIR tests/tests)
 file(GLOB_RECURSE OV_EXT_DEV_API_HEADERS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/include/openvino/extension/dev/*.hpp)
@@ -345,16 +347,21 @@ endif()
 install(PROGRAMS ${OV_EXT_ROOT}/tools/check_exports.py ${OV_EXT_ROOT}/tools/check_op_completeness.py
         DESTINATION ${OV_EXT_GATES_INSTALL_DIR}/tools COMPONENT tests EXCLUDE_FROM_ALL)
 install(FILES ${OV_EXT_ROOT}/ops.yaml DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
-# The gates check the library of the package (runtime/lib/<arch>), not a copy next to the tests. The path of the library
-# relative to the gates directory is computed here, never written by hand; the absolute prefix is resolved when a package
-# is installed (ov_ext_install_testfile.cmake), the same way install() does.
-file(RELATIVE_PATH OV_EXT_GATES_TO_LIBDIR "/_/${OV_EXT_GATES_INSTALL_DIR}" "/_/${OV_EXT_INSTALL_LIBDIR}")
+# The gates check the library of the package, not a copy next to the tests: runtime/lib/<arch> on Unix, but
+# runtime/bin/<arch> on Windows, where the library is a DLL and install() puts its RUNTIME artifact into
+# OV_EXT_INSTALL_BINDIR (src/extension/CMakeLists.txt). The path relative to the gates directory is computed here, never
+# written by hand; ov_ext_gates.CTestfile.in resolves it from its own directory, so a moved package still finds it.
+if(WIN32)
+    set(OV_EXT_GATES_LIBRARY_DIR ${OV_EXT_INSTALL_BINDIR})
+else()
+    set(OV_EXT_GATES_LIBRARY_DIR ${OV_EXT_INSTALL_LIBDIR})
+endif()
+file(RELATIVE_PATH OV_EXT_GATES_TO_LIBDIR "/_/${OV_EXT_GATES_INSTALL_DIR}" "/_/${OV_EXT_GATES_LIBRARY_DIR}")
 set(OV_EXT_LIB_NAME "${CMAKE_SHARED_LIBRARY_PREFIX}${TARGET_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}")
 # $<TARGET_FILE_NAME> is not expanded by configure_file: the names of the MODULE mocks are composed instead.
 set(OV_EXT_SAMPLE_FILE "${CMAKE_SHARED_MODULE_PREFIX}openvino_runtime_extension${CMAKE_SHARED_MODULE_SUFFIX}")
 set(OV_EXT_SAMPLE_A_FILE "${CMAKE_SHARED_MODULE_PREFIX}ov_ext_sample_a${CMAKE_SHARED_MODULE_SUFFIX}")
 set(OV_EXT_SAMPLE_B_FILE "${CMAKE_SHARED_MODULE_PREFIX}ov_ext_sample_b${CMAKE_SHARED_MODULE_SUFFIX}")
-install(SCRIPT ${CMAKE_CURRENT_BINARY_DIR}/tests/install_testfile.cmake COMPONENT tests EXCLUDE_FROM_ALL)
 # UT-DEVAPI is part of the installed gates only when it is built, under the same condition as its binary, so a package
 # without the binary has no test for it and a package with it runs it under ctest -L OV_EXT (no separate CI step).
 if(TARGET ${DEVAPI_TEST_TARGET})
@@ -363,10 +370,9 @@ else()
     set(OV_EXT_DEVAPI_TEST_BLOCK "# UT-DEVAPI: not built in this configuration (no developer API operation header)")
 endif()
 set(OV_EXT_DEVAPI_TEST_PROPERTIES "# UT-DEVAPI properties are set next to its add_test()")
-# The prefix is written by the install script: a package can be installed anywhere, so the paths the gates hand to the
-# tests are only final there. The placeholder is spelled without '@' because configure_file() would replace it too.
-set(OV_EXT_INSTALL_PREFIX_PLACEHOLDER "OV_EXT_INSTALL_PREFIX_PLACEHOLDER")
+# The Testfile of the gates is installed as it is: every path in it is resolved from the directory ctest processes it in,
+# so it holds no prefix of the runner that built the package and a moved package still works.
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ov_ext_gates.CTestfile.in
                ${CMAKE_CURRENT_BINARY_DIR}/tests/CTestTestfile.cmake @ONLY)
-configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ov_ext_install_testfile.cmake.in
-               ${CMAKE_CURRENT_BINARY_DIR}/tests/install_testfile.cmake @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/tests/CTestTestfile.cmake
+        DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)

@@ -2,13 +2,14 @@
 # from its test directory (<package>/tests/tests, CI: job_cxx_unit_tests.yml).
 #
 # The installed gates only need the package: the test binaries, the mocks next to this file and the extension library of
-# the package (runtime/lib/<arch>). Everything that needs the OpenVINO source tree or a git checkout (op completeness,
-# the sources_hash coverage test, the purity checks, the public API diff, the version-script link test) is a source-level
-# gate of the build tree (`ctest -L OV_EXT_SOURCE`, job_build_linux.yml).
+# the package (runtime/lib/<arch> on Unix, runtime/bin/<arch> on Windows). Everything that needs the OpenVINO source tree
+# or a git checkout (op completeness, the sources_hash coverage test, the purity checks, the public API diff, the
+# version-script link test) is a source-level gate of the build tree (`ctest -L OV_EXT_SOURCE`, job_build_linux.yml).
 #
-# Every path is relative to this directory, so a package can be moved; the extension library, the location of the mocks
-# and the sample libraries are handed to the test binaries through the environment, so that no build-tree path is
-# compiled into them (tests/test_utils.hpp reads the same variables in the build tree).
+# Every path is resolved from the directory of this file, so a package can be installed and moved anywhere: no path of the
+# runner that built it is written into it. The extension library, the location of the mocks and the sample libraries are
+# handed to the test binaries through the environment, so that no build-tree path is compiled into them
+# (tests/test_utils.hpp reads the same variables in the build tree).
 #
 # The positional add_test() form is used on purpose: the keyword form (add_test(NAME x COMMAND y)) is reported as a test
 # named NAME by the ctest builds shipped for some platforms, and the gate would then be invisible to -L OV_EXT.
@@ -20,13 +21,32 @@
 
 set(OV_EXT_PYTHON "@Python3_EXECUTABLE@")
 if(NOT EXISTS "${OV_EXT_PYTHON}")
-    set(OV_EXT_PYTHON python3)
+    # The build-time interpreter is not part of the package: fall back to the name the platform ships.
+    if(WIN32)
+        set(OV_EXT_PYTHON python)
+    else()
+        set(OV_EXT_PYTHON python3)
+    endif()
 endif()
+
+# The directory of this file. ctest does not define any path variable for the file it reads (CMake's CMAKE_CURRENT_LIST_DIR
+# is not set by ctest, and CMAKE_CURRENT_LIST_FILE is relative to the start directory), but its working directory is the
+# directory of the file it is processing: `cmake -E chdir . pwd` prints that directory, for a run started in this
+# directory and for one that reaches it from a parent through subdirs() alike.
+set(OV_EXT_GATES_DIR "")
+execute_process(COMMAND cmake -E chdir . pwd
+                OUTPUT_VARIABLE OV_EXT_GATES_DIR
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                RESULT_VARIABLE OV_EXT_GATES_DIR_RESULT
+                ERROR_QUIET)
+if(NOT OV_EXT_GATES_DIR_RESULT EQUAL 0 OR OV_EXT_GATES_DIR STREQUAL "")
+    message(FATAL_ERROR "the runtime extension gates: cannot resolve the directory of ${CMAKE_CURRENT_LIST_FILE}")
+endif()
+file(TO_CMAKE_PATH "${OV_EXT_GATES_DIR}" OV_EXT_GATES_DIR)
 # The library and the mocks travel in the environment of the tests and of the check script, so the paths must not depend
-# on the working directory or on the way ctest locates this file: they are written out at configure time.
-set(OV_EXT_INSTALL_PREFIX @OV_EXT_INSTALL_PREFIX_PLACEHOLDER@)
-set(OV_EXT_PKG_LIB "${OV_EXT_INSTALL_PREFIX}/@OV_EXT_GATES_INSTALL_DIR@/@OV_EXT_GATES_TO_LIBDIR@/@OV_EXT_LIB_NAME@")
-set(OV_EXT_MOCKS "${OV_EXT_INSTALL_PREFIX}/@OV_EXT_GATES_INSTALL_DIR@/mocks")
+# on the working directory or on the way ctest locates this file: they are resolved from the directory of this file.
+set(OV_EXT_PKG_LIB "${OV_EXT_GATES_DIR}/@OV_EXT_GATES_TO_LIBDIR@/@OV_EXT_LIB_NAME@")
+set(OV_EXT_MOCKS "${OV_EXT_GATES_DIR}/mocks")
 set(OV_EXT_ENV
     "OV_EXT_LIBRARY_PATH=${OV_EXT_PKG_LIB}"
     "OV_EXT_MOCK_DIR=${OV_EXT_MOCKS}"
@@ -34,10 +54,10 @@ set(OV_EXT_ENV
     "OV_EXT_SAMPLE_A_PATH=${OV_EXT_MOCKS}/@OV_EXT_SAMPLE_A_FILE@"
     "OV_EXT_SAMPLE_B_PATH=${OV_EXT_MOCKS}/@OV_EXT_SAMPLE_B_FILE@")
 
-add_test(ov_ext_exports ${OV_EXT_PYTHON} tools/check_exports.py --lib ${OV_EXT_PKG_LIB})
-add_test(ov_ext_functional_tests "${OV_EXT_INSTALL_PREFIX}/@OV_EXT_GATES_INSTALL_DIR@/ov_runtime_extension_tests")
-add_test(ov_ext_unit_tests "${OV_EXT_INSTALL_PREFIX}/@OV_EXT_GATES_INSTALL_DIR@/ov_runtime_extension_unit_tests")
-add_test(ov_ext_prev_spi_tests "${OV_EXT_INSTALL_PREFIX}/@OV_EXT_GATES_INSTALL_DIR@/ov_runtime_extension_prev_spi_tests")
+add_test(ov_ext_exports ${OV_EXT_PYTHON} "${OV_EXT_GATES_DIR}/tools/check_exports.py" --lib ${OV_EXT_PKG_LIB})
+add_test(ov_ext_functional_tests "${OV_EXT_GATES_DIR}/ov_runtime_extension_tests")
+add_test(ov_ext_unit_tests "${OV_EXT_GATES_DIR}/ov_runtime_extension_unit_tests")
+add_test(ov_ext_prev_spi_tests "${OV_EXT_GATES_DIR}/ov_runtime_extension_prev_spi_tests")
 @OV_EXT_DEVAPI_TEST_BLOCK@
 
 set_tests_properties(ov_ext_functional_tests ov_ext_unit_tests ov_ext_prev_spi_tests
