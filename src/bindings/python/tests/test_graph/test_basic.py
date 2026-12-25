@@ -359,6 +359,50 @@ def test_node_friendly_name():
     assert (dummy_node.get_friendly_name() == "new_name")
 
 
+def test_positional_name_sets_friendly_name():
+    param = ops.parameter([2], np.float32, "positional_param")
+    assert param.friendly_name == "positional_param"
+    # unary_op, binary_op and plain nameable_op wrappers
+    assert ops.relu(param, "positional_relu").friendly_name == "positional_relu"
+    assert ops.add(param, param, "numpy", "positional_add").friendly_name == "positional_add"
+    assert ops.matmul(param, param, False, False, "positional_matmul").friendly_name == "positional_matmul"
+    # keyword names keep working
+    assert ops.relu(param, name="keyword_relu").friendly_name == "keyword_relu"
+
+    # Constants generated from NumPy inputs get the positional name as a prefix
+    data = np.array([1.0, -1.0], dtype=np.float32)
+    unary = ops.relu(data, "positional_array_relu")
+    assert unary.friendly_name == "positional_array_relu"
+    assert unary.input_value(0).get_node().friendly_name.startswith("positional_array_relu/")
+
+    binary = ops.add(data, data, "numpy", "positional_array_add")
+    assert binary.friendly_name == "positional_array_add"
+    for node_input in binary.inputs():
+        generated_node = node_input.get_source_output().get_node()
+        assert generated_node.friendly_name.startswith("positional_array_add/")
+
+
+def test_positional_name_on_overloaded_factories():
+    data = np.array([1.0], dtype=np.float32)
+    numeric_const = ov.opset13.constant(data, np.float32, "positional_const")
+    assert numeric_const.friendly_name == "positional_const"
+    tensor_const = ov.opset13.constant(Tensor(data), True, "positional_tensor_const")
+    assert tensor_const.friendly_name == "positional_tensor_const"
+
+    var_info = VariableInfo()
+    var_info.data_shape = PartialShape([1])
+    var_info.data_type = Type.f32
+    var_info.variable_id = "positional_variable"
+    variable = Variable(var_info)
+    assert ops.read_value(variable, "positional_read").friendly_name == "positional_read"
+
+
+def test_positional_non_string_name_is_ignored():
+    # Values that are not strings in the name position were always ignored; keep it that way.
+    node = ops.constant([1], np.int32, [1])
+    assert node.friendly_name.startswith("Constant")
+
+
 def test_node_output():
     input_array = np.array([0, 1, 2, 3, 4, 5])
     splits = 3
