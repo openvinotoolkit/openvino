@@ -173,9 +173,11 @@ def get_image_tensors(image_paths: list[str], info: AppInputInfo, batch_sizes: l
             if process_with_original_shapes:
                 logger.info(f'Image will be processed with original shape - {image.shape[:-1]}')
             elif info.layout.has_name('H') and info.layout.has_name('W'):
+                # cv2 sizes are (width, height), numpy image shapes are (height, width, channels)
                 new_im_size = (widths[i % num_shapes], heights[i % num_shapes])
-                if image.shape[:-1] != new_im_size:
-                    logger.warning(f"Image is resized from ({image.shape[:-1]}) to ({new_im_size})")
+                image_size = (image.shape[1], image.shape[0])
+                if image_size != new_im_size:
+                    logger.warning(f"Image is resized from ({image_size}) to ({new_im_size})")
                     image = cv2.resize(image, new_im_size)
 
             model_channel = int(str(info.channels))
