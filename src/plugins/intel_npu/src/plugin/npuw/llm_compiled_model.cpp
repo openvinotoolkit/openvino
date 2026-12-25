@@ -642,6 +642,14 @@ std::vector<std::shared_ptr<ov::Model>> ov::npuw::LLMCompiledModel::create_gener
         m_kvcache_sizes = {total_kv_size};
     }
 
+    // The largest variant has no bigger one to switch to. ReshapeToStatic leaves
+    // (kv_size - max_generation_token_len) slots for past, while a step writes the whole candidate
+    // batch into past before the acceptance is known, starting from up to (total_size - 1) stored
+    // tokens. Padding by 2 * max_generation_token_len - 1 covers that and keeps kv_size 8-aligned.
+    if (max_generation_token_len > 1) {
+        m_kvcache_sizes.back() += (2 * max_generation_token_len - 1);
+    }
+
     // Create generate model variants
     LOG_INFO("Creating " << m_kvcache_sizes.size() << " generate model variants...");
     std::vector<std::shared_ptr<ov::Model>> generate_model_variants;
@@ -650,7 +658,11 @@ std::vector<std::shared_ptr<ov::Model>> ov::npuw::LLMCompiledModel::create_gener
     for (size_t i = 0; i < m_kvcache_sizes.size(); ++i) {
         const uint32_t kv_size = m_kvcache_sizes[i];
 
-        auto generate_variant = (kv_size == total_kv_size) ? generate_model : generate_model->clone();
+        // Only the last variant may legitimately reuse `generate_model` in place; comparing by
+        // index (rather than by value against total_kv_size) stays correct even though the last
+        // variant's padded kv_size no longer equals total_kv_size above.
+        const bool is_last_variant = (i + 1 == m_kvcache_sizes.size());
+        auto generate_variant = is_last_variant ? generate_model : generate_model->clone();
         LOG_DEBUG("Variant " << (i + 1) << "/" << m_kvcache_sizes.size() << " (size=" << kv_size
                              << "): reshaping to static");
 
