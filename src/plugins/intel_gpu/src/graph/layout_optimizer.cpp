@@ -330,6 +330,10 @@ bool layout_optimizer::can_fuse_reorder(program_node& prev, program_node& next, 
     }
 
     if (next.is_type<quantize>()) {
+        // quantize kernels index the input with the coordinates of the output, so a reorder that lowers the rank must stay.
+        if (reorder_node.is_type<reorder>() && &reorder_node.get_dependency(0) == &prev && reorder_layout.get_rank() < prev_output_layout.get_rank()) {
+            return false;
+        }
         if ((fmt_prev == format::bfyx || fmt_prev == format::bfzyx)) {
             if (prev.is_input() && (prev_dt == data_types::u8 || prev_dt == data_types::i8)) {
                 return true;
