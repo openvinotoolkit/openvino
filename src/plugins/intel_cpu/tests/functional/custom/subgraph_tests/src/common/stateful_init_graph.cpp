@@ -8,11 +8,14 @@
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/fake_convert.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/softmax.hpp"
 
 using namespace ov::test;
@@ -93,7 +96,7 @@ public:
                     auto stateShape = get_state_shape(i);
                     auto tensor = utils::create_and_fill_tensor(statePrc,
                                                                 stateShape,
-                                                                InputGenerateData{0, 1, 1, iters});
+                                                                InputGenerateData{1, 10, 1, iters});
                     states.front().set_state(tensor);
                     refStates.front().set_state(tensor);
                 }
@@ -104,6 +107,16 @@ public:
     }
 
 protected:
+    // run() sets or resets the state before each inference, so it never reads a state written by the model
+    void validate_written_state() {
+        validate();
+
+        inferRequest.reset_state();
+        inferRequestRef.reset_state();
+        validate();
+        validate();
+    }
+
     virtual void check_init_graph_node() = 0;
 
     virtual ov::Shape get_state_shape(size_t i) = 0;
@@ -205,6 +218,54 @@ public:
 
 TEST_P(InitGraphStatefulModel, CompareWithRefs) {
     run();
+}
+
+// The Assign input has a static shape while the Variable shape is dynamic.
+//
+//      input
+//     /     \
+//    |   ReadValue ........
+//    |       |            .
+//    |      Add           .
+//    |       |            .
+//    |     Result         .
+//    |                    .
+//  Multiply -- Assign .....
+class StatefulStaticAssignModel : public InitGraphStatefulModelBase {
+public:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        inputShapes = std::get<0>(this->GetParam());
+        init_input_shapes(inputShapes);
+        auto input = std::make_shared<ov::op::v0::Parameter>(netPrc, inputDynamicShapes[0]);
+
+        statePrc = netPrc;
+        auto variable = std::make_shared<ov::op::util::Variable>(
+            ov::op::util::VariableInfo{ov::PartialShape::dynamic(2), statePrc, "var_static_assign"});
+
+        auto read = std::make_shared<ov::op::v6::ReadValue>(input, variable);
+        auto add = std::make_shared<ov::op::v1::Add>(read, ov::op::v0::Constant::create(netPrc, {1}, {1.0f}));
+        auto multiply = std::make_shared<ov::op::v1::Multiply>(input, ov::op::v0::Constant::create(netPrc, {1}, {3.0f}));
+        auto assign = std::make_shared<ov::op::v6::Assign>(multiply, variable);
+        // the state is read before it is written, even though the assigned value doesn't depend on it
+        assign->add_control_dependency(read);
+        auto res = std::make_shared<ov::op::v0::Result>(add);
+        function = std::make_shared<ov::Model>(ov::ResultVector({res}), ov::SinkVector({assign}), ov::ParameterVector{input});
+    }
+
+    void check_init_graph_node() override {}
+
+    ov::Shape get_state_shape(size_t i) override {
+        auto shape = inputShapes[0].second[i];
+        shape[0] += 1;
+        return shape;
+    }
+};
+
+TEST_P(StatefulStaticAssignModel, CompareWithRefs) {
+    run();
+
+    validate_written_state();
 }
 
 // Init graph ending with Softmax. Unlike Eltwise, which reads the data pointers at the execution time,
@@ -402,6 +463,60 @@ protected:
 };
 
 TEST_P(InitGraphStatefulConcatMatMulModel, CompareWithRefs) {
+    run();
+}
+
+// ReadValue consumed by a Concat with dynamic shapes, which requests the ReadValue memory descriptor before it is
+// defined.
+//
+//   input_0  input_1
+//      |        |
+//      |     Multiply
+//      |        |
+//      |    ReadValue ..........
+//       \      /               .
+//        Concat                .
+//        /    \                .
+//    Result  Assign ............
+class InitGraphStatefulConcatConsumerModel : public InitGraphStatefulModelBase {
+public:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        configuration.insert({"SNIPPETS_MODE", "DISABLE"});
+        inputShapes = std::get<0>(this->GetParam());
+        init_input_shapes(inputShapes);
+        ov::ParameterVector input_params;
+        for (auto&& shape : inputDynamicShapes) {
+            input_params.push_back(std::make_shared<ov::op::v0::Parameter>(netPrc, shape));
+        }
+
+        // init_graph
+        auto init =
+            std::make_shared<ov::op::v1::Multiply>(input_params[1], ov::op::v0::Constant::create(netPrc, {1}, {2.0f}));
+
+        statePrc = netPrc;
+        auto variable = std::make_shared<ov::op::util::Variable>(
+            ov::op::util::VariableInfo{inputDynamicShapes[1], statePrc, "var_concat_consumer"});
+
+        auto read = std::make_shared<ov::op::v6::ReadValue>(init, variable);
+        auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{read, input_params[0]}, 1);
+        auto assign = std::make_shared<ov::op::v6::Assign>(concat, variable);
+        auto res = std::make_shared<ov::op::v0::Result>(concat);
+        function = std::make_shared<ov::Model>(ov::ResultVector({res}), ov::SinkVector({assign}), input_params);
+    }
+
+    void check_init_graph_node() override {
+        CheckNumberOfNodesWithType(compiledModel, "Eltwise", 0);
+    }
+
+    ov::Shape get_state_shape(size_t i) override {
+        auto shape = inputShapes[1].second[i];
+        shape[1] += 1;
+        return shape;
+    }
+};
+
+TEST_P(InitGraphStatefulConcatConsumerModel, CompareWithRefs) {
     run();
 }
 
@@ -607,6 +722,118 @@ TEST_P(InitGraphStatefulModelFakeConvert, CompareWithRefs) {
     run();
 }
 
+// The output shape of the init graph is more specific than the Variable shape.
+//
+//    input_0    init graph
+//       |           |
+//       |       ReadValue ..........
+//        \         /               .
+//          Concat                  .
+//         /      \                 .
+//     Result    Assign .............
+class InitGraphStatefulWideVariableModel : public InitGraphStatefulModelBase {
+public:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        const auto& [_inputShapes, directPair] = this->GetParam();
+        inputShapes = _inputShapes;
+        init_input_shapes(inputShapes);
+        ov::ParameterVector input_params;
+        for (auto&& shape : inputDynamicShapes) {
+            input_params.push_back(std::make_shared<ov::op::v0::Parameter>(netPrc, shape));
+        }
+
+        const auto init = makeInitGraph(input_params);
+
+        statePrc = netPrc;
+        auto variable = std::make_shared<ov::op::util::Variable>(
+            ov::op::util::VariableInfo{{-1, -1, channels}, statePrc, "var_wide"});
+
+        auto read = std::make_shared<ov::op::v6::ReadValue>(init, variable);
+        auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{read, input_params[0]}, 1);
+        const std::shared_ptr<ov::Node> assigned = directPair ? read : makeAssigned(input_params, concat);
+        auto assign = std::make_shared<ov::op::v6::Assign>(assigned, variable);
+        // the state is read before it is written, even when the assigned value doesn't depend on it
+        assign->add_control_dependency(read);
+        auto res = std::make_shared<ov::op::v0::Result>(concat);
+        function = std::make_shared<ov::Model>(ov::ResultVector({res}), ov::SinkVector({assign}), input_params);
+    }
+
+    ov::Shape get_state_shape(size_t i) override {
+        return {inputShapes[0].second[i][0], 3, channels};
+    }
+
+protected:
+    virtual std::shared_ptr<ov::Node> makeInitGraph(const ov::ParameterVector& params) const = 0;
+
+    virtual std::shared_ptr<ov::Node> makeAssigned(const ov::ParameterVector&,
+                                                   const std::shared_ptr<ov::Node>& concat) const {
+        return concat;
+    }
+
+    static constexpr size_t channels = 8;
+};
+
+// The init graph output shape is [?,0,8]
+class InitGraphStatefulFromEmptyModel : public InitGraphStatefulWideVariableModel {
+protected:
+    std::shared_ptr<ov::Node> makeInitGraph(const ov::ParameterVector& params) const override {
+        auto shape_of = std::make_shared<ov::op::v3::ShapeOf>(params[0]);
+        auto batch = std::make_shared<ov::op::v8::Gather>(shape_of,
+                                                          ov::op::v0::Constant::create(ov::element::i64, {1}, {0}),
+                                                          ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
+        auto dims = ov::op::v0::Constant::create(ov::element::i64, {2}, {size_t{0}, channels});
+        auto shape = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{batch, dims}, 0);
+        return std::make_shared<ov::op::v3::Broadcast>(ov::op::v0::Constant::create(netPrc, {}, {0.0f}), shape);
+    }
+
+    void check_init_graph_node() override {
+        CheckNumberOfNodesWithType(compiledModel, "Broadcast", 0);
+    }
+};
+
+TEST_P(InitGraphStatefulFromEmptyModel, CompareWithRefs) {
+    run();
+
+    validate_written_state();
+}
+
+// The init graph output has a static dimension that is dynamic in the Variable
+class InitGraphStatefulFromNarrowModel : public InitGraphStatefulWideVariableModel {
+protected:
+    std::shared_ptr<ov::Node> makeInitGraph(const ov::ParameterVector& params) const override {
+        auto weights = ov::test::utils::make_constant(netPrc,
+                                                      ov::Shape{channels, channels},
+                                                      ov::test::utils::InputGenerateData(1, 10));
+        return std::make_shared<ov::op::v0::MatMul>(params[1], weights);
+    }
+
+    void check_init_graph_node() override {
+        CheckNumberOfNodesWithType(compiledModel, "FullyConnected", 0);
+    }
+};
+
+TEST_P(InitGraphStatefulFromNarrowModel, CompareWithRefs) {
+    run();
+
+    validate_written_state();
+}
+
+// The shapes of the init graph output and of the Assign input are static
+class InitGraphStatefulStaticAssignModel : public InitGraphStatefulFromNarrowModel {
+protected:
+    std::shared_ptr<ov::Node> makeAssigned(const ov::ParameterVector& params,
+                                           const std::shared_ptr<ov::Node>&) const override {
+        return std::make_shared<ov::op::v1::Multiply>(params[1], ov::op::v0::Constant::create(netPrc, {1}, {3.0f}));
+    }
+};
+
+TEST_P(InitGraphStatefulStaticAssignModel, CompareWithRefs) {
+    run();
+
+    validate_written_state();
+}
+
 namespace {
 const std::vector<std::vector<InputShape>> inputShapes = {
     {
@@ -633,6 +860,17 @@ INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
                          InitGraphStatefulModel,
                          testParams_smoke,
                          InitGraphStatefulModel::getTestCaseName);
+
+const std::vector<std::vector<InputShape>> inputShapesStaticAssign = {
+    {
+        {{2, 8}, {{2, 8}}},
+    },
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         StatefulStaticAssignModel,
+                         ::testing::Combine(::testing::ValuesIn(inputShapesStaticAssign), ::testing::Values(false)),
+                         StatefulStaticAssignModel::getTestCaseName);
 
 const std::vector<std::vector<InputShape>> inputShapesSoftmax = {
     {
@@ -682,6 +920,18 @@ INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
                          InitGraphStatefulConcatMatMulModel::getTestCaseName);
 
 
+const std::vector<std::vector<InputShape>> inputShapesConcatConsumer = {
+    {
+        {{-1, -1, 8}, {{1, 10, 8}, {1, 1, 8}, {2, 4, 8}}},
+        {{-1, -1, 8}, {{1, 2, 8}, {1, 5, 8}, {2, 3, 8}}},
+    },
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulConcatConsumerModel,
+                         ::testing::Combine(::testing::ValuesIn(inputShapesConcatConsumer), ::testing::Values(false)),
+                         InitGraphStatefulConcatConsumerModel::getTestCaseName);
+
 const std::vector<std::vector<InputShape>> inputShapesDiffPrecision = {
     {
         // Dynamic shape.
@@ -721,5 +971,41 @@ INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
                          InitGraphStatefulModelFakeConvert,
                          testParamsFakeConvert_smoke,
                          InitGraphStatefulModelFakeConvert::getTestCaseName);
+
+const std::vector<std::vector<InputShape>> inputShapesFromEmpty = {
+    {
+        {{-1, -1, 8}, {{1, 10, 8}, {1, 1, 8}, {2, 4, 8}}},
+    },
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulFromEmptyModel,
+                         ::testing::Combine(::testing::ValuesIn(inputShapesFromEmpty),
+                                            ::testing::ValuesIn(readValueAssginDirectPair)),
+                         InitGraphStatefulFromEmptyModel::getTestCaseName);
+
+const std::vector<std::vector<InputShape>> inputShapesFromNarrow = {
+    {
+        // Static init graph shape.
+        {{1, -1, 8}, {{1, 10, 8}, {1, 1, 8}}},
+        {{1, 2, 8}, {{1, 2, 8}, {1, 2, 8}}},
+    },
+    {
+        // Dynamic init graph shape.
+        {{-1, -1, 8}, {{1, 10, 8}, {2, 4, 8}}},
+        {{-1, 2, 8}, {{1, 2, 8}, {2, 2, 8}}},
+    },
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulFromNarrowModel,
+                         ::testing::Combine(::testing::ValuesIn(inputShapesFromNarrow),
+                                            ::testing::ValuesIn(readValueAssginDirectPair)),
+                         InitGraphStatefulFromNarrowModel::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulStaticAssignModel,
+                         ::testing::Combine(::testing::Values(inputShapesFromNarrow.front()), ::testing::Values(false)),
+                         InitGraphStatefulStaticAssignModel::getTestCaseName);
 
 }  // namespace
