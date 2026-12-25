@@ -25,12 +25,14 @@ public:
                                const std::string& type,
                                const std::string& name,
                                std::map<size_t, ov::frontend::tensorflow_lite::TensorInfo> input_info,
-                               std::map<size_t, ov::frontend::tensorflow_lite::TensorInfo> output_info)
+                               std::map<size_t, ov::frontend::tensorflow_lite::TensorInfo> output_info,
+                               const tflite::Model* model = nullptr)
         : m_node_def(node_def),
           m_type(type),
           m_name(name),
           m_input_info(input_info),
-          m_output_info(output_info) {}
+          m_output_info(output_info),
+          m_model(model) {}
 
     template <class Ret, class Class>
     Ret get_attribute(Ret (Class::*member)() const) const {
@@ -86,6 +88,8 @@ protected:
     const tflite::Operator* m_node_def;
     std::string m_type, m_name;
     std::map<size_t, ov::frontend::tensorflow_lite::TensorInfo> m_input_info, m_output_info;
+    // Model that owns the operator, used to inspect subgraphs that hold region bodies (may be null).
+    const tflite::Model* m_model;
 };
 
 class DecoderFlatBufferTensors : public DecoderBaseTensor {
