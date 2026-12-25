@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -19,6 +22,10 @@
 #include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
+
+#if defined(OPENVINO_ARCH_X86_64)
+#    include <cpu/x64/cpu_isa_traits.hpp>
+#endif
 
 namespace ov {
 namespace test {
@@ -39,20 +46,25 @@ namespace test {
  * The input and output ranges of the FakeQuantize differ, so applying it twice gives wrong values.
  * Snippets are disabled, so that they do not take the FakeQuantize before it can be fused into the AvgPool.
  * On ARM the test also checks that the FakeQuantize is fused only when the AvgPool runs on ACL.
+ * On x64 the test also checks the FakeQuantize is fused only when the AvgPool runs on the int8 jit pooling.
  */
-using AvgPoolFakeQuantizeParams = std::tuple<ov::Shape,             // input shape
+using AvgPoolFakeQuantizeParams = std::tuple<InputShape,            // input shape
                                              ov::Strides,           // dilations
                                              ov::op::RoundingType,  // rounding type
-                                             bool>;                 // FakeQuantize fused into acl_I8 on ARM
+                                             std::optional<bool>>;  // fused into acl_I8 on ARM, if checked
 
 class AvgPoolFakeQuantizeTest : public testing::WithParamInterface<AvgPoolFakeQuantizeParams>,
-                                virtual public SubgraphBaseStaticTest {
+                                virtual public SubgraphBaseTest {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<AvgPoolFakeQuantizeParams>& obj) {
         const auto& [input_shape, dilations, rounding, fused_on_arm] = obj.param;
         std::ostringstream result;
-        result << "IS=" << input_shape << "_dilations=" << ov::test::utils::vec2str(dilations)
-               << "_rounding=" << rounding << "_fusedOnARM=" << fused_on_arm;
+        result << "IS=" << ov::test::utils::partialShape2str({input_shape.first}) << "_TS=";
+        for (const auto& shape : input_shape.second) {
+            result << ov::test::utils::vec2str(shape) << "_";
+        }
+        result << "dilations=" << ov::test::utils::vec2str(dilations)
+               << "_rounding=" << rounding << "_fusedOnARM=" << (fused_on_arm ? std::to_string(*fused_on_arm) : "any");
         return result.str();
     }
 
@@ -61,9 +73,10 @@ protected:
         targetDevice = ov::test::utils::DEVICE_CPU;
         configuration.insert(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
         const auto& [input_shape, dilations, rounding, fused_on_arm] = GetParam();
-        const size_t spatial_dims = input_shape.size() - 2;
+        init_input_shapes({input_shape});
+        const size_t spatial_dims = inputDynamicShapes.front().size() - 2;
 
-        auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, input_shape);
+        auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, inputDynamicShapes.front());
         auto pool = std::make_shared<ov::op::v16::AvgPool>(param,
                                                            ov::Strides(spatial_dims, 2),
                                                            dilations,
@@ -99,11 +112,14 @@ protected:
 TEST_P(AvgPoolFakeQuantizeTest, CompareWithRefs) {
     run();
 #if defined(OPENVINO_ARCH_ARM64)
-    const bool fused_on_arm = std::get<3>(GetParam());
+    const auto& fused_on_arm = std::get<3>(GetParam());
     const auto pools = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Pooling"});
     ASSERT_EQ(pools.size(), 1U);
     const auto impl_type = pools.front()->get_rt_info().at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
-    if (fused_on_arm) {
+    if (!fused_on_arm.has_value()) {
+        return;
+    }
+    if (*fused_on_arm) {
         EXPECT_EQ(impl_type, "acl_I8");
         CheckNumberOfNodesWithType(compiledModel, "FakeQuantize", 0);
     } else {
@@ -111,21 +127,66 @@ TEST_P(AvgPoolFakeQuantizeTest, CompareWithRefs) {
         CheckNumberOfNodesWithType(compiledModel, "FakeQuantize", 1);
     }
 #endif
+#if defined(OPENVINO_ARCH_X86_64)
+    // Mirrors Pooling::canFuse
+    const auto& dilations = std::get<1>(GetParam());
+    const bool dilated = std::any_of(dilations.begin(), dilations.end(), [](const size_t d) {
+        return d != 1;
+    });
+    const auto in_dims = function->get_parameters()[0]->get_partial_shape().get_min_shape();
+    const auto out_dims = function->get_results()[0]->get_input_partial_shape(0).get_min_shape();
+    auto at_least_one = [](const size_t d) {
+        return std::max<size_t>(d, 1);
+    };
+    size_t work = at_least_one(in_dims[0]) * at_least_one(in_dims[1]);
+    for (size_t i = 2; i < in_dims.size(); i++) {
+        work *= std::min(at_least_one(in_dims[i]), at_least_one(out_dims[i]));
+    }
+    const bool fused = !dilated && (dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core) || work >= 16);
+    CheckNumberOfNodesWithType(compiledModel, "FakeQuantize", fused ? 0 : 1);
+#endif
 }
 
 namespace {
+
+// The ARM fusion of the small cases below is not checked
+const std::optional<bool> unchecked = std::nullopt;
+
+InputShape static_shape(const ov::Shape& shape) {
+    return {{}, {shape}};
+}
+
+using Params = AvgPoolFakeQuantizeParams;
+constexpr auto FLOOR = ov::op::RoundingType::FLOOR;
+constexpr auto CEIL = ov::op::RoundingType::CEIL;
 
 INSTANTIATE_TEST_SUITE_P(smoke_AvgPoolFakeQuantize,
                          AvgPoolFakeQuantizeTest,
                          ::testing::Values(
                              // An odd input size gives the same output shape with and without dilation
-                             AvgPoolFakeQuantizeParams{{1, 3, 9, 9}, {2, 2}, ov::op::RoundingType::FLOOR, false},
+                             Params{static_shape({1, 3, 9, 9}), {2, 2}, FLOOR, false},
                              // Runs on ACL on ARM, so the FakeQuantize stays fused
-                             AvgPoolFakeQuantizeParams{{1, 3, 9, 9}, {1, 1}, ov::op::RoundingType::FLOOR, true},
+                             Params{static_shape({1, 3, 9, 9}), {1, 1}, FLOOR, true},
                              // ACL does not run an AvgPool with CEIL rounding in NCHW
-                             AvgPoolFakeQuantizeParams{{1, 1, 8, 8}, {1, 1}, ov::op::RoundingType::CEIL, false},
-                             AvgPoolFakeQuantizeParams{{1, 3, 4, 8, 8}, {1, 1, 1}, ov::op::RoundingType::FLOOR, false},
-                             AvgPoolFakeQuantizeParams{{1, 3, 5, 9, 9}, {2, 2, 2}, ov::op::RoundingType::FLOOR, false}),
+                             Params{static_shape({1, 1, 8, 8}), {1, 1}, CEIL, false},
+                             Params{static_shape({1, 3, 4, 8, 8}), {1, 1, 1}, FLOOR, false},
+                             Params{static_shape({1, 3, 5, 9, 9}), {2, 2, 2}, FLOOR, false},
+                             // < 16 elements: not fused on x64 without AVX-512 (openvinotoolkit/openvino#41022)
+                             Params{static_shape({1, 3, 2, 2}), {1, 1}, FLOOR, unchecked},
+                             Params{static_shape({1, 15, 2, 2}), {1, 1}, FLOOR, unchecked},
+                             Params{static_shape({1, 1, 2, 16}), {1, 1}, FLOOR, unchecked},
+                             // 16 elements: fused
+                             Params{static_shape({1, 16, 2, 2}), {1, 1}, FLOOR, unchecked},
+                             // Dynamic, min < 16 elements: not fused
+                             Params{{{{1, 4}, 3, {2, 4}, {2, 4}}, {{1, 3, 2, 2}, {2, 3, 4, 4}, {1, 3, 2, 2}}},
+                                    {1, 1},
+                                    FLOOR,
+                                    unchecked},
+                             // Dynamic, min >= 16 elements: fused
+                             Params{{{{1, 4}, 16, {2, 4}, {2, 4}}, {{1, 16, 2, 2}, {2, 16, 4, 4}, {1, 16, 2, 2}}},
+                                    {1, 1},
+                                    FLOOR,
+                                    unchecked}),
                          AvgPoolFakeQuantizeTest::getTestCaseName);
 
 }  // namespace
