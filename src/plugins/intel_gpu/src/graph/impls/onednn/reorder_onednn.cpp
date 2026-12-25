@@ -11,6 +11,7 @@
 #include <oneapi/dnnl/dnnl.hpp>
 
 #include <memory>
+#include <utility>
 
 namespace cldnn {
 namespace onednn {
@@ -85,8 +86,34 @@ public:
 
         const kernel_impl_params* impl_params = reinterpret_cast<kernel_impl_params*>(ib.getKernelImplParams());
 
-        auto input_md = onednn::layout_to_memory_desc_blocked(impl_params->get_input_layout(0), dnnl::memory::format_tag::undef);
-        auto output_md = onednn::layout_to_memory_desc_blocked(impl_params->get_output_layout(), dnnl::memory::format_tag::undef);
+        // Match create_reorder_weights: custom blocked weights may need the exact
+        // descriptors retained by WeightsReorderParamsOneDNN, even for the same logical shape.
+        const auto& input_layout = impl_params->get_input_layout(0);
+        const auto& output_layout = impl_params->get_output_layout();
+        const auto [input_md, output_md] = [&]() -> std::pair<dnnl::memory::desc, dnnl::memory::desc> {
+            if (format::is_weights_format(input_layout.format) || format::is_weights_format(output_layout.format)) {
+                const auto prim = impl_params->typed_desc<reorder>();
+                const auto weights = std::dynamic_pointer_cast<WeightsReorderParamsOneDNN>(prim->weights_reorder_params);
+                if (weights) {
+                    const auto expected_bytes = weights->get_input_layout().bytes_count();
+                    OPENVINO_ASSERT(input_layout.bytes_count() == expected_bytes,
+                                    "[GPU] Cached weights reorder expected ",
+                                    expected_bytes,
+                                    " input bytes, got ",
+                                    input_layout.bytes_count());
+                    const auto src_rank = weights->_in_desc ? weights->_in_desc->get_ndims() : 0;
+                    const auto dst_rank = weights->_out_desc ? weights->_out_desc->get_ndims() : 0;
+                    OPENVINO_ASSERT(src_rank > 0 && dst_rank > 0,
+                                    "[GPU] Invalid cached oneDNN weights descriptor ranks: source ",
+                                    src_rank,
+                                    ", destination ",
+                                    dst_rank);
+                    return {*weights->_in_desc, *weights->_out_desc};
+                }
+            }
+            return {onednn::layout_to_memory_desc_blocked(input_layout, dnnl::memory::format_tag::undef),
+                    onednn::layout_to_memory_desc_blocked(output_layout, dnnl::memory::format_tag::undef)};
+        }();
 
         auto prim_desc = std::make_shared<dnnl::reorder::primitive_desc>(ib.get_engine().get_onednn_engine(),
                                                                          input_md,
