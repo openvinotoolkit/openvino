@@ -117,7 +117,12 @@ void EmbeddingBagOffset::initSupportedPrimitiveDescriptors() {
 }
 
 void EmbeddingBagOffset::prepareParams() {
-    _indicesLen = getParentEdgeAt(INDICES_IDX)->getMemory().getStaticDims()[0];
+    const auto& indicesDims = getParentEdgeAt(INDICES_IDX)->getMemory().getStaticDims();
+    if (_withWeights) {
+        CPU_NODE_ASSERT(getParentEdgeAt(PER_SAMPLE_WEIGHTS_IDX)->getMemory().getStaticDims() == indicesDims,
+                        "must have equal shapes for indices and per_sample_weights inputs.");
+    }
+    _indicesLen = indicesDims[0];
     _offsetsLen = getParentEdgeAt(OFFSETS_IDX)->getMemory().getStaticDims()[0];
     EmbeddingBag::prepareParams(getParentEdgeAt(EMB_TABLE_IDX)->getMemory().getStaticDims());
 }
