@@ -7,6 +7,7 @@
 #include <memory>
 #include <utility>
 
+#include "intel_gpu/primitives/activation.hpp"
 #include "paged_causal_conv1d_inst.h"
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
@@ -35,7 +36,24 @@ struct PagedCausalConv1DRef : public ImplementationManager {
             ov::element::f32,
         };
 
-        for (size_t i = 0; i < node.get_dependencies().size(); i++) {
+        const auto& fused_prims = node.get_fused_primitives();
+        if (!fused_ops_are_one_of<activation>(fused_prims)) {
+            return false;
+        }
+        for (const auto& fd : fused_prims) {
+            const auto act_desc = fd.typed_desc<activation>();
+            if (fd.has_outer_dep() || !fd.deps.empty() || fd.inputs.size() != 1 || act_desc->additional_params_input.is_valid() ||
+                act_desc->activation_function == activation_func::sign || !one_of(fd.get_output_layout().data_type, supported_real_types)) {
+                return false;
+            }
+        }
+
+        constexpr size_t native_input_count = paged_causal_conv1d::CACHE_INTERVAL + 1;
+        if (node.get_inputs_count() != native_input_count || node.get_dependencies().size() != native_input_count) {
+            return false;
+        }
+
+        for (size_t i = 0; i < native_input_count; i++) {
             const auto& in_layout = node.get_input_layout(i);
             if (!one_of(in_layout.format, supported_fmts)) {
                 return false;

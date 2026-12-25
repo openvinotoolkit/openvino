@@ -37,7 +37,11 @@ KERNEL(paged_causal_conv1d_ref)
  int block_begins_offset,
  int past_lens_offset,
  int cache_interval_offset,
- int output_offset) {
+ int output_offset
+#if HAS_FUSED_OPS_DECLS
+ , FUSED_OPS_DECLS
+#endif
+) {
     input_embeds += input_offset;
     conv_state_table += state_offset;
     conv_weight += weight_offset;
@@ -65,20 +69,18 @@ KERNEL(paged_causal_conv1d_ref)
 
     const int seq_tokens = token_end - token_begin;
     const int block_span = blk_end - blk_begin;
-
-    if (blk_end <= blk_begin || block_span <= 1) {
-        for (int t = 0; t < seq_tokens; t++) {
-            const int out_off = (token_begin + t) * output_token_stride + h * output_hidden_stride;
-            output_embeds[out_off] = TO_OUTPUT_TYPE(0.0f);
-        }
-        return;
-    }
-
-    const int read_physical_block = block_indices[blk_begin];
+    const int read_physical_block = (blk_end > blk_begin && block_span > 1) ? block_indices[blk_begin] : -1;
     if (read_physical_block < 0 || read_physical_block >= num_blocks) {
         for (int t = 0; t < seq_tokens; t++) {
-            const int out_off = (token_begin + t) * output_token_stride + h * output_hidden_stride;
-            output_embeds[out_off] = TO_OUTPUT_TYPE(0.0f);
+            const int token_idx = token_begin + t;
+            const int out_off = token_idx * output_token_stride + h * output_hidden_stride;
+            float sum = 0.0f;
+#if HAS_FUSED_OPS
+            FUSED_OPS;
+            output_embeds[out_off] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT);
+#else
+            output_embeds[out_off] = TO_OUTPUT_TYPE(sum);
+#endif
         }
         return;
     }
@@ -115,7 +117,12 @@ KERNEL(paged_causal_conv1d_ref)
         }
 
         const int out_off = token_idx * output_token_stride + h * output_hidden_stride;
+#if HAS_FUSED_OPS
+        FUSED_OPS;
+        output_embeds[out_off] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT);
+#else
         output_embeds[out_off] = TO_OUTPUT_TYPE(sum);
+#endif
 
         const int cached_tokens = prev_nums + (t + 1);
         const int interval_hit = (seq_interval > 0) && ((cached_tokens % seq_interval) == 0);
