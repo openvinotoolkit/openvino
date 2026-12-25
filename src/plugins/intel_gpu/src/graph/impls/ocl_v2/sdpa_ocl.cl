@@ -514,11 +514,13 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
     }
 
     float8 A_tile[sv_score_blocks][sv_value_blocks];
-    #pragma unroll
-    for (int r = 0; r < sv_score_blocks; ++r)
+    if (SV_ACTIVE) {
         #pragma unroll
-        for (int cd = 0; cd < sv_value_blocks; ++cd)
-            A_tile[r][cd] = (float8)0.0f;
+        for (int r = 0; r < sv_score_blocks; ++r)
+            #pragma unroll
+            for (int cd = 0; cd < sv_value_blocks; ++cd)
+                A_tile[r][cd] = (float8)0.0f;
+    }
 
     barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -1185,7 +1187,7 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 
         intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);
 
-        if (!first) {
+        if (SV_ACTIVE && !first) {
             #pragma unroll
             for (int r = 0; r < sv_score_blocks; ++r) {
                 float8 av;
@@ -1209,6 +1211,7 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 
         intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE);
 
+        if (SV_ACTIVE) {
 #if MICRO_MATH
         // Each key tile's S*V starts at zero and is added after the DPAS loop, which rounds
         // differently from accumulating into A_tile.
@@ -1400,11 +1403,13 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
             for (int cd = 0; cd < sv_value_blocks; ++cd)
                 A_tile[r][cd] += A_tile1[r][cd];
 #endif
+        }
 #if PA_CUR_KV_F16
         k0 += k_chunk;
 #endif
     }
 
+    if (SV_ACTIVE) {
     #pragma unroll
     for (int r = 0; r < sv_score_blocks; ++r) {
         float8 inv_l;
@@ -1517,5 +1522,6 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
         }
     }
 #endif
+    }
 }
 #endif  // HPG_PA_PREFILL

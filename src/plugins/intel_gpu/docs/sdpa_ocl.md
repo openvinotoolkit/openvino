@@ -227,13 +227,14 @@ Each arch takes the settings of its tuned arch (`get_tuned_arch()`, `sdpa_ocl_ut
 
 - xe_hpc and Xe2 take Xe2's.
 - Xe3 takes Xe3's.
-- xe3p and every later arch take Xe3p's.
+- xe3p and every later arch take Xe3p's. A discrete device of these archs first takes its own settings
+  (`xe3p_discrete`), then Xe3p's.
 - xe_hpg and older keep their own SG8 paths ("xe_hpg bring-up (DG2, SG8)").
 
 Where the tuned arch has no setting of its own for a request, the previous tuned arch's applies, down to Xe2. With none,
 the table tiling applies. Two dispatchers implement this with a fallthrough switch:
 
-- `solve_tuned_tiling()` (`sdpa_ocl`) runs `solve_xe3p_tiling()`, then `solve_xe3_tiling()`, then
+- `solve_tuned_tiling()` (`sdpa_ocl`) runs `solve_xe3p_discrete_tiling()`, `solve_xe3p_tiling()`, then `solve_xe3_tiling()`, then
   `solve_xe2_tiling()`. Each picks among its `solve_<arch>_<stage>_tiling()` functions per stage: PA PREFILL, PA MIXED,
   plain PREFILL, plain decode. Those functions do not check the arch. `tiling_request` carries the stage and what the
   stage's tilings read.
@@ -251,6 +252,12 @@ the table tiling applies. Two dispatchers implement this with a fallthrough swit
 | plain decode | `solve_xe2_plain_decode_tiling()` | `solve_xe3_plain_d128_tiling()` at `d_max` 128 (f16, per-channel i8), else Xe2's | Xe3's |
 | plain, `d_max` 512, per-channel i8 / u4 | `solve_xe2_plain_per_channel_d512_tiling()` | Xe2's | Xe2's |
 | `sdpa_ocl_decode` | the heuristic | `xe3_decode_tuning()`: u4, head 128, kv group 3 / 4 take `SG_PER_WG` 4 and `PREFETCH_DIST` 0; else Xe2's | Xe3's |
+
+Discrete Xe3p (`solve_xe3p_discrete_tiling()`) has its own tilings for equal K and V head sizes:
+
+- PA PREFILL at head size 64: 32 x 64 subgroup tiles in 8 x 2 subgroups, 512 GRF. Other head sizes take Xe3p's.
+- PA MIXED at head sizes 96 and 128 (`d_max` 128) and 256 (`d_max` 256): 16 x 32 subgroup tiles, 128 GRF.
+- Plain PREFILL with f16 Q / K / V at head sizes 64, 96, 128 (no mask) and 256: 512 GRF.
 
 Xe3p's PA PREFILL at `d_max` 128, 256 and 512 with `vd_max == d_max` (`solve_xe3p_pa_prefill_tiling()`): 32 x 32
 subgroup tiles with the loop changes and the wide K reads (`WIDE_READS` 1), compiled with 512 GRF (`grf512`,
@@ -489,9 +496,9 @@ group) onto it without shuffles or per-lane addresses.
 The 2D block builtins need a surface width >= 64 B and a multiple of 4, a pitch >= 64 B and a multiple of 16, and a
 64-byte aligned base. The host helpers are in `sdpa_ocl_utils.hpp`:
 
-- Plain SDPA and the PA current-token inputs have two tiers:
+- Plain SDPA, Q and the PA current-token inputs have two tiers:
   - `block2d_layout_ok()` (`row_bytes % 64 == 0`) needs no base repair.
-  - `block2d_layout_fixup_ok()` (`row_bytes % 16 == 0`) relies on `BLOCK2D_KV_BASE_FIXUP` /
+  - `block2d_layout_fixup_ok()` (`row_bytes % 16 == 0`) relies on `BLOCK2D_Q_BASE_FIXUP` / `BLOCK2D_KV_BASE_FIXUP` /
     `BLOCK2D_KV_CUR_BASE_FIXUP`. That repair rounds the base down to 64 B and shifts x / widens the surface by the same
     bytes, as `sdpa_micro`'s `block2d_load` did. It lets a crop view of a fused QKV tensor use block IO.
 - A rank-4 tensor qualifies only while its innermost axis is unpadded.
@@ -499,13 +506,14 @@ The 2D block builtins need a surface width >= 64 B and a multiple of 4, a pitch 
   stride:
   - With static padding, the strict tier needs both to be multiples of 64 B and the fixup tier multiples of 16 B.
   - The strict tier refuses a dynamic padding. The fixup tier takes it on trust: the token stride must stay a multiple
-    of 16 B and the first head must start at a multiple of 4 B. A dynamic padding that breaks this reads wrong values
-    ("Known issues").
+    of 16 B and the first head must start at a multiple of 4 B. `BLOCK2D_Q_BASE_FIXUP` rechecks both in `q_chunk` /
+    `q_chunk_u4` and falls back to scalar loads on the original `Q`; a dynamic K/V stride off 16 B or K/V start off 4 B
+    reads wrong values ("Known issues").
 - Cache pages use `block2d_page_ok()` (`row_bytes % 16 == 0`). A page base is always a whole number of pages, and every
   layout's page stride is a multiple of 64.
 - u4 stays on the strict `% 64` rule, because the 1D page read is gated on block2d being off.
-- Q also needs a subgroup of 16. Head sizes that are not a multiple of `DPAS_K`, and the `D_MAX > d` tail, are guarded
-  in the kernel.
+- Q also needs a subgroup of 16. Head sizes that are not a multiple of `DPAS_K`, the `D_MAX > d` tail, and the
+  run-time base and pitch under `BLOCK2D_Q_BASE_FIXUP` are guarded in the kernel.
 - The fixup flags come from the strict test, evaluated after the `SDPA_OCL_*_2D` overrides. A forced block path
   therefore stays correct. `BLOCK2D_KV_CUR_BASE_FIXUP` is always on for u4.
 - The 8-bit VNNI-transform read has a 32-row minimum on Xe2. Page reads clamp the surface height to the page and consume
