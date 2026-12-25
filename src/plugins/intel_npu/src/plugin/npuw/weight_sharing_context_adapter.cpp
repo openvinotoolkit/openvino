@@ -432,7 +432,8 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
 
 std::set<WeightSharingContextAccessor::UID_Type> ov::npuw::weights::WeightSharingContextAccessor::consume_from(
     ov::npuw::orc::Stream& stream,
-    const ov::ICore& core) {
+    const ov::ICore& core,
+    const std::function<void(const std::string&)>& validate_device) {
     NPUW_ASSERT(stream.input() && "WeightSharingContextAccessor::consume_from must receive an input stream");
 
     // TODO who will create the m_context if it is not already created?
@@ -447,6 +448,9 @@ std::set<WeightSharingContextAccessor::UID_Type> ov::npuw::weights::WeightSharin
     for (size_t i = 0; i < bank_size; ++i) {
         std::string device;
         stream & device;
+        if (validate_device) {
+            validate_device(device);
+        }
         std::size_t storage_size = 0;
         stream & storage_size;
         LOG_DEBUG("WeightSharingContextAccessor::consume_from - total weights for device " << device << ": "

@@ -190,6 +190,9 @@ private:
         const ov::AnyMap& properties,
         bool require_weights_bank,
         const std::function<std::string(const std::string&)>& decrypt);
+    static std::function<void(const std::string&)> make_import_device_validator(const ov::AnyMap& properties);
+    static std::function<void(const std::string&)> make_import_alloc_validator(const ov::AnyMap& properties);
+    void validate_import_weights_targets();
     void serialize_orc_container(std::ostream& stream,
                                  bool include_weights_bank,
                                  const std::function<std::string(const std::string&)>& encrypt,
@@ -233,6 +236,9 @@ private:
 
     std::string m_name;
     const bool m_loaded_from_cache;
+
+    // Set only for imported models: authorizes the devices the children report against the caller's NPUW_DEVICES
+    std::function<void(const std::string&)> m_validate_import_device;
 
     using ToSubmodel = std::pair<size_t /* submodel_idx */
                                  ,
