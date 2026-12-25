@@ -379,13 +379,26 @@ bool lower_native_gguf_weights(const std::shared_ptr<Model>& model,
                 });
                 const bool flattened_prefill = allow_flattened_prefill && unbounded && activation.rank().get_length() > 2 &&
                                                !has_singleton_batch_prefix(activation);
+                const bool static_batched_prefill = activation.is_static() && activation.rank().get_length() > 2 &&
+                                                    !has_singleton_batch_prefix(activation);
                 const bool shuffle_candidate = (weight_type == element::ggufq4k || weight_type == element::ggufq5k ||
                                                 weight_type == element::ggufq6k || weight_type == element::ggufq80) &&
-                                               (activation.rank() == 2 || flattened_prefill ||
+                                               (activation.rank() == 2 || flattened_prefill || static_batched_prefill ||
                                                 (unbounded && has_singleton_batch_prefix(activation))) &&
                                                shape[1] % 256 == 0;
-                const auto max_rows = unbounded ? 2 : rows.get_max_length();
-                const bool shuffle_decode = shuffle_candidate && shuffle_decode_weights && !unbounded && rows == Dimension(1) &&
+                auto max_rows = unbounded ? int64_t{2} : rows.get_max_length();
+                if (static_batched_prefill) {
+                    for (auto axis = activation.begin(); axis != activation.end() - 2; ++axis) {
+                        const auto batch = axis->get_length();
+                        if (batch == 0 || max_rows > std::numeric_limits<int>::max() / batch) {
+                            max_rows = 0;
+                            break;
+                        }
+                        max_rows *= batch;
+                    }
+                }
+                const bool shuffle_decode = shuffle_candidate && shuffle_decode_weights && !unbounded && !static_batched_prefill &&
+                                            rows == Dimension(1) &&
                                             shape[0] > 0 && shape[0] % 16 == 0 && shape[1] > 0 &&
                                             shape[0] <= std::numeric_limits<int>::max() / shape[1];
                 const bool shuffle_prefill = shuffle_candidate && max_rows > 1 && fp16_prefill_engine &&

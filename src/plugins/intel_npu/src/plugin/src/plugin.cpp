@@ -6,10 +6,13 @@
 
 #include <fstream>
 #include <numeric>
+#include <optional>
 #include <unordered_set>
 
 #include "blob_format_importers.hpp"
 #include "compiled_model.hpp"
+#include "hsm_format/batch_size_section.hpp"
+#include "hsm_format/compiler_version_section.hpp"
 #include "intel_npu/common/compiler_adapter_factory.hpp"
 #include "intel_npu/common/device_helpers.hpp"
 #include "intel_npu/common/icompiler_adapter.hpp"
@@ -39,7 +42,7 @@ using namespace intel_npu;
 constexpr std::string_view NPU_PLUGIN_LIB_NAME = "openvino_intel_npu_plugin";
 constexpr std::string_view NO_BACKEND_MESSAGE = "No backend registered during model import";
 constexpr std::string_view NPUW_MODEL_IMPORTED_MESSAGE = "Finished importing the NPUW compiled model";
-constexpr std::string_view FAILED_IMPORT_MODEL_PREFACE = "Could not import the model:";
+constexpr std::string_view FAILED_IMPORT_MODEL_PREFACE = "Could not import the model: ";
 constexpr std::string_view IMPORT_MODEL_UNEXPECTED_FAILURE_MESSAGE = "Unexpected exception while importing the model";
 
 bool has_deferred_gguf_weights(const ov::Model& model) {
@@ -64,8 +67,23 @@ std::shared_ptr<ov::Model> prepare_weights(std::shared_ptr<ov::Model> model, boo
 }
 
 /**
- * @brief Just checks if there is any "WeightlessCacheAttribute" present in the model. In the negative case, an error is
- * thrown. The weights separation flow in its current state cannot work without this attribuite.
+ * @brief Creates the compiler for the device described by `deviceProperties`, or, without them, the compiler-in-plugin
+ * for `compilationPlatform`.
+ */
+std::unique_ptr<ICompilerAdapter> create_compiler(const CompilerAdapterFactory& factory,
+                                                  ov::intel_npu::CompilerType& compilerType,
+                                                  const std::optional<IDevice::DeviceProperties>& deviceProperties,
+                                                  const std::string& compilationPlatform) {
+    if (deviceProperties.has_value()) {
+        return factory.getCompiler(compilerType, deviceProperties);
+    }
+
+    return factory.getCompilerForPlatform(compilerType, compilationPlatform);
+}
+
+/**
+ * @brief Just checks if there is any "WeightlessCacheAttribute" present in the model. In the negative case, an
+ * error is thrown. The weights separation flow in its current state cannot work without this attribuite.
  */
 void check_weightless_cache_attribute_occurrence(const std::shared_ptr<const ov::Model>& model) {
     if (!model) {
@@ -323,15 +341,14 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
     std::shared_ptr<IEngineDevice> device = utils::getDeviceById(_backend, deviceId);
 
-    // Determine the final compilation target based on NPU_PLATFORM, determined device name (if any) and the list of
-    // available devices (if any)
+    // Compile online for the device, unless NPU_PLATFORM names another platform
+    const auto platform = _propertiesManager->determinePlatform(localProperties);
+    const auto deviceProperties = utils::getOnlineDeviceProperties(device, platform);
     const auto compilationPlatform =
-        utils::getCompilationPlatform(_backend,
-                                      _propertiesManager->determinePlatform(localProperties),
-                                      device == nullptr ? std::move(deviceId) : device->getName());
+        deviceProperties.has_value() ? std::string() : utils::getOfflinePlatform(platform, deviceId);
 
     ov::intel_npu::CompilerType compilerType = _propertiesManager->determineCompilerType(localProperties);
-    auto compiler = _compilerAdapterFactory->getCompiler(compilerType, compilationPlatform);
+    auto compiler = create_compiler(*_compilerAdapterFactory, compilerType, deviceProperties, compilationPlatform);
 
     localProperties[ov::intel_npu::compiler_type.name()] = compilerType;
     if (!compilationPlatform.empty()) {
@@ -540,6 +557,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         OPENVINO_THROW("NPU plugin: got an unexpected exception from compiler");
     }
 
+    HSMSectionsRegistry hsmSectionsRegistry;
     std::optional<int64_t> batch = std::nullopt;
     if (originalBatch.has_value() && successfullyDebatched) {
         batch = originalBatch.value().is_static() ? originalBatch.value().get_length() : utils::DYNAMIC_BATCH_SIZE;
@@ -547,6 +565,8 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
             // Initial batch setup for static cases
             graph->set_batch_size(batch.value());
         }
+
+        hsmSectionsRegistry.register_section(std::make_shared<BatchSizeSection>(batch.value()));
     }
 
     if (localConfig.has(CACHE_ENCRYPTION_CALLBACKS::key().data()) &&
@@ -556,15 +576,17 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
                         "will be disabled.");
     }
 
+    hsmSectionsRegistry.register_section(std::make_shared<CompilerVersionSection>(localConfig.get<COMPILER_VERSION>()));
+
     std::shared_ptr<ov::ICompiledModel> compiledModel;
     try {
         compiledModel = std::make_shared<CompiledModel>(model,
                                                         shared_from_this(),
                                                         device,
                                                         graph,
+                                                        std::move(hsmSectionsRegistry),
                                                         localConfig,
-                                                        unknownProperties,
-                                                        batch);
+                                                        unknownProperties);
     } catch (const std::exception& ex) {
         OPENVINO_THROW(ex.what());
     } catch (...) {
@@ -666,6 +688,8 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(BlobSource& blobSource,
         blobSource,
         runtimeConfig.get<DISABLE_VERSION_CHECK>() ? true : runtimeConfig.get<IMPORT_RAW_BLOB>(),
         runtimeConfig.has<MODEL_PTR>() ? runtimeConfig.get<MODEL_PTR>().lock() : nullptr,
+        _backend,
+        _compilerOptionSupportHelper,
         runtimeConfig);
 
     std::shared_ptr<IEngineDevice> device = utils::getDeviceById(_backend, runtimeConfig.get<DEVICE_ID>());
@@ -676,8 +700,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(BlobSource& blobSource,
     }
 
     const std::shared_ptr<IGraph> graph =
-        blobFormatImporter->create_graph(_backend,
-                                         "net" + std::to_string(_compiledModelLoadCounter++),
+        blobFormatImporter->create_graph("net" + std::to_string(_compiledModelLoadCounter++),
                                          get_core(),
                                          vcl_functions_provider());
 
@@ -685,9 +708,9 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(BlobSource& blobSource,
                                            shared_from_this(),
                                            device,
                                            graph,
+                                           blobFormatImporter->get_hsm_sections_registry(),
                                            blobFormatImporter->get_config(),
-                                           unknownProperties,
-                                           graph->get_batch_size());
+                                           unknownProperties);
 }
 
 std::shared_ptr<ov::ICompiledModel> Plugin::import_model(std::istream& stream,
@@ -716,13 +739,14 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
     std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
     std::shared_ptr<IEngineDevice> device = utils::getDeviceById(_backend, deviceId);
 
+    // Compile online for the device, unless NPU_PLATFORM names another platform
+    const auto platform = _propertiesManager->determinePlatform(localProperties);
+    const auto deviceProperties = utils::getOnlineDeviceProperties(device, platform);
     const auto compilationPlatform =
-        utils::getCompilationPlatform(_backend,
-                                      _propertiesManager->determinePlatform(localProperties),
-                                      device == nullptr ? std::move(deviceId) : device->getName());
+        deviceProperties.has_value() ? std::string() : utils::getOfflinePlatform(platform, deviceId);
 
     ov::intel_npu::CompilerType compilerType = _propertiesManager->determineCompilerType(localProperties);
-    auto compiler = _compilerAdapterFactory->getCompiler(compilerType, compilationPlatform);
+    auto compiler = create_compiler(*_compilerAdapterFactory, compilerType, deviceProperties, compilationPlatform);
 
     localProperties[ov::intel_npu::compiler_type.name()] = compilerType;
     if (!compilationPlatform.empty()) {

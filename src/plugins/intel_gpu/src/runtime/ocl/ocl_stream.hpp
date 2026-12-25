@@ -29,7 +29,11 @@ public:
         , _queue_counter(other._queue_counter.load())
         , _last_barrier(other._last_barrier.load())
         , _last_barrier_ev(other._last_barrier_ev)
-        , _device_clock(other._device_clock) {}
+        , _device_clock(other._device_clock) {
+    #ifdef ENABLE_ONEDNN_FOR_GPU
+        _gguf_transcode_scratch.swap(other._gguf_transcode_scratch);
+    #endif
+        }
 
     ~ocl_stream() override = default;
 
@@ -57,6 +61,7 @@ public:
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
     dnnl::stream& get_onednn_stream() override;
+    memory::ptr get_gguf_transcode_scratch(const layout& weight_layout);
 #endif
 
 private:
@@ -73,6 +78,7 @@ private:
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
     std::shared_ptr<dnnl::stream> _onednn_stream = nullptr;
+    memory::ptr _gguf_transcode_scratch;
 #endif
 };
 

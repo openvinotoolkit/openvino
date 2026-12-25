@@ -4,6 +4,7 @@
 #include "openvino/core/type/element_type_info.hpp"
 #include "fc_gguf_opt.hpp"
 
+#include <algorithm>
 #include <limits>
 
 #include "../primitive_ocl_base.hpp"
@@ -11,7 +12,18 @@
 #include "../utils/kernel_generator.hpp"
 #include "fc_gguf_shuffle_gen.hpp"
 #include "fully_connected_inst.h"
+#include "gguf_activation_quantize.hpp"
+#include "intel_gpu/primitives/eltwise.hpp"
 #include "runtime/ocl/ocl_device.hpp"
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+#    include <optional>
+#    include <oneapi/dnnl/dnnl.hpp>
+
+#    include "gguf_weight_transcode.hpp"
+#    include "intel_gpu/runtime/device.hpp"
+#    include "runtime/ocl/ocl_stream.hpp"
+#endif
 
 namespace ov::intel_gpu::ocl {
 namespace {
@@ -216,18 +228,26 @@ protected:
         jit.make("GG_A_F32", params.get_input_layout(0).data_type == element::f32 ? 1 : 0);
         jit.make("GG_OUT_F32", params.get_output_layout(0).data_type == element::f32 ? 1 : 0);
         jit.make(shuffled_format_define(params.get_input_layout(1).data_type), 1);
-        jit.make("HAS_FUSED_OPS", 0);
-        jit.make("HAS_FUSED_OPS_DECLS", 0);
+        if (params.has_fused_primitives()) {
+            jit.make("OUTPUT_FEATURE_NUM", params.get_output_layout(0).get_shape()[1]);
+            FusedOpsConfiguration config{"", {"bm", "n", "0", "0"}, "dequantized", element::f16};
+            jit.add(make_fused_ops_jit_constants(params, {config}));
+        } else {
+            jit.make("HAS_FUSED_OPS", 0);
+            jit.make("HAS_FUSED_OPS_DECLS", 0);
+        }
         return jit;
     }
 
-    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
-        return {{ArgumentDescriptor::Types::INPUT, 0},
-                {ArgumentDescriptor::Types::INPUT, 1},
-                {ArgumentDescriptor::Types::OUTPUT, 0},
-                {ArgumentDescriptor::Types::SCALAR, 0},
-                {ArgumentDescriptor::Types::SCALAR, 1},
-                {ArgumentDescriptor::Types::SCALAR, 2}};
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
+        Arguments args{{ArgumentDescriptor::Types::INPUT, 0},
+                       {ArgumentDescriptor::Types::INPUT, 1},
+                       {ArgumentDescriptor::Types::OUTPUT, 0},
+                       {ArgumentDescriptor::Types::SCALAR, 0},
+                       {ArgumentDescriptor::Types::SCALAR, 1},
+                       {ArgumentDescriptor::Types::SCALAR, 2}};
+        add_fused_ops_arguments(args, params);
+        return args;
     }
 
     [[nodiscard]] std::string get_build_options(const RuntimeParams& params) const override {
@@ -268,6 +288,57 @@ private:
     Q4kStage m_stage;
 };
 
+constexpr size_t compact_dq_group = 128;
+constexpr size_t compact_full_rows = 1024;
+
+class FCGGUFCompactGemmGenerator : public KernelGenerator {
+public:
+    explicit FCGGUFCompactGemmGenerator(bool full)
+        : KernelGenerator("fc_gguf_gemm_opt", full ? "compact_s8_m1024" : "compact_s8"), m_full(full) {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = make_base_jit_constants(params);
+        const auto& weights = params.get_input_layout(1);
+        const auto shape = weights.get_shape();
+        jit.add(make_type_jit_constants("INPUT0", params.get_input_layout(0).data_type));
+        jit.add(make_type_jit_constants("OUTPUT", params.get_output_layout(0).data_type));
+        jit.make(shuffled_format_define(weights.data_type), 1);
+        jit.make("GG_K", shape[1]);
+        jit.make("GG_N", shape[0]);
+        jit.make("GG_COMPACT_S8_GEMM", 1);
+        jit.make("GG_COMPACT_FULL_ROWS", m_full ? compact_full_rows : 0);
+        return jit;
+    }
+
+    [[nodiscard]] std::string get_build_options(const RuntimeParams& params) const override {
+        return KernelGenerator::get_build_options(params) + " -cl-intel-256-GRF-per-thread";
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
+        using Arg = ArgumentDescriptor::Types;
+        return {{Arg::INTERNAL_BUFFER, 0}, {Arg::INTERNAL_BUFFER, 1}, {Arg::INPUT, 1}, {Arg::OUTPUT, 0}, {Arg::SCALAR, 0}};
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
+            if (params.is_dynamic())
+                return;
+            const auto rows = params.get_input_layout(0).get_shape()[0];
+            const auto channels = params.get_input_layout(1).get_shape()[0];
+            kd.params.workGroups.global = {((channels + 127) / 128) * 16, ((rows + 255) / 256) * 16, 1};
+            kd.params.workGroups.local = {16, 16, 1};
+            cldnn::scalar_desc row_count{};
+            row_count.t = cldnn::scalar_desc::Types::UINT32;
+            row_count.v.u32 = static_cast<uint32_t>(rows);
+            kd.params.scalars = {row_count};
+        }};
+    }
+
+private:
+    bool m_full;
+};
+
 class FCGGUFOptImpl : public PrimitiveImplOCL {
 public:
     DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::FCGGUFOptImpl)
@@ -280,6 +351,8 @@ public:
     Stage::Ptr q5k_decode = make_stage<FCGGUFDecodeGenerator>("fc_gguf_q5k_sg", element::ggufq5k);
     Stage::Ptr q6k_decode = make_stage<FCGGUFDecodeGenerator>("fc_gguf_q6k_sg", element::ggufq6k);
     Stage::Ptr q8_0_decode = make_stage<FCGGUFDecodeGenerator>("fc_gguf_q8_0_sg", element::ggufq80);
+    Stage::Ptr compact_gemm = make_stage<FCGGUFCompactGemmGenerator>(false);
+    Stage::Ptr compact_full_gemm = make_stage<FCGGUFCompactGemmGenerator>(true);
 
     FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {}
     FCGGUFOptImpl(const cldnn::engine& engine, const RuntimeParams& params) : FCGGUFOptImpl() {
@@ -292,15 +365,21 @@ public:
             const std::string format = q8_0 ? "q8_0" : (q6k ? "q6k" : (q5k ? "q5k" : "q4k"));
             if (params.get_input_layout(0).is_dynamic()) {
                 add_stage(decode, params);
-                add_stage(q4k_prefill, params);
-                add_stage(q4k_small_m, params);
-                add_stage(q4k_tail, params);
-                OPENVINO_ASSERT(_order.size() == 4, "[GPU] fc_gguf_opt: missing dynamic Q4_K stage");
-                _kernel_name = "fc_gguf_" + format + "_dynamic";
+                const auto weights = params.get_input_layout(1).get_shape();
+                const auto max_rows = params.get_input_layout(0).get_partial_shape()[0].get_max_length();
+                if (can_execute_gguf_prefill(engine, max_rows == -1 ? 2 : max_rows, weights[0], weights[1], weight_type)) {
+                    add_stage(q4k_prefill, params);
+                    add_stage(q4k_small_m, params);
+                    add_stage(q4k_tail, params);
+                    OPENVINO_ASSERT(_order.size() == 4, "[GPU] fc_gguf_opt: missing dynamic GGUF stage");
+                    _kernel_name = "fc_gguf_" + format + "_dynamic";
+                } else {
+                    _kernel_name = "fc_gguf_" + format + "_sg";
+                }
             } else {
                 const auto rows = params.get_input_layout(0).get_shape()[0];
                 const auto weights = params.get_input_layout(1).get_shape();
-                const auto stage = rows > 1 && weight_type == element::ggufq4k &&
+                const auto stage = rows > 1 &&
                                            !can_execute_gguf_prefill(engine, rows, weights[0], weights[1], weight_type)
                                        ? Q4kStage::decode
                                        : pick_q4k_stage(rows);
@@ -326,16 +405,97 @@ public:
         } else {
             add_stage(fc, params);
         }
+        if (can_compile_compact(engine, params)) {
+            add_stage(compact_gemm, params);
+            add_stage(compact_full_gemm, params);
+        }
         OPENVINO_ASSERT(!_order.empty(), "[GPU] fc_gguf_opt: no kernel stage was added");
     }
 
     [[nodiscard]] std::unique_ptr<cldnn::primitive_impl> clone() const override {
-        return make_deep_copy<FCGGUFOptImpl>(this);
+        auto copy = make_deep_copy<FCGGUFOptImpl>(this);
+        copy->m_activation_quantize.reset();
+    #ifdef ENABLE_ONEDNN_FOR_GPU
+        copy->m_transcode.reset();
+    #endif
+        return copy;
+    }
+
+    [[nodiscard]] std::vector<cldnn::BufferDescriptor> get_internal_buffer_descs(const RuntimeParams& params) const override {
+        if (use_compact(params)) {
+            const auto elements = params.get_input_layout(0).count();
+            return {{elements, element::i8}, {elements / compact_dq_group, element::f16}};
+        }
+        return {};
+    }
+
+    [[nodiscard]] cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& deps,
+                                            cldnn::primitive_inst& instance) override {
+        const auto& params = *instance.get_impl_params();
+        auto& stream = instance.get_network().get_stream();
+        auto& engine = instance.get_network().get_engine();
+        if (use_compact(params)) {
+            const auto activation = params.get_input_layout(0).get_shape();
+            const auto& buffers = instance.get_intermediates_memories();
+            OPENVINO_ASSERT(buffers.size() == 2, "Missing GGUF Compact S8 activation scratch buffers");
+            if (!m_activation_quantize) {
+                m_activation_quantize = std::make_shared<GgufActivationQuantizeKernel>(engine, activation[1], compact_dq_group);
+            }
+            const auto quantized = engine.reinterpret_buffer(*buffers[0], {activation, element::i8, cldnn::format::bfyx});
+            const auto scales = engine.reinterpret_buffer(
+                *buffers[1], {Shape{activation[0], activation[1] / compact_dq_group}, element::f16, cldnn::format::bfyx});
+            const auto event = m_activation_quantize->enqueue(stream, instance.dep_memory_ptr(0), quantized, scales, deps);
+            return PrimitiveImplOCL::execute({event}, instance);
+        }
+#ifdef ENABLE_ONEDNN_FOR_GPU
+        if (!can_try_onednn(params) || stream.get_queue_type() != cldnn::QueueTypes::in_order) {
+            return PrimitiveImplOCL::execute(deps, instance);
+        }
+        const auto matrix = params.get_input_layout(1).get_shape();
+        const auto rows = static_cast<dnnl::memory::dim>(params.get_input_layout(0).get_shape()[0]);
+        if (!m_onednn_desc || m_onednn_rows != rows) {
+            const auto channels = static_cast<dnnl::memory::dim>(matrix[0]);
+            const auto width = static_cast<dnnl::memory::dim>(matrix[1]);
+            using memory = dnnl::memory;
+            const memory::desc src({rows, width}, memory::data_type::f16, memory::format_tag::ab);
+            const memory::desc weights({width, channels}, memory::data_type::f16, memory::format_tag::ba);
+            const memory::desc dst({rows, channels}, memory::data_type::f16, memory::format_tag::ab);
+            m_onednn_desc = dnnl::matmul::primitive_desc(engine.get_onednn_engine(), src, weights, dst, {}, true);
+            if (*m_onednn_desc) {
+                m_onednn = dnnl::matmul(*m_onednn_desc);
+            }
+            m_onednn_rows = rows;
+        }
+        if (!*m_onednn_desc) {
+            return PrimitiveImplOCL::execute(deps, instance);
+        }
+        if (!m_transcode) {
+            m_transcode = std::make_shared<GgufFp16TranscodeKernel>(
+                engine,
+                params.get_input_layout(1).data_type,
+                params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled);
+        }
+        auto& queue = static_cast<cldnn::ocl::ocl_stream&>(stream);
+        const auto scratch = queue.get_gguf_transcode_scratch({matrix, element::f16, cldnn::format::bfyx});
+        const auto& fc_inst = static_cast<const cldnn::fully_connected_inst&>(instance);
+        auto src = instance.dep_memory_ptr(0)->get_onednn_memory(m_onednn_desc->src_desc());
+        auto weights = scratch->get_onednn_memory(m_onednn_desc->weights_desc());
+        auto dst = instance.output_memory_ptr()->get_onednn_memory(m_onednn_desc->dst_desc());
+        m_transcode->enqueue(stream, fc_inst.weights_memory(), scratch, deps);
+        m_onednn.execute(stream.get_onednn_stream(), {{DNNL_ARG_SRC, src}, {DNNL_ARG_WEIGHTS, weights}, {DNNL_ARG_DST, dst}});
+        return stream.enqueue_marker({});
+#else
+        return PrimitiveImplOCL::execute(deps, instance);
+#endif
     }
 
     [[nodiscard]] std::vector<size_t> get_stages_execution_order(const RuntimeParams& params) const override {
-        if (_order.size() == 1) {
-            return _order;
+        if (use_compact(params)) {
+            const bool full = params.get_input_layout(0).get_shape()[0] == compact_full_rows;
+            return {_order[_order.size() - (full ? 1 : 2)]};
+        }
+        if (_order.size() == (has_stage(compact_gemm) ? 3 : 1)) {
+            return {_order.front()};
         }
         return {_order[static_cast<size_t>(pick_q4k_stage(params.get_input_layout(0).get_shape()[0]))]};
     }
@@ -345,8 +505,81 @@ public:
         cldnn::kernel_arguments_data args;
         args.inputs = {instance.dep_memory_ptr(0), fc_inst.weights_memory()};
         args.outputs = {instance.output_memory_ptr()};
+        for (size_t index = 0; index < instance.get_fused_mem_count(); ++index) {
+            args.fused_op_inputs.push_back(instance.fused_memory(index));
+        }
+        const auto& intermediates = instance.get_intermediates_memories();
+        args.intermediates.assign(intermediates.begin(), intermediates.end());
         return args;
     }
+
+private:
+    static bool can_compile_compact(const cldnn::engine& engine, const RuntimeParams& params) {
+        const auto& config = params.get_program().get_config();
+        if (!params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled || params.has_fused_primitives() ||
+            config.get_dynamic_quantization_group_size() != compact_dq_group ||
+            config.get_dynamic_quantization_group_size_max() < compact_dq_group ||
+            config.get_execution_mode() == ov::hint::ExecutionMode::ACCURACY ||
+            params.get_input_layout(0).data_type != element::f16 || params.get_output_layout(0).data_type != element::f16) {
+            return false;
+        }
+        const auto& weights = params.get_input_layout(1);
+        const auto shape = weights.get_shape();
+        const auto& device = engine.get_device_info();
+        const bool q6k = weights.data_type == element::ggufq6k;
+        const bool q80 = weights.data_type == element::ggufq80;
+        const auto max_rows = params.get_input_layout(0).get_partial_shape()[0].get_max_length();
+        return (max_rows == -1 || max_rows > static_cast<int64_t>(small_m_threshold)) &&
+               device.max_work_group_size >= 256 && device.max_local_mem_size >= (q6k ? 40960 : q80 ? 36864 : 33792) &&
+               std::find(device.supported_simd_sizes.begin(), device.supported_simd_sizes.end(), 16) !=
+                   device.supported_simd_sizes.end() &&
+               shape[0] < 50000 && (shape[0] % 128 == 0 || (q80 && shape[0] == 64)) &&
+               can_execute_gguf_prefill(engine, small_m_threshold + 1, shape[0], shape[1], weights.data_type);
+    }
+
+    bool use_compact(const RuntimeParams& params) const {
+        if (!has_stage(compact_gemm) || params.is_dynamic())
+            return false;
+        const auto rows = params.get_input_layout(0).get_shape()[0];
+        const auto weights = params.get_input_layout(1).get_shape();
+        return rows > small_m_threshold && rows <= std::numeric_limits<uint32_t>::max() / std::max(weights[0], weights[1]);
+    }
+
+    std::shared_ptr<GgufActivationQuantizeKernel> m_activation_quantize;
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    static bool can_try_onednn(const RuntimeParams& params) {
+        const auto& in = params.get_input_layout(0);
+        const auto& weights = params.get_input_layout(1);
+        const auto& out = params.get_output_layout(0);
+        const auto& program = params.get_program();
+        const auto& engine = program.get_engine();
+        const auto& device = engine.get_device_info();
+        const auto is_contiguous_matrix = [](const cldnn::layout& layout) {
+            return layout.is_static() && layout.get_partial_shape().rank() == 2 && !layout.data_padding &&
+                   layout.format == cldnn::format::bfyx;
+        };
+        if (engine.runtime_type() != cldnn::runtime_types::ocl || device.vendor_id != cldnn::INTEL_VENDOR_ID ||
+            !device.supports_fp16 || !device.supports_immad || !is_contiguous_matrix(in) ||
+            !is_contiguous_matrix(weights) || !is_contiguous_matrix(out) ||
+            !program.get_config().get_use_onednn() || params.is_dynamic() || params.has_fused_primitives() ||
+            in.data_type != element::f16 || out.data_type != element::f16 || !gguf_format_flag(weights.data_type)) {
+            return false;
+        }
+        const auto rows = in.get_shape()[0];
+        const auto matrix = weights.get_shape();
+        if (params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled &&
+            (matrix[0] == 0 || matrix[0] % 16 != 0 || matrix[1] == 0 || matrix[1] % 256 != 0)) {
+            return false;
+        }
+        return rows > 1 && !can_execute_gguf_prefill(engine, rows, matrix[0], matrix[1], weights.data_type);
+    }
+
+    std::optional<dnnl::matmul::primitive_desc> m_onednn_desc;
+    dnnl::memory::dim m_onednn_rows = 0;
+    dnnl::matmul m_onednn;
+    std::shared_ptr<GgufFp16TranscodeKernel> m_transcode;
+#endif
 };
 
 }  // namespace
@@ -380,6 +613,26 @@ bool can_execute_gguf_prefill(const cldnn::engine& engine,
            extensions.find(" cl_intel_subgroup_matrix_multiply_accumulate ") != std::string::npos;
 }
 
+bool FCGGUFOpt::supports_binary_epilogue(const cldnn::program_node& node) {
+    const auto& input = node.get_input_layout(0);
+    const auto& weights = node.get_input_layout(1);
+    const auto& output = node.get_output_layout();
+    const auto is_matrix = [](const cldnn::layout& layout) {
+        return layout.is_static() && layout.get_partial_shape().rank() == 2 && !layout.data_padding &&
+               layout.format == cldnn::format::bfyx;
+    };
+    const auto& fc = node.as<cldnn::fully_connected>();
+    const auto& config = node.get_program().get_config();
+    if (!fc.get_primitive()->gguf_weights_shuffled || weights.data_type != element::ggufq4k ||
+        input.data_type != element::f16 || output.data_type != element::f16 || !is_matrix(input) ||
+        !is_matrix(output) || !is_matrix(weights) || config.get_dynamic_quantization_group_size() == compact_dq_group) {
+        return false;
+    }
+    const auto activation = input.get_shape();
+    const auto matrix = weights.get_shape();
+    return can_execute_gguf_prefill(node.get_program().get_engine(), activation[0], matrix[0], matrix[1]);
+}
+
 bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
     const auto& input = node.get_input_layout(0);
     const auto& weights = node.get_input_layout(1);
@@ -411,15 +664,24 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
         const bool mixed_prefill = rows.is_static() && weight_type == element::ggufq4k &&
                                    engine.get_device_info().gfx_ver.major == 30 &&
                                    (input.data_type == element::f16 || output.data_type == element::f16);
-        const bool sg_fallback = rows.is_static() && weight_type == element::ggufq4k && fp16_io;
         if (rows != ov::Dimension(1) &&
             (max_rows <= 1 || (!fp16_io && !mixed_prefill) ||
-             (!sg_fallback && !can_execute_gguf_prefill(engine, max_rows, weight_shape[0], weight_shape[1], weight_type)))) {
+             (!fp16_io && !can_execute_gguf_prefill(engine, max_rows, weight_shape[0], weight_shape[1], weight_type)))) {
+            return false;
+        }
+    }
+    const auto& fused = node.get_fused_primitives();
+    if (!fused.empty()) {
+        if (fused.size() != 1 || !fused.front().is_type<cldnn::eltwise>() || !supports_binary_epilogue(node)) {
+            return false;
+        }
+        const auto binary = fused.front().typed_desc<cldnn::eltwise>();
+        if (!binary->coefficients.empty() || (binary->mode != cldnn::eltwise_mode::sum && binary->mode != cldnn::eltwise_mode::prod)) {
             return false;
         }
     }
     return prim->weights_transposed && prim->weights_layout == op::FcWeightsLayout::NK && !prim->bias.is_valid() &&
-           !prim->decompression_zero_point.is_valid() && prim->hadamard_block == 0 && node.get_fused_primitives().empty() &&
+           !prim->decompression_zero_point.is_valid() && prim->hadamard_block == 0 &&
            activation_shape[0] != ov::Dimension(0) &&
            weight_shape[0] > 0 &&
            weight_shape[1] > 0 &&

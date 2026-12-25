@@ -20,6 +20,9 @@
 #include "embedding_bag_inst.h"
 #include "extract_image_patches_inst.h"
 #include "fully_connected_inst.h"
+#if defined(OV_GPU_WITH_OCL_RT)
+#include "impls/ocl_v2/gguf/fc_gguf_opt.hpp"
+#endif
 #include "gather_elements_inst.h"
 #include "gather_inst.h"
 #include "gather_matmul_inst.h"
@@ -1113,7 +1116,8 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
 
             should_fuse |= input.is_type<lora>() && lora_supports_fusings(input.as<lora>());
 
-            bool legacy_fusion = activation_node.get_dependencies().size() == 1 &&
+            const bool gguf_fc = input.is_type<fully_connected>() && ov::element::is_gguf_block(input.get_input_layout(1).data_type);
+            bool legacy_fusion = !gguf_fc && activation_node.get_dependencies().size() == 1 &&
                                  !input.can_be_optimized() &&
                                  !activation_node.is_constant() &&
                                  !activation_node.has_fused_primitives() &&
@@ -1350,6 +1354,18 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 if (has_fused_dynamic_quantize(*parents[i].first)) {
                     continue;
                 }
+#if defined(OV_GPU_WITH_OCL_RT)
+                const auto& parent = *parents[i].first;
+                const auto& other = *parents[1 - i].first;
+                if (parent.is_type<fully_connected>() && parent.get_fused_primitives().empty() &&
+                    parent.get_output_layout() == other.get_output_layout() &&
+                    parent.get_output_layout() == node.get_output_layout() && prim->coefficients.empty() &&
+                    (prim->mode == eltwise_mode::sum || prim->mode == eltwise_mode::prod) &&
+                    ov::intel_gpu::ocl::FCGGUFOpt::supports_binary_epilogue(parent)) {
+                    can_fuse_parents[i] = true;
+                    continue;
+                }
+#endif
                 can_fuse_parents[i] = (parents[i].first->is_type<convolution>() &&
                                        conv_supports_fusings(parents[i].first->as<convolution>())) ||
                                       (parents[i].first->is_type<mvn>() &&
@@ -1415,6 +1431,11 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                         }
                         can_fuse_parents[1] = false;
                     }
+                }
+                if (p.is_new_shape_infer()) {
+                    const auto& out_pshape = node.get_output_pshape(0);
+                    can_fuse_parents[0] = can_fuse_parents[0] && parent1.first->get_output_pshape(0) == out_pshape;
+                    can_fuse_parents[1] = can_fuse_parents[1] && parent2.first->get_output_pshape(0) == out_pshape;
                 }
             } else {
                 // In case of dynamic shapes we check that parent & peer shapes are compatible to allow merge
