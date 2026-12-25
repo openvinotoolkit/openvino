@@ -17,6 +17,7 @@
 #include "llm_compiled_model_utils.hpp"
 #include "llm_infer_request.hpp"
 #include "logging.hpp"
+#include "moe_transformations/fuse_sequential_topk_router.hpp"
 #include "moe_transformations/llm_moe.hpp"
 #include "npuw_transformations/add_position_ids_param.hpp"
 #include "npuw_transformations/broadcast_u2_zero_point.hpp"
@@ -975,6 +976,16 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
 
     ov::npuw::ReplaceDeepstackScatterWithAdd().run_on_model(kvcache_model);
 
+    // PhiMoE selects its experts with two TopK(k=1) steps. Derive them from one TopK(k=2), so the
+    // MoE patterns can find the top-k metadata. This must run before prefill/generate are cloned.
+    ov::pass::GraphRewrite router_rewrite;
+    router_rewrite.add_matcher<ov::npuw::pass::FuseSequentialTopKRouter>();
+    if (router_rewrite.run_on_model(kvcache_model)) {
+        LOG_INFO("Derived two-step MoE router selection(s) from TopK(k=2)");
+    }
+    // Classify the rewritten model: the rewrite above can make a MoE layer visible to the structural detection.
+    const bool is_moe = ov::npuw::moe::is_moe_model(kvcache_model, m_cfg);
+
     auto lm_head_model = check_and_cut_lm_head(kvcache_model, m_cfg);
 
     // Detect attention mask kind before the SDPA subgraph is isolated by partitioning,
@@ -1045,7 +1056,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // Must run on the still-dynamic models, before ReshapeToStatic below: the GatherMatmul-based
     // fusion pattern relies on dynamic per-token routing shapes and leaves stale shape-compute
     // chains if applied after the model is forced static.
-    const bool is_moe = ov::npuw::moe::is_moe_model(model, m_cfg);
     if (is_moe) {
         ov::npuw::moe::fuse_requested_stages(m_cfg, prefill_model, kvcache_model);
     }
