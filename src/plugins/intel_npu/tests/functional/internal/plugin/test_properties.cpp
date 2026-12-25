@@ -207,6 +207,53 @@ TEST_P(PropertiesManagerTests, ExpectRunTimeSpecialBothPropertyIsSupported) {
     ASSERT_TRUE(isSupported);
 }
 
+// NPUW uses this list to avoid applying compile-time-only options when importing a model
+TEST_P(PropertiesManagerTests, CompileTimePropertiesListsOnlyCompileTimeOptions) {
+    const auto compileTimeProperties =
+        propertiesManager->getProperty(ov::intel_npu::compile_time_properties.name()).as<std::vector<std::string>>();
+    const auto isListed = [&](const std::string& name) {
+        return std::find(compileTimeProperties.begin(), compileTimeProperties.end(), name) !=
+               compileTimeProperties.end();
+    };
+
+    EXPECT_TRUE(isListed(ov::intel_npu::compilation_mode_params.name()));
+    EXPECT_TRUE(isListed(ov::hint::execution_mode.name()));
+    // Runtime and both-mode options must stay applicable on import
+    EXPECT_FALSE(isListed(ov::enable_profiling.name()));
+    EXPECT_FALSE(isListed(ov::intel_npu::turbo.name()));
+    EXPECT_FALSE(isListed(ov::workload_type.name()));
+}
+
+// The list must follow the mode declared by each option: only compile-time options are listed
+TEST_P(PropertiesManagerTests, CompileTimePropertiesMatchOptionModes) {
+    const auto compileTimeProperties =
+        propertiesManager->getProperty(ov::intel_npu::compile_time_properties.name()).as<std::vector<std::string>>();
+    const auto isListed = [&](const std::string& name) {
+        return std::find(compileTimeProperties.begin(), compileTimeProperties.end(), name) !=
+               compileTimeProperties.end();
+    };
+
+    std::size_t checkedOptions = 0;
+    options->walk([&](const ::intel_npu::details::OptionConcept& option) {
+        const std::string name(option.key());
+        const bool compileTimeOnly = option.mode() == ::intel_npu::OptionMode::CompileTime;
+        // Only the options which must never be listed are checked here, as the property manager
+        // may not expose every option of the test registry
+        if (compileTimeOnly) {
+            return;
+        }
+        ++checkedOptions;
+        EXPECT_FALSE(isListed(name)) << name << " is not compile-time only, but it is listed";
+    });
+    EXPECT_GT(checkedOptions, 0u);
+
+    for (const auto& name : compileTimeProperties) {
+        const auto option = options->get(name);
+        ASSERT_NE(option.mode, nullptr) << name;
+        EXPECT_EQ(option.mode(), ::intel_npu::OptionMode::CompileTime) << name;
+    }
+}
+
 using CompileLogLevelPropertyTests = PropertiesManagerTests;
 
 TEST_P(CompileLogLevelPropertyTests, InheritsPluginLogLevelWhenUnset) {

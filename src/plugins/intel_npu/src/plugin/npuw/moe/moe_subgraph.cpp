@@ -6,6 +6,7 @@
 
 #include <sstream>
 
+#include "../import_properties.hpp"
 #include "../logging.hpp"
 #include "../moe_transformations/moe_transformation.hpp"
 #include "../partitioning/partitioning.hpp"
@@ -310,11 +311,12 @@ void serialize_compiled_state(v1::subgraphs::Context& context,
                 if (has_model) {
                     std::string model_str;
                     stream & model_str;
-                    std::stringstream ss(model_str);
                     mutable_moe_experts->_compiled_models[chunk_size] =
-                        submodel_ctx->plugin->get_core()->import_model(ss,
-                                                                       submodel_ctx->device,
-                                                                       submodel_ctx->import_config);
+                        ov::npuw::import_props::import_child_model(submodel_ctx->plugin,
+                                                                   model_str,
+                                                                   submodel_ctx->device,
+                                                                   submodel_ctx->import_config,
+                                                                   submodel_ctx->import_tracker);
                     LOG_DEBUG("Imported MoE compiled model for chunk_size=" << chunk_size);
                 }
             }
@@ -347,11 +349,12 @@ void serialize_compiled_state(v1::subgraphs::Context& context,
                 NPUW_ASSERT(submodel_ctx != nullptr);
                 std::string model_str;
                 stream & model_str;
-                std::stringstream ss(model_str);
                 mutable_moe_downstream->_compiled_model =
-                    submodel_ctx->plugin->get_core()->import_model(ss,
-                                                                   submodel_ctx->device,
-                                                                   submodel_ctx->import_config);
+                    ov::npuw::import_props::import_child_model(submodel_ctx->plugin,
+                                                               model_str,
+                                                               submodel_ctx->device,
+                                                               submodel_ctx->import_config,
+                                                               submodel_ctx->import_tracker);
                 LOG_DEBUG("Imported MoE downstream compiled model");
             }
         }

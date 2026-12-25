@@ -46,6 +46,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npuw/gather_to_2d_gather_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/host_gather_id_clamp_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/import_non_llm_blob.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/import_properties_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/insert_vocab_sub128_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/kokoro_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/kv_cache_block_manager_test.cpp
