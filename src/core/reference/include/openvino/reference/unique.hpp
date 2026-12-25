@@ -203,6 +203,9 @@ UniqueElements<Index_t, Count_t> find_unique_elements(const Data_t* data,
         return ret;
     } else if (!axis || (is_vector(data_shape) && data_shape[0] > 1)) {  // 1D or N-D without any axis
         const auto data_elems_count = shape_size(data_shape);
+        if (data_elems_count == 0) {
+            return ret;
+        }
         ret.all_tensor_elements =
             generate_descriptors<Index_t, Count_t>(data_elems_count, DescriptorType::SINGLE_VALUE);
 
@@ -236,6 +239,9 @@ UniqueElements<Index_t, Count_t> find_unique_elements(const Data_t* data,
         }
     } else {
         ret.axis = axisVal;
+        if (data_shape[axisVal] == 0) {
+            return ret;
+        }
         ret.all_tensor_elements = generate_descriptors<Index_t, Count_t>(data_shape[axisVal], DescriptorType::SLICE);
 
         if (sorted) {
@@ -313,6 +319,9 @@ void unique(Data_t* out_unique_elements,
             const Shape& data_shape,
             const Shape& out_shape,
             const UniqueElements<Index_t, Count_t>& descriptors) {
+    if (descriptors.unique_tensor_elements.empty()) {
+        return;
+    }
     if (descriptors.unique_tensor_elements[0].descriptor_type == DescriptorType::SINGLE_VALUE) {
         for (size_t i = 0; i < descriptors.unique_tensor_elements.size(); ++i) {
             const auto& descriptor = descriptors.unique_tensor_elements[i];
