@@ -8,6 +8,7 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/op/assign.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/shape_of.hpp"
@@ -196,6 +197,13 @@ bool ov::pass::SDPAToPagedAttention::run_on_model(const std::shared_ptr<ov::Mode
     manager.register_pass<PositionIDsReplacerGranite>(unsqueezed_position_ids);
     manager.register_pass<PositionIDsReplacerQwen3_5>(unsqueezed_position_ids);
     manager.run_passes(model);
+
+    // A GatedDeltaNet that PagedGatedDeltaNetFusion did not match still assumes the [batch, tokens, ...]
+    // layout, while the paged graph now carries [tokens, 1, ...]; it would fail or mix tokens at runtime.
+    OPENVINO_ASSERT(!ov::op::util::has_op_with_type<ov::op::internal::GatedDeltaNet>(model),
+                    "A GatedDeltaNet node was not converted to PagedGatedDeltaNet, most likely because its recurrent "
+                    "state is not read directly from ReadValue or Gather(ReadValue). Stateful GatedDeltaNet nodes "
+                    "cannot be left in the graph.");
 
     {
         // Remove all Assigns aggressively, the path from the kv-cache concat to Assign can be complicated,
