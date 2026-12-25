@@ -175,6 +175,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_LLama2_no_gather) {
                                                        {"config.head_cnt", 0},
                                                        {"config.head_size", 0},
                                                        {"config.rotary_ndims", static_cast<int>(ndims)},
+                                                       {"config.cos_sin_ndims", 0},
                                                        {"config.gather_position_arg_id", 0}});
 
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{add_Add},
@@ -216,6 +217,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_LLama2_with_gather) {
                                                        {"config.head_cnt", 0},
                                                        {"config.head_size", 0},
                                                        {"config.rotary_ndims", static_cast<int>(ndims)},
+                                                       {"config.cos_sin_ndims", 0},
                                                        {"config.gather_position_arg_id", 3}});
 
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{add_Add},
@@ -412,6 +414,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_GPTNEOX_no_gather) {
                                                     {"config.head_cnt", 0},
                                                     {"config.head_size", 0},
                                                     {"config.rotary_ndims", rotary_ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
         model_ref =
             std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
@@ -449,6 +452,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_GPTNEOX_with_converted_minus_one) {
                                                 {"config.head_cnt", 0},
                                                 {"config.head_size", 0},
                                                 {"config.rotary_ndims", rotary_ndims},
+                                                {"config.cos_sin_ndims", 0},
                                                 {"config.gather_position_arg_id", 0}});
     model_ref = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
 }
@@ -488,6 +492,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_GPTNEOX_with_gather) {
                                                     {"config.head_cnt", 0},
                                                     {"config.head_size", 0},
                                                     {"config.rotary_ndims", rotary_ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 3}});
         model_ref =
             std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, gather_idx, batch_limit});
@@ -846,6 +851,7 @@ TEST_P(ConvertToROPETest, ConvertToROPE_chatGLM) {
                                                     {"config.is_ltx_video", false},
                                                     {"config.head_cnt", num_heads},
                                                     {"config.head_size", ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
         model_ref =
             std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, seq_length, cos_sin_cache});
@@ -936,6 +942,7 @@ TEST_P(ConvertToROPETest, ConvertToROPE_chatGLM_Slice) {
                                                     {"config.is_ltx_video", false},
                                                     {"config.head_cnt", num_heads},
                                                     {"config.head_size", ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
         model_ref =
             std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, seq_length, cos_sin_cache});
@@ -984,6 +991,7 @@ TEST_P(ConvertToROPETestGPTNEOX_3D, ConvertToROPE_qwen) {
                                                     {"config.head_cnt", 0},
                                                     {"config.head_size", 0},
                                                     {"config.rotary_ndims", rotary_ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
         model_ref =
             std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
@@ -1199,6 +1207,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLM_2d_rope) {
                                                     {"config.is_ltx_video", false},
                                                     {"config.head_cnt", num_heads},
                                                     {"config.head_size", ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{rope},
                                                 ov::ParameterVector{input, cos_sin_cache, position_ids});
@@ -1312,6 +1321,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLM_nano_2d_rope) {
                                                     {"config.is_ltx_video", false},
                                                     {"config.head_cnt", num_heads},
                                                     {"config.head_size", ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{rope},
                                                 ov::ParameterVector{input, cos_sin_cache, position_ids});
@@ -1390,6 +1400,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLMHF_2d_rope_GatherND_CPU) {
                                                     {"config.is_ltx_video", false},
                                                     {"config.head_cnt", num_heads},
                                                     {"config.head_size", ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, cos, sin});
     }
@@ -1494,6 +1505,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLMHF_2d_rope_GatherND_GPU) {
                                                     {"config.is_ltx_video", false},
                                                     {"config.head_cnt", num_heads},
                                                     {"config.head_size", ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, cos, sin});
     }
@@ -1588,6 +1600,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLMHF_2d_rope) {
                                                     {"config.is_ltx_video", false},
                                                     {"config.head_cnt", num_heads},
                                                     {"config.head_size", ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, cos, sin});
     }
@@ -1894,6 +1907,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLM3_PagedAttention) {
                                                     {"config.is_ltx_video", false},
                                                     {"config.head_cnt", num_heads},
                                                     {"config.head_size", ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, gather_cos_sin});
     }
@@ -1976,6 +1990,7 @@ TEST_P(ConvertToROPETest, ConvertToROPE_Qwen_PagedAttention) {
                                                     {"config.is_ltx_video", false},
                                                     {"config.head_cnt", head_cnt},
                                                     {"config.head_size", head_size},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 3}});
         model_ref = std::make_shared<Model>(OutputVector{rope}, ParameterVector{input, position_ids});
     }
@@ -2140,6 +2155,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLM4_PagedAttention) {
                                                     {"config.is_ltx_video", false},
                                                     {"config.head_cnt", 32},
                                                     {"config.head_size", 128},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
 
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, input1});
@@ -2229,6 +2245,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLM4_PagedAttention_GPU) {
                                                     {"config.is_ltx_video", false},
                                                     {"config.head_cnt", 32},
                                                     {"config.head_size", 128},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
 
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, input1});
@@ -2299,6 +2316,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_LtxVideo) {
                                                 {"config.is_ltx_video", true},
                                                 {"config.head_cnt", 0},
                                                 {"config.head_size", 0},
+                                                {"config.cos_sin_ndims", 0},
                                                 {"config.gather_position_arg_id", 0}});
 
         model_ref = std::make_shared<Model>(OutputVector{rope}, ParameterVector{input, cos_freqs, sin_freqs});
@@ -2584,6 +2602,7 @@ TEST_P(ConvertToROPECohereTest, basic) {
                                                     {"config.head_cnt", 0},
                                                     {"config.head_size", 0},
                                                     {"config.rotary_ndims", head_size},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
         model_ref =
             std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
