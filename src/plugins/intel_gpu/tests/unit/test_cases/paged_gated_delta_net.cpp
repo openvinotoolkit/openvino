@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <openvino/openvino.hpp>
+#include <openvino/op/paged_gated_delta_net.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -523,5 +526,122 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_gated_delta_net_gpu_test,
                              paged_gated_delta_net_test_params{{300, 5}, {0, 7}, {64, 4}, 2, 2, 64, ov::element::f16, false, false, true},
                              paged_gated_delta_net_test_params{{300, 5}, {0, 7}, {64, 4}, 2, 2, 64, ov::element::f16, false, true, true}),
                          paged_gated_delta_net_gpu_test::PrintToStringParamName);
+
+// The plugin keeps the state in f32 for f16 inputs, so a call with several tokens matches the same tokens run one at a time.
+TEST(paged_gated_delta_net_gpu_test, f32_state_with_f16_inputs_preserves_cache_precision) {
+    const std::vector<int> lengths{2, 3, 4, 8};
+    const auto state_type = ov::element::f32;
+    const auto max_tokens = *std::max_element(lengths.begin(), lengths.end());
+    using F = ov::float16;
+    constexpr size_t D = 128, S = D * D;
+    ov::Core core;
+    ov::ParameterVector params;
+    for (int i = 0; i < 11; ++i) {
+        ov::PartialShape shape;
+        if (i < 3)
+            shape = {ov::Dimension::dynamic(), 1, D};
+        else if (i == 3)
+            shape = {3, 1, D, D};
+        else if (i < 6)
+            shape = {ov::Dimension::dynamic(), 1};
+        else if (i == 7)
+            shape = {3};
+        else if (i == 6 || i == 8)
+            shape = {2};
+        else
+            shape = {1};
+        // The state table is left undefined, as PagedGatedDeltaNetFusion leaves it, so that ConvertPagedAttnInputs sets its
+        // precision. A static f32 table would get a Convert to the inference precision first, and the kernel would update
+        // that copy and not the table bound to the request.
+        const auto type = i == 3 ? ov::element::dynamic : (i < 6 ? ov::element::f16 : ov::element::i32);
+        params.push_back(std::make_shared<ov::op::v0::Parameter>(type, shape));
+    }
+    ov::OutputVector args;
+    for (const auto& p : params)
+        args.push_back(p);
+    auto op = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(args, true);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{op}, params);
+    auto compiled = core.compile_model(model, "GPU");
+    ASSERT_EQ(compiled.input(3).get_element_type(), state_type);
+    auto context = compiled.get_context();
+    std::vector<F> q(max_tokens * D), k(q.size()), v(q.size()), g(max_tokens, F(-.03f)), beta(max_tokens, F(.4f));
+    std::vector<float> initial(S);
+    for (size_t i = 0; i < q.size(); ++i) {
+        q[i] = F(float(int(i % 31) - 15) * .01f);
+        k[i] = F(float(int(i % 29) - 14) * .01f);
+        v[i] = F(float(int(i % 23) - 11) * .02f);
+    }
+    for (size_t i = 0; i < S; ++i)
+        initial[i] = F(float(int(i % 19) - 9) * .003f);
+    // Leave one key coordinate unchanged. Its low bits must survive every cache write.
+    initial[0] = 1.000244140625f;
+    for (int t = 0; t < max_tokens; ++t) {
+        k[t * D] = F(0);
+        g[t] = F(0);
+    }
+    auto run = [&](int first, int count, int interval, const std::vector<float>& state) {
+        auto request = compiled.create_infer_request();
+        for (int i = 0; i < 6; ++i) {
+            ov::Shape shape = i < 3 ? ov::Shape{size_t(count), 1, D} : i == 3 ? ov::Shape{3, 1, D, D} : ov::Shape{size_t(count), 1};
+            ov::Tensor host(i == 3 ? state_type : ov::element::f16, shape);
+            if (i == 3) {
+                auto* dest = host.data<float>();
+                std::fill(dest, dest + host.get_size(), 0.0F);
+                std::copy(state.begin(), state.end(), dest);
+            } else {
+                const F* src = i == 0   ? q.data() + first * D
+                               : i == 1 ? k.data() + first * D
+                               : i == 2 ? v.data() + first * D
+                               : i == 4 ? g.data() + first
+                                        : beta.data() + first;
+                std::copy(src, src + host.get_size(), host.data<F>());
+            }
+            auto remote = context.create_tensor(host.get_element_type(), shape);
+            remote.copy_from(host);
+            request.set_input_tensor(i, remote);
+        }
+        int seq[] = {0, count}, blocks[] = {0, 1, 2}, begins[] = {0, 3}, past[] = {0}, intervals[] = {interval};
+        int* values[] = {seq, blocks, begins, past, intervals};
+        for (int i = 6; i < 11; ++i) {
+            ov::Shape shape{i == 7 ? size_t(3) : i == 6 || i == 8 ? size_t(2) : size_t(1)};
+            ov::Tensor tensor(ov::element::i32, shape);
+            std::copy(values[i - 6], values[i - 6] + shape[0], tensor.data<int32_t>());
+            request.set_input_tensor(i, tensor);
+        }
+        request.infer();
+        ov::Tensor output(ov::element::f16, request.get_output_tensor().get_shape());
+        request.get_output_tensor().copy_to(output);
+        ov::Tensor states(state_type, {3, 1, D, D});
+        request.get_input_tensor(3).copy_to(states);
+        return std::make_pair(std::vector<F>(output.data<F>(), output.data<F>() + output.get_size()),
+                              std::vector<float>(states.data<float>(), states.data<float>() + states.get_size()));
+    };
+
+    for (int n : lengths) {
+        SCOPED_TRACE(n);
+        const int interval = n == 8 ? 4 : 2;
+        auto multi = run(0, n, interval, initial);
+        auto state = initial;
+        std::vector<F> outputs;
+        for (int t = 0; t < n; ++t) {
+            auto single = run(t, 1, 0, state);
+            outputs.insert(outputs.end(), single.first.begin(), single.first.end());
+            state.assign(single.second.begin() + S, single.second.begin() + 2 * S);
+            if (t + 1 == interval || t + 1 == n) {
+                const size_t slot = t + 1 == interval ? 1 : 2;
+                const auto* snapshot = multi.second.data() + slot * S;
+                EXPECT_EQ(snapshot[0], initial[0]);
+                // The general stage can reduce in a different order at eight tokens.
+                for (size_t j = 0; j < S; ++j) {
+                    ASSERT_NEAR(snapshot[j], state[j], 1e-6f) << "token " << t + 1 << " state " << j;
+                }
+            }
+        }
+        ASSERT_EQ(outputs.size(), multi.first.size());
+        for (size_t j = 0; j < outputs.size(); ++j) {
+            ASSERT_NEAR(float(outputs[j]), float(multi.first[j]), 1e-5f) << "output " << j;
+        }
+    }
+}
 
 }  // namespace

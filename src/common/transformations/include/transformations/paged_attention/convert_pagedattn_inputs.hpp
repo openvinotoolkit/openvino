@@ -26,6 +26,8 @@ public:
         ov::element::Type keyCachePrecision;
         ov::element::Type valueCachePrecision;
         ov::element::Type inferencePrecision;
+        // Precision of the PagedGatedDeltaNet state table. Dynamic means the inference precision.
+        ov::element::Type gatedDeltaStatePrecision = ov::element::dynamic;
         size_t keyCacheBlockSize = 32;
         size_t valueCacheBlockSize = 32;
         size_t keyCacheGroupSize = 0;

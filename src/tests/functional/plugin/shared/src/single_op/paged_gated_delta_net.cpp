@@ -430,7 +430,15 @@ void PagedGatedDeltaNetLayerTest::generate_inputs(const std::vector<ov::Shape>& 
         host_inputs[param] = tensor;
 
         if (use_remote_tensors && i <= 5) {
-            auto remote_tensor = remote_context.create_tensor(param->get_element_type(), shape);
+            // The plugin can keep the state in a wider type than the inference precision.
+            const auto type = i == 3 ? compiledModel.input(i).get_element_type() : param->get_element_type();
+            if (type != tensor.get_element_type()) {
+                OPENVINO_ASSERT(type == ov::element::f32 && tensor.get_element_type() == ov::element::f16);
+                ov::Tensor converted(type, shape);
+                std::copy_n(tensor.data<const ov::float16>(), tensor.get_size(), converted.data<float>());
+                tensor = converted;
+            }
+            auto remote_tensor = remote_context.create_tensor(type, shape);
             remote_tensor.copy_from(tensor);
             inputs[param] = remote_tensor;
         } else {
@@ -474,11 +482,23 @@ std::vector<ov::Tensor> PagedGatedDeltaNetLayerTest::calculate_refs() {
                                        element_type);
 }
 
+void PagedGatedDeltaNetLayerTest::infer() {
+    inferRequest = compiledModel.create_infer_request();
+    for (const auto& input : inputs) {
+        if (input.first->get_element_type() == input.second.get_element_type()) {
+            inferRequest.set_tensor(input.first, input.second);
+        } else {
+            // The state can have a wider type than the model parameter, and only the compiled port accepts it.
+            inferRequest.set_tensor(compiledModel.input(3), input.second);
+        }
+    }
+    inferRequest.infer();
+}
+
 std::vector<ov::Tensor> PagedGatedDeltaNetLayerTest::get_plugin_outputs() {
     auto outputs = SubgraphBaseTest::get_plugin_outputs();
 
-    const auto& state_param = function->get_parameters().at(3);
-    const auto actual_state_tensor = inferRequest.get_tensor(state_param);
+    const auto actual_state_tensor = inferRequest.get_tensor(compiledModel.input(3));
     ov::Tensor host_state_tensor(actual_state_tensor.get_element_type(), actual_state_tensor.get_shape());
     actual_state_tensor.copy_to(host_state_tensor);
     outputs.push_back(host_state_tensor);
@@ -500,7 +520,11 @@ void PagedGatedDeltaNetLayerTest::compare(const std::vector<ov::Tensor>& expecte
         rel_threshold = 1e-5f;
     }
     ov::test::utils::compare(expected[0], actual[0], abs_threshold, rel_threshold);
-    ov::test::utils::compare(expected[1], actual[1], abs_threshold, rel_threshold);
+    // The reference returns the state in the inference precision, so an f32 state can differ by the f16 rounding.
+    const bool rounded_reference =
+        expected[1].get_element_type() == ov::element::f16 && actual[1].get_element_type() == ov::element::f32;
+    const float state_rel_threshold = rounded_reference ? 1e-3f : rel_threshold;
+    ov::test::utils::compare(expected[1], actual[1], abs_threshold, state_rel_threshold);
 }
 
 }  // namespace ov::test
