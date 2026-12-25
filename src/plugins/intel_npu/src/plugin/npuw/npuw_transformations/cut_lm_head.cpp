@@ -20,6 +20,7 @@
 #include "openvino/op/transpose.hpp"
 #include "openvino/pass/graph_rewrite.hpp"
 #include "openvino/pass/matcher_pass.hpp"
+#include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 
@@ -50,8 +51,6 @@ public:
             auto matched_result =
                 std::static_pointer_cast<ov::op::v0::Result>(node_to_output.at(res).get_node_shared_ptr());
 
-            const auto matched_node_last_op = terminal.last_op(node_to_output);
-
             // Skip Result nodes that are not logits.
             // Note: checking that Result's output name is "logits" is a sufficiently
             //       reliable check for finding exactly the logits output, because:
@@ -68,6 +67,9 @@ public:
             if (matched_result->output(0).get_names().count(ov::npuw::LLMCompiledModel::layer_names::logits) == 0) {
                 return false;
             }
+
+            // The last op of the matched chain. Save it before the Result is rewired below.
+            const auto head_output = matched_result->input_value(0);
 
             // Cut point:
             auto matmul_first_source = matched_matmul->input(0).get_source_output();
@@ -104,7 +106,7 @@ public:
                                                                      matmul_first_source.get_partial_shape());
             new_param->output(0).add_names({ov::npuw::LLMCompiledModel::layer_names::output_embeds});
             matched_matmul->input(0).replace_source_output(new_param);
-            auto new_result = std::make_shared<ov::op::v0::Result>(matched_node_last_op);
+            auto new_result = std::make_shared<ov::op::v0::Result>(head_output);
             lm_head_model =
                 std::make_shared<ov::Model>(ov::OutputVector{new_result->output(0)}, ov::ParameterVector{new_param});
             // The Model constructor does not deep-copy graph nodes, so tied-weight dequantization nodes
@@ -127,34 +129,21 @@ public:
 
 namespace ov::npuw {
 
-patterns::LMHeadTerminal::LMHeadTerminal(const std::shared_ptr<ov::Node>& matmul_pattern) : matmul(matmul_pattern) {
-    add = opp::wrap_type<ov::op::v1::Add>({matmul, opp::any_input()});
-    transpose = opp::wrap_type<ov::op::v1::Transpose>({matmul, opp::any_input()});
-    convert = opp::wrap_type<ov::op::v0::Convert>({matmul});
-    scale = opp::wrap_type<ov::op::v1::Multiply, ov::op::v1::Divide>({matmul, opp::any_input()});
-    scale2 = opp::wrap_type<ov::op::v1::Multiply, ov::op::v1::Divide>({scale, opp::any_input()});
-    const auto tanh_input = std::make_shared<opp::op::Or>(ov::OutputVector{scale->output(0), scale2->output(0)});
-    const auto tanh = opp::wrap_type<ov::op::v0::Tanh>({tanh_input});
-    softcap = opp::wrap_type<ov::op::v1::Multiply>({tanh, opp::any_input()});
+patterns::LMHeadTerminal::LMHeadTerminal(const std::shared_ptr<ov::Node>& matmul) {
+    const auto add = opp::wrap_type<ov::op::v1::Add>({matmul, opp::any_input()});
+    const auto transpose = opp::wrap_type<ov::op::v1::Transpose>({matmul, opp::any_input()});
+    const auto convert = opp::wrap_type<ov::op::v0::Convert>({matmul});
+    // One or two scale ops: the second one is optional.
+    const auto scale1 = opp::wrap_type<ov::op::v1::Multiply, ov::op::v1::Divide>({matmul, opp::any_input()});
+    const auto scale = opp::optional<ov::op::v1::Multiply, ov::op::v1::Divide>({scale1, opp::any_input()});
+    const auto tanh = opp::wrap_type<ov::op::v0::Tanh>({scale});
+    const auto softcap = opp::wrap_type<ov::op::v1::Multiply>({tanh, opp::any_input()});
     output = std::make_shared<opp::op::Or>(ov::OutputVector{matmul->output(0),
                                                             add->output(0),
                                                             transpose->output(0),
                                                             convert->output(0),
                                                             softcap->output(0),
-                                                            scale2->output(0),
                                                             scale->output(0)});
-}
-
-std::shared_ptr<ov::Node> patterns::LMHeadTerminal::last_op(const ov::pass::pattern::PatternValueMap& values) const {
-    // Check from the end of the chain: `scale2` and `scale` are also parts of the softcap chain,
-    // and `scale` is a part of the `scale2` chain.
-    for (const auto& p : {add, transpose, convert, softcap, scale2, scale}) {
-        const auto it = values.find(p);
-        if (it != values.end()) {
-            return it->second.get_node_shared_ptr();
-        }
-    }
-    return values.at(matmul).get_node_shared_ptr();
 }
 
 CutLMHead::CutLMHead(std::shared_ptr<ov::Model>& lm_head_model) : m_lm_head_model(lm_head_model) {}
