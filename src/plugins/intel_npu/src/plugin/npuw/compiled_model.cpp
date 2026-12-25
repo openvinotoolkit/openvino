@@ -1826,8 +1826,9 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         auto bank_section = consume_submodels(decrypted_stream, [&] {
             return decrypted_reader.remaining();
         });
-        // Validate before consuming the weights bank: closure reconstruction can dereference
-        // replaced_by and routing indices.
+        // Validate before consuming the weights bank so malformed replaced_by and routing indices are
+        // rejected up front, not by closure reconstruction or finalization.
+        validate_submodels(compiled->m_compiled_submodels);
         validate_import_routing_tables(compiled);
         if (require_weights_bank) {
             if (!bank_section) {
@@ -1839,8 +1840,9 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         auto bank_section = consume_submodels(stream, [&] {
             return root.remaining();
         });
-        // Validate before consuming the weights bank: closure reconstruction can dereference
-        // replaced_by and routing indices.
+        // Validate before consuming the weights bank so malformed replaced_by and routing indices are
+        // rejected up front, not by closure reconstruction or finalization.
+        validate_submodels(compiled->m_compiled_submodels);
         validate_import_routing_tables(compiled);
         if (require_weights_bank) {
             if (!bank_section) {
@@ -1857,8 +1859,13 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         OPENVINO_THROW("Missing ORC weights bank container");
     }
 
-    validate_submodels(compiled->m_compiled_submodels);
-    validate_import_routing_tables(compiled);
+    if (compiled->m_eval_future.valid()) {
+        compiled->m_eval_future.get();
+        // Delayed::done is a plain bool, so mark every closure ready here, before concurrent requests can race on it.
+        for (auto& submodel : compiled->m_compiled_submodels) {
+            static_cast<void>(submodel.closure.get());
+        }
+    }
 
     compiled->implement_properties();
     return compiled;
