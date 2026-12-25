@@ -26,6 +26,14 @@ std::vector<layout> qsa_indexer_inst::calc_output_layouts(const qsa_indexer_node
     const auto index_query_shape = impl_param.get_input_layout(qsa_indexer::InputIdx::INDEX_QUERY).get<ShapeType>();
     OPENVINO_ASSERT(index_query_shape.rank().is_static() && index_query_shape.size() == 4,
                     "[GPU] qsa_indexer expects a rank-4 [B, L, H_iq, D_idx] index_query input");
+    // The kernels take the number of new keys from the query. The fusions accept dynamic lengths, so an unequal pair is
+    // found only here.
+    const auto raw_keys_shape = impl_param.get_input_layout(qsa_indexer::InputIdx::RAW_INDEX_KEYS).get<ShapeType>();
+    OPENVINO_ASSERT(raw_keys_shape.rank().is_dynamic() || raw_keys_shape[1].compatible(index_query_shape[1]),
+                    "[GPU] qsa_indexer expects index_query and raw_index_keys of one length, got ",
+                    index_query_shape,
+                    " and ",
+                    raw_keys_shape);
 
     const auto num_selection_heads_dim = ov::Dimension(static_cast<int64_t>(desc->num_selection_heads));
     ShapeType selected_block_indices_shape{index_query_shape[0],

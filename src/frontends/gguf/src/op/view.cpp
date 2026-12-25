@@ -15,6 +15,8 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/split.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::gguf::op {
@@ -69,6 +71,22 @@ void place_dynamic_token_axis(std::vector<int64_t>& tgt, const ov::PartialShape&
 // See its comment below and docs/frontend_design.md for the builder-only cases.
 OutputVector translate_view(const NodeContext& context) {
     num_inputs_check(context, 1, 2);
+
+    // op_case 106 (builder): expose [..., G, W] as G views of shape [..., W].
+    if (context.get_op_case() == 106) {
+        const auto input = context.get_input(0);
+        const auto& shape = input.get_partial_shape();
+        FRONT_END_OP_CONVERSION_CHECK(
+            shape.rank().is_static() && shape.size() >= 2 && shape[-2].is_static() && shape[-2].get_length() > 0,
+            "Grouped projection requires a positive static group count");
+        const auto groups = static_cast<size_t>(shape[-2].get_length());
+        const auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {-2});
+        const auto split = std::make_shared<ov::op::v1::Split>(input, axis, groups);
+        OutputVector outputs;
+        for (const auto& part : split->outputs())
+            outputs.push_back(std::make_shared<ov::op::v0::Squeeze>(part, axis));
+        return rename_outputs_with_suffix(std::move(outputs), context.get_name());
+    }
 
     // op_case 105 (builder): constant row or column permutation of a weight.
     if (context.get_op_case() == 105) {

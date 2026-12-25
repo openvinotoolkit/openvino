@@ -69,6 +69,28 @@ public:
 
 /**
  * @ingroup ov_transformation_common_api
+ * @brief Fuses the internal DSAPrepare and SparseAttentionIndexer with index weights into QSAIndexer in DSA k-pool
+ * mode (Config::dsa_kpool).
+ *
+ * The layout adapters and the padding argument are those of FuseQSAIndexer. DSA has no RoPE and no key norm, so the
+ * pass connects zero-width RoPE rows [B, L, 0], an empty incomplete RoPE row [B, 0] and unit k_norm_weight;
+ * pool_bias and the index weights become the pool_ape and head_weights inputs. The query is used as given
+ * (query_norm and query_rope stay false) and scale is 1: the index weights carry any score scale.
+ *
+ * The rewrite is applied only when the query and the raw keys have compatible sequence lengths, the query head
+ * count and head size are static, both source ops use the same key_block_size and key length, and
+ * SparseAttentionIndexer consumes DSAPrepare output 0, has index weights and selects with one head.
+ */
+class TRANSFORMATIONS_API FuseDSAIndexer : public MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("FuseDSAIndexer");
+
+    /// \param padding Grows the block-key cache before QSAIndexer and trims it after, see FuseQSAIndexer.
+    explicit FuseDSAIndexer(bool padding);
+};
+
+/**
+ * @ingroup ov_transformation_common_api
  * @brief Moves the query RoPE into a dense or paged QSA indexer, enabling query_rope.
  *
  *   x ─► RoPE(input_trans0213) ─► Transpose(0, 2, 1, 3) ─► QSAIndexer   ──►   x ─► QSAIndexer(query_rope)

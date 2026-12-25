@@ -541,3 +541,116 @@ TEST(GGUFSharedLinearInputs, GeGLUQ4KRankFourPreservesBatchesAndTokens) {
         }
     }
 }
+
+TEST(GGUFSharedLinearInputs, GroupedProjectionsRespectConvertersAndOutputOrder) {
+    const std::vector<std::string> weights{"a.weight", "b.weight", "c.weight"};
+    const std::vector<std::string> names{"a", "b", "c"};
+    for (const size_t middle : {2, 4}) {
+        GgufWeightTable table;
+        auto translators = get_supported_ops();
+        size_t calls = 0;
+        translators["GGML_OP_MUL_MAT"] = [&](const NodeContext& context) {
+            ++calls;
+            return op::translate_mulmat(context);
+        };
+        GraphEmitter emitter(table, "glm5next", &translators);
+        const auto x = emitter.add_input("x", ov::element::f32, {2, 1, -1, 8});
+        for (size_t i = 0; i < weights.size(); ++i) {
+            ov::Tensor data(ov::element::f32, {i == 1 ? middle : 4, 8});
+            for (size_t j = 0; j < data.get_size(); ++j)
+                data.data<float>()[j] = static_cast<float>(i * 32 + j) / 16.f;
+            table[weights[i]] = data;
+        }
+        blocks::grouped_projections(emitter, weights, "x", names);
+        EXPECT_EQ(calls, middle == 4 ? 1u : 2u);
+        ov::OutputVector results;
+        for (size_t i = 0; i < names.size(); ++i) {
+            results.push_back(emitter.value(names[i]));
+            const auto ref = emitter.add_op("GGML_OP_MUL_MAT", names[i] + "_ref", {weights[i], "x"});
+            results.push_back(emitter.value(ref));
+        }
+        const auto model = std::make_shared<ov::Model>(results, ov::ParameterVector{x});
+        pass::MaterializeGGUFWeights().run_on_model(model);
+        for (const size_t tokens : {1, 3, 7}) {
+            ov::Tensor input(ov::element::f32, {2, 1, tokens, 8});
+            for (size_t i = 0; i < input.get_size(); ++i)
+                input.data<float>()[i] = (static_cast<int>(i % 11) - 5) / 4.f;
+            ov::TensorVector outputs;
+            for (size_t i = 0; i < results.size(); ++i)
+                outputs.emplace_back(ov::element::f32, ov::Shape{2, 1, tokens, i / 2 == 1 ? middle : 4});
+            ASSERT_TRUE(model->evaluate(outputs, {input}));
+            for (size_t i = 0; i < outputs.size(); i += 2) {
+                ASSERT_EQ(outputs[i].get_shape(), outputs[i + 1].get_shape());
+                for (size_t j = 0; j < outputs[i].get_size(); ++j)
+                    EXPECT_FLOAT_EQ(outputs[i].data<float>()[j], outputs[i + 1].data<float>()[j]);
+            }
+        }
+    }
+}
+
+TEST(GGUFSharedLinearInputs, ProjectionsWithDifferentConvertedTypesStaySeparate) {
+    const std::vector<std::string> weights{"a.weight", "b.weight"};
+    for (const bool different : {false, true}) {
+        SCOPED_TRACE(different);
+        GgufWeightTable table;
+        for (const auto& name : weights)
+            table[name] = ov::Tensor(ov::element::f32, {4, 8});
+        auto translators = get_supported_ops();
+        const auto convert_weight = translators.at("GGML_OP_NONE");
+        translators["GGML_OP_NONE"] = [&](const NodeContext& context) -> ov::OutputVector {
+            auto outputs = convert_weight(context);
+            if (different && context.get_name() == weights[1])
+                outputs[0] = std::make_shared<ov::op::v0::Convert>(outputs[0], ov::element::f16);
+            return outputs;
+        };
+        GraphEmitter emitter(table, "glm5-next", &translators);
+        emitter.add_input("x", ov::element::f32, {1, 1, -1, 8});
+        blocks::grouped_projections(emitter, weights, "x", {"a", "b"});
+        size_t projections = 0;
+        for (const auto& node : emitter.graph()->nodes)
+            projections += node.op_type == "GGML_OP_MUL_MAT";
+        EXPECT_EQ(projections, different ? 2u : 1u);
+    }
+}
+
+TEST(GGUFSharedLinearInputs, IncompatibleProjectionsUseSeparateConverters) {
+    const std::vector<std::string> weights{"a.weight", "b.weight"};
+    for (const std::string mode : {"quantized", "mixed", "width", "hadamard", "different_rows"}) {
+        SCOPED_TRACE(mode);
+        GgufWeightTable table;
+        table[weights[0]] = ov::Tensor(ov::element::f32, {4, 256});
+        table[weights[1]] = ov::Tensor(mode == "mixed" ? ov::element::f16 : ov::element::f32,
+                                       {mode == "different_rows" ? 2u : 4u, mode == "width" ? 128u : 256u});
+        if (mode == "quantized") {
+            auto& w = table[weights[1]];
+            w.qtype = GGUF_TYPE_Q4_K;
+            w.source_name = weights[1];
+            w.data = ov::Tensor(ov::element::u8, {4 * 144});
+            std::fill_n(w.data.data<uint8_t>(), w.data.get_size(), 0);
+        }
+        GraphEmitter emitter(table, "glm5-next");
+        emitter.add_input("x", ov::element::f32, {1, 1, -1, mode == "width" ? -1 : 256});
+        if (mode == "hadamard") {
+            const auto scalar = [](uint32_t value) {
+                ov::Tensor t(ov::element::u32, {1});
+                *t.data<uint32_t>() = value;
+                return t;
+            };
+            emitter.configure_hadamard(
+                {{"prism.hadamard.version", scalar(1)},
+                 {"prism.hadamard.block_size", scalar(8)},
+                 {"prism.hadamard.transform", std::string("normalized-sylvester-walsh-hadamard")},
+                 {"prism.hadamard.axis", std::string("input-last-dimension")},
+                 {"prism.hadamard.sign_mode", std::string("identity")},
+                 {"prism.hadamard.weight_names", weights}});
+        }
+        blocks::grouped_projections(emitter, weights, "x", {"a", "b"});
+        emitter.validate_hadamard();
+        std::vector<std::string> projected;
+        for (const auto& node : emitter.graph()->nodes) {
+            if (node.op_type == "GGML_OP_MUL_MAT")
+                projected.push_back(node.input_names.front());
+        }
+        EXPECT_EQ(projected, weights);
+    }
+}
