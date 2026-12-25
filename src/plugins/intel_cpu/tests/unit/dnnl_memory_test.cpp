@@ -6,12 +6,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <thread>
 #include <vector>
 
 #include "cpu_memory.h"
 #include "dnnl_scratch_pad.h"
+#include "dnnl_extension_utils.h"
 #include "memory_desc/cpu_blocked_memory_desc.h"
+#include "nodes/common/cpu_convert.h"
+#include "openvino/core/type/nf4.hpp"
 #include "common_test_utils/test_assertions.hpp"
 
 using namespace ov::intel_cpu;
@@ -104,6 +108,46 @@ TEST(StaticMemoryTest, UnsupportedDnnlPrecision) {
     dnnl_memory = dnnl::memory();
     ASSERT_THROW(dnnl_memory = testMemory->getPrimitive(), ov::Exception);
     ASSERT_FALSE(dnnl_memory);
+}
+
+TEST(StaticMemoryTest, Nf4RemainsPluginOnly) {
+    const auto nf4Type = DnnlExtensionUtils::ElementTypeToDataType(ov::element::nf4, DnnlExtensionUtils::nothrow_tag{});
+    ASSERT_TRUE(nf4Type.has_value());
+    EXPECT_EQ(*nf4Type, dnnl::memory::data_type::undef);
+    EXPECT_THROW(DnnlExtensionUtils::ElementTypeToDataType(ov::element::nf4), ov::Exception);
+    EXPECT_EQ(DnnlExtensionUtils::ElementTypeToDataType(ov::element::dynamic), dnnl::memory::data_type::undef);
+    EXPECT_EQ(DnnlExtensionUtils::DataTypeToElementType(dnnl::memory::data_type::u4), ov::element::u4);
+
+    const dnnl::engine eng(dnnl::engine::kind::cpu, 0);
+    // Exercise every NF4 code and an odd element count (the last high nibble is padding).
+    const std::vector<uint8_t> packed{0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE, 0x07};
+    const Shape shape{17};
+    const CpuBlockedMemoryDesc desc(ov::element::nf4, shape);
+    StaticMemory source(eng, desc, packed.data());
+    StaticMemory copy(eng, desc);
+    EXPECT_EQ(source.getDesc().getPrecision(), ov::element::nf4);
+    ASSERT_EQ(source.getSize(), packed.size());
+    EXPECT_THROW(static_cast<void>(source.getPrimitive()), ov::Exception);
+    EXPECT_NO_THROW(copy.load(source, false, false));
+    EXPECT_EQ(std::vector<uint8_t>(copy.getDataAs<const uint8_t>(), copy.getDataAs<const uint8_t>() + copy.getSize()),
+              packed);
+
+    for (const bool parallel : {false, true}) {
+        std::vector<float> decoded(17);
+        std::vector<uint8_t> encoded(packed.size(), 0xFF);
+        if (parallel) {
+            cpu_parallel_convert(copy.getData(), decoded.data(), ov::element::nf4, ov::element::f32, decoded.size());
+            cpu_parallel_convert(decoded.data(), encoded.data(), ov::element::f32, ov::element::nf4, decoded.size());
+        } else {
+            cpu_convert(copy.getData(), decoded.data(), ov::element::nf4, ov::element::f32, decoded.size());
+            cpu_convert(decoded.data(), encoded.data(), ov::element::f32, ov::element::nf4, decoded.size());
+        }
+        for (size_t i = 0; i < decoded.size(); ++i) {
+            const auto code = static_cast<uint8_t>((packed[i / 2] >> ((i % 2) * 4)) & 0xF);
+            EXPECT_FLOAT_EQ(decoded[i], ov::ConvertNF4::dequantize(code));
+        }
+        EXPECT_EQ(encoded, packed);
+    }
 }
 
 namespace {

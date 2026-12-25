@@ -596,6 +596,11 @@ void Graph::CreatePrimitivesAndExecConstants() const {
 static bool isReorderAvailable(const MemoryDescPtr& parentDesc,
                                const MemoryDescPtr& childDesc,
                                const dnnl::engine& eng) {
+    // oneDNN has no NF4 data type; use the CPU plugin's NF4 conversion instead.
+    if (parentDesc->getPrecision() == ov::element::nf4 || childDesc->getPrecision() == ov::element::nf4) {
+        return false;
+    }
+
     // oneDNN's f4_e2m1 reorder requires an even number of elements, which a dynamic shape cannot guarantee.
     // Fall back to Convert (cpu_convert) so odd runtime sizes are handled safely.
     if ((!parentDesc->isDefined() || !childDesc->isDefined()) &&
@@ -1248,7 +1253,10 @@ void Graph::PushInputData(const std::size_t& index, const ov::SoPtr<ITensor>& in
                 edgeMemory.load(ext_mem, false, false);
             } else if (!actualDesc->isCompatible(*ext_tensor_desc)) {
                 const auto precision = ext_tensor_desc->getPrecision();
-                if (!DnnlExtensionUtils::ElementTypeToDataType(precision, DnnlExtensionUtils::nothrow_tag{}) &&
+                const auto dataType =
+                    DnnlExtensionUtils::ElementTypeToDataType(precision, DnnlExtensionUtils::nothrow_tag{})
+                        .value_or(memory::data_type::undef);
+                if (dataType == memory::data_type::undef &&
                     actualDesc->isCompatible(CpuBlockedMemoryDesc(precision, ext_tensor_desc->getShape()))) {
                     input->copy_to(ov::make_tensor(precision, input->get_shape(), inter_data_ptr));
                     return;

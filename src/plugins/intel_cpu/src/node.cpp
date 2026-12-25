@@ -985,6 +985,13 @@ void Node::filterSupportedPrimitiveDescriptors() {
 
     // Compare by format tag
     auto areCompatible = [](const MemoryDesc& desc, dnnl::memory::format_tag fmt) -> bool {
+        if (desc.getPrecision() == ov::element::nf4) {
+            // Compare layout geometry only: NF4 has no oneDNN data type.
+            // The temporary u8 descriptors never represent or access NF4 data.
+            const auto layoutDesc = desc.cloneWithNewPrecision(ov::element::u8);
+            const auto formatDesc = DnnlBlockedMemoryDesc(desc.getShape(), dnnl::memory::data_type::u8, fmt);
+            return layoutDesc->isCompatible(formatDesc);
+        }
         auto data_type = DnnlExtensionUtils::ElementTypeToDataType(desc.getPrecision());
         auto fmt_tdesc = DnnlBlockedMemoryDesc(desc.getShape(), data_type, fmt);
         return desc.isCompatible(fmt_tdesc);
