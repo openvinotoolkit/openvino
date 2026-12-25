@@ -390,7 +390,8 @@ void DFT::fft(float* inBuffer,
 
             arg.src = inBuffer + block * nextIterationBlockSize * 2;
             arg.dst = outBuffer + block * nextIterationBlockSize;
-            arg.twiddles = &twiddlesFFT[(numBlocks + block - 1) * 2];
+            const size_t stageBlocks = nComplex / nextIterationBlockSize;
+            arg.twiddles = &twiddlesFFT[(stageBlocks + block - 1) * 2];
             arg.num_blocks = numBlocks;
             arg.work_amount = nextIterationBlockSize;
             arg.n_complex = nComplex;
