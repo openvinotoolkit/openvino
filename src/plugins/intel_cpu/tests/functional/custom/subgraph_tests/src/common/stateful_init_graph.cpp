@@ -10,7 +10,9 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/loop.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/fake_convert.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/softmax.hpp"
@@ -479,6 +481,219 @@ TEST_P(InitGraphStatefulDiffPrimitiveModel, CompareWithRefs) {
     run();
 }
 
+// The value to assign is also used by the init graph, so it is computed before ReadValue is executed.
+//
+//            input
+//              |
+//           MatMul
+//          /      \
+//     Multiply  [Reshape]
+//        |          |
+//    ReadValue ...Assign
+//        |
+//       Add
+//        |
+//     Result
+class InitGraphStatefulSharedAssignModel : public InitGraphStatefulModelBase {
+public:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        inputShapes = std::get<0>(this->GetParam());
+        init_input_shapes(inputShapes);
+        auto input = std::make_shared<ov::op::v0::Parameter>(netPrc, inputDynamicShapes[0]);
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(input, utils::make_constant(netPrc, ov::Shape{8, 8}));
+
+        // init_graph
+        auto init = std::make_shared<ov::op::v1::Multiply>(matmul, ov::op::v0::Constant::create(netPrc, {1}, {2.0f}));
+
+        statePrc = netPrc;
+        auto variable = std::make_shared<ov::op::util::Variable>(
+            ov::op::util::VariableInfo{get_variable_shape(), statePrc, "var_shared_assign"});
+
+        auto read = std::make_shared<ov::op::v6::ReadValue>(reshape(init), variable);
+        auto add = std::make_shared<ov::op::v1::Add>(read, ov::op::v0::Constant::create(netPrc, {1}, {1.0f}));
+        auto assign = std::make_shared<ov::op::v6::Assign>(reshape(get_assigned_value(input, matmul)), variable);
+        // the state is read before it is written, even though the assigned value does not depend on it
+        assign->add_control_dependency(read);
+        auto res = std::make_shared<ov::op::v0::Result>(add);
+        function =
+            std::make_shared<ov::Model>(ov::ResultVector({res}), ov::SinkVector({assign}), ov::ParameterVector{input});
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        // another value at each inference, to tell the state from the value computed by the current one
+        inputs.clear();
+        const auto& param = function->get_parameters().front();
+        inputs.insert({param,
+                       utils::create_and_fill_tensor(netPrc,
+                                                     targetInputStaticShapes.front(),
+                                                     utils::InputGenerateData(0, 10, 1, ++inputSeed))});
+    }
+
+    void run() override {
+        InitGraphStatefulModelBase::run();
+        // read the states written by the previous inferences
+        for (size_t i = 0; i < 3; i++) {
+            generate_inputs(targetStaticShapes.back());
+            validate();
+        }
+    }
+
+    void check_init_graph_node() override {
+        CheckNumberOfNodesWithType(compiledModel, "FullyConnected", 1);
+    }
+
+    ov::Shape get_state_shape(size_t i) override {
+        return inputShapes[0].second[i];
+    }
+
+protected:
+    virtual ov::PartialShape get_variable_shape() {
+        return inputDynamicShapes[0];
+    }
+
+    virtual std::shared_ptr<ov::Node> get_assigned_value([[maybe_unused]] const std::shared_ptr<ov::Node>& input,
+                                                         const std::shared_ptr<ov::Node>& matmul) {
+        return matmul;
+    }
+
+    virtual std::shared_ptr<ov::Node> reshape(const std::shared_ptr<ov::Node>& node) {
+        return node;
+    }
+
+private:
+    int inputSeed = 0;
+};
+
+TEST_P(InitGraphStatefulSharedAssignModel, CompareWithRefs) {
+    run();
+}
+
+class InitGraphStatefulSharedAssignReshapeModel : public InitGraphStatefulSharedAssignModel {
+public:
+    ov::Shape get_state_shape(size_t i) override {
+        const auto& shape = inputShapes[0].second[i];
+        return {1, shape[0], shape[1]};
+    }
+
+protected:
+    ov::PartialShape get_variable_shape() override {
+        return {1, inputDynamicShapes[0][0], inputDynamicShapes[0][1]};
+    }
+
+    std::shared_ptr<ov::Node> reshape(const std::shared_ptr<ov::Node>& node) override {
+        auto shape = ov::op::v0::Constant::create(ov::element::i64, {3}, {1, -1, 8});
+        return std::make_shared<ov::op::v1::Reshape>(node, shape, false);
+    }
+};
+
+TEST_P(InitGraphStatefulSharedAssignReshapeModel, CompareWithRefs) {
+    run();
+}
+
+// The state belongs to the body of a Loop, so it is written and read at each iteration.
+class InitGraphStatefulSharedAssignLoopModel : public InitGraphStatefulSharedAssignModel {
+public:
+    void SetUp() override {
+        InitGraphStatefulSharedAssignModel::SetUp();
+        auto body = function;
+        const auto body_input = body->get_parameters().front();
+        const auto condition = ov::op::v0::Constant::create(ov::element::boolean, {}, {true});
+        // the input is different at each iteration
+        const auto next_input = std::make_shared<ov::op::v0::MatMul>(body_input, utils::make_constant(netPrc, {8, 8}));
+        body->add_results(
+            {std::make_shared<ov::op::v0::Result>(condition), std::make_shared<ov::op::v0::Result>(next_input)});
+
+        auto input = std::make_shared<ov::op::v0::Parameter>(netPrc, inputDynamicShapes[0]);
+        auto loop = std::make_shared<ov::op::v5::Loop>(ov::op::v0::Constant::create(ov::element::i32, {}, {3}),
+                                                       ov::op::v0::Constant::create(ov::element::boolean, {}, {true}));
+        loop->set_function(body);
+        loop->set_special_body_ports({-1, 1});
+        loop->set_merged_input(body_input, input, body->get_results().back());
+        auto res = std::make_shared<ov::op::v0::Result>(loop->get_iter_value(body->get_results().front(), -1));
+        function = std::make_shared<ov::Model>(ov::ResultVector{res}, ov::SinkVector{loop}, ov::ParameterVector{input});
+    }
+
+    void check_init_graph_node() override {
+        CheckNumberOfNodesWithType(compiledModel, "TensorIterator", 1);
+    }
+};
+
+TEST_P(InitGraphStatefulSharedAssignLoopModel, CompareWithRefs) {
+    run();
+}
+
+// The assigned value is the model input, which is available before the inference and has another consumer.
+class InitGraphStatefulAssignInputModel : public InitGraphStatefulSharedAssignModel {
+public:
+    void SetUp() override {
+        InitGraphStatefulSharedAssignModel::SetUp();
+        const auto& input = function->get_parameters().front();
+        for (const auto& consumer : input->get_output_target_inputs(0)) {
+            if (ov::is_type<ov::op::v0::MatMul>(consumer.get_node())) {
+                function->add_results({std::make_shared<ov::op::v0::Result>(consumer.get_node()->output(0))});
+                break;
+            }
+        }
+    }
+
+protected:
+    std::shared_ptr<ov::Node> get_assigned_value(const std::shared_ptr<ov::Node>& input,
+                                                 [[maybe_unused]] const std::shared_ptr<ov::Node>& matmul) override {
+        return input;
+    }
+};
+
+TEST_P(InitGraphStatefulAssignInputModel, CompareWithRefs) {
+    run();
+}
+
+class InitGraphStatefulAssignConstantModel : public InitGraphStatefulAssignInputModel {
+protected:
+    std::shared_ptr<ov::Node> get_assigned_value([[maybe_unused]] const std::shared_ptr<ov::Node>& input,
+                                                 [[maybe_unused]] const std::shared_ptr<ov::Node>& matmul) override {
+        return utils::make_constant(netPrc, targetStaticShapes.front().front());
+    }
+};
+
+TEST_P(InitGraphStatefulAssignConstantModel, CompareWithRefs) {
+    run();
+}
+
+// The model input is a part of the assigned value, since Concat is executed in-place with static shapes.
+class InitGraphStatefulAssignInputConcatModel : public InitGraphStatefulAssignInputModel {
+public:
+    ov::Shape get_state_shape(size_t i) override {
+        const auto& shape = inputShapes[0].second[i];
+        return {2 * shape[0], shape[1]};
+    }
+
+protected:
+    ov::PartialShape get_variable_shape() override {
+        return get_state_shape(0);
+    }
+
+    std::shared_ptr<ov::Node> reshape(const std::shared_ptr<ov::Node>& node) override {
+        return std::make_shared<ov::op::v0::Concat>(ov::NodeVector{node, node}, 0);
+    }
+};
+
+TEST_P(InitGraphStatefulAssignInputConcatModel, CompareWithRefs) {
+    run();
+}
+
+class InitGraphStatefulAssignInputLoopModel : public InitGraphStatefulSharedAssignLoopModel {
+protected:
+    std::shared_ptr<ov::Node> get_assigned_value(const std::shared_ptr<ov::Node>& input,
+                                                 [[maybe_unused]] const std::shared_ptr<ov::Node>& matmul) override {
+        return input;
+    }
+};
+
+TEST_P(InitGraphStatefulAssignInputLoopModel, CompareWithRefs) {
+    run();
+}
+
 // ReadValueWithSubgraph connected with FakeConverts.
 // Note that the other parent branch is ommited for MatMul_2
 // and MatMul_3 to improve readability of the graph. They have
@@ -701,6 +916,59 @@ INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
                          InitGraphStatefulDiffPrimitiveModel,
                          testParamsDiffPrecision_smoke,
                          InitGraphStatefulDiffPrimitiveModel::getTestCaseName);
+
+const std::vector<std::vector<InputShape>> inputShapesSharedAssign = {
+    {
+        // Dynamic shape
+        {{-1, 8}, {{2, 8}, {3, 8}, {2, 8}}},
+    },
+    {
+        // Static shape
+        {{2, 8}, {{2, 8}}},
+    },
+};
+
+const auto testParamsSharedAssign_smoke =
+    ::testing::Combine(::testing::ValuesIn(inputShapesSharedAssign), ::testing::Values(false));
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulSharedAssignModel,
+                         testParamsSharedAssign_smoke,
+                         InitGraphStatefulSharedAssignModel::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulSharedAssignReshapeModel,
+                         testParamsSharedAssign_smoke,
+                         InitGraphStatefulSharedAssignReshapeModel::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulSharedAssignLoopModel,
+                         ::testing::Combine(::testing::Values(inputShapesSharedAssign.back()),
+                                            ::testing::Values(false)),
+                         InitGraphStatefulSharedAssignLoopModel::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulAssignInputModel,
+                         testParamsSharedAssign_smoke,
+                         InitGraphStatefulAssignInputModel::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulAssignConstantModel,
+                         ::testing::Combine(::testing::Values(inputShapesSharedAssign.back()),
+                                            ::testing::Values(false)),
+                         InitGraphStatefulAssignConstantModel::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulAssignInputConcatModel,
+                         ::testing::Combine(::testing::Values(inputShapesSharedAssign.back()),
+                                            ::testing::Values(false)),
+                         InitGraphStatefulAssignInputConcatModel::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulAssignInputLoopModel,
+                         ::testing::Combine(::testing::Values(inputShapesSharedAssign.back()),
+                                            ::testing::Values(false)),
+                         InitGraphStatefulAssignInputLoopModel::getTestCaseName);
 
 const std::vector<std::vector<InputShape>> inputShapesFakeConvert = {
     {

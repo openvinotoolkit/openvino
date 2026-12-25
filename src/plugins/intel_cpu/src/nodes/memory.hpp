@@ -174,6 +174,11 @@ public:
     MemoryOutputBase& getOutputNode();
     void assignState(MemStatePtr newState) override final;
 
+    /**
+     * @brief Passes the output memory of the assigned state, if any, to the output sibling node
+     */
+    void prepareOutputNode();
+
 protected:
     MemoryInputBase(const std::string& id,
                     const std::string& name,
