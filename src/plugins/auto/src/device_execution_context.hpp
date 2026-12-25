@@ -154,9 +154,6 @@ public:
     const ModelInstanceKey& key() const;
     // the device the instance runs on
     const DeviceName& name() const;
-    // when an inference was last dispatched to the instance; only the dynamic dispatch thread uses them
-    void mark_used(Time now);
-    Time last_used() const;
     // reason of the latest compile failure, empty unless Faulted
     const std::string& last_error() const;
     // a copy, so it stays valid when another thread releases the context meanwhile; empty unless Ready
@@ -181,7 +178,6 @@ private:
     // written only by the serialized owner, atomic so that other threads can read it without a lock
     std::atomic<State> m_state{State::Unloaded};
     std::string m_last_error;
-    Time m_last_used{};
     std::list<Time> m_released_start_times;
     std::list<Time> m_released_end_times;
     // the declaration order is the reverse of the destruction order: requests first, the model last

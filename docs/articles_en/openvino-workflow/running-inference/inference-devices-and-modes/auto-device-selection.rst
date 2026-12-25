@@ -216,22 +216,30 @@ the following setup options:
 |                                              | releases its compiled model, which is compiled again, or loaded    |
 |                                              | from the cache, when it is selected again.                         |
 |                                              |                                                                    |
-|                                              | Requires ``ov::cache_dir`` or ``ov::cache_path``. Without them,    |
-|                                              | compiling the model throws on every host.                          |
+|                                              | Requires ``ov::cache_dir`` or ``ov::cache_path``. Compiling the    |
+|                                              | model throws when no candidate device has one. When candidates have|
+|                                              | one but do not support model caching, the option is ignored and the|
+|                                              | model is compiled normally for AUTO-discovered devices; for a      |
+|                                              | device named in ``ov::device::priorities`` or in the device string,|
+|                                              | compiling the model throws instead.                                |
 |                                              |                                                                    |
 |                                              | Every candidate device must be reloadable from the cache: it must  |
 |                                              | support model caching, and ``ov::cache_dir`` or ``ov::cache_path`` |
-|                                              | must name a directory, not a single-file (``*.bin``) cache. If a   |
-|                                              | device listed in ``ov::device::priorities`` or in the device       |
-|                                              | string is not, compiling the model throws. If AUTO selects the     |
-|                                              | candidates itself, such a device is dropped from the candidates.   |
+|                                              | must be set for it. If a device listed in                          |
+|                                              | ``ov::device::priorities`` or in the device string is not,         |
+|                                              | compiling the model throws. If AUTO selects the candidates itself, |
+|                                              | such a device is dropped from the candidates, and the option has   |
+|                                              | no effect when none is left.                                       |
 |                                              |                                                                    |
 |                                              | Ignored in cumulative throughput mode, when there is no            |
 |                                              | other candidate device to compile, and when ``ov::cache_blob_id``  |
 |                                              | is set for AUTO or for any candidate device.                       |
 |                                              |                                                                    |
-|                                              | At most two compiled models are alive at the same time. The memory |
-|                                              | needed by the background compilation itself is not included.       |
+|                                              | In dynamic device selection, only the active device keeps a        |
+|                                              | compiled model; inactive devices are reloaded from the cache when  |
+|                                              | selected. During a switch, the previous and the new device both    |
+|                                              | hold a compiled model. The device being compiled by background     |
+|                                              | pre-compilation holds an additional one.                           |
 |                                              |                                                                    |
 |                                              | Only the devices listed in ``ov::device::priorities`` or in the    |
 |                                              | device string, for example ``AUTO:GPU,NPU``, are compiled; other   |
@@ -413,6 +421,36 @@ try to use GPU first, and then use CPU if GPU is busy:
 
            ov::CompiledModel compiled_model = core.compile_model(model, "AUTO:GPU,CPU", ov::hint::performance_mode(ov::hint::PerformanceMode::CUMULATIVE_THROUGHPUT));
 
+
+.. note::
+
+   In ``CUMULATIVE_THROUGHPUT`` mode, on Linux and Windows, AUTO pins CPU inference threads when CPU is in the device list.
+   These threads can compete with the host threads of other devices, such as GPU, and reduce their throughput.
+   To mitigate this, set ``ov::hint::enable_cpu_reservation(true)`` for the GPU only, so that the reserved
+   CPU cores are not used by models compiled afterwards in the same process, until the reserving compiled model is released.
+   The CPU device is then limited to the remaining cores.
+   This property is supported only by the CPU and GPU devices, on Linux and Windows.
+   Setting it at the top level of ``AUTO`` would also apply it to the CPU, so use ``ov::device::properties``:
+
+.. tab-set::
+
+   .. tab-item:: Python
+      :sync: py
+
+      .. doxygensnippet:: docs/articles_en/assets/snippets/ov_auto.py
+         :language: python
+         :fragment: [py_ov_auto_cumulative_cpu_reservation]
+
+   .. tab-item:: C++
+      :sync: cpp
+
+      .. doxygensnippet:: docs/articles_en/assets/snippets/AUTO0.cpp
+         :language: cpp
+         :fragment: [part_cumulative_cpu_reservation]
+
+Keep in mind that ``CUMULATIVE_THROUGHPUT`` across all devices in a SoC (e.g., NPU, iGPU, and CPU) can
+cause contention for threads, memory capacity and bandwidth, and power. It may even result in lower
+performance than using a single device.
 
 If AUTO is used without specifying any device names, and if there are multiple GPUs in the system, ``CUMULATIVE_THROUGHPUT`` mode will use all of the GPUs by default. If the system has more than two GPU devices, AUTO will remove CPU from the device candidate list to keep the GPUs running at full capacity. A full list of system devices and their unique identifiers can be queried using ov::Core::get_available_devices (for more information, see :doc:`Query Device Properties <query-device-properties>`). To explicitly specify which GPUs to use, set their priority when compiling with AUTO:
 

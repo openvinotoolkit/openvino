@@ -18,18 +18,6 @@
 namespace ov {
 namespace auto_plugin {
 namespace {
-// Core keeps all blobs of a *.bin cache path in one archive. Its writes are only locked per blob ID, so a background
-// pre-compilation must not write into it concurrently with other compilations.
-bool is_single_file_cache(const std::filesystem::path& cache_location) {
-    std::error_code ec;
-    const auto status = std::filesystem::status(cache_location, ec);
-    if (!ec && std::filesystem::exists(status)) {
-        return !std::filesystem::is_directory(status);
-    }
-    // Core creates the cache directory on the first write and picks the storage by extension until then.
-    return cache_location.extension() == ".bin";
-}
-
 // Core moves the ID of e.g. "GPU.1" into ov::device::id, so the cache key must be built for that device instance.
 ov::AnyMap create_compile_config(const ov::ICore& core, const std::string& device_name, const ov::AnyMap& config) {
     const ov::DeviceIDParser parser(device_name);
@@ -184,11 +172,6 @@ void CachePrecompiler::run() {
                 } else if (!CacheManager::device_supports_caching(*core, device.device_name)) {
                     LOG_INFO_TAG("cache pre-compilation skipped for device: %s, it does not support model caching",
                                  device.device_name.c_str());
-                } else if (is_single_file_cache(cache_location)) {
-                    LOG_WARNING_TAG("cache pre-compilation skipped for device: %s, single-file cache %s is not "
-                                    "supported",
-                                    device.device_name.c_str(),
-                                    cache_location.string().c_str());
                 } else {
                     // The compiled model is dropped on purpose: Core writes the cache blob as a side effect.
                     const auto compiled_model = model ? core->compile_model(model, device.device_name, config)
@@ -318,7 +301,9 @@ std::string CacheManager::get_blob_id(const ov::ICore& core,
 }
 
 bool CacheManager::is_blob_cached(const std::filesystem::path& cache_location, const std::string& blob_id) {
-    // The cache location is a directory with one <blob_id>.blob per model; a single-file cache is never a hit here.
+    // Core has no query for "is this blob cached", and building its single-file storage would create the file. So only
+    // the directory layout (one <blob_id>.blob per model) is recognized; any other layout reports "not cached", the safe
+    // answer that keeps the CPU accelerator enabled.
     return !cache_location.empty() && ov::util::file_exists(cache_location / (blob_id + ".blob"));
 }
 
@@ -345,8 +330,7 @@ bool CacheManager::disable_caching(const ov::ICore& core, const std::string& dev
 
 bool CacheManager::is_reloadable(const ov::ICore& core, const std::string& device_name, const ov::AnyMap& config) {
     const auto cache_location = get_cache_location(core, config, device_name);
-    return !cache_location.empty() && !is_single_file_cache(cache_location) &&
-           device_supports_caching(core, device_name);
+    return !cache_location.empty() && device_supports_caching(core, device_name);
 }
 
 bool CacheManager::device_supports_caching(const ov::ICore& core, const std::string& device_name) {

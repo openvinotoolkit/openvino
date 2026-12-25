@@ -12,16 +12,13 @@
 #include "simulation/layers_data.hpp"
 #include "simulation/layer_validator.hpp"
 #include "simulation/failed_iter.hpp"
+#include "simulation/mode_helpers.hpp"
 #include "scenario/inference.hpp"
 #include "utils/error.hpp"
 #include "utils/logger.hpp"
 #include "utils/utils.hpp"
 
 #include <opencv2/gapi/gproto.hpp>  // cv::GCompileArgs
-
-Result reportValidationResult(const std::vector<FailedIter>& failed_iters, const size_t total_iters);
-void updateCriterion(ITermCriterion::Ptr* criterion, cv::util::optional<uint64_t> required_num_iterations);
-void dumpIterOutput(const cv::Mat& mat, const Dump& dump, const size_t iter);
 
 // NB: Graph output order doesn't match the model's output layer order, so the validator bound to
 // each output at build time is the only reliable way to tell which layer an output belongs to.
@@ -239,6 +236,7 @@ IBuildStrategy::InferBuildInfo AccuracyStrategy::build(const InferDesc& infer) {
                                               extractLayerNames(infer.output_layers), default_metric);
     for (size_t i = 0; i < infer.output_layers.size(); ++i) {
         const auto& layer = infer.output_layers[i];
+        per_layer_metrics.at(layer.name)->bindLayer(layer.dims);
         out_data_visitor.metas[i].set(
                 AccuracyValidate{LayerValidator{infer.tag, layer.name, per_layer_metrics.at(layer.name)}});
     }

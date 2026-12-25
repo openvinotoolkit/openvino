@@ -15,6 +15,15 @@ namespace auto_plugin {
 using Stage = std::pair<std::shared_ptr<ov::threading::ITaskExecutor>, ov::threading::Task>;
 using Pipeline = std::vector<Stage>;
 
+// Outcome of dispatching a pipeline task onto a worker of the pool. Returned by run_pipeline_task() so that
+// no caller has to read the thread_local start-failure flag, whose writes depend on the pipeline stages
+// running inline on the dispatching thread.
+enum class DispatchResult {
+    NotStarted,    // the pool had no idle worker
+    Started,       // the inference has been started, its completion callback gives the worker back
+    FailedToStart  // the pipeline swallowed a failure to start: the lease already returned the worker
+};
+
 class Schedule : public std::enable_shared_from_this<Schedule>, public ov::threading::ITaskExecutor {
 public:
     using Ptr = std::shared_ptr<Schedule>;
@@ -37,7 +46,7 @@ protected:
     virtual void init() = 0;
     virtual void release_execution_slot() {}
     // runs the task on an idle worker of the pool, which stays leased until the inference completes
-    static bool run_pipeline_task(ov::threading::Task& pipeline_task, WorkerPool& pool);
+    static DispatchResult run_pipeline_task(ov::threading::Task& pipeline_task, WorkerPool& pool);
     virtual void generate_workers(const ModelInstanceKey& key, const SoCompiledModel& compiled_model);
     // the result is empty if the compilation failed or the context reuses a ready device
     virtual CompileResult try_to_compile_model(CompileRequest& request, const std::shared_ptr<ov::Model>& model) = 0;

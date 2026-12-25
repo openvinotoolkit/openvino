@@ -33,7 +33,6 @@ class CacheManager;
 //  2. The manager's single worker thread calls run(), which handles the devices one by one:
 //     - caching disabled for the device (no cache dir/path) -> skip;
 //     - the device does not support model caching -> skip, compiling it would write no blob;
-//     - a single-file cache (*.bin) -> skip with a warning, its writes are not safe to run in the background;
 //     - an existing blob is not probed for: Core decides whether it is still usable, so a stale one is rewritten;
 //     - otherwise call core->compile_model() with a low-priority, reduced-thread config that keeps the cache key
 //       unchanged, so Core itself writes the blob; the resulting compiled model is dropped immediately.
@@ -126,6 +125,7 @@ public:
                                    const ov::AnyMap& config,
                                    const std::shared_ptr<const ov::Model>& model,
                                    const std::filesystem::path& model_path);
+    // Probes the directory cache layout only (see the definition); other layouts report "not cached".
     static bool is_blob_cached(const std::filesystem::path& cache_location, const std::string& blob_id);
     static bool is_blob_cached(const ov::ICore& core,
                                const std::string& device_name,
@@ -136,7 +136,7 @@ public:
     // Returns false if the device would not use a cache anyway.
     static bool disable_caching(const ov::ICore& core, const std::string& device_name, ov::AnyMap& config);
     // Whether a model compiled for the device can be reloaded from its cache: a cache location is set, the device
-    // supports caching and the location is a directory.
+    // supports caching.
     static bool is_reloadable(const ov::ICore& core, const std::string& device_name, const ov::AnyMap& config);
     // Whether Core writes a cache blob for the device; false if the query fails.
     static bool device_supports_caching(const ov::ICore& core, const std::string& device_name);

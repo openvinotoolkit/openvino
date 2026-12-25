@@ -42,6 +42,13 @@ CPU::CPU() {
                              _blocked_cores,
                              _proc_type_table,
                              _cpu_mapping_table);
+    _tbb_core_kind_presence.resize(LP_EFFICIENT_CORE_PROC - MAIN_CORE_PROC + 1);
+    for (const auto& cpu : _cpu_mapping_table) {
+        const int core_type = cpu[CPU_MAP_CORE_TYPE];
+        if (core_type >= MAIN_CORE_PROC && core_type <= LP_EFFICIENT_CORE_PROC) {
+            _tbb_core_kind_presence[core_type - MAIN_CORE_PROC] = 1;
+        }
+    }
     _org_proc_type_table = _proc_type_table;
 
     // ensure that get_org_numa_id and get_org_socket_id can return the correct value

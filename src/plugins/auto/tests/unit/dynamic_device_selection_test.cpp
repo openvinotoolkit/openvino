@@ -838,6 +838,50 @@ TEST_F(AutoDynamicDeviceSelectionTest, failure_to_start_a_request_does_not_block
     EXPECT_TRUE(next_request->wait_for(std::chrono::seconds(10)));
 }
 
+// Same recovery with the device running on its own threads: the successes of the pool return the worker
+// through a completion callback off the dispatching frame, so more concurrent inferences than the pool
+// holds must all complete once the failed start gave the execution slot back.
+TEST_F(AutoDynamicDeviceSelectionTest, failure_to_start_does_not_block_concurrent_inferences_on_device_threads) {
+    config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
+    auto device_executor = std::make_shared<ThreadPerTaskExecutor>();
+    auto failures = std::make_shared<std::atomic<int>>(1);
+    ON_CALL(*mockIExeNetActual.get(), create_infer_request()).WillByDefault([this, device_executor, failures]() {
+        return std::static_pointer_cast<ov::IAsyncInferRequest>(
+            std::make_shared<FailingStartAsyncRequest>(inferReqInternalActual, device_executor, nullptr, failures));
+    });
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+
+    std::shared_ptr<ov::IAsyncInferRequest> failed_request;
+    OV_ASSERT_NO_THROW(failed_request = compiled_model->create_infer_request());
+    EXPECT_THROW(failed_request->infer(), ov::Exception);
+
+    // dynamic selection keeps one worker per device, so only one of the requests runs while the rest queue
+    constexpr size_t requests_count = 4;
+    std::vector<std::shared_ptr<ov::IAsyncInferRequest>> requests(requests_count);
+    for (auto& request : requests) {
+        OV_ASSERT_NO_THROW(request = compiled_model->create_infer_request());
+    }
+    std::atomic<int> completed{0};
+    std::vector<std::thread> threads;
+    for (auto& request : requests) {
+        threads.emplace_back([&request, &completed]() {
+            try {
+                request->start_async();
+                if (request->wait_for(std::chrono::seconds(10))) {
+                    completed++;
+                }
+            } catch (const ov::Exception&) {
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    // none of the inferences queued behind the failed start may be stuck in a closed gate
+    EXPECT_EQ(completed.load(), static_cast<int>(requests_count));
+}
+
 // The device completion callback keeps using the scheduler (it gives the execution slot back) after it has completed
 // the user request, so the scheduler must not be destroyed before that callback is out of it.
 TEST_F(AutoDynamicDeviceSelectionTest, destruction_waits_for_the_device_completion_callback) {

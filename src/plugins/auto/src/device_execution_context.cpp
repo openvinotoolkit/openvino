@@ -270,14 +270,6 @@ SoCompiledModel DeviceExecutionContext::exchange_model(SoCompiledModel model) {
     return model;
 }
 
-void DeviceExecutionContext::mark_used(Time now) {
-    m_last_used = now;
-}
-
-Time DeviceExecutionContext::last_used() const {
-    return m_last_used;
-}
-
 WorkerPool& DeviceExecutionContext::pool() {
     return m_pool;
 }
