@@ -4,12 +4,14 @@ Interface OutputTensorInfo
 .. code-block:: ts
 
    interface OutputTensorInfo {
-       setElementType(elementType): InputTensorInfo;
-       setLayout(layout): InputTensorInfo;
+       setElementType(elementType: element | elementTypeString): InputTensorInfo;
+       setLayout(layout: string): InputTensorInfo;
    }
 
+Describes the application-visible output tensor's element type and layout.
+
 * **Defined in:**
-  `addon.ts:599 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L599>`__
+  `addon.ts:678 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L678>`__
 
 
 Methods
@@ -22,16 +24,16 @@ Methods
 
    .. code-block:: ts
 
-      setElementType(elementType): InputTensorInfo
+      setElementType(elementType: element | elementTypeString): InputTensorInfo
 
    * **Parameters:**
 
      - elementType: elementTypeString | element
 
-   * **Returns** :doc:`InputTensorInfo <InputTensorInfo>`
+   * **Returns:** :doc:`InputTensorInfo <./InputTensorInfo>`
 
    * **Defined in:**
-     `addon.ts:600 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L600>`__
+     `addon.ts:679 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L679>`__
 
 .. rubric:: setLayout
 
@@ -39,14 +41,13 @@ Methods
 
    .. code-block:: ts
 
-      setLayout(layout): InputTensorInfo
+      setLayout(layout: string): InputTensorInfo
 
    * **Parameters:**
 
      - layout: string
 
-   * **Returns:** :doc:`InputTensorInfo <InputTensorInfo>`
+   * **Returns:** :doc:`InputTensorInfo <./InputTensorInfo>`
 
    * **Defined in:**
-     `addon.ts:601 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L601>`__
-
+     `addon.ts:680 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L680>`__

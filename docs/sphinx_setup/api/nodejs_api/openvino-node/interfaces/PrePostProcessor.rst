@@ -4,17 +4,31 @@ Interface PrePostProcessor
 .. code-block:: ts
 
    interface PrePostProcessor {
+       new (model: Model): PrePostProcessor;
        build(): PrePostProcessor;
-       input(idxOrTensorName?): InputInfo;
-       output(idxOrTensorName?): OutputInfo;
+       input(idxOrTensorName?: number | string): InputInfo;
+       output(idxOrTensorName?: number | string): OutputInfo;
    }
 
 * **Defined in:**
-  `addon.ts:621 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L621>`__
+  `addon.ts:700 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L700>`__
 
 
-Methods
+.. _nodejs-pre-post-processor-constructor:
+
+Constructors
 #####################
+
+.. rubric:: constructor
+
+.. code-block:: ts
+
+   new (model: Model): PrePostProcessor;
+
+* **Parameters:**
+
+  - model: :doc:`Model <./Model>`
+
 
 
 .. rubric:: build
@@ -25,10 +39,10 @@ Methods
 
       build(): PrePostProcessor
 
-   * **Returns:** :doc:`PrePostProcessor <PrePostProcessor>`
+   * **Returns:** :doc:`PrePostProcessor <./PrePostProcessor>`
 
    * **Defined in:**
-     `addon.ts:622 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L622>`__
+     `addon.ts:702 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L702>`__
 
 
 .. rubric:: input
@@ -50,7 +64,7 @@ Methods
    * **Returns:**  :doc:`InputInfo <InputInfo>`
 
    * **Defined in:**
-     `addon.ts:623 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L623>`__
+     `addon.ts:703 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L703>`__
 
 .. rubric:: output
 
@@ -71,5 +85,4 @@ Methods
    * **Returns:**  :doc:`OutputInfo <OutputInfo>`
 
    * **Defined in:**
-     `addon.ts:624 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L624>`__
-
+     `addon.ts:704 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L704>`__
