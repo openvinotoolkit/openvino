@@ -8,15 +8,22 @@
 
 #    include <algorithm>
 #    include <atomic>
+#    include <chrono>
 #    include <cmath>
+#    include <condition_variable>
+#    include <cstdint>
+#    include <deque>
+#    include <functional>
 #    include <memory>
 #    include <mutex>
 #    include <optional>
+#    include <thread>
 #    include <vector>
 
 #    include "ClientApiC.h"
 #    include "log_util.hpp"
 #    include "nlohmann/json.hpp"
+#    include "openvino/util/env_util.hpp"
 
 namespace ov {
 namespace auto_plugin {
@@ -35,6 +42,51 @@ constexpr const char* k_dtt_version_path = "Platform.Features.DTT.Software.Versi
 constexpr const char* k_dtt_epo_status_path = "Platform.Features.DTT.Policy.EPO.Status";
 constexpr const char* k_dtt_current_gear_path = "Platform.Features.DTT.Policy.EPO.CurrentGear";
 constexpr const char* k_dtt_gear_changed_path = "Platform.Features.DTT.Policy.EPO.OnEpoGearChanged";
+constexpr const char* k_ipf_aiselector_path = "Platform.Features.AISelector";
+
+// The IPF C wrapper runs the full provider query before it reports the required buffer size, so
+// probing the length with a null buffer costs a complete round trip and throws the value away.
+// Start with a buffer that already covers every node
+// AUTO reads here (the AISelector snapshot is ~136 B, the DTT root node ~1 kB) to fetch the data in
+// one round trip, and keep the size-reported retry as the fallback path.
+constexpr size_t k_ipf_initial_buffer_size = 4096;
+// A retried query re-samples the node, so the payload may come back slightly longer; grow with a
+// margin instead of the exact reported size to avoid one more round trip.
+constexpr size_t k_ipf_retry_buffer_margin = 256;
+// The reported size comes from an external service, so bound it instead of allocating it blindly.
+constexpr size_t k_ipf_max_buffer_size = 1024 * 1024;
+constexpr int k_ipf_max_query_attempts = 3;
+
+// In-process hosting (disable_provider_isolation) is opt-in via OV_AUTO_IPF_IN_PROCESS_PROVIDERS=1;
+// isolated hosting (the default) keeps a provider crash or hang out of the AUTO host process.
+// initial_framework_retries is capped at one attempt so the isolated fallback keeps the full framework budget.
+constexpr const char k_ipf_provider_config[] =
+    R"({"schema_type": "provider_config", "schema_revision": 3, "body": {"disable_provider_isolation": true, )"
+    R"("framework_load_options": {"initial_framework_retries": 1}}})";
+
+constexpr const char k_ipf_in_process_env_name[] = "OV_AUTO_IPF_IN_PROCESS_PROVIDERS";
+
+// Isolated hosting is the default; in-process hosting is opt-in via OV_AUTO_IPF_IN_PROCESS_PROVIDERS=1.
+static bool in_process_hosting_requested() {
+    try {
+        return ov::util::getenv_bool(k_ipf_in_process_env_name);
+    } catch (const std::exception& e) {
+        LOG_WARNING_TAG("TelemetryClient: invalid %s value: %s; assuming isolated hosting",
+                        k_ipf_in_process_env_name,
+                        e.what());
+        return false;
+    }
+}
+
+// Utilization snapshot sampling interval for the background thread. Device selection is served
+// from the cached snapshot, so this only bounds how stale the utilization input may get and how
+// often the AISelector provider is queried.
+constexpr uint64_t k_ipf_sampling_interval_ms = 100;
+// A cached snapshot older than this many sampling intervals counts as telemetry unavailable
+// instead of ranking devices on frozen values.
+constexpr uint64_t k_snapshot_staleness_intervals = 10;
+// Stop polling while selection consumes no snapshot; the next fetch resumes the sampler.
+constexpr uint64_t k_sampler_quiescence_ms = 30000;
 
 void gear_changed_callback(const char* path, const char* event, void* context);
 
@@ -98,6 +150,23 @@ std::optional<float> extract_utilization(const nlohmann::json& performance,
 
 }  // namespace
 
+// Default IPF entry points; unit tests replace these via IpfApiOverrides (see Impl's constructors).
+static ipf_err_t real_ipf_create(const char* config, void** handle) {
+    return IpfCreate(config, handle);
+}
+
+static void real_ipf_destroy(void* handle) {
+    IpfDestroy(handle);
+}
+
+static ipf_err_t real_ipf_get_node(void* handle, const char* path, char* buffer, size_t* len) {
+    return IpfGetNode(handle, path, buffer, len);
+}
+
+static ipf_err_t real_ipf_get_value(void* handle, const char* path, char* buffer, size_t* len) {
+    return IpfGetValue(handle, path, buffer, len);
+}
+
 // Calls into the statically linked IPF ClientApi through the plain-C ABI (ClientApiC.h).
 class TelemetryClient::Impl {
 public:
@@ -142,19 +211,45 @@ public:
         }
     }
 
-    Impl() {
-        const ipf_err_t status = IpfCreate(nullptr, &m_handle);
-        if (status != IpfError::IPF_ERR_OK) {
-            m_handle = nullptr;
-            LOG_WARNING_TAG("TelemetryClient: IPF ClientApi initialization failed: %s: %s",
-                            ipf_ef_error_str(status),
-                            IpfGetLastErrorMessage());
-            return;
+    Impl(uint64_t sampling_interval_ms = k_ipf_sampling_interval_ms, const IpfApiOverrides& overrides = {})
+        : m_overrides(overrides), m_sampling_interval_ms(sampling_interval_ms) {
+        // Install test overrides before any IPF call happens below.
+        if (m_overrides.create) {
+            m_create = [this](const char* config, void** handle) {
+                return static_cast<ipf_err_t>(m_overrides.create(config, handle));
+            };
         }
-        LOG_INFO_TAG("TelemetryClient: IPF ClientApi initialized successfully");
+        if (m_overrides.destroy) {
+            m_destroy = [this](void* handle) { m_overrides.destroy(handle); };
+        }
+        if (m_overrides.query_node) {
+            m_query_node = [this](void* handle, const char* path, char* buffer, size_t* len) {
+                return static_cast<ipf_err_t>(m_overrides.query_node(handle, path, buffer, len));
+            };
+        }
+        if (m_overrides.query_value) {
+            m_query_value = [this](void* handle, const char* path, char* buffer, size_t* len) {
+                return static_cast<ipf_err_t>(m_overrides.query_value(handle, path, buffer, len));
+            };
+        }
+        if (in_process_hosting_requested()) {
+            if (init_in_process_client()) {
+                LOG_INFO_TAG("TelemetryClient: initialized with providers hosted in-process (opt-in)");
+            } else {
+                LOG_WARNING_TAG("TelemetryClient: in-process hosting unavailable, falling back to isolation");
+                init_isolated_client();
+            }
+        } else {
+            LOG_INFO_TAG("TelemetryClient: initialized with providers hosted in isolated processes (default)");
+            init_isolated_client();
+        }
+        // The sampler starts lazily from fetch_utilization_snapshot(); availability-only clients
+        // pay no background polling.
     }
 
     ~Impl() {
+        // Join the sampler before touching the handle it reads through.
+        stop_snapshot_sampler();
         if (m_handle != nullptr) {
             if (m_gear_event_registered) {
                 const ipf_err_t unreg_status =
@@ -169,7 +264,7 @@ public:
                     (void)m_callback_context.release();
                 }
             }
-            IpfDestroy(m_handle);
+            m_destroy(m_handle);
             m_handle = nullptr;
         }
     }
@@ -178,14 +273,53 @@ public:
         return m_handle != nullptr;
     }
 
-    // Single IPF round trip; the returned JSON snapshot covers every device's utilization at
-    // once, so callers should fetch it once per decision and reuse it for all candidates.
+    // Selection reads the cached snapshot and pays no provider round trip. Empty results are
+    // never cached; a cache older than k_snapshot_staleness_intervals sampling intervals reports
+    // telemetry unavailable instead of ranking devices on frozen values.
     std::string fetch_utilization_snapshot() {
         if (m_handle == nullptr) {
             LOG_DEBUG_TAG("TelemetryClient::fetch_utilization_snapshot: client not initialized");
             return {};
         }
-        return get_node("Platform.Features.AISelector");
+        std::lock_guard<std::mutex> lock(m_snapshot_mutex);
+        // Selection consumes the snapshot now; keep the sampler alive and resume it if it
+        // quiesced (see touch_sampler_activity for the lock-order note).
+        touch_sampler_activity();
+        bool stale = false;
+        if (!m_snapshot_cached.empty()) {
+            const auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - m_snapshot_timestamp)
+                                    .count();
+            if (age_ms <= static_cast<long>(k_snapshot_staleness_intervals * m_sampling_interval_ms)) {
+                m_snapshot_stale_reported = false;
+                return m_snapshot_cached;
+            }
+            stale = true;
+            if (m_sampler_thread.joinable()) {
+                // Failed reads keep the old value but bring no fresh sample; report telemetry
+                // unavailable and let the sampler recover instead of serving frozen data.
+                if (!m_snapshot_stale_reported) {
+                    m_snapshot_stale_reported = true;
+                    LOG_WARNING_TAG("TelemetryClient: cached utilization snapshot is %lld ms old; reporting "
+                                    "telemetry unavailable until the provider answers again",
+                                    static_cast<long long>(age_ms));
+                }
+                return {};
+            }
+        }
+        if (!m_sampler_thread.joinable() && !m_sampler_start_failed) {
+            // The first consumer starts the sampler; this call is served by the read below.
+            start_snapshot_sampler();
+        }
+        if (m_snapshot_cached.empty() || stale) {
+            // Cold path: no fresh sample is available (the sampler has not landed its first
+            // sample, or nothing is running to refresh a stale cache); read synchronously.
+            m_snapshot_cached = get_node(k_ipf_aiselector_path);
+            if (!m_snapshot_cached.empty()) {
+                m_snapshot_timestamp = std::chrono::steady_clock::now();
+            }
+        }
+        return m_snapshot_cached;
     }
 
     // Fetches one snapshot and resolves utilization for every requested device from it.
@@ -260,8 +394,14 @@ private:
         }
         // Context is kept alive here; raw pointer passed to IPF and freed only after confirmed unregister.
         m_callback_context = std::make_unique<std::shared_ptr<std::atomic<int>>>(m_shared_gear);
-        const ipf_err_t reg_status =
-            IpfRegisterEvent(m_handle, k_dtt_gear_changed_path, gear_changed_callback, m_callback_context.get());
+        ipf_err_t reg_status = IpfError::IPF_ERR_OK;
+        {
+            std::lock_guard<std::mutex> lock(m_ipf_api_mutex);
+            reg_status = IpfRegisterEvent(m_handle,
+                                          k_dtt_gear_changed_path,
+                                          gear_changed_callback,
+                                          m_callback_context.get());
+        }
         if (reg_status != IpfError::IPF_ERR_OK) {
             LOG_WARNING_TAG("TelemetryClient: failed to register for %s: %s: %s",
                             k_dtt_gear_changed_path,
@@ -274,46 +414,181 @@ private:
         LOG_INFO_TAG("TelemetryClient: registered for %s", k_dtt_gear_changed_path);
     }
 
-    using IpfQueryFn = ipf_err_t (*)(void*, const char*, char*, size_t*);
+    using IpfQueryFn = std::function<ipf_err_t(void*, const char*, char*, size_t*)>;
 
-    // Query IPF node/value data with the two-call buffer-size protocol.
+    // Query IPF node/value data. The first attempt already passes a buffer that is large enough in
+    // practice (k_ipf_initial_buffer_size), so the payload is returned by a single query. Probing
+    // with a null buffer is not a cheap length lookup: IpfGetNode()/IpfGetValue() execute the whole
+    // query and only afterwards report the required size in len (including the terminating NUL),
+    // discarding what they just fetched. Growing on demand therefore stays the fallback.
     std::string query_ipf_string(IpfQueryFn query_fn, const char* path) {
-        size_t len = 0;
-        ipf_err_t status = query_fn(m_handle, path, nullptr, &len);
-        if (status != IpfError::IPF_ERR_BUFFERTOOSMALL) {
-            // IpfGetLastErrorMessage() is only meaningful for a real failure; do not report it otherwise.
-            LOG_WARNING_TAG("TelemetryClient: IPF query(%s) size query failed: %s: %s",
-                            path,
-                            ipf_ef_error_str(status),
-                            IpfGetLastErrorMessage());
-            return {};
+        // The sampler thread and caller threads share this handle; the IPF client's behavior for
+        // concurrent calls on one instance is not documented, so serialize the queries. The
+        // critical section is a provider round trip in the sub-millisecond range in-process.
+        std::lock_guard<std::mutex> lock(m_ipf_api_mutex);
+        size_t capacity = k_ipf_initial_buffer_size;
+        for (int attempt = 1; attempt <= k_ipf_max_query_attempts; ++attempt) {
+            std::vector<char> buf(capacity);
+            size_t len = capacity;
+            const ipf_err_t status = query_fn(m_handle, path, buf.data(), &len);
+            if (status == IpfError::IPF_ERR_OK) {
+                std::string result(buf.data(), len);
+                if (!result.empty() && result.back() == '\0') {
+                    // len counts the terminating NUL the wrapper appends to the value
+                    result.pop_back();
+                }
+                return result;
+            }
+            if (status != IpfError::IPF_ERR_BUFFERTOOSMALL) {
+                // IpfGetLastErrorMessage() is only meaningful for a real failure; do not report it otherwise.
+                LOG_WARNING_TAG("TelemetryClient: IPF query(%s) failed: %s: %s",
+                                path,
+                                ipf_ef_error_str(status),
+                                IpfGetLastErrorMessage());
+                return {};
+            }
+            if (len == 0 || len > k_ipf_max_buffer_size) {
+                LOG_WARNING_TAG("TelemetryClient: IPF query(%s) reported an implausible buffer size (%zu)", path, len);
+                return {};
+            }
+            LOG_DEBUG_TAG("TelemetryClient: IPF query(%s) attempt %d: buffer of %zu is too small, retrying with %zu",
+                          path,
+                          attempt,
+                          capacity,
+                          len + k_ipf_retry_buffer_margin);
+            capacity = len + k_ipf_retry_buffer_margin;
         }
-        if (len == 0) {
-            LOG_WARNING_TAG("TelemetryClient: IPF query(%s) returned an empty value", path);
-            return {};
-        }
-        std::vector<char> buf(len);
-        status = query_fn(m_handle, path, buf.data(), &len);
-        if (status != IpfError::IPF_ERR_OK) {
-            LOG_WARNING_TAG("TelemetryClient: IPF query(%s) failed: %s: %s",
-                            path,
-                            ipf_ef_error_str(status),
-                            IpfGetLastErrorMessage());
-            return {};
-        }
-        std::string result(buf.data(), len);
-        if (!result.empty() && result.back() == '\0') {
-            result.pop_back();
-        }
-        return result;
+        LOG_WARNING_TAG("TelemetryClient: IPF query(%s) did not fit into a buffer after %d attempts",
+                        path,
+                        k_ipf_max_query_attempts);
+        return {};
     }
 
     std::string get_node(const char* path) {
-        return query_ipf_string(&IpfGetNode, path);
+        return query_ipf_string(m_query_node, path);
     }
 
     std::string get_value(const char* path) {
-        return query_ipf_string(&IpfGetValue, path);
+        return query_ipf_string(m_query_value, path);
+    }
+
+    // Opt-in in-process creation; false (client released) if the config is rejected or reads fail.
+    bool init_in_process_client() {
+        const ipf_err_t status = m_create(k_ipf_provider_config, &m_handle);
+        if (status != IpfError::IPF_ERR_OK) {
+            LOG_DEBUG_TAG("TelemetryClient: IpfCreate(provider_config) failed: %s: %s",
+                          ipf_ef_error_str(status),
+                          IpfGetLastErrorMessage());
+            m_handle = nullptr;
+            return false;
+        }
+        if (in_process_reads_work()) {
+            return true;
+        }
+        // A successful create does not prove the in-process providers serve node reads.
+        m_destroy(m_handle);
+        m_handle = nullptr;
+        return false;
+    }
+
+    // Default creation: providers in separate processes, full framework discovery budget.
+    void init_isolated_client() {
+        const ipf_err_t status = m_create(nullptr, &m_handle);
+        if (status != IpfError::IPF_ERR_OK) {
+            m_handle = nullptr;
+            LOG_WARNING_TAG("TelemetryClient: IPF ClientApi initialization failed: %s: %s",
+                            ipf_ef_error_str(status),
+                            IpfGetLastErrorMessage());
+            return;
+        }
+        LOG_INFO_TAG("TelemetryClient: IPF ClientApi initialized successfully");
+    }
+
+    // Starts the sampler once, from the first utilization fetch.
+    void start_snapshot_sampler() {
+        {
+            std::lock_guard<std::mutex> lock(m_sampler_mutex);
+            m_last_fetch_time = std::chrono::steady_clock::now();
+        }
+        try {
+            m_sampler_thread = std::thread([this] { snapshot_sampler_loop(); });
+        } catch (const std::system_error& e) {
+            // Without the sampler, fetch_utilization_snapshot() reads synchronously per call.
+            m_sampler_start_failed = true;
+            LOG_WARNING_TAG("TelemetryClient: failed to start the snapshot sampler thread: %s", e.what());
+        }
+    }
+
+    // Records that selection consumed a snapshot; resumes a quiesced sampler. Called with
+    // m_snapshot_mutex held; the sampler never takes it while holding m_sampler_mutex.
+    void touch_sampler_activity() {
+        std::lock_guard<std::mutex> lock(m_sampler_mutex);
+        m_last_fetch_time = std::chrono::steady_clock::now();
+        if (m_sampler_quiesced) {
+            m_sampler_quiesced = false;
+            m_sampler_wake.notify_all();
+        }
+    }
+
+    void stop_snapshot_sampler() {
+        if (!m_sampler_thread.joinable()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_sampler_mutex);
+            m_stop_sampling = true;
+        }
+        m_sampler_wake.notify_all();
+        m_sampler_thread.join();
+    }
+
+    // Waits out the sampling interval, then refreshes the snapshot; parks while selection
+    // consumes nothing for k_sampler_quiescence_ms. Only the cache update takes the snapshot
+    // mutex, and exceptions must not escape into the std::thread terminate handler.
+    void snapshot_sampler_loop() {
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lock(m_sampler_mutex);
+                if (!m_sampler_quiesced &&
+                    std::chrono::steady_clock::now() - m_last_fetch_time >=
+                        std::chrono::milliseconds(k_sampler_quiescence_ms)) {
+                    m_sampler_quiesced = true;
+                    LOG_DEBUG_TAG("TelemetryClient: quiescing snapshot sampler, no fetch for %llu ms",
+                                  static_cast<unsigned long long>(k_sampler_quiescence_ms));
+                }
+                while (!m_stop_sampling && m_sampler_quiesced) {
+                    m_sampler_wake.wait(lock);
+                }
+                if (m_stop_sampling) {
+                    return;
+                }
+                if (m_sampler_wake.wait_for(lock,
+                                            std::chrono::milliseconds(m_sampling_interval_ms),
+                                            [this] { return m_stop_sampling; })) {
+                    return;
+                }
+            }
+            try {
+                const std::string snapshot = get_node(k_ipf_aiselector_path);
+                if (!snapshot.empty()) {
+                    std::lock_guard<std::mutex> lock(m_snapshot_mutex);
+                    m_snapshot_cached = snapshot;
+                    m_snapshot_timestamp = std::chrono::steady_clock::now();
+                }
+            } catch (const std::exception& e) {
+                LOG_WARNING_TAG("TelemetryClient: snapshot sampler exception: %s, keeping previous snapshot", e.what());
+            } catch (...) {
+                LOG_WARNING_TAG("TelemetryClient: unknown snapshot sampler exception, keeping previous snapshot");
+            }
+        }
+    }
+
+    // Probe the nodes AUTO actually reads: one successful read means the in-process plumbing
+    // works; none means the hosting mode itself is suspect and the caller retreats to isolation.
+    // Reads bypass fetch_utilization_snapshot() so the probe cannot start the sampler before
+    // the hosting mode is settled.
+    bool in_process_reads_work() {
+        return !get_node(k_ipf_aiselector_path).empty() || !get_node(k_dtt_root_path).empty();
     }
 
     // DTT requires reading its root node once to refresh the subtree before individual value queries.
@@ -387,6 +662,29 @@ private:
     }
 
     void* m_handle = nullptr;
+    // Snapshot cache served to device selection; the timestamp bounds how stale it may get.
+    std::mutex m_snapshot_mutex;
+    std::string m_snapshot_cached;
+    std::chrono::steady_clock::time_point m_snapshot_timestamp{};
+    bool m_snapshot_stale_reported = false;  // rate-limits the staleness warning
+    // IPF entry points; unit tests replace them via IpfApiOverrides.
+    std::function<ipf_err_t(const char*, void**)> m_create = &real_ipf_create;
+    std::function<void(void*)> m_destroy = &real_ipf_destroy;
+    std::function<ipf_err_t(void*, const char*, char*, size_t*)> m_query_node = &real_ipf_get_node;
+    std::function<ipf_err_t(void*, const char*, char*, size_t*)> m_query_value = &real_ipf_get_value;
+    IpfApiOverrides m_overrides;
+    uint64_t m_sampling_interval_ms = k_ipf_sampling_interval_ms;
+    // Serializes IPF node/value and event-registration calls across the sampler and callers;
+    // concurrent use of one client handle is not documented by the IPF C ABI.
+    std::mutex m_ipf_api_mutex;
+    std::thread m_sampler_thread;
+    std::mutex m_sampler_mutex;
+    std::condition_variable m_sampler_wake;
+    bool m_stop_sampling = false;
+    // Sampler bookkeeping under m_sampler_mutex (see touch_sampler_activity).
+    std::chrono::steady_clock::time_point m_last_fetch_time{};
+    bool m_sampler_quiesced = false;
+    bool m_sampler_start_failed = false;  // thread creation failed: stay with synchronous reads
     std::atomic<bool> m_gear_tracking_initialized{false};
     std::atomic<int> m_last_logged_gear{-1};
     bool m_gear_event_registered = false;
@@ -421,6 +719,13 @@ void gear_changed_callback(const char* path, const char* event, void* context) {
 }
 
 TelemetryClient::TelemetryClient() : m_impl(std::make_unique<Impl>()) {}
+
+#if defined(MULTIUNITTEST) && defined(OV_AUTO_ENABLE_IPF)
+TelemetryClient::TelemetryClient(const IpfApiOverrides& overrides)
+    : m_impl(std::make_unique<Impl>(overrides.sampling_interval_ms != 0 ? overrides.sampling_interval_ms
+                                                                        : k_ipf_sampling_interval_ms,
+                                    overrides)) {}
+#endif
 
 TelemetryClient::~TelemetryClient() = default;
 
@@ -476,6 +781,7 @@ std::optional<float> parse_utilization_from_aiselector_json_for_test(const std::
                                                                      const std::string& device_type) {
     return utilization_from_snapshot(json_str, device_name, device_type);
 }
+
 #endif
 
 }  // namespace device_monitor
