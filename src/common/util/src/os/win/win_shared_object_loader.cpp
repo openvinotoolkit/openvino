@@ -3,6 +3,7 @@
 //
 
 #include <sstream>
+#include <stdexcept>
 
 #include "openvino/util/file_util.hpp"
 #include "openvino/util/shared_object.hpp"
@@ -124,6 +125,19 @@ void* get_symbol(const std::shared_ptr<void>& shared_object, const char* symbol_
         throw std::runtime_error(ss.str());
     }
     return proc_addr;
+}
+
+bool is_address_in_shared_object(const std::shared_ptr<void>& shared_object, const void* address) {
+    if (!shared_object || address == nullptr) {
+        return false;
+    }
+    try {
+        // GetModuleHandleEx with the address of a function returns the module that defines it, never a module that
+        // imports it (and never a forwarder, which lives in the module that defines the forwarded function).
+        return get_shared_object_base(address) == shared_object.get();
+    } catch (const std::runtime_error&) {
+        return false;
+    }
 }
 
 const void* get_shared_object_base(const void* address_in_library) {

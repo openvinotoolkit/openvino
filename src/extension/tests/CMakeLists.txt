@@ -73,6 +73,47 @@ foreach(suffix IN ITEMS a b)
 endforeach()
 
 #
+# A legacy extension library that does not define its handshake entry points itself: mock_legacy_linked exports
+# create_extensions only through a dependency library it links (the linker keeps a library no symbol of it is used from
+# only with --no-as-needed). The entry points a loader sees must be the ones the library under test defines, so this one
+# is loaded as a legacy extension and never as a two-phase one.
+#
+set(OV_EXT_LINKED_MOCK_TARGETS)
+if(UNIX)
+    set(dependency_target ov_runtime_ext_mock_dependency)
+    add_library(${dependency_target} SHARED ${CMAKE_CURRENT_SOURCE_DIR}/mocks/protocol/mock_extension.cpp)
+    target_compile_definitions(${dependency_target} PRIVATE
+        MOCK_KIND_OK
+        MOCK_EXTENSION_NAME="ov_runtime_ext_mock_dependency")
+    target_link_libraries(${dependency_target} PRIVATE openvino::runtime openvino::core::dev)
+    set_target_properties(${dependency_target} PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks)
+
+    set(linked_target ov_runtime_ext_mock_legacy_linked)
+    add_library(${linked_target} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/mocks/protocol/mock_extension.cpp)
+    target_compile_definitions(${linked_target} PRIVATE MOCK_KIND_LEGACY MOCK_EXTENSION_NAME="ov_runtime_ext_mock_legacy")
+    target_link_libraries(${linked_target} PRIVATE openvino::runtime openvino::core::dev
+                          -Wl,--no-as-needed ${dependency_target})
+    set_target_properties(${linked_target} PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks)
+
+    # A plain library that defines no entry point of its own: it exports none either, even though it links the
+    # extension library of the build, which does (the library is kept with --no-as-needed). It links no library of this
+    # tree that links it back, so it installs the way every other test binary of this directory does.
+    set(plain_target ov_runtime_ext_mock_plain_linked)
+    add_library(${plain_target} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/mocks/protocol/plain_library.cpp)
+    target_link_libraries(${plain_target} PRIVATE openvino::runtime openvino::core::dev
+                          -Wl,--no-as-needed ${TARGET_NAME})
+    set_target_properties(${plain_target} PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks)
+    list(APPEND OV_EXT_LINKED_MOCK_TARGETS ${dependency_target} ${linked_target} ${plain_target})
+endif()
+list(APPEND OV_EXT_MOCK_TARGETS ${OV_EXT_LINKED_MOCK_TARGETS})
+
+#
 # Complex mock: a legitimate extension with multi-input / multi-output / multi-stage GPU operations and a plugin pass
 # (mocks/complex, loaded with mock_library("pair"))
 #

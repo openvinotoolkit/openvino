@@ -343,6 +343,30 @@ TEST(RuntimeExtensionHandshake, LegacyEntryFallback) {
     EXPECT_EQ(exts.size(), 1u);
 }
 
+#ifdef __linux__
+TEST(RuntimeExtensionHandshake, EntryPointsOfADependencyAreNotTheLibrarysOwn) {
+    // The library defines only create_extensions, but the symbol of its dependency is visible through its handle: the
+    // dependency's two-phase entry points must not make a legacy library a runtime extension library.
+    auto dependency = ov::util::load_shared_object(mock_library("dependency"));
+    auto so = ov::util::load_shared_object(mock_library("legacy_linked"));
+    ASSERT_NE(dlsym(so.get(), OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME), nullptr)
+        << "precondition: the entry point of the dependency is visible through this library";
+    ASSERT_NE(dlsym(dependency.get(), OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME), nullptr);
+
+    std::vector<ov::Extension::Ptr> exts;
+    ASSERT_NO_THROW(exts = ov::detail::load_extensions(so));
+    EXPECT_EQ(exts.size(), 1u);
+    EXPECT_EQ(create_calls(dependency), 0u) << "the dependency's handshake ran instead of create_extensions";
+}
+
+TEST(RuntimeExtensionHandshake, ADependencyDoesNotGiveAPlainLibraryEntryPoints) {
+    auto so = ov::util::load_shared_object(mock_library("plain_linked"));
+    ASSERT_NE(dlsym(so.get(), OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME), nullptr)
+        << "precondition: the entry point of the dependency is visible through this library";
+    EXPECT_FALSE(ov::detail::has_extension_entry_points(so));
+}
+#endif
+
 TEST(RuntimeExtensionHandshake, CoreAddExtensionReportsHandshakeError) {
     ov::Core core;
     try {

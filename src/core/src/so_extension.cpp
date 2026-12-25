@@ -358,8 +358,12 @@ RuntimeExtensionLibraryRegistry& runtime_extension_registry() {
 }
 
 /**
- * @brief A runtime extension library that exports both of the two phase entry points, or neither (they are checked
- * together). A library that exports only one of them is a broken runtime extension library.
+ * @brief A runtime extension library that defines both of the two phase entry points, or neither (they are checked
+ * together). A library that defines only one of them is a broken runtime extension library.
+ *
+ * The entry points must be defined by the library itself: a symbol lookup through the handle of a library also finds
+ * the symbols of the libraries it depends on, so a legacy extension library that links a runtime extension library
+ * would otherwise be taken for a runtime extension library and its dependency's handshake would run.
  */
 enum class EntryPointState {
     NONE,
@@ -378,9 +382,13 @@ struct RuntimeExtensionEntryPoints {
 };
 
 RuntimeExtensionEntryPoints detect_entry_points(const std::shared_ptr<void>& so) {
+    const auto own_entry = [&so](const char* name) -> void* {
+        void* symbol = find_entry(so, name);
+        return symbol != nullptr && ov::util::is_address_in_shared_object(so, symbol) ? symbol : nullptr;
+    };
     RuntimeExtensionEntryPoints entries;
-    entries.query_symbol = find_entry(so, OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME);
-    entries.create_symbol = find_entry(so, OV_RUNTIME_EXTENSION_CREATE_ENTRY_NAME);
+    entries.query_symbol = own_entry(OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME);
+    entries.create_symbol = own_entry(OV_RUNTIME_EXTENSION_CREATE_ENTRY_NAME);
     if (entries.query_symbol != nullptr) {
         entries.state = entries.create_symbol != nullptr ? EntryPointState::TWO_PHASE : EntryPointState::QUERY_ONLY;
     } else {
