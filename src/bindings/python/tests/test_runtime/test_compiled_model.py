@@ -2,7 +2,9 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import gc
 import os
+import weakref
 import pytest
 import numpy as np
 
@@ -21,6 +23,7 @@ from tests.utils.helpers import (
 from openvino import Model, Shape, Core, Tensor, serialize
 from openvino import AttentionCache, ConstOutput
 
+import openvino.opset13 as ops
 import openvino.properties as props
 import openvino.properties.hint as hints
 
@@ -95,6 +98,33 @@ def test_export_import_tensor(device):
     res = new_compiled.infer_new_request({"data": img})
 
     assert np.argmax(res[new_compiled.outputs[0]]) == 531
+
+
+def test_export_import_shared_tensor_outlives_array(device):
+    core = Core()
+
+    if props.device.Capability.EXPORT_IMPORT not in core.get_property(device, props.device.capabilities):
+        pytest.skip(
+            f"{core.get_property(device, props.device.full_name)} plugin "
+            "due-to export, import model API isn't implemented."
+        )
+
+    def import_from_shared_tensor():
+        param = ops.parameter([4], np.float32)
+        model = Model([ops.add(param, ops.constant(np.arange(4, dtype=np.float32)))], [param])
+        user_stream = core.compile_model(model, device).export_model()
+        blob = np.frombuffer(user_stream.getvalue(), dtype=np.uint8).copy()
+        compiled = core.import_model(Tensor(blob, shared_memory=True), device)
+        return compiled, weakref.ref(blob)
+
+    # Only the imported model holds the blob now. CPU imports it without a copy, so it must keep the array alive.
+    new_compiled, blob_ref = import_from_shared_tensor()
+    gc.collect()
+    if device == "CPU":
+        assert blob_ref() is not None
+
+    res = new_compiled.infer_new_request({0: np.ones(4, dtype=np.float32)})
+    assert np.array_equal(res[0], np.arange(1, 5, dtype=np.float32))
 
 
 def test_export_import_with_encryption(device):
