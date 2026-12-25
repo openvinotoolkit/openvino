@@ -163,7 +163,7 @@ community-based projects involving OpenVINO, see the
    .. grid-item::
 
       * :doc:`LLM inference with Optimum-intel <../../openvino-workflow-generative/inference-with-optimum-intel>`
-      * `A notebook example: llm-agent-rag <https://github.com/openvinotoolkit/openvino_notebooks/blob/latest/notebooks/llm-agent-react/llm-agent-rag-llamaindex.ipynb>`__
+      * `A notebook example: llm-agent-rag <https://github.com/openvinotoolkit/openvino_notebooks/blob/latest/notebooks/llm-agent-rag-llamaindex/llm-agent-rag-llamaindex.ipynb>`__
       * `Inference documentation <https://docs.llamaindex.ai/en/stable/examples/llm/openvino/>`__
       * `Rerank documentation <https://docs.llamaindex.ai/en/stable/examples/node_postprocessor/openvino_rerank/>`__
       * `Embeddings documentation <https://docs.llamaindex.ai/en/stable/examples/embeddings/openvino/>`__

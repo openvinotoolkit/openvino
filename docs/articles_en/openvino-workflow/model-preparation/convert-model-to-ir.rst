@@ -56,7 +56,7 @@ used by OpenVINO, typically obtained by converting models of supported framework
 
               For more details on conversion, refer to the
               :doc:`guide <convert-model-pytorch>`
-              and an example `tutorial <https://github.com/openvinotoolkit/openvino_notebooks/blob/latest/notebooks/pytorch-to-openvino/pytorch-onnx-to-openvino.ipynb>`__
+              and an example `tutorial <https://github.com/openvinotoolkit/openvino_notebooks/blob/latest/notebooks/pytorch-to-openvino/pytorch-to-openvino.ipynb>`__
               on this topic.
 
    .. tab-item:: TensorFlow
@@ -345,7 +345,7 @@ used by OpenVINO, typically obtained by converting models of supported framework
 
               For more details on conversion, refer to the
               :doc:`guide <convert-model-onnx>`
-              and an example `tutorial <https://github.com/openvinotoolkit/openvino_notebooks/blob/latest/notebooks/pytorch-to-openvino/pytorch-onnx-to-openvino.ipynb>`__
+              and an example `tutorial <https://github.com/openvinotoolkit/openvino_notebooks/blob/latest/notebooks/pytorch-to-openvino/pytorch-to-openvino.ipynb>`__
               on this topic.
 
 
