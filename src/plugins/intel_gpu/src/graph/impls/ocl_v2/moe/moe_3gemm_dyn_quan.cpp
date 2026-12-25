@@ -31,6 +31,9 @@ size_t MoE3GemmDynQuan::get_activation_group_size(const RuntimeParams& params, P
 }
 
 bool MoE3GemmDynQuan::is_supported(const RuntimeParams& params) {
+    if (params.typed_desc<moe_3gemm_fused_compressed>()->_is_gemm2_bias_swiglu_clamp) {
+        return false;
+    }
     const auto& id = params.desc->id;
     if (params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)).data_type != ov::element::f16) {
         GPU_DEBUG_TAGGED(TRACE, "dynquan") << id << " turned off: only f16 activations are supported" << std::endl;
