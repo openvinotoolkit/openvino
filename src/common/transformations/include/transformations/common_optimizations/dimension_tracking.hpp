@@ -39,7 +39,9 @@ void mark_batch(const std::shared_ptr<ov::op::v0::Parameter>& parameter,
                 P2Btype& map,
                 const std::unordered_set<std::shared_ptr<Symbol>>& batches);
 void mark_no_batch(const std::shared_ptr<ov::op::v0::Parameter>& parameter, P2Btype& map);
-void mark_layout_independent_batch(const std::shared_ptr<ov::op::v0::Parameter>& parameter,
+/// Marks the outermost tracked dimension of `parameter` as batch if it reaches `result`, otherwise marks no batch.
+/// Returns true if the batch dimension was dropped, i.e. it does not reach `result` while an inner dimension does.
+bool mark_layout_independent_batch(const std::shared_ptr<ov::op::v0::Parameter>& parameter,
                                    const std::shared_ptr<ov::Node>& result,
                                    P2Btype& map);
 void mark_with_unique_dimension_symbols(const std::shared_ptr<Model>& m);

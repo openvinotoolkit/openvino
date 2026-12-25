@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <optional>
 #include <queue>
 #include <string>
 
@@ -15,10 +16,14 @@
 #include "openvino/core/dimension.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/concat.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/pass/manager.hpp"
 #include "transformations/common_optimizations/divide_fusion.hpp"
@@ -314,6 +319,48 @@ TEST(TransformationTests, AutoBatch_FindBatch_NegativeTracking) {
 
     const auto& out_shape = f->get_results()[0]->get_output_partial_shape(0);
     ASSERT_TRUE(!out_shape[0].get_symbol()) << out_shape;
+}
+
+class FindBatchTestsF : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::pass::FindBatch>();
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        const auto& params = model->get_parameters();
+        ASSERT_EQ(params.size(), expected_batch_dims.size());
+        for (size_t i = 0; i < params.size(); ++i) {
+            const auto& shape = params[i]->get_partial_shape();
+            for (size_t d = 0; d < shape.size(); ++d)
+                EXPECT_EQ(shape[d].has_symbol(), expected_batch_dims[i] == d)
+                    << params[i]->get_friendly_name() << " dim " << d << " " << shape;
+        }
+    }
+
+    // Expected batch dimension of each Parameter (in model order); std::nullopt means no batch.
+    std::vector<std::optional<size_t>> expected_batch_dims;
+};
+
+// The outermost dim of `indices` is squeezed away on a layout-agnostic path while its sequence dim still reaches
+// the Result. The sequence dim must not be promoted to batch, and since `indices` carries per-request data that
+// cannot be batched, `table` must not be batched either.
+TEST_F(FindBatchTestsF, DroppedBatchDimMakesModelUnbatchable) {
+    const auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1, 1024});
+    const auto table = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4096, 512});
+
+    const auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+    const auto gather = std::make_shared<ov::op::v8::Gather>(table, indices, axis);  // [1, 1, 1024, 512]
+    const auto convert = std::make_shared<ov::op::v0::Convert>(gather, ov::element::f16);
+    const auto squeeze =
+        std::make_shared<ov::op::v0::Squeeze>(convert, ov::op::v0::Constant::create(ov::element::i64, {1}, {1}));
+    const auto unsqueeze =
+        std::make_shared<ov::op::v0::Unsqueeze>(squeeze, ov::op::v0::Constant::create(ov::element::i64, {1}, {2}));
+
+    model = std::make_shared<ov::Model>(ov::OutputVector{unsqueeze}, ov::ParameterVector{indices, table});
+    expected_batch_dims = {std::nullopt, std::nullopt};
 }
 
 TEST(TransformationTests, AutoBatch_FindBatch_AutoBatch_LabelPropagation_DO_detachment) {
