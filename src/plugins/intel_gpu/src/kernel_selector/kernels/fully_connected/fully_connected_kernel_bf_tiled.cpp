@@ -17,6 +17,13 @@ static constexpr size_t lws_batches = 8;
 static constexpr size_t simd = 16;
 static constexpr size_t input_load_size = 4;
 static constexpr size_t min_quantize_grp_size = (simd * 2);  // SIMD * (min value of tile_ifm)
+static constexpr size_t default_max_tile_b = 8;
+static constexpr size_t limited_max_tile_b = 4;
+static constexpr size_t horizontal_dq_max_tile_b = 5;
+static constexpr size_t min_output_f_for_horizontal_dq_tile_b5 = 16384;
+// Smaller groups accumulate more partials into the running sum and need FP32 promotion.
+static constexpr size_t min_scale_group_for_half_accumulation = 64;
+static constexpr size_t min_scale_group_for_tile_b_limit = 128;
 static constexpr size_t min_slm_size = 256;
 static std::vector<size_t> available_quantize_grp_size = {128, 64, 32};
 
@@ -151,6 +158,14 @@ size_t get_dynamic_quantize_group_size(const fully_connected_params& params) {
     return 0;
 }
 
+bool should_promote_fc_accumulator(const fully_connected_params& params) {
+    if (params.inputs[0].GetDType() != Datatype::F16) {
+        return false;
+    }
+
+    return !params.compressed || get_scale_group_size(params) < min_scale_group_for_half_accumulation;
+}
+
 bool should_dynamic_quantize(const fully_connected_params& params) {
     size_t dynamic_quantization_group_size = get_dynamic_quantize_group_size(params);
 
@@ -200,6 +215,36 @@ bool should_dynamic_quantize(const fully_connected_params& params) {
                                               << kernel_selector::toString(params.inputs[0].GetDType()) << ") and quantizable weight ("
                                               << kernel_selector::toString(params.weights.GetDType()) << ")" << std::endl;
     return false;
+}
+
+size_t get_max_tile_b(const fully_connected_params& params) {
+    const auto weight_type = params.weights.GetDType();
+    const bool compressed_int4 = params.compressed && (weight_type == WeightsType::INT4 || weight_type == WeightsType::UINT4);
+    const bool dq_eligible_weights = is_weight_dyn_quantizable(params);
+    if (params.engineInfo.supports_immad || !should_promote_fc_accumulator(params) || (!compressed_int4 && !dq_eligible_weights) ||
+        get_scale_group_size(params) % simd != 0) {
+        return default_max_tile_b;
+    }
+
+    if (!should_dynamic_quantize(params)) {
+        return compressed_int4 ? limited_max_tile_b : default_max_tile_b;
+    }
+
+    const auto output_f = get_output_aligned_bf_size(params, false).second;
+    if (!is_weight_horizontal(params, output_f)) {
+        return default_max_tile_b;
+    }
+
+    const auto scale_group_size = get_scale_group_size(params);
+    if (compressed_int4 && scale_group_size < min_scale_group_for_tile_b_limit) {
+        return output_f >= min_output_f_for_horizontal_dq_tile_b5 ? horizontal_dq_max_tile_b : limited_max_tile_b;
+    }
+
+    if (scale_group_size < min_scale_group_for_tile_b_limit) {
+        return default_max_tile_b;
+    }
+
+    return output_f > min_output_f_for_horizontal_dq_tile_b5 ? horizontal_dq_max_tile_b : limited_max_tile_b;
 }
 
 bool is_weight_vertical(const fully_connected_params& params, size_t output_f) {
@@ -550,6 +595,7 @@ FullyConnected_bf_tiled::tune_params FullyConnected_bf_tiled::GetAutoTuneParams(
 
     if (params.weights.GetDType() == WeightsType::UINT4 || params.weights.GetDType() == WeightsType::INT4 ||
         (is_weight_dyn_quantizable(params) && should_dynamic_quantize(params))) {
+        const auto default_tile_b = static_cast<unsigned int>(get_max_tile_b(params));
         // Only 4bit weight type is fully optimized to use SLM. In default kernel, SLM is not applied to 8bit weight.
         if (!params.is_shape_agnostic && batch == 1) {
             // Tuning for Meteor Lake
@@ -600,12 +646,12 @@ FullyConnected_bf_tiled::tune_params FullyConnected_bf_tiled::GetAutoTuneParams(
             }
 
             if (params.weights.GetLayout() == WeightsLayout::os_iyx_osv16) {
-                return selector.Default(tune_params(8, 1, 1, 4, forced_outer_ofm, 1, 1, EXE_MODE_DEFAULT));
+                return selector.Default(tune_params(default_tile_b, 1, 1, 4, forced_outer_ofm, 1, 1, EXE_MODE_DEFAULT));
             }
             if (params.weights.GetLayout() == WeightsLayout::os_is_yx_osv64_isv2) {
-                return selector.Default(tune_params(8, 4, 1, 2, forced_outer_ofm, 1, 1, EXE_MODE_DEFAULT));
+                return selector.Default(tune_params(default_tile_b, 4, 1, 2, forced_outer_ofm, 1, 1, EXE_MODE_DEFAULT));
             }
-            return selector.Default(tune_params(8, 2, 1, 4, forced_outer_ofm, 1, 1, EXE_MODE_DEFAULT));
+            return selector.Default(tune_params(default_tile_b, 2, 1, 4, forced_outer_ofm, 1, 1, EXE_MODE_DEFAULT));
         }
     } else if (params.compressed && params.engineInfo.supports_immad) {
         return selector.Default(tune_params(1, 1, 1, 4, 1, 1, 1, EXE_MODE_DEFAULT));
@@ -618,7 +664,8 @@ FullyConnected_bf_tiled::tune_params FullyConnected_bf_tiled::GetAutoTuneParams(
             if (params.engineInfo.supports_immad) {
                 selector.Case(tune_params(8, 1, 1, 4, 1, 1, 1, EXE_MODE_AGE_BASED));
             } else {
-                selector.Case(tune_params(8, std::min(max_tile_ofm, 2U), 1, 2, 1, 1, 1, EXE_MODE_AGE_BASED));
+                const auto tile_b = static_cast<unsigned int>(get_max_tile_b(params));
+                selector.Case(tune_params(tile_b, std::min(max_tile_ofm, 2U), 1, 2, 1, 1, 1, EXE_MODE_AGE_BASED));
             }
         } else if (dtype == Datatype::F32) {
             // tune_params(tile_b, tile_ofm, tile_ifm, tile_k, outer_ofm, dispatch_bsv, dispatch_fsv, exec_options)
@@ -914,6 +961,7 @@ JitConstants FullyConnected_bf_tiled::GetJitConstants(const fully_connected_para
 
     auto activation_dt = GetActivationType(params);
     auto accumulator_dt = GetAccumulatorType(params);
+    jit.AddConstant(MakeJitConstant("PROMOTE_FC_ACCUMULATOR", should_promote_fc_accumulator(params) ? 1 : 0));
     jit.Merge(MakeTypeJitConstants(activation_dt, "ACTIVATION"));
     jit.Merge(MakeActivationJitConstants(params.activations, activation_dt, "_TYPED"));
     jit.Merge(MakeTypeJitConstants(accumulator_dt, "ACCUMULATOR"));
@@ -984,7 +1032,10 @@ void FullyConnected_bf_tiled::SetDispatchDataFunc(KernelData& kd, const Dispatch
         // We can use SLM version if `output_batch + default_alignment > min_slm_size(256)`
         // because memory and batch are aligned (whether 16 or 64 elements)
         bool use_slm = (idx.slm >= 0) && (output_batch + default_alignment > min_slm_size);
-        bool use_dyn_b = !use_slm && (idx.dyn_b >= 0) && (idx.quantize < 0) &&
+        const size_t max_tile_b = get_max_tile_b(prim_params);
+        // A four-row dyn_b cap splits M=5..8 into multiple weight-reduction groups and regresses MTL performance.
+        const bool capped_small_batch = max_tile_b == limited_max_tile_b && output_batch >= 5 && output_batch <= 8;
+        bool use_dyn_b = !use_slm && !capped_small_batch && (idx.dyn_b >= 0) && (idx.quantize < 0) &&
                          should_use_dyn_b_kernel(output_batch, prim_params.weights.IFM().v, prim_params.weights.OFM().v, is_swiglu_fused(prim_params));
 
         int execute = idx.default_fc;
@@ -1009,7 +1060,7 @@ void FullyConnected_bf_tiled::SetDispatchDataFunc(KernelData& kd, const Dispatch
         // Configure workgroups for the selected kernel
         if (use_dyn_b) {
             size_t effective_batch = std::max(output_batch, (size_t)1);
-            size_t tile_b = FullyConnected_bf_tiled_dyn_b::SelectTileB(effective_batch);
+            size_t tile_b = FullyConnected_bf_tiled_dyn_b::SelectTileB(effective_batch, max_tile_b);
             FullyConnected_bf_tiled_dyn_b dyn_b_impl;
             auto dyn_b_tparams = FullyConnected_bf_tiled_dyn_b::GetTuneParams(prim_params);
             auto threads = get_output_aligned_bf_size(prim_params, true, static_cast<uint32_t>(tile_b), static_cast<int32_t>(dyn_b_tparams.tile_ofm * simd));

@@ -7,8 +7,8 @@
 //   - Dynamic shapes (shape-agnostic): batch unknown at compile time
 //   - Precompiles 8 tile variants (FORCED_TILE_B=1..8)
 //   - Runtime two-phase dispatch:
-//     1) Main body: selects largest TILE_B in [8..4] that evenly divides batch.
-//        If no exact divisor exists (primes, etc.), uses TILE_B=8.
+//     1) Main body: selects the largest enabled TILE_B in [DYN_B_MAX_TILE_B..4]
+//        that evenly divides batch, falling back to DYN_B_MAX_TILE_B.
 //     2) Tail: remaining (batch % main_tile) elements dispatched with a smaller
 //        tile variant. Zero-overhead when batch is exactly divisible.
 //   - Each tile variant has NO batch-tail bounds checking in hot loops.
@@ -34,6 +34,7 @@
 //   DECOMPRESSION_SCALE_TERM, DECOMPRESSION_ZP_TERM, etc.
 //   W_IDX, TILE_OFM_PER_OSV_SIZE
 //   DECOMPRESSION_SCALE_POST_OP (optional)
+//   DYN_B_MAX_TILE_B - maximum runtime batch tile {4, 8}
 //   BATCH_SIZE - runtime value from shape_info
 // =====================================================================
 
@@ -82,7 +83,7 @@
 #define TO_FILTER_VEC_TYPE(x)      CAT(convert_, FILTER_VEC_TYPE)(x)
 #define TO_ACCUMULATOR_VEC_TYPE(x) CAT(convert_, ACCUMULATOR_VEC_TYPE)(x)
 
-#if ACCUMULATOR_IS_FP
+#if PROMOTE_FC_ACCUMULATOR
 #define FC_ACC_TYPE                float
 #define FC_ACC_VEC_TYPE            MAKE_VECTOR_TYPE(float, TILE_OFM)
 #define TO_FC_ACC_TYPE(x)          convert_float(x)
@@ -124,8 +125,8 @@
 #define INPUT_ELEMENTS_COUNT IFM_SIZE
 
 // =====================================================================
-// Generate 8 tile variants (FORCED_TILE_B = 1..8)
-// Each variant is a clean function with NO batch-tail bounds checking.
+// Generate enabled tile variants. Each variant is a clean function with no
+// batch-tail bounds checking.
 // =====================================================================
 #pragma disable_includes_optimization
 
@@ -145,6 +146,7 @@
 #include "include/fully_connected_gpu_bf_tiled_dyn_b_core.cl"
 #undef FORCED_TILE_B
 
+#if DYN_B_MAX_TILE_B > 4
 #define FORCED_TILE_B 5
 #include "include/fully_connected_gpu_bf_tiled_dyn_b_core.cl"
 #undef FORCED_TILE_B
@@ -160,6 +162,7 @@
 #define FORCED_TILE_B 8
 #include "include/fully_connected_gpu_bf_tiled_dyn_b_core.cl"
 #undef FORCED_TILE_B
+#endif
 
 #pragma enable_includes_optimization
 
@@ -204,8 +207,8 @@
 // =====================================================================
 // Main kernel entry: two-phase runtime TILE_B dispatch
 //
-// Phase 1 (main): Selects largest TILE_B in [8..4] that evenly divides
-//   batch_size. If none exists (primes, etc.), uses TILE_B=8.
+// Phase 1 (main): Selects the largest enabled TILE_B in [DYN_B_MAX_TILE_B..4]
+//   that evenly divides batch_size, falling back to DYN_B_MAX_TILE_B.
 //   Processes floor(batch/main_tb) full tiles.
 // Phase 2 (tail): Remaining batch%main_tb elements are dispatched to
 //   a smaller tile variant. Only runs when batch is not exactly divisible.
@@ -243,6 +246,13 @@ KERNEL(fc_bf_tiled_dyn_b)(
 
     // ---- Select main tile size (must match C++ select_tile_b logic) ----
     uint main_tb;
+#if DYN_B_MAX_TILE_B == 4
+    if (batch_size <= 4) {
+        main_tb = batch_size;
+    } else {
+        main_tb = 4;
+    }
+#else
     if (batch_size <= 8) {
         main_tb = batch_size;
     } else {
@@ -253,6 +263,7 @@ KERNEL(fc_bf_tiled_dyn_b)(
         else if (batch_size % 5 == 0) main_tb = 5;
         else if (batch_size % 4 == 0) main_tb = 4;
     }
+#endif
 
     const uint main_tiles = batch_size / main_tb;
     const uint tail = batch_size - main_tiles * main_tb;
@@ -265,10 +276,12 @@ KERNEL(fc_bf_tiled_dyn_b)(
             case 2: FUNC_CALL(fc_dyn_b_tile2)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 3: FUNC_CALL(fc_dyn_b_tile3)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 4: FUNC_CALL(fc_dyn_b_tile4)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
+#if DYN_B_MAX_TILE_B > 4
             case 5: FUNC_CALL(fc_dyn_b_tile5)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 6: FUNC_CALL(fc_dyn_b_tile6)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 7: FUNC_CALL(fc_dyn_b_tile7)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 8: FUNC_CALL(fc_dyn_b_tile8)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
+#endif
         }
         return;
     }
@@ -281,9 +294,11 @@ KERNEL(fc_bf_tiled_dyn_b)(
             case 2: FUNC_CALL(fc_dyn_b_tile2)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 3: FUNC_CALL(fc_dyn_b_tile3)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 4: FUNC_CALL(fc_dyn_b_tile4)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
+#if DYN_B_MAX_TILE_B > 4
             case 5: FUNC_CALL(fc_dyn_b_tile5)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 6: FUNC_CALL(fc_dyn_b_tile6)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 7: FUNC_CALL(fc_dyn_b_tile7)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
+#endif
         }
     }
     // batch_tile > main_tiles + (tail>0): no work (excess work-items)

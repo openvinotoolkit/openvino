@@ -123,7 +123,7 @@ KERNEL(quantize_input)(
 #define TO_FILTER_VEC_TYPE(x)      CAT(convert_, FILTER_VEC_TYPE)(x)
 #define TO_ACCUMULATOR_VEC_TYPE(x) CAT(convert_, ACCUMULATOR_VEC_TYPE)(x)
 
-#define FC_ACC_NEEDS_PROMOTION     (ACCUMULATOR_IS_FP && ACCUMULATOR_TYPE_SIZE < 4)
+#define FC_ACC_NEEDS_PROMOTION     PROMOTE_FC_ACCUMULATOR
 
 #if FC_ACC_NEEDS_PROMOTION
 #define FC_ACC_TYPE                float
@@ -1697,6 +1697,8 @@ KERNEL(fc)(
             , FUSED_OPS_ARGS
         #endif
         );
+// Forced M-row helpers require one launch tile; larger batches use the guarded default path.
+#if TILE_B >= 5
     } else if (batch_size == 5) {
         FUNC_CALL(fc_bf_tiled_kernel_forced_tile_b5)(
             OPTIONAL_SHAPE_INFO_TENSOR
@@ -1754,6 +1756,7 @@ KERNEL(fc)(
             , FUSED_OPS_ARGS
         #endif
         );
+#endif
     } else {
         #if USE_SLM && DYNAMIC_QUANTIZE
             FUNC_CALL(fc_bf_tiled_kernel_dyn_quan)(

@@ -5,6 +5,20 @@
 #define FUNC_NAME_BATCHED CAT(fc_bf_tiled_kernel_forced_tile_b, FORCED_TILE_B)
 #define FUNC_NAME CAT(_, CAT(CAT(FUNC_NAME_BATCHED, _), KERNEL_ID))
 
+#if FORCED_TILE_B == 1
+#define FORCED_FC_ACC_TYPE       float
+#define FORCED_FC_ACC_VEC_TYPE   MAKE_VECTOR_TYPE(float, TILE_OFM)
+#define FORCED_FC_ACC_VAL_ONE    1.0f
+#define TO_FORCED_FC_ACC_TYPE(x) convert_float(x)
+#define TO_FORCED_FC_ACC_VEC_TYPE(x) CAT(convert_, FORCED_FC_ACC_VEC_TYPE)(x)
+#else
+#define FORCED_FC_ACC_TYPE       FC_ACC_TYPE
+#define FORCED_FC_ACC_VEC_TYPE   FC_ACC_VEC_TYPE
+#define FORCED_FC_ACC_VAL_ONE    FC_ACC_VAL_ONE
+#define TO_FORCED_FC_ACC_TYPE(x) TO_FC_ACC_TYPE(x)
+#define TO_FORCED_FC_ACC_VEC_TYPE(x) TO_FC_ACC_VEC_TYPE(x)
+#endif
+
 inline void (FUNC_NAME)(
     OPTIONAL_SHAPE_INFO_ARG
     const __global INPUT0_TYPE* input,
@@ -47,8 +61,8 @@ inline void (FUNC_NAME)(
     #endif
     uint out_b = ((batch_mega_block * DISPATCH_BSV + batch_mini_block) * FORCED_TILE_B);
 
-    FC_ACC_VEC_TYPE acc[FORCED_TILE_B] = { };
-    INPUT_VEC_TYPE  in_0[FORCED_TILE_B] = { };
+    FORCED_FC_ACC_VEC_TYPE acc[FORCED_TILE_B] = { };
+    INPUT_VEC_TYPE         in_0[FORCED_TILE_B] = { };
 
     FILTER_VEC_TYPE wei = 0;
     uint input_base_offset[FORCED_TILE_B];
@@ -123,7 +137,7 @@ inline void (FUNC_NAME)(
             tmp_wei = (tmp_wei - d_zp) * d_scale;
         #endif
         unroll_for(uint bi = 0; bi < FORCED_TILE_B; ++bi) {
-            acc[bi] = TO_FC_ACC_TYPE(_sub_group_shuffle(tmp_input, bi)) * TO_FC_ACC_VEC_TYPE(tmp_wei);
+            acc[bi] = TO_FORCED_FC_ACC_TYPE(_sub_group_shuffle(tmp_input, bi)) * TO_FORCED_FC_ACC_VEC_TYPE(tmp_wei);
         }
 
         weights_offset += TILE_OFM * SIMD;
@@ -231,10 +245,10 @@ inline void (FUNC_NAME)(
                     #endif
                     #endif
                     #if TILE_OFM > 1
-                    ((FC_ACC_TYPE*)(&acc[bi]))[fi] += TO_FC_ACC_TYPE(((ACCUMULATOR_TYPE*)(&acc_tmp[bi]))[fi]) * TO_FC_ACC_TYPE(ds);
+                    ((FORCED_FC_ACC_TYPE*)(&acc[bi]))[fi] += TO_FORCED_FC_ACC_TYPE(((ACCUMULATOR_TYPE*)(&acc_tmp[bi]))[fi]) * TO_FORCED_FC_ACC_TYPE(ds);
                     acc_tmp[bi][fi] = 0;
                     #else
-                    acc[bi] += TO_FC_ACC_TYPE(acc_tmp[bi]) * TO_FC_ACC_TYPE(ds);
+                    acc[bi] += TO_FORCED_FC_ACC_TYPE(acc_tmp[bi]) * TO_FORCED_FC_ACC_TYPE(ds);
                     acc_tmp[bi] = 0;
                     #endif
                 }
@@ -258,10 +272,10 @@ inline void (FUNC_NAME)(
                 #endif
                 #endif
                 #if TILE_OFM > 1
-                ((FC_ACC_TYPE*)(&acc[bi]))[fi] += TO_FC_ACC_TYPE(((ACCUMULATOR_TYPE*)(&acc_tmp[bi]))[fi]) * TO_FC_ACC_TYPE(ds);
+                ((FORCED_FC_ACC_TYPE*)(&acc[bi]))[fi] += TO_FORCED_FC_ACC_TYPE(((ACCUMULATOR_TYPE*)(&acc_tmp[bi]))[fi]) * TO_FORCED_FC_ACC_TYPE(ds);
                 acc_tmp[bi][fi] = 0;
                 #else
-                acc[bi] += TO_FC_ACC_TYPE(acc_tmp[bi]) * TO_FC_ACC_TYPE(ds);
+                acc[bi] += TO_FORCED_FC_ACC_TYPE(acc_tmp[bi]) * TO_FORCED_FC_ACC_TYPE(ds);
                 acc_tmp[bi] = 0;
                 #endif
             }
@@ -269,7 +283,7 @@ inline void (FUNC_NAME)(
 #endif
 #if !DECOMPRESSION_SCALE_POST_OP
         unroll_for (uint bi = 0; bi < FORCED_TILE_B; ++bi) {
-            acc[bi] += TO_FC_ACC_VEC_TYPE(acc_tmp[bi]);
+            acc[bi] += TO_FORCED_FC_ACC_VEC_TYPE(acc_tmp[bi]);
         }
 #endif
     }
@@ -341,9 +355,9 @@ inline void (FUNC_NAME)(
                         if (total_k < LEFTOVER_IFM) {
                             INPUT0_TYPE in_val = _sub_group_shuffle(((INPUT0_TYPE*)(&in_0[bi]))[total_k / SIMD], total_k % SIMD);
                             #if TILE_OFM > 1
-                            ((FC_ACC_TYPE*)(&acc[bi]))[fi] += TO_FC_ACC_TYPE(in_val) * TO_FC_ACC_TYPE(((ACCUMULATOR_TYPE*)(&wei))[W_IDX]);
+                            ((FORCED_FC_ACC_TYPE*)(&acc[bi]))[fi] += TO_FORCED_FC_ACC_TYPE(in_val) * TO_FORCED_FC_ACC_TYPE(((ACCUMULATOR_TYPE*)(&wei))[W_IDX]);
                             #else
-                            acc[bi] += TO_FC_ACC_TYPE(in_val) * TO_FC_ACC_TYPE(((ACCUMULATOR_TYPE*)(&wei))[W_IDX]);
+                            acc[bi] += TO_FORCED_FC_ACC_TYPE(in_val) * TO_FORCED_FC_ACC_TYPE(((ACCUMULATOR_TYPE*)(&wei))[W_IDX]);
                             #endif
                         }
                     }
@@ -359,7 +373,7 @@ inline void (FUNC_NAME)(
         #ifdef SWIGLU_LENGTH
         #if SWIGLU_SPLIT_TO_GLU_IDX == 0
         if (oi == 0) {
-            acc[bi] /= (FC_ACC_VAL_ONE + native_exp(-(FC_ACC_VAL_ONE * acc[bi])));
+            acc[bi] /= (FORCED_FC_ACC_VAL_ONE + native_exp(-(FORCED_FC_ACC_VAL_ONE * acc[bi])));
             activated[bi] = TO_ACTIVATION_VEC_TYPE(acc[bi]);
         } else {
             activated[bi] *= TO_ACTIVATION_VEC_TYPE(acc[bi]);
@@ -369,7 +383,7 @@ inline void (FUNC_NAME)(
             // swish
             activated[bi] = TO_ACTIVATION_VEC_TYPE(acc[bi]);
         } else {
-            acc[bi] /= (FC_ACC_VAL_ONE + native_exp(-(FC_ACC_VAL_ONE * acc[bi])));
+            acc[bi] /= (FORCED_FC_ACC_VAL_ONE + native_exp(-(FORCED_FC_ACC_VAL_ONE * acc[bi])));
             activated[bi] *= TO_ACTIVATION_VEC_TYPE(acc[bi]);
         }
         #endif
@@ -464,5 +478,10 @@ inline void (FUNC_NAME)(
     // =====================================================================================================================================
 }
 
+#undef TO_FORCED_FC_ACC_VEC_TYPE
+#undef TO_FORCED_FC_ACC_TYPE
+#undef FORCED_FC_ACC_VAL_ONE
+#undef FORCED_FC_ACC_VEC_TYPE
+#undef FORCED_FC_ACC_TYPE
 #undef FUNC_NAME_BATCHED
 #undef FUNC_NAME
