@@ -622,7 +622,9 @@ FullyConnected_bf_tiled::tune_params FullyConnected_bf_tiled::GetAutoTuneParams(
             }
         } else if (dtype == Datatype::F32) {
             // tune_params(tile_b, tile_ofm, tile_ifm, tile_k, outer_ofm, dispatch_bsv, dispatch_fsv, exec_options)
-            if (params.engineInfo.supports_immad) {
+            // f16 weights with f32 activations are not supported by oneDNN, so static kernels of this FC are bf_tiled too.
+            // Keep the same tile_ofm (and so weights layout) as static kernels to avoid a second reordered copy of the weights.
+            if (params.engineInfo.supports_immad && params.weights.GetDType() != WeightsType::F16) {
                 selector.Case(tune_params(8, 1, 1, 4, 1, 1, 1, EXE_MODE_AGE_BASED));
             } else {
                 selector.Case(tune_params(8, std::min(max_tile_ofm, 2U), 1, 1, 1, 1, 1, EXE_MODE_AGE_BASED));
