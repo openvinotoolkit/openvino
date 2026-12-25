@@ -34,7 +34,7 @@ bool matchEagle3TreeMaskString(const std::string& input);
 // Model roles for Eagle3 speculative decoding
 enum class Eagle3ModelRole {
     None,    ///< Not an Eagle3 model
-    Target,  ///< Target model: only outputs last_hidden_state
+    Target,  ///< Target model: verifies drafts (eagle_tree_mask input and/or last_hidden_state output)
     Draft    ///< Draft model: has hidden_states as input, and outputs last_hidden_state
 };
 
@@ -171,6 +171,11 @@ public:
     // Returns true if model is Eagle3 draft or target
     bool is_eagle3_model() const {
         return m_role != Eagle3ModelRole::None;
+    }
+
+    // Returns the role detected by initialize()
+    Eagle3ModelRole role() const {
+        return m_role;
     }
 
     // Store eagle3 specific inputs (eagle_tree_mask, hidden_states) from the inference request
