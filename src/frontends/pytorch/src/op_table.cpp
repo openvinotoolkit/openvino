@@ -186,11 +186,13 @@ OP_CONVERTER(translate_max_pool1d);
 OP_CONVERTER(translate_max_pool2d);
 OP_CONVERTER(translate_max_pool3d);
 OP_CONVERTER(translate_mean);
+OP_CONVERTER(translate_median);
 OP_CONVERTER(translate_meshgrid);
 OP_CONVERTER(translate_min);
 OP_CONVERTER(translate_minimum);
 OP_CONVERTER(translate_movedim);
 OP_CONVERTER(translate_multinomial);
+OP_CONVERTER(translate_nanmedian);
 OP_CONVERTER(translate_narrow);
 OP_CONVERTER(translate_native_multi_head_attention);
 OP_CONVERTER(translate_neg);
@@ -668,6 +670,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::max_pool3d", op::quantizable_op<op::translate_max_pool3d>},
         {"aten::max_pool3d_with_indices", op::quantizable_op<op::translate_max_pool3d>},
         {"aten::mean", op::quantizable_op<op::translate_mean>},
+        {"aten::median", op::translate_median},
         {"aten::meshgrid", op::translate_meshgrid},
         {"aten::min", op::translate_min},
         {"aten::minimum", op::translate_minimum},
@@ -679,6 +682,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::multiply", op::translate_mul},
         {"aten::multiply_", op::translate_mul_},
         {"aten::multinomial", op::translate_multinomial},
+        {"aten::nanmedian", op::translate_nanmedian},
         {"aten::narrow", op::translate_narrow},
         {"aten::ne", op::translate_1to1_match_2_inputs_align_types<opset10::NotEqual>},
         {"aten::neg", op::translate_neg},
