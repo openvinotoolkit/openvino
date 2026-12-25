@@ -43,5 +43,9 @@ public:
     static memory::ptr get_cached_weights(const std::shared_ptr<primitive_inst>& inst, const layout& weights_layout) {
         return inst->_reordered_weights_cache.get(weights_layout);
     }
+    // The unfused subgraph the primitive has built so far, or nullptr (unlike primitive_inst::get_unfused_subgraph(), never builds one)
+    static network::ptr get_unfused_subgraph(const std::shared_ptr<primitive_inst>& inst) {
+        return inst->_unfused_subgraph;
+    }
 };
 }  // namespace cldnn

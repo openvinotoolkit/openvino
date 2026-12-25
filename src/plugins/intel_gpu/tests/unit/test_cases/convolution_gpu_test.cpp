@@ -13,6 +13,7 @@
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/permute.hpp>
+#include <intel_gpu/runtime/compilation_context.hpp>
 
 #include "openvino/reference/convolution.hpp"
 
@@ -13681,6 +13682,106 @@ TEST_P(conv_3d_test_mmad, convolution_gpu_b_fs_zyx_mmad) {
 }
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
+// With f32 or dynamic (the model's own) inference precision, or the ACCURACY execution mode, an f32 oneDNN convolution must request
+// the deterministic implementations (also after a model cache export/import), as the FullyConnected does; the default config and
+// f16 data keep the default ones.
+// A dynamic convolution's oneDNN impls are static, built per shape by create_onednn_primitive_attributes, which every creation path
+// (build, update_impl, create_static_impls_ahead) uses.
+TEST(convolution_gpu_onednn, deterministic_attribute_when_accuracy_is_prioritized) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "oneDNN convolution requires a device with immad";
+
+    const int64_t ic = 16, oc = 16, kernel = 3;
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto k = rg.generate_random_1d<float>(oc * ic * kernel * kernel, -1.0f, 1.0f, 1 << 8);
+    auto weights_mem = engine.allocate_memory({{oc, ic, kernel, kernel}, data_types::f32, format::bfyx});
+    set_values(weights_mem, k);
+
+    struct spatial_input {
+        int64_t h, w;
+        std::vector<float> x;
+        memory::ptr mem;
+    };
+    // A static convolution runs the first input, a dynamic one each input in turn
+    std::vector<spatial_input> inputs = {{8, 8, {}, nullptr}, {10, 10, {}, nullptr}};
+    for (auto& in : inputs) {
+        in.x = rg.generate_random_1d<float>(ic * in.h * in.w, -1.0f, 1.0f, 1 << 8);
+        in.mem = engine.allocate_memory({{1, ic, in.h, in.w}, data_types::f32, format::bfyx});
+        set_values(in.mem, in.x);
+    }
+
+    struct test_case {
+        std::string name;
+        ov::AnyMap properties;
+        bool deterministic;
+    };
+    const std::vector<test_case> cases = {
+        {"default", {}, false},
+        {"f32_inference_precision", {ov::hint::inference_precision(ov::element::f32)}, true},
+        {"dynamic_inference_precision", {ov::hint::inference_precision(ov::element::dynamic)}, true},
+        {"accuracy_execution_mode", {ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY)}, true},
+        {"accuracy_execution_mode_f16_inference_precision",
+         {ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY), ov::hint::inference_precision(ov::element::f16)},
+         true},
+    };
+    for (const auto& c : cases) {
+        for (const bool is_dynamic : {false, true}) {
+            for (const bool is_caching_test : {false, true}) {
+                SCOPED_TRACE(c.name + (is_dynamic ? " dynamic" : " static") + (is_caching_test ? " cached" : ""));
+                const auto in_shape = is_dynamic ? ov::PartialShape{-1, ic, -1, -1} : inputs[0].mem->get_layout().get_partial_shape();
+                topology topology(input_layout("input", layout{in_shape, data_types::f32, format::bfyx}),
+                                  data("weights", weights_mem),
+                                  convolution("conv", input_info("input"), "weights", no_bias, 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+
+                auto config = get_test_default_config(engine);
+                config.set_property(ov::intel_gpu::optimize_data(true));
+                if (is_dynamic)
+                    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+                // Also applies to the static impls a dynamic convolution gets per shape
+                config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv", {format::bfyx, "", impl_types::onednn}}}));
+                config.set_user_property(c.properties);
+
+                auto net = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
+                for (size_t s = 0; s < (is_dynamic ? inputs.size() : 1); ++s) {
+                    const auto& in = inputs[s];
+                    SCOPED_TRACE(std::to_string(in.h) + "x" + std::to_string(in.w));
+                    net->set_input_data("input", in.mem);
+                    auto outputs = net->execute();
+                    if (is_dynamic) {
+                        // Take the impl for this shape, also if it was compiled in the background
+                        net->get_program()->get_compilation_context().wait_all();
+                        outputs = net->execute();
+                    }
+
+                    auto* impl = dynamic_cast<cldnn::onednn::typed_primitive_onednn_impl<cldnn::convolution>*>(net->get_primitive("conv")->get_impl());
+                    ASSERT_NE(impl, nullptr) << "conv is not a oneDNN primitive implementation";
+                    ASSERT_FALSE(impl->is_dynamic());
+                    ASSERT_NE(impl->_attrs, nullptr);
+                    EXPECT_EQ(impl->_attrs->get_deterministic(), c.deterministic);
+
+                    const int64_t out_h = in.h - kernel + 1, out_w = in.w - kernel + 1;
+                    cldnn::mem_lock<float> out(outputs.at("conv").get_memory(), get_test_stream());
+                    ASSERT_GE(out.size(), static_cast<size_t>(oc * out_h * out_w));
+                    for (int64_t o = 0; o < oc; ++o) {
+                        for (int64_t y = 0; y < out_h; ++y) {
+                            for (int64_t xx = 0; xx < out_w; ++xx) {
+                                double ref = 0.0;
+                                for (int64_t i = 0; i < ic; ++i)
+                                    for (int64_t ky = 0; ky < kernel; ++ky)
+                                        for (int64_t kx = 0; kx < kernel; ++kx)
+                                            ref +=
+                                                static_cast<double>(in.x[(i * in.h + y + ky) * in.w + xx + kx]) * k[((o * ic + i) * kernel + ky) * kernel + kx];
+                                ASSERT_NEAR(out[(o * out_h + y) * out_w + xx], ref, 1e-3) << "at (" << o << ", " << y << ", " << xx << ")";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST(convolution_gpu, onednn_custom_format_3d_weights) {
     auto& engine = get_test_engine();
 
