@@ -47,6 +47,64 @@ void rerotate_planes(T* data,
     }
 }
 
+// Throws unless the tensor is a host-accessible, densely packed tensor of the given
+// type and shape, and returns its data pointer.
+void* check_dense_tensor(const ov::SoPtr<ov::ITensor>& tensor,
+                         const ov::element::Type& type,
+                         const ov::Shape& shape,
+                         const char* what) {
+    OPENVINO_ASSERT(tensor, "NPUW: the LongRoPE re-rotation found no tensor bound to the ", what, " input.");
+    OPENVINO_ASSERT(tensor->get_element_type() == type,
+                    "NPUW: LongRoPE re-rotation expects an ",
+                    type,
+                    " ",
+                    what,
+                    ", got ",
+                    tensor->get_element_type(),
+                    ".");
+    OPENVINO_ASSERT(tensor->get_shape() == shape,
+                    "NPUW: LongRoPE re-rotation expects a ",
+                    what,
+                    " of shape ",
+                    shape,
+                    ", got ",
+                    tensor->get_shape(),
+                    ".");
+
+    // Rows are addressed arithmetically from a single base pointer, which holds only
+    // for a canonically packed tensor. Checking the sequence stride alone is not
+    // enough: a view that crops the sequence axis keeps its parent's outer strides, so
+    // every plane past the first would be read at the wrong offset. Demand the whole
+    // row-major stride vector instead.
+    const auto& strides = tensor->get_strides();
+    OPENVINO_ASSERT(strides.size() == shape.size(),
+                    "NPUW: ",
+                    what,
+                    " tensor reports ",
+                    strides.size(),
+                    " strides for rank ",
+                    shape.size(),
+                    ".");
+    size_t dense_stride = type.size();
+    for (size_t d = shape.size(); d-- > 0;) {
+        OPENVINO_ASSERT(strides[d] == dense_stride,
+                        "NPUW: ",
+                        what,
+                        " tensor is not densely packed (stride ",
+                        strides[d],
+                        " at axis ",
+                        d,
+                        ", expected ",
+                        dense_stride,
+                        "), cannot re-rotate in place.");
+        dense_stride *= shape[d];
+    }
+
+    // Resolving the pointer here is itself a check: a device-side tensor that cannot be
+    // mapped to the host throws, and it does so before any other layer was touched.
+    return tensor->data();
+}
+
 }  // anonymous namespace
 
 ov::npuw::longrope::ModeDelta ov::npuw::longrope::make_mode_delta(
@@ -133,6 +191,33 @@ void ov::npuw::longrope::rerotate_keys(const KeyTensorLayout& layout,
                                                      delta_sin,
                                                      delta.half);
         }
+    } else if (layout.type == ov::element::i8 || layout.type == ov::element::u8) {
+        // scale/zp hold one entry per key row, in the key's own row order.
+        for (size_t o = 0; o < layout.outer; ++o) {
+            const size_t row0 = o * layout.seq_len * layout.rows_per_token;
+            if (layout.type == ov::element::i8) {
+                auto* zp = static_cast<int8_t*>(layout.zp);
+                ov::npuw::util::XARCH::rerotate_i8_rows(static_cast<int8_t*>(layout.data) + row0 * layout.head_dim,
+                                                        layout.scale + row0,
+                                                        zp ? zp + row0 : nullptr,
+                                                        num_tokens,
+                                                        layout.rows_per_token,
+                                                        layout.head_dim,
+                                                        delta_cos,
+                                                        delta_sin,
+                                                        delta.half);
+            } else {
+                ov::npuw::util::XARCH::rerotate_u8_rows(static_cast<uint8_t*>(layout.data) + row0 * layout.head_dim,
+                                                        layout.scale + row0,
+                                                        static_cast<uint8_t*>(layout.zp) + row0,
+                                                        num_tokens,
+                                                        layout.rows_per_token,
+                                                        layout.head_dim,
+                                                        delta_cos,
+                                                        delta_sin,
+                                                        delta.half);
+            }
+        }
     } else {
         rerotate_planes(static_cast<float*>(layout.data),
                         layout.outer,
@@ -150,16 +235,19 @@ void ov::npuw::longrope::rerotate_keys(const KeyTensorLayout& layout,
 ov::npuw::longrope::KeyTensorLayout ov::npuw::longrope::check_key_tensor(const ov::SoPtr<ov::ITensor>& tensor,
                                                                          uint32_t seq_dim,
                                                                          uint32_t num_tokens,
-                                                                         const ModeDelta& delta) {
+                                                                         const ModeDelta& delta,
+                                                                         const ov::SoPtr<ov::ITensor>& scale,
+                                                                         const ov::SoPtr<ov::ITensor>& zp) {
     OPENVINO_ASSERT(tensor, "NPUW: a past-key input of a LongRoPE model has no tensor bound to it.");
 
+    // A quantized cache is turned through its scale (and zero-point, if asymmetric);
+    // no other element type reaches the kernels below.
     const auto type = tensor->get_element_type();
-    // A quantized cache cannot be turned without dequantizing it first, and no other
-    // element type reaches the kernels below.
-    OPENVINO_ASSERT(type == ov::element::f16 || type == ov::element::f32,
+    const bool quantized = (type == ov::element::i8 && scale) || (type == ov::element::u8 && scale && zp);
+    OPENVINO_ASSERT(type == ov::element::f16 || type == ov::element::f32 || quantized,
                     "NPUW: a LongRoPE mode change cannot re-rotate a KV cache of element type ",
                     type,
-                    "; only f16 and f32 caches can be turned in place.");
+                    "; only f16, f32 and dynamically quantized i8/u8 caches can be turned in place.");
 
     const auto& shape = tensor->get_shape();
     const size_t rank = shape.size();
@@ -179,46 +267,28 @@ ov::npuw::longrope::KeyTensorLayout ov::npuw::longrope::check_key_tensor(const o
     const size_t seq_len = shape[seq_dim];
     OPENVINO_ASSERT(num_tokens <= seq_len, "NPUW: more cached tokens than the past-key tensor can hold.");
 
-    // Rows are addressed arithmetically from a single base pointer, which holds only
-    // for a canonically packed tensor. Checking the sequence stride alone is not
-    // enough: a view that crops the sequence axis keeps its parent's outer strides, so
-    // every plane past the first would be read at the wrong offset. Demand the whole
-    // row-major stride vector instead.
-    const auto& strides = tensor->get_strides();
-    OPENVINO_ASSERT(strides.size() == rank,
-                    "NPUW: past-key tensor reports ",
-                    strides.size(),
-                    " strides for rank ",
-                    rank,
-                    ".");
-    size_t dense_stride = type.size();
-    for (size_t d = rank; d-- > 0;) {
-        OPENVINO_ASSERT(strides[d] == dense_stride,
-                        "NPUW: past-key tensor is not densely packed (stride ",
-                        strides[d],
-                        " at axis ",
-                        d,
-                        ", expected ",
-                        dense_stride,
-                        "), cannot re-rotate in place.");
-        dense_stride *= shape[d];
-    }
-
     size_t seq_stride = 1u;
     for (size_t d = seq_dim + 1u; d < rank; ++d) {
         seq_stride *= shape[d];
     }
 
     KeyTensorLayout layout;
-    // Resolving the pointer here is itself a check: a device-side tensor that cannot be
-    // mapped to the host throws, and it does so before any other layer was touched.
-    layout.data = tensor->data();
+    layout.data = check_dense_tensor(tensor, type, shape, "past-key");
     layout.type = type;
     layout.outer = tensor->get_size() / (seq_len * seq_stride);
     layout.seq_len = seq_len;
     layout.seq_stride = seq_stride;
     layout.rows_per_token = seq_stride / head_dim;
     layout.head_dim = head_dim;
+    if (quantized) {
+        // One scale (and zero-point) per head row: the key shape with the head axis cut to 1.
+        auto row_shape = shape;
+        row_shape.back() = 1u;
+        layout.scale = static_cast<float*>(check_dense_tensor(scale, ov::element::f32, row_shape, "past-key scale"));
+        if (zp) {
+            layout.zp = check_dense_tensor(zp, type, row_shape, "past-key zero-point");
+        }
+    }
     return layout;
 }
 
@@ -259,8 +329,24 @@ void ov::npuw::longrope::rerotate_cached_keys(const std::shared_ptr<ov::IAsyncIn
                         "NPUW: past-key input ",
                         name,
                         " is missing from the request the LongRoPE mode change has to re-rotate.");
-        layouts.push_back(check_key_tensor(request->get_tensor(port_it->second), seq_dim, num_tokens, delta));
+        // A dynamically quantized cache keeps its per-row scale and zero-point in
+        // separate inputs, named after the layer the key belongs to.
+        ov::SoPtr<ov::ITensor> scale, zp;
+        if (const auto layer = ov::npuw::util::isPastKeyValuesKeyContiguous(name)) {
+            const std::string dq_prefix = "DynamicQuantize/" + std::to_string(*layer) + "/past_key_values/key/";
+            if (const auto it = in_ports.find(dq_prefix + "scale"); it != in_ports.end()) {
+                scale = request->get_tensor(it->second);
+            }
+            if (const auto it = in_ports.find(dq_prefix + "zp"); it != in_ports.end()) {
+                zp = request->get_tensor(it->second);
+            }
+        }
+        layouts.push_back(
+            check_key_tensor(request->get_tensor(port_it->second), seq_dim, num_tokens, delta, scale, zp));
     }
+    OPENVINO_ASSERT(num_tokens == 0u || !layouts.empty(),
+                    "NPUW: the LongRoPE mode changed but the request has no past_key_values.N.key inputs to "
+                    "re-rotate.");
 
     LOG_DEBUG("Re-rotating " << num_tokens << " cached keys of " << layouts.size() << " layers into the "
                              << (to_long ? "long" : "short") << "-factor LongRoPE mode.");

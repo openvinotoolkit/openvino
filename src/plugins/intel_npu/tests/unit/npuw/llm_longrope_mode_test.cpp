@@ -497,10 +497,7 @@ TEST(LLMLongRopeMode, RejectedTransitionLeavesTheCacheAndTheModeAlone) {
     expect_keys_near(crossing.generate_keys(), before, 0.0f);
 
     // The flip is still pending, so a well-formed retry performs it in full.
-    LLMLongRopeModeTestAccess::sync_mode(req,
-                                         LLMLongRopeModeTestAccess::generate_in_ports(req),
-                                         position_ids,
-                                         kCached);
+    LLMLongRopeModeTestAccess::sync_mode(req, LLMLongRopeModeTestAccess::generate_in_ports(req), position_ids, kCached);
     EXPECT_TRUE(LLMLongRopeModeTestAccess::long_mode(req));
     EXPECT_NE(crossing.generate_keys(), before);
 }
@@ -569,8 +566,7 @@ protected:
                                     bool to_long) {
         const auto delta = ov::npuw::longrope::make_mode_delta(tables, 0, num_cached, to_long);
         for (size_t i = 0; i < keys.data.size(); ++i) {
-            auto tensor = ov::get_tensor_impl(
-                ov::Tensor(ov::element::f32, keys.block_shape, keys.data[i].data()));
+            auto tensor = ov::get_tensor_impl(ov::Tensor(ov::element::f32, keys.block_shape, keys.data[i].data()));
             const auto layout = ov::npuw::longrope::check_key_tensor(tensor, seq_dim, keys.live_tokens[i], delta);
             ov::npuw::longrope::rerotate_keys(layout, keys.live_tokens[i], delta, keys.first_token[i]);
         }
@@ -610,10 +606,10 @@ protected:
 // and the tail one, and leaves the tail port - which holds a copy of its block rather than
 // a view of it - agreeing with the block it was copied from.
 TEST_F(LongRopeBlockCache, CrossingTurnsEveryBlockOfThePool) {
-    constexpr size_t kPrompt = 64;    // two full blocks
-    constexpr int64_t kLimit = 100;   // crossed by the generate step at position 100
-    constexpr uint32_t kCached = 100; // rows in the cache when that step re-rotates, three
-                                      // full blocks plus four rows of the tail one
+    constexpr size_t kPrompt = 64;     // two full blocks
+    constexpr int64_t kLimit = 100;    // crossed by the generate step at position 100
+    constexpr uint32_t kCached = 100;  // rows in the cache when that step re-rotates, three
+                                       // full blocks plus four rows of the tail one
 
     LongRopePipeline control(kUnreachableLimit, block_props());
     run(control, kPrompt, kLimit);
@@ -714,8 +710,19 @@ protected:
     }
 };
 
-TEST_F(LongRopeCompileRejection, QuantizedKvCache) {
-    expect_longrope_rejection(kCrossingLimit, {{ov::hint::kv_cache_precision.name(), ov::element::i8}});
+TEST_F(LongRopeCompileRejection, UnsupportedKvCachePrecision) {
+    expect_longrope_rejection(kCrossingLimit, {{ov::hint::kv_cache_precision.name(), ov::element::bf16}});
+}
+
+// Dynamically quantized keys are turned together with their scale and zero-point.
+TEST_F(LongRopeCompileRejection, QuantizedKvCacheIsAccepted) {
+    EXPECT_NO_THROW(compile(kCrossingLimit, {{ov::hint::kv_cache_precision.name(), ov::element::i8}}));
+    EXPECT_NO_THROW(compile(kCrossingLimit, {{ov::hint::kv_cache_precision.name(), ov::element::u8}}));
+}
+
+// Without the extracted RoPE tables there is nothing to re-rotate the cached keys with.
+TEST_F(LongRopeCompileRejection, CrossingLimitWithoutRopeCache) {
+    expect_longrope_rejection(kCrossingLimit, {{"NPUW_LLM_CACHE_ROPE", "NO"}});
 }
 
 }  // anonymous namespace
