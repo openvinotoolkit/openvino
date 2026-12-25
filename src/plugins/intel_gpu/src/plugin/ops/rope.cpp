@@ -35,17 +35,14 @@ static void CreateRoPEOp(ProgramBuilder& p, const std::shared_ptr<op::internal::
     const auto fused_rms = rt_info.find(fuse_rms_rope_epsilon_key);
     const bool fuse_rms_norm = fused_rms != rt_info.end();
     float rms_epsilon = 0.0F;
+    bool rms_has_gamma = true;
     if (fuse_rms_norm) {
-        OPENVINO_ASSERT(inputs.size() == 4 && gather_rank == 0, "[GPU] Invalid fused RMSNorm and RoPE inputs");
+        OPENVINO_ASSERT((inputs.size() == 3 || inputs.size() == 4) && gather_rank == 0, "[GPU] Invalid fused RMSNorm and RoPE inputs");
         rms_epsilon = fused_rms->second.as<float>();
+        rms_has_gamma = inputs.size() == 4;
     }
 
-    auto rope = cldnn::rope(layer_type_name_ID(op),
-                            inputs,
-                            config,
-                            gather_rank,
-                            fuse_rms_norm,
-                            rms_epsilon);
+    auto rope = cldnn::rope(layer_type_name_ID(op), inputs, config, gather_rank, fuse_rms_norm, rms_epsilon, rms_has_gamma);
 
     p.add_primitive(*op, rope);
 }

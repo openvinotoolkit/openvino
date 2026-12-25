@@ -1209,11 +1209,16 @@ void program::fuse_nodes(program_node &fused_node,
                          program_node &peer_node,
                          std::map<primitive_id, std::vector<std::pair<primitive_id, size_t>>>* fusing_history) {
     auto peer_layouts = peer_node.get_output_layouts();
-    // A fused dynamic_quantize can publish several outputs; the host node must match.
-    const bool multi_output_dq = peer_node.is_type<dynamic_quantize>() && peer_layouts.size() > 1;
-    OPENVINO_ASSERT(peer_layouts.size() == 1 || multi_output_dq);
-    if (multi_output_dq) {
-        fused_node.set_num_outputs(peer_layouts.size());
+    OPENVINO_ASSERT(peer_layouts.size() == 1 || ((peer_layouts.size() == 2 || peer_layouts.size() == 3) && peer_node.is_type<dynamic_quantize>()));
+    const bool keep_rms_residual_sum_output =
+        fused_node.is_type<rms>() && fused_node.as<rms>().get_primitive()->emit_residual_sum && peer_node.is_type<dynamic_quantize>();
+    layout saved_rms_sum_layout;
+    if (keep_rms_residual_sum_output) {
+        saved_rms_sum_layout = fused_node.get_output_layout(false, 1);
+    }
+    const size_t new_total_outputs = peer_layouts.size() + (keep_rms_residual_sum_output ? 1 : 0);
+    if (new_total_outputs > 1) {
+        fused_node.set_num_outputs(new_total_outputs);
     }
 
     fused_primitive_desc local_desc(peer_node.get_primitive());
@@ -1313,11 +1318,42 @@ void program::fuse_nodes(program_node &fused_node,
         auto& dep = peer_node.get_dependency(peer_node.get_dependencies().size() - 1);
         remove_connection(dep, peer_node);
     }
+    if (keep_rms_residual_sum_output) {
+        const int32_t new_sum_port = static_cast<int32_t>(peer_layouts.size());
+        for (auto* user : fused_node.users) {
+            for (auto& dependency : user->dependencies) {
+                if (dependency.first == &fused_node && dependency.second == 1) {
+                    dependency.second = new_sum_port;
+                }
+            }
+            for (auto& input : user->desc->input) {
+                if (input.pid == fused_node.id() && input.idx == 1) {
+                    input.idx = new_sum_port;
+                }
+            }
+            for (auto& fused : user->get_fused_primitives()) {
+                if (fused.desc) {
+                    auto mutable_desc = std::const_pointer_cast<primitive>(fused.desc);
+                    for (auto& input : mutable_desc->input) {
+                        if (input.pid == fused_node.id() && input.idx == 1) {
+                            input.idx = new_sum_port;
+                        }
+                    }
+                }
+            }
+        }
+    }
     replace_all_usages(peer_node, fused_node);
 
     // Update output layout. Recalculation is not needed.
     fused_node.merge_output_padding(needed_padding);
-    fused_node.set_output_layouts(peer_layouts, false);
+    if (keep_rms_residual_sum_output) {
+        auto combined_layouts = peer_layouts;
+        combined_layouts.push_back(saved_rms_sum_layout);
+        fused_node.set_output_layouts(combined_layouts, false);
+    } else {
+        fused_node.set_output_layouts(peer_layouts, false);
+    }
     fused_node.recalc_output_layouts(true);
 }
 
