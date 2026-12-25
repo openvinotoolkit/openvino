@@ -134,6 +134,18 @@ private:
     static float interpolate_perf_score(const std::map<unsigned, float>& curve, float utilization);
     static std::shared_ptr<std::mutex> m_mtx;
     static std::shared_ptr<std::map<unsigned int, std::list<std::string>>> m_priority_map;
+#ifdef MULTIUNITTEST
+public:
+    // m_priority_map is process-wide state shared by every Plugin instance. Unit tests run in a
+    // single process, so each fixture must start from a clean table: reservations left behind by
+    // a previous test would otherwise make select_device filter out candidate devices for the
+    // following tests.
+    static void reset_priority_map() {
+        std::lock_guard<std::mutex> lck(*m_mtx);
+        m_priority_map->clear();
+    }
+private:
+#endif
     PluginConfig m_plugin_config;
     mutable std::once_flag m_telemetry_client_init_once;
     mutable std::unique_ptr<device_monitor::TelemetryClient> m_telemetry_client;
