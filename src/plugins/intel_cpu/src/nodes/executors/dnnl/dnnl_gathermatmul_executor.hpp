@@ -5,8 +5,11 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
+#include <utility>
+#include <vector>
 
 #include "cpu_memory.h"
 #include "memory_desc/cpu_memory_desc.h"
@@ -15,6 +18,7 @@
 #include "nodes/executors/gathermatmul_config.hpp"
 #include "nodes/executors/memory_arguments.hpp"
 #include "onednn/iml_type_mapper.h"
+#include "openvino/core/type/element_type.hpp"
 
 namespace ov::intel_cpu {
 
@@ -32,8 +36,24 @@ public:
 
 private:
     [[nodiscard]] utils::InnerProductPtr getOrCreateInnerProduct(const utils::InnerProductKey& key) const;
-    // The GEMM for an input of the given number of rows, from m_gemmKey through the runtime cache.
-    [[nodiscard]] utils::InnerProductPtr createGemm(size_t rows) const;
+    // The GEMM for an input of the given number of rows, from m_gemmKey through the runtime cache. With
+    // single_thread, a one-core GEMM that runs on the calling thread with a caller-provided scratchpad.
+    [[nodiscard]] utils::InnerProductPtr createGemm(size_t rows, bool single_thread = false) const;
+
+    // Creates the one-core GEMMs on the first call, and sizes the per-slot work areas for K and N and the source
+    // and destination precisions. Returns false when the expert-parallel path cannot run (no one-core
+    // implementation for the packed weights layout, or a oneDNN runtime other than threadpool).
+    bool initExpertParallel(size_t K,
+                            size_t N,
+                            const ov::element::Type& src_precision,
+                            const ov::element::Type& dst_precision);
+
+    // bf16 AMX, M > 1: cuts the rows routed to each gather index into tasks and runs every task with a one-core
+    // GEMM, all tasks in one parallel region.
+    void executeExpertParallel(const MemoryArgs& memory,
+                               const std::vector<std::pair<int32_t, int32_t>>& gather_idx_map,
+                               const std::vector<int32_t>& rows_per_gather_index,
+                               size_t M);
 
     ExecutorContext::CPtr m_context;
 
@@ -52,8 +72,29 @@ private:
     MemoryDescPtr m_tmpInputDesc;
     MemoryDescPtr m_tmpOutputDesc;
 
-    // Selects the row threshold below which an expert runs per-row GEMV instead of a GEMM.
+    // Selects the row threshold below which an expert runs per-row GEMV instead of a GEMM, and allows the
+    // expert-parallel path.
     bool m_bf16AmxMode = false;
+
+    // A task of the expert-parallel path: up to kExpertRowsPerTask consecutive rows routed to one gather index.
+    struct ExpertTask {
+        size_t gather_index;
+        size_t start;
+        size_t rows;
+    };
+
+    // Expert-parallel path (bf16 AMX). One one-core GEMM per task height (16, 32, 48, 64 rows), from the runtime
+    // cache, and m_epSlots work areas of m_epSlotBytes in m_tmpInpBuffer: input rows, then output rows, then the GEMM
+    // scratchpad. The cached GEMMs keep the stream and the arguments of each slot (reserve_single_thread_slots()).
+    // m_epTasks is reused by every execute() call; update() reserves its largest size.
+    bool m_expertParallelOk = false;
+    bool m_epGemmsTried = false;
+    std::vector<utils::InnerProductPtr> m_epGemms;
+    std::vector<ExpertTask> m_epTasks;
+    size_t m_epSlots = 0;
+    size_t m_epSlotBytes = 0;
+    size_t m_epInBytes = 0;
+    size_t m_epOutBytes = 0;
     impl_desc_type m_implType = impl_desc_type::unknown;
 };
 

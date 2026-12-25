@@ -4,6 +4,7 @@
 
 #include "dnnl_inner_product_gemm.hpp"
 
+#include <oneapi/dnnl/dnnl.h>
 #include <oneapi/dnnl/dnnl_common_types.h>
 #include <oneapi/dnnl/dnnl_types.h>
 
@@ -57,6 +58,7 @@ size_t InnerProductKey::hash() const {
     seed = hash_combine(seed, static_cast<size_t>(zp_dt));
     seed = hash_combine(seed, src_dyn_quant_group_size);
     seed = hash_combine(seed, concurrent);
+    seed = hash_combine(seed, single_thread);
 
     return seed;
 }
@@ -65,7 +67,7 @@ bool InnerProductKey::operator==(const InnerProductKey& rhs) const {
     return src_md == rhs.src_md && weights_md == rhs.weights_md && bias_md == rhs.bias_md &&
            dst_data_type == rhs.dst_data_type && scale_shape == rhs.scale_shape && zp_shape == rhs.zp_shape &&
            zp_dt == rhs.zp_dt && src_dyn_quant_group_size == rhs.src_dyn_quant_group_size &&
-           concurrent == rhs.concurrent;
+           concurrent == rhs.concurrent && single_thread == rhs.single_thread;
 }
 
 InnerProduct::InnerProduct(const dnnl::engine& eng,
@@ -73,7 +75,8 @@ InnerProduct::InnerProduct(const dnnl::engine& eng,
                            const InnerProductKey& key)
     : m_eng(eng),
       m_stream(make_stream(eng, thread_pool)),
-      m_bias_md(key.bias_md) {
+      m_bias_md(key.bias_md),
+      m_single_thread(key.single_thread) {
     const auto& src_md = key.src_md;
     const auto& weights_md = key.weights_md;
     auto scale_shape = key.scale_shape;
@@ -108,23 +111,35 @@ InnerProduct::InnerProduct(const dnnl::engine& eng,
     m_input_md = src_md;
     m_output_md = dnnl::memory::desc(dnnl::memory::dims({M, N}), key.dst_data_type, dnnl::memory::format_tag::ab);
 
-    if (key.concurrent) {
-        // The library scratchpad belongs to the primitive, so concurrent exec() calls would share it.
+    if (key.concurrent || key.single_thread) {
+        // The library scratchpad belongs to the primitive, so concurrent exec() calls would share it. A one-core
+        // inner product takes its scratchpad from the caller of exec_single_thread().
         m_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
     }
-
-    auto ip_prim_desc = dnnl::inner_product_forward::primitive_desc(eng,
-                                                                    dnnl::prop_kind::forward_inference,
-                                                                    m_input_md,
-                                                                    weights_md,
-                                                                    m_bias_md,
-                                                                    m_output_md,
-                                                                    m_attr);
+    auto create_prim_desc = [&]() {
+        return dnnl::inner_product_forward::primitive_desc(eng,
+                                                           dnnl::prop_kind::forward_inference,
+                                                           m_input_md,
+                                                           weights_md,
+                                                           m_bias_md,
+                                                           m_output_md,
+                                                           m_attr);
+    };
+    dnnl::inner_product_forward::primitive_desc ip_prim_desc;
+    if (key.single_thread) {
+        // oneDNN picks the kernel and its work split for the concurrency of the creating thread, so the
+        // descriptor and the primitive are created with a concurrency of one.
+        const ScopedOneDnnMaxConcurrency one_thread(1);
+        ip_prim_desc = create_prim_desc();
+        m_prim = dnnl::inner_product_forward(ip_prim_desc);
+    } else {
+        ip_prim_desc = create_prim_desc();
+        m_prim = dnnl::inner_product_forward(ip_prim_desc);
+    }
 
     m_impl_type = parse_impl_name(ip_prim_desc.impl_info_str());
     m_wei_md = ip_prim_desc.weights_desc();
     m_scratchpad_md = ip_prim_desc.scratchpad_desc();
-    m_prim = dnnl::inner_product_forward(ip_prim_desc);
 
     m_args.push_back(make_args());
 }
@@ -150,6 +165,48 @@ void InnerProduct::exec(size_t arg_set, void* src, void* dst, void* weight, void
         args[DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS].set_data_handle(zp);
     }
     m_prim.execute(m_stream, args);
+}
+
+void InnerProduct::reserve_single_thread_slots(size_t slots) {
+    OPENVINO_ASSERT(m_single_thread, "reserve_single_thread_slots() needs a one-core inner product");
+    m_slots.reserve(slots);
+    while (m_slots.size() < slots) {
+        SingleThreadSlot slot;
+        slot.memory = make_args();
+        slot.c_args.reserve(slot.memory.size());
+        for (const auto& [arg, mem] : slot.memory) {
+            slot.c_args.push_back({arg, mem.get()});
+        }
+        slot.stream = get_single_thread_stream(m_eng);
+        m_slots.push_back(std::move(slot));
+    }
+}
+
+void InnerProduct::exec_single_thread(size_t slot,
+                                      void* src,
+                                      void* dst,
+                                      void* weight,
+                                      void* bias,
+                                      void* scale,
+                                      void* zp,
+                                      void* scratch) {
+    auto& [memory, c_args, stream] = m_slots[slot];
+    memory.at(DNNL_ARG_SRC).set_data_handle(src);
+    memory.at(DNNL_ARG_DST).set_data_handle(dst);
+    memory.at(DNNL_ARG_WEIGHTS).set_data_handle(weight);
+    const auto set_if_present = [&memory](int arg, void* data) {
+        if (auto it = memory.find(arg); it != memory.end()) {
+            it->second.set_data_handle(data);
+        }
+    };
+    set_if_present(DNNL_ARG_BIAS, bias);
+    set_if_present(DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, scale);
+    set_if_present(DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS, zp);
+    set_if_present(DNNL_ARG_SCRATCHPAD, scratch);
+    // The C call with the prepared descriptors: dnnl::primitive::execute() would build them again on every task.
+    dnnl::error::wrap_c_api(
+        dnnl_primitive_execute(m_prim.get(), stream.get(), static_cast<int>(c_args.size()), c_args.data()),
+        "could not execute a one-core inner product");
 }
 
 void InnerProduct::init_w_scales(const VectorDims& scale_shape) {
@@ -180,7 +237,10 @@ std::unordered_map<int, dnnl::memory> InnerProduct::make_args() const {
         args.insert({DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS, dnnl::memory(m_zp_md, m_eng, DNNL_MEMORY_NONE)});
     }
     if (!m_scratchpad_md.is_zero()) {
-        args.insert({DNNL_ARG_SCRATCHPAD, dnnl::memory(m_scratchpad_md, m_eng)});
+        // A concurrent argument set owns its scratchpad. A one-core inner product gets it from the caller.
+        args.insert({DNNL_ARG_SCRATCHPAD,
+                     m_single_thread ? dnnl::memory(m_scratchpad_md, m_eng, DNNL_MEMORY_NONE)
+                                     : dnnl::memory(m_scratchpad_md, m_eng)});
     }
     return args;
 }
