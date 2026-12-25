@@ -56,6 +56,7 @@
 #include "transformations/common_optimizations/dimension_tracking.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/rt_info/fused_names_attribute.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 #include "transformations/utils/utils.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
 
@@ -235,6 +236,7 @@ void Plugin::transform_model(std::shared_ptr<ov::Model>& model, const ExecutionC
     TransformationsPipeline transformations(config, context);
 
     auto start = Time::now();
+    ov::pass::ConvertGGUFFileWeights().run_on_model(model);
     transformations.apply(model);
     GPU_DEBUG_LOG << "Transformations time: " << std::chrono::duration_cast<ms>(Time::now() - start).count() << " ms" << std::endl;
 }

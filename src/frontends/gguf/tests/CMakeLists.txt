@@ -22,7 +22,6 @@ set(FRONTEND_SRCS
     "${FE_SRC_DIR}/op_table.cpp"
     "${FE_SRC_DIR}/translate_session.cpp"
     "${FE_SRC_DIR}/utils.cpp"
-    "${FE_SRC_DIR}/hadamard_sign_folding.cpp"
     "${FE_SRC_DIR}/helper_ops/set_rows_op.cpp"
     "${FE_SRC_DIR}/helper_ops/gguf_constant.cpp"
     "${FE_SRC_DIR}/pass/adapt_to_genai.cpp"
@@ -37,7 +36,6 @@ set(FRONTEND_SRCS
     "${FE_SRC_DIR}/pass/materialize_weights.cpp"
     "${FE_SRC_DIR}/tokenizer_metadata.cpp"
     "${FE_SRC_DIR}/quant/gguf.cpp"
-    "${FE_SRC_DIR}/quant/gguf_quants.cpp"
     "${FE_SRC_DIR}/quant/weights.cpp"
     "${FE_SRC_DIR}/builder/gguf_builder.cpp"
     "${FE_SRC_DIR}/builder/gguf_builder_decoder.cpp"
@@ -180,6 +178,7 @@ ov_add_test_target(
     LABELS
         OV UNIT GGUF_FE
 )
+    ov_mark_target_as_cc(${TARGET_NAME})
 
 # Install the reference data next to the test binary (found via getExecutableDirectory()):
 # *.npy op/dequant references, plus the per-architecture fixture manifest.

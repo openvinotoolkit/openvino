@@ -6,6 +6,7 @@
 
 #include "openvino/core/shape_util.hpp"
 #include "openvino/core/type/element_iterator.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/util/math_util.hpp"
 
 namespace ov::util {
@@ -34,6 +35,10 @@ size_t get_bit_elements_count(const element::Type& type, const size_t memory_siz
 size_t get_memory_size(const element::Type& type, const size_t n) {
     if (n == 0) {
         return n;
+    } else if (element::gguf_block_elem_count(type) != 0) {
+        const auto bytes = get_memory_size_safe(type, n);
+        OPENVINO_ASSERT(bytes.has_value(), "Packed block memory size overflows size_t");
+        return *bytes;
     } else if (element::is_bit_type(type) || element::is_nibble_type(type)) {
         return get_bit_memory_size(type, n);
     } else {
@@ -42,7 +47,11 @@ size_t get_memory_size(const element::Type& type, const size_t n) {
 }
 
 std::optional<size_t> get_memory_size_safe(const element::Type& type, const size_t n) {
-    if (auto s = type.bitwidth(); s >= 8) {
+    if (const auto block_elements = element::gguf_block_elem_count(type); block_elements != 0) {
+        const auto blocks = n / block_elements + static_cast<size_t>(n % block_elements != 0);
+        size_t bytes;
+        return mul_overflow(blocks, type.size(), bytes) ? std::nullopt : std::make_optional(bytes);
+    } else if (auto s = type.bitwidth(); s >= 8) {
         return mul_overflow<size_t>(s / 8, n, s) ? std::nullopt : std::make_optional(s);
     } else {
         return std::make_optional(ov::util::get_memory_size(type, n));
@@ -55,7 +64,12 @@ std::optional<size_t> get_memory_size_safe(const element::Type& type, const ov::
 }
 
 size_t get_elements_capacity(const element::Type& type, const size_t memory_size) {
-    if (type.bitwidth() == 0) {
+    if (const auto block_elements = element::gguf_block_elem_count(type); block_elements != 0) {
+        size_t elements;
+        OPENVINO_ASSERT(!mul_overflow(memory_size / type.size(), block_elements, elements),
+                        "Packed block element capacity overflows size_t");
+        return elements;
+    } else if (type.bitwidth() == 0) {
         return 0;
     } else if (element::is_bit_type(type) || element::is_nibble_type(type)) {
         return get_bit_elements_count(type, memory_size);
@@ -66,6 +80,9 @@ size_t get_elements_capacity(const element::Type& type, const size_t memory_size
 }
 
 bool can_compute_byte_strides(const element::Type& type, const Shape& shape) {
+    if (element::is_gguf_block(type)) {
+        return false;
+    }
     const auto bitwidth = type.bitwidth();
     size_t row_bits;
     return bitwidth >= bits_per_byte ||
