@@ -43,14 +43,18 @@ class TestInv(CommonTFLayerTest):
 
 class TestComplexInv(CommonTFLayerTest):
     def _prepare_input(self, inputs_info):
-        rng = np.random.default_rng()
+        rng = np.random.default_rng(42)
         assert 'param_real:0' in inputs_info
         assert 'param_imag:0' in inputs_info
         param_real_shape_1 = inputs_info['param_real:0']
         param_imag_shape_1 = inputs_info['param_imag:0']
         inputs_data = {}
-        inputs_data['param_real:0'] = 4 * rng.random(param_real_shape_1).astype(np.float32) - 2
-        inputs_data['param_imag:0'] = 4 * rng.random(param_imag_shape_1).astype(np.float32) - 2
+        # Keep both parts in [-2, -0.5] U [0.5, 2] so |z| stays away from zero: 1/z must not
+        # overflow in FP16 (random values near zero produced inf and made the test flaky)
+        for name, shape in (('param_real:0', param_real_shape_1), ('param_imag:0', param_imag_shape_1)):
+            magnitude = 0.5 + 1.5 * rng.random(shape)
+            sign = rng.choice([-1.0, 1.0], shape)
+            inputs_data[name] = (sign * magnitude).astype(np.float32)
         return inputs_data
 
     def create_complex_inv_net(self, input_shape):
