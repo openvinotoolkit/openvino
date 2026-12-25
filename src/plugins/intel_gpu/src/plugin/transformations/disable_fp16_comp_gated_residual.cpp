@@ -11,6 +11,7 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/mvn.hpp"
+#include "openvino/op/swish.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
@@ -51,6 +52,39 @@ DisableFP16CompForQwenImageGatedResidualPattern::DisableFP16CompForQwenImageGate
 
     auto m = std::make_shared<ov::pass::pattern::Matcher>(mvn, "DisableFP16CompForQwenImageGatedResidualPattern");
     register_matcher(m, callback);
+}
+
+DisableFP16CompForFlux2GatedResidualPattern::DisableFP16CompForFlux2GatedResidualPattern() {
+    using namespace ov::pass;
+    using namespace ov::pass::pattern;
+
+    const auto f32 = type_matches(element::f32);
+    const auto silu = wrap_type<ov::op::v4::Swish>(f32);
+    const auto modulation = wrap_type<ov::op::v0::MatMul>({silu, any_input()}, f32 && rank_equals(2));
+    const auto expanded = wrap_type<ov::op::v0::Unsqueeze>({modulation, wrap_const()}, f32 && shape_matches("?, 1, ?"));
+    const auto split = wrap_type_strict_index<ov::op::v1::VariadicSplit>(
+        {expanded, wrap_const(), any_input()},
+        f32 && [](const Output<Node>& output) {
+            const auto count = output.get_node()->get_output_size();
+            // FLUX.2 splits one or two (shift, scale, gate) groups.
+            return (count == 3 || count == 6) && output.get_index() % 3 == 2;
+        });
+
+    const auto gate = split->output(2) | split->output(5);
+    const auto branch = wrap_type<ov::op::v0::MatMul>(f32 && rank_equals(3));
+    const auto product = wrap_type<ov::op::v1::Multiply>({gate, branch}, f32);
+    const auto sum = wrap_type<ov::op::v1::Add>({any_input(f32 && rank_equals(3)), product}, f32);
+
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
+        if (transformation_callback(m.get_match_root())) {
+            return false;
+        }
+        ov::disable_conversion(m.get_pattern_value_map().at(product).get_node_shared_ptr(), element::f16);
+        ov::disable_conversion(m.get_match_root(), element::f16);
+        return false;
+    };
+    auto matcher = std::make_shared<Matcher>(sum, "DisableFP16CompForFlux2GatedResidualPattern");
+    register_matcher(matcher, callback);
 }
 
 }  // namespace ov::intel_gpu
