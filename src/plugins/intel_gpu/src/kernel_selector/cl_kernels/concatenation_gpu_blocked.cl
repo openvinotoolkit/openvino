@@ -37,13 +37,22 @@ KERNEL (concatenation_gpu_blocked)(
     const int lid = get_sub_group_local_id();
 
     const int x = xy % OUTPUT_SIZE_X;
+#if INPUT0_DIMS == 5
+    const int y = (xy / OUTPUT_SIZE_X) % OUTPUT_SIZE_Y;
+    const int z = xy / (OUTPUT_SIZE_X * OUTPUT_SIZE_Y);
+#   define IN_IDX(b, f, y, x)  INPUT0_GET_INDEX(b, f, z, y, x)
+#   define OUT_IDX(b, f, y, x) OUTPUT_GET_INDEX(b, f, z, y, x)
+#else
     const int y = xy / OUTPUT_SIZE_X;
+#   define IN_IDX(b, f, y, x)  INPUT0_GET_INDEX(b, f, y, x)
+#   define OUT_IDX(b, f, y, x) OUTPUT_GET_INDEX(b, f, y, x)
+#endif
 
-    const uint input_offset = INPUT0_GET_INDEX(b, f_block*IC_BLOCK, y, x);
+    const uint input_offset = IN_IDX(b, f_block*IC_BLOCK, y, x);
 
 #if ALIGNED
     INPUT_VEC_TYPE src = INPUT_BLOCK_READ(input, input_offset);
-    const uint dst_index = OUTPUT_GET_INDEX(b, (f_block*IC_BLOCK + output_offset_in_concat_axis), y, x);
+    const uint dst_index = OUT_IDX(b, (f_block*IC_BLOCK + output_offset_in_concat_axis), y, x);
 
     bool do_block_write = (INPUT0_FEATURE_NUM % IC_BLOCK == 0)
                         || (f_block * IC_BLOCK + IC_BLOCK <= INPUT0_FEATURE_NUM);
@@ -71,7 +80,7 @@ KERNEL (concatenation_gpu_blocked)(
         INPUT_VEC_TYPE src3 = INPUT_BLOCK_READ(input, input_offset + 3 * INPUT0_FEATURE_PITCH * IC_BLOCK);
     #endif
 
-        uint dst_index = OUTPUT_GET_INDEX(b, (f_block*IC_BLOCK + (IC_BLOCK - MISALIGNMENT) + output_offset_in_concat_axis), y, x);
+        uint dst_index = OUT_IDX(b, (f_block*IC_BLOCK + (IC_BLOCK - MISALIGNMENT) + output_offset_in_concat_axis), y, x);
 
         INPUT_VEC_TYPE src_al0 = 0;
     #if TILE_F == 4
@@ -103,7 +112,7 @@ KERNEL (concatenation_gpu_blocked)(
         src_unal = lid < (IC_BLOCK - MISALIGNMENT) ? src0 : src3;
     #endif
 
-        dst_index = OUTPUT_GET_INDEX(b, (f_block*IC_BLOCK + lid_f_offset + output_offset_in_concat_axis), y, x);
+        dst_index = OUT_IDX(b, (f_block*IC_BLOCK + lid_f_offset + output_offset_in_concat_axis), y, x);
         unroll_for(uint tx = 0; tx < TILE_XY; ++tx) {
             OUTPUT_TYPE res_unal = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(((INPUT0_TYPE*)&src_unal)[tx]), ACTIVATION_PARAMS));
             output[dst_index + tx * IC_BLOCK] = res_unal;
@@ -111,7 +120,7 @@ KERNEL (concatenation_gpu_blocked)(
     } else
 #endif  // TILE_F != 1
     {
-        const uint dst_index = OUTPUT_GET_INDEX(b, (f_block*IC_BLOCK + lid + output_offset_in_concat_axis), y, x);
+        const uint dst_index = OUT_IDX(b, (f_block*IC_BLOCK + lid + output_offset_in_concat_axis), y, x);
 
         unroll_for(uint fw = 0; fw < TILE_F; ++fw) {
             if (TILE_F != 1 && CEIL_DIV(INPUT0_FEATURE_NUM, IC_BLOCK) % TILE_F != 0 && CEIL_DIV(INPUT0_FEATURE_NUM, IC_BLOCK) % TILE_F == fw)
@@ -130,6 +139,8 @@ KERNEL (concatenation_gpu_blocked)(
 #endif
 }
 
+#undef IN_IDX
+#undef OUT_IDX
 #undef WORK_GROUP_SIZE
 #undef IC_BLOCK
 
