@@ -1022,7 +1022,7 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
         if (it_plugin != m_plugins.end())
             return it_plugin->second;
 
-         if (dispatch_winner)
+        if (dispatch_winner)
             dispatch_id_map = dispatch_device_id_map_unsafe(device_name, *dispatch_winner);
     }
 
