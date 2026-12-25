@@ -71,13 +71,20 @@ public:
         return m_kv_data;
     }
 
+    const KVData& get_block_lincache_data() const {
+        return m_lincache_data;
+    }
+
     /**
      * @brief Add the entire block's token data
      * @param token_hashes Hash values of all tokens in the block
      * @param kv_tensors KV cache data for all tokens in the block
+     * @param lincache_tensors Optional linear/conv state snapshot at the end of a chunk
      * @return Whether the addition was successful
      */
-    bool add_block(const std::vector<uint64_t>& token_hashes, const KVData& kv_tensors);
+    bool add_block(const std::vector<uint64_t>& token_hashes,
+                   const KVData& kv_tensors,
+                   const KVData& lincache_tensors = {});
     void link_blocks(std::shared_ptr<KVBlock> prev_block);
     void unlink_blocks(std::shared_ptr<KVBlock> prev_block);
     void print_block_info(bool verbose) const;
@@ -104,6 +111,10 @@ private:
     // One block only has single parent block
     uint64_t m_parent_block_hash;
     KVData m_kv_data;
+    // Optional linear/conv/SSM state snapshot stored on chunk-ending blocks.
+    // Note: PrefixCacheManager::m_max_cache_size limits the number of KVBlocks, not total bytes,
+    // so models with large recurrent states (e.g. SSM) increase per-block memory footprint accordingly.
+    KVData m_lincache_data;
 };
 
 class PrefixCacheManager {
@@ -227,6 +238,7 @@ private:
 
     // Cached name mapping from output to input ports (initialized once in constructor)
     std::unordered_map<std::string, std::string> m_cached_input_name_map;
+    std::unordered_map<std::string, std::string> m_lincache_input_name_map;
 
     std::vector<uint64_t> calculate_hashes(const ov::SoPtr<ov::ITensor>& input_ids);
     void create_name_mapping();
@@ -245,6 +257,12 @@ private:
      * @param cached_blocks Vector of cached KV blocks to copy from
      */
     void copy_cached_kv_data(const std::vector<std::shared_ptr<KVBlock>>& cached_blocks);
+
+    /**
+     * @brief Copy linear/conv state snapshot from the last restored block to prefill request tensors
+     * @param last_block Last restored KV block (aligned to a chunk boundary)
+     */
+    void copy_cached_lincache_data(const std::shared_ptr<KVBlock>& last_block);
 
     uint64_t restore_blocks(const ov::SoPtr<ov::ITensor>& input_ids, const std::vector<uint64_t>& prompt_hashes);
     void store_blocks(size_t chunk_size, const std::vector<uint64_t>& prompt_hashes, size_t& token_idx);

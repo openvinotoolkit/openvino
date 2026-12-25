@@ -1932,6 +1932,14 @@ void HFARuntimeContext::cache_mask_tile(const ov::SoPtr<ov::ITensor>& mask_tenso
 
 void HFARuntimeContext::clear_mask_cache() {
     m_mask_tile_cache.clear();
+    m_cached_mask_src = nullptr;
+}
+
+void HFARuntimeContext::ensure_mask_cache_source(const ov::SoPtr<ov::ITensor>& mask_tensor) {
+    if (m_cached_mask_src != mask_tensor._ptr.get()) {
+        m_mask_tile_cache.clear();
+        m_cached_mask_src = mask_tensor._ptr.get();
+    }
 }
 
 void HFARuntimeContext::initialize_state_tensors(ov::SoPtr<ov::ITensor>& acc,
