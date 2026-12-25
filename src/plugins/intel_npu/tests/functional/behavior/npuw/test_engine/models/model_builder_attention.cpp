@@ -877,6 +877,169 @@ MixerResult GatedDeltaNetMixer::build(const ov::Output<ov::Node>& input,
              std::dynamic_pointer_cast<ov::op::Sink>(ssm.assign)}};
 }
 
+// Mamba2 selective scan, one timestep per Loop iteration (mirrors the granite-4.0-h export):
+//   h_new = h_prev * dA + dBx;  y = sum(h_new * C, -1)
+static std::shared_ptr<ov::Model> build_mamba2_loop_body(ov::element::Type prec,
+                                                         int64_t H,
+                                                         int64_t P,
+                                                         int64_t N,
+                                                         ov::ParameterVector& params,
+                                                         ov::ResultVector& results) {
+    auto make_param = [&](ov::element::Type t, ov::PartialShape s) {
+        return params.emplace_back(std::make_shared<ov::op::v0::Parameter>(t, s));
+    };
+    auto iter = make_param(ov::element::i32, ov::PartialShape{});
+    auto decay = make_param(prec, {-1, 1, H, 1, 1});
+    auto update = make_param(prec, {-1, 1, H, P, N});
+    auto c = make_param(prec, {-1, 1, H, 1, N});
+    auto h = make_param(prec, {-1, H, P, N});
+    auto out_buf = make_param(prec, {-1, -1, H, P});
+
+    auto token_axis = ov::opset11::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+    auto decayed =
+        std::make_shared<ov::opset11::Multiply>(h, std::make_shared<ov::opset11::Squeeze>(decay, token_axis));
+    auto h_new =
+        std::make_shared<ov::opset11::Add>(decayed, std::make_shared<ov::opset11::Squeeze>(update, token_axis));
+    auto y_mul = std::make_shared<ov::opset11::Multiply>(h_new, std::make_shared<ov::opset11::Squeeze>(c, token_axis));
+    auto y =
+        std::make_shared<ov::opset11::ReduceSum>(y_mul,
+                                                 ov::opset11::Constant::create(ov::element::i64, ov::Shape{1}, {-1}),
+                                                 false);
+    auto y_token = std::make_shared<ov::opset11::Unsqueeze>(y, token_axis);
+
+    auto iter_idx =
+        std::make_shared<ov::opset11::Unsqueeze>(iter,
+                                                 ov::opset11::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
+    auto scatter_axis = ov::opset11::Constant::create(ov::element::i32, ov::Shape{}, {1});
+    auto out_new = std::make_shared<ov::opset11::ScatterUpdate>(out_buf, iter_idx, y_token, scatter_axis);
+
+    results = {
+        std::make_shared<ov::op::v0::Result>(ov::opset11::Constant::create(ov::element::boolean, ov::Shape{}, {true})),
+        std::make_shared<ov::op::v0::Result>(h_new),
+        std::make_shared<ov::op::v0::Result>(out_new),
+    };
+    return std::make_shared<ov::Model>(results, params);
+}
+
+MixerResult Mamba2Mixer::build(const ov::Output<ov::Node>& input,
+                               const std::string& prefix,
+                               size_t linear_layer_idx) const {
+    const auto H = static_cast<int64_t>(num_heads);
+    const auto P = static_cast<int64_t>(head_dim);
+    const auto N = static_cast<int64_t>(state_size);
+    const auto inner = static_cast<int64_t>(inner_dim());
+    auto layer_str = std::to_string(linear_layer_idx);
+    auto ap = prefix + "mamba.";
+    auto shape_const = [](std::vector<int64_t> dims) {
+        return ov::opset11::Constant::create(ov::element::i64, ov::Shape{dims.size()}, dims);
+    };
+
+    auto z = make_linear(input, hidden_size, inner_dim(), ap + "in_proj_z", precision, weight_fn);
+    auto xbc = make_linear(input, hidden_size, conv_dim(), ap + "in_proj_xbc", precision, weight_fn);
+    auto dt_proj = make_linear(input, hidden_size, num_heads, ap + "in_proj_dt", precision, weight_fn);
+
+    CausalConvConfig conv_cfg;
+    conv_cfg.channels = conv_dim();
+    conv_cfg.kernel_size = conv_kernel;
+    conv_cfg.precision = precision;
+    conv_cfg.activation = ConvActivation::SiLU;
+    conv_cfg.weight_mode = ConvWeightMode::PlainFloat;
+    auto conv = make_causal_conv(xbc,
+                                 seq_source,
+                                 beam_idx,
+                                 make_cache_params_var_id("conv", layer_str),
+                                 ap + "conv.",
+                                 conv_cfg);
+
+    auto xbc_split =
+        std::make_shared<ov::opset11::VariadicSplit>(conv.output,
+                                                     ov::opset11::Constant::create(ov::element::i64, ov::Shape{}, {-1}),
+                                                     shape_const({inner, N, N}));
+    xbc_split->set_friendly_name(ap + "xbc_split");
+    auto x_heads = std::make_shared<ov::opset11::Reshape>(xbc_split->output(0), shape_const({0, 0, H, P}), true);
+    x_heads->set_friendly_name(ap + "x_heads");
+    auto unsqueeze = [&](const ov::Output<ov::Node>& value, int64_t axis) {
+        return std::make_shared<ov::opset11::Unsqueeze>(value, shape_const({axis}));
+    };
+    // B and C have one group shared by all the heads: [batch, seq, 1, N] -> Tile -> [batch, seq, H, N].
+    auto expand_to_heads = [&](const ov::Output<ov::Node>& projection, const std::string& name) {
+        auto grouped = std::make_shared<ov::opset11::Reshape>(projection, shape_const({0, 0, 1, N}), true);
+        auto tiled = std::make_shared<ov::opset11::Tile>(unsqueeze(grouped, 3), shape_const({1, 1, 1, H, 1}));
+        auto expanded = std::make_shared<ov::opset11::Reshape>(tiled, shape_const({0, 0, H, N}), true);
+        expanded->set_friendly_name(name);
+        return expanded;
+    };
+    auto b = expand_to_heads(xbc_split->output(1), ap + "B");
+    auto c = unsqueeze(expand_to_heads(xbc_split->output(2), ap + "C"), -2);
+
+    // dt = SoftPlus(dt + dt_bias); dA = exp(dt * A) with a negative per-head A; dBx = dt * B * x.
+    auto dt_bias = weight_fn(ap + "dt_bias", ov::Shape{1, 1, num_heads}, precision);
+    auto dt = std::make_shared<ov::opset11::SoftPlus>(std::make_shared<ov::opset11::Add>(dt_proj, dt_bias));
+    dt->set_friendly_name(ap + "dt");
+    uint32_t a_state = seed_from_name(ap + "a_log");
+    std::vector<float> a_values(num_heads);
+    for (auto& a : a_values) {
+        a = -(0.5f + static_cast<float>(xorshift32(a_state) % 1000u) / 1000.0f);
+    }
+    auto a_const = ov::opset11::Constant::create(precision, ov::Shape{num_heads}, a_values);
+    a_const->set_friendly_name(ap + "neg_exp_a_log");
+    auto decay = std::make_shared<ov::opset11::Reshape>(
+        std::make_shared<ov::opset11::Exp>(std::make_shared<ov::opset11::Multiply>(dt, a_const)),
+        shape_const({0, 0, H, 1, 1}),
+        true);
+    decay->set_friendly_name(ap + "decay");
+    auto dt_b = std::make_shared<ov::opset11::Multiply>(unsqueeze(dt, -1), b);
+    auto update = std::make_shared<ov::opset11::Multiply>(unsqueeze(dt_b, -2), unsqueeze(x_heads, -1));
+    update->set_friendly_name(ap + "update");
+
+    auto state =
+        make_fixed_state(seq_source, {H, P, N}, make_cache_params_var_id("ssm", layer_str), precision, beam_idx);
+
+    ov::ParameterVector bp;
+    ov::ResultVector br;
+    auto body = build_mamba2_loop_body(precision, H, P, N, bp, br);
+    //  bp: [iter, decay, update, c, h, out_buf]    br: [cond, h_new, out_new]
+
+    auto seq_len =
+        std::make_shared<ov::opset11::Gather>(std::make_shared<ov::opset11::ShapeOf>(decay, ov::element::i64),
+                                              ov::opset11::Constant::create(ov::element::i64, ov::Shape{}, {1}),
+                                              ov::opset11::Constant::create(ov::element::i64, ov::Shape{}, {0}));
+    auto loop =
+        std::make_shared<ov::op::v5::Loop>(seq_len,
+                                           ov::opset11::Constant::create(ov::element::boolean, ov::Shape{}, {true}));
+    loop->set_function(body);
+    loop->set_special_body_ports({0, 0});
+
+    auto out_init =
+        std::make_shared<ov::op::v3::Broadcast>(ov::opset11::Constant::create(precision, ov::Shape{}, {0.0f}),
+                                                std::make_shared<ov::opset11::ShapeOf>(x_heads, ov::element::i64));
+    out_init->set_friendly_name(ap + "ssm.out_init");
+
+    loop->set_sliced_input(bp[1], decay, 0, 1, 1, -1, 1);
+    loop->set_sliced_input(bp[2], update, 0, 1, 1, -1, 1);
+    loop->set_sliced_input(bp[3], c, 0, 1, 1, -1, 1);
+    loop->set_merged_input(bp[4], state.read_value, br[1]);
+    loop->set_merged_input(bp[5], out_init, br[2]);
+    auto y = loop->get_iter_value(br[2], -1);        // [batch, seq, H, P]
+    auto final_h = loop->get_iter_value(br[1], -1);  // [batch, H, P, N]
+    loop->set_friendly_name(ap + "ssm.loop");
+
+    auto ssm_assign = std::make_shared<ov::op::v6::Assign>(final_h, state.variable);
+    ssm_assign->set_friendly_name(make_cache_params_var_id("ssm", layer_str) + "_assign");
+
+    // y + D * x, flattened to [batch, seq, inner], gated by Swish(z).
+    auto d = weight_fn(ap + "D", ov::Shape{num_heads, 1}, precision);
+    auto skip = std::make_shared<ov::opset11::Add>(y, std::make_shared<ov::opset11::Multiply>(x_heads, d));
+    auto flat = std::make_shared<ov::opset11::Reshape>(skip, shape_const({0, 0, inner}), true);
+    auto gated = std::make_shared<ov::opset11::Multiply>(flat, std::make_shared<ov::opset11::Swish>(z));
+    gated->set_friendly_name(ap + "gated");
+    auto output = make_linear(gated->output(0), inner_dim(), hidden_size, ap + "out_proj", precision, weight_fn);
+
+    return {
+        output,
+        {std::dynamic_pointer_cast<ov::op::Sink>(conv.assign), std::dynamic_pointer_cast<ov::op::Sink>(ssm_assign)}};
+}
+
 }  // namespace npuw
 }  // namespace test
 }  // namespace ov

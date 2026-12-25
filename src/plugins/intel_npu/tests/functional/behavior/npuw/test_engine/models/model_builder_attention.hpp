@@ -253,6 +253,27 @@ struct ShortConvMixer : LinearMixer {
                       size_t linear_layer_idx) const override;
 };
 
+/// Mamba2 (granite-4.0-h-style): in_proj → causal conv over x/B/C → selective-scan Loop → D skip →
+/// Swish(z) gating → out_proj. As in the export, the decay dA = exp(dt * A) and the update dt * B * x are
+/// computed outside of the Loop and sliced per token along axis 1; the body only computes state * dA + dBx.
+struct Mamba2Mixer : LinearMixer {
+    size_t num_heads = 0;
+    size_t head_dim = 0;
+    size_t state_size = 16;
+    size_t conv_kernel = 4;
+
+    size_t inner_dim() const {
+        return num_heads * head_dim;
+    }
+    size_t conv_dim() const {
+        return inner_dim() + 2 * state_size;
+    }
+
+    MixerResult build(const ov::Output<ov::Node>& input,
+                      const std::string& prefix,
+                      size_t linear_layer_idx) const override;
+};
+
 /// `mamba_ratio` linear-mixer layers per 1 full-attention layer (0 → empty = pure attention).
 std::function<bool(size_t)> make_mamba_schedule(size_t mamba_ratio);
 
