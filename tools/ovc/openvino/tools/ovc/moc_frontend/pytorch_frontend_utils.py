@@ -256,8 +256,11 @@ def get_pytorch_decoder(model, example_inputs, args):
             # Extract user-provided input shape specs to constrain dynamic dims.
             # Normalize raw user input (PartialShape, list, etc.) to list of _InputCutInfo
             # because _build_dynamic_shapes expects _InputCutInfo objects with .shape attribute.
-            raw_input = args.get('input', None) or None
-            input_specs = input_to_input_cut_info(raw_input) if raw_input is not None else None
+            raw_input = args.get('input', None)
+            if raw_input is None or (isinstance(raw_input, str) and not raw_input):
+                input_specs = None
+            else:
+                input_specs = input_to_input_cut_info(raw_input) or None
             signature = inspect.signature(model.forward) if input_specs or isinstance(inputs, dict) else None
             if isinstance(inputs, dict):
                 ordered_inputs = {name: inputs[name] for name in signature.parameters if name in inputs}
