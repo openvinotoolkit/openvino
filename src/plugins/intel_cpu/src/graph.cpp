@@ -730,6 +730,10 @@ void Graph::ResolveComplexInplaceConflicts() {
     // secondary pass to eliminate complex inplace conflicts
     auto needReorder = [](const EdgePtr& edge) -> bool {
         int inNumber = edge->getInputNum();
+        // the state has a single buffer, which also has to be kept for the next inference
+        if (std::dynamic_pointer_cast<node::MemoryInputSingle>(edge->getParent()) && edge->modifiedInPlace()) {
+            return true;
+        }
         const auto portChildEdges = edge->getParent()->getChildEdgesAtPort(inNumber);
         if (portChildEdges.size() > 1) {
             if (auto modifyingNode = edge->modifiedInPlace()) {

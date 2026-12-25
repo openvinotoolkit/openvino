@@ -11,6 +11,7 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/fake_convert.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/softmax.hpp"
@@ -259,6 +260,175 @@ public:
 };
 
 TEST_P(InitGraphStatefulSoftmaxModel, CompareWithRefs) {
+    run();
+}
+
+// Init graph starting with Softmax, which may be executed in-place with static shapes, while its input has another
+// consumer.
+//
+//          input
+//         /     \
+//  [Reshape]     |
+//      |         |
+//   Softmax   Multiply
+//      |         |
+//  ReadValue...Assign
+//      |
+//     Add
+//      |
+//   Result
+class InitGraphStatefulSharedInputModel : public InitGraphStatefulModelBase {
+public:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        inputShapes = std::get<0>(this->GetParam());
+        init_input_shapes(inputShapes);
+        auto input = std::make_shared<ov::op::v0::Parameter>(netPrc, inputDynamicShapes[0]);
+
+        // init_graph
+        auto softmax = std::make_shared<ov::op::v8::Softmax>(make_softmax_input(input), 1);
+
+        statePrc = netPrc;
+        auto variable = std::make_shared<ov::op::util::Variable>(
+            ov::op::util::VariableInfo{softmax->get_output_partial_shape(0), statePrc, "var_shared_input"});
+
+        auto read = std::make_shared<ov::op::v6::ReadValue>(softmax, variable);
+        auto add = std::make_shared<ov::op::v1::Add>(read, ov::op::v0::Constant::create(netPrc, {1}, {1.0f}));
+        auto multiply = std::make_shared<ov::op::v1::Multiply>(make_softmax_input(input),
+                                                               ov::op::v0::Constant::create(netPrc, {1}, {3.0f}));
+        auto assign = std::make_shared<ov::op::v6::Assign>(multiply, variable);
+        // the state is read before it is written, even though the assigned value does not depend on it
+        assign->add_control_dependency(read);
+        auto res = std::make_shared<ov::op::v0::Result>(add);
+        function =
+            std::make_shared<ov::Model>(ov::ResultVector({res}), ov::SinkVector({assign}), ov::ParameterVector{input});
+    }
+
+    void run() override {
+        InitGraphStatefulModelBase::run();
+        // read the state written after the init graph was executed
+        inferRequest.query_state().front().reset();
+        inferRequestRef.query_state().front().reset();
+        validate();
+        validate();
+    }
+
+    std::vector<ov::Tensor> get_plugin_outputs() override {
+        const auto& input = inputs.begin()->second;
+        ov::Tensor expected(input.get_element_type(), input.get_shape());
+        input.copy_to(expected);
+        auto outputs = InitGraphStatefulModelBase::get_plugin_outputs();
+        // the user memory is read only
+        utils::compare(expected, input, 0, 0);
+        return outputs;
+    }
+
+    void check_init_graph_node() override {
+        CheckNumberOfNodesWithType(compiledModel, "Softmax", 0);
+    }
+
+    ov::Shape get_state_shape([[maybe_unused]] size_t i) override {
+        return function->get_variables().front()->get_info().data_shape.to_shape();
+    }
+
+protected:
+    virtual std::shared_ptr<ov::Node> make_softmax_input(const std::shared_ptr<ov::Node>& input) {
+        return input;
+    }
+};
+
+TEST_P(InitGraphStatefulSharedInputModel, CompareWithRefs) {
+    run();
+}
+
+class InitGraphStatefulSharedInputReshapeModel : public InitGraphStatefulSharedInputModel {
+protected:
+    std::shared_ptr<ov::Node> make_softmax_input(const std::shared_ptr<ov::Node>& input) override {
+        auto shape = ov::op::v0::Constant::create(ov::element::i64, {2}, {4, 4});
+        return std::make_shared<ov::op::v1::Reshape>(input, shape, false);
+    }
+};
+
+TEST_P(InitGraphStatefulSharedInputReshapeModel, CompareWithRefs) {
+    run();
+}
+
+// The init graph starts with an in-place Softmax and its input is another state, which is never updated.
+//
+//        input
+//          |
+//       Multiply
+//          |
+//      ReadValue_a...Assign_a
+//          |
+//       Softmax
+//          |
+//      ReadValue_b
+//       /     \
+//     Add   Multiply
+//      |       |
+//   Result  Assign_b
+class InitGraphStatefulSharedStateModel : public InitGraphStatefulModelBase {
+public:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        inputShapes = std::get<0>(this->GetParam());
+        init_input_shapes(inputShapes);
+        statePrc = netPrc;
+        auto input = std::make_shared<ov::op::v0::Parameter>(netPrc, inputDynamicShapes[0]);
+        auto make_variable = [&](const std::string& name) {
+            return std::make_shared<ov::op::util::Variable>(
+                ov::op::util::VariableInfo{inputDynamicShapes[0], statePrc, name});
+        };
+        auto multiply = [&](const std::shared_ptr<ov::Node>& node, float value) {
+            return std::make_shared<ov::op::v1::Multiply>(node, ov::op::v0::Constant::create(netPrc, {1}, {value}));
+        };
+
+        auto variable_a = make_variable("var_a");
+        auto read_a = std::make_shared<ov::op::v6::ReadValue>(multiply(input, 2.0f), variable_a);
+        auto assign_a = std::make_shared<ov::op::v6::Assign>(read_a, variable_a);
+
+        auto variable_b = make_variable(reset_name);
+        auto softmax = std::make_shared<ov::op::v8::Softmax>(read_a, 1);
+        auto read_b = std::make_shared<ov::op::v6::ReadValue>(softmax, variable_b);
+        auto assign_b = std::make_shared<ov::op::v6::Assign>(multiply(read_b, 1.5f), variable_b);
+
+        auto add = std::make_shared<ov::op::v1::Add>(read_b, ov::op::v0::Constant::create(netPrc, {1}, {1.0f}));
+        auto res = std::make_shared<ov::op::v0::Result>(add);
+        function = std::make_shared<ov::Model>(ov::ResultVector({res}),
+                                               ov::SinkVector({assign_a, assign_b}),
+                                               ov::ParameterVector{input});
+    }
+
+    void run() override {
+        prepare();
+        generate_inputs(targetStaticShapes.front());
+        for (size_t i = 0; i < 3; i++) {
+            validate();
+            // only the second state is initialized again, from the value of the first one
+            for (auto* request : {&inferRequest, &inferRequestRef}) {
+                for (auto&& state : request->query_state()) {
+                    if (state.get_name() == reset_name) {
+                        state.reset();
+                    }
+                }
+            }
+        }
+    }
+
+    void check_init_graph_node() override {
+        CheckNumberOfNodesWithType(compiledModel, "Softmax", 0);
+    }
+
+    ov::Shape get_state_shape(size_t i) override {
+        return inputShapes[0].second[i];
+    }
+
+private:
+    const std::string reset_name = "var_b";
+};
+
+TEST_P(InitGraphStatefulSharedStateModel, CompareWithRefs) {
     run();
 }
 
@@ -646,6 +816,31 @@ INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
                          ::testing::Combine(::testing::ValuesIn(inputShapesSoftmax),
                                             ::testing::ValuesIn(readValueAssginDirectPair)),
                          InitGraphStatefulSoftmaxModel::getTestCaseName);
+
+const std::vector<std::vector<InputShape>> inputShapesSharedInput = {
+    {
+        // Static shape: Softmax may be executed in-place
+        {{2, 8}, {{2, 8}}},
+    },
+};
+
+const auto testParamsSharedInput_smoke =
+    ::testing::Combine(::testing::ValuesIn(inputShapesSharedInput), ::testing::Values(false));
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulSharedInputModel,
+                         testParamsSharedInput_smoke,
+                         InitGraphStatefulSharedInputModel::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulSharedInputReshapeModel,
+                         testParamsSharedInput_smoke,
+                         InitGraphStatefulSharedInputReshapeModel::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulSharedStateModel,
+                         testParamsSharedInput_smoke,
+                         InitGraphStatefulSharedStateModel::getTestCaseName);
 
 const std::vector<std::vector<InputShape>> inputShapesMultiConsumer = {
     {
