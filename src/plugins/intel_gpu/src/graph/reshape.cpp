@@ -4,14 +4,15 @@
 #include <iterator>
 #include <string>
 
+#include "crop_inst.h"
 #include "intel_gpu/runtime/error_handler.hpp"
 #include "intel_gpu/runtime/memory.hpp"
 #include "json_object.h"
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "primitive_type_base.h"
-#include "reshape_inst.h"
 #include "read_value_inst.h"
+#include "reshape_inst.h"
 #include "reshape_shape_inference.hpp"
 #include "squeeze_shape_inference.hpp"
 #include "unsqueeze_shape_inference.hpp"
@@ -264,7 +265,9 @@ std::vector<layout> reshape_inst::calc_output_layouts(reshape_node const& node, 
     }
 
     auto new_out_pad = out_pad;
-    if (new_out_pad == padding()) {
+    const bool fed_by_runtime_contiguous_crop =
+        node.get_dependencies().size() >= 1 && node.get_dependency(0).is_type<crop>() && node.get_dependency(0).as<crop>().can_runtime_contiguous_subbuffer();
+    if (new_out_pad == padding() && !fed_by_runtime_contiguous_crop) {
         new_out_pad = impl_param.get_output_layout(0).data_padding;
     }
 

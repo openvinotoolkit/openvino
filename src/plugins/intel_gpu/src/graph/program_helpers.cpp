@@ -4,31 +4,32 @@
 
 #include "program_helpers.h"
 
-#include "assign_inst.h"
-#include "kv_cache_inst.h"
-#include "stateless_kv_inst.h"
-#include "condition_inst.h"
-#include "loop_inst.h"
-#include "lora_inst.h"
 #include <algorithm>
-#include <sstream>
 #include <optional>
+#include <sstream>
 #include <utility>
 #include <vector>
 
+#include "assign_inst.h"
+#include "concatenation_inst.h"
+#include "condition_inst.h"
+#include "crop_inst.h"
 #include "data_inst.h"
 #include "fully_connected_inst.h"
 #include "gemm_inst.h"
+#include "input_layout_inst.h"
 #include "intel_gpu/graph/program.hpp"
+#include "kv_cache_inst.h"
+#include "loop_inst.h"
+#include "lora_inst.h"
+#include "mutable_data_inst.h"
 #include "pooling_inst.h"
 #include "read_value_inst.h"
-#include "reshape_inst.h"
-#include "resample_inst.h"
 #include "reorder_inst.h"
+#include "resample_inst.h"
+#include "reshape_inst.h"
+#include "stateless_kv_inst.h"
 #include "strided_slice_inst.h"
-#include "concatenation_inst.h"
-#include "input_layout_inst.h"
-#include "mutable_data_inst.h"
 #include "transformations/symbolic_transformations/utils.hpp"
 
 namespace cldnn {
@@ -253,9 +254,10 @@ bool program_helpers::is_or_becomes_output(const program_node& n) {
 bool program_helpers::is_external_buffer_root(const program_node& n) {
     // The list also covers condition and loop: they re-point their output buffers on every execution (condition
     // postprocess_output_memory, loop back-edge rebinding), so a writer dst bound at construction time goes stale.
-    return n.is_type<condition>() || n.is_type<loop>() || n.is_type<input_layout>() || n.is_type<data>() ||
-           n.is_type<mutable_data>() || n.is_type<read_value>() || n.is_type<assign>() || n.is_type<kv_cache>() ||
-           n.is_type<stateless_kv>() || n.is_constant();
+    // A runtime contiguous-subbuffer crop re-points its output too, and there it aliases the buffer of its producer.
+    return n.is_type<condition>() || n.is_type<loop>() || n.is_type<input_layout>() || n.is_type<data>() || n.is_type<mutable_data>() ||
+           n.is_type<read_value>() || n.is_type<assign>() || n.is_type<kv_cache>() || n.is_type<stateless_kv>() || n.is_constant() ||
+           (n.is_type<crop>() && n.as<crop>().can_runtime_contiguous_subbuffer());
 }
 
 program_helpers::buffer_owner program_helpers::resolve_buffer_owner(const program_node& n, view_resolution mode) {

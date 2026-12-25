@@ -388,7 +388,10 @@ KERNEL(sdpa_ocl_decode)(
     __global OUTPUT_TYPE* output,
     __global SOFTMAX_ACCUMULATOR_TYPE* exp_sums,
     __global SOFTMAX_ACCUMULATOR_TYPE* max_logits,
-    __global OUTPUT_TYPE* tmp_out) {
+    __global OUTPUT_TYPE* tmp_out,
+    const int scalar_past_len,
+    const uint scalar_query_offset,
+    const uint scalar_query_stride) {
     // Inputs / outputs (same shapes pa_sdpa_opt documents):
     //   query:       [sequences_num, HEADS_NUM * K_HEAD_SIZE]  (+ optional feature padding)
     //   key_cache:   [num_blocks, KV_HEADS_NUM, PAGED_ATTENTION_BLOCK_SIZE, K_HEAD_SIZE]
@@ -407,7 +410,7 @@ KERNEL(sdpa_ocl_decode)(
     const uint partition_idx = get_group_id(2);
     const uint total_partitions_num = get_num_groups(2);
 
-    const uint seq_len = past_lens[seq_idx] + 1;
+    const uint seq_len = ((scalar_past_len >= 0) ? (uint)scalar_past_len : (uint)past_lens[seq_idx]) + 1;
     const uint total_blocks_num = CEIL_DIV(seq_len, PAGED_ATTENTION_BLOCK_SIZE);
 
     // ---- Sliding-window block skip: the host drops the fully-masked prefix before counting partitions
@@ -452,8 +455,7 @@ KERNEL(sdpa_ocl_decode)(
     INPUT0_TYPE q_reg[Q_PER_WG][K_TILES];
 #endif
     {
-        const uint q_row = INPUT0_OFFSET +
-                           seq_idx * (K_HEAD_SIZE * HEADS_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM + INPUT0_PAD_AFTER_FEATURE_NUM);
+        const uint q_row = scalar_query_offset + seq_idx * scalar_query_stride;
 #ifdef SCALE_VAL
         const INPUT0_TYPE scale_val = TO_INPUT0_TYPE(SCALE_VAL);
 #else

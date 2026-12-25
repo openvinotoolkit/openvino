@@ -5,6 +5,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -32,6 +34,7 @@ public:
     std::shared_ptr<KernelGeneratorBase> codegen;
     KernelData kd{};
     Kernel::ptr kernel = nullptr;
+    bool dispatch_data_initialized = false;
 };
 
 // Base class for all GPU implementation of specified primitive type.
@@ -50,6 +53,102 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
     // a pair of batch program hash and kernel entry hash of each ocl impl.
     mutable cldnn::KernelDumpInfo kernel_dump_info;
 
+    static constexpr size_t kDynamicDispatchCacheCapacity = 8;
+    struct StageDispatchSnap {
+        WorkGroupSizes workGroups;
+        Scalars scalars;
+        cldnn::local_memory_args_desc local_memory_args;
+    };
+    struct DynamicDispatchCacheEntry {
+        std::vector<cldnn::layout> input_layouts;
+        std::vector<cldnn::layout> output_layouts;
+        std::vector<cldnn::tensor> input_offsets;
+        bool indexed_inputs = false;
+        std::vector<int32_t> shape_info_words;
+        bool has_shape_info = false;
+        std::vector<StageDispatchSnap> stages_snap;
+        std::vector<uint8_t> stage_snap_valid;
+        uint64_t lru_tick = 0;
+        bool valid = false;
+    };
+    mutable std::array<DynamicDispatchCacheEntry, kDynamicDispatchCacheCapacity> _dyn_dispatch_lru{};
+    mutable uint64_t _dyn_dispatch_lru_clock = 0;
+    mutable int32_t _active_dyn_dispatch_slot = -1;
+
+    void clear_dyn_dispatch_lru() const {
+        for (auto& entry : _dyn_dispatch_lru) {
+            entry = DynamicDispatchCacheEntry{};
+        }
+        _dyn_dispatch_lru_clock = 0;
+        _active_dyn_dispatch_slot = -1;
+    }
+
+    bool matches_dyn_dispatch_entry(const DynamicDispatchCacheEntry& entry,
+                                    const cldnn::primitive_inst& inst,
+                                    const RuntimeParams& impl_params,
+                                    bool use_dynamic_deps) const {
+        if (!entry.valid || entry.indexed_inputs != use_dynamic_deps) {
+            return false;
+        }
+        const bool inputs_match = use_dynamic_deps
+                                      ? cldnn::fast_indexed_layouts_equal(entry.input_layouts, impl_params.input_layouts, inst.get_dynamic_dep_indices())
+                                      : cldnn::fast_layouts_equal(entry.input_layouts, impl_params.input_layouts);
+        return inputs_match && cldnn::fast_layouts_equal(entry.output_layouts, impl_params.output_layouts) && entry.input_offsets == impl_params.input_offsets;
+    }
+
+    size_t get_or_create_dyn_dispatch_slot(const cldnn::primitive_inst& inst, const RuntimeParams& impl_params) const {
+        const bool use_dynamic_deps = inst.can_use_dynamic_dep_layouts(impl_params.input_layouts);
+        if (_active_dyn_dispatch_slot >= 0 &&
+            matches_dyn_dispatch_entry(_dyn_dispatch_lru[static_cast<size_t>(_active_dyn_dispatch_slot)], inst, impl_params, use_dynamic_deps)) {
+            auto& active_entry = _dyn_dispatch_lru[static_cast<size_t>(_active_dyn_dispatch_slot)];
+            active_entry.lru_tick = ++_dyn_dispatch_lru_clock;
+            return static_cast<size_t>(_active_dyn_dispatch_slot);
+        }
+
+        for (size_t slot_idx = 0; slot_idx < kDynamicDispatchCacheCapacity; ++slot_idx) {
+            if (matches_dyn_dispatch_entry(_dyn_dispatch_lru[slot_idx], inst, impl_params, use_dynamic_deps)) {
+                _dyn_dispatch_lru[slot_idx].lru_tick = ++_dyn_dispatch_lru_clock;
+                _active_dyn_dispatch_slot = static_cast<int32_t>(slot_idx);
+                return slot_idx;
+            }
+        }
+
+        size_t target_slot = 0;
+        uint64_t min_tick = UINT64_MAX;
+        for (size_t slot_idx = 0; slot_idx < kDynamicDispatchCacheCapacity; ++slot_idx) {
+            if (!_dyn_dispatch_lru[slot_idx].valid) {
+                target_slot = slot_idx;
+                break;
+            }
+            if (_dyn_dispatch_lru[slot_idx].lru_tick < min_tick) {
+                min_tick = _dyn_dispatch_lru[slot_idx].lru_tick;
+                target_slot = slot_idx;
+            }
+        }
+
+        auto& entry = _dyn_dispatch_lru[target_slot];
+        entry.valid = true;
+        entry.indexed_inputs = use_dynamic_deps;
+        if (use_dynamic_deps) {
+            const auto& dynamic_indices = inst.get_dynamic_dep_indices();
+            entry.input_layouts.resize(dynamic_indices.size());
+            for (size_t idx = 0; idx < dynamic_indices.size(); ++idx) {
+                entry.input_layouts[idx] = impl_params.input_layouts[dynamic_indices[idx]];
+            }
+        } else {
+            entry.input_layouts = impl_params.input_layouts;
+        }
+        entry.output_layouts = impl_params.output_layouts;
+        entry.input_offsets = impl_params.input_offsets;
+        entry.shape_info_words.clear();
+        entry.has_shape_info = false;
+        entry.stages_snap.resize(_stages.size());
+        entry.stage_snap_valid.assign(_stages.size(), 0);
+        entry.lru_tick = ++_dyn_dispatch_lru_clock;
+        _active_dyn_dispatch_slot = static_cast<int32_t>(target_slot);
+        return target_slot;
+    }
+
     template <typename CodeGenType, typename... Args>
     Stage::Ptr make_stage(Args&&... args) {
         auto stage = std::make_unique<Stage>(std::make_shared<CodeGenType>(std::forward<Args>(args)...));
@@ -62,6 +161,7 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
             if (stage.get() == _stages[i]) {
                 try {
                     stage->kd = stage->codegen->get_kernel_data(params);
+                    stage->dispatch_data_initialized = false;
                     _order.push_back(i);
                 } catch (const std::exception& e) {
                     GPU_DEBUG_TRACE_DETAIL << "Failed to get kernel data for stage: " << e.what() << "\n";
@@ -85,6 +185,7 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
 
         for (size_t i = 0; i < copy->_stages.size(); i++) {
             copy->_stages[i]->kd = impl->_stages[i]->kd;
+            copy->_stages[i]->dispatch_data_initialized = impl->_stages[i]->dispatch_data_initialized;
             if (impl->_stages[i]->kernel) {
                 copy->_stages[i]->kernel = impl->_stages[i]->kernel->clone();
             }
@@ -119,6 +220,10 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
     void load(cldnn::BinaryInputBuffer& ib) override {
         primitive_impl::load(ib);
         ib >> _order;
+        for (auto* stage : _stages) {
+            stage->dispatch_data_initialized = false;
+        }
+        clear_dyn_dispatch_lru();
         for (const auto& i : _order) {
             ib >> _stages[i]->kd;
             _stages[i]->kd.update_dispatch_data_func = _stages[i]->codegen->get_dispatch_data_func();
@@ -126,6 +231,19 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
     }
 
     void update(cldnn::primitive_inst& inst, const RuntimeParams& impl_params) override {
+        if (is_dynamic() && m_rt_params == nullptr && impl_params.memory_deps.empty()) {
+            const size_t slot = get_or_create_dyn_dispatch_slot(inst, impl_params);
+            auto& entry = _dyn_dispatch_lru[slot];
+            if (entry.has_shape_info) {
+                inst.apply_cached_shape_info(entry.shape_info_words);
+                return;
+            }
+            inst.update_shape_info_tensor(impl_params);
+            entry.shape_info_words = inst.last_written_shape_info();
+            entry.has_shape_info = true;
+            return;
+        }
+        _active_dyn_dispatch_slot = -1;
         inst.update_shape_info_tensor(impl_params);
     }
 
@@ -138,6 +256,7 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
         kernel_dump_info.set_batch_hash(std::to_string(kernels_cache.get_kernel_batch_hash(params)));
         for (size_t i = 0; i < _order.size(); i++) {
             _stages[_order[i]]->kernel = compiled_kernels[i];
+            _stages[_order[i]]->dispatch_data_initialized = false;
         }
     }
 
@@ -145,6 +264,7 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
         OPENVINO_ASSERT(cached_kernel_ids.size() == _order.size());
         for (size_t i = 0; i < cached_kernel_ids.size(); ++i) {
             _stages[_order[i]]->kernel = kernels_cache.get_kernel_from_cached_kernels(cached_kernel_ids[i]);
+            _stages[_order[i]]->dispatch_data_initialized = false;
         }
         this->can_share_kernels = kernels_cache.get_kernels_reuse();
     }
@@ -166,32 +286,54 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
         return kernels;
     }
 
-    [[nodiscard]] virtual cldnn::kernel_arguments_data get_arguments(const cldnn::primitive_inst& instance) const {
-        cldnn::kernel_arguments_data args;
+    static void reset_arguments_data(cldnn::kernel_arguments_data& args) {
+        args.inputs.clear();
+        args.intermediates.clear();
+        args.outputs.clear();
+        args.fused_op_inputs.clear();
+        args.weights.reset();
+        args.recurrent.reset();
+        args.hidden.reset();
+        args.cell.reset();
+        args.bias.reset();
+        args.weights_zero_points.reset();
+        args.activations_zero_points.reset();
+        args.compensation.reset();
+        args.lookup_table.reset();
+        args.scale_table.reset();
+        args.slope.reset();
+        args.shape_info.reset();
+        args.scalars = nullptr;
+        args.local_memory_args = nullptr;
+    }
 
-        args.inputs.reserve(instance.inputs_memory_count());
-        for (size_t i = 0; i < instance.inputs_memory_count(); i++) {
-            args.inputs.push_back(instance.input_memory_ptr(i));
+    virtual void fill_arguments(const cldnn::primitive_inst& instance, cldnn::kernel_arguments_data& args) const {
+        reset_arguments_data(args);
+        const size_t input_count = instance.inputs_memory_count();
+        args.inputs.reserve(input_count);
+        for (size_t idx = 0; idx < input_count; ++idx) {
+            args.inputs.push_back(instance.input_memory_ptr(idx));
         }
-
         if (instance.has_fused_primitives()) {
-            size_t count = instance.get_fused_mem_count();
-            args.fused_op_inputs.reserve(count);
-            for (size_t i = 0; i < count; i++) {
-                args.fused_op_inputs.push_back(instance.fused_memory(i));
+            const size_t fused_count = instance.get_fused_mem_count();
+            args.fused_op_inputs.reserve(fused_count);
+            for (size_t idx = 0; idx < fused_count; ++idx) {
+                args.fused_op_inputs.push_back(instance.fused_memory(idx));
             }
         }
-
-        args.outputs.reserve(instance.outputs_memory_count());
-        for (size_t i = 0; i < instance.outputs_memory_count(); i++) {
-            args.outputs.push_back(instance.output_memory_ptr(i));
+        const size_t output_count = instance.outputs_memory_count();
+        args.outputs.reserve(output_count);
+        for (size_t idx = 0; idx < output_count; ++idx) {
+            args.outputs.push_back(instance.output_memory_ptr(idx));
         }
-
         args.shape_info = instance.shape_info_memory_ptr();
+        const auto& intermediates = instance.get_intermediates_memories();
+        args.intermediates.assign(intermediates.begin(), intermediates.end());
+    }
 
-        auto intermediates = instance.get_intermediates_memories();
-        args.intermediates = {intermediates.begin(), intermediates.end()};
-
+    [[nodiscard]] virtual cldnn::kernel_arguments_data get_arguments(const cldnn::primitive_inst& instance) const {
+        cldnn::kernel_arguments_data args;
+        fill_arguments(instance, args);
         return args;
     }
 
@@ -238,11 +380,61 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
         auto& params = kd.params;
 
         if (kd.need_dispatch_data_update) {
-            kd.update_dispatch_data_func(*instance.get_impl_params(), kd, m_rt_params.get());
-            // Checked whenever the dispatch data is updated, as kernel_selector checks its own in
-            // KernelBase::CheckDispatchData().
-            check_work_group_limits(stage.kernel->get_id(), params.workGroups.local, instance.get_impl_params()->get_device_info());
-            kd.need_dispatch_data_update = false;
+            const auto& impl_params = *instance.get_impl_params();
+            auto update_dispatch_data = [&] {
+                kd.update_dispatch_data_func(impl_params, kd, m_rt_params.get());
+                // Checked whenever the dispatch data is updated, as kernel_selector checks its own in
+                // KernelBase::CheckDispatchData().
+                check_work_group_limits(stage.kernel->get_id(), params.workGroups.local, impl_params.get_device_info());
+            };
+            if (!is_dynamic() && m_rt_params == nullptr && impl_params.memory_deps.empty()) {
+                if (!stage.dispatch_data_initialized) {
+                    update_dispatch_data();
+                    stage.dispatch_data_initialized = true;
+                }
+                kd.need_dispatch_data_update = false;
+            } else if (is_dynamic() && m_rt_params == nullptr && impl_params.memory_deps.empty()) {
+                size_t stage_idx = _stages.size();
+                for (size_t idx = 0; idx < _stages.size(); ++idx) {
+                    if (_stages[idx] == &stage) {
+                        stage_idx = idx;
+                        break;
+                    }
+                }
+                if (stage_idx < _stages.size()) {
+                    const size_t slot = get_or_create_dyn_dispatch_slot(instance, impl_params);
+                    auto& entry = _dyn_dispatch_lru[slot];
+                    if (entry.stages_snap.size() != _stages.size()) {
+                        entry.stages_snap.resize(_stages.size());
+                        entry.stage_snap_valid.assign(_stages.size(), 0);
+                    }
+                    if (entry.stage_snap_valid[stage_idx]) {
+                        const auto& snapshot = entry.stages_snap[stage_idx];
+                        params.workGroups = snapshot.workGroups;
+                        if (!snapshot.scalars.empty() || !params.scalars.empty()) {
+                            params.scalars = snapshot.scalars;
+                        }
+                        if (!snapshot.local_memory_args.empty() || !params.local_memory_args.empty()) {
+                            params.local_memory_args = snapshot.local_memory_args;
+                        }
+                        if (!snapshot.scalars.empty() || !snapshot.local_memory_args.empty()) {
+                            kd.need_args_update = true;
+                        }
+                        kd.need_dispatch_data_update = false;
+                    } else {
+                        update_dispatch_data();
+                        kd.need_dispatch_data_update = false;
+                        entry.stages_snap[stage_idx] = StageDispatchSnap{params.workGroups, params.scalars, params.local_memory_args};
+                        entry.stage_snap_valid[stage_idx] = 1;
+                    }
+                } else {
+                    update_dispatch_data();
+                    kd.need_dispatch_data_update = false;
+                }
+            } else {
+                update_dispatch_data();
+                kd.need_dispatch_data_update = false;
+            }
         }
 
         if (kd.need_args_update) {

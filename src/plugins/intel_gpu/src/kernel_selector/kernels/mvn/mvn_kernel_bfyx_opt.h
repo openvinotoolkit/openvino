@@ -17,6 +17,7 @@ public:
     KernelsData GetKernelsData(const Params& params) const override;
     KernelsPriority GetKernelsPriority(const Params& params) const override;
     ParamsKey GetSupportedKey() const override;
+    void GetUpdateDispatchDataFunc(KernelData& kd) const override;
     using Parent = MVNKernelBase;
 
 private:
@@ -29,7 +30,8 @@ private:
             FusedOpType::DYNAMIC_QUANTIZE
         };
     }
-    bool Validate(const Params& p) const override;
+    bool Validate(const Params& params) const override;
+    DispatchData SetDefaultScalars(const mvn_params& params) const;
     DispatchData SetDefault(const mvn_params& params) const override;
     JitConstants GetJitConstants(const mvn_params& params, MVNKernelBase::DispatchData dispatchData) const override;
     DeviceFeaturesKey get_required_device_features_key(const Params& params) const override;

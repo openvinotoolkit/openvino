@@ -12,47 +12,52 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
-#include <type_traits>
 
 #include "common_utils/device_queries.hpp"
 #include "graph/impls/ocl_v2/moe/moe_3gemm_expert_check.hpp"
-#include "intel_gpu/runtime/debug_configuration.hpp"
-#include "intel_gpu/runtime/itt.hpp"
-#include "intel_gpu/primitives/paged_attention.hpp"
+#include "intel_gpu/op/fully_connected.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/indirect_sdpa.hpp"
-#include "intel_gpu/op/sdpa.hpp"
 #include "intel_gpu/op/read_value.hpp"
+#include "intel_gpu/op/sdpa.hpp"
+#include "intel_gpu/primitives/gated_residual_caps.hpp"
+#include "intel_gpu/primitives/paged_attention.hpp"
+#include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/itt.hpp"
 #include "low_precision/add.hpp"
 #include "low_precision/concat.hpp"
 #include "low_precision/convolution_backprop_data.hpp"
 #include "low_precision/fold_convert.hpp"
 #include "low_precision/fuse_convert.hpp"
-#include "low_precision/qdq_stripping.hpp"
 #include "low_precision/low_precision.hpp"
 #include "low_precision/multiply_to_group_convolution.hpp"
 #include "low_precision/mvn.hpp"
 #include "low_precision/network_helper.hpp"
+#include "low_precision/prelu.hpp"
+#include "low_precision/qdq_stripping.hpp"
 #include "low_precision/recurrent_cell.hpp"
 #include "low_precision/reshape.hpp"
-#include "low_precision/prelu.hpp"
 #include "low_precision/transpose.hpp"
 #include "low_precision/variadic_split.hpp"
+#include "openvino/core/partial_shape.hpp"
+#include "openvino/core/shape.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/validation_util.hpp"
-#include "openvino/core/partial_shape.hpp"
-#include "openvino/core/shape.hpp"
+#include "openvino/op/abs.hpp"
+#include "openvino/op/ceiling.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/convolution.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convolution.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/gather.hpp"
-#include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/group_conv.hpp"
+#include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/gru_cell.hpp"
 #include "openvino/op/gru_sequence.hpp"
 #include "openvino/op/histc.hpp"
@@ -61,153 +66,152 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/normalize_l2.hpp"
+#include "openvino/op/paged_attention.hpp"
+#include "openvino/op/paged_gated_delta_net.hpp"
+#include "openvino/op/paged_qsa_indexer.hpp"
+#include "openvino/op/paged_sparse_attention.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/qsa_indexer.hpp"
 #include "openvino/op/reduce_max.hpp"
-#include "openvino/op/abs.hpp"
-#include "openvino/op/ceiling.hpp"
-#include "openvino/op/clamp.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/rnn_cell.hpp"
 #include "openvino/op/rnn_sequence.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
-#include "scaled_dot_product_attention_shape_inference.hpp"
-#include "openvino/op/subtract.hpp"
 #include "openvino/op/squeeze.hpp"
-#include "openvino/op/paged_attention.hpp"
-#include "openvino/op/parameter.hpp"
-#include "openvino/op/paged_gated_delta_net.hpp"
-#include "openvino/op/paged_sparse_attention.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/read_value_base.hpp"
 #include "openvino/op/util/sdpa_util.hpp"
 #include "openvino/op/util/sub_graph_base.hpp"
-#include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
+#include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/pass/backward_graph_rewrite.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/pass/sdpa_to_vlsdpa.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
+#include "plugin/transformations/batch_replicated_branches.hpp"
 #include "plugin/transformations/bcast_and_pad_zp_buffers.hpp"
 #include "plugin/transformations/binary_conv_to_conv.hpp"
 #include "plugin/transformations/clamp_fp16_output.hpp"
 #include "plugin/transformations/convert_convolution.hpp"
 #include "plugin/transformations/convert_fc_to_compressed.hpp"
 #include "plugin/transformations/convert_gated_residual_scale_layout.hpp"
-#include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
-#include "transformations/op_conversions/convert_linear_attention_to_gated_delta_net.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
-#include "plugin/transformations/convert_power_half_to_sqrt.hpp"
-#include "plugin/transformations/fuse_moe_expert_sort.hpp"
-#include "plugin/transformations/fuse_moe_scatter_reduce.hpp"
-#include "plugin/transformations/fuse_moe_shared_expert.hpp"
-#include "plugin/transformations/batch_replicated_branches.hpp"
-#include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
-#include "transformations/common_optimizations/moe_op_fusion.hpp"
-#include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
 #include "plugin/transformations/convert_paged_qsa_indexer_inputs.hpp"
 #include "plugin/transformations/convert_paged_sparse_attn_inputs.hpp"
+#include "plugin/transformations/convert_power_half_to_sqrt.hpp"
 #include "plugin/transformations/convert_sparse_attention.hpp"
 #include "plugin/transformations/convert_stridedslices_to_variadicsplit.hpp"
 #include "plugin/transformations/decompose_one_hot_non_const_values.hpp"
 #include "plugin/transformations/decompose_reduce_scalar_output.hpp"
+#include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
+#include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
+#include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
+#include "plugin/transformations/disable_fp16_comp_gaussian_topk.hpp"
+#include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
+#include "plugin/transformations/disable_fp16_comp_rms.hpp"
+#include "plugin/transformations/disable_fp16_comp_sin_gen.hpp"
 #include "plugin/transformations/dynamic_quantize_fully_connected.hpp"
 #include "plugin/transformations/dynamic_same_padding_fusion.hpp"
+#include "plugin/transformations/expand_broadcast_reshape_sdpa_fusion.hpp"
 #include "plugin/transformations/fc_convert_fusion.hpp"
 #include "plugin/transformations/fc_horizontal_fusion.hpp"
 #include "plugin/transformations/fold_activation_transpose.hpp"
-#include "plugin/transformations/fuse_avg_down.hpp"
+#include "plugin/transformations/force_fp32_selective.hpp"
 #include "plugin/transformations/fuse_atan2_decomposed.hpp"
+#include "plugin/transformations/fuse_avg_down.hpp"
 #include "plugin/transformations/fuse_grouped_depth_to_space.hpp"
 #include "plugin/transformations/fuse_hadamard_fc.hpp"
+#include "plugin/transformations/fuse_moe_expert_sort.hpp"
 #include "plugin/transformations/fuse_moe_router.hpp"
 #include "plugin/transformations/fuse_moe_router_scale.hpp"
+#include "plugin/transformations/fuse_moe_scatter_reduce.hpp"
+#include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/fuse_paged_gdn_gates.hpp"
 #include "plugin/transformations/fuse_rms_rope.hpp"
+#include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
 #include "plugin/transformations/gated_residual_fusion.hpp"
 #include "plugin/transformations/group_query_attention_decomposition.hpp"
 #include "plugin/transformations/increase_position_ids_precision.hpp"
+#include "plugin/transformations/increase_rms_input_precision.hpp"
 #include "plugin/transformations/indirect_kv_cache.hpp"
 #include "plugin/transformations/keep_gqa_kv_scale_precision.hpp"
 #include "plugin/transformations/keep_moe_3gemm_const_precision.hpp"
 #include "plugin/transformations/keep_xattention_threshold_precision.hpp"
-#include "plugin/transformations/preserve_single_selective_ssm_output.hpp"
 #include "plugin/transformations/kv_cache_compression.hpp"
 #include "plugin/transformations/kv_cache_fusion.hpp"
+#include "plugin/transformations/l2_norm_to_rms.hpp"
 #include "plugin/transformations/lora_horizontal_fusion.hpp"
 #include "plugin/transformations/lora_subgraph_horizontal_fusion.hpp"
 #include "plugin/transformations/mark_uniform_scatter_indices.hpp"
-#include "plugin/transformations/stateless_kv_fusion.hpp"
-#include "plugin/transformations/swoosh_fusion.hpp"
-#include "intel_gpu/op/fully_connected.hpp"
-#include "intel_gpu/primitives/gated_residual_caps.hpp"
-#include "transformations/common_optimizations/move_fc_reshape_to_weights.hpp"
 #include "plugin/transformations/optimize_subsequent_reshapes.hpp"
+#include "plugin/transformations/preserve_single_selective_ssm_output.hpp"
 #include "plugin/transformations/print_model_statistics.hpp"
 #include "plugin/transformations/reduce_fc_dimensions.hpp"
 #include "plugin/transformations/remove_fq_before_dw_conv.hpp"
-#include "plugin/transformations/sink_reshape.hpp"
-#include "plugin/transformations/transpose_fusion.hpp"
-#include "plugin/transformations/sdpa_transpose_fusion.hpp"
-#include "plugin/transformations/unsqueeze_broadcast_reshape_matmul_fusion.hpp"
-#include "plugin/transformations/expand_broadcast_reshape_sdpa_fusion.hpp"
-#include "plugin/transformations/sdpa_boolean_mask_to_additive.hpp"
-#include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
-#include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
 #include "plugin/transformations/scale_down_gated_mlp_input.hpp"
-#include "plugin/transformations/disable_fp16_comp_gaussian_topk.hpp"
-#include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
-#include "plugin/transformations/disable_fp16_comp_rms.hpp"
+#include "plugin/transformations/sdpa_boolean_mask_to_additive.hpp"
+#include "plugin/transformations/sdpa_transpose_fusion.hpp"
+#include "plugin/transformations/sink_reshape.hpp"
+#include "plugin/transformations/stateless_kv_fusion.hpp"
 #include "plugin/transformations/swiglu_fusion_with_clamp.hpp"
-#include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
-#include "plugin/transformations/disable_fp16_comp_sin_gen.hpp"
-#include "plugin/transformations/increase_rms_input_precision.hpp"
-#include "plugin/transformations/force_fp32_selective.hpp"
-#include "plugin/transformations/l2_norm_to_rms.hpp"
+#include "plugin/transformations/swoosh_fusion.hpp"
+#include "plugin/transformations/transpose_fusion.hpp"
+#include "plugin/transformations/unsqueeze_broadcast_reshape_matmul_fusion.hpp"
+#include "scaled_dot_product_attention_shape_inference.hpp"
 #include "transformations/common_optimizations/activations_scaling.hpp"
 #include "transformations/common_optimizations/broadcast_elementwise_fusion.hpp"
 #include "transformations/common_optimizations/broadcast_transition.hpp"
 #include "transformations/common_optimizations/common_optimizations.hpp"
+#include "transformations/common_optimizations/constants_reduce.hpp"
 #include "transformations/common_optimizations/convert_quantize_dequantize.hpp"
+#include "transformations/common_optimizations/convert_tiled_moe_block_to_gather_matmuls.hpp"
+#include "transformations/common_optimizations/fuse_gated_delta_net.hpp"
 #include "transformations/common_optimizations/fuse_qsa_indexer.hpp"
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
-#include "transformations/common_optimizations/fuse_gated_delta_net.hpp"
 #include "transformations/common_optimizations/glu_fusion.hpp"
 #include "transformations/common_optimizations/group_normalization_fusion.hpp"
 #include "transformations/common_optimizations/lora_subgraph_fusion.hpp"
 #include "transformations/common_optimizations/lstm_cell_fusion.hpp"
+#include "transformations/common_optimizations/moe_op_fusion.hpp"
 #include "transformations/common_optimizations/move_eltwise_up_data_movement.hpp"
+#include "transformations/common_optimizations/move_fc_reshape_to_weights.hpp"
 #include "transformations/common_optimizations/multi_scale_deformable_attn_grid_sample_fusion.hpp"
 #include "transformations/common_optimizations/mvn_fusion.hpp"
-#include "transformations/common_optimizations/convert_tiled_moe_block_to_gather_matmuls.hpp"
-#include "transformations/op_conversions/convert_grouped_matmul_to_gather_matmul.hpp"
-#include "transformations/op_conversions/convert_grouped_matmul_to_matmul.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
 #include "transformations/common_optimizations/rms_fusion.hpp"
-#include "transformations/fold_rms_transposes.hpp"
 #include "transformations/common_optimizations/sdpa_scale_fusion.hpp"
 #include "transformations/common_optimizations/shared_ops_optimization.hpp"
 #include "transformations/common_optimizations/softmax_fusion.hpp"
-#include "transformations/common_optimizations/transpose_to_reshape.hpp"
 #include "transformations/common_optimizations/transpose_sinking.hpp"
+#include "transformations/common_optimizations/transpose_to_reshape.hpp"
 #include "transformations/common_optimizations/weights_dequantize_to_fake_quantize.hpp"
 #include "transformations/common_optimizations/wrap_interpolate_into_transposes.hpp"
-#include "transformations/common_optimizations/constants_reduce.hpp"
 #include "transformations/control_flow/unroll_tensor_iterator.hpp"
 #include "transformations/convert_pooling_to_reduce.hpp"
 #include "transformations/convert_precision.hpp"
 #include "transformations/convert_shapeof.hpp"
 #include "transformations/decompose_reduce_for_false_keepdims.hpp"
 #include "transformations/einsum_decomposition.hpp"
+#include "transformations/fold_rms_transposes.hpp"
 #include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
 #include "transformations/fp16_compression/convert_compression_only_to_legacy.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/fp16_compression/mark_sum_div_count.hpp"
 #include "transformations/init_node_info.hpp"
-#include "transformations/normalize_l2_decomposition.hpp"
 #include "transformations/low_precision/mark_dequantization_subgraph.hpp"
+#include "transformations/normalize_l2_decomposition.hpp"
+#include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
+#include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
+#include "transformations/op_conversions/convert_grouped_matmul_to_gather_matmul.hpp"
+#include "transformations/op_conversions/convert_grouped_matmul_to_matmul.hpp"
+#include "transformations/op_conversions/convert_linear_attention_to_gated_delta_net.hpp"
+#include "transformations/utils/utils.hpp"
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
 #    include "transformations/mlir/interface/convert.hpp"
 #endif  // OV_GPU_MLIR_BACKEND_LINKED
@@ -1022,44 +1026,92 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
     };
     manager.register_pass<ov::pass::MoveEltwiseUpThroughDataMovScalar>(allowed_data_movement_ops);
 
+    {
+        auto slice_elim = manager.register_pass<ov::pass::GraphRewrite>();
+        slice_elim->add_matcher<ov::pass::EliminateSlice>();
+        slice_elim->add_matcher<ov::pass::EliminateStridedSlice>();
+        slice_elim->add_matcher<ov::intel_gpu::FoldPrefixSliceBeforeGather>(true);
+    }
+
     manager.register_pass<ov::pass::RoPEFusion>(true);
     manager.register_pass<ov::pass::FuseQSAIndexer>(true);
     manager.register_pass<ov::pass::FuseQSAIndexerQuery>();
-    manager.register_pass<ov::intel_gpu::FuseRoPEInputDeinterleave>();
     pass_config->disable<ov::pass::RoPEFusionGPTJ>();
     pass_config->disable<ov::pass::RoPEFusionIOSlicing>();
     pass_config->disable<ov::pass::RoPEShareCosSin>();
+    manager.run_passes(func);
 
-    manager.register_pass<ov::intel_gpu::IncreasePositionIdsPrecision>();
-    manager.register_pass<ov::intel_gpu::FuseAtan2Decomposed>();
-    manager.register_pass<ov::intel_gpu::SwooshFusion>();
-    manager.register_pass<ov::intel_gpu::SwiGluFusionWithClamp>();
+    ov::pass::Manager post_qsa_manager("GPU:ActivationsScalingPostQSA");
+    post_qsa_manager.set_per_pass_validation(false);
+    auto post_qsa_pass_config = post_qsa_manager.get_pass_config();
+    post_qsa_pass_config->set_callback<ov::pass::RoPEFusionIOSlicing>([](const std::shared_ptr<const ov::Node>& root) -> bool {
+        if (!root || root->get_output_size() != 1) {
+            return false;
+        }
+        std::deque<const ov::Node*> worklist{root.get()};
+        std::unordered_set<const ov::Node*> visited{root.get()};
+        while (!worklist.empty()) {
+            const auto* cur = worklist.front();
+            worklist.pop_front();
+            for (const auto& target_in : cur->output(0).get_target_inputs()) {
+                const auto* user = target_in.get_node();
+                if (ov::is_type<ov::op::internal::QSAIndexer>(user) || ov::is_type<ov::op::internal::PagedQSAIndexer>(user)) {
+                    return true;
+                }
+                if ((ov::is_type<ov::op::v1::Transpose>(user) || ov::is_type<ov::op::v1::Reshape>(user)) && user->get_output_size() == 1 &&
+                    visited.insert(user).second) {
+                    worklist.push_back(user);
+                }
+            }
+        }
+        return false;
+    });
+    {
+        auto post_qsa_rope = post_qsa_manager.register_pass<ov::pass::GraphRewrite>();
+        post_qsa_rope->add_matcher<ov::pass::RoPEFusionIOSlicing>();
+        post_qsa_rope->add_matcher<ov::pass::RoPEFusionPreprocess>();
+        post_qsa_rope->add_matcher<ov::intel_gpu::FuseRoPEInputDeinterleave>();
+    }
+
+    post_qsa_manager.register_pass<ov::intel_gpu::IncreasePositionIdsPrecision>();
+    post_qsa_manager.register_pass<ov::intel_gpu::FuseAtan2Decomposed>();
+    post_qsa_manager.register_pass<ov::intel_gpu::SwooshFusion>();
+    post_qsa_manager.register_pass<ov::intel_gpu::SwiGluFusionWithClamp>();
 
     // GatedResidual kernel (scalar included) needs the OpenCL subgroup extensions, else a fused node has no implementation.
     // The fusion also hides the Add / MatMul ops that the activation scaling has to rescale, so it is skipped then.
     const bool fp16_activation_scaling = config.get_activations_scale_factor() > 0.F && infer_precision == ov::element::f16;
     if (cldnn::gated_residual_caps::is_device_supported(device_info) && !fp16_activation_scaling) {
-        manager.register_pass<ov::intel_gpu::GatedResidualFusion>(cldnn::gated_residual_caps::uses_dpas_kernels(device_info, config));
+        post_qsa_manager.register_pass<ov::intel_gpu::GatedResidualFusion>(cldnn::gated_residual_caps::uses_dpas_kernels(device_info, config));
         // The fusion keeps the scales / zero points in the operation layout [N, G]; the kernels read [G, N].
-        manager.register_pass<ov::intel_gpu::ConvertGatedResidualScaleLayout>();
-        manager.register_pass<ov::intel_gpu::GatedResidualWriteReadFusion>();
+        post_qsa_manager.register_pass<ov::intel_gpu::ConvertGatedResidualScaleLayout>();
+        post_qsa_manager.register_pass<ov::intel_gpu::GatedResidualWriteReadFusion>();
     }
 
     // This Validate is needed for proper data type propagation after applying IncreasePositionIdsPrecision pass
-    manager.register_pass<ov::pass::Validate>();
+    post_qsa_manager.register_pass<ov::pass::Validate>();
 
     // After IncreasePositionIdsPrecision: its patterns match only the 3-input RoPE.
     if (config.get_enable_rms_rope_fusion()) {
-        manager.register_pass<ov::intel_gpu::FuseRMSRoPE>();
+        post_qsa_manager.register_pass<ov::intel_gpu::FuseRMSRoPE>();
     }
+    {
+        auto post_rms_rope_cleanup = post_qsa_manager.register_pass<ov::pass::GraphRewrite>();
+        post_rms_rope_cleanup->add_matcher<ov::intel_gpu::FoldPrefixSliceBeforeGather>(false);
+        post_rms_rope_cleanup->add_matcher<ov::intel_gpu::TransposeRoPEMatcher>();
+        post_rms_rope_cleanup->add_matcher<ov::intel_gpu::FuseRoPEGatherCosSin>();
+        post_rms_rope_cleanup->add_matcher<ov::intel_gpu::CommuteReshapeBeforeUnaryActivation>();
+        post_rms_rope_cleanup->add_matcher<ov::intel_gpu::CollapseConsecutiveReshapes>();
+    }
+    post_qsa_manager.register_pass<ov::intel_gpu::FoldScalarConstantGather>();
 
     float activations_scale_factor = config.get_activations_scale_factor();
 
     if (activations_scale_factor > 0.F && infer_precision == ov::element::f16) {
-        manager.register_pass<ov::pass::ActivationsScaling>(activations_scale_factor, infer_precision);
+        post_qsa_manager.register_pass<ov::pass::ActivationsScaling>(activations_scale_factor, infer_precision);
     }
 
-    manager.run_passes(func);
+    post_qsa_manager.run_passes(func);
 }
 
 // NOLINTNEXTLINE(readability-function-size): a long, linear list of pass registrations is acceptable here
@@ -2143,6 +2195,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::intel_gpu::ExpandBroadcastReshapeSDPAFusion>();
         manager.register_pass<ov::intel_gpu::StatelessKVFusion>();
 
+        manager.register_pass<ov::intel_gpu::AWQGLUFusion>();
         manager.register_pass<ov::pass::GLUFusion>();
         // SparseAttention becomes the GPU SparseSDPA op, whose caches IndirectKVCache and KVCacheCompression handle.
         manager.register_pass<ov::intel_gpu::ConvertSparseAttentionToInternal>();
@@ -2174,6 +2227,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::pass::TransposeToReshape>(); // Should be after all transformations that can produce transposes
 
         manager.register_pass<ov::intel_gpu::OptimizeSubsequentReshapes>();
+        manager.register_pass<ov::intel_gpu::CollapseConsecutiveReshapes>();
 
         manager.register_pass<ov::intel_gpu::SinkReshape>();
 

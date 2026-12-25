@@ -481,6 +481,18 @@ static bool has_fused_dynamic_quantize(const program_node& node) {
     });
 }
 
+// A reshape hands the crop padding on to its users, so the unpadded input rule of the fused MVN/RMS + DynamicQuantize
+// kernels also applies behind any number of reshapes.
+static bool feeds_fused_dynamic_quantize_through_reshape(const program_node& node) {
+    if (!node.is_type<reshape>()) {
+        return false;
+    }
+    const auto& users = node.get_users();
+    return std::any_of(users.begin(), users.end(), [](const program_node* user) {
+        return ((user->is_type<rms>() || user->is_type<mvn>()) && has_fused_dynamic_quantize(*user)) || feeds_fused_dynamic_quantize_through_reshape(*user);
+    });
+}
+
 // Denylist, not allowlist: eltwise/reorder/rope/vl_sdpa already read padded/strided
 // input correctly via the standard pitch-aware layout addressing; sdpa's 4 kernels
 // (ref/opt/gen_opt/gen_micro) are the only ones known to assume contiguous memory.
@@ -687,6 +699,9 @@ bool crop_in_place_optimization::match(const program_node& node,
             if (mvn_prim->requires_alignment(crop_layout.get_partial_shape())) {
                 return false;
             }
+        }
+        if (feeds_fused_dynamic_quantize_through_reshape(*user)) {
+            return false;
         }
     }
 
