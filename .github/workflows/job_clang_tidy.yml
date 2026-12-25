@@ -21,7 +21,7 @@ on:
         type: string
         required: true
       build-target:
-        description: 'CMake target(s) to build under clang-tidy (e.g. openvino_intel_gpu_plugin); quoted as a whole, so a space-separated list is accepted'
+        description: 'CMake target(s) to build under clang-tidy (e.g. openvino_intel_gpu_plugin); split on whitespace, so a space-separated list is accepted'
         type: string
         required: true
       compile-commands-artifact:

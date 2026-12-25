@@ -384,7 +384,7 @@ set(OV_EXT_DEVAPI_TEST_PROPERTIES "# UT-DEVAPI properties are set next to its ad
 # the runner that built the package and a moved package still works. The paths do not depend on the configuration, but
 # the variables they are composed from may: on Ninja Multi-Config OV_EXT_INSTALL_BINDIR holds a $<CONFIG> (archive.cmake),
 # which configure_file copies literally. The template is configured into a staging file and file(GENERATE) expands it per
-# configuration; that output carries a head comment, which is accepted for a CTestTestfile.cmake.
+# configuration.
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ov_ext_gates.CTestfile.in
                ${CMAKE_CURRENT_BINARY_DIR}/ov_ext_gates.CTestfile.staging @ONLY)
 file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/tests/$<CONFIG>/CTestTestfile.cmake
