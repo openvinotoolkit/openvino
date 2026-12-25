@@ -50,7 +50,6 @@ uint8_t DnnlExtensionUtils::sizeOfDataType(dnnl::memory::data_type dataType) {
     case dnnl::memory::data_type::s8:
     case dnnl::memory::data_type::u8:
     case dnnl::memory::data_type::bin:
-    case dnnl::memory::data_type::nf4:
     case dnnl::memory::data_type::s4:
     case dnnl::memory::data_type::u4:
     case dnnl::memory::data_type::u2:
@@ -87,7 +86,8 @@ std::optional<dnnl::memory::data_type> DnnlExtensionUtils::ElementTypeToDataType
     case ov::element::f16:
         return memory::data_type::f16;
     case ov::element::nf4:
-        return memory::data_type::nf4;
+        // NF4 remains an OpenVINO type and is decoded by the CPU plugin.
+        return memory::data_type::undef;
     case ov::element::i4:
         return memory::data_type::s4;
     case ov::element::u4:
@@ -115,7 +115,12 @@ std::optional<dnnl::memory::data_type> DnnlExtensionUtils::ElementTypeToDataType
 dnnl::memory::data_type DnnlExtensionUtils::ElementTypeToDataType(const ov::element::Type& elementType,
                                                                   [[maybe_unused]] DnnlExtensionUtils::throw_tag tag) {
     auto&& result = ElementTypeToDataType(elementType, nothrow_tag{});
-    OPENVINO_ASSERT(result, "CPU plugin does not support ", elementType.to_string(), " for use with oneDNN.");
+    // Only dynamic precision may use undef in a oneDNN descriptor. Plugin-only
+    // concrete types must be converted before crossing the oneDNN boundary.
+    OPENVINO_ASSERT(result && (*result != memory::data_type::undef || elementType == ov::element::dynamic),
+                    "CPU plugin does not support ",
+                    elementType.to_string(),
+                    " for use with oneDNN.");
     return result.value();
 }
 
@@ -137,8 +142,6 @@ ov::element::Type DnnlExtensionUtils::DataTypeToElementType(const dnnl::memory::
         return ov::element::f16;
     case memory::data_type::f64:
         return ov::element::f64;
-    case memory::data_type::nf4:
-        return ov::element::nf4;
     case memory::data_type::s4:
         return ov::element::i4;
     case memory::data_type::u4:
