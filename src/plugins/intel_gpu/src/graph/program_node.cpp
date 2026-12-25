@@ -1414,6 +1414,10 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
         }
     };
 
+    // The folds below change a shared constant in place, so they may run only once per node. Static nodes build their
+    // attributes once, in init_onednn_primitive_attributes(); dynamic nodes rebuild them in every update_impl().
+    const bool can_fold_into_constant = !is_dynamic();
+
     // Try to combine pairs of arithmetic post-ops (adds and muls) into one operation inside this cycle
     while (!optimization_done) {
         auto cur_type = cur_post_ops[cur_post_op_idx].op_type;
@@ -1525,8 +1529,8 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
                 p_ops.get_params_eltwise(prev_post_op_idx, alg, alpha, beta);
 
                 // Eltwise operations can use runtime non-constant data buffers, so check that memory buffers consist of constant data only
-                auto bin_ops_can_be_optimized =
-                    cur_node.is_type<data>() && cur_node.is_constant() && cur_node.get_users().size() == 1 && desc.get_data_type() == dnnl_f32;
+                auto bin_ops_can_be_optimized = can_fold_into_constant && cur_node.is_type<data>() && cur_node.is_constant() &&
+                                                cur_node.get_users().size() == 1 && desc.get_data_type() == dnnl_f32;
 
                 auto bin_add_and_eltw = alpha == 1.0F && type_is_binary_add(cur_type) && bin_ops_can_be_optimized;
                 auto bin_mul_and_eltw = beta == 0.F && type_is_binary_mul(cur_type) && bin_ops_can_be_optimized;
@@ -1570,8 +1574,8 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
                 p_ops.get_params_binary(prev_post_op_idx, alg, desc);
 
                 // Eltwise operations can use runtime non-constant data buffers, so check that memory buffers consist of constant data only
-                auto bin_ops_can_be_optimized =
-                    prev_node.is_type<data>() && prev_node.is_constant() && prev_node.get_users().size() == 1 && desc.get_data_type() == dnnl_f32;
+                auto bin_ops_can_be_optimized = can_fold_into_constant && prev_node.is_type<data>() && prev_node.is_constant() &&
+                                                prev_node.get_users().size() == 1 && desc.get_data_type() == dnnl_f32;
 
                 auto eltw_and_bin_add = alpha == 1.0F && type_is_binary_add(prev_type) && bin_ops_can_be_optimized;
                 auto eltw_and_bin_mul = beta == 0.F && type_is_binary_mul(prev_type) && bin_ops_can_be_optimized;
@@ -1613,7 +1617,7 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
                 p_ops.get_params_eltwise(cur_post_op_idx, alg, alpha, beta);
 
                 // Eltwise can be inserted into the output_scale if cur_beta is equal to 0.f
-                if (beta == 0.F && prev_node.get_output_layout().data_type == data_types::f32) {
+                if (can_fold_into_constant && beta == 0.F && prev_node.get_output_layout().data_type == data_types::f32) {
                     memory::ptr prev_scale_mem_ptr = prev_node.as<data>().get_attached_memory_ptr();
                     if (prev_scale_mem_ptr == nullptr) {
                         throw std::runtime_error("OneDNN post-ops optimization error: nonexistent "
