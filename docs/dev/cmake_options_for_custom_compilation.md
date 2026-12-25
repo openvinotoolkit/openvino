@@ -19,6 +19,12 @@ This document provides description and default values for CMake options that can
         * `ON` is default for x86 platforms; `OFF`, otherwise.
     * `ENABLE_INTEL_GPU` enables Intel GPU plugin compilation:
         * `ON` is default for x86 platforms; not available, otherwise.
+    * `ENABLE_CUDNN_FOR_GPU` enables the cuDNN backend of the Intel GPU plugin, which implements
+      paged attention on NVIDIA GPUs:
+        * `OFF` is default. The backend is built only for a SYCL build for NVIDIA (`GPU_RT_TYPE=SYCL`,
+          `GPU_VENDOR=NVIDIA`) with oneDNN for GPU; any other configuration ignores the option and builds
+          no cuDNN backend. When the backend is built, it needs cuDNN and the header-only [cudnn-frontend]
+          library located through `CUDNN_FRONTEND_ROOT`, and configuration fails if either is missing.
     * `ENABLE_INTEL_NPU` enables Intel NPU plugin compilation:
         * `ON` is default for Windows and Linux x86 platforms; not available, otherwise.
     * `ENABLE_HETERO` enables HETERO plugin build:
@@ -205,3 +211,4 @@ In this case OpenVINO CMake scripts take `TBBROOT` environment variable into acc
 [FlatBuffers]:https://google.github.io/flatbuffers/
 [oneTBB]:https://github.com/oneapi-src/oneTBB
 [JAX]:https://github.com/google/jax
+[cudnn-frontend]:https://github.com/NVIDIA/cudnn-frontend
