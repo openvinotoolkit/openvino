@@ -21,8 +21,8 @@
 #include "openvino/op/util/assign_base.hpp"
 #include "openvino/op/util/framework_node.hpp"
 #include "openvino/op/util/op_types.hpp"
-#include "openvino/op/util/read_value_base.hpp"
 #include "openvino/op/util/variable.hpp"
+#include "openvino/op/util/variable_extension.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/runtime/string_aligned_buffer.hpp"
 #include "openvino/util/common_util.hpp"
@@ -1059,8 +1059,10 @@ std::shared_ptr<ov::Model> XmlDeserializer::parse_function(const pugi::xml_node&
             }
         }
 
-        if (const auto& read_value = ov::as_type_ptr<ov::op::util::ReadValueBase>(node)) {
-            variable_id_to_read_value[read_value->get_variable_id()] = read_value;
+        // plugin operations may read a variable without being derived from ReadValueBase
+        if (const auto variable_op = std::dynamic_pointer_cast<ov::op::util::VariableExtension>(node);
+            variable_op && !ov::is_type<ov::op::util::AssignBase>(node)) {
+            variable_id_to_read_value[variable_op->get_variable_id()] = node;
         }
 
         func_nodes.all.emplace_back(node);
