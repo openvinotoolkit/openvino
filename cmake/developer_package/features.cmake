@@ -68,6 +68,8 @@ ov_option (BUILD_SHARED_LIBS "Build as a shared library" ${BUILD_SHARED_LIBS_DEF
 # see https://www.opengis.ch/2011/11/23/creating-non-versioned-shared-libraries-for-android/
 ov_dependent_option (ENABLE_LIBRARY_VERSIONING "Enable libraries versioning" ON "NOT WIN32;NOT ANDROID;BUILD_SHARED_LIBS" OFF)
 
+ov_dependent_option (ENABLE_WIN_LIBRARY_SUFFIX "Append the version to openvino, openvino_c and frontend DLL names (openvino2700.dll) to load several OpenVINO versions in one process" ON "WIN32;BUILD_SHARED_LIBS" OFF)
+
 ov_dependent_option (ENABLE_FASTER_BUILD "Enable build features (PCH, UNITY) to speed up build time" OFF "CMAKE_VERSION VERSION_GREATER_EQUAL 3.16" OFF)
 
 if(CMAKE_CROSSCOMPILING OR WIN32)
