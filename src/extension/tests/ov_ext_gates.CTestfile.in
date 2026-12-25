@@ -31,6 +31,10 @@ endif()
 
 # The directory of this file. ctest does not reliably define a path variable for the file it reads, but it processes the
 # file from its directory, also when it gets there from a parent through subdirs().
+# CMake 3.28+: without CMP0152 NEW, REAL_PATH returns an empty string for ".".
+if(POLICY CMP0152)
+    cmake_policy(SET CMP0152 NEW)
+endif()
 file(REAL_PATH "." OV_EXT_GATES_DIR)
 # The library and the mocks travel in the environment of the tests and of the check script, so the paths must not depend
 # on the working directory or on the way ctest locates this file: they are resolved from the directory of this file.
