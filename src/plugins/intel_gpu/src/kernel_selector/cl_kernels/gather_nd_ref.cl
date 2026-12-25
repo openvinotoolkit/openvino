@@ -7,6 +7,12 @@
 #define GET_UPDATES_INDEX(prefix, idx_order) CAT(prefix, _GET_INDEX)(idx_order)
 #define GET_OUTPUT_INDEX(out_order) OUTPUT_GET_INDEX(out_order)
 
+#if GATHER_ND_COPY_VALUES
+    #define GATHER_ND_OUTPUT_VALUE(val) val
+#else
+    #define GATHER_ND_OUTPUT_VALUE(val) TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(val), ACTIVATION_PARAMS))
+#endif
+
 #if INPUT0_DIMS == 4
     #define IN_ORDER in_b,in_f,in_y,in_x
 #elif INPUT0_DIMS == 5
@@ -239,7 +245,7 @@ KERNEL(gather_nd_ref)(
 
             output[dst_idx] = FUSED_OPS_RESULT;
         #else
-            output[dst_idx] = ACTIVATION(val, ACTIVATION_PARAMS);
+            output[dst_idx] = GATHER_ND_OUTPUT_VALUE(val);
         #endif
     }
 }
@@ -247,6 +253,7 @@ KERNEL(gather_nd_ref)(
 #undef INDICES_MAX_DIM
 #undef GET_UPDATES_INDEX
 #undef GET_OUTPUT_INDEX
+#undef GATHER_ND_OUTPUT_VALUE
 #undef OUT_ORDER
 #undef IDX_ORDER
 #undef IN_ORDER

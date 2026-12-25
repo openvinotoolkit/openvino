@@ -15,9 +15,11 @@ namespace kernel_selector {
 ParamsKey GatherNDKernelRef::GetSupportedKey() const {
     ParamsKey k;
     k.EnableInputDataType(Datatype::F16);
+    k.EnableInputDataType(Datatype::BF16);
     k.EnableInputDataType(Datatype::F32);
     k.EnableInputDataType(Datatype::INT32);
     k.EnableOutputDataType(Datatype::F16);
+    k.EnableOutputDataType(Datatype::BF16);
     k.EnableOutputDataType(Datatype::F32);
     k.EnableOutputDataType(Datatype::INT32);
     k.EnableOutputDataType(Datatype::INT8);
@@ -124,6 +126,9 @@ JitConstants GatherNDKernelRef::GetJitConstants(const gather_nd_params& params) 
     jit.AddConstant(MakeJitConstant("BATCH_MERGED_OUTPUT", params.batch_merged_output));
     jit.AddConstant(MakeJitConstant("WI_SLICE_SIZE", GetSliceSize(params)));
     jit.AddConstant(MakeJitConstant("INDICES_LAST_DIM", GetIndicesLastDim(params)));
+
+    const bool copy_values = params.activations.empty() && params.inputs[0].GetDType() == params.outputs[0].GetDType();
+    jit.AddConstant(MakeJitConstant("GATHER_ND_COPY_VALUES", copy_values));
 
     if (!params.fused_ops.empty()) {
         FusedOpsConfiguration conf = {"", GetDefaultOrder(params.outputs[0].GetDims().size()), "val", params.inputs[0].GetDType()};
