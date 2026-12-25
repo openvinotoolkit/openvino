@@ -17,6 +17,7 @@
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/stream.hpp"
+#include "mp/communicator.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
@@ -446,6 +447,13 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
         m_enable_profiling = true;
     }
 #endif
+    const auto& communicator = dynamic_cast<const RemoteContextImpl*>(context)->get_mp_communicator();
+    if (communicator && communicator->requires_in_order_queue()) {
+        OPENVINO_ASSERT(!is_set_by_user(ov::intel_gpu::queue_type) || get_queue_type() == QueueTypes::in_order,
+                        "[GPU][MP] communication backend ", communicator->backend(), " needs an in-order queue, ",
+                        ov::intel_gpu::queue_type.name(), "=", get_queue_type(), " was requested");
+        m_queue_type = QueueTypes::in_order;
+    }
 
     // Weight streaming orders its copies with the in-order compute queue.
     bool weights_streaming = get_weights_streaming_budget() != 0 || get_weights_streaming_budget_percent() < 100;

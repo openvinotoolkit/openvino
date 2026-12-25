@@ -59,6 +59,7 @@ jobs:
 
   Docker:
     needs: Smart_CI
+    timeout-minutes: 30
     runs-on: aks-linux-4-cores-16gb-docker-build
     container:
       image: openvinogithubactions.azurecr.io/docker_build:0.2
@@ -151,7 +152,7 @@ jobs:
     name: Arc BMG dGPU hello_remote_tensor Sample Level Zero
     needs: [ Build, Docker, Smart_CI ]
     if: fromJSON(needs.smart_ci.outputs.affected_components).GPU.test || fromJSON(needs.smart_ci.outputs.affected_components).samples.test
-    timeout-minutes: 30
+    timeout-minutes: 40
     runs-on:
       group: 'Intel-GPU'
       labels: [ 'self-hosted', 'dgpu', 'BMG-precommit', 'Linux' ]
@@ -204,8 +205,10 @@ jobs:
           export IE_APP_PATH=$INSTALL_DIR/samples_bin
           python3 -m pip install -r $INSTALL_TEST_DIR/smoke_tests/requirements.txt pytest-timeout==2.4.0
           source ${INSTALL_DIR}/setupvars.sh
+          # The first test downloads a ~380 MB test data archive through the proxy (~1.5 MB/s), which takes over 4 minutes.
+          # Stop after the first failure so a broken environment does not run every remaining test to its timeout.
           python3 -m pytest $INSTALL_TEST_DIR/smoke_tests/test_hello_remote_tensor.py \
-            -v -ra --timeout=180 \
+            -v -ra --timeout=600 --maxfail=1 \
             --junitxml=$INSTALL_TEST_DIR/TEST-hello_remote_tensor.xml
 
       - name: Upload Test Results

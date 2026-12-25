@@ -244,6 +244,7 @@ static constexpr Property<int32_t, ov::PropertyMutability::RW> dump_batch_limit{
 static constexpr Property<std::set<int64_t>, ov::PropertyMutability::RW> dump_iterations{"GPU_DUMP_ITERATIONS"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> host_time_profiling{"GPU_HOST_TIME_PROFILING"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> impls_cache_capacity{"GPU_IMPLS_CACHE_CAPACITY"};
+static constexpr Property<size_t, ov::PropertyMutability::RW> runtime_impl_creation_threads{"GPU_RUNTIME_IMPL_CREATION_THREADS"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> output_reclaim_min_size{"GPU_OUTPUT_RECLAIM_MIN_SIZE"};
 static constexpr Property<bool, ov::PropertyMutability::RW> disable_async_compilation{"GPU_DISABLE_ASYNC_COMPILATION"};
 static constexpr Property<bool, ov::PropertyMutability::RW> disable_runtime_buffer_fusing{"GPU_DISABLE_RUNTIME_BUFFER_FUSING"};
@@ -265,6 +266,7 @@ static constexpr Property<bool, ov::PropertyMutability::RW> disable_runtime_skip
 static constexpr Property<bool, ov::PropertyMutability::RW> asym_dynamic_quantization{"GPU_ASYM_DYNAMIC_QUANTIZATION"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> dynamic_quantization_threshold{"GPU_DYNAMIC_QUANTIZATION_THRESHOLD"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> dynamic_quantization_precomputed_reduction{"GPU_DYNAMIC_QUANTIZATION_PRECOMPUTED_REDUCTION"};
+static constexpr Property<bool, ov::PropertyMutability::RW> dynamic_quantization_fp4_activations{"GPU_DYNAMIC_QUANTIZATION_FP4_ACTIVATIONS"};
 static constexpr Property<uint64_t, PropertyMutability::RW> dynamic_quantization_group_size_max{"GPU_DYNAMIC_QUANTIZATION_GROUP_SIZE_MAX"};
 static constexpr Property<int64_t, PropertyMutability::RW> dynamic_quantization_bisect{"GPU_DYNAMIC_QUANTIZATION_BISECT"};
 static constexpr Property<int64_t, PropertyMutability::RW> dynamic_quantization_single{"GPU_DYNAMIC_QUANTIZATION_SINGLE"};
@@ -279,9 +281,6 @@ static constexpr Property<bool, ov::PropertyMutability::RW> allow_bypass_xattn{"
 static constexpr Property<bool, ov::PropertyMutability::RW> network_marker{"GPU_NETWORK_MARKER"};
 static constexpr Property<bool, ov::PropertyMutability::RW> list_layers{"GPU_LIST_LAYERS"};
 static constexpr Property<bool, ov::PropertyMutability::RW> print_input_data_shapes{"GPU_PRINT_INPUT_DATA_SHAPES"};
-static constexpr Property<bool, ov::PropertyMutability::RW> pa_integrity_check{"GPU_PA_INTEGRITY_CHECK"};
-static constexpr Property<std::vector<int>, ov::PropertyMutability::RW> micro_sdpa_workgroup_config{"GPU_MICRO_SDPA_WORKGROUP_CONFIG"};
-static constexpr Property<int, ov::PropertyMutability::RW> micro_sdpa_disable_prefetch{"GPU_MICRO_SDPA_DISABLE_PREFETCH"};
 static constexpr Property<std::string, ov::PropertyMutability::RW> pa_mixed_route_mode{"GPU_PA_MIXED_ROUTE_MODE"};
 static constexpr Property<bool, PropertyMutability::RW> record_replay_dynamic{"GPU_RECORD_REPLAY_DYNAMIC"};
 static constexpr Property<int64_t, ov::PropertyMutability::RW> gr_pd_row_threshold{"GPU_GR_PD_ROW_THRESHOLD"};
@@ -289,6 +288,59 @@ static constexpr Property<size_t, ov::PropertyMutability::RW> gr_scratch_limit_m
 static constexpr Property<std::string, ov::PropertyMutability::RW> gr_kernel_selection{"GPU_GR_KERNEL_SELECTION"};
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_types{"GPU_FORCE_FP32_LAYER_TYPES"};
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_names{"GPU_FORCE_FP32_LAYER_NAMES"};
+static constexpr Property<bool, ov::PropertyMutability::RW> qsa_ocl_disable_xmx{"GPU_QSA_OCL_DISABLE_XMX"};
+static constexpr Property<int, ov::PropertyMutability::RW> qsa_score_budget_bytes{"GPU_QSA_SCORE_BUDGET_BYTES"};
+
+// ---- Model parallel: collectives of the ranks of an MP compiled model ----
+//
+// Read when an MP context is created (create_context with ov::mp::internal parameters), from the device's
+// configuration, the context parameters and the environment.
+
+/// What the collectives measure and report.
+enum class MPProfilingMode : uint8_t {
+    NONE = 0,
+    HOST = 1,
+    DEVICE = 2,
+    ALL = 3,
+};
+
+inline std::ostream& operator<<(std::ostream& os, const MPProfilingMode& val) {
+    switch (val) {
+        case MPProfilingMode::NONE: os << "NONE"; break;
+        case MPProfilingMode::HOST: os << "HOST"; break;
+        case MPProfilingMode::DEVICE: os << "DEVICE"; break;
+        case MPProfilingMode::ALL: os << "ALL"; break;
+        default: os << "unknown";
+    }
+    return os;
+}
+
+inline std::istream& operator>>(std::istream& is, MPProfilingMode& val) {
+    std::string str;
+    is >> str;
+    if (str == "NONE") {
+        val = MPProfilingMode::NONE;
+    } else if (str == "HOST") {
+        val = MPProfilingMode::HOST;
+    } else if (str == "DEVICE") {
+        val = MPProfilingMode::DEVICE;
+    } else if (str == "ALL") {
+        val = MPProfilingMode::ALL;
+    } else {
+        OPENVINO_THROW("Unsupported MPProfilingMode value: ", str);
+    }
+    return is;
+}
+
+static constexpr Property<bool, ov::PropertyMutability::RW> mp_tp_enable_halving{"GPU_MP_TP_ENABLE_HALVING"};
+static constexpr Property<uint64_t, ov::PropertyMutability::RW> mp_tp_halving_max_bytes{"GPU_MP_TP_HALVING_MAX_BYTES"};
+static constexpr Property<std::string, ov::PropertyMutability::RW> mp_communication_backend{"GPU_MP_COMMUNICATION_BACKEND"};
+static constexpr Property<MPProfilingMode, ov::PropertyMutability::RW> mp_profiling{"GPU_MP_PROFILING"};
+static constexpr Property<uint64_t, ov::PropertyMutability::RW> mp_dump_period{"GPU_MP_DUMP_PERIOD"};
+static constexpr Property<std::string, ov::PropertyMutability::RW> mp_dump_profiling_data_path{"GPU_MP_DUMP_PROFILING_DATA_PATH"};
+static constexpr Property<bool, ov::PropertyMutability::RW> mp_force_sync_collective{"GPU_MP_FORCE_SYNC_COLLECTIVE"};
+static constexpr Property<bool, ov::PropertyMutability::RW> mp_skip_collective{"GPU_MP_SKIP_COLLECTIVE"};
+static constexpr Property<bool, ov::PropertyMutability::RW> mp_tp_validate_allreduce_output{"GPU_MP_TP_VALIDATE_ALLREDUCE_OUTPUT"};
 }  // namespace ov::intel_gpu
 
 namespace cldnn {

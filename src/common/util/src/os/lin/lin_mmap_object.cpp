@@ -14,7 +14,6 @@
 #include <future>
 #include <mutex>
 #include <optional>
-#include <thread>
 #include <tuple>
 
 #include "memory_prefetch.hpp"
@@ -62,7 +61,7 @@ inline util::AlignedRegion make_madvise_region(const void* data, size_t mapping_
         return {};
     } else {
         const auto available = mapping_size - offset;
-        const auto raw_len = (size == auto_size) ? available : std::min(size, available);
+        const auto raw_len = (size == std::dynamic_extent) ? available : std::min(size, available);
         return util::align_region(reinterpret_cast<uintptr_t>(data) + offset, raw_len, page_size);
     }
 }
@@ -115,7 +114,7 @@ class MapHolder final : public MappedMemory {
     std::filesystem::path m_path;  // empty when mapped from a descriptor
     size_t m_file_offset = 0;
     HandleHolder m_handle;
-    // Handles shared with hint_prefetch_async()'s caller; joined before unmapping (see ~MapHolder).
+    // Handles shared with hint_prefetch()'s caller; joined before unmapping (see ~MapHolder).
     std::mutex m_pending_prefetch_mutex;
     std::vector<util::PrefetchToken> m_pending_prefetch;
 
@@ -124,7 +123,7 @@ class MapHolder final : public MappedMemory {
             try {
                 std::lock_guard<std::mutex> lock(m_pending_prefetch_mutex);
                 // Reap already-finished handles so the vector doesn't grow without bound across repeated
-                // hint_prefetch_async() calls over this mapping's lifetime.
+                // hint_prefetch() calls over this mapping's lifetime.
                 m_pending_prefetch.erase(std::remove_if(m_pending_prefetch.begin(),
                                                         m_pending_prefetch.end(),
                                                         [](util::PrefetchToken& pending) {
@@ -175,7 +174,7 @@ public:
             throw std::runtime_error("Can not get file size for fd=" + std::to_string(fd));
         }
         const auto file_size = static_cast<size_t>(sb.st_size);
-        m_size = (size == auto_size) ? file_size - offset : size;
+        m_size = (size == std::dynamic_extent) ? file_size - offset : size;
         if (offset + m_size > file_size || offset + m_size < offset) {
             throw std::runtime_error("Requested mapping range exceeds file size for fd=" + std::to_string(fd));
         }
@@ -238,22 +237,12 @@ public:
         }
     }
 
-    void hint_prefetch(size_t offset, size_t size) noexcept override {
-        constexpr size_t one_mb = 1024 * 1024;
-        // Below 4 MiB the overhead of spawning threads exceeds the benefit; skip.
-        if (const auto region = util::make_madvise_region(m_data, m_size, offset, size); region.m_length > 4 * one_mb) {
-            const auto num_threads = std::min<size_t>(10, std::thread::hardware_concurrency());
-            const auto aligned_size = util::align_size_up(region.m_length, util::get_system_page_size());
-            util::vm_prefetch(reinterpret_cast<void*>(region.m_address), aligned_size, num_threads);
-        }
-    }
-
-    util::PrefetchToken hint_prefetch_async(size_t offset, size_t size) noexcept override {
+    util::PrefetchToken hint_prefetch(size_t offset, size_t size) noexcept override {
         if (const auto region = util::clamp_align_region(m_data, m_size, offset, size);
             region.m_length > util::default_parallel_io_threshold) {
-            auto future = util::vm_prefetch_async(reinterpret_cast<void*>(region.m_address),
-                                                  region.m_length,
-                                                  util::prefetch_thread_count(region.m_length));
+            auto future = util::submit_page_toucher_tasks(reinterpret_cast<void*>(region.m_address),
+                                                          region.m_length,
+                                                          util::prefetch_thread_count(region.m_length));
             adopt_pending_prefetch(future);
             return future;
         } else {

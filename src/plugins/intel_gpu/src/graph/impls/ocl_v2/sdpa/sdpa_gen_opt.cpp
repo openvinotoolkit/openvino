@@ -2,6 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+// clang-format off
+// First, as in sdpa_opt.cpp: intel_gpu/runtime/utils.hpp before it breaks the oneDNN hash includes.
+#include "sdpa_gen_ocl.hpp"
+// clang-format on
+
 #include "sdpa_gen_opt.hpp"
 
 #include "../utils/jitter.hpp"
@@ -12,6 +17,7 @@
 #include "intel_gpu/runtime/utils.hpp"
 #include "scaled_dot_product_attention_inst.h"
 #include "sdpa_base.hpp"
+#include "sdpa_ocl_utils.hpp"
 #include "sdpa_opt.hpp"
 
 namespace ov::intel_gpu::ocl {
@@ -62,7 +68,9 @@ JitConstants SDPAOptGeneratorBase::get_jit_constants_base(const kernel_impl_para
         size_t data_inputs_num = get_data_inputs_num(*desc);
         const bool has_attn_mask_input = sdpa_has_runtime_attn_mask_input(params);
         if (desc->attn_mask_val.has_value()) {
-            jit.make("STATIC_SCALAR_ATTN_MASK_VALUE", desc->attn_mask_val.value());
+            if (desc->attn_mask_val.value() != 0.0F) {
+                jit.make("STATIC_SCALAR_ATTN_MASK_VALUE", desc->attn_mask_val.value());
+            }
             jit.make("HAS_ATTN_MASK_INPUT", 0);
         } else {
             jit.make("HAS_ATTN_MASK_INPUT", has_attn_mask_input ? 1 : 0);
@@ -204,6 +212,20 @@ JitConstants SDPAOptGeneratorSingleToken::get_jit_constants(const kernel_impl_pa
     auto jit = SDPAOptGeneratorBase::get_jit_constants_base(params, SDPAStage::SINGLE_TOKEN);
     jit.make("SDPA_STAGE_0", 1);
     jit.make("TARGET_SEQ_LEN_BLOCK_SIZE", 1);
+    // A transposed f16 V: on xe_hpg this stage serves the one-query steps of such an op (SDPAOptImpl::execute()); elsewhere
+    // sdpa_ocl does, and the stage keeps its block read.
+    if (opt_single_token_reads_transposed_v(params) && !m_indirect) {
+        jit.make("V_TRANSPOSED_READ", 1);
+    }
+    // Per-channel compressed KV likewise (xe_hpg, SDPAOptImpl::execute()). SDPA_OCL_NEG_X5 (negative control, as for
+    // sdpa_ocl): 1 = K scale of the neighbouring channel, 2 = V scale / zp of the neighbouring column, 4 = the transposed
+    // 4-bit V's nibbles swapped.
+    if (opt_single_token_reads_per_channel(params) && !m_indirect) {
+        jit.make("KV_COMP_PER_CHANNEL", 1);
+        if (const int neg = sdpa_ocl_utils::env_int("SDPA_OCL_NEG_X5", 0); neg != 0) {
+            jit.make("NEG_X5", neg);
+        }
+    }
     return jit;
 }
 
@@ -296,11 +318,15 @@ JitConstants SDPAOptGeneratorFinalization::get_jit_constants(const kernel_impl_p
     jit.make("SDPA_STAGE_1", 1);
     jit.make("TARGET_SEQ_LEN_BLOCK_SIZE", get_target_seq_len_block_size());
     jit.make("MAX_PARTITIONS_NUM", get_max_partitions_num());
+    // The sdpa_ocl key partitions arrive in f32 (SDPAOptImpl::get_internal_buffer_descs()).
+    if (m_ocl_decode_split) {
+        jit.make("TMP_OUT_F32", 1);
+    }
     return jit;
 }
 
 DispatchDataFunc SDPAOptGeneratorFinalization::get_dispatch_data_func() const {
-    return DispatchDataFunc{[](const RuntimeParams& impl_param, KernelData& kd, ImplRuntimeParams* rt_params) {
+    return DispatchDataFunc{[ocl_decode_split = m_ocl_decode_split](const RuntimeParams& impl_param, KernelData& kd, ImplRuntimeParams* rt_params) {
         auto& wgs = kd.params.workGroups;
         auto& scalars = kd.params.scalars;
         scalars.clear();
@@ -322,7 +348,12 @@ DispatchDataFunc SDPAOptGeneratorFinalization::get_dispatch_data_func() const {
                                                          "heads_num",
                                                          "SDPA: invalid non-positive ",
                                                          " in static dispatch");
+#ifdef ENABLE_ONEDNN_FOR_GPU
+            const size_t num_of_partitions =
+                ocl_decode_split ? SDPAOclGenerator::decode_partitions(params) : get_partitions_num(params, SDPAStage::FINALIZATION);
+#else
             const size_t num_of_partitions = get_partitions_num(params, SDPAStage::FINALIZATION);
+#endif
             const size_t head_size_u =
                 ensure_positive_dim(SDPABase::get_effective_v_head_size(params), "head_size", "SDPA: invalid non-positive ", " in static dispatch");
 

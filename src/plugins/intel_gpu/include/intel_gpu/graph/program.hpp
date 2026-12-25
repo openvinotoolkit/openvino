@@ -19,7 +19,6 @@
 #include <memory>
 #include <mutex>
 #include <map>
-#include <optional>
 #include <utility>
 #include <set>
 
@@ -138,20 +137,13 @@ public:
     using optimized_info = std::pair<primitive_id, std::vector<primitive_id>>;
 
     program(engine& engine_ref,
-            topology const& topology,
+            std::shared_ptr<topology> topology,
             const ExecutionConfig& config,
             std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
             std::shared_ptr<ICompilationContext> compilation_context,
             bool is_internal = false,
             bool no_optimizations = false,
             bool is_body_program = false);
-
-    program(engine& engine_ref,
-            std::set<std::shared_ptr<program_node>> const& nodes,
-            const ExecutionConfig& config,
-            std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-            bool is_internal,
-            std::optional<std::map<primitive_type_id, bool>> onednn_impls = std::nullopt);
 
     explicit program(engine& engine,
                 const ExecutionConfig& config = {});
@@ -279,12 +271,16 @@ public:
                              bool is_internal = false,
                              bool no_optimizations = false,
                              bool is_body_program = false);
+    // The program releases the topology once its nodes are created, so a caller that passes the only reference lets
+    // the program free the memory of primitives it removes
     static ptr build_program(engine& engine,
-                             const std::set<std::shared_ptr<program_node>>& nodes,
+                             std::shared_ptr<topology> topology,
                              const ExecutionConfig& config,
                              std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
+                             std::shared_ptr<ICompilationContext> compilation_context,
                              bool is_internal,
-                             std::optional<std::map<primitive_type_id, bool>> onednn_impls = std::nullopt);
+                             bool no_optimizations,
+                             bool is_body_program);
     static void init_primitives();
     kernels_cache& get_kernels_cache() const;
     std::shared_ptr<tensor_conversion> get_tensor_conversion(bool create_if_not_exist = true) const;
@@ -366,8 +362,6 @@ private:
     size_t _streamable_weights_bytes = 0;
     size_t _weights_streaming_min_budget = 0;
     bool is_internal = false;
-    // Forced oneDNN impls optimization attribute
-    std::optional<std::map<primitive_type_id, bool>> _onednn_impls;
     bool _is_body_program = false;
     // if subgraph can be optimized if it consists of only inputs and corresponding outputs
     bool _can_be_optimized;
@@ -394,10 +388,7 @@ private:
     */
     /* build nodes internal structure based on topology */
     void prepare_nodes(topology const& topology);
-    /* build nodes internal structure based on the subset of nodes of other program  (used in propagate_constants) */
-    void prepare_nodes(std::set<std::shared_ptr<program_node>> const& nodes);
     void add_node_dependencies(program_node* node_ptr);
-    void copy_node_dependencies(program_node* dest, program_node* src);
     void build_program(bool is_internal);
     void init_graph();
     void set_options();

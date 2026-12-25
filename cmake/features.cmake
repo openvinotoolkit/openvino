@@ -78,7 +78,8 @@ if(APPLE)
 else()
     set(ENABLE_CM_FOR_GPU_DEFAULT ON)
 endif()
-ov_dependent_option (ENABLE_CM_FOR_GPU "Enable C for Metal (CM) kernels at GPU runtime" ${ENABLE_CM_FOR_GPU_DEFAULT} "ENABLE_INTEL_GPU" OFF)
+# CM kernels are Intel-specific, so CM is only available when targeting Intel GPUs.
+ov_dependent_option (ENABLE_CM_FOR_GPU "Enable C for Metal (CM) kernels at GPU runtime" ${ENABLE_CM_FOR_GPU_DEFAULT} "ENABLE_INTEL_GPU;GPU_VENDOR STREQUAL \"INTEL\"" OFF)
 
 ov_dependent_option (ENABLE_INTEL_NPU "NPU plugin for OpenVINO runtime" ON "X86_64;WIN32 OR LINUX OR ANDROID" OFF)
 # matches ENABLE_INTEL_NPU_COMPILER default: internal NPU tools aren't built for static libs
@@ -161,7 +162,10 @@ ov_option (ENABLE_MULTI "Enables MULTI Device Plugin" ON)
 ov_option (ENABLE_AUTO "Enables AUTO Device Plugin" ON)
 ov_option (ENABLE_AUTO_BATCH "Enables Auto-Batching Plugin" ON)
 ov_option (ENABLE_HETERO "Enables Hetero Device Plugin" ON)
+ov_option (ENABLE_MP "Enables Model Parallel Plugin" ON)
 ov_option (ENABLE_TEMPLATE "Enable template plugin" ON)
+
+ov_dependent_option (ENABLE_MP_DEBUG_CAPS "enable MP debug capabilities at runtime" ON "ENABLE_DEBUG_CAPS;ENABLE_MP" OFF)
 
 ov_dependent_option (ENABLE_PLUGINS_XML "Generate plugins.xml configuration file or not" OFF "BUILD_SHARED_LIBS" OFF)
 
@@ -252,7 +256,7 @@ ov_option(ENABLE_OPENVINO_DEBUG "Enable output for OPENVINO_DEBUG statements" OF
 
 ov_dependent_option(ENABLE_IO_URING "Enables io_uring feature" OFF "LINUX" OFF)
 
-ov_dependent_option (ENABLE_IPF_CLIENT_API "Enable IPF ClientApi integration for AUTO device telemetry" ON "MSVC;ENABLE_AUTO" OFF)
+ov_dependent_option (ENABLE_IPF_CLIENT_API "Enable IPF ClientApi integration for AUTO device telemetry" ON "MSVC;ENABLE_AUTO;NOT AARCH64" OFF)
 
 if(NOT BUILD_SHARED_LIBS AND ENABLE_OV_TF_FRONTEND)
     set(FORCE_FRONTENDS_USE_PROTOBUF ON)

@@ -117,6 +117,13 @@ LIB_INSTALL_CFG = {
         "rpath": LIBS_RPATH,
         "binary_dir": OPENVINO_BINARY_DIR,
     },
+    "mp_plugin": {
+        "name": "mp",
+        "prefix": f"{BUILD_BASE}/libs.mp",
+        "install_dir": OV_RUNTIME_LIBS_DIR,
+        "rpath": LIBS_RPATH,
+        "binary_dir": OPENVINO_BINARY_DIR,
+    },
     "tbb_libs": {
         "name": "tbb",
         "prefix": f"{BUILD_BASE}/libs.tbb",

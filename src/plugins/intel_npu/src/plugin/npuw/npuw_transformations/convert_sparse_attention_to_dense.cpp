@@ -28,6 +28,7 @@
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/cum_sum.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/gather_elements.hpp"
 #include "openvino/op/greater.hpp"
@@ -184,8 +185,8 @@ public:
     Out concat(const ov::OutputVector& parts, int64_t axis) {
         return make<op::v0::Concat>(parts, axis);
     }
-    Out broadcast(const Out& x, const Out& shape) {
-        return make<op::v3::Broadcast>(x, shape);
+    Out broadcast(const Out& x, const Out& shape, op::BroadcastType mode = op::BroadcastType::NUMPY) {
+        return make<op::v3::Broadcast>(x, shape, mode);
     }
     Out reduce_sum(const Out& x, const Out& axes) {
         return make<op::v1::ReduceSum>(x, axes, false);
@@ -455,10 +456,21 @@ ov::OutputVector decompose_indexer(Builder& b,
             b.make<op::v1::Transpose>(b.convert(node->input_value(3), ov::element::f32), b.i64v({0, 2, 1}));
         scores = b.mul(scores, b.unsq(weights, -1));
     }
-    const auto group_size = b.div(num_index_heads, b.i64(num_selection_heads));
-    scores =
-        b.reshape(scores, b.vec({batch, b.i64(num_selection_heads), group_size, query_length, b.i64(num_blocks + 1)}));
-    scores = b.reduce_sum(scores, b.i64(2));  // [N, Hs, L, B + 1]
+    const auto& query_shape = index_query.get_partial_shape();
+    if (num_selection_heads == 1 && query_shape.rank().is_static() && query_shape[1].is_static()) {
+        // the index heads are added as strided slices: a ReduceSum over the middle axis is several times slower on the
+        // NPU
+        Out sum = b.slice(scores, b.i64v({0}), b.i64v({1}), 1);
+        for (int64_t head = 1; head < query_shape[1].get_length(); ++head) {
+            sum = b.add(sum, b.slice(scores, b.i64v({head}), b.i64v({head + 1}), 1));
+        }
+        scores = sum;  // [N, 1, L, B + 1]
+    } else {
+        const auto group_size = b.div(num_index_heads, b.i64(num_selection_heads));
+        scores = b.reshape(scores,
+                           b.vec({batch, b.i64(num_selection_heads), group_size, query_length, b.i64(num_blocks + 1)}));
+        scores = b.reduce_sum(scores, b.i64(2));  // [N, Hs, L, B + 1]
+    }
 
     // a query at the position p sees the blocks b < (p + 1) / r; a padding query (p = -1) sees none
     const auto positions = query_positions(b, m, query_length);  // [N, L]
@@ -509,17 +521,21 @@ Out repeat_heads(Builder& b,
                  const std::vector<Out>& rest) {
     std::vector<Out> shape{batch, num_groups, b.div(num_heads, num_groups)};
     shape.insert(shape.end(), rest.begin(), rest.end());
-    const auto expanded = b.broadcast(b.unsq(x, 2), b.vec(shape));
+    // BIDIRECTIONAL: the pyramid attention rewrites the folded context length of a Broadcast target to 1
+    const auto expanded = b.broadcast(b.unsq(x, 2), b.vec(shape), op::BroadcastType::BIDIRECTIONAL);
     std::vector<Out> out_shape{batch, num_heads};
     out_shape.insert(out_shape.end(), rest.begin(), rest.end());
     return b.reshape(expanded, b.vec(out_shape));
 }
 
 // SparseAttention as a dense SDPA: the mask allows the tokens of the selected blocks and the causal tail.
+// With a single selection head the zeroing of the padding queries is left to the caller (has_keys, [N, 1, L, 1]),
+// so that the SDPA output goes straight to the head merge.
 Out decompose_sparse_attention(Builder& b,
                                const std::shared_ptr<op::v17::SparseAttention>& node,
                                const MaskInfo& m,
-                               const SelectedBlocks& selected_blocks) {
+                               const SelectedBlocks& selected_blocks,
+                               Out& deferred_has_keys) {
     OPENVINO_ASSERT(node->get_input_size() <= 7,
                     "ConvertSparseAttentionToDense: attention sinks of ",
                     node->get_friendly_name(),
@@ -570,15 +586,23 @@ Out decompose_sparse_attention(Builder& b,
     const auto is_valid_key = b.ge(positions, zero);
     auto key_blocks = b.select(is_valid_key, b.div(b.max(positions, zero), ratio), b.add(num_key_blocks, one));
     key_blocks = b.broadcast(b.make<op::v0::Unsqueeze>(key_blocks, b.i64v({1, 2})),
-                             b.vec({batch, num_selection_heads, query_length, num_positions}));
-    auto mask = b.greater(b.make<op::v6::GatherElements>(block_mask, key_blocks, 3), b.f32(0.0f));
-    if (node->get_causal()) {
-        const auto query_pos = query_positions(b, m, query_length);  // [N, L]
-        const auto tail_begin = b.mul(b.div(b.add(query_pos, one), ratio), ratio);
-        const auto key_pos = b.unsq(positions, 1);  // [N, 1, S]
-        const auto tail = b.land(b.land(b.ge(key_pos, b.unsq(tail_begin, -1)), b.le(key_pos, b.unsq(query_pos, -1))),
-                                 b.ge(key_pos, zero));  // [N, L, S]
-        mask = b.lor(mask, b.unsq(tail, 1));
+                             b.vec({batch, num_selection_heads, query_length, num_positions}),
+                             op::BroadcastType::BIDIRECTIONAL);
+    // The block of the query itself, (p + 1) / r, is attended up to the query position: it is selected at the block
+    // level, so that the token part of the causal tail is one compare. The keys of the other selected blocks precede
+    // the query, and the masked keys point to the never set column nB + 1.
+    const bool causal = node->get_causal();
+    Out query_pos;  // [N, L]
+    Out block_selected = b.greater(block_mask, b.f32(0.0f));
+    if (causal) {
+        query_pos = query_positions(b, m, query_length);
+        const auto current = b.max(b.div(b.add(query_pos, one), ratio), zero);
+        const auto columns = b.range(zero, b.dim(block_mask, 3));
+        block_selected = b.lor(block_selected, b.unsq(b.make<op::v1::Equal>(columns, b.unsq(current, -1)), 1));
+    }
+    auto mask = b.make<op::v6::GatherElements>(block_selected, key_blocks, 3);
+    if (causal) {
+        mask = b.land(mask, b.unsq(b.le(b.unsq(positions, 1), b.unsq(query_pos, -1)), 1));
     }
 
     // a single selection head broadcasts over the query heads in the SDPA
@@ -604,10 +628,95 @@ Out decompose_sparse_attention(Builder& b,
     }
     auto sdpa = b.make_node<op::v13::ScaledDotProductAttention>(query, key_rep, value_rep, mask, scale, false);
     sdpa->set_friendly_name(node->get_friendly_name() + "/npuw_dense_sdpa");
+    sdpa->get_rt_info()["NPUW_QSA_DENSE_SDPA"] = true;
 
-    // a query without attended keys (a padding query) produces zeros
+    // A query without attended keys produces zeros. The indexer selects min(visible blocks, topk) >= 1 blocks for
+    // p + 1 >= r, and the causal tail of the query is not empty for 0 <= p < r - 1, so a valid causal query of the
+    // indexer always has keys. The explicit block_indices/block_count (block_count == 0) can leave the mask empty.
+    if (single_selection) {
+        const bool has_keys_by_position = causal && selected != selected_blocks.end();
+        deferred_has_keys = has_keys_by_position ? b.unsq(b.unsq(b.ge(query_pos, zero), 1), -1)  // [N, 1, L, 1]
+                                                 : b.make<op::v1::ReduceLogicalOr>(mask, b.i64(-1), true);
+        return sdpa->output(0);
+    }
     const auto has_keys = b.make<op::v1::ReduceLogicalOr>(mask, b.i64(-1), true);
     return b.select(has_keys, sdpa->output(0), b.scalar_like(0.0f, query_type));
+}
+
+// Zero the rows of the padding queries on the merged heads: SDPA -> Transpose -> Reshape -> Select.
+// Without the Transpose -> Reshape tail, with isolate_sdpa off, or with a value head size other than the query one (HFA
+// sizes its tiles and output by the query head size) the zeroing is applied right on the SDPA output.
+void zero_padding_rows(const std::shared_ptr<ov::Node>& attention,
+                       const Out& sdpa,
+                       const Out& has_keys,
+                       bool isolate_sdpa) {
+    Builder b;
+    const auto zero = [&](const Out& like) {
+        return b.scalar_like(0.0f, like.get_element_type());
+    };
+    const auto single_user = [](const Out& out) -> std::shared_ptr<ov::Node> {
+        const auto users = out.get_target_inputs();
+        return users.size() == 1 ? users.begin()->get_node()->shared_from_this() : nullptr;
+    };
+
+    // the head merge: [N, H, L, Ev] -> Transpose {0, 2, 1, 3} -> [N, L, H, Ev] -> Reshape -> [N, L, H * Ev]
+    const auto is_head_merge = [&](const std::shared_ptr<op::v1::Transpose>& transpose,
+                                   const std::shared_ptr<op::v1::Reshape>& reshape) {
+        const auto order = ov::as_type_ptr<op::v0::Constant>(transpose->input_value(1).get_node_shared_ptr());
+        if (!order || order->cast_vector<int64_t>() != std::vector<int64_t>{0, 2, 1, 3}) {
+            return false;
+        }
+        // The shapes are dynamic here (the conversion runs before ReshapeToStatic): N and L are kept when the target
+        // copies them from the input (special zero) or names the static dimensions.
+        const auto pattern = ov::as_type_ptr<op::v0::Constant>(reshape->input_value(1).get_node_shared_ptr());
+        const auto& in = sdpa.get_partial_shape();
+        if (!pattern || in.rank().is_dynamic() || in.size() != 4) {
+            return false;
+        }
+        const auto target = pattern->cast_vector<int64_t>();
+        if (target.size() != 3 || target[2] == 0) {
+            return false;
+        }
+        const auto keeps = [&](size_t dim, const ov::Dimension& source) {
+            const bool copied = reshape->get_special_zero() && target[dim] == 0;
+            return copied || (source.is_static() && target[dim] == source.get_length());
+        };
+        return keeps(0, in[0]) && keeps(1, in[2]);
+    };
+
+    const auto& query_shape = attention->get_input_partial_shape(0);
+    const auto& value_shape = attention->get_input_partial_shape(2);
+    const bool same_head_size = query_shape.rank().is_static() && query_shape.size() == 4 &&
+                                value_shape.rank().is_static() && value_shape.size() == 4 &&
+                                query_shape[3].is_static() && query_shape[3] == value_shape[3];
+
+    Out tail = sdpa;
+    Out cond = has_keys;  // [N, 1, L, 1]
+    const auto transpose = ov::as_type_ptr<op::v1::Transpose>(single_user(sdpa));
+    const auto reshape = transpose ? ov::as_type_ptr<op::v1::Reshape>(single_user(transpose->output(0))) : nullptr;
+    const bool after_merge = isolate_sdpa && same_head_size && reshape && is_head_merge(transpose, reshape);
+    // the zeroing takes the name of the node whose consumers it takes over
+    const auto zeroing_name = after_merge ? reshape->get_friendly_name() : attention->get_friendly_name();
+    if (after_merge) {
+        tail = reshape->output(0);
+        cond = b.make<op::v0::Squeeze>(b.make<op::v1::Transpose>(has_keys, b.i64v({0, 2, 1, 3})), b.i64v({3}));
+        reshape->set_friendly_name(zeroing_name + "/npuw_head_merge");
+    }
+
+    // the consumers of the old edge, before the zeroing becomes one of them
+    const auto consumers = tail.get_target_inputs();
+    auto select = b.select(cond, tail, zero(tail));
+    for (const auto& consumer : consumers) {
+        consumer.replace_source_output(select);
+    }
+    // the tensor names and the runtime info move to the zeroing, the old edge must not keep the names
+    select.add_names(tail.get_names());
+    tail.set_names({});
+    ov::copy_output_runtime_info({tail, select}, {select});
+    // the SDPA has got the name of the attention from replace(): it keeps its suffix
+    select.get_node()->set_friendly_name(zeroing_name);
+    sdpa.get_node()->set_friendly_name(attention->get_friendly_name() + "/npuw_dense_sdpa");
+    ov::copy_runtime_info(attention, b.nodes());
 }
 
 struct QSAState {
@@ -735,7 +844,12 @@ bool ov::npuw::ConvertSparseAttentionToDense::run_on_model(const std::shared_ptr
             replace(node, decompose_indexer(b, indexer, mask_info, padded_keys, selected_blocks), b);
             ++num_indexer;
         } else if (const auto attention = ov::as_type_ptr<op::v17::SparseAttention>(node)) {
-            replace(node, {decompose_sparse_attention(b, attention, mask_info, selected_blocks)}, b);
+            Out has_keys;
+            const auto sdpa = decompose_sparse_attention(b, attention, mask_info, selected_blocks, has_keys);
+            replace(node, {sdpa}, b);
+            if (has_keys.get_node()) {
+                zero_padding_rows(node, sdpa, has_keys, m_isolate_sdpa);
+            }
             ++num_attention;
         }
     }

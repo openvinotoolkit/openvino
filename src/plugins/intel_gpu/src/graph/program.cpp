@@ -158,7 +158,7 @@ std::shared_ptr<ICompilationContext> program::make_compilation_context(const Exe
 }
 
 program::program(engine& engine_ref,
-                 topology const& topology,
+                 std::shared_ptr<topology> topology,
                  const ExecutionConfig& config,
                  std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
                  std::shared_ptr<ICompilationContext> compilation_context,
@@ -178,8 +178,13 @@ program::program(engine& engine_ref,
     _engine.set_enable_large_allocations(_config.get_enable_large_allocations());
     GPU_DEBUG_INFO << "Program config\n" << _config.to_string();
     init_program();
-    prepare_nodes(topology);
-    program_node::reset_unique_id();
+    OPENVINO_ASSERT(topology != nullptr, "[GPU] No topology to build the program from");
+    prepare_nodes(*topology);
+    topology.reset();
+    // An internal program can be built while another one is being built (propagate_constants), whose ids must not restart
+    if (!is_internal) {
+        program_node::reset_unique_id();
+    }
     if (no_optimizations) {
         init_graph();
     } else {
@@ -206,27 +211,6 @@ program::program(engine& engine_ref,
             this->_can_be_optimized = can_be_optimized;
         }
     }
-}
-
-program::program(engine& engine_ref,
-                 std::set<std::shared_ptr<program_node>> const& nodes,
-                 const ExecutionConfig& config,
-                 std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-                 bool is_internal,
-                 std::optional<std::map<primitive_type_id, bool>> onednn_impls)
-    : _engine(engine_ref),
-      _stream(_engine.create_stream(config)),
-      _config(config),
-      _task_executor(std::move(task_executor)),
-      processing_order(),
-      is_internal(is_internal),
-      _onednn_impls(std::move(onednn_impls)) {
-    _config.finalize(_engine);
-    _engine.set_enable_large_allocations(_config.get_enable_large_allocations());
-    init_primitives();
-    init_program();
-    prepare_nodes(nodes);
-    build_program(is_internal);
 }
 
 program::program(engine& engine, const ExecutionConfig& config)
@@ -296,7 +280,14 @@ program::ptr program::build_program(engine& engine,
                                     bool is_internal,
                                     bool no_optimizations,
                                     bool is_body_program) {
-    return std::make_shared<program>(engine, topology, config, task_executor, nullptr, is_internal, no_optimizations, is_body_program);
+    return std::make_shared<program>(engine,
+                                     std::make_shared<cldnn::topology>(topology),
+                                     config,
+                                     task_executor,
+                                     nullptr,
+                                     is_internal,
+                                     no_optimizations,
+                                     is_body_program);
 }
 
 program::ptr program::build_program(engine& engine,
@@ -307,7 +298,25 @@ program::ptr program::build_program(engine& engine,
                                     bool is_internal,
                                     bool no_optimizations,
                                     bool is_body_program) {
-    return std::make_shared<program>(engine, topology, config, task_executor, compilation_context, is_internal, no_optimizations, is_body_program);
+    return std::make_shared<program>(engine,
+                                     std::make_shared<cldnn::topology>(topology),
+                                     config,
+                                     task_executor,
+                                     compilation_context,
+                                     is_internal,
+                                     no_optimizations,
+                                     is_body_program);
+}
+
+program::ptr program::build_program(engine& engine,
+                                    std::shared_ptr<topology> topology,
+                                    const ExecutionConfig& config,
+                                    std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
+                                    std::shared_ptr<ICompilationContext> compilation_context,
+                                    bool is_internal,
+                                    bool no_optimizations,
+                                    bool is_body_program) {
+    return std::make_shared<program>(engine, std::move(topology), config, task_executor, compilation_context, is_internal, no_optimizations, is_body_program);
 }
 
 program::ptr program::build_program(engine& engine,
@@ -316,16 +325,14 @@ program::ptr program::build_program(engine& engine,
                                     bool is_internal,
                                     bool no_optimizations,
                                     bool is_body_program) {
-    return std::make_shared<program>(engine, topology, config, nullptr, nullptr, is_internal, no_optimizations, is_body_program);
-}
-
-program::ptr program::build_program(engine& engine,
-                                    const std::set<std::shared_ptr<program_node>>& nodes,
-                                    const ExecutionConfig& config,
-                                    std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-                                    bool is_internal,
-                                    std::optional<std::map<primitive_type_id, bool>> onednn_impls) {
-    return std::make_shared<program>(engine, nodes, config, task_executor, is_internal, std::move(onednn_impls));
+    return std::make_shared<program>(engine,
+                                     std::make_shared<cldnn::topology>(topology),
+                                     config,
+                                     nullptr,
+                                     nullptr,
+                                     is_internal,
+                                     no_optimizations,
+                                     is_body_program);
 }
 
 program_node& program::get_node(primitive_id const& id) {
@@ -413,42 +420,6 @@ bool program::analyze_output_size_handling_need() {
     return handling_needed;
 }
 
-// create new nodes for a program based on the set of nodes
-// method created to be used by propagate_constants to build sub program from constant nodes
-void program::prepare_nodes(std::set<std::shared_ptr<program_node>> const& nodes) {
-    for (const auto& itr : nodes) {
-        if (itr->is_type<data>()) {
-            get_or_create(std::make_shared<input_layout>(itr->id(), itr->as<data>().get_primitive()->mem->get_layout()));
-        } else {
-            get_or_create(itr->desc);
-        }
-    }
-    for (const auto& node : nodes_map) {
-        auto node_ptr = node.second;
-        if (node_ptr == nullptr) {
-            throw std::runtime_error("NULL pointer in nodes_map.");
-        }
-        // ToDo: avoid O(n^2) run time here (pass map instead of set?)
-        bool found = false;
-        for (const auto& src_node : nodes) {
-            if (src_node == nullptr) {
-                throw std::runtime_error("NULL pointer in nodes_map.");
-            }
-            if (node.first == src_node->get_primitive()->id) {
-                copy_node_dependencies(node_ptr.get(), src_node.get());
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            add_node_dependencies(node_ptr.get());
-        }
-        if (node_ptr->dependencies.empty()) {
-            inputs.push_back(node_ptr.get());
-        }
-    }
-}
-
 // create all nodes from topology primitives, add dependencies among them and create inputs list
 void program::prepare_nodes(topology const& topology) {
     auto const& topo_map = topology.get_primitives();
@@ -479,33 +450,6 @@ void program::add_node_dependencies(program_node* node) {
         } catch (...) {
             throw std::runtime_error("Program doesn't contain primitive: " + dep.pid +
                                      " that is input to: " + node->get_primitive()->id);
-        }
-    }
-}
-
-/* helper method for program constructor from list of nodes which
-   copies src_node dependencies to the destination node dest_node dependencies.
-   But only to those which appaer in this program implementation nodes_map */
-void program::copy_node_dependencies(program_node* dest_node, program_node* src_node) {
-    if (dest_node->get_primitive()->id != src_node->get_primitive()->id) {
-        throw std::runtime_error("Node " + src_node->get_primitive()->id + " and its copy " +
-                                 dest_node->get_primitive()->id + " do not match.");
-    }
-    auto src_deps = src_node->get_dependencies();
-    // add pointers to node's dependencies
-    for (auto& src_dep : src_deps) {
-        // do not copy dependencies to nodes which does not belong to the new (subgraph) topology
-        if (nodes_map.find(src_dep.first->get_primitive()->id) == nodes_map.end()) {
-            continue;
-        }
-
-        try {
-            auto dest_dep = nodes_map.at(src_dep.first->get_primitive()->id);
-            dest_node->dependencies.push_back({dest_dep.get(), src_dep.second});
-            dest_dep->users.push_back(dest_node);
-        } catch (...) {
-            throw std::runtime_error("Program doesn't contain primitive: " + src_dep.first->get_primitive()->id +
-                                     " that is input to: " + src_node->get_primitive()->id);
         }
     }
 }
@@ -662,7 +606,14 @@ void program::post_optimize_graph(bool is_internal) {
         get_processing_order().calculate_BFS_processing_order();
     }
 
+    // After the last processing order rewrite, before mark_state_init_subgraphs.
+    apply_opt_pass<order_runtime_concat_predecessors>();
+
     apply_opt_pass<mark_state_init_subgraphs>();
+
+    // The single point where the oneDNN in-place post-ops become final. Last statement of the phase and outside the dry_run gate of
+    // build_program(); the processing order must be final before this line, and a later conflict-resolution step would extend this pass.
+    apply_opt_pass<refreeze_onednn_inplace_post_ops>();
 }
 
 // mark if the node is constant assuming that all dependencies are marked properly
@@ -1264,9 +1215,11 @@ void program::fuse_nodes(program_node &fused_node,
                          program_node &peer_node,
                          std::map<primitive_id, std::vector<std::pair<primitive_id, size_t>>>* fusing_history) {
     auto peer_layouts = peer_node.get_output_layouts();
-    OPENVINO_ASSERT(peer_layouts.size() == 1 || (peer_layouts.size() == 2 && peer_node.is_type<dynamic_quantize>()));
-    if (peer_layouts.size() == 2) {
-        fused_node.set_num_outputs(2);
+    // A fused dynamic_quantize can publish several outputs; the host node must match.
+    const bool multi_output_dq = peer_node.is_type<dynamic_quantize>() && peer_layouts.size() > 1;
+    OPENVINO_ASSERT(peer_layouts.size() == 1 || multi_output_dq);
+    if (multi_output_dq) {
+        fused_node.set_num_outputs(peer_layouts.size());
     }
 
     fused_primitive_desc local_desc(peer_node.get_primitive());
@@ -1802,24 +1755,28 @@ void program::set_layout_optimizer_attributes(layout_optimizer& lo) {
                                   total_dw_splitted_conv_layers == 0 &&
                                   total_dw_conv_layers == 0;
 
-    if (should_use_fs_b_yx_fsv32_conv) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::fs_b_yx_fsv32_network, 1);
-    }
+    // The blocked fsv16 / fsv32 kernels exist only in sub-group form, so a device without sub-groups stays on planar
+    // layouts.
+    if (get_engine().get_device_info().supports_sub_groups()) {
+        if (should_use_fs_b_yx_fsv32_conv) {
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::fs_b_yx_fsv32_network, 1);
+        }
 
-    if (should_use_b_fs_zyx_fsv32_conv) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_zyx_fsv32_network, 1);
-    }
+        if (should_use_b_fs_zyx_fsv32_conv) {
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_zyx_fsv32_network, 1);
+        }
 
-    if (should_use_b_fs_yx_fsv16_conv) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_yx_fsv16_network, 1);
-    }
+        if (should_use_b_fs_yx_fsv16_conv) {
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_yx_fsv16_network, 1);
+        }
 
-    if (lo.get_optimized_conv_count({format::b_fs_zyx_fsv16, false}) >= 1 || opt_deconv_layers_b_fs_zyx_fsv16 >= 1) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_zyx_fsv16_network, 1);
-    }
+        if (lo.get_optimized_conv_count({format::b_fs_zyx_fsv16, false}) >= 1 || opt_deconv_layers_b_fs_zyx_fsv16 >= 1) {
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_zyx_fsv16_network, 1);
+        }
 
-    if (should_use_bs_fs_yx_bsv16_fsv16) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::bs_fs_yx_bsv16_fsv16_network, 1);
+        if (should_use_bs_fs_yx_bsv16_fsv16) {
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::bs_fs_yx_bsv16_fsv16_network, 1);
+        }
     }
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
@@ -1844,13 +1801,6 @@ void program::set_layout_optimizer_attributes(layout_optimizer& lo) {
         }
     }
 #endif  // OV_GPU_VENDOR_NVIDIA
-
-    if (_onednn_impls.has_value()) {
-        lo.clear_onednn_impls_optimization_attribute();
-        for (const auto& [type_id, enabled] : *_onednn_impls) {
-            lo.set_value_onednn(type_id, enabled);
-        }
-    }
 
     // WA: Limit byxf layout to models with few convolutions to avoid excessive reorders (CVS-185041)
     constexpr size_t max_byxf_onednn_conv_count = 5;
@@ -2104,6 +2054,58 @@ void program::save(cldnn::BinaryOutputBuffer& ob) const {
     }
 }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+namespace {
+// Cache-import validation. The frozen list is deserialized together with the oneDNN impls, nothing is recomputed, so the pair has to
+// be consistent by construction. A blob that is not (written by a build with another predicate, truncated, tampered) must not run: a
+// frozen sum over an impl that is not a sum, or the reverse, silently produces wrong numbers. Throwing here makes core_impl drop the
+// cache entry and compile the model from scratch. The same decision function as the compile-time re-freeze is used (no second rule).
+void check_imported_onednn_inplace_post_ops(program& p) {
+    for (const auto& node_ptr : p.get_processing_order()) {
+        const auto& node = *node_ptr;
+        const auto& list = node.get_fused_primitives_onednn();
+        const auto* impl = node.get_selected_impl();
+        if (node.is_dynamic() || list.empty() || impl == nullptr || !impl->is_onednn()) {
+            continue;
+        }
+        auto fail = [&](const char* what) {
+            // The core swallows the exception text of a failed cache import and only recompiles, and the plugin's logging macros are
+            // compiled out of release builds, so a rejected blob would otherwise leave no trace of the reason.
+            std::cerr << "[GPU] Imported model rejected: oneDNN post-op state of " << node.id()
+                      << " is inconsistent (" << what << ")" << std::endl;
+            OPENVINO_THROW("[GPU] Imported oneDNN post-op state of ", node.id(), " is inconsistent (", what, ")");
+        };
+        size_t num_inplace = 0;
+        for (const auto& e : list) {
+            if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum ||
+                e.op_type == onednn_post_op_type::binary_mul_inplace) {
+                num_inplace++;
+            }
+        }
+        if (num_inplace > 1) {
+            fail("more than one in-place post-op");
+        }
+        if (!impl->post_op_structure_matches(get_compiled_post_op_slots(list, 0, {}).kinds)) {
+            fail("compiled post-op chain does not match the frozen list");
+        }
+        for (const auto& e : list) {
+            if (e.op_type != onednn_post_op_type::sum && e.op_type != onednn_post_op_type::optimized_sum) {
+                continue;
+            }
+            if (onednn_eltwise_fusing_helpers::frozen_sum_downgrade_reason(node, static_cast<int32_t>(e.mem_dep)) !=
+                onednn_eltwise_fusing_helpers::sum_downgrade_reason::none) {
+                fail("frozen in-place sum is no longer supported by the graph");
+            }
+            const auto slots = get_compiled_post_op_slots(list, e.mem_dep, {onednn_post_op_type::sum, onednn_post_op_type::optimized_sum});
+            if (!slots.slot || !impl->is_sum_post_op(slots.kinds, *slots.slot)) {
+                fail("frozen in-place sum is not a sum in the compiled impl");
+            }
+        }
+    }
+}
+}  // namespace
+#endif  // ENABLE_ONEDNN_FOR_GPU
+
 void program::load(cldnn::BinaryInputBuffer& ib,
                    std::shared_ptr<const ov::Model> model_ptr,
                    std::shared_ptr<ov::intel_gpu::GpuWeightlessCacheMap> cache_attr_map) {
@@ -2274,6 +2276,9 @@ void program::load(cldnn::BinaryInputBuffer& ib,
             ib >> cached_kernel_ids;
             p_node.selected_impl->init_by_cached_kernels(get_kernels_cache(), cached_kernel_ids);
         }
+#ifdef ENABLE_ONEDNN_FOR_GPU
+        check_imported_onednn_inplace_post_ops(*this);
+#endif
 
         size_t conversion_count;
         ib >> conversion_count;

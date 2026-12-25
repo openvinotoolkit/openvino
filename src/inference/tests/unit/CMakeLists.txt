@@ -11,6 +11,7 @@ endif()
 ov_add_test_target(
         NAME ${TARGET_NAME}
         SOURCES
+            ${CMAKE_CURRENT_SOURCE_DIR}/attention_cache_test.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/cache_guard_test.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/cache_manager.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/compilation_context_test.cpp
@@ -47,6 +48,7 @@ ov_add_test_target(
             ${CMAKE_CURRENT_SOURCE_DIR}/tensor_file_region_test.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/thread_affinity_test.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/tlv_format.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/mp_collective_contract_test.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/variable_state_test.cpp
         DEPENDENCIES
             openvino_template_extension
