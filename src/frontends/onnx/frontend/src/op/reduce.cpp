@@ -5,6 +5,7 @@
 #include "core/operator_set.hpp"
 #include "exceptions.hpp"
 #include "openvino/frontend/exception.hpp"
+#include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -121,11 +122,24 @@ const std::set<element::Type> supported_types_v4 = {element::u32,
                                                     element::u8,
                                                     element::boolean};
 
+std::shared_ptr<ov::Node> make_identity(const ov::Output<ov::Node>& input) {
+    return std::make_shared<v16::Identity>(input);
+}
+
+std::shared_ptr<ov::Node> make_abs(const ov::Output<ov::Node>& input) {
+    return std::make_shared<v0::Abs>(input);
+}
+
+// make_noop_output builds the result when noop_with_empty_axes=1 and the axes are empty.
+// Per the ONNX spec, only the reduction step is skipped then: composite reductions still apply
+// their element-wise steps (ReduceL1 -> |x|, ReduceL2 -> sqrt(x^2) = |x|, ReduceLogSum -> log(x)).
 template <typename OpType>
-std::shared_ptr<ov::Node> make_ov_reduction_op(const Node& node,
-                                               const ov::Output<ov::Node>& ov_input,
-                                               const std::set<element::Type>& supported_types,
-                                               bool axes_as_attr = true) {
+std::shared_ptr<ov::Node> make_ov_reduction_op(
+    const Node& node,
+    const ov::Output<ov::Node>& ov_input,
+    const std::set<element::Type>& supported_types,
+    bool axes_as_attr = true,
+    std::shared_ptr<ov::Node> (*make_noop_output)(const ov::Output<ov::Node>&) = make_identity) {
     const std::int64_t keepdims = node.get_attribute_value<std::int64_t>("keepdims", 1);
 
     CHECK_VALID_NODE(node,
@@ -137,7 +151,7 @@ std::shared_ptr<ov::Node> make_ov_reduction_op(const Node& node,
     if (reduction_axes != nullptr) {
         return std::make_shared<OpType>(ov_input, reduction_axes, static_cast<bool>(keepdims));
     } else {
-        return std::make_shared<v16::Identity>(ov_input);
+        return make_noop_output(ov_input);
     }
 }
 
@@ -332,11 +346,11 @@ static bool registered = register_multiple_translators();
 
 namespace opset_18 {
 ov::OutputVector reduce_l2(const Node& node) {
-    return {make_ov_reduction_op<v4::ReduceL2>(node, node.get_ov_inputs().at(0), supported_types_v2, false)};
+    return {make_ov_reduction_op<v4::ReduceL2>(node, node.get_ov_inputs().at(0), supported_types_v2, false, make_abs)};
 }
 
 ov::OutputVector reduce_l1(const Node& node) {
-    return {make_ov_reduction_op<v4::ReduceL1>(node, node.get_ov_inputs().at(0), supported_types_v2, false)};
+    return {make_ov_reduction_op<v4::ReduceL1>(node, node.get_ov_inputs().at(0), supported_types_v2, false, make_abs)};
 }
 
 ov::OutputVector reduce_max(const ov::frontend::onnx::Node& node) {
@@ -358,7 +372,7 @@ ov::OutputVector reduce_log_sum(const ov::frontend::onnx::Node& node) {
     auto reduction_axes = get_reduction_axes_from_input(node);
 
     if (reduction_axes == nullptr) {
-        return {std::make_shared<ov::op::v16::Identity>(input)};
+        return {std::make_shared<ov::op::v0::Log>(input)};
     }
 
     auto sum_node = std::make_shared<ov::op::v1::ReduceSum>(input, reduction_axes, keepdims);
