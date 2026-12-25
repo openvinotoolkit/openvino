@@ -763,6 +763,34 @@ INSTANTIATE_TEST_SUITE_P(smoke_Reduce_MultiAxis_5D_Hybrid_fusing_KeepNoDims_CPU,
                          params_MultiAxis_5D_Hybrid_fusing_KeepNoDims,
                          ReduceCPULayerTest::getTestCaseName);
 
+const auto fusingFakeQuantizePerLastAxis = fusingSpecificParams{
+    std::make_shared<postNodesMgr>(std::vector<postNodeBuilder>{
+        {[](postNodeConfig& cfg) {
+             const auto shape = cfg.input->get_output_partial_shape(0);
+             ov::Shape newShape(shape.size(), 1);
+             newShape.back() = shape[shape.size() - 1].get_length();
+             return ov::test::utils::make_fake_quantize(cfg.input, cfg.input->get_element_type(), 256, newShape);
+         },
+         "FakeQuantize(PerLastAxis)"}}),
+    {"FakeQuantize"}};
+
+const std::vector<std::vector<ov::test::InputShape>> inputShapes_3D_static = {{{{}, {{2, 19, 9}}}}};
+
+INSTANTIATE_TEST_SUITE_P(smoke_Reduce_3D_fusing_FQLastAxis_CPU,
+                         ReduceCPULayerTest,
+                         testing::Combine(testing::Combine(testing::ValuesIn(std::vector<std::vector<int>>{{0}, {1}}),
+                                                           testing::Values(ov::test::utils::OpType::VECTOR),
+                                                           testing::Values(true),
+                                                           testing::Values(ov::test::utils::ReductionType::Sum),
+                                                           testing::ValuesIn(inpOutPrc()),
+                                                           testing::Values(ElementType::dynamic),
+                                                           testing::Values(ElementType::dynamic),
+                                                           testing::ValuesIn(inputShapes_3D_static)),
+                                          testing::ValuesIn(filterCPUSpecificParams(cpuParams_3D)),
+                                          testing::Values(fusingFakeQuantizePerLastAxis),
+                                          testing::ValuesIn(additionalConfig())),
+                         ReduceCPULayerTest::getTestCaseName);
+
 }  // namespace
 }  // namespace Reduce
 }  // namespace test

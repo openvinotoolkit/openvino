@@ -3417,53 +3417,27 @@ inline void Reduce::calc_process_dst_dims(std::vector<int>& reduce_axes, const V
 }
 
 int Reduce::get_post_ops_channel_axis() const {
-    if (fusedWith.empty()) {
-        return -1;
-    }
-
-    bool has_per_channel_post_op = false;
-    bool has_fq_post_op = false;
+    int out_axis = -1;
     for (const auto& node : fusedWith) {
         if (const auto* fq = dynamic_cast<const FakeQuantize*>(node.get())) {
-            has_fq_post_op = true;
             if (fq->getCropLow().size() > 1 || fq->getCropHigh().size() > 1 || fq->getInputScale().size() > 1 ||
                 fq->getInputShift().size() > 1 || fq->getOutputScale().size() > 1 || fq->getOutputShift().size() > 1) {
-                has_per_channel_post_op = true;
+                out_axis = static_cast<int>(fq->getAxis());
             }
         } else if (const auto* eltwise = dynamic_cast<const Eltwise*>(node.get())) {
-            if (!has_per_channel_post_op && (eltwise->getScales().size() > 1 || eltwise->getShifts().size() > 1)) {
-                has_per_channel_post_op = true;
+            if (eltwise->getScales().size() > 1 || eltwise->getShifts().size() > 1) {
+                out_axis = getFusingAxis();
             }
-            if (!has_per_channel_post_op && node->getParentEdges().size() > 1) {
-                const size_t input_port = node->getFusingPort() == 0 ? 1 : 0;
-                const auto& input_shape = node->getInputShapeAtPort(input_port);
-                if (!input_shape.isStatic() || shape_size(input_shape.getStaticDims()) > 1) {
-                    has_per_channel_post_op = true;
-                }
-            }
-        } else {
-            has_per_channel_post_op = true;
         }
     }
-    if (!has_per_channel_post_op) {
-        return -1;
+    if (out_axis < 0 || keep_dims) {
+        return out_axis;
     }
-
-    const auto actual_out_rank = getOutputShapeAtPort(0).getRank();
-    if (actual_out_rank == 3) {
-        return 1;
-    }
-    if (actual_out_rank == 2) {
-        const bool axis_2_reduced =
-            std::find(axes_for_reduction.begin(), axes_for_reduction.end(), 2) != axes_for_reduction.end();
-        if (axis_2_reduced) {
-            return 1;
-        }
-        if (has_fq_post_op || getFusingAxis() == 1) {
-            return 2;
-        }
-        if (getFusingAxis() == 0) {
-            return 1;
+    int kept = 0;
+    for (size_t i = 0; i < process_dst_dims.size(); i++) {
+        if (std::find(axes_for_reduction.begin(), axes_for_reduction.end(), i) == axes_for_reduction.end() &&
+            kept++ == out_axis) {
+            return static_cast<int>(i);
         }
     }
     return -1;
