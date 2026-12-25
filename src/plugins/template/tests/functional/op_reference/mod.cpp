@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "base_reference_test.hpp"
 
 using namespace ov;
@@ -103,6 +105,48 @@ private:
         return std::make_shared<Model>(OutputVector{mod}, ParameterVector{in1, in2});
     }
 };
+
+template <typename T>
+void expectIntegerModByZeroToThrow(const element::Type& type) {
+    const auto lhs = std::make_shared<op::v0::Parameter>(type, Shape{1});
+    const auto rhs = std::make_shared<op::v0::Parameter>(type, Shape{1});
+    const auto mod = std::make_shared<op::v1::Mod>(lhs, rhs);
+
+    TensorVector inputs{ov::Tensor(type, Shape{1}), ov::Tensor(type, Shape{1})};
+    inputs[0].data<T>()[0] = T{7};
+    inputs[1].data<T>()[0] = T{0};
+    TensorVector outputs{ov::Tensor(type, Shape{1})};
+
+    EXPECT_THROW(mod->evaluate(outputs, inputs), ov::AssertFailure);
+}
+
+template <typename T>
+void expectIntegerMinModMinusOneToBeZero(const element::Type& type) {
+    const auto lhs = std::make_shared<op::v0::Parameter>(type, Shape{1});
+    const auto rhs = std::make_shared<op::v0::Parameter>(type, Shape{1});
+    const auto mod = std::make_shared<op::v1::Mod>(lhs, rhs);
+
+    TensorVector inputs{ov::Tensor(type, Shape{1}), ov::Tensor(type, Shape{1})};
+    inputs[0].data<T>()[0] = std::numeric_limits<T>::min();
+    inputs[1].data<T>()[0] = T{-1};
+    TensorVector outputs{ov::Tensor(type, Shape{1})};
+
+    ASSERT_TRUE(mod->evaluate(outputs, inputs));
+    EXPECT_EQ(outputs[0].data<T>()[0], T{0});
+}
+
+TEST(ReferenceModLayerTest, IntegerZeroDivisorThrows) {
+    expectIntegerModByZeroToThrow<int8_t>(element::i8);
+    expectIntegerModByZeroToThrow<int32_t>(element::i32);
+    expectIntegerModByZeroToThrow<int64_t>(element::i64);
+    expectIntegerModByZeroToThrow<uint64_t>(element::u64);
+}
+
+TEST(ReferenceModLayerTest, IntegerMinModMinusOneIsZero) {
+    expectIntegerMinModMinusOneToBeZero<int8_t>(element::i8);
+    expectIntegerMinModMinusOneToBeZero<int32_t>(element::i32);
+    expectIntegerMinModMinusOneToBeZero<int64_t>(element::i64);
+}
 
 TEST_P(ReferenceModLayerTest, ModWithHardcodedRefs) {
     Exec();

@@ -6,8 +6,10 @@
 
 #include <cmath>
 #include <cstddef>
+#include <type_traits>
 #include <utility>
 
+#include "openvino/core/except.hpp"
 #include "openvino/reference/autobroadcast_binop.hpp"
 #include "openvino/reference/utils/type_util.hpp"
 
@@ -22,6 +24,24 @@ constexpr T mod(const T x, const T y) {
 template <class T, typename std::enable_if<ov::is_floating_point<T>()>::type* = nullptr>
 T mod(const T x, const T y) {
     return x - (std::trunc(x / y) * y);
+}
+
+// NOTE: Execution throws `ov::AssertFailure` on integer modulo by zero. `x % -1` is 0 for every `x`, and it is
+// returned directly because `std::numeric_limits<T>::min() % -1` overflows the quotient and traps on x86.
+template <class T, typename std::enable_if<std::is_integral<T>::value>::type* = nullptr>
+T try_mod(const T x, const T y) {
+    OPENVINO_ASSERT(y != 0, "integer modulo by zero");
+    if constexpr (std::is_signed_v<T>) {
+        if (y == T{-1}) {
+            return T{0};
+        }
+    }
+    return mod(x, y);
+}
+
+template <class T, typename std::enable_if<ov::is_floating_point<T>()>::type* = nullptr>
+T try_mod(const T x, const T y) {
+    return mod(x, y);
 }
 
 /**
@@ -109,7 +129,7 @@ void mod(InputIt arg0,
          const Shape& arg_shape1,
          const op::AutoBroadcastSpec& broadcast_spec) {
     using T = typename std::iterator_traits<OutputIt>::value_type;
-    autobroadcast_binop(arg0, arg1, out, arg_shape0, arg_shape1, broadcast_spec, func::mod<T>);
+    autobroadcast_binop(arg0, arg1, out, arg_shape0, arg_shape1, broadcast_spec, func::try_mod<T>);
 }
 }  // namespace reference
 }  // namespace ov
