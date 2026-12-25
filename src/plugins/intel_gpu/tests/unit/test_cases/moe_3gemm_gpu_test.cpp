@@ -1380,7 +1380,11 @@ INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_mtp_shared,
                                            Moe3GemmTestParams{4, false, 256, 512, 4, 2, 256},
                                            // Sub-128 group_size batched GEMV coverage.
                                            Moe3GemmTestParams{2, true, 128, 256, 4, 2, 64},
-                                           Moe3GemmTestParams{2, false, 128, 256, 4, 2, 64}));
+                                           Moe3GemmTestParams{2, false, 128, 256, 4, 2, 64},
+                                           // MOE_WIDE + MOE_W_VEC=2 (H, I multiples of 512) with same-precision shared expert.
+                                           Moe3GemmTestParams{1, true, 512, 512, 4, 2, 128},
+                                           Moe3GemmTestParams{2, true, 512, 512, 4, 2, 128},
+                                           Moe3GemmTestParams{1, true, 1024, 512, 4, 2, 64}));
 
 // Shared-expert variant of smoke_batched_gemv_hidden_not_multiple_of_1024 (REDUCE_COUNT = MAX_TOPK + 1).
 INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_hidden_not_multiple_of_1024_shared,
@@ -2017,7 +2021,8 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            // Sub-128 group_size for symmetric shared expert.
                                            Moe3GemmTestParams{1, true, 128, 256, 4, 2, 64, true},
                                            Moe3GemmTestParams{1, false, 128, 256, 4, 2, 64, true},
-                                           Moe3GemmTestParams{1, true, 256, 512, 4, 2, 64, true}));
+                                           Moe3GemmTestParams{1, true, 256, 512, 4, 2, 64, true},
+                                           Moe3GemmTestParams{1, true, 512, 512, 4, 2, 128, true}));
 
 // ----- get_expert_mask_from_gpu buffer overflow regression test -----
 // Reproduces the bug where shape predictor flattens topk_id layout [N, top_k] → [N*top_k*1.1]

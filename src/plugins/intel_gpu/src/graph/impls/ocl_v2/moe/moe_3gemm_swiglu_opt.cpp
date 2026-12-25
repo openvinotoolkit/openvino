@@ -513,11 +513,17 @@ bool use_moe_wide(const RuntimeParams& params) {
            get_group_size(config, config.inter_size) % 8 == 0;
 }
 
-// Output rows per subgroup of the batched GEMVs. The wide gate_up streams 2 rows of both matrices, which fills the GPU with
-// one wave of subgroups for the routed experts; with the shared expert in an extra slot (shared_slot) that would take a
-// second wave, so it keeps 4 rows.
+bool is_shared_compressed_as_routed(const RuntimeParams& params);
+
+// Output rows per subgroup of the batched GEMVs. Wide gate_up streams 2 rows of both matrices in a fused pass; mixed-precision
+// shared experts (SHARED_MIXED, which need N_BLOCK divisible by MOE_SHARED_SPLIT) and separate shared dispatches (top_k == 0)
+// keep 4 rows.
 size_t get_gemv_n_block(const RuntimeParams& params, bool down, bool shared_slot) {
-    if (!use_moe_wide(params) || down || shared_slot) {
+    if (!use_moe_wide(params) || down) {
+        return N_BLOCK;
+    }
+    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+    if (shared_slot && (config.top_k == 0 || !is_shared_compressed_as_routed(params))) {
         return N_BLOCK;
     }
     return 2;
@@ -550,7 +556,8 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
         // then runs its K loop not unrolled (unrolled 4 times it spilled and ran slower)
         const bool vec2 = use_moe_w_vec2(params, down);
         jit.make("MOE_W_VEC", vec2 ? 2 : 1);
-        jit.make("MOE_W_UNR", vec2 && !down ? 1 : 4);
+        const size_t nb = get_gemv_n_block(params, down, has_shared_expert(params));
+        jit.make("MOE_W_UNR", vec2 && !down ? (nb <= 2 ? 2 : 1) : 4);
     }
     jit.make("SUBGROUP_SIZE", get_gemv_subgroup_size(params));
     jit.make("FAKE_GROUP_SIZE", get_gemv_iteration_size(params));

@@ -312,9 +312,20 @@ inline float FUNC(moe_w_zp)(const __global uchar* z, int i, bool zp_int4, bool z
 
 // A . q over 8 K-elements of a 4-bit row (nibble j = element j)
 inline float FUNC(moe_w_dot4)(uint w, half8 a) {
+#        if !WEIGHT_IS_SIGNED
+    // Exact fp16 bit-pack for unsigned u4: (0x6400 | n) is 1024 + n in fp16.
+    const half2 l02 = as_half2((w & 0x000F000Fu) | 0x64006400u) - (half2)(1024.0h, 1024.0h);
+    const half2 l13 = as_half2(((w >> 8) & 0x000F000Fu) | 0x64006400u) - (half2)(1024.0h, 1024.0h);
+    const half2 h02 = as_half2(((w >> 4) & 0x000F000Fu) | 0x64006400u) - (half2)(1024.0h, 1024.0h);
+    const half2 h13 = as_half2(((w >> 12) & 0x000F000Fu) | 0x64006400u) - (half2)(1024.0h, 1024.0h);
+    const half2 p02 = fma((half2)(a.s1, a.s5), h02, (half2)(a.s0, a.s4) * l02);
+    const half2 p13 = fma((half2)(a.s3, a.s7), h13, (half2)(a.s2, a.s6) * l13);
+    return (float)p02.s0 + (float)p13.s0 + (float)p02.s1 + (float)p13.s1;
+#        else
     const uchar4 b = as_uchar4(w);
     const half4 p = fma(a.odd, MOE_W_HI4(b), a.even * MOE_W_LO4(b));
     return (float)p.s0 + (float)p.s1 + (float)p.s2 + (float)p.s3;
+#        endif
 }
 
 #        if SHARED_EXPERT_ENABLE && SHARED_MIXED
@@ -377,6 +388,13 @@ inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, c
 inline void FUNC(moe_w_rows4)(const __global uchar* w, const __global half* s, const __global uchar* z, int n0, int N, int K, int gs,
                               bool zp_int4, bool zp_signed, const __global half* xv, float* acc) {
     const int lane = get_sub_group_local_id();
+    // Mark n0 subgroup-uniform so weight/scale/zp row bases stay scalar.
+    n0 = sub_group_broadcast(n0, 0);
+    // Cooperative scale/zp load: only num_grps <= SUBGROUP_SIZE unique groups are read per K step.
+    const int lanes_per_grp = gs / MOE_W_CH4;
+    const int num_grps = (lanes_per_grp >= SUBGROUP_SIZE) ? 1 : (SUBGROUP_SIZE / lanes_per_grp);
+    const int grp_idx = (lanes_per_grp >= SUBGROUP_SIZE) ? 0 : (lane / lanes_per_grp);
+    const bool coop_ok = (gs >= K) || (MOE_W_KS4 % gs == 0) || (gs % MOE_W_KS4 == 0);
     __attribute__((opencl_unroll_hint(MOE_W_UNR))) for (int k0 = 0; k0 < K; k0 += MOE_W_KS4) {
         const int kl = k0 + MOE_W_CH4 * lane;
         half8 a[MOE_W_VEC];
@@ -386,6 +404,67 @@ inline void FUNC(moe_w_rows4)(const __global uchar* w, const __global half* s, c
             const float4 af = convert_float4(a[j].even) + convert_float4(a[j].odd);
             xs += af.s0 + af.s1 + af.s2 + af.s3;
         }
+        const int g0 = k0 / gs;
+#        if N_BLOCK % 4 == 0
+        if (coop_ok) {
+        const int g_load = g0 + min(lane, num_grps - 1);
+        unroll_for(int rb = 0; rb < N_BLOCK; rb += 4) {
+            const int nb = n0 + rb;
+            const half4 s_load = (lane < num_grps) ? vload4(0, s + g_load * N + nb) : (half4)(0.0h);
+            const half4 sv4 = as_half4((uint2)(sub_group_shuffle(as_uint2(s_load).s0, grp_idx),
+                                               sub_group_shuffle(as_uint2(s_load).s1, grp_idx)));
+            const float sv_arr[4] = {(float)sv4.s0, (float)sv4.s1, (float)sv4.s2, (float)sv4.s3};
+#            if HAS_ZP
+            uint z_load = 0u;
+            if (lane < num_grps) {
+                const int z_base = g_load * N + nb;
+                if (zp_int4) {
+                    const uchar2 zb = vload2(0, z + z_base / 2);
+                    z_load = (uint)zb.s0 | ((uint)zb.s1 << 8);
+                } else {
+                    z_load = as_uint(vload4(0, z + z_base));
+                }
+            }
+            const uint zp_pack = sub_group_shuffle(z_load, grp_idx);
+            float zv_arr[4];
+            if (zp_int4) {
+                const uchar z01 = (uchar)(zp_pack & 0xFFu);
+                const uchar z23 = (uchar)((zp_pack >> 8) & 0xFFu);
+                zv_arr[0] = FUNC_CALL(moe_zp4_lo)(z01, zp_signed);
+                zv_arr[1] = FUNC_CALL(moe_zp4_hi)(z01, zp_signed);
+                zv_arr[2] = FUNC_CALL(moe_zp4_lo)(z23, zp_signed);
+                zv_arr[3] = FUNC_CALL(moe_zp4_hi)(z23, zp_signed);
+            } else {
+                const uchar4 zb4 = as_uchar4(zp_pack);
+                zv_arr[0] = FUNC_CALL(moe_zp8)(zb4.s0, zp_signed);
+                zv_arr[1] = FUNC_CALL(moe_zp8)(zb4.s1, zp_signed);
+                zv_arr[2] = FUNC_CALL(moe_zp8)(zb4.s2, zp_signed);
+                zv_arr[3] = FUNC_CALL(moe_zp8)(zb4.s3, zp_signed);
+            }
+#            endif
+            unroll_for(int r = 0; r < 4; r++) {
+                const int n = nb + r;
+                const uint2 w2 = vload2(0, (const __global uint*)(w + n * (K / 2) + kl / 2));
+                const float d = FUNC_CALL(moe_w_dot4)(w2.s0, a[0]) + FUNC_CALL(moe_w_dot4)(w2.s1, a[1]);
+#            if HAS_ZP
+                acc[rb + r] += (d - xs * zv_arr[r]) * sv_arr[r];
+#            else
+                acc[rb + r] += d * sv_arr[r];
+#            endif
+            }
+        }
+        } else {
+            const int g = kl / gs;
+            unroll_for(int r = 0; r < N_BLOCK; r++) {
+                const int n = n0 + r;
+                const uint2 w2 = vload2(0, (const __global uint*)(w + n * (K / 2) + kl / 2));
+                const float d = FUNC_CALL(moe_w_dot4)(w2.s0, a[0]) + FUNC_CALL(moe_w_dot4)(w2.s1, a[1]);
+                const float sv = (float)s[g * N + n];
+                const float zv = FUNC_CALL(moe_w_zp)(z, g * N + n, zp_int4, zp_signed);
+                acc[r] += (d - xs * zv) * sv;
+            }
+        }
+#        else
         const int g = kl / gs;
         unroll_for(int r = 0; r < N_BLOCK; r++) {
             const int n = n0 + r;
@@ -399,8 +478,206 @@ inline void FUNC(moe_w_rows4)(const __global uchar* w, const __global half* s, c
             const float zv = FUNC_CALL(moe_w_zp)(z, g * N + n, zp_int4, zp_signed);
             acc[r] += (d - xs * zv) * sv;
         }
+#        endif
     }
 }
+
+#        if GATE_UP_ENABLE
+// Fused up + gate pass: loads activation x and reduces xs once per K-step for both matrices.
+inline void FUNC(moe_w_rows4_gate_up)(const __global uchar* wu, const __global half* su, const __global uchar* zu,
+                                      bool u_zp_int4, bool u_zp_signed,
+                                      const __global uchar* wg, const __global half* sg, const __global uchar* zg,
+                                      bool g_zp_int4, bool g_zp_signed,
+                                      int n0, int N, int K, int gs, const __global half* xv, float* au, float* ag) {
+    const int lane = get_sub_group_local_id();
+    n0 = sub_group_broadcast(n0, 0);
+    const int lanes_per_grp = gs / MOE_W_CH4;
+    const int num_grps = (lanes_per_grp >= SUBGROUP_SIZE) ? 1 : (SUBGROUP_SIZE / lanes_per_grp);
+    const int grp_idx = (lanes_per_grp >= SUBGROUP_SIZE) ? 0 : (lane / lanes_per_grp);
+    const bool coop_ok = (gs >= K) || (MOE_W_KS4 % gs == 0) || (gs % MOE_W_KS4 == 0);
+    __attribute__((opencl_unroll_hint(MOE_W_UNR))) for (int k0 = 0; k0 < K; k0 += MOE_W_KS4) {
+        const int kl = k0 + MOE_W_CH4 * lane;
+        half8 a[MOE_W_VEC];
+        float xs = 0.0f;
+        unroll_for(int j = 0; j < MOE_W_VEC; j++) {
+            a[j] = vload8(0, xv + kl + 8 * j);
+            const float4 af = convert_float4(a[j].even) + convert_float4(a[j].odd);
+            xs += af.s0 + af.s1 + af.s2 + af.s3;
+        }
+#            if N_BLOCK == 4 || N_BLOCK == 2
+        if (coop_ok) {
+#                if N_BLOCK == 4
+        const int g0 = k0 / gs;
+        const int g_load = g0 + min(lane, num_grps - 1);
+        // Up projection
+        {
+            const half4 s_load = (lane < num_grps) ? vload4(0, su + g_load * N + n0) : (half4)(0.0h);
+            const half4 sv4 = as_half4((uint2)(sub_group_shuffle(as_uint2(s_load).s0, grp_idx),
+                                               sub_group_shuffle(as_uint2(s_load).s1, grp_idx)));
+            const float sv_arr[4] = {(float)sv4.s0, (float)sv4.s1, (float)sv4.s2, (float)sv4.s3};
+#                    if HAS_ZP
+            uint z_load = 0u;
+            if (lane < num_grps) {
+                const int z_base = g_load * N + n0;
+                if (u_zp_int4) {
+                    const uchar2 zb = vload2(0, zu + z_base / 2);
+                    z_load = (uint)zb.s0 | ((uint)zb.s1 << 8);
+                } else {
+                    z_load = as_uint(vload4(0, zu + z_base));
+                }
+            }
+            const uint zp_pack = sub_group_shuffle(z_load, grp_idx);
+            float zv_arr[4];
+            if (u_zp_int4) {
+                const uchar z01 = (uchar)(zp_pack & 0xFFu);
+                const uchar z23 = (uchar)((zp_pack >> 8) & 0xFFu);
+                zv_arr[0] = FUNC_CALL(moe_zp4_lo)(z01, u_zp_signed);
+                zv_arr[1] = FUNC_CALL(moe_zp4_hi)(z01, u_zp_signed);
+                zv_arr[2] = FUNC_CALL(moe_zp4_lo)(z23, u_zp_signed);
+                zv_arr[3] = FUNC_CALL(moe_zp4_hi)(z23, u_zp_signed);
+            } else {
+                const uchar4 zb4 = as_uchar4(zp_pack);
+                zv_arr[0] = FUNC_CALL(moe_zp8)(zb4.s0, u_zp_signed);
+                zv_arr[1] = FUNC_CALL(moe_zp8)(zb4.s1, u_zp_signed);
+                zv_arr[2] = FUNC_CALL(moe_zp8)(zb4.s2, u_zp_signed);
+                zv_arr[3] = FUNC_CALL(moe_zp8)(zb4.s3, u_zp_signed);
+            }
+#                    endif
+            unroll_for(int r = 0; r < 4; r++) {
+                const int n = n0 + r;
+                const uint2 w2 = vload2(0, (const __global uint*)(wu + n * (K / 2) + kl / 2));
+                const float d = FUNC_CALL(moe_w_dot4)(w2.s0, a[0]) + FUNC_CALL(moe_w_dot4)(w2.s1, a[1]);
+#                    if HAS_ZP
+                au[r] += (d - xs * zv_arr[r]) * sv_arr[r];
+#                    else
+                au[r] += d * sv_arr[r];
+#                    endif
+            }
+        }
+        // Gate projection
+        {
+            const half4 s_load = (lane < num_grps) ? vload4(0, sg + g_load * N + n0) : (half4)(0.0h);
+            const half4 sv4 = as_half4((uint2)(sub_group_shuffle(as_uint2(s_load).s0, grp_idx),
+                                               sub_group_shuffle(as_uint2(s_load).s1, grp_idx)));
+            const float sv_arr[4] = {(float)sv4.s0, (float)sv4.s1, (float)sv4.s2, (float)sv4.s3};
+#                    if HAS_ZP
+            uint z_load = 0u;
+            if (lane < num_grps) {
+                const int z_base = g_load * N + n0;
+                if (g_zp_int4) {
+                    const uchar2 zb = vload2(0, zg + z_base / 2);
+                    z_load = (uint)zb.s0 | ((uint)zb.s1 << 8);
+                } else {
+                    z_load = as_uint(vload4(0, zg + z_base));
+                }
+            }
+            const uint zp_pack = sub_group_shuffle(z_load, grp_idx);
+            float zv_arr[4];
+            if (g_zp_int4) {
+                const uchar z01 = (uchar)(zp_pack & 0xFFu);
+                const uchar z23 = (uchar)((zp_pack >> 8) & 0xFFu);
+                zv_arr[0] = FUNC_CALL(moe_zp4_lo)(z01, g_zp_signed);
+                zv_arr[1] = FUNC_CALL(moe_zp4_hi)(z01, g_zp_signed);
+                zv_arr[2] = FUNC_CALL(moe_zp4_lo)(z23, g_zp_signed);
+                zv_arr[3] = FUNC_CALL(moe_zp4_hi)(z23, g_zp_signed);
+            } else {
+                const uchar4 zb4 = as_uchar4(zp_pack);
+                zv_arr[0] = FUNC_CALL(moe_zp8)(zb4.s0, g_zp_signed);
+                zv_arr[1] = FUNC_CALL(moe_zp8)(zb4.s1, g_zp_signed);
+                zv_arr[2] = FUNC_CALL(moe_zp8)(zb4.s2, g_zp_signed);
+                zv_arr[3] = FUNC_CALL(moe_zp8)(zb4.s3, g_zp_signed);
+            }
+#                    endif
+            unroll_for(int r = 0; r < 4; r++) {
+                const int n = n0 + r;
+                const uint2 w2 = vload2(0, (const __global uint*)(wg + n * (K / 2) + kl / 2));
+                const float d = FUNC_CALL(moe_w_dot4)(w2.s0, a[0]) + FUNC_CALL(moe_w_dot4)(w2.s1, a[1]);
+#                    if HAS_ZP
+                ag[r] += (d - xs * zv_arr[r]) * sv_arr[r];
+#                    else
+                ag[r] += d * sv_arr[r];
+#                    endif
+            }
+        }
+#                else  // N_BLOCK == 2
+        const int g0 = k0 / gs;
+        const int g_load = g0 + min(lane, num_grps - 1);
+        // Prefetch all 4 weight rows (2 up + 2 gate) before unpacking
+        const uint2 wu0 = vload2(0, (const __global uint*)(wu + (n0 + 0) * (K / 2) + kl / 2));
+        const uint2 wu1 = vload2(0, (const __global uint*)(wu + (n0 + 1) * (K / 2) + kl / 2));
+        const uint2 wg0 = vload2(0, (const __global uint*)(wg + (n0 + 0) * (K / 2) + kl / 2));
+        const uint2 wg1 = vload2(0, (const __global uint*)(wg + (n0 + 1) * (K / 2) + kl / 2));
+        // Cooperative scale/zp load for up & gate (2 rows each)
+        const half2 su_load = (lane < num_grps) ? vload2(0, su + g_load * N + n0) : (half2)(0.0h);
+        const half2 su2 = as_half2(sub_group_shuffle(as_uint(su_load), grp_idx));
+        const half2 sg_load = (lane < num_grps) ? vload2(0, sg + g_load * N + n0) : (half2)(0.0h);
+        const half2 sg2 = as_half2(sub_group_shuffle(as_uint(sg_load), grp_idx));
+#                    if HAS_ZP
+        uint zu_load = 0u;
+        uint zg_load = 0u;
+        if (lane < num_grps) {
+            const int z_base = g_load * N + n0;
+            if (u_zp_int4) {
+                zu_load = (uint)zu[z_base / 2];
+            } else {
+                const uchar2 zb = vload2(0, zu + z_base);
+                zu_load = (uint)zb.s0 | ((uint)zb.s1 << 8);
+            }
+            if (g_zp_int4) {
+                zg_load = (uint)zg[z_base / 2];
+            } else {
+                const uchar2 zb = vload2(0, zg + z_base);
+                zg_load = (uint)zb.s0 | ((uint)zb.s1 << 8);
+            }
+        }
+        const uint zu_pack = sub_group_shuffle(zu_load, grp_idx);
+        const uint zg_pack = sub_group_shuffle(zg_load, grp_idx);
+        const float zu0 = u_zp_int4 ? FUNC_CALL(moe_zp4_lo)((uchar)zu_pack, u_zp_signed)
+                                    : FUNC_CALL(moe_zp8)((uchar)zu_pack, u_zp_signed);
+        const float zu1 = u_zp_int4 ? FUNC_CALL(moe_zp4_hi)((uchar)zu_pack, u_zp_signed)
+                                    : FUNC_CALL(moe_zp8)((uchar)(zu_pack >> 8), u_zp_signed);
+        const float zg0 = g_zp_int4 ? FUNC_CALL(moe_zp4_lo)((uchar)zg_pack, g_zp_signed)
+                                    : FUNC_CALL(moe_zp8)((uchar)zg_pack, g_zp_signed);
+        const float zg1 = g_zp_int4 ? FUNC_CALL(moe_zp4_hi)((uchar)zg_pack, g_zp_signed)
+                                    : FUNC_CALL(moe_zp8)((uchar)(zg_pack >> 8), g_zp_signed);
+        au[0] += (FUNC_CALL(moe_w_dot4)(wu0.s0, a[0]) + FUNC_CALL(moe_w_dot4)(wu0.s1, a[1]) - xs * zu0) * (float)su2.s0;
+        au[1] += (FUNC_CALL(moe_w_dot4)(wu1.s0, a[0]) + FUNC_CALL(moe_w_dot4)(wu1.s1, a[1]) - xs * zu1) * (float)su2.s1;
+        ag[0] += (FUNC_CALL(moe_w_dot4)(wg0.s0, a[0]) + FUNC_CALL(moe_w_dot4)(wg0.s1, a[1]) - xs * zg0) * (float)sg2.s0;
+        ag[1] += (FUNC_CALL(moe_w_dot4)(wg1.s0, a[0]) + FUNC_CALL(moe_w_dot4)(wg1.s1, a[1]) - xs * zg1) * (float)sg2.s1;
+#                    else
+        au[0] += (FUNC_CALL(moe_w_dot4)(wu0.s0, a[0]) + FUNC_CALL(moe_w_dot4)(wu0.s1, a[1])) * (float)su2.s0;
+        au[1] += (FUNC_CALL(moe_w_dot4)(wu1.s0, a[0]) + FUNC_CALL(moe_w_dot4)(wu1.s1, a[1])) * (float)su2.s1;
+        ag[0] += (FUNC_CALL(moe_w_dot4)(wg0.s0, a[0]) + FUNC_CALL(moe_w_dot4)(wg0.s1, a[1])) * (float)sg2.s0;
+        ag[1] += (FUNC_CALL(moe_w_dot4)(wg1.s0, a[0]) + FUNC_CALL(moe_w_dot4)(wg1.s1, a[1])) * (float)sg2.s1;
+#                    endif
+#                endif
+        } else {
+            const int g = kl / gs;
+            unroll_for(int r = 0; r < N_BLOCK; r++) {
+                const int n = n0 + r;
+                const uint2 wu2 = vload2(0, (const __global uint*)(wu + n * (K / 2) + kl / 2));
+                const float du = FUNC_CALL(moe_w_dot4)(wu2.s0, a[0]) + FUNC_CALL(moe_w_dot4)(wu2.s1, a[1]);
+                au[r] += (du - xs * FUNC_CALL(moe_w_zp)(zu, g * N + n, u_zp_int4, u_zp_signed)) * (float)su[g * N + n];
+                const uint2 wg2 = vload2(0, (const __global uint*)(wg + n * (K / 2) + kl / 2));
+                const float dg = FUNC_CALL(moe_w_dot4)(wg2.s0, a[0]) + FUNC_CALL(moe_w_dot4)(wg2.s1, a[1]);
+                ag[r] += (dg - xs * FUNC_CALL(moe_w_zp)(zg, g * N + n, g_zp_int4, g_zp_signed)) * (float)sg[g * N + n];
+            }
+        }
+#            else
+        const int g = kl / gs;
+        unroll_for(int r = 0; r < N_BLOCK; r++) {
+            const int n = n0 + r;
+            const uint2 wu2 = vload2(0, (const __global uint*)(wu + n * (K / 2) + kl / 2));
+            const float du = FUNC_CALL(moe_w_dot4)(wu2.s0, a[0]) + FUNC_CALL(moe_w_dot4)(wu2.s1, a[1]);
+            au[r] += (du - xs * FUNC_CALL(moe_w_zp)(zu, g * N + n, u_zp_int4, u_zp_signed)) * (float)su[g * N + n];
+            const uint2 wg2 = vload2(0, (const __global uint*)(wg + n * (K / 2) + kl / 2));
+            const float dg = FUNC_CALL(moe_w_dot4)(wg2.s0, a[0]) + FUNC_CALL(moe_w_dot4)(wg2.s1, a[1]);
+            ag[r] += (dg - xs * FUNC_CALL(moe_w_zp)(zg, g * N + n, g_zp_int4, g_zp_signed)) * (float)sg[g * N + n];
+        }
+#            endif
+    }
+}
+#        endif
 
 #    else  // MOE_W_VEC == 1
 #    define MOE_W_KS4 (SUBGROUP_SIZE * 8)
@@ -934,13 +1211,15 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     return;
 #    endif
 
+#    if !MOE_WIDE
     __local half x2[HIDDEN_SIZE];
 #if GATE_UP_XG_SUM
     __local float xg_sum[HIDDEN_SIZE / FAKE_GROUP_SIZE];
 #else
     __local float xg_sum[1];  // unused placeholder for function signature
 #endif
-#    if SHARED_EXPERT_ENABLE
+#    endif
+#    if SHARED_EXPERT_ENABLE && !MOE_WIDE
     __local float shared_gate_partial[SUBGROUP_NUM];  // one slot per subgroup for scalar gate reduction
 #    endif
 
@@ -976,9 +1255,9 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     int id_sg = get_sub_group_id();
     int num_sg = get_num_sub_groups();
     int id_local = get_sub_group_local_id();
+#        if !MOE_WIDE
     half* px = x + token_idx * HIDDEN_SIZE + id_sg * FAKE_GROUP_SIZE;
     half* px2 = x2 + id_sg * FAKE_GROUP_SIZE;
-#        if !MOE_WIDE
     unroll_for(int i = id_sg; i < HIDDEN_SIZE / FAKE_GROUP_SIZE; i += num_sg, px += num_sg * FAKE_GROUP_SIZE, px2 += num_sg * FAKE_GROUP_SIZE) {
 #if GATE_UP_XG_SUM
         float x_group_sum = 0;
@@ -1005,6 +1284,20 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #    endif
 
 #    if SHARED_EXPERT_ENABLE
+#        if MOE_WIDE
+    // Subgroup 0 of wg_block 0 computes the scalar shared-expert gate without SLM or workgroup barriers.
+    if (is_shared && shared_part == 0 && wg_block == 0 && id_sg == 0) {
+        float gate_val = 0.0f;
+        const __global MOE_DTYPE* x_tok = x + token_idx * HIDDEN_SIZE;
+        for (int i = id_local; i < HIDDEN_SIZE; i += SUBGROUP_SIZE) {
+            gate_val += (float)x_tok[i] * (float)shared_gate_gate_weight[i];
+        }
+        gate_val = sub_group_reduce_add(gate_val);
+        if (id_local == 0) {
+            shared_gate_out[token_idx] = (MOE_DTYPE)(1.0f / (1.0f + exp(-gate_val)));
+        }
+    }
+#        else
     // Compute scalar gate for shared expert using all threads in the workgroup.
     // Only the N-block-0 workgroup writes shared_gate_out[token_idx]; other N-block workgroups
     // skip this entirely to avoid redundant work and races.
@@ -1037,6 +1330,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
             }
         }
     }
+#        endif
     // shared_gate_out[token_idx] is consumed by the next kernel (mlp_down) — no barrier needed here.
 #    endif
 
@@ -1065,9 +1359,28 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
         } else
 #        endif
         {
+#        if MOE_W_VEC > 1
+            FUNC_CALL(moe_w_rows4_gate_up)(up_weight, up_scale, up_zp, UP_ZP_INT4, UP_ZP_SIGNED,
+                                           gate_weight, gate_scale, gate_zp, GATE_ZP_INT4, GATE_ZP_SIGNED,
+                                           n0, INTERMEDIATE_SIZE, HIDDEN_SIZE, GATE_UP_GROUP_SIZE, x + token_idx * HIDDEN_SIZE, au, ag);
+#        else
             FUNC_CALL(moe_w_rows4)(up_weight, up_scale, up_zp, n0, INTERMEDIATE_SIZE, HIDDEN_SIZE, GATE_UP_GROUP_SIZE, UP_ZP_INT4, UP_ZP_SIGNED, x + token_idx * HIDDEN_SIZE, au);
             FUNC_CALL(moe_w_rows4)(gate_weight, gate_scale, gate_zp, n0, INTERMEDIATE_SIZE, HIDDEN_SIZE, GATE_UP_GROUP_SIZE, GATE_ZP_INT4, GATE_ZP_SIGNED, x + token_idx * HIDDEN_SIZE, ag);
+#        endif
         }
+#        if N_BLOCK == 2
+        {
+            const float u0 = sub_group_reduce_add(au[0]);
+            const float g0 = sub_group_reduce_add(ag[0]);
+            const float u1 = sub_group_reduce_add(au[1]);
+            const float g1 = sub_group_reduce_add(ag[1]);
+            if (id_local == 0) {
+                vstore2((half2)((half)((float)(half)u0 * MOE_GATE_ACT(g0)),
+                                (half)((float)(half)u1 * MOE_GATE_ACT(g1))),
+                        0, y + n0);
+            }
+        }
+#        else
         unroll_for(int r = 0; r < N_BLOCK; r++) {
             const float u = sub_group_reduce_add(au[r]);
             const float g = sub_group_reduce_add(ag[r]);
@@ -1076,11 +1389,12 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
                 y[n0 + r] = (half)((float)(half)u * MOE_GATE_ACT(g));
             }
         }
+#        endif
         return;
     }
-#    endif
+#    else
 
-#    if SHARED_EXPERT_ENABLE && SHARED_MIXED
+#        if SHARED_EXPERT_ENABLE && SHARED_MIXED
     if (is_shared) {
         const int n_start = get_global_id(2) * N_BLOCK;
         unroll_for(int n = n_start; n < n_start + N_BLOCK; n += 2) {
@@ -1094,21 +1408,22 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
         }
         return;
     }
-#    endif
+#        endif
 
-#    if UP_WEIGHT_DT == 0
+#        if UP_WEIGHT_DT == 0
     FUNC_CALL(gate_up_gemv_n2x_u4)(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false, UP_ZP_INT4, UP_ZP_SIGNED);
-#    elif UP_WEIGHT_DT == 1
+#        elif UP_WEIGHT_DT == 1
     FUNC_CALL(gate_up_gemv_n2x_u8)(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false, UP_ZP_SIGNED);
-#    elif UP_WEIGHT_DT == 2
+#        elif UP_WEIGHT_DT == 2
     FUNC_CALL(gate_up_gemv_n2x_f16)(up_weight, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, false);
-#    endif
-#    if GATE_WEIGHT_DT == 0
+#        endif
+#        if GATE_WEIGHT_DT == 0
     FUNC_CALL(gate_up_gemv_n2x_u4)(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_INT4, GATE_ZP_SIGNED);
-#    elif GATE_WEIGHT_DT == 1
+#        elif GATE_WEIGHT_DT == 1
     FUNC_CALL(gate_up_gemv_n2x_u8)(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_SIGNED);
-#    elif GATE_WEIGHT_DT == 2
+#        elif GATE_WEIGHT_DT == 2
     FUNC_CALL(gate_up_gemv_n2x_f16)(gate_weight, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, true);
+#        endif
 #    endif
 }
 
@@ -1552,12 +1867,14 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
     int N = HIDDEN_SIZE;
     int K = INTERMEDIATE_SIZE;
 
+#    if !MOE_WIDE
     __local half x2[INTERMEDIATE_SIZE];
 #if DOWN_XG_SUM
     __local float xg_sum[INTERMEDIATE_SIZE / FAKE_GROUP_SIZE];
 #else
     __local float xg_sum[1];  // unused placeholder for function signature
 #endif
+#    endif
 
 #    if DOWN_WEIGHT_DT == 0 && !MOE_WIDE
     //# interleaving x into x2
@@ -1591,9 +1908,9 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
     int id_sg = get_sub_group_id();
     int num_sg = get_num_sub_groups();
     int id_local = get_sub_group_local_id();
+#        if !MOE_WIDE
     half* px = x + id_sg * FAKE_GROUP_SIZE;
     half* px2 = x2 + id_sg * FAKE_GROUP_SIZE;
-#        if !MOE_WIDE
     unroll_for(int i = id_sg; i < INTERMEDIATE_SIZE / FAKE_GROUP_SIZE; i += num_sg, px += num_sg * FAKE_GROUP_SIZE, px2 += num_sg * FAKE_GROUP_SIZE) {
 #if DOWN_XG_SUM
         float x_group_sum = 0;
@@ -1650,17 +1967,33 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
         {
             FUNC_CALL(moe_w_rows4)(weight, scales, zps, n0, HIDDEN_SIZE, INTERMEDIATE_SIZE, DOWN_GROUP_SIZE, DOWN_ZP_INT4, DOWN_ZP_SIGNED, x, acc);
         }
+#        if N_BLOCK == 4
+        {
+            const float v0 = sub_group_reduce_add(acc[0]);
+            const float v1 = sub_group_reduce_add(acc[1]);
+            const float v2 = sub_group_reduce_add(acc[2]);
+            const float v3 = sub_group_reduce_add(acc[3]);
+            if (id_local == 0) {
+                vstore4((half4)((half)(v0 * routing_weight_val),
+                                (half)(v1 * routing_weight_val),
+                                (half)(v2 * routing_weight_val),
+                                (half)(v3 * routing_weight_val)),
+                        0, y + n0);
+            }
+        }
+#        else
         unroll_for(int r = 0; r < N_BLOCK; r++) {
             const float v = sub_group_reduce_add(acc[r]);
             if (id_local == 0) {
                 y[n0 + r] = v * routing_weight_val;
             }
         }
+#        endif
         return;
     }
-#    endif
+#    else
 
-#    if SHARED_EXPERT_ENABLE && SHARED_MIXED
+#        if SHARED_EXPERT_ENABLE && SHARED_MIXED
     if (is_shared) {
         const int n_start = get_global_id(2) * N_BLOCK;
         unroll_for(int n = n_start; n < n_start + N_BLOCK; n += 2) {
@@ -1672,14 +2005,15 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
         }
         return;
     }
-#    endif
+#        endif
 
-#    if DOWN_WEIGHT_DT == 0
+#        if DOWN_WEIGHT_DT == 0
     FUNC_CALL(down_gemv_n2x_u4)(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_INT4, DOWN_ZP_SIGNED);
-#    elif DOWN_WEIGHT_DT == 1
+#        elif DOWN_WEIGHT_DT == 1
     FUNC_CALL(down_gemv_n2x_u8)(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_SIGNED);
-#    elif DOWN_WEIGHT_DT == 2
+#        elif DOWN_WEIGHT_DT == 2
     FUNC_CALL(down_gemv_n2x_f16)(weight, routing_weight_val, y, N, K, x2);
+#        endif
 #    endif
 }
 
