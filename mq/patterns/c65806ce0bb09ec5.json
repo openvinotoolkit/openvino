@@ -4,9 +4,9 @@
   "signature_hash": "c65806ce0bb09ec5",
   "title": "Android CXX tests fail in Set up Java 17 - Adoptium API offline (HTTP 403)",
   "category": "External Service",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-25T06:43:15Z",
-  "last_seen": "2026-12-25T06:43:15Z",
+  "last_seen": "2026-12-25T08:16:53Z",
   "recent_run_urls": [
     "https://github.com/openvinotoolkit/openvino/actions/runs/51736552583"
   ],
@@ -14,6 +14,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/39730"
   ],
   "recent_timestamps": [
+    "2026-12-25T08:16:53Z",
     "2026-12-25T06:43:15Z"
   ],
   "rerun_search_string": "Adoptium API temporarily offline"
