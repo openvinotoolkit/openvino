@@ -7,6 +7,7 @@
 
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/gather.hpp>
+#include <intel_gpu/primitives/gather_gguf.hpp>
 
 #include "gather_inst.h"
 
@@ -15,6 +16,45 @@
 
 using namespace cldnn;
 using namespace ::tests;
+
+TEST(gather_gguf_gpu_test, static_q8_0_uses_packed_weights) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "Requires OpenCL FP16";
+    }
+    const layout weights_layout{ov::PartialShape{2, 32}, data_types::ggufq80, format::bfyx};
+    const layout indices_layout{ov::PartialShape{3}, data_types::i32, format::bfyx};
+    const auto weights = engine.allocate_memory(weights_layout);
+    const auto indices = engine.allocate_memory(indices_layout);
+    ASSERT_EQ(weights->size(), 68);
+    {
+        mem_lock<uint8_t> bytes(weights, get_test_stream());
+        std::fill_n(bytes.data(), 34, uint8_t{0xfe});
+        std::fill_n(bytes.data() + 34, 34, uint8_t{3});
+        bytes.data()[0] = bytes.data()[34] = 0;
+        bytes.data()[1] = bytes.data()[35] = 0x3c;
+    }
+    set_values(indices, std::vector<int32_t>{1, -2, 2});
+
+    topology graph;
+    graph.add(data("weights", weights));
+    graph.add(input_layout("indices", indices_layout));
+    graph.add(gather_gguf("gather", input_info("weights"), input_info("indices"), ov::element::ggufq80, 2, 32));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, graph, config);
+    net.set_input_data("indices", indices);
+    const auto result = net.execute().at("gather").get_memory();
+    ASSERT_EQ(result->get_layout().data_type, data_types::f16);
+    ASSERT_EQ(result->get_layout().get_partial_shape(), (ov::PartialShape{3, 32}));
+    const std::array<float, 3> expected{3.f, -2.f, 0.f};
+    mem_lock<ov::float16, mem_lock_type::read> values(result, get_test_stream());
+    for (size_t row = 0; row < expected.size(); ++row) {
+        for (size_t column = 0; column < 32; ++column) {
+            EXPECT_EQ(static_cast<float>(values.data()[row * 32 + column]), expected[row]);
+        }
+    }
+}
 
 template<typename T> struct gather_test_type_traits;
 template<> struct gather_test_type_traits<ov::float16> { static constexpr data_types dt = data_types::f16; };

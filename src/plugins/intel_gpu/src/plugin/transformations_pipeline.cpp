@@ -2086,7 +2086,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 #else
             const bool evict_folded_weights = config.get_offload_ratio() == 0;
 #endif
-            manager.register_pass<ov::intel_gpu::FullyConnectedHorizontalFusion>(fuse_mlp_swiglu, evict_folded_weights);
+            const bool use_segmented_gguf_weights = runtime == cldnn::runtime_types::ocl && device_info.supports_fp16 &&
+                                                   device_info.supports_intel_required_subgroup_size &&
+                                                   device_info.supports_intel_subgroups && device_info.supports_intel_subgroups_short;
+            manager.register_pass<ov::intel_gpu::FullyConnectedHorizontalFusion>(fuse_mlp_swiglu, evict_folded_weights,
+                                                                                use_segmented_gguf_weights);
 
             if (config.get_enable_lora_operation()) {
                 manager.register_pass<ov::intel_gpu::LoRASubgraphHorizontalFusion>();

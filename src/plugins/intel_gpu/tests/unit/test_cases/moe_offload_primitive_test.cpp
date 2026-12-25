@@ -4,7 +4,10 @@
 
 #include <gtest/gtest.h>
 
+#include "intel_gpu/graph/serialization/binary_buffer.hpp"
+#include "intel_gpu/graph/serialization/utils.hpp"
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
+#include "test_utils.h"
 
 using cldnn::MOECompressed;
 
@@ -13,6 +16,34 @@ TEST(moe_offload_primitive_test, default_offload_fields) {
     ASSERT_TRUE(prim._otd.weight_bin_offsets.empty());
     ASSERT_TRUE(prim._otd.weights_path.empty());
     ASSERT_EQ(prim._otd.lru_expert_num, 0U);
+    ASSERT_FALSE(prim._gguf_sg_weights);
+}
+
+TEST(moe_offload_primitive_test, gguf_sg_layout_participates_in_equality) {
+    MOECompressed::Config config{};
+    cldnn::moe_3gemm_fused_compressed raw("test_moe", {cldnn::input_info("input0")}, config);
+    cldnn::moe_3gemm_fused_compressed packed("test_moe", {cldnn::input_info("input0")}, config, {}, {}, 0, true);
+    ASSERT_FALSE(raw == packed);
+    const auto packed_copy = packed;
+    ASSERT_TRUE(packed == packed_copy);
+}
+
+TEST(moe_offload_primitive_test, gguf_sg_layout_binary_round_trip) {
+    auto& engine = tests::get_test_engine();
+    for (bool packed : {false, true}) {
+        MOECompressed::Config config{};
+        cldnn::moe_3gemm_fused_compressed original("test_moe", {cldnn::input_info("input0")}, config, {}, {}, 0, packed);
+        cldnn::membuf storage;
+        std::ostream output(&storage);
+        cldnn::BinaryOutputBuffer writer(output);
+        original.save(writer);
+        std::istream input(&storage);
+        cldnn::BinaryInputBuffer reader(input, engine);
+        cldnn::moe_3gemm_fused_compressed loaded;
+        loaded.load(reader);
+        ASSERT_EQ(loaded._gguf_sg_weights, packed);
+        ASSERT_TRUE(original == loaded);
+    }
 }
 
 TEST(moe_offload_primitive_test, construct_with_offload_params) {

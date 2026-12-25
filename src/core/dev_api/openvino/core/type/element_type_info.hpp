@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -20,6 +21,8 @@ struct TypeInfo {
     const char* m_type_name;
     const char* const* m_aliases;
     size_t m_alias_count;
+    size_t m_block_elem_count = 0;
+    size_t m_block_byte_size = 0;
 
     bool has_name(const std::string& type) const {
         if (type == m_type_name) {
@@ -42,5 +45,17 @@ struct TypeInfo {
  * @return Reference to TypeInfo.
  */
 OPENVINO_API const TypeInfo& get_type_info(Type_t type);
+
+inline size_t gguf_block_elem_count(Type_t type) {
+    return get_type_info(type).m_block_elem_count;
+}
+
+inline size_t gguf_block_byte_size(Type_t type) {
+    return get_type_info(type).m_block_byte_size;
+}
+
+inline bool is_gguf_block(Type_t type) {
+    return gguf_block_elem_count(type) != 0;
+}
 
 }  // namespace ov::element

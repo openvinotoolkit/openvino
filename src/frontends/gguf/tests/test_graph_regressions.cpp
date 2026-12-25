@@ -18,6 +18,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/split.hpp"
+#include "openvino/xml_util/xml_serialize_util.hpp"
 #include "pass/materialize_weights.hpp"
 
 namespace {
@@ -59,6 +60,19 @@ TEST(GGUFGraphRegression, CapturesDraftContextMarkerWithoutFriendlyName) {
     EXPECT_EQ(reference, ov_gguf_test::graph_snapshot(model));
     node->get_rt_info().erase("gguf.draft_context");
     EXPECT_NE(reference.at("canonical"), ov_gguf_test::graph_snapshot(model).at("canonical"));
+}
+
+TEST(GGUFGraphRegression, CapturesHadamardBlockUserData) {
+    auto model = projection();
+    ov::util::rt_info_set_user_data(model->get_parameters().front()->get_rt_info(), "gguf.hadamard_block", 32);
+
+    const auto snapshot = ov_gguf_test::graph_snapshot(model);
+    const auto& nodes = snapshot.at("canonical").at("nodes");
+    const auto marker = std::find_if(nodes.begin(), nodes.end(), [](const auto& item) {
+        return item.at("runtime").contains("gguf_hadamard_block");
+    });
+    ASSERT_NE(marker, nodes.end());
+    EXPECT_EQ(marker->at("runtime").at("gguf_hadamard_block"), 32);
 }
 
 TEST(GGUFGraphRegression, CatalogCoversEveryNativeHandler) {

@@ -25,6 +25,7 @@ ov_build_target_faster(${TARGET_NAME}_obj
 )
 
 target_link_libraries(${TARGET_NAME}_obj PRIVATE openvino::reference openvino::itt openvino::core::dev openvino::shape_inference)
+ov_set_threading_interface_for(${TARGET_NAME}_obj)
 
 target_include_directories(${TARGET_NAME}_obj PRIVATE "${PUBLIC_HEADERS_DIR}"
                                                       "${CMAKE_CURRENT_SOURCE_DIR}/src")

@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "openvino/core/type/element_type_info.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 
 #include "intel_gpu/op/gated_residual.hpp"
+#include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/indirect_sdpa.hpp"
 #include "intel_gpu/op/kv_cache.hpp"
 #include "intel_gpu/op/sdpa.hpp"
@@ -19,6 +21,8 @@
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
+#include "ov_ops/gather_compressed.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/gru_sequence.hpp"
@@ -82,6 +86,14 @@ bool requires_new_shape_infer(const std::shared_ptr<ov::Node>& op) {
     }
 
     if (ov::is_type<ov::op::internal::DynamicQuantize>(op) || ov::is_type<ov::op::internal::RMS>(op)) {
+        return true;
+    }
+
+    if (ov::is_type<ov::op::internal::GatherCompressed>(op) && ov::element::is_gguf_block(op->get_input_element_type(0))) {
+        return true;
+    }
+
+    if (ov::is_type<ov::intel_gpu::op::FullyConnectedCompressed>(op) && ov::element::is_gguf_block(op->get_input_element_type(1))) {
         return true;
     }
 
@@ -322,6 +334,10 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
         }
         auto weight = op->get_input_node_shared_ptr(1);
         for (int depth = 0; depth < 8 && weight->get_input_size() > 0; ++depth) {
+            if (const auto deferred = ov::as_type_ptr<ov::op::internal::GGUFFileWeight>(weight)) {
+                const auto type = deferred->get_compatibility_weight_type();
+                return type == ov::element::i4 || type == ov::element::u4;
+            }
             if (ov::is_type<ov::op::v0::Constant>(weight)) {
                 break;
             }

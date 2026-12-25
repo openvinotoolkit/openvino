@@ -24,6 +24,7 @@
 #include "openvino/op/swish.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "ov_ops/gather_matmul.hpp"
 #include "transformations/utils/utils.hpp"
 #include "utils.hpp"
@@ -82,8 +83,7 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
                                                   const std::string& ffn_norm,
                                                   const std::string& selected,
                                                   const std::string& weights) {
-    if (cfg.has_moe_expert_bias || cfg.moe_swiglu_oai || !e.has_weight(p + "ffn_gate_exps.weight") ||
-        !e.has_weight(p + "ffn_up_exps.weight"))
+    if (cfg.has_moe_expert_bias || cfg.moe_swiglu_oai)
         return std::nullopt;
     using namespace ov::op;
     const auto ints = [](std::vector<int64_t> values) {
@@ -93,7 +93,11 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
     const std::array<std::string, 3> names{p + "ffn_gate_exps.weight",
                                            p + "ffn_up_exps.weight",
                                            p + "ffn_down_exps.weight"};
-    for (size_t i = 0; i < names.size(); ++i) {
+    const bool separate = e.has_weight(names[0]) && e.has_weight(names[1]);
+    const auto joint_name = p + "ffn_gate_up_exps.weight";
+    if (!separate && (!e.has_weight(joint_name) || cfg.is_geglu || cfg.moe_rescale_down_input))
+        return std::nullopt;
+    for (size_t i = separate ? 0 : 2; i < names.size(); ++i) {
         e.add_weight(names[i]);
         auto value = e.value(names[i]);
         const auto& shape = value.get_partial_shape();
@@ -110,6 +114,27 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
     auto ids = e.value(selected);
     if (!has_nonnegative_indices(ids))
         return std::nullopt;
+    int64_t joint_width = 0;
+    if (!separate) {
+        e.add_weight(joint_name);
+        const auto joint = ov::as_type_ptr<GGUFConstant>(e.value(joint_name).get_node_shared_ptr());
+        if (!joint)
+            return std::nullopt;
+        const auto& source = joint->source();
+        const auto& down = experts[2].get_shape();
+        const auto& shape = source.shape;
+        const auto is_k_quant = [](GgufTensorType type) {
+            return type == GGUF_TYPE_Q4_K || type == GGUF_TYPE_Q5_K || type == GGUF_TYPE_Q6_K;
+        };
+        if (!source.native || !is_k_quant(source.qtype) || !is_k_quant(e.weight_qtype(names[2])) ||
+            source.data.get_element_type() != ov::element::u8 || shape.size() != 3 || !shape[0] ||
+            !shape[1] || !shape[2] || shape[1] % 2 || shape[0] != down[0] || shape[2] != down[1] ||
+            shape[1] / 2 != down[2] || shape[2] % 256 || down[2] % 256 ||
+            source.data.get_byte_size() != gguf_packed_byte_size(source.qtype, shape))
+            return std::nullopt;
+        experts[0] = joint;
+        joint_width = static_cast<int64_t>(shape[1]);
+    }
     const int64_t used = cfg.n_expert_used;
     ids = std::make_shared<v1::Reshape>(ids, ints({-1, used}), false);
     if (ids.get_element_type() != ov::element::i32)
@@ -119,8 +144,17 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
     if (x.get_element_type() != ov::element::f32)
         x = std::make_shared<v0::Convert>(x, ov::element::f32);
     const auto tokens = std::make_shared<v0::Unsqueeze>(x, ints({0}));
-    const auto gate = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[0], ids);
-    const auto up = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[1], ids);
+    const auto gather_gate = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[0], ids);
+    ov::Output<ov::Node> gate = gather_gate;
+    ov::Output<ov::Node> up;
+    if (separate) {
+        up = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[1], ids);
+    } else {
+        const auto axis = v0::Constant::create(ov::element::i64, ov::Shape{}, {2});
+        const auto split = std::make_shared<v1::VariadicSplit>(gather_gate, axis, ints({joint_width / 2, joint_width / 2}));
+        gate = split->output(0);
+        up = split->output(1);
+    }
     ov::Output<ov::Node> up_out = up;
     ov::Output<ov::Node> slot_weights = std::make_shared<v0::Unsqueeze>(
         std::make_shared<v1::Transpose>(std::make_shared<v1::Reshape>(e.value(weights), ints({-1, used}), false),

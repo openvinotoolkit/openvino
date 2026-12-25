@@ -56,6 +56,11 @@
 #include "transformations/common_optimizations/dimension_tracking.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/rt_info/fused_names_attribute.hpp"
+#include "transformations/prepare_gguf_weights.hpp"
+#include "transformations/repack_gguf_moe_weights.hpp"
+
+#include <cstdlib>
+#include <iostream>
 #include "transformations/utils/utils.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
 
@@ -235,6 +240,49 @@ void Plugin::transform_model(std::shared_ptr<ov::Model>& model, const ExecutionC
     TransformationsPipeline transformations(config, context);
 
     auto start = Time::now();
+    auto& engine = context->get_engine();
+    const auto& device = engine.get_device_info();
+    const bool native_candidate = engine.runtime_type() == cldnn::runtime_types::ocl &&
+                                  device.gfx_ver.major == 30 && device.supports_fp16 && device.supports_immad;
+    const bool subgroups = device.supports_intel_subgroups && device.supports_intel_subgroups_short;
+    const bool fp16 = config.get_inference_precision() == ov::element::f16;
+    const bool trace_gguf_moe = std::getenv("OV_GPU_GGUF_MOE_TRACE") != nullptr;
+    const auto trace_weights = [&](const char* stage, const ov::Model& graph, bool eligible) {
+        if (!trace_gguf_moe)
+            return;
+        size_t file_weights = 0;
+        size_t expert_weights = 0;
+        for (const auto& node : graph.get_ordered_ops()) {
+            if (std::string_view(node->get_type_name()) == "GGUFFileWeight") {
+                ++file_weights;
+                expert_weights += node->get_output_partial_shape(0).rank() == 3;
+            }
+        }
+        std::cerr << "[GGUF MoE trace] " << stage << " files=" << file_weights << " experts=" << expert_weights
+                  << " eligible=" << eligible << '\n';
+    };
+    auto candidate = model;
+    bool eligible = native_candidate && can_execute_native_gguf_weights(*model, true, device.supports_intel_required_subgroup_size);
+    trace_weights("input", *model, eligible);
+    if (!eligible && native_candidate && config.get_use_onednn() && device.supports_intel_required_subgroup_size &&
+        subgroups && fp16 && !config.get_moe_disable_fusion() && config.get_offload_ratio() == 0 &&
+        has_gguf_moe_candidate(*model)) {
+        candidate = model->clone();
+        ov::pass::Manager manager;
+        manager.register_pass<FuseGGUFMoEShared>();
+        manager.register_pass<FuseGGUFMoERouted>();
+        manager.run_passes(candidate);
+        eligible = can_execute_native_gguf_weights(*candidate, true, true);
+        trace_weights("after fusion", *candidate, eligible);
+    }
+    if (eligible && lower_native_gguf_weights(candidate, subgroups, &engine, fp16)) {
+        trace_weights("native", *candidate, true);
+        model = std::move(candidate);
+    } else {
+        trace_weights("compatibility", *model, false);
+        candidate.reset();
+        prepare_gguf_weights(model);
+    }
     transformations.apply(model);
     GPU_DEBUG_LOG << "Transformations time: " << std::chrono::duration_cast<ms>(Time::now() - start).count() << " ms" << std::endl;
 }

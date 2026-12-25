@@ -2,6 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/pass/manager.hpp"
+#include "openvino/openvino.hpp"
+#include "plugin/transformations/repack_gguf_moe_weights.hpp"
+#include "impls/ocl_v2/moe/moe_3gemm_swiglu_opt.hpp"
+#include "primitive_inst.h"
+#include <cstring>
+#ifdef OV_GPU_GGUF_MOE_ORACLE_TESTS
+#    include "cnpy.h"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -245,6 +257,456 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                             ::testing::Bool(),
                                             ::testing::Bool(),
                                             ::testing::Values(size_t{0}, size_t{1}, size_t{2})));
+
+static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false, size_t experts = 2) {
+#ifndef OV_GPU_GGUF_MOE_ORACLE_TESTS
+    GTEST_SKIP() << "GGUF MoE oracle requires OCL, oneDNN and the existing cnpy target";
+#else
+    auto& engine = get_test_engine();
+    const bool full_size = experts == 256;
+    const size_t hidden = full_size ? 2048 : 512;
+    const size_t intermediate = full_size ? 512 : 256;
+    const std::vector<size_t> selected = full_size ? std::vector<size_t>{0, 1, 31, 64, 127, 128, 191, 255}
+                                                 : experts == 8 ? std::vector<size_t>{0, 1, 2, 3, 4, 5, 6, 7}
+                                                                : std::vector<size_t>{0, 1};
+    const size_t top_k = selected.size();
+    cnpy::NpyArray shared_bytes;
+    cnpy::NpyArray shared_decoded;
+    if (shared) {
+        shared_bytes = cnpy::npy_load(std::string(GGUF_MOE_TEST_DATA_DIR) + "/q8_0_qbytes.npy");
+        shared_decoded = cnpy::npy_load(std::string(GGUF_MOE_TEST_DATA_DIR) + "/q8_0_deq.npy");
+        ASSERT_EQ(shared_bytes.word_size, 1u);
+        ASSERT_EQ(shared_bytes.num_vals, 4 * 8 * 34);
+        ASSERT_EQ(shared_decoded.word_size, sizeof(float));
+        ASSERT_EQ(shared_decoded.num_vals, 4 * 256);
+    }
+    std::vector<ov::float16> scalar_weights(hidden);
+    for (size_t column = 0; column < hidden; ++column)
+        scalar_weights[column] = ov::float16(static_cast<float>(static_cast<int>(column * 5 % 11) - 5) * 16.f);
+    for (const auto& format : std::vector<std::pair<std::string, ov::element::Type>>{{"q4_k", ov::element::ggufq4k},
+                                                                                     {"q5_k", ov::element::ggufq5k},
+                                                                                     {"q6_k", ov::element::ggufq6k}}) {
+        if (mixed_down && format.second == ov::element::ggufq4k)
+            continue;
+        const auto bytes = cnpy::npy_load(std::string(GGUF_MOE_TEST_DATA_DIR) + "/" + format.first + "_qbytes.npy");
+        const auto decoded = cnpy::npy_load(std::string(GGUF_MOE_TEST_DATA_DIR) + "/" + format.first + "_deq.npy");
+        const size_t routed_block_bytes = ov::element::gguf_block_byte_size(format.second);
+        ASSERT_EQ(bytes.word_size, 1u);
+        ASSERT_EQ(decoded.word_size, sizeof(float));
+        ASSERT_EQ(bytes.num_vals, 4 * routed_block_bytes);
+        ASSERT_EQ(decoded.num_vals, 4 * 256);
+        const auto gate_type = mixed_down ? ov::element::Type(ov::element::ggufq4k) : format.second;
+        const auto gate_bytes = mixed_down ? cnpy::npy_load(std::string(GGUF_MOE_TEST_DATA_DIR) + "/q4_k_qbytes.npy") : bytes;
+        const auto gate_decoded = mixed_down ? cnpy::npy_load(std::string(GGUF_MOE_TEST_DATA_DIR) + "/q4_k_deq.npy") : decoded;
+        ASSERT_EQ(gate_bytes.num_vals, 4 * ov::element::gguf_block_byte_size(gate_type));
+        ASSERT_EQ(gate_decoded.num_vals, 4 * 256);
+        std::vector<std::vector<float>> reference_weights;
+        std::vector<std::vector<float>> transcoded_reference_weights;
+        std::vector<std::shared_ptr<ov::op::v0::Constant>> raw_weights;
+        for (size_t projection = 0; projection < (shared ? 6 : 3); ++projection) {
+            const bool shared_projection = projection >= 3;
+            const size_t rows = projection % 3 == 2 ? hidden : intermediate;
+            const size_t columns = projection % 3 == 2 ? intermediate : hidden;
+            const size_t weight_experts = shared_projection ? 1 : experts;
+            const auto type = shared_projection ? ov::element::ggufq80 : projection == 2 ? format.second : gate_type;
+            const size_t block_bytes = shared_projection ? 8 * 34 : ov::element::gguf_block_byte_size(type);
+            const auto& source_bytes = shared_projection ? shared_bytes : projection == 2 ? bytes : gate_bytes;
+            const auto& source_decoded = shared_projection ? shared_decoded : projection == 2 ? decoded : gate_decoded;
+            std::vector<uint8_t> payload(weight_experts * rows * (columns / 256) * block_bytes);
+            std::vector<float> values((shared_projection ? 1 : top_k) * rows * columns);
+            for (size_t expert = 0; expert < weight_experts; ++expert) {
+                const auto active = std::find(selected.begin(), selected.end(), expert);
+                for (size_t row = 0; row < rows; ++row) {
+                    for (size_t block = 0; block < columns / 256; ++block) {
+                        const size_t pattern = expert >> (2 * ((row + projection + block) % 4));
+                        const size_t source_row = ((experts == 2 ? expert : pattern) + row + projection + block) % 4;
+                        std::memcpy(payload.data() + ((expert * rows + row) * (columns / 256) + block) * block_bytes,
+                                    source_bytes.data<uint8_t>() + source_row * block_bytes,
+                                    block_bytes);
+                        if (active != selected.end()) {
+                            const size_t offset = ((active - selected.begin()) * rows + row) * columns + block * 256;
+                            const auto* decoded_block = source_decoded.data<float>() + source_row * 256;
+                            const float scale = top_k == 8 && projection == 5 ? 2.f : 1.f;
+                            std::transform(decoded_block, decoded_block + 256, values.begin() + offset,
+                                           [scale](float value) { return value * scale; });
+                        }
+                    }
+                }
+            }
+            if (top_k == 8 && projection == 5) {
+                for (size_t offset = 0; offset < payload.size(); offset += 34) {
+                    ov::float16 scale;
+                    std::memcpy(&scale, payload.data() + offset, sizeof(scale));
+                    scale = ov::float16(static_cast<float>(scale) * 2.f);
+                    std::memcpy(payload.data() + offset, &scale, sizeof(scale));
+                }
+            }
+            const auto shape = shared_projection ? ov::Shape{rows, columns} : ov::Shape{experts, rows, columns};
+            raw_weights.push_back(std::make_shared<ov::op::v0::Constant>(type, shape, payload.data()));
+            auto transcoded = values;
+            const float quant_max = type == ov::element::ggufq4k ? 7.f : 127.f;
+            for (size_t offset = 0; offset < transcoded.size(); offset += 32) {
+                float max_abs = 0.f;
+                for (size_t col = offset; col < offset + 32; ++col) {
+                    transcoded[col] = static_cast<float>(ov::float16(transcoded[col]));
+                    max_abs = std::max(max_abs, std::abs(transcoded[col]));
+                }
+                if (max_abs > 0.f) {
+                    const float scale = static_cast<float>(ov::float16(max_abs / quant_max));
+                    for (size_t col = offset; col < offset + 32; ++col) {
+                        transcoded[col] = std::round(transcoded[col] * (quant_max / max_abs)) * scale;
+                    }
+                }
+            }
+            transcoded_reference_weights.push_back(std::move(transcoded));
+            reference_weights.push_back(std::move(values));
+        }
+        for (size_t scenario = 0; scenario < 6; ++scenario) {
+            const bool dynamic = scenario >= 4;
+            const bool cached = scenario == 2 || scenario == 3 || scenario == 5;
+            const size_t compile_tokens = scenario % 2 == 0 ? 1 : 33;
+            SCOPED_TRACE(format.first + " scenario=" + std::to_string(scenario));
+            auto hidden_node = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, compile_tokens, hidden});
+            auto routing_node = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, compile_tokens, top_k});
+            auto indices_node = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{1, compile_tokens, top_k});
+            auto absent = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{experts, 0, 1}, {});
+            ov::OutputVector inputs{hidden_node, routing_node, indices_node};
+            for (const auto& weight : raw_weights) {
+                inputs.insert(inputs.end(), {weight, absent, absent});
+            }
+            if (shared)
+                inputs.push_back(std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, hidden}, scalar_weights.data()));
+            MOECompressed::Config config{};
+            config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
+            config.activation_type = ov::op::internal::MOE::Activation_type::SWIGLU;
+            config.hidden_size = hidden;
+            config.inter_size = intermediate;
+            config.num_expert = experts;
+            config.num_shared_expert = shared ? 1 : 0;
+            config.top_k = top_k;
+            config.group_size = std::numeric_limits<size_t>::max();
+            config.has_zp = true;
+            config.out_type = ov::element::f16;
+            auto moe = std::make_shared<MOECompressed>(inputs, config);
+            auto model = std::make_shared<ov::Model>(ov::OutputVector{moe}, ov::ParameterVector{hidden_node, routing_node, indices_node});
+            ov::pass::Manager passes;
+            passes.register_pass<ov::intel_gpu::RepackGGUFMoEWeights>();
+            passes.run_passes(model);
+            const bool public_api = scenario == 0 || scenario == 4;
+            ov::Core core;
+            ov::CompiledModel compiled;
+            ov::InferRequest request;
+            if (public_api) {
+                if (dynamic) {
+                    hidden_node->set_partial_shape(ov::PartialShape{1, -1, hidden});
+                    routing_node->set_partial_shape(ov::PartialShape{1, -1, top_k});
+                    indices_node->set_partial_shape(ov::PartialShape{1, -1, top_k});
+                    model->validate_nodes_and_infer_types();
+                } else {
+                    for (size_t index : shared ? std::vector<size_t>{6, 12, 15, 18} : std::vector<size_t>{6}) {
+                        auto weight = moe->get_input_node_shared_ptr(index);
+                        weight->get_rt_info().erase("intel_gpu_gguf_moe_weights_sg");
+                        try {
+                            core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f16));
+                            FAIL() << "Public factory admitted a partial SG group at input " << index;
+                        } catch (const std::exception& error) {
+                            EXPECT_NE(std::string(error.what()).find("complete GGUF SG weight group"), std::string::npos) << error.what();
+                        }
+                        weight->get_rt_info()["intel_gpu_gguf_moe_weights_sg"] = true;
+                    }
+                }
+                compiled = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f16), ov::enable_profiling(true));
+                request = compiled.create_infer_request();
+            }
+            topology graph;
+            const ov::Dimension token_dimension = dynamic ? ov::Dimension::dynamic() : ov::Dimension(compile_tokens);
+            graph.add(input_layout("hidden", {ov::PartialShape{1, token_dimension, hidden}, data_types::f16, format::bfyx}));
+            graph.add(input_layout("routing", {ov::PartialShape{1, token_dimension, top_k}, data_types::f16, format::bfyx}));
+            graph.add(input_layout("indices", {ov::PartialShape{1, token_dimension, top_k}, data_types::i32, format::bfyx}));
+            auto placeholder = engine.allocate_memory({ov::PartialShape{1}, data_types::f16, format::bfyx});
+            set_values(placeholder, std::vector<ov::float16>{1.f});
+            graph.add(data("absent", placeholder));
+            std::vector<input_info> primitive_inputs{input_info("hidden"), input_info("routing"), input_info("indices")};
+            for (size_t projection = 0; projection < raw_weights.size(); ++projection) {
+                const auto packed = ov::as_type_ptr<ov::op::v0::Constant>(moe->get_input_node_shared_ptr(3 + projection * 3));
+                ASSERT_TRUE(packed->get_rt_info().count("intel_gpu_gguf_moe_weights_sg"));
+                auto memory = engine.allocate_memory({ov::PartialShape(packed->get_shape()), packed->get_element_type(), format::bfyx});
+                {
+                    mem_lock<uint8_t, mem_lock_type::write> lock(memory, get_test_stream());
+                    std::memcpy(lock.data(), packed->get_data_ptr(), packed->get_byte_size());
+                }
+                const std::string id = "weight" + std::to_string(projection);
+                graph.add(data(id, memory));
+                primitive_inputs.insert(primitive_inputs.end(), {input_info(id), input_info("absent"), input_info("absent")});
+            }
+            if (shared) {
+                auto scalar = engine.allocate_memory({ov::PartialShape{1, hidden}, data_types::f16, format::bfyx});
+                set_values(scalar, scalar_weights);
+                graph.add(data("scalar", scalar));
+                primitive_inputs.push_back(input_info("scalar"));
+            }
+            graph.add(moe_3gemm_fused_compressed("moe", primitive_inputs, config, {}, {}, 0, true));
+            auto net_config = get_test_default_config(engine);
+            net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+            auto network = get_network(engine, graph, net_config, get_test_stream_ptr(), cached);
+            auto& net = *network;
+            const std::vector<size_t> token_counts = dynamic ? std::vector<size_t>{1, 33, 1, 1, 33, 32} : std::vector<size_t>{compile_tokens, compile_tokens};
+            for (size_t iteration = 0; iteration < token_counts.size(); ++iteration) {
+                const size_t tokens = token_counts[iteration];
+                const std::string case_id = format.first + "_" + std::to_string(scenario) + "_" + std::to_string(iteration);
+                SCOPED_TRACE(case_id);
+                auto activation = engine.allocate_memory({ov::PartialShape{1, tokens, hidden}, data_types::f16, format::bfyx});
+                auto routing = engine.allocate_memory({ov::PartialShape{1, tokens, top_k}, data_types::f16, format::bfyx});
+                auto indices = engine.allocate_memory({ov::PartialShape{1, tokens, top_k}, data_types::i32, format::bfyx});
+                std::vector<ov::float16> activation_values(tokens * hidden);
+                std::vector<ov::float16> routing_values(tokens * top_k);
+                std::vector<int32_t> index_values(tokens * top_k);
+                for (size_t token = 0; token < tokens; ++token) {
+                    for (size_t column = 0; column < hidden; ++column)
+                        activation_values[token * hidden + column] =
+                            ov::float16(static_cast<float>(static_cast<int>((column * 7 + token + iteration % 2) % 17) - 8) / 1024.f);
+                    for (size_t slot = 0; slot < top_k; ++slot) {
+                        routing_values[token * top_k + slot] = ov::float16(static_cast<float>(2 * slot + 1) / (top_k * top_k));
+                        index_values[token * top_k + slot] = static_cast<int32_t>(selected[(token + slot) % top_k]);
+                    }
+                }
+                set_values(activation, activation_values);
+                set_values(routing, routing_values);
+                set_values(indices, index_values);
+                net.set_input_data("hidden", activation);
+                net.set_input_data("routing", routing);
+                net.set_input_data("indices", indices);
+                ov::Tensor public_output;
+                if (public_api) {
+                    ov::Tensor public_hidden(ov::element::f16, ov::Shape{1, tokens, hidden});
+                    ov::Tensor public_routing(ov::element::f16, ov::Shape{1, tokens, top_k});
+                    ov::Tensor public_indices(ov::element::i32, ov::Shape{1, tokens, top_k});
+                    std::memcpy(public_hidden.data(), activation_values.data(), activation_values.size() * sizeof(ov::float16));
+                    std::memcpy(public_routing.data(), routing_values.data(), routing_values.size() * sizeof(ov::float16));
+                    std::memcpy(public_indices.data(), index_values.data(), index_values.size() * sizeof(int32_t));
+                    request.set_input_tensor(0, public_hidden);
+                    request.set_input_tensor(1, public_routing);
+                    request.set_input_tensor(2, public_indices);
+                    request.infer();
+                    public_output = request.get_output_tensor();
+                    ASSERT_EQ(public_output.get_shape(), (ov::Shape{1, tokens, hidden}));
+                }
+                auto outputs = net.execute();
+                auto result = outputs.at("moe").get_memory();
+                mem_lock<ov::float16, mem_lock_type::read> actual(result, get_test_stream());
+                const auto primitive = net.get_primitive("moe");
+                const auto executed = primitive->get_impl()->get_kernels_dump_info(*primitive->get_impl_params()).get_entries();
+                const auto* transcode_env = std::getenv("OV_GPU_GGUF_MOE_PREFILL_TRANSCODE");
+                const bool transcode = tokens > 32 && (transcode_env == nullptr || std::atol(transcode_env) != 0);
+                EXPECT_EQ(executed.find("gate_up_sg") == std::string::npos, transcode);
+                EXPECT_EQ(executed.find("down_merge_sg") == std::string::npos, transcode);
+                EXPECT_EQ(executed.find("moe_gguf_transcode") != std::string::npos, transcode);
+                if (shared && !transcode) {
+                    EXPECT_NE(executed.find("shared_gate_scalar_q8_0"), std::string::npos);
+                    EXPECT_NE(executed.find("shared_gate_up_q8_0"), std::string::npos);
+                    EXPECT_NE(executed.find("shared_down_merge_q8_0"), std::string::npos);
+                }
+                EXPECT_EQ(executed.find("moe_3gemm_swiglu_mlp"), std::string::npos);
+                ::testing::Test::RecordProperty("executed_" + case_id, executed);
+                double error_energy = 0;
+                double reference_energy = 0;
+                double max_abs_error = 0;
+                double public_error_energy = 0;
+                double shared_energy = 0;
+                const auto& expected_weights = transcode ? transcoded_reference_weights : reference_weights;
+                for (size_t token = 0; token < tokens; ++token) {
+                    std::vector<float> expected(hidden, 0.f);
+                    for (size_t slot = 0; slot < top_k; ++slot) {
+                        const size_t expert = (token + slot) % top_k;
+                        std::vector<float> intermediate_values(intermediate);
+                        for (size_t row = 0; row < intermediate; ++row) {
+                            float gate = 0;
+                            float up = 0;
+                            for (size_t column = 0; column < hidden; ++column) {
+                                const float input = static_cast<float>(activation_values[token * hidden + column]);
+                                gate += input * expected_weights[0][(expert * intermediate + row) * hidden + column];
+                                up += input * expected_weights[1][(expert * intermediate + row) * hidden + column];
+                            }
+                            intermediate_values[row] = up * gate / (1.f + std::exp(-gate));
+                        }
+                        for (size_t row = 0; row < hidden; ++row) {
+                            float down = 0;
+                            for (size_t column = 0; column < intermediate; ++column)
+                                down += intermediate_values[column] * expected_weights[2][(expert * hidden + row) * intermediate + column];
+                            expected[row] += down * static_cast<float>(routing_values[token * top_k + slot]);
+                        }
+                    }
+                    if (shared) {
+                        float scalar = 0;
+                        std::vector<float> shared_values(intermediate);
+                        for (size_t column = 0; column < hidden; ++column)
+                            scalar += static_cast<float>(activation_values[token * hidden + column]) * static_cast<float>(scalar_weights[column]);
+                        scalar = 1.f / (1.f + std::exp(-scalar));
+                        for (size_t row = 0; row < intermediate; ++row) {
+                            float gate = 0;
+                            float up = 0;
+                            for (size_t column = 0; column < hidden; ++column) {
+                                const float input = static_cast<float>(activation_values[token * hidden + column]);
+                                gate += input * expected_weights[3][row * hidden + column];
+                                up += input * expected_weights[4][row * hidden + column];
+                            }
+                            shared_values[row] = up * gate / (1.f + std::exp(-gate));
+                        }
+                        for (size_t row = 0; row < hidden; ++row) {
+                            float down = 0;
+                            for (size_t column = 0; column < intermediate; ++column)
+                                down += shared_values[column] * expected_weights[5][row * intermediate + column];
+                            const float contribution = down * scalar;
+                            expected[row] += contribution;
+                            shared_energy += contribution * contribution;
+                        }
+                    }
+                    for (size_t row = 0; row < hidden; ++row) {
+                        const float output = static_cast<float>(actual[token * hidden + row]);
+                        ASSERT_TRUE(std::isfinite(output));
+                        ASSERT_NEAR(output, expected[row], 0.1f);
+                        max_abs_error = std::max(max_abs_error, static_cast<double>(std::abs(output - expected[row])));
+                        error_energy += (output - expected[row]) * (output - expected[row]);
+                        reference_energy += expected[row] * expected[row];
+                        if (public_api) {
+                            const float public_value = static_cast<float>(public_output.data<ov::float16>()[token * hidden + row]);
+                            ASSERT_TRUE(std::isfinite(public_value));
+                            ASSERT_NEAR(public_value, expected[row], 0.1f);
+                            public_error_energy += (public_value - expected[row]) * (public_value - expected[row]);
+                        }
+                    }
+                }
+                ASSERT_GT(reference_energy, 0.01);
+                EXPECT_LT(error_energy / reference_energy, 1e-3);
+                if (shared) {
+                    EXPECT_GT(shared_energy / reference_energy, 0.01);
+                    ::testing::Test::RecordProperty("shared_energy_ratio_" + case_id, std::to_string(shared_energy / reference_energy));
+                }
+                ::testing::Test::RecordProperty("nmse_" + case_id, std::to_string(error_energy / reference_energy));
+                ::testing::Test::RecordProperty("max_abs_" + case_id, std::to_string(max_abs_error));
+                if (public_api) {
+                    EXPECT_LT(public_error_energy / reference_energy, 1e-3);
+                    ::testing::Test::RecordProperty("public_nmse_" + case_id, std::to_string(public_error_energy / reference_energy));
+                }
+            }
+        }
+    }
+#endif
+}
+
+TEST(moe_3gemm_gpu, gguf_sg_cpu_oracle) {
+    test_gguf_sg_cpu_oracle(false);
+}
+
+TEST(moe_3gemm_gpu, gguf_sg_shared_cpu_oracle) {
+    test_gguf_sg_cpu_oracle(true);
+}
+
+TEST(moe_3gemm_gpu, gguf_sg_mixed_down_cpu_oracle) {
+    test_gguf_sg_cpu_oracle(false, true);
+}
+
+TEST(moe_3gemm_gpu, gguf_sg_shared_mixed_down_cpu_oracle) {
+    test_gguf_sg_cpu_oracle(true, true);
+}
+
+TEST(moe_3gemm_gpu, gguf_sg_shared_top8_cpu_oracle) {
+    test_gguf_sg_cpu_oracle(true, true, 8);
+}
+
+TEST(moe_3gemm_gpu, DISABLED_gguf_sg_35b_top8_layer) {
+    test_gguf_sg_cpu_oracle(true, true, 256);
+}
+
+TEST(moe_3gemm_gpu, gguf_sg_rejects_invalid_groups) {
+#ifndef OV_GPU_GGUF_MOE_ORACLE_TESTS
+    GTEST_SKIP() << "GGUF MoE requires OCL and oneDNN build support";
+#else
+    auto& engine = get_test_engine();
+    const std::vector<std::string> weight_failures{"type", "rows", "columns", "parameter", "padding", "format"};
+    const std::vector<std::string> group_failures{"raw", "shared", "offload", "activation", "routing", "indices", "input_padding", "mixed_gate_up"};
+    const std::vector<std::string>
+        shared_failures{"scalar_type", "scalar_size", "scalar_parameter", "scalar_padding", "scalar_format", "shared_count", "shared_inputs"};
+    for (size_t scenario = 0; scenario < 51; ++scenario) {
+        const bool shared_case = scenario >= 26;
+        const bool weight_failure = scenario < 18 || (scenario >= 26 && scenario < 44);
+        const size_t projection = scenario < 18 ? scenario / 6 : scenario < 44 && shared_case ? 3 + (scenario - 26) / 6 : 6;
+        const std::string failure = scenario < 18    ? weight_failures[scenario % 6]
+                                    : !shared_case   ? group_failures[scenario - 18]
+                                    : weight_failure ? weight_failures[(scenario - 26) % 6]
+                                                     : shared_failures[scenario - 44];
+        SCOPED_TRACE(failure + " projection=" + std::to_string(projection));
+        MOECompressed::Config config{};
+        config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
+        config.activation_type = failure == "activation" ? ov::op::internal::MOE::Activation_type::GEGLU_TANH : ov::op::internal::MOE::Activation_type::SWIGLU;
+        config.hidden_size = 256;
+        config.inter_size = 256;
+        config.num_expert = 2;
+        config.top_k = 2;
+        config.group_size = 256;
+        config.out_type = data_types::f16;
+        config.num_shared_expert = failure == "shared_count" ? 2 : shared_case || failure == "shared" ? 1 : 0;
+        topology graph;
+        auto input = layout(ov::PartialShape{1, 1, 256}, data_types::f16, format::bfyx);
+        if (failure == "input_padding")
+            input.data_padding = padding({0, 0, 0, 0}, {0, 0, 0, 1});
+        graph.add(input_layout("hidden", input));
+        graph.add(input_layout("routing", {ov::PartialShape{1, 1, 2}, failure == "routing" ? data_types::f32 : data_types::f16, format::bfyx}));
+        graph.add(input_layout("indices", {ov::PartialShape{1, 1, 2}, failure == "indices" ? data_types::i64 : data_types::i32, format::bfyx}));
+        auto placeholder = engine.allocate_memory({ov::PartialShape{1}, data_types::f16, format::bfyx});
+        graph.add(data("absent", placeholder));
+        std::vector<input_info> inputs{input_info("hidden"), input_info("routing"), input_info("indices")};
+        for (size_t index = 0; index < (shared_case ? 6 : 3); ++index) {
+            const bool changed = index == projection;
+            const auto type = changed && failure == "type"               ? (index >= 3 ? ov::element::ggufq4k : ov::element::ggufq80)
+                              : index >= 3                               ? ov::element::ggufq80
+                              : failure == "mixed_gate_up" && index == 1 ? ov::element::ggufq5k
+                                                                         : ov::element::ggufq4k;
+            const int64_t rows = changed && failure == "rows" ? 272 : 256;
+            const int64_t columns = changed && failure == "columns" ? 512 : 256;
+            const auto shape = index >= 3 ? ov::PartialShape{rows, columns} : ov::PartialShape{2, rows, columns};
+            auto weight_layout = layout(shape, type, changed && failure == "format" ? format::byxf : format::bfyx);
+            if (changed && failure == "padding")
+                weight_layout.data_padding = padding({0, 0, 0, 0}, {0, 0, 0, 1});
+            const auto id = "weight" + std::to_string(index);
+            if (changed && failure == "parameter") {
+                graph.add(input_layout(id, weight_layout));
+            } else {
+                auto memory = engine.allocate_memory(weight_layout);
+                graph.add(data(id, memory));
+            }
+            inputs.insert(inputs.end(), {input_info(id), input_info("absent"), input_info("absent")});
+        }
+        if (shared_case && failure != "shared_inputs") {
+            auto scalar_layout = layout(ov::PartialShape{1, failure == "scalar_size" ? 512 : 256},
+                                        failure == "scalar_type" ? data_types::f32 : data_types::f16,
+                                        failure == "scalar_format" ? format::byxf : format::bfyx);
+            if (failure == "scalar_padding")
+                scalar_layout.data_padding = padding({0, 0, 0, 0}, {0, 0, 0, 1});
+            if (failure == "scalar_parameter") {
+                graph.add(input_layout("scalar", scalar_layout));
+            } else {
+                graph.add(data("scalar", engine.allocate_memory(scalar_layout)));
+            }
+            inputs.push_back(input_info("scalar"));
+        } else if (!shared_case && config.num_shared_expert) {
+            inputs.insert(inputs.end(), 10, input_info("absent"));
+        }
+        graph.add(moe_3gemm_fused_compressed("moe", inputs, config, {}, {}, failure == "offload" ? 1 : 0, failure != "raw"));
+        auto net_config = get_test_default_config(engine);
+        net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        try {
+            network net(engine, graph, net_config);
+            FAIL() << "Invalid SG group was admitted";
+        } catch (const std::exception& error) {
+            const std::string message = error.what();
+            EXPECT_TRUE(message.find("Failed to select implementation") != std::string::npos ||
+                        message.find("No layout format available for moe") != std::string::npos)
+                << message;
+        }
+    }
+#endif
+}
 
 struct Moe3GemmConfig {
     size_t batch_size;
