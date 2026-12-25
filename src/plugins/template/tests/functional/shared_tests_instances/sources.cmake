@@ -31,4 +31,5 @@ set(OV_TEMPLATE_TESTS_SHARED_INSTANCES_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/reshape.cpp
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/split.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/parameter_result.cpp
 )

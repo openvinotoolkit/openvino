@@ -82,6 +82,8 @@ public:
 
     /**
      * @brief Sets an input/output tensor to infer on.
+     * @note Tensors can be set in any order. For outputs, see
+     * ov::InferRequest::set_output_tensor(size_t, const Tensor&).
      *
      * @param tensor_name Name of the input or output tensor.
      * @param tensor Reference to the tensor. The element_type and shape of the tensor must match
@@ -91,6 +93,8 @@ public:
 
     /**
      * @brief Sets an input/output tensor to infer.
+     * @note Tensors can be set in any order. For outputs, see
+     * ov::InferRequest::set_output_tensor(size_t, const Tensor&).
      * @param port Port of the input or output tensor. Use the following methods to get the ports:
      * - ov::Model::input()
      * - ov::Model::inputs()
@@ -107,6 +111,8 @@ public:
 
     /**
      * @brief Sets an input/output tensor to infer.
+     * @note Tensors can be set in any order. For outputs, see
+     * ov::InferRequest::set_output_tensor(size_t, const Tensor&).
      * @param port Port of the input or output tensor. Use the following methods to get the ports:
      * - ov::Model::input()
      * - ov::Model::inputs()
@@ -184,6 +190,10 @@ public:
     /**
      * @brief Sets an output tensor to infer.
      * @note Index of the input preserved accross ov::Model, ov::CompiledModel, and ov::InferRequest.
+     * @note If the output is connected directly to an input (Parameter -> Result), setting it is not required: by
+     * default the output is the input tensor; a different tensor gets a copy of the input data. Outputs produced by the
+     * same operation output share one tensor. See
+     * https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
      * @param idx Index of the output tensor.
      * @param tensor Reference to the output tensor. The type of the tensor must match the model output element type and
      * shape.
@@ -193,12 +203,14 @@ public:
     /**
      * @brief Sets an output tensor to infer models with single output.
      * @note If model has several outputs, an exception is thrown.
+     * @note See ov::InferRequest::set_output_tensor(size_t, const Tensor&) for outputs connected directly to an input.
      * @param tensor Reference to the output tensor.
      */
     void set_output_tensor(const Tensor& tensor);
 
     /**
      * @brief Gets an input/output tensor for inference by tensor name.
+     * @note For outputs, see ov::InferRequest::get_output_tensor(size_t).
      * @param tensor_name Name of a tensor to get.
      * @return The tensor with name @p tensor_name. If the tensor is not found, an exception is thrown.
      */
@@ -207,6 +219,7 @@ public:
     /**
      * @brief Gets an input/output tensor for inference.
      * @note If the tensor with the specified @p port is not found, an exception is thrown.
+     * @note For outputs, see ov::InferRequest::get_output_tensor(size_t).
      * @param port Port of the tensor to get.
      * @return Tensor for the port @p port.
      */
@@ -215,6 +228,7 @@ public:
     /**
      * @brief Gets an input/output tensor for inference.
      * @note If the tensor with the specified @p port is not found, an exception is thrown.
+     * @note For outputs, see ov::InferRequest::get_output_tensor(size_t).
      * @param port Port of the tensor to get.
      * @return Tensor for the port @p port.
      */
@@ -238,6 +252,9 @@ public:
 
     /**
      * @brief Gets an output tensor for inference.
+     * @note If the output is connected directly to an input (Parameter -> Result) and no output tensor was set,
+     * the input tensor is returned. Outputs produced by the same operation output share one tensor. See
+     * https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
      *
      * @param idx Index of the tensor to get.
      * @return Tensor with the output index @p idx. If the tensor with the specified @p idx is not found, an exception
@@ -247,6 +264,7 @@ public:
 
     /**
      * @brief Gets an output tensor for inference.
+     * @note See ov::InferRequest::get_output_tensor(size_t) for outputs connected directly to an input.
      *
      * @return Output tensor for the model. If model has several outputs, an exception is thrown.
      */

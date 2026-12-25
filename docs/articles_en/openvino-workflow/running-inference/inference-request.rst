@@ -278,6 +278,42 @@ Note that a similar logic is applied to retrieving data using the ``ov::Model`` 
                  :fragment: get_set_tensor_by_port
 
 
+Outputs connected directly to inputs
++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+A model output can be produced directly by a model input (``Parameter -> Result``), for example
+when a framework converts ``x.clone()`` or ``x.detach()`` to no operation. Input and output tensors
+can be set in any order, and inference never modifies the input tensor:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Input tensor
+     - Output tensor
+     - Behavior
+   * - set or default
+     - not set
+     - The output tensor is the input tensor. No copy is made.
+   * - set
+     - set to the same tensor
+     - No copy is made.
+   * - set
+     - set to a different tensor
+     - The input data is copied into the output tensor on each inference.
+
+To avoid the copy, do not set such outputs and read them with ``get_output_tensor``.
+Such an output can be detected before inference by comparing tensor descriptors of the compiled
+model ports, for example ``compiled_model.output(i).get_tensor_ptr() == compiled_model.input(j).get_tensor_ptr()``
+in C++, or by checking that ``get_output_tensor(i).data`` shares memory with ``get_input_tensor(j).data``
+when the output tensor has not been set.
+
+.. note::
+
+   Outputs produced by the same operation output (several ``Result`` nodes connected to one port,
+   other than a model input) share one tensor slot. Setting a tensor for one of them also changes
+   the tensor returned for the others. Set the same tensor for all of them or for none of them.
+
+
 Infer Request Use Scenarios
 ###############################################################################################
 

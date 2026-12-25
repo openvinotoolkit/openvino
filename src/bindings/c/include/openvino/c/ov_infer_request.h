@@ -61,6 +61,7 @@ typedef struct {
 
 /**
  * @brief Set an input/output tensor to infer on by the name of tensor.
+ * @note Tensors can be set in any order. For outputs, see ov_infer_request_set_output_tensor_by_index.
  * @ingroup ov_infer_request_c_api
  * @param infer_request A pointer to the ov_infer_request_t.
  * @param tensor_name  Name of the input or output tensor.
@@ -124,6 +125,10 @@ ov_infer_request_set_input_tensor(ov_infer_request_t* infer_request, const ov_te
 /**
  * @brief Set an output tensor to infer by the index of output tensor.
  * @note Index of the output preserved accross ov_model_t, ov_compiled_model_t.
+ * @note If the output is connected directly to an input (Parameter -> Result), setting it is not required: by default
+ * the output is the input tensor; a different tensor gets a copy of the input data. Outputs produced by the same
+ * operation output share one tensor. See
+ * https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
  * @ingroup ov_infer_request_c_api
  * @param infer_request A pointer to the ov_infer_request_t.
  * @param idx Index of the output tensor.
@@ -137,6 +142,7 @@ ov_infer_request_set_output_tensor_by_index(ov_infer_request_t* infer_request,
 
 /**
  * @brief Set an output tensor to infer models with single output.
+ * @note See ov_infer_request_set_output_tensor_by_index for outputs connected directly to an input.
  * @ingroup ov_infer_request_c_api
  * @param infer_request A pointer to the ov_infer_request_t.
  * @param tensor Reference to the tensor.
@@ -209,6 +215,9 @@ ov_infer_request_get_input_tensor(const ov_infer_request_t* infer_request, ov_te
 
 /**
  * @brief Get an output tensor by the index of output tensor.
+ * @note If the output is connected directly to an input (Parameter -> Result) and no output tensor was set, the input
+ * tensor is returned. Outputs produced by the same operation output share one tensor. See
+ * https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
  * @ingroup ov_infer_request_c_api
  * @param infer_request A pointer to the ov_infer_request_t.
  * @param idx Index of the tensor to get. @p idx. If the tensor with the specified @p idx is not found, an error will
@@ -224,6 +233,7 @@ ov_infer_request_get_output_tensor_by_index(const ov_infer_request_t* infer_requ
 /**
  * @brief Get an output tensor from the model with only one output tensor.
  * @note If model has several outputs, an error will return.
+ * @note See ov_infer_request_get_output_tensor_by_index for outputs connected directly to an input.
  * @ingroup ov_infer_request_c_api
  * @param infer_request A pointer to the ov_infer_request_t.
  * @param tensor Reference to the tensor.
