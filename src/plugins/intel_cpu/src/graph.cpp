@@ -127,7 +127,7 @@ void Graph::Init(const std::vector<NodePtr>& graphNodes,
                  const std::vector<EdgePtr>& graphEdges,
                  const GraphContext::CPtr& context,
                  std::string name) {
-    if (IsReady()) {
+    if (status != Status::NotReady) {
         ForgetGraphData();
     }
 
@@ -384,7 +384,7 @@ void Graph::Init(const std::shared_ptr<const ov::Model>& model,
                  const GraphContext::CPtr& context,
                  const std::vector<node::Input::InputConfig>& inputConfigs,
                  const std::vector<node::Input::OutputConfig>& outputConfigs) {
-    if (IsReady()) {
+    if (status != Status::NotReady) {
         ForgetGraphData();
     }
 
