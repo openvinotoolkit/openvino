@@ -323,3 +323,41 @@ TEST_F(handle_reshape_mismatch_format_test, reshape_5dim_simple_input_reorder) {
 TEST_F(handle_reshape_mismatch_format_test, reshape_5dim_blocked_input_reorder) {
     this->test_reshape_mismatch_input_format(format::b_fs_zyx_fsv16);
 }
+
+// The new reorder in front of the reshape needs the rank of the reshape input: a 4D format would drop the last sizes of this 6D input.
+TEST(handle_reshape, split_reorder_keeps_rank_of_reshape_input) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto& engine = get_test_engine();
+
+    auto input = engine.allocate_memory({ov::PartialShape{1, 24, 1, 1, 8, 12}, data_types::f32, format::bfwzyx});
+    auto input_data = rg.generate_random_1d<float>(input->count(), -10, 10);
+    set_values<float>(input, input_data);
+
+    topology topology;
+    topology.add(input_layout("input", layout{ov::PartialShape{1, 24, 1, 1, -1, -1}, data_types::f32, format::bfwzyx}));
+    topology.add(permute("permute", input_info("input"), {0, 1, 3, 2, 4, 5}));
+    topology.add(reshape("squeeze", input_info("permute"), false, std::vector<int64_t>{2, 3}, ov::PartialShape{1, 24, -1, -1}, reshape::reshape_mode::squeeze));
+    topology.add(reorder("reorder", input_info("squeeze"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    auto prog = program::build_program(engine, topology, config, false, true);
+    ASSERT_NE(prog, nullptr);
+    program_wrapper::apply_opt_pass<handle_reshape>(*prog);
+    ASSERT_TRUE(prog->get_node("squeeze").get_dependency(0).is_type<reorder>());
+    ASSERT_EQ(prog->get_node("squeeze").get_input_layout(0).format, format::bfwzyx);
+
+    network net(engine, topology, config);
+    net.set_input_data("input", input);
+
+    auto output = net.execute().at("reorder").get_memory();
+    ov::Shape expected_shape{1, 24, 8, 12};
+    ASSERT_EQ(output->get_layout().get_shape(), expected_shape);
+    mem_lock<float> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output_ptr.size(), input_data.size());
+    for (size_t i = 0; i < input_data.size(); i++) {
+        ASSERT_EQ(output_ptr[i], input_data[i]) << "i = " << i;
+    }
+}
