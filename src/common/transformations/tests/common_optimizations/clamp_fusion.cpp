@@ -145,3 +145,101 @@ TEST_F(TransformationTestsF, ClampFusionMinMaxNonConstMax) {
         model_ref = std::make_shared<Model>(OutputVector{max}, ParameterVector{data, min_val});
     }
 }
+
+TEST_F(TransformationTestsF, ClampFusionMinMaxBroadcastIncreasesRank) {
+    auto data = std::make_shared<opset5::Parameter>(element::f32, Shape{4});
+    auto max_const = opset5::Constant::create(element::f32, Shape{}, {1.0});
+    auto min_const = opset5::Constant::create(element::f32, Shape{1, 1}, {0.0});
+    auto min = std::make_shared<opset5::Minimum>(data, max_const);
+    auto max = std::make_shared<opset5::Maximum>(min, min_const);
+    model = std::make_shared<Model>(OutputVector{max}, ParameterVector{data});
+    model_ref = model->clone();
+
+    manager.register_pass<ov::pass::ClampFusion>();
+}
+
+TEST_F(TransformationTestsF, ClampFusionMinMaxFirstOpBroadcastIncreasesRank) {
+    auto data = std::make_shared<opset5::Parameter>(element::f32, Shape{4});
+    auto max_const = opset5::Constant::create(element::f32, Shape{1, 1}, {1.0});
+    auto min_const = opset5::Constant::create(element::f32, Shape{}, {0.0});
+    auto min = std::make_shared<opset5::Minimum>(data, max_const);
+    auto max = std::make_shared<opset5::Maximum>(min, min_const);
+    model = std::make_shared<Model>(OutputVector{max}, ParameterVector{data});
+    model_ref = model->clone();
+
+    manager.register_pass<ov::pass::ClampFusion>();
+}
+
+TEST_F(TransformationTestsF, ClampFusionMaxMinBroadcastIncreasesRank) {
+    auto data = std::make_shared<opset5::Parameter>(element::f32, Shape{4});
+    auto min_const = opset5::Constant::create(element::f32, Shape{1, 1}, {0.0});
+    auto max_const = opset5::Constant::create(element::f32, Shape{}, {1.0});
+    auto max = std::make_shared<opset5::Maximum>(data, min_const);
+    auto min = std::make_shared<opset5::Minimum>(max, max_const);
+    model = std::make_shared<Model>(OutputVector{min}, ParameterVector{data});
+    model_ref = model->clone();
+
+    manager.register_pass<ov::pass::ClampFusion>();
+}
+
+TEST_F(TransformationTestsF, ClampFusionMaxMinSecondOpBroadcastIncreasesRank) {
+    auto data = std::make_shared<opset5::Parameter>(element::f32, Shape{4});
+    auto min_const = opset5::Constant::create(element::f32, Shape{}, {0.0});
+    auto max_const = opset5::Constant::create(element::f32, Shape{1, 1}, {1.0});
+    auto max = std::make_shared<opset5::Maximum>(data, min_const);
+    auto min = std::make_shared<opset5::Minimum>(max, max_const);
+    model = std::make_shared<Model>(OutputVector{min}, ParameterVector{data});
+    model_ref = model->clone();
+
+    manager.register_pass<ov::pass::ClampFusion>();
+}
+
+TEST_F(TransformationTestsF, ClampFusionDynamicRankNonScalarConstant) {
+    auto data = std::make_shared<opset5::Parameter>(element::f32, PartialShape::dynamic());
+    auto max_const = opset5::Constant::create(element::f32, Shape{}, {1.0});
+    auto min_const = opset5::Constant::create(element::f32, Shape{1}, {0.0});
+    auto min = std::make_shared<opset5::Minimum>(data, max_const);
+    auto max = std::make_shared<opset5::Maximum>(min, min_const);
+    model = std::make_shared<Model>(OutputVector{max}, ParameterVector{data});
+    model_ref = model->clone();
+
+    manager.register_pass<ov::pass::ClampFusion>();
+}
+
+TEST_F(TransformationTestsF, ClampFusionDynamicRankScalarConstants) {
+    {
+        auto data = std::make_shared<opset5::Parameter>(element::f32, PartialShape::dynamic());
+        auto max_const = opset5::Constant::create(element::f32, Shape{}, {1.0});
+        auto min_const = opset5::Constant::create(element::f32, Shape{}, {0.0});
+        auto min = std::make_shared<opset5::Minimum>(data, max_const);
+        auto max = std::make_shared<opset5::Maximum>(min, min_const);
+        model = std::make_shared<Model>(OutputVector{max}, ParameterVector{data});
+
+        manager.register_pass<ov::pass::ClampFusion>();
+    }
+
+    {
+        auto data = std::make_shared<v0::Parameter>(element::f32, PartialShape::dynamic());
+        auto clamp = std::make_shared<opset5::Clamp>(data, 0.0, 1.0);
+        model_ref = std::make_shared<Model>(OutputVector{clamp}, ParameterVector{data});
+    }
+}
+
+TEST_F(TransformationTestsF, ClampFusionShapePreservingBroadcast) {
+    {
+        auto data = std::make_shared<opset5::Parameter>(element::f32, Shape{2, 4});
+        auto max_const = opset5::Constant::create(element::f32, Shape{1, 1}, {1.0});
+        auto min_const = opset5::Constant::create(element::f32, Shape{1, 1}, {0.0});
+        auto min = std::make_shared<opset5::Minimum>(data, max_const);
+        auto max = std::make_shared<opset5::Maximum>(min, min_const);
+        model = std::make_shared<Model>(OutputVector{max}, ParameterVector{data});
+
+        manager.register_pass<ov::pass::ClampFusion>();
+    }
+
+    {
+        auto data = std::make_shared<v0::Parameter>(element::f32, Shape{2, 4});
+        auto clamp = std::make_shared<opset5::Clamp>(data, 0.0, 1.0);
+        model_ref = std::make_shared<Model>(OutputVector{clamp}, ParameterVector{data});
+    }
+}
