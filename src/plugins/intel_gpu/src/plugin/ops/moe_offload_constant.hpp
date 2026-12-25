@@ -45,6 +45,8 @@ MoEConstantRole get_moe_constant_role(const std::shared_ptr<ov::op::v0::Constant
 /// Number of device-resident expert slots of an offloaded (OTD) MoE layer, 0 if the layer stays fully resident (and why, in `reason`).
 /// Only the routed weights are offloaded, and only if they are unmodified views of the weights file.
 size_t get_moe_offload_slot_count(const ov::op::internal::MOECompressed& moe, size_t offload_ratio, std::string* reason = nullptr);
+/// Same for any offloadable expert layer: a GEMM3_SWIGLU MOECompressed or a GatherMatmulCompressed.
+size_t get_expert_offload_slot_count(const ov::Node& layer, size_t offload_ratio, std::string* reason = nullptr);
 
 /// Offset of the data of `constant` in `weights_path`. Throws if the constant is not a view of that file.
 size_t get_weights_file_offset(const ov::op::v0::Constant& constant, const std::filesystem::path& weights_path);
