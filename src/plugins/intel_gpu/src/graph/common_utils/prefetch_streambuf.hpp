@@ -29,6 +29,11 @@ public:
         }
     }
 
+    /** @brief Stops prefetching; the reads that follow are plain memory reads. */
+    void stop_prefetch() noexcept {
+        m_scheduler.reset();
+    }
+
 protected:
     int_type underflow() override;
     int_type uflow() override;

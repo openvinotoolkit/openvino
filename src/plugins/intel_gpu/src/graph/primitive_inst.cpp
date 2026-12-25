@@ -3698,6 +3698,14 @@ memory::ptr primitive_inst::allocate_output(engine& _engine,
         if ((node.is_output() && is_reorder_weights) || (!node.is_output() && node.is_type<input_layout>())) {
             reset = false;
         }
+        // Constants folded from the host-resident weights of a streamed module never take device memory.
+        const auto& users = node.get_users();
+        const bool read_at_inference = node.is_output() || std::any_of(users.begin(), users.end(), [](const program_node* user) {
+                                           return !user->is_constant();
+                                       });
+        if (read_at_inference && node.get_program().is_streamed_module(node.id())) {
+            alloc_type = allocation_type::usm_host;
+        }
         GPU_DEBUG_LOG << "[" << node.id() << ": constant]" << std::endl;
         return _engine.allocate_memory(layout, alloc_type, reset);
     }

@@ -123,6 +123,10 @@ ProgramBuilder::ProgramBuilder(std::shared_ptr<ov::Model> model, cldnn::engine& 
     // Run symbolic shape propagation because GPU plugin relies on this information. (currently, for binary_mul_inplace)
     ov::pass::SymbolicPropagation().run_on_model(model);
 
+    if (!is_inner_program) {
+        m_weight_streaming_plan = WeightStreamingPlan::create(*model, m_config, m_engine);
+    }
+
     auto ops = model->get_ordered_ops();
 
     GPU_DEBUG_LOG << "Build model name: " << m_model->get_name() << " friendly name: " << m_model->get_friendly_name() << std::endl;

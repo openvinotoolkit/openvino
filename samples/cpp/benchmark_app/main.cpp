@@ -3,6 +3,7 @@
 //
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -601,6 +602,28 @@ int main(int argc, char* argv[]) {
 
             set_throughput_streams();
             set_infer_precision();
+
+            if (!FLAGS_weights_streaming_budget.empty()) {
+                std::string value = FLAGS_weights_streaming_budget;
+                const bool percent = value.back() == '%';
+                if (percent) {
+                    value.pop_back();
+                }
+                if (value.empty() || !std::all_of(value.begin(), value.end(), [](unsigned char c) {
+                        return std::isdigit(c) != 0;
+                    })) {
+                    throw std::logic_error("Invalid -weights_streaming_budget value: " +
+                                           FLAGS_weights_streaming_budget);
+                }
+                const std::string key =
+                    percent ? "GPU_WEIGHTS_STREAMING_BUDGET_PERCENT" : "GPU_WEIGHTS_STREAMING_BUDGET";
+                if (supported(key)) {
+                    device_config[key] = value;
+                } else {
+                    slog::warn << "Device " << device << " does not support weight streaming, "
+                               << "-weights_streaming_budget is ignored" << slog::endl;
+                }
+            }
 
             if (is_virtual_device(device)) {
                 device_nstreams.erase(device);

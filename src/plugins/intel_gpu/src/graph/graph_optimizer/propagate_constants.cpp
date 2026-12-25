@@ -19,6 +19,7 @@
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
 #include "reorder_inst.h"
+#include "weight_streaming.hpp"
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #    include "graph/impls/onednn/utils.hpp"
 #endif  // ENABLE_ONEDNN_FOR_GPU
@@ -105,6 +106,8 @@ bool is_computed_constant(const program_node& node) {
 // ToDo remove friendship relation from  program_node and program
 void propagate_constants::run(program& p) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "pass::PropagateConstants");
+    // Weights of streamed modules are in host memory; what is folded from them has to stay there.
+    p.set_streamed_modules(weight_streaming::streamed_modules(p));
     auto subgraphs = find_constant_subgraphs(p);
     std::unordered_set<program_node*> reselection_targets;
     if (!subgraphs.empty()) {
@@ -136,7 +139,20 @@ void propagate_constants::run(program& p) {
                     }
                 }
             }
+            // Weights of streamed modules that are only folded here get a temporary copy the kernels can read.
+            std::vector<std::pair<program_node*, memory::ptr>> host_views;
+            for (auto* input : inputs) {
+                auto mem = input->as<data>().get_attached_memory_ptr();
+                if (weight_streaming::is_host_view(*mem)) {
+                    host_views.emplace_back(input, mem);
+                    auto& engine = p.get_engine();
+                    input->as<data>().attach_memory(weight_streaming::materialize(engine, engine.get_service_stream(), *mem, allocation_type::usm_host), false);
+                }
+            }
             auto outputs = execute_subgraphs(*net, inputs, subgraphs, begin, end);
+            for (const auto& [input, view] : host_views) {
+                input->as<data>().attach_memory(view, false);
+            }
 
             std::unordered_set<program_node*> replaced;
             std::vector<cache_tuple> cache_info;
@@ -445,6 +461,11 @@ void propagate_constants::replace_with_data(program& p,
     auto const_data = std::make_shared<data>("_cldnn_const_prop_" + curr_node.id(),
                                              mem, /* <<< REMOVE ME WHEN POSSIBLE */
                                              cache_manager);
+    if (mem->get_allocation_type() == allocation_type::usm_host && p.is_streamed_module(curr_node.id())) {
+        // Host memory has to be kept as is: transfer_memory_to_device must not move it to the device.
+        const_data = std::make_shared<data>("_cldnn_const_prop_" + curr_node.id(), mem, true);
+        const_data->cache_info = cache_manager ? cache_manager : std::make_shared<weightless_cache_manager>();
+    }
     auto& new_node = p.get_or_create(const_data);
 
     // Remove dependencies
