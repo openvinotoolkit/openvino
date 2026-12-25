@@ -33,6 +33,9 @@ constexpr const char* kSlidingWindowAttentionMaskParamName = "sliding_window_att
 
 bool has_input(const std::shared_ptr<ov::Model>& model, const std::string& name);
 
+// Adds the isolation tag to NPUW_ONLINE_KEEP_BLOCKS_TAGGED, keeping the tags already listed there.
+void add_keep_block_tag(ov::AnyMap& config, const std::string& tag);
+
 // Returns the KV-cache Concat that feeds an SDPA's key input through the autoregressive
 // Concat->Broadcast->Reshape chain, or nullptr if the key input does not have that shape.
 // Classification and reconstruction both key on this pattern, so they share one predicate
