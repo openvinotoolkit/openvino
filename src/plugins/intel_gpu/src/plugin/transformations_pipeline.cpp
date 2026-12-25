@@ -671,6 +671,15 @@ public:
     }
 };
 
+// The 2Dx3D GroupedMatMul split into per-expert MatMuls before MarkDequantization, so that each expert keeps compressed weights.
+// A separate type gets its own pass callback, apart from the later ConvertGroupedMatMul2Dx3DToMatMul.
+// Not in the anonymous namespace: GCC ignores the hidden visibility of OPENVINO_RTTI there and fails with -Werror=attributes.
+class SplitCompressedGroupedMatMul : public ov::pass::ConvertGroupedMatMul2Dx3DToMatMul {
+public:
+    OPENVINO_RTTI("SplitCompressedGroupedMatMul", "0", ov::pass::ConvertGroupedMatMul2Dx3DToMatMul);
+    SplitCompressedGroupedMatMul() : ov::pass::ConvertGroupedMatMul2Dx3DToMatMul(/*only_compressed_split=*/true) {}
+};
+
 namespace {
 
 bool skip_constant_precision_preservation(const std::shared_ptr<const ov::Node>& node,
@@ -747,10 +756,70 @@ bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>
     return false;
 }
 
-// 2Dx3D GroupedMatMul runs on oneDNN grouped_gemm, which supports only f16 activations, so it is decomposed into MatMuls for
-// other activation types. With dynamic inference precision the activation type is kept as is, so it is checked per node.
-// 3Dx3D GroupedMatMul is lowered to a batched FullyConnected and stays as is. Without immad or oneDNN, every GroupedMatMul
-// is decomposed.
+// oneDNN grouped_gemm runs on systolic devices and on non-systolic devices from Xe-HPG (e.g. MTL).
+bool supports_onednn_grouped_gemm(const cldnn::device_info& device_info, const ExecutionConfig& config) {
+    return config.get_use_onednn() && (device_info.supports_immad || device_info.arch >= cldnn::gpu_arch::xe_hpg);
+}
+
+bool is_grouped_gemm_activation_type(ov::element::Type type) {
+    return type == ov::element::f16 || type == ov::element::f32;
+}
+
+// oneDNN grouped_gemm takes a weight scale only per output channel or grouped, i.e. [G, N] or [G, N, K / group_size] elements,
+// and a weight zero point only as integers of the same shape. Broadcast (per-tensor, per-expert or shared) ones are not taken.
+bool has_grouped_gemm_unsupported_decompression(const std::shared_ptr<const ov::Node>& gmm) {
+    const auto skip_layout_ops = [](ov::Output<ov::Node> value) {
+        while (ov::is_type<ov::op::v0::Convert>(value.get_node()) || ov::is_type<ov::op::v1::Reshape>(value.get_node()) ||
+               ov::is_type<ov::op::v1::Transpose>(value.get_node())) {
+            value = value.get_node()->input_value(0);
+        }
+        return value;
+    };
+    const auto& weights_shape = gmm->get_input_partial_shape(1);
+    const auto multiply = skip_layout_ops(gmm->input_value(1)).get_node_shared_ptr();
+    if (!ov::is_type<ov::op::v1::Multiply>(multiply) || weights_shape.is_dynamic() || weights_shape.size() != 3) {
+        return false;
+    }
+    const auto scale = skip_layout_ops(multiply->input_value(1));
+    if (scale.get_partial_shape().is_dynamic()) {
+        return false;
+    }
+    const auto scale_size = ov::shape_size(scale.get_shape());
+    const auto channels = static_cast<size_t>(weights_shape[0].get_length() * weights_shape[1].get_length());
+    const auto k = static_cast<size_t>(weights_shape[2].get_length());
+    if (channels == 0) {
+        return false;
+    }
+    if (scale_size % channels != 0 || scale_size < channels || k % (scale_size / channels) != 0) {
+        return true;
+    }
+    const auto subtract = skip_layout_ops(multiply->input_value(0)).get_node_shared_ptr();
+    if (!ov::is_type<ov::op::v1::Subtract>(subtract)) {
+        return false;
+    }
+    const auto zero_point = skip_layout_ops(subtract->input_value(1));
+    return !zero_point.get_element_type().is_integral() || zero_point.get_partial_shape().is_dynamic() ||
+           ov::shape_size(zero_point.get_shape()) != scale_size;
+}
+
+// Without oneDNN grouped_gemm, every 2Dx3D GroupedMatMul with splittable compressed weights is split; with it, only the ones whose
+// decompression grouped_gemm cannot take. The rest are decomposed later by register_grouped_matmul_decomposition() if needed.
+void register_grouped_matmul_split(ov::pass::Manager& manager, const cldnn::device_info& device_info, const ExecutionConfig& config) {
+    if (config.get_enable_mlir()) {
+        return;
+    }
+    manager.register_pass<SplitCompressedGroupedMatMul>();
+    if (supports_onednn_grouped_gemm(device_info, config)) {
+        manager.get_pass_config()->set_callback<SplitCompressedGroupedMatMul>([](const std::shared_ptr<const ov::Node>& node) {
+            return !has_grouped_gemm_unsupported_decompression(node);
+        });
+    }
+}
+
+// 2Dx3D GroupedMatMul runs on oneDNN grouped_gemm, which supports only f16 and f32 activations, so it is decomposed into MatMuls
+// for other activation types. With dynamic inference precision the activation type is kept as is, so it is checked per node.
+// 3Dx3D GroupedMatMul is lowered to a batched FullyConnected on immad devices and decomposed on the others, because the OCL
+// FullyConnected has no batched (3D) weights support. Without oneDNN grouped_gemm, every GroupedMatMul is decomposed.
 void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
                                            const cldnn::device_info& device_info,
                                            const ExecutionConfig& config,
@@ -758,19 +827,33 @@ void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
     if (config.get_enable_mlir()) {
         return;
     }
-    if (!device_info.supports_immad || !config.get_use_onednn()) {
+    if (!supports_onednn_grouped_gemm(device_info, config)) {
         manager.register_pass<ov::pass::ConvertGroupedMatMulToMatMul>();
         return;
     }
-    if (infer_precision == ov::element::f16) {
-        return;
+    const bool decompose_3dx3d = !device_info.supports_immad;
+    const bool check_activation_type = !is_grouped_gemm_activation_type(infer_precision);
+    if (decompose_3dx3d) {
+        manager.register_pass<ov::pass::ConvertGroupedMatMul3Dx3DToMatMul>();
     }
-    auto needs_decomposition = [infer_precision](const std::shared_ptr<const ov::Node>& node) {
-        return node->get_input_partial_shape(0).rank() == 2 && (infer_precision != ov::element::dynamic || node->get_input_element_type(0) != ov::element::f16);
+    auto needs_decomposition = [=](const std::shared_ptr<const ov::Node>& node) {
+        const auto rank = node->get_input_partial_shape(0).rank();
+        if (rank == 3) {
+            return decompose_3dx3d;
+        }
+        return check_activation_type && rank == 2 &&
+               (infer_precision != ov::element::dynamic || !is_grouped_gemm_activation_type(node->get_input_element_type(0)));
     };
     auto pass_config = manager.get_pass_config();
-    // ConvertGroupedMatMulToGroupedMatMulCompressed is registered before: keep the GroupedMatMul to be decomposed uncompressed.
-    pass_config->set_callback<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(needs_decomposition);
+    // ConvertGroupedMatMulToGroupedMatMulCompressed is registered before: keep the GroupedMatMul to be decomposed uncompressed,
+    // and the 2Dx3D ones with a decompression that grouped_gemm cannot take (not split by register_grouped_matmul_split()).
+    pass_config->set_callback<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>([needs_decomposition](const std::shared_ptr<const ov::Node>& node) {
+        return needs_decomposition(node) ||
+               (node->get_input_partial_shape(0).rank() == 2 && has_grouped_gemm_unsupported_decompression(node));
+    });
+    if (!check_activation_type) {
+        return;
+    }
     pass_config->set_callback<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>([needs_decomposition](const std::shared_ptr<const ov::Node>& node) {
         return !needs_decomposition(node);
     });
@@ -1154,12 +1237,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         manager.register_pass<ov::pass::TransposeMatMul>();
 
-        // Without immad or oneDNN, GroupedMatMul has no native implementation and is decomposed into MatMuls.
-        // 2Dx3D ones with splittable compressed weights are decomposed here, before MarkDequantization, so that each expert
-        // keeps compressed weights; the rest are decomposed later by register_grouped_matmul_decomposition(), as before.
-        if ((!device_info.supports_immad || !config.get_use_onednn()) && !config.get_enable_mlir()) {
-            manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>(/*only_compressed_split=*/true);
-        }
+        // 2Dx3D GroupedMatMuls with splittable compressed weights that oneDNN grouped_gemm cannot run are decomposed here, before
+        // MarkDequantization, so that each expert keeps compressed weights; the rest are decomposed later if needed.
+        register_grouped_matmul_split(manager, device_info, config);
 
         manager.register_pass<ov::pass::MarkDequantization>(
             std::vector<ov::element::Type>{ov::element::i8, ov::element::u8, ov::element::i4, ov::element::u4, ov::element::u3, ov::element::u2},
@@ -1176,11 +1256,17 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Note: even though we are already inside `if (supports_immad)`, oneDNN can still be explicitly disabled by the user.
         // Also gated on inference precision: GatherMatmul and fused MoE kernels support only f16 activations.
         const bool f16_activations_possible = infer_precision == ov::element::f16 || infer_precision == ov::element::dynamic;
+        // oneDNN grouped_gemm also takes f32 activations; the fused MoE kernels below take only f16 ones.
+        if (supports_onednn_grouped_gemm(device_info, config) && (f16_activations_possible || infer_precision == ov::element::f32)) {
+            std::vector<ov::element::Type> grouped_gemm_weights_types{ov::element::u4, ov::element::i4, ov::element::i8, ov::element::u8};
+            if (device_info.supports_immad) {
+                grouped_gemm_weights_types.push_back(ov::element::u3);
+            }
+            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(grouped_gemm_weights_types);
+        }
         if (device_info.supports_immad && config.get_use_onednn() && f16_activations_possible) {
             // The weight types the fused MoE primitive takes
             const auto& supported_compressed_weights_types = ocl::get_moe_compressed_weight_types();
-            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
-                supported_compressed_weights_types);
 
             // With f16 inference precision, f32 and bf16 activations are also supported: the MoE passes run before ConvertPrecision,
             // which converts them to f16. With dynamic inference precision, the model activation types are kept as is.
@@ -2073,8 +2159,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             }
         }
         const bool int2_merge_mlp = ternocl_int2 && has_u2_weights && !disable_fc_swiglu_fusion;
-        bool fuse_mlp_swiglu = !config.get_use_onednn() &&
-                               !device_info.supports_immad &&
+        // Non-immad devices run FullyConnected on OCL even with oneDNN enabled for other primitives.
+        bool fuse_mlp_swiglu = !device_info.supports_immad &&
                                device_info.execution_units_count >= 128 &&
                                !disable_fc_swiglu_fusion;
         // Not bound by the 128-EU floor: on the 64-EU integrated Xe2 the merged int2 projection is still faster.

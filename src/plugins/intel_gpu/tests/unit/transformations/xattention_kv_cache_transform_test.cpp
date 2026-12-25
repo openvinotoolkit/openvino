@@ -288,6 +288,158 @@ INSTANTIATE_TEST_SUITE_P(smoke_DynamicQuantization,
                                          DynamicQuantizeParams{true, true, 16, true},
                                          DynamicQuantizeParams{true, false, 16, true}));
 
+namespace {
+// 3Dx3D GroupedMatMul with u8 [G, N, K] weights: Convert -> Multiply(scale [G, N, 1]).
+std::shared_ptr<ov::Model> create_compressed_3d3d_grouped_matmul_model() {
+    auto data = std::make_shared<v0::Parameter>(element::f16, PartialShape{4, -1, 128});
+    auto weights = v0::Constant::create(element::u8, Shape{4, 256, 128}, {1});
+    auto convert = std::make_shared<v0::Convert>(weights, element::f16);
+    auto scale = v0::Constant::create(element::f16, Shape{4, 256, 1}, {1});
+    auto multiply = std::make_shared<ov::op::v1::Multiply>(convert, scale);
+    auto gmm = std::make_shared<ov::op::v17::GroupedMatMul>(data, multiply);
+    return std::make_shared<ov::Model>(OutputVector{gmm}, ParameterVector{data});
+}
+}  // namespace
+
+using GroupedMatMul3Dx3DParams = std::tuple<bool, ov::element::Type>;
+
+class GroupedMatMul3Dx3DPipelineTest : public testing::TestWithParam<GroupedMatMul3Dx3DParams> {};
+
+// With oneDNN on (e.g. enabled for a 2Dx3D GroupedMatMul in the same model), a compressed 3Dx3D GroupedMatMul is kept for
+// the batched FullyConnected only on immad devices: the OCL FullyConnected cannot run its 3D weights.
+TEST_P(GroupedMatMul3Dx3DPipelineTest, KeepsCompressedOnlyOnImmad) {
+    const auto& [supports_immad, infer_precision] = GetParam();
+    cldnn::device_info info{};
+    info.supports_immad = supports_immad;
+    info.arch = cldnn::gpu_arch::xe_hpg;
+    ov::intel_gpu::ExecutionConfig config;
+    config.set_property(ov::intel_gpu::use_onednn(true));
+
+    auto model = create_compressed_3d3d_grouped_matmul_model();
+    ov::pass::Manager manager;
+    // Registered as in TransformationsPipeline::apply()
+    manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
+        std::vector<ov::element::Type>{ov::element::u4, ov::element::i4, ov::element::i8, ov::element::u8});
+    ov::intel_gpu::register_grouped_matmul_decomposition(manager, info, config, infer_precision);
+    manager.run_passes(model);
+
+    EXPECT_EQ(has_node_type(model, "GroupedMatMulCompressed"), supports_immad);
+    EXPECT_EQ(has_node_type(model, "MatMul"), !supports_immad);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul3Dx3D,
+                         GroupedMatMul3Dx3DPipelineTest,
+                         testing::Combine(testing::Bool(), testing::Values(element::f16, element::f32, element::dynamic)));
+
+namespace {
+enum class Decompression {
+    per_channel_int_zp,
+    per_channel_float_zp,
+    scalar_int_zp,
+    scalar_int_zp_reshaped,
+    per_expert_int_zp,
+    shared_channel_int_zp,
+    no_zp,
+    no_zp_per_expert_scale,
+    no_zp_shared_channel_scale,
+    no_zp_scalar_scale,
+};
+
+// 2Dx3D GroupedMatMul with u4 [G, N, K] weights: Convert -> Subtract(zero point) -> Multiply(scale).
+std::shared_ptr<ov::Model> create_compressed_2d3d_grouped_matmul_model(Decompression decompression) {
+    constexpr size_t G = 4, N = 256, K = 128;
+    auto data = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, K});
+    auto offsets = std::make_shared<v0::Parameter>(element::i32, PartialShape{G});
+    auto weights = v0::Constant::create(element::u4, Shape{G, N, K}, {3});
+    std::shared_ptr<ov::Node> decompressed = std::make_shared<v0::Convert>(weights, element::f16);
+    auto int_zp = [](const Shape& shape) {
+        return std::make_shared<v0::Convert>(v0::Constant::create(element::u4, shape, {1}), element::f16);
+    };
+    std::shared_ptr<ov::Node> zp;
+    Shape scale_shape{G, N, 1};
+    switch (decompression) {
+    case Decompression::per_channel_int_zp:
+        zp = int_zp({G, N, 1});
+        break;
+    case Decompression::per_channel_float_zp:
+        zp = v0::Constant::create(element::f16, Shape{G, N, 1}, {1});
+        break;
+    case Decompression::scalar_int_zp:
+        zp = int_zp({1});
+        break;
+    case Decompression::scalar_int_zp_reshaped:
+        zp = std::make_shared<ov::op::v1::Reshape>(int_zp({1}), v0::Constant::create(element::i64, Shape{3}, {1, 1, 1}), false);
+        break;
+    case Decompression::per_expert_int_zp:
+        zp = int_zp({G, 1, 1});
+        break;
+    case Decompression::shared_channel_int_zp:
+        zp = int_zp({1, N, 1});
+        break;
+    case Decompression::no_zp:
+        break;
+    case Decompression::no_zp_per_expert_scale:
+        scale_shape = {G, 1, 1};
+        break;
+    case Decompression::no_zp_shared_channel_scale:
+        scale_shape = {1, N, 1};
+        break;
+    case Decompression::no_zp_scalar_scale:
+        scale_shape = {};
+        break;
+    }
+    if (zp) {
+        decompressed = std::make_shared<ov::op::v1::Subtract>(decompressed, zp);
+    }
+    auto scale = v0::Constant::create(element::f16, scale_shape, {1});
+    auto multiply = std::make_shared<ov::op::v1::Multiply>(decompressed, scale);
+    auto gmm = std::make_shared<ov::op::v17::GroupedMatMul>(data, multiply, offsets);
+    return std::make_shared<ov::Model>(OutputVector{gmm}, ParameterVector{data, offsets});
+}
+}  // namespace
+
+using GroupedMatMulDecompressionParams = std::tuple<bool, Decompression>;
+
+class GroupedMatMulDecompressionPipelineTest : public testing::TestWithParam<GroupedMatMulDecompressionParams> {};
+
+// oneDNN grouped_gemm takes only a per-OC or grouped scale and an integer zero point of the same shape; other compressed 2Dx3D
+// GroupedMatMuls are split.
+TEST_P(GroupedMatMulDecompressionPipelineTest, SplitsDecompressionGroupedGemmCannotTake) {
+    const auto& [supports_immad, decompression] = GetParam();
+    cldnn::device_info info{};
+    info.supports_immad = supports_immad;
+    info.arch = cldnn::gpu_arch::xe_hpg;
+    ov::intel_gpu::ExecutionConfig config;
+    config.set_property(ov::intel_gpu::use_onednn(true));
+
+    auto model = create_compressed_2d3d_grouped_matmul_model(decompression);
+    ov::pass::Manager manager;
+    // Registered as in TransformationsPipeline::apply()
+    ov::intel_gpu::register_grouped_matmul_split(manager, info, config);
+    manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
+        std::vector<ov::element::Type>{ov::element::u4, ov::element::i4, ov::element::i8, ov::element::u8});
+    ov::intel_gpu::register_grouped_matmul_decomposition(manager, info, config, element::f16);
+    manager.run_passes(model);
+
+    const bool grouped_gemm = decompression == Decompression::per_channel_int_zp || decompression == Decompression::no_zp;
+    EXPECT_EQ(has_node_type(model, "GroupedMatMulCompressed"), grouped_gemm);
+    EXPECT_EQ(has_node_type(model, "MatMul"), !grouped_gemm);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMulDecompression,
+                         GroupedMatMulDecompressionPipelineTest,
+                         testing::Combine(testing::Bool(),
+                                          testing::Values(Decompression::per_channel_int_zp,
+                                                          Decompression::per_channel_float_zp,
+                                                          Decompression::scalar_int_zp,
+                                                          Decompression::scalar_int_zp_reshaped,
+                                                          Decompression::per_expert_int_zp,
+                                                          Decompression::shared_channel_int_zp,
+                                                          Decompression::no_zp,
+                                                          Decompression::no_zp_per_expert_scale,
+                                                          Decompression::no_zp_shared_channel_scale,
+                                                          Decompression::no_zp_scalar_scale)));
+
 TEST(XAttentionTransformPipelineTest, NormalizesByTokenFp16RtInfoToCompressedCacheLayout) {
     auto& engine = get_test_engine();
     auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
