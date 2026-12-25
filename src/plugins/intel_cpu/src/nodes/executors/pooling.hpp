@@ -7,12 +7,14 @@
 #include <cstddef>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "cpu_memory.h"
 #include "cpu_types.h"
 #include "executor.hpp"
+#include "memory_arguments.hpp"
 #include "memory_desc/cpu_memory_desc.h"
 #include "onednn/iml_type_mapper.h"
 #include "openvino/op/util/attr_types.hpp"
@@ -49,39 +51,22 @@ struct PoolingAttrs {
     PostOps postOps;
 };
 
-class PoolingExecutor {
-public:
-    explicit PoolingExecutor(ExecutorContext::CPtr context);
-    virtual bool init(const PoolingAttrs& poolingAttrs,
-                      const std::vector<MemoryDescPtr>& srcDescs,
-                      const std::vector<MemoryDescPtr>& dstDescs,
-                      const dnnl::primitive_attr& attr) = 0;
-
-    virtual void exec(const std::vector<MemoryCPtr>& src,
-                      const std::vector<MemoryPtr>& dst,
-                      std::unordered_map<int, MemoryPtr> postOpsArgs) = 0;
-    virtual ~PoolingExecutor() = default;
-
-    [[nodiscard]] virtual impl_desc_type getImplType() const = 0;
-
-protected:
-    PoolingAttrs poolingAttrs;
-    const ExecutorContext::CPtr context;
+// The node refreshes this snapshot before update(), after shape inference and memory allocation.
+struct PoolingRuntimeParams {
+    PoolingAttrs attrs;
+    dnnl::primitive_attr dnnlAttr;
+    dnnl::algorithm dnnlAlgorithm = dnnl::algorithm::undef;
+    impl_desc_type requestedImpl = impl_desc_type::undef;
+#ifdef CPU_DEBUG_CAPS
+    std::string nodeName;
+#endif
 };
 
-using PoolingExecutorPtr = std::shared_ptr<PoolingExecutor>;
-using PoolingExecutorCPtr = std::shared_ptr<const PoolingExecutor>;
-
-class PoolingExecutorBuilder {
-public:
-    virtual ~PoolingExecutorBuilder() = default;
-    [[nodiscard]] virtual bool isSupported(const PoolingAttrs& poolingAttrs,
-                                           const std::vector<MemoryDescPtr>& srcDescs,
-                                           const std::vector<MemoryDescPtr>& dstDescs) const = 0;
-    [[nodiscard]] virtual PoolingExecutorPtr makeExecutor(ExecutorContext::CPtr context) const = 0;
+struct PoolingExecutorAttrs {
+    std::shared_ptr<const PoolingRuntimeParams> runtime;
+    DnnlScratchPadPtr scratchPad;
 };
 
-using PoolingExecutorBuilderPtr = std::shared_ptr<PoolingExecutorBuilder>;
-using PoolingExecutorBuilderCPtr = std::shared_ptr<const PoolingExecutorBuilder>;
+inline constexpr int poolingIndicesArg = ARG_DST + 1;
 
 }  // namespace ov::intel_cpu

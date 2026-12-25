@@ -51,7 +51,8 @@ enum class OperationType : uint8_t {
     GatherMatmul,
     GroupedMatMul,
     SelectiveSSM,
-    PagedSelectiveSSM
+    PagedSelectiveSSM,
+    Pooling
 };
 
 std::string ExecutorTypeToString(ExecutorType type);
