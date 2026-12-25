@@ -406,6 +406,54 @@ void Snapshot::splitMixedPrecision() {
     LOG_INFO("DONE");
 }
 
+void Snapshot::splitIrregularOutputs() {
+    // Copies of a repeated block can only be folded together if they expose the same output layers.
+    // Some copies may expose an extra one, e.g. hidden-state taps consumed by a speculative decoding draft model.
+
+    LOG_INFO("Online partitioning: executing splitIrregularOutputs pass...");
+    LOG_BLOCK();
+
+    // Output layer identity within a block: metadesc + reptrack (IDs instead of pointers for a stable order).
+    using RetrackDesc = std::vector<std::size_t>;
+    using LayerDesc = std::string;
+    using OutputsDesc = std::set<std::pair<LayerDesc, RetrackDesc>>;
+
+    auto getOutputDesc = [this](const Group::GPtr& group) {
+        OutputsDesc outputs;
+        for (const auto& layer : group->getOutputs()) {
+            LayerDesc layer_desc = getMetaDesc(layer);
+            RetrackDesc reptrack_desc;
+            for (const auto& reptrack : group->getReptrack(layer)) {
+                reptrack_desc.push_back(reptrack->m_id);
+            }
+            outputs.emplace(layer_desc, reptrack_desc);
+        }
+        return outputs;
+    };
+
+    for (const auto& [id, group_set] : repeating()) {
+        std::map<OutputsDesc, GPtrSet> outputs_to_group;
+        for (const auto& group : group_set) {
+            outputs_to_group[getOutputDesc(group)].insert(group);
+        }
+
+        if (outputs_to_group.size() == 1) {
+            continue;
+        }
+
+        for (const auto& [outputs, group] : outputs_to_group) {
+            auto rep = std::make_shared<Repeated>(getNextRepId());
+            LOG_INFO("Identified irregular Outputs, splitting a new repeated block of "
+                     << group.size() << " groups with " << outputs.size() << " outputs.");
+            for (const auto& gptr : group) {
+                gptr->setRepeated(rep);
+            }
+        }
+    }
+
+    LOG_INFO("DONE");
+}
+
 void Snapshot::singleGroup() {
     LOG_INFO("Online partitioning: executing singleGroup pass...");
     LOG_BLOCK();
@@ -828,6 +876,7 @@ void Snapshot::repeatedBlocks(Snapshot::CB&& on_done) {
         }
     });
     splitMixedPrecision();
+    splitIrregularOutputs();
     cleanUpUniques();
 
     LOG_INFO("Number of groups after compiler pass: " << graphSize());

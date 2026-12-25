@@ -293,6 +293,20 @@ public:
         std::size_t repetitions,
         const std::vector<std::size_t>& head_block_indices,
         ov::element::Type shared_type = ov::element::f32);
+    // Builds N identical repeated blocks (Add -> Relu -> Multiply -> Relu) where "tap" blocks
+    // additionally expose their interior Relu through Identity -> ov::Result, mimicking hidden-state
+    // taps. The extra output is read only by an ov::Result, so tap blocks have one more output layer
+    // than the others.
+    std::shared_ptr<ov::Model> get_model_with_result_tap_repeated_blocks(
+        std::size_t repetitions,
+        const std::vector<std::size_t>& tap_block_indices);
+    // Builds N repeated blocks (Add -> Relu_a -> Multiply -> Relu_b) where both Relu nodes share the same
+    // metadesc. Blocks in tap_a/tap_b expose Relu_a/Relu_b through an ov::Result: both kinds have the same
+    // number of output layers, but expose different ones.
+    std::shared_ptr<ov::Model> get_model_with_two_kinds_result_tap_repeated_blocks(
+        std::size_t repetitions,
+        const std::vector<std::size_t>& tap_a_block_indices,
+        const std::vector<std::size_t>& tap_b_block_indices);
     std::shared_ptr<ov::Model> get_model_with_multi_output_repeating_blocks(std::size_t repetitions,
                                                                             bool last_block_has_direct_result);
 
