@@ -23,7 +23,6 @@
 #include "openvino/op/sigmoid.hpp"
 #include "openvino/op/sign.hpp"
 #include "openvino/op/sin.hpp"
-#include "openvino/op/softplus.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
 #include "utils.hpp"
@@ -54,21 +53,24 @@ std::unordered_map<std::string, CreatorFunction> get_supported_ops() {
         {"GGML_OP_CONT", op::translate_cont},
         {"GGML_OP_CONV_2D", op::translate_conv_2d},
         {"GGML_OP_CONV_2D_DW", op::translate_conv_2d_dw},
+        {"GGML_OP_CONV_3D", op::translate_conv_3d},
         {"GGML_OP_CONV_TRANSPOSE_1D", op::translate_conv_transpose_1d},
+        {"GGML_OP_CONV_TRANSPOSE_2D", op::translate_conv_transpose_2d},
         {"GGML_OP_COS", op::translate_1to1_match_1_input<v0::Cos>},
         {"GGML_OP_CPY", op::translate_cpy},
         {"GGML_OP_CUMSUM", op::translate_cumsum},
         {"GGML_OP_DIAG", op::translate_diag},
         {"GGML_OP_DIV", op::translate_div},
-        {"GGML_OP_DUP", op::translate_dup},
         {"GGML_OP_DSV4_HC_POST", op::translate_dsv4_hc_post},
         {"GGML_OP_DSV4_HC_PRE", op::translate_dsv4_hc_pre},
+        {"GGML_OP_DUP", op::translate_dup},
         {"GGML_OP_FILL", op::translate_fill},
         {"GGML_OP_FLASH_ATTN_EXT", op::translate_flash_attn_ext},
         {"GGML_OP_GATED_DELTA_NET", op::translate_gated_delta_net},
         {"GGML_OP_GET_REL_POS", op::translate_get_rel_pos},
         {"GGML_OP_GET_ROWS", op::translate_get_rows},
         {"GGML_OP_IM2COL", op::translate_im2col},
+        {"GGML_OP_IM2COL_3D", op::translate_im2col_3d},
         {"GGML_OP_L2_NORM", op::translate_l2_norm},
         {"GGML_OP_LIGHTNING_INDEXER", op::translate_lightning_indexer},
         {"GGML_OP_LOG", op::translate_1to1_match_1_input<v0::Log>},
@@ -126,7 +128,7 @@ std::unordered_map<std::string, CreatorFunction> get_supported_ops() {
         {"GGML_UNARY_OP_SGN", op::translate_1to1_match_1_input<v0::Sign>},
         {"GGML_UNARY_OP_SIGMOID", op::translate_1to1_match_1_input<v0::Sigmoid>},
         {"GGML_UNARY_OP_SILU", op::translate_unary_silu},
-        {"GGML_UNARY_OP_SOFTPLUS", op::translate_1to1_match_1_input<v4::SoftPlus>},
+        {"GGML_UNARY_OP_SOFTPLUS", op::translate_unary_softplus},
         {"GGML_UNARY_OP_TANH", op::translate_1to1_match_1_input<v0::Tanh>},
     };
 }
