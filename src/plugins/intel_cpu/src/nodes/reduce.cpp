@@ -3040,15 +3040,19 @@ inline void Reduce::reduce_kernel_post_process(uint8_t* out_ptr) {
     const size_t integerDivisor = empty_input ? 1 : IB * IC * ID * IH * IW / (OB * OC * OD * OH * OW);
     const auto divisor = static_cast<float>(integerDivisor);
     if (layout == ReduceLayoutType::reduce_ncsp) {
-        cpu_parallel->parallel_for2d(OB, OC, [&](size_t ob, size_t oc) {
-            const uint8_t* in_p = in_ptr + (ob * OC + oc) * OD * OH * OW * intermediate_data_size;
-            uint8_t* out_p = out_ptr + (ob * OC + oc) * OD * OH * OW * dst_data_size;
+        const size_t outer = split_3d_post_ops ? post_ops_outer : OB;
+        const size_t channel = split_3d_post_ops ? post_ops_channel : OC;
+        const size_t inner = split_3d_post_ops ? post_ops_inner : OD * OH * OW;
+        cpu_parallel->parallel_for2d(outer, channel, [&](size_t ob, size_t oc) {
+            const size_t offset = (ob * channel + oc) * inner;
+            const uint8_t* in_p = in_ptr + offset * intermediate_data_size;
+            uint8_t* out_p = out_ptr + offset * dst_data_size;
             auto arg = jit_reduce_post_call_args();
             arg.src = static_cast<const void*>(in_p);
             arg.dst = static_cast<void*>(out_p);
             arg.oc_off = oc * sizeof(float);
-            arg.channel_size = OC;
-            arg.work_amount = OD * OH * OW;
+            arg.channel_size = channel;
+            arg.work_amount = inner;
             arg.divisor = &divisor;
             arg.post_op_data = postOpsDataPtrs.data();
             (*reduce_post_kernel)(&arg);
@@ -3476,8 +3480,39 @@ inline void Reduce::calc_process_dst_dims(std::vector<int>& reduce_axes, const V
     }
 }
 
+int Reduce::get_post_ops_channel_axis() const {
+    int out_axis = -1;
+    for (const auto& node : fusedWith) {
+        if (const auto* fq = dynamic_cast<const FakeQuantize*>(node.get())) {
+            if (fq->getCropLow().size() > 1 || fq->getCropHigh().size() > 1 || fq->getInputScale().size() > 1 ||
+                fq->getInputShift().size() > 1 || fq->getOutputScale().size() > 1 || fq->getOutputShift().size() > 1) {
+                out_axis = static_cast<int>(fq->getAxis());
+            }
+        } else if (const auto* eltwise = dynamic_cast<const Eltwise*>(node.get())) {
+            if (eltwise->getScales().size() > 1 || eltwise->getShifts().size() > 1) {
+                out_axis = getFusingAxis();
+            }
+        }
+    }
+    if (out_axis < 0 || keep_dims) {
+        return out_axis;
+    }
+    int kept = 0;
+    for (size_t i = 0; i < process_dst_dims.size(); i++) {
+        if (std::find(axes_for_reduction.begin(), axes_for_reduction.end(), i) == axes_for_reduction.end() &&
+            kept++ == out_axis) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
 inline void Reduce::set_reduce_dim_flags() {
-    size_t dims_size = src_dims.size();
+    split_3d_post_ops = false;
+    post_ops_outer = 1;
+    post_ops_channel = 1;
+    post_ops_inner = 1;
+    const size_t dims_size = src_dims.size();
     if (dims_size == 5) {
         SET_SRC_DIM_VALUE(src_dims[0], src_dims[1], src_dims[2], src_dims[3], src_dims[4]);
         SET_DST_DIM_VALUE(process_dst_dims[0],
@@ -3500,7 +3535,29 @@ inline void Reduce::set_reduce_dim_flags() {
     }
 
     // Depthwise fusion can be computed like eltwise fusion without broadcast, if is_depthwise_compatible is true.
-    bool is_depthwise_compatible = dims_size > 1 && process_dst_dims[1] == OC * OD * OH * OW;
+    bool is_depthwise_compatible = false;
+    split_3d_post_ops =
+        dims_size == 3 && !jit_beyond_5D && layout == ReduceLayoutType::reduce_ncsp && !fusedWith.empty();
+    if (split_3d_post_ops) {
+        const int channel_axis = get_post_ops_channel_axis();
+        for (int i = 0; i < 3; i++) {
+            const auto index = static_cast<size_t>(i);
+            if (i < channel_axis) {
+                post_ops_outer *= process_dst_dims[index];
+            } else if (i == channel_axis) {
+                post_ops_channel = process_dst_dims[index];
+            } else {
+                post_ops_inner *= process_dst_dims[index];
+            }
+        }
+        is_depthwise_compatible = channel_axis >= 0 && post_ops_inner == 1;
+        if (is_depthwise_compatible) {
+            post_ops_inner = post_ops_channel;
+            post_ops_channel = 1;
+        }
+    } else {
+        is_depthwise_compatible = dims_size > 1 && process_dst_dims[1] == OC * OD * OH * OW;
+    }
     jcp.fuse_broadcast = jcp.layout == ReduceLayoutType::reduce_ncsp && !is_depthwise_compatible;
 
     // must be done before the following dimension change
