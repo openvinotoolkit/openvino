@@ -189,6 +189,7 @@
 #include "transformations/cpu_opset/common/pass/disable_bf16_comp_cumsum_sin_gen.hpp"
 #include "transformations/cpu_opset/common/pass/disable_bf16_comp_sin_cos_embedding.hpp"
 #include "transformations/cpu_opset/common/pass/insert_convert_after_extension.hpp"
+#include "transformations/cpu_opset/common/pass/keep_grouped_matmul_in_fp32.hpp"
 #include "transformations/cpu_opset/common/pass/ngram_fusion.hpp"
 #include "transformations/cpu_opset/common/pass/permute_slice_n_interpolation.hpp"
 #include "transformations/cpu_opset/common/pass/stateful_sdpa_fusion.hpp"
@@ -618,6 +619,12 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         type_to_fuse_map fuse_map = {{ov::op::PagedAttentionExtension::get_type_info_static(), fuse_type_to_pa}};
 #endif
         const bool keep_precision_sensitive_in_fp32 = true;
+        // GroupedMatMul (-> internal GatherMatmul) has no f16 kernel on ARM, so mark it to stay
+        // fp32; AlignMixedFP32FP16Types below then honors the mark. Otherwise the lowered op gets
+        // f16 descriptors no executor can serve and compile aborts. x86 DNNL falls back to f32 on
+        // its own. Only marks runtime info, so it respects the "no graph changes before
+        // ConvertPrecision" rule below.
+        CPU_REGISTER_PASS_ARM64(manager, KeepGroupedMatMulInFP32);
         // ConvertPrecision doesn't mark precision sensitive subgraphs by itself. No passes that change the graph are
         // allowed between the marking and ConvertPrecision, as the marks are not copied to the new nodes.
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkSugraphsToKeepInMixedPrecision);
