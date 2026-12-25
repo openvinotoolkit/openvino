@@ -56,6 +56,7 @@
 #include "transformations/common_optimizations/dimension_tracking.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/rt_info/fused_names_attribute.hpp"
+#include "transformations/prepare_gguf_weights.hpp"
 #include "transformations/utils/utils.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
 
@@ -235,6 +236,18 @@ void Plugin::transform_model(std::shared_ptr<ov::Model>& model, const ExecutionC
     TransformationsPipeline transformations(config, context);
 
     auto start = Time::now();
+    auto& engine = context->get_engine();
+    const auto& device = engine.get_device_info();
+    const bool native_candidate = engine.runtime_type() == cldnn::runtime_types::ocl &&
+                                  device.gfx_ver.major == 30 && device.supports_fp16 && device.supports_immad;
+    if (!native_candidate ||
+        !can_execute_native_gguf_weights(*model, true, device.supports_intel_required_subgroup_size) ||
+        !lower_native_gguf_weights(model,
+                       device.supports_intel_subgroups && device.supports_intel_subgroups_short,
+                       &engine,
+                       config.get_inference_precision() == ov::element::f16)) {
+        prepare_gguf_weights(model);
+    }
     transformations.apply(model);
     GPU_DEBUG_LOG << "Transformations time: " << std::chrono::duration_cast<ms>(Time::now() - start).count() << " ms" << std::endl;
 }

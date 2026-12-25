@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "openvino/core/type/element_type_info.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "transformations/utils/utils.hpp"
@@ -11,6 +12,7 @@
 #include "ov_ops/gather_compressed.hpp"
 
 #include "intel_gpu/primitives/gather.hpp"
+#include "intel_gpu/primitives/gather_gguf.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/primitives/reshape.hpp"
 #include "intel_gpu/primitives/crop.hpp"
@@ -223,6 +225,49 @@ REGISTER_FACTORY_IMPL(v8, Gather);
 
 static void CreateGatherCompressedOp(ProgramBuilder& p, const std::shared_ptr<ov::op::internal::GatherCompressed>& op) {
     validate_inputs_count(op, {4, 5});
+    const auto weight_type = op->get_input_element_type(0);
+    if (ov::element::is_gguf_block(weight_type)) {
+        const auto& data_pshape = op->get_input_partial_shape(0);
+        const auto& indices_pshape = op->get_input_partial_shape(1);
+        const auto indices_type = op->get_input_element_type(1);
+        const auto output_type = op->get_output_element_type(0);
+        const auto scale = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(3));
+        OPENVINO_ASSERT((weight_type == ov::element::ggufq4k || weight_type == ov::element::ggufq5k ||
+                         weight_type == ov::element::ggufq6k || weight_type == ov::element::ggufq80) &&
+                            data_pshape.rank() == 2 && data_pshape.is_static() &&
+                            data_pshape[0].get_length() > 0 && data_pshape[1].get_length() > 0 &&
+                            data_pshape[1].get_length() % ov::element::gguf_block_elem_count(weight_type) == 0 &&
+                            ov::is_type<ov::op::v0::Constant>(op->get_input_node_shared_ptr(0)) &&
+                            (indices_pshape.rank() == 1 || indices_pshape.rank() == 2) &&
+                            (indices_type == ov::element::i32 || indices_type == ov::element::i64) &&
+                            op->get_axis() == 0 && op->get_batch_dims() == 0 &&
+                            !op->get_rt_info().count("dontReverseIndices") &&
+                            (output_type == ov::element::f16 || output_type == ov::element::f32) &&
+                            scale && scale->cast_vector<float>() == std::vector<float>{1.f} &&
+                            op->get_input_size() == 4,
+                        "[GPU] gather_gguf requires supported static block weights, rank-1/2 indices, axis=0, batch_dims=0, "
+                        "negative-index support, F16/F32 output and a unit scale without a separate zero point");
+        auto inputs = p.GetInputInfo(op);
+        const auto layer_name = layer_type_name_ID(op);
+        const auto vocab = data_pshape[0].get_length();
+        const auto hidden = data_pshape[1].get_length();
+        const bool convert_output = output_type != ov::element::f16;
+        auto prim = cldnn::gather_gguf(convert_output ? layer_name + "_gguf_f16" : layer_name,
+                                     inputs[0],
+                                     inputs[1],
+                                     weight_type,
+                                     vocab,
+                                     hidden);
+        p.add_primitive(*op, prim);
+        if (convert_output) {
+            auto reorder = cldnn::reorder(layer_name,
+                                         cldnn::input_info(prim.id),
+                                         cldnn::format::get_default_format(op->get_output_partial_shape(0).size()),
+                                         cldnn::element_type_to_data_type(output_type));
+            p.add_primitive(*op, reorder);
+        }
+        return;
+    }
     CreateGatherOpBase<ov::op::internal::GatherCompressed>(p, op, op->get_batch_dims(), true, true);
 }
 

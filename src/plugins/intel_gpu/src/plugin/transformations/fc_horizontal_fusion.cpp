@@ -4,12 +4,15 @@
 
 #include "fc_horizontal_fusion.hpp"
 
+#include <cstring>
+#include <limits>
 #include <string_view>
 #include <vector>
 
 #include "intel_gpu/op/fully_connected.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
+#include "intel_gpu/op/segmented_gguf_weight.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
@@ -23,11 +26,38 @@
 #include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "openvino/runtime/aligned_buffer.hpp"
+#include "prepare_gguf_weights.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::intel_gpu {
 
 namespace {
+
+std::shared_ptr<ov::op::v0::Constant> merge_raw_q4k_rows(const ov::OutputVector& weights, size_t columns) {
+    size_t rows = 0;
+    size_t bytes = 0;
+    for (const auto& weight : weights) {
+        const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(weight.get_node_shared_ptr());
+        const auto count = constant->get_shape()[0];
+        if (count > static_cast<size_t>(std::numeric_limits<int>::max()) / columns - rows ||
+            constant->get_byte_size() > std::numeric_limits<size_t>::max() - bytes) {
+            return nullptr;
+        }
+        rows += count;
+        bytes += constant->get_byte_size();
+    }
+    auto buffer = std::make_shared<ov::AlignedBuffer>(bytes, 64);
+    auto* destination = buffer->data();
+    for (const auto& weight : weights) {
+        const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(weight.get_node_shared_ptr());
+        std::memcpy(destination, constant->get_data_ptr(), constant->get_byte_size());
+        destination += constant->get_byte_size();
+    }
+    auto result = std::make_shared<ov::op::v0::Constant>(ov::element::ggufq4k, ov::Shape{rows, columns}, buffer);
+    result->set_friendly_name(weights.front().get_node()->get_friendly_name() + "_fused_weight");
+    return result;
+}
 
 /// @brief Hints the OS to evict the file-backed Constants that folding @p source reads.
 void evict_fold_inputs(const ov::Output<ov::Node>& source) {
@@ -42,7 +72,8 @@ void evict_fold_inputs(const ov::Output<ov::Node>& source) {
 
 }  // namespace
 
-FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swiglu, bool evict_folded_weights) {
+FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swiglu, bool evict_folded_weights,
+                                                               bool use_segmented_gguf_weights) {
     using namespace ov::pass::pattern;
 
     // Three FCs connected to the same input
@@ -81,6 +112,11 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         if (!fc->get_input_partial_shape(0).is_dynamic()) {
             return false;
         }
+        const auto weight_type = fc->get_input_element_type(1);
+        const bool q4k_qkv = weight_type == ov::element::ggufq4k;
+        if (ov::element::is_gguf_block(weight_type) && !q4k_qkv) {
+            return false;
+        }
         size_t user_fc_count = 0;
         int32_t nodes_with_bias = 0;
         int32_t nodes_with_zp = 0;
@@ -90,12 +126,35 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
                 continue;
             }
 
+            if (q4k_qkv) {
+                if (fc_user->get_input_size() > 5 || !fc_user->get_control_dependencies().empty()) {
+                    return false;
+                }
+                const auto weight = ov::as_type_ptr<ov::op::v0::Constant>(fc_user->get_input_node_shared_ptr(1));
+                const auto scale = ov::as_type_ptr<ov::op::v0::Constant>(fc_user->get_input_node_shared_ptr(3));
+                const auto shape = fc_user->get_input_partial_shape(1);
+                if (!weight || weight->get_element_type() != weight_type || weight->get_rt_info().count(gguf_shuffle_pending) ||
+                    !shape.is_static() || shape.rank() != 2 || shape[0].get_length() == 0 || shape[1].get_length() == 0 ||
+                    shape[1].get_length() % ov::element::gguf_block_elem_count(weight_type) != 0 ||
+                    !fc_user->get_transpose_b() || fc_user->get_weights_layout() != op::FcWeightsLayout::NK ||
+                    fc_user->get_output_type() != fc->get_output_type() ||
+                    !is_placeholder(fc_user->get_input_node_shared_ptr(2)) ||
+                    (fc_user->get_input_size() > 4 && !is_placeholder(fc_user->get_input_node_shared_ptr(4))) ||
+                    !scale || !scale->get_element_type().is_real() || ov::shape_size(scale->get_shape()) != 1 ||
+                    scale->cast_vector<float>().front() != 1.f) {
+                    return false;
+                }
+                ++user_fc_count;
+                continue;
+            }
+
             // Skip horizontal fusion when the weight is not a constant. The fused-weight Concat
             // created during fusion relies on constant-folding at compile time; with a non-constant
             // weight (e.g. weights provided as runtime inputs) it cannot fold, survives to program
             // build, and may hit formats/types without a Concat implementation. Even when a Concat
             // impl exists, concatenating weights on every inference is pure overhead with no benefit.
-            if (!is_constant(fc_user->get_input_node_shared_ptr(1))) {
+            if (ov::element::is_gguf_block(fc_user->get_input_element_type(1)) ||
+                !is_constant(fc_user->get_input_node_shared_ptr(1))) {
                 return false;
             }
 
@@ -114,7 +173,8 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
             }
             user_fc_count++;
         }
-        return (user_fc_count >= min_num_fcs_to_fuse) && (user_fc_count <= max_num_fcs_to_fuse) &&
+         return q4k_qkv ? user_fc_count == 3 :
+             (user_fc_count >= min_num_fcs_to_fuse) && (user_fc_count <= max_num_fcs_to_fuse) &&
                (nodes_with_bias == static_cast<int32_t>(user_fc_count) || nodes_with_bias == 0) &&
                (nodes_with_zp == static_cast<int32_t>(user_fc_count) || nodes_with_zp == 0);
     };
@@ -222,20 +282,39 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         };
 
         // Fold weights and scales before the graph is modified below, so that bailing out leaves the model intact
-        auto fused_weight = concat_and_fold(weight_nodes, transpose_b ? 0 : 1, "_fused_weight");
+        const bool q4k_qkv = weight_dtype == ov::element::ggufq4k;
+        const auto total_rows = std::accumulate(orig_n_sizes.begin(), orig_n_sizes.end(), int64_t{0});
+        const bool segmented = q4k_qkv && use_segmented_gguf_weights && total_rows % 16 == 0 &&
+                               total_rows <= static_cast<int64_t>(std::numeric_limits<int>::max() / k_size) &&
+                               input.get_partial_shape().rank() == 2 && input.get_element_type() == element::f16 &&
+                               fc_nodes[0]->get_output_element_type(0) == element::f16;
+        std::shared_ptr<Node> fused_weight;
+        if (segmented) {
+            fused_weight = std::make_shared<op::SegmentedGGUFWeight>(weight_nodes);
+            fused_weight->set_friendly_name(weight_nodes.front().get_node()->get_friendly_name() + "_segmented_weight");
+            fused_weight->get_rt_info()[gguf_shuffle_pending] = true;
+        } else {
+            fused_weight = q4k_qkv ? merge_raw_q4k_rows(weight_nodes, k_size)
+                                   : concat_and_fold(weight_nodes, transpose_b ? 0 : 1, "_fused_weight");
+        }
         if (!fused_weight) {
             return false;
         }
-        folded_inputs.insert(folded_inputs.end(), weight_nodes.begin(), weight_nodes.end());
+        if (!segmented) {
+            folded_inputs.insert(folded_inputs.end(), weight_nodes.begin(), weight_nodes.end());
+        }
 
-        auto fused_scale = concat_and_fold(scale_nodes, get_param_n_axis(scale_nodes[0], transpose_b_scale), "_fused_scale");
+        auto fused_scale = q4k_qkv ? scale_nodes.front().get_node_shared_ptr()
+                       : concat_and_fold(scale_nodes, get_param_n_axis(scale_nodes[0], transpose_b_scale), "_fused_scale");
         if (!fused_scale) {
             return false;
         }
         folded_inputs.insert(folded_inputs.end(), scale_nodes.begin(), scale_nodes.end());
 
         std::shared_ptr<ov::Node> fused_zps;
-        if (!zp_nodes.empty()) {
+        if (q4k_qkv) {
+            fused_zps = std::make_shared<op::Placeholder>();
+        } else if (!zp_nodes.empty()) {
             bool single_zp_value = (ov::shape_size(zp_nodes[0].get_shape()) == 1);
             int32_t scalar_zp_val = 0;
             if (single_zp_value) {
@@ -285,7 +364,7 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         // - all other dims except last dim is 1 (e.g., [1, 1, N])
         size_t n_bias_users = 0;
         bool bias_from_add_users = false;
-        if (bias_nodes.empty()) {
+        if (!q4k_qkv && bias_nodes.empty()) {
             for (auto fc : fc_nodes) {
                 if (fc->get_users().size() == 1 && fc->get_users()[0]->get_type_info() == ov::opset1::Add::get_type_info_static() &&
                     ov::is_type<ov::op::v0::Constant>(fc->get_users()[0]->inputs()[1].get_source_output().get_node())) {
@@ -406,6 +485,9 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
             }
             org_fc->clear_control_dependencies();
         }
+
+        if (q4k_qkv)
+            return true;
 
         // Merge scalar multiply layers into one when all scalar constants have the same value.
         //

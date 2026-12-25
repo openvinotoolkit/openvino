@@ -37,32 +37,49 @@ namespace element {
 /// \brief Enum to define possible element types
 /// \ingroup ov_element_cpp_api
 enum class Type_t {
-    dynamic,  //!< Dynamic element type
-    boolean,  //!< boolean element type
-    bf16,     //!< bf16 element type
-    f16,      //!< f16 element type
-    f32,      //!< f32 element type
-    f64,      //!< f64 element type
-    i4,       //!< i4 element type
-    i8,       //!< i8 element type
-    i16,      //!< i16 element type
-    i32,      //!< i32 element type
-    i64,      //!< i64 element type
-    u1,       //!< binary element type
-    u2,       //!< u2 element type
-    u3,       //!< u3 element type
-    u4,       //!< u4 element type
-    u6,       //!< u6 element type
-    u8,       //!< u8 element type
-    u16,      //!< u16 element type
-    u32,      //!< u32 element type
-    u64,      //!< u64 element type
-    nf4,      //!< nf4 element type
-    f8e4m3,   //!< f8e4m3 element type
-    f8e5m2,   //!< f8e5m2 element type
-    string,   //!< string element type
-    f4e2m1,   //!< f4e2m1 element type
-    f8e8m0,   //!< f8e8m0 element type
+    dynamic,    //!< Dynamic element type
+    boolean,    //!< boolean element type
+    bf16,       //!< bf16 element type
+    f16,        //!< f16 element type
+    f32,        //!< f32 element type
+    f64,        //!< f64 element type
+    i4,         //!< i4 element type
+    i8,         //!< i8 element type
+    i16,        //!< i16 element type
+    i32,        //!< i32 element type
+    i64,        //!< i64 element type
+    u1,         //!< binary element type
+    u2,         //!< u2 element type
+    u3,         //!< u3 element type
+    u4,         //!< u4 element type
+    u6,         //!< u6 element type
+    u8,         //!< u8 element type
+    u16,        //!< u16 element type
+    u32,        //!< u32 element type
+    u64,        //!< u64 element type
+    nf4,        //!< nf4 element type
+    f8e4m3,     //!< f8e4m3 element type
+    f8e5m2,     //!< f8e5m2 element type
+    string,     //!< string element type
+    f4e2m1,     //!< f4e2m1 element type
+    f8e8m0,     //!< f8e8m0 element type
+    ggufq40,    //!< GGUF Q4_0 packed weight blocks
+    ggufq41,    //!< GGUF Q4_1 packed weight blocks
+    ggufq50,    //!< GGUF Q5_0 packed weight blocks
+    ggufq51,    //!< GGUF Q5_1 packed weight blocks
+    ggufq80,    //!< GGUF Q8_0 packed weight blocks
+    ggufq81,    //!< GGUF Q8_1 packed weight blocks
+    ggufq2k,    //!< GGUF Q2_K packed weight blocks
+    ggufq3k,    //!< GGUF Q3_K packed weight blocks
+    ggufq4k,    //!< GGUF Q4_K packed weight blocks
+    ggufq5k,    //!< GGUF Q5_K packed weight blocks
+    ggufq6k,    //!< GGUF Q6_K packed weight blocks
+    ggufq8k,    //!< GGUF Q8_K packed weight blocks
+    ggufmxfp4,  //!< GGUF MXFP4 packed weight blocks
+    ggufq10,    //!< GGUF Q1_0 packed weight blocks
+    ggufq20,    //!< GGUF Q2_0 packed weight blocks
+    ggufpq20,   //!< GGUF PQ2_0 packed weight blocks
+    ggufptq10,  //!< GGUF PTQ1_0 packed weight blocks
 };
 
 /// \brief Base class to define element type
@@ -75,6 +92,8 @@ public:
     explicit Type(const std::string& type);
     constexpr Type& operator=(const Type&) = default;
     std::string c_type_string() const;
+    /// \brief Returns the size of the type in bytes.
+    /// \note For a GGUF storage type, this returns the size of one packed block.
     size_t size() const;
     size_t hash() const;
     bool is_static() const;
@@ -84,12 +103,11 @@ public:
     bool is_real() const;
     // TODO: We may want to revisit this definition when we do a more general cleanup of
     // element types:
-    bool is_integral() const {
-        return !is_real();
-    }
+    bool is_integral() const;
     bool is_integral_number() const;
     bool is_signed() const;
     bool is_quantized() const;
+    /// \brief Returns the bit width of the type, or of one packed block for a GGUF storage type.
     size_t bitwidth() const;
     // The name of this type, the enum name of this type
     std::string get_type_name() const;
@@ -213,6 +231,28 @@ inline constexpr Type f4e2m1(Type_t::f4e2m1);
 /// \brief f8e8m0 element type
 /// \ingroup ov_element_cpp_api
 inline constexpr Type f8e8m0(Type_t::f8e8m0);
+
+/// \name GGUF packed weight storage types
+/// \ingroup ov_element_cpp_api
+/// @{
+inline constexpr Type ggufq40(Type_t::ggufq40);      //!< GGUF Q4_0 storage type
+inline constexpr Type ggufq41(Type_t::ggufq41);      //!< GGUF Q4_1 storage type
+inline constexpr Type ggufq50(Type_t::ggufq50);      //!< GGUF Q5_0 storage type
+inline constexpr Type ggufq51(Type_t::ggufq51);      //!< GGUF Q5_1 storage type
+inline constexpr Type ggufq80(Type_t::ggufq80);      //!< GGUF Q8_0 storage type
+inline constexpr Type ggufq81(Type_t::ggufq81);      //!< GGUF Q8_1 storage type
+inline constexpr Type ggufq2k(Type_t::ggufq2k);      //!< GGUF Q2_K storage type
+inline constexpr Type ggufq3k(Type_t::ggufq3k);      //!< GGUF Q3_K storage type
+inline constexpr Type ggufq4k(Type_t::ggufq4k);      //!< GGUF Q4_K storage type
+inline constexpr Type ggufq5k(Type_t::ggufq5k);      //!< GGUF Q5_K storage type
+inline constexpr Type ggufq6k(Type_t::ggufq6k);      //!< GGUF Q6_K storage type
+inline constexpr Type ggufq8k(Type_t::ggufq8k);      //!< GGUF Q8_K storage type
+inline constexpr Type ggufmxfp4(Type_t::ggufmxfp4);  //!< GGUF MXFP4 storage type
+inline constexpr Type ggufq10(Type_t::ggufq10);      //!< GGUF Q1_0 storage type
+inline constexpr Type ggufq20(Type_t::ggufq20);      //!< GGUF Q2_0 storage type
+inline constexpr Type ggufpq20(Type_t::ggufpq20);    //!< GGUF PQ2_0 storage type
+inline constexpr Type ggufptq10(Type_t::ggufptq10);  //!< GGUF PTQ1_0 storage type
+/// @}
 
 template <class T>
 constexpr Type from() {

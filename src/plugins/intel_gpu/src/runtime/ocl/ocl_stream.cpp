@@ -238,6 +238,16 @@ dnnl::stream& ocl_stream::get_onednn_stream() {
 
     return *_onednn_stream;
 }
+
+memory::ptr ocl_stream::get_gguf_transcode_scratch(const layout& weight_layout) {
+    OPENVINO_ASSERT(m_queue_type == QueueTypes::in_order, "[GPU] GGUF scratch reuse requires an in-order queue");
+    auto& engine = const_cast<ocl_engine&>(_engine);
+    if (!_gguf_transcode_scratch || _gguf_transcode_scratch->size() < weight_layout.bytes_count()) {
+        // Enqueued commands keep the old OpenCL buffer alive if the scratch grows.
+        _gguf_transcode_scratch = engine.allocate_memory(weight_layout, allocation_type::cl_mem, false);
+    }
+    return engine.reinterpret_buffer(*_gguf_transcode_scratch, weight_layout);
+}
 #endif
 
 QueueTypes ocl_stream::detect_queue_type(void* queue_handle) {

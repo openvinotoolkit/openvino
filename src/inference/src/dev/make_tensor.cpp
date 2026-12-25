@@ -205,6 +205,9 @@ protected:
             // gets type info to reduce validation to access speed, due to performance issues
             const auto& other_type_info = element::get_type_info(element_type);
             const auto& this_type_info = element::get_type_info(get_element_type());
+            if (this_type_info.m_block_elem_count != 0 || other_type_info.m_block_elem_count != 0) {
+                return element_type == get_element_type();
+            }
             return (get_element_type() != element::string && element_type != element::string &&
                     other_type_info.m_bitwidth == this_type_info.m_bitwidth &&
                     other_type_info.m_is_real == this_type_info.m_is_real) ||

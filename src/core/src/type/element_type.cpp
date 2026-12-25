@@ -10,6 +10,7 @@
 #include <string_view>
 #include <unordered_map>
 
+#include "openvino/core/type/element_iterator.hpp"
 #include "openvino/core/type/element_type_info.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
 #include "openvino/util/container_util.hpp"
@@ -21,7 +22,7 @@ constexpr size_t idx(Type_t e) noexcept {
 }
 
 // Update it when new type is added
-constexpr size_t enum_types_size = idx(f8e8m0) + 1;
+constexpr size_t enum_types_size = idx(ggufptq10) + 1;
 
 template <class Array>
 constexpr TypeInfo type_info(size_t bitwidth,
@@ -32,6 +33,23 @@ constexpr TypeInfo type_info(size_t bitwidth,
                              const char* type_name,
                              const Array& aliases) {
     return {bitwidth, is_real, is_signed, is_quantized, cname, type_name, aliases.data(), aliases.size()};
+}
+
+template <class Array>
+constexpr TypeInfo block_type_info(size_t block_elem_count,
+                                   size_t block_byte_size,
+                                   const char* type_name,
+                                   const Array& aliases) {
+    return {block_byte_size * 8,
+            false,
+            false,
+            true,
+            type_name,
+            type_name,
+            aliases.data(),
+            aliases.size(),
+            block_elem_count,
+            block_byte_size};
 }
 
 constexpr auto dynamic_aliases = util::make_array("UNSPECIFIED", "undefined");
@@ -60,6 +78,23 @@ constexpr auto f8e5m2_aliases = util::make_array("F8E5M2");
 constexpr auto string_aliases = util::make_array("STRING");
 constexpr auto f4e2m1_aliases = util::make_array("F4E2M1");
 constexpr auto f8e8m0_aliases = util::make_array("F8E8M0");
+constexpr auto ggufq4k_aliases = util::make_array("GGUFQ4K", "GGUF_Q4_K");
+constexpr auto ggufq40_aliases = util::make_array("GGUFQ40", "GGUF_Q4_0");
+constexpr auto ggufq41_aliases = util::make_array("GGUFQ41", "GGUF_Q4_1");
+constexpr auto ggufq5k_aliases = util::make_array("GGUFQ5K", "GGUF_Q5_K");
+constexpr auto ggufq6k_aliases = util::make_array("GGUFQ6K", "GGUF_Q6_K");
+constexpr auto ggufq80_aliases = util::make_array("GGUFQ80", "GGUF_Q8_0");
+constexpr auto ggufq3k_aliases = util::make_array("GGUFQ3K", "GGUF_Q3_K");
+constexpr auto ggufq2k_aliases = util::make_array("GGUFQ2K", "GGUF_Q2_K");
+constexpr auto ggufq50_aliases = util::make_array("GGUFQ50", "GGUF_Q5_0");
+constexpr auto ggufq51_aliases = util::make_array("GGUFQ51", "GGUF_Q5_1");
+constexpr auto ggufq81_aliases = util::make_array("GGUFQ81", "GGUF_Q8_1");
+constexpr auto ggufq8k_aliases = util::make_array("GGUFQ8K", "GGUF_Q8_K");
+constexpr auto ggufq10_aliases = util::make_array("GGUFQ10", "GGUF_Q1_0");
+constexpr auto ggufq20_aliases = util::make_array("GGUFQ20", "GGUF_Q2_0");
+constexpr auto ggufpq20_aliases = util::make_array("GGUFPQ20", "GGUF_PQ2_0");
+constexpr auto ggufptq10_aliases = util::make_array("GGUFPTQ10", "GGUF_PTQ1_0");
+constexpr auto ggufmxfp4_aliases = util::make_array("GGUFMXFP4", "GGUF_MXFP4");
 
 static constexpr std::array<TypeInfo, enum_types_size> types_info = {
     type_info(0, false, false, false, "dynamic", "dynamic", dynamic_aliases),                     // dynamic
@@ -87,7 +122,24 @@ static constexpr std::array<TypeInfo, enum_types_size> types_info = {
     type_info(8, true, true, true, "f8e5m2", "f8e5m2", f8e5m2_aliases),                           // f8e5m2
     type_info(8 * sizeof(std::string), false, false, false, "string", "string", string_aliases),  // string
     type_info(4, true, true, true, "f4e2m1", "f4e2m1", f4e2m1_aliases),                           // f4e2m1
-    type_info(8, true, true, true, "f8e8m0", "f8e8m0", f8e8m0_aliases)                            // f8e8m0
+    type_info(8, true, true, true, "f8e8m0", "f8e8m0", f8e8m0_aliases),                           // f8e8m0
+    block_type_info(32, 18, "ggufq40", ggufq40_aliases),                                          // ggufq40
+    block_type_info(32, 20, "ggufq41", ggufq41_aliases),                                          // ggufq41
+    block_type_info(32, 22, "ggufq50", ggufq50_aliases),                                          // ggufq50
+    block_type_info(32, 24, "ggufq51", ggufq51_aliases),                                          // ggufq51
+    block_type_info(32, 34, "ggufq80", ggufq80_aliases),                                          // ggufq80
+    block_type_info(32, 36, "ggufq81", ggufq81_aliases),                                          // ggufq81
+    block_type_info(256, 84, "ggufq2k", ggufq2k_aliases),                                         // ggufq2k
+    block_type_info(256, 110, "ggufq3k", ggufq3k_aliases),                                        // ggufq3k
+    block_type_info(256, 144, "ggufq4k", ggufq4k_aliases),                                        // ggufq4k
+    block_type_info(256, 176, "ggufq5k", ggufq5k_aliases),                                        // ggufq5k
+    block_type_info(256, 210, "ggufq6k", ggufq6k_aliases),                                        // ggufq6k
+    block_type_info(256, 292, "ggufq8k", ggufq8k_aliases),                                        // ggufq8k
+    block_type_info(32, 17, "ggufmxfp4", ggufmxfp4_aliases),                                      // ggufmxfp4
+    block_type_info(128, 18, "ggufq10", ggufq10_aliases),                                         // ggufq10
+    block_type_info(64, 18, "ggufq20", ggufq20_aliases),                                          // ggufq20
+    block_type_info(128, 34, "ggufpq20", ggufpq20_aliases),                                       // ggufpq20
+    block_type_info(128, 28, "ggufptq10", ggufptq10_aliases),                                     // ggufptq10
 };
 
 constexpr bool validate_types_info(decltype(types_info)& info, size_t i = 0) {
@@ -95,6 +147,20 @@ constexpr bool validate_types_info(decltype(types_info)& info, size_t i = 0) {
 }
 
 static_assert(validate_types_info(types_info), "Some entries of type_info are invalid.");
+static_assert(
+    [] {
+        for (size_t index = 0; index < types_info.size(); ++index) {
+            const auto type = static_cast<Type_t>(index);
+            const auto& info = types_info[index];
+            const bool is_gguf = type >= Type_t::ggufq40 && type <= Type_t::ggufptq10;
+            if (is_gguf != (info.m_block_elem_count != 0) || is_gguf != (info.m_block_byte_size != 0) ||
+                (is_gguf && is_byte_type(type))) {
+                return false;
+            }
+        }
+        return true;
+    }(),
+    "GGUF block geometry must match the packed type range.");
 
 constexpr bool is_valid_type_idx(size_t idx) {
     return idx < types_info.size();
@@ -215,6 +281,11 @@ bool Type::is_quantized() const {
 size_t Type::bitwidth() const {
     return get_type_info(m_type).m_bitwidth;
 }
+
+bool Type::is_integral() const {
+    const auto& info = get_type_info(m_type);
+    return !info.m_is_real && info.m_block_elem_count == 0;
+}
 }  // namespace ov::element
 
 namespace ov {
@@ -235,7 +306,15 @@ OPENVINO_API EnumNames<element::Type_t>& EnumNames<element::Type_t>::get() {
                                     {"u64", element::Type_t::u64},         {"nf4", element::Type_t::nf4},
                                     {"f8e4m3", element::Type_t::f8e4m3},   {"f8e5m2", element::Type_t::f8e5m2},
                                     {"string", element::Type_t::string},   {"f4e2m1", element::Type_t::f4e2m1},
-                                    {"f8e8m0", element::Type_t::f8e8m0}});
+                                    {"f8e8m0", element::Type_t::f8e8m0},   {"ggufq4k", element::Type_t::ggufq4k},
+                                    {"ggufq40", element::Type_t::ggufq40}, {"ggufq41", element::Type_t::ggufq41},
+                                    {"ggufq5k", element::Type_t::ggufq5k}, {"ggufq6k", element::Type_t::ggufq6k},
+                                    {"ggufq80", element::Type_t::ggufq80}, {"ggufq3k", element::Type_t::ggufq3k},
+                                    {"ggufq2k", element::ggufq2k},         {"ggufq50", element::ggufq50},
+                                    {"ggufq51", element::ggufq51},         {"ggufq81", element::ggufq81},
+                                    {"ggufq8k", element::ggufq8k},         {"ggufq10", element::ggufq10},
+                                    {"ggufq20", element::ggufq20},         {"ggufpq20", element::ggufpq20},
+                                    {"ggufptq10", element::ggufptq10},     {"ggufmxfp4", element::ggufmxfp4}});
     return enum_names;
 }
 

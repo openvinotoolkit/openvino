@@ -1886,6 +1886,10 @@ bool primitive_inst::use_async_compilation() {
     bool compile_fc_impls = get_node().is_type<fully_connected>();
     if (compile_fc_impls) {
         const auto& fc_node = get_node().as<fully_connected>();
+        if (fc_node.get_primitive()->gguf_weights_shuffled && fc_node.get_selected_impl() != nullptr &&
+            fc_node.get_selected_impl()->is_dynamic()) {
+            return false;
+        }
         if (fc_node.get_primitive()->compressed_weights) {
             auto weights_dt = fc_node.weights().get_output_layout().data_type;
             auto input_shape = _impl_params->get_input_layout().get_shape();

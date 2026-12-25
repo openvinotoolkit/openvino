@@ -13,7 +13,6 @@
 #include <unordered_set>
 
 #include "builder/gguf_builder_decoder.hpp"
-#include "hadamard_sign_folding.hpp"
 #include "input_model.hpp"
 #include "model_adapter_attribute.hpp"
 #include "model_contract.hpp"
@@ -21,6 +20,7 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/frontend/gguf/make_stateful.hpp"
 #include "openvino/frontend/gguf/tokenizer_metadata.hpp"
 #include "openvino/op/add.hpp"
@@ -56,6 +56,7 @@
 #include "transformations/common_optimizations/optimize_strided_slice.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/op_conversions/convert_convertlike.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::gguf {
@@ -63,6 +64,12 @@ namespace ov::frontend::gguf {
 using namespace ov::op;
 
 namespace {
+
+bool meets_weightless_cache_threshold(const v0::Constant& constant) {
+    const auto type = constant.get_element_type();
+    const auto unit_size = element::is_gguf_block(type) ? 1 : type.size();
+    return unit_size != 0 && constant.get_byte_size() / unit_size >= 16;
+}
 
 void add_sliced_mask(TensorMap& tensor_map) {
     // Publish the decoder's runtime-sized attention mask under the shared name
@@ -204,7 +211,7 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         const auto& draft_params = draft->get_parameters();
         results.insert(results.end(), draft_results.begin(), draft_results.end());
         params.insert(params.end(), draft_params.begin(), draft_params.end());
-        pass::MaterializeGGUFWeights().run_on_model(std::make_shared<Model>(results, params));
+        pass::PreserveGGUFFileWeights().run_on_model(std::make_shared<Model>(results, params));
         model = finalize_model(model->clone(), *decoder);
         draft = finalize_model(draft->clone(), *draft_decoder);
         std::unordered_set<std::string> target_variable_ids;
@@ -281,8 +288,7 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         size_t offset = 0;
         for (const auto& node : combined->get_ordered_ops()) {
             if (const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node);
-                constant && constant->get_element_type().size() > 0 &&
-                constant->get_byte_size() / constant->get_element_type().size() >= 16) {
+                constant && meets_weightless_cache_threshold(*constant)) {
                 constant->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
                     ov::WeightlessCacheAttribute(constant->get_byte_size(), offset++, constant->get_element_type());
             }
@@ -473,13 +479,11 @@ std::shared_ptr<Model> TranslateSession::finalize_model(std::shared_ptr<Model> r
     // Each constant must have a distinct bin_offset, otherwise GPU's weightless cache
     // import will map multiple constants to the same data.
     //
-    // Small constants (< 16 elements) are excluded since they may be introduced by
+    // Small constants (< 16 elements, or < 16 bytes for packed weights) are excluded since they may be introduced by
     // optimization patterns and the overhead is negligible.
     size_t offset = 0;
     for (auto& node : resulting_model->get_ordered_ops()) {
-        if (auto cnst = ov::as_type_ptr<ov::op::v0::Constant>(node);
-            cnst && cnst->get_element_type().size() > 0 &&
-            cnst->get_byte_size() / cnst->get_element_type().size() >= 16) {
+        if (auto cnst = ov::as_type_ptr<ov::op::v0::Constant>(node); cnst && meets_weightless_cache_threshold(*cnst)) {
             auto& rt_info = cnst->get_rt_info();
             if (rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static()) == rt_info.end()) {
                 rt_info[ov::WeightlessCacheAttribute::get_type_info_static()] =
@@ -495,7 +499,7 @@ std::shared_ptr<Model> TranslateSession::apply_transformations(std::shared_ptr<M
     if (m_weight_normalization) {
         m_weight_normalization->register_passes(weight_normalization);
     } else {
-        weight_normalization.register_pass<pass::MaterializeGGUFWeights>();
+        weight_normalization.register_pass<pass::PreserveGGUFFileWeights>();
     }
     weight_normalization.run_passes(model);
     ov::pass::Manager manager;

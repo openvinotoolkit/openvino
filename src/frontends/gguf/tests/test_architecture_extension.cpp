@@ -77,6 +77,7 @@ struct MtpFixture {
     bool inverse_embedding_hadamard = false;
     bool separate_embedding = false;
     uint32_t nextn_layers = 1;
+    bool include_unused_quantized_weights = false;
 };
 
 // Remove the generated files even when a test fails.
@@ -193,6 +194,13 @@ std::string write_decoder_gguf(const std::string& dir,
             if (!hadamard_names.empty())
                 weight(prefix + "nextn.shared_head_head.weight", {8, 16});
         }
+    }
+    if (fixture.include_unused_quantized_weights) {
+        using namespace ov::frontend::gguf;
+        writer.raw_tensor("unused.first_q4", {32, 1}, GGUF_TYPE_Q4_0, std::vector<uint8_t>(18));
+        writer.raw_tensor("unused.second_q4", {32, 1}, GGUF_TYPE_Q4_0, std::vector<uint8_t>(18));
+        writer.raw_tensor("unused.q8", {32, 1}, GGUF_TYPE_Q8_0, std::vector<uint8_t>(34));
+        writer.raw_tensor("unused.f16", {1}, GGUF_TYPE_F16, std::vector<uint8_t>(2));
     }
     return writer.write(path) ? path : std::string{};
 }
@@ -559,6 +567,43 @@ TEST(GGUFGenAIExtension, MtpIsOptionalAndSurvivesModelClone) {
     info.erase("draft_io_prefix");
     info.erase("draft_name");
     EXPECT_EQ(adapt_to_genai(legacy).count("mtp_draft"), 1);
+}
+
+TEST(GGUFGenAIExtension, FileQuantizedTypesAreSharedWithMtp) {
+    using namespace ov::frontend::gguf;
+    using QuantizedTypes = std::vector<int64_t>;
+    ScratchDir scratch;
+    ScratchDir float_scratch;
+    MtpFixture fixture;
+    fixture.include_unused_quantized_weights = true;
+    FrontEnd frontend;
+    const auto path = write_decoder_gguf(scratch.path(), "qwen35", 2, false, fixture);
+    const auto float_path = write_decoder_gguf(float_scratch.path(), "qwen35", 2, false, MtpFixture{});
+    const auto combined = frontend.convert(frontend.load(path, LoadOptions{true}));
+    const auto models = adapt_to_genai(combined->clone());
+    const auto float_models = adapt_to_genai(frontend.convert(frontend.load(float_path, LoadOptions{true})));
+    const QuantizedTypes expected{GGUF_TYPE_Q4_0, GGUF_TYPE_Q8_0};
+    for (const auto* component : {"language", "mtp_draft"}) {
+        SCOPED_TRACE(component);
+        const auto& model = models.at(component);
+        const auto& float_model = float_models.at(component);
+        EXPECT_FALSE(model->has_rt_info("gguf_file"));
+        const auto& types = model->get_rt_info<ov::Any>("quantized_types");
+        const auto& float_types = float_model->get_rt_info<ov::Any>("quantized_types");
+        ASSERT_TRUE(types.is<QuantizedTypes>());
+        ASSERT_TRUE(float_types.is<QuantizedTypes>());
+        EXPECT_EQ(types.as<QuantizedTypes>(), expected);
+        EXPECT_TRUE(float_types.as<QuantizedTypes>().empty());
+        EXPECT_EQ(model->inputs().size(), float_model->inputs().size());
+        EXPECT_EQ(model->outputs().size(), float_model->outputs().size());
+    }
+
+    const auto xml = std::filesystem::path(scratch.path()) / "language.xml";
+    ov::serialize(models.at("language"), xml);
+    const auto restored = ov::Core().read_model(xml);
+    const auto& restored_types = restored->get_rt_info<ov::Any>("quantized_types");
+    EXPECT_TRUE(restored_types.is<std::string>());
+    EXPECT_EQ(restored_types.as<QuantizedTypes>(), expected);
 }
 
 TEST(GGUFGenAIExtension, MtpWithoutNextNExposesOnlyTarget) {
