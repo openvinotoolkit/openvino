@@ -493,7 +493,7 @@ bool Node::canBeInPlace() const {
     }
 
     if (getParentEdges().size() != 1 || getParentEdgeAt(0)->getParent()->getChildEdges().size() != 1 ||
-        (getParentEdgeAt(0)->getParent()->isConstant() && !getParentEdgeAt(0)->getChild()->isConstant())) {
+        getParentEdgeAt(0)->getParent()->isConstant()) {
         return false;
     }
 

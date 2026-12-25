@@ -895,7 +895,8 @@ void NormalizeL2::initSupportedPrimitiveDescriptors() {
 
     // TODO [DS]: inplace
     bool canBeInplace = !isDynamicNode() && attrs.src_data_size == attrs.dst_data_size &&
-                        getParentEdgeAt(DATA)->getParent()->getChildEdges().size() == 1;
+                        getParentEdgeAt(DATA)->getParent()->getChildEdges().size() == 1 &&
+                        !getParentEdgeAt(DATA)->getParent()->isConstant();
 
     NodeConfig config;
     config.inConfs.resize(2);
