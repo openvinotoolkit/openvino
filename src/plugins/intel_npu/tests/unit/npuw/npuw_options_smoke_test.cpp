@@ -30,6 +30,7 @@ std::shared_ptr<const ::intel_npu::OptionsDesc> make_options_desc() {
     ::intel_npu::registerNPUWOptions(*desc);
     ::intel_npu::registerNPUWLLMOptions(*desc);
     ::intel_npu::registerNPUWKokoroOptions(*desc);
+    ::intel_npu::registerNPUWBagelOptions(*desc);
     return desc;
 }
 
@@ -185,6 +186,11 @@ std::vector<Case> make_cases() {
         bool_case<::intel_npu::NPUW_KOKORO>("NPUW_KOKORO", "YES", true),
         numeric_case<::intel_npu::NPUW_KOKORO_BLOCK_SIZE>("NPUW_KOKORO_BLOCK_SIZE", "256", uint64_t{256}),
         numeric_case<::intel_npu::NPUW_KOKORO_OVERLAP_SIZE>("NPUW_KOKORO_OVERLAP_SIZE", "32", uint64_t{32}),
+        bool_case<::intel_npu::NPUW_BAGEL>("NPUW_BAGEL", "YES", true),
+        string_case<::intel_npu::NPUW_BAGEL_SEQ_BUCKETS>("NPUW_BAGEL_SEQ_BUCKETS", "2,512", "2,512"),
+        string_case<::intel_npu::NPUW_BAGEL_KV_BUCKETS>("NPUW_BAGEL_KV_BUCKETS", "1024,4096", "1024,4096"),
+        bool_case<::intel_npu::NPUW_BAGEL_FOLD_MASK>("NPUW_BAGEL_FOLD_MASK", "NO", false),
+        numeric_case<::intel_npu::NPUW_BAGEL_MAX_LM_VARIANTS>("NPUW_BAGEL_MAX_LM_VARIANTS", "2", uint64_t{2}),
         {"NPUW_WEIGHTS_HANDLE_PROVIDER",
          {},
          [](const ::intel_npu::Config&) {
@@ -235,6 +241,17 @@ TEST(NPUWConfigOptionsSmokeTest, ScoringTagsSurviveConfigStringRoundTrip) {
 
     EXPECT_TRUE(restored.get<::intel_npu::NPUW_TEXT_RERANK>());
     EXPECT_TRUE(restored.get<::intel_npu::NPUW_TEXT_EMBED>());
+}
+
+TEST(NPUWConfigOptionsSmokeTest, BagelEnableOptionIsCached) {
+    bool found = false;
+    ::intel_npu::for_each_cached_npuw_option([&](auto tag) {
+        using Opt = typename decltype(tag)::type;
+        if (std::string(Opt::key()) == "NPUW_BAGEL") {
+            found = true;
+        }
+    });
+    EXPECT_TRUE(found);
 }
 
 // OPENVINO_NPUW_WC_WEIGHTS mirrors NPUW_WEIGHTS_BANK_NONCOHERENT: an explicitly set property wins over the
