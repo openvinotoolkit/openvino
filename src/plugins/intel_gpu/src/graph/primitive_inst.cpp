@@ -3960,11 +3960,12 @@ bool primitive_inst::is_valid_fusion() const {
         if (!get_node().get_selected_impl()) {
             LOG_AND_RETURN_FALSE(_node);
         }
-        // ternocl_int2 folds its fused chain into the GEMM epilogue itself (see its validate_impl).
+        // ternocl_int2 and gemm_gemv_woq_opt fold their fused chain into the GEMM epilogue themselves.
         if (!data_type_traits::is_i8_u8(get_node().get_input_layout(0).data_type) &&
             (get_node().get_selected_impl()->get_kernel_name().find("fully_connected_gpu_bf_tiled") == std::string::npos) &&
             (get_node().get_selected_impl()->get_kernel_name().find("fully_connected_gpu_bfyx_ref") == std::string::npos) &&
-            (get_node().get_selected_impl()->get_kernel_name() != "ternocl_int2")) {
+            (get_node().get_selected_impl()->get_kernel_name() != "ternocl_int2") &&
+            (get_node().get_selected_impl()->get_kernel_name() != "gemm_gemv_woq_opt")) {
             LOG_AND_RETURN_FALSE(_node);
         }
     }
