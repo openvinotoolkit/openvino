@@ -174,6 +174,11 @@ bool GatedResidual::isSupportedOperation(const std::shared_ptr<const ov::Node>& 
             errorMessage = "Only GatedResidual operation is supported";
             return false;
         }
+        // The CPU kernels implement the GATED kind only.
+        if (gr->get_config().kind != ov::op::internal::GatedResidual::Kind::GATED) {
+            errorMessage = "GatedResidual kind MANIFOLD is not supported by the CPU plugin.";
+            return false;
+        }
         // Every mode runs JIT kernels built for avx2 and avx512_core only.
         if (!ov::with_cpu_x86_avx2()) {
             errorMessage = "GatedResidual requires at least AVX2.";

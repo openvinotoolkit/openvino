@@ -99,6 +99,7 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/op/detection_output.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/dft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/divide.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/dsa_prepare.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/einsum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/elu.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/embedding_segments_sum.cpp

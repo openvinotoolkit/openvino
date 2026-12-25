@@ -229,6 +229,8 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/group_normalization_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/hash_key_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/histc_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/hyper_connection_post_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/hyper_connection_pre_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/istft_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/loop_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/lora_gpu_test.cpp
