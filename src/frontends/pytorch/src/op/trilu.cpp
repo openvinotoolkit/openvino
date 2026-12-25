@@ -10,6 +10,7 @@
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater_eq.hpp"
 #include "openvino/op/less_eq.hpp"
+#include "openvino/op/non_zero.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
@@ -64,5 +65,52 @@ OutputVector translate_triu(const NodeContext& context) {
 OutputVector translate_tril(const NodeContext& context) {
     return translate_base_triu_tril(context, false);
 };
+
+namespace {
+OutputVector translate_base_trilu_indices(const NodeContext& context, bool upper) {
+    // aten::tril_indices(int row, int col, int? offset=0, *, ScalarType? dtype=4, Layout? layout=None, Device? device=None, bool? pin_memory=None)
+    num_inputs_check(context, 2, 7);
+    auto row = context.mark_node(std::make_shared<v0::Convert>(context.get_input(0), element::i32));
+    auto col = context.mark_node(std::make_shared<v0::Convert>(context.get_input(1), element::i32));
+    auto zero = context.mark_node(v0::Constant::create(element::i32, Shape{}, {0}));
+    auto one = context.mark_node(v0::Constant::create(element::i32, Shape{}, {1}));
+
+    auto row_range = context.mark_node(std::make_shared<v4::Range>(zero, row, one, element::i32));
+    row_range = context.mark_node(std::make_shared<v0::Unsqueeze>(row_range, one));
+    auto col_range = context.mark_node(std::make_shared<v4::Range>(zero, col, one, element::i32));
+    col_range = context.mark_node(std::make_shared<v0::Unsqueeze>(col_range, zero));
+
+    Output<Node> rhs = row_range;
+    if (!context.input_is_none(2)) {
+        auto offset = context.mark_node(std::make_shared<v0::Convert>(context.get_input(2), element::i32));
+        rhs = context.mark_node(std::make_shared<v1::Add>(row_range, offset));
+    }
+
+    Output<Node> mask;
+    if (upper) {
+        mask = context.mark_node(std::make_shared<v1::GreaterEqual>(col_range, rhs));
+    } else {
+        mask = context.mark_node(std::make_shared<v1::LessEqual>(col_range, rhs));
+    }
+
+    auto target_type = element::i64;
+    if (context.has_attribute("dtype")) {
+        target_type = context.get_attribute<element::Type>("dtype");
+    } else if (!context.input_is_none(3)) {
+        auto dtype_val = context.const_input<int64_t>(3);
+        target_type = convert_dtype(dtype_val);
+    }
+    auto indices = context.mark_node(std::make_shared<v3::NonZero>(mask, target_type));
+    return {indices};
+}
+}  // namespace
+
+OutputVector translate_triu_indices(const NodeContext& context) {
+    return translate_base_trilu_indices(context, true);
+}
+
+OutputVector translate_tril_indices(const NodeContext& context) {
+    return translate_base_trilu_indices(context, false);
+}
 
 }  // namespace ov::frontend::pytorch::op
