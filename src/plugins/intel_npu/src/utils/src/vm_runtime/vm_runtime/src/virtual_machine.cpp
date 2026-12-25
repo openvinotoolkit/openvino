@@ -23,6 +23,7 @@
 #include "utils/math.hpp"
 #include "utils/network_metadata.hpp"
 #include "utils/parameters.hpp"
+#include "utils/recording.hpp"
 #include "vm_runtime/npu_vm_runtime.hpp"
 
 #include <ze_api.h>
@@ -900,35 +901,7 @@ bool VMEngine::submitRecordedCmdLists(npu_vm_runtime_execute_params2_t* params) 
 }
 
 bool VMEngine::hostCodeExecutionRequired(npu_vm_runtime_execute_params2_t* params) {
-    auto& executionContext = _state.getExecutionContext();
-
-    if (!executionContext.isRecordedCmdListReusable()) {
-        return true;
-    }
-
-    constexpr uint32_t dirtyFlagNone = static_cast<uint32_t>(MemRef::DirtyFlag::NONE);
-    uint32_t tensorDirtyBits = dirtyFlagNone;
-    if (params->pInputs) {
-        for (uint32_t i = 0; i < params->numOfInputs; ++i) {
-            auto inputMemRefHandle = params->pInputs[i];
-            auto inputMemRef = reinterpret_cast<npu_vm_runtime_mem_ref*>(inputMemRefHandle);
-            if (inputMemRef != nullptr && inputMemRef->dirtyFlags != dirtyFlagNone) {
-                tensorDirtyBits |= inputMemRef->dirtyFlags;
-            }
-        }
-    }
-
-    if (params->pOutputs) {
-        for (uint32_t i = 0; i < params->numOfOutputs; ++i) {
-            auto outputMemRefHandle = params->pOutputs[i];
-            auto outputMemRef = reinterpret_cast<npu_vm_runtime_mem_ref*>(outputMemRefHandle);
-            if (outputMemRef != nullptr && outputMemRef->dirtyFlags != dirtyFlagNone) {
-                tensorDirtyBits |= outputMemRef->dirtyFlags;
-            }
-        }
-    }
-
-    return tensorDirtyBits != dirtyFlagNone;
+    return intel_npu::vm::recordingRequired(_state.getExecutionContext().isRecordedCmdListReusable(), *params);
 }
 
 void VMEngine::setLevelZeroObjects(ze_context_handle_t ctx, ze_graph_dditable_ext_t* graphDdiTableExt) {

@@ -21,6 +21,7 @@
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
@@ -136,6 +137,12 @@ public:
     static std::shared_ptr<ov::Model> createModelByName(const std::string& modelName);
 
     RuntimeCompareSetupResult prepareRuntimeCompareContext(const std::shared_ptr<ov::Model>& model);
+    void runDynamicShapeTransition(bool startLarge);
+    void checkRankZeroScale(bool scalarFirst);
+    void checkZeroIO(const std::shared_ptr<ov::Model>& model,
+                     ov::InferRequest& request,
+                     ov::InferRequest& reference,
+                     bool replaceInput);
 
 protected:
     ov::Core core;
@@ -290,67 +297,13 @@ TEST_P(InferWithHostCompileTests, CompileAndImportFromTensorAndInfer) {
     OV_ASSERT_NO_THROW(reqDynamic.infer());
 }
 
-// Compile, infer with a large shape, then shrink the input shape and verify the dynamic v2 execution path still
-// produces the expected outputs and runtime state transitions.
 TEST_P(InferWithHostCompileTests, CompileAndInferWithDecreasedSize) {
-    // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-
-    auto model = createModelByName(selectedModelName);
-    ScopedLogCapture logCapture;
-
-    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
-    auto setupResult = prepareRuntimeCompareContext(model);
-    if (setupResult.status == RuntimeCompareStatus::fail) {
-        FAIL() << setupResult.message;
-    }
-    if (setupResult.status == RuntimeCompareStatus::skip) {
-        GTEST_SKIP() << setupResult.message;
-    }
-    auto& testContext = setupResult.context;
-
-    // Start with the largest shape allowed by the model's declared bounds.
-    const ov::Shape shape = makeInputShape(model, 1, true);
-
-    ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor,
-                            "CompileAndInferWithDecreasedSize_first");
-
-    logCapture.clear();
-    inferAndCompare(model, testContext.reqDynamic, testContext.reqReference, "CompileAndInferWithDecreasedSize_second");
-
-    ov::Tensor inTensor1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor1,
-                            "CompileAndInferWithDecreasedSize_third");
-
-    logCapture.clear();
-
-    const ov::Shape shape2 = makeInputShape(model, 1, false);
-
-    ov::Tensor inTensor3 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape2, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor3,
-                            "CompileAndInferWithDecreasedSize_fourth");
+    runDynamicShapeTransition(true);
 }
 
-// Compile, infer with a small shape, then grow the input shape and verify the dynamic v2 execution path still
-// produces the expected outputs and runtime state transitions.
-TEST_P(InferWithHostCompileTests, CompileAndInferWithIncreasedSize) {
-    // Skip test according to plugin specific disabledTestPatterns() (if any)
-    SKIP_IF_CURRENT_TEST_IS_DISABLED()
-
+void InferWithHostCompileTests::runDynamicShapeTransition(bool startLarge) {
     auto model = createModelByName(selectedModelName);
-    ScopedLogCapture logCapture;
-
-    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
     auto setupResult = prepareRuntimeCompareContext(model);
     if (setupResult.status == RuntimeCompareStatus::fail) {
         FAIL() << setupResult.message;
@@ -358,38 +311,44 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithIncreasedSize) {
     if (setupResult.status == RuntimeCompareStatus::skip) {
         GTEST_SKIP() << setupResult.message;
     }
-
     auto& testContext = setupResult.context;
 
-    // Start with the smallest shape allowed by the model's declared bounds.
-    const ov::Shape shape = makeInputShape(model, 1, false);
+    const auto initial = makeInputShape(model, 1, startLarge);
+    const auto other = makeInputShape(model, 1, !startLarge);
+    ASSERT_NE(initial, other);
+    const auto type = model->input().get_element_type();
+    const auto first = ov::test::utils::create_and_fill_tensor(type, initial, 100, 0);
+    const auto replacement = ov::test::utils::create_and_fill_tensor(type, initial, 100, 0);
+    const auto changed = ov::test::utils::create_and_fill_tensor(type, other, 100, 0);
+    auto& request = testContext.reqDynamic;
+    auto& reference = testContext.reqReference;
+    const auto check = [&](const ov::Tensor& input, const std::string& stage) {
+        SCOPED_TRACE(stage);
+        ASSERT_NO_FATAL_FAILURE(setInputInferAndCompare(model, request, reference, input, stage));
+        const auto output = request.get_output_tensor();
+        const auto expected = reference.get_output_tensor();
+        EXPECT_EQ(output.get_shape(), expected.get_shape());
+        EXPECT_EQ(output.get_byte_size(), expected.get_byte_size());
+    };
+    ASSERT_NO_FATAL_FAILURE(check(first, "initial"));
+    ASSERT_NO_FATAL_FAILURE(inferAndCompare(model, request, reference, "reuse"));
+    ASSERT_NO_FATAL_FAILURE(check(replacement, "replace"));
+    ASSERT_NO_FATAL_FAILURE(check(changed, "resize"));
+    ASSERT_NO_FATAL_FAILURE(check(first, "restore"));
 
-    ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor,
-                            "CompileAndInferWithIncreasedSize_first");
+    const auto minimum = model->input().get_partial_shape().get_min_shape();
+    if (minimum != initial && minimum != other) {
+        ASSERT_NO_FATAL_FAILURE(check(ov::test::utils::create_and_fill_tensor(type, minimum, 100, 0), "minimum"));
+    }
+    auto oversized = makeInputShape(model, 1, true);
+    ++oversized.at(1);
+    EXPECT_THROW(request.set_input_tensor(ov::Tensor(type, oversized)), ov::Exception);
+    EXPECT_THROW(request.set_input_tensor(ov::Tensor(type, {1})), ov::Exception);
+}
 
-    logCapture.clear();
-    inferAndCompare(model, testContext.reqDynamic, testContext.reqReference, "CompileAndInferWithIncreasedSize_second");
-
-    ov::Tensor inTensor1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor1,
-                            "CompileAndInferWithIncreasedSize_third");
-
-    logCapture.clear();
-    const ov::Shape shape2 = makeInputShape(model, 1, true);
-
-    ov::Tensor inTensor3 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape2, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor3,
-                            "CompileAndInferWithIncreasedSize_fourth");
+TEST_P(InferWithHostCompileTests, CompileAndInferWithIncreasedSize) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    runDynamicShapeTransition(false);
 }
 
 // Exercise imported Level Zero tensors and verify output correctness and runtime state transitions for host-backed
@@ -423,75 +382,108 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
     logCapture.clear();
     ov::InferRequest reqDynamic1 = testContext.compiledModel.create_infer_request();
     ov::InferRequest reqReference1 = testContext.referenceCompiledModel.create_infer_request();
-    setInputInferAndCompare(model, reqDynamic1, reqReference1, inTensor, "CompileAndInferWithZeroTensor_second");
+    ASSERT_NO_FATAL_FAILURE(setInputInferAndCompare(model, reqDynamic1, reqReference1, inTensor, "second_request"));
+    testContext.reqDynamic = ov::InferRequest{};
+    checkZeroIO(model, reqDynamic1, reqReference1, true);
+}
 
-    logCapture.clear();
-    auto zeroContext = core.get_default_context(target_device);
-    auto inputTensorForThirdInfer = zeroContext.create_host_tensor(model->input().get_element_type(), shape);
-    auto inputSourceForThirdInfer =
-        ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 50);
-    ASSERT_EQ(inputSourceForThirdInfer.get_byte_size(), inputTensorForThirdInfer.get_byte_size());
-    std::memcpy(inputTensorForThirdInfer.data(),
-                inputSourceForThirdInfer.data(),
-                inputSourceForThirdInfer.get_byte_size());
-    setInputInferAndCompare(model,
-                            reqDynamic1,
-                            reqReference1,
-                            inputTensorForThirdInfer,
-                            "CompileAndInferWithZeroTensor_third");
+void InferWithHostCompileTests::checkZeroIO(const std::shared_ptr<ov::Model>& model,
+                                          ov::InferRequest& request,
+                                          ov::InferRequest& reference,
+                                          bool replaceInput) {
+    auto context = core.get_default_context(target_device);
+    const auto shape = makeInputShape(model, 1, true);
+    const auto type = model->input().get_element_type();
+    auto input = context.create_host_tensor(type, shape);
+    ov::test::utils::create_and_fill_tensor(type, shape, 100, 50).copy_to(input);
+    ASSERT_NO_FATAL_FAILURE(setInputInferAndCompare(model, request, reference, input, "zero_input"));
+    auto host = ov::test::utils::create_and_fill_tensor(type, shape, 100, 0);
+    if (replaceInput) {
+        auto replacement = context.create_host_tensor(type, shape);
+        ASSERT_NE(input.data(), replacement.data());
+        host.copy_to(replacement);
+        ASSERT_NO_FATAL_FAILURE(setInputInferAndCompare(model, request, reference, replacement, "replace_zero_input"));
+    }
+    const auto outputShape = request.get_output_tensor().get_shape();
+    const auto outputType = model->output().get_element_type();
+    auto output = context.create_host_tensor(outputType, outputShape);
+    request.set_output_tensor(output);
+    ASSERT_NO_FATAL_FAILURE(inferAndCompare(model, request, reference, "zero_io"));
+    auto replacement = context.create_host_tensor(outputType, outputShape);
+    ASSERT_NE(output.data(), replacement.data());
+    request.set_output_tensor(replacement);
+    ASSERT_NO_FATAL_FAILURE(setInputInferAndCompare(model, request, reference, host, "host_input_zero_output"));
+    EXPECT_EQ(request.get_output_tensor().data(), replacement.data());
+}
 
-    logCapture.clear();
-    auto inputHostTensorForForthInfer = zeroContext.create_host_tensor(model->input().get_element_type(), shape);
-    auto hostTensorSourceForForthInfer =
-        ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    ASSERT_EQ(hostTensorSourceForForthInfer.get_byte_size(), inputHostTensorForForthInfer.get_byte_size())
-        << "Source and destination tensors must have identical byte sizes for copy";
-    std::memcpy(inputHostTensorForForthInfer.data(),
-                hostTensorSourceForForthInfer.data(),
-                hostTensorSourceForForthInfer.get_byte_size());
-    setInputInferAndCompare(model,
-                            reqDynamic1,
-                            reqReference1,
-                            inputHostTensorForForthInfer,
-                            "CompileAndInferWithZeroTensor_fourth");
+TEST_P(InferWithHostCompileTests, DynamicInputStaticOutputSkipsPrediction) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    ScopedLogCapture capture;
+    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
+    auto original = createModelByName(selectedModelName);
+    auto input = original->get_parameters().front();
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 1, 2});
+    auto mean = std::make_shared<ov::op::v1::ReduceMean>(input, axes, true);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{mean}, ov::ParameterVector{input});
+    ASSERT_TRUE(model->input().get_partial_shape().is_dynamic());
+    ASSERT_TRUE(model->output().get_partial_shape().is_static());
+    auto setup = prepareRuntimeCompareContext(model);
+    if (setup.status == RuntimeCompareStatus::skip) {
+        GTEST_SKIP() << setup.message;
+    }
+    ASSERT_NE(setup.status, RuntimeCompareStatus::fail) << setup.message;
+    auto& ctx = setup.context;
+    for (bool large : {false, true}) {
+        auto tensor = ov::test::utils::create_and_fill_tensor(ov::element::f32, makeInputShape(original, 1, large), 2, 0);
+        ctx.reqDynamic.set_input_tensor(tensor);
+        ctx.reqReference.set_input_tensor(tensor);
+        capture.clear();
+        ASSERT_NO_FATAL_FAILURE(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, "static_output"));
+        const auto log = capture.str();
+        ASSERT_NE(log.find("execute_vm_runtime - started"), std::string::npos);
+        EXPECT_EQ(log.find("predict_output_shapes - started"), std::string::npos);
+    }
+}
 
-    logCapture.clear();
-    auto outputShape = reqDynamic1.get_tensor(model->output()).get_shape();
-    auto zeroOutputTensorForFifthInfer =
-        zeroContext.create_host_tensor(model->output().get_element_type(), outputShape);
-    auto hostTensorSourceForOutputForFifthInfer =
-        ov::test::utils::create_and_fill_tensor(model->output().get_element_type(), outputShape, 100, 0);
-    ASSERT_EQ(hostTensorSourceForOutputForFifthInfer.get_byte_size(), zeroOutputTensorForFifthInfer.get_byte_size())
-        << "Source and destination tensors must have identical byte sizes for copy";
-    std::memcpy(zeroOutputTensorForFifthInfer.data(),
-                hostTensorSourceForOutputForFifthInfer.data(),
-                hostTensorSourceForOutputForFifthInfer.get_byte_size());
-    OV_ASSERT_NO_THROW(reqDynamic1.set_tensor(model->output(), zeroOutputTensorForFifthInfer));
-    inferAndCompare(model, reqDynamic1, reqReference1, "CompileAndInferWithZeroTensor_fifth");
-
-    logCapture.clear();
-    auto inputTensorForSixthInfer =
-        ov::test::utils::create_and_fill_tensor(model->input().get_element_type(),
-                                                reqDynamic1.get_tensor(model->input()).get_shape(),
-                                                100,
-                                                0);
-
-    auto outputShapeForSixthInfer = reqDynamic1.get_tensor(model->output()).get_shape();
-    auto zeroOutputTensorForSixthInfer =
-        zeroContext.create_host_tensor(model->output().get_element_type(), outputShapeForSixthInfer);
-    auto hostTensorSourceForOutputForSixthInfer =
-        ov::test::utils::create_and_fill_tensor(model->output().get_element_type(), outputShapeForSixthInfer, 100, 0);
-    ASSERT_EQ(hostTensorSourceForOutputForSixthInfer.get_byte_size(), zeroOutputTensorForSixthInfer.get_byte_size())
-        << "Source and destination tensors must have identical byte sizes for copy";
-    std::memcpy(zeroOutputTensorForSixthInfer.data(),
-                hostTensorSourceForOutputForSixthInfer.data(),
-                hostTensorSourceForOutputForSixthInfer.get_byte_size());
-    OV_ASSERT_NO_THROW(reqDynamic1.set_tensor(model->output(), zeroOutputTensorForSixthInfer));
-    setInputInferAndCompare(model,
-                            reqDynamic1,
-                            reqReference1,
-                            inputTensorForSixthInfer,
-                            "CompileAndInferWithZeroTensor_sixth");
+TEST_P(InferWithHostCompileTests, DependentAndIndependentBranches) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    auto first = createModelByName(selectedModelName);
+    auto second = createModelByName(selectedModelName);
+    auto left = first->get_parameters().front();
+    auto right = second->get_parameters().front();
+    right->set_friendly_name("independent_input");
+    right->output(0).get_tensor().set_names({"independent_input"});
+    const auto scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {2.0f});
+    const auto dependent = std::make_shared<ov::op::v1::Multiply>(first->get_results().front()->input_value(0), scale);
+    auto independent = second->get_results().front()->input_value(0);
+    independent.get_tensor().set_names({"independent_output"});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{dependent, independent}, ov::ParameterVector{left, right});
+    auto setup = prepareRuntimeCompareContext(model);
+    if (setup.status == RuntimeCompareStatus::skip) {
+        GTEST_SKIP() << setup.message;
+    }
+    ASSERT_NE(setup.status, RuntimeCompareStatus::fail) << setup.message;
+    auto& request = setup.context.reqDynamic;
+    auto& reference = setup.context.reqReference;
+    const auto shape = makeInputShape(first, 1, false);
+    auto input = ov::test::utils::create_and_fill_tensor(ov::element::f32, shape, 100, 0);
+    auto fixed = ov::test::utils::create_and_fill_tensor(ov::element::f32, shape, 100, 50);
+    for (auto* current : {&request, &reference}) {
+        current->set_input_tensor(0, input);
+        current->set_input_tensor(1, fixed);
+    }
+    for (int round = 0; round < 2; ++round) {
+        SCOPED_TRACE(round);
+        if (round == 1) {
+            std::memset(input.data(), 0, input.get_byte_size());
+        }
+        request.infer();
+        reference.infer();
+        for (size_t port = 0; port < 2; ++port) {
+            SCOPED_TRACE(port);
+            compareInferenceResult(model, request, reference, port);
+        }
+    }
 }
 
 TEST_P(InferWithHostCompileTests, DynamicBatchUsesOneVMExecution) {
@@ -557,54 +549,49 @@ TEST_P(InferWithHostCompileTests, DynamicBatchUsesOneVMExecution) {
     compareInferenceResult(model, reqDynamic1, reqReference1);
 
     ASSERT_EQ(countVMExecutions(logCapture.str()), 1u) << logCapture.str();
-}
 
-// ── V2: NPU_SHARED_COMMON_QUEUE=YES and =NO baseline ─────────────────────────
-//
-// shared=YES → DynamicPipeline::DynamicPipeline() calls ensure(..., queue->handle(), ...)
-// shared=NO  → ensure(..., nullptr, ...)  (vm_runtime owns the internal queue)
-// Verifies first-infer, reuse (same ptr), new-ptr, and shape-change for both modes.
-TEST_P(InferWithHostCompileTests, SharedCommonQueue_BasicInferAndReuse) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED()
-
-    for (bool sharedQueue : {true, false}) {
-        ov::AnyMap cfg = configuration;
-        cfg[ov::intel_npu::shared_common_queue.name()] = sharedQueue;
-
-        auto model = createModelByName(selectedModelName);
-        RuntimeCompareSetupResult setupResult;
-        {
-            auto savedCfg = configuration;
-            configuration = cfg;
-            setupResult = prepareRuntimeCompareContext(model);
-            configuration = savedCfg;
+    auto& request = testContext.reqDynamic;
+    auto& reference = testContext.reqReference;
+    const auto type = model->input().get_element_type();
+    const auto first = tensorBatch.front();
+    const auto second = tensorBatch.back();
+    const auto third = ov::test::utils::create_and_fill_tensor(type, singleBatchShape, 100, 200);
+    const auto fourth = ov::test::utils::create_and_fill_tensor(type, singleBatchShape, 100, 300);
+    const auto checkBatch = [&](const std::vector<ov::Tensor>& slices, bool packed, const char* stage) {
+        SCOPED_TRACE(stage);
+        const auto shape = makeInputShape(model, slices.size(), false);
+        ov::Tensor contiguous(type, shape);
+        auto* destination = static_cast<unsigned char*>(contiguous.data());
+        for (const auto& slice : slices) {
+            std::memcpy(destination, slice.data(), slice.get_byte_size());
+            destination += slice.get_byte_size();
         }
-        if (setupResult.status == RuntimeCompareStatus::fail) {
-            FAIL() << "shared=" << sharedQueue << ": " << setupResult.message;
+        ov::Tensor expectedInput(type, shape);
+        contiguous.copy_to(expectedInput);
+        reference.set_input_tensor(expectedInput);
+        if (packed) {
+            request.set_input_tensor(contiguous);
+        } else {
+            request.set_tensors(testContext.compiledModel.input(), slices);
         }
-        if (setupResult.status == RuntimeCompareStatus::skip) {
-            GTEST_SKIP() << setupResult.message;
-        }
-        auto& ctx = setupResult.context;
-        const std::string tag = sharedQueue ? "shared" : "nonshared";
-
-        const ov::Shape shape = makeInputShape(model, 1, true);
-        ov::Tensor t0 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t0, tag + "_first"));
-        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_reuse"));
-
-        ov::Tensor t1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 200, 0);
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t1, tag + "_new_ptr"));
-
-        const ov::Shape shape2 = makeInputShape(model, 1, false);
-        ov::Tensor t2 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape2, 50, 0);
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t2, tag + "_shape_change"));
-    }
+        logCapture.clear();
+        ASSERT_NO_FATAL_FAILURE(inferAndCompare(model, request, reference, stage));
+        ASSERT_EQ(countVMExecutions(logCapture.str()), 1u) << logCapture.str();
+        EXPECT_EQ(request.get_output_tensor().get_shape(), makeOutputShape(selectedModelName, shape));
+        EXPECT_EQ(request.get_output_tensor().get_byte_size(), reference.get_output_tensor().get_byte_size());
+    };
+    ASSERT_NO_FATAL_FAILURE(checkBatch({first, second}, false, "first_split"));
+    ASSERT_NO_FATAL_FAILURE(checkBatch({first, third}, false, "replace_second"));
+    ASSERT_NO_FATAL_FAILURE(checkBatch({fourth, third}, false, "replace_first"));
+    ASSERT_NO_FATAL_FAILURE(checkBatch({fourth, third}, true, "equivalent_packed"));
+    ASSERT_NO_FATAL_FAILURE(checkBatch({first, second, third}, false, "grow_split"));
+    ASSERT_NO_FATAL_FAILURE(checkBatch({first, second}, false, "shrink_split"));
+    ASSERT_NO_FATAL_FAILURE(checkBatch({first}, true, "single"));
 }
 
 TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
 
     for (bool sharedQueue : {true, false}) {
         ov::AnyMap cfg = configuration;
@@ -634,18 +621,31 @@ TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
         OV_ASSERT_NO_THROW(
             setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, hostInput, tag + "_host_input_baseline"));
 
-        auto zeroInput = zeroContext.create_host_tensor(model->input().get_element_type(), shape);
-        auto zeroInputSource =
-            ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 1);
-        ASSERT_EQ(zeroInputSource.get_byte_size(), zeroInput.get_byte_size());
-        std::memcpy(zeroInput.data(), zeroInputSource.data(), zeroInputSource.get_byte_size());
-        OV_ASSERT_NO_THROW(
-            setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, zeroInput, tag + "_zero_input"));
-
-        const auto outputShape = ctx.reqDynamic.get_tensor(model->output()).get_shape();
-        auto zeroOutput = zeroContext.create_host_tensor(model->output().get_element_type(), outputShape);
-        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), zeroOutput));
-        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_zero_output"));
+        SCOPED_TRACE(tag);
+        auto paddedShape = shape;
+        ++paddedShape.at(2);
+        ov::Tensor storage(hostInput.get_element_type(), paddedShape);
+        ov::Tensor strided(storage, ov::Coordinate(shape.size(), 0), ov::Coordinate(shape.begin(), shape.end()));
+        ASSERT_FALSE(strided.is_continuous());
+        hostInput.copy_to(strided);
+        bool supported = true;
+        try {
+            ctx.reqDynamic.set_input_tensor(strided);
+        } catch (const ov::Exception& error) {
+            if (std::string_view(error.what()).find("non-contiguous memory layout (custom strides), which is not supported") ==
+                std::string_view::npos) {
+                throw;
+            }
+            supported = false;
+            RecordProperty(tag + "_strided", "unsupported");
+        }
+        if (supported) {
+            ScopedLogCapture capture;
+            ASSERT_NO_FATAL_FAILURE(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_strided"));
+            const auto copied = capture.str().find("copy bytes from user tensor") != std::string::npos;
+            RecordProperty(tag + "_strided", copied ? "copy observed" : "no copy marker observed");
+        }
+        ASSERT_NO_FATAL_FAILURE(checkZeroIO(model, ctx.reqDynamic, ctx.reqReference, false));
 
         const ov::Shape shape2 = makeInputShape(model, 1, false);
         auto zeroInput2 = zeroContext.create_host_tensor(model->input().get_element_type(), shape2);
@@ -739,50 +739,42 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_WorkloadType) {
 TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
-    for (bool sharedQueue : {true, false}) {
-        for (bool turbo : {false, true}) {
+    auto model = createModelByName(selectedModelName);
+    ov::CompiledModel refModel;
+    try {
+        refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
+    } catch (const ov::Exception& e) {
+        GTEST_SKIP() << "TEMPLATE plugin unavailable: " << e.what();
+    }
+    const auto shape = makeInputShape(model, 1, true);
+    const auto input = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
+
+    for (bool turbo : {false, true}) {
+        for (bool sharedQueue : {true, false}) {
+            SCOPED_TRACE(::testing::Message() << "shared_common_queue=" << sharedQueue << ", turbo=" << turbo);
             ov::AnyMap cfg = configuration;
             cfg[ov::intel_npu::shared_common_queue.name()] = sharedQueue;
             cfg[ov::intel_npu::turbo.name()] = turbo;
 
-            auto model = createModelByName(selectedModelName);
             ov::CompiledModel compiledModel;
             try {
-                auto savedCfg = configuration;
-                configuration = cfg;
-                compiledModel = core.compile_model(model, target_device, configuration);
-                configuration = savedCfg;
+                compiledModel = core.compile_model(model, target_device, cfg);
             } catch (const ov::Exception& e) {
-                GTEST_SKIP() << "turbo compile-time config not supported: " << e.what();
-            }
-            ov::CompiledModel refModel;
-            try {
-                refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-            } catch (const ov::Exception&) {
-                GTEST_SKIP() << "TEMPLATE plugin unavailable";
+                constexpr std::string_view unsupported = "Turbo is not supported by the current driver";
+                if (!turbo || std::string_view(e.what()).find(unsupported) == std::string_view::npos) {
+                    throw;
+                }
+                const auto properties = core.get_property(target_device, ov::supported_properties);
+                if (std::find(properties.begin(), properties.end(), ov::intel_npu::turbo) != properties.end()) {
+                    throw;
+                }
+                RecordProperty(sharedQueue ? "shared_turbo_unsupported" : "nonshared_turbo_unsupported", e.what());
+                continue;
             }
 
             auto reqDynamic = compiledModel.create_infer_request();
             auto reqRef = refModel.create_infer_request();
-            const ov::Shape shape = makeInputShape(model, 1, true);
-            ov::Tensor inTensor =
-                ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-            OV_ASSERT_NO_THROW(reqDynamic.set_input_tensor(0, inTensor));
-            OV_ASSERT_NO_THROW(reqRef.set_input_tensor(0, inTensor));
-            try {
-                reqDynamic.infer();
-                OV_ASSERT_NO_THROW(reqRef.infer());
-                OV_ASSERT_NO_THROW(compareInferenceResult(model, reqDynamic, reqRef));
-            } catch (const ov::Exception& e) {
-                if (!turbo) {
-                    FAIL() << "Unexpected turbo=false compile-time failure: " << e.what();
-                }
-                const std::string errorMsg = e.what();
-                const bool gotExpectedRuntimeError = errorMsg.find("QUEUE_OPTIONS") != std::string::npos ||
-                                                     errorMsg.find("configCmdQueue") != std::string::npos ||
-                                                     errorMsg.find("vm_runtime") != std::string::npos;
-                ASSERT_TRUE(gotExpectedRuntimeError) << "Unexpected turbo compile-time failure reason: " << errorMsg;
-            }
+            OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqDynamic, reqRef, input, "CompileTimeConfig_Turbo"));
         }
     }
 }
@@ -1033,43 +1025,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel) 
     OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_EFFICIENT_to_DEFAULT"));
 }
 
-// TURBO is a compile-time command queue option. Verify both compile-time values
-// for the shared common queue configuration.
-TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_SharedCommonQueue) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED()
-
-    auto model = createModelByName(selectedModelName);
-    ov::CompiledModel refModel;
-    try {
-        refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-    } catch (const ov::Exception&) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable";
-    }
-    const ov::Shape shape = makeInputShape(model, 1, true);
-    ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-
-    for (bool turbo : {false, true}) {
-        ov::AnyMap cfg = configuration;
-        cfg[ov::intel_npu::shared_common_queue.name()] = true;
-        cfg[ov::intel_npu::turbo.name()] = turbo;
-
-        ov::CompiledModel compiledModel;
-        try {
-            compiledModel = core.compile_model(model, target_device, cfg);
-        } catch (const ov::Exception& e) {
-            GTEST_SKIP() << "turbo compile-time config not supported: " << e.what();
-        }
-
-        auto reqDynamic = compiledModel.create_infer_request();
-        auto reqRef = refModel.create_infer_request();
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model,
-                                                   reqDynamic,
-                                                   reqRef,
-                                                   inTensor,
-                                                   turbo ? "Turbo_ON_compile_time" : "Turbo_OFF_compile_time"));
-    }
-}
-
 // ── V2: set_property between two InferRequests from the same CompiledModel ────
 //
 // Both InferRequests call _graph->get_command_queue_desc() on every push(), so
@@ -1225,42 +1180,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel_N
     OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_nonshared_EFFICIENT_to_DEFAULT"));
 }
 
-TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_NonSharedCommonQueue) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED()
-
-    auto model = createModelByName(selectedModelName);
-    ov::CompiledModel refModel;
-    try {
-        refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-    } catch (const ov::Exception&) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable";
-    }
-    const ov::Shape shape = makeInputShape(model, 1, true);
-    ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-
-    for (bool turbo : {false, true}) {
-        ov::AnyMap cfg = configuration;
-        cfg[ov::intel_npu::shared_common_queue.name()] = false;
-        cfg[ov::intel_npu::turbo.name()] = turbo;
-
-        ov::CompiledModel compiledModel;
-        try {
-            compiledModel = core.compile_model(model, target_device, cfg);
-        } catch (const ov::Exception& e) {
-            GTEST_SKIP() << "turbo compile-time config not supported in nonshared queue mode: " << e.what();
-        }
-
-        auto reqDynamic = compiledModel.create_infer_request();
-        auto reqRef = refModel.create_infer_request();
-        OV_ASSERT_NO_THROW(
-            setInputInferAndCompare(model,
-                                    reqDynamic,
-                                    reqRef,
-                                    inTensor,
-                                    turbo ? "Turbo_nonshared_ON_compile_time" : "Turbo_nonshared_OFF_compile_time"));
-    }
-}
-
 TEST_P(InferWithHostCompileTests, SetProperty_Priority_BetweenTwoRequests_NonSharedCommonQueue) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
@@ -1304,19 +1223,11 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_BetweenTwoRequests_NonSha
     OV_ASSERT_NO_THROW(inferAndCompare(model, reqB, reqRef, "TwoReq_nonshared_B_HIGH_to_LOW"));
 }
 
-// ── V2 MemRef reuse: same-pointer / same-shape input ──────────────────────────
-//
-// Exercises the v2 execution path across repeated inferences with:
-//  - same tensor pointer / same shape
-//  - different tensor pointer / same shape
-//  - different shape
-// Validates output correctness for all cases (this test does not assert on specific log messages).
-// The test is skipped when the v2 code path is not active (i.e., when
-// "execute_vm_runtime - started" is absent from the first-inference logs).
 TEST_P(InferWithHostCompileTests, MemRefReuse_SamePtrSameShape) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
     for (bool sharedQueue : {true, false}) {
+        SCOPED_TRACE(::testing::Message() << "shared_common_queue=" << sharedQueue);
         ov::AnyMap cfg = configuration;
         cfg[ov::intel_npu::shared_common_queue.name()] = sharedQueue;
 
@@ -1340,24 +1251,50 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_SamePtrSameShape) {
         const ov::Shape shape = makeInputShape(model, 1, true);
         ov::Tensor t0 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
-        // 1st inference: recording expected
         OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t0, tag + "_v2_first"));
 
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2_same_reuse"));
 
-        // 3rd inference: new tensor (different pointer, same shape) → recording
+        const auto snapshotOutput = [](ov::InferRequest& request) {
+            const auto output = request.get_output_tensor(0);
+            ov::Tensor snapshot(output.get_element_type(), output.get_shape());
+            output.copy_to(snapshot);
+            return snapshot;
+        };
+        const auto previousReference = snapshotOutput(ctx.reqReference);
+        const auto previousDynamic = snapshotOutput(ctx.reqDynamic);
+        const auto inputPtr = t0.data();
+        const auto strides = t0.get_strides();
+        std::memset(inputPtr, 0, t0.get_byte_size());
+        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2_inplace_data_change"));
+        ASSERT_EQ(t0.data(), inputPtr);
+        ASSERT_EQ(t0.get_shape(), shape);
+        ASSERT_EQ(t0.get_strides(), strides);
+
+        const auto expectChanged = [](const ov::Tensor& previous, const ov::Tensor& current) {
+            ASSERT_EQ(previous.get_shape(), current.get_shape());
+            ASSERT_EQ(previous.get_element_type(), current.get_element_type());
+            EXPECT_NE(std::memcmp(previous.data(), current.data(), previous.get_byte_size()), 0);
+        };
+        expectChanged(previousReference, ctx.reqReference.get_output_tensor(0));
+        expectChanged(previousDynamic, ctx.reqDynamic.get_output_tensor(0));
+
         ov::Tensor t1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 200, 0);
+        ASSERT_NE(t1.data(), inputPtr);
+        ASSERT_EQ(t1.get_shape(), shape);
 
         OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t1, tag + "_v2_new_ptr"));
 
-        // 4th inference: same new tensor again → reuse
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2_new_ptr_reuse"));
 
-        // 5th inference: different shape → recording
         const ov::Shape shape2 = makeInputShape(model, 1, false);
+        ASSERT_NE(shape2, shape);
         ov::Tensor t2 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape2, 50, 0);
         OV_ASSERT_NO_THROW(
             setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t2, tag + "_v2_shape_change"));
+        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2_shape_reuse"));
+        OV_ASSERT_NO_THROW(
+            setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t0, tag + "_v2_restore_original_shape"));
     }
 }
 
@@ -1368,6 +1305,48 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_SamePtrSameShape) {
 // where vm_runtime must correctly reset output dirty bits (as opposed to the
 // known bug where it used pInputs instead of pOutputs for output dirty-bit
 // reset — if that bug were present every inference would incorrectly re-record).
+TEST_P(InferWithHostCompileTests, RebindGrownInputAndCycleWorkingSizes) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    auto model = createModelByName(selectedModelName);
+    auto setup = prepareRuntimeCompareContext(model);
+    if (setup.status == RuntimeCompareStatus::skip) {
+        GTEST_SKIP() << setup.message;
+    }
+    ASSERT_NE(setup.status, RuntimeCompareStatus::fail) << setup.message;
+    auto& request = setup.context.reqDynamic;
+    auto& reference = setup.context.reqReference;
+    const auto small = model->input().get_partial_shape().get_min_shape();
+    const auto medium = makeInputShape(model, 1, false);
+    const auto large = makeInputShape(model, 1, true);
+    const auto type = model->input().get_element_type();
+    ov::Tensor input(type, small);
+    auto check = [&](const ov::Shape& shape, int seed) {
+        input.set_shape(shape);
+        auto expected = ov::test::utils::create_and_fill_tensor(type, shape, 100, 0, 1, seed);
+        expected.copy_to(input);
+        request.set_input_tensor(input);
+        reference.set_input_tensor(expected);
+        const auto bound = request.get_input_tensor();
+        ASSERT_EQ(bound.data(), input.data());
+        ASSERT_EQ(bound.get_shape(), shape);
+        ASSERT_EQ(bound.get_strides(), expected.get_strides());
+        ASSERT_NO_FATAL_FAILURE(inferAndCompare(model, request, reference, "cycle"));
+        EXPECT_EQ(request.get_output_tensor().get_shape(), makeOutputShape(selectedModelName, shape));
+    };
+    ASSERT_NO_FATAL_FAILURE(check(small, 1));
+    const auto initial = reinterpret_cast<uintptr_t>(input.data());
+    ASSERT_NO_FATAL_FAILURE(check(large, 2));
+    ASSERT_NE(reinterpret_cast<uintptr_t>(input.data()), initial);
+    ASSERT_NO_FATAL_FAILURE(inferAndCompare(model, request, reference, "reuse_after_growth"));
+    int seed = 3;
+    for (int round = 0; round < 20; ++round) {
+        SCOPED_TRACE(round);
+        for (const auto& shape : {small, large, medium, small}) {
+            ASSERT_NO_FATAL_FAILURE(check(shape, seed++));
+        }
+    }
+}
+
 TEST_P(InferWithHostCompileTests, MemRefReuse_OutputPtrChange) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
@@ -1395,7 +1374,11 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_OutputPtrChange) {
         const ov::Shape shape = makeInputShape(model, 1, true);
         ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
-        // 1st inference: recording expected
+        SCOPED_TRACE(tag);
+        auto zeroCtx = core.get_default_context(target_device);
+        const auto outputShape = makeOutputShape(selectedModelName, shape);
+        auto original = zeroCtx.create_host_tensor(model->output().get_element_type(), outputShape);
+        ctx.reqDynamic.set_output_tensor(original);
         OV_ASSERT_NO_THROW(
             setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, inTensor, tag + "_v2out_first"));
 
@@ -1403,14 +1386,19 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_OutputPtrChange) {
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2out_input_reuse"));
 
         // 3rd inference: set a new output tensor (different pointer, same shape) → recording
-        const auto outputShape = ctx.reqDynamic.get_tensor(model->output()).get_shape();
-        auto zeroCtx = core.get_default_context(target_device);
         auto newOutputTensor = zeroCtx.create_host_tensor(model->output().get_element_type(), outputShape);
+        ASSERT_NE(original.data(), newOutputTensor.data());
         OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), newOutputTensor));
+        const std::vector<unsigned char> sentinel(original.get_byte_size(), 0xa5);
+        std::memcpy(original.data(), sentinel.data(), sentinel.size());
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2out_output_ptr_change"));
+        ASSERT_EQ(ctx.reqDynamic.get_output_tensor().data(), newOutputTensor.data());
+        EXPECT_EQ(std::memcmp(original.data(), sentinel.data(), sentinel.size()), 0);
 
-        // 4th inference: same output tensor again → reuse (validates output dirty bits are cleared)
+        std::memset(newOutputTensor.data(), 0xa5, newOutputTensor.get_byte_size());
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2out_output_ptr_reuse"));
+        EXPECT_EQ(ctx.reqDynamic.get_output_tensor().data(), newOutputTensor.data());
+        EXPECT_EQ(std::memcmp(original.data(), sentinel.data(), sentinel.size()), 0);
     }
 }
 
@@ -1566,7 +1554,8 @@ std::array<ShapeDims, 3> makeQkvDims(const AttentionDims& dims) {
 // returnDoubledScale the model also returns the scale times two as a second output.
 std::shared_ptr<ov::Model> makeUnboundedAttentionModel(const AttentionDims& dims,
                                                        const ov::Shape& scaleShape,
-                                                       bool returnDoubledScale) {
+                                                       bool returnDoubledScale,
+                                                       bool scalarFirst = false) {
     ov::ParameterVector params;
     for (const auto& shapeDims : makeQkvDims(dims)) {
         ov::PartialShape shape;
@@ -1590,6 +1579,9 @@ std::shared_ptr<ov::Model> makeUnboundedAttentionModel(const AttentionDims& dims
     if (returnDoubledScale) {
         const auto two = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {2.0f});
         outputs.push_back(std::make_shared<ov::op::v1::Multiply>(params[3], two));
+        if (scalarFirst) {
+            std::swap(outputs.front(), outputs.back());
+        }
     }
     return std::make_shared<ov::Model>(outputs, params, "UnboundedAttention");
 }
@@ -1690,11 +1682,21 @@ TEST_P(InferWithHostCompileUnboundedTests, ImportAndInferWithUnboundedDimensions
 // unbounded SDPA output makes the plugin predict the shapes of all outputs, so the rank-0 output also goes through
 // output shape prediction. Infer at two sizes of the unbounded dims and compare every output with the reference.
 TEST_P(InferWithHostCompileUnboundedTests, CompileAndInferWithRankZeroScaleInputAndOutput) {
-    // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    for (bool scalarFirst : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "scalarFirst=" << scalarFirst);
+        ASSERT_NO_FATAL_FAILURE(checkRankZeroScale(scalarFirst));
+        if (IsSkipped()) {
+            return;
+        }
+    }
+}
 
+void InferWithHostCompileTests::checkRankZeroScale(bool scalarFirst) {
     const auto& dims = getAttentionDims(selectedModelName);
-    const auto model = makeUnboundedAttentionModel(dims, ov::Shape{}, true);
+    const auto model = makeUnboundedAttentionModel(dims, ov::Shape{}, true, scalarFirst);
+    const size_t scalarIndex = scalarFirst ? 0 : 1;
+    ASSERT_EQ(model->output(scalarIndex).get_partial_shape(), ov::PartialShape(ov::Shape{}));
 
     // The decomposed MatMul-Softmax-MatMul chain does not support unbounded dims, only the fused attention kernel.
     configuration[ov::intel_npu::compilation_mode_params.name()] = "decompose-attention=false";
@@ -1719,7 +1721,7 @@ TEST_P(InferWithHostCompileUnboundedTests, CompileAndInferWithRankZeroScaleInput
         OV_ASSERT_NO_THROW(testContext.reqDynamic.infer());
         OV_ASSERT_NO_THROW(testContext.reqReference.infer());
 
-        const auto doubledScaleOutput = testContext.reqDynamic.get_output_tensor(1);
+        const auto doubledScaleOutput = testContext.reqDynamic.get_output_tensor(scalarIndex);
         ASSERT_EQ(doubledScaleOutput.get_shape(), ov::Shape{}) << "run " << run;
         EXPECT_EQ(static_cast<float>(doubledScaleOutput.data<ov::float16>()[0]), 2.0f * scaleValues[run])
             << "run " << run;
