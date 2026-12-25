@@ -6,24 +6,57 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/clamp.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/convolution.hpp"
+#include "openvino/op/cos.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/exp.hpp"
 #include "openvino/op/fake_convert.hpp"
 #include "openvino/op/fake_quantize.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/gather_nd.hpp"
 #include "openvino/op/if.hpp"
 #include "openvino/op/interpolate.hpp"
+#include "openvino/op/log.hpp"
+#include "openvino/op/loop.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/maximum.hpp"
+#include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/negative.hpp"
+#include "openvino/op/power.hpp"
+#include "openvino/op/range.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/scatter_nd_update.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/sin.hpp"
+#include "openvino/op/slice.hpp"
+#include "openvino/op/split.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/strided_slice.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/tile.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "openvino/opsets/opset8_decl.hpp"
 #include "openvino/pass/manager.hpp"
 #include "transformations/common_optimizations/mark_precision_sensitive_shapeof_subgraphs.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/init_node_info.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/utils/utils.hpp"
 using namespace ov;
 using namespace testing;
@@ -892,3 +925,587 @@ INSTANTIATE_TEST_SUITE_P(CheckModelOptimizedDetectCompressedWeights,
                                           testing::Values(true, false),
                                           testing::ValuesIn(element_types)),
                          CheckModelOptimizedTestSuite::get_test_name);
+
+namespace {
+std::vector<float> make_rope_inv_freq(size_t half_dim, float theta = 10000.0f) {
+    std::vector<float> inv_freq(half_dim);
+    for (size_t i = 0; i < half_dim; ++i) {
+        inv_freq[i] = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(2 * half_dim));
+    }
+    return inv_freq;
+}
+
+std::shared_ptr<v0::Constant> find_constant_by_name(const std::shared_ptr<ov::Model>& model, const std::string& name) {
+    for (const auto& op : model->get_ordered_ops()) {
+        if (auto constant = ov::as_type_ptr<v0::Constant>(op)) {
+            if (constant->get_friendly_name() == name || constant->get_friendly_name() == name + "_compressed") {
+                return constant;
+            }
+        }
+    }
+    return nullptr;
+}
+}  // namespace
+
+TEST_F(TransformationTestsF, CompressConstants_preserve_rope_inv_freq) {
+    const auto inv_freq_vals = make_rope_inv_freq(32, 1000000.0f);
+    const std::vector<float> weight_vals(32 * 32, 0.25f);
+
+    {
+        auto pos_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+        auto hidden = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 32});
+
+        auto pos_f32 = std::make_shared<v0::Convert>(pos_ids, ov::element::f32);
+        auto unsq_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+        auto pos_expanded = std::make_shared<v0::Unsqueeze>(pos_f32, unsq_axis);
+
+        auto inv_freq = v0::Constant::create(ov::element::f32, ov::Shape{1, 32, 1}, inv_freq_vals);
+        auto freqs = std::make_shared<v0::MatMul>(inv_freq, pos_expanded);
+        auto perm = v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 2, 1});
+        auto freqs_t = std::make_shared<v1::Transpose>(freqs, perm);
+        auto emb = std::make_shared<v0::Concat>(ov::OutputVector{freqs_t, freqs_t}, -1);
+        auto sin_out = std::make_shared<v0::Sin>(emb);
+        auto cos_out = std::make_shared<v0::Cos>(emb);
+
+        auto weight = v0::Constant::create(ov::element::f32, ov::Shape{32, 32}, weight_vals);
+        auto proj = std::make_shared<v0::MatMul>(hidden, weight);
+
+        model =
+            std::make_shared<ov::Model>(ov::OutputVector{sin_out, cos_out, proj}, ov::ParameterVector{pos_ids, hidden});
+
+        manager.register_pass<ov::pass::MarkPrecisionSensitiveConstants>();
+        manager.register_pass<ov::pass::MarkTrigInputConstants>();
+        manager.register_pass<ov::pass::CompressFloatConstants>();
+    }
+
+    {
+        auto pos_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+        auto hidden = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 32});
+
+        auto pos_f32 = std::make_shared<v0::Convert>(pos_ids, ov::element::f32);
+        auto unsq_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+        auto pos_expanded = std::make_shared<v0::Unsqueeze>(pos_f32, unsq_axis);
+
+        auto inv_freq = v0::Constant::create(ov::element::f32, ov::Shape{1, 32, 1}, inv_freq_vals);
+        ov::disable_conversion(inv_freq, ov::element::f16);
+        auto freqs = std::make_shared<v0::MatMul>(inv_freq, pos_expanded);
+        auto perm = v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 2, 1});
+        auto freqs_t = std::make_shared<v1::Transpose>(freqs, perm);
+        auto emb = std::make_shared<v0::Concat>(ov::OutputVector{freqs_t, freqs_t}, -1);
+        auto sin_out = std::make_shared<v0::Sin>(emb);
+        auto cos_out = std::make_shared<v0::Cos>(emb);
+
+        auto weight_f16 = v0::Constant::create(ov::element::f16, ov::Shape{32, 32}, weight_vals);
+        auto weight_convert = std::make_shared<v0::Convert>(weight_f16, ov::element::f32);
+        auto proj = std::make_shared<v0::MatMul>(hidden, weight_convert);
+
+        model_ref =
+            std::make_shared<ov::Model>(ov::OutputVector{sin_out, cos_out, proj}, ov::ParameterVector{pos_ids, hidden});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
+class CompressModelToF16RoPETest : public testing::TestWithParam<bool> {};
+
+TEST_P(CompressModelToF16RoPETest, PreservesRoPEInvFreqWhileCompressingWeights) {
+    const bool postponed = GetParam();
+    const auto inv_freq_vals = make_rope_inv_freq(64, 1000000.0f);
+    const std::vector<float> weight_vals(64 * 64, 0.5f);
+
+    auto pos_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+    auto hidden = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 64});
+
+    auto pos_f32 = std::make_shared<v0::Convert>(pos_ids, ov::element::f32);
+    auto pos_3d = std::make_shared<v0::Unsqueeze>(pos_f32, v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
+    auto inv_freq = v0::Constant::create(ov::element::f32, ov::Shape{1, 64, 1}, inv_freq_vals);
+    inv_freq->set_friendly_name("rope_inv_freq");
+    auto freqs = std::make_shared<v0::MatMul>(inv_freq, pos_3d);
+    auto sin_out = std::make_shared<v0::Sin>(freqs);
+    auto cos_out = std::make_shared<v0::Cos>(freqs);
+
+    auto weight = v0::Constant::create(ov::element::f32, ov::Shape{64, 64}, weight_vals);
+    weight->set_friendly_name("linear_weight");
+    auto proj = std::make_shared<v0::MatMul>(hidden, weight);
+
+    auto model =
+        std::make_shared<ov::Model>(ov::OutputVector{sin_out, cos_out, proj}, ov::ParameterVector{pos_ids, hidden});
+
+    ov::pass::compress_model_to_f16(model, postponed);
+
+    auto after_inv_freq = find_constant_by_name(model, "rope_inv_freq");
+    ASSERT_NE(after_inv_freq, nullptr);
+    EXPECT_EQ(after_inv_freq->get_element_type(), ov::element::f32);
+    EXPECT_TRUE(ov::is_conversion_disabled(after_inv_freq, ov::element::f16));
+    EXPECT_FALSE(ov::is_fp16_compression_postponed(after_inv_freq->get_rt_info()));
+
+    auto after_weight = find_constant_by_name(model, "linear_weight");
+    ASSERT_NE(after_weight, nullptr);
+    if (postponed) {
+        EXPECT_EQ(after_weight->get_element_type(), ov::element::f32);
+        EXPECT_TRUE(ov::is_fp16_compression_postponed(after_weight->get_rt_info()));
+    } else {
+        EXPECT_EQ(after_weight->get_element_type(), ov::element::f16);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(CompressModelToF16RoPE,
+                         CompressModelToF16RoPETest,
+                         testing::Values(false, true),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "Postponed" : "Immediate";
+                         });
+
+class MarkTrigInputConstantsTests : public TransformationTestsF {
+public:
+    MarkTrigInputConstantsTests() {
+        comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::pass::MarkPrecisionSensitiveConstants>();
+        manager.register_pass<ov::pass::MarkTrigInputConstants>();
+        manager.register_pass<ov::pass::CompressFloatConstants>();
+    }
+};
+
+struct TrigConstantShapeParam {
+    ov::element::Type element_type;
+    ov::Shape shape;
+    bool expect_preserved;
+    std::string name;
+};
+
+class MarkTrigInputConstantsShapeBoundsTest : public MarkTrigInputConstantsTests,
+                                              public testing::WithParamInterface<TrigConstantShapeParam> {
+public:
+    static std::string get_test_name(const testing::TestParamInfo<TrigConstantShapeParam>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(MarkTrigInputConstantsShapeBoundsTest, RespectsShapeAndElementLimits) {
+    const auto& param = GetParam();
+    const size_t num_elems = ov::shape_size(param.shape);
+    const auto make_const = [&](ov::element::Type type) {
+        if (type == ov::element::f64) {
+            return v0::Constant::create(ov::element::f64, param.shape, std::vector<double>(num_elems, 0.125));
+        }
+        return v0::Constant::create(type, param.shape, std::vector<float>(num_elems, 0.125f));
+    };
+
+    {
+        auto input = std::make_shared<v0::Parameter>(param.element_type, param.shape);
+        auto freq_const = make_const(param.element_type);
+        auto mul = std::make_shared<v1::Multiply>(input, freq_const);
+        auto sin_out = std::make_shared<v0::Sin>(mul);
+        model = std::make_shared<ov::Model>(ov::OutputVector{sin_out}, ov::ParameterVector{input});
+    }
+
+    {
+        auto input = std::make_shared<v0::Parameter>(param.element_type, param.shape);
+        std::shared_ptr<ov::Node> freq_node;
+        if (param.expect_preserved) {
+            auto freq_const = make_const(param.element_type);
+            ov::disable_conversion(freq_const, ov::element::f16);
+            freq_node = freq_const;
+        } else {
+            auto freq_f16 = make_const(ov::element::f16);
+            freq_node = std::make_shared<v0::Convert>(freq_f16, param.element_type);
+        }
+        auto mul = std::make_shared<v1::Multiply>(input, freq_node);
+        auto sin_out = std::make_shared<v0::Sin>(mul);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{sin_out}, ov::ParameterVector{input});
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MarkTrigInputConstantsShapeBounds,
+    MarkTrigInputConstantsShapeBoundsTest,
+    testing::Values(TrigConstantShapeParam{ov::element::f32, ov::Shape{}, true, "ScalarF32"},
+                    TrigConstantShapeParam{ov::element::f32, ov::Shape{1, 1, 64, 1}, true, "Unsqueezed1DF32"},
+                    TrigConstantShapeParam{ov::element::f32, ov::Shape{4096}, true, "Boundary4096F32"},
+                    TrigConstantShapeParam{ov::element::f32, ov::Shape{4097}, false, "ExceedsMaxElements4097F32"},
+                    TrigConstantShapeParam{ov::element::f32, ov::Shape{64, 64}, false, "TwoDimMatrix4096F32"},
+                    TrigConstantShapeParam{ov::element::f64, ov::Shape{64}, true, "OneDF64"}),
+    MarkTrigInputConstantsShapeBoundsTest::get_test_name);
+
+struct MatMulTrigParam {
+    ov::Shape const_shape;
+    ov::PartialShape param_shape;
+    bool transpose_a;
+    bool transpose_b;
+    bool const_on_lhs;
+    bool expect_preserved;
+    std::string name;
+};
+
+class MarkTrigInputConstantsMatMulTest : public MarkTrigInputConstantsTests,
+                                         public testing::WithParamInterface<MatMulTrigParam> {
+public:
+    static std::string get_test_name(const testing::TestParamInfo<MatMulTrigParam>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(MarkTrigInputConstantsMatMulTest, DistinguishesOuterProductFromDenseMatMul) {
+    const auto& param = GetParam();
+    const auto values = std::vector<float>(ov::shape_size(param.const_shape), 0.25f);
+    const auto build_model = [&](bool is_ref) {
+        auto dyn_param = std::make_shared<v0::Parameter>(ov::element::f32, param.param_shape);
+        std::shared_ptr<ov::Node> const_node;
+        if (!is_ref || param.expect_preserved) {
+            auto c = v0::Constant::create(ov::element::f32, param.const_shape, values);
+            if (is_ref) {
+                ov::disable_conversion(c, ov::element::f16);
+            }
+            const_node = c;
+        } else {
+            auto c_f16 = v0::Constant::create(ov::element::f16, param.const_shape, values);
+            const_node = std::make_shared<v0::Convert>(c_f16, ov::element::f32);
+        }
+
+        std::shared_ptr<v0::MatMul> matmul;
+        if (param.const_on_lhs) {
+            matmul = std::make_shared<v0::MatMul>(const_node, dyn_param, param.transpose_a, param.transpose_b);
+        } else {
+            matmul = std::make_shared<v0::MatMul>(dyn_param, const_node, param.transpose_a, param.transpose_b);
+        }
+        auto sin_out = std::make_shared<v0::Sin>(matmul);
+        return std::make_shared<ov::Model>(ov::OutputVector{sin_out}, ov::ParameterVector{dyn_param});
+    };
+
+    model = build_model(false);
+    model_ref = build_model(true);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MarkTrigInputConstantsMatMul,
+    MarkTrigInputConstantsMatMulTest,
+    testing::Values(
+        MatMulTrigParam{ov::Shape{1, 64, 1},
+                        ov::PartialShape{1, 1, -1},
+                        false,
+                        false,
+                        true,
+                        true,
+                        "StandardOuterProduct"},
+        MatMulTrigParam{ov::Shape{1, 64, 1},
+                        ov::PartialShape::dynamic(),
+                        false,
+                        false,
+                        true,
+                        true,
+                        "OuterProductDynamicRhs"},
+        MatMulTrigParam{ov::Shape{1, 1, 64},
+                        ov::PartialShape{1, 1, -1},
+                        true,
+                        false,
+                        true,
+                        true,
+                        "OuterProductTransposeA"},
+        MatMulTrigParam{ov::Shape{1, 64, 1},
+                        ov::PartialShape{1, -1, 1},
+                        false,
+                        true,
+                        true,
+                        true,
+                        "OuterProductTransposeB"},
+        MatMulTrigParam{ov::Shape{1, 1, 64},
+                        ov::PartialShape{1, -1, 1},
+                        false,
+                        false,
+                        false,
+                        true,
+                        "OuterProductConstOnRhs"},
+        MatMulTrigParam{ov::Shape{1}, ov::Shape{1}, false, false, true, true, "OneDimContractionOne"},
+        MatMulTrigParam{ov::Shape{64}, ov::Shape{64}, false, false, true, false, "OneDimDotProductNotOuter"},
+        MatMulTrigParam{ov::Shape{1, 64}, ov::PartialShape{64, -1}, false, false, true, false, "DenseContractionK64"}),
+    MarkTrigInputConstantsMatMulTest::get_test_name);
+
+TEST_F(MarkTrigInputConstantsTests, DynamicUnknownKMatMulDoesNotProtectConstant) {
+    const auto build_model = [](bool is_ref) {
+        auto lhs_param = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1});
+        auto rhs_param = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1});
+        std::shared_ptr<ov::Node> scale_node;
+        if (is_ref) {
+            auto scale_f16 = v0::Constant::create(ov::element::f16, ov::Shape{1}, {0.5f});
+            scale_node = std::make_shared<v0::Convert>(scale_f16, ov::element::f32);
+        } else {
+            scale_node = v0::Constant::create(ov::element::f32, ov::Shape{1}, {0.5f});
+        }
+        auto scaled_lhs = std::make_shared<v1::Multiply>(lhs_param, scale_node);
+        auto dense_matmul = std::make_shared<v0::MatMul>(scaled_lhs, rhs_param);
+        auto sin_out = std::make_shared<v0::Sin>(dense_matmul);
+        return std::make_shared<ov::Model>(ov::OutputVector{sin_out}, ov::ParameterVector{lhs_param, rhs_param});
+    };
+
+    model = build_model(false);
+    model_ref = build_model(true);
+}
+
+TEST_F(MarkTrigInputConstantsTests, StopsAtConvolutionBarrier) {
+    const auto build_model = [](bool is_ref) {
+        auto input = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 8, 8});
+        // Use a 1D-equivalent weight shape {1, 1, 3, 1} so compression proves the Convolution barrier stopped
+        // traversal.
+        std::shared_ptr<ov::Node> conv_weights;
+        if (is_ref) {
+            auto weights_f16 = v0::Constant::create(ov::element::f16, ov::Shape{1, 1, 3, 1}, {0.25f, 0.5f, 0.75f});
+            conv_weights = std::make_shared<v0::Convert>(weights_f16, ov::element::f32);
+        } else {
+            conv_weights = v0::Constant::create(ov::element::f32, ov::Shape{1, 1, 3, 1}, {0.25f, 0.5f, 0.75f});
+        }
+        auto conv = std::make_shared<v1::Convolution>(input,
+                                                      conv_weights,
+                                                      ov::Strides{1, 1},
+                                                      ov::CoordinateDiff{0, 0},
+                                                      ov::CoordinateDiff{0, 0},
+                                                      ov::Strides{1, 1});
+        auto sin_out = std::make_shared<v0::Sin>(conv);
+        return std::make_shared<ov::Model>(ov::OutputVector{sin_out}, ov::ParameterVector{input});
+    };
+
+    model = build_model(false);
+    model_ref = build_model(true);
+}
+
+TEST_F(MarkTrigInputConstantsTests, ConvertLikeTracesOnlyDataInput) {
+    const auto build_model = [](bool is_ref) {
+        auto pos = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+        auto data_const = v0::Constant::create(ov::element::f32, ov::Shape{1, 4}, {0.125f, 0.25f, 0.375f, 0.5f});
+        std::shared_ptr<ov::Node> like_node;
+        if (is_ref) {
+            ov::disable_conversion(data_const, ov::element::f16);
+            auto like_f16 = v0::Constant::create(ov::element::f16, ov::Shape{1, 4}, {0.5f, 0.5f, 0.5f, 0.5f});
+            like_node = std::make_shared<v0::Convert>(like_f16, ov::element::f32);
+        } else {
+            like_node = v0::Constant::create(ov::element::f32, ov::Shape{1, 4}, {0.5f, 0.5f, 0.5f, 0.5f});
+        }
+
+        auto converted = std::make_shared<v1::ConvertLike>(data_const, like_node);
+        auto angles = std::make_shared<v1::Multiply>(pos, converted);
+        auto sin_out = std::make_shared<v0::Sin>(angles);
+        return std::make_shared<ov::Model>(ov::OutputVector{sin_out}, ov::ParameterVector{pos});
+    };
+
+    model = build_model(false);
+    model_ref = build_model(true);
+}
+
+TEST_F(MarkTrigInputConstantsTests, PropagatesThroughAngleArithmeticAndLayoutOps) {
+    const auto build_model = [](bool is_ref) {
+        auto pos = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+        auto cond = std::make_shared<v0::Parameter>(ov::element::boolean, ov::Shape{1, 4});
+
+        const auto make_protected = [&](const ov::Shape& shape, const std::vector<float>& vals) {
+            auto c = v0::Constant::create(ov::element::f32, shape, vals);
+            if (is_ref) {
+                ov::disable_conversion(c, ov::element::f16);
+            }
+            return c;
+        };
+
+        auto range_v4 = std::make_shared<ov::op::v4::Range>(make_protected(ov::Shape{}, {0.0f}),
+                                                            make_protected(ov::Shape{}, {8.0f}),
+                                                            make_protected(ov::Shape{}, {2.0f}),
+                                                            ov::element::f32);
+        auto range_v0 = std::make_shared<v0::Range>(make_protected(ov::Shape{}, {0.0f}),
+                                                    make_protected(ov::Shape{}, {4.0f}),
+                                                    make_protected(ov::Shape{}, {1.0f}));
+        auto combined_range = std::make_shared<v1::Add>(range_v4, range_v0);
+
+        auto log_node = std::make_shared<v0::Log>(make_protected(ov::Shape{1}, {0.5f}));
+        auto neg_node = std::make_shared<v0::Negative>(log_node);
+        auto exp_arg = std::make_shared<v1::Multiply>(combined_range, neg_node);
+        auto exp_node = std::make_shared<v0::Exp>(exp_arg);
+
+        auto pow_node = std::make_shared<v1::Power>(exp_node, make_protected(ov::Shape{1}, {0.5f}));
+        auto clamp_node = std::make_shared<v0::Clamp>(pow_node, 0.0, 10.0);
+
+        auto div_node = std::make_shared<v1::Divide>(clamp_node, make_protected(ov::Shape{1}, {2.0f}));
+        auto add_node = std::make_shared<v1::Add>(div_node, make_protected(ov::Shape{1}, {0.25f}));
+        auto sub_node = std::make_shared<v1::Subtract>(add_node, make_protected(ov::Shape{1}, {0.125f}));
+
+        auto max_node = std::make_shared<v1::Maximum>(sub_node, make_protected(ov::Shape{1}, {0.125f}));
+        auto min_node = std::make_shared<v1::Minimum>(max_node, make_protected(ov::Shape{1}, {4.0f}));
+
+        auto reshaped = std::make_shared<v1::Reshape>(min_node,
+                                                      v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 4}),
+                                                      false);
+        auto unsqueezed =
+            std::make_shared<v0::Unsqueeze>(reshaped, v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
+        auto squeezed =
+            std::make_shared<ov::op::v15::Squeeze>(unsqueezed,
+                                                   v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
+        auto bcast =
+            std::make_shared<ov::op::v3::Broadcast>(squeezed,
+                                                    v0::Constant::create(ov::element::i64, ov::Shape{2}, {2, 4}));
+        auto tiled = std::make_shared<v0::Tile>(bcast, v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 2}));
+        auto sliced = std::make_shared<ov::op::v8::Slice>(tiled,
+                                                          v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 0}),
+                                                          v0::Constant::create(ov::element::i64, ov::Shape{2}, {2, 4}),
+                                                          v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 1}));
+        auto strided = std::make_shared<v1::StridedSlice>(sliced,
+                                                          v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 0}),
+                                                          v0::Constant::create(ov::element::i64, ov::Shape{2}, {2, 4}),
+                                                          std::vector<int64_t>{0, 0},
+                                                          std::vector<int64_t>{0, 0});
+        auto split = std::make_shared<v1::Split>(strided, v0::Constant::create(ov::element::i64, ov::Shape{}, {0}), 2);
+        auto vsplit = std::make_shared<v1::VariadicSplit>(split->output(0),
+                                                          v0::Constant::create(ov::element::i64, ov::Shape{}, {1}),
+                                                          v0::Constant::create(ov::element::i64, ov::Shape{2}, {2, 2}));
+        auto cat = std::make_shared<v0::Concat>(ov::OutputVector{vsplit->output(0), vsplit->output(1)}, 1);
+        auto gathered =
+            std::make_shared<ov::op::v8::Gather>(cat,
+                                                 v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 1, 2, 3}),
+                                                 v0::Constant::create(ov::element::i64, ov::Shape{}, {1}));
+        auto gather_nd =
+            std::make_shared<ov::op::v8::GatherND>(gathered,
+                                                   v0::Constant::create(ov::element::i64, ov::Shape{1, 1}, {0}));
+        auto scatter_updates = make_protected(ov::Shape{1, 4}, {0.25f, 0.5f, 0.75f, 1.0f});
+        auto scattered =
+            std::make_shared<ov::op::v15::ScatterNDUpdate>(gather_nd,
+                                                           v0::Constant::create(ov::element::i64, ov::Shape{1, 1}, {0}),
+                                                           scatter_updates);
+
+        auto else_branch = make_protected(ov::Shape{1, 4}, {0.5f, 0.25f, 0.125f, 0.0625f});
+        auto selected = std::make_shared<v1::Select>(cond, scattered, else_branch);
+        auto angles = std::make_shared<v1::Multiply>(pos, selected);
+        auto cos_out = std::make_shared<v0::Cos>(angles);
+
+        return std::make_shared<ov::Model>(ov::OutputVector{cos_out}, ov::ParameterVector{pos, cond});
+    };
+
+    model = build_model(false);
+    model_ref = build_model(true);
+}
+
+TEST_F(MarkTrigInputConstantsTests, HandlesIfSubgraphInnerOuterAndOutputConstants) {
+    const auto build_model = [](bool is_ref) {
+        auto pos_outer = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+        auto cond = v0::Constant::create(ov::element::boolean, ov::Shape{1}, {true});
+        auto outer_inv_freq = v0::Constant::create(ov::element::f32, ov::Shape{1, 4}, {0.5f, 0.25f, 0.125f, 0.0625f});
+
+        auto then_pos = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+        auto then_freq = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+        auto inner_scale = v0::Constant::create(ov::element::f32, ov::Shape{1}, {0.5f});
+        auto then_mul = std::make_shared<v1::Multiply>(then_pos, then_freq);
+        auto then_scaled = std::make_shared<v1::Multiply>(then_mul, inner_scale);
+        auto then_sin = std::make_shared<v0::Sin>(then_scaled);
+        auto then_res = std::make_shared<v0::Result>(then_sin);
+        auto then_body =
+            std::make_shared<ov::Model>(ov::OutputVector{then_res}, ov::ParameterVector{then_pos, then_freq});
+
+        auto else_pos = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+        auto else_branch_freq = v0::Constant::create(ov::element::f32, ov::Shape{1, 4}, {0.25f, 0.25f, 0.25f, 0.25f});
+        auto else_mul = std::make_shared<v1::Multiply>(else_pos, else_branch_freq);
+        auto else_res = std::make_shared<v0::Result>(else_mul);
+        auto else_body = std::make_shared<ov::Model>(ov::OutputVector{else_res}, ov::ParameterVector{else_pos});
+
+        if (is_ref) {
+            ov::disable_conversion(outer_inv_freq, ov::element::f16);
+            ov::disable_conversion(inner_scale, ov::element::f16);
+            ov::disable_conversion(else_branch_freq, ov::element::f16);
+        }
+
+        auto if_op = std::make_shared<ov::op::v8::If>(cond);
+        if_op->set_then_body(then_body);
+        if_op->set_else_body(else_body);
+        if_op->set_input(pos_outer, then_pos, else_pos);
+        if_op->set_input(outer_inv_freq, then_freq, nullptr);
+        auto if_out = if_op->set_output(then_res, else_res);
+
+        // Feed the If output into an outer Cos so else_branch_freq is reached via OutputDescription.
+        auto outer_cos = std::make_shared<v0::Cos>(if_out);
+        return std::make_shared<ov::Model>(ov::OutputVector{outer_cos}, ov::ParameterVector{pos_outer});
+    };
+
+    model = build_model(false);
+    model_ref = build_model(true);
+}
+
+TEST_F(MarkTrigInputConstantsTests, ChainedIfSubgraphsLinearTraversal) {
+    // 25 sequential 2-body If ops feeding both Sin and Cos would trigger O(2^25) recursion without memoization.
+    constexpr size_t num_chained_ifs = 25;
+    const auto build_model = [](bool is_ref) {
+        auto pos = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+        auto cond = v0::Constant::create(ov::element::boolean, ov::Shape{1}, {true});
+        auto inv_freq = v0::Constant::create(ov::element::f32, ov::Shape{1, 4}, {0.5f, 0.25f, 0.125f, 0.0625f});
+        if (is_ref) {
+            ov::disable_conversion(inv_freq, ov::element::f16);
+        }
+
+        ov::Output<ov::Node> current = std::make_shared<v1::Multiply>(pos, inv_freq);
+        for (size_t i = 0; i < num_chained_ifs; ++i) {
+            auto then_in = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+            auto then_res = std::make_shared<v0::Result>(then_in);
+            auto then_body = std::make_shared<ov::Model>(ov::OutputVector{then_res}, ov::ParameterVector{then_in});
+
+            auto else_in = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+            auto else_res = std::make_shared<v0::Result>(else_in);
+            auto else_body = std::make_shared<ov::Model>(ov::OutputVector{else_res}, ov::ParameterVector{else_in});
+
+            auto if_op = std::make_shared<ov::op::v8::If>(cond);
+            if_op->set_then_body(then_body);
+            if_op->set_else_body(else_body);
+            if_op->set_input(current, then_in, else_in);
+            current = if_op->set_output(then_res, else_res);
+        }
+
+        auto sin_out = std::make_shared<v0::Sin>(current);
+        auto cos_out = std::make_shared<v0::Cos>(current);
+        return std::make_shared<ov::Model>(ov::OutputVector{sin_out, cos_out}, ov::ParameterVector{pos});
+    };
+
+    model = build_model(false);
+    model_ref = build_model(true);
+}
+
+TEST_F(MarkTrigInputConstantsTests, LoopMergedInputBackEdgePreservesDeltaAndInitConstants) {
+    const auto build_model = [](bool is_ref) {
+        auto trip_count = v0::Constant::create(ov::element::i64, ov::Shape{}, {4});
+        auto exec_cond = v0::Constant::create(ov::element::boolean, ov::Shape{}, {true});
+        auto init_phase = v0::Constant::create(ov::element::f32, ov::Shape{1, 4}, {0.125f, 0.25f, 0.375f, 0.5f});
+        auto hidden_in = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+
+        auto body_phase = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+        auto body_hidden = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+        auto delta_freq = v0::Constant::create(ov::element::f32, ov::Shape{1, 4}, {0.5f, 0.25f, 0.125f, 0.0625f});
+        auto next_phase = std::make_shared<v1::Add>(body_phase, delta_freq);
+        auto sin_phase = std::make_shared<v0::Sin>(body_phase);
+
+        std::shared_ptr<ov::Node> weight_node;
+        if (is_ref) {
+            ov::disable_conversion(init_phase, ov::element::f16);
+            ov::disable_conversion(delta_freq, ov::element::f16);
+            auto weight_f16 = v0::Constant::create(ov::element::f16, ov::Shape{4, 4}, std::vector<float>(16, 0.25f));
+            weight_node = std::make_shared<v0::Convert>(weight_f16, ov::element::f32);
+        } else {
+            weight_node = v0::Constant::create(ov::element::f32, ov::Shape{4, 4}, std::vector<float>(16, 0.25f));
+        }
+        auto proj = std::make_shared<v0::MatMul>(body_hidden, weight_node);
+        auto body_cond = v0::Constant::create(ov::element::boolean, ov::Shape{}, {true});
+
+        auto cond_res = std::make_shared<v0::Result>(body_cond);
+        auto next_phase_res = std::make_shared<v0::Result>(next_phase);
+        auto sin_res = std::make_shared<v0::Result>(sin_phase);
+        auto proj_res = std::make_shared<v0::Result>(proj);
+        auto body = std::make_shared<ov::Model>(ov::ResultVector{cond_res, next_phase_res, sin_res, proj_res},
+                                                ov::ParameterVector{body_phase, body_hidden});
+
+        auto loop = std::make_shared<ov::op::v5::Loop>(trip_count, exec_cond);
+        loop->set_function(body);
+        loop->set_special_body_ports({-1, 0});
+        loop->set_merged_input(body_phase, init_phase, next_phase_res);
+        loop->set_invariant_input(body_hidden, hidden_in);
+        auto sin_out = loop->get_iter_value(sin_res, -1);
+        auto proj_out = loop->get_iter_value(proj_res, -1);
+
+        return std::make_shared<ov::Model>(ov::OutputVector{sin_out, proj_out}, ov::ParameterVector{hidden_in});
+    };
+
+    model = build_model(false);
+    model_ref = build_model(true);
+}

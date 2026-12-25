@@ -4,14 +4,22 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <fstream>
 
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/test_common.hpp"
+#include "openvino/core/graph_util.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/cos.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/sin.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/core.hpp"
 #include "transformations/common_optimizations/compress_float_constants.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 class SerializationConstantCompressionTest : public ov::test::TestsCommon {
 protected:
@@ -448,4 +456,58 @@ TEST_F(SerializationConstantCompressionTest, IdenticalStringConstantsRoundTrip) 
             }
         }
     }
+}
+
+TEST_F(SerializationConstantCompressionTest, SaveModelCompressToFp16PreservesBitExactF32RoPEInvFreq) {
+    constexpr size_t half_dim = 64;
+    std::vector<float> inv_freq_vals(half_dim);
+    for (size_t i = 0; i < half_dim; ++i) {
+        inv_freq_vals[i] = 1.0f / std::pow(1000000.0f, static_cast<float>(2 * i) / static_cast<float>(2 * half_dim));
+    }
+    const std::vector<float> weight_vals(half_dim * half_dim, 0.5f);
+
+    auto pos_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+    auto hidden = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, half_dim});
+    auto pos_f32 = std::make_shared<ov::op::v0::Convert>(pos_ids, ov::element::f32);
+    auto pos_3d =
+        std::make_shared<ov::op::v0::Unsqueeze>(pos_f32,
+                                                ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
+    auto inv_freq = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, half_dim, 1}, inv_freq_vals);
+    inv_freq->set_friendly_name("rope_inv_freq");
+    auto freqs = std::make_shared<ov::op::v0::MatMul>(inv_freq, pos_3d);
+    auto sin_out = std::make_shared<ov::op::v0::Sin>(freqs);
+    auto cos_out = std::make_shared<ov::op::v0::Cos>(freqs);
+
+    auto weight = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{half_dim, half_dim}, weight_vals);
+    weight->set_friendly_name("linear_weight");
+    auto proj = std::make_shared<ov::op::v0::MatMul>(hidden, weight);
+
+    auto model =
+        std::make_shared<ov::Model>(ov::OutputVector{sin_out, cos_out, proj}, ov::ParameterVector{pos_ids, hidden});
+
+    ov::save_model(model, m_out_xml_path_1, /*compress_to_fp16=*/true);
+
+    ov::Core core;
+    auto reloaded = core.read_model(m_out_xml_path_1);
+
+    std::shared_ptr<ov::op::v0::Constant> reloaded_inv_freq;
+    std::shared_ptr<ov::op::v0::Constant> reloaded_weight;
+    for (const auto& op : reloaded->get_ordered_ops()) {
+        if (auto c = ov::as_type_ptr<ov::op::v0::Constant>(op)) {
+            if (c->get_friendly_name() == "rope_inv_freq" || c->get_friendly_name() == "rope_inv_freq_compressed") {
+                reloaded_inv_freq = c;
+            } else if (c->get_friendly_name() == "linear_weight" ||
+                       c->get_friendly_name() == "linear_weight_compressed") {
+                reloaded_weight = c;
+            }
+        }
+    }
+
+    ASSERT_NE(reloaded_inv_freq, nullptr);
+    EXPECT_EQ(reloaded_inv_freq->get_element_type(), ov::element::f32);
+    EXPECT_TRUE(ov::is_conversion_disabled(reloaded_inv_freq, ov::element::f16));
+    EXPECT_EQ(reloaded_inv_freq->get_vector<float>(), inv_freq_vals);
+
+    ASSERT_NE(reloaded_weight, nullptr);
+    EXPECT_EQ(reloaded_weight->get_element_type(), ov::element::f16);
 }

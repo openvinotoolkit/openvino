@@ -4,17 +4,54 @@
 
 #include "transformations/common_optimizations/compress_float_constants.hpp"
 
+#include <algorithm>
+#include <deque>
+#include <functional>
+#include <optional>
+#include <unordered_set>
+#include <vector>
+
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/type.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/clamp.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
+#include "openvino/op/cos.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/exp.hpp"
 #include "openvino/op/fake_convert.hpp"
 #include "openvino/op/fake_quantize.hpp"
+#include "openvino/op/log.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/maximum.hpp"
+#include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/negative.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/power.hpp"
+#include "openvino/op/range.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/select.hpp"
+#include "openvino/op/sin.hpp"
+#include "openvino/op/slice.hpp"
+#include "openvino/op/split.hpp"
+#include "openvino/op/strided_slice.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/tile.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/util/broadcast_base.hpp"
+#include "openvino/op/util/gather_base.hpp"
+#include "openvino/op/util/gather_nd_base.hpp"
+#include "openvino/op/util/multi_subgraph_base.hpp"
+#include "openvino/op/util/scatter_nd_base.hpp"
+#include "openvino/op/util/squeeze_base.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
@@ -158,7 +195,276 @@ public:
     }
 };
 
+constexpr size_t max_trig_sensitive_constant_elements = 4096;
+
+bool is_trig_sensitive_constant(const v0::Constant* constant) {
+    const auto& element_type = constant->get_element_type();
+    if (element_type != ov::element::f32 && element_type != ov::element::f64) {
+        return false;
+    }
+
+    const auto& shape = constant->get_shape();
+    const auto num_elements = ov::shape_size(shape);
+    if (num_elements == 0 || num_elements > max_trig_sensitive_constant_elements) {
+        return false;
+    }
+
+    const auto non_unit_dims = std::count_if(shape.begin(), shape.end(), [](size_t dim) {
+        return dim > 1;
+    });
+    return non_unit_dims <= 1;
+}
+
+std::optional<ov::Dimension> get_matmul_contraction_dim(const ov::PartialShape& shape, bool is_lhs, bool transpose) {
+    if (shape.rank().is_dynamic()) {
+        return std::nullopt;
+    }
+    const auto rank = shape.rank().get_length();
+    if (rank == 0) {
+        return std::nullopt;
+    }
+    if (rank == 1) {
+        // Per OpenVINO MatMul specification, transpose attributes do not apply to 1D inputs.
+        return shape[0];
+    }
+    if (is_lhs) {
+        return transpose ? shape[rank - 2] : shape[rank - 1];
+    }
+    return transpose ? shape[rank - 1] : shape[rank - 2];
+}
+
+// Match outer-product MatMul patterns (contraction dim K == 1), such as RoPE inv_freq @ position_ids,
+// while excluding dense projections (K > 1) and fully dynamic MatMuls with unknown K.
+bool is_outer_product_matmul(const v0::MatMul* matmul) {
+    const auto k_a = get_matmul_contraction_dim(matmul->get_input_partial_shape(0), true, matmul->get_transpose_a());
+    const auto k_b = get_matmul_contraction_dim(matmul->get_input_partial_shape(1), false, matmul->get_transpose_b());
+
+    const auto is_known_not_one = [](const std::optional<ov::Dimension>& dim) {
+        return dim.has_value() && dim->is_static() && dim->get_length() != 1;
+    };
+    if (is_known_not_one(k_a) || is_known_not_one(k_b)) {
+        return false;
+    }
+
+    const auto is_known_one = [](const std::optional<ov::Dimension>& dim) {
+        return dim.has_value() && dim->is_static() && dim->get_length() == 1;
+    };
+    return is_known_one(k_a) || is_known_one(k_b);
+}
+
+bool is_angle_propagating_op(const ov::Node* node) {
+    if (const auto* matmul = ov::as_type<const v0::MatMul>(node)) {
+        return is_outer_product_matmul(matmul);
+    }
+
+    return ov::is_type_any_of<v0::Clamp,
+                              v0::Concat,
+                              v0::Convert,
+                              v0::Exp,
+                              v0::Log,
+                              v0::Negative,
+                              v0::Range,
+                              v0::Tile,
+                              v0::Unsqueeze,
+                              v1::Add,
+                              v1::Divide,
+                              v1::Maximum,
+                              v1::Minimum,
+                              v1::Multiply,
+                              v1::Power,
+                              v1::Reshape,
+                              v1::Select,
+                              v1::Split,
+                              v1::StridedSlice,
+                              v1::Subtract,
+                              v1::Transpose,
+                              v1::VariadicSplit,
+                              ov::op::v4::Range,
+                              ov::op::v8::Slice,
+                              ov::op::util::BroadcastBase,
+                              ov::op::util::GatherBase,
+                              ov::op::util::GatherNDBase,
+                              ov::op::util::ScatterNDBase,
+                              ov::op::util::SqueezeBase>(node);
+}
+
+struct SubgraphPortKey {
+    const ov::Node* node;
+    size_t output_idx;
+
+    bool operator==(const SubgraphPortKey& other) const = default;
+};
+
+struct SubgraphPortKeyHash {
+    size_t operator()(const SubgraphPortKey& key) const noexcept {
+        const size_t h1 = std::hash<const ov::Node*>{}(key.node);
+        const size_t h2 = std::hash<size_t>{}(key.output_idx);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+
+struct TrigTraversalState {
+    std::unordered_set<const ov::Node*> visited;
+    std::unordered_set<const ov::Model*> scanned_models;
+    std::unordered_set<const ov::Node*> propagated_body_params;
+    std::unordered_set<const ov::Node*> processed_merged_params;
+    std::unordered_set<SubgraphPortKey, SubgraphPortKeyHash> visited_subgraph_outputs;
+};
+
+void mark_trig_input_constants_in_model(const std::shared_ptr<ov::Model>& model,
+                                        const std::vector<ov::Output<ov::Node>>& extra_seeds,
+                                        TrigTraversalState& state) {
+    if (!model) {
+        return;
+    }
+
+    std::deque<ov::Node*> worklist;
+    std::function<void(const ov::Output<ov::Node>&)> enqueue_output;
+
+    auto traverse_subgraph_body = [&](ov::op::util::MultiSubGraphOp* multi_subgraph,
+                                      size_t body_idx,
+                                      const std::shared_ptr<ov::Model>& body,
+                                      const std::vector<ov::Output<ov::Node>>& body_seeds) {
+        mark_trig_input_constants_in_model(body, body_seeds, state);
+
+        const auto& body_params = body->get_parameters();
+        const auto& body_results = body->get_results();
+        const auto& input_descs = multi_subgraph->get_input_descriptions(static_cast<int>(body_idx));
+
+        // Follow MergedInputDescription back-edges (Loop / TensorIterator) to a fixed point.
+        // Each merged parameter is expanded at most once via state.processed_merged_params.
+        while (true) {
+            std::vector<ov::Output<ov::Node>> backedge_seeds;
+            for (const auto& desc : input_descs) {
+                const auto* merged =
+                    ov::as_type<const ov::op::util::MultiSubGraphOp::MergedInputDescription>(desc.get());
+                if (!merged || merged->m_body_parameter_index >= body_params.size() ||
+                    merged->m_body_value_index >= body_results.size()) {
+                    continue;
+                }
+                const ov::Node* body_param = body_params[merged->m_body_parameter_index].get();
+                const auto& body_result = body_results[merged->m_body_value_index];
+                if (body_param && body_result && body_result->get_input_size() > 0 && state.visited.count(body_param) &&
+                    state.processed_merged_params.insert(body_param).second) {
+                    backedge_seeds.push_back(body_result->input_value(0));
+                }
+            }
+            if (backedge_seeds.empty()) {
+                break;
+            }
+            mark_trig_input_constants_in_model(body, backedge_seeds, state);
+        }
+
+        // Propagate newly reached body parameters to the parent graph at most once per parameter.
+        for (const auto& desc : input_descs) {
+            if (!desc || desc->m_body_parameter_index >= body_params.size() ||
+                desc->m_input_index >= multi_subgraph->get_input_size()) {
+                continue;
+            }
+            const ov::Node* body_param = body_params[desc->m_body_parameter_index].get();
+            if (body_param && state.visited.count(body_param) &&
+                state.propagated_body_params.insert(body_param).second) {
+                enqueue_output(multi_subgraph->input_value(desc->m_input_index));
+            }
+        }
+    };
+
+    enqueue_output = [&](const ov::Output<ov::Node>& output) {
+        if (!output.get_element_type().is_real()) {
+            return;
+        }
+        ov::Node* producer = output.get_node();
+        if (!producer) {
+            return;
+        }
+        if (auto* multi_subgraph = ov::as_type<ov::op::util::MultiSubGraphOp>(producer)) {
+            const auto output_idx = output.get_index();
+            if (!state.visited_subgraph_outputs.insert({multi_subgraph, output_idx}).second) {
+                return;
+            }
+            const auto num_bodies = multi_subgraph->get_internal_subgraphs_size();
+            for (size_t body_idx = 0; body_idx < num_bodies; ++body_idx) {
+                const auto& body = multi_subgraph->get_function(body_idx);
+                if (!body) {
+                    continue;
+                }
+                const auto& body_results = body->get_results();
+                std::vector<ov::Output<ov::Node>> body_seeds;
+                for (const auto& desc : multi_subgraph->get_output_descriptions(static_cast<int>(body_idx))) {
+                    if (!desc || desc->m_output_index != output_idx ||
+                        desc->m_body_value_index >= body_results.size()) {
+                        continue;
+                    }
+                    const auto& body_result = body_results[desc->m_body_value_index];
+                    if (body_result && body_result->get_input_size() > 0) {
+                        body_seeds.push_back(body_result->input_value(0));
+                    }
+                }
+                if (!body_seeds.empty()) {
+                    traverse_subgraph_body(multi_subgraph, body_idx, body, body_seeds);
+                }
+            }
+            return;
+        }
+        if (state.visited.insert(producer).second) {
+            worklist.push_back(producer);
+        }
+    };
+
+    for (const auto& seed : extra_seeds) {
+        enqueue_output(seed);
+    }
+
+    if (state.scanned_models.insert(model.get()).second) {
+        for (const auto& op : model->get_ops()) {
+            if (ov::is_type<v0::Sin>(op) || ov::is_type<v0::Cos>(op)) {
+                enqueue_output(op->input_value(0));
+            } else if (auto* multi_subgraph = ov::as_type<ov::op::util::MultiSubGraphOp>(op.get())) {
+                const auto num_bodies = multi_subgraph->get_internal_subgraphs_size();
+                for (size_t body_idx = 0; body_idx < num_bodies; ++body_idx) {
+                    const auto& body = multi_subgraph->get_function(body_idx);
+                    if (!body) {
+                        continue;
+                    }
+                    traverse_subgraph_body(multi_subgraph, body_idx, body, {});
+                }
+            }
+        }
+    }
+
+    while (!worklist.empty()) {
+        ov::Node* node = worklist.front();
+        worklist.pop_front();
+
+        if (const auto* constant = ov::as_type<const v0::Constant>(node)) {
+            if (is_trig_sensitive_constant(constant)) {
+                ov::disable_conversion(node->shared_from_this(), ov::element::f16);
+            }
+            continue;
+        }
+
+        if (ov::is_type<v1::ConvertLike>(node)) {
+            // Only the value input (port 0) carries angle data; port 1 only determines target dtype.
+            enqueue_output(node->input_value(0));
+            continue;
+        }
+
+        if (is_angle_propagating_op(node)) {
+            for (const auto& input_value : node->input_values()) {
+                enqueue_output(input_value);
+            }
+        }
+    }
+}
+
 }  // namespace
+
+bool MarkTrigInputConstants::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(MarkTrigInputConstants);
+    TrigTraversalState state;
+    mark_trig_input_constants_in_model(model, {}, state);
+    return false;
+}
 
 bool is_model_optimized(const std::shared_ptr<ov::Model>& model) {
     Manager manager;
@@ -172,6 +478,7 @@ void compress_model_to_f16(const std::shared_ptr<Model>& model, bool postponed) 
     if (!is_model_optimized(model)) {
         Manager manager;
         manager.register_pass<MarkPrecisionSensitiveConstants>();
+        manager.register_pass<MarkTrigInputConstants>();
         manager.register_pass<CompressFloatConstants>(postponed);
         manager.run_passes(model);
     }
