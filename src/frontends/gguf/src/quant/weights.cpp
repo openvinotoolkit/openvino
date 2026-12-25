@@ -377,6 +377,16 @@ bool needs_q8_0_c_requant(const std::string& name, GgufTensorType qtype) {
            (is_embedding_or_output(name) || qtype == GGUF_TYPE_Q5_K);
 }
 
+// Opt-in Q8_0_C for native token_embd/output, the form the raw-byte path always uses. The NPU
+// runs a per-row int8 table much faster than Q6_K's 16-weight groups with F32 arithmetic.
+bool native_embedding_q8_0_c_enabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("OV_GGUF_EMBEDDING_Q8_0_C");
+        return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
 // Keep fractional zero points for strict Q4_K / Q4_1 / Q5_K validation.
 bool fractional_zero_point_enabled() {
     // Read once: this sits on a per-tensor path (gguf_zero_point_type is consulted for every
@@ -765,6 +775,16 @@ std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
                                            GgufTensorType qtype,
                                            const std::string& name) {
     OPENVINO_ASSERT(tensors.weight, "[GGUF] missing weight tensor: ", name);
+    // u32-packed Q4_1/Q4_K tables keep their native form: their logical width is not the tensor's.
+    const auto& weight_shape = tensors.weight.get_shape();
+    if (native_embedding_q8_0_c_enabled() && is_embedding_or_output(name) && needs_q8_0_c_requant(name, qtype) &&
+        tensors.scales && tensors.scales.get_element_type() == ov::element::f16 && weight_shape.size() == 2 &&
+        tensors.weight.get_element_type() != ov::element::u32) {
+        notify_lossy_weight_approximation(LossyWeightApproximation::Q8_0_C_REQUANT);
+        auto node = requantize_extracted_q8_0_channelwise(tensors, weight_shape[0], weight_shape[1]);
+        node->set_friendly_name(name);
+        return node;
+    }
     if (needs_expert_q8_0_requant(tensors, qtype, name)) {
         // Keep the source's explicit f32 arithmetic: an f16 multiply can overflow finite weights.
         auto node = make_compressed(requantize_extracted_q8_0_groups(tensors), ov::element::i8, true);
