@@ -96,9 +96,11 @@ ConvertGatedResidualToCompressed::ConvertGatedResidualToCompressed(
     auto w_inject = make_weights_block();
     // The inputs are the floating-point form: residual, gain, W_down, W_up, with W_inject if the op produces the write
     // gate.
-    auto gated_residual = wrap_type<ov::op::internal::GatedResidual>({residual, gain, w_down, w_up});
+    // Only the GATED kind has the low-rank weights this pass compresses.
+    auto gated_residual =
+        wrap_type<ov::op::internal::GatedResidual>({residual, gain, w_down, w_up}, {{"kind", "gated"}});
     auto gated_residual_with_gate =
-        wrap_type<ov::op::internal::GatedResidual>({residual, gain, w_down, w_up, w_inject});
+        wrap_type<ov::op::internal::GatedResidual>({residual, gain, w_down, w_up, w_inject}, {{"kind", "gated"}});
     auto root_pattern = gated_residual | gated_residual_with_gate;
 
     ov::matcher_pass_callback callback = [=](Matcher& m) {
