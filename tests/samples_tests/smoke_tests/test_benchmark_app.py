@@ -43,6 +43,17 @@ def create_random_4bit_bin_file(tmp_path, shape, name):
         f.write(raw_data)
 
 
+def create_random_u2_bin_file(tmp_path, shape, name):
+    # u2 is packed 4 values per byte, LSB first: [v0, v1, v2, v3] -> v0 | v1 << 2 | v2 << 4 | v3 << 6
+    num_elements = int(np.prod(shape))
+    assert num_elements % 4 == 0, 'u2 binary input must fill whole bytes'
+    rs = np.random.RandomState(np.random.MT19937(np.random.SeedSequence(0)))
+    values = rs.randint(0, 4, num_elements).astype(np.uint8).reshape(-1, 4)
+    packed = values[:, 0] | (values[:, 1] << 2) | (values[:, 2] << 4) | (values[:, 3] << 6)
+    with open(tmp_path / name, "wb") as f:
+        f.write(packed.astype(np.uint8).tobytes())
+
+
 def create_low_latency_model():
     inp = opset.parameter([1], ov.Type.f32, name='input')
     relu = opset.relu(inp)
@@ -193,6 +204,22 @@ def test_4bit_precision_input(sample_language, device, inp, cache, tmp_path):
     if inp != None and inp.endswith(".bin"):
         create_random_4bit_bin_file(tmp_path, inp_shape, inp)
     verify(sample_language, device, model=model_4bit, inp=inp, cache=cache, tmp_path=tmp_path, batch=None, tm='1')
+
+
+# Python benchmark_app packs only 4-bit types, so u2 inputs are covered for C++ only.
+@pytest.mark.parametrize('sample_language', ['C++'])
+@pytest.mark.parametrize('device', get_devices())
+@pytest.mark.parametrize('inp', [None, 'random_u2_data.bin'])
+def test_u2_precision_input(sample_language, device, inp, cache, tmp_path):
+    inp_shape = [128]
+    input = opset.parameter(inp_shape, ov.Type.u2, name='in')
+    # f16, not f32: NPU converts sub-byte integers only to f16
+    cvt = opset.convert(input, ov.Type.f16)
+    result = opset.result(cvt, name='cvt')
+    model_u2 = ov.Model([result], [input], 'model_with_u2_input')
+    if inp is not None:
+        create_random_u2_bin_file(tmp_path, inp_shape, inp)
+    verify(sample_language, device, model=model_u2, inp=inp, cache=cache, tmp_path=tmp_path, batch=None, tm='1')
 
 
 @pytest.mark.parametrize('sample_language', ['C++', 'Python'])
