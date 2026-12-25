@@ -61,6 +61,14 @@ class MoESubgraphSmallInputsTest : public MoESubgraphTest {
 protected:
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
 };
+
+// MoESubgraphTest with small-range inputs whose rows differ, so that the router sends the rows to different experts.
+// The inputs of MoESubgraphSmallInputsTest repeat every 16 values, so all their rows are equal.
+class MoESubgraphUnevenRoutingTest : public MoESubgraphTest {
+protected:
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
+};
+
 class MoECompressedWeightsSubgraphTest : public testing::WithParamInterface<MoeCompressedWeightsTestParams>,
                                          virtual public SubgraphBaseTest,
                                          public CpuTestWithFusing {
