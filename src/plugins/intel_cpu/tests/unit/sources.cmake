@@ -13,6 +13,7 @@ set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/multi_app_thread_sync_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pa_kv_reorder_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rt_cache.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/runtime_requirements_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/weights_cache_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph/dummy_node.hpp
     ${CMAKE_CURRENT_LIST_DIR}/graph/enforce_inference_precision_bf16_test.cpp

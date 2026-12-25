@@ -4,17 +4,23 @@
 
 #include "serializer.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <ios>
+#include <map>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include "cpu/platform.hpp"
+#include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
@@ -23,6 +29,7 @@
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/version.hpp"
 #include "openvino/pass/serialize.hpp"
+#include "openvino/util/ov_version.hpp"
 #include "openvino/xml_util/constant_writer.hpp"
 #include "openvino/xml_util/xml_serialize_util.hpp"
 
@@ -231,8 +238,48 @@ std::string build_runtime_requirements() {
     return ss.str();
 }
 
+bool is_openvino_version_compatible(std::string_view version) {
+    try {
+        const ov::util::Version parsed(std::string(version).c_str());
+        // Internal operations stay compatible across patch versions of the same major and minor version. Developers
+        // must not break the compatibility of internal operations within a minor version: any incompatible change,
+        // including adding new internal operations, may only be introduced together with a minor or major version
+        // change.
+        return parsed.major == static_cast<size_t>(OPENVINO_VERSION_MAJOR) &&
+               parsed.minor == static_cast<size_t>(OPENVINO_VERSION_MINOR);
+    } catch (const ov::Exception&) {
+        return false;
+    } catch (const std::out_of_range&) {
+        return false;
+    }
+}
+
 bool is_runtime_requirements_compatible(const std::string& requirements) {
-    return requirements == build_runtime_requirements();
+    using Fields = std::map<std::string, std::string, std::less<>>;
+    const auto parse = [](const std::string& descriptor) -> std::optional<Fields> {
+        if (descriptor.empty() || descriptor.back() == ';') {
+            return std::nullopt;
+        }
+        Fields fields;
+        std::istringstream stream(descriptor);
+        for (std::string field; std::getline(stream, field, ';');) {
+            const auto pos = field.find('=');
+            if (pos == std::string::npos || !fields.emplace(field.substr(0, pos), field.substr(pos + 1)).second) {
+                return std::nullopt;
+            }
+        }
+        return fields;
+    };
+    const auto blob = parse(requirements);
+    const auto runtime = parse(build_runtime_requirements());
+    if (!blob || !runtime || blob->size() != runtime->size()) {
+        return false;
+    }
+    return std::all_of(runtime->begin(), runtime->end(), [&](const auto& field) {
+        const auto it = blob->find(field.first);
+        return it != blob->end() &&
+               (field.first == "ov" ? is_openvino_version_compatible(it->second) : it->second == field.second);
+    });
 }
 
 }  // namespace ov::intel_cpu
