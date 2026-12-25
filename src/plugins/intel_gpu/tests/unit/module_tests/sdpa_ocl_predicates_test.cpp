@@ -71,6 +71,21 @@ TEST(SdpaOclPredicates, Plain3dOkTruthTable) {
     }
 }
 
+TEST(SdpaOclPredicates, Plain3dHeadOkTruthTable) {
+    for (int64_t h = 0; h <= 512; h += 4) {
+        SCOPED_TRACE(testing::Message() << "head_size=" << h);
+        const bool want = h >= 64 && h <= 256 && h % 8 == 0;
+        EXPECT_EQ(pa::sdpa_ocl_plain_3d_head_ok(h), want);
+    }
+    EXPECT_TRUE(pa::sdpa_ocl_plain_3d_head_ok(72));
+    EXPECT_TRUE(pa::sdpa_ocl_plain_3d_head_ok(80));
+    EXPECT_TRUE(pa::sdpa_ocl_plain_3d_head_ok(128));
+    EXPECT_FALSE(pa::sdpa_ocl_plain_3d_head_ok(56));
+    EXPECT_FALSE(pa::sdpa_ocl_plain_3d_head_ok(68));
+    EXPECT_FALSE(pa::sdpa_ocl_plain_3d_head_ok(76));
+    EXPECT_FALSE(pa::sdpa_ocl_plain_3d_head_ok(264));
+}
+
 TEST(SdpaOclPredicates, DecodeReaderAvailableTruthTable) {
     for (auto a : kArchs) {
         for (bool immad : kBools) {

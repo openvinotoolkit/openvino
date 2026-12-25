@@ -74,9 +74,9 @@ struct paged_attention : public primitive_base<paged_attention> {
         return sdpa_ocl_selected(info) && info.arch >= gpu_arch::xe_hpc;
     }
 
-    // Rank-3 head sizes: a multiple of 16 in 64..256 (verified at 64, 80, 96, 128 and 256).
+    // Rank-3 head sizes: a multiple of 8 in 64..256 (verified at 64, 72, 80, 88, 96, 104, 112, 120, 128 and 256).
     static bool sdpa_ocl_plain_3d_head_ok(int64_t head_size) {
-        return head_size >= 64 && head_size <= 256 && head_size % 16 == 0;
+        return head_size >= 64 && head_size <= 256 && head_size % 8 == 0;
     }
 
     // ARL-H (gfx 12.74) keeps sdpa_opt for a static one-query plain SDPA (upstream's rule, "Where it runs" in the docs).

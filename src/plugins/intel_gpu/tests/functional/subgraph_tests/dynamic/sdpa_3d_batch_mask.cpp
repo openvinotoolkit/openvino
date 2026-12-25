@@ -231,7 +231,7 @@ TEST_P(SDPA3DBatchMaskTest, MatchesReference) {
 std::vector<SDPA3DMaskParams> make_params() {
     std::vector<SDPA3DMaskParams> params;
     for (const bool dynamic : {true, false}) {
-        for (const size_t head_size : {64, 128}) {
+        for (const size_t head_size : {64, 72, 128}) {
             for (const auto mask : {MaskKind::PER_BATCH, MaskKind::BATCH1, MaskKind::RANK2, MaskKind::NONE}) {
                 params.push_back({head_size, mask, dynamic});
             }
