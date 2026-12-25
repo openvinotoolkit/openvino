@@ -274,6 +274,139 @@ TEST_F(OptimizeValueTensorsPassTest, SharedGqaConcatGenerateValueIsTransposedOnc
     }
 }
 
+// With NPUW_LLM_ATTN_DECOMPOSE_SDPA=NO SDPA is kept in the generate model only; prefill is always decomposed.
+TEST_F(OptimizeValueTensorsPassTest, DecomposeSdpaOffKeepsSdpaInGenerateOnly) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(
+                        {{"NPUW_LLM_OPTIMIZE_V_TENSORS", "YES"}, {"NPUW_LLM_ATTN_DECOMPOSE_SDPA", "NO"}},
+                        recorder));
+    ASSERT_NE(compiled, nullptr);
+
+    const auto& generate = require_sub_model_containing(recorder, "_kv");
+    const auto& prefill = require_sub_model_containing(recorder, "_prefill");
+
+    EXPECT_EQ(count_ops<ov::op::v13::ScaledDotProductAttention>(generate.model), 2u);
+    EXPECT_EQ(count_ops<ov::op::v13::ScaledDotProductAttention>(prefill.model), 0u);
+}
+
+namespace {
+int64_t kv_heads(bool gqa) {
+    return gqa ? 5 : 10;
+}
+
+// Past V cache [B,H,S,D] + new V token feeding a (kept or decomposed) SDPA with 3, 4 (mask), 5 (mask, scale)
+// or 6 (mask, scale, sink) inputs.
+std::shared_ptr<ov::Model> make_sdpa_model(bool gqa, size_t num_inputs) {
+    // [B,H,S,D] past cache + a new chunk of the same length: 1024 past + 1024 new = 2048 keys
+    const int64_t heads = kv_heads(gqa);
+    auto past_value = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, heads, 1024, 128});
+    auto new_value = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1024, heads, 128});
+    auto order = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{4}, {0, 2, 1, 3});
+    auto transpose = std::make_shared<ov::op::v1::Transpose>(new_value, order);
+    auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{past_value, transpose}, 2);
+    ov::Output<ov::Node> value = concat;
+    if (gqa) {
+        // Repeat each KV head for 2 query heads: 5 KV heads -> 10 query heads
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
+        auto unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(concat, axes);
+        auto broadcast_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, {1, 5, 2, 2048, 128});
+        auto broadcast =
+            std::make_shared<ov::op::v3::Broadcast>(unsqueeze, broadcast_shape, ov::op::BroadcastType::BIDIRECTIONAL);
+        auto reshape_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {1, 10, 2048, 128});
+        value = std::make_shared<ov::op::v1::Reshape>(broadcast, reshape_shape, false);
+    }
+    auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 10, 1024, 128});
+    auto key = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 10, 2048, 128});
+
+    ov::OutputVector inputs{query, key, value};
+    ov::ParameterVector params{past_value, new_value, query, key};
+    if (num_inputs >= 4) {
+        auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, 1024, 2048});
+        inputs.push_back(mask);
+        params.push_back(mask);
+    }
+    if (num_inputs >= 5) {
+        inputs.push_back(ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {0.5f}));
+    }
+    if (num_inputs == 6) {
+        inputs.push_back(ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 10, 1, 1}, {0.1f}));
+    }
+
+    auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(inputs, false);
+    return std::make_shared<ov::Model>(ov::OutputVector{sdpa}, params);
+}
+}  // namespace
+
+class OptimizeValueTensorsSdpaInputsTest : public ::testing::TestWithParam<std::tuple<bool, size_t>> {};
+
+TEST_P(OptimizeValueTensorsSdpaInputsTest, KeptSdpaGetsVRestoreTranspose) {
+    const auto [gqa, num_inputs] = GetParam();
+    auto model = make_sdpa_model(gqa, num_inputs);
+
+    ASSERT_TRUE(ov::npuw::util::OptimizeValueTensors(false, false, false).run_on_model(model));
+
+    // SDPA is kept and still receives V as [B,H,S,D] through a restore Transpose
+    auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(
+        model->get_results().at(0)->get_input_node_shared_ptr(0));
+    ASSERT_NE(sdpa, nullptr);
+    auto value_transpose = ov::as_type_ptr<ov::op::v1::Transpose>(sdpa->get_input_node_shared_ptr(2));
+    ASSERT_NE(value_transpose, nullptr);
+    auto order = ov::as_type_ptr<ov::op::v0::Constant>(value_transpose->get_input_node_shared_ptr(1));
+    ASSERT_NE(order, nullptr);
+    EXPECT_EQ(order->cast_vector<int64_t>(), (std::vector<int64_t>{0, 1, 3, 2}));
+    // Past V cache is stored as [B,H,D,S]
+    EXPECT_EQ(model->get_parameters().at(0)->get_partial_shape(), ov::PartialShape({1, kv_heads(gqa), 128, 1024}));
+}
+
+TEST_P(OptimizeValueTensorsSdpaInputsTest, SdpaIsDecomposedByDefault) {
+    const auto [gqa, num_inputs] = GetParam();
+    auto model = make_sdpa_model(gqa, num_inputs);
+
+    ASSERT_TRUE(ov::npuw::util::OptimizeValueTensors(false).run_on_model(model));
+
+    for (const auto& op : model->get_ops()) {
+        EXPECT_FALSE(ov::is_type<ov::op::v13::ScaledDotProductAttention>(op));
+    }
+
+    // Result <- MatMul(softmax, V) consuming the transposed V cache
+    auto value_matmul = ov::as_type_ptr<ov::op::v0::MatMul>(model->get_results().at(0)->get_input_node_shared_ptr(0));
+    ASSERT_NE(value_matmul, nullptr);
+    EXPECT_TRUE(value_matmul->get_transpose_b());
+    EXPECT_EQ(model->get_parameters().at(0)->get_partial_shape(), ov::PartialShape({1, kv_heads(gqa), 128, 1024}));
+}
+
+auto sdpa_inputs_name = [](const ::testing::TestParamInfo<OptimizeValueTensorsSdpaInputsTest::ParamType>& info) {
+    return std::to_string(std::get<1>(info.param)) + "Inputs";
+};
+
+INSTANTIATE_TEST_SUITE_P(MHA,
+                         OptimizeValueTensorsSdpaInputsTest,
+                         ::testing::Combine(::testing::Values(false),
+                                            ::testing::Values(size_t{3}, size_t{4}, size_t{5}, size_t{6})),
+                         sdpa_inputs_name);
+
+INSTANTIATE_TEST_SUITE_P(GQA,
+                         OptimizeValueTensorsSdpaInputsTest,
+                         ::testing::Combine(::testing::Values(true),
+                                            ::testing::Values(size_t{3}, size_t{4}, size_t{5}, size_t{6})),
+                         sdpa_inputs_name);
+
+// Whisper is not supported yet with SDPA kept as a single node; turn into a positive test once it is.
+TEST_F(OptimizeValueTensorsPassTest, DecomposeSdpaOffIsRejectedForWhisper) {
+    RecordingFactory recorder;
+    try {
+        create_whisper_compiled_model(
+            {{"NPUW_WHISPER", "YES"}, {"NPUW_WHISPER_EOS_TOKEN", "42"}, {"NPUW_LLM_ATTN_DECOMPOSE_SDPA", "NO"}},
+            recorder);
+        FAIL() << "Expected an exception for Whisper with NPUW_LLM_ATTN_DECOMPOSE_SDPA=NO";
+    } catch (const ov::Exception& ex) {
+        const std::string msg = ex.what();
+        EXPECT_NE(msg.find("NPUW_LLM_ATTN_DECOMPOSE_SDPA"), std::string::npos) << msg;
+    }
+}
+
 class OptimizeValueTensorsCacheLayoutTest : public ov::test::npuw::LLMPassTestFixture,
                                             public ::testing::WithParamInterface<std::tuple<bool, bool, size_t>> {};
 
