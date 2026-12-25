@@ -1091,8 +1091,19 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     if (infer_precision != ov::element::dynamic && !fp_precision_supported(infer_precision)) {
         infer_precision = fallback_precision;
     }
+    // check_cm_jit_support() JIT-builds a probe CM kernel, so query it only when the model has u2 tensors (CM u2 FC candidates).
+    const auto has_u2_tensor = [&func]() {
+        for (const auto& op : func->get_ops()) {
+            for (const auto& output : op->outputs()) {
+                if (output.get_element_type() == ov::element::u2) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
     const bool cm_jit_supported = (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3) &&
-                                  check_cm_jit_support(m_context->get_engine(), config);
+                                  has_u2_tensor() && check_cm_jit_support(m_context->get_engine(), config);
     {
         using namespace ov::pass::low_precision;
         const auto enableQDQStripping = LowPrecision::isFunctionQuantized(func, std::set<levels>{levels::int16});
