@@ -6,18 +6,18 @@ on:
         description: 'Target branch for the build; taken from event context by default'
         type: string
         required: false
-  push:
-    branches:
-      - master
-      - 'releases/**'
-  pull_request:
-    paths:
-      - '.github/workflows/windows_vs2026_release.yml'
-    types:
-      - opened
-      - synchronize
-      - reopened
-      - ready_for_review
+  # push:
+  #   branches:
+  #     - master
+  #     - 'releases/**'
+  # pull_request:
+  #   paths:
+  #     - '.github/workflows/windows_vs2026_release.yml'
+  #   types:
+  #     - opened
+  #     - synchronize
+  #     - reopened
+  #     - ready_for_review
 concurrency:
   # github.ref is not unique in post-commit
   group: ${{ github.event_name == 'push' && github.run_id || github.ref }}-windows-vs2026

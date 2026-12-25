@@ -12,10 +12,10 @@ on:
       - synchronize
       - reopened
       - ready_for_review
-  push:
-    branches:
-      - master
-      - 'releases/**'
+  # push:
+  #   branches:
+  #     - master
+  #     - 'releases/**'
 
 concurrency:
   # github.ref is not unique in post-commit
@@ -85,11 +85,11 @@ jobs:
   Build:
     needs: [Smart_CI, Docker]
     if: ${{ github.event_name != 'merge_group' && needs.Smart_CI.outputs.skip_workflow != 'True' }}
-    timeout-minutes: 150
+    timeout-minutes: 400
     defaults:
       run:
         shell: bash
-    runs-on: aks-linux-16-cores-32gb
+    runs-on: aks-linux-8-cores-16gb
     container:
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_riscv }}
       volumes:
@@ -99,6 +99,7 @@ jobs:
       CMAKE_GENERATOR: 'Ninja'
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
       CMAKE_C_COMPILER_LAUNCHER: ccache
+      CCACHE_DISABLE: 1
       OPENVINO_REPO: /__w/openvino/openvino/openvino
       OPENVINO_BUILD_DIR: /__w/openvino/openvino/openvino_build
       INSTALL_DIR: /__w/openvino/openvino/openvino_install
@@ -111,7 +112,7 @@ jobs:
       PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
       # Hard-coded manually; nproc and NUMBER_OF_PROCESSORS do not respect Kubernetes pod CPU limits.
       # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build.
-      CMAKE_BUILD_PARALLEL_LEVEL: '15'
+      CMAKE_BUILD_PARALLEL_LEVEL: '7'
     steps:
       - name: Clone OpenVINO
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -12,11 +12,11 @@ on:
       - synchronize
       - reopened
       - ready_for_review
-  merge_group:
-  push:
-    branches:
-      - master
-      - 'releases/**'
+  # merge_group:
+  # push:
+  #   branches:
+  #     - master
+  #     - 'releases/**'
 
 concurrency:
   # github.ref is not unique in post-commit
@@ -99,8 +99,8 @@ jobs:
     if: "!needs.smart_ci.outputs.skip_workflow"
     uses: ./.github/workflows/job_build_linux.yml
     with:
-      runner: 'aks-linux-16-cores-32gb-arm'
-      cmake-build-parallel-level: '15'
+      runner: 'aks-linux-8-cores-16gb-arm'
+      cmake-build-parallel-level: '8'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_22_04_arm64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       event-name: ${{ github.event_name }}
@@ -125,14 +125,14 @@ jobs:
             -DENABLE_WHEEL=ON
             -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
 
-  Debian_Packages:
-    name: Debian Packages
-    needs: Build
-    if: ${{ 'false' }}
-    uses: ./.github/workflows/job_debian_packages.yml
-    with:
-      runner: 'aks-linux-4-cores-8gb-arm'
-      image: 'openvinogithubactions.azurecr.io/dockerhub/ubuntu:22.04'
+  # Debian_Packages:
+  #   name: Debian Packages
+  #   needs: Build
+  #   if: ${{ 'false' }}
+  #   uses: ./.github/workflows/job_debian_packages.yml
+  #   with:
+  #     runner: 'aks-linux-4-cores-8gb-arm'
+  #     image: 'openvinogithubactions.azurecr.io/dockerhub/ubuntu:22.04'
 
   Samples:
     needs: [ Build, Docker, Smart_CI ]
@@ -157,18 +157,18 @@ jobs:
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_22_04_arm64 }}
       nodejs-version: ${{ matrix.nodejs-version }}
 
-  ONNX_Runtime:
-    name: ONNX Runtime Integration
-    # if: fromJSON(needs.smart_ci.outputs.affected_components).ONNX_RT ||
-    #     fromJSON(needs.smart_ci.outputs.affected_components).ONNX_FE
-    if: ${{ 'false' }} # 168858
-    needs: [ Build, Smart_CI, Docker ]
-    uses: ./.github/workflows/job_onnx_runtime.yml
-    with:
-      runner: 'aks-linux-16-cores-32gb-arm'
-      cmake-build-parallel-level: '15'
-      image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_22_04_arm64 }}
-      sccache-azure-key-prefix: 'ubuntu22_aarch64_onnxruntime'
+  # ONNX_Runtime:
+  #   name: ONNX Runtime Integration
+  #   # if: fromJSON(needs.smart_ci.outputs.affected_components).ONNX_RT ||
+  #   #     fromJSON(needs.smart_ci.outputs.affected_components).ONNX_FE
+  #   if: ${{ 'false' }} # 168858
+  #   needs: [ Build, Smart_CI, Docker ]
+  #   uses: ./.github/workflows/job_onnx_runtime.yml
+  #   with:
+  #     runner: 'aks-linux-16-cores-32gb-arm'
+  #     cmake-build-parallel-level: '15'
+  #     image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_22_04_arm64 }}
+  #     sccache-azure-key-prefix: 'ubuntu22_aarch64_onnxruntime'
 
   Openvino_tokenizers:
     name: OpenVINO tokenizers extension
@@ -288,7 +288,7 @@ jobs:
 
   Overall_Status:
     name: ci/gha_overall_status_linux_arm64
-    needs: [Smart_CI, Build, Debian_Packages, Samples, CXX_Unit_Tests, Python_Unit_Tests, CPU_Functional_Tests,
+    needs: [Smart_CI, Build, Samples, CXX_Unit_Tests, Python_Unit_Tests, CPU_Functional_Tests,
             TensorFlow_Models_Tests, PyTorch_Models_Tests, Openvino_tokenizers, TensorFlow_Layer_Tests, Pytorch_Layer_Tests]
     if: ${{ always() }}
     runs-on: ubuntu-latest

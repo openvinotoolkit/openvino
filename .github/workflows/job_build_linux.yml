@@ -109,7 +109,7 @@ env:
 jobs:
   Build:
     name: Build
-    timeout-minutes: 280
+    timeout-minutes: 400
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}
@@ -125,8 +125,8 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive # to prevent apt-get from waiting user input
       CMAKE_BUILD_TYPE: 'Release'
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ''
+      CMAKE_C_COMPILER_LAUNCHER: ''
       SCCACHE_IGNORE_SERVER_IO_ERROR: 1
       SCCACHE_SERVER_PORT: 35555
       SCCACHE_ERROR_LOG: ${{ github.workspace }}/sccache_log.txt

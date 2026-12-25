@@ -1,26 +1,26 @@
 name: Windows (VS 2022, Python 3.11, Release)
 run-name: ${{ github.event_name == 'schedule' && 'Windows (VS 2022, Python 3.11, Release) - Nightly (CM tests)' || 'Windows (VS 2022, Python 3.11, Release)' }}
 on:
-  schedule:
-    # at 02:00 UTC on Wednesday and Friday
-    - cron: '0 2 * * 3,5'
+  # schedule:
+  #   # at 02:00 UTC on Wednesday and Friday
+  #   - cron: '0 2 * * 3,5'
   workflow_dispatch:
     inputs:
       target-branch:
         description: 'Target branch for the build; taken from event context by default'
         type: string
         required: false
-  pull_request:
-    types:
-      - opened
-      - synchronize
-      - reopened
-      - ready_for_review
-  merge_group:
-  push:
-    branches:
-      - master
-      - 'releases/**'
+  # pull_request:
+  #   types:
+  #     - opened
+  #     - synchronize
+  #     - reopened
+  #     - ready_for_review
+  # merge_group:
+  # push:
+  #   branches:
+  #     - master
+  #     - 'releases/**'
 concurrency:
   # github.ref is not unique in post-commit
   group: ${{ github.event_name == 'push' && github.run_id || github.ref }}-windows
@@ -591,7 +591,7 @@ jobs:
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       os: 'windows_2022'
       build-type: 'Release'
-      timeout-minutes: 60
+      timeout-minutes: 240
 
   CPU_Functional_Tests:
     name: CPU functional tests

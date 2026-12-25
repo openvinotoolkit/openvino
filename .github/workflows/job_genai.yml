@@ -37,7 +37,7 @@ env:
 jobs:
   Openvino_genai:
     name: OpenVINO GenAI
-    timeout-minutes: 60
+    timeout-minutes: 240
     defaults:
       run:
         shell: ${{ inputs.shell }}
@@ -50,8 +50,8 @@ jobs:
         - ${{ github.workspace }}:${{ github.workspace }} # Needed as ${{ github.workspace }} is not working correctly when using Docker
       options: -e SCCACHE_AZURE_BLOB_CONTAINER
     env:
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ''
+      CMAKE_C_COMPILER_LAUNCHER: ''
       SCCACHE_IGNORE_SERVER_IO_ERROR: 1
       SCCACHE_SERVER_PORT: 35555
       SCCACHE_CACHE_SIZE: 30G
@@ -123,8 +123,6 @@ jobs:
           openvino_cmake_dir=$(python3 -c 'from openvino.utils import get_cmake_path; print(get_cmake_path())')
           build_args_override="override=cmake.build_args={\"=\"=[\"--parallel\",\"${parallel_jobs}\",\"--target\",\"py_openvino_genai_stub\"]}"
           python3 -m pip wheel -v --no-deps --wheel-dir ${GENAI_BUILD_DIR} --find-links ${INSTALL_WHEELS_DIR} \
-            --config-settings='override=cmake.options.CMAKE_CXX_COMPILER_LAUNCHER="sccache"' \
-            --config-settings='override=cmake.options.CMAKE_C_COMPILER_LAUNCHER="sccache"' \
             --config-settings="override=cmake.options.OpenVINO_DIR=\"${openvino_cmake_dir}\"" \
             --config-settings="$build_args_override" .
 

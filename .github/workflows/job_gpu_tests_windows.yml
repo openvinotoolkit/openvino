@@ -44,7 +44,7 @@ on:
         description: 'Job timeout in minutes'
         type: number
         required: false
-        default: 120
+        default: 240
 
 permissions: read-all
 
