@@ -101,13 +101,19 @@ TEST(PrepareGGUFWeights, FuseExpertMajorLayouts) {
         return std::make_shared<GGUFFileWeight>(packed, shape, type, "expert.weight");
     };
     enum class Layout { FourDimensional, SplitSqueeze, ProductSqueeze, TokenSqueeze, MixedGateUp, UnsharedInput, WrongHidden,
-                        MissingSharedProjection, UnsupportedRemainingWeight, RoutedOnly, RoutedMixedGateUp };
+                        MissingSharedProjection, UnsupportedRemainingWeight, RoutedOnly, RoutedMixedGateUp,
+                        RoutedFusedGateUp, SharedFusedGateUp, SwappedFusedGateUp };
     for (const auto layout : {Layout::FourDimensional, Layout::SplitSqueeze, Layout::ProductSqueeze,
                               Layout::TokenSqueeze, Layout::MixedGateUp, Layout::UnsharedInput, Layout::WrongHidden,
                               Layout::MissingSharedProjection, Layout::UnsupportedRemainingWeight, Layout::RoutedOnly,
-                              Layout::RoutedMixedGateUp}) {
+                              Layout::RoutedMixedGateUp, Layout::RoutedFusedGateUp, Layout::SharedFusedGateUp,
+                              Layout::SwappedFusedGateUp}) {
         SCOPED_TRACE(static_cast<int>(layout));
-        const bool routed_only = layout == Layout::RoutedOnly || layout == Layout::RoutedMixedGateUp;
+        const bool swapped_gate_up = layout == Layout::SwappedFusedGateUp;
+        const bool fused_gate_up = layout == Layout::RoutedFusedGateUp || layout == Layout::SharedFusedGateUp ||
+                       swapped_gate_up;
+        const bool routed_only = layout == Layout::RoutedOnly || layout == Layout::RoutedMixedGateUp ||
+                     layout == Layout::RoutedFusedGateUp || swapped_gate_up;
         const bool mixed_gate_up = layout == Layout::MixedGateUp || layout == Layout::RoutedMixedGateUp;
         const bool flat = layout != Layout::FourDimensional && !routed_only;
         const auto tokens = layout == Layout::TokenSqueeze ? Dimension(1) : Dimension::dynamic();
@@ -118,9 +124,21 @@ TEST(PrepareGGUFWeights, FuseExpertMajorLayouts) {
         auto routed_input = std::make_shared<ops::Unsqueeze>(view(hidden, {-1, 256}), dims({0}));
         auto routed_ids = view(indices, {-1, 2});
         using GatherMM = ov::op::internal::GatherMatmul;
-        auto gate = std::make_shared<GatherMM>(routed_input, weight(gguf::GGUF_TYPE_Q4_K, {2, 256, 256}), routed_ids);
-        auto up = std::make_shared<GatherMM>(
-            routed_input, weight(mixed_gate_up ? gguf::GGUF_TYPE_Q5_K : gguf::GGUF_TYPE_Q4_K, {2, 256, 256}), routed_ids);
+        Output<Node> gate;
+        Output<Node> up;
+        if (fused_gate_up) {
+            const auto joint = std::make_shared<GatherMM>(routed_input,
+                                                          weight(gguf::GGUF_TYPE_Q5_K, {2, 512, 256}),
+                                                          routed_ids);
+            const auto axis = Constant::create(element::i64, Shape{}, {2});
+            const auto split = std::make_shared<ops::VariadicSplit>(joint, axis, dims({256, 256}));
+            gate = split->output(swapped_gate_up ? 1 : 0);
+            up = split->output(swapped_gate_up ? 0 : 1);
+        } else {
+            gate = std::make_shared<GatherMM>(routed_input, weight(gguf::GGUF_TYPE_Q4_K, {2, 256, 256}), routed_ids);
+            up = std::make_shared<GatherMM>(
+                routed_input, weight(mixed_gate_up ? gguf::GGUF_TYPE_Q5_K : gguf::GGUF_TYPE_Q4_K, {2, 256, 256}), routed_ids);
+        }
         auto activation = std::make_shared<ops::Multiply>(std::make_shared<ops::Swish>(gate), up);
         auto down = std::make_shared<GatherMM>(activation, weight(gguf::GGUF_TYPE_Q6_K, {2, 256, 256}), routed_ids);
         auto routing = std::make_shared<ops::Transpose>(view(probabilities, {-1, 2}), dims({1, 0}));
@@ -183,14 +201,17 @@ TEST(PrepareGGUFWeights, FuseExpertMajorLayouts) {
         manager.run_passes(model);
         const auto graph = model->get_ordered_ops();
         const bool expect_fused = layout == Layout::FourDimensional || layout == Layout::SplitSqueeze ||
-                                  layout == Layout::ProductSqueeze || layout == Layout::RoutedOnly;
+                                  layout == Layout::ProductSqueeze || layout == Layout::RoutedOnly ||
+                                  (fused_gate_up && !swapped_gate_up);
         ASSERT_EQ(std::count_if(graph.begin(), graph.end(), [](const auto& node) {
                       return ov::is_type<ov::op::internal::MOECompressed>(node);
                   }), expect_fused ? 1 : 0);
         const auto num_file_weights = std::count_if(graph.begin(), graph.end(), [](const auto& node) {
                       return ov::is_type<GGUFFileWeight>(node);
                   });
-        EXPECT_EQ(num_file_weights, expect_fused ? 0 : (routed_only || layout == Layout::MissingSharedProjection ? 3 : 6));
+        const int expected_file_weights = swapped_gate_up ? 2 :
+                          (routed_only || layout == Layout::MissingSharedProjection ? 3 : 6);
+        EXPECT_EQ(num_file_weights, expect_fused ? 0 : expected_file_weights);
         EXPECT_EQ(model->get_output_partial_shape(0), shape_before);
         if (expect_fused) {
             const auto fused = *std::find_if(graph.begin(), graph.end(), [](const auto& node) {
@@ -201,6 +222,10 @@ TEST(PrepareGGUFWeights, FuseExpertMajorLayouts) {
                 auto packed = as_type_ptr<Constant>(fused->get_input_node_shared_ptr(index));
                 ASSERT_TRUE(packed);
                 EXPECT_EQ(packed->get_rt_info().count("intel_gpu_gguf_moe_weights_sg"), 1);
+                if (fused_gate_up && index < 9) {
+                    EXPECT_EQ(packed->get_shape(), (Shape{2, 256, 256}));
+                    EXPECT_EQ(packed->get_element_type(), element::ggufq5k);
+                }
                 EXPECT_EQ(packed->get_byte_size(), ov::shape_size(packed->get_shape()) *
                               ov::element::gguf_block_byte_size(packed->get_element_type()) /
                               ov::element::gguf_block_elem_count(packed->get_element_type()));
