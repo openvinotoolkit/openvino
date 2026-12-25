@@ -4,6 +4,12 @@ dynamic = ["version", "entry-points", "scripts"]
 description = "OpenVINO(TM) Runtime"
 readme = {file = "README.md", content-type="text/markdown"}
 license = "Apache-2.0"
+license-files = [
+    "LICENSE",
+    "licensing/runtime-third-party-programs.txt",
+    "licensing/onetbb_third-party-programs.txt",
+    "licensing/onednn_third-party-programs.txt",
+]
 authors = [
     { name = "OpenVINO Developers", email = "openvino@intel.com" },
 ]
@@ -30,13 +36,6 @@ requires = [
 ]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-license-files = [
-    "LICENSE",
-    "licensing/runtime-third-party-programs.txt",
-    "licensing/onetbb_third-party-programs.txt",
-    "licensing/onednn_third-party-programs.txt",
-]
 [tool.setuptools.packages.find]
 where = ["./src/bindings/python"]
 include = ["pyopenvino"] 
