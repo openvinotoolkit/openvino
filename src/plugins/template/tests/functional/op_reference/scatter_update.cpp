@@ -304,7 +304,13 @@ std::vector<ScatterUpdate3Params> generateScatterUpdate3Params(const ov::element
             .axis({{1}, integer_type, std::vector<I>{2}})
             .expected({{5, 2, 2, 2}, numeric_type, std::vector<N>{1,  2,  3, 4, 9, 10, 11, 12, 17, 18, 19, 20, 25, 26,
                                                                   27, 28, 0, 0, 0, 0,  0,  0,  0,  0,  0,  0,  0,  0,
-                                                                  0,  0,  0, 0, 0, 0,  0,  0,  0,  0,  0,  0}})};
+                                                                  0,  0,  0, 0, 0, 0,  0,  0,  0,  0,  0,  0}}),
+        Builder{}
+            .data({{1, 3, 2, 1}, numeric_type, std::vector<N>{0, 1, 2, 3, 4, 5}})
+            .indices({{2}, integer_type, std::vector<I>{0, 1}})
+            .updates({{1, 2, 2, 1}, numeric_type, std::vector<N>{10, 11, 20, 21}})
+            .axis({{1}, integer_type, std::vector<I>{1}})
+            .expected({{1, 3, 2, 1}, numeric_type, std::vector<N>{10, 11, 20, 21, 4, 5}})};
     return ScatterUpdateParams;
 }
 
@@ -588,7 +594,23 @@ INSTANTIATE_TEST_SUITE_P(
                       std::vector<int64_t>{1, static_cast<int64_t>(std::numeric_limits<int64_t>::max())}})
             .updates({{1, 2, 3}, ov::element::f32, std::vector<float>{1.0f, 1.1f, 1.2f, 2.0f, 2.1f, 2.2f}})
             .axis({{1}, ov::element::i64, std::vector<int64_t>{0}})
-            .expected({{3, 3}, ov::element::f32, std::vector<float>{0, 0, 0, 0, 0, 0, 0, 0, 0}})),
+            .expected({{3, 3}, ov::element::f32, std::vector<float>{0, 0, 0, 0, 0, 0, 0, 0, 0}}),
+        Builder{}
+            .data({{0}, ov::element::f32, std::vector<float>{}})
+            .indices({{1}, ov::element::i64, std::vector<int64_t>{0}})
+            .updates({{1}, ov::element::f32, std::vector<float>{1.0f}})
+            .axis({{1}, ov::element::i64, std::vector<int64_t>{0}})
+            .expected({{0}, ov::element::f32, std::vector<float>{}})),
     ReferenceScatterUpdate6LayerNegativeTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_ScatterUpdate_empty_data_empty_indices,
+                         ReferenceScatterUpdate6LayerTest,
+                         ::testing::Values(Builder{}
+                                               .data({{0}, ov::element::f32, std::vector<float>{}})
+                                               .indices({{0}, ov::element::i64, std::vector<int64_t>{}})
+                                               .updates({{0}, ov::element::f32, std::vector<float>{}})
+                                               .axis({{1}, ov::element::i64, std::vector<int64_t>{0}})
+                                               .expected({{0}, ov::element::f32, std::vector<float>{}})),
+                         ReferenceScatterUpdate6LayerTest::getTestCaseName);
 
 }  // namespace reference_tests
