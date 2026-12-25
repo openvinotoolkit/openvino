@@ -93,6 +93,22 @@ OPENVINO_C_API(ov_status_e)
 ov_tensor_get_element_type(const ov_tensor_t* tensor, ov_element_type_e* type);
 
 /**
+ * @brief Get the strides of the tensor.
+ * Strides are byte strides: the number of bytes to step to reach the next element along each dimension.
+ * For sub-byte element types (e.g. u4, i4, u1) elements are packed, so the last entry is a placeholder (1) and must not
+ * be used to address elements; only the other entries are meaningful, e.g. a u4 tensor of shape {2, 8} gives {4, 1}.
+ * Sub-byte tensors whose innermost dimension is not a whole number of bytes (e.g. u4 of shape {2, 3}), and element
+ * types whose bit width does not divide a byte, have no byte strides and an error is returned.
+ * For a scalar tensor the result has rank 0 and null dims.
+ * @ingroup ov_tensor_c_api
+ * @param tensor A point to ov_tensor_t
+ * @param strides Strides in bytes, one per dimension. Release it with ov_shape_free().
+ * @return Status code of the operation: OK(0) for success.
+ */
+OPENVINO_C_API(ov_status_e)
+ov_tensor_get_strides(const ov_tensor_t* tensor, ov_shape_t* strides);
+
+/**
  * @brief Set string data for tensor
  * @ingroup ov_tensor_c_api
  * @param string_array Array of strings
