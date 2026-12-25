@@ -13,27 +13,27 @@
 # include <unistd.h>
 #endif
 
+#include "common_test_utils/data_utils.hpp"
+#include "common_test_utils/ov_tensor_utils.hpp"
+#include "common_test_utils/subgraph_builders/conv_pool_relu.hpp"
+#include "common_test_utils/subgraph_builders/convert_transpose.hpp"
+#include "common_test_utils/subgraph_builders/split_multi_conv_concat.hpp"
 #include "openvino/core/preprocess/pre_post_process.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reduce_max.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/transpose.hpp"
+#include "openvino/reference/utils/coordinate_transform.hpp"
 #include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 #include "openvino/runtime/remote_tensor.hpp"
 #include "openvino/util/memory.hpp"
 #include "openvino/util/mmap_object.hpp"
-
 #include "remote_tensor_tests/helpers.hpp"
-#include "common_test_utils/ov_tensor_utils.hpp"
-#include "common_test_utils/data_utils.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
-#include "common_test_utils/subgraph_builders/conv_pool_relu.hpp"
-#include "common_test_utils/subgraph_builders/split_multi_conv_concat.hpp"
-#include "common_test_utils/subgraph_builders/convert_transpose.hpp"
-#include "openvino/reference/utils/coordinate_transform.hpp"
 
 class OVRemoteTensor_Test : public ov::test::TestsCommon {
 protected:
@@ -757,6 +757,54 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::ValuesIn(ov_with_auto_batching),
         ::testing::ValuesIn(ov_dynamic)),
         OVRemoteTensorInputBlob_Test::getTestCaseName);
+
+TEST(OVRemoteTensorTests, smoke_usmHostInputIsCopiedToDeviceMemoryOnDiscreteGpu) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
+    ov::Core core;
+    if (core.get_property(ov::test::utils::DEVICE_GPU, ov::device::type) != ov::device::Type::DISCRETE) {
+        GTEST_SKIP() << "An integrated GPU shares USM host inputs";
+    }
+
+    // The output is larger than 4 MB. Thus, USM host is not permitted for the tensors of an infer request on any discrete GPU.
+    constexpr size_t rows = 2 * 1024 * 1024;
+    constexpr size_t cols = 8;
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{rows, cols});
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+    auto reduce = std::make_shared<ov::op::v1::ReduceMax>(param, axis, false);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{reduce}, ov::ParameterVector{param});
+
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU).as<ov::intel_gpu::ocl::ClContext>();
+    auto compiled_model = core.compile_model(model, context, ov::hint::inference_precision(ov::element::f32));
+    auto infer_request = compiled_model.create_infer_request();
+    auto input_tensor = context.create_host_tensor(ov::element::f32, ov::Shape{rows, cols});
+
+    auto used_device_memory = [&core]() {
+        const auto statistics = core.get_property(ov::test::utils::DEVICE_GPU, ov::intel_gpu::memory_statistics);
+        const auto it = statistics.find("usm_device");
+        return it == statistics.end() ? uint64_t{0} : it->second;
+    };
+    const auto used_before = used_device_memory();
+
+    // The second iteration makes sure that each inference reads the new data.
+    for (size_t iteration = 0; iteration < 2; ++iteration) {
+        auto* input = input_tensor.data<float>();
+        for (size_t i = 0; i < rows * cols; ++i) {
+            input[i] = static_cast<float>(i % cols + iteration);
+        }
+        infer_request.set_input_tensor(input_tensor);
+        infer_request.infer();
+
+        const auto output = infer_request.get_output_tensor();
+        const auto* result = output.data<const float>();
+        for (size_t i = 0; i < rows; ++i) {
+            ASSERT_EQ(result[i], static_cast<float>(cols - 1 + iteration)) << "at index " << i;
+        }
+    }
+
+    EXPECT_GE(used_device_memory() - used_before, input_tensor.get_byte_size());
+}
 
 TEST(OVRemoteTensorTests, smoke_cpuVaTensorParamsRoundTrip) {
     if (!supports_ocl_remote_context()) {
