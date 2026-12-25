@@ -16,6 +16,10 @@
 
 #include "cpu_types.h"
 #include "graph_context.h"
+#include "nodes/executors/executor.hpp"
+#include "nodes/executors/executor_factory.hpp"
+#include "nodes/executors/memory_arguments.hpp"
+#include "nodes/executors/philox_uniform_config.hpp"
 #include "nodes/kernels/x64/jit_kernel_base.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/type/bfloat16.hpp"
@@ -26,16 +30,7 @@ namespace ov::intel_cpu::node {
 
 class RandomUniform : public Node {
 public:
-    union OutputType {
-        double f64;
-        float f32;
-        float16 f16;
-        bfloat16 bf16;
-        int64_t i64;
-        int32_t i32;
-        uint32_t u32;
-        uint16_t u16;
-    };
+    using OutputType = PhiloxScalar;
 
     RandomUniform(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context);
 
@@ -84,7 +79,6 @@ private:
     ov::element::Type m_output_prc;
     uint64_t m_global_seed = 0LU;
     uint64_t m_op_seed = 0LU;
-    std::pair<uint64_t, uint64_t> m_state{0LU, 0LU};
 
     VectorDims m_out_shape;
     uint64_t m_output_elements_count = 1LU;
@@ -99,13 +93,6 @@ private:
 
     std::shared_ptr<kernel::JitKernelBase> m_jit_kernel;
 
-    struct PhiloxThreadParams {
-        uint64_t work_amount = 0LU;
-        uint64_t dst_shift = 0LU;
-        uint64_t n_shift = 0LU;
-        uint64_t step = 0LU;
-    };
-
     struct MersenneTwisterThreadParams {
         uint64_t src_start_idx = 0LU;
         uint64_t dst_start_idx = 0LU;
@@ -114,31 +101,15 @@ private:
 
     int32_t m_threads_num = 0;
 
-    std::vector<PhiloxThreadParams> m_philox_thread_params;
     std::vector<MersenneTwisterThreadParams> m_mersenne_twister_thread_params;
 
     /////////////////////////////////////////////////////////////////////////////////
 
     ///// PHILOX /////
 
-    // Output elements number threshold to execute on one thread.
-    static constexpr uint64_t PHILOX_PARALLEL_EXECUTION_THRESHOLD = 1000LU;
-
-    // Determines how many sequence elements of RNG sequence are skipped between runs.
-    // 256 is chosen for parity with Tensorflow.
-    static constexpr uint64_t SKIP_CONST = 256LU;
-
-    // Philox algorithm returns 4 elements of RNG sequence per each invocation
-    static constexpr uint64_t PHILOX_GROUP_SIZE = 4LU;
-
-    // Used to parallelize state generation
-    uint64_t m_skip_count = 0LU;
-
-    void preparePhiloxParams();
-
-    std::pair<uint64_t, uint64_t> computePhilox(void* out,
-                                                size_t output_elements_count,
-                                                const std::pair<uint64_t, uint64_t>& prev_state);
+    ExecutorFactoryPtr<PhiloxUniformAttrs> m_philox_factory;
+    ExecutorPtr m_philox_executor;
+    MemoryArgs m_philox_memory;
 
     /////////////////////////////////////////////////////////////////////////////////
 
