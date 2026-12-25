@@ -193,6 +193,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_executor.hpp
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_fullyconnected_primitive.cpp
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_fullyconnected_primitive.hpp
+    ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_matmul_batch_fold.cpp
+    ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_matmul_batch_fold.hpp
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_matmul_primitive.cpp
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_matmul_primitive.hpp
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_post_op_data.hpp
