@@ -129,11 +129,13 @@ void CollectiveStats::start_window() {
                     &gather_barrier_ns, &gather_append_ns,  &gather_calls,     &gather_spliced, &gather_records,
                     &gather_dev_ns,     &gather_dev_max_ns, &gather_dev_count, &gather_bytes,   &ahead_sum,
                     &ahead_max,         &ahead_count,       &p2_dev_hist,      &ar_calls}) {
-        for (auto& counter : *c)
+        for (auto& counter : *c) {
             counter.v.store(0, std::memory_order_relaxed);
+        }
     }
-    for (auto& counter : seg_min_ns)
+    for (auto& counter : seg_min_ns) {
         counter.v.store(~uint64_t{0}, std::memory_order_relaxed);
+    }
     for (auto* c : {&record_ns, &splice_ns, &tail_ns, &rebuilds, &records, &chunked_calls, &chunks,
                     &max_chunks, &rec_drain_ns, &rec_reset_ns, &rec_build_ns, &rec_close_ns, &gather_close_ns,
                     &staging_stall_ns, &ar_bytes, &dev_call_max}) {
@@ -266,15 +268,18 @@ void GroupState::check_output(uint32_t rank, uint64_t collective_id, uint64_t ch
     // A mismatch flood (every call of a broken collective) would bury the first ones.
     constexpr uint64_t kMaxReports = 20;
     std::lock_guard<std::mutex> lock(m_check_mutex);
-    if (m_check_calls.empty())
+    if (m_check_calls.empty()) {
         m_check_calls.resize(m_world_size);
+    }
     const auto call = m_check_calls[rank][collective_id]++;
     auto& check = m_checks[{collective_id, call}];
-    if (check.checksums.empty())
+    if (check.checksums.empty()) {
         check.checksums.assign(m_world_size, 0);
+    }
     check.checksums[rank] = checksum;
-    if (++check.arrived < m_world_size)
+    if (++check.arrived < m_world_size) {
         return;
+    }
 
     ++m_checked;
     const auto& sums = check.checksums;
@@ -283,10 +288,12 @@ void GroupState::check_output(uint32_t rank, uint64_t collective_id, uint64_t ch
             std::ostringstream message;
             message << "[GPU][MP][CHECK] AllReduce output differs across ranks: " << name << " (collective "
                     << collective_id << ", call " << call << "):";
-            for (uint32_t r = 0; r < m_world_size; ++r)
+            for (uint32_t r = 0; r < m_world_size; ++r) {
                 message << " r" << r << "=0x" << std::hex << sums[r] << std::dec;
-            if (m_mismatches == kMaxReports)
+            }
+            if (m_mismatches == kMaxReports) {
                 message << "; further differences are only counted";
+            }
             GPU_DEBUG_THREAD_SAFE_COUT << message.str() << std::endl;
         }
     }
@@ -386,18 +393,21 @@ GroupState::RecordingResources GroupState::take_recording_resources(uint32_t ran
 
 void GroupState::destroy_recording_resources(RecordingResources& res) {
     for (uint32_t p = 0; p < 2; ++p) {
-        if (res.done[p])
+        if (res.done[p]) {
             ov::zeEventDestroy(res.done[p]);
-        if (res.lists[p])
+        }
+        if (res.lists[p]) {
             ov::zeCommandListDestroy(res.lists[p]);
+        }
     }
-    if (res.pool)
+    if (res.pool) {
         ov::zeEventPoolDestroy(res.pool);
+    }
     res = RecordingResources{};
 }
 
 void GroupState::create_event_sets() {
-    auto ctx = m_shared->context;
+    auto* ctx = m_shared->context;
     const uint32_t N = m_world_size;
     std::vector<ze_device_handle_t> devs(m_shared->devices.begin(), m_shared->devices.end());
     auto make = [&](ze_event_pool_handle_t pool, uint32_t index) {
@@ -444,24 +454,27 @@ void GroupState::create_event_sets() {
 
 void GroupState::destroy_event_sets() {
     auto destroy = [](std::vector<ze_event_handle_t>& events) {
-        for (auto e : events) {
-            if (e)
+        for (auto* e : events) {
+            if (e) {
                 ov::zeEventDestroy(e);
+            }
         }
         events.clear();
     };
     for (auto& set : m_events) {
         destroy(set.recv);
         destroy(set.step);
-        if (set.pool)
+        if (set.pool) {
             ov::zeEventPoolDestroy(set.pool);
+        }
         set.pool = nullptr;
     }
     for (auto& set : m_gather_events) {
         destroy(set.ev);
         destroy(set.ready);
-        if (set.pool)
+        if (set.pool) {
             ov::zeEventPoolDestroy(set.pool);
+        }
         set.pool = nullptr;
     }
 }
@@ -616,7 +629,7 @@ void GroupState::account_staging(uint32_t rank, std::size_t bytes, bool allocate
 void GroupState::call_rendezvous(uint32_t rank, const MailboxSlot& mine, std::vector<MailboxSlot>& all) {
     using clk = std::chrono::steady_clock;
     const bool skew = m_options.profiling_host && mine.allreduce;
-    const auto p = static_cast<uint32_t>(mine.seq & 1u);
+    const auto p = static_cast<uint32_t>(mine.seq & 1U);
     auto& mb = m_mailbox;
     auto& st = m_stats;
     {
@@ -683,7 +696,7 @@ void GroupState::begin_allreduce(uint32_t rank,
     OPENVINO_ASSERT(chunks > 0, "[GPU][MP] an AllReduce call has at least one chunk");
     const Stopwatch staging_time(m_options.profiling_host);
     auto& seq = m_allreduce_seq[rank];
-    call.parity = static_cast<uint32_t>(seq & 1u);
+    call.parity = static_cast<uint32_t>(seq & 1U);
     seq += chunks;
     std::size_t payload_bytes = 0;
     OPENVINO_ASSERT(!ov::util::mul_overflow(n, dtype.size(), payload_bytes),
@@ -737,7 +750,7 @@ void GroupState::begin_gather(uint32_t rank,
                               ov::element::Type dtype,
                               void* out,
                               GatherCall& call) {
-    call.parity = static_cast<uint32_t>(m_gather_seq[rank]++ & 1u);
+    call.parity = static_cast<uint32_t>(m_gather_seq[rank]++ & 1U);
 
     MailboxSlot mine;
     mine.seq = ++m_seq[rank];
@@ -837,7 +850,7 @@ void GroupState::drain(uint32_t rank, const char* what) {
 }
 
 bool GroupState::wait_queue(uint32_t rank) const {
-    const auto queue = m_ranks[rank].compute_queue;
+    auto* const queue = m_ranks[rank].compute_queue;
     return queue == nullptr || ze_api()->zeCommandQueueSynchronize(queue, timeout_ns()) == ZE_RESULT_SUCCESS;
 }
 
@@ -845,7 +858,7 @@ uint64_t GroupState::timeout_ns() const {
     if (m_collective_timeout.count() == 0) {
         return UINT64_MAX;
     }
-    return static_cast<uint64_t>(m_collective_timeout.count()) * 1'000'000ull;
+    return static_cast<uint64_t>(m_collective_timeout.count()) * 1'000'000ULL;
 }
 
 void GroupState::sync_queue(ze_command_queue_handle_t queue, const char* what) const {
@@ -1015,25 +1028,25 @@ void GroupState::release_all_waits() {
         }
     };
     for (const auto& set : m_events) {
-        for (auto ev : set.recv) {
+        for (auto* ev : set.recv) {
             signal(ev);
         }
-        for (auto ev : set.step) {
+        for (auto* ev : set.step) {
             signal(ev);
         }
     }
     for (const auto& set : m_gather_events) {
-        for (auto ev : set.ev) {
+        for (auto* ev : set.ev) {
             signal(ev);
         }
-        for (auto ev : set.ready) {
+        for (auto* ev : set.ready) {
             signal(ev);
         }
     }
 }
 
 void GroupState::note_collective_done(uint32_t rank) {
-    if (!(m_options.profiling_host || m_options.profiling_device) || rank != 0) {
+    if ((!m_options.profiling_host && !m_options.profiling_device) || rank != 0) {
         return;
     }
     // An inference runs every collective of the model once.

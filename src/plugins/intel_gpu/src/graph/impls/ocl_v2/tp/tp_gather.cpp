@@ -29,12 +29,12 @@ public:
     }
 
     // No stages, so nothing for the kernels cache to provide or remember.
-    void init_kernels(const cldnn::kernels_cache&, const RuntimeParams&) override {}
-    void init_by_cached_kernels(const cldnn::kernels_cache&, std::vector<std::string>&) override {}
-    std::vector<std::string> get_cached_kernel_ids(const cldnn::kernels_cache&) override {
+    void init_kernels(const cldnn::kernels_cache& /*kernels_cache*/, const RuntimeParams& /*params*/) override {}
+    void init_by_cached_kernels(const cldnn::kernels_cache& /*kernels_cache*/, std::vector<std::string>& /*cached_kernel_ids*/) override {}
+    std::vector<std::string> get_cached_kernel_ids(const cldnn::kernels_cache& /*kernels_cache*/) override {
         return {};
     }
-    void set_kernels(cldnn::kernels_cache::compiled_kernels) override {}
+    void set_kernels(cldnn::kernels_cache::compiled_kernels /*kernels*/) override {}
 
     cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance) override {
         auto& stream = instance.get_network().get_stream();

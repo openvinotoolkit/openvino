@@ -33,7 +33,7 @@ L0Group l0_group_of(const cldnn::mp::DeviceGroup& group) {
             l0.problem = "device " + group.names[r] + " does not run on Level Zero";
             return l0;
         }
-        const auto driver = device->get_driver().handle();
+        auto* const driver = device->get_driver().handle();
         if (r != 0 && driver != l0.driver) {
             l0.problem = "all devices of a group must share a Level Zero driver, " + group.names[r] + " belongs to a different one than " + group.names[0];
             return l0;

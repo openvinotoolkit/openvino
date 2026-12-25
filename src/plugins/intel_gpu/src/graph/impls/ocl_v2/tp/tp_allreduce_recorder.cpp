@@ -87,7 +87,7 @@ std::size_t halving_mid(std::size_t lo, std::size_t hi) {
 
 uint32_t halving_levels(uint32_t world_size) {
     uint32_t levels = 0;
-    while ((1u << levels) < world_size) {
+    while ((1U << levels) < world_size) {
         ++levels;
     }
     return levels;
@@ -122,8 +122,9 @@ std::string csv_quoted(const std::string& field) {
     std::string out = "\"";
     for (const char c : field) {
         out += c;
-        if (c == '"')
+        if (c == '"') {
             out += '"';
+        }
     }
     return out + "\"";
 }
@@ -146,7 +147,7 @@ void sample_device_time(cldnn::ze::mp::GroupState& group, const cldnn::ze::mp::S
     st.p2_dev_count[rank].bump();
 
     // Powers of two in microseconds, clamped into the end buckets.
-    const uint64_t us = ns / 1000u;
+    const uint64_t us = ns / 1000U;
     uint32_t bucket = 0;
     for (uint64_t v = us; v > 1 && bucket < cldnn::ze::mp::CollectiveStats::kDevBuckets - 1; v >>= 1) {
         ++bucket;
@@ -229,9 +230,9 @@ void TPAllReduceRecorder::ring_chunk(std::size_t n, uint32_t chunk, std::size_t&
     const std::size_t base = units / N;
     const std::size_t rem = units % N;
     const std::size_t unit_off = c * base + std::min(c, rem);
-    const std::size_t unit_cnt = base + (c < rem ? 1u : 0u);
+    const std::size_t unit_cnt = base + (c < rem ? 1U : 0U);
     offset = unit_off * kRingAlignElems;
-    count = (offset >= n) ? 0u : std::min(unit_cnt * kRingAlignElems, n - offset);
+    count = (offset >= n) ? 0U : std::min(unit_cnt * kRingAlignElems, n - offset);
 }
 
 void* TPAllReduceRecorder::ring_slot(const Signature& sig, const Piece& piece, uint32_t rank, uint32_t chunk) const {
@@ -239,12 +240,12 @@ void* TPAllReduceRecorder::ring_slot(const Signature& sig, const Piece& piece, u
     return byte_offset(sig.staging[piece.parity][rank], chunk * chunk_stride(piece.n * sig.dtype.size(), false));
 }
 
-void TPAllReduceRecorder::halving_range(std::size_t n, uint32_t rank, uint32_t level, std::size_t& lo, std::size_t& hi) const {
+void TPAllReduceRecorder::halving_range(std::size_t n, uint32_t rank, uint32_t level, std::size_t& lo, std::size_t& hi) {
     lo = 0;
     hi = n;
     for (uint32_t j = 0; j < level; ++j) {
         const std::size_t mid = halving_mid(lo, hi);
-        if (((rank >> j) & 1u) != 0u) {
+        if (((rank >> j) & 1U) != 0U) {
             lo = mid;
         } else {
             hi = mid;
@@ -336,7 +337,7 @@ void TPAllReduceRecorder::record(uint32_t parity) {
             piece.n = std::min(sig.chunk_elems, sig.n - off);
             piece.parity = chunk_parity;
             piece.halving = sig.halving;
-            chunk_parity ^= 1u;
+            chunk_parity ^= 1U;
             if (off != 0) {
                 // A chunk starts once the previous one, resets included, is
                 // done, as a call does after the call before it.
@@ -481,7 +482,7 @@ void TPAllReduceRecorder::record_halving(ze_command_list_handle_t list, const Si
     const std::size_t n = piece.n;
     const std::size_t elem = sig.dtype.size();
     const uint32_t levels = halving_levels(N);
-    OPENVINO_ASSERT((1u << levels) == N, "[GPU][TP] halving requires a power-of-two world size");
+    OPENVINO_ASSERT((1U << levels) == N, "[GPU][TP] halving requires a power-of-two world size");
 
     // Steps 0..2*levels-1: the first half scatters, the second gathers.
     // ev(step, who) is signalled by `who` and waited on by its partner.
@@ -494,11 +495,11 @@ void TPAllReduceRecorder::record_halving(ze_command_list_handle_t list, const Si
 
     // Scatter: each step moves half of what is left.
     for (uint32_t j = 0; j < levels; ++j) {
-        const uint32_t partner = r ^ (1u << j);
+        const uint32_t partner = r ^ (1U << j);
         std::size_t lo = 0, hi = 0;
         halving_range(n, r, j, lo, hi);
         const std::size_t mid = halving_mid(lo, hi);
-        const bool keep_upper = ((r >> j) & 1u) != 0u;
+        const bool keep_upper = ((r >> j) & 1U) != 0U;
         const std::size_t keep_lo = keep_upper ? mid : lo;
         const std::size_t keep_hi = keep_upper ? hi : mid;
         const std::size_t send_lo = keep_upper ? lo : mid;
@@ -529,7 +530,7 @@ void TPAllReduceRecorder::record_halving(ze_command_list_handle_t list, const Si
     // remote write into a peer's output lost against the peer's own kernels
     // now and then (about 1 decode run in 12 on four ranks).
     for (uint32_t j = levels; j-- > 0;) {
-        const uint32_t partner = r ^ (1u << j);
+        const uint32_t partner = r ^ (1U << j);
         const uint32_t step = 2 * levels - 1 - j;
         const uint32_t region = levels + j;
         std::size_t lo = 0, hi = 0;
@@ -564,7 +565,7 @@ void TPAllReduceRecorder::record_halving(ze_command_list_handle_t list, const Si
     barrier(list);
     for (uint32_t step = 0; step < 2 * levels; ++step) {
         const uint32_t j = (step < levels) ? step : (2 * levels - 1 - step);
-        OV_ZE_EXPECT(ze_api()->zeCommandListAppendEventReset(list, ev(step, r ^ (1u << j))));
+        OV_ZE_EXPECT(ze_api()->zeCommandListAppendEventReset(list, ev(step, r ^ (1U << j))));
     }
 }
 
@@ -613,7 +614,12 @@ void TPAllReduceRecorder::run(const cldnn::ze::mp::Channel& channel,
     // the one recording: no rendezvous, list or re-recording per chunk.
     const ChunkPlan plan = plan_chunks(n, dtype);
     const std::size_t payload_bytes = n * dtype.size();
-    const char* schedule = m_world_size == 2 ? "pair" : plan.halving ? "halving" : "ring";
+    const char* schedule = "ring";
+    if (m_world_size == 2) {
+        schedule = "pair";
+    } else if (plan.halving) {
+        schedule = "halving";
+    }
 
     using clk = std::chrono::steady_clock;
     auto& st = group.stats();

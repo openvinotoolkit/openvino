@@ -27,7 +27,7 @@ struct TPGather : public ImplementationManager {
 
         // Empty without an MP context: binding then reports the missing context, not a missing implementation.
         const auto& backend = node.get_program().get_config().get_mp_communication_backend();
-        if (node.has_fused_primitives() || !(backend.empty() || backend == cldnn::ze::mp::l0_p2p_backend)) {
+        if (node.has_fused_primitives() || (!backend.empty() && backend != cldnn::ze::mp::l0_p2p_backend)) {
             return false;
         }
 
