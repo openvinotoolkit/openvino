@@ -98,6 +98,7 @@ protected:
         ZeroTargetVersions targets;
         targets.graphNpuExtVersion = zeGraphNpuExtVersion;
         zeroInitStruct = std::make_shared<ZeroInitStructsHolder>(targets);
+        zeroContext = zeroInitStruct->getZeroContext();
         zeGraphExt = std::make_shared<ZeroGraphExtWrappers>(zeroInitStruct);
     }
 
@@ -150,6 +151,7 @@ protected:
     }
 
     std::shared_ptr<ZeroInitStructsHolder> zeroInitStruct;
+    std::shared_ptr<::intel_npu::IContext> zeroContext;
     std::shared_ptr<ZeroGraphExtWrappers> zeGraphExt;
     ov::AnyMap configuration;
 
@@ -188,8 +190,7 @@ TEST_P(ZeroGraphCompilationTests, GetInitSetArgsDestroyGraphAlignedMemoryIR) {
 
     size_t totalSize = 1 * 3 * 24 * 24 * sizeof(float);
     std::shared_ptr<ZeroMem> buffer;
-    OV_ASSERT_NO_THROW(
-        buffer = ::intel_npu::zero_mem::allocate_memory(zeroInitStruct, totalSize, ::utils::STANDARD_PAGE_SIZE, false));
+    OV_ASSERT_NO_THROW(buffer = zeroContext->allocateMemory(totalSize, ::utils::STANDARD_PAGE_SIZE, false));
 
     OV_ASSERT_NO_THROW(zeGraphExt->setGraphArgumentValue(graphDescriptor, 0, buffer->data()));
 }
@@ -251,9 +252,7 @@ TEST_P(ZeroGraphTest, GetInitSetArgsDestroyGraphAlignedMemoryMallocBlob) {
     OV_ASSERT_NO_THROW(zeGraphExt->initializeGraph(graphDescriptor));
 
     std::shared_ptr<ZeroMem> buffer;
-    OV_ASSERT_NO_THROW(
-        buffer =
-            ::intel_npu::zero_mem::allocate_memory(zeroInitStruct, alignedSize, ::utils::STANDARD_PAGE_SIZE, false));
+    OV_ASSERT_NO_THROW(buffer = zeroContext->allocateMemory(alignedSize, ::utils::STANDARD_PAGE_SIZE, false));
 
     OV_ASSERT_NO_THROW(zeGraphExt->setGraphArgumentValue(graphDescriptor, 0, buffer->data()));
 }
@@ -266,9 +265,7 @@ TEST_P(ZeroGraphTest, GetInitSetArgsDestroyGraphNotAlignedMemoryMallocBlob) {
     OV_ASSERT_NO_THROW(zeGraphExt->initializeGraph(graphDescriptor));
 
     std::shared_ptr<ZeroMem> buffer;
-    OV_ASSERT_NO_THROW(
-        buffer =
-            ::intel_npu::zero_mem::allocate_memory(zeroInitStruct, alignedSize, ::utils::STANDARD_PAGE_SIZE, false));
+    OV_ASSERT_NO_THROW(buffer = zeroContext->allocateMemory(alignedSize, ::utils::STANDARD_PAGE_SIZE, false));
 
     OV_ASSERT_NO_THROW(zeGraphExt->setGraphArgumentValue(graphDescriptor, 0, static_cast<char*>(buffer->data()) + 1));
 }

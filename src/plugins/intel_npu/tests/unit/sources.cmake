@@ -28,6 +28,8 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_device_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_driver_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_graph_ext_wrappers_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/zero_mem_pool_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/zero_mem_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_profiling_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_wrappers_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/accuracy_checked.cpp

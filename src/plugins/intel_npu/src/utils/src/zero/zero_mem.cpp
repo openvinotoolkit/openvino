@@ -7,16 +7,25 @@
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_mem_types.hpp"
+#include "intel_npu/utils/zero/zero_types.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 
 namespace intel_npu {
 
-ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
+namespace {
+
+ze_context_handle_t to_ze_context(const std::shared_ptr<IContext>& context) {
+    return static_cast<ze_context_handle_t>(context->getHandle());
+}
+
+}  // namespace
+
+ZeroMem::ZeroMem(const std::shared_ptr<IContext>& context,
                  const size_t bytes,
                  const size_t alignment,
                  const bool is_input,
                  const AllocationInfo& info)
-    : _init_structs(init_structs),
+    : _context(context),
       _logger("ZeHostMem", Logger::global().level()),
       _size(bytes == 0 ? alignment : (bytes + alignment - 1) & ~(alignment - 1)),
       _purpose(info.purpose),
@@ -29,27 +38,28 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
 
     ze_host_mem_alloc_desc_t desc = {ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, zero_memory_flag};
     THROW_ON_FAIL_FOR_LEVELZERO("zeMemAllocHost",
-                                zeMemAllocHost(_init_structs->getContext(), &desc, _size, alignment, &_ptr));
+                                zeMemAllocHost(to_ze_context(_context), &desc, _size, alignment, &_ptr));
 
-    _id = zeroUtils::get_l0_context_memory_allocation_id(_init_structs->getContext(), _ptr);
+    _id = zeroUtils::get_l0_context_memory_allocation_id(to_ze_context(_context), _ptr);
     OPENVINO_ASSERT(_id != 0, "Failed to get memory allocation id of the allocated memory");
     log_allocation();
 }
 
-ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
+ZeroMem::ZeroMem(const std::shared_ptr<IContext>& context,
+                 const bool is_import_supported,
                  const void* data,
                  const size_t bytes,
                  const bool is_input,
                  const bool standard_allocation,
                  const AllocationInfo& info)
-    : _init_structs(init_structs),
+    : _context(context),
       _logger("ZeHostMem", Logger::global().level()),
       _size(bytes),
       _purpose(info.purpose),
       _name(info.name),
       _alloc_type(standard_allocation ? "standard_import" : "shared_import") {
     if (standard_allocation) {
-        if (!_init_structs->isExternalMemoryStandardAllocationSupported()) {
+        if (!is_import_supported) {
             throw ZeroMemException("Importing standard allocation is not supported with this driver version");
         }
 
@@ -63,7 +73,7 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
         // merely abuts an adjacent allocation is still importable. Other cases are handled by
         // the driver.
         if (_size > 0 && zeroUtils::get_l0_context_memory_allocation_id(
-                             _init_structs->getContext(),
+                             to_ze_context(_context),
                              static_cast<void*>(static_cast<uint8_t*>(const_cast<void*>(data)) + _size - 1)) > 0) {
             throw ZeroMemException("Can not import a memory which is part of an existing allocation");
         }
@@ -77,15 +87,14 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                                                               const_cast<void*>(data),
                                                               _size};
         ze_host_mem_alloc_desc_t desc = {ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, &memory_import, zero_memory_flag};
-        auto result = zeMemAllocHost(_init_structs->getContext(), &desc, _size, utils::STANDARD_PAGE_SIZE, &_ptr);
+        auto result = zeMemAllocHost(to_ze_context(_context), &desc, _size, utils::STANDARD_PAGE_SIZE, &_ptr);
 
         if (result != ZE_RESULT_SUCCESS) {
             throw ZeroMemException("Importing memory failed with result " + ze_result_to_string(result) + " - " +
                                    ze_result_to_description(result).c_str());
         }
     } else {
-        OPENVINO_ASSERT(_init_structs->isExternalMemoryFdWin32Supported(),
-                        "Remote tensor functionality is not supported with this driver version");
+        OPENVINO_ASSERT(is_import_supported, "Remote tensor functionality is not supported with this driver version");
 
         OPENVINO_ASSERT(data != nullptr, "Data pointer for importing memory can't be null");
 #ifdef _WIN32
@@ -103,10 +112,10 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
         ze_host_mem_alloc_desc_t desc = {ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, &memory_import, 0};
         THROW_ON_FAIL_FOR_LEVELZERO(
             "zeMemAllocHost",
-            zeMemAllocHost(_init_structs->getContext(), &desc, _size, utils::STANDARD_PAGE_SIZE, &_ptr));
+            zeMemAllocHost(to_ze_context(_context), &desc, _size, utils::STANDARD_PAGE_SIZE, &_ptr));
     }
 
-    _id = zeroUtils::get_l0_context_memory_allocation_id(_init_structs->getContext(), _ptr);
+    _id = zeroUtils::get_l0_context_memory_allocation_id(to_ze_context(_context), _ptr);
     OPENVINO_ASSERT(_id != 0, "Failed to get memory allocation id of the imported memory");
     log_allocation();
 }
@@ -142,7 +151,7 @@ ZeroMem::~ZeroMem() {
                  _ptr,
                  _alloc_type);
 
-    auto ze_context = _init_structs->getContext();
+    auto ze_context = to_ze_context(_context);
     if (ze_context == nullptr) {
         _logger.warning("Context is null while trying to free memory with id %llu. Memory might be already freed.",
                         _id);

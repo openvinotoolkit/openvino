@@ -10,7 +10,7 @@
 
 #include "graph.hpp"
 #include "intel_npu/common/iprofiling_decoder.hpp"
-#include "intel_npu/utils/zero/zero_tensor.hpp"
+#include "intel_npu/utils/zero/zero_mem.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/runtime/iremote_context.hpp"
 
@@ -63,12 +63,12 @@ public:
     // TODO: public for multi-threaded execution
     struct InputData {
         std::vector<std::shared_ptr<ov::ITensor>> tensors;
-        std::shared_ptr<ZeroTensor> hostTensor;
+        std::shared_ptr<ZeroMem> hostMemory;
     };
 
     struct OutputData {
         std::vector<std::shared_ptr<ov::ITensor>> tensors;
-        std::shared_ptr<ZeroTensor> hostTensor;
+        std::shared_ptr<ZeroMem> hostMemory;
         std::unordered_map<std::string, std::shared_ptr<ov::ITensor>> tensorsMap;
     };
 
@@ -80,7 +80,7 @@ private:
      *
      * @param initIndex Identifies the init schedule.
      * @param constants The original weights extracted from the ov::Model object.
-     * @return The allocated L0 tensor along with view tensors corresponding to the init inputs.
+     * @return The allocated L0 memory along with view tensors corresponding to the init inputs.
      */
     InputData allocate_inputs(const size_t initIndex,
                               std::unordered_map<size_t, std::shared_ptr<ov::op::v0::Constant>>& constants);
@@ -128,13 +128,13 @@ private:
     std::shared_ptr<CommandQueue> _initsCommandQueue;
 
     /**
-     * @brief Tensors holding the L0 buffers corresponding to the inputs of the main schedule.
+     * @brief The L0 buffers corresponding to the inputs of the main schedule.
      * @details Each vector entry corresponds to the output of one init schedule. The allocations have been performed
      * per init compiled model and not per init schedule output for performance reasons.
      */
-    mutable std::vector<std::shared_ptr<ZeroTensor>> _mainInputsAllocatedTensors;
+    mutable std::vector<std::shared_ptr<ZeroMem>> _mainInputsMemory;
     /**
-     * @brief Tensors pointing towards the buffers found in "_mainInputsAllocatedTensors".
+     * @brief Tensors pointing towards the buffers found in "_mainInputsMemory".
      * @details Each map entry corresponds to one input of the main schedule.
      */
     mutable std::unordered_map<std::string, std::shared_ptr<ov::ITensor>> _mainInputsViewTensors;

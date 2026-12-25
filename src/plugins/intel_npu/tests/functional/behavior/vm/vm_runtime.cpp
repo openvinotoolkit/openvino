@@ -16,6 +16,7 @@
 #include "common/npu_test_env_cfg.hpp"
 #include "common/utils.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
+#include "intel_npu/utils/zero/zero_init.hpp"
 #include "intel_npu/utils/zero/zero_mem.hpp"
 #include "intel_npu/utils/zero/zero_result.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
@@ -340,6 +341,7 @@ protected:
                             const std::shared_ptr<intel_npu::ZeroInitStructsHolder>& initStruct,
                             std::vector<ZeroMemRef>& inputs,
                             std::vector<ZeroMemRef>& outputs) {
+        const auto zeroContext = initStruct->getZeroContext();
         constexpr std::size_t kPageSize = 4096;
         ze_graph_argument_properties_3_t arg;
         ze_graph_argument_metadata_t meta;
@@ -362,10 +364,7 @@ protected:
                                                });
 
             std::shared_ptr<intel_npu::ZeroMem> memPtr =
-                intel_npu::zero_mem::allocate_memory(initStruct,
-                                                     totalSize,
-                                                     kPageSize,
-                                                     arg.type == ZE_GRAPH_ARGUMENT_TYPE_INPUT);
+                zeroContext->allocateMemory(totalSize, kPageSize, arg.type == ZE_GRAPH_ARGUMENT_TYPE_INPUT);
 
             void* pData = memPtr->data();
             std::vector<int64_t> tensorSize(shapeFromCompiler.begin(), shapeFromCompiler.end());
@@ -414,6 +413,7 @@ protected:
                                std::vector<std::shared_ptr<intel_npu::CommandList>>& commandLists,
                                std::vector<ze_command_list_handle_t>& commandListHandles,
                                std::shared_ptr<intel_npu::Fence>& fence) {
+        const auto zeroContext = initStruct->getZeroContext();
         const intel_npu::CommandQueueDesc commandQueueDesc{
             ZE_COMMAND_QUEUE_PRIORITY_NORMAL,  // priority
             std::nullopt,                      // workload
@@ -423,9 +423,8 @@ protected:
             true,                              // shared_common_queue
         };
 
-        commandQueue = std::make_shared<intel_npu::CommandQueue>(initStruct->getZeroContext(),
-                                                                 initStruct->getZeroDevice(),
-                                                                 commandQueueDesc);
+        commandQueue =
+            std::make_shared<intel_npu::CommandQueue>(zeroContext, initStruct->getZeroDevice(), commandQueueDesc);
 
         graphDdiTableExt = nullptr;
         checkStatus("zeDriverGetExtensionFunctionAddress",
@@ -442,7 +441,7 @@ protected:
         commandLists.reserve(props.numOfSubGraphs);
         for (size_t i = 0; i < props.numOfSubGraphs; ++i) {
             commandLists.emplace_back(
-                std::make_shared<intel_npu::CommandList>(initStruct->getZeroContext(), initStruct->getZeroDevice()));
+                std::make_shared<intel_npu::CommandList>(zeroContext, initStruct->getZeroDevice()));
         }
 
         commandListHandles.reserve(commandLists.size());
