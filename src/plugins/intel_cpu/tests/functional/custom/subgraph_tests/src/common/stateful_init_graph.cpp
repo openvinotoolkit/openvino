@@ -7,7 +7,6 @@
 #include "common_test_utils/node_builders/constant.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "utils/cpu_test_utils.hpp"
-#include "openvino/op/split.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
@@ -15,6 +14,8 @@
 #include "openvino/op/fake_convert.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/softmax.hpp"
+#include "openvino/op/split.hpp"
+#include "openvino/op/subtract.hpp"
 
 using namespace ov::test;
 using namespace CPUTestUtils;
@@ -319,6 +320,85 @@ public:
 };
 
 TEST_P(InitGraphStatefulMultiConsumerModel, CompareWithRefs) {
+    run();
+}
+
+// Weights shared by the init graph and the main graph.
+//
+//  input_1   weights   input_0
+//      \     /    \     /
+//      MatMul     MatMul
+//        |           |
+//    ReadValue ......|......
+//     /     \       /      .
+//    |       \     /       .
+//    |         Add         .
+//    |          | \        .
+//    |      Result \       .
+//    |              \      .
+//    +------------ Assign ..
+class InitGraphStatefulSharedWeightsModel : public InitGraphStatefulModelBase {
+public:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        const auto& [_inputShapes, directPair] = this->GetParam();
+        inputShapes = _inputShapes;
+        init_input_shapes(inputShapes);
+        ov::ParameterVector input_params;
+        for (auto&& shape : inputDynamicShapes) {
+            input_params.push_back(std::make_shared<ov::op::v0::Parameter>(netPrc, shape));
+        }
+
+        auto weights = make_weights();
+        auto init = std::make_shared<ov::op::v0::MatMul>(input_params[1], weights);
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(input_params[0], weights);
+
+        statePrc = netPrc;
+        auto variable = std::make_shared<ov::op::util::Variable>(
+            ov::op::util::VariableInfo{inputDynamicShapes[1], statePrc, "var_shared_weights"});
+
+        auto read = std::make_shared<ov::op::v6::ReadValue>(init, variable);
+        std::shared_ptr<ov::Node> add = std::make_shared<ov::op::v1::Add>(read, matmul);
+        auto assign = std::make_shared<ov::op::v6::Assign>(directPair ? read : add, variable);
+        auto res = std::make_shared<ov::op::v0::Result>(add);
+        function = std::make_shared<ov::Model>(ov::ResultVector({res}), ov::SinkVector({assign}), input_params);
+    }
+
+    void check_init_graph_node() override {
+        // only the MatMul of the main graph is left in the outer graph
+        CheckNumberOfNodesWithType(compiledModel, "FullyConnected", 1);
+    }
+
+    ov::Shape get_state_shape(size_t i) override {
+        return inputShapes[1].second[i];
+    }
+
+protected:
+    static constexpr size_t weights_size = 8;
+
+    virtual std::shared_ptr<ov::Node> make_weights() {
+        return utils::make_constant(netPrc, ov::Shape{weights_size, weights_size});
+    }
+};
+
+TEST_P(InitGraphStatefulSharedWeightsModel, CompareWithRefs) {
+    run();
+}
+
+class InitGraphStatefulSharedCompressedWeightsModel : public InitGraphStatefulSharedWeightsModel {
+protected:
+    std::shared_ptr<ov::Node> make_weights() override {
+        auto weights = utils::make_constant(ov::element::u8, ov::Shape{weights_size, weights_size});
+        auto convert = std::make_shared<ov::op::v0::Convert>(weights, netPrc);
+        auto subtract =
+            std::make_shared<ov::op::v1::Subtract>(convert, ov::op::v0::Constant::create(netPrc, {1, 1}, {3.0f}));
+        return std::make_shared<ov::op::v1::Multiply>(
+            subtract,
+            utils::make_constant(netPrc, ov::Shape{1, weights_size}, utils::InputGenerateData(1, 2, 16)));
+    }
+};
+
+TEST_P(InitGraphStatefulSharedCompressedWeightsModel, CompareWithRefs) {
     run();
 }
 
@@ -731,6 +811,32 @@ INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
                          ::testing::Combine(::testing::ValuesIn(inputShapesMultiConsumer),
                                             ::testing::ValuesIn(readValueAssginDirectPair)),
                          InitGraphStatefulMultiConsumerModel::getTestCaseName);
+
+const std::vector<std::vector<InputShape>> inputShapesSharedWeights = {
+    {
+        // Dynamic shape
+        {{-1, 8}, {{2, 8}, {3, 8}, {2, 8}}},
+        {{-1, 8}, {{2, 8}, {3, 8}, {2, 8}}},
+    },
+    {
+        // Static shape
+        {{2, 8}, {{2, 8}}},
+        {{2, 8}, {{2, 8}}},
+    },
+};
+
+const auto testParamsSharedWeights_smoke =
+    ::testing::Combine(::testing::ValuesIn(inputShapesSharedWeights), ::testing::ValuesIn(readValueAssginDirectPair));
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulSharedWeightsModel,
+                         testParamsSharedWeights_smoke,
+                         InitGraphStatefulSharedWeightsModel::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulSharedCompressedWeightsModel,
+                         testParamsSharedWeights_smoke,
+                         InitGraphStatefulSharedCompressedWeightsModel::getTestCaseName);
 
 const std::vector<std::vector<InputShape>> inputShapesConcat = {
     {

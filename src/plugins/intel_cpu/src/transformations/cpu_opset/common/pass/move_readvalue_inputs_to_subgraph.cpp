@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "openvino/cc/pass/itt.hpp"
@@ -16,7 +17,9 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_vector.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/type.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/read_value.hpp"
 #include "openvino/op/result.hpp"
@@ -25,6 +28,7 @@
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/cpu_opset/common/op/read_value_with_subgraph.hpp"
+#include "transformations/utils/utils.hpp"
 
 ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
     MATCHER_SCOPE(MoveReadValueInputsToSubgraph);
@@ -137,8 +141,47 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
         // Reverse DFS ReadValue, find all suitable nodes and move them to subgraph_nodes.
         reverse_dfs(readvalue->input_value(0));
 
+        // Constant paths which are also used outside of the subgraph
+        const auto first_const_path = std::stable_partition(inputs.begin(), inputs.end(), [](const auto& input) {
+            return !ov::op::util::is_on_path<ov::op::v0::Constant>(input);
+        });
+        const OutputVector const_paths(first_const_path, inputs.end());
+        inputs.erase(first_const_path, inputs.end());
+
         if (inputs.empty() || subgraph_nodes.empty()) {
             return false;
+        }
+
+        auto replace_in_subgraph = [&](const ov::Output<ov::Node>& input, const ov::Output<ov::Node>& new_source) {
+            for (const auto& child : input.get_target_inputs()) {
+                auto it = std::find(subgraph_nodes.begin(), subgraph_nodes.end(), child.get_node()->shared_from_this());
+                if (it != subgraph_nodes.end()) {
+                    child.replace_source_output(new_source);
+                }
+            }
+        };
+
+        // Copy the constant paths to the subgraph: behind a Parameter they are not constant anymore, while some nodes
+        // (e.g. FullyConnected) require constant inputs. The copied Constants share the data with the original ones.
+        std::unordered_map<ov::Node*, std::shared_ptr<ov::Node>> clones;
+        std::function<std::shared_ptr<ov::Node>(const std::shared_ptr<ov::Node>&)> clone_path =
+            [&](const std::shared_ptr<ov::Node>& node) {
+                if (auto it = clones.find(node.get()); it != clones.end()) {
+                    return it->second;
+                }
+                OutputVector args;
+                for (const auto& arg : node->input_values()) {
+                    args.push_back(clone_path(arg.get_node_shared_ptr())->output(arg.get_index()));
+                }
+                auto clone = node->clone_with_new_inputs(args);
+                clone->set_friendly_name(node->get_friendly_name());
+                ov::copy_runtime_info(node, clone);
+                ov::copy_weightless_cache_attr(node, clone);
+                clones.emplace(node.get(), clone);
+                return clone;
+            };
+        for (const auto& path : const_paths) {
+            replace_in_subgraph(path, clone_path(path.get_node_shared_ptr())->output(path.get_index()));
         }
 
         // Subgraph's input
@@ -146,12 +189,7 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
         for (const auto& inp : inputs) {
             auto param = std::make_shared<ov::op::v0::Parameter>(inp.get_element_type(), inp.get_partial_shape());
             params.push_back(param);
-            for (const auto& child : inp.get_target_inputs()) {
-                auto it = std::find(subgraph_nodes.begin(), subgraph_nodes.end(), child.get_node()->shared_from_this());
-                if (it != subgraph_nodes.end()) {
-                    child.replace_source_output(param);
-                }
-            }
+            replace_in_subgraph(inp, param);
         }
 
         // Subgraph's output

@@ -17,6 +17,8 @@ namespace ov::intel_cpu {
  *     ReadValue                                            ------->  ReadValueWithSubgraph(Subgraph is inside)
  *        |     \                                                       |          \
  *     Assign   others                                                Assign       others
+ *
+ * Constant paths used by both the moved nodes and other nodes are copied to the subgraph.
  */
 
 class MoveReadValueInputsToSubgraph : public ov::pass::MatcherPass {
