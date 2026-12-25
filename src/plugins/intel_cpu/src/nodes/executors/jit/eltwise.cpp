@@ -404,7 +404,11 @@ bool EltwiseJitExecutor::supports(const EltwiseAttrs& attrs,
     }
 
 #if defined(OPENVINO_ARCH_X86_64)
-    return true;
+    const auto isUnsupportedInt64 = [](const ov::element::Type& precision) {
+        return any_of(precision, ov::element::i64, ov::element::u64);
+    };
+    return std::none_of(input_precisions.begin(), input_precisions.end(), isUnsupportedInt64) &&
+           std::none_of(output_precisions.begin(), output_precisions.end(), isUnsupportedInt64);
 
 #elif defined(OPENVINO_ARCH_ARM64)
     std::vector<ov::element::Type> supported_input_precisions = std::vector<ov::element::Type>{ov::element::f16,

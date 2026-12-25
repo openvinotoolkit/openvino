@@ -225,12 +225,28 @@ def test_export_grad_mode_returns_view_and_clone():
         np.testing.assert_array_equal(actual[index], value.numpy())
 
 
-def test_export_grad_mode_unsupported_view_mutation():
+def test_export_grad_mode_diagonal_view_mutation():
     class Model(torch.nn.Module):
         def forward(self, x):
             x = x.clone()
             with torch.no_grad():
                 view = x.diagonal()
+            view.add_(1)
+            return x
+
+    model = Model().eval()
+    data = torch.arange(9, dtype=torch.float32).reshape(3, 3)
+    exported = torch.export.export(model, (data,))
+    compiled = Core().compile_model(convert_model(exported), "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
+    np.testing.assert_array_equal(compiled([data.numpy()])[0], model(data).numpy())
+
+
+def test_export_grad_mode_unsupported_view_mutation():
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            x = x.clone()
+            with torch.no_grad():
+                view = x[:1].expand(1, 3)
             view.add_(1)
             return x
 

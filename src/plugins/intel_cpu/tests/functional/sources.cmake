@@ -11,6 +11,7 @@ set(CPU_FUNC_TESTS_ONNX_SRCS
 
 set(CPU_FUNC_TESTS_ARM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/divide_pythondiv.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/eltwise_int64.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/low_precision_transformations/aarch64/fq_and_avg_pool_transformation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/low_precision_transformations/aarch64/fq_and_max_pool_transformation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/low_precision_transformations/aarch64/fully_connected_transformation.cpp
@@ -297,6 +298,7 @@ set(CPU_FUNC_TESTS_CUSTOM_SRCS
 
 set(CPU_FUNC_TESTS_X64_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/divide_pythondiv.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/eltwise_int64.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/classes/paged_qsa_indexer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/classes/paged_qsa_indexer.hpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/classes/sparse_sdpa.cpp
