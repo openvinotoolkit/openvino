@@ -7,5 +7,7 @@ if (MSVC)
     # in their expansion
     ov_add_compiler_flags(/wd5105)
 endif()
-add_subdirectory(functional)
+if(ENABLE_FUNCTIONAL_TESTS)
+    add_subdirectory(functional)
+endif()
 add_subdirectory(unit)
