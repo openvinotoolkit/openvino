@@ -45,6 +45,9 @@ void recurrent_linear_attn(const ov::intel_cpu::PlainTensor& query,
                            float* temp_buffer,
                            const ov::intel_cpu::CpuParallelPtr& cpu_parallel);
 
+/// Rows of one head's state that a work item of recurrent_linear_attn_paged keeps in its scratch.
+inline constexpr size_t PAGED_GDN_ROWS_PER_ITEM = 32;
+
 /// \brief Computes recurrent linear attention using paged state storage.
 ///
 /// The function processes multiple variable-length subsequences packed into one token batch.
@@ -67,7 +70,8 @@ void recurrent_linear_attn(const ov::intel_cpu::PlainTensor& query,
 /// \param k_l2_norm_eps Epsilon used for key L2 normalization.
 /// \param use_qk_l2norm Enables Q/K L2 normalization path.
 /// \param output_attn Output attention tensor [batch_in_tokens, v_heads, v_head_size].
-/// \param temp_buffer buffer contains `num_threads * 3 * qk_head_size * sizeof(float)` bytes, 64-byte aligned.
+/// \param temp_buffer buffer contains `num_threads * (3 + PAGED_GDN_ROWS_PER_ITEM) * qk_head_size * sizeof(float)`
+///        bytes, 64-byte aligned.
 /// \param cpu_parallel CPU parallel runtime used for threading/work split.
 void recurrent_linear_attn_paged(const ov::intel_cpu::PlainTensor& query,
                                  const ov::intel_cpu::PlainTensor& key,
