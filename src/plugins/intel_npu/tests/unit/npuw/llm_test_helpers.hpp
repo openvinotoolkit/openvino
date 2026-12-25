@@ -54,10 +54,11 @@ inline std::shared_ptr<ov::Model> build_llm_test_model() {
 
 /// Phi-style LongRoPE LLM: the RoPE inverse frequencies are picked from
 /// max(position_ids) + 1 <= context_limit, so extract_longrope_context_limit() finds the
-/// limit and RopeCache rewrites the chain into the host-fed npuw_lr_cos / npuw_lr_sin
+/// limit and RopeHostInputs rewrites the chain into the host-fed RoPE cos/sin
 /// model inputs. Compile it with NPUW_LLM_CACHE_ROPE=YES to get that rewrite.
-inline std::shared_ptr<ov::Model> build_longrope_llm_test_model(int64_t context_limit) {
+inline std::shared_ptr<ov::Model> build_longrope_llm_test_model(int64_t context_limit, bool use_inputs_embeds = false) {
     auto cfg = make_test_model_config();
+    cfg.use_inputs_embeds = use_inputs_embeds;
     for (size_t i = 0; i < cfg.head_dim / 2; ++i) {
         cfg.longrope.inv_freq_short.push_back(1.0f / std::pow(3.0f, static_cast<float>(i)));
         cfg.longrope.inv_freq_long.push_back(0.6f / std::pow(3.4f, static_cast<float>(i)));
@@ -67,7 +68,7 @@ inline std::shared_ptr<ov::Model> build_longrope_llm_test_model(int64_t context_
     return mb.build_llm(cfg);
 }
 
-/// Build an LLM test model with no position_ids input, mirroring models with NoPE 
+/// Build an LLM test model with no position_ids input, mirroring models with NoPE
 /// such as granite-4.0-h-micro. An identity RoPE leaves setup_position_ids with
 /// no RoPE Range pattern, so the builder creates no position_ids Parameter and
 /// AddPositionIdsParam stays a no-op during compilation.

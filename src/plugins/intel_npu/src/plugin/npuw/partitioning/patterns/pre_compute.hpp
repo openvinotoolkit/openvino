@@ -10,15 +10,13 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../../llm_rope_filler.hpp"
 #include "openvino/pass/pattern/multi_matcher.hpp"
 #include "openvino/runtime/tensor.hpp"
 
-// Forward declaration - LongRopeCosSin::serialize() below only needs the type name.
-namespace ov ::npuw ::orc {
-class Stream;
-}  // namespace ov::npuw::orc
-
 namespace ov ::npuw ::patterns ::pre_compute {
+
+enum class RowShape { Any, StaticHost };
 
 class RopePatternDesc {
 protected:
@@ -33,10 +31,6 @@ public:
     std::shared_ptr<ov::Node> matched_cos;
     std::shared_ptr<ov::Node> matched_concat;
     bool duplicate_freqs = false;
-    // bind_match can set this to false to veto a structurally-matched but semantically
-    // invalid subgraph (e.g. a non-duplicating Concat) - MultiMatcher::Callback
-    // returns void, so this is the only way to stop transform_cb from running.
-    bool accept_match = true;
 
     std::function<void()> transform_cb;
 
@@ -45,8 +39,14 @@ public:
     ov::pass::MultiMatcher::Callback make_matcher_callback(const std::shared_ptr<ov::Node>& output_sin,
                                                            const std::shared_ptr<ov::Node>& output_cos) {
         return [this, output_sin, output_cos](const auto& matches) {
-            const auto& sin_matches = matches.at(output_sin);
-            const auto& cos_matches = matches.at(output_cos);
+            // MultiMatcher reports only the roots that matched: a model can have only Sin or only Cos matches.
+            const auto sin_it = matches.find(output_sin);
+            const auto cos_it = matches.find(output_cos);
+            if (sin_it == matches.end() || cos_it == matches.end()) {
+                return;
+            }
+            const auto& sin_matches = sin_it->second;
+            const auto& cos_matches = cos_it->second;
 
             std::unordered_map<ov::Node*, const ov::pass::pattern::PatternValueMap*> cos_by_shared_input;
             for (const auto& cos_match : cos_matches) {
@@ -59,11 +59,8 @@ public:
                 if (it == cos_by_shared_input.end()) {
                     continue;  // no matching Cos for this Sin - leave it untouched
                 }
-                accept_match = true;
                 bind_match(sin_match, *it->second);
-                if (accept_match) {
-                    transform_cb();
-                }
+                transform_cb();
             }
         };
     }
@@ -95,14 +92,10 @@ public:
 class RopePatternLLama2 : public RopePatternDesc {
     ov::pass::MultiMatcher matcher;
 
-    // Rejects matches that structurally fit the pattern but whose optional nodes (`broadcast`,
-    // `concat_2`) carry a shape/semantics the rest of the pass can't handle correctly - see
-    // RopePatternLLama2() for the specific cases. `sin_input` is matched_sin's direct input.
-    bool is_valid_match(const std::shared_ptr<ov::Node>& sin_input) const;
-
 public:
     using RopePatternDesc::transform_cb;
-    RopePatternLLama2();
+    // StaticHost matches only static [1, S, D] outputs that RopeHostInputs can feed from the host.
+    explicit RopePatternLLama2(RowShape row_shape = RowShape::Any);
     bool run_on_model(const std::shared_ptr<ov::Model>& m) {
         return matcher.run_on_model(m);
     }
@@ -113,7 +106,7 @@ class LongRopePatternPhi : public LongRopePatternDesc {
 
 public:
     using LongRopePatternDesc::transform_cb;
-    LongRopePatternPhi();
+    explicit LongRopePatternPhi(RowShape row_shape = RowShape::Any);
     bool run_on_model(const std::shared_ptr<ov::Model>& m) {
         return matcher.run_on_model(m);
     }
@@ -124,7 +117,7 @@ class LongRopePatternPhi_v5 : public LongRopev5PatternDesc {
 
 public:
     using LongRopev5PatternDesc::transform_cb;
-    LongRopePatternPhi_v5();
+    explicit LongRopePatternPhi_v5(RowShape row_shape = RowShape::Any);
     bool run_on_model(const std::shared_ptr<ov::Model>& m) {
         return matcher.run_on_model(m);
     }
@@ -135,81 +128,12 @@ public:
 // limit constant it captures. Returns std::nullopt if neither pattern matches.
 std::optional<uint64_t> extract_longrope_context_limit(const std::shared_ptr<ov::Model>& model);
 
-// Names of the two model inputs the LongRoPE RoPE-cache
-// rewrite creates for the cos/sin coefficient tables - see RopeCacheMatcher.
-constexpr const char* longrope_cos_input = "npuw_lr_cos";
-constexpr const char* longrope_sin_input = "npuw_lr_sin";
+constexpr const char* rope_cos_prefix = "npuw_rope_cos_";
+constexpr const char* rope_sin_prefix = "npuw_rope_sin_";
 
-// Host-side LongRoPE cos/sin coefficient tables, in the exact layout of the
-// npuw_lr_cos/npuw_lr_sin model inputs (f16, row i == absolute position i), so a model
-// input can be pointed straight at them with set_tensor - no per-inference copy.
-//
-// The graph itself holds no cos/sin values for such a model: these host-owned buffers
-// are the only place they exist, and the short/long-factor choice the model used to
-// make with an in-graph Select is made by the host when it picks which rows to bind.
-// Nothing here aliases compiled-blob memory - a driver is free to repack the constants
-// it is given, so host data must never be assumed to still match them.
-//
-// Both modes live in ONE tensor per trig function, [1, modes * max_len,
-// rotary_ndims]: the short-factor rows first, the long-factor rows after. Because row i
-// means position i regardless of the variant, a leading slice of either half serves
-// prefill and every generate variant, whatever their individual LUT lengths - so
-// LLMCompiledModel keeps a single instance sized to the longest LUT in the model.
-//
-// The long half is omitted altogether (has_long == false) when the long mode cannot
-// be reached - the context limit is at or beyond the longest LUT - or when the two
-// factor sets are numerically identical, which is the case for models that declare
-// LongRoPE but never actually switch (e.g. MiniCPM). Both modes then bind the same
-// rows.
-//
-// Only max_len/rotary_ndims/has_long and the two inverse-frequency arrays go to the
-// blob; rebuild_tables() regenerates the tensors on import.
-struct LongRopeCosSin {
-    size_t max_len = 0;       // rows per mode; == the longest sin/cos LUT in the model
-    size_t rotary_ndims = 0;  // row width; 0 means "no LongRoPE in this model"
-    bool has_long = false;
-
-    std::vector<float> inv_freq_short;  // rotary_ndims/2 entries
-    std::vector<float> inv_freq_long;   // rotary_ndims/2 entries
-
-    // f16, [1, (has_long ? 2 : 1) * max_len, rotary_ndims]. Empty until rebuild_tables().
-    ov::Tensor cos;
-    ov::Tensor sin;
-
-    bool is_valid() const {
-        return max_len > 0 && rotary_ndims > 0 && static_cast<bool>(cos) && static_cast<bool>(sin);
-    }
-
-    // (Re)builds the two tensors from max_len/rotary_ndims/has_long and the inverse-
-    // frequency arrays. Used both at compile time and on blob import.
-    void rebuild_tables();
-
-    // True iff rotary_ndims == 2 * factor_size, without letting an oversized factor_size
-    // wrap size_t during the multiplication - a forged blob could otherwise spoof a match
-    // for a factor vector no real allocation could ever hold. Exposed (rather than kept
-    // file-local in the .cpp) so this arithmetic can be unit-tested with plain integers,
-    // since a std::vector this large cannot actually be constructed.
-    static bool rotary_ndims_matches_factor_size(size_t rotary_ndims, size_t factor_size);
-
-    // Dense, non-owning views over the first lut_len rows of the requested mode.
-    // The backing tensors must outlive them. Non-const because NPUW's input binding
-    // path reaches for a writable data pointer.
-    ov::Tensor cos_rows(size_t lut_len, bool is_long);
-    ov::Tensor sin_rows(size_t lut_len, bool is_long);
-
-    void serialize(ov::npuw::orc::Stream& stream);
-};
-
-class RopeCacheMatcher {
+class RopeHostInputsMatcher {
 public:
-    // On a LongRoPE match (either LongRopePatternPhi_v5 or LongRopePatternPhi) the
-    // cos/sin LUTs are created as model inputs (npuw_lr_cos/npuw_lr_sin) instead of
-    // Constants, and out_tables (if non-null) receives the layout and inverse
-    // frequencies the runtime needs to fill them. The tensors themselves are not built
-    // here - see LongRopeCosSin.
-    RopeCacheMatcher(const uint32_t max_prompt_len,
-                     const std::shared_ptr<ov::Model>& m,
-                     LongRopeCosSin* out_tables = nullptr);
+    RopeHostInputsMatcher(const std::shared_ptr<ov::Model>& m, rope::ModelRope& rope);
 };
 
 // TODO: not used - only in tests
@@ -222,23 +146,17 @@ public:
     RopeInverseFreq(Results need_freq_consts, const std::shared_ptr<ov::Model>& m);
 };
 
-class RopeCache : public ov::pass::ModelPass {
-    const uint32_t m_max_prompt_len = 0;
-    LongRopeCosSin m_host_tables;
+class RopeHostInputs : public ov::pass::ModelPass {
+    rope::ModelRope& m_rope;
 
 public:
-    OPENVINO_MODEL_PASS_RTTI("npuw::patterns::precompute::Rope");
+    OPENVINO_MODEL_PASS_RTTI("npuw::patterns::pre_compute::RopeHostInputs");
+    explicit RopeHostInputs(rope::ModelRope& rope) : m_rope(rope) {}
     /*
-     * Rope cache is NPUW  pass that removes sin/cos subgraph and replaces it with corresponding LUT/gather operations
+     * Replaces position_ids -> Sin/Cos with host-fed f16 Parameters -> Convert.
+     * Host f32 position arithmetic avoids fp16 position rounding above 2048.
      */
-    explicit RopeCache(const uint32_t max_prompt_len) : m_max_prompt_len(max_prompt_len) {}
     bool run_on_model(const std::shared_ptr<ov::Model>& m) override;
-
-    // Layout and inverse frequencies of this model's LongRoPE LUT inputs; rotary_ndims
-    // is 0 unless one of the LongRoPE patterns matched.
-    const LongRopeCosSin& host_tables() const {
-        return m_host_tables;
-    }
 };
 // NOLINTNEXTLINE(readability/namespace)
 }  // namespace ov::npuw::patterns::pre_compute

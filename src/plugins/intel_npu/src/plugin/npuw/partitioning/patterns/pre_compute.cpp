@@ -6,9 +6,10 @@
 
 #include <algorithm>
 #include <limits>
+#include <unordered_set>
 
 #include "../../logging.hpp"
-#include "../../orc.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
@@ -20,68 +21,6 @@ namespace opp = ov::pass::pattern;
 namespace pre_compute = ov::npuw::patterns::pre_compute;
 
 namespace {
-// TODO: copied from common tests
-// Writes `rows` rows of a rotate_half-style sin/cos LUT, row i holding the
-// coefficients for absolute position i.
-// When duplicate=true (LLama2-style rotate_half), the row is inv_freq_size*2 wide and
-// its second half mirrors the first (torch.cat([freqs, freqs], dim=-1)). When
-// duplicate=false (GPT-style) the row is inv_freq_size wide with no mirroring.
-//
-// Coefficients are computed in f32 and stored as f16 - the precision the graph-side
-// RoPE cache has always used.
-static void writeCosSinRows(const std::vector<float>& inverse_freq_fp32,
-                            bool duplicate,
-                            size_t rows,
-                            ov::float16* pcos,
-                            ov::float16* psin) {
-    const size_t inv_freq_size = inverse_freq_fp32.size();
-    const size_t row_width = duplicate ? inv_freq_size * 2 : inv_freq_size;
-    std::fill_n(pcos, rows * row_width, ov::float16{0.0f});
-    std::fill_n(psin, rows * row_width, ov::float16{0.0f});
-
-    // rotate_half style cos/sin table:
-    //   y1 = cos(m*xita_i) * x1 - sin(m*xita_i) * x2
-    //   y2 = cos(m*xita_i) * x2 + sin(m*xita_i) * x1
-    //
-    for (size_t k = 0; k < inv_freq_size; k++) {
-        auto xita_i = inverse_freq_fp32[k];
-        ov::float16* row_sin = psin;
-        ov::float16* row_cos = pcos;
-        for (size_t m = 0; m < rows; m++, row_sin += row_width, row_cos += row_width) {
-            row_cos[k] = ov::float16{std::cos(xita_i * static_cast<float>(m))};
-            row_sin[k] = ov::float16{std::sin(xita_i * static_cast<float>(m))};
-            if (duplicate) {
-                row_cos[k + inv_freq_size] = row_cos[k];
-                row_sin[k + inv_freq_size] = row_sin[k];
-            }
-        }
-    }
-}
-
-// Builds a [1, max_position_embeddings, rotary_ndims] cos/sin LUT pair as graph
-// Constants. Used by every RoPE flavour except LongRoPE, which gets host-fed model
-// inputs instead.
-static ov::OutputVector makeCosSinCache(const size_t max_position_embeddings,
-                                        const std::shared_ptr<ov::Node> inverse_frequencies,
-                                        bool duplicate = true) {
-    const auto inverse_freq_fp32 = ov::as_type_ptr<ov::op::v0::Constant>(inverse_frequencies)->cast_vector<float>();
-    const size_t rotary_ndims = duplicate ? inverse_freq_fp32.size() * 2 : inverse_freq_fp32.size();
-
-    const ov::Shape table_shape{1, max_position_embeddings, rotary_ndims};
-    ov::Tensor lut_cos(ov::element::f16, table_shape);
-    ov::Tensor lut_sin(ov::element::f16, table_shape);
-    writeCosSinRows(inverse_freq_fp32,
-                    duplicate,
-                    max_position_embeddings,
-                    lut_cos.data<ov::float16>(),
-                    lut_sin.data<ov::float16>());
-
-    auto Cos = std::make_shared<ov::op::v0::Constant>(lut_cos);
-    auto Sin = std::make_shared<ov::op::v0::Constant>(lut_sin);
-
-    return {Cos, Sin};
-}
-
 static ov::NodeVector calculate_freq(const std::shared_ptr<ov::Node> short_factor_node,
                                      const std::shared_ptr<ov::Node> long_factor_node,
                                      const std::shared_ptr<ov::Node> multiply_node,
@@ -154,90 +93,156 @@ bool is_valid_longrope_frequency_concat(const std::shared_ptr<ov::Node>& input) 
     return axis == rank.get_length() - 1;
 }
 
-// The cache gathers with the position_ids Parameter directly, so a Reshape on it must keep its shape.
+// The host reads the position_ids Parameter directly, so a Reshape must keep its shape.
 bool is_identity_reshape(const std::shared_ptr<ov::Node>& node) {
     const auto& input_shape = node->get_input_partial_shape(0);
     return input_shape.is_static() && input_shape == node->get_output_partial_shape(0);
 }
 
-void replaceSinCosByCache(int max_prompt_len, const ov::OutputVector& cache, const pre_compute::RopePatternDesc* rpe) {
-    auto inv_freq_size = ov::shape_size(rpe->matched_inv_freq->get_shape());
+// RopeHostInputs replaces Sin/Cos by [1, S, D] host inputs; other pattern users accept any shape.
+opp::op::Predicate host_rows_predicate(pre_compute::RowShape row_shape) {
+    return row_shape == pre_compute::RowShape::StaticHost ? opp::has_static_shape() && opp::shape_matches("1, S, ?")
+                                                          : opp::op::Predicate();
+}
 
-    LOG_VERB("Making sin-cos cache of size: " << max_prompt_len << "x" << inv_freq_size);
+opp::op::Predicate frequency_count_predicate(pre_compute::RowShape row_shape) {
+    if (row_shape == pre_compute::RowShape::Any) {
+        return {};
+    }
+    return opp::op::Predicate(
+        [](opp::PatternSymbolMap& symbols, const ov::Output<ov::Node>& output) {
+            // "n" is bound by the Transpose predicate, which the matcher checks before the frequency Constant.
+            const auto n = symbols.find("n");
+            return n != symbols.end() && n->second.is_integer() &&
+                   ov::shape_size(output.get_shape()) == static_cast<size_t>(n->second.i());
+        },
+        "frequency_count_equals_n");
+}
 
-    // Step 1: Define axis (gather along axis 1)
-    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+opp::op::Predicate frequency_shape_predicate(pre_compute::RowShape row_shape) {
+    return row_shape == pre_compute::RowShape::StaticHost ? opp::has_static_shape() && opp::shape_matches("1, S, n")
+                                                          : opp::op::Predicate();
+}
 
-    // Step 2: Apply Gather for cos and sin
-    auto gather_cos = std::make_shared<ov::op::v8::Gather>(cache[0], rpe->matched_position_ids, axis);
-    auto gather_sin = std::make_shared<ov::op::v8::Gather>(cache[1], rpe->matched_position_ids, axis);
-    LOG_VERB("Created gather op facilitate LUT search: " << gather_cos->get_name() << ", " << gather_cos->get_shape());
+// Only torch.cat([freqs, freqs], dim=-1) duplicates the frequencies. Another Concat (e.g. zero
+// padding for partial-rotary models) would make the second half of each row wrong.
+bool is_duplicating_concat(const ov::Output<ov::Node>& output) {
+    const auto* concat = output.get_node();
+    return concat->get_input_size() == 2 && concat->input_value(0) == concat->input_value(1);
+}
 
-    // Step 2: convert fp16->fp32
-    auto cos_fp32 = std::make_shared<ov::op::v0::Convert>(gather_cos, ov::element::f32);
-    auto sin_fp32 = std::make_shared<ov::op::v0::Convert>(gather_sin, ov::element::f32);
+// Host rows duplicate the frequencies along the row (last) axis.
+bool is_row_duplicating_concat(const ov::Output<ov::Node>& output) {
+    if (!is_duplicating_concat(output)) {
+        return false;
+    }
+    const auto rank = output.get_partial_shape().rank();
+    if (rank.is_dynamic()) {
+        return false;
+    }
+    const auto axis = ov::as_type_ptr<ov::op::v0::Concat>(output.get_node_shared_ptr())->get_axis();
+    return axis == -1 || axis == rank.get_length() - 1;
+}
 
-    // Create the squeeze operation required after gather
-    auto squeeze_cos = std::make_shared<ov::op::v0::Squeeze>(cos_fp32, axis);
-    auto squeeze_sin = std::make_shared<ov::op::v0::Squeeze>(sin_fp32, axis);
+// When the optional Broadcast is bypassed, inv_freq is used as-is, so an extra non-singleton dim
+// (e.g. a real batch dim) would be flattened into the frequency axis. Accept only one such dim.
+bool has_supported_freq_input(const ov::Output<ov::Node>& matmul) {
+    const auto freq = matmul.get_node()->input_value(0);
+    if (ov::is_type<ov::op::v3::Broadcast>(freq.get_node())) {
+        return true;
+    }
+    const auto& shape = freq.get_partial_shape();
+    if (shape.is_dynamic()) {
+        return false;
+    }
+    const auto& dims = shape.to_shape();
+    return std::count_if(dims.begin(), dims.end(), [](size_t dim) {
+               return dim != 1;
+           }) <= 1;
+}
 
-    LOG_VERB("Created squeeze_cos op to reduce axis=1: " << squeeze_cos->get_name() << ", "
-                                                         << squeeze_cos->get_shape());
-    LOG_VERB("Created squeeze_sin op to reduce axis=1: " << squeeze_sin->get_name() << ", "
-                                                         << squeeze_sin->get_shape());
+bool replaceSinCosByInputs(const std::shared_ptr<ov::Model>& model,
+                           const pre_compute::RopePatternDesc* rpe,
+                           ov::npuw::rope::CosSinSpec spec,
+                           ov::npuw::rope::ModelRope& rope,
+                           std::unordered_map<size_t, ov::ParameterVector>& inputs,
+                           std::vector<std::shared_ptr<ov::Node>>& shape_concats) {
+    const auto& shape = rpe->matched_sin->get_output_partial_shape(0);
+    if (rpe->matched_position_ids->output(0).get_names().empty()) {
+        rpe->matched_position_ids->output(0).set_names({rpe->matched_position_ids->get_friendly_name()});
+    }
+    spec.position_ids_input = rpe->matched_position_ids->output(0).get_any_name();
+    const auto idx = rope.find_or_add(std::move(spec));
+    const auto& registered = rope.specs().at(idx);
+    auto& pair = inputs[idx];
+    if (pair.empty()) {
+        for (const auto& name : {registered.cos_input, registered.sin_input}) {
+            for (const auto& existing : model->get_parameters()) {
+                OPENVINO_ASSERT(!existing->output(0).get_names().count(name),
+                                "RopeHostInputs: generated input name is already in use: ",
+                                name);
+            }
+            auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, shape);
+            param->set_friendly_name(name);
+            param->output(0).set_names({name});
+            pair.push_back(param);
+        }
+        model->add_parameters(pair);
+    }
+    OPENVINO_ASSERT(pair[0]->get_partial_shape() == shape && pair[1]->get_partial_shape() == shape,
+                    "RopeHostInputs: content-equal RoPE matches in one stage must have equal shapes");
+    auto replace = [&](const std::shared_ptr<ov::Node>& trig, const std::shared_ptr<ov::op::v0::Parameter>& param) {
+        std::shared_ptr<ov::Node> output = param;
+        if (trig->get_element_type() != ov::element::f16) {
+            output = std::make_shared<ov::op::v0::Convert>(param, trig->get_element_type());
+        }
+        // The last replacement node takes the original name; the input keeps its generated tensor name.
+        output->set_friendly_name(trig->get_friendly_name());
+        ov::copy_runtime_info(trig, {param, output});
+        ov::replace_node(trig, output);
+    };
+    replace(rpe->matched_cos, pair[0]);
+    replace(rpe->matched_sin, pair[1]);
 
-    LOG_VERB("Rope cos detected at: " << rpe->matched_cos->get_name() << ", replacing by cache node: "
-                                      << gather_cos->get_name() << ", " << gather_cos->get_shape());
-    LOG_VERB("Rope sin detected at: " << rpe->matched_sin->get_name() << ", replacing by cache node: "
-                                      << gather_sin->get_name() << ", " << gather_sin->get_shape());
-
-    // replacing sin with gather op
-    ov::replace_node(rpe->matched_cos, squeeze_cos);
-    ov::replace_node(rpe->matched_sin, squeeze_sin);
-
-    // disconnecting gather from rest or subgraph started from concat_1 - only present when the
-    // Broadcast node (and its ShapeOf->Gather->Concat shape-compute chain) actually matched.
     if (rpe->matched_concat) {
-        auto gather_input_to_concat = rpe->matched_concat->input(0);
-        gather_input_to_concat.get_source_output().remove_target_input(gather_input_to_concat);
+        shape_concats.push_back(rpe->matched_concat);
+    }
+    return true;
+}
+
+// After the replacement, the Broadcast shape chain (ShapeOf->Gather->Concat) can be dead, but its live
+// Gather still lists the Concat as a reader. The partitioner counts such readers and adds Results with no
+// consumer. Remove that reader only for a Concat that no Result or sink reaches: the chain can be shared
+// with a block that was not rewritten.
+void dropDeadShapeConcatReaders(const std::shared_ptr<ov::Model>& model,
+                                const std::vector<std::shared_ptr<ov::Node>>& shape_concats) {
+    if (shape_concats.empty()) {
+        return;
+    }
+    const auto ops = model->get_ordered_ops();
+    const std::unordered_set<ov::Node*> live = [&] {
+        std::unordered_set<ov::Node*> nodes;
+        for (const auto& op : ops) {
+            nodes.insert(op.get());
+        }
+        return nodes;
+    }();
+    for (const auto& concat : shape_concats) {
+        if (!live.count(concat.get())) {
+            auto gather_input_to_concat = concat->input(0);
+            gather_input_to_concat.get_source_output().remove_target_input(gather_input_to_concat);
+        }
     }
 }
 
 }  // namespace
 
-bool ov::npuw::patterns::pre_compute::RopePatternLLama2::is_valid_match(
-    const std::shared_ptr<ov::Node>& sin_input) const {
-    // When the Broadcast was bypassed (optional `broadcast` matched directly on inv_freq),
-    // matched_inv_freq is used as-is with no reshaping, so any extra non-singleton dim (e.g. a
-    // real batch dim) would be silently flattened into the frequency axis by makeCosSinCache,
-    // corrupting the LUT's shape. Only a singleton-batch direct constant is supported there.
-    if (!matched_concat) {
-        const auto& inv_freq_shape = matched_inv_freq->get_shape();
-        const auto non_unit_dims = std::count_if(inv_freq_shape.begin(), inv_freq_shape.end(), [](size_t dim) {
-            return dim != 1;
-        });
-        if (non_unit_dims > 1) {
-            return false;
-        }
-    }
-
-    // concat_2 matches any Concat following Transpose (2nd input unconstrained), but only
-    // torch.cat([freqs, freqs], dim=-1) - both inputs being the exact same tensor - actually
-    // duplicates the frequencies. Anything else (e.g. padding with zeros for partial-rotary
-    // models) must not be treated as duplication, or the cached LUT's second half would be wrong.
-    if (duplicate_freqs && sin_input->input_value(0) != sin_input->input_value(1)) {
-        return false;
-    }
-
-    return true;
-}
-
-ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2() : matcher("sin-cos-matcher") {
+ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2(RowShape row_shape) : matcher("sin-cos-matcher") {
     auto shape_of = opp::wrap_type<ov::op::v3::ShapeOf>({opp::any_input()});
     auto gather = opp::wrap_type<ov::op::v8::Gather>({shape_of, opp::any_input(), opp::any_input()});
     auto concat_1 = opp::wrap_type<ov::op::v0::Concat>({gather, opp::any_input(), opp::any_input()});
     // here we can seen inverse frequencies as a parameter or constant depending on partitioner passes
-    auto inv_freq = opp::wrap_type<ov::op::v0::Constant>();
+    auto inv_freq = opp::wrap_type<ov::op::v0::Constant>(frequency_count_predicate(row_shape));
     auto inv_freq_convert = opp::optional<ov::op::v0::Convert>({inv_freq->output(0)});
     // Normally inv_freq is dynamically broadcast to the position_ids-derived shape via a
     // ShapeOf->Gather->Concat->Broadcast chain. Some models (e.g. Qwen3) export this already
@@ -251,16 +256,24 @@ ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2() : matche
                                            opp::op::Predicate(is_identity_reshape, "is_identity_reshape"));
     auto unsqueeze = opp::wrap_type<ov::op::v0::Unsqueeze>({position_reshape, opp::wrap_type<ov::op::v0::Constant>()});
     auto convert = opp::wrap_type<ov::op::v0::Convert>({unsqueeze});
-    auto matmul = opp::wrap_type<ov::op::v0::MatMul>({broadcast, convert});
-    auto transpose = opp::wrap_type<ov::op::v1::Transpose>({matmul, opp::any_input()});
+    auto matmul =
+        opp::wrap_type<ov::op::v0::MatMul>({broadcast, convert},
+                                           opp::op::Predicate(has_supported_freq_input, "has_supported_freq_input"));
+    auto order = row_shape == RowShape::StaticHost ? opp::wrap_type<ov::op::v0::Constant>(opp::value_matches("0, 2, 1"))
+                                                   : opp::any_input();
+    auto transpose = opp::wrap_type<ov::op::v1::Transpose>({matmul, order}, frequency_shape_predicate(row_shape));
     // Optional Concat between Transpose and Sin/Cos: present in LLama2-style RoPE
     // (torch.cat([freqs, freqs], dim=-1)), absent in GPT-style RoPE (inv_freq shape [1, n, 1]).
-    auto concat_2 = opp::optional<ov::op::v0::Concat>({transpose->output(0), opp::any_input()});
-    auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2});
-    auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2});
+    auto concat_2 = opp::optional<ov::op::v0::Concat>(
+        {transpose->output(0), opp::any_input()},
+        row_shape == RowShape::StaticHost ? opp::op::Predicate(is_row_duplicating_concat, "is_row_duplicating_concat")
+                                          : opp::op::Predicate(is_duplicating_concat, "is_duplicating_concat"));
+    auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2}, host_rows_predicate(row_shape));
+    auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2}, host_rows_predicate(row_shape));
 
     bind_match = [=, this](const auto& map_sin, const auto& map_cos) {
         this->matched_position_ids = map_sin.at(position_ids).get_node_shared_ptr();
+        this->matched_concat = nullptr;
         // concat_1 only participates in the match when the Broadcast node is actually present -
         // when it was folded away (see comment above `broadcast`), concat_1 is left unmatched.
         if (const auto it = map_sin.find(concat_1); it != map_sin.end()) {
@@ -275,14 +288,6 @@ ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2() : matche
         auto sin_input = this->matched_sin->input_value(0).get_node_shared_ptr();
         this->duplicate_freqs = ov::is_type<ov::op::v0::Concat>(sin_input);
 
-        // The optional nodes above (`broadcast`, `concat_2`) make the pattern match graph shapes
-        // it can't actually handle correctly; reject those rather than silently miscomputing the
-        // LUT. is_valid_match() below holds both checks together to keep the vetoes in one place.
-        if (!is_valid_match(sin_input)) {
-            this->accept_match = false;
-            return;
-        }
-
         LOG_VERB("Rope found : sin=" << matched_sin->get_name() << ", cos=" << matched_cos->get_name()
                                      << " (duplicate_freqs=" << duplicate_freqs << ")");
     };
@@ -290,7 +295,8 @@ ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2() : matche
     matcher.register_patterns({output_sin, output_cos}, make_matcher_callback(output_sin, output_cos));
 }
 
-ov::npuw::patterns::pre_compute::LongRopePatternPhi::LongRopePatternPhi() : matcher("sin-cos-matcher") {
+ov::npuw::patterns::pre_compute::LongRopePatternPhi::LongRopePatternPhi(RowShape row_shape)
+    : matcher("sin-cos-matcher") {
     auto MakeConstant = []() {
         return opp::wrap_type<ov::op::v0::Constant>();
     };
@@ -318,8 +324,8 @@ ov::npuw::patterns::pre_compute::LongRopePatternPhi::LongRopePatternPhi() : matc
 
     auto position_ids = opp::wrap_type<ov::op::v0::Parameter>();
 
-    auto inv_freq_short = MakeConstant();
-    auto inv_freq_long = MakeConstant();
+    auto inv_freq_short = opp::wrap_type<ov::op::v0::Constant>(frequency_count_predicate(row_shape));
+    auto inv_freq_long = opp::wrap_type<ov::op::v0::Constant>(frequency_count_predicate(row_shape));
 
     auto select_cond_max_pos_id = make_select_pattern(position_ids, inv_freq_short, inv_freq_long);
     auto select = std::get<0>(select_cond_max_pos_id);
@@ -339,12 +345,15 @@ ov::npuw::patterns::pre_compute::LongRopePatternPhi::LongRopePatternPhi() : matc
         opp::wrap_type<ov::op::v0::MatMul>({broadcast, convert},
                                            opp::op::Predicate(is_valid_longrope_matmul, "is_valid_longrope_matmul"));
     auto transpose = opp::wrap_type<ov::op::v1::Transpose>(
-        {matmul, opp::wrap_type<ov::op::v0::Constant>(opp::value_matches("0, 2, 1"))});
+        {matmul, opp::wrap_type<ov::op::v0::Constant>(opp::value_matches("0, 2, 1"))},
+        frequency_shape_predicate(row_shape));
     auto concat_2 = opp::wrap_type<ov::op::v0::Concat>(
         {transpose, opp::any_input()},
-        opp::op::Predicate(is_valid_longrope_frequency_concat, "is_valid_longrope_frequency_concat"));
-    auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2});
-    auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2});
+        row_shape == RowShape::StaticHost
+            ? opp::op::Predicate(is_row_duplicating_concat, "is_row_duplicating_concat")
+            : opp::op::Predicate(is_valid_longrope_frequency_concat, "is_valid_longrope_frequency_concat"));
+    auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2}, host_rows_predicate(row_shape));
+    auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2}, host_rows_predicate(row_shape));
 
     bind_match = [=, this](const auto& map_sin, const auto& map_cos) {
         this->matched_position_ids = map_sin.at(position_ids).get_node_shared_ptr();
@@ -368,7 +377,8 @@ ov::npuw::patterns::pre_compute::LongRopePatternPhi::LongRopePatternPhi() : matc
     matcher.register_patterns({output_sin, output_cos}, make_matcher_callback(output_sin, output_cos));
 }
 
-ov::npuw::patterns::pre_compute::LongRopePatternPhi_v5::LongRopePatternPhi_v5() : matcher("sin-cos-matcher") {
+ov::npuw::patterns::pre_compute::LongRopePatternPhi_v5::LongRopePatternPhi_v5(RowShape row_shape)
+    : matcher("sin-cos-matcher") {
     auto MakeConstant = []() {
         return opp::wrap_type<ov::op::v0::Constant>();
     };
@@ -400,8 +410,8 @@ ov::npuw::patterns::pre_compute::LongRopePatternPhi_v5::LongRopePatternPhi_v5() 
 
     auto position_ids = opp::wrap_type<ov::op::v0::Parameter>();
 
-    auto short_factor = MakeConstant();
-    auto long_factor = MakeConstant();
+    auto short_factor = opp::wrap_type<ov::op::v0::Constant>(frequency_count_predicate(row_shape));
+    auto long_factor = opp::wrap_type<ov::op::v0::Constant>(frequency_count_predicate(row_shape));
 
     auto multiply_const = MakeConstant();
     auto power_const = MakeConstant();
@@ -425,12 +435,15 @@ ov::npuw::patterns::pre_compute::LongRopePatternPhi_v5::LongRopePatternPhi_v5() 
         opp::wrap_type<ov::op::v0::MatMul>({broadcast, convert},
                                            opp::op::Predicate(is_valid_longrope_matmul, "is_valid_longrope_matmul"));
     auto transpose = opp::wrap_type<ov::op::v1::Transpose>(
-        {matmul, opp::wrap_type<ov::op::v0::Constant>(opp::value_matches("0, 2, 1"))});
+        {matmul, opp::wrap_type<ov::op::v0::Constant>(opp::value_matches("0, 2, 1"))},
+        frequency_shape_predicate(row_shape));
     auto concat_2 = opp::wrap_type<ov::op::v0::Concat>(
         {transpose, opp::any_input()},
-        opp::op::Predicate(is_valid_longrope_frequency_concat, "is_valid_longrope_frequency_concat"));
-    auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2});
-    auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2});
+        row_shape == RowShape::StaticHost
+            ? opp::op::Predicate(is_row_duplicating_concat, "is_row_duplicating_concat")
+            : opp::op::Predicate(is_valid_longrope_frequency_concat, "is_valid_longrope_frequency_concat"));
+    auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2}, host_rows_predicate(row_shape));
+    auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2}, host_rows_predicate(row_shape));
 
     bind_match = [=, this](const auto& map_sin, const auto& map_cos) {
         this->matched_position_ids = map_sin.at(position_ids).get_node_shared_ptr();
@@ -509,92 +522,78 @@ std::optional<uint64_t> ov::npuw::patterns::pre_compute::extract_longrope_contex
     return extract_context_limit<LongRopePatternPhi>(model);
 }
 
-ov::npuw::patterns::pre_compute::RopeCacheMatcher::RopeCacheMatcher(const uint32_t max_prompt_len,
-                                                                    const std::shared_ptr<ov::Model>& model,
-                                                                    LongRopeCosSin* out_tables) {
-    auto rpe = std::make_shared<RopePatternLLama2>();
+ov::npuw::patterns::pre_compute::RopeHostInputsMatcher::RopeHostInputsMatcher(const std::shared_ptr<ov::Model>& model,
+                                                                              rope::ModelRope& rope) {
+    std::unordered_map<size_t, ov::ParameterVector> inputs;
+    std::vector<std::shared_ptr<ov::Node>> shape_concats;
+    auto rpe = std::make_shared<RopePatternLLama2>(RowShape::StaticHost);
 
     rpe->transform_cb = [&]() {
-        auto cache = makeCosSinCache(max_prompt_len, rpe->matched_inv_freq, rpe->duplicate_freqs);
-        replaceSinCosByCache(max_prompt_len, cache, rpe.get());
+        rope::CosSinSpec spec;
+        spec.inv_freq = ov::as_type_ptr<ov::op::v0::Constant>(rpe->matched_inv_freq)->cast_vector<float>();
+        spec.rotate_half = rpe->duplicate_freqs;
+        replaceSinCosByInputs(model, rpe.get(), std::move(spec), rope, inputs, shape_concats);
     };
     rpe->run_on_model(model);
 
-    // LongRoPE cos/sin LUTs are model inputs, not Constants: the host picks the
-    // short/long factor mode and binds the matching rows, so no in-graph Select - and
-    // hence no npuw_longrope_input scalar - is created for either LongRoPE pattern.
-    std::shared_ptr<ov::op::v0::Parameter> lr_cos_param;
-    std::shared_ptr<ov::op::v0::Parameter> lr_sin_param;
-
-    // Replaces the matched Sin/Cos with a Gather from two freshly created f16 model
-    // inputs, and reports their layout plus both inverse-frequency sets to out_tables.
-    auto make_lut_inputs = [&](const pre_compute::RopePatternDesc* rpe_desc,
-                               const std::vector<float>& inv_freq_short,
-                               const std::vector<float>& inv_freq_long) {
-        const size_t rotary_ndims = inv_freq_short.size() * 2;
+    auto make_inputs = [&](const pre_compute::RopePatternDesc* rpe_desc,
+                           const std::vector<float>& inv_freq_short,
+                           const std::vector<float>& inv_freq_long) {
         OPENVINO_ASSERT(inv_freq_short.size() == inv_freq_long.size(),
                         "Invalid LongRoPE match, expected same size for the short and long factors");
-
-        const ov::Shape lut_shape{1, max_prompt_len, rotary_ndims};
-        lr_cos_param = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, lut_shape);
-        lr_sin_param = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, lut_shape);
-        lr_cos_param->set_friendly_name(longrope_cos_input);
-        lr_sin_param->set_friendly_name(longrope_sin_input);
-
-        replaceSinCosByCache(max_prompt_len, {lr_cos_param, lr_sin_param}, rpe_desc);
-
-        if (out_tables) {
-            out_tables->max_len = max_prompt_len;
-            out_tables->rotary_ndims = rotary_ndims;
-            out_tables->inv_freq_short = inv_freq_short;
-            out_tables->inv_freq_long = inv_freq_long;
+        rope::CosSinSpec spec;
+        spec.inv_freq = inv_freq_short;
+        if (inv_freq_long != inv_freq_short) {
+            spec.inv_freq_long = inv_freq_long;
         }
+        spec.rotate_half = true;
+        replaceSinCosByInputs(model, rpe_desc, std::move(spec), rope, inputs, shape_concats);
     };
 
-    auto long_rpe = std::make_shared<LongRopePatternPhi>();
+    std::unordered_map<ov::Node*, size_t> order;
+    const auto ops = model->get_ordered_ops();
+    for (size_t i = 0; i < ops.size(); ++i) {
+        order.emplace(ops[i].get(), i);
+    }
+    std::vector<std::pair<size_t, std::function<void()>>> long_matches;
+    auto long_rpe = std::make_shared<LongRopePatternPhi>(RowShape::StaticHost);
 
     long_rpe->transform_cb = [&]() {
-        if (lr_cos_param) {
-            return;  // one cos/sin cache per model
-        }
-        check_cond_offset(long_rpe->matched_cond_offset);
-        // Unlike v5, here the matched constants already are the inverse frequencies.
-        make_lut_inputs(long_rpe.get(),
-                        ov::as_type_ptr<ov::op::v0::Constant>(long_rpe->matched_inv_freq)->cast_vector<float>(),
-                        ov::as_type_ptr<ov::op::v0::Constant>(long_rpe->matched_inv_freq_long)->cast_vector<float>());
+        long_matches.emplace_back(order.at(long_rpe->matched_sin.get()), [&, match = LongRopePatternDesc(*long_rpe)]() {
+            check_cond_offset(match.matched_cond_offset);
+            // Unlike v5, the matched constants already are the inverse frequencies.
+            make_inputs(&match,
+                        ov::as_type_ptr<ov::op::v0::Constant>(match.matched_inv_freq)->cast_vector<float>(),
+                        ov::as_type_ptr<ov::op::v0::Constant>(match.matched_inv_freq_long)->cast_vector<float>());
+        });
     };
     long_rpe->run_on_model(model);
 
-    auto long_rpe_v5 = std::make_shared<LongRopePatternPhi_v5>();
+    auto long_rpe_v5 = std::make_shared<LongRopePatternPhi_v5>(RowShape::StaticHost);
 
     long_rpe_v5->transform_cb = [&]() {
-        if (lr_cos_param) {
-            return;  // one cos/sin cache per model
-        }
-        check_cond_offset(long_rpe_v5->matched_cond_offset);
-        auto inv_freq = calculate_freq(long_rpe_v5->matched_short_factor,
-                                       long_rpe_v5->matched_long_factor,
-                                       long_rpe_v5->matched_multiply_const,
-                                       long_rpe_v5->matched_power_const);
-
-        // WA: to get correct sin-cos cache size
-        long_rpe_v5->matched_inv_freq = inv_freq[0];
-        make_lut_inputs(long_rpe_v5.get(),
-                        ov::as_type_ptr<ov::op::v0::Constant>(inv_freq[0])->cast_vector<float>(),
-                        ov::as_type_ptr<ov::op::v0::Constant>(inv_freq[1])->cast_vector<float>());
+        long_matches.emplace_back(order.at(long_rpe_v5->matched_sin.get()),
+                                  [&, match = LongRopev5PatternDesc(*long_rpe_v5)]() {
+                                      check_cond_offset(match.matched_cond_offset);
+                                      const auto inv_freq = calculate_freq(match.matched_short_factor,
+                                                                           match.matched_long_factor,
+                                                                           match.matched_multiply_const,
+                                                                           match.matched_power_const);
+                                      make_inputs(
+                                          &match,
+                                          ov::as_type_ptr<ov::op::v0::Constant>(inv_freq[0])->cast_vector<float>(),
+                                          ov::as_type_ptr<ov::op::v0::Constant>(inv_freq[1])->cast_vector<float>());
+                                  });
     };
     long_rpe_v5->run_on_model(model);
 
-    if (lr_cos_param) {
-        model->add_parameters({lr_cos_param, lr_sin_param});
-        for (auto&& input : model->inputs()) {
-            if (input.get_node() == lr_cos_param.get()) {
-                input.set_names({lr_cos_param->get_friendly_name()});
-            } else if (input.get_node() == lr_sin_param.get()) {
-                input.set_names({lr_sin_param->get_friendly_name()});
-            }
-        }
+    // Rewrite at most one LongRoPE match per stage, across both forms, in topological order.
+    if (!long_matches.empty()) {
+        std::min_element(long_matches.begin(), long_matches.end(), [](const auto& a, const auto& b) {
+            return a.first < b.first;
+        })->second();
     }
+    dropDeadShapeConcatReaders(model, shape_concats);
     model->validate_nodes_and_infer_types();
 }
 
@@ -614,86 +613,7 @@ ov::npuw::patterns::pre_compute::RopeInverseFreq::RopeInverseFreq(
     rpe->run_on_model(model);
 }
 
-bool ov::npuw::patterns::pre_compute::RopeCache::run_on_model(const std::shared_ptr<ov::Model>& model) {
-    ov::npuw::patterns::pre_compute::RopeCacheMatcher ropeCache(m_max_prompt_len, model, &m_host_tables);
+bool ov::npuw::patterns::pre_compute::RopeHostInputs::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    ov::npuw::patterns::pre_compute::RopeHostInputsMatcher rope_inputs(model, m_rope);
     return true;
-}
-
-bool ov::npuw::patterns::pre_compute::LongRopeCosSin::rotary_ndims_matches_factor_size(size_t rotary_ndims,
-                                                                                       size_t factor_size) {
-    return factor_size <= std::numeric_limits<size_t>::max() / 2 && rotary_ndims == factor_size * 2;
-}
-
-void ov::npuw::patterns::pre_compute::LongRopeCosSin::rebuild_tables() {
-    cos = {};
-    sin = {};
-    if (max_len == 0 || rotary_ndims == 0 || inv_freq_short.empty()) {
-        return;
-    }
-    // max_len/rotary_ndims/inv_freq_short/inv_freq_long are deserialized independently from
-    // a potentially untrusted blob: rotary_ndims sizes the allocation below, while
-    // writeCosSinRows' row width comes from the inv_freq vectors - a mismatch here would
-    // overflow the tensors it writes into (writeCosSinRows always duplicates, i.e. row
-    // width == 2 * inv_freq.size()).
-    OPENVINO_ASSERT(rotary_ndims_matches_factor_size(rotary_ndims, inv_freq_short.size()),
-                    "Malformed LongRoPE metadata: rotary_ndims (",
-                    rotary_ndims,
-                    ") does not match 2 * inv_freq_short.size() (",
-                    inv_freq_short.size(),
-                    ")");
-    OPENVINO_ASSERT(!has_long || rotary_ndims_matches_factor_size(rotary_ndims, inv_freq_long.size()),
-                    "Malformed LongRoPE metadata: rotary_ndims (",
-                    rotary_ndims,
-                    ") does not match 2 * inv_freq_long.size() (",
-                    inv_freq_long.size(),
-                    ")");
-
-    const size_t modes = has_long ? 2u : 1u;
-    OPENVINO_ASSERT(max_len <= std::numeric_limits<size_t>::max() / modes &&
-                        modes * max_len <= std::numeric_limits<size_t>::max() / rotary_ndims,
-                    "Malformed LongRoPE metadata: table size overflow");
-    const ov::Shape shape{1, modes * max_len, rotary_ndims};
-    cos = ov::Tensor(ov::element::f16, shape);
-    sin = ov::Tensor(ov::element::f16, shape);
-
-    writeCosSinRows(inv_freq_short, true, max_len, cos.data<ov::float16>(), sin.data<ov::float16>());
-    if (has_long) {
-        writeCosSinRows(inv_freq_long,
-                        true,
-                        max_len,
-                        cos.data<ov::float16>() + max_len * rotary_ndims,
-                        sin.data<ov::float16>() + max_len * rotary_ndims);
-    }
-}
-
-namespace {
-ov::Tensor longrope_rows(ov::Tensor& table,
-                         size_t max_len,
-                         size_t rotary_ndims,
-                         bool has_long,
-                         size_t lut_len,
-                         bool is_long) {
-    OPENVINO_ASSERT(table && lut_len <= max_len, "LongRoPE LUT does not cover the requested rows");
-    const size_t row_offset = (is_long && has_long) ? max_len : 0u;
-    auto* rows = table.data<ov::float16>() + row_offset * rotary_ndims;
-    return ov::Tensor(ov::element::f16, ov::Shape{1, lut_len, rotary_ndims}, rows);
-}
-}  // namespace
-
-ov::Tensor ov::npuw::patterns::pre_compute::LongRopeCosSin::cos_rows(size_t lut_len, bool is_long) {
-    return longrope_rows(cos, max_len, rotary_ndims, has_long, lut_len, is_long);
-}
-
-ov::Tensor ov::npuw::patterns::pre_compute::LongRopeCosSin::sin_rows(size_t lut_len, bool is_long) {
-    return longrope_rows(sin, max_len, rotary_ndims, has_long, lut_len, is_long);
-}
-
-void ov::npuw::patterns::pre_compute::LongRopeCosSin::serialize(ov::npuw::orc::Stream& stream) {
-    stream & max_len & rotary_ndims & has_long & inv_freq_short & inv_freq_long;
-    if (stream.input()) {
-        // Deserialization imports already-compiled child models, so RopeCache never runs
-        // again - rebuild the tables here, otherwise the imported graph's npuw_lr_cos/sin
-        // inputs would have nothing to bind to.
-        rebuild_tables();
-    }
 }

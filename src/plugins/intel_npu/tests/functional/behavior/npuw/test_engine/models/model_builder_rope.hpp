@@ -17,8 +17,8 @@ namespace npuw {
 /// Phi-style LongRoPE inverse frequencies. When enabled, the inv_freq Constant of the
 /// RoPE chain is replaced by
 ///   max(position_ids) + 1 <= context_limit ? inv_freq_short : inv_freq_long
-/// which is what NPUW's LongRopePatternPhi matches and RopeCache rewrites into the
-/// host-fed npuw_lr_cos / npuw_lr_sin model inputs.
+/// which is what NPUW's LongRopePatternPhi matches and RopeHostInputs rewrites into the
+/// host-fed npuw_rope_cos_<i> / npuw_rope_sin_<i> model inputs.
 struct LongRopeSpec {
     std::vector<float> inv_freq_short;  ///< head_dim / 2 entries
     std::vector<float> inv_freq_long;   ///< head_dim / 2 entries
@@ -30,7 +30,7 @@ struct LongRopeSpec {
 };
 
 /// Position IDs baked in at construction, cos/sin shared across layers.
-/// shape_source provides batch dim for inv_freq Broadcast (matches NPUW RopeCache pattern).
+/// shape_source provides batch dim for inv_freq Broadcast (matches NPUW RopeHostInputs pattern).
 /// Defaults to position_ids when not specified.
 struct HalfRotationRoPE {
     size_t head_dim;
