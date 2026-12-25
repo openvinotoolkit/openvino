@@ -22,6 +22,7 @@
 #include "openvino/core/coordinate_diff.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/core/type/bfloat16.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -178,7 +179,7 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, TimeEmbeddingAndLayoutVariantsWit
 
 TEST(IncreasePositionIdsLTXVideoDiscoveryTest, IneligiblePairsAndFP32PathsStayUnchanged) {
     for (const std::string mode : {"different", "different_port", "missing", "ambiguous", "ambiguous_sin",
-                                   "no_arithmetic", "fp32", "fp32_convert", "disabled", "cos_disabled", "bf16",
+                                   "no_arithmetic", "fp32", "fp32_convert", "disabled", "cos_disabled",
                                    "fixed_gemm"}) {
         SCOPED_TRACE(mode);
         auto type = mode == "fp32" || mode == "fp32_convert" ? ov::element::f32 : ov::element::f16;
@@ -189,9 +190,6 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, IneligiblePairsAndFP32PathsStayUn
             angle = input;
         } else if (mode == "fp32_convert") {
             angle = std::make_shared<ov::op::v0::Convert>(angle, ov::element::f32);
-        } else if (mode == "bf16") {
-            angle = std::make_shared<ov::op::v0::Convert>(angle, ov::element::bf16);
-            angle = std::make_shared<ov::op::v0::Convert>(angle, ov::element::f16);
         } else if (mode == "fixed_gemm") {
             angle = std::make_shared<ov::intel_gpu::op::Gemm>(
                 input, constant, std::vector<int64_t>{0}, std::vector<int64_t>{0}, std::vector<int64_t>{},
@@ -276,6 +274,74 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, PreservesInputBoundariesAndIsIdem
 
 using namespace testing;
 using namespace ov::intel_gpu;
+
+namespace {
+
+std::shared_ptr<ov::Model> get_bf16_angle_model() {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::bf16, ov::Shape{2});
+    auto coefficient = ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{2}, {2});
+    auto angle = std::make_shared<ov::op::v1::Add>(input, coefficient);
+    return make_pair(angle, {input});
+}
+
+std::shared_ptr<ov::Model> get_bf16_angle_model_ref() {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::bf16, ov::Shape{2});
+    auto coefficient = ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{2}, {2});
+    auto angle = std::make_shared<ov::op::v1::Add>(input, coefficient);
+
+    auto input_f32 = std::make_shared<ov::op::v0::Convert>(input, ov::element::f32);
+    auto coefficient_f32 = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{2}, {2});
+    auto angle_f32 = std::make_shared<ov::op::v1::Add>(input_f32, coefficient_f32);
+    auto sin = std::make_shared<ov::op::v0::Sin>(angle_f32);
+    auto cos = std::make_shared<ov::op::v0::Cos>(angle_f32);
+
+    return std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<ov::op::v0::Convert>(sin, ov::element::bf16),
+                                                       std::make_shared<ov::op::v0::Convert>(cos, ov::element::bf16),
+                                                       angle},
+                                       ov::ParameterVector{input});
+}
+
+std::shared_ptr<ov::Model> get_bf16_integer_angle_model() {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{2});
+    auto converted = std::make_shared<ov::op::v0::Convert>(input, ov::element::bf16);
+    auto coefficient = ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{2}, {2});
+    auto angle = std::make_shared<ov::op::v1::Multiply>(converted, coefficient);
+    return make_pair(angle, {input});
+}
+
+std::shared_ptr<ov::Model> get_bf16_integer_angle_model_ref() {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{2});
+    auto converted = std::make_shared<ov::op::v0::Convert>(input, ov::element::bf16);
+    auto coefficient = ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{2}, {2});
+    auto angle = std::make_shared<ov::op::v1::Multiply>(converted, coefficient);
+
+    auto input_f32 = std::make_shared<ov::op::v0::Convert>(input, ov::element::f32);
+    auto coefficient_f32 = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{2}, {2});
+    auto angle_f32 = std::make_shared<ov::op::v1::Multiply>(input_f32, coefficient_f32);
+    auto sin = std::make_shared<ov::op::v0::Sin>(angle_f32);
+    auto cos = std::make_shared<ov::op::v0::Cos>(angle_f32);
+
+    return std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<ov::op::v0::Convert>(sin, ov::element::bf16),
+                                                       std::make_shared<ov::op::v0::Convert>(cos, ov::element::bf16),
+                                                       angle},
+                                       ov::ParameterVector{input});
+}
+
+}  // namespace
+
+TEST_F(TransformationTestsF, IncreaseLtxSinCosAnglePrecisionFromBf16Parameter) {
+    model = get_bf16_angle_model();
+    model_ref = get_bf16_angle_model_ref();
+    manager.register_pass<IncreasePositionIdsPrecisionForLtxVideo>();
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+}
+
+TEST_F(TransformationTestsF, IncreaseLtxSinCosAnglePrecisionFromIntegerToBf16) {
+    model = get_bf16_integer_angle_model();
+    model_ref = get_bf16_integer_angle_model_ref();
+    manager.register_pass<IncreasePositionIdsPrecisionForLtxVideo>();
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+}
 
 TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionWithoutUnsqueeze) {
     {
@@ -860,11 +926,12 @@ struct LtxAngleTestModel {
 
 LtxAngleTestModel make_ltx_angle_test_model(bool fp32_trig = false,
                                           bool gather_nd = false,
-                                          bool original_fp32 = false) {
+                                          bool original_fp32 = false,
+                                          ov::element::Type x_type = ov::element::f16) {
     LtxAngleTestModel graph;
     auto coordinates = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{2});
     auto scale = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2});
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, 4});
+    auto x = std::make_shared<ov::op::v0::Parameter>(x_type, ov::Shape{1, 1, 4});
     const auto value_type = original_fp32 ? ov::element::f32 : ov::element::f16;
     auto positions = std::make_shared<ov::op::v0::Convert>(coordinates, value_type);
     positions->set_friendly_name("ltx_positions");
@@ -971,7 +1038,8 @@ bool skip_ltx_test_constant_precision_preservation(
 
 std::shared_ptr<CollectSinCosConstantsForPrecisionPreservation::ConstantSet> run_ltx_constant_precision_passes(
     const std::shared_ptr<ov::Model>& model,
-    bool collect_constants = true) {
+    bool collect_constants = true,
+    ov::element::Type low_precision = ov::element::f16) {
     auto constants = std::make_shared<CollectSinCosConstantsForPrecisionPreservation::ConstantSet>();
     ov::pass::Manager manager;
     if (collect_constants) {
@@ -985,7 +1053,7 @@ std::shared_ptr<CollectSinCosConstantsForPrecisionPreservation::ConstantSet> run
     manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
     manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
     manager.register_pass<ov::pass::ConvertPrecision>(
-        precisions_map{{ov::element::f32, ov::element::f16}}, type_to_fuse_map{}, true, false, true);
+        precisions_map{{ov::element::f32, low_precision}}, type_to_fuse_map{}, true, false, true);
     manager.register_pass<ov::pass::ConstantFolding>();
     manager.run_passes(model);
     return constants;
@@ -1192,48 +1260,63 @@ TEST(IncreasePositionIdsLTXVideoCallbackTest, DoesNotCollectUnpairedSinCosUpstre
 }
 
 TEST(IncreasePositionIdsLTXVideoCallbackTest, RestoresOriginalFP32Angles) {
-    for (const bool gather_nd : {false, true}) {
-        for (const bool collect_constants : {false, true}) {
-            SCOPED_TRACE(::testing::Message() << "gather_nd=" << gather_nd << ", collector=" << collect_constants);
-            auto graph = make_ltx_angle_test_model(false, gather_nd, true);
-            const auto reference = evaluate_ltx_angle(graph);
-            const auto coefficient_values = graph.coefficient->cast_vector<float>();
-            const auto offset_values = graph.offset->cast_vector<float>();
+    for (const auto low_precision : {ov::element::f16, ov::element::bf16}) {
+        const auto round_to_low_precision = [low_precision](float value) {
+            return low_precision == ov::element::bf16 ? static_cast<float>(ov::bfloat16(value))
+                                                      : static_cast<float>(ov::float16(value));
+        };
+        for (const bool gather_nd : {false, true}) {
+            for (const bool collect_constants : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << "low_precision=" << low_precision << ", gather_nd=" << gather_nd
+                                                  << ", collector=" << collect_constants);
+                auto graph = make_ltx_angle_test_model(false, gather_nd, true, low_precision);
+                const auto reference = evaluate_ltx_angle(graph);
+                const auto coefficient_values = graph.coefficient->cast_vector<float>();
+                const auto offset_values = graph.offset->cast_vector<float>();
+                ASSERT_NE(round_to_low_precision(coefficient_values[0]), coefficient_values[0]);
+                ASSERT_NE(round_to_low_precision(offset_values[0]), offset_values[0]);
 
-            run_ltx_constant_precision_passes(graph.model, collect_constants);
-            run_discovery(graph.model);
-            ASSERT_NO_THROW(graph.model->validate_nodes_and_infer_types());
-            expect_ltx_angle_region_fp32(graph);
-            const auto angle = get_ltx_angle(graph.sin_consumer);
-            const auto add = angle.get_node()->input_value(0).get_node()->input_value(0).get_node_shared_ptr();
-            ASSERT_TRUE(ov::is_type<ov::op::v1::Add>(add));
-            const auto multiply = add->input_value(0).get_node_shared_ptr();
-            ASSERT_TRUE(ov::is_type<ov::op::v1::Multiply>(multiply));
-            const auto coefficient = ov::as_type_ptr<ov::op::v0::Constant>(multiply->input_value(1).get_node_shared_ptr());
-            const auto offset = ov::as_type_ptr<ov::op::v0::Constant>(add->input_value(1).get_node_shared_ptr());
-            ASSERT_NE(coefficient, nullptr);
-            ASSERT_NE(offset, nullptr);
-            EXPECT_EQ(coefficient->get_element_type(), ov::element::f32);
-            EXPECT_EQ(offset->get_element_type(), ov::element::f32);
-            const auto actual = evaluate_ltx_angle(graph);
-            ASSERT_EQ(actual.get_shape(), reference.get_shape());
-            if (collect_constants) {
-                EXPECT_EQ(coefficient, graph.coefficient);
-                EXPECT_EQ(offset, graph.offset);
-                EXPECT_EQ(coefficient->cast_vector<float>(), coefficient_values);
-                EXPECT_EQ(offset->cast_vector<float>(), offset_values);
-                for (size_t i = 0; i < actual.get_size(); ++i) {
-                    EXPECT_FLOAT_EQ(actual.data<const float>()[i], reference.data<const float>()[i]);
+                run_ltx_constant_precision_passes(graph.model, collect_constants, low_precision);
+                run_discovery(graph.model);
+                ASSERT_NO_THROW(graph.model->validate_nodes_and_infer_types());
+                expect_ltx_angle_region_fp32(graph);
+                for (const auto& consumer : {graph.sin_consumer, graph.cos_consumer}) {
+                    const auto trig_output = ov::as_type_ptr<ov::op::v0::Convert>(consumer->get_input_node_shared_ptr(0));
+                    ASSERT_NE(trig_output, nullptr);
+                    EXPECT_EQ(trig_output->get_output_element_type(0), low_precision);
+                    EXPECT_TRUE((ov::is_type_any_of<ov::op::v0::Sin, ov::op::v0::Cos>(trig_output->get_input_node_ptr(0))));
                 }
-            } else {
-                const auto rounded_coefficient = static_cast<float>(ov::float16(coefficient_values[0]));
-                const auto rounded_offset = static_cast<float>(ov::float16(offset_values[0]));
-                EXPECT_EQ(coefficient->cast_vector<float>(), std::vector<float>(2, rounded_coefficient));
-                EXPECT_EQ(offset->cast_vector<float>(), std::vector<float>(2, rounded_offset));
-                EXPECT_FLOAT_EQ(actual.data<const float>()[0], rounded_offset);
-                EXPECT_FLOAT_EQ(actual.data<const float>()[1], rounded_coefficient + rounded_offset);
-                for (size_t i = 0; i < actual.get_size(); ++i) {
-                    EXPECT_GT(std::abs(actual.data<const float>()[i] - reference.data<const float>()[i]), 1.f);
+                const auto angle = get_ltx_angle(graph.sin_consumer);
+                const auto add = angle.get_node()->input_value(0).get_node()->input_value(0).get_node_shared_ptr();
+                ASSERT_TRUE(ov::is_type<ov::op::v1::Add>(add));
+                const auto multiply = add->input_value(0).get_node_shared_ptr();
+                ASSERT_TRUE(ov::is_type<ov::op::v1::Multiply>(multiply));
+                const auto coefficient = ov::as_type_ptr<ov::op::v0::Constant>(multiply->input_value(1).get_node_shared_ptr());
+                const auto offset = ov::as_type_ptr<ov::op::v0::Constant>(add->input_value(1).get_node_shared_ptr());
+                ASSERT_NE(coefficient, nullptr);
+                ASSERT_NE(offset, nullptr);
+                EXPECT_EQ(coefficient->get_element_type(), ov::element::f32);
+                EXPECT_EQ(offset->get_element_type(), ov::element::f32);
+                const auto actual = evaluate_ltx_angle(graph);
+                ASSERT_EQ(actual.get_shape(), reference.get_shape());
+                if (collect_constants) {
+                    EXPECT_EQ(coefficient, graph.coefficient);
+                    EXPECT_EQ(offset, graph.offset);
+                    EXPECT_EQ(coefficient->cast_vector<float>(), coefficient_values);
+                    EXPECT_EQ(offset->cast_vector<float>(), offset_values);
+                    for (size_t i = 0; i < actual.get_size(); ++i) {
+                        EXPECT_FLOAT_EQ(actual.data<const float>()[i], reference.data<const float>()[i]);
+                    }
+                } else {
+                    const auto rounded_coefficient = round_to_low_precision(coefficient_values[0]);
+                    const auto rounded_offset = round_to_low_precision(offset_values[0]);
+                    EXPECT_EQ(coefficient->cast_vector<float>(), std::vector<float>(2, rounded_coefficient));
+                    EXPECT_EQ(offset->cast_vector<float>(), std::vector<float>(2, rounded_offset));
+                    EXPECT_FLOAT_EQ(actual.data<const float>()[0], rounded_offset);
+                    EXPECT_FLOAT_EQ(actual.data<const float>()[1], rounded_coefficient + rounded_offset);
+                    for (size_t i = 0; i < actual.get_size(); ++i) {
+                        EXPECT_GT(std::abs(actual.data<const float>()[i] - reference.data<const float>()[i]), 1.f);
+                    }
                 }
             }
         }
