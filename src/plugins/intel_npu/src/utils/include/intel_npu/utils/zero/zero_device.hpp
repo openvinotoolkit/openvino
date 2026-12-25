@@ -59,7 +59,10 @@ public:
     std::map<ov::element::Type, float> getGops() const override;
     ov::device::Type getDeviceType() const override;
     DeviceProperties getDeviceProperties() const override;
-
+    /**
+     * @brief The driver-reported maximum size, in bytes, of a single memory allocation.
+     */
+    uint64_t getMaxMemAllocSize() const;
     bool validateCompatibilityDescriptor(const std::string& compatibilityDescriptor) const override;
 
     bool isLost() const override;

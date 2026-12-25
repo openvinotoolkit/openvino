@@ -167,6 +167,10 @@ uint32_t ZeroDevice::getMaxNumSlices() const {
     return _device_properties.numSlices;
 }
 
+uint64_t ZeroDevice::getMaxMemAllocSize() const {
+    return _device_properties.maxMemAllocSize;
+}
+
 ov::device::PCIInfo ZeroDevice::getPciInfo() const {
     return ov::device::PCIInfo{_pci_properties.address.domain,
                                _pci_properties.address.bus,

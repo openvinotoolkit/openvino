@@ -36,12 +36,20 @@ protected:
     // predicted shapes (merging the former update_tensor step) and refresh the graph arguments in one pass.
     void prepare_outputs() override;
 
+    // Predicts the real output shapes via the lazily created VM execution context (independent of the pipeline).
+    // Called from infer_async(), before setup_pipeline()/create_pipeline_impl(), so allocate_tensor() above can use
+    // the predicted shape right away.
     void predict_output_shapes(std::vector<ov::Shape>& predictedShapes);
     void check_tensor_and_predicted_shapes(const std::vector<ov::Shape>& predictedShapes);
 
     bool _isTensorChanged = false;
 
 private:
+    npu_vm_runtime_execution_context_handle_t ensure_execution_context();
+
+    // Created on the first shape prediction, before the pipeline exists, and then handed over to the pipeline.
+    std::shared_ptr<VMExecutionContext> _executionContext = std::make_shared<VMExecutionContext>();
+
     // Predicted output shapes for the current inference. Filled by predict_output_shapes(), consumed by
     // check_tensor_and_predicted_shapes() and prepare_outputs().
     std::vector<ov::Shape> _predictedShapes;
