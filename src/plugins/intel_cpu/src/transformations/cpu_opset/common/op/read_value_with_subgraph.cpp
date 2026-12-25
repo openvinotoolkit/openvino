@@ -105,12 +105,10 @@ void ov::intel_cpu::ReadValueWithSubgraph::validate_and_infer_types() {
 
     validate_and_infer_type_body(get_function(), m_input_descriptions[0]);
 
-    auto output_nodes = outputs();
-
     auto outputs_map = get_mapping_outputs_on_body_description(m_output_descriptions[0]);
 
     // Checking each output
-    for (size_t output_index = 0; output_index < output_nodes.size(); ++output_index) {
+    for (size_t output_index = 0; output_index < m_output_descriptions[0].size(); ++output_index) {
         NODE_VALIDATION_CHECK(this,
                               outputs_map.count(output_index) != 0,
                               "Incorrect associating in body! Output ",
