@@ -22,9 +22,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
 
+#include "core/graph_iterator_c.hpp"
 #include "core/graph_iterator_proto.hpp"
 #include "input_model.hpp"
 #include "onnx_common/onnx_model_validator.hpp"
@@ -57,6 +59,17 @@ using ::ONNX_NAMESPACE::ModelProto;
 using ::ONNX_NAMESPACE::Version;
 
 namespace {
+
+// A C graph iterator handle may be passed as a const or non-const pointer.
+std::optional<const ov_onnx_graph_iterator_t*> get_c_graph_iterator(const ov::Any& variant) {
+    if (variant.is<const ov_onnx_graph_iterator_t*>()) {
+        return variant.as<const ov_onnx_graph_iterator_t*>();
+    }
+    if (variant.is<ov_onnx_graph_iterator_t*>()) {
+        return variant.as<ov_onnx_graph_iterator_t*>();
+    }
+    return std::nullopt;
+}
 
 bool is_graph_iterator_enabled() {
     const char* env_value = std::getenv("ONNX_ITERATOR");
@@ -242,8 +255,15 @@ ov::frontend::InputModel::Ptr FrontEnd::load_impl(const std::vector<ov::Any>& va
     }
     // !!! End of Experimental feature
 
-    if (variants[0].is<GraphIterator::Ptr>()) {
-        auto graph_iterator = variants[0].as<GraphIterator::Ptr>();
+    GraphIterator::Ptr graph_iterator;
+    if (const auto c_graph_iterator = get_c_graph_iterator(variants[0])) {
+        // Takes ownership of the client context, also when it throws.
+        graph_iterator = make_graph_iterator(c_graph_iterator.value());
+    } else if (variants[0].is<GraphIterator::Ptr>()) {
+        graph_iterator = variants[0].as<GraphIterator::Ptr>();
+    }
+
+    if (graph_iterator) {
         bool reuse_const_data = false;
 
         if (variants.size() > 2 && variants[2].is<bool>())
@@ -465,6 +485,9 @@ bool FrontEnd::supported_impl(const std::vector<ov::Any>& variants) const {
     // !!! End of Experimental feature
     if (variants[0].is<GraphIterator::Ptr>()) {
         return true;
+    }
+    if (const auto c_graph_iterator = get_c_graph_iterator(variants[0])) {
+        return is_supported_graph_iterator(c_graph_iterator.value());
     }
     return false;
 }
