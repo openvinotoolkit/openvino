@@ -18,6 +18,7 @@
 #include "cpu_types.h"
 #include "edge.h"
 #include "eltwise.h"
+#include "fake_quantize.h"
 #include "graph_context.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "memory_desc/cpu_memory_desc_utils.h"
@@ -103,6 +104,20 @@ MatMul::MatMul(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& co
 }
 
 bool MatMul::canFuse(const NodePtr& node) const {
+    // Per-channel post-ops are sized by the output channel count when the oneDNN executor is created,
+    // which can happen at compile time. With a dynamic last output dim that count is still unknown
+    // (it would be read as 0), so keep such ops out of the MatMul.
+    if (getOutputShapeAtPort(0).getDims().back() == Shape::UNDEFINED_DIM) {
+        if (const auto* eltwise = dynamic_cast<const Eltwise*>(node.get());
+            eltwise && eltwise->getBroadcastingPolicy() == EltwiseBroadcastingPolicy::PerChannel) {
+            return false;
+        }
+        if (const auto* fq = dynamic_cast<const FakeQuantize*>(node.get());
+            fq && fq->getBroadcastingPolicy() != FakeQuantize::BroadcastingPolicy::PerTensor) {
+            return false;
+        }
+    }
+
     // WA for CVS-84056: oneDNN brgemm impl has problem with per-OC binary-postOps for MatMul with 6D inputs
     if (ov::with_cpu_x86_avx512_core()) {
         if (auto* eltwiseNode = dynamic_cast<Eltwise*>(node.get())) {
