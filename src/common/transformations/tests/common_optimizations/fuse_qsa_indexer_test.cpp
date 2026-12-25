@@ -38,6 +38,9 @@
 #include "ov_ops/rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/rms_fusion.hpp"
+#include "transformations/convert_precision.hpp"
+#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
+#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace {
@@ -191,7 +194,7 @@ SharedGraph make_shared_graph(const GraphOptions& o) {
         g.index_weights = parameter(o.precision, PartialShape{batch, query_sequence, heads});
     }
     const auto rms_epsilon = o.query_epsilon != 0 ? o.query_epsilon : epsilon;
-    const auto rms =
+    Output<Node> rms =
         o.decomposed_query ? decomposed_rms(g.raw_query, o.rms_axis, rms_epsilon)
         : o.affine_query
             ? std::make_shared<op_internal::RMS>(g.raw_query,
@@ -200,6 +203,9 @@ SharedGraph make_shared_graph(const GraphOptions& o) {
                                                  o.precision,
                                                  o.rms_axis)
             : std::make_shared<op_internal::RMS>(g.raw_query, rms_epsilon, o.precision, o.rms_axis);
+    if (o.decomposed_query && o.affine_query) {
+        rms = std::make_shared<v1::Multiply>(rms, v0::Constant::create(o.precision, Shape{1, 1, head_size}, {0.5f}));
+    }
 
     g.rope_input = rms;
     if (o.decomposed_query) {
@@ -568,6 +574,31 @@ TEST_F(TransformationTestsF, FuseQSAIndexerQueryLeavesDecomposedQueryUnchanged) 
     manager.register_pass<pass::FuseQSAIndexerQuery>();
 }
 
+// f16 inference of the exported f32 model. The query steps are absorbed before the mixed precision markup, which would
+// keep the decomposed RMSNorm in f32 between Converts: its epsilon is below the f16 normal range.
+TEST_F(TransformationTestsF, FuseQSAIndexerQueryBeforeF16PrecisionConversion) {
+    GraphOptions o;
+    o.padding = false;
+    o.decomposed_query = true;
+    o.affine_query = true;
+    model = getModel(o);
+    o.precision = element::f16;
+    model_ref = getModelRef(o);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    disable_result_friendly_names_check();
+    manager.register_pass<pass::RoPEFusion>(true);
+    manager.register_pass<pass::FuseQSAIndexer>(o.padding);
+    manager.register_pass<pass::FuseQSAIndexerQuery>();
+    manager.register_pass<pass::RMSFusion>(false, true, false, true);
+    manager.register_pass<pass::FuseQSAIndexerQueryNorm<op_internal::QSAIndexer>>();
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
+    manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
+                                                  type_to_fuse_map{},
+                                                  true);
+}
+
 // QSAIndexer keeps the query steps that do not match the kernel ones in the graph.
 const std::vector<GraphOptions> partially_fused_cases{
     // The SparseAttentionIndexer query is not a [B, L, H, D] input rotated by the plain rotate-half RoPE of the
@@ -649,9 +680,10 @@ const std::vector<GraphOptions> partially_fused_cases{
              o.query_fusion = QueryFusion::RoPE;
              o.query_epsilon = 2 * epsilon;
          }),
-    with("nearly_equal_query_epsilon",
+    with("distinct_epsilons_round_to_same_f16",
          [](GraphOptions& o) {
              o.query_fusion = QueryFusion::RoPE;
+             o.precision = element::f16;
              o.query_epsilon = std::nextafter(epsilon, 2 * epsilon);
          }),
 };

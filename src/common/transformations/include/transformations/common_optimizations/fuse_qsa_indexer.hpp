@@ -111,9 +111,9 @@ public:
  *
  *   x ─► RMS ─► QSAIndexer   ──►   x ─► QSAIndexer(query_norm)
  *
- * The RMS is the last-axis RMS that keeps the precision, and its epsilon equals the QSAIndexer epsilon. Both
- * non-affine RMS and affine RMS with matching gamma precision and shape [D] or [1,...,1,D] are supported;
- * affine gamma is flattened to [D] as q_norm_weight.
+ * Only the fused RMS op is matched. It must normalize the last axis, keep the precision, and have exactly the
+ * same epsilon as the QSAIndexer. Both non-affine RMS and affine RMS with matching gamma precision and shape
+ * [D] or [1,...,1,D] are supported. Affine gamma is flattened to [D] as q_norm_weight.
  * It is fused while query_norm is disabled, regardless of query_rope.
  * The PagedQSAIndexer specialization requires the layout adapters produced by PagedQSAIndexerFusion.
  * It matches RMS before the query's [B, L, H, D] -> [B * L, H * D] Reshape. The RMS axis

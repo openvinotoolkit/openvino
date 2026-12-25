@@ -69,10 +69,13 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/max_pool.hpp"
 #include "openvino/op/paged_attention.hpp"
+#include "openvino/op/paged_qsa_indexer.hpp"
+#include "openvino/op/qsa_indexer.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/sparse_attention_indexer.hpp"
 #if !defined(OPENVINO_ARCH_RISCV64)
 #    include "openvino/op/softmax.hpp"
 #endif
@@ -611,6 +614,57 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     // It cannot be static data, because it may be difference for different inferencePrecision
     const auto precisions = get_convert_precisions();
     if (config.inferencePrecision == ov::element::f16) {
+        using ov::op::internal::PagedQSAIndexer;
+        using ov::op::internal::QSAIndexer;
+        if (ov::op::util::has_op_with_type<ov::op::v17::SparseAttentionIndexer, QSAIndexer, PagedQSAIndexer>(model)) {
+            // Absorb RoPE first to expose the query norm. Canonicalize it before mixed precision markup can
+            // keep the decomposition in f32 between Converts. Leave unrelated norms for the regular pipeline.
+            CPU_REGISTER_PASS_X64(manager, ov::pass::RoPEFusion, true);
+            CPU_REGISTER_PASS_ARM64(manager, ov::pass::RoPEFusion, true);
+            CPU_DISABLE_PASS_COMMON(manager, ov::pass::RoPEFusionCohere);
+            CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexer, false);
+            CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexerQuery);
+            CPU_REGISTER_PASS_COMMON(manager,
+                                     ov::pass::RMSFusion,
+                                     false /* force_tail_convert */,
+                                     true /* enable_without_gamma */,
+                                     false /* enable_feature_axis */,
+                                     true /* restrict_last_axis_gamma */);
+            CPU_SET_CALLBACK_COMMON(
+                manager,
+                [](const_node_ptr& node) {
+                    const auto& shape = node->get_output_partial_shape(0);
+                    if (shape.rank() != 4) {
+                        return true;
+                    }
+                    const auto takes_query_without_norm =
+                        [&shape](const auto* indexer, const ov::Input<ov::Node>& port, size_t index) {
+                            return indexer && port.get_index() == index && !indexer->get_config().query_norm &&
+                                   shape[-1] == static_cast<int64_t>(indexer->get_config().indexer_head_dim);
+                        };
+                    for (const auto& input : node->get_output_target_inputs(0)) {
+                        if (takes_query_without_norm(ov::as_type<QSAIndexer>(input.get_node()),
+                                                     input,
+                                                     QSAIndexer::InputIdx::INDEX_QUERY)) {
+                            return false;
+                        }
+                        const auto* reshape = ov::as_type<ov::op::v1::Reshape>(input.get_node());
+                        if (reshape && input.get_index() == 0 && reshape->get_output_partial_shape(0).rank() == 2) {
+                            for (const auto& flat_input : reshape->get_output_target_inputs(0)) {
+                                if (takes_query_without_norm(ov::as_type<PagedQSAIndexer>(flat_input.get_node()),
+                                                             flat_input,
+                                                             PagedQSAIndexer::InputIdx::INDEX_QUERY)) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                },
+                ov::pass::RMSFusionMatcher);
+            CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexerQueryNorm<QSAIndexer>);
+            CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexerQueryNorm<PagedQSAIndexer>);
+        }
         precisions_map fp_convert_precision_map = {{ov::element::f32, ov::element::f16}};
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
         type_to_fuse_map fuse_map = {};

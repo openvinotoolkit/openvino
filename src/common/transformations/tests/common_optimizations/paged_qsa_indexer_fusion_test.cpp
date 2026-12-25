@@ -20,21 +20,27 @@
 #include "common_test_utils/ov_test_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/assign.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/paged_qsa_indexer.hpp"
+#include "openvino/op/power.hpp"
 #include "openvino/op/qsa_indexer.hpp"
 #include "openvino/op/qsa_prepare.hpp"
 #include "openvino/op/read_value.hpp"
+#include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/sparse_attention_indexer.hpp"
+#include "openvino/op/sqrt.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/strided_slice.hpp"
 #include "openvino/op/transpose.hpp"
@@ -50,6 +56,10 @@
 #include "ov_ops/rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/fuse_qsa_indexer.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
+#include "transformations/common_optimizations/rms_fusion.hpp"
+#include "transformations/convert_precision.hpp"
+#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
+#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace {
@@ -622,6 +632,8 @@ struct QueryOptions {
     int64_t norm_axis = -1;
     bool affine = false;
     bool changes_precision = false;
+    bool decomposed_norm = false;
+    element::Type precision = element::f32;
     bool distinct_cos = false;
     bool distinct_sin = false;
     bool scalar_rope_cos = false;
@@ -676,7 +688,7 @@ QueryGraph<Indexer> make_query_graph(const QueryOptions& o) {
     QueryGraph<Indexer> graph;
     GraphOptions graph_options{false, false, paged, false, o.rope_length};
     graph_options.rope_batch = o.rope_batch;
-    graph.model = make_model(graph_options, paged);
+    graph.model = make_model(graph_options, paged, o.precision);
     for (const auto& node : graph.model->get_ops()) {
         graph.indexer = ov::as_type_ptr<Indexer>(node);
         if (graph.indexer) {
@@ -715,6 +727,16 @@ QueryGraph<Indexer> make_query_graph(const QueryOptions& o) {
         graph.raw_query = std::make_shared<v8::Slice>(restored, i64({0}), i64({head_size}), i64({1}), i64({3}));
     }
     const auto make_norm = [&](const Output<Node>& input) -> Output<Node> {
+        if (o.decomposed_norm) {
+            const auto constant = [&input](float value) {
+                return v0::Constant::create(input.get_element_type(), Shape{}, {value});
+            };
+            const auto square = std::make_shared<v1::Power>(input, constant(2.0f));
+            const auto mean = std::make_shared<v1::ReduceMean>(square, i64({o.norm_axis}), true);
+            const auto sum = std::make_shared<v1::Add>(mean, constant(o.norm_epsilon));
+            const auto inverse = std::make_shared<v1::Divide>(constant(1.0f), std::make_shared<v0::Sqrt>(sum));
+            return std::make_shared<v1::Multiply>(input, inverse);
+        }
         const auto norm_input =
             o.changes_precision ? Output<Node>(std::make_shared<v0::Convert>(input, element::f16)) : input;
         if (o.affine) {
@@ -955,6 +977,10 @@ const std::vector<QueryOptions> query_cases = [] {
             o.changes_precision = true;
         cases.push_back(o);
     }
+    o = QueryOptions{"decomposed_norm"};
+    o.decomposed_norm = true;
+    o.absorb_norm = false;
+    cases.push_back(o);
     // The RMS stage runs after the RoPE stage, so a RoPE after the RMS stays outside.
     o = QueryOptions{"rope_before_norm"};
     o.rope_before_norm = true;
@@ -1110,6 +1136,26 @@ INSTANTIATE_TEST_SUITE_P(PagedQSAIndexerFusion,
                          [](const testing::TestParamInfo<QueryOptions>& info) {
                              return info.param.name;
                          });
+
+// SDPAToPagedAttention creates the paged indexer before a plugin compiles the model. With f16 inference the query
+// RMSNorm is absorbed before the mixed precision markup, which would keep it in f32 between Converts.
+TEST_F(TransformationTestsF, FusePagedQSAIndexerQueryBeforeF16PrecisionConversion) {
+    QueryOptions o;
+    o.decomposed_norm = true;
+    model = getQueryModel(o);
+    o.precision = element::f16;
+    model_ref = getQueryModelRef(o);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    manager.register_pass<pass::FuseQSAIndexerQuery>();
+    manager.register_pass<pass::RMSFusion>(false, true, false, true);
+    manager.register_pass<pass::FuseQSAIndexerQueryNorm<op_internal::PagedQSAIndexer>>();
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
+    manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
+                                                  type_to_fuse_map{},
+                                                  true);
+}
 
 TEST_F(TransformationTestsF, FuseDenseQSAIndexerQuerySplitRoPEDynamicRows) {
     QueryOptions options;
