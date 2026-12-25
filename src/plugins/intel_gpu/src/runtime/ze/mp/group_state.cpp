@@ -304,7 +304,7 @@ ze_context_handle_t GroupState::context() const {
     return m_shared->context;
 }
 
-bool GroupState::splice_supported() const {
+bool GroupState::splice_supported() {
     return ze_api()->zeCommandListImmediateAppendCommandListsExp != nullptr;
 }
 
