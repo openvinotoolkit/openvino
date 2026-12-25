@@ -11,6 +11,8 @@
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/crop.hpp>
+#include <intel_gpu/primitives/reshape.hpp>
 #include "select_inst.h"
 
 #include <cmath>
@@ -944,4 +946,75 @@ TEST(select_eltwise_fusion_regression, same_rank_nonscalar_peer_fused_bfyx) {
     EXPECT_TRUE(opt.first);                         // same-rank non-scalar peer fuses
     ASSERT_FALSE(opt.second.empty());
     EXPECT_EQ(opt.second, ref.second);              // and matches unfused execution
+}
+
+TEST(select_eltwise_fusion_regression, dynamic_in_place_crop_peer_fused_into_select) {
+    auto& engine = get_test_engine();
+    const int64_t batch = 2;
+    const int64_t seq = 5;
+    const int64_t channels = 16;
+    const int64_t chunks = 3;
+    const layout proj_layout{ov::PartialShape{-1, chunks * channels}, data_types::f32, format::bfyx};
+    const layout data_layout{ov::PartialShape{-1, -1, channels}, data_types::f32, format::bfyx};
+    const layout mask_layout{ov::PartialShape{-1, -1, 1}, data_types::i8, format::bfyx};
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto proj = engine.allocate_memory({ov::PartialShape{batch, chunks * channels}, data_types::f32, format::bfyx});
+    auto x = engine.allocate_memory({ov::PartialShape{batch, seq, channels}, data_types::f32, format::bfyx});
+    auto zeros = engine.allocate_memory({ov::PartialShape{batch, seq, channels}, data_types::f32, format::bfyx});
+    auto res = engine.allocate_memory({ov::PartialShape{batch, seq, channels}, data_types::f32, format::bfyx});
+    auto mask = engine.allocate_memory({ov::PartialShape{batch, seq, 1}, data_types::i8, format::bfyx});
+    auto axis = engine.allocate_memory({ov::PartialShape{}, data_types::i64, format::bfyx});
+    auto split_lengths = engine.allocate_memory({ov::PartialShape{chunks}, data_types::i64, format::bfyx});
+    set_values(proj, rg.generate_random_1d<float>(batch * chunks * channels, -2, 2));
+    set_values(x, rg.generate_random_1d<float>(batch * seq * channels, -2, 2));
+    set_values(zeros, std::vector<float>(batch * seq * channels, 0.0f));
+    set_values(res, rg.generate_random_1d<float>(batch * seq * channels, -2, 2));
+    set_values(mask, std::vector<int8_t>{1, 1, 1, 1, 0, 1, 1, 1, 0, 0});
+    set_values<int64_t>(axis, {1});
+    set_values<int64_t>(split_lengths, std::vector<int64_t>(chunks, channels));
+
+    for (int64_t chunk = 0; chunk < chunks; ++chunk) {
+        auto run = [&](bool optimize) {
+            topology topo(input_layout("proj", proj_layout),
+                          input_layout("x", data_layout),
+                          input_layout("zeros", data_layout),
+                          input_layout("res", data_layout),
+                          input_layout("mask", mask_layout),
+                          data("axis", axis),
+                          data("split_lengths", split_lengths),
+                          activation("proj_act", input_info("proj"), activation_func::abs),
+                          crop("gate", {input_info("proj_act"), input_info("axis"), input_info("split_lengths")}, cldnn::tensor(1), cldnn::tensor(0),
+                               crop_ngraph_op_mode::variadic_split, static_cast<int>(chunk), 1),
+                          reshape("gate_3d", input_info("gate"), true, std::vector<int64_t>{0, 1, channels}, ov::PartialShape{-1, 1, channels},
+                                  cldnn::reshape::reshape_mode::base),
+                          cldnn::select("select", input_info("mask"), input_info("x"), input_info("zeros")),
+                          eltwise("gated", {input_info("gate_3d"), input_info("select")}, eltwise_mode::prod, data_types::f32),
+                          eltwise("arithmetic", {input_info("res"), input_info("gated")}, eltwise_mode::sum, data_types::f32),
+                          reorder("out", input_info("arithmetic"), format::bfyx, data_types::f32));
+            auto config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::optimize_data(optimize));
+            config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+            network net(engine, topo, config);
+            net.set_input_data("proj", proj);
+            net.set_input_data("x", x);
+            net.set_input_data("zeros", zeros);
+            net.set_input_data("res", res);
+            net.set_input_data("mask", mask);
+            const auto outputs = net.execute();
+            const bool fused = optimize && is_fused_into_select(net, "gated");
+            const bool in_place_crop = net.get_primitive("gate")->can_be_optimized();
+            return std::make_tuple(fused, in_place_crop, get_output_values_to_float(net, outputs.at("out")));
+        };
+        const auto ref = run(false);
+        const auto opt = run(true);
+        EXPECT_TRUE(std::get<0>(opt)) << "chunk " << chunk;
+        EXPECT_TRUE(std::get<1>(opt)) << "chunk " << chunk;
+        const auto& expected = std::get<2>(ref);
+        const auto& actual = std::get<2>(opt);
+        ASSERT_EQ(expected.size(), actual.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            ASSERT_NEAR(expected[i], actual[i], 1e-5f) << "chunk " << chunk << " index " << i;
+        }
+    }
 }
