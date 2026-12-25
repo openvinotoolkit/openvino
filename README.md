@@ -120,6 +120,12 @@ Learn how to run LLMs and GenAI with [Samples](https://github.com/openvinotoolki
 
 [Developer documentation](./docs/dev/index.md) focuses on the OpenVINO architecture and describes [building](./docs/dev/build.md)  and [contributing](./CONTRIBUTING.md) processes.
 
+## Agent skills
+
+Open an OpenVINO source checkout as your coding agent’s workspace. Contributor skills live in [`.claude/skills`](.claude/skills), also exposed through `.agents/skills`. They use source files and developer docs from that checkout; no marketplace installation is needed.
+
+For example, use [`ov-write-transformations`](.claude/skills/ov-write-transformations/SKILL.md) when adding or reviewing a graph transformation. See [the coding-agent guidance](.github/copilot-instructions.md) for how to select a skill for your task.
+
 ## OpenVINO Ecosystem
 
 ### OpenVINO Tools
