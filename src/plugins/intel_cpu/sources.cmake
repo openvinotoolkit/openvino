@@ -861,6 +861,8 @@ set(CPU_PLUGIN_X64_SRCS
     ${CPU_SRC_DIR}/nodes/kernels/x64/gather_uni_kernel.hpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/gdn_jit_kernel.cpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/gdn_jit_kernel.hpp
+    ${CPU_SRC_DIR}/nodes/kernels/x64/gemv_jit_kernel.cpp
+    ${CPU_SRC_DIR}/nodes/kernels/x64/gemv_jit_kernel.hpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/grid_sample.cpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/grid_sample.hpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_kernel.cpp

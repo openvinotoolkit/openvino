@@ -15,6 +15,7 @@
 #include "openvino/op/gated_residual.hpp"
 #include "openvino/op/parameter.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
+#include "utils/cpu_test_utils.hpp"
 
 namespace ov::test {
 
@@ -29,6 +30,8 @@ struct GatedResidualWeightCompression {
     ov::element::Type scale_precision = ov::element::f16;
     // One zero point for the whole tensor (needs has_zero_points); the pass keeps it as it is.
     bool scalar_zero_point = false;
+    // Every weight equals its zero point, with large scales: the decompressed weights must be exactly zero.
+    bool zero_coded = false;
 };
 
 // Shape, precision and compression are bundled because they are not freely combinable: a group size must divide C*D and
@@ -49,10 +52,12 @@ using GatedResidualLayerParams = std::tuple<ov::op::internal::GatedResidual::Mod
                                             // appends each input's last dim (C*D, D or C).
                                             ov::test::InputShape,
                                             ov::AnyMap,    // plugin configuration
+                                            bool,          // expect_gemv: the GEMV kernel runs up to 8 rows
                                             std::string>;  // target device
 
 class GatedResidualLayerCPUTest : public testing::WithParamInterface<GatedResidualLayerParams>,
-                                  virtual public ov::test::SubgraphBaseTest {
+                                  virtual public ov::test::SubgraphBaseTest,
+                                  public CPUTestUtils::CPUTestsBase {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<GatedResidualLayerParams>& obj);
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
@@ -60,6 +65,8 @@ public:
 protected:
     void compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) override;
     void SetUp() override;
+    // With expect_gemv: jit_avx512 is the reported implementation up to 8 rows, and not for 9 rows.
+    void infer() override;
 
 private:
     ov::op::internal::GatedResidual::Mode m_mode = ov::op::internal::GatedResidual::Mode::READ;
@@ -67,6 +74,7 @@ private:
     size_t m_hidden_size = 0;
     size_t m_lowrank = 0;
     bool m_produce_write_gate = false;
+    bool m_expect_gemv = false;
     float m_epsilon = 1e-6F;
     ov::element::Type m_precision = ov::element::f32;
     GatedResidualWeightCompression m_compression{};
