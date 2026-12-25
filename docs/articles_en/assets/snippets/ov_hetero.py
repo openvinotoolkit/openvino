@@ -1,5 +1,5 @@
 import openvino as ov
-import openvino as properties
+import openvino.properties as properties
 from utils import get_model
 
 def main():
@@ -36,7 +36,7 @@ def main():
     #! [fix_automatic_affinities]
 
     #! [compile_model]
-    import openvino.device as device
+    import openvino.properties.device as device
 
     compiled_model = core.compile_model(model, device_name="HETERO:GPU,CPU")
     # device priorities via configuration property
@@ -46,7 +46,7 @@ def main():
     #! [compile_model]
 
     #! [configure_fallback_devices]
-    import openvino.hint as hints
+    import openvino.properties.hint as hints
 
     core.set_property("HETERO", {device.priorities: "GPU,CPU"})
     core.set_property("GPU", {properties.enable_profiling: True})
