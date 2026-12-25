@@ -27,5 +27,17 @@ public:
 protected:
     void SetUp() override;
 };
+
+// Infers once with every max_seq_len set to MAX_TIME, then sets max_seq_len of every other batch to 0 and infers again
+// with the same request. Beams of those batches have no decoded steps and must be end_token at all time steps.
+// Requires InputLayerType::PARAMETER.
+class GatherTreeZeroSeqLenLayerTest : public GatherTreeLayerTest {
+protected:
+    void SetUp() override;
+    void run_with_reused_request();
+
+private:
+    void infer_and_compare();
+};
 } // namespace test
 } // namespace ov
