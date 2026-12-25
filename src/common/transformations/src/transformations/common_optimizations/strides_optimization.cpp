@@ -31,7 +31,16 @@ using ov::pass::pattern::wrap_type;
 namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
 namespace op_util = ov::op::util;
-static bool can_propagate_conv_stride(const std::shared_ptr<ov::Node>& conv) {
+static bool can_propagate_conv_stride(const std::shared_ptr<v1::Convolution>& conv) {
+    // Moving the stride to the input would apply the padding on the downsampled grid.
+    const auto has_padding = [](const CoordinateDiff& pads) {
+        return std::any_of(pads.begin(), pads.end(), [](auto pad) {
+            return pad != 0;
+        });
+    };
+    if (has_padding(conv->get_pads_begin()) || has_padding(conv->get_pads_end()))
+        return false;
+
     const auto& kernel_shape = conv->input_value(1).get_shape();
     return std::all_of(kernel_shape.begin() + 2, kernel_shape.end(), [](size_t s) -> bool {
         return s == 1;

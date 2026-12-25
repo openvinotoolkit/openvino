@@ -70,6 +70,31 @@ TEST_F(TransformationTestsF, StridesOptimization1) {
     }
 }
 
+TEST(StridesOptimization, PaddedPointwiseConvolutionKeepsStride) {
+    for (const auto& pads : {CoordinateDiff{38, 38}, CoordinateDiff{1, 0}, CoordinateDiff{0, 1}}) {
+        SCOPED_TRACE(::testing::Message() << "pads_begin=" << pads[0] << ", pads_end=" << pads[1]);
+        auto lhs = std::make_shared<v0::Parameter>(element::f32, Shape{1, 2, 2});
+        auto rhs = std::make_shared<v0::Parameter>(element::f32, Shape{1, 2, 2});
+        auto add = std::make_shared<v1::Add>(lhs, rhs);
+        auto weights = v0::Constant::create(element::f32, Shape{1, 2, 1}, {1});
+        auto conv = std::make_shared<v1::Convolution>(add,
+                                                      weights,
+                                                      Strides{2},
+                                                      CoordinateDiff{pads[0]},
+                                                      CoordinateDiff{pads[1]},
+                                                      Strides{1});
+        auto model = std::make_shared<Model>(OutputVector{conv}, ParameterVector{lhs, rhs});
+        const auto expected_shape = model->get_output_shape(0);
+
+        pass::Manager manager;
+        manager.register_pass<pass::StridesOptimization>();
+        manager.run_passes(model);
+
+        EXPECT_EQ(model->get_output_shape(0), expected_shape);
+        EXPECT_EQ(conv->get_strides(), Strides{2});
+    }
+}
+
 // Pl->Conv(3x3,2x2)->Conv(1x1,2x2) => Pl->Conv(3x3,4x4)->Conv(1x1,1x1)
 TEST_F(TransformationTestsF, StridesOptimization2) {
     {
