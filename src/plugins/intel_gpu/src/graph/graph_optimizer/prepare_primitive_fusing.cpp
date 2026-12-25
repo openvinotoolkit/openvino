@@ -28,6 +28,7 @@
 #include "group_normalization_inst.h"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "lora_inst.h"
+#include "paged_causal_conv1d_inst.h"
 #include "lrn_inst.h"
 #include "mvn_inst.h"
 #include "normalize_inst.h"
@@ -1109,6 +1110,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             should_fuse |= input.is_type<strided_slice>();
 
             should_fuse |= input.is_type<lora>() && lora_supports_fusings(input.as<lora>());
+
+            // The conv kernels apply the activation without reading extra inputs (e.g. the slope of a PReLU).
+            should_fuse |= input.is_type<paged_causal_conv1d>() && activation_node.get_dependencies().size() == 1;
 
             bool legacy_fusion = activation_node.get_dependencies().size() == 1 &&
                                  !input.can_be_optimized() &&

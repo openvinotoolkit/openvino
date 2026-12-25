@@ -693,7 +693,7 @@ void add_call_tensor(topology& topo, bool dynamic, const primitive_id& id, const
     }
 }
 
-void set_paged_inputs(engine& engine, network& net, const paged_inputs& in, Stage stage, bool dynamic, bool split_qkv = false) {
+void set_paged_inputs(engine& engine, network& net, const paged_inputs& in, Stage stage, bool dynamic, bool split_qkv = false, bool split_index = false) {
     const auto& d = in.d;
     const auto q = I(in.q_len);
     const auto np = I(in.num_pages);
@@ -709,8 +709,19 @@ void set_paged_inputs(engine& engine, network& net, const paged_inputs& in, Stag
             net.set_input_data("k_norm", make_f16(engine, {I(d.Di)}, in.k_norm));
         }
         const auto [rope_cos, rope_sin] = rope_rows(in.rotary, d.rotary, in.position_ids);
-        net.set_input_data("index_query", make_f16(engine, {q, I(d.Hiq * d.Di)}, in.index_query));
-        net.set_input_data("raw_index_keys", make_f16(engine, {q, I(d.Di)}, in.raw_index_keys));
+        if (split_index) {
+            // One fused row per token: index query | raw index key.
+            const size_t wq = d.Hiq * d.Di, wk = d.Di;
+            std::vector<float> iqk;
+            for (size_t t = 0; t < in.q_len; t++) {
+                iqk.insert(iqk.end(), in.index_query.begin() + t * wq, in.index_query.begin() + (t + 1) * wq);
+                iqk.insert(iqk.end(), in.raw_index_keys.begin() + t * wk, in.raw_index_keys.begin() + (t + 1) * wk);
+            }
+            net.set_input_data("iqk", make_f16(engine, {q, I(wq + wk)}, iqk));
+        } else {
+            net.set_input_data("index_query", make_f16(engine, {q, I(d.Hiq * d.Di)}, in.index_query));
+            net.set_input_data("raw_index_keys", make_f16(engine, {q, I(d.Di)}, in.raw_index_keys));
+        }
         net.set_input_data("rope_cos", make_f16(engine, {q, I(d.rotary)}, rope_cos));
         net.set_input_data("rope_sin", make_f16(engine, {q, I(d.rotary)}, rope_sin));
         net.set_input_data("block_index_keys_cache", make_f16(engine, {np, 1, I(in.spp), I(d.Di)}, in.block_index_keys_cache));
@@ -742,7 +753,14 @@ void set_paged_inputs(engine& engine, network& net, const paged_inputs& in, Stag
 /// so ONE network serves any (past_len, q_len) through the shape-agnostic impls.
 /// `split_qkv` (attention stages, static only): query / key / value are the three VariadicSplit outputs of one fused
 /// projection input "qkv" instead of three inputs, the layout a split of a fused QKV projection hands to sparse_pa.
-std::unique_ptr<network> build_paged_network(engine& engine, const paged_inputs& in, Stage stage, bool dynamic = false, bool caching = false, bool split_qkv = false) {
+/// `split_index` (indexer stages, static only): likewise index_query / raw_index_keys are the outputs of one split of "iqk".
+std::unique_ptr<network> build_paged_network(engine& engine,
+                                             const paged_inputs& in,
+                                             Stage stage,
+                                             bool dynamic = false,
+                                             bool caching = false,
+                                             bool split_qkv = false,
+                                             bool split_index = false) {
     const auto& d = in.d;
     const auto dyn = [dynamic](int64_t v) {
         return dynamic ? int64_t{-1} : v;
@@ -755,6 +773,28 @@ std::unique_ptr<network> build_paged_network(engine& engine, const paged_inputs&
     add_call_tensor(topo, dynamic, "subsequence_begins", {-1}, make_i32(engine, {I(in.subsequence_begins.size())}, in.subsequence_begins));
     add_call_tensor(topo, dynamic, "past_lens", {-1}, make_i32(engine, {I(in.past_lens.size())}, in.past_lens));
 
+    // `fused` [q, sum(widths)] split along axis 1 into the primitives `ids`, each also copied out as "<id>_f32" to be observable.
+    auto add_split = [&](const char* fused, const std::vector<const char*>& ids, const std::vector<int64_t>& widths) {
+        OPENVINO_ASSERT(!dynamic, "split inputs are only built for static shapes");
+        const int64_t axis = 1;
+        auto axis_mem = engine.allocate_memory(layout{ov::PartialShape{}, data_types::i64, format::bfyx});
+        set_values<int64_t>(axis_mem, {axis});
+        auto lengths_mem = engine.allocate_memory(layout{ov::PartialShape{I(widths.size())}, data_types::i64, format::bfyx});
+        set_values<int64_t>(lengths_mem, widths);
+        topo.add(input_layout(fused, layout{{q, std::accumulate(widths.begin(), widths.end(), int64_t{0})}, data_types::f16, format::bfyx}));
+        const std::string prefix = fused;
+        topo.add(data(prefix + "_axis", axis_mem));
+        topo.add(data(prefix + "_lengths", lengths_mem));
+        const std::vector<input_info> split_in{input_info(fused), input_info(prefix + "_axis"), input_info(prefix + "_lengths")};
+        int64_t start = 0;
+        for (size_t i = 0; i < ids.size(); i++) {
+            // Like CreateSplitOp: every output carries its own offset along the split axis.
+            topo.add(crop(ids[i], split_in, cldnn::tensor(1), cldnn::tensor(0, static_cast<int>(start), 0, 0), cldnn::crop_ngraph_op_mode::variadic_split, static_cast<int>(i), axis));
+            topo.add(reorder(std::string(ids[i]) + "_f32", input_info(ids[i]), format::bfyx, data_types::f32));
+            start += widths[i];
+        }
+    };
+
     if (stage != Stage::AttentionOnly) {
         ov::op::internal::PagedQSAIndexer::Config cfg;
         cfg.key_block_size = d.r;
@@ -765,8 +805,12 @@ std::unique_ptr<network> build_paged_network(engine& engine, const paged_inputs&
         cfg.epsilon = d.eps;
         cfg.scale = 1.0f / std::sqrt(static_cast<float>(d.Di));
 
-        topo.add(input_layout("index_query", layout{{q, I(d.Hiq * d.Di)}, data_types::f16, format::bfyx}));
-        topo.add(input_layout("raw_index_keys", layout{{q, I(d.Di)}, data_types::f16, format::bfyx}));
+        if (split_index) {
+            add_split("iqk", {"index_query", "raw_index_keys"}, {I(d.Hiq * d.Di), I(d.Di)});
+        } else {
+            topo.add(input_layout("index_query", layout{{q, I(d.Hiq * d.Di)}, data_types::f16, format::bfyx}));
+            topo.add(input_layout("raw_index_keys", layout{{q, I(d.Di)}, data_types::f16, format::bfyx}));
+        }
         topo.add(input_layout("rope_cos", layout{{q, I(d.rotary)}, data_types::f16, format::bfyx}));
         topo.add(input_layout("rope_sin", layout{{q, I(d.rotary)}, data_types::f16, format::bfyx}));
         topo.add(input_layout("block_index_keys_cache", layout{{np, 1, I(in.spp), I(d.Di)}, data_types::f16, format::bfyx}));
@@ -805,23 +849,7 @@ std::unique_ptr<network> build_paged_network(engine& engine, const paged_inputs&
         const float scale = 1.0f / std::sqrt(static_cast<float>(d.Dh));
 
         if (split_qkv) {
-            OPENVINO_ASSERT(!dynamic, "split_qkv is only built for static shapes");
-            const int64_t axis = 1;
-            auto axis_mem = engine.allocate_memory(layout{ov::PartialShape{}, data_types::i64, format::bfyx});
-            set_values<int64_t>(axis_mem, {axis});
-            auto lengths_mem = engine.allocate_memory(layout{ov::PartialShape{3}, data_types::i64, format::bfyx});
-            set_values<int64_t>(lengths_mem, {I(d.Hq * d.Dh), I(d.Hkv * d.Dh), I(d.Hkv * d.Dv)});
-            topo.add(input_layout("qkv", layout{{q, I(d.Hq * d.Dh + d.Hkv * d.Dh + d.Hkv * d.Dv)}, data_types::f16, format::bfyx}));
-            topo.add(data("qkv_axis", axis_mem));
-            topo.add(data("qkv_lengths", lengths_mem));
-            const std::vector<input_info> split_in{input_info("qkv"), input_info("qkv_axis"), input_info("qkv_lengths")};
-            // Like CreateSplitOp: every output carries its own offset along the split axis.
-            const int64_t starts[3] = {0, I(d.Hq * d.Dh), I(d.Hq * d.Dh + d.Hkv * d.Dh)};
-            for (int i = 0; i < 3; i++) {
-                const char* id = i == 0 ? "query" : (i == 1 ? "key" : "value");
-                topo.add(crop(id, split_in, cldnn::tensor(1), cldnn::tensor(0, static_cast<int>(starts[i]), 0, 0), cldnn::crop_ngraph_op_mode::variadic_split, i, axis));
-                topo.add(reorder(std::string(id) + "_f32", input_info(id), format::bfyx, data_types::f32));  // observable copy of the crop
-            }
+            add_split("qkv", {"query", "key", "value"}, {I(d.Hq * d.Dh), I(d.Hkv * d.Dh), I(d.Hkv * d.Dv)});
         } else {
             topo.add(input_layout("query", layout{{q, I(d.Hq * d.Dh)}, data_types::f16, format::bfyx}));
             topo.add(input_layout("key", layout{{q, I(d.Hkv * d.Dh)}, data_types::f16, format::bfyx}));
@@ -855,7 +883,7 @@ std::unique_ptr<network> build_paged_network(engine& engine, const paged_inputs&
     }
 
     auto net = make_network(engine, topo, caching);
-    set_paged_inputs(engine, *net, in, stage, dynamic, split_qkv);
+    set_paged_inputs(engine, *net, in, stage, dynamic, split_qkv, split_index);
     return net;
 }
 
@@ -1791,25 +1819,29 @@ const route decode_split{IndexerPath::Decode, AttnPath::Split};
 const route fused_scalar{IndexerPath::Fused, AttnPath::Scalar};
 
 // Decode batches: Q2 score_partition + top-k, Q3 GQA-DPAS (GQA dims).
-// query / key / value cropped from one fused projection: the crops must not be turned into padded in-place views, because
-// sparse_pa steps its token rows by the logical width. The result must equal the one with three separate inputs.
-TEST(qsa_ops_gpu_test, paged_sparse_attention_reads_split_qkv_inputs) {
-    if (!qsa_ops_available()) {
-        GTEST_SKIP() << "Intel subgroup extensions are not supported on this device";
-    }
+// Token-major inputs of the paged ops cropped from one fused projection (query / key / value of sparse_pa, index query /
+// raw index keys of paged_qsa_indexer): the crops are in-place padded views, which both ops read through a row pitch and a
+// base offset. The result must equal the one with separate inputs, bit for bit.
+void expect_in_place_views_match_plain(size_t past_len, size_t q_len) {
     auto& engine = get_test_engine();
     const auto d = gqa_dims();
-    const auto in = paged_inputs_synthetic(d, 0, 48);
+    const auto in = paged_inputs_synthetic(d, past_len, q_len);
 
-    auto plain = build_paged_network(engine, in, Stage::AttentionOnly);
-    const auto expected = read_f16(plain->execute().at("attn").get_memory());
+    auto plain = build_paged_network(engine, in, Stage::Pair);
+    pair_outputs expected;
+    expected.attn = read_f16(plain->execute().at("attn").get_memory());
+    read_pair_outputs(*plain, expected);
 
-    auto split = build_paged_network(engine, in, Stage::AttentionOnly, false, false, true);
-    for (const char* id : {"query", "key", "value"}) {
-        EXPECT_FALSE(split->get_primitive(id)->can_be_optimized()) << id << " must stay a real copy: sparse_pa reads dense rows";
+    auto split = build_paged_network(engine, in, Stage::Pair, false, false, true, true);
+    for (const char* id : {"query", "key", "value", "index_query", "raw_index_keys"}) {
+        EXPECT_TRUE(split->get_primitive(id)->can_be_optimized()) << id << " must be an in-place view of the fused projection";
     }
     auto outputs = split->execute();
-    const std::pair<const char*, const std::vector<float>*> parts[] = {{"query", &in.query}, {"key", &in.key}, {"value", &in.value}};
+    const std::pair<const char*, const std::vector<float>*> parts[] = {{"query", &in.query},
+                                                                       {"key", &in.key},
+                                                                       {"value", &in.value},
+                                                                       {"index_query", &in.index_query},
+                                                                       {"raw_index_keys", &in.raw_index_keys}};
     for (const auto& [id, ref] : parts) {
         mem_lock<float, mem_lock_type::read> lock(outputs.at(std::string(id) + "_f32").get_memory(), get_test_stream());
         ASSERT_EQ(lock.size(), ref->size()) << id;
@@ -1819,12 +1851,30 @@ TEST(qsa_ops_gpu_test, paged_sparse_attention_reads_split_qkv_inputs) {
         }
         EXPECT_EQ(bad, 0u) << id << " crop output differs from the fused projection slice";
     }
-    const auto actual = read_f16(outputs.at("attn").get_memory());
+    pair_outputs actual;
+    actual.attn = read_f16(outputs.at("attn").get_memory());
+    read_pair_outputs(*split, actual);
 
-    ASSERT_EQ(actual.size(), expected.size());
-    for (size_t i = 0; i < actual.size(); i++) {
-        ASSERT_EQ(actual[i], expected[i]) << "at " << i;
+    EXPECT_EQ(actual.plan.sel, expected.plan.sel);
+    EXPECT_EQ(actual.plan.count, expected.plan.count);
+    ASSERT_EQ(actual.attn.size(), expected.attn.size());
+    for (size_t i = 0; i < actual.attn.size(); i++) {
+        ASSERT_EQ(actual.attn[i], expected.attn[i]) << "at " << i;
     }
+}
+
+TEST(qsa_ops_gpu_test, paged_ops_read_in_place_split_views_prefill) {
+    if (!qsa_ops_available()) {
+        GTEST_SKIP() << "Intel subgroup extensions are not supported on this device";
+    }
+    expect_in_place_views_match_plain(0, 48);
+}
+
+TEST(qsa_ops_gpu_test, paged_ops_read_in_place_split_views_decode) {
+    if (!qsa_ops_available()) {
+        GTEST_SKIP() << "Intel subgroup extensions are not supported on this device";
+    }
+    expect_in_place_views_match_plain(2051, 1);
 }
 
 TEST(qsa_ops_gpu_test, gqa_paged_batch_decode_matches_reference) {
@@ -2000,6 +2050,48 @@ TEST(qsa_ops_gpu_test, gqa_paged_batch_decode_around_topk_boundary_matches_refer
 
 TEST(qsa_ops_gpu_test, gqa_dense_batch_decode_at_topk_boundary_matches_reference) {
     run_dense_batch_test(gqa_dims(), 2, 2047, 1, decode_gqa, 3e-3f);
+}
+
+// Speculative verification: a few causal rows of one sequence over a long history take the per-row decode kernels
+// (partition scorer + decode top-k, GQA split attention) up to qsa::decode_max_rows_per_seq rows per sequence.
+TEST(qsa_ops_gpu_test, gqa_paged_verify_rows_use_decode_kernels) {
+    run_pair_test(true, gqa_dims(), 2103, 4, Positions::Sequential, decode_gqa, 3e-3F);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_verify_rows_at_decode_limit_use_decode_kernels) {
+    run_pair_test(true, gqa_dims(), 2045, 8, Positions::Sequential, decode_gqa, 3e-3F);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_verify_rows_above_decode_limit_use_prefill_kernels) {
+    run_pair_test(true, gqa_dims(), 2045, 9, Positions::Sequential, dpas_gqa, 3e-3F);
+}
+
+// Rows on both sides of the 512-block score bypass, and a long history with several score partitions per row.
+TEST(qsa_ops_gpu_test, gqa_paged_verify_rows_across_topk_boundary_use_decode_kernels) {
+    run_pair_test(true, gqa_dims(), 2047, 6, Positions::Sequential, decode_gqa, 3e-3F);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_long_verify_rows_use_decode_kernels) {
+    run_pair_test(true, gqa_dims(), 8192, 4, Positions::Sequential, decode_gqa, 3e-3F);
+}
+
+// Verification rows of one sequence next to plain decode rows: 2 extra rows in total.
+TEST(qsa_ops_gpu_test, gqa_paged_batch_verify_and_decode_use_decode_kernels) {
+    run_paged_batch_test(gqa_dims(), {{2051, 3}, {2100, 1}, {15, 1}}, decode_gqa, 3e-3F);
+}
+
+// Non-GQA dims: the plain split-KV decode kernel serves verification rows too.
+TEST(qsa_ops_gpu_test, paged_verify_rows_use_split) {
+    run_paged_batch_test(non_gqa_dpas_dims(), {{3000, 4}}, decode_split, 3e-3F);
+}
+
+// A short fresh prefill (no history) within the row limit takes the decode kernels too, alone and next to decode rows.
+TEST(qsa_ops_gpu_test, gqa_paged_short_fresh_prefill_uses_decode_kernels) {
+    run_paged_batch_test(gqa_dims(), {{0, 5}}, decode_gqa, 3e-3F);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_batch_short_prefill_and_decode_use_decode_kernels) {
+    run_paged_batch_test(gqa_dims(), {{0, 4}, {2051, 1}, {15, 1}}, decode_gqa, 3e-3F);
 }
 
 // Short decode, a long decode and a fresh prefill sequence in one call.
@@ -2241,7 +2333,8 @@ void run_dynamic_pair_test(bool paged,
 // dense gates the split on the (shape-known) K length instead.
 std::vector<dynamic_step> toy_dynamic_steps(bool paged) {
     const route decode = paged ? decode_split : decode_scalar;
-    return {{0, 37, fused_scalar}, {37, 1, decode}, {38, 1, decode}, {39, 6, fused_scalar}, {45, 1, decode}};
+    // Six rows of one paged sequence are a verification step (decode kernels); the dense ops keep them on the prefill path.
+    return {{0, 37, fused_scalar}, {37, 1, decode}, {38, 1, decode}, {39, 6, paged ? decode : fused_scalar}, {45, 1, decode}};
 }
 const std::vector<dynamic_step> gqa_dynamic_steps = {{2051, 17, dpas_gqa}, {2068, 1, decode_gqa}, {2069, 1, decode_gqa}, {40, 9, dpas_gqa}};
 

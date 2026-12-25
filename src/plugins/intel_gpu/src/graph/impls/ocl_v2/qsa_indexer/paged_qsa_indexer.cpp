@@ -69,9 +69,8 @@ bool is_decode_shape(const kernel_impl_params& params) {
     if (q_layout.is_dynamic() || past_lens_layout.is_dynamic()) {
         return false;
     }
-    const auto tokens = q_layout.get_shape()[0];
-    const auto seqs = past_lens_layout.get_shape()[0];
-    return seqs > 0 && tokens == seqs;
+    // Speculative verification rows (a few per sequence) also take the per-row partition scorer and decode top-k.
+    return qsa::is_paged_decode_rows(q_layout.get_shape()[0], past_lens_layout.get_shape()[0]);
 }
 
 bool may_decode(const kernel_impl_params& params) {
@@ -154,8 +153,9 @@ protected:
             args.push_back({ArgumentDescriptor::Types::INPUT, static_cast<uint32_t>(idx)});
         }
         args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, PagedQSAIndexerInternalBufIdx::INDEXER_Q});
-        args.push_back({ArgumentDescriptor::Types::SCALAR, 0});
-        args.push_back({ArgumentDescriptor::Types::SCALAR, 1});
+        for (uint32_t i = 0; i < 6; i++) {
+            args.push_back({ArgumentDescriptor::Types::SCALAR, i});
+        }
         return args;
     }
 
@@ -174,6 +174,13 @@ protected:
             kd.params.scalars.clear();
             qsa::push_u32(kd, rtp->prepare_wg_count);
             qsa::push_u32(kd, rtp->num_seqs);
+            // The index query / raw index keys may be in-place views of the fused projection output.
+            const auto& q_layout = params.get_input_layout(QSAIn::INDEX_QUERY);
+            const auto& k_layout = params.get_input_layout(QSAIn::RAW_INDEX_KEYS);
+            qsa::push_u32(kd, qsa::token_row_pitch(q_layout, "paged_qsa_indexer"));
+            qsa::push_u32(kd, q_layout.get_linear_offset());
+            qsa::push_u32(kd, qsa::token_row_pitch(k_layout, "paged_qsa_indexer"));
+            qsa::push_u32(kd, k_layout.get_linear_offset());
         }};
     }
 };
@@ -425,8 +432,9 @@ public:
         const auto desc = params.typed_desc<paged_qsa_indexer>();
 
         const auto& q_layout = params.get_input_layout(QSAIn::INDEX_QUERY);
-        OPENVINO_ASSERT(!q_layout.data_padding && !params.get_input_layout(QSAIn::RAW_INDEX_KEYS).data_padding,
-                        "[GPU][OCL] paged_qsa_indexer: padded index_query / raw_index_keys are not supported");
+        // Validates that only the innermost axis is padded (the prepare kernel reads rows through a pitch).
+        qsa::token_row_pitch(q_layout, "paged_qsa_indexer");
+        qsa::token_row_pitch(params.get_input_layout(QSAIn::RAW_INDEX_KEYS), "paged_qsa_indexer");
         const size_t num_seqs = params.get_input_layout(QSAIn::PAST_LENS).get_shape()[0];
         rtp->num_seqs = num_seqs;
         rtp->num_tokens = q_layout.get_shape()[0];

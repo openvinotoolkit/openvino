@@ -22,13 +22,22 @@ using PagedGatedDeltaNetGated = ov::intel_gpu::op::PagedGatedDeltaNetGated;
 namespace ov::intel_gpu {
 
 template <typename Op>
-static void create_paged_gated_delta_net(ProgramBuilder& p, const std::shared_ptr<Op>& op, bool fused_gate) {
-    validate_inputs_count(op, {fused_gate ? size_t{13} : size_t{11}});
+static void create_paged_gated_delta_net(ProgramBuilder& p, const std::shared_ptr<Op>& op, bool fused_gate, bool fused_norm = false, float norm_eps = 1e-6F) {
+    // 11 PagedGatedDeltaNet inputs, + gate_bias and gate_scale, + norm_gamma and z
+    size_t inputs_count = 11;
+    if (fused_norm) {
+        inputs_count = 15;
+    } else if (fused_gate) {
+        inputs_count = 13;
+    }
+    validate_inputs_count(op, {inputs_count});
 
     auto inputs = p.GetInputInfo(op);
     const std::string layer_name = layer_type_name_ID(op);
     cldnn::paged_gated_delta_net prim(layer_name, inputs, op->get_use_qk_l2norm(), op->get_q_l2_norm_eps(), op->get_k_l2_norm_eps());
     prim.fused_gate = fused_gate;
+    prim.fused_norm = fused_norm;
+    prim.norm_eps = norm_eps;
 
     const auto query_ps = op->get_input_partial_shape(0);
     const auto key_ps = op->get_input_partial_shape(1);
@@ -73,7 +82,7 @@ static void CreatePagedGatedDeltaNetOp(ProgramBuilder& p, const std::shared_ptr<
 }
 
 static void CreatePagedGatedDeltaNetGatedOp(ProgramBuilder& p, const std::shared_ptr<ov::op::internal::PagedGatedDeltaNetGated>& op) {
-    create_paged_gated_delta_net(p, op, true);
+    create_paged_gated_delta_net(p, op, true, op->get_fused_norm(), op->get_norm_eps());
 }
 
 REGISTER_FACTORY_IMPL(internal, PagedGatedDeltaNet);

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/paged_causal_conv1d.hpp>
 #include <numeric>
@@ -34,6 +35,12 @@ enum class paging_mode {
     wide_interval,
 };
 
+enum class fused_activation {
+    none,
+    swish,     // x * sigmoid(x)
+    logistic,  // sigmoid(x); non-zero at 0, so it also checks the zero fill of sequences without a state block
+};
+
 struct paged_causal_conv1d_test_params {
     int32_t tokens;
     int32_t num_sequences;
@@ -48,6 +55,8 @@ struct paged_causal_conv1d_test_params {
     paging_mode mode = paging_mode::cache_interval;
     // Explicit sequence lengths; when empty, the tokens are split evenly between the sequences.
     std::vector<int32_t> seq_lens = {};
+    // Activation applied after the convolution; it is expected to be fused into the kernel.
+    fused_activation act = fused_activation::none;
 };
 
 std::vector<int32_t> prefill_with_decode_lens(int32_t prefill_tokens, int32_t decode_sequences) {
@@ -264,7 +273,8 @@ struct paged_causal_conv1d_gpu_test : public ::testing::TestWithParam<paged_caus
                              layout past_lens_data_layout,
                              layout cache_interval_data_layout,
                              data_types output_dt,
-                             int32_t dilation = 1) {
+                             int32_t dilation = 1,
+                             fused_activation act = fused_activation::none) {
         topology topo;
 
         topo.add(input_layout("input_embeds", input_data_layout));
@@ -290,7 +300,17 @@ struct paged_causal_conv1d_gpu_test : public ::testing::TestWithParam<paged_caus
         prim.dilation = static_cast<size_t>(dilation);
         topo.add(prim);
 
-        topo.add(reorder("output", input_info("paged_causal_conv1d"), format::bfyx, output_dt));
+        std::string last_id = "paged_causal_conv1d";
+        if (act != fused_activation::none) {
+            // swish takes beta from the first parameter.
+            topo.add(activation("act",
+                                input_info(last_id),
+                                act == fused_activation::swish ? activation_func::swish : activation_func::logistic,
+                                {1.0F, 0.0F}));
+            last_id = "act";
+        }
+
+        topo.add(reorder("output", input_info(last_id), format::bfyx, output_dt));
         return topo;
     }
 
@@ -304,11 +324,16 @@ struct paged_causal_conv1d_gpu_test : public ::testing::TestWithParam<paged_caus
                                                                     cldnn::memory::ptr block_idx_begins_mem,
                                                                     cldnn::memory::ptr past_lens_mem,
                                                                     cldnn::memory::ptr cache_interval_mem,
-                                                                    bool is_caching_test) {
+                                                                    bool is_caching_test,
+                                                                    bool optimize_data = false) {
         auto& engine = get_test_engine();
 
         ExecutionConfig config = get_test_default_config(engine);
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        if (optimize_data) {
+            // Post-op fusing is only enabled with optimize_data.
+            config.set_property(ov::intel_gpu::optimize_data(true));
+        }
 
         cldnn::network::ptr net = get_network(engine, topo, config, get_test_stream_ptr(), is_caching_test);
 
@@ -381,6 +406,14 @@ struct paged_causal_conv1d_gpu_test : public ::testing::TestWithParam<paged_caus
                       p.dilation,
                       ref_output);
 
+        if (p.act != fused_activation::none) {
+            for (auto& v : ref_output) {
+                const float x = static_cast<float>(v);
+                const float sig = 1.0F / (1.0F + std::exp(-x));
+                v = static_cast<T>(p.act == fused_activation::swish ? x * sig : sig);
+            }
+        }
+
         if (p.padded_input)
             load_padded_input(input_mem, input_embeds, p.tokens, p.hidden_size);
         else
@@ -406,7 +439,8 @@ struct paged_causal_conv1d_gpu_test : public ::testing::TestWithParam<paged_caus
                                     past_lens_layout,
                                     cache_interval_layout,
                                     data_type,
-                                    p.dilation);
+                                    p.dilation,
+                                    p.act);
 
         auto [out_mem, net] = run_network(topo,
                                           input_mem,
@@ -418,14 +452,21 @@ struct paged_causal_conv1d_gpu_test : public ::testing::TestWithParam<paged_caus
                                           block_idx_begins_mem,
                                           past_lens_mem,
                                           cache_interval_mem,
-                                          p.is_caching_test);
+                                          p.is_caching_test,
+                                          p.act != fused_activation::none);
 
         ASSERT_TRUE(out_mem != nullptr);
         ASSERT_EQ(out_mem->count(), ref_output.size());
+        // With optimize_data the activation is fused and the redundant output reorder is removed, so the convolution takes the id of "output".
+        const std::string conv_id = p.act != fused_activation::none ? "output" : "paged_causal_conv1d";
+        if (p.act != fused_activation::none && !p.is_caching_test) {
+            // The activation must be folded into the convolution kernel instead of running as a separate primitive.
+            ASSERT_EQ(net->get_primitive(conv_id)->get_node().get_fused_primitives().size(), 1U);
+        }
         if (!p.is_caching_test) {
             const auto expected_impl = p.dilation == 1 ? ov::intel_gpu::ocl::PagedCausalConv1DOpt::get_type_info_static()
                                                        : ov::intel_gpu::ocl::PagedCausalConv1DRef::get_type_info_static();
-            ASSERT_EQ(net->get_primitive("paged_causal_conv1d")->get_impl()->m_manager->get_type_info(), expected_impl);
+            ASSERT_EQ(net->get_primitive(conv_id)->get_impl()->m_manager->get_type_info(), expected_impl);
         }
 
         {
@@ -472,10 +513,16 @@ struct paged_causal_conv1d_gpu_test : public ::testing::TestWithParam<paged_caus
         } else if (p.mode == paging_mode::wide_interval) {
             mode_name = "_wide_interval";
         }
+        std::string act_name;
+        if (p.act == fused_activation::swish) {
+            act_name = "_swish";
+        } else if (p.act == fused_activation::logistic) {
+            act_name = "_logistic";
+        }
         return "paged_causal_conv1d_gpu_test_" + p.precision.to_string() + "_tokens_" + std::to_string(p.tokens) + "_seq_" + std::to_string(p.num_sequences) +
                "_hidden_" + std::to_string(p.hidden_size) + "_kernel_" + std::to_string(p.kernel_size) + (p.with_bias ? "_bias" : "_no_bias") +
                (p.is_caching_test ? "_cached" : "") + (p.padded_input ? "_padded_input" : "") + "_dilation_" + std::to_string(p.dilation) + mode_name +
-               (p.seq_lens.empty() ? "" : "_uneven");
+               (p.seq_lens.empty() ? "" : "_uneven") + act_name;
     }
 };
 
@@ -527,3 +574,17 @@ INSTANTIATE_TEST_SUITE_P(
     paged_causal_conv1d_gpu_test::PrintToStringParamName);
 
 }  // namespace
+
+// Activation fused into the opt kernel (dilation 1) and the ref kernel (dilation > 1).
+INSTANTIATE_TEST_SUITE_P(
+    smoke_paged_causal_conv1d_gpu_test_fused_activation,
+    paged_causal_conv1d_gpu_test,
+    ::testing::Values(
+        paged_causal_conv1d_test_params{8, 2, 16, 4, ov::element::f16, true, false, false, 1, paging_mode::cache_interval, {}, fused_activation::swish},
+        paged_causal_conv1d_test_params{12, 3, 32, 5, ov::element::f32, false, false, false, 1, paging_mode::cache_interval, {}, fused_activation::swish},
+        paged_causal_conv1d_test_params{1000, 7, 48, 4, ov::element::f16, true, false, true, 1, paging_mode::cache_interval, {}, fused_activation::swish},
+        paged_causal_conv1d_test_params{847, 8, 32, 7, ov::element::f32, true, false, false, 1, paging_mode::mixed, {701, 128, 2, 1, 3, 5, 6, 1}, fused_activation::logistic},
+        paged_causal_conv1d_test_params{847, 8, 32, 7, ov::element::f16, true, false, false, 1, paging_mode::mixed, {701, 128, 2, 1, 3, 5, 6, 1}, fused_activation::logistic},
+        paged_causal_conv1d_test_params{8, 2, 16, 4, ov::element::f32, true, false, false, 3, paging_mode::cache_interval, {}, fused_activation::swish},
+        paged_causal_conv1d_test_params{12, 3, 32, 5, ov::element::f16, true, false, false, 2, paging_mode::cache_interval, {}, fused_activation::logistic}),
+    paged_causal_conv1d_gpu_test::PrintToStringParamName);

@@ -2720,9 +2720,9 @@ TEST_P(moe_3gemm_compressed_gpu_u3, moe_accuracy_test_u3) {
     const auto executed_kernels = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
     // Threshold 0 selects the per-device default, which is at least 2 tokens
     const size_t threshold = param.batched_gemv_threshold != 0 ? param.batched_gemv_threshold : 2;
-    // The batched GEMV takes K of a multiple of 512 values; otherwise decode runs the prefill kernels
+    // The batched GEMV takes any K of a multiple of 32 values (a K of no multiple of 512 leaves lanes idle in its last run)
     const bool routed_all_u3 = param.routed_down_type == data_types::u3;
-    const bool expect_gemv = routed_all_u3 && param.seq_len <= threshold && param.hidden_size % 512 == 0 && param.inter_size % 512 == 0;
+    const bool expect_gemv = routed_all_u3 && param.seq_len <= threshold && param.hidden_size % 32 == 0 && param.inter_size % 32 == 0;
     for (const char* kernel_name : {"moe_3gemm_int3_gemv_gate_up", "moe_3gemm_int3_gemv_down"}) {
         ASSERT_EQ(executed_kernels.find(kernel_name) != std::string::npos, expect_gemv) << kernel_name << ", executed kernels: " << executed_kernels;
     }
@@ -2780,9 +2780,19 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              // decode: batched GEMV, one and several tokens
                              Moe3GemmU3TestParams{1, 512, 512, 8, 2, 128},
                              Moe3GemmU3TestParams{8, 512, 512, 8, 2, 128},
-                             // a few rows per expert, and single-token decode on the int8 GEMMs (K = 576: no batched GEMV)
+                             // a few rows per expert on the int8 GEMMs
                              Moe3GemmU3TestParams{4, 512, 512, 8, 2, 128, 1},
+                             // K of no multiple of 512 (gate/up K = 576, down K = 640): the GEMV's last run of K has idle lanes
                              Moe3GemmU3TestParams{1, 576, 512, 8, 2, 64},
+                             Moe3GemmU3TestParams{1, 512, 640, 8, 2, 64},
+                             Moe3GemmU3TestParams{2, 512, 640, 8, 2, 64},
+                             Moe3GemmU3TestParams{8, 576, 640, 8, 2, 64},
+                             Moe3GemmU3TestParams{2, 2560, 640, 16, 4, 64},
+                             Moe3GemmU3TestParams{2, 512, 640, 8, 2, 64, 32, true, false, true},
+                             Moe3GemmU3TestParams{2, 512, 640, 8, 2, 64}.with_shared(data_types::u3, 0).with_shared_zp(U3ZeroPoints::scalar_u8()),
+                             // the same K on the int8 GEMMs (prefill)
+                             Moe3GemmU3TestParams{40, 512, 640, 4, 2, 64},
+                             Moe3GemmU3TestParams{4, 576, 640, 8, 2, 64, 1},
                              // prefill: tiled int8 GEMM with one partial tile per expert, and with several tiles
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128},
                              Moe3GemmU3TestParams{200, 512, 1024, 4, 2, 128},
@@ -2804,7 +2814,7 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, 128, 64},
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, true, false, 0},
                              // at most dq_threshold tokens: OneDNN on f16 activations, for prefill and single-token decode
-                             // (K = 576), and just above it
+                             // (K = 576, on the batched GEMV), and just above it
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, UINT64_MAX, UINT64_MAX, 40},
                              Moe3GemmU3TestParams{1, 576, 512, 8, 2, 64, 32, true, false, false, UINT64_MAX, UINT64_MAX, 1},
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, UINT64_MAX, UINT64_MAX, 39},

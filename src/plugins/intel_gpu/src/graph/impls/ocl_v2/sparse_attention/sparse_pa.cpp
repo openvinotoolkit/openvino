@@ -43,12 +43,7 @@ qsa::SparseAttentionSlots pa_slots() {
 }
 
 size_t token_pitch(const layout& l) {
-    const auto& shape = l.get_shape();
-    OPENVINO_ASSERT(shape.size() >= 2, "[GPU][OCL] sparse_pa expects a rank-2 (or legacy-padded) token-major input, got ", l.to_short_string());
-    // The kernels step rows by the logical width: a padded view (e.g. an in-place split of a fused projection) would be read
-    // with the wrong pitch.
-    OPENVINO_ASSERT(!l.data_padding, "[GPU][OCL] sparse_pa expects an unpadded token-major input, got ", l.to_short_string());
-    return shape[1];
+    return qsa::token_row_pitch(l, "sparse_pa");
 }
 
 /// Tokens per physical page: the explicit attribute, else dim 2 of an f16 key_cache.
@@ -68,9 +63,8 @@ bool is_decode_shape(const kernel_impl_params& params) {
     if (q_layout.is_dynamic() || past_lens_layout.is_dynamic()) {
         return false;
     }
-    const auto tokens = q_layout.get_shape()[0];
-    const auto seqs = past_lens_layout.get_shape()[0];
-    return seqs > 0 && tokens == seqs;
+    // Speculative verification rows (a few per sequence) also take the per-row split kernels.
+    return qsa::is_paged_decode_rows(q_layout.get_shape()[0], past_lens_layout.get_shape()[0]);
 }
 
 bool may_decode(const kernel_impl_params& params) {
@@ -293,7 +287,7 @@ public:
         const auto desc = params.typed_desc<sparse_pa>();
 
         std::vector<BufferDescriptor> bufs;
-        // Only decode-shaped calls dispatch the split kernels, where `tokens` equals the (small) sequence count.
+        // Only decode-shaped calls dispatch the split kernels, where `tokens` is at most the sequence count + a few rows.
         const auto split_rows = is_decode_shape(params) ? tokens : size_t{1};
         const auto partitions = qsa::decode_split_partitions(*desc, page_size_of(params), params.get_device_info(), params.get_program().get_config());
         bufs.emplace_back(split_rows * desc->num_heads * partitions * desc->v_head_size, ov::element::f32);  // SPLIT_ACC

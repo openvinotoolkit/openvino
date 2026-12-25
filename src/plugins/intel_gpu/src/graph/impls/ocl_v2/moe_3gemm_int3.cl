@@ -14,7 +14,8 @@
 // LSB-first bit stream of K values, so a run of 32 values (a granule) is exactly
 // 3 uints. Lane l owns granule l of every CHUNK-value run of K and loads its 32
 // activations straight from the (cache resident) input, with no SLM staging or
-// barrier, so the weight loads are issued right away.
+// barrier, so the weight loads are issued right away. A K that is no multiple of
+// CHUNK leaves the lanes past the last granule idle in the final run (K_TAIL).
 //
 // GEMV_DOWN computes the down projection of act(gate) * up, scaled by the routing
 // weight; otherwise each subgroup computes NB gate and NB up columns and stores
@@ -31,8 +32,10 @@
 #define CHUNKS_K      (K_SIZE / K_CHUNK)
 #define W_GROUPS_K    (K_SIZE / WEI_GROUP_SIZE)
 #define CHUNK         (SIMD * K_CHUNK)
-#define NCHUNK        (K_SIZE / CHUNK)
-#if (K_SIZE % CHUNK) != 0 || (WEI_GROUP_SIZE % K_CHUNK) != 0 || (N_SIZE % (SGN * NB)) != 0
+#define NCHUNK        CEIL_DIV(K_SIZE, CHUNK)
+// Whether the last run of K has fewer granules than lanes: those lanes skip it
+#define K_TAIL        ((K_SIZE % CHUNK) != 0)
+#if (K_SIZE % K_CHUNK) != 0 || (WEI_GROUP_SIZE % K_CHUNK) != 0 || (N_SIZE % (SGN * NB)) != 0
 #   error "moe_3gemm_int3.cl - invalid GEMV configuration"
 #endif
 #if GEMV_DOWN
@@ -184,6 +187,10 @@ KERNEL(moe_int3_gemv)(
 
     unroll_for (uint c = 0; c < NCHUNK; ++c) {
         const uint gi = c * SIMD + lane;
+#if K_TAIL
+        if (gi >= CHUNKS_K)
+            continue;
+#endif
         const uint wg = gi * K_CHUNK / WEI_GROUP_SIZE;
         half a[K_CHUNK];
         unroll_for (uint j = 0; j < K_CHUNK; j += 8) {
@@ -241,5 +248,6 @@ KERNEL(moe_int3_gemv)(
 #undef W_GROUPS_K
 #undef CHUNK
 #undef NCHUNK
+#undef K_TAIL
 #undef MATS
 #undef EXPERTS_PER_TOKEN

@@ -200,12 +200,32 @@ public:
         return matched_trailing_dims != 0 || output_pshape.size() >= input_pshape.size();
     }
 
-    /// Whether `node` feeds a QSA op (indexer or sparse attention), directly or through reshapes, which keep any padding
-    /// they propagate.
+    /// Whether `user` reads the output of `producer` as a dense array. The QSA kernels of the opaque ops (qsa_indexer,
+    /// sparse_sdpa) do, so a padded sub-view (e.g. a split of a fused projection) must not reach them. The paged ops take
+    /// a row pitch and a base offset for their token-major activations (the sparse_pa query / key / value, the
+    /// paged_qsa_indexer index query / raw index keys), so those inputs can read a padded view in place.
+    static bool qsa_op_needs_dense_input(const program_node& user, const program_node& producer) {
+        if (user.is_type<qsa_indexer>() || user.is_type<sparse_sdpa>()) {
+            return true;
+        }
+        if (user.is_type<sparse_pa>()) {
+            using In = sparse_pa::InputIdx;
+            const auto port = user.get_dependency_index(producer);
+            return port != In::QUERY && port != In::KEY && port != In::VALUE;
+        }
+        if (user.is_type<paged_qsa_indexer>()) {
+            using In = paged_qsa_indexer::InputIdx;
+            const auto port = user.get_dependency_index(producer);
+            return port != In::INDEX_QUERY && port != In::RAW_INDEX_KEYS;
+        }
+        return false;
+    }
+
+    /// Whether `node` feeds a QSA input that needs dense data, directly or through reshapes, which keep any padding they
+    /// propagate.
     static bool feeds_qsa_op(const program_node& node) {
-        return std::any_of(node.get_users().begin(), node.get_users().end(), [](const program_node* user) {
-            return user->is_type<qsa_indexer>() || user->is_type<paged_qsa_indexer>() || user->is_type<sparse_pa>() || user->is_type<sparse_sdpa>() ||
-                   (user->is_type<reshape>() && feeds_qsa_op(*user));
+        return std::any_of(node.get_users().begin(), node.get_users().end(), [&node](const program_node* user) {
+            return qsa_op_needs_dense_input(*user, node) || (user->is_type<reshape>() && feeds_qsa_op(*user));
         });
     }
 
