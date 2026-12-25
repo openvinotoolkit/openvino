@@ -262,3 +262,29 @@ class TestReflectionPad(PytorchLayerTest):
         ndim = len(pads) // 2 + 2
         self._test(*self.create_model(pads), ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"ndim": ndim, "dtype": dtype})
+
+
+class TestPadSymbolicMod(PytorchLayerTest):
+    def _prepare_input(self, seq_len=6):
+        return (self.random.randn(2, seq_len, 3),)
+
+    def create_model(self):
+        import torch
+        import torch.nn.functional as F
+
+        class pad_symbolic_mod(torch.nn.Module):
+            def forward(self, x):
+                pad = (4 - x.shape[1] % 4) % 4
+                return F.pad(x, (0, 0, 0, pad))
+
+        return pad_symbolic_mod(), "aten::pad"
+
+    @pytest.mark.parametrize("seq_len", [6, 7, 8])
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    def test_pad_symbolic_mod(self, seq_len, ie_device, precision, ir_version):
+        import torch
+        self._test(*self.create_model(), ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"seq_len": seq_len},
+                   dynamic_shapes_for_export={"x": {1: torch.export.Dim.AUTO}},
+                   fx_kind=["aten.pad.default", "<built-in function mod>"])
