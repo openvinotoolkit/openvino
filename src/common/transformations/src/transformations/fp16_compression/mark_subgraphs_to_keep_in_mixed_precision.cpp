@@ -4,7 +4,16 @@
 
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 
+#include <algorithm>
+#include <functional>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
 #include "itt.hpp"
+#include "openvino/core/type.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
@@ -18,6 +27,7 @@
 #include "openvino/op/interpolate.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/less_eq.hpp"
+#include "openvino/op/logical_not.hpp"
 #include "openvino/op/max_pool.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
@@ -32,6 +42,7 @@
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/shuffle_channels.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/split.hpp"
@@ -41,6 +52,8 @@
 #include "openvino/op/tile.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/util/binary_elementwise_comparison.hpp"
+#include "openvino/op/util/binary_elementwise_logical.hpp"
 #include "openvino/op/util/broadcast_base.hpp"
 #include "openvino/op/util/pad_base.hpp"
 #include "openvino/op/util/precision_sensitive_attribute.hpp"
@@ -109,7 +122,37 @@ const std::shared_ptr<Node> propagate_through_ops =
                        v0::Concat,
                        v0::Convert,  // through Convert can go only to Constants
                        v0::Constant,
-                       v0::Tile>();
+                       v0::Tile,
+                       v1::Select,
+                       op::util::BinaryElementwiseComparison>();
+
+// The same set of ops as in propagate_through_ops, plus logical ops so the walk can follow a
+// boolean comparison result into a Select condition. Convert is handled explicitly while walking
+// an integer-to-float subgraph; Constant and all other ops stop the walk.
+bool is_precision_propagating_op(const std::shared_ptr<Node>& node) {
+    return ov::is_type_any_of<v0::Squeeze,
+                              v0::Unsqueeze,
+                              v1::Reshape,
+                              op::util::BroadcastBase,
+                              op::util::BinaryElementwiseArithmetic,
+                              op::util::UnaryElementwiseArithmetic,
+                              ov::op::v6::MVN,
+                              v0::MVN,
+                              v0::NormalizeL2,
+                              v0::Sqrt,
+                              v1::StridedSlice,
+                              v1::ReduceSum,
+                              v1::ReduceMean,
+                              v8::Slice,
+                              v1::VariadicSplit,
+                              v1::Split,
+                              v0::Concat,
+                              v0::Tile,
+                              v1::Select,
+                              op::util::BinaryElementwiseComparison,
+                              op::util::BinaryElementwiseLogical,
+                              v1::LogicalNot>(node);
+}
 
 }  // namespace
 
@@ -417,6 +460,147 @@ public:
     }
 };
 
+/* An integer-to-float subgraph that is converted back to an integer is precision sensitive:
+ * f16 cannot represent every f32 value, and rounding before an operation like Ceiling can change
+ * the resulting integer. A typical example is the DeBERTa relative position bucket computation,
+ * where a wrong bucket silently changes the gathered position embedding.
+ *
+ * Mark the input of each float-to-integer or boolean-to-integer Convert as precision sensitive,
+ * so that the backward elementwise chain up to the integer-to-float Convert is kept in f32 by
+ * MarkPrecisionSensitiveShapeOfSubgraphs.
+ */
+class MarkIntegerToFloatSubgraph : public MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("MarkIntegerToFloatSubgraph");
+    MarkIntegerToFloatSubgraph() {
+        MATCHER_SCOPE(MarkIntegerToFloatSubgraph);
+        auto convert_pattern = pattern::wrap_type<v0::Convert>();
+
+        // Several integer-to-float Converts can feed the same bucket chain. Cache the terminal
+        // conversions reachable from every visited propagating node so a shared tail is computed
+        // once per pass run, even when different source Converts reach it through different paths.
+        // The pass changes only rt_info, so a match cannot invalidate cached results.
+        using TerminalInput = std::pair<Node*, size_t>;
+        using TerminalInputs = std::vector<TerminalInput>;
+        auto terminals_cache =
+            std::make_shared<std::unordered_map<const Node*, std::shared_ptr<const TerminalInputs>>>();
+
+        std::function<std::shared_ptr<const TerminalInputs>(const Node*)> find_terminals =
+            [terminals_cache](const Node* start_node) -> std::shared_ptr<const TerminalInputs> {
+            if (const auto cached = terminals_cache->find(start_node); cached != terminals_cache->end())
+                return cached->second;
+
+            struct Edge {
+                const Node* consumer = nullptr;
+                Node* terminal_node = nullptr;
+                size_t terminal_input_index = 0;
+            };
+            struct Frame {
+                const Node* node = nullptr;
+                std::vector<Edge> edges;
+                size_t next_edge = 0;
+            };
+
+            // Collect the outgoing edges of a node once. Each edge is either a terminal Convert
+            // input or another precision-propagating op; any other Convert interrupts the chain,
+            // the same way it interrupts down propagation.
+            auto make_frame = [](const Node* node) {
+                Frame frame;
+                frame.node = node;
+                for (const auto& output : node->outputs()) {
+                    for (const auto& target_input : output.get_target_inputs()) {
+                        const auto consumer = target_input.get_node();
+                        if (const auto to_integer = ov::as_type_ptr<v0::Convert>(consumer->shared_from_this())) {
+                            const auto terminal_input_type = to_integer->get_input_element_type(0);
+                            // A boolean terminal is a comparison result converted to an index; the
+                            // comparison itself is still computed from the floating point chain, so
+                            // the chain must stay in f32 as well.
+                            if ((terminal_input_type.is_real() || terminal_input_type == element::boolean) &&
+                                to_integer->get_convert_element_type().is_integral_number())
+                                frame.edges.push_back({nullptr, consumer, target_input.get_index()});
+                            continue;
+                        }
+
+                        if (!is_precision_propagating_op(consumer->shared_from_this()))
+                            continue;
+
+                        frame.edges.push_back({consumer, nullptr, 0});
+                    }
+                }
+                return frame;
+            };
+
+            // Iterative post-order DFS: push one uncached consumer at a time, then compute the
+            // current node once all its consumers have cached terminal lists.
+            std::vector<Frame> stack;
+            std::unordered_set<const Node*> seen;
+            stack.push_back(make_frame(start_node));
+            seen.insert(start_node);
+
+            while (!stack.empty()) {
+                Frame& frame = stack.back();
+                if (terminals_cache->count(frame.node)) {
+                    stack.pop_back();
+                    continue;
+                }
+
+                if (frame.next_edge < frame.edges.size()) {
+                    const Node* consumer = frame.edges[frame.next_edge].consumer;
+                    if (consumer != nullptr && !terminals_cache->count(consumer) && seen.insert(consumer).second) {
+                        stack.push_back(make_frame(consumer));
+                        continue;
+                    }
+                    ++frame.next_edge;
+                    continue;
+                }
+
+                auto result = std::make_shared<TerminalInputs>();
+                const auto add_terminal = [&](Node* consumer, size_t input_index) {
+                    const TerminalInput terminal{consumer, input_index};
+                    if (std::find(result->begin(), result->end(), terminal) == result->end())
+                        result->push_back(terminal);
+                };
+                for (const auto& edge : frame.edges) {
+                    if (edge.consumer == nullptr) {
+                        add_terminal(edge.terminal_node, edge.terminal_input_index);
+                    } else if (const auto cached = terminals_cache->find(edge.consumer);
+                               cached != terminals_cache->end()) {
+                        for (const auto& terminal : *(cached->second))
+                            add_terminal(terminal.first, terminal.second);
+                    }
+                }
+
+                (*terminals_cache)[frame.node] = std::move(result);
+                stack.pop_back();
+            }
+
+            return terminals_cache->at(start_node);
+        };
+
+        matcher_pass_callback callback = [=](pattern::Matcher& m) {
+            const auto convert = as_type_ptr<v0::Convert>(m.get_match_root());
+            if (!convert)
+                return false;
+            if (!convert->get_input_element_type(0).is_integral_number() ||
+                !convert->get_convert_element_type().is_real())
+                return false;
+
+            const auto terminals = find_terminals(convert.get());
+            if (terminals->empty())
+                return false;
+            // Marking the input instead of the Convert itself keeps only the backward chain in f32:
+            // MarkPrecisionSensitiveShapeOfSubgraphs walks it and disables f16 conversion, while a
+            // mark on the source Convert would propagate down into unrelated forward branches.
+            for (const auto& terminal : *terminals)
+                mark_as_precision_sensitive(terminal.first->input(terminal.second));
+            return true;
+        };
+
+        auto m = make_shared<pattern::Matcher>(convert_pattern, matcher_name);
+        register_matcher(m, callback);
+    }
+};
+
 class PropagateDownDisableSensitivityForQuantized : public MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("PropagateDownDisableSensitivityForQuantized");
@@ -507,6 +691,8 @@ bool MarkSugraphsToKeepInMixedPrecision::run_on_model(const shared_ptr<ov::Model
     REGISTER_PASS(manager, MarkSquare)
     REGISTER_PASS(manager, MarkRandomUniform)
     REGISTER_PASS(manager, PropagateDownDisableSensitivityForQuantized)
+    // Mark integer-to-float subgraphs that are converted back to integers to keep them in FP32
+    REGISTER_PASS(manager, MarkIntegerToFloatSubgraph)
 
     // both Up and Down propagations are needed.
     // Why both of them are needed is explained in comments in passes declarations.
