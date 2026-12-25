@@ -4458,6 +4458,69 @@ TEST(scatter_nd_update_gpu_fp16, d222222_i211111) {
     test_d222222_i211111<ov::float16>(false);
 }
 
+TEST(scatter_nd_update_gpu_bf16, preserves_copy_and_update_bits) {
+    auto& engine = get_test_engine();
+    const layout data_layout({2, 2}, data_types::bf16, format::bfyx);
+    const layout indices_layout({1, 1}, data_types::i32, format::bfyx);
+    const layout updates_layout({1, 2}, data_types::bf16, format::bfyx);
+    auto data = engine.allocate_memory(data_layout);
+    auto indices = engine.allocate_memory(indices_layout);
+    auto updates = engine.allocate_memory(updates_layout);
+    // A BF16-to-float round trip can quiet signaling NaNs even though scatter only copies values.
+    set_values<uint16_t>(data, {0x8000, 0x7f81, 0x4020, 0x3f80});
+    set_values<int32_t>(indices, {1});
+    set_values<uint16_t>(updates, {0xff81, 0x3fa0});
+
+    topology topo(input_layout("data", data_layout),
+                  input_layout("indices", indices_layout),
+                  input_layout("updates", updates_layout),
+                  scatter_nd_update("scatter", input_info("data"), input_info("indices"), input_info("updates"), 2));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, topo, config);
+    net.set_input_data("data", data);
+    net.set_input_data("indices", indices);
+    net.set_input_data("updates", updates);
+
+    const auto output = net.execute().at("scatter").get_memory();
+    mem_lock<uint16_t, mem_lock_type::read> values(output, get_test_stream());
+    const std::vector<uint16_t> expected{0x8000, 0x7f81, 0xff81, 0x3fa0};
+    EXPECT_EQ(std::vector<uint16_t>(values.begin(), values.end()), expected);
+}
+
+TEST(scatter_nd_update_gpu_bf16, optimized_relu_stays_unfused) {
+    auto& engine = get_test_engine();
+    const layout data_layout({2, 2}, data_types::bf16, format::bfyx);
+    const layout indices_layout({1, 1}, data_types::i32, format::bfyx);
+    const layout updates_layout({1, 2}, data_types::bf16, format::bfyx);
+    auto data = engine.allocate_memory(data_layout);
+    auto indices = engine.allocate_memory(indices_layout);
+    auto updates = engine.allocate_memory(updates_layout);
+    set_values<uint16_t>(data, {0xbf80, 0x4000, 0x4040, 0x4080});
+    set_values<int32_t>(indices, {1});
+    set_values<uint16_t>(updates, {0x40a0, 0xc0c0});
+
+    topology topo(input_layout("data", data_layout),
+                  input_layout("indices", indices_layout),
+                  input_layout("updates", updates_layout),
+                  scatter_nd_update("scatter", input_info("data"), input_info("indices"), input_info("updates"), 2),
+                  activation("relu", input_info("scatter"), activation_func::relu),
+                  reorder("output", input_info("relu"), format::bfyx, data_types::f32));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topo, config);
+    EXPECT_TRUE(net.get_program()->get_node("scatter").get_fused_primitives().empty());
+    net.set_input_data("data", data);
+    net.set_input_data("indices", indices);
+    net.set_input_data("updates", updates);
+
+    auto output = net.execute().at("output").get_memory();
+    mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+    const std::vector<float> expected{0.0f, 2.0f, 5.0f, 0.0f};
+    EXPECT_EQ(std::vector<float>(result.begin(), result.end()), expected);
+}
+
 TEST(scatter_nd_update_gpu, dynamic) {
     //  Dictionary : 2x1x2x8
     //  Indexes : 2x3

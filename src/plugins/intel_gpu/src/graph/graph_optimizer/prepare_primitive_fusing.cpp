@@ -903,6 +903,11 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             return users;
         };
 
+        auto scatter_nd_supports_fusings = [](program_node& node) {
+            return node.is_type<scatter_nd_update>() && node.get_input_layout(0).data_type != data_types::bf16 &&
+                   node.get_input_layout(2).data_type != data_types::bf16 && node.get_output_layout().data_type != data_types::bf16;
+        };
+
         auto input_data_supports_fusings = [&](cldnn::program_node& input_data, primitive_id current_node_id) -> bool {
             if (input_data.get_users().size() != 1) {
                 // If input_data has fused primitives,
@@ -1090,7 +1095,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
 
             should_fuse |= input.is_type<scatter_update>();
 
-            should_fuse |= input.is_type<scatter_nd_update>();
+            should_fuse |= scatter_nd_supports_fusings(input);
 
             should_fuse |= input.is_type<scatter_elements_update>();
 
@@ -1281,7 +1286,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
 
             should_fuse |= input_data.is_type<scatter_update>() && quantize_node.get_scale_shift_opt();
 
-            should_fuse |= input_data.is_type<scatter_nd_update>() && quantize_node.get_scale_shift_opt();
+            should_fuse |= scatter_nd_supports_fusings(input_data) && out_dt != data_types::bf16 && quantize_node.get_scale_shift_opt();
 
             should_fuse |= input_data.is_type<scatter_elements_update>() && quantize_node.get_scale_shift_opt();
 
@@ -1368,7 +1373,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                                        eltwise_supports_fusings(parents[i].first->as<eltwise>())) ||
                                       (parents[i].first->is_type<gather_nd>()) ||
                                       (parents[i].first->is_type<gather_elements>()) ||
-                                      (parents[i].first->is_type<scatter_nd_update>()) ||
+                                      (scatter_nd_supports_fusings(*parents[i].first) && node.get_output_layout().data_type != data_types::bf16) ||
                                       (parents[i].first->is_type<scatter_elements_update>()) ||
                                       (parents[i].first->is_type<pooling>()) ||
                                       (parents[i].first->is_type<depth_to_space>() &&

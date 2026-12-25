@@ -46,7 +46,20 @@ public:
     }
 
     layout get_indices_layout(scatter_elements_update_test_params& p) {
-        return layout{ p.data_type, p.input_format, p.indices_shape };
+        // BF16 scatter accepts only integer or f32/f16 indices.
+        const auto indices_type = p.data_type == data_types::bf16 ? data_types::i32 : p.data_type;
+        return layout{indices_type, p.input_format, p.indices_shape};
+    }
+
+    memory::ptr get_indices_mem(scatter_elements_update_test_params& p) {
+        const auto l = get_indices_layout(p);
+        const int max = static_cast<int>(get_axis_dim(p)) - 1;
+        if (l.data_type != data_types::i32) {
+            return get_repeatless_mem(l, 0, max);
+        }
+        auto mem = engine.allocate_memory(l);
+        set_values(mem, rg.generate_random_norepetitions<int32_t>(l.count(), 0, max));
+        return mem;
     }
 
     layout get_updates_layout(scatter_elements_update_test_params& p) {
@@ -84,80 +97,103 @@ public:
 #define CASE_SCATTER_ELEMENTS_UPDATE_5D_FP16_2 { 1, 13, 1, 2, 1 }, { 1, 2, 1, 2, 1 }, 1, data_types::f16, format::bfzyx, data_types::f16, format::bfzyx
 #define CASE_SCATTER_ELEMENTS_UPDATE_5D_FP16_3 { 2, 3, 1, 13, 13 }, { 2, 3, 1, 2, 1 }, 3, data_types::f16, format::bfzyx, data_types::f16, format::bfzyx
 
+#define CASE_SCATTER_ELEMENTS_UPDATE_BF16_1    {8, 4, 1, 1}, {2, 4, 1, 1}, 0, data_types::bf16, format::bfyx, data_types::bf16, format::bfyx
+#define CASE_SCATTER_ELEMENTS_UPDATE_BF16_2    {2, 2, 14, 12}, {2, 2, 3, 1}, 3, data_types::bf16, format::bfyx, data_types::bf16, format::bfyx
+#define CASE_SCATTER_ELEMENTS_UPDATE_5D_BF16_1 {2, 17, 2, 2, 2}, {1, 2, 2, 2, 2}, 1, data_types::bf16, format::bfzyx, data_types::bf16, format::bfzyx
+
 class scatter_elements_update_quantize : public ScatterElementsUpdatePrimitiveFusingTest {};
 TEST_P(scatter_elements_update_quantize, basic) {
     auto p = GetParam();
+    auto range_layout = get_per_channel_layout(p);
+    auto out_range_layout = get_single_element_layout(p);
+    // quantize range params must be f32/f16 (prepare_quantization limitation)
+    if (p.default_type == data_types::bf16) {
+        range_layout.data_type = data_types::f32;
+        out_range_layout.data_type = data_types::f32;
+    }
     const auto &seu = scatter_elements_update("scatter_elements_update_prim", input_info("input"), input_info("scatter_elements_update_indices"),
                                               input_info("scatter_elements_update_updates"), p.axis);
     const auto &q = quantize("quantize", input_info("scatter_elements_update_prim"), input_info("in_lo"), input_info("in_hi"),
                              input_info("out_lo"), input_info("out_hi"), 255, data_types::i8);
     const auto &r = reorder("reorder_bfyx", input_info("quantize"), p.default_format, data_types::f32);
-    create_topologies(
-        input_layout("input", get_input_layout(p)),
-        data("scatter_elements_update_indices", get_repeatless_mem(get_indices_layout(p), 0, static_cast<int>(get_axis_dim(p)) - 1)),
-        data("scatter_elements_update_updates", get_mem(get_updates_layout(p), 0, 100)),
-        data("in_lo", get_mem(get_per_channel_layout(p), min_random, 0)),
-        data("in_hi", get_mem(get_per_channel_layout(p), 1, max_random)),
-        data("out_lo", get_mem(get_single_element_layout(p), -127)),
-        data("out_hi", get_mem(get_single_element_layout(p), 127)),
-        seu,
-        q,
-        r
-    );
+    create_topologies(input_layout("input", get_input_layout(p)),
+                      data("scatter_elements_update_indices", get_indices_mem(p)),
+                      data("scatter_elements_update_updates", get_mem(get_updates_layout(p), 0, 100)),
+                      data("in_lo", get_mem(range_layout, min_random, 0)),
+                      data("in_hi", get_mem(range_layout, 1, max_random)),
+                      data("out_lo", get_mem(out_range_layout, -127)),
+                      data("out_hi", get_mem(out_range_layout, 127)),
+                      seu,
+                      q,
+                      r);
 
     tolerance = 1.f;
     execute(p);
 }
 
-INSTANTIATE_TEST_SUITE_P(fusings_gpu, scatter_elements_update_quantize, ::testing::ValuesIn(std::vector<scatter_elements_update_test_params>{
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_FP32_1, 2, 3 },
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_FP32_2, 2, 3 },
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_FP32_3, 2, 3 },
+INSTANTIATE_TEST_SUITE_P(fusings_gpu,
+                         scatter_elements_update_quantize,
+                         ::testing::ValuesIn(std::vector<scatter_elements_update_test_params>{
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_FP32_1, 2, 3},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_FP32_2, 2, 3},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_FP32_3, 2, 3},
 
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_FP16_1, 2, 3 },
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_FP16_1, 2, 3},
 
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_5D_FP32_1, 2, 3 },
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_5D_FP32_2, 2, 3 },
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_5D_FP32_3, 2, 3 },
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_5D_FP32_1, 2, 3},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_5D_FP32_2, 2, 3},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_5D_FP32_3, 2, 3},
 
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_5D_FP16_1, 2, 3 },
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_5D_FP16_2, 2, 3 },
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_5D_FP16_3, 2, 3 },
-}));
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_5D_FP16_1, 2, 3},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_5D_FP16_2, 2, 3},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_5D_FP16_3, 2, 3},
+
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_BF16_1, 2, 3},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_BF16_2, 2, 3},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_5D_BF16_1, 2, 3},
+                         }));
 
 class scatter_elements_update_scale_activation_eltwise : public ScatterElementsUpdatePrimitiveFusingTest {};
 TEST_P(scatter_elements_update_scale_activation_eltwise, basic) {
     auto p = GetParam();
-    create_topologies(
-        input_layout("input", get_input_layout(p)),
-        data("scatter_elements_update_indices", get_repeatless_mem(get_indices_layout(p), 0, static_cast<int>(get_axis_dim(p)) - 1)),
-        data("scatter_elements_update_updates", get_mem(get_updates_layout(p), 0, 5)),
-        data("scale_data", get_mem(get_per_channel_layout(p), -1, 1)),
-        data("eltwise_data", get_mem(layout{ p.data_type, p.input_format, p.input_shape })),
-        scatter_elements_update("scatter_elements_update_prim", input_info("input"), input_info("scatter_elements_update_indices"),
-                                input_info("scatter_elements_update_updates"), p.axis),
-        activation("activation", input_info("scatter_elements_update_prim"), activation_func::abs),
-        eltwise("scale", { input_info("activation"), input_info("scale_data") }, eltwise_mode::prod, p.default_type),
-        eltwise("eltwise", { input_info("scale"), input_info("eltwise_data") }, eltwise_mode::sum, p.data_type),
-        reorder("reorder_bfyx", input_info("eltwise"), p.default_format, data_types::f32)
-    );
+    create_topologies(input_layout("input", get_input_layout(p)),
+                      data("scatter_elements_update_indices", get_indices_mem(p)),
+                      data("scatter_elements_update_updates", get_mem(get_updates_layout(p), 0, 5)),
+                      data("scale_data", get_mem(get_per_channel_layout(p), -1, 1)),
+                      data("eltwise_data", get_mem(layout{p.data_type, p.input_format, p.input_shape})),
+                      scatter_elements_update("scatter_elements_update_prim",
+                                              input_info("input"),
+                                              input_info("scatter_elements_update_indices"),
+                                              input_info("scatter_elements_update_updates"),
+                                              p.axis),
+                      activation("activation", input_info("scatter_elements_update_prim"), activation_func::abs),
+                      eltwise("scale", {input_info("activation"), input_info("scale_data")}, eltwise_mode::prod, p.default_type),
+                      eltwise("eltwise", {input_info("scale"), input_info("eltwise_data")}, eltwise_mode::sum, p.data_type),
+                      reorder("reorder_bfyx", input_info("eltwise"), p.default_format, data_types::f32));
 
-    tolerance = 1e-2f;
+    // The non-fused reference rounds every intermediate result to bf16, the fused kernel only the final one.
+    tolerance = p.data_type == data_types::bf16 ? 5e-2f : 1e-2f;
     execute(p);
 }
 
-INSTANTIATE_TEST_SUITE_P(fusings_gpu, scatter_elements_update_scale_activation_eltwise, ::testing::ValuesIn(std::vector<scatter_elements_update_test_params>{
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_FP32_1, 2, 5 },
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_FP32_2, 2, 5 },
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_FP32_3, 2, 5 },
+INSTANTIATE_TEST_SUITE_P(fusings_gpu,
+                         scatter_elements_update_scale_activation_eltwise,
+                         ::testing::ValuesIn(std::vector<scatter_elements_update_test_params>{
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_FP32_1, 2, 5},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_FP32_2, 2, 5},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_FP32_3, 2, 5},
 
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_FP16_1, 2, 5 },
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_FP16_1, 2, 5},
 
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_5D_FP32_1, 2, 5 },
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_5D_FP32_2, 2, 5 },
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_5D_FP32_3, 2, 5 },
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_5D_FP32_1, 2, 5},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_5D_FP32_2, 2, 5},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_5D_FP32_3, 2, 5},
 
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_5D_FP16_1, 2, 5 },
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_5D_FP16_2, 2, 5 },
-    scatter_elements_update_test_params{ CASE_SCATTER_ELEMENTS_UPDATE_5D_FP16_3, 2, 5 },
-}));
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_5D_FP16_1, 2, 5},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_5D_FP16_2, 2, 5},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_5D_FP16_3, 2, 5},
+
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_BF16_1, 2, 5},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_BF16_2, 2, 5},
+                             scatter_elements_update_test_params{CASE_SCATTER_ELEMENTS_UPDATE_5D_BF16_1, 2, 5},
+                         }));

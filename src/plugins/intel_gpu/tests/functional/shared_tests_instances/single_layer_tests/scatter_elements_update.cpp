@@ -4,6 +4,8 @@
 
 #include "single_op_tests/scatter_elements_update.hpp"
 
+#include <algorithm>
+
 #include "common_test_utils/test_constants.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/op/broadcast.hpp"
@@ -12,10 +14,39 @@
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/tile.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/properties.hpp"
 
 namespace {
-using ov::test::ScatterElementsUpdateLayerTest;
 using ov::test::ScatterElementsUpdate12LayerTest;
+using ov::test::ScatterElementsUpdateLayerTest;
+
+// Without an explicit inference precision, the GPU test config selects f32 and the plugin converts the bf16 model to f32.
+class ScatterElementsUpdate12LayerTestBF16GPU : public ScatterElementsUpdate12LayerTest {
+protected:
+    void SetUp() override {
+        ScatterElementsUpdate12LayerTest::SetUp();
+        const auto capabilities = core->get_property(targetDevice, ov::device::capabilities);
+        if (std::find(capabilities.begin(), capabilities.end(), ov::device::capability::BF16) == capabilities.end()) {
+            GTEST_SKIP() << "Device does not support BF16";
+        }
+        configuration.insert(ov::hint::inference_precision(ov::element::bf16));
+    }
+
+    void validate() override {
+        ScatterElementsUpdate12LayerTest::validate();
+        const auto runtime_model = compiledModel.get_runtime_model();
+        const auto& ops = runtime_model->get_ordered_ops();
+        const auto scatter = std::find_if(ops.begin(), ops.end(), [](const std::shared_ptr<ov::Node>& op) {
+            return op->get_rt_info().at("layerType").as<std::string>() == "scatter_elements_update";
+        });
+        ASSERT_NE(scatter, ops.end());
+        EXPECT_EQ((*scatter)->get_rt_info().at("runtimePrecision").as<std::string>(), "bf16");
+    }
+};
+
+TEST_P(ScatterElementsUpdate12LayerTestBF16GPU, Inference) {
+    run();
+}
 
 // map<inputShape, map<indicesShape, axis>>
 std::map<std::vector<size_t>, std::map<std::vector<size_t>, std::vector<int>>> axesShapeInShape {
@@ -312,4 +343,26 @@ INSTANTIATE_TEST_SUITE_P(smoke_ScatterEltsUpdate12_RowReduce_Dynamic,
                                             ::testing::Values(ov::element::i32),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU)),
                          ScatterElementsUpdate12LayerTest::getTestCaseName);
+
+// Each axis-2 pair targets the same output using positive and negative aliases.
+const std::vector<int64_t> bf16_4d_indices = [] {
+    std::vector<int64_t> indices(60);
+    for (size_t i = 0; i < indices.size(); ++i) {
+        const auto index = static_cast<int64_t>((i / 10 + i % 5) % 4);
+        indices[i] = i % 10 < 5 ? index : index - 4;
+    }
+    return indices;
+}();
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_BF16_4D_ScatterEltsUpdate12,
+    ScatterElementsUpdate12LayerTestBF16GPU,
+    ::testing::Combine(::testing::Values(ov::test::axisShapeInShape{ov::test::static_shapes_to_test_representation({{2, 3, 4, 5}, {2, 3, 2, 5}}), -2}),
+                       ::testing::Values(bf16_4d_indices),
+                       ::testing::ValuesIn(reduceModes),
+                       ::testing::Bool(),
+                       ::testing::Values(ov::element::bf16),
+                       ::testing::Values(ov::element::i32),
+                       ::testing::Values(ov::test::utils::DEVICE_GPU)),
+    ScatterElementsUpdate12LayerTest::getTestCaseName);
 }  // namespace
