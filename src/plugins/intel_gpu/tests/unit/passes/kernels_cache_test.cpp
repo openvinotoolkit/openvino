@@ -137,6 +137,9 @@ TEST(kernels_cache, sub_kernel_ordering_test) {
 // if those symbols are missing, clBuildProgram fails on any driver.
 TEST(kernels_cache, sub_group_block_read_slm_emulation_path_compiles) {
     auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_sub_groups()) {
+        GTEST_SKIP() << "The device has no sub-group support";
+    }
     ExecutionConfig config = get_test_default_config(engine);
     ov::threading::IStreamsExecutor::Config task_executor_config("slm_block_read_regression", 2);
     auto executor = std::make_shared<ov::threading::CPUStreamsExecutor>(task_executor_config);

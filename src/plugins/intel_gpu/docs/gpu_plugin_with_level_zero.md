@@ -27,6 +27,13 @@ For an example of integrating OpenVINO into a Level Zero application, see the [H
 * Use [clintercept](https://github.com/intel/opencl-intercept-layer/tree/main) to check whether any OpenCL calls are made.
   * If no OpenCL calls appear, Level Zero is in use.
 
+## Requirements
+
+* Minimum GPU driver version for Level Zero runtime:
+  * Windows: Intel Graphics Driver 32.0.101.9261 or newer.
+  * Linux: Intel compute-runtime [26.44.40734.11](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.11) or newer.
+* Older drivers are affected by an issue with counter-based events on Xe3/Xe3p, which are enabled by default.
+
 ## Limitations
 
 * This is an experimental, single-runtime build: the resulting plugin binary talks to the GPU over Level Zero only and cannot fall back to OpenCL.
