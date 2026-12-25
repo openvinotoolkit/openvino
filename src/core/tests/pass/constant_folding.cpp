@@ -3245,6 +3245,36 @@ TEST(constant_folding, constant_tile_3d_few_repeats) {
     ASSERT_EQ(values_expected, values_out);
 }
 
+TEST(constant_folding, mvn_6_empty_input) {
+    // Each case has an empty input (a zero dimension); some reduce over the zero axis, some over a non-zero one.
+    const std::vector<std::pair<Shape, std::vector<int64_t>>> cases{
+        {Shape{0}, {0}},
+        {Shape{0, 3}, {0}},
+        {Shape{0, 3}, {1}},
+        {Shape{2, 0}, {0}},
+        {Shape{2, 0}, {1}},
+        {Shape{2, 0}, {0, 1}},
+        {Shape{3, 0, 2}, {2}},
+    };
+    for (const auto& eps_mode : {op::MVNEpsMode::INSIDE_SQRT, op::MVNEpsMode::OUTSIDE_SQRT}) {
+        for (const auto& [data_shape, axes_values] : cases) {
+            SCOPED_TRACE("shape: " + data_shape.to_string() + ", axes count: " + std::to_string(axes_values.size()));
+            const auto data = op::v0::Constant::create(element::f32, data_shape, std::vector<float>{});
+            const auto axes = op::v0::Constant::create(element::i64, Shape{axes_values.size()}, axes_values);
+            const auto mvn = make_shared<op::v6::MVN>(data, axes, true, 1e-5f, eps_mode);
+            auto m = make_shared<Model>(mvn, ParameterVector{});
+
+            run_constant_folding(m);
+
+            EXPECT_EQ(count_ops_of_type<op::v6::MVN>(m), 0);
+            const auto new_const = get_result_constant(m);
+            ASSERT_TRUE(new_const);
+            EXPECT_EQ(new_const->get_shape(), data_shape);
+            EXPECT_TRUE(new_const->get_vector<float>().empty());
+        }
+    }
+}
+
 TEST(constant_folding, constant_tile_1d_0_repeats) {
     Shape shape_in{2};
     Shape shape_repeats{1};
