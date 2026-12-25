@@ -13,7 +13,9 @@
 #include <vector>
 
 #include "ggml-backend.h"
-#include "llama-ext.h"
+#if __has_include("llama-ext.h")
+#    include "llama-ext.h"
+#endif
 #include "llama.h"
 
 int main(int argc, char** argv) {

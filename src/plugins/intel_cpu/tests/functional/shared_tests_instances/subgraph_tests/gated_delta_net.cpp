@@ -44,4 +44,17 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatedDeltaNet,
                          GatedDeltaNet,
                          ::testing::ValuesIn(test_cases),
                          GatedDeltaNet::getTestCaseName);
+
+// Per-key gate [B, T, v_heads, qk_head_size]: random nonuniform decay per key row and a random initial state.
+std::vector<gated_delta_net_params> per_key_gate_test_cases = {
+    {1, 1, 2, 2, 16, 16, ov::element::f32, "CPU"},
+    {2, 16, 2, 2, 16, 32, ov::element::f32, "CPU"},
+    {1, 16, 2, 4, 64, 64, ov::element::f32, "CPU"},
+    {1, 31, 2, 2, 128, 128, ov::element::f32, "CPU"},
+    {1, 2, 2, 2, 7, 7, ov::element::f32, "CPU"},
+};
+INSTANTIATE_TEST_SUITE_P(smoke_GatedDeltaNetPerKeyGate,
+                         GatedDeltaNetPerKeyGate,
+                         ::testing::ValuesIn(per_key_gate_test_cases),
+                         GatedDeltaNet::getTestCaseName);
 }  // namespace ov::test

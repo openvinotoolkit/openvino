@@ -36,14 +36,14 @@ struct GdnInputs {
     std::shared_ptr<ov::op::v0::Parameter> b;
 };
 
-GdnInputs make_inputs(const ov::PartialShape& a_shape = ov::PartialShape{-1, 1, heads}) {
+GdnInputs make_inputs(const ov::PartialShape& a_shape = ov::PartialShape{-1, 1, heads}, int64_t width = head_size) {
     GdnInputs in;
     const auto f16 = ov::element::f16;
     const auto i32 = ov::element::i32;
-    for (const auto& ps : {ov::PartialShape{-1, heads, head_size},
-                           ov::PartialShape{-1, heads, head_size},
-                           ov::PartialShape{-1, heads, head_size},
-                           ov::PartialShape{-1, heads, head_size, head_size}}) {
+    for (const auto& ps : {ov::PartialShape{-1, heads, width},
+                           ov::PartialShape{-1, heads, width},
+                           ov::PartialShape{-1, heads, width},
+                           ov::PartialShape{-1, heads, width, width}}) {
         in.params.push_back(std::make_shared<ov::op::v0::Parameter>(f16, ps));
     }
     in.a = std::make_shared<ov::op::v0::Parameter>(f16, a_shape);
@@ -109,6 +109,18 @@ TEST_F(TransformationTestsF, FusePagedGatedDeltaNetGates) {
     manager.register_pass<FusePagedGatedDeltaNetGates>();
     comparator.enable(FunctionsComparator::ATTRIBUTES);
     comparator.enable(FunctionsComparator::CONST_VALUES);
+}
+
+TEST_F(TransformationTestsF, FusePagedGatedDeltaNetGates_PerKeyEqualWidthNotFused) {
+    // The last dimension also looks like a head count, but this gate is [tokens, heads, keys].
+    auto in = make_inputs({2, heads, heads}, heads);
+    auto add = std::make_shared<ov::op::v1::Add>(in.a, bias_const());
+    auto softplus = std::make_shared<ov::op::v4::SoftPlus>(add);
+    auto gate = std::make_shared<ov::op::v1::Multiply>(softplus, scale_const());
+    auto beta = to_heads(std::make_shared<ov::op::v0::Sigmoid>(in.b));
+    auto gdn = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(gdn_args(in, gate, beta), true, 1e-6F, 1e-6F);
+    model = std::make_shared<ov::Model>(ov::OutputVector{gdn}, in.params);
+    manager.register_pass<FusePagedGatedDeltaNetGates>();
 }
 
 TEST_F(TransformationTestsF, FusePagedGatedDeltaNetGates_GateUsedElsewhereNotFused) {

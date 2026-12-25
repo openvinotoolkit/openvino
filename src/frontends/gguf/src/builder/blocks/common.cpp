@@ -4,6 +4,8 @@
 
 #include "builder/blocks/common.hpp"
 
+#include <algorithm>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -96,6 +98,66 @@ std::string concat_weight_rows(GraphEmitter& e, const std::string& name, const s
         input = output;
     }
     return name;
+}
+
+void grouped_projections(GraphEmitter& e,
+                         const std::vector<std::string>& weights,
+                         const std::string& input,
+                         const std::vector<std::string>& outputs) {
+    OPENVINO_ASSERT(!weights.empty() && weights.size() == outputs.size(), "[GGUF] expected one output per weight");
+    const auto project = [&](size_t i) {
+        e.add_weight(weights[i]);
+        e.add_op("GGML_OP_MUL_MAT", outputs[i], {weights[i], input});
+    };
+    const auto type = e.weight_qtype(weights.front());
+    const auto& shape = e.weight_shape(weights.front());
+    const bool compatible =
+        !e.has_hadamard() && (type == GGUF_TYPE_F32 || type == GGUF_TYPE_F16 || type == GGUF_TYPE_BF16) &&
+        shape.size() == 2 && std::all_of(weights.begin(), weights.end(), [&](const auto& name) {
+            const auto& other = e.weight_shape(name);
+            return e.weight_qtype(name) == type && other.size() == 2 && other[0] > 0 && other[1] == shape[1];
+        });
+    if (!compatible || weights.size() == 1) {
+        for (size_t i = 0; i < weights.size(); ++i)
+            project(i);
+        return;
+    }
+    // A registered weight converter can return different element types for one storage type. The concatenation would
+    // round them to the first type, so keep such weights separate.
+    std::optional<ov::element::Type> element_type;
+    bool one_type = true;
+    for (const auto& weight : weights) {
+        e.add_weight(weight);
+        const auto current = e.value(weight).get_element_type();
+        one_type = one_type && current.is_static() && current == element_type.value_or(current);
+        element_type = current;
+    }
+    if (!one_type) {
+        for (size_t i = 0; i < weights.size(); ++i)
+            project(i);
+        return;
+    }
+
+    const auto prefix = outputs.front() + "_joint";
+    const auto weight = concat_weight_rows(e, prefix + ".weight", weights);
+    const auto joint = e.add_op("GGML_OP_MUL_MAT", prefix, {weight, input});
+    const std::vector<std::string> extra_outputs(outputs.begin() + 1, outputs.end());
+    std::vector<int64_t> widths;
+    for (const auto& w : weights)
+        widths.push_back(e.weight_rows(w));
+    const auto width = widths.front();
+    if (!std::all_of(widths.begin(), widths.end(), [width](int64_t w) {
+            return w == width;
+        })) {
+        e.add_op("GGML_OP_VIEW", outputs.front(), {joint}, 106, {{"projection_widths", widths}}, extra_outputs);
+        return;
+    }
+
+    const auto rank = e.value(joint).get_partial_shape().rank().get_length();
+    std::vector<int64_t> target(rank - 1, 0);
+    target.insert(target.end(), {static_cast<int64_t>(weights.size()), width});
+    const auto grouped = reshape(e, joint, std::move(target), prefix + "_grouped");
+    e.add_op("GGML_OP_VIEW", outputs.front(), {grouped}, 106, {}, extra_outputs);
 }
 
 }  // namespace ov::frontend::gguf::blocks
