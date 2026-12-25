@@ -234,6 +234,11 @@ public:
 
     std::shared_ptr<ov::Model> getSubGraph();
 
+    /**
+     * @brief Checks whether the init subgraph, which shares the memory of the node inputs, writes to the given input
+     */
+    [[nodiscard]] bool modifiesInput(size_t port) const;
+
 protected:
     bool needInitGraphProcessing() const;
     void runStatic(dnnl::stream strm) override;
