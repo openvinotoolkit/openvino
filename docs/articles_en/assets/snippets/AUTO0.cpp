@@ -4,6 +4,7 @@
 
 //! [py_ov_property_import_header]
 #include <openvino/openvino.hpp>
+#include <openvino/runtime/auto/properties.hpp>
 //! [py_ov_property_import_header]
 
 int main() {
@@ -29,6 +30,17 @@ ov::CompiledModel model4 = core.compile_model(model, "AUTO", ov::device::priorit
 // the AUTO plugin is pre-configured (globally) with the explicit option:
 core.set_property("AUTO", ov::device::priorities("GPU,CPU"));
 //! [part0]
+}
+{
+//! [compile_for_all]
+ov::Core core;
+auto model = core.read_model("sample.xml");
+auto compiled_model = core.compile_model(model,
+                                         "AUTO",
+                                         ov::device::priorities("GPU,CPU"),
+                                         ov::cache_dir("model_cache"),
+                                         ov::intel_auto::compile_for_all(true));
+//! [compile_for_all]
 }
 {
 //! [part_cumulative_cpu_reservation]

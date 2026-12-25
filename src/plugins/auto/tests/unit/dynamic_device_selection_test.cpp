@@ -2,6 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <mutex>
+#include <thread>
+#include <vector>
+
 #include "include/auto_unit_test.hpp"
 #include "openvino/opsets/opset11.hpp"
 #include "openvino/runtime/auto/properties.hpp"
@@ -9,17 +20,6 @@
 #include "openvino/runtime/device_id_parser.hpp"
 #include "openvino/runtime/iremote_tensor.hpp"
 #include "openvino/runtime/threading/immediate_executor.hpp"
-
-#include <atomic>
-#include <chrono>
-#include <functional>
-#include <condition_variable>
-#include <filesystem>
-#include <fstream>
-#include <future>
-#include <mutex>
-#include <thread>
-#include <vector>
 
 using namespace ov::mock_auto_plugin;
 
@@ -236,20 +236,26 @@ public:
 
     // Pins the device returned by every select_device() call, so that the schedule behavior can be driven
     // from the test instead of depending on the real telemetry backend.
-    void expect_selected_devices(const std::vector<std::string>& device_names) {
+    void expect_selected_devices(const std::vector<std::string>& device_names,
+                                 std::function<void(DeviceInformation&)> configure_selected = {}) {
         ON_CALL(*plugin, select_device)
-            .WillByDefault([this, device_names](const std::vector<DeviceInformation>& meta_devices,
-                                                const std::string&,
-                                                unsigned int,
-                                                const ov::auto_plugin::DeviceSelectionPolicy&,
-                                                const std::optional<DeviceInformation>&) {
+            .WillByDefault([this, device_names, configure_selected](const std::vector<DeviceInformation>& meta_devices,
+                                                                    const std::string&,
+                                                                    unsigned int,
+                                                                    const ov::auto_plugin::DeviceSelectionPolicy&,
+                                                                    const std::optional<DeviceInformation>&) {
                 const auto& expected = device_names[m_select_device_count++ % device_names.size()];
+                auto selected = meta_devices.front();
                 for (const auto& device : meta_devices) {
                     if (device.device_name == expected) {
-                        return device;
+                        selected = device;
+                        break;
                     }
                 }
-                return meta_devices.front();
+                if (configure_selected) {
+                    configure_selected(selected);
+                }
+                return selected;
             });
     }
 
@@ -569,10 +575,10 @@ TEST_F(AutoDynamicDeviceSelectionTest, low_power_device_param_is_dropped_while_i
     auto low_power_passed = std::make_shared<std::vector<bool>>();
     ON_CALL(*plugin, select_device)
         .WillByDefault([low_power_passed](const std::vector<DeviceInformation>& meta_devices,
-                                           const std::string&,
-                                           unsigned int,
-                                           const ov::auto_plugin::DeviceSelectionPolicy&,
-                                           const std::optional<DeviceInformation>& low_power) {
+                                          const std::string&,
+                                          unsigned int,
+                                          const ov::auto_plugin::DeviceSelectionPolicy&,
+                                          const std::optional<DeviceInformation>& low_power) {
             low_power_passed->push_back(low_power.has_value());
             if (low_power) {
                 // as in the real select_device: the override wins even when it is not a listed candidate
@@ -968,7 +974,6 @@ TEST_F(AutoDynamicDeviceSelectionTest, no_device_is_reserved_while_switching_dev
     expect_no_device_reserved({"GPU.0", "GPU.1"});
 }
 
-
 TEST_F(AutoDynamicDeviceSelectionTest, execution_devices_follows_the_active_device) {
     config.erase(ov::device::priorities.name());
     config.insert(ov::device::priorities("GPU.0,GPU.1,CPU"));
@@ -1007,7 +1012,8 @@ TEST_F(AutoDynamicDeviceSelectionTest, remote_tensor_of_an_out_of_list_low_power
     OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
 
     const auto input = compiled_model->inputs().at(0);
-    auto remote_tensor = std::make_shared<DeviceTaggedRemoteTensor>("GPU.1", input.get_element_type(), input.get_shape());
+    auto remote_tensor =
+        std::make_shared<DeviceTaggedRemoteTensor>("GPU.1", input.get_element_type(), input.get_shape());
     std::shared_ptr<ov::IAsyncInferRequest> infer_request;
     OV_ASSERT_NO_THROW(infer_request = compiled_model->create_infer_request());
     OV_ASSERT_NO_THROW(infer_request->set_tensor(input, ov::SoPtr<ov::ITensor>{remote_tensor, nullptr}));
@@ -1332,10 +1338,17 @@ public:
                               _))
             .WillByDefault([this](const std::shared_ptr<const ov::Model>& compiled_model,
                                   const std::string&,
-                                  const ov::AnyMap& compile_config) {
+                                  const ov::AnyMap& compile_config) -> ov::SoPtr<ov::ICompiledModel> {
+                // Warm-up uses the unmarked candidate config, not the config returned by select_device().
+                // Leave cache-blob creation and lifetime tracking to on-demand compilation in this fixture.
+                if (compile_config.count(on_demand_compile_key) == 0) {
+                    ++m_cpu_warmup_compile_count;
+                    return mockExeNetwork;
+                }
                 ++m_cpu_compile_count;
                 // what was compiled for CPU before must be gone by now, nothing but AUTO holds it
                 if (m_expect_released_before_recompile) {
+                    std::lock_guard<std::mutex> lock(m_cpu_tracking_mutex);
                     EXPECT_TRUE(m_cpu_model.expired());
                     EXPECT_TRUE(m_cpu_worker_request.expired());
                 }
@@ -1344,6 +1357,14 @@ public:
                 }
                 return make_tracked_cpu_model();
             });
+    }
+
+    void expect_selected_devices(const std::vector<std::string>& device_names) {
+        AutoDynamicDeviceSelectionTest::expect_selected_devices(device_names, [](DeviceInformation& selected) {
+            if (selected.device_name == ov::test::utils::DEVICE_CPU) {
+                selected.config.emplace(on_demand_compile_key, true);
+            }
+        });
     }
 
     // mirrors the cache key AUTO probes: the device ID goes into the config of the base device name
@@ -1434,7 +1455,10 @@ public:
             .WillByDefault(Return(ov::Any(std::vector<ov::PropertyName>{})));
         ON_CALL(*cpu_model, create_sync_infer_request()).WillByDefault([this, weak_model]() {
             auto request = std::make_shared<ov::mock_auto_plugin::MockISyncInferRequest>(weak_model.lock());
-            m_cpu_worker_request = request;
+            {
+                std::lock_guard<std::mutex> lock(m_cpu_tracking_mutex);
+                m_cpu_worker_request = request;
+            }
             if (m_cpu_profiling_info) {
                 ON_CALL(*request, get_profiling_info()).WillByDefault([this]() {
                     return m_cpu_profiling_info();
@@ -1445,11 +1469,24 @@ public:
         ON_CALL(*cpu_model, create_infer_request()).WillByDefault([weak_model]() {
             return weak_model.lock()->ICompiledModel::create_infer_request();
         });
-        m_cpu_model = cpu_model;
+        {
+            std::lock_guard<std::mutex> lock(m_cpu_tracking_mutex);
+            m_cpu_model = cpu_model;
+        }
         return ov::SoPtr<ov::ICompiledModel>{cpu_model, {}};
     }
 
-    // GPU.0 is the initial device; CPU is the one that goes inactive and is never pre-compiled
+    bool cpu_model_expired() {
+        std::lock_guard<std::mutex> lock(m_cpu_tracking_mutex);
+        return m_cpu_model.expired();
+    }
+
+    std::shared_ptr<ov::MockICompiledModel> lock_cpu_model() {
+        std::lock_guard<std::mutex> lock(m_cpu_tracking_mutex);
+        return m_cpu_model.lock();
+    }
+
+    // GPU.0 is the initial device; CPU is the one whose on-demand model goes inactive.
     void switch_between_devices(bool compile_for_all, std::shared_ptr<ov::ICompiledModel>* result = nullptr) {
         if (compile_for_all) {
             config.insert(ov::intel_auto::compile_for_all(true));
@@ -1463,13 +1500,16 @@ public:
         }
     }
 
+    static constexpr const char* on_demand_compile_key = "TEST_ON_DEMAND_COMPILE";
     std::atomic<int> m_gpu0_compile_count{0};
+    std::atomic<int> m_cpu_warmup_compile_count{0};
     std::atomic<int> m_cpu_compile_count{0};
     std::filesystem::path m_cache_dir;
     bool m_write_cpu_cache_blob = true;
     std::atomic<bool> m_cpu_loaded_from_cache{true};
     // a concurrent model level query may hold the released model a little longer
     bool m_expect_released_before_recompile = true;
+    std::mutex m_cpu_tracking_mutex;
     std::weak_ptr<ov::MockICompiledModel> m_cpu_model;
     std::weak_ptr<ov::MockICompiledModel> m_gpu0_model;
     std::weak_ptr<ov::MockICompiledModel> m_gpu1_model;
@@ -1478,8 +1518,7 @@ public:
 
     // returns the request that ran on CPU, after CPU was released by a request that ran on GPU.0
     std::shared_ptr<ov::IAsyncInferRequest> infer_then_release_cpu() {
-        const std::vector<ov::PropertyName> supported_properties = {ov::compilation_num_threads,
-                                                                    ov::enable_profiling};
+        const std::vector<ov::PropertyName> supported_properties = {ov::compilation_num_threads, ov::enable_profiling};
         ON_CALL(*core, get_property(_, StrEq(ov::supported_properties.name()), _))
             .WillByDefault(Return(ov::Any(supported_properties)));
         config.insert(ov::enable_profiling(true));
@@ -1489,11 +1528,12 @@ public:
         // the first request ran on CPU and is kept alive without running again
         auto cpu_request = compiled_model->create_infer_request();
         cpu_request->infer();
-        EXPECT_FALSE(m_cpu_model.expired());
+        EXPECT_FALSE(cpu_model_expired());
         // a second request switches to GPU.0, which releases CPU
         auto gpu_request = compiled_model->create_infer_request();
         gpu_request->infer();
         EXPECT_TRUE(wait_until([this] {
+            std::lock_guard<std::mutex> lock(m_cpu_tracking_mutex);
             return m_cpu_model.expired() && m_cpu_worker_request.expired();
         }));
         return cpu_request;
@@ -1517,10 +1557,19 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, inactive_device_is_compiled_again_w
     EXPECT_EQ(m_cpu_compile_count.load(), 2);
 }
 
-TEST_F(AutoDynamicInactiveDeviceReleaseTest, cpu_is_released_without_a_non_cpu_precompile_candidate) {
+TEST_F(AutoDynamicInactiveDeviceReleaseTest, cpu_is_released_when_it_is_the_only_precompile_candidate) {
     config.erase(ov::device::priorities.name());
     config.insert(ov::device::priorities("GPU.0,CPU"));
-    switch_between_devices(true);
+    config.insert(ov::intel_auto::compile_for_all(true));
+    expect_selected_devices({"GPU.0", "CPU", "GPU.0", "CPU"});
+
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    ASSERT_TRUE(wait_until([this] {
+        return m_cpu_warmup_compile_count.load() > 0;
+    }));
+    run_inferences(compiled_model, 3);
+    EXPECT_EQ(m_cpu_warmup_compile_count.load(), 1);
     EXPECT_EQ(m_cpu_compile_count.load(), 2);
 }
 
@@ -1724,8 +1773,9 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, previous_device_is_kept_when_the_ne
             compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
                           ::testing::Matcher<const std::string&>(StrEq("GPU.1")),
                           _))
-        .WillByDefault([](const std::shared_ptr<const ov::Model>&, const std::string&, const ov::AnyMap&)
-                           -> ov::SoPtr<ov::ICompiledModel> {
+        .WillByDefault([](const std::shared_ptr<const ov::Model>&,
+                          const std::string&,
+                          const ov::AnyMap&) -> ov::SoPtr<ov::ICompiledModel> {
             OPENVINO_THROW("mock GPU.1 compile failure");
         });
     config.insert(ov::intel_auto::compile_for_all(true));
@@ -1735,7 +1785,7 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, previous_device_is_kept_when_the_ne
     OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
     run_inferences(compiled_model, 2);
     EXPECT_EQ(m_cpu_compile_count.load(), 1);
-    EXPECT_FALSE(m_cpu_model.expired());
+    EXPECT_FALSE(cpu_model_expired());
 }
 
 TEST_F(AutoDynamicInactiveDeviceReleaseTest, initial_device_is_recompiled_without_cache_blob) {
@@ -1821,12 +1871,12 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, device_without_cache_is_rejected_am
 TEST_F(AutoDynamicInactiveDeviceReleaseTest, inactive_device_is_released_after_the_inference_is_started) {
     auto gpu0_started = std::make_shared<std::atomic<bool>>(false);
     ON_CALL(*mockIExeNetActual.get(), create_infer_request()).WillByDefault([this, gpu0_started]() {
-        return std::static_pointer_cast<ov::IAsyncInferRequest>(std::make_shared<HookedStartAsyncRequest>(
-            inferReqInternalActual,
-            std::make_shared<ov::threading::ImmediateExecutor>(),
-            [gpu0_started] {
-                *gpu0_started = true;
-            }));
+        return std::static_pointer_cast<ov::IAsyncInferRequest>(
+            std::make_shared<HookedStartAsyncRequest>(inferReqInternalActual,
+                                                      std::make_shared<ov::threading::ImmediateExecutor>(),
+                                                      [gpu0_started] {
+                                                          *gpu0_started = true;
+                                                      }));
     });
     config.insert(ov::intel_auto::compile_for_all(true));
     expect_selected_devices({"GPU.0", "CPU", "GPU.0"});
@@ -1840,17 +1890,16 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, inactive_device_is_released_after_t
     // -1: CPU not released yet, 0: released before GPU.0 was started, 1: released after it
     auto release_order = std::make_shared<std::atomic<int>>(-1);
     {
-        auto cpu_model = m_cpu_model.lock();
+        auto cpu_model = lock_cpu_model();
         ASSERT_TRUE(cpu_model);
         // the action, and so the sentinel, dies together with the CPU compiled model
         auto sentinel = std::make_shared<OnDestruction>();
         sentinel->callback = [release_order, gpu0_started] {
             *release_order = *gpu0_started ? 1 : 0;
         };
-        ON_CALL(*cpu_model, get_property(StrEq("TEST_RELEASE_SENTINEL")))
-            .WillByDefault([sentinel](const std::string&) {
-                return ov::Any();
-            });
+        ON_CALL(*cpu_model, get_property(StrEq("TEST_RELEASE_SENTINEL"))).WillByDefault([sentinel](const std::string&) {
+            return ov::Any();
+        });
     }
     // switches to GPU.0, which releases CPU
     OV_ASSERT_NO_THROW(request->infer());

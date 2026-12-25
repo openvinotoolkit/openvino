@@ -63,6 +63,7 @@ What is important, **AUTO starts inference with the CPU of the system by default
 While the CPU is performing inference, AUTO continues to load the model to the device best suited for the purpose and transfers the task to it when ready.
 This way, the devices which are much slower in compiling models, GPU being the best example, do not impact inference at its initial stages.
 For example, if you use a CPU and a GPU, the first-inference latency of AUTO will be better than that of using GPU alone.
+See :ref:`Pre-compiling the Model for Other Devices <auto-compile-for-all>` for the cache warm-up option and its latency and fallback trade-offs.
 
 Note that if you choose to exclude CPU from the priority list or disable the initial
 CPU acceleration feature via ``ov::intel_auto::enable_startup_fallback``, it will be
@@ -202,54 +203,10 @@ the following setup options:
 |                                              |                                                                    |
 |                                              | ``false``                                                          |
 |                                              |                                                                    |
-|                                              | Compiles the model to the remaining candidate devices in the       |
-|                                              | background, after the actual device is ready, to populate cache    |
-|                                              | blobs for faster device switching later. An existing blob is never |
-|                                              | skipped by AUTO: the Core validates it before reusing it and loads |
-|                                              | the model on any candidate the same way. CPU candidates are        |
-|                                              | excluded from background pre-compilation.                          |
-|                                              |                                                                    |
-|                                              | Enabling it disables ``ov::intel_auto::enable_startup_fallback``   |
-|                                              | and ``ov::intel_auto::enable_runtime_fallback``.                   |
-|                                              |                                                                    |
-|                                              | In dynamic device selection, a device that is no longer selected   |
-|                                              | releases its compiled model, which is compiled again, or loaded    |
-|                                              | from the cache, when it is selected again.                         |
-|                                              |                                                                    |
-|                                              | Requires ``ov::cache_dir`` or ``ov::cache_path``. Compiling the    |
-|                                              | model throws when no candidate device has one. When candidates have|
-|                                              | one but do not support model caching, the option is ignored and the|
-|                                              | model is compiled normally for AUTO-discovered devices; for a      |
-|                                              | device named in ``ov::device::priorities`` or in the device string,|
-|                                              | compiling the model throws instead.                                |
-|                                              |                                                                    |
-|                                              | Every candidate device must be reloadable from the cache: it must  |
-|                                              | support model caching, and ``ov::cache_dir`` or ``ov::cache_path`` |
-|                                              | must be set for it. If a device listed in                          |
-|                                              | ``ov::device::priorities`` or in the device string is not,         |
-|                                              | compiling the model throws. If AUTO selects the candidates itself, |
-|                                              | such a device is dropped from the candidates, and the option has   |
-|                                              | no effect when none is left.                                       |
-|                                              |                                                                    |
-|                                              | Ignored in cumulative throughput mode, when there is no            |
-|                                              | other candidate device to compile, and when ``ov::cache_blob_id``  |
-|                                              | is set for AUTO or for any candidate device.                       |
-|                                              |                                                                    |
-|                                              | In dynamic device selection, only the active device keeps a        |
-|                                              | compiled model; inactive devices are reloaded from the cache when  |
-|                                              | selected. During a switch, the previous and the new device both    |
-|                                              | hold a compiled model. The device being compiled by background     |
-|                                              | pre-compilation holds an additional one.                           |
-|                                              |                                                                    |
-|                                              | Only the devices listed in ``ov::device::priorities`` or in the    |
-|                                              | device string, for example ``AUTO:GPU,NPU``, are compiled; other   |
-|                                              | available devices are not. With ``AUTO:GPU,NPU``, if GPU becomes   |
-|                                              | actual device, NPU is compiled in the background (and vice versa). |
-|                                              |                                                                    |
-|                                              | Pre-compilation compiles one device at a time and releases each    |
-|                                              | compiled model right away.                                         |
-|                                              |                                                                    |
-|                                              | The default value is ``false``.                                    |
+|                                              | Enables background cache warm-up for other eligible candidates.    |
+|                                              | Default: ``false``. Disables startup/runtime fallbacks if active.  |
+|                                              | First-inference latency may increase.                              |
+|                                              | See :ref:`details <auto-compile-for-all>`.                         |
 +----------------------------------------------+--------------------------------------------------------------------+
 
 Inference with AUTO is configured similarly to when device plugins are used:
@@ -273,6 +230,64 @@ The code samples on this page assume following import(Python)/using (C++) are in
             :language: cpp
             :fragment: [py_ov_property_import_header]
 
+
+
+.. _auto-compile-for-all:
+
+Pre-compiling the Model for Other Devices
++++++++++++++++++++++++++++++++++++++++++
+
+Enable ``ov::intel_auto::compile_for_all`` to prepare cached models for other eligible devices, including CPU,
+in the background after the execution device is ready. This can speed up later ``compile_model`` calls;
+it does not change the current execution device. Candidates come from ``ov::device::priorities`` or the device
+string; plain ``AUTO`` uses its usual eligible devices.
+
+* Requires ``ov::cache_dir`` or ``ov::cache_path``. ``compile_model`` throws when no candidate device has a cache
+  location.
+* Every candidate must have a cache location and support model caching. ``compile_model`` throws if a device listed in
+  ``ov::device::priorities`` or in the device string does not. A device AUTO discovered itself is dropped from the
+  candidates instead, and the property has no effect when none is left.
+* Ignored in ``CUMULATIVE_THROUGHPUT`` mode, with ``ov::cache_blob_id`` set for AUTO or any candidate, or when no other
+  candidate exists at scheduling initialization. In the last case, cache settings are validated first and fallbacks
+  remain unchanged.
+* When active, disables ``ov::intel_auto::enable_startup_fallback`` and ``ov::intel_auto::enable_runtime_fallback``
+  at initialization, even if startup retries later remove all warm-up candidates. This may increase first-inference
+  latency and prevents retrying a failed inference on another device. Because the startup-fallback CPU helper is
+  disabled, a warmed CPU cache blob is consumed only when CPU is selected: by a later ``compile_model`` call, or by
+  the dynamic device selection of the running model.
+* Failures of the background compilation are logged as warnings; a failure to snapshot the model is reported by
+  ``compile_model``. Core reuses compatible cache blobs and may rebuild invalid ones.
+* In dynamic per-inference device selection, only the active device keeps its compiled model. An inactive device is
+  reloaded from the cache, or compiled again if no blob exists, when selected again.
+
+Warm-up compiles one device at a time and releases each temporary compiled model. Background compilation adds
+memory overhead, including a private clone for in-memory models. Destroying the AUTO compiled model cancels pending
+warm-ups and waits for any compilation already in progress.
+
+For devices other than CPU, warm-up limits its host CPU usage to the number of hardware threads minus two, but at
+least one, with the ``ov::compilation_num_threads`` property (for devices that support it, for example GPU and NPU).
+GPU warm-up also runs with low host task priority. CPU warm-up uses the configured CPU properties unchanged, because
+the CPU plugin has no compilation-thread limit and ``ov::inference_num_threads`` may influence the exported graph.
+Background warm-up can therefore still compete with ongoing inference for host CPU cores and memory bandwidth,
+especially when CPU is a warm-up candidate.
+
+See :doc:`Model Caching Overview <../optimize-inference/optimizing-latency/model-caching-overview>` for cache settings.
+
+.. tab-set::
+
+    .. tab-item:: Python
+        :sync: py
+
+        .. doxygensnippet:: docs/articles_en/assets/snippets/ov_auto.py
+           :language: python
+           :fragment: [compile_for_all]
+
+    .. tab-item:: C++
+        :sync: cpp
+
+        .. doxygensnippet:: docs/articles_en/assets/snippets/AUTO0.cpp
+            :language: cpp
+            :fragment: [compile_for_all]
 
 
 Device Candidates and Priority

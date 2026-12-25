@@ -203,11 +203,11 @@ TEST_F(AutoCachePrecompileTest, ignoredWhenNoOtherCandidateDevice) {
     OV_ASSERT_NO_THROW(plugin->compile_model(model, config));
 }
 
-TEST_F(AutoCachePrecompileTest, excludesCpuFromBackgroundPreCompilation) {
+TEST_F(AutoCachePrecompileTest, precompilesCpuAndOtherCandidates) {
     set_global_cache("test_cache_dir");
     set_devices({cpu_device, "GPU.0", actual_device});
     std::atomic<int> cpu_count{0};
-    std::atomic<int> precompile_count{0};
+    std::atomic<int> gpu_count{0};
     on_compile(cpu_device, [&]() -> ov::SoPtr<ov::ICompiledModel> {
         cpu_count++;
         return {mockIExeNet, {}};
@@ -217,7 +217,7 @@ TEST_F(AutoCachePrecompileTest, excludesCpuFromBackgroundPreCompilation) {
     });
     auto precompile_compiled_model = make_compiled_model();
     on_compile("GPU.0", [&]() -> ov::SoPtr<ov::ICompiledModel> {
-        precompile_count++;
+        gpu_count++;
         return {precompile_compiled_model, {}};
     });
     config.insert(ov::intel_auto::compile_for_all(true));
@@ -225,11 +225,8 @@ TEST_F(AutoCachePrecompileTest, excludesCpuFromBackgroundPreCompilation) {
     std::shared_ptr<ov::ICompiledModel> compiled_model;
     OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
     EXPECT_TRUE(wait_until([&] {
-        return precompile_count.load() == 1;
+        return gpu_count.load() == 1 && cpu_count.load() == 1;
     }));
-    EXPECT_FALSE(wait_until([&] {
-        return cpu_count.load() > 0;
-    }, std::chrono::milliseconds(200)));
 }
 
 // Reproduces the AUTO:-NPU report: with an exclusion-only priorities list AUTO discovers the candidates itself,
@@ -268,18 +265,125 @@ TEST_F(AutoCachePrecompileTest, exclusionOnlyPrioritiesDropsNonReloadableInstead
     EXPECT_TRUE(wait_until([&] {
         return precompile_count.load() == 1;
     }));
-    // CPU is a dropped candidate on top of the compile_for_all exclusion, so it is never compiled
-    EXPECT_FALSE(wait_until([&] {
-        return cpu_count.load() > 0;
-    }, std::chrono::milliseconds(200)));
+    // CPU is a dropped candidate, so it is never compiled
+    EXPECT_FALSE(wait_until(
+        [&] {
+            return cpu_count.load() > 0;
+        },
+        std::chrono::milliseconds(200)));
 }
 
-TEST_F(AutoCachePrecompileTest, doesNotDisableCpuHelperWhenOnlyCpuWouldBePrecompiled) {
+TEST_F(AutoCachePrecompileTest, precompileLimitsHostThreadsOfOtherCandidates) {
+    set_global_cache("test_cache_dir");
+    set_devices({cpu_device, "GPU.0", actual_device});
+    // The CPU candidate carries its own property that pre-compilation must pass through unchanged.
+    const ov::AnyMap cpu_candidate_config = {{"WARMUP_TEST_SENTINEL", "1"}};
+    metaDevices[0].config = cpu_candidate_config;
+    ON_CALL(*plugin, parse_meta_devices(_, _)).WillByDefault(Return(metaDevices));
+    // Like the CPU plugin, advertise ov::inference_num_threads but not ov::compilation_num_threads.
+    const std::vector<ov::PropertyName> cpu_props = {ov::inference_num_threads};
+    ON_CALL(*core, get_property(StrEq(cpu_device), StrEq(ov::supported_properties.name()), _))
+        .WillByDefault(Return(ov::Any(cpu_props)));
+    use_default_startup_compilation();
+    std::mutex configs_mutex;
+    ov::AnyMap cpu_config;
+    ov::AnyMap gpu_config;
+    std::atomic<int> compiled{0};
+    auto precompile_compiled_model = make_compiled_model();
+    const auto capture = [&](ov::AnyMap& target) {
+        return [&](const std::shared_ptr<const ov::Model>&, const std::string&, const ov::AnyMap& compile_config) {
+            std::lock_guard<std::mutex> lock(configs_mutex);
+            target = compile_config;
+            compiled++;
+            return ov::SoPtr<ov::ICompiledModel>{precompile_compiled_model, {}};
+        };
+    };
+    ON_CALL(*core,
+            compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
+                          ::testing::Matcher<const std::string&>(StrEq(cpu_device)),
+                          _))
+        .WillByDefault(::testing::Invoke(capture(cpu_config)));
+    ON_CALL(*core,
+            compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
+                          ::testing::Matcher<const std::string&>(StrEq("GPU.0")),
+                          _))
+        .WillByDefault(::testing::Invoke(capture(gpu_config)));
+    config.insert(ov::intel_auto::compile_for_all(true));
+
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    ASSERT_TRUE(wait_until([&] {
+        return compiled.load() == 2;
+    }));
+    // All hardware threads but two (one for inference, one for other work), at least one.
+    const int expected = std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 2);
+    std::lock_guard<std::mutex> lock(configs_mutex);
+    ASSERT_EQ(gpu_config.count(ov::compilation_num_threads.name()), 1u);
+    EXPECT_EQ(gpu_config.at(ov::compilation_num_threads.name()).as<int>(), expected);
+    // The CPU advertises ov::inference_num_threads, so this guards against pre-compilation setting it: it
+    // may change the exported graph without being part of the cache key.
+    EXPECT_EQ(cpu_config.count(ov::inference_num_threads.name()), 0u);
+    // The CPU does not advertise ov::compilation_num_threads, so it is not applied.
+    EXPECT_EQ(cpu_config.count(ov::compilation_num_threads.name()), 0u);
+    // The CPU receives the candidate's own config unchanged.
+    ASSERT_EQ(cpu_config.size(), cpu_candidate_config.size());
+    EXPECT_EQ(cpu_config.at("WARMUP_TEST_SENTINEL").as<std::string>(), "1");
+}
+
+TEST_F(AutoCachePrecompileTest, precompileUsesSmallThreadBudgetWhenCpuInfers) {
+    set_global_cache("test_cache_dir");
+    // The last device is selected as the actual one, so the CPU runs the inference here.
+    set_devices({"GPU.0", cpu_device});
+    ON_CALL(*core, get_property(StrEq(cpu_device), StrEq(ov::supported_properties.name()), _))
+        .WillByDefault(Return(ov::Any(std::vector<ov::PropertyName>{ov::inference_num_threads})));
+    on_compile(cpu_device, [this]() -> ov::SoPtr<ov::ICompiledModel> {
+        return {mockIExeNetActual, {}};
+    });
+    std::mutex configs_mutex;
+    ov::AnyMap gpu_config;
+    std::atomic<int> compiled{0};
+    auto precompile_compiled_model = make_compiled_model();
+    ON_CALL(*core,
+            compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
+                          ::testing::Matcher<const std::string&>(StrEq("GPU.0")),
+                          _))
+        .WillByDefault(::testing::Invoke(
+            [&](const std::shared_ptr<const ov::Model>&,
+                const std::string&,
+                const ov::AnyMap& compile_config) {
+                {
+                    std::lock_guard<std::mutex> lock(configs_mutex);
+                    gpu_config = compile_config;
+                }
+                compiled++;
+                return ov::SoPtr<ov::ICompiledModel>{precompile_compiled_model, {}};
+            }));
+    config.insert(ov::intel_auto::compile_for_all(true));
+
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    ASSERT_TRUE(wait_until([&] {
+        return compiled.load() == 1;
+    }));
+    // The CPU inference keeps the warm-up to a quarter of the hardware threads, at least one.
+    const int expected = std::max(1, static_cast<int>(std::thread::hardware_concurrency()) / 4);
+    std::lock_guard<std::mutex> lock(configs_mutex);
+    ASSERT_EQ(gpu_config.count(ov::compilation_num_threads.name()), 1u);
+    EXPECT_EQ(gpu_config.at(ov::compilation_num_threads.name()).as<int>(), expected);
+}
+
+TEST_F(AutoCachePrecompileTest, precompilesCpuWhenItIsTheOnlyOtherCandidate) {
     set_global_cache("test_cache_dir");
     set_devices({cpu_device, actual_device});
-    use_default_startup_compilation();
+    std::atomic<bool> actual_ready{false};
+    on_compile(actual_device, [&]() -> ov::SoPtr<ov::ICompiledModel> {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        actual_ready = true;
+        return {mockIExeNetActual, {}};
+    });
     std::atomic<int> cpu_count{0};
     on_compile(cpu_device, [&]() -> ov::SoPtr<ov::ICompiledModel> {
+        EXPECT_TRUE(actual_ready.load());
         cpu_count++;
         return {mockIExeNet, {}};
     });
@@ -292,16 +396,47 @@ TEST_F(AutoCachePrecompileTest, doesNotDisableCpuHelperWhenOnlyCpuWouldBePrecomp
     }));
 }
 
+TEST_F(AutoCachePrecompileTest, precompilesOtherCpuIdWhenAllCandidatesAreCpu) {
+    set_global_cache("test_cache_dir");
+    const auto other_cpu = cpu_device + ".0";
+    const auto actual_cpu = cpu_device + ".1";
+    set_devices({other_cpu, actual_cpu});
+    std::atomic<int> actual_count{0};
+    std::atomic<int> precompile_count{0};
+    on_compile(actual_cpu, [&]() -> ov::SoPtr<ov::ICompiledModel> {
+        actual_count++;
+        return {mockIExeNetActual, {}};
+    });
+    auto precompile_compiled_model = make_compiled_model();
+    on_compile(other_cpu, [&]() -> ov::SoPtr<ov::ICompiledModel> {
+        precompile_count++;
+        return {precompile_compiled_model, {}};
+    });
+    config.insert(ov::intel_auto::compile_for_all(true));
+
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    EXPECT_TRUE(wait_until([&] {
+        return precompile_count.load() == 1;
+    }));
+    EXPECT_EQ(actual_count.load(), 1);
+}
+
 TEST_F(AutoCachePrecompileTest, disablesStartupAndRuntimeFallback) {
     set_global_cache("test_cache_dir");
     set_devices({cpu_device, "GPU.0", actual_device});
+    std::atomic<bool> actual_ready{false};
     std::atomic<int> cpu_count{0};
     std::atomic<int> precompile_count{0};
     on_compile(cpu_device, [&]() -> ov::SoPtr<ov::ICompiledModel> {
+        // A startup CPU helper would compile concurrently with the actual device; pre-compilation only starts after it.
+        EXPECT_TRUE(actual_ready.load());
         cpu_count++;
         return {mockIExeNet, {}};
     });
-    on_compile(actual_device, [this]() -> ov::SoPtr<ov::ICompiledModel> {
+    on_compile(actual_device, [&]() -> ov::SoPtr<ov::ICompiledModel> {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        actual_ready = true;
         return {mockIExeNetActual, {}};
     });
     auto precompile_compiled_model = make_compiled_model();
@@ -326,16 +461,16 @@ TEST_F(AutoCachePrecompileTest, disablesStartupAndRuntimeFallback) {
     // No runtime fallback: the failure of the actual device reaches the caller.
     EXPECT_THROW(request->infer(), ov::Exception);
     EXPECT_TRUE(wait_until([&] {
-        return precompile_count.load() == 1;
+        return precompile_count.load() == 1 && cpu_count.load() == 1;
     }));
-    // The CPU helper and CPU background pre-compilation are both disabled.
-    EXPECT_EQ(cpu_count.load(), 0);
+    // CPU is compiled once, after the actual device is ready: pre-compilation, not a startup fallback helper.
+    EXPECT_EQ(cpu_count.load(), 1);
 }
 
 TEST_F(AutoCachePrecompileTest, delegatesCachedBlobValidationToCore) {
-    const auto cache_dir = std::filesystem::temp_directory_path() /
-                           ("ov_auto_cache_precompile_" +
-                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto cache_dir =
+        std::filesystem::temp_directory_path() /
+        ("ov_auto_cache_precompile_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(cache_dir);
     // The mocked core returns an empty compile config, so the blob id only depends on the model.
     std::ofstream(cache_dir / (ov::ModelCache::compute_hash(model, ov::AnyMap{}) + ".blob")) << "blob";
@@ -368,9 +503,9 @@ TEST_F(AutoCachePrecompileTest, delegatesCachedBlobValidationToCore) {
 }
 
 TEST_F(AutoCachePrecompileTest, excludedDeviceIsNotProbedForCachedBlob) {
-    const auto cache_dir = std::filesystem::temp_directory_path() /
-                           ("ov_auto_cache_excluded_" +
-                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto cache_dir =
+        std::filesystem::temp_directory_path() /
+        ("ov_auto_cache_excluded_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(cache_dir);
     // The mocked core returns an empty compile config, so the blob id only depends on the model.
     std::ofstream(cache_dir / (ov::ModelCache::compute_hash(model, ov::AnyMap{}) + ".blob")) << "blob";
@@ -389,9 +524,10 @@ TEST_F(AutoCachePrecompileTest, deviceWithCachingDisabledIsNotProbedForCachedBlo
     // The mocked core returns an empty compile config, so the blob id only depends on the model.
     std::ofstream(cache_dir / (ov::ModelCache::compute_hash(model, ov::AnyMap{}) + ".blob")) << "blob";
     // The matching blob sits in the global cache, but caching is disabled for GPU itself.
-    ov::AnyMap properties = {ov::device::priorities("CPU,GPU"),
-                             ov::cache_path(cache_dir),
-                             ov::device::properties(ov::AnyMap{{"GPU", ov::AnyMap{{ov::cache_path.name(), std::string{}}}}})};
+    ov::AnyMap properties = {
+        ov::device::priorities("CPU,GPU"),
+        ov::cache_path(cache_dir),
+        ov::device::properties(ov::AnyMap{{"GPU", ov::AnyMap{{ov::cache_path.name(), std::string{}}}}})};
     std::string devices;
     OV_ASSERT_NO_THROW(devices = plugin->Plugin::get_device_list(properties, model, {}));
     EXPECT_NE(devices.find(cpu_device), std::string::npos);
@@ -420,13 +556,14 @@ TEST_F(AutoCachePrecompileTest, cacheProbeKeepsDeviceId) {
 }
 
 TEST_F(AutoCachePrecompileTest, failingCacheProbeDoesNotBreakDeviceList) {
-    const auto cache_dir = std::filesystem::temp_directory_path() /
-                           ("ov_auto_cache_probe_failure_" +
-                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto cache_dir =
+        std::filesystem::temp_directory_path() /
+        ("ov_auto_cache_probe_failure_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(cache_dir);
-    ON_CALL(*core, create_compile_config(_, _)).WillByDefault(::testing::Invoke([](const std::string&, const ov::AnyMap&) -> ov::AnyMap {
-        OPENVINO_THROW("no plugin");
-    }));
+    ON_CALL(*core, create_compile_config(_, _))
+        .WillByDefault(::testing::Invoke([](const std::string&, const ov::AnyMap&) -> ov::AnyMap {
+            OPENVINO_THROW("no plugin");
+        }));
     ov::AnyMap properties = {ov::device::priorities("CPU,GPU"), ov::cache_path(cache_dir)};
     std::string devices;
     OV_ASSERT_NO_THROW(devices = plugin->Plugin::get_device_list(properties, model, {}));
@@ -460,9 +597,9 @@ TEST_F(AutoCachePrecompileTest, nonOvExceptionInCacheProbeDoesNotBreakDeviceList
 }
 
 TEST_F(AutoCachePrecompileTest, customBlobIdDoesNotPruneCpuFallback) {
-    const auto cache_dir = std::filesystem::temp_directory_path() /
-                           ("ov_auto_cache_blob_id_prune_" +
-                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto cache_dir =
+        std::filesystem::temp_directory_path() /
+        ("ov_auto_cache_blob_id_prune_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(cache_dir);
     // A custom ID carries no device information, so this file must not count as a GPU cache hit.
     std::ofstream(cache_dir / "746352.blob") << "blob";
@@ -476,9 +613,9 @@ TEST_F(AutoCachePrecompileTest, customBlobIdDoesNotPruneCpuFallback) {
 }
 
 TEST_F(AutoCachePrecompileTest, compileForAllKeepsCpuRetryCandidateWhenOtherDeviceHasCachedBlob) {
-    const auto cache_dir = std::filesystem::temp_directory_path() /
-                           ("ov_auto_cache_keep_cpu_blob_" +
-                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto cache_dir =
+        std::filesystem::temp_directory_path() /
+        ("ov_auto_cache_keep_cpu_blob_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(cache_dir);
     std::ofstream(cache_dir / (ov::ModelCache::compute_hash(model, ov::AnyMap{}) + ".blob")) << "blob";
     ov::AnyMap properties = {ov::device::priorities("CPU,GPU"),
@@ -513,13 +650,13 @@ TEST_F(AutoCachePrecompileTest, compileForAllKeepsCpuRetryCandidateWhenBothFallb
 TEST_F(AutoCachePrecompileTest, deviceScopedBlobIdKeepsLegacyCpuPruning) {
     ON_CALL(*core, get_supported_property(StrEq("GPU"), _, _))
         .WillByDefault(Return(ov::AnyMap{{ov::cache_blob_id.name(), std::string{"746352"}}}));
-    ov::AnyMap properties = {ov::device::priorities("CPU,GPU"),
-                             ov::cache_path("test_cache_dir"),
-                             ov::intel_auto::compile_for_all(true),
-                             ov::intel_auto::enable_startup_fallback(false),
-                             ov::intel_auto::enable_runtime_fallback(false),
-                             ov::device::properties(
-                                 ov::AnyMap{{"GPU", ov::AnyMap{{ov::cache_blob_id.name(), std::string{"746352"}}}}})};
+    ov::AnyMap properties = {
+        ov::device::priorities("CPU,GPU"),
+        ov::cache_path("test_cache_dir"),
+        ov::intel_auto::compile_for_all(true),
+        ov::intel_auto::enable_startup_fallback(false),
+        ov::intel_auto::enable_runtime_fallback(false),
+        ov::device::properties(ov::AnyMap{{"GPU", ov::AnyMap{{ov::cache_blob_id.name(), std::string{"746352"}}}}})};
     std::string devices;
     OV_ASSERT_NO_THROW(devices = plugin->Plugin::get_device_list(properties, model, {}));
     EXPECT_EQ(devices.find(cpu_device), std::string::npos);
@@ -740,7 +877,9 @@ TEST_F(AutoCachePrecompileTest, precompilesOtherDeviceWhenActualFailsAndCpuTakes
 TEST_F(AutoCachePrecompileTest, precompilesOtherDeviceWhenCpuIsActualDevice) {
     set_global_cache("test_cache_dir");
     set_devices({"GPU.0", cpu_device});
-    on_compile(cpu_device, [this]() -> ov::SoPtr<ov::ICompiledModel> {
+    std::atomic<int> cpu_count{0};
+    on_compile(cpu_device, [this, &cpu_count]() -> ov::SoPtr<ov::ICompiledModel> {
+        cpu_count++;
         return {mockIExeNet, {}};
     });
     std::atomic<int> precompile_count{0};
@@ -756,9 +895,10 @@ TEST_F(AutoCachePrecompileTest, precompilesOtherDeviceWhenCpuIsActualDevice) {
     EXPECT_TRUE(wait_until([&] {
         return precompile_count.load() == 1;
     }));
+    EXPECT_EQ(cpu_count.load(), 1);
 }
 
-TEST_F(AutoCachePrecompileTest, singleNonCpuCandidateWithoutCacheThrows) {
+TEST_F(AutoCachePrecompileTest, candidatesWithoutCacheThrows) {
     set_global_cache("");
     set_devices({"GPU.0", cpu_device});
     on_compile(cpu_device, [this]() -> ov::SoPtr<ov::ICompiledModel> {
@@ -771,9 +911,9 @@ TEST_F(AutoCachePrecompileTest, singleNonCpuCandidateWithoutCacheThrows) {
     EXPECT_THROW(plugin->compile_model(model, config), ov::Exception);
 }
 
-TEST_F(AutoCachePrecompileTest, noOtherCandidateWithoutCacheThrows) {
+TEST_F(AutoCachePrecompileTest, compileForAllWithoutCacheThrows) {
     set_global_cache("");
-    set_devices({cpu_device, actual_device});
+    set_devices({actual_device});
     use_default_startup_compilation();
     config.insert(ov::intel_auto::compile_for_all(true));
     EXPECT_THROW(plugin->compile_model(model, config), ov::Exception);
@@ -794,9 +934,11 @@ TEST_F(AutoCachePrecompileTest, ignoredWhenCacheBlobIdIsSet) {
 
     std::shared_ptr<ov::ICompiledModel> compiled_model;
     OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
-    EXPECT_FALSE(wait_until([&] {
-        return precompile_count.load() > 0;
-    }, std::chrono::milliseconds(500)));
+    EXPECT_FALSE(wait_until(
+        [&] {
+            return precompile_count.load() > 0;
+        },
+        std::chrono::milliseconds(500)));
 }
 
 TEST_F(AutoCachePrecompileTest, ignoredWhenCandidateHasCacheBlobId) {
@@ -815,15 +957,17 @@ TEST_F(AutoCachePrecompileTest, ignoredWhenCandidateHasCacheBlobId) {
 
     std::shared_ptr<ov::ICompiledModel> compiled_model;
     OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
-    EXPECT_FALSE(wait_until([&] {
-        return precompile_count.load() > 0;
-    }, std::chrono::milliseconds(500)));
+    EXPECT_FALSE(wait_until(
+        [&] {
+            return precompile_count.load() > 0;
+        },
+        std::chrono::milliseconds(500)));
 }
 
 TEST_F(AutoCachePrecompileTest, blobProbeHonorsCacheBlobId) {
-    const auto cache_dir = std::filesystem::temp_directory_path() /
-                           ("ov_auto_cache_blob_id_" +
-                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto cache_dir =
+        std::filesystem::temp_directory_path() /
+        ("ov_auto_cache_blob_id_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(cache_dir);
     std::ofstream(cache_dir / "746352.blob") << "blob";
     const auto is_cached = [&](ov::AnyMap properties) {
@@ -838,9 +982,9 @@ TEST_F(AutoCachePrecompileTest, blobProbeHonorsCacheBlobId) {
 }
 
 TEST_F(AutoCachePrecompileTest, blobProbeUsesTheConfigOfTheCompilation) {
-    const auto cache_dir = std::filesystem::temp_directory_path() /
-                           ("ov_auto_cache_probe_config_" +
-                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto cache_dir =
+        std::filesystem::temp_directory_path() /
+        ("ov_auto_cache_probe_config_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(cache_dir);
     // The cache key follows the performance mode, whose default is not LATENCY for this device.
     ON_CALL(*core, create_compile_config(_, _)).WillByDefault([](const std::string&, const ov::AnyMap& config) {
@@ -849,10 +993,11 @@ TEST_F(AutoCachePrecompileTest, blobProbeUsesTheConfigOfTheCompilation) {
                            hint == config.end() ? std::string{"THROUGHPUT"} : hint->second.as<std::string>()}};
     });
     // AUTO compiles with LATENCY unless the user sets a mode, so that is the blob an earlier run left behind.
-    std::ofstream(cache_dir / (ov::ModelCache::compute_hash(
-                                   model,
-                                   ov::AnyMap{{ov::hint::performance_mode.name(), std::string{"LATENCY"}}}) +
-                               ".blob")) << "blob";
+    std::ofstream(
+        cache_dir /
+        (ov::ModelCache::compute_hash(model, ov::AnyMap{{ov::hint::performance_mode.name(), std::string{"LATENCY"}}}) +
+         ".blob"))
+        << "blob";
     ov::AnyMap properties = {ov::device::priorities("CPU,GPU"), ov::cache_path(cache_dir)};
     std::string devices;
     OV_ASSERT_NO_THROW(devices = plugin->Plugin::get_device_list(properties, model, {}));
@@ -898,11 +1043,8 @@ TEST_F(AutoCachePrecompileTest, skipsDeviceWhoseModelIsAlreadyCompiledByTheOwner
         return {precompile_compiled_model, {}};
     });
     ov::auto_plugin::CacheManager manager;
-    auto precompiler = std::make_shared<ov::auto_plugin::CachePrecompiler>(manager,
-                                                                           core,
-                                                                           model,
-                                                                           std::filesystem::path{},
-                                                                           "test");
+    auto precompiler =
+        std::make_shared<ov::auto_plugin::CachePrecompiler>(manager, core, model, std::filesystem::path{}, "test");
     precompiler->start(actual_device, {{"GPU.0", {}, -1}, {"NPU", {}, -1}}, [](const std::string& device) {
         return device == "GPU.0";
     });
@@ -928,11 +1070,8 @@ TEST_F(AutoCachePrecompileTest, claimedDeviceIsNotPrecompiled) {
         return {precompile_compiled_model, {}};
     });
     ov::auto_plugin::CacheManager manager;
-    auto precompiler = std::make_shared<ov::auto_plugin::CachePrecompiler>(manager,
-                                                                           core,
-                                                                           model,
-                                                                           std::filesystem::path{},
-                                                                           "test");
+    auto precompiler =
+        std::make_shared<ov::auto_plugin::CachePrecompiler>(manager, core, model, std::filesystem::path{}, "test");
     precompiler->claim_device("GPU.0");
     precompiler->start(actual_device, {{"GPU.0", {}, -1}, {"NPU", {}, -1}});
     EXPECT_TRUE(wait_until([&] {
@@ -954,11 +1093,8 @@ TEST_F(AutoCachePrecompileTest, claimWaitsForTheInFlightPrecompile) {
         return {precompile_compiled_model, {}};
     });
     ov::auto_plugin::CacheManager manager;
-    auto precompiler = std::make_shared<ov::auto_plugin::CachePrecompiler>(manager,
-                                                                           core,
-                                                                           model,
-                                                                           std::filesystem::path{},
-                                                                           "test");
+    auto precompiler =
+        std::make_shared<ov::auto_plugin::CachePrecompiler>(manager, core, model, std::filesystem::path{}, "test");
     precompiler->start(actual_device, {{"GPU.0", {}, -1}});
     const bool started = wait_until([&] {
         return compiling.load();

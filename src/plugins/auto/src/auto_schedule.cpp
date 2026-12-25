@@ -141,19 +141,22 @@ void AutoSchedule::init() {
         // nothing was reserved by select_device() in this mode
         m_compile_context[ACTUALDEVICE].request.m_priority_released = true;
     }
-    if (m_context->m_compile_for_all) {
+    if (m_context->m_compile_for_all_plan.enabled) {
+        // the actual device is compiled for execution, so it is not a warm-up target
         const auto& actual_device = m_compile_context[ACTUALDEVICE].request.m_device_info.device_name;
         const auto& candidates = m_compile_context[ACTUALDEVICE].request.m_meta_devices;
-        const bool has_device_to_compile = std::any_of(candidates.begin(), candidates.end(), [&](const auto& device) {
-            return device.device_name != actual_device && ov::DeviceIDParser(device.device_name).get_device_name() != "CPU";
+        const bool has_warmup_candidate = std::any_of(candidates.begin(), candidates.end(), [&](const auto& device) {
+            return device.device_name != actual_device;
         });
-        if (!has_device_to_compile) {
-            LOG_INFO_TAG("compile_for_all cache pre-compilation is skipped: no other non-CPU candidate device");
+        if (!has_warmup_candidate) {
+            // the actual device is the only candidate, there is nothing to warm up
+            LOG_WARNING_TAG("compile_for_all is ignored: no other candidate device to compile");
         } else {
             // Fallbacks switch devices non-deterministically and would overlap with the background pre-compilation.
             LOG_INFO_TAG("compile_for_all disables startup and runtime fallback");
             m_context->m_startup_fallback = false;
             m_context->m_runtime_fallback = false;
+            m_context->m_cache_blobs_expected = true;
             // Capture before the actual-device task releases the model.
             m_compile_service->enable_precompile(m_plugin->get_cache_manager(), m_context->m_model);
         }
@@ -841,9 +844,9 @@ bool AutoSchedule::ensure_device_ready(DeviceInformation& device) {
 }
 
 void AutoSchedule::release_inactive_devices(const DeviceName& active_device) {
-    // compile_for_all leaves a cache blob for every candidate, so the inactive ones can be released; without it
-    // every compiled model is kept
-    if (!m_context->m_compile_for_all || active_device.empty()) {
+    // the warm-up leaves a cache blob for every candidate, so the inactive ones
+    // can be released; without it every compiled model is kept
+    if (!m_context->m_cache_blobs_expected || active_device.empty()) {
         return;
     }
     const auto* active = find_device_context(active_device);
