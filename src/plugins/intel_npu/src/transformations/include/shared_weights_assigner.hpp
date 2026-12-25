@@ -29,6 +29,9 @@ namespace transformations {
  * Constants smaller than the system page size, larger than the configured per-source limit (if any), or requiring
  * conversion for a configured device context are not shared. Without a per-source limit each constant is placed
  * into its own source.
+ *
+ * Eligible constants that already view a page-aligned region of a memory-mapped weights file are not copied: they
+ * are reported separately (CollectResult::already_shared_constants) and stay in the model as they are.
  */
 class SharedWeightsAssigner {
 public:
@@ -60,6 +63,10 @@ public:
         size_t total_shared_constant_bytes = 0;
         /// Sum of original constant data sizes represented by shared constants.
         size_t total_non_shared_constant_bytes_released = 0;
+        /// Number of eligible constants already page-aligned in a memory-mapped file (shared without a copy).
+        size_t already_shared_constants_count = 0;
+        /// Sum of the data sizes of the constants already page-aligned in a memory-mapped file.
+        size_t total_already_shared_constant_bytes = 0;
 
         /// Sets the counts recorded during constant collection.
         /// @param collected_constants_count Number of constants selected for sharing.
@@ -71,15 +78,28 @@ public:
         /// @param alignment Alignment in bytes used for each constant in a source.
         void set_partition_statistics(const PartitionedConstants& partitioned_constants, size_t alignment);
 
+        /// Computes the count and byte total of the constants already page-aligned in a memory-mapped file.
+        /// @param already_shared_constants Constants shared without a copy.
+        void set_already_shared_statistics(const AlreadySharedConstants& already_shared_constants);
+
         /// Formats the recorded statistics as a string.
         /// @return A human-readable representation of the statistics.
         std::string to_string() const;
+
+        /// Creates a view of the recorded statistics: each value is named after its variable.
+        /// partition_constant_counts is a list: its size (the number of shared sources) is named
+        /// "partition_constant_counts.size".
+        /// @return The named statistic values.
+        StatisticsView make_view() const;
     };
 
     /// Collection statistics and the constants grouped for sharing.
     struct CollectResult {
         Statistic statistic;
+        /// Eligible constants to copy into newly allocated page-aligned sources.
         PartitionedConstants partitioned_constants;
+        /// Eligible constants already page-aligned in a memory-mapped file: shared as they are, not copied.
+        AlreadySharedConstants already_shared_constants;
     };
 
     /// Creates an assigner with the supplied configuration.
@@ -102,7 +122,11 @@ public:
 private:
     bool constant_can_be_shared(const ov::op::v0::Constant& constant) const;
 
-    std::tuple<std::vector<SharedConstant>, size_t> collect_weights_to_share(
+    bool constant_fits_source_limit(const ov::op::v0::Constant& constant) const;
+
+    std::optional<AlreadySharedConstant> as_page_aligned_mapped_constant(const SharedConstant& constant) const;
+
+    std::tuple<std::vector<SharedConstant>, AlreadySharedConstants, size_t> collect_weights_to_share(
         const std::shared_ptr<ov::Model>& model) const;
 
     PartitionedConstants partition_constants_by_size(std::vector<SharedConstant>&& constants) const;
