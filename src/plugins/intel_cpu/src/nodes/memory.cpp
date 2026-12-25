@@ -164,6 +164,8 @@ MemoryOutputBase::MemoryOutputBase(const std::shared_ptr<ov::Node>& op, const Gr
     if (!isSupportedOperation(op, errorMessage)) {
         OPENVINO_THROW_NOT_IMPLEMENTED(errorMessage);
     }
+    // the state has to be updated at each inference, even with a constant value
+    constant = ConstantType::StrictNoConst;
     if (created()) {
         context->getMemoryStatesRegister()->registerOutput(this);
     }
@@ -181,6 +183,7 @@ MemoryOutputBase::MemoryOutputBase(const std::string& id,
     if (isDynamic) {
         shapeInference = PassThroughShapeInferFactory().makeShapeInfer();
     }
+    constant = ConstantType::StrictNoConst;
     if (created()) {
         context->getMemoryStatesRegister()->registerOutput(this);
     }
@@ -221,6 +224,29 @@ void MemoryOutputBase::initSupportedPrimitiveDescriptors() {
     supportedPrimitiveDescriptors.emplace_back(config, impl_desc_type::unknown);
 }
 
+// Input and constant nodes are filled before the inference. Checks whether one of them writes to the memory of the
+// edge, directly or through in-place nodes.
+static bool isFilledBeforeInference(const EdgePtr& edge) {
+    const auto parent = edge->getParent();
+    if (parent->getType() == Type::Input || parent->isConstant()) {
+        return true;
+    }
+    // MemoryInput controls the memory of its own edges
+    if (parent->getType() == Type::MemoryInput) {
+        return false;
+    }
+    const auto port = edge->getInputNum();
+    if (const auto inPlacePort = parent->inPlaceOutPort(port); inPlacePort >= 0) {
+        return isFilledBeforeInference(parent->getParentEdgeAt(inPlacePort));
+    }
+    for (size_t i = 0; i < parent->getParentEdges().size(); i++) {
+        if (parent->inPlaceInputPort(i) == port && isFilledBeforeInference(parent->getParentEdgeAt(i))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void MemoryOutputBase::initOptimalPrimitiveDescriptor() {
     // Mimic the parent node memory desc to avoid extra reorder
     auto parentEdge = getParentEdgeAt(0);
@@ -241,7 +267,9 @@ void MemoryOutputBase::initOptimalPrimitiveDescriptor() {
 
     auto config = selected_pd->getConfig();
 
-    const bool parentInplaceConflict = parent->inPlaceOutPort(parentEdge->getInputNum()) >= 0;
+    // the state memory is only known when the inference starts
+    const bool parentInplaceConflict =
+        parent->inPlaceOutPort(parentEdge->getInputNum()) >= 0 || isFilledBeforeInference(parentEdge);
 
     // disable inPlace to avoid inPlace conflict and handle memory copy internally (to get room for optimizations)
     if (parentInplaceConflict) {
@@ -592,6 +620,12 @@ void MemoryInputBase::assignState(MemStatePtr newState) {
     CPU_NODE_ASSERT(newState, " got null state");
     state = newState;
     assignStateHook();
+}
+
+void MemoryInputBase::prepareOutputNode() {
+    if (outputNode && state) {
+        outputNode->assignState(state);
+    }
 }
 
 void MemoryInputBase::execute(const dnnl::stream& strm) {

@@ -916,6 +916,13 @@ std::vector<size_t> Graph::CreateExecutionGraph() {
     std::tie(m_executableGraphNodes, m_executableSyncNodesInds) =
         ExtractExecutableNodesAndSyncPoints(syncNodesInds, graphNodes);
 
+    m_memoryInputNodes.clear();
+    for (const auto& node : graphNodes) {
+        if (auto memoryInput = std::dynamic_pointer_cast<node::MemoryInputBase>(node)) {
+            m_memoryInputNodes.push_back(std::move(memoryInput));
+        }
+    }
+
     if (hasDynNodes) {
         status = Status::ReadyDynamic;
         // Here we use the following heuristic: if the number of sync nodes is less than 10 times of the number of exec
@@ -1689,6 +1696,12 @@ void Graph::Infer(SyncInferRequest* request) {
 
     m_context->allocateMemory();
 
+    // The nodes producing the MemoryOutput input may be executed before MemoryInput, e.g. when they are also used to
+    // compute the initial value. Since they may write directly to the state memory, it has to be set before.
+    for (const auto& node : m_memoryInputNodes) {
+        node->prepareOutputNode();
+    }
+
     switch (status) {
     case Status::ReadyDynamic:
         InferDynamic(request, numaId, UpdateNodes(m_executableGraphNodes));
@@ -1738,8 +1751,7 @@ void Graph::SortTopologically() {
             node->execIndex = ++execIndexCnt;
         };
 
-        // First execute MemoryInput because it will change the memory pointer of
-        // its sibling MemoryOutput. So execute first to avoid potential issue.
+        // Execute MemoryInput as early as possible, to read the state before its sibling MemoryOutput writes it
         for (const auto& node : nodes) {
             if (node->getType() == Type::MemoryInput) {
                 visit(node);
