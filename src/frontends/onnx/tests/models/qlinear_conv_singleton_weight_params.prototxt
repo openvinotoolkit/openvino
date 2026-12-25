@@ -1,0 +1,117 @@
+ir_version: 10
+producer_name: "OpenVINO ONNX Frontend"
+graph {
+  node {
+    input: "x"
+    input: "sx"
+    input: "zx"
+    input: "w"
+    input: "sw"
+    input: "zw"
+    input: "sy"
+    input: "zy"
+    input: "B"
+    output: "y"
+    op_type: "QLinearConv"
+  }
+  name: "test"
+  initializer {
+    data_type: 1
+    float_data: 0.5
+    name: "sx"
+  }
+  initializer {
+    data_type: 2
+    int32_data: 4
+    name: "zx"
+  }
+  initializer {
+    dims: 3
+    dims: 1
+    dims: 1
+    dims: 1
+    data_type: 2
+    int32_data: 5
+    int32_data: 6
+    int32_data: 7
+    name: "w"
+  }
+  initializer {
+    dims: 1
+    data_type: 1
+    float_data: 0.25
+    name: "sw"
+  }
+  initializer {
+    dims: 1
+    data_type: 2
+    int32_data: 3
+    name: "zw"
+  }
+  initializer {
+    data_type: 1
+    float_data: 0.125
+    name: "sy"
+  }
+  initializer {
+    data_type: 2
+    int32_data: 30
+    name: "zy"
+  }
+  initializer {
+    dims: 3
+    data_type: 6
+    int32_data: 1
+    int32_data: -1
+    int32_data: 2
+    name: "B"
+  }
+  input {
+    name: "x"
+    type {
+      tensor_type {
+        elem_type: 2
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 2
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "y"
+    type {
+      tensor_type {
+        elem_type: 2
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 3
+          }
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 2
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 10
+}

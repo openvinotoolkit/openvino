@@ -7,9 +7,10 @@
 
 #include "core/null_node.hpp"
 #include "core/operator_set.hpp"
-#include "exceptions.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/reshape.hpp"
 
 using namespace ov::op;
 
@@ -37,6 +38,17 @@ extern std::shared_ptr<ov::Node> make_fake_quantize(const ov::Output<ov::Node>& 
 }  // namespace detail
 
 namespace opset_1 {
+namespace {
+ov::Output<ov::Node> scalarize_singleton(const ov::Output<ov::Node>& param) {
+    const auto& shape = param.get_partial_shape();
+    if (shape.rank() == 1 && shape[0] == 1) {
+        const auto target = std::make_shared<v0::Constant>(ov::element::i64, ov::Shape{0});
+        return std::make_shared<v1::Reshape>(param, target, false)->output(0);
+    }
+    return param;
+}
+}  // namespace
+
 ov::OutputVector qlinear_conv(const ov::frontend::onnx::Node& node) {
     const ov::OutputVector& inputs = node.get_ov_inputs();
 
@@ -55,11 +67,11 @@ ov::OutputVector qlinear_conv(const ov::frontend::onnx::Node& node) {
                                                      std::make_shared<v0::Convert>(x_zero_point, ov::element::f32),
                                                      1,
                                                      node)[0];
-    w = ai_onnx::opset_13::detail::dequantize_linear(w,
-                                                     w_scale,
-                                                     std::make_shared<v0::Convert>(w_zero_point, ov::element::f32),
-                                                     1,
-                                                     node)[0];
+    // QLinearConv weight parameters are indexed by output channel (axis 0).
+    // Interpret length-one vectors as scalars, as before the axis correction.
+    const auto w_scale_for_dq = scalarize_singleton(w_scale);
+    const auto w_zero_point_for_dq = std::make_shared<v0::Convert>(scalarize_singleton(w_zero_point), ov::element::f32);
+    w = ai_onnx::opset_13::detail::dequantize_linear(w, w_scale_for_dq, w_zero_point_for_dq, 0, node)[0];
 
     if (!ov::op::util::is_null(B)) {
         B = std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(B, x_scale.get_element_type()),
