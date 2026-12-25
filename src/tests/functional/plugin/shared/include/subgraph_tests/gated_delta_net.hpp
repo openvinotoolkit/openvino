@@ -18,4 +18,9 @@ TEST_P(GatedDeltaNet, CompareWithRefs) {
     CheckNumberOfNodesWithType(function, {"Multiply"}, 0);
     CheckNumberOfNodesWithType(function, {"Divide"}, 0);
 };
+
+TEST_P(GatedDeltaNetPerKeyGate, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    run();
+};
 }  // namespace ov::test

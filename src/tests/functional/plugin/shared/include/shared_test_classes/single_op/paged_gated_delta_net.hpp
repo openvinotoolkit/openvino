@@ -38,9 +38,19 @@ protected:
     void compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) override;
     void SetUp() override;
 
+    // Gate [tokens, v_heads, qk_head_size] (per-key decay, Kimi Delta Attention) instead of [tokens, v_heads].
+    bool per_key_gate = false;
+
 private:
     std::map<std::shared_ptr<ov::Node>, ov::Tensor> host_inputs;
     ov::element::Type data_type;
+};
+
+class PagedGatedDeltaNetPerKeyGateLayerTest : public PagedGatedDeltaNetLayerTest {
+public:
+    PagedGatedDeltaNetPerKeyGateLayerTest() {
+        per_key_gate = true;
+    }
 };
 
 }  // namespace ov::test
