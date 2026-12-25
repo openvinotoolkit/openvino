@@ -161,7 +161,7 @@ struct custom_gpu_primitive_impl : typed_primitive_impl<custom_gpu_primitive> {
         auto& stream = instance.get_network().get_stream();
         kernel_arguments_data args;
         for (const auto& dep : instance.dependencies()) {
-            args.inputs.push_back(dep.first->output_memory_ptr());
+            args.inputs.push_back(dep.first->output_memory_ptr(dep.second));
         }
         for (size_t i = 0; i < instance.outputs_memory_count(); i++) {
             args.outputs.push_back(instance.output_memory_ptr(i));
@@ -177,7 +177,7 @@ struct custom_gpu_primitive_impl : typed_primitive_impl<custom_gpu_primitive> {
         auto& stream = instance.get_network().get_stream();
         kernel_arguments_data args;
         for (const auto& dep : instance.dependencies()) {
-            args.inputs.push_back(dep.first->output_memory_ptr());
+            args.inputs.push_back(dep.first->output_memory_ptr(dep.second));
         }
         for (size_t i = 0; i < instance.outputs_memory_count(); i++) {
             args.outputs.push_back(instance.output_memory_ptr(i));
