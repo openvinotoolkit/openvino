@@ -1580,9 +1580,10 @@ void serialize_compiled_state(v1::subgraphs::Context& context,
                     stream & model_str;
                     std::stringstream ss(model_str);
                     mutable_pyramid->_compiled_models[i] =
-                        submodel_ctx->plugin->get_core()->import_model(ss,
-                                                                       submodel_ctx->device,
-                                                                       submodel_ctx->import_config);
+                        ov::npuw::s11n::import_backend_model(submodel_ctx->plugin,
+                                                             ss,
+                                                             submodel_ctx->device,
+                                                             submodel_ctx->import_config);
                 }
                 if (submodel_ctx->compiled_model) {
                     mutable_pyramid->_compiled_models[num_models - 1] = submodel_ctx->compiled_model;
@@ -1620,10 +1621,10 @@ void serialize_compiled_state(v1::subgraphs::Context& context,
                 std::string model_str;
                 stream & model_str;
                 std::stringstream ss(model_str);
-                mutable_hfa->_compiled_tile_model =
-                    submodel_ctx->plugin->get_core()->import_model(ss,
-                                                                   submodel_ctx->device,
-                                                                   submodel_ctx->import_config);
+                mutable_hfa->_compiled_tile_model = ov::npuw::s11n::import_backend_model(submodel_ctx->plugin,
+                                                                                         ss,
+                                                                                         submodel_ctx->device,
+                                                                                         submodel_ctx->import_config);
                 LOG_DEBUG("Imported compiled tile model for host flash attention");
             }
         }
@@ -1641,9 +1642,10 @@ void serialize_compiled_state(v1::subgraphs::Context& context,
                 stream & model_str;
                 std::stringstream ss(model_str);
                 mutable_hfa->_compiled_masked_tile_model =
-                    submodel_ctx->plugin->get_core()->import_model(ss,
-                                                                   submodel_ctx->device,
-                                                                   submodel_ctx->import_config);
+                    ov::npuw::s11n::import_backend_model(submodel_ctx->plugin,
+                                                         ss,
+                                                         submodel_ctx->device,
+                                                         submodel_ctx->import_config);
             }
         }
         if (stream.input()) {
