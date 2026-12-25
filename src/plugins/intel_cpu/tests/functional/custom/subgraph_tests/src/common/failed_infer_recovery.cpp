@@ -216,6 +216,66 @@ TEST_P(FailedInferRecoveryCPUTest, ValidInferenceAfterCancellation) {
     compare_output(expected, inferRequest.get_output_tensor());
 }
 
+// Single stream with a single thread runs infer() on the caller thread through the optimized path.
+const ov::AnyMap single_thread_config{ov::hint::inference_precision(ov::element::f32),
+                                      ov::inference_num_threads(1),
+                                      ov::streams::num(1)};
+
+TEST(smoke_FailedInferRecoverySingleThreadCPUTest, ValidInferenceAfterShapeInferenceFailure) {
+    ov::Core core;
+    auto compiled = core.compile_model(make_model(false), ov::test::utils::DEVICE_CPU, single_thread_config);
+    auto request1 = compiled.create_infer_request();
+    auto request2 = compiled.create_infer_request();
+
+    const auto result = infer_with_trigger(request1, 1);
+    ov::Tensor expected(result.get_element_type(), result.get_shape());
+    result.copy_to(expected);
+
+    ASSERT_THROW(infer_with_trigger(request1, 2), ov::Exception);
+
+    for (auto* request : {&request2, &request1}) {
+        const auto actual = infer_with_trigger(*request, 1);
+        ASSERT_EQ(expected.get_shape(), actual.get_shape());
+        for (size_t i = 0; i < expected.get_size(); ++i) {
+            ASSERT_EQ(expected.data<float>()[i], actual.data<float>()[i]);
+        }
+    }
+}
+
+TEST(smoke_FailedInferRecoverySingleThreadCPUTest, ValidInferenceAfterExecutionFailure) {
+    ov::Core core;
+    auto compiled = core.compile_model(make_execution_model(false), ov::test::utils::DEVICE_CPU, single_thread_config);
+    auto request1 = compiled.create_infer_request();
+    auto request2 = compiled.create_infer_request();
+
+    auto infer_with = [](ov::InferRequest& request, float value) {
+        auto data = request.get_input_tensor(0);
+        data.set_shape({1, 4});
+        std::fill_n(data.data<float>(), 4, value);
+        request.infer();
+    };
+    // Output is data + sum(data), see make_execution_model().
+    auto check_output = [](ov::InferRequest& request, float value) {
+        auto output = request.get_output_tensor();
+        ASSERT_EQ(output.get_shape(), (ov::Shape{1, 4}));
+        for (size_t i = 0; i < output.get_size(); ++i) {
+            ASSERT_EQ(output.data<float>()[i], value + 4 * value);
+        }
+    };
+
+    infer_with(request1, 1.0f);
+    check_output(request1, 1.0f);
+
+    // 4 * 9 == failing_input_sum
+    ASSERT_THROW(infer_with(request1, 9.0f), ov::Exception);
+
+    infer_with(request2, 2.0f);
+    check_output(request2, 2.0f);
+
+    infer_with(request1, 3.0f);
+    check_output(request1, 3.0f);
+}
+
 INSTANTIATE_TEST_SUITE_P(smoke_FailedInferRecovery,
                          FailedInferRecoveryCPUTest,
                          testing::Bool(),

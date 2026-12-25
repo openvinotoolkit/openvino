@@ -43,8 +43,10 @@ public:
      */
     ~CPUStreamsExecutor() override;
 
+    /** @brief With zero streams behaves like execute(), otherwise the task must not throw */
     void run(Task task) override;
 
+    /** @brief Runs the task and those queued by nested calls on this thread, then rethrows the first exception */
     void execute(Task task) override;
 
     int get_stream_id() override;

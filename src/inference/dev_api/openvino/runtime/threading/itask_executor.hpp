@@ -59,6 +59,7 @@ public:
     /**
      * @brief Execute ov::Task inside task executor context
      * @param task A task to start
+     * @note Whether an exception thrown by the task reaches the caller depends on the implementation
      */
     virtual void run(Task task) = 0;
 
