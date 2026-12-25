@@ -437,6 +437,36 @@ try to use GPU first, and then use CPU if GPU is busy:
            ov::CompiledModel compiled_model = core.compile_model(model, "AUTO:GPU,CPU", ov::hint::performance_mode(ov::hint::PerformanceMode::CUMULATIVE_THROUGHPUT));
 
 
+.. note::
+
+   In ``CUMULATIVE_THROUGHPUT`` mode, on Linux and Windows, AUTO pins CPU inference threads when CPU is in the device list.
+   These threads can compete with the host threads of other devices, such as GPU, and reduce their throughput.
+   To mitigate this, set ``ov::hint::enable_cpu_reservation(true)`` for the GPU only, so that the reserved
+   CPU cores are not used by models compiled afterwards in the same process, until the reserving compiled model is released.
+   The CPU device is then limited to the remaining cores.
+   This property is supported only by the CPU and GPU devices, on Linux and Windows.
+   Setting it at the top level of ``AUTO`` would also apply it to the CPU, so use ``ov::device::properties``:
+
+.. tab-set::
+
+   .. tab-item:: Python
+      :sync: py
+
+      .. doxygensnippet:: docs/articles_en/assets/snippets/ov_auto.py
+         :language: python
+         :fragment: [py_ov_auto_cumulative_cpu_reservation]
+
+   .. tab-item:: C++
+      :sync: cpp
+
+      .. doxygensnippet:: docs/articles_en/assets/snippets/AUTO0.cpp
+         :language: cpp
+         :fragment: [part_cumulative_cpu_reservation]
+
+Keep in mind that ``CUMULATIVE_THROUGHPUT`` across all devices in a SoC (e.g., NPU, iGPU, and CPU) can
+cause contention for threads, memory capacity and bandwidth, and power. It may even result in lower
+performance than using a single device.
+
 If AUTO is used without specifying any device names, and if there are multiple GPUs in the system, ``CUMULATIVE_THROUGHPUT`` mode will use all of the GPUs by default. If the system has more than two GPU devices, AUTO will remove CPU from the device candidate list to keep the GPUs running at full capacity. A full list of system devices and their unique identifiers can be queried using ov::Core::get_available_devices (for more information, see :doc:`Query Device Properties <query-device-properties>`). To explicitly specify which GPUs to use, set their priority when compiling with AUTO:
 
 .. tab-set::
