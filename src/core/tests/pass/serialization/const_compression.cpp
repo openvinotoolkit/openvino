@@ -13,6 +13,7 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/cos.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/sin.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -510,4 +511,76 @@ TEST_F(SerializationConstantCompressionTest, SaveModelCompressToFp16PreservesBit
 
     ASSERT_NE(reloaded_weight, nullptr);
     EXPECT_EQ(reloaded_weight->get_element_type(), ov::element::f16);
+}
+
+TEST_F(SerializationConstantCompressionTest, SaveModelCompressToFp16PreservesBitExactF32Gather2DAngleTable) {
+    // Pixtral / Mistral 3 vision tower shape: [12100, 64] (110x110 spatial patches, head_dim=64).
+    constexpr size_t grid_side = 110;
+    constexpr size_t num_positions = grid_side * grid_side;
+    constexpr size_t angle_dim = 64;
+
+    std::vector<float> inv_freq(angle_dim);
+    for (size_t c = 0; c < angle_dim; ++c) {
+        inv_freq[c] = 1.0f / std::pow(10000.0f, static_cast<float>(2 * (c / 2)) / static_cast<float>(angle_dim));
+    }
+    std::vector<float> angle_table_vals(num_positions * angle_dim);
+    for (size_t pos = 0; pos < num_positions; ++pos) {
+        const float h = static_cast<float>(pos / grid_side);
+        const float w = static_cast<float>(pos % grid_side);
+        for (size_t c = 0; c < angle_dim; ++c) {
+            const float coord = (c % 2 == 0) ? h : w;
+            angle_table_vals[pos * angle_dim + c] = coord * inv_freq[c];
+        }
+    }
+    const std::vector<float> embed_vals(128 * angle_dim, 0.25f);
+
+    auto patch_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+    auto token_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+
+    auto angle_table =
+        ov::op::v0::Constant::create(ov::element::f32, ov::Shape{num_positions, angle_dim}, angle_table_vals);
+    angle_table->set_friendly_name("vision_rope_table");
+    auto gathered_angles =
+        std::make_shared<ov::op::v8::Gather>(angle_table,
+                                             patch_ids,
+                                             ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
+    auto sin_out = std::make_shared<ov::op::v0::Sin>(gathered_angles);
+    auto cos_out = std::make_shared<ov::op::v0::Cos>(gathered_angles);
+
+    auto embed_table = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{128, angle_dim}, embed_vals);
+    embed_table->set_friendly_name("token_embedding_table");
+    auto gathered_embed =
+        std::make_shared<ov::op::v8::Gather>(embed_table,
+                                             token_ids,
+                                             ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
+
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{sin_out, cos_out, gathered_embed},
+                                             ov::ParameterVector{patch_ids, token_ids});
+
+    ov::save_model(model, m_out_xml_path_1, /*compress_to_fp16=*/true);
+
+    ov::Core core;
+    auto reloaded = core.read_model(m_out_xml_path_1);
+
+    std::shared_ptr<ov::op::v0::Constant> reloaded_angle_table;
+    std::shared_ptr<ov::op::v0::Constant> reloaded_embed_table;
+    for (const auto& op : reloaded->get_ordered_ops()) {
+        if (auto c = ov::as_type_ptr<ov::op::v0::Constant>(op)) {
+            if (c->get_friendly_name() == "vision_rope_table" ||
+                c->get_friendly_name() == "vision_rope_table_compressed") {
+                reloaded_angle_table = c;
+            } else if (c->get_friendly_name() == "token_embedding_table" ||
+                       c->get_friendly_name() == "token_embedding_table_compressed") {
+                reloaded_embed_table = c;
+            }
+        }
+    }
+
+    ASSERT_NE(reloaded_angle_table, nullptr);
+    EXPECT_EQ(reloaded_angle_table->get_element_type(), ov::element::f32);
+    EXPECT_TRUE(ov::is_conversion_disabled(reloaded_angle_table, ov::element::f16));
+    EXPECT_EQ(reloaded_angle_table->get_vector<float>(), angle_table_vals);
+
+    ASSERT_NE(reloaded_embed_table, nullptr);
+    EXPECT_EQ(reloaded_embed_table->get_element_type(), ov::element::f16);
 }

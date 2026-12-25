@@ -25,6 +25,7 @@
 #include "openvino/op/fake_convert.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/gather_elements.hpp"
 #include "openvino/op/gather_nd.hpp"
 #include "openvino/op/if.hpp"
 #include "openvino/op/interpolate.hpp"
@@ -1504,6 +1505,241 @@ TEST_F(MarkTrigInputConstantsTests, LoopMergedInputBackEdgePreservesDeltaAndInit
         auto proj_out = loop->get_iter_value(proj_res, -1);
 
         return std::make_shared<ov::Model>(ov::OutputVector{sin_out, proj_out}, ov::ParameterVector{hidden_in});
+    };
+
+    model = build_model(false);
+    model_ref = build_model(true);
+}
+
+enum class GatherOpKind {
+    GatherV8,
+    GatherNDV8,
+    GatherElementsV6,
+    ReshapeThenGatherV8,
+};
+
+struct GatherTrigTableParam {
+    ov::element::Type element_type;
+    ov::Shape shape;
+    GatherOpKind kind;
+    bool expect_preserved;
+    std::string name;
+};
+
+class MarkTrigInputConstantsGatherTableTest : public MarkTrigInputConstantsTests,
+                                              public testing::WithParamInterface<GatherTrigTableParam> {
+public:
+    static std::string get_test_name(const testing::TestParamInfo<GatherTrigTableParam>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(MarkTrigInputConstantsGatherTableTest, RespectsGatherDataTableBounds) {
+    const auto& param = GetParam();
+    const size_t num_elems = ov::shape_size(param.shape);
+    const auto make_const = [&](ov::element::Type type) {
+        if (type == ov::element::f64) {
+            return v0::Constant::create(ov::element::f64, param.shape, std::vector<double>(num_elems, 0.125));
+        }
+        return v0::Constant::create(type, param.shape, std::vector<float>(num_elems, 0.125f));
+    };
+
+    const auto build_model = [&](bool is_ref) {
+        std::shared_ptr<ov::Node> table_node;
+        if (!is_ref || param.expect_preserved) {
+            auto table = make_const(param.element_type);
+            if (is_ref) {
+                ov::disable_conversion(table, ov::element::f16);
+            }
+            table_node = table;
+        } else {
+            auto table_f16 = make_const(ov::element::f16);
+            table_node = std::make_shared<v0::Convert>(table_f16, param.element_type);
+        }
+
+        std::shared_ptr<v0::Parameter> indices;
+        std::shared_ptr<ov::Node> gathered;
+        switch (param.kind) {
+        case GatherOpKind::GatherV8: {
+            indices = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+            gathered = std::make_shared<ov::op::v8::Gather>(table_node,
+                                                            indices,
+                                                            v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
+            break;
+        }
+        case GatherOpKind::GatherNDV8: {
+            indices = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{-1, 2});
+            gathered = std::make_shared<ov::op::v8::GatherND>(table_node, indices);
+            break;
+        }
+        case GatherOpKind::GatherElementsV6: {
+            indices = std::make_shared<v0::Parameter>(ov::element::i64, ov::Shape{4, 64});
+            gathered = std::make_shared<ov::op::v6::GatherElements>(table_node, indices, 0);
+            break;
+        }
+        case GatherOpKind::ReshapeThenGatherV8: {
+            indices = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+            const int64_t flat_rows = static_cast<int64_t>(param.shape[0] * param.shape[1]);
+            const int64_t cols = static_cast<int64_t>(param.shape[2]);
+            auto flat_table =
+                std::make_shared<v1::Reshape>(table_node,
+                                              v0::Constant::create(ov::element::i64, ov::Shape{2}, {flat_rows, cols}),
+                                              false);
+            gathered = std::make_shared<ov::op::v8::Gather>(flat_table,
+                                                            indices,
+                                                            v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
+            break;
+        }
+        }
+
+        auto sin_out = std::make_shared<v0::Sin>(gathered);
+        auto cos_out = std::make_shared<v0::Cos>(gathered);
+        return std::make_shared<ov::Model>(ov::OutputVector{sin_out, cos_out}, ov::ParameterVector{indices});
+    };
+
+    model = build_model(false);
+    model_ref = build_model(true);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MarkTrigInputConstantsGatherTable,
+    MarkTrigInputConstantsGatherTableTest,
+    testing::Values(
+        GatherTrigTableParam{ov::element::f32,
+                             ov::Shape{12100, 64},
+                             GatherOpKind::GatherV8,
+                             true,
+                             "Pixtral2DTableGatherV8"},
+        GatherTrigTableParam{ov::element::f32,
+                             ov::Shape{32, 32, 64},
+                             GatherOpKind::GatherNDV8,
+                             true,
+                             "Vision3DGridGatherND"},
+        GatherTrigTableParam{ov::element::f32,
+                             ov::Shape{128, 64},
+                             GatherOpKind::GatherElementsV6,
+                             true,
+                             "GatherElements2DTable"},
+        GatherTrigTableParam{ov::element::f32,
+                             ov::Shape{110, 110, 64},
+                             GatherOpKind::ReshapeThenGatherV8,
+                             true,
+                             "Vision3DGridReshapeThenGatherV8"},
+        GatherTrigTableParam{ov::element::f64, ov::Shape{128, 64}, GatherOpKind::GatherV8, true, "GatherTable2DF64"},
+        GatherTrigTableParam{ov::element::f32,
+                             ov::Shape{16384, 128},
+                             GatherOpKind::GatherV8,
+                             true,
+                             "GatherBoundary2MElements"},
+        GatherTrigTableParam{ov::element::f32,
+                             ov::Shape{16385, 128},
+                             GatherOpKind::GatherV8,
+                             false,
+                             "GatherExceedsMaxElements"},
+        GatherTrigTableParam{ov::element::f32,
+                             ov::Shape{2, 2, 16, 16},
+                             GatherOpKind::GatherV8,
+                             false,
+                             "GatherExceedsMaxNonUnitDims4D"}),
+    MarkTrigInputConstantsGatherTableTest::get_test_name);
+
+TEST_F(MarkTrigInputConstantsTests, GatherDiamondOrderIndependentPreserves2DTable) {
+    // 2D angle table feeds a shared intermediate op (Negative) consumed by both a direct Sin
+    // (visited first in non-Gather mode) and Gather -> Cos. Upgrading both the intermediate op
+    // and the 2D table to Gather-data mode must preserve the table regardless of traversal order.
+    const std::vector<float> vals(128 * 64, 0.125f);
+    const auto build_model = [&](bool is_ref) {
+        auto indices = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+        auto table = v0::Constant::create(ov::element::f32, ov::Shape{128, 64}, vals);
+        if (is_ref) {
+            ov::disable_conversion(table, ov::element::f16);
+        }
+        auto shared_neg = std::make_shared<v0::Negative>(table);
+        auto direct_sin = std::make_shared<v0::Sin>(shared_neg);
+        auto gathered = std::make_shared<ov::op::v8::Gather>(shared_neg,
+                                                             indices,
+                                                             v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
+        auto gather_cos = std::make_shared<v0::Cos>(gathered);
+        return std::make_shared<ov::Model>(ov::OutputVector{direct_sin, gather_cos}, ov::ParameterVector{indices});
+    };
+
+    model = build_model(false);
+    model_ref = build_model(true);
+}
+
+TEST_F(MarkTrigInputConstantsTests, GatherAcrossIfSubgraphBoundariesPreserves2DTable) {
+    const std::vector<float> vals(128 * 64, 0.125f);
+    const auto build_model = [&](bool is_ref) {
+        auto indices_outer = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+        auto cond = v0::Constant::create(ov::element::boolean, ov::Shape{1}, {true});
+        auto outer_table = v0::Constant::create(ov::element::f32, ov::Shape{128, 64}, vals);
+        auto inner_table = v0::Constant::create(ov::element::f32, ov::Shape{128, 64}, vals);
+        if (is_ref) {
+            ov::disable_conversion(outer_table, ov::element::f16);
+            ov::disable_conversion(inner_table, ov::element::f16);
+        }
+
+        // Then-body: Gather inside If reads outer 2D table and feeds Sin.
+        auto then_table_param = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{128, 64});
+        auto then_idx_param = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+        auto then_gather =
+            std::make_shared<ov::op::v8::Gather>(then_table_param,
+                                                 then_idx_param,
+                                                 v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
+        auto then_sin = std::make_shared<v0::Sin>(then_gather);
+        auto then_table_res = std::make_shared<v0::Result>(inner_table);
+        auto then_sin_res = std::make_shared<v0::Result>(then_sin);
+        auto then_body = std::make_shared<ov::Model>(ov::OutputVector{then_table_res, then_sin_res},
+                                                     ov::ParameterVector{then_table_param, then_idx_param});
+
+        // Else-body: passes through outer 2D table for outer Gather -> Cos.
+        auto else_table_param = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{128, 64});
+        auto else_idx_param = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+        auto else_gather =
+            std::make_shared<ov::op::v8::Gather>(else_table_param,
+                                                 else_idx_param,
+                                                 v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
+        auto else_table_res = std::make_shared<v0::Result>(else_table_param);
+        auto else_out_res = std::make_shared<v0::Result>(else_gather);
+        auto else_body = std::make_shared<ov::Model>(ov::OutputVector{else_table_res, else_out_res},
+                                                     ov::ParameterVector{else_table_param, else_idx_param});
+
+        auto if_op = std::make_shared<ov::op::v8::If>(cond);
+        if_op->set_then_body(then_body);
+        if_op->set_else_body(else_body);
+        if_op->set_input(outer_table, then_table_param, else_table_param);
+        if_op->set_input(indices_outer, then_idx_param, else_idx_param);
+        auto table_out = if_op->set_output(then_table_res, else_table_res);
+        auto sin_out = if_op->set_output(then_sin_res, else_out_res);
+
+        // Outer Gather reads inner_table from If output and feeds Cos.
+        auto outer_gather =
+            std::make_shared<ov::op::v8::Gather>(table_out,
+                                                 indices_outer,
+                                                 v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
+        auto outer_cos = std::make_shared<v0::Cos>(outer_gather);
+        return std::make_shared<ov::Model>(ov::OutputVector{outer_cos, sin_out}, ov::ParameterVector{indices_outer});
+    };
+
+    model = build_model(false);
+    model_ref = build_model(true);
+}
+
+TEST_F(MarkTrigInputConstantsTests, GatherNotFeedingTrigCompresses2DTable) {
+    const std::vector<float> vals(128 * 64, 0.25f);
+    const auto build_model = [&](bool is_ref) {
+        auto indices = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+        std::shared_ptr<ov::Node> embed_table;
+        if (is_ref) {
+            auto embed_f16 = v0::Constant::create(ov::element::f16, ov::Shape{128, 64}, vals);
+            embed_table = std::make_shared<v0::Convert>(embed_f16, ov::element::f32);
+        } else {
+            embed_table = v0::Constant::create(ov::element::f32, ov::Shape{128, 64}, vals);
+        }
+        auto gathered = std::make_shared<ov::op::v8::Gather>(embed_table,
+                                                             indices,
+                                                             v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
+        return std::make_shared<ov::Model>(ov::OutputVector{gathered}, ov::ParameterVector{indices});
     };
 
     model = build_model(false);

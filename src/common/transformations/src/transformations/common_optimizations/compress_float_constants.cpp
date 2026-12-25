@@ -5,9 +5,11 @@
 #include "transformations/common_optimizations/compress_float_constants.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -26,6 +28,7 @@
 #include "openvino/op/exp.hpp"
 #include "openvino/op/fake_convert.hpp"
 #include "openvino/op/fake_quantize.hpp"
+#include "openvino/op/gather_elements.hpp"
 #include "openvino/op/log.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
@@ -196,8 +199,15 @@ public:
 };
 
 constexpr size_t max_trig_sensitive_constant_elements = 4096;
+constexpr size_t max_trig_sensitive_non_unit_dims = 1;
+// Precomputed 2D/3D RoPE angle lookup tables (e.g., Pixtral vision [12100, 64] = 774,400 elements,
+// or high-res/long-context tables up to [16384, 128] / [32768, 64]) reached via Gather data input (port 0).
+// Capped at 2M elements (~8 MiB in f32, +4 MiB over f16) and at most 3 non-unit dims so large
+// embedding or dense weight tables cannot be preserved accidentally.
+constexpr size_t max_gather_trig_constant_elements = 2 * 1024 * 1024;
+constexpr size_t max_gather_trig_non_unit_dims = 3;
 
-bool is_trig_sensitive_constant(const v0::Constant* constant) {
+bool is_trig_sensitive_constant(const v0::Constant* constant, bool via_gather_data) {
     const auto& element_type = constant->get_element_type();
     if (element_type != ov::element::f32 && element_type != ov::element::f64) {
         return false;
@@ -205,14 +215,17 @@ bool is_trig_sensitive_constant(const v0::Constant* constant) {
 
     const auto& shape = constant->get_shape();
     const auto num_elements = ov::shape_size(shape);
-    if (num_elements == 0 || num_elements > max_trig_sensitive_constant_elements) {
+    const size_t max_elements =
+        via_gather_data ? max_gather_trig_constant_elements : max_trig_sensitive_constant_elements;
+    if (num_elements == 0 || num_elements > max_elements) {
         return false;
     }
 
-    const auto non_unit_dims = std::count_if(shape.begin(), shape.end(), [](size_t dim) {
+    const auto non_unit_dims = static_cast<size_t>(std::count_if(shape.begin(), shape.end(), [](size_t dim) {
         return dim > 1;
-    });
-    return non_unit_dims <= 1;
+    }));
+    const size_t max_non_unit_dims = via_gather_data ? max_gather_trig_non_unit_dims : max_trig_sensitive_non_unit_dims;
+    return non_unit_dims <= max_non_unit_dims;
 }
 
 std::optional<ov::Dimension> get_matmul_contraction_dim(const ov::PartialShape& shape, bool is_lhs, bool transpose) {
@@ -282,11 +295,30 @@ bool is_angle_propagating_op(const ov::Node* node) {
                               ov::op::v4::Range,
                               ov::op::v8::Slice,
                               ov::op::util::BroadcastBase,
-                              ov::op::util::GatherBase,
-                              ov::op::util::GatherNDBase,
                               ov::op::util::ScatterNDBase,
                               ov::op::util::SqueezeBase>(node);
 }
+
+enum TrigReachMode : uint8_t {
+    kDirect = 1 << 0,
+    kViaGatherData = 1 << 1,
+};
+
+constexpr uint8_t reach_mode_bits(bool via_gather_data) noexcept {
+    // kViaGatherData strictly relaxes kDirect's constant limits, so visiting a node/port in Gather-data mode
+    // also covers any subsequent direct-mode visit.
+    return via_gather_data ? static_cast<uint8_t>(kDirect | kViaGatherData) : static_cast<uint8_t>(kDirect);
+}
+
+struct TrigSeed {
+    ov::Output<ov::Node> output;
+    bool via_gather_data;
+};
+
+struct TrigWorkItem {
+    ov::Node* node;
+    bool via_gather_data;
+};
 
 struct SubgraphPortKey {
     const ov::Node* node;
@@ -304,27 +336,27 @@ struct SubgraphPortKeyHash {
 };
 
 struct TrigTraversalState {
-    std::unordered_set<const ov::Node*> visited;
+    std::unordered_map<const ov::Node*, uint8_t> visited;
     std::unordered_set<const ov::Model*> scanned_models;
-    std::unordered_set<const ov::Node*> propagated_body_params;
-    std::unordered_set<const ov::Node*> processed_merged_params;
-    std::unordered_set<SubgraphPortKey, SubgraphPortKeyHash> visited_subgraph_outputs;
+    std::unordered_map<const ov::Node*, uint8_t> propagated_body_params;
+    std::unordered_map<const ov::Node*, uint8_t> processed_merged_params;
+    std::unordered_map<SubgraphPortKey, uint8_t, SubgraphPortKeyHash> visited_subgraph_outputs;
 };
 
 void mark_trig_input_constants_in_model(const std::shared_ptr<ov::Model>& model,
-                                        const std::vector<ov::Output<ov::Node>>& extra_seeds,
+                                        const std::vector<TrigSeed>& extra_seeds,
                                         TrigTraversalState& state) {
     if (!model) {
         return;
     }
 
-    std::deque<ov::Node*> worklist;
-    std::function<void(const ov::Output<ov::Node>&)> enqueue_output;
+    std::deque<TrigWorkItem> worklist;
+    std::function<void(const ov::Output<ov::Node>&, bool)> enqueue_output;
 
     auto traverse_subgraph_body = [&](ov::op::util::MultiSubGraphOp* multi_subgraph,
                                       size_t body_idx,
                                       const std::shared_ptr<ov::Model>& body,
-                                      const std::vector<ov::Output<ov::Node>>& body_seeds) {
+                                      const std::vector<TrigSeed>& body_seeds) {
         mark_trig_input_constants_in_model(body, body_seeds, state);
 
         const auto& body_params = body->get_parameters();
@@ -332,9 +364,9 @@ void mark_trig_input_constants_in_model(const std::shared_ptr<ov::Model>& model,
         const auto& input_descs = multi_subgraph->get_input_descriptions(static_cast<int>(body_idx));
 
         // Follow MergedInputDescription back-edges (Loop / TensorIterator) to a fixed point.
-        // Each merged parameter is expanded at most once via state.processed_merged_params.
+        // Each merged parameter is expanded at most once per reachability mode via state.processed_merged_params.
         while (true) {
-            std::vector<ov::Output<ov::Node>> backedge_seeds;
+            std::vector<TrigSeed> backedge_seeds;
             for (const auto& desc : input_descs) {
                 const auto* merged =
                     ov::as_type<const ov::op::util::MultiSubGraphOp::MergedInputDescription>(desc.get());
@@ -344,9 +376,18 @@ void mark_trig_input_constants_in_model(const std::shared_ptr<ov::Model>& model,
                 }
                 const ov::Node* body_param = body_params[merged->m_body_parameter_index].get();
                 const auto& body_result = body_results[merged->m_body_value_index];
-                if (body_param && body_result && body_result->get_input_size() > 0 && state.visited.count(body_param) &&
-                    state.processed_merged_params.insert(body_param).second) {
-                    backedge_seeds.push_back(body_result->input_value(0));
+                if (!body_param || !body_result || body_result->get_input_size() == 0) {
+                    continue;
+                }
+                const auto visited_it = state.visited.find(body_param);
+                if (visited_it == state.visited.end()) {
+                    continue;
+                }
+                const uint8_t reached_bits = visited_it->second;
+                auto& done_bits = state.processed_merged_params[body_param];
+                if ((done_bits & reached_bits) != reached_bits) {
+                    done_bits |= reached_bits;
+                    backedge_seeds.push_back({body_result->input_value(0), (reached_bits & kViaGatherData) != 0});
                 }
             }
             if (backedge_seeds.empty()) {
@@ -355,21 +396,30 @@ void mark_trig_input_constants_in_model(const std::shared_ptr<ov::Model>& model,
             mark_trig_input_constants_in_model(body, backedge_seeds, state);
         }
 
-        // Propagate newly reached body parameters to the parent graph at most once per parameter.
+        // Propagate newly reached body parameters to the parent graph at most once per reachability mode.
         for (const auto& desc : input_descs) {
             if (!desc || desc->m_body_parameter_index >= body_params.size() ||
                 desc->m_input_index >= multi_subgraph->get_input_size()) {
                 continue;
             }
             const ov::Node* body_param = body_params[desc->m_body_parameter_index].get();
-            if (body_param && state.visited.count(body_param) &&
-                state.propagated_body_params.insert(body_param).second) {
-                enqueue_output(multi_subgraph->input_value(desc->m_input_index));
+            if (!body_param) {
+                continue;
+            }
+            const auto visited_it = state.visited.find(body_param);
+            if (visited_it == state.visited.end()) {
+                continue;
+            }
+            const uint8_t reached_bits = visited_it->second;
+            auto& done_bits = state.propagated_body_params[body_param];
+            if ((done_bits & reached_bits) != reached_bits) {
+                done_bits |= reached_bits;
+                enqueue_output(multi_subgraph->input_value(desc->m_input_index), (reached_bits & kViaGatherData) != 0);
             }
         }
     };
 
-    enqueue_output = [&](const ov::Output<ov::Node>& output) {
+    enqueue_output = [&](const ov::Output<ov::Node>& output, bool via_gather_data) {
         if (!output.get_element_type().is_real()) {
             return;
         }
@@ -377,11 +427,14 @@ void mark_trig_input_constants_in_model(const std::shared_ptr<ov::Model>& model,
         if (!producer) {
             return;
         }
+        const uint8_t mode_bits = reach_mode_bits(via_gather_data);
         if (auto* multi_subgraph = ov::as_type<ov::op::util::MultiSubGraphOp>(producer)) {
             const auto output_idx = output.get_index();
-            if (!state.visited_subgraph_outputs.insert({multi_subgraph, output_idx}).second) {
+            auto& port_bits = state.visited_subgraph_outputs[{multi_subgraph, output_idx}];
+            if ((port_bits & mode_bits) == mode_bits) {
                 return;
             }
+            port_bits |= mode_bits;
             const auto num_bodies = multi_subgraph->get_internal_subgraphs_size();
             for (size_t body_idx = 0; body_idx < num_bodies; ++body_idx) {
                 const auto& body = multi_subgraph->get_function(body_idx);
@@ -389,7 +442,7 @@ void mark_trig_input_constants_in_model(const std::shared_ptr<ov::Model>& model,
                     continue;
                 }
                 const auto& body_results = body->get_results();
-                std::vector<ov::Output<ov::Node>> body_seeds;
+                std::vector<TrigSeed> body_seeds;
                 for (const auto& desc : multi_subgraph->get_output_descriptions(static_cast<int>(body_idx))) {
                     if (!desc || desc->m_output_index != output_idx ||
                         desc->m_body_value_index >= body_results.size()) {
@@ -397,7 +450,7 @@ void mark_trig_input_constants_in_model(const std::shared_ptr<ov::Model>& model,
                     }
                     const auto& body_result = body_results[desc->m_body_value_index];
                     if (body_result && body_result->get_input_size() > 0) {
-                        body_seeds.push_back(body_result->input_value(0));
+                        body_seeds.push_back({body_result->input_value(0), via_gather_data});
                     }
                 }
                 if (!body_seeds.empty()) {
@@ -406,19 +459,22 @@ void mark_trig_input_constants_in_model(const std::shared_ptr<ov::Model>& model,
             }
             return;
         }
-        if (state.visited.insert(producer).second) {
-            worklist.push_back(producer);
+        auto& visited_bits = state.visited[producer];
+        if ((visited_bits & mode_bits) == mode_bits) {
+            return;
         }
+        visited_bits |= mode_bits;
+        worklist.push_back({producer, via_gather_data});
     };
 
     for (const auto& seed : extra_seeds) {
-        enqueue_output(seed);
+        enqueue_output(seed.output, seed.via_gather_data);
     }
 
     if (state.scanned_models.insert(model.get()).second) {
         for (const auto& op : model->get_ops()) {
             if (ov::is_type<v0::Sin>(op) || ov::is_type<v0::Cos>(op)) {
-                enqueue_output(op->input_value(0));
+                enqueue_output(op->input_value(0), false);
             } else if (auto* multi_subgraph = ov::as_type<ov::op::util::MultiSubGraphOp>(op.get())) {
                 const auto num_bodies = multi_subgraph->get_internal_subgraphs_size();
                 for (size_t body_idx = 0; body_idx < num_bodies; ++body_idx) {
@@ -433,11 +489,12 @@ void mark_trig_input_constants_in_model(const std::shared_ptr<ov::Model>& model,
     }
 
     while (!worklist.empty()) {
-        ov::Node* node = worklist.front();
+        const auto item = worklist.front();
         worklist.pop_front();
+        ov::Node* node = item.node;
 
         if (const auto* constant = ov::as_type<const v0::Constant>(node)) {
-            if (is_trig_sensitive_constant(constant)) {
+            if (is_trig_sensitive_constant(constant, item.via_gather_data)) {
                 ov::disable_conversion(node->shared_from_this(), ov::element::f16);
             }
             continue;
@@ -445,13 +502,24 @@ void mark_trig_input_constants_in_model(const std::shared_ptr<ov::Model>& model,
 
         if (ov::is_type<v1::ConvertLike>(node)) {
             // Only the value input (port 0) carries angle data; port 1 only determines target dtype.
-            enqueue_output(node->input_value(0));
+            if (node->get_input_size() > 0) {
+                enqueue_output(node->input_value(0), item.via_gather_data);
+            }
+            continue;
+        }
+
+        if (ov::is_type_any_of<ov::op::util::GatherBase, ov::op::util::GatherNDBase, ov::op::v6::GatherElements>(
+                node)) {
+            // Only port 0 carries the indexed angle table; indices/axis ports do not carry angle values.
+            if (node->get_input_size() > 0) {
+                enqueue_output(node->input_value(0), true);
+            }
             continue;
         }
 
         if (is_angle_propagating_op(node)) {
             for (const auto& input_value : node->input_values()) {
-                enqueue_output(input_value);
+                enqueue_output(input_value, item.via_gather_data);
             }
         }
     }
