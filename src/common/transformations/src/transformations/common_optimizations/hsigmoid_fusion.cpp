@@ -4,6 +4,7 @@
 
 #include "transformations/common_optimizations/hsigmoid_fusion.hpp"
 
+#include <initializer_list>
 #include <memory>
 
 #include "itt.hpp"
@@ -27,6 +28,27 @@ namespace v5 = ov::op::v5;
 namespace op_util = ov::op::util;
 
 namespace ov::pass {
+
+namespace {
+bool preserves_hsigmoid_shape(const ov::PartialShape& input_shape,
+                              const ov::PartialShape& output_shape,
+                              std::initializer_list<std::shared_ptr<v0::Constant>> constants) {
+    if (input_shape != output_shape) {
+        return false;
+    }
+
+    // A non-scalar constant can introduce leading dimensions when the input rank is unknown.
+    if (input_shape.rank().is_dynamic()) {
+        for (const auto& constant : constants) {
+            if (!constant->get_shape().empty()) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+}  // namespace
 
 HSigmoidFusionWithReluDiv::HSigmoidFusionWithReluDiv() {
     MATCHER_SCOPE(HSigmoidFusionWithReluDiv);
@@ -53,6 +75,12 @@ HSigmoidFusionWithReluDiv::HSigmoidFusionWithReluDiv() {
                                      op_util::has_constant_value<float>(div_const_value, 6.0);
 
         if (!valid_constant_values) {
+            return false;
+        }
+
+        if (!preserves_hsigmoid_shape(x_output.get_partial_shape(),
+                                      m.get_match_root()->get_output_partial_shape(0),
+                                      {add_const_value, min_const_value, div_const_value})) {
             return false;
         }
 
@@ -100,6 +128,12 @@ HSigmoidFusionWithReluMul::HSigmoidFusionWithReluMul() {
                                      op_util::has_constant_value<float>(mul_const_value, (1.0f / 6.0f), 0.0001f);
 
         if (!valid_constant_values) {
+            return false;
+        }
+
+        if (!preserves_hsigmoid_shape(x_output.get_partial_shape(),
+                                      m.get_match_root()->get_output_partial_shape(0),
+                                      {add_const_value, min_const_value, mul_const_value})) {
             return false;
         }
 
@@ -151,6 +185,12 @@ HSigmoidFusionWithoutRelu::HSigmoidFusionWithoutRelu() {
             return false;
         }
 
+        if (!preserves_hsigmoid_shape(x_output.get_partial_shape(),
+                                      m.get_match_root()->get_output_partial_shape(0),
+                                      {add_const_value, max_const_value, min_const_value, div_const_value})) {
+            return false;
+        }
+
         auto hsigmoid = register_new_node<v5::HSigmoid>(x_output);
 
         hsigmoid->set_friendly_name(m.get_match_root()->get_friendly_name());
@@ -195,6 +235,12 @@ HSigmoidFusionWithClampMul::HSigmoidFusionWithClampMul() {
         if (!clamp_node || clamp_node->get_min() != 0 || clamp_node->get_max() != 6)
             return false;
 
+        if (!preserves_hsigmoid_shape(x_output.get_partial_shape(),
+                                      m.get_match_root()->get_output_partial_shape(0),
+                                      {add_const_value, mul_const_value})) {
+            return false;
+        }
+
         auto hsigmoid = register_new_node<v5::HSigmoid>(x_output);
 
         hsigmoid->set_friendly_name(m.get_match_root()->get_friendly_name());
@@ -237,6 +283,12 @@ HSigmoidFusionWithClampDiv::HSigmoidFusionWithClampDiv() {
         auto clamp_node = ov::as_type_ptr<v0::Clamp>(pattern_to_output.at(clamp).get_node_shared_ptr());
         if (!clamp_node || clamp_node->get_min() != 0 || clamp_node->get_max() != 6)
             return false;
+
+        if (!preserves_hsigmoid_shape(x_output.get_partial_shape(),
+                                      m.get_match_root()->get_output_partial_shape(0),
+                                      {add_const_value, div_const_value})) {
+            return false;
+        }
 
         auto hsigmoid = register_new_node<v5::HSigmoid>(x_output);
 
