@@ -22,7 +22,11 @@ namespace ov::intel_gpu::ocl {
 // The zero points must be in the u3 range [0, 7] (the NNCF contract): the kernel subtracts them from the decoded
 // weights as int4 values (sub_zp_b4), and their values aren't known here to check.
 bool MoE3GemmInt3Gemm::is_supported(const RuntimeParams& params) {
-    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+    const auto desc_prim = params.typed_desc<moe_3gemm_fused_compressed>();
+    if (desc_prim->_is_gemm2_bias_swiglu_clamp) {
+        return false;
+    }
+    const auto& config = desc_prim->_config;
     const auto& info = params.get_device_info();
     if (info.arch < gpu_arch::xe2 || !info.supports_immad || !MoE3GemmDynQuan::is_supported(params)) {
         return false;

@@ -43,8 +43,14 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
         {any_input(), any_input(), any_input(), wei_0_m, any_input(), zp_0_m, wei_1_m, any_input(), zp_1_m, wei_2_m, any_input(),
          zp_2_m, sh_gate_wei_m, any_input(), sh_gate_zp_m, sh_up_wei_m, any_input(), sh_up_zp_m, sh_down_wei_m, any_input(), sh_down_zp_m, any_input()});
 
-    auto moe_compressed_m = std::make_shared<ov::pass::pattern::op::Or>(
-        OutputVector{moe_no_shared_m, moe_shared_m});
+    // GEMM2_BIAS_SWIGLU_CLAMP: 9 inputs without ZP [hs, routing, topk, gu_w, gu_s, gu_b, dn_w, dn_s, dn_b]
+    // or 11 inputs with ZP [hs, routing, topk, gu_w, gu_s, gu_zp, gu_b, dn_w, dn_s, dn_zp, dn_b].
+    auto moe_gemm2_no_zp_m = wrap_type<ov::op::internal::MOECompressed>(
+        {any_input(), any_input(), any_input(), wei_0_m, any_input(), any_input(), wei_2_m, any_input(), any_input()});
+    auto moe_gemm2_zp_m = wrap_type<ov::op::internal::MOECompressed>(
+        {any_input(), any_input(), any_input(), wei_0_m, any_input(), zp_0_m, any_input(), wei_2_m, any_input(), zp_2_m, any_input()});
+
+    auto moe_compressed_m = std::make_shared<ov::pass::pattern::op::Or>(OutputVector{moe_no_shared_m, moe_shared_m, moe_gemm2_no_zp_m, moe_gemm2_zp_m});
 
     ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
@@ -52,8 +58,8 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
         if (!moe_compressed || transformation_callback(moe_compressed)) {
             return false;
         }
-        // Only apply to GEMM3_SWIGLU (the 3-GEMM fused path)
-        if (moe_compressed->get_config().expert_type != ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU) {
+        const auto expert_type = moe_compressed->get_config().expert_type;
+        if (expert_type != ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU && expert_type != ov::op::internal::MOE::Expert_type::GEMM2_BIAS_SWIGLU_CLAMP) {
             return false;
         }
 
@@ -66,12 +72,11 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
             }
         };
 
-        // The routed experts' constants are in both branches of the pattern, the shared expert's only in the 22-input one
-        for (const auto& pattern_node : {wei_0_m, zp_0_m, wei_1_m, zp_1_m, wei_2_m, zp_2_m}) {
-            enable_if_4bit(pattern_map.at(pattern_node).get_node_shared_ptr());
-        }
-        if (pattern_map.count(sh_gate_wei_m)) {
-            for (const auto& pattern_node : {sh_gate_wei_m, sh_gate_zp_m, sh_up_wei_m, sh_up_zp_m, sh_down_wei_m, sh_down_zp_m}) {
+        // Each branch of the pattern matches only its own constants: the 2-GEMM ones have no middle weight and may have no
+        // zero points, and only the 22-input one has the shared expert's
+        for (const auto& pattern_node :
+             {wei_0_m, zp_0_m, wei_1_m, zp_1_m, wei_2_m, zp_2_m, sh_gate_wei_m, sh_gate_zp_m, sh_up_wei_m, sh_up_zp_m, sh_down_wei_m, sh_down_zp_m}) {
+            if (pattern_map.count(pattern_node)) {
                 enable_if_4bit(pattern_map.at(pattern_node).get_node_shared_ptr());
             }
         }

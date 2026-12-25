@@ -44,7 +44,45 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
             return false;
         }
 
-        const auto& config = std::static_pointer_cast<const moe_3gemm_fused_compressed>(node.get_primitive())->_config;
+        using Idx = MOE3GemmInputIndex;
+        const auto dt_of = [&](Idx idx) {
+            return ov::element::Type(node.get_input_layout(static_cast<size_t>(idx)).data_type);
+        };
+        const auto desc = std::static_pointer_cast<const moe_3gemm_fused_compressed>(node.get_primitive());
+        const auto& config = desc->_config;
+        if (desc->_is_gemm2_bias_swiglu_clamp) {
+            if (desc->_otd.lru_expert_num > 0 || config.num_shared_expert > 0 || config.num_expert == 0 || config.num_expert > 256) {
+                return false;
+            }
+            static constexpr std::array gemm2_wei_types = {
+                ov::element::u4,
+                ov::element::i4,
+                ov::element::u8,
+                ov::element::i8,
+            };
+            if (dt_of(Idx::WEIGHT_1) != ov::element::f16 || dt_of(Idx::SCALE_1) != ov::element::f16) {
+                return false;
+            }
+            static constexpr std::array gemm2_weights = {Idx::WEIGHT_0, Idx::WEIGHT_2};
+            static constexpr std::array gemm2_scales = {Idx::SCALE_0, Idx::SCALE_2};
+            static constexpr std::array gemm2_zps = {Idx::ZP_0, Idx::ZP_2};
+            for (size_t i = 0; i < gemm2_weights.size(); ++i) {
+                const auto wei_dt = dt_of(gemm2_weights[i]);
+                if (!one_of(wei_dt, gemm2_wei_types) || dt_of(gemm2_scales[i]) != ov::element::f16) {
+                    return false;
+                }
+                const auto zp_layout = node.get_input_layout(static_cast<size_t>(gemm2_zps[i]));
+                if (gemm_has_zp(config.has_zp, zp_layout)) {
+                    const auto zp_dt = dt_of(gemm2_zps[i]);
+                    const bool zp_width_ok = zp_dt.bitwidth() == wei_dt.bitwidth() || (wei_dt.bitwidth() == 4 && zp_dt.bitwidth() == 8);
+                    if (!one_of(zp_dt, get_moe_zero_point_types()) || !zp_width_ok) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         const auto layout_of = [&](size_t idx) {
             return node.get_input_layout(idx);
         };

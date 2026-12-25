@@ -651,4 +651,35 @@ TEST(update_shape_test, fc_fused_eltwise_input_from_optimized_reshape) {
     }
 }
 
+TEST(update_shape_test, shape_info_follows_more_shapes_than_it_keeps) {
+    auto& engine = get_test_engine();
+    topology topology(input_layout("input", layout{ov::PartialShape{-1, -1}, data_types::f32, format::bfyx}),
+                      activation("output", input_info("input"), activation_func::abs));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    network network(engine, topology, config);
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    // enough distinct shapes to replace every device copy and to reuse the staging slots of shape_info
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        for (int64_t features = 1; features <= 20; ++features) {
+            auto input_data = rg.generate_random_1d<float>(2 * features, -1, 1);
+            auto input_mem = engine.allocate_memory(layout{ov::PartialShape{2, features}, data_types::f32, format::bfyx});
+            set_values(input_mem, input_data);
+            network.set_input_data("input", input_mem);
+
+            auto outputs = network.execute();
+            auto output_mem = outputs.at("output").get_memory();
+            cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output_mem, get_test_stream());
+            // the buffer can be preallocated for a larger shape
+            ASSERT_GE(output_ptr.size(), input_data.size());
+            for (size_t i = 0; i < input_data.size(); ++i) {
+                ASSERT_EQ(output_ptr[i], std::abs(input_data[i])) << "features " << features << ", repeat " << repeat;
+            }
+        }
+    }
+}
+
 }  // update_shape_test

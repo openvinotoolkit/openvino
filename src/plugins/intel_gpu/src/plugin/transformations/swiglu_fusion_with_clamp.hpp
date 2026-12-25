@@ -15,4 +15,10 @@ public:
     SwiGluFusionWithClamp();
 };
 
+class AWQGLUFusion : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("AWQGLUFusion");
+    AWQGLUFusion();
+};
+
 }  // namespace ov::intel_gpu

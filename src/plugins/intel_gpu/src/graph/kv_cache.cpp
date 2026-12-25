@@ -159,47 +159,44 @@ int32_t kv_cache_inst::get_prealloc_iter_num() {
 }
 
 void kv_cache_inst::update_shape_info_tensor(const kernel_impl_params& params) {
-    if (!_shape_info_memory) {
-        allocate_shape_info_memory();
-    }
-    mem_lock<int32_t> lock(_shape_info_memory, _network.get_stream());
-    auto* shape_info_ptr = lock.data();
-    size_t offset = 0;
+    write_shape_info_with([&](int32_t* shape_info_ptr) {
+        size_t offset = 0;
 
-    size_t i = 0;
-    // [kv_state, kv_new_token, [beam_idx, bt_past]]
-    for (i = 0; i < get_node().get_dependencies().size(); i++) {
-        const auto& node_in_lay = get_node().get_input_layout(i);
-        const auto& runtime_in_lay = params.input_layouts[i];
+        size_t i = 0;
+        // [kv_state, kv_new_token, [beam_idx, bt_past]]
+        for (i = 0; i < get_node().get_dependencies().size(); i++) {
+            const auto& node_in_lay = get_node().get_input_layout(i);
+            const auto& runtime_in_lay = params.input_layouts[i];
 
-        GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for input[" << i << "]" << std::endl;
-        fill_shape_info_data(runtime_in_lay, node_in_lay, shape_info_ptr, offset);
-    }
-
-    if (params.typed_desc<kv_cache>()->indirect) {
-        auto& var = dynamic_cast<ov::intel_gpu::VariableStateIndirectKVCache&>(get_network().get_variable(variable_id()));
-        const auto& bt_state = var.get_beam_table_state();
-        auto bt_layout = bt_state->get_layout();
-        if (bt_layout.is_dynamic()) {
-            auto bt_shape = bt_layout.get_partial_shape();
-            for (auto& d : bt_shape) {
-                if (d.is_dynamic()) {
-                    d = 0;
-                }
-            }
-            bt_layout.set_partial_shape(bt_shape);
+            GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for input[" << i << "]" << std::endl;
+            fill_shape_info_data(runtime_in_lay, node_in_lay, shape_info_ptr, offset);
         }
 
-        GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for input[" << i << "]" << std::endl;
-        fill_shape_info_data(bt_layout, bt_state->get_initial_layout(), shape_info_ptr, offset);
-    }
+        if (params.typed_desc<kv_cache>()->indirect) {
+            auto& var = dynamic_cast<ov::intel_gpu::VariableStateIndirectKVCache&>(get_network().get_variable(variable_id()));
+            const auto& bt_state = var.get_beam_table_state();
+            auto bt_layout = bt_state->get_layout();
+            if (bt_layout.is_dynamic()) {
+                auto bt_shape = bt_layout.get_partial_shape();
+                for (auto& d : bt_shape) {
+                    if (d.is_dynamic()) {
+                        d = 0;
+                    }
+                }
+                bt_layout.set_partial_shape(bt_shape);
+            }
 
-    for (size_t i = 0; i < get_node().get_output_layouts().size(); i++) {
-        GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for output[" << i << "]" << std::endl;
-        const auto& node_out_lay = get_node().get_output_layout(i);
-        const auto& runtime_out_lay = params.output_layouts[i];
-        fill_shape_info_data(runtime_out_lay, node_out_lay, shape_info_ptr, offset);
-    }
+            GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for input[" << i << "]" << std::endl;
+            fill_shape_info_data(bt_layout, bt_state->get_initial_layout(), shape_info_ptr, offset);
+        }
+
+        for (size_t i = 0; i < get_node().get_output_layouts().size(); i++) {
+            GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for output[" << i << "]" << std::endl;
+            const auto& node_out_lay = get_node().get_output_layout(i);
+            const auto& runtime_out_lay = params.output_layouts[i];
+            fill_shape_info_data(runtime_out_lay, node_out_lay, shape_info_ptr, offset);
+        }
+    });
 }
 
 void kv_cache_inst::release_variable() {
