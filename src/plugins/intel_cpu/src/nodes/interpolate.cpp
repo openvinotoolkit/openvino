@@ -2305,6 +2305,11 @@ void Interpolate::initSupportedPrimitiveDescriptors() {
 
 #if defined(OV_CPU_WITH_ACL)
         interpAttrs.hasPad = hasPad;
+        // ACL computes the sampling ratio from the shapes, so it has to know whether the constant scales match it
+        if (interpAttrs.shapeCalcMode == InterpolateShapeCalcMode::scales && isScaleConstant) {
+            interpAttrs.dataScales =
+                getScales(getInputShapeAtPort(DATA_ID).getDims(), getOutputShapeAtPort(0).getDims());
+        }
         pushDesc(LayoutType::nspc, undef, false, true);
         pushDesc(LayoutType::ncsp, undef, false, true);
         canUseAclExecutor = !supportedPrimitiveDescriptors.empty();

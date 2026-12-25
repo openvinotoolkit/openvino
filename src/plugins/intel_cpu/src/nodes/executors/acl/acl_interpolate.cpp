@@ -141,6 +141,18 @@ bool ov::intel_cpu::ACLInterpolateExecutorBuilder::isSupportedConfiguration(
         return true;
     }
 
+    // ACL derives the sampling ratio from the input and output sizes. With the scales shape calculation mode the ratio
+    // is defined by the scales (except for align_corners), which may differ: e.g. 6 -> 15 elements with scale 2.6.
+    if (interpolateAttrs.shapeCalcMode == InterpolateShapeCalcMode::scales &&
+        coord_mode != InterpolateCoordTransMode::align_corners) {
+        const auto& scales = interpolateAttrs.dataScales;
+        // scales are empty if they are not constant
+        if (scales.size() < 2 || scales[scales.size() - 2] != scale_h || scales[scales.size() - 1] != scale_w) {
+            DEBUG_LOG("ACL Interpolate does not support nearest mode with scales which differ from out/in sizes ratio");
+            return false;
+        }
+    }
+
     if (coord_mode == InterpolateCoordTransMode::half_pixel &&
         (nearest_mode == InterpolateNearestMode::simple || nearest_mode == InterpolateNearestMode::round_prefer_ceil)) {
         DEBUG_LOG("InterpolateCoordTransMode half_pixel is not supported for InterpolateNearestMode simple and "
@@ -156,7 +168,9 @@ bool ov::intel_cpu::ACLInterpolateExecutorBuilder::isSupportedConfiguration(
 
     if (is_upsample) {
         bool int_factor = (scale_h == std::floor(scale_h)) && (scale_w == std::floor(scale_w));
+        // align_corners with round_prefer_floor is excluded, because ACL rounds ties up
         if (int_factor && coord_mode != InterpolateCoordTransMode::asymmetric &&
+            coord_mode != InterpolateCoordTransMode::align_corners &&
             (nearest_mode == InterpolateNearestMode::round_prefer_ceil ||
              nearest_mode == InterpolateNearestMode::round_prefer_floor)) {
             DEBUG_LOG(

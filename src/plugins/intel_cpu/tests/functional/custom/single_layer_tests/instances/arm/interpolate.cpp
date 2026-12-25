@@ -198,13 +198,6 @@ INSTANTIATE_TEST_SUITE_P(InterpolateLinear_Layout_Test_scales, InterpolateLayerC
 // corner cases
 const std::vector<ShapeParams> shapeParams4D_corner = {
     ShapeParams{
-        ov::op::v11::Interpolate::ShapeCalcMode::SCALES,
-        InputShape{{1, 11, 4, 4}, {{1, 11, 4, 4}, {1, 11, 4, 4}}},
-        ov::test::utils::InputLayerType::PARAMETER,
-        {{1.f, 1.f, 1.25f, 1.5f}, {1.f, 1.f, 1.25f, 1.25f}},
-        defaultAxes4D.front()
-    },
-    ShapeParams{
         ov::op::v11::Interpolate::ShapeCalcMode::SIZES,
         InputShape{{1, 11, 4, 4}, {{1, 11, 4, 4}, {1, 11, 4, 4}}},
         ov::test::utils::InputLayerType::PARAMETER,
@@ -230,6 +223,139 @@ INSTANTIATE_TEST_SUITE_P(smoke_Interpolate_corner_Layout_Test, InterpolateLayerC
             ::testing::ValuesIn(filterCPUInfoForDevice),
             ::testing::ValuesIn(interpolateFusingParamsSet),
             ::testing::ValuesIn(filterAdditionalConfig)),
+    InterpolateLayerCPUTest::getTestCaseName);
+
+// Nearest configurations which the ACL executor cannot compute correctly, so they have to run on the reference one.
+// ACL derives the ratio from the input and output sizes, so it cannot honour scales which differ from this ratio.
+const std::vector<CPUSpecificParams> filterCPUInfoForRef = {
+    CPUSpecificParams{{nchw, x, x, x}, {nchw}, {"ref"}, "ref"}
+};
+
+const std::vector<ov::AnyMap> f32Config = {
+    {ov::hint::inference_precision(ov::element::f32)}
+};
+
+// runtime scales are unknown when the executor is selected
+const ShapeParams shapeParams4D_corner_runtimeScales = ShapeParams{
+        ov::op::v11::Interpolate::ShapeCalcMode::SCALES,
+        InputShape{{1, 11, 4, 4}, {{1, 11, 4, 4}, {1, 11, 4, 4}}},
+        ov::test::utils::InputLayerType::PARAMETER,
+        {{1.f, 1.f, 1.25f, 1.5f}, {1.f, 1.f, 1.25f, 1.25f}},
+        defaultAxes4D.front()
+    };
+
+INSTANTIATE_TEST_SUITE_P(smoke_Interpolate_corner_RuntimeScales_Test, InterpolateLayerCPUTest,
+        ::testing::Combine(
+            interpolateCornerCases,
+            ::testing::Values(shapeParams4D_corner_runtimeScales),
+            ::testing::Values(ElementType::f32),
+            ::testing::ValuesIn(filterCPUInfoForRef),
+            ::testing::ValuesIn(interpolateFusingParamsSet),
+            ::testing::ValuesIn(f32Config)),
+    InterpolateLayerCPUTest::getTestCaseName);
+
+// 6 -> 15
+const ShapeParams shapeParams4D_inexactUpscale = ShapeParams{
+        ov::op::v11::Interpolate::ShapeCalcMode::SCALES,
+        InputShape{{}, {{1, 11, 6, 6}}},
+        ov::test::utils::InputLayerType::CONSTANT,
+        {{1.f, 1.f, 2.6f, 2.6f}},
+        defaultAxes4D.front()
+    };
+
+INSTANTIATE_TEST_SUITE_P(smoke_InterpolateNN_InexactScales_Asymmetric_Test, InterpolateLayerCPUTest,
+        ::testing::Combine(
+            ::testing::Combine(
+                ::testing::Values(ov::op::v11::Interpolate::InterpolateMode::NEAREST),
+                ::testing::Values(ov::op::v11::Interpolate::CoordinateTransformMode::ASYMMETRIC),
+                ::testing::ValuesIn(interpolateNearestModes),
+                ::testing::ValuesIn(antialias()),
+                ::testing::ValuesIn(pads4D),
+                ::testing::ValuesIn(pads4D),
+                ::testing::ValuesIn(cubeCoefs())),
+            ::testing::Values(shapeParams4D_inexactUpscale),
+            ::testing::Values(ElementType::f32),
+            ::testing::ValuesIn(filterCPUInfoForRef),
+            ::testing::ValuesIn(interpolateFusingParamsSet),
+            ::testing::ValuesIn(f32Config)),
+    InterpolateLayerCPUTest::getTestCaseName);
+
+// 8 -> 2, the sizes ratio is integer, the scales one is not
+const ShapeParams shapeParams4D_inexactDownscale = ShapeParams{
+        ov::op::v11::Interpolate::ShapeCalcMode::SCALES,
+        InputShape{{}, {{1, 11, 8, 8}}},
+        ov::test::utils::InputLayerType::CONSTANT,
+        {{1.f, 1.f, 0.35f, 0.35f}},
+        defaultAxes4D.front()
+    };
+
+INSTANTIATE_TEST_SUITE_P(smoke_InterpolateNN_InexactScales_Downsample_Test, InterpolateLayerCPUTest,
+        ::testing::Combine(
+            ::testing::Combine(
+                ::testing::Values(ov::op::v11::Interpolate::InterpolateMode::NEAREST),
+                ::testing::Values(ov::op::v11::Interpolate::CoordinateTransformMode::ASYMMETRIC),
+                ::testing::Values(ov::op::v11::Interpolate::NearestMode::ROUND_PREFER_CEIL),
+                ::testing::ValuesIn(antialias()),
+                ::testing::ValuesIn(pads4D),
+                ::testing::ValuesIn(pads4D),
+                ::testing::ValuesIn(cubeCoefs())),
+            ::testing::Values(shapeParams4D_inexactDownscale),
+            ::testing::Values(ElementType::f32),
+            ::testing::ValuesIn(filterCPUInfoForRef),
+            ::testing::ValuesIn(interpolateFusingParamsSet),
+            ::testing::ValuesIn(f32Config)),
+    InterpolateLayerCPUTest::getTestCaseName);
+
+// 8 -> 16, the sizes ratio is integer, the scales one is not
+const ShapeParams shapeParams4D_inexactHalfPixel = ShapeParams{
+        ov::op::v11::Interpolate::ShapeCalcMode::SCALES,
+        InputShape{{}, {{1, 11, 8, 8}}},
+        ov::test::utils::InputLayerType::CONSTANT,
+        {{1.f, 1.f, 2.1f, 2.1f}},
+        defaultAxes4D.front()
+    };
+
+INSTANTIATE_TEST_SUITE_P(smoke_InterpolateNN_InexactScales_HalfPixel_Test, InterpolateLayerCPUTest,
+        ::testing::Combine(
+            ::testing::Combine(
+                ::testing::Values(ov::op::v11::Interpolate::InterpolateMode::NEAREST),
+                ::testing::Values(ov::op::v11::Interpolate::CoordinateTransformMode::HALF_PIXEL),
+                ::testing::Values(ov::op::v11::Interpolate::NearestMode::ROUND_PREFER_FLOOR),
+                ::testing::ValuesIn(antialias()),
+                ::testing::ValuesIn(pads4D),
+                ::testing::ValuesIn(pads4D),
+                ::testing::ValuesIn(cubeCoefs())),
+            ::testing::Values(shapeParams4D_inexactHalfPixel),
+            ::testing::Values(ElementType::f32),
+            ::testing::ValuesIn(filterCPUInfoForRef),
+            ::testing::ValuesIn(interpolateFusingParamsSet),
+            ::testing::ValuesIn(f32Config)),
+    InterpolateLayerCPUTest::getTestCaseName);
+
+// 7 -> 21 has source coordinates exactly in the middle between two pixels
+const ShapeParams shapeParams4D_alignCornersTies = ShapeParams{
+        ov::op::v11::Interpolate::ShapeCalcMode::SIZES,
+        InputShape{{}, {{1, 11, 7, 7}}},
+        ov::test::utils::InputLayerType::CONSTANT,
+        {{1, 11, 21, 21}},
+        defaultAxes4D.front()
+    };
+
+INSTANTIATE_TEST_SUITE_P(smoke_InterpolateNN_AlignCorners_PreferFloor_Test, InterpolateLayerCPUTest,
+        ::testing::Combine(
+            ::testing::Combine(
+                ::testing::Values(ov::op::v11::Interpolate::InterpolateMode::NEAREST),
+                ::testing::Values(ov::op::v11::Interpolate::CoordinateTransformMode::ALIGN_CORNERS),
+                ::testing::Values(ov::op::v11::Interpolate::NearestMode::ROUND_PREFER_FLOOR),
+                ::testing::ValuesIn(antialias()),
+                ::testing::ValuesIn(pads4D),
+                ::testing::ValuesIn(pads4D),
+                ::testing::ValuesIn(cubeCoefs())),
+            ::testing::Values(shapeParams4D_alignCornersTies),
+            ::testing::Values(ElementType::f32),
+            ::testing::ValuesIn(filterCPUInfoForRef),
+            ::testing::ValuesIn(interpolateFusingParamsSet),
+            ::testing::ValuesIn(f32Config)),
     InterpolateLayerCPUTest::getTestCaseName);
 
 }  // namespace Interpolate
