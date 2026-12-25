@@ -65,16 +65,19 @@ SKILL.md lists all step files with their purpose and execution order.
      in `<op_name>_implementations.cpp`) for performance-critical ops.
    - Create oneDNN executor implementations using `DnnlExecutor` wrapper for
      ops that map to oneDNN primitives.
-   - Use `CpuParallel` for multi-threaded execution within executors.
-   - ISA dispatch is handled by `supports()` predicates in executor
-     implementations, not by ad-hoc `mayiuse()` checks in the node.
+   - Use `CpuParallel` for multi-threaded execution within executors; see
+     [executors/README.md](../../src/plugins/intel_cpu/src/nodes/executors/README.md#cpuparallel-multithreading).
+   - ISA dispatch is handled by the `supports()` predicate of the executor implementation,
+     not in the node; see
+     [Concrete executors](../../src/plugins/intel_cpu/src/nodes/executors/README.md#concrete-executors).
 5. Run **Testing** skill:
    - Shared single-layer tests
      (`src/plugins/intel_cpu/tests/functional/shared_tests_instances/single_layer_tests/`).
    - Custom CPU single-layer tests
      (`src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/`).
    - Validate: static shapes, dynamic shapes, all supported precisions,
-     edge cases.
+     edge cases. See [tests/README.md](../../src/plugins/intel_cpu/tests/README.md) for how CI selects
+     tests and how to test bf16/f16 inference.
 6. Report `success` + test results to OV Orchestrator.
 
 ## Key File Locations
@@ -106,7 +109,7 @@ SKILL.md lists all step files with their purpose and execution order.
 |-----|-----------|-------------|
 | AVX2 | `mayiuse(avx2)` | Most common JIT path |
 | AVX-512 (Core) | `mayiuse(avx512_core)` | High-throughput compute |
-| AVX-512 BF16 | `mayiuse(avx512_core_bf16)` | BF16 compute |
+| AVX-512 BF16 | `mayiuse(avx512_core_bf16)` | Native BF16 arithmetic (without it, BF16 is computed through f32 conversion) |
 | AVX-512 VNNI | `mayiuse(avx512_core_vnni)` | INT8 inference |
 | AMX (BF16/INT8) | `mayiuse(amx_bf16)` / `mayiuse(amx_int8)` | Matrix-heavy ops on SPR+ |
 
