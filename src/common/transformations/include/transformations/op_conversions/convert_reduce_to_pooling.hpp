@@ -5,11 +5,13 @@
 #pragma once
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <vector>
 
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "openvino/op/avg_pool.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -197,6 +199,9 @@ ov::matcher_pass_callback ConvertReduceBase::convert_reduce_to_pooling() {
          *                AvgPool->Multiply->Reshape (in case if keep_dims=False)
          *                Reshape->AvgPool->Multiply->Reshape (in case if axes doesn't match spatial dims)
          *
+         *  Integer inputs and f16 reductions whose element count exceeds the f16 finite maximum use f32 for
+         *  pooling and scaling, then convert back to the original element type.
+         *
          *  Note: some of reshape nodes can be optimized if they do nothing.
          */
         ov::NodeVector new_ops;
@@ -232,10 +237,13 @@ ov::matcher_pass_callback ConvertReduceBase::convert_reduce_to_pooling() {
             input.get_node_shared_ptr()->set_friendly_name(reduce->get_friendly_name() + "/pool");
             new_ops.push_back(input.get_node_shared_ptr());
         } else if (std::is_same<T, ov::op::v1::ReduceSum>()) {
-            // Fallback to real type because of potential data loss in case of integer AVG Pool
-            bool fallback_to_real = input.get_element_type().is_integral();
+            // Integer averages lose data, and large reduction counts overflow the f16 scale.
+            const bool fallback_to_f32 =
+                input.get_element_type().is_integral() ||
+                (input.get_element_type() == ov::element::f16 &&
+                 reduction_dims_count > static_cast<size_t>(std::numeric_limits<ov::float16>::max()));
 
-            if (fallback_to_real) {
+            if (fallback_to_f32) {
                 input = std::make_shared<ov::op::v0::Convert>(input, ov::element::f32);
                 new_ops.push_back(input.get_node_shared_ptr());
             }
@@ -257,7 +265,7 @@ ov::matcher_pass_callback ConvertReduceBase::convert_reduce_to_pooling() {
             input.get_node_shared_ptr()->set_friendly_name(reduce->get_friendly_name() + "/mul");
             new_ops.push_back(input.get_node_shared_ptr());
 
-            if (fallback_to_real) {
+            if (fallback_to_f32) {
                 input = std::make_shared<ov::op::v0::Convert>(input, reduce->output(0).get_element_type());
                 new_ops.push_back(input.get_node_shared_ptr());
             }
