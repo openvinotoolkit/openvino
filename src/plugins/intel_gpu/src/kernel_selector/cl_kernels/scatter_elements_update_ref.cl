@@ -355,10 +355,10 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
     const uint output_idx = GET_OUTPUT_INDEX(ORDER);
 
     #if INPUT2_IS_FP == 1
-        float val_f32 = FUNC_CALL(from_int)(output_fp[input_idx]);
+        float val_f32 = FUNC_CALL(from_int)(output_fp[output_idx]);
         INPUT2_TYPE val = TO_OUTPUT_TYPE(val_f32);
     #else
-        INPUT2_TYPE val = output_fp[input_idx];
+        INPUT2_TYPE val = output_fp[output_idx];
     #endif
 
     #if REDUCE_MODE == MEAN_MODE

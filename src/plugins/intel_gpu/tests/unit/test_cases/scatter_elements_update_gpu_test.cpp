@@ -10,6 +10,7 @@
 #include <intel_gpu/graph/network.hpp>
 #include <intel_gpu/graph/topology.hpp>
 #include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/crop.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include "openvino/reference/scatter_elements_update.hpp"
+#include "primitive_inst.h"
 #include "test_utils.h"
 
 using namespace cldnn;
@@ -1134,6 +1136,339 @@ TEST(scatter_elements_update_gpu_fp32, smoke_sum_large_values_overflow_guard_dyn
     cldnn::mem_lock<float, mem_lock_type::read> output_ptr(outputs.at("scatter_elements_update").get_memory(), get_test_stream());
 
     ASSERT_NEAR(output_ptr[0], 3e7f, 1.0f);
+}
+
+using ScatterReduction = ScatterElementsUpdateOp::Reduction;
+
+TEST(scatter_elements_update_gpu_fp16, smoke_sum_feature_axis_fsv16_tail) {
+    // Reduction scratch buffers are addressed with the blocked output index, so they must cover the
+    // feature-aligned physical size (2x32x2x3) rather than the logical size (2x19x2x3).
+    auto& engine = get_test_engine();
+    const ov::Shape data_shape{2, 19, 2, 3};
+    const ov::Shape indices_shape{2, 5, 2, 3};
+    const std::vector<int32_t> feature_targets{0, 18, -1, 15, 16};
+    std::vector<float> data_values(ov::shape_size(data_shape));
+    std::vector<float> update_values(ov::shape_size(indices_shape));
+    std::vector<int32_t> index_values(update_values.size());
+    for (size_t i = 0; i < data_values.size(); ++i) {
+        data_values[i] = static_cast<float>(static_cast<int>(i % 23) - 11) * 0.25f;
+    }
+    for (size_t i = 0; i < index_values.size(); ++i) {
+        index_values[i] = feature_targets[(i / 6) % 5];
+        update_values[i] = static_cast<float>(static_cast<int>(i % 9) - 4) * 0.5f;
+    }
+    std::vector<float> expected(data_values.size());
+    ov::reference::scatter_elem_update(data_values.data(),
+                                       index_values.data(),
+                                       update_values.data(),
+                                       1,
+                                       expected.data(),
+                                       data_shape,
+                                       indices_shape,
+                                       ScatterReduction::SUM,
+                                       true);
+
+    auto data = engine.allocate_memory({ov::PartialShape(data_shape), data_types::f16, format::bfyx});
+    auto indices = engine.allocate_memory({ov::PartialShape(indices_shape), data_types::i32, format::bfyx});
+    auto updates = engine.allocate_memory({ov::PartialShape(indices_shape), data_types::f16, format::bfyx});
+    set_values(data, std::vector<ov::float16>(data_values.begin(), data_values.end()));
+    set_values(indices, index_values);
+    set_values(updates, std::vector<ov::float16>(update_values.begin(), update_values.end()));
+
+    topology topology(input_layout("data", data->get_layout()),
+                      input_layout("indices", indices->get_layout()),
+                      input_layout("updates", updates->get_layout()),
+                      reorder("data_blocked", input_info("data"), format::b_fs_yx_fsv16, data_types::f16),
+                      reorder("indices_blocked", input_info("indices"), format::b_fs_yx_fsv16, data_types::i32),
+                      reorder("updates_blocked", input_info("updates"), format::b_fs_yx_fsv16, data_types::f16),
+                      scatter_elements_update("scatter",
+                                              input_info("data_blocked"),
+                                              input_info("indices_blocked"),
+                                              input_info("updates_blocked"),
+                                              1,
+                                              ScatterReduction::SUM,
+                                              true),
+                      reorder("output", input_info("scatter"), format::bfyx, data_types::f32));
+    network network(engine, topology, get_test_default_config(engine));
+    ASSERT_EQ(network.get_program()->get_node("scatter").get_output_layout().format, format::b_fs_yx_fsv16);
+    network.set_input_data("data", data);
+    network.set_input_data("indices", indices);
+    network.set_input_data("updates", updates);
+    auto output = network.execute().at("output").get_memory();
+    mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+    ASSERT_EQ(result.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_EQ(result[i], expected[i]) << "i=" << i;
+    }
+}
+// An i8 output from a fused quantize must not shrink the int32 reduction scratch buffers.
+static void run_sum_fused_quantize_i8_output(size_t n) {
+    auto& engine = get_test_engine();
+    const ov::Shape shape{1, 1, 1, n};
+    std::vector<float> data_values(n), update_values(n, 1.0f);
+    std::vector<int32_t> index_values(n);
+    for (size_t i = 0; i < n; ++i) {
+        data_values[i] = static_cast<float>(i % 5);
+        index_values[i] = static_cast<int32_t>(n - 1 - i);
+    }
+    auto data_mem = engine.allocate_memory({ov::PartialShape(shape), data_types::f32, format::bfyx});
+    auto indices = engine.allocate_memory({ov::PartialShape(shape), data_types::i32, format::bfyx});
+    auto updates = engine.allocate_memory({ov::PartialShape(shape), data_types::f32, format::bfyx});
+    auto in_lo = engine.allocate_memory({data_types::f32, format::bfyx, tensor{1, 1, 1, 1}});
+    auto in_hi = engine.allocate_memory({data_types::f32, format::bfyx, tensor{1, 1, 1, 1}});
+    auto out_lo = engine.allocate_memory({data_types::f32, format::bfyx, tensor{1, 1, 1, 1}});
+    auto out_hi = engine.allocate_memory({data_types::f32, format::bfyx, tensor{1, 1, 1, 1}});
+    set_values(data_mem, data_values);
+    set_values(indices, index_values);
+    set_values(updates, update_values);
+    set_values(in_lo, {-128.f});
+    set_values(in_hi, {127.f});
+    set_values(out_lo, {-128.f});
+    set_values(out_hi, {127.f});
+
+    topology topology(
+        input_layout("data", data_mem->get_layout()),
+        input_layout("indices", indices->get_layout()),
+        input_layout("updates", updates->get_layout()),
+        data("in_lo", in_lo),
+        data("in_hi", in_hi),
+        data("out_lo", out_lo),
+        data("out_hi", out_hi),
+        scatter_elements_update("scatter", input_info("data"), input_info("indices"), input_info("updates"), 3, ScatterReduction::SUM, true),
+        quantize("quantize", input_info("scatter"), input_info("in_lo"), input_info("in_hi"), input_info("out_lo"), input_info("out_hi"), 256, data_types::i8),
+        reorder("output", input_info("quantize"), format::bfyx, data_types::f32));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    auto& scatter_node = network.get_program()->get_node("scatter");
+    ASSERT_TRUE(scatter_node.has_fused_primitives());
+    ASSERT_EQ(scatter_node.get_output_layout().data_type, data_types::i8);
+    network.set_input_data("data", data_mem);
+    network.set_input_data("indices", indices);
+    network.set_input_data("updates", updates);
+    auto output = network.execute().at("output").get_memory();
+
+    mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+    ASSERT_EQ(result.size(), n);
+    for (size_t i = 0; i < n; ++i) {
+        ASSERT_EQ(result[i], data_values[i] + 1.0f) << "i=" << i;
+    }
+}
+
+TEST(scatter_elements_update_gpu_fp32, smoke_sum_fused_quantize_i8_output) {
+    // With 64 KiB of local memory the sizes select the local path, the size where the old 1-byte
+    // estimate still chose local memory but the int32 buffers do not fit, and the global path.
+    for (size_t n : {4000, 12000, 300000}) {
+        SCOPED_TRACE("n=" + std::to_string(n));
+        run_sum_fused_quantize_i8_output(n);
+    }
+}
+
+// The second reduction pass must read the scratch buffer with the output index when input0 is padded.
+TEST(scatter_elements_update_gpu_fp32, smoke_sum_padded_data_input) {
+    auto& engine = get_test_engine();
+    const ov::Shape shape{1, 1, 2, 4};
+    const std::vector<float> data_values{1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f};
+    const std::vector<int32_t> index_values{3, 3, 0, 1, 2, 2, 0, 0};
+    const std::vector<float> update_values{10.f, 20.f, 30.f, 40.f, 50.f, 60.f, 70.f, 80.f};
+    const std::vector<float> expected{31.f, 42.f, 3.f, 34.f, 155.f, 6.f, 117.f, 8.f};
+    auto data_mem = engine.allocate_memory({ov::PartialShape(shape), data_types::f32, format::bfyx});
+    auto indices = engine.allocate_memory({ov::PartialShape(shape), data_types::i32, format::bfyx});
+    auto updates = engine.allocate_memory({ov::PartialShape(shape), data_types::f32, format::bfyx});
+    set_values(data_mem, data_values);
+    set_values(indices, index_values);
+    set_values(updates, update_values);
+
+    auto padded_data = reorder("padded_data", input_info("data"), format::bfyx, data_types::f32);
+    padded_data.output_paddings = {padding({0, 0, 1, 1}, 0.f)};
+    topology topology(
+        input_layout("data", data_mem->get_layout()),
+        input_layout("indices", indices->get_layout()),
+        input_layout("updates", updates->get_layout()),
+        padded_data,
+        scatter_elements_update("scatter", input_info("padded_data"), input_info("indices"), input_info("updates"), 3, ScatterReduction::SUM, true),
+        reorder("output", input_info("scatter"), format::bfyx, data_types::f32));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("data", data_mem);
+    network.set_input_data("indices", indices);
+    network.set_input_data("updates", updates);
+    auto output = network.execute().at("output").get_memory();
+
+    mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_EQ(result[i], expected[i]) << "i=" << i;
+    }
+}
+// Blocked layouts pad features up to the block size, so f32 scratch buffers must also cover the aligned extent.
+TEST(scatter_elements_update_gpu_fp32, smoke_reduction_blocked_feature_tail) {
+    struct Case {
+        ScatterReduction reduction;
+        ov::Shape shape;
+        format fmt;
+    };
+    const std::vector<Case> cases{{ScatterReduction::SUM, {1, 1, 8, 16}, format::b_fs_yx_fsv16},
+                                  {ScatterReduction::MEAN, {2, 1, 64, 64}, format::b_fs_yx_fsv16},
+                                  {ScatterReduction::SUM, {2, 3, 32, 32}, format::bs_fs_yx_bsv16_fsv16}};
+    auto& engine = get_test_engine();
+    for (const auto& c : cases) {
+        const size_t n = ov::shape_size(c.shape);
+        const auto size_x = static_cast<size_t>(c.shape[3]);
+        std::vector<float> data_values(n), update_values(n);
+        std::vector<int32_t> index_values(n);
+        for (size_t i = 0; i < n; ++i) {
+            data_values[i] = static_cast<float>(i % 7);
+            update_values[i] = static_cast<float>(i % 3 + 1);
+            index_values[i] = static_cast<int32_t>((i * 5) % size_x);
+        }
+        std::vector<float> expected(n);
+        ov::reference::scatter_elem_update(data_values.data(),
+                                           index_values.data(),
+                                           update_values.data(),
+                                           3,
+                                           expected.data(),
+                                           c.shape,
+                                           c.shape,
+                                           c.reduction,
+                                           true);
+        auto data_mem = engine.allocate_memory({ov::PartialShape(c.shape), data_types::f32, format::bfyx});
+        auto indices = engine.allocate_memory({ov::PartialShape(c.shape), data_types::i32, format::bfyx});
+        auto updates = engine.allocate_memory({ov::PartialShape(c.shape), data_types::f32, format::bfyx});
+        set_values(data_mem, data_values);
+        set_values(indices, index_values);
+        set_values(updates, update_values);
+
+        topology topology(
+            input_layout("data", data_mem->get_layout()),
+            input_layout("indices", indices->get_layout()),
+            input_layout("updates", updates->get_layout()),
+            reorder("data_blocked", input_info("data"), c.fmt, data_types::f32),
+            reorder("indices_blocked", input_info("indices"), c.fmt, data_types::i32),
+            reorder("updates_blocked", input_info("updates"), c.fmt, data_types::f32),
+            scatter_elements_update("scatter", input_info("data_blocked"), input_info("indices_blocked"), input_info("updates_blocked"), 3, c.reduction, true),
+            reorder("output", input_info("scatter"), format::bfyx, data_types::f32));
+        network network(engine, topology, get_test_default_config(engine));
+        ASSERT_EQ(network.get_program()->get_node("scatter").get_output_layout().format, c.fmt);
+        network.set_input_data("data", data_mem);
+        network.set_input_data("indices", indices);
+        network.set_input_data("updates", updates);
+        auto output = network.execute().at("output").get_memory();
+
+        mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+        for (size_t i = 0; i < n; ++i) {
+            ASSERT_NEAR(result[i], expected[i], 1e-3f) << "format=" << c.fmt.to_string() << " i=" << i;
+        }
+    }
+}
+
+TEST(scatter_elements_update_gpu_fp32, smoke_dynamic_blocked_output_batch_padding) {
+    auto& engine = get_test_engine();
+    const ov::Shape shape{1, 1, 1, 4};
+    const ov::PartialShape dynamic_shape{-1, 1, 1, 4};
+    const ov::PartialShape updates_shape{1, 1, 1, 3};
+    const auto blocked = format::b_fs_yx_fsv16;
+    padding::DynamicDimsMask batch_padding;
+    batch_padding.set(0);
+    auto data = engine.allocate_memory({ov::PartialShape(shape), data_types::f32, format::bfyx});
+    auto indices = engine.allocate_memory({updates_shape, data_types::i32, format::bfyx});
+    auto updates = engine.allocate_memory({updates_shape, data_types::f32, format::bfyx});
+    set_values<float>(data, {1, 2, 3, 4});
+    set_values<int32_t>(indices, {3, 0, 1});
+    set_values<float>(updates, {10, 20, 30});
+
+    for (const auto reduction : {ScatterReduction::NONE, ScatterReduction::SUM}) {
+        SCOPED_TRACE(static_cast<int>(reduction));
+        auto scatter = scatter_elements_update("scatter", input_info("blocked_data"), input_info("indices"), input_info("updates"), 3, reduction);
+        // The batch padding moves all writes beyond the unpadded scratch extent.
+        scatter.output_paddings = {padding({16, 0, 0, 0}, {0, 0, 0, 0}, batch_padding)};
+        topology topo(input_layout("data", layout{dynamic_shape, data_types::f32, format::bfyx}),
+                      input_layout("indices", indices->get_layout()),
+                      input_layout("updates", updates->get_layout()),
+                      reorder("blocked_data", input_info("data"), blocked, data_types::f32),
+                      scatter);
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        network net(engine, topo, config);
+        net.set_input_data("data", data);
+        net.set_input_data("indices", indices);
+        net.set_input_data("updates", updates);
+
+        const auto output = net.execute().at("scatter");
+        const auto output_layout = output.get_layout();
+        ASSERT_EQ(output_layout.get_shape(), shape);
+        ASSERT_EQ(output_layout.format, blocked);
+        ASSERT_EQ(output_layout.data_padding, scatter.output_paddings[0]);
+        const auto inst = net.get_primitive("scatter");
+        const auto scratch = inst->get_impl()->get_internal_buffer_descs(*inst->get_impl_params());
+        if (reduction == ScatterReduction::NONE) {
+            EXPECT_TRUE(scratch.empty());
+        } else {
+            ASSERT_FALSE(scratch.empty());
+            EXPECT_EQ(scratch.front().m_layout.bytes_count(), output_layout.get_linear_size() * sizeof(int32_t));
+        }
+        const std::vector<float> expected =
+            reduction == ScatterReduction::NONE ? std::vector<float>{20, 30, 3, 10} : std::vector<float>{21, 32, 3, 14};
+        mem_lock<float, mem_lock_type::read> result(output.get_memory(), get_test_stream());
+        for (size_t x = 0; x < expected.size(); ++x) {
+            const auto idx = output_layout.get_linear_offset(tensor{batch(0), feature(0), spatial(x, 0, 0, 0)});
+            ASSERT_LT(idx, result.size());
+            EXPECT_EQ(result[idx], expected[x]) << "x=" << x;
+        }
+    }
+}
+
+// An in-place crop gives the data input a feature offset that the scatter output does not have.
+TEST(scatter_elements_update_gpu_fp32, smoke_sum_inplace_crop_data_input) {
+    auto& engine = get_test_engine();
+    const ov::Shape full_shape{1, 2, 4, 8};
+    const ov::Shape shape{1, 1, 4, 8};
+    const size_t n = ov::shape_size(shape);
+    std::vector<float> data_values(ov::shape_size(full_shape)), update_values(n);
+    std::vector<int32_t> index_values(n);
+    for (size_t i = 0; i < data_values.size(); ++i) {
+        data_values[i] = static_cast<float>(i);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        update_values[i] = 100.f + static_cast<float>(i);
+        index_values[i] = static_cast<int32_t>((i * 3) % 8);
+    }
+    std::vector<float> expected(n);
+    ov::reference::scatter_elem_update(data_values.data() + n,
+                                       index_values.data(),
+                                       update_values.data(),
+                                       3,
+                                       expected.data(),
+                                       shape,
+                                       shape,
+                                       ScatterReduction::SUM,
+                                       true);
+    auto data_mem = engine.allocate_memory({ov::PartialShape(full_shape), data_types::f32, format::bfyx});
+    auto indices = engine.allocate_memory({ov::PartialShape(shape), data_types::i32, format::bfyx});
+    auto updates = engine.allocate_memory({ov::PartialShape(shape), data_types::f32, format::bfyx});
+    set_values(data_mem, data_values);
+    set_values(indices, index_values);
+    set_values(updates, update_values);
+
+    topology topology(input_layout("data", data_mem->get_layout()),
+                      input_layout("indices", indices->get_layout()),
+                      input_layout("updates", updates->get_layout()),
+                      crop("crop", input_info("data"), tensor(1, 1, 8, 4), tensor(0, 1, 0, 0)),
+                      scatter_elements_update("scatter", input_info("crop"), input_info("indices"), input_info("updates"), 3, ScatterReduction::SUM, true),
+                      reorder("output", input_info("scatter"), format::bfyx, data_types::f32));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    ASSERT_TRUE(network.get_program()->get_node("crop").can_be_optimized());
+    network.set_input_data("data", data_mem);
+    network.set_input_data("indices", indices);
+    network.set_input_data("updates", updates);
+    auto output = network.execute().at("output").get_memory();
+
+    mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+    for (size_t i = 0; i < n; ++i) {
+        ASSERT_EQ(result[i], expected[i]) << "i=" << i;
+    }
 }
 
 namespace {

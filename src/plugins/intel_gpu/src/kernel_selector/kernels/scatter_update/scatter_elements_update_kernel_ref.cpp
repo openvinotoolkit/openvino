@@ -48,8 +48,19 @@ static bool is_dynamic_global_memory_kernel(size_t index) {
     return ((index == static_cast<size_t>(DynamicKernelStage::STAGE1_GLOBAL)) || (index == static_cast<size_t>(DynamicKernelStage::STAGE2_GLOBAL)));
 }
 
+static size_t scratch_bytes_per_buffer(const scatter_elements_update_params& params) {
+    return params.scratch_elements * BytesPerElement(Datatype::INT32);
+}
+
 static bool is_global_memory(const scatter_elements_update_params& params) {
-    return (params.outputs[0].PhysicalSizeInBytes() * 4 > params.engineInfo.maxLocalMemSize);
+    if (params.mode == ScatterUpdateReduction::NONE) {
+        return false;
+    }
+    // The local-memory variant needs two scratch buffers. Keep the historical, more conservative threshold of
+    // 4x the output element size for wide output types.
+    const auto& output = params.outputs[0];
+    const size_t local_bytes = params.scratch_elements * std::max<size_t>(2 * BytesPerElement(Datatype::INT32), 4 * output.ElementSize());
+    return local_bytes > params.engineInfo.maxLocalMemSize;
 }
 
 size_t GetScatterElementsUpdateChannelIndex(const scatter_elements_update_params& params) {
@@ -261,16 +272,16 @@ void ScatterElementsUpdateKernelRef::GetUpdateDispatchDataFunc(KernelData& kd) c
         }
 
         const bool use_local_memory = !is_global_memory(prim_params);
-        const auto& output = prim_params.outputs[0];
         if (prim_params.mode != ScatterUpdateReduction::NONE) {
+            const auto buffer_size = scratch_bytes_per_buffer(prim_params);
             kd.internalBuffers.clear();
-            kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);
+            kd.internalBuffers.push_back(buffer_size);
             if (prim_params.mode == ScatterUpdateReduction::MEAN) {
-                kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);
+                kd.internalBuffers.push_back(buffer_size);
             }
 
             if (!use_local_memory) {
-                kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);
+                kd.internalBuffers.push_back(buffer_size);
             }
             kd.internalBufferDataType = Datatype::INT32;
         }
@@ -288,8 +299,7 @@ void ScatterElementsUpdateKernelRef::GetUpdateDispatchDataFunc(KernelData& kd) c
             kd.kernels[i].skip_execution = is_skip || SkipKernelExecution(prim_params, i);
 
             if (i >= 1 && prim_params.mode != ScatterUpdateReduction::NONE && use_local_memory) {
-                const auto& output = prim_params.outputs[0];
-                const auto buffer_size = output.PhysicalSizeInBytes() * 2;
+                const auto buffer_size = scratch_bytes_per_buffer(prim_params);
                 kd.kernels[i].params.local_memory_args.clear();
                 kd.kernels[i].params.local_memory_args.push_back(buffer_size);
             }
@@ -315,19 +325,19 @@ KernelsData ScatterElementsUpdateKernelRef::GetKernelsData(const Params& params)
 
     GetUpdateDispatchDataFunc(kd);
 
-    const bool use_local_memory_for_static_shape = !is_global_memory(newParams);
-    const auto& output = newParams.outputs[0];
+    const bool use_local_memory_for_static_shape = !params.is_shape_agnostic && !is_global_memory(newParams);
+    const auto buffer_size = scratch_bytes_per_buffer(newParams);
 
     if (!params.is_shape_agnostic && newParams.mode != ScatterUpdateReduction::NONE) {
         kd.internalBuffers.clear();
-        kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);  // fixed point output
+        kd.internalBuffers.push_back(buffer_size);  // fixed point output
         if (newParams.mode == ScatterUpdateReduction::MEAN) {
-            kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);  // count for mean
+            kd.internalBuffers.push_back(buffer_size);  // count for mean
         }
 
         if (!use_local_memory_for_static_shape) {
-            kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);  // reduction value output
-            kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);  // reduction_thread_count output
+            kd.internalBuffers.push_back(buffer_size);  // reduction value output
+            kd.internalBuffers.push_back(buffer_size);  // reduction_thread_count output
         }
         kd.internalBufferDataType = Datatype::INT32;
     }
@@ -360,7 +370,6 @@ KernelsData ScatterElementsUpdateKernelRef::GetKernelsData(const Params& params)
             }
         } else {
             if (i >= 1 && newParams.mode != ScatterUpdateReduction::NONE && use_local_memory_for_static_shape) {
-                const auto buffer_size = output.PhysicalSizeInBytes() * 2;
                 kd.kernels[i].params.local_memory_args.clear();
                 kd.kernels[i].params.local_memory_args.push_back(buffer_size);
             }
