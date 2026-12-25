@@ -6,6 +6,9 @@
 
 #include <node.h>
 
+#if defined(__linux__)
+#    include <atomic>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -54,12 +57,12 @@ public:
         uint64_t dstStart = 0;
     };
 
-    template <typename OUT_TYPE, typename IN_TYPE>
+    template <typename OUT_TYPE, typename IN_TYPE, typename SCALE_TYPE>
     void execCompressed8Bit();
     static int8_t get_i4(const uint8_t* src, size_t idx);
     static int8_t get_u4(const uint8_t* src, size_t idx);
     static int8_t get_u3(const uint8_t* src, size_t idx);
-    template <typename OUT_TYPE, int8_t getLowBit(const uint8_t*, size_t)>
+    template <typename OUT_TYPE, int8_t getLowBit(const uint8_t*, size_t), typename SCALE_TYPE>
     void execCompressedLowBit();
     bool canFuse(const NodePtr& node) const override;
 
@@ -125,6 +128,10 @@ private:
     size_t zp_group_size = 1U;
     size_t scale_group_size = 1U;
     size_t m_threads_num = 0LU;
+#if defined(__linux__)
+    std::atomic<const void*> m_advisedDataPtr{nullptr};
+    std::atomic<const void*> m_advisedScalePtr{nullptr};
+#endif
 
     std::shared_ptr<jitGatherKernelBase> jitKernel;
 };
