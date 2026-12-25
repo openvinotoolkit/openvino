@@ -190,10 +190,11 @@ Flux2Submodel detect_submodel(const std::shared_ptr<ov::Model>& model) {
         return Flux2Submodel::TEXT_ENCODER;
     }
 
-    // 3) VAE: a 4D conv-style tensor. 3 input channels => encoder (RGB image), else decoder.
+    // 3) VAE: a conv-style tensor, 4D (NCHW) or 5D (NCDHW, e.g. a 3D-conv VAE). 3 input channels =>
+    // encoder (RGB image), else decoder.
     for (const auto& p : model->get_parameters()) {
         const auto& shape = p->get_partial_shape();
-        if (shape.rank().is_static() && shape.rank().get_length() == 4) {
+        if (shape.rank().is_static() && (shape.rank().get_length() == 4 || shape.rank().get_length() == 5)) {
             const auto& channels = shape[1];
             if (channels.is_static() && channels.get_length() == 3) {
                 return Flux2Submodel::VAE_ENCODER;
