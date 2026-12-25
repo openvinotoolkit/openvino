@@ -10,8 +10,12 @@
 #include "gtest/gtest.h"
 #include "onnx_utils.hpp"
 #include "openvino/frontend/exception.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/if.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
 
 using namespace ov;
 using namespace ov::frontend::onnx::tests;
@@ -754,6 +758,92 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_if_dynamic_inputs) {
     test_case.add_input<float>(Shape{4, 10}, y);
     test_case.add_expected_output<float>(Shape{4, 10}, expected);
     test_case.run();
+}
+
+namespace {
+std::shared_ptr<ov::Model> convert_if_with_condition_shape(const ov::PartialShape& shape) {
+    ov::frontend::FrontEnd::Ptr frontend;
+    const auto input_model = load_model("controlflow/if_dynamic_inputs.onnx", &frontend);
+    input_model->set_partial_shape(input_model->get_place_by_tensor_name("condition"), shape);
+    return frontend->convert(input_model);
+}
+}  // namespace
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_if_condition_rank_two) {
+    const auto model = convert_if_with_condition_shape(Shape{1, 1});
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    for (const bool condition : {true, false}) {
+        SCOPED_TRACE(condition);
+        test_case.add_input<bool>(Shape{1, 1}, {condition});
+        test_case.add_input<float>(Shape{2}, {2.f, 3.f});
+        test_case.add_input<float>(Shape{2}, {4.f, 5.f});
+        test_case.add_expected_output<float>(Shape{2}, {condition ? 6.f : 8.f, condition ? 8.f : 15.f});
+        test_case.run();
+    }
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_if_condition_dynamic_rank_inference) {
+    const auto model = convert_if_with_condition_shape(PartialShape::dynamic());
+    auto test_case = ov::test::TestCase(model, s_device);
+    for (const auto& shape : {Shape{}, Shape{1}, Shape{1, 1}}) {
+        for (const bool condition : {true, false}) {
+            SCOPED_TRACE(shape);
+            SCOPED_TRACE(condition);
+            test_case.add_input<bool>(shape, {condition});
+            test_case.add_input<float>(Shape{2}, {2.f, 3.f});
+            test_case.add_input<float>(Shape{2}, {4.f, 5.f});
+            test_case.add_expected_output<float>(Shape{2}, {condition ? 6.f : 8.f, condition ? 8.f : 15.f});
+            test_case.run();
+        }
+    }
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_if_condition_rank_zero_or_one) {
+    for (const auto& shape : {Shape{}, Shape{1}}) {
+        SCOPED_TRACE(shape);
+        const auto model = convert_if_with_condition_shape(shape);
+        const auto if_node = ov::as_type_ptr<ov::op::v8::If>(model->get_results().front()->get_input_node_shared_ptr(0));
+        ASSERT_NE(if_node, nullptr);
+        EXPECT_EQ(if_node->input_value(0), model->input("condition"));
+    }
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_if_condition_dynamic_shape) {
+    for (const auto& shape : {PartialShape{-1, 1}, PartialShape::dynamic()}) {
+        SCOPED_TRACE(shape);
+        const auto model = convert_if_with_condition_shape(shape);
+        const auto if_node = ov::as_type_ptr<ov::op::v8::If>(model->get_results().front()->get_input_node_shared_ptr(0));
+        ASSERT_NE(if_node, nullptr);
+        const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(if_node->get_input_node_shared_ptr(0));
+        ASSERT_NE(reshape, nullptr);
+        EXPECT_EQ(reshape->get_output_partial_shape(0), PartialShape{});
+
+        const auto pattern = ov::as_type_ptr<ov::op::v0::Constant>(reshape->get_input_node_shared_ptr(1));
+        ASSERT_NE(pattern, nullptr);
+        const auto pattern_tensor = pattern->get_tensor_view();
+        Tensor condition(element::boolean, Shape{1, 1});
+        condition.data<bool>()[0] = true;
+        TensorVector outputs;
+        ASSERT_TRUE(reshape->evaluate(outputs, {condition, pattern_tensor}));
+        ASSERT_EQ(outputs.front().get_shape(), Shape{});
+        EXPECT_TRUE(outputs.front().data<bool>()[0]);
+
+        for (const auto& invalid_shape : {Shape{2, 1}, Shape{0, 1}}) {
+            SCOPED_TRACE(invalid_shape);
+            condition.set_shape(invalid_shape);
+            EXPECT_THROW(reshape->evaluate(outputs, (TensorVector{condition, pattern_tensor})), ov::Exception);
+        }
+    }
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_if_condition_incompatible_shape) {
+    for (const auto& shape : {PartialShape{2, 1}, PartialShape{0, 1}, PartialShape{-1, 2}}) {
+        SCOPED_TRACE(shape);
+        OV_EXPECT_THROW(convert_if_with_condition_shape(shape),
+                        ov::Exception,
+                        testing::HasSubstr("ONNX If condition must contain exactly one element"));
+    }
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_if_negative_missing_branches) {
