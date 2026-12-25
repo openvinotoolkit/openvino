@@ -983,6 +983,13 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     ov::npuw::DetectAttentionMask().run_on_model(kvcache_model);
     ov::npuw::log_detected_masks(kvcache_model);
 
+    // Do not keep the node list around: nodes removed by later passes would stay alive and
+    // still be listed as consumers of their producers.
+    std::size_t num_attention_layers = 0;
+    for (const auto& op : kvcache_model->get_ops()) {
+        num_attention_layers += ov::is_type<ov::op::v13::ScaledDotProductAttention>(op) ? 1 : 0;
+    }
+
     const bool is_per_layer_inputs_model = has_per_layer_inputs(kvcache_model);
     // Gemma-4 E2B/E4B cross-group KV sharing models benefit the most from shrinking the SWA KV
     // cache and from hoisting the LM-head output slice through the SWA/Global boundary, so
@@ -1375,6 +1382,22 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                 prefill_config["NPUW_ONLINE_KEEP_BLOCKS_TAGGED"] = "attn";
             }
             LOG_INFO("Gemma-4 cross-group KV model: setting NPUW_ONLINE_KEEP_BLOCKS=3 for prefill");
+        }
+        // Online partitioning drops repeated blocks seen fewer than NPUW_ONLINE_KEEP_BLOCKS times
+        // and then fuses neighbouring nodes into them. HFA replaces an attention function as a
+        // whole, so for models with only a few attention layers (e.g. hybrid Mamba models) keep
+        // the attention blocks by tag.
+        if (prefill_attn_hfa) {
+            const auto it = prefill_config.find("NPUW_ONLINE_KEEP_BLOCKS");
+            const auto keep_blocks = it == prefill_config.end() ? ::intel_npu::NPUW_ONLINE_KEEP_BLOCKS::defaultValue()
+                                                                : it->second.as<std::size_t>();
+            // A single block never forms a repeated group, the tag cannot help there
+            if (num_attention_layers > 1 && num_attention_layers < keep_blocks) {
+                ov::npuw::util::add_keep_block_tag(prefill_config, "attn");
+                LOG_INFO("Model has " << num_attention_layers << " attention layers, fewer than "
+                                      << "NPUW_ONLINE_KEEP_BLOCKS=" << keep_blocks
+                                      << ": keeping attention blocks for HFA prefill");
+            }
         }
     }
 

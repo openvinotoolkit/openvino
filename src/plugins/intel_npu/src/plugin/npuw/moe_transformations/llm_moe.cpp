@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../llm_compiled_model_utils.hpp"
 #include "../logging.hpp"
 #include "../partitioning/patterns/fold_const.hpp"
 #include "../partitioning/patterns/moe.hpp"
@@ -33,7 +34,6 @@
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/validate.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
-#include "openvino/util/common_util.hpp"
 #include "ov_ops/gather_matmul.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
 #include "ov_ops/moe_compressed.hpp"
@@ -213,17 +213,7 @@ void apply_moe_config(ov::AnyMap& stage_config,
         for (const auto& [key, value] : expert_opts) {
             stage_config[key] = value;
         }
-        const auto keep_key = "NPUW_ONLINE_KEEP_BLOCKS_TAGGED";
-        auto keep = stage_config.find(keep_key);
-        if (keep == stage_config.end() || keep->second.as<std::string>().empty()) {
-            stage_config[keep_key] = "expert";
-        } else {
-            const auto& value = keep->second.as<std::string>();
-            const auto tags = ov::util::split(value);
-            if (std::find(tags.begin(), tags.end(), "expert") == tags.end()) {
-                keep->second = value + ",expert";
-            }
-        }
+        ov::npuw::util::add_keep_block_tag(stage_config, "expert");
         auto isol_it = stage_config.find("NPUW_ONLINE_ISOLATE");
         if (isol_it != stage_config.end() && !isol_it->second.as<std::string>().empty()) {
             isol_it->second = isol_it->second.as<std::string>() + ",MOE";
