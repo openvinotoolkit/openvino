@@ -783,6 +783,22 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_if_condition_rank_two) {
     }
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_if_condition_dynamic_rank_inference) {
+    const auto model = convert_if_with_condition_shape(PartialShape::dynamic());
+    auto test_case = ov::test::TestCase(model, s_device);
+    for (const auto& shape : {Shape{}, Shape{1}, Shape{1, 1}}) {
+        for (const bool condition : {true, false}) {
+            SCOPED_TRACE(shape);
+            SCOPED_TRACE(condition);
+            test_case.add_input<bool>(shape, {condition});
+            test_case.add_input<float>(Shape{2}, {2.f, 3.f});
+            test_case.add_input<float>(Shape{2}, {4.f, 5.f});
+            test_case.add_expected_output<float>(Shape{2}, {condition ? 6.f : 8.f, condition ? 8.f : 15.f});
+            test_case.run();
+        }
+    }
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_if_condition_rank_zero_or_one) {
     for (const auto& shape : {Shape{}, Shape{1}}) {
         SCOPED_TRACE(shape);
