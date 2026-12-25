@@ -13,6 +13,7 @@
 #include "graph_context.h"
 #include "node.h"
 #include "openvino/core/node.hpp"
+#include "utils/cpu_capabilities.hpp"
 
 namespace ov::intel_cpu::node {
 
@@ -34,6 +35,7 @@ public:
     void execute(const dnnl::stream& strm) override;
     void createPrimitive() override;
     static bool isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept;
+    static Capabilities requiredCapabilities(const std::shared_ptr<const ov::Node>& op);
 
 private:
     struct Executor {

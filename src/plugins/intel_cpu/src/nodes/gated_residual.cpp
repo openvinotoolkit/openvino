@@ -31,9 +31,9 @@
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gated_residual.hpp"
-#include "openvino/runtime/system_conf.hpp"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "transformations/utils/utils.hpp"
+#include "utils/cpu_capabilities.hpp"
 #include "utils/general_utils.h"
 
 namespace ov::intel_cpu::node {
@@ -166,6 +166,15 @@ ov::element::TypeVector GatedResidual::getSupportedCompressedWeightsTypes() {
     return {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4};
 }
 
+Capabilities GatedResidual::requiredCapabilities(const std::shared_ptr<const ov::Node>& op) {
+    Capabilities caps{capability::ov_avx2};
+    const auto gr = ov::as_type_ptr<const ov::op::internal::GatedResidual>(op);
+    if (const auto layout = gr ? gr->get_read_layout() : std::nullopt; layout && layout->compressed) {
+        caps.push_back(capability::dnnl_avx2);
+    }
+    return caps;
+}
+
 bool GatedResidual::isSupportedOperation(const std::shared_ptr<const ov::Node>& op,
                                          std::string& errorMessage) noexcept {
     try {
@@ -174,9 +183,8 @@ bool GatedResidual::isSupportedOperation(const std::shared_ptr<const ov::Node>& 
             errorMessage = "Only GatedResidual operation is supported";
             return false;
         }
-        // Every mode runs JIT kernels built for avx2 and avx512_core only.
-        if (!ov::with_cpu_x86_avx2()) {
-            errorMessage = "GatedResidual requires at least AVX2.";
+        if (const auto missing = missing_capabilities(requiredCapabilities(op)); !missing.empty()) {
+            errorMessage = "GatedResidual requires " + missing + ".";
             return false;
         }
 
