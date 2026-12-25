@@ -237,3 +237,104 @@ class TestIndexTrailingDimensions(PytorchLayerTest):
         expected = np.insert(expected, 1, 0, axis=-1)
         actual = compiled((data.numpy(), rows.numpy(), columns.numpy()))[0]
         np.testing.assert_array_equal(actual, expected)
+
+
+class TestIndexNegativeNonTrailing(PytorchLayerTest):
+    def _prepare_input(self, input_shape, indices):
+        return (self.random.randn(*input_shape),
+                np.asarray(indices[0], dtype=np.int64),
+                np.asarray(indices[1], dtype=np.int64))
+
+    # The axes indexed by "i" and "j" have sizes 4 and 5.
+    @pytest.mark.parametrize(("input_shape", "axes"), [
+        ((4, 5, 3), ("i", "j")),
+        ((2, 4, 5, 3), (None, "i", "j")),
+        ((4, 3, 5), ("i", None, "j")),
+        ((2, 4, 3, 5), (None, "i", None, "j")),
+        ((4, 5, 4, 3), ("i", "j", "i")),
+    ])
+    @pytest.mark.parametrize("indices", [
+        ([3, 1, 0], [4, 0, 2]),
+        ([-1, 0, -2], [4, 0, 2]),
+        ([3, 1, 0], [-1, -3, 2]),
+        ([-1, 0, -4], [-1, -3, -5]),
+        ([[0], [-1]], [[0, -2, 4]]),
+        (2, [0, -1]),
+        (-2, -1),
+    ])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_index_negative_non_trailing(self, input_shape, axes, indices, ie_device, precision, ir_version):
+        class Model(torch.nn.Module):
+            def forward(self, x, i, j):
+                index = {"i": i, "j": j}
+                return torch.ops.aten.index.Tensor(x, [index.get(axis) for axis in axes])
+
+        self._test(Model(), "aten::index", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"input_shape": input_shape, "indices": indices}, trace_model=True)
+
+
+class TestIndexConstantNonTrailing(PytorchLayerTest):
+    def _prepare_input(self):
+        return (self.random.randn(4, 5, 3),)
+
+    @pytest.mark.parametrize("indices", [
+        ([3, 1, 0], [4, 0, 2]),
+        ([-1, 0, -4], [-1, 3, -5]),
+    ])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_index_constant_non_trailing(self, indices, ie_device, precision, ir_version):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("i", torch.tensor(indices[0]))
+                self.register_buffer("j", torch.tensor(indices[1]))
+
+            def forward(self, x):
+                return x[self.i, self.j]
+
+        self._test(Model(), "aten::index", ie_device, precision, ir_version, trace_model=True)
+
+
+class TestIndexMaskWithNegative(PytorchLayerTest):
+    def _prepare_input(self):
+        return (self.random.randn(4, 5, 3),
+                np.array([True, False, True, True]),
+                np.array([-1, 2, -3], dtype=np.int64))
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_index_mask_with_negative(self, ie_device, precision, ir_version):
+        class Model(torch.nn.Module):
+            def forward(self, x, mask, j):
+                return x[mask, j]
+
+        self._test(Model(), "aten::index", ie_device, precision, ir_version, trace_model=True)
+
+
+class TestIndexNonZeroNonTrailing(PytorchLayerTest):
+    class Model(torch.nn.Module):
+        def forward(self, x, mask):
+            rows, columns = torch.where(mask)
+            return x[rows, columns]
+
+    def _prepare_input(self):
+        return (self.random.randn(4, 5, 3), self.random.random_bool(4, 5))
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_index_non_zero_non_trailing(self, ie_device, precision, ir_version):
+        self._test(self.Model(), "aten::index", ie_device, precision, ir_version, trace_model=True)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_index_non_zero_is_not_wrapped(self, ie_device, precision, ir_version):
+        # Positions found by NonZero are never negative. FuseMOE does not match if they are wrapped.
+        example = (torch.ones(4, 5, 3), torch.ones(4, 5, dtype=torch.bool))
+        converted = ov.convert_model(torch.jit.trace(self.Model(), example), example_input=example)
+        op_types = {op.get_type_name() for op in converted.get_ops()}
+        assert "NonZero" in op_types
+        assert not op_types & {"Less", "Select"}
