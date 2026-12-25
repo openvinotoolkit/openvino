@@ -41,6 +41,12 @@ std::vector<std::vector<ov::test::InputShape>> inputShapes_SingleBatch = {
     {{{}, {{1, 19, 2, 9}}}},
 };
 
+// Batch exceeds the usual thread count, so batches are distributed between threads
+std::vector<std::vector<ov::test::InputShape>> inputShapes_LargeBatch = {
+    {{{}, {{259, 19, 2, 9}}}},
+    {{{}, {{259, 3, 1, 37}}}},
+};
+
 std::vector<CPUSpecificParams> cpuParams_4D = {
         CPUSpecificParams({nchw}, {nchw}, {}, {}),
         CPUSpecificParams({nhwc}, {nhwc}, {}, {}),
@@ -97,6 +103,32 @@ const auto params_MultiAxis_4D_dynamic = testing::Combine(
     testing::Values(emptyFusingSpec),
     testing::ValuesIn(additionalConfig()));
 
+const auto params_OneAxis_LargeBatch = testing::Combine(
+    testing::Combine(testing::ValuesIn(axes()),
+                     testing::Values(ov::test::utils::OpType::VECTOR),
+                     testing::Values(true),
+                     testing::Values(ov::test::utils::ReductionType::Mean, ov::test::utils::ReductionType::Max),
+                     testing::ValuesIn(inpOutPrc()),
+                     testing::Values(ElementType::dynamic),
+                     testing::Values(ElementType::dynamic),
+                     testing::ValuesIn(inputShapes_LargeBatch)),
+    testing::ValuesIn(filterCPUSpecificParams(cpuParams_4D)),
+    testing::Values(emptyFusingSpec),
+    testing::ValuesIn(additionalConfigFP32()));
+
+const auto params_MultiAxis_LargeBatch = testing::Combine(
+    testing::Combine(testing::ValuesIn(axesND()),
+                     testing::Values(ov::test::utils::OpType::VECTOR),
+                     testing::Values(true),
+                     testing::Values(ov::test::utils::ReductionType::Mean, ov::test::utils::ReductionType::Max),
+                     testing::ValuesIn(inpOutPrc()),
+                     testing::Values(ElementType::dynamic),
+                     testing::Values(ElementType::dynamic),
+                     testing::ValuesIn(inputShapes_LargeBatch)),
+    testing::ValuesIn(filterCPUSpecificParams(cpuParams_4D)),
+    testing::Values(emptyFusingSpec),
+    testing::ValuesIn(additionalConfigFP32()));
+
 const auto params_Int32 = testing::Combine(testing::Combine(testing::ValuesIn(axes()),
                                                             testing::Values(ov::test::utils::OpType::VECTOR),
                                                             testing::ValuesIn(keepDims()),
@@ -134,6 +166,20 @@ INSTANTIATE_TEST_SUITE_P(
         smoke_Reduce_MultiAxis_4D_dynamic_CPU,
         ReduceCPULayerTest,
         params_MultiAxis_4D_dynamic,
+        ReduceCPULayerTest::getTestCaseName
+);
+
+INSTANTIATE_TEST_SUITE_P(
+        smoke_Reduce_OneAxis_LargeBatch_CPU,
+        ReduceCPULayerTest,
+        params_OneAxis_LargeBatch,
+        ReduceCPULayerTest::getTestCaseName
+);
+
+INSTANTIATE_TEST_SUITE_P(
+        smoke_Reduce_MultiAxis_LargeBatch_CPU,
+        ReduceCPULayerTest,
+        params_MultiAxis_LargeBatch,
         ReduceCPULayerTest::getTestCaseName
 );
 
