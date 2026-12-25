@@ -65,6 +65,8 @@ bool AutoSchedule::select_other_device(const ModelInstanceKey& failed_instance) 
                                         m_context->m_model_priority,
                                         m_context->m_selection_policy,
                                         (m_context->m_low_power_device_unavailable ? std::nullopt : m_context->m_low_power_device));
+            const bool is_pinned_low_power =
+                is_pinned_low_power_device(m_compile_context[FALLBACKDEVICE].request.m_device_info.device_name);
             try {
                 m_compile_context[FALLBACKDEVICE].m_task();
                 // FALLBACKDEVICE need to be load again if infer failed, so reset promise here
@@ -79,6 +81,11 @@ bool AutoSchedule::select_other_device(const ModelInstanceKey& failed_instance) 
                 publish_active_instance();
                 LOG_INFO_TAG("Select fallback device:%s", m_compile_context[FALLBACKDEVICE].request.m_device_info.device_name.c_str());
                 return true;
+            } else if (is_pinned_low_power) {
+                LOG_ERROR_TAG("Compiling model on low power device:%s failed during runtime fallback, AUTO will not "
+                              "fall back to another candidate device",
+                              m_compile_context[FALLBACKDEVICE].request.m_device_info.device_name.c_str());
+                return false;
             } else {
                 // load failed or generate works failed, so reselect other devices
                 return get_execution_devices(ModelInstanceKey(m_compile_context[FALLBACKDEVICE].request.m_device_info.device_name));
@@ -97,6 +104,13 @@ bool AutoSchedule::check_and_disable_if_low_power_device_failed(const std::strin
         return true;
     }
     return false;
+}
+
+bool AutoSchedule::is_pinned_low_power_device(const std::string& device_name) const {
+    // dynamic selection keeps its own fallback: a failed low power device is excluded and another one is selected
+    return !m_context->m_dynamic_device_selection && m_context->m_low_power_device &&
+           !m_context->m_low_power_device_unavailable && m_context->m_low_power_device->device_name == device_name &&
+           m_plugin->get_low_power_mode().value_or(false);
 }
 
 void AutoSchedule::publish_active_instance() {
@@ -137,6 +151,12 @@ void AutoSchedule::init() {
                                 m_context->m_model_priority,
                                 m_context->m_selection_policy,
                                 (m_context->m_low_power_device_unavailable ? std::nullopt : m_context->m_low_power_device));
+    if (is_pinned_low_power_device(m_compile_context[ACTUALDEVICE].request.m_device_info.device_name)) {
+        // A compile failure on the pinned low power device must not be masked by a startup fallback.
+        LOG_INFO_TAG("Disable startup fallback for low power device:%s",
+                     m_compile_context[ACTUALDEVICE].request.m_device_info.device_name.c_str());
+        m_context->m_startup_fallback = false;
+    }
     if (m_context->m_dynamic_device_selection) {
         // nothing was reserved by select_device() in this mode
         m_compile_context[ACTUALDEVICE].request.m_priority_released = true;
@@ -404,8 +424,9 @@ CompileResult AutoSchedule::try_to_compile_model(CompileRequest& request,
         result.m_succeeded = false;
         mark_compile_failure(request, e.what());
     }
+    const bool pinned_low_power_failure = !result.m_succeeded && is_pinned_low_power_device(device);
     const bool low_power_first_failure =
-        !result.m_succeeded && check_and_disable_if_low_power_device_failed(device);
+        !result.m_succeeded && !pinned_low_power_failure && check_and_disable_if_low_power_device_failed(device);
     // a failed low power CPU picked at startup must still cascade to the candidates
     const bool retry_actual_low_power_device =
         low_power_first_failure && &request == &m_compile_context[ACTUALDEVICE].request;
@@ -421,6 +442,13 @@ CompileResult AutoSchedule::try_to_compile_model(CompileRequest& request,
     if (!request.m_priority_released) {
         m_plugin->unregister_priority(m_context->m_model_priority, request.m_device_info.unique_name);
         request.m_priority_released = true;
+    }
+    if (pinned_low_power_failure) {
+        result.m_error += " (low power device, no fallback attempted)";
+        LOG_ERROR_TAG("Compiling model on low power device:%s failed, AUTO will not fall back to another candidate "
+                      "device",
+                      device.c_str());
+        return result;
     }
     // remove the current device from device_list
     auto erase_device = deviceChecker().check_and_return_if_device_in_list(device, device_list, true);
