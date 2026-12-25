@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <optional>
+
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/avg_pool.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/pad.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
@@ -68,10 +72,31 @@ OutputVector translate_avg_pool_base(const NodeContext& context, int dims) {
     if (!(context.input_is_none(5))) {
         count_include_pad = context.const_input<bool>(5);
     }
-    PYTORCH_OP_CONVERSION_CHECK(context.input_is_none(6),
-                                "Translation for aten::avg_pool2d do not support divisor_override input.");
+    // divisor_override replaces the window divisor: out = sum(window) / divisor_override. The window sum is
+    // recovered from AvgPool without padding exclusion (padding contributes zeros) multiplied by the kernel
+    // area. That equals the true window sum only when every window lies inside the padded input, which holds
+    // for floor rounding. Ceil rounding can clip the last window, so it is rejected here.
+    std::optional<float> divisor_override;
+    if (!context.input_is_none(6)) {
+        PYTORCH_OP_CONVERSION_CHECK(rounding_type == ov::op::RoundingType::FLOOR,
+                                    "Translation for aten::avg_pool2d with divisor_override and ceil_mode=True "
+                                    "is not supported.");
+        divisor_override = static_cast<float>(context.const_input<int64_t>(6));
+    }
+    bool exclude_pad = divisor_override.has_value() ? false : !count_include_pad;
     auto res = context.mark_node(
-        std::make_shared<v14::AvgPool>(input, strides, pads, pads, kernel, !count_include_pad, rounding_type));
+        std::make_shared<v14::AvgPool>(input, strides, pads, pads, kernel, exclude_pad, rounding_type));
+
+    if (divisor_override.has_value()) {
+        float kernel_area = 1.0f;
+        for (const auto k : kernel) {
+            kernel_area *= static_cast<float>(k);
+        }
+        auto area_const = v0::Constant::create(res.get_element_type(), Shape{}, {kernel_area});
+        res = context.mark_node(std::make_shared<v1::Multiply>(res, area_const));
+        auto divisor_const = v0::Constant::create(res.get_element_type(), Shape{}, {divisor_override.value()});
+        res = context.mark_node(std::make_shared<v1::Divide>(res, divisor_const));
+    }
 
     if (is_static) {
         if (no_batch_dim) {
