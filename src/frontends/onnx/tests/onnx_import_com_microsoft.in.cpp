@@ -2316,6 +2316,19 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_multi_head_attention_19_cache_bias) {
     test_case.run_with_tolerance_as_fp(1e-4f);
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_multi_head_attention_20_output_qk_large_query) {
+    // ONNX Runtime scales Q @ K^T after the MatMul: 2^127 * [2^-66, 2^-65] * 4 = [2^63, 2^64] is finite, while
+    // pre-scaling Q by sqrt(4) would overflow to 2^128 = inf and turn the scores and Y into inf/NaN.
+    auto model = convert_model("com.microsoft/multi_head_attention_20_output_qk_large_query.onnx");
+    auto test_case = test::TestCase(model, s_device);
+    test_case.add_input<float>({std::ldexp(1.0f, 127)});                         // Q: (1, 1, 1)
+    test_case.add_input<float>({std::ldexp(1.0f, -66), std::ldexp(1.0f, -65)});  // K: (1, 2, 1)
+    test_case.add_input<float>({1.0f, 2.0f});                                    // V: (1, 2, 1)
+    test_case.add_expected_output<float>(Shape{1, 1, 1}, {2.0f});
+    test_case.add_expected_output<float>(Shape{1, 1, 1, 2}, {std::ldexp(1.0f, 63), std::ldexp(1.0f, 64)});
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_multi_head_attention_20_cross_attn_bias) {
     auto model = convert_model("com.microsoft/multi_head_attention_20_cross_attn_bias.onnx");
     auto test_case = test::TestCase(model, s_device);
