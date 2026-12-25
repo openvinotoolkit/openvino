@@ -18,10 +18,20 @@ endif()
 
 set(TARGET_NAME "ov_gpu_unit_tests")
 
-# The tests compile and link exactly one runtime's stack. In a COMBINED build that is the ZE
-# twin (it owns the unsuffixed targets linked below); otherwise it is the single RT.
+# The tests compile and link exactly one runtime's stack.
+# In a COMBINED build GPU_UNIT_TEST_RT_TYPE picks the twin.
+set(OV_GPU_TESTS_SUFFIX "")
 if(GPU_RT_TYPE STREQUAL "COMBINED")
-    set(OV_GPU_TESTS_RT "ZE")
+    set(GPU_UNIT_TEST_RT_TYPE "OCL" CACHE STRING "Runtime for GPU unit tests in a COMBINED build: ZE or OCL")
+    set_property(CACHE GPU_UNIT_TEST_RT_TYPE PROPERTY STRINGS ZE OCL)
+    if(NOT GPU_UNIT_TEST_RT_TYPE MATCHES "^(ZE|OCL)$")
+        message(FATAL_ERROR "GPU_UNIT_TEST_RT_TYPE must be ZE or OCL, got '${GPU_UNIT_TEST_RT_TYPE}'")
+    endif()
+    set(OV_GPU_TESTS_RT "${GPU_UNIT_TEST_RT_TYPE}")
+
+    if(OV_GPU_TESTS_RT STREQUAL "OCL")
+        set(OV_GPU_TESTS_SUFFIX "_ocl")
+    endif()
 else()
     set(OV_GPU_TESTS_RT "${GPU_RT_TYPE}")
 endif()
@@ -63,12 +73,12 @@ ov_add_test_target(
     INCLUDES
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/test_utils/
-        $<TARGET_PROPERTY:openvino_intel_gpu_kernels,INTERFACE_INCLUDE_DIRECTORIES>
-        $<TARGET_PROPERTY:openvino_intel_gpu_runtime,INTERFACE_INCLUDE_DIRECTORIES>
+        $<TARGET_PROPERTY:openvino_intel_gpu_kernels${OV_GPU_TESTS_SUFFIX},INTERFACE_INCLUDE_DIRECTORIES>
+        $<TARGET_PROPERTY:openvino_intel_gpu_runtime${OV_GPU_TESTS_SUFFIX},INTERFACE_INCLUDE_DIRECTORIES>
         ${CMAKE_HOME_DIRECTORY}/src/core/reference/include/
         ${TEST_COMMON_INCLUDE_DIR}
     LINK_LIBRARIES
-        openvino_intel_gpu_graph
+        openvino_intel_gpu_graph${OV_GPU_TESTS_SUFFIX}
         openvino::pugixml
         gtest
         gtest_main

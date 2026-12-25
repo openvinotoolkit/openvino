@@ -79,10 +79,19 @@ std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::fil
             continue;
         }
 
-        // Only called for a dispatch group (>1 candidate), so a present candidate MUST export the
+        std::shared_ptr<void> probe_so;
+        try {
+            probe_so = load_plugin_library(lib);
+        } catch (const ov::Exception& ex) {
+            // An unloadable candidate (e.g. missing dependency) is treated as absent.
+            static_cast<void>(ex);  // suppress unused variable warning
+            OPENVINO_DEBUG("Skipping dispatch candidate ", lib, ": ", ex.what());
+            continue;
+        }
+
+        // Only called for a dispatch group (>1 candidate), so a loaded candidate MUST export the
         // probe; a missing symbol is a hard error (an unscoreable library can't share a name).
         std::vector<ov::EnumeratedDevice> enumerated;
-        auto probe_so = load_plugin_library(lib);
         ov::EnumerateDevicesFunc* probe = nullptr;
         try {
             probe = reinterpret_cast<ov::EnumerateDevicesFunc*>(
@@ -984,6 +993,7 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
     std::string instance_key = device_name;
     // Set for a dispatch group: the renaming its winner must adopt before anything addresses ids.
     std::optional<std::map<std::string, std::string>> dispatch_id_map;
+    std::optional<size_t> dispatch_winner;
 
     PluginDescriptor desc;
     {
@@ -1003,7 +1013,7 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
                             device_id.empty() ? "" : "." + device_id,
                             "\". Please check the plugins registry and device drivers.");
             instance_key = device_name + '#' + std::to_string(*winner);
-            dispatch_id_map = dispatch_device_id_map_unsafe(device_name, *winner);
+            dispatch_winner = *winner;
             if (*winner != 0)
                 std::swap(desc.m_candidates[0], desc.m_candidates[*winner]);
         }
@@ -1011,6 +1021,9 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
         auto it_plugin = m_plugins.find(instance_key);
         if (it_plugin != m_plugins.end())
             return it_plugin->second;
+
+        if (dispatch_winner)
+            dispatch_id_map = dispatch_device_id_map_unsafe(device_name, *dispatch_winner);
     }
 
     if (instance_key != device_name)
