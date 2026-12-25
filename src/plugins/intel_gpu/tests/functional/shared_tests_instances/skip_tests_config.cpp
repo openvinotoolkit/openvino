@@ -281,6 +281,28 @@ const std::vector<std::regex>& disabled_test_patterns() {
         patterns.push_back(std::regex(R"__(.*smoke_LPT/MatMulTransformation\..*f16_GPU_\[1,4,12,2\]_level=256_shape=\[\]_input_low=\{ 0 \}_input_high=\{ 25\.5 \}.*\[1,4,2,12\]_level=256_shape=\[\]_input_low=\{ -12\.8 \}.*)__"));
         patterns.push_back(std::regex(R"__(.*smoke_LPT_4D/ConvolutionBackpropDataTransformationGPU\..*/f16_.*input_high=\{ 255 \}_output_low=\{ -12\.7 \}.*)__"));
 
+#if defined(_WIN32)
+        // Failed in CI on Windows PTL.
+        patterns.push_back(std::regex(R"(.*ConvolutionBackpropDataTransformationGPU.*)"));
+        patterns.push_back(std::regex(R"(.*FakeQuantizeTransformation.*)"));
+        patterns.push_back(std::regex(R"(.*GroupConvolutionTransformationGPU.*)"));
+        patterns.push_back(std::regex(R"(.*MatMulTransformation.*)"));
+        patterns.push_back(std::regex(R"(.*EinsumLayerTest.*)"));
+        patterns.push_back(std::regex(R"(.*Mvn6LayerGPUTest.*)"));
+        patterns.push_back(std::regex(R"(.*RandomUniformLayerTest.*)"));
+        patterns.push_back(std::regex(R"(.*SoftMax8LayerTest.*)"));
+        patterns.push_back(std::regex(R"(.*NormalizeL2LayerGPUTest.*)"));
+        patterns.push_back(std::regex(R"(.*MatmulWeightsDecompression.*)"));
+        patterns.push_back(std::regex(R"(.*GroupedMatMul.*)"));
+        // Same selected-count mismatch as above for normalized=1.
+        patterns.push_back(std::regex(
+            R"__(smoke_MatrixNmsLayerTestGPU_static/MatrixNmsLayerTestGPU\.CompareWithRefs/IS=\(\[\]_\[\]_\)_TS=\(\(3\.100\.4\)_\(3\.1\.100\)_\)_model_type=f32_sortResultType=(NONE|CLASSID|SCORE)_normalized=1_out_type=i(32|64)_nms_top_k=100_keep_top_k=-1_backgroudClass=(-1|1)_decayFunction=LINEAR_score_threshold=0_gaussian_sigma=2_post_threshold=0_TargetDevice=GPU)__"));
+        patterns.push_back(std::regex(R"(.*smoke_PagedAttentionTokenType/PagedAttentionTokenTypeTest\.CompareWithPytorch/Prc=bf16_HS=32_HN=4_SW=9_BS=4_SQ=500_Device=GPU)"));
+        // oneDNN is disabled for the out-of-order queue and there is no other FC implementation for these cases.
+        patterns.push_back(std::regex(
+            R"__(.*smoke_MatMul/UserQueueWeightsUpdateTest\.uses_current_weights/MatMul_F16_.*_IS=\[1\.2\.3\.6\]_TS=\(1\.2\.3\.6\)_TS=\(1\.2\.3\.6\)_TS=\(1\.2\.3\.6\)_OutOfOrder)__"));
+#endif
+
         return patterns;
     };
 

@@ -1,5 +1,5 @@
 name: Windows (VS 2022, Python 3.11, Release)
-run-name: ${{ github.event_name == 'schedule' && 'Windows (VS 2022, Python 3.11, Release) - Nightly (CM tests)' || 'Windows (VS 2022, Python 3.11, Release)' }}
+run-name: ${{ github.event_name == 'schedule' && 'Windows (VS 2022, Python 3.11, Release) - Nightly' || 'Windows (VS 2022, Python 3.11, Release)' }}
 on:
   schedule:
     # at 02:00 UTC on Wednesday and Friday
@@ -706,6 +706,28 @@ jobs:
     uses: ./.github/workflows/send_teams_message.yml
     with:
       title: 'Windows nightly: GPU unit tests failed'
+    secrets:
+      TEAMS_GHA_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
+
+  GPU_Functional_Tests:
+    name: GPU functional tests PTL
+    needs: [ Build, Smart_CI ]
+    if: "!needs.smart_ci.outputs.skip_workflow"
+    uses: ./.github/workflows/job_gpu_tests_windows.yml
+    with:
+      test-binary: 'ov_gpu_func_tests.exe'
+      test-filter: ${{ github.event_name == 'schedule' && 'ScaledAttnDynamic4D_bf16_GPU/*:ScaledAttnDynamic4D_extra_shapes_GPU/*:MulticlassNmsLayerTest_v9_2inputs/*:MulticlassNmsLayerTest_v9_3inputs/*:MulticlassNmsLayerTest_v8/*:ISTFT_static/*:STFT_static/*:Gather7Axes4i4b1/*:Gather7Axes4i4b2/*:Gather7Axes4i8b1/*:Gather7Axes4i8b2/*:cm_TransposeVLSDPATest/*:cm_TransposeSplitVLSDPATest/*:PagedAttentionBlockSizeTest.cm_XAttentionBlockSize' || '*smoke*' }}
+      cache-name: 'gpu-func-ptl'
+      results-artifact-name: 'test-results-functional-gpu'
+      extra-env: '{"NEO_CACHE_MAX_SIZE": "16106127360"}'
+
+  GPU_Functional_Tests_Notification:
+    name: GPU functional tests Teams notification
+    needs: [ GPU_Functional_Tests ]
+    if: ${{ always() && github.event_name == 'schedule' && needs.GPU_Functional_Tests.result == 'failure' }}
+    uses: ./.github/workflows/send_teams_message.yml
+    with:
+      title: 'Windows nightly: GPU functional tests failed'
     secrets:
       TEAMS_GHA_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
 
