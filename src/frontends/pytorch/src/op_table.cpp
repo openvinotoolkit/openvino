@@ -76,6 +76,8 @@ OP_CONVERTER(translate_convolution_mode);
 OP_CONVERTER(translate_constant_pad_nd);
 OP_CONVERTER(translate_copy_);
 OP_CONVERTER(translate_cross);
+OP_CONVERTER(translate_cummax);
+OP_CONVERTER(translate_cummin);
 OP_CONVERTER(translate_cumsum);
 OP_CONVERTER(translate_diff);
 OP_CONVERTER(translate_deform_conv);
@@ -522,6 +524,8 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::cosh", op::optional_out<op::translate_1to1_match_1_inputs_with_fp32_type_alignment<opset10::Cosh>, 1>},
         {"aten::cosh_", op::inplace_op<op::translate_1to1_match_1_inputs<opset10::Cosh>>},
         {"aten::cross", op::translate_cross},
+        {"aten::cummax", op::translate_cummax},
+        {"aten::cummin", op::translate_cummin},
         {"aten::cumsum", op::translate_cumsum},
         {"aten::diff", op::translate_diff},
         {"aten::det", op::translate_linalg_det},
