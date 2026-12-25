@@ -19,6 +19,7 @@
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/type/bfloat16.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
@@ -109,7 +110,13 @@ std::ostream& operator<<(std::ostream& os, Inverse inverse) {
 }
 
 double type_max(ov::element::Type type) {
-    return type == ov::element::f16 ? 65504.0 : static_cast<double>(std::numeric_limits<float>::max());
+    if (type == ov::element::f16) {
+        return static_cast<double>(static_cast<float>(std::numeric_limits<ov::float16>::max()));
+    }
+    if (type == ov::element::bf16) {
+        return static_cast<double>(static_cast<float>(std::numeric_limits<ov::bfloat16>::max()));
+    }
+    return static_cast<double>(std::numeric_limits<float>::max());
 }
 
 ov::PartialShape channel_shape(size_t rank) {
@@ -147,6 +154,8 @@ struct ChannelL2Norm {
     std::vector<int64_t> axes = {1};
     bool keep_dims = true;
     bool broadcast = true;
+    bool commute_floor = false;
+    bool decompress_eps = false;
     std::optional<double> clip;  // largest finite value of the element type by default
     std::optional<double> eps;   // default_eps by default
 };
@@ -167,9 +176,14 @@ ov::Output<ov::Node> l2_norm_channel(const ov::Output<ov::Node>& x, const Channe
     if (cfg.floor == Floor::Clamp) {
         norm = std::make_shared<v0::Clamp>(norm, eps, clip);
     } else {
-        norm = std::make_shared<v1::Maximum>(norm, v0::Constant::create(type, {}, {static_cast<float>(eps)}));
+        ov::Output<ov::Node> eps_const = v0::Constant::create(type, {}, {static_cast<float>(eps)});
+        if (cfg.decompress_eps) {
+            eps_const = std::make_shared<v0::Convert>(v0::Constant::create(ov::element::f32, {}, {static_cast<float>(eps)}), type);
+        }
+        norm = cfg.commute_floor ? std::make_shared<v1::Maximum>(eps_const, norm) : std::make_shared<v1::Maximum>(norm, eps_const);
         if (cfg.floor == Floor::MaxMin) {
-            norm = std::make_shared<v1::Minimum>(norm, v0::Constant::create(type, {}, {clip}));
+            const auto clip_const = v0::Constant::create(type, {}, {clip});
+            norm = cfg.commute_floor ? std::make_shared<v1::Minimum>(clip_const, norm) : std::make_shared<v1::Minimum>(norm, clip_const);
         }
     }
     if (cfg.broadcast) {
@@ -180,6 +194,41 @@ ov::Output<ov::Node> l2_norm_channel(const ov::Output<ov::Node>& x, const Channe
         return std::make_shared<v1::Multiply>(x, std::make_shared<v1::Power>(norm, v0::Constant::create(type, {}, {-1.f})));
     }
     return std::make_shared<v1::Divide>(x, norm);
+}
+
+struct ChannelScalarNorm {
+    Inverse inverse = Inverse::Divide;
+    bool broadcast = false;
+    bool decompress = false;
+    bool affine = false;
+    double value = 0.0;
+};
+
+// A scalar norm value used directly as the divisor: Divide(x, c), Divide(x, Broadcast(c, ShapeOf(x))) or
+// Multiply(x, Power(c, -1)), optionally followed by a per-channel Multiply and an Add(0). No ReduceL2, Clamp,
+// Maximum or Minimum is present.
+ov::Output<ov::Node> scalar_norm_channel(const ov::Output<ov::Node>& x, const ChannelScalarNorm& cfg) {
+    const auto type = x.get_element_type();
+    ov::Output<ov::Node> norm;
+    if (cfg.decompress) {
+        norm = std::make_shared<v0::Convert>(v0::Constant::create(ov::element::f32, {}, {static_cast<float>(cfg.value)}), type);
+    } else {
+        norm = v0::Constant::create(type, {}, {static_cast<float>(cfg.value)});
+    }
+    if (cfg.broadcast) {
+        norm = std::make_shared<v3::Broadcast>(norm, std::make_shared<v3::ShapeOf>(x));
+    }
+    ov::Output<ov::Node> out = x;
+    if (cfg.inverse == Inverse::Power) {
+        out = std::make_shared<v1::Multiply>(x, std::make_shared<v1::Power>(norm, v0::Constant::create(type, {}, {-1.f})));
+    } else {
+        out = std::make_shared<v1::Divide>(x, norm);
+    }
+    if (cfg.affine) {
+        out = std::make_shared<v1::Multiply>(out, v0::Constant::create(type, per_channel_shape(x.get_partial_shape().size()), gamma_values(type)));
+        out = std::make_shared<v1::Add>(out, v0::Constant::create(type, {}, {0.f}));
+    }
+    return out;
 }
 
 // gamma' = 1/sqrt(C) [* scale] [* gamma], in the f32 operation order the pass folds it in.
@@ -549,6 +598,16 @@ TEST_F(L2NormToRMSTest, ChannelClipBelowTypeMax) {
     model = std::make_shared<ov::Model>(ov::OutputVector{l2_norm_channel(x, cfg)}, ov::ParameterVector{x});
 }
 
+// Same with commuted Maximum(eps, ReduceL2) and Minimum(clip, Maximum) operands.
+TEST_F(L2NormToRMSTest, ChannelCommutedClipBelowTypeMax) {
+    auto x = std::make_shared<v0::Parameter>(ov::element::f16, channel_shape(4));
+    ChannelL2Norm cfg;
+    cfg.floor = Floor::MaxMin;
+    cfg.clip = 32000.0;
+    cfg.commute_floor = true;
+    model = std::make_shared<ov::Model>(ov::OutputVector{l2_norm_channel(x, cfg)}, ov::ParameterVector{x});
+}
+
 // Regression: a f16-maximum clip is not a no-op for a f32 norm, which can exceed 65504.
 TEST_F(L2NormToRMSTest, ChannelF16MaxClampOnF32) {
     auto x = std::make_shared<v0::Parameter>(ov::element::f32, channel_shape(4));
@@ -705,10 +764,12 @@ TEST_F(L2NormToRMSTest, ChannelBroadcastExpandsX) {
 TEST_F(L2NormToRMSTest, ChannelF16DecompressedF32Eps) {
     {
         auto x = std::make_shared<v0::Parameter>(ov::element::f16, channel_shape(4));
-        auto norm = std::make_shared<v4::ReduceL2>(x, v0::Constant::create(ov::element::i64, {1}, {1}), true);
-        auto eps = std::make_shared<v0::Convert>(v0::Constant::create(ov::element::f32, {}, {1e-12f}), ov::element::f16);
-        auto max = std::make_shared<v1::Maximum>(norm, eps);
-        model = std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<v1::Divide>(x, max)}, ov::ParameterVector{x});
+        ChannelL2Norm cfg;
+        cfg.floor = Floor::Max;
+        cfg.broadcast = false;
+        cfg.decompress_eps = true;
+        cfg.eps = 1e-12;
+        model = std::make_shared<ov::Model>(ov::OutputVector{l2_norm_channel(x, cfg)}, ov::ParameterVector{x});
     }
     {
         auto x = std::make_shared<v0::Parameter>(ov::element::f16, channel_shape(4));
@@ -716,6 +777,107 @@ TEST_F(L2NormToRMSTest, ChannelF16DecompressedF32Eps) {
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{rms}, ov::ParameterVector{x});
     }
 }
+
+// torch/ONNX exports can put the scalar operand first: Maximum(eps, ReduceL2), Minimum(clip, Maximum).
+TEST_F(L2NormToRMSTest, ChannelCommutedFloorOperands) {
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, channel_shape(4));
+        ChannelL2Norm cfg;
+        cfg.floor = Floor::MaxMin;
+        cfg.commute_floor = true;
+        model = std::make_shared<ov::Model>(ov::OutputVector{l2_norm_channel(x, cfg)}, ov::ParameterVector{x});
+    }
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, channel_shape(4));
+        auto eps = floor_eps(ov::element::f32, Floor::MaxMin, default_eps);
+        auto rms = channel_rms(x, fused_gamma(std::nullopt, std::nullopt), eps);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{rms}, ov::ParameterVector{x});
+    }
+}
+
+TEST_F(L2NormToRMSTest, ChannelCommutedDecompressedEps) {
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f16, channel_shape(4));
+        ChannelL2Norm cfg;
+        cfg.floor = Floor::Max;
+        cfg.broadcast = false;
+        cfg.commute_floor = true;
+        cfg.decompress_eps = true;
+        cfg.eps = 1e-12;
+        model = std::make_shared<ov::Model>(ov::OutputVector{l2_norm_channel(x, cfg)}, ov::ParameterVector{x});
+    }
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f16, channel_shape(4));
+        auto rms = channel_rms(x, fused_gamma(std::nullopt, std::nullopt), static_cast<double>(1e-12f));
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{rms}, ov::ParameterVector{x});
+    }
+}
+
+namespace {
+
+struct ChannelScalarNormCase {
+    std::string name;
+    size_t rank;
+    ov::element::Type type;
+    Inverse inverse;
+    bool broadcast;
+    bool decompress;
+    bool affine;
+    double value;
+};
+
+std::vector<ChannelScalarNormCase> channel_scalar_norm_cases() {
+    const auto f32 = ov::element::f32;
+    const auto f16 = ov::element::f16;
+    const auto bf16 = ov::element::bf16;
+    const auto f32_max = type_max(f32);
+    const auto f16_max = type_max(f16);
+    const auto bf16_max = type_max(bf16);
+    const auto inf = std::numeric_limits<double>::infinity();
+    return {
+        {"F32_Divide_TypeMax", 4, f32, Inverse::Divide, false, false, false, f32_max},
+        {"F32_Divide_Inf", 4, f32, Inverse::Divide, false, false, false, inf},
+        {"F32_Divide_Broadcast", 4, f32, Inverse::Divide, true, false, false, f32_max},
+        {"F32_Divide_Broadcast_Affine", 4, f32, Inverse::Divide, true, false, true, f32_max},
+        {"F32_PowerMinusOne", 4, f32, Inverse::Power, false, false, false, f32_max},
+        {"F32_Rank5_Divide", 5, f32, Inverse::Divide, false, false, false, f32_max},
+        {"F16_Divide_TypeMax", 4, f16, Inverse::Divide, false, false, false, f16_max},
+        {"F16_Divide_Decompressed_F32Max", 4, f16, Inverse::Divide, false, true, false, f32_max},
+        {"F16_Divide_Broadcast_Affine", 4, f16, Inverse::Divide, true, false, true, f16_max},
+        {"BF16_Rank5_Divide", 5, bf16, Inverse::Divide, false, false, false, bf16_max},
+        {"BF16_Divide_Decompressed_F32Max", 4, bf16, Inverse::Divide, false, true, false, f32_max},
+    };
+}
+
+}  // namespace
+
+class L2NormToRMSChannelScalarNormTest : public testing::WithParamInterface<ChannelScalarNormCase>, public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        const auto& p = GetParam();
+        auto x = std::make_shared<v0::Parameter>(p.type, channel_shape(p.rank));
+        ChannelScalarNorm cfg;
+        cfg.inverse = p.inverse;
+        cfg.broadcast = p.broadcast;
+        cfg.decompress = p.decompress;
+        cfg.affine = p.affine;
+        cfg.value = p.value;
+        model = std::make_shared<ov::Model>(ov::OutputVector{scalar_norm_channel(x, cfg)}, ov::ParameterVector{x});
+        manager.register_pass<L2NormToRMS>(1024);
+    }
+};
+
+// A standalone scalar divisor >= max_finite with no ReduceL2/Maximum floor must not be taken for a no-op clip:
+// there is no L2 norm subgraph to fuse, so the model is left alone.
+TEST_P(L2NormToRMSChannelScalarNormTest, LeftAlone) {}
+
+INSTANTIATE_TEST_SUITE_P(L2NormToRMSChannel,
+                         L2NormToRMSChannelScalarNormTest,
+                         ::testing::ValuesIn(channel_scalar_norm_cases()),
+                         [](const testing::TestParamInfo<ChannelScalarNormCase>& info) {
+                             return info.param.name;
+                         });
 
 // ---------------------------------------------------------------------------------------------------------------------
 // auto_broadcast: only numpy-broadcasting eltwise ops are taken in
