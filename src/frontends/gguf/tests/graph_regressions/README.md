@@ -8,7 +8,7 @@ weights are allocated.
 
 ## Coverage status
 
-The catalog contains original-dimensional profiles for 51 of the 52 native architecture
+The catalog contains original-dimensional profiles for 53 of the 54 native architecture
 handlers, including the separate LFM2.5 vocoder, and all 37 supported projector contracts.
 `inkling2` (Inkling 2 Small) is exempt: its published GGUFs store experts as NVFP4 or IQ
 types, which the frontend does not load.
@@ -30,6 +30,24 @@ conversion-relevant metadata match. Different headers and publisher provenance r
 in `equivalent_sources`. A consolidated checkpoint is represented by the selected recipe,
 not independently recaptured on later runs; split it into a separate case if a future
 builder starts using metadata that previously differed only for informational purposes.
+
+### GLM-5.3-Flash and Qwen4Exp
+
+The two GLM cases use the original dimensions and 1,412 tensor descriptors from
+[unsloth/GLM-5.3-Flash-GGUF](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF/tree/a38483c8cd5df544f53d70fb281afe97369d5ab6/Q8_0).
+Both exercise token IDs and embedding inputs. The catalog filenames identify
+derived headers. To reproduce the `glm5-next` header, take the eight Q8_0 shards
+in split order, keep the first shard's metadata except the three `split.*` keys,
+and concatenate the tensor descriptors. Rebase each shard's offsets by the
+preceding shards' total data bytes, excluding each 32-byte-aligned header.
+For the `glm5next` alias, also change `general.architecture` and the matching
+metadata key prefixes, updating string lengths. The catalog hashes cover these
+derived headers. The SHA-256 of the eight original headers concatenated without
+alignment padding is `9f79c000790889a7f0bd9a70939e746124299131b17963937fc5de1289b94ef0`.
+
+The Qwen4Exp Q3_K_M and Q4_0 language graphs now record `dsa_kpool=false`
+on each QSAIndexer. This default selects the existing pooling behavior.
+The attribute participates in the fingerprint for both input modes.
 
 ## Artifacts
 

@@ -266,6 +266,38 @@
       }
     },
     {
+      "id": "glm5-next--glm-5.3-flash-q8_0--d3d4b87f",
+      "architecture": "glm5-next",
+      "input_modes": ["ids", "embeds"],
+      "models": [
+        "GLM-5.3-Flash-Q8_0-merged.gguf"
+      ],
+      "recipe": "recipes/glm5-next--glm-5.3-flash-q8_0--d3d4b87f.json",
+      "reference": "references/glm5-next--glm-5.3-flash-q8_0--d3d4b87f.json",
+      "source": {
+        "repository": "unsloth/GLM-5.3-Flash-GGUF",
+        "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+        "filename": "GLM-5.3-Flash-Q8_0-merged.gguf",
+        "header_sha256": "d3d4b87f4c0257756011c5b636dcc92d8d76f26ddd2b46bf82a5933b9acd24f7"
+      }
+    },
+    {
+      "id": "glm5next--glm-5.3-flash-q8_0--b68b66e7",
+      "architecture": "glm5next",
+      "input_modes": ["ids", "embeds"],
+      "models": [
+        "GLM-5.3-Flash-Q8_0-alias.gguf"
+      ],
+      "recipe": "recipes/glm5next--glm-5.3-flash-q8_0--b68b66e7.json",
+      "reference": "references/glm5next--glm-5.3-flash-q8_0--b68b66e7.json",
+      "source": {
+        "repository": "unsloth/GLM-5.3-Flash-GGUF",
+        "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+        "filename": "GLM-5.3-Flash-Q8_0-alias.gguf",
+        "header_sha256": "b68b66e79564f3e1d15a773776bb39472eea20e1c26b71820f853790e848fbbb"
+      }
+    },
+    {
       "id": "qwen4exp--qwen4-35b-a3b-q4_0--ca9426c9",
       "architecture": "qwen4exp",
       "input_modes": ["ids", "embeds"],

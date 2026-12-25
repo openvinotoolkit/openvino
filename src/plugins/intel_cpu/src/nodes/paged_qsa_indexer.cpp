@@ -168,6 +168,11 @@ bool PagedQSAIndexer::isSupportedOperation(const std::shared_ptr<const ov::Node>
             errorMessage = "Only PagedQSAIndexer operation is supported";
             return false;
         }
+        // The executor has no gated pooling and reads raw key rows of indexer_head_dim, not [key | gate].
+        if (paged_qsa_indexer->get_config().dsa_kpool) {
+            errorMessage = "PagedQSAIndexer CPU implementation does not support the DSA k-pool mode.";
+            return false;
+        }
         // The head counts are fixed once, when the executor is built; the tokens, the number of pages and the page size
         // may change.
         const auto& query_ps = op->get_input_partial_shape(InputIdx::INDEX_QUERY);

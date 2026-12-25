@@ -18,6 +18,7 @@
 #include "openvino/op/paged_gated_delta_net.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/remote_context.hpp"
 #include "openvino/runtime/remote_tensor.hpp"
 #include "openvino/runtime/tensor.hpp"
@@ -55,6 +56,7 @@ void run_reference(const std::vector<T>& query,
                    int32_t v_heads,
                    int32_t qk_head_size,
                    int32_t v_head_size,
+                   bool per_key_gate,
                    std::vector<T>& output) {
     const int32_t tokens = static_cast<int32_t>(query.size()) / (qk_heads * qk_head_size);
     output.resize(static_cast<size_t>(tokens) * v_heads * v_head_size);
@@ -102,7 +104,14 @@ void run_reference(const std::vector<T>& query,
                 normalize_and_scale(q_ptr, qk_head_size, attn_scale, q_norm);
                 normalize_and_scale(k_ptr, qk_head_size, 1.0f, k_norm);
 
-                const float b_g = std::exp(static_cast<float>(gate[token * v_heads + h]));
+                // Row k_idx of the state decays by exp(gate[token, h]) or, per key, exp(gate[token, h, k_idx]).
+                std::vector<float> b_g(static_cast<size_t>(qk_head_size));
+                for (int32_t k_idx = 0; k_idx < qk_head_size; k_idx++) {
+                    const size_t g_idx = per_key_gate
+                                             ? (static_cast<size_t>(token) * v_heads + h) * qk_head_size + k_idx
+                                             : static_cast<size_t>(token) * v_heads + h;
+                    b_g[k_idx] = std::exp(static_cast<float>(gate[g_idx]));
+                }
                 const float b_beta = static_cast<float>(beta[token * v_heads + h]);
 
                 for (int32_t v_idx = 0; v_idx < v_head_size; v_idx++) {
@@ -111,7 +120,7 @@ void run_reference(const std::vector<T>& query,
                     float h_k = 0.0f;
                     for (int32_t k_idx = 0; k_idx < qk_head_size; k_idx++) {
                         auto& s = state[k_idx * v_head_size + v_idx];
-                        s *= b_g;
+                        s *= b_g[k_idx];
                         h_k += s * k_norm[k_idx];
                     }
 
@@ -166,6 +175,7 @@ std::vector<ov::Tensor> calculate_typed_refs(const std::map<std::shared_ptr<ov::
                                              int32_t v_heads,
                                              int32_t qk_head_size,
                                              int32_t v_head_size,
+                                             bool per_key_gate,
                                              const ov::element::Type& data_type) {
     const auto& params = function->get_parameters();
 
@@ -197,6 +207,7 @@ std::vector<ov::Tensor> calculate_typed_refs(const std::map<std::shared_ptr<ov::
                   v_heads,
                   qk_head_size,
                   v_head_size,
+                  per_key_gate,
                   ref_output);
 
     ov::Tensor output_tensor(data_type, host_inputs.at(params[2]).get_shape());
@@ -252,8 +263,13 @@ void PagedGatedDeltaNetLayerTest::SetUp() {
         if ((data_type == ov::element::bf16) && !with_cpu_x86_avx512_core_amx_bf16()) {
             GTEST_SKIP();
         }
-        if ((data_type == ov::element::f16) && !with_cpu_x86_avx512_core_fp16()) {
-            GTEST_SKIP();
+        // Ask the plugin rather than check an x86 feature, so ARM64 FP16 also runs these cases.
+        if (data_type == ov::element::f16) {
+            const auto capabilities = core->get_property(device, ov::device::capabilities);
+            if (std::find(capabilities.begin(), capabilities.end(), ov::device::capability::FP16) ==
+                capabilities.end()) {
+                GTEST_SKIP();
+            }
         }
     }
 
@@ -292,12 +308,16 @@ void PagedGatedDeltaNetLayerTest::SetUp() {
                                 static_cast<size_t>(v_head_size),
                                 static_cast<size_t>(qk_head_size)};
     const ov::Shape gv_shape{static_cast<size_t>(tokens), static_cast<size_t>(v_heads)};
+    const ov::Shape gate_shape =
+        per_key_gate
+            ? ov::Shape{static_cast<size_t>(tokens), static_cast<size_t>(v_heads), static_cast<size_t>(qk_head_size)}
+            : gv_shape;
 
     init_input_shapes(static_shapes_to_test_representation({q_shape,
                                                             q_shape,
                                                             v_shape,
                                                             state_shape,
-                                                            gv_shape,
+                                                            gate_shape,
                                                             gv_shape,
                                                             ov::Shape{static_cast<size_t>(num_sequences + 1)},
                                                             ov::Shape{static_cast<size_t>(num_blocks)},
@@ -310,7 +330,9 @@ void PagedGatedDeltaNetLayerTest::SetUp() {
     auto p_value = std::make_shared<ov::op::v0::Parameter>(data_type, ov::PartialShape{-1, v_heads, v_head_size});
     auto p_state =
         std::make_shared<ov::op::v0::Parameter>(data_type, ov::PartialShape{-1, v_heads, v_head_size, qk_head_size});
-    auto p_gate = std::make_shared<ov::op::v0::Parameter>(data_type, ov::PartialShape{-1, v_heads});
+    auto p_gate = std::make_shared<ov::op::v0::Parameter>(
+        data_type,
+        per_key_gate ? ov::PartialShape{-1, v_heads, qk_head_size} : ov::PartialShape{-1, v_heads});
     auto p_beta = std::make_shared<ov::op::v0::Parameter>(data_type, ov::PartialShape{-1, v_heads});
     auto p_subseq = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1});
     auto p_blocks = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1});
@@ -452,6 +474,7 @@ std::vector<ov::Tensor> PagedGatedDeltaNetLayerTest::calculate_refs() {
                                                  v_heads,
                                                  qk_head_size,
                                                  v_head_size,
+                                                 per_key_gate,
                                                  element_type);
     }
 
@@ -462,6 +485,7 @@ std::vector<ov::Tensor> PagedGatedDeltaNetLayerTest::calculate_refs() {
                                                   v_heads,
                                                   qk_head_size,
                                                   v_head_size,
+                                                  per_key_gate,
                                                   element_type);
     }
 
@@ -471,6 +495,7 @@ std::vector<ov::Tensor> PagedGatedDeltaNetLayerTest::calculate_refs() {
                                        v_heads,
                                        qk_head_size,
                                        v_head_size,
+                                       per_key_gate,
                                        element_type);
 }
 
