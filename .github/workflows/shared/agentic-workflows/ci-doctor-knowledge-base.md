@@ -87,7 +87,7 @@ Rules that apply to all artefact types:
 
 1. Read the artefact back from disk and parse it as JSON (this also confirms it is well-formed).
 2. Read the matching schema file.
-3. Validate the parsed object against the schema. If a JSON Schema validator is available in the run environment (e.g., Python with the `jsonschema` package — `python3 -c "import jsonschema, json, sys; jsonschema.validate(json.load(open(sys.argv[1])), json.load(open(sys.argv[2])))" <artefact> <schema>`), use it. Otherwise perform an explicit conformance check covering: every `required` field present; each field's `type`/`enum`/`format` honoured; **no** field outside the schema's `properties` (because `additionalProperties` is `false`); and array `minItems`/`maxItems` limits respected.
+3. Validate the parsed object with the pre-installed `jsonschema` package, using the setup-python interpreter explicitly: `"$pythonLocation/bin/python3" -c "import jsonschema, json, sys; jsonschema.validate(json.load(open(sys.argv[1])), json.load(open(sys.argv[2])), format_checker=jsonschema.FormatChecker())" <artefact> <schema>`. The pre-agent step installs it alongside PyGithub. Plain `python3` can resolve to the runner's system interpreter without that package. Do not substitute ad-hoc checks that skip schema constraints; if the configured interpreter or validator is unavailable, call `missing_data` with the setup error.
 4. If validation fails, fix the artefact and repeat until it validates. **Never leave an invalid artefact on disk**, and do not proceed to the next phase with an unvalidated artefact.
 
 1. **Store Investigation**: Save structured investigation data to files in the persistent repo-memory directory:
@@ -218,12 +218,9 @@ Rules that apply to all artefact types:
    - Setting `first_seen` to NOW when the file already existed
    - Forgetting to include the current timestamp in `recent_timestamps`
 
-3. **Build Statistics Snapshot**: After step 2, aggregate all `.json` files under `/tmp/gh-aw/repo-memory/default/${{ github.aw.import-inputs.slug }}/patterns/` into the statistics fields for `notify_teams`. For each file:
-   - Read and parse the JSON
-   - Use the `count`, `first_seen`, `last_seen`, `title`, `category` values AS-IS from the file (do NOT recompute them)
-   - The current failure's pattern MUST report `count == notify_teams.occurrence_count`
-
-   Sort patterns by `count` descending (ties broken by most recent `last_seen`). Format as the markdown table and JSON described in the Output Requirements section.
+3. **Verify Reporting Count**: The notification job builds the statistics snapshot deterministically
+   from the uploaded pattern files after this session. Do not aggregate or serialize the full
+   database into a safe-output argument. Preserve every pattern record and its persisted counts.
 
    **Validation before calling notify_teams:** Read back the current pattern file one more time. The `count` field in the file MUST equal the `occurrence_count` value you are about to pass to `notify_teams`. If they differ, go back to Step B and redo the update.
 

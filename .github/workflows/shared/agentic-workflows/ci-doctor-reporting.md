@@ -74,9 +74,6 @@ MUST be passed as a JSON string, not a JSON number.** Wrap the value in quotes.
    - `description` — non-empty string
    - `db_entries` — string-encoded non-negative integer, e.g. `"42"` (NOT `42`)
    - `occurrence_count` — string-encoded positive integer, e.g. `"4"` (NOT `4`)
-   - `statistics` — non-empty string
-   - `statistics_json` — string (a JSON document serialized into a string; the
-     value itself must be a string, even though its contents are JSON)
    - `pr_number` — when provided, string-encoded integer, e.g. `"27618"`
      (NOT `27618`). This is the field most commonly rejected — double-check it.
    - `pr_url` — when provided, string
@@ -129,13 +126,17 @@ Provide all required fields and include the optional PR-related fields whenever 
 - **`db_entries`** (required) — Current total number of unique entries in the CI Doctor ${{ github.aw.import-inputs.name }} investigation database. Compute it during Phase 5 by counting distinct files under `/tmp/gh-aw/repo-memory/default/${{ github.aw.import-inputs.slug }}/investigations/` (including the one this run just wrote, excluding `index.json`) and pass the resulting non-negative integer as a string (e.g., `"42"`). If the directory does not yet exist, report `"0"` (or `"1"` if you just created the first entry). Note: counting files under any path other than `/tmp/gh-aw/repo-memory/default/${{ github.aw.import-inputs.slug }}/investigations/` will give a wrong result.
 
 - **`occurrence_count`** (required) — How many times **this same issue** has been recorded in the CI Doctor ${{ github.aw.import-inputs.name }} database, including the current investigation. This value MUST be read directly from the `count` field of the pattern file at `/tmp/gh-aw/repo-memory/default/${{ github.aw.import-inputs.slug }}/patterns/<signature-hash>.json` AFTER you have completed the Phase 5 step 2 write and verification. Do NOT compute this independently — read it from the file. Pass as a positive integer encoded as a string (e.g., `"1"`, `"4"`).
-- **`statistics`** (required) — Markdown snapshot of the pattern database, saved to the `ci-doctor-${{ github.aw.import-inputs.slug }}-statistics` workflow artifact.
 
-- **`statistics_json`** (required) — Full pattern database serialized as a compact JSON string (single line, no surrounding code fence). Must include **every** pattern currently tracked, not just the top 20. Schema is documented on the input field. This payload is uploaded as the `ci-doctor-${{ github.aw.import-inputs.slug }}-statistics` workflow artifact (alongside the rendered Markdown) and is intended for offline analysis or dashboarding. Keep `recent_run_urls` capped at 10 entries per pattern.
-
-  **Count consistency (mandatory):** the `count` value for every pattern in `statistics_json` (and in the rendered `statistics` table) MUST be the persisted `count` read from the corresponding `/tmp/gh-aw/repo-memory/default/${{ github.aw.import-inputs.slug }}/patterns/<signature-hash>.json` file *after* Phase 5 step 2 has updated it. In particular, the current failure's pattern MUST report `count == occurrence_count`. Do NOT emit `count: 1` for every pattern — that is a symptom of either (a) overwriting the persisted record instead of read-modify-write, or (b) generating a fresh signature hash on each run. Validate this invariant before calling `notify_teams`; if it fails, fix the persistence step rather than the reported numbers.
+The notification job builds the complete statistics JSON and a top-20 Markdown table directly from
+the investigations/patterns artifact uploaded after this session. **Do not pass `statistics` or
+`statistics_json` to `notify_teams`, generate a duplicate snapshot, or trim the pattern database to
+fit a tool payload.** Finish and validate the on-disk records before calling the tool; its
+`occurrence_count` must match the current persisted pattern's `count`.
 
 - **`description`** (required) — Thorough Markdown body. Microsoft Teams Adaptive Cards render only a **limited subset of Markdown** — specifically: headings (`#`/`##`/`###`), bold/italic, inline code, fenced code blocks, ordered/unordered lists, and links. **Do not** use raw HTML tags such as `<details>`, `<summary>`, `<br>`, `<b>`, `<table>`, etc. — they appear as literal text in Teams. Use `###` headings for every section (no collapsibles). Use this structure (the workflow-specific instructions may insert additional `###` sections):
+
+For manual dispatches, fill the event-derived run ID, URL and commit placeholders below from the
+gate-resolved target's details, not the absent `workflow_run` payload or the doctor's own run.
 
 ```markdown
 ### Summary
