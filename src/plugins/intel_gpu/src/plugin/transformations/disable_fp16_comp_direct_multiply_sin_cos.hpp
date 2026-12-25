@@ -23,6 +23,9 @@ namespace ov::intel_gpu {
  *                     (FP16) (FP16)                       (FP32) (FP32)
  *
  * Only disable_fp16_compression rt_info is added; the graph topology is unchanged.
+ * Must run after MarkSugraphsToKeepInMixedPrecision and before AlignMixedFP32FP16Types: the marks then
+ * don't propagate to the consumers of Sin/Cos. Consumers kept in FP32 read Sin/Cos directly, the others
+ * stay in FP16 behind the Converts that AlignMixedFP32FP16Types inserts.
  */
 class DisableFP16CompForDirectMultiplySinCos : public ov::pass::MatcherPass {
 public:
