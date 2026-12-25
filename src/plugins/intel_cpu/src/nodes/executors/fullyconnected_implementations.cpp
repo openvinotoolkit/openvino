@@ -186,6 +186,14 @@ static const TypeMapping dnnlMatMulTypeMapping {
     return config.attrs.postOps.empty();
 }
 
+#if defined(OV_CPU_WITH_KLEIDIAI)
+static inline bool kleidiaiF32FCConfigSupported(const FCConfig& config) {
+    return noPostOps(config) && noSparseDecompression(config) && all_of(f32, srcType(config), dstType(config)) &&
+           weiType(config) == f32 && implication(hasBias(config), biaType(config) == f32) && weiRank(config) == 2U &&
+           MatMulKleidiAIExecutor::supports(config);
+}
+#endif
+
 [[maybe_unused]] static inline bool dnnlMatMulSupportedPrecision(const FCConfig& config) {
     // support regular float type matmul
     if (any_of(srcType(config), f32, f16, bf16) && any_of(weiType(config), f32, f16, bf16)) {
@@ -339,6 +347,30 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                     context,
                     false);
             })
+#if defined(OV_CPU_WITH_KLEIDIAI)
+        OV_CPU_INSTANCE_KLEIDIAI(
+            "fullyconnected_kleidiai_sme2",
+            ExecutorType::Kleidiai,
+            OperationType::MatMul,
+            // supports
+            [](const FCConfig& config) -> bool {
+                VERIFY(noWeightsDecompression(config), UNSUPPORTED_WEIGHTS_DECOMPRESSION);
+                VERIFY(ov::with_cpu_arm_sme2(), UNSUPPORTED_ISA);
+                VERIFY(kleidiaiF32FCConfigSupported(config), UNSUPPORTED_BY_EXECUTOR);
+
+                return true;
+            },
+            // createOptimalConfig
+            [](const FCConfig& config) -> std::optional<executor::Config<FCAttrs>> {
+                return createOptimalConfigCommon(config,
+                                                 kleidiaiFCTypeMapping,
+                                                 dnnlFCLayoutConfig,
+                                                 fcMappingNotation);
+            },
+            AcceptsAnyShape<FCAttrs>,
+            CreateDefault<MatMulKleidiAIExecutor, FCAttrs>{}
+            )
+#endif
         OV_CPU_INSTANCE_ACL(
             "fullyconnected_acl",
             ExecutorType::Acl,
