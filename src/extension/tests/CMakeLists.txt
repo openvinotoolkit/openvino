@@ -78,8 +78,10 @@ endforeach()
 # only with --no-as-needed). The entry points a loader sees must be the ones the library under test defines, so this one
 # is loaded as a legacy extension and never as a two-phase one.
 #
+# Linux only: `-Wl,--no-as-needed` is a GNU ld / lld option, and the Apple linker (ld64) rejects it, so the scenario is
+# not expressible on macOS with UNIX alone.
 set(OV_EXT_LINKED_MOCK_TARGETS)
-if(UNIX)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(dependency_target ov_runtime_ext_mock_dependency)
     add_library(${dependency_target} SHARED ${CMAKE_CURRENT_SOURCE_DIR}/mocks/protocol/mock_extension.cpp)
     target_compile_definitions(${dependency_target} PRIVATE
@@ -201,10 +203,18 @@ add_dependencies(${TEST_TARGET} ${TARGET_NAME} ${OV_EXT_MOCK_TARGETS})
 # The paths of the build tree below are defaults: every one of them can be replaced at run time by an environment
 # variable of the same name (test_utils.hpp, extension_library()), which is how the installed gates point the same
 # binary at the package it runs from (ov_ext_gates.CTestfile.in).
+#
+# $<TARGET_SONAME_FILE_NAME> is not allowed on a DLL platform (the generator rejects the target property SONAME there),
+# where the library has no SONAME and the test is compiled out instead (_WIN32 in test_loaders.cpp): the definition is
+# emitted only where it is meaningful.
+set(OV_EXT_LIBRARY_SONAME_DEFINITION)
+if(NOT WIN32)
+    set(OV_EXT_LIBRARY_SONAME_DEFINITION OV_EXT_LIBRARY_SONAME="$<TARGET_SONAME_FILE_NAME:${TARGET_NAME}>")
+endif()
 target_compile_definitions(${TEST_TARGET} PRIVATE
     ${OV_EXT_PREV_RELEASE_VERSION_DEFINITIONS}
     OV_EXT_LIBRARY_PATH="$<TARGET_FILE:${TARGET_NAME}>"
-    OV_EXT_LIBRARY_SONAME="$<TARGET_SONAME_FILE_NAME:${TARGET_NAME}>"
+    ${OV_EXT_LIBRARY_SONAME_DEFINITION}
     OV_EXT_SAMPLE_LIBRARY_PATH="$<TARGET_FILE:${SAMPLE_TARGET}>"
     OV_EXT_SAMPLE_A_PATH="$<TARGET_FILE:ov_ext_sample_a>"
     OV_EXT_SAMPLE_B_PATH="$<TARGET_FILE:ov_ext_sample_b>"
@@ -331,13 +341,18 @@ endif()
 # is installed by the runtime_extension component next to libopenvino, and the source-level checks (op completeness, the
 # sources_hash coverage test, the purity rules) need the OpenVINO tree, so they run in the build tree
 # (`ctest -L OV_EXT_SOURCE`, job_build_linux.yml).
-# The mocks are MODULE libraries: LIBRARY is their only artifact destination on Unix (RUNTIME is the one of a shared
-# library on a DLL platform, which a MODULE library never is), and naming DESTINATION for the artifact a target does not
-# have moves the target to the default component.
+# The mocks are MODULE libraries: LIBRARY is their artifact destination on Unix, RUNTIME on a DLL platform (a MODULE
+# library has no import library there). Naming DESTINATION for an artifact kind a target does not produce would move the
+# target to the default component, which each platform lists only for the artifact it has.
+if(WIN32)
+    set(OV_EXT_MOCK_ARTIFACT_DESTINATION RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR}/mocks)
+else()
+    set(OV_EXT_MOCK_ARTIFACT_DESTINATION LIBRARY DESTINATION ${OV_EXT_GATES_INSTALL_DIR}/mocks)
+endif()
 install(TARGETS ${TEST_TARGET} ${UNIT_TEST_TARGET}
         RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
 install(TARGETS ${OV_EXT_MOCK_TARGETS}
-        LIBRARY DESTINATION ${OV_EXT_GATES_INSTALL_DIR}/mocks COMPONENT tests EXCLUDE_FROM_ALL)
+        ${OV_EXT_MOCK_ARTIFACT_DESTINATION} COMPONENT tests EXCLUDE_FROM_ALL)
 if(TARGET ${PREV_TEST_TARGET})
     install(TARGETS ${PREV_TEST_TARGET}
             RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
