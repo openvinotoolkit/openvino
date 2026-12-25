@@ -79,7 +79,7 @@ class TestEmbeddingBag1dOffsets(PytorchLayerTest):
                 "per_sample_weights": per_sample_weights,
             },
             trace_model=True,
-            dynamic_shapes=not per_sample_weights and ie_device != "GPU"
+            dynamic_shapes=ie_device != "GPU"
         )
 
 
@@ -159,7 +159,7 @@ class TestEmbeddingBag2d(PytorchLayerTest):
                 "per_sample_weights": per_sample_weights,
             },
             trace_model=True,
-            dynamic_shapes=not per_sample_weights and ie_device != "GPU"
+            dynamic_shapes=ie_device != "GPU"
         )
 
 
@@ -242,5 +242,5 @@ class TestEmbeddingBagPretrained(PytorchLayerTest):
                 "per_sample_weights": per_sample_weights,
             },
             trace_model=True,
-            dynamic_shapes=not per_sample_weights and ie_device != "GPU"
+            dynamic_shapes=ie_device != "GPU"
         )
