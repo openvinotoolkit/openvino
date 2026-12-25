@@ -78,6 +78,8 @@ namespace array_helpers {
 
 bool is_contiguous(const py::array& array);
 
+bool is_non_native_endian(const py::array& array);
+
 std::vector<size_t> get_shape(const py::array& array);
 
 std::vector<size_t> get_strides(const py::array& array);
