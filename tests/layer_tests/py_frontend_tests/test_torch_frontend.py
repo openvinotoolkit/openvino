@@ -1690,6 +1690,60 @@ def test_convert_model_with_namedtuple_output(dynamo):
     np.testing.assert_allclose(res[1], ref.y.numpy(), 1e-7, 0)
 
 
+def test_convert_model_with_pytree_output_without_key_paths():
+    """An output type registered as a pytree node without flatten_with_keys_fn, like
+    transformers' ModelOutput before transformers 5, is converted and named by its keys."""
+    import collections
+    import dataclasses
+    import openvino as ov
+    from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+    from torch.utils import _pytree
+
+    @dataclasses.dataclass
+    class KeylessOutput(collections.OrderedDict):
+        first: torch.Tensor = None
+        second: torch.Tensor = None
+
+        def __post_init__(self):
+            for field in dataclasses.fields(self):
+                if getattr(self, field.name) is not None:
+                    self[field.name] = getattr(self, field.name)
+
+    _pytree.register_pytree_node(
+        KeylessOutput,
+        lambda output: (list(output.values()), list(output.keys())),
+        lambda values, keys: KeylessOutput(**dict(zip(keys, values))),
+        serialized_type_name=f"{__name__}.KeylessOutput",
+    )
+
+    class KeylessOutputModel(torch.nn.Module):
+        def forward(self, x):
+            return KeylessOutput(first=x + 1, second=x * 2)
+
+    model = KeylessOutputModel().eval()
+    example_input = torch.rand(1, 4)
+    nested_output = {
+        "keyless": KeylessOutput(first=1, second=(2, 3)),
+        "pair": [4, 5],
+        "default": collections.defaultdict(list, {"a": 6, "b": 7}),
+        "last": 8,
+    }
+    try:
+        converted_model = ov.convert_model(model, example_input=example_input, dynamo=True)
+        leaves, nested_spec = _pytree.tree_flatten(nested_output)
+        nested_names = TorchFXPythonDecoder._output_names_from_spec(nested_spec)
+    finally:
+        _pytree._deregister_pytree_node(KeylessOutput)
+
+    assert dict(zip(leaves, nested_names)) == {1: "first", 2: "", 3: "", 4: "", 5: "", 6: "a", 7: "b", 8: "last"}
+    assert [output.get_any_name() for output in converted_model.outputs] == ["first", "second"]
+    compiled_model = ov.compile_model(converted_model, "CPU", default_cfg)
+    res = compiled_model((example_input.numpy(),))
+    ref = model(example_input)
+    np.testing.assert_allclose(res["first"], ref["first"].numpy(), 1e-7, 0)
+    np.testing.assert_allclose(res["second"], ref["second"].numpy(), 1e-7, 0)
+
+
 def verify_model(model, example_input, expected_ops):
     import numpy as np
     import openvino as ov
