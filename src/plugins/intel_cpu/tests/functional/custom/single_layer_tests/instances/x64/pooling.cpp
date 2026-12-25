@@ -98,8 +98,11 @@ TEST_P(QuantizedAvgPoolFakeQuantizeCPUTest, CompareWithRefs) {
     const bool avx512 = impl.find("avx512") != std::string::npos;
     const bool fused = ov::intel_cpu::hasAvx2Support() && (avx512 || std::get<2>(GetParam()));
     CheckNumberOfNodesWithType(compiledModel, "FakeQuantize", fused ? 0 : 1);
-    EXPECT_NE(impl.find("I8"), std::string::npos) << impl;
-    if (!fused) {
+    // Signed inputs use the element type name; u8 inputs use the legacy I8 placeholder.
+    const auto precisionSuffix = std::get<1>(GetParam()) == ov::element::u8 ? "_I8" : "_i8";
+    EXPECT_TRUE(impl.ends_with(precisionSuffix)) << impl;
+    // Below AVX2, both static and dynamic shapes must use the reference implementation.
+    if (!ov::intel_cpu::hasAvx2Support()) {
         EXPECT_EQ(impl.find("ref"), 0U) << impl;
     }
 }
