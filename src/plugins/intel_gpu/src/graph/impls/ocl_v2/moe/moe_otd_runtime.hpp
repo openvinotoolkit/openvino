@@ -31,6 +31,22 @@ struct OtdPerfCounters {
     std::atomic<uint64_t> grouped_fallbacks{0};
     std::atomic<uint64_t> created_onednn_kernels{0};
 
+    // Per call of a GroupedMatMul or MoE layer, decode calls (few rows) and prefill calls (many rows) apart. The call time is the host time of the call:
+    // it includes the wait for the GPU work before the call and not the device copies of the results that are still queued.
+    struct CallStats {
+        std::atomic<uint64_t> calls{0}, experts{0}, misses{0};
+        std::atomic<uint64_t> hit_calls{0}, hit_call_ns{0}, hit_lease_ns{0};     // calls without a miss
+        std::atomic<uint64_t> miss_calls{0}, miss_call_ns{0}, miss_lease_ns{0};  // calls with at least one miss
+        std::atomic<uint64_t> misses_per_call[6]{};                              // 0, 1, 2, 3-4, 5-8, 9+
+    };
+    CallStats calls[4];  // GroupedMatMul decode, GroupedMatMul prefill, MoE decode, MoE prefill
+
+    void record_call(bool moe, bool prefill, uint64_t experts, uint64_t misses, uint64_t lease_ns, uint64_t call_ns);
+
+    // MOE_OTD_PERF_LOG=2: the statistics are dumped and reset where a new prefill follows decode calls, i.e. per generate() call
+    std::atomic<bool> saw_decode{false};
+    void reset();
+
     void dump() const;
 };
 

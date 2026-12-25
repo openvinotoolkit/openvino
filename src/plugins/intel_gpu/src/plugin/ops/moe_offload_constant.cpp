@@ -15,6 +15,7 @@
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
+#include "ov_ops/grouped_matmul_compressed.hpp"
 
 namespace ov::intel_gpu {
 
@@ -25,6 +26,12 @@ static constexpr size_t ROUTED_INPUT_START = 3;
 static constexpr size_t ROUTED_INPUT_END = 11;
 static constexpr size_t SHARED_INPUT_START = 12;
 static constexpr size_t SHARED_INPUT_END = 21;
+
+// A 2D x 3D GroupedMatMulCompressed has its experts in the weights (input 1), scales (3) and zero points (4)
+static bool is_gmm_expert_input(const ov::Node* node, size_t index) {
+    const auto* gmm = ov::as_type<const ov::op::internal::GroupedMatMulCompressed>(node);
+    return gmm && gmm->has_offsets() && (index == 1 || index == 3 || index == 4);
+}
 
 bool is_otd_capable_moe(const ov::Node* node) {
     if (const auto* moe = ov::as_type<const ov::op::internal::MOECompressed>(node)) {
@@ -57,6 +64,9 @@ MoEConstantRole get_moe_constant_role(const std::shared_ptr<ov::op::v0::Constant
                     has_other_consumer = true;
                 }
             }
+        } else if (is_gmm_expert_input(node, input.get_index())) {
+            has_moe_consumer = true;
+            has_routed = true;
         } else {
             has_other_consumer = true;
         }
@@ -121,8 +131,32 @@ bool is_shared_or_sliced_per_expert(const ov::Output<ov::Node>& input, size_t nu
     return count <= 1 || (shape[0] == num_expert && (count * input.get_element_type().bitwidth()) % (8 * num_expert) == 0);
 }
 
+// Like a MoE layer, a GroupedMatMulCompressed streams its weights; the scales and zero points stay resident
+const char* get_gmm_resident_reason(const ov::op::internal::GroupedMatMulCompressed& gmm, std::vector<const ov::Node*>& sharing_layers) {
+    const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(gmm.get_input_node_shared_ptr(1));
+    if (!gmm.has_offsets() || !constant || get_moe_constant_role(constant) != MoEConstantRole::OffloadableRoutedExpert) {
+        return "the weights are not constants used by GroupedMatMul layers only";
+    }
+    for (const auto& consumer : constant->get_output_target_inputs(0)) {
+        sharing_layers.push_back(consumer.get_node());
+    }
+    const auto num_expert = constant->get_shape()[0];
+    if (!is_weights_file_view(*constant, num_expert)) {
+        return "the weights are not unmodified views of the weights file";
+    }
+    for (size_t index = 3; index < gmm.get_input_size(); index++) {
+        if (!is_shared_or_sliced_per_expert(gmm.input_value(index), num_expert)) {
+            return "a scale or zero point is neither shared by all the experts nor sliced per expert";
+        }
+    }
+    return nullptr;
+}
+
 // Why the layer must stay fully resident, nullptr if it can be offloaded. Collects the layers that share its routed weights.
 const char* get_resident_reason(const ov::Node* node, std::vector<const ov::Node*>& sharing_layers) {
+    if (const auto* gmm = ov::as_type<const ov::op::internal::GroupedMatMulCompressed>(node)) {
+        return get_gmm_resident_reason(*gmm, sharing_layers);
+    }
     const auto* moe = ov::as_type<const ov::op::internal::MOECompressed>(node);
     if (!moe || !is_otd_capable_moe(moe) || moe->get_config().num_expert == 0 || moe->get_input_size() <= routed_param_inputs.back()) {
         return "the expert type is not supported";
@@ -179,7 +213,8 @@ bool is_moe_constant_offloadable(const std::shared_ptr<ov::op::v0::Constant>& op
     }
     const auto consumers = op->get_output_target_inputs(0);
     return std::all_of(consumers.begin(), consumers.end(), [](const ov::Input<ov::Node>& consumer) {
-        return is_routed_weight_input(consumer.get_index()) && is_moe_otd_eligible(consumer.get_node());
+        const bool is_gmm = ov::is_type<ov::op::internal::GroupedMatMulCompressed>(consumer.get_node());
+        return (is_gmm ? consumer.get_index() == 1 : is_routed_weight_input(consumer.get_index())) && is_moe_otd_eligible(consumer.get_node());
     });
 }
 
@@ -187,7 +222,6 @@ bool is_moe_related_constant(const std::shared_ptr<ov::op::v0::Constant>& op) {
     return get_moe_constant_role(op) != MoEConstantRole::NotMoE;
 }
 
-namespace {
 // Slot count of the offloaded layers that consume the constant as a routed weight, 0 for any other constant
 size_t get_routed_weight_slot_count(const std::shared_ptr<ov::op::v0::Constant>& op, size_t offload_ratio) {
     if (offload_ratio == 0 || !is_moe_constant_offloadable(op)) {
@@ -195,9 +229,13 @@ size_t get_routed_weight_slot_count(const std::shared_ptr<ov::op::v0::Constant>&
     }
     // Its consumers are offloaded together, with the same number of experts
     const auto* moe = ov::as_type<const ov::op::internal::MOECompressed>(op->get_output_target_inputs(0).begin()->get_node());
+    if (!moe) {  // GroupedMatMulCompressed
+        return std::max<size_t>(1, op->get_shape()[0] * (100 - offload_ratio) / 100);
+    }
     return get_moe_offload_slot_count(*moe, offload_ratio);
 }
 
+namespace {
 // Bytes of the slot copies of a per-expert scale / zero point, one set per offloaded layer that consumes it
 uint64_t get_routed_param_slot_bytes(const std::shared_ptr<ov::op::v0::Constant>& op, size_t offload_ratio) {
     const auto& shape = op->get_shape();
