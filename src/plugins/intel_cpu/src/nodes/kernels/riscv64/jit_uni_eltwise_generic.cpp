@@ -435,6 +435,13 @@ struct EltwiseEmitter<jit_clamp_emitter> {
 };
 
 template <>
+struct EltwiseEmitter<jit_divide_emitter> {
+    void operator()(EltwiseEmitterContext& ctx) {
+        ctx.emitter = std::make_shared<jit_divide_emitter>(ctx.host, ctx.host_isa, ctx.opData.pythondiv, ctx.exec_prc);
+    }
+};
+
+template <>
 struct EltwiseEmitter<jit_elu_emitter> {
     void operator()(EltwiseEmitterContext& ctx) {
         ctx.emitter = std::make_shared<jit_elu_emitter>(ctx.host, ctx.host_isa, ctx.opData.alpha, ctx.exec_prc);
