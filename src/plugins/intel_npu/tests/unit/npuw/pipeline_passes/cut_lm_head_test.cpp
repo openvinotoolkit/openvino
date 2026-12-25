@@ -179,6 +179,8 @@ TEST(CutLMHeadTest, NoLogitsIsUntouched) {
 // --- Test 4 -------------------------------------------------------------------
 // Logits post-processing between the LM head MatMul and the logits Result. The whole
 // chain moves into the LM head sub-model, the original model ends at the MatMul input.
+namespace {
+
 enum class LogitsTail {
     Scale,               // MatMul -> Divide
     TwoScales,           // MatMul -> Multiply -> Divide
@@ -238,6 +240,8 @@ std::string logits_tail_name(const testing::TestParamInfo<LogitsTail>& info) {
     }
     return "Unknown";
 }
+
+}  // namespace
 
 class CutLMHeadLogitsTailTest : public testing::TestWithParam<LogitsTail> {};
 
