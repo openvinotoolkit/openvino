@@ -48,7 +48,7 @@ def _assert_impl(cpu_linear, impl):
 
 
 def _hook(name):
-    from vllm.v1.worker.cpu_model_runner import CPUModelRunner
+    from vllm.v1.worker.cpu.model_runner import CPUModelRunner
     from vllm.v1.worker.cpu_worker import CPUWorker
 
     if name == "reload_weights":

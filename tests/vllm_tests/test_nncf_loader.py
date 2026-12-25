@@ -69,3 +69,29 @@ def test_nncf_hooks_weights(tmp_path, bits, sym):
     got = _dequantize(weights[f"{LINEAR}.qweight"], weights[f"{LINEAR}.scale"], bits, torch.float32,
                       zero_point=weights.get(f"{LINEAR}.zero_point"))
     torch.testing.assert_close(got, linear_dense)
+
+
+@pytest.mark.precommit
+def test_nncf_hooks_weights_mapped_model(tmp_path):
+    """A model with hf_to_vllm_mapper (e.g. Gemma 4): renames apply, stacked maps don't, skipped modules load dense."""
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    torch.manual_seed(0)
+    linear, _, linear_dense = _nncf_tensors(LINEAR, 4, True)
+    skipped, skipped_dense, _ = _nncf_tensors("model.layers.0.mlp.gate_proj", 4, True)
+    save_file({**linear, **skipped}, str(tmp_path / "model.safetensors"))
+    mapper = WeightsMapper(orig_to_new_prefix={"model.": "language_model.model."},
+                           orig_to_new_substr={".gate_proj": None},
+                           orig_to_new_stacked={".down_proj": (".fused_proj", 0)})
+    params = {f"language_model.{LINEAR}.{p}": None for p in ("qweight", "scale")}
+    model = SimpleNamespace(named_parameters=params.items, named_modules=lambda: [], hf_to_vllm_mapper=mapper)
+    model_config = SimpleNamespace(dtype=torch.float32, model=str(tmp_path),
+                                   hf_config=SimpleNamespace(quantization_config={"bits": 4, "sym": True}))
+
+    loader = model_loader.register()
+    weights = dict(loader._weights(object.__new__(loader), model, model_config))
+
+    assert set(weights) == {f"{LINEAR}.qweight", f"{LINEAR}.scale", "model.layers.0.mlp.gate_proj.weight"}
+    torch.testing.assert_close(_dequantize(weights[f"{LINEAR}.qweight"], weights[f"{LINEAR}.scale"], 4,
+                                           torch.float32), linear_dense)
+    torch.testing.assert_close(weights["model.layers.0.mlp.gate_proj.weight"], skipped_dense)

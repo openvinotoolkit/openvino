@@ -107,11 +107,9 @@ jobs:
         # libnuma1: vllm._C_AVX512 links against it, and cpu_worker calls
         # torch.ops._C.init_cpu_memory_env at startup, so a missing libnuma
         # fails the whole engine rather than degrading.
-        # python*-dev: vLLM decorates its own CPU sampling helper
-        # (v1/sample/ops/topk_topp_sampler.py::compiled_random_sample) with a
-        # bare @torch.compile, which uses Inductor regardless of the OpenVINO
-        # backend we select for the model. Inductor codegens a C++ extension,
-        # so it needs Python.h at test time.
+        # python*-dev: vLLM's Model Runner V2 runs its input-preparation and
+        # sampling kernels on Triton-CPU, which compiles a C launcher per
+        # kernel at runtime, so it needs Python.h at test time.
         run: |
           apt-get update
           apt-get install -y --no-install-recommends libnuma1

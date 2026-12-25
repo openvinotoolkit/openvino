@@ -1,7 +1,10 @@
 # vLLM test dependencies, installed only by their own CI job: vllm-cpu needs numpy>=2, which conflicts with the
 # other test requirements, and brings its own torch. Bump vllm-cpu only after re-running the vLLM tests.
 --extra-index-url https://download.pytorch.org/whl/cpu
-vllm-cpu==0.28.0
+vllm-cpu==0.34.0
+# vLLM >= 0.34 needs triton-cpu on x86 but its PyPI wheel can't depend on it; same pins as vLLM's requirements/cpu.txt.
+triton @ https://github.com/triton-lang/triton-cpu/releases/download/v3.8.0/triton-3.8.0+cpu-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl ; platform_machine == "x86_64" and python_version == "3.11"
+triton @ https://github.com/triton-lang/triton-cpu/releases/download/v3.8.0/triton-3.8.0+cpu-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl ; platform_machine == "x86_64" and python_version >= "3.12"
 
 pytest==9.0.3
 pytest-html==4.2.0

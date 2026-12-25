@@ -103,3 +103,30 @@ def test_static_passthrough_output_follows_rebound_input(monkeypatch):
         passthrough, doubled = (np.asarray(out[o]) for o in compiled.outputs)
         assert (passthrough == fill).all(), f"passthrough output is stale: {passthrough.flat[0]} for input {fill}"
         assert (doubled == 2 * fill).all()
+
+
+@pytest.mark.precommit
+def test_fast_infer_shares_one_wrapper_per_value_and_type(monkeypatch):
+    """One array bound to several ports gets one ov.Tensor per element type: f16 ports share it, a bf16 port doesn't."""
+    monkeypatch.setenv("OV_FAST_INFER", "1")
+    port_types = (("a", ov.Type.f16), ("b", ov.Type.f16), ("c", ov.Type.bf16))
+    params = [ops.parameter([2, 4], element_type, name=name) for name, element_type in port_types]
+    model = ov.Model([ops.convert(p, ov.Type.f32) for p in params], params)
+    compiled = ov.Core().compile_model(model, "CPU")
+    req = compiled.create_infer_request()
+    x = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4)
+    arr = _torch_to_numpy(x)  # bf16 bits as float16, as PA metadata and bf16 activations arrive
+    out = runtime_hooks.infer_with_pa(req, compiled, {port: arr for port in compiled.inputs})
+
+    slots = runtime_hooks._fastinfer_bound_ids.get(id(req))
+    assert slots is not None, "fell back to req.infer"
+    f16_a, f16_b, bf16_c = (slot[1] for slot in slots)
+    assert f16_a is f16_b, "two f16 ports bound to one array got separate wrappers"
+    assert bf16_c is not f16_a
+    assert (f16_a.element_type, bf16_c.element_type) == (ov.Type.f16, ov.Type.bf16)
+    for port in compiled.inputs:
+        assert req.get_tensor(port).data.ctypes.data == arr.ctypes.data, "input was copied, not shared"
+    out_a, out_b, out_c = (np.asarray(out[o]) for o in compiled.outputs)
+    np.testing.assert_array_equal(out_a, arr.astype(np.float32))
+    np.testing.assert_array_equal(out_b, arr.astype(np.float32))
+    np.testing.assert_array_equal(out_c, x.float().numpy())

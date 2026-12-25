@@ -58,8 +58,8 @@ The last two arguments are optional for the translator, which accepts 4 to 6 inp
 * The per-layer K/V head geometry (`num_k_heads`, `k_head_size`, `num_v_heads`, `v_head_size`) is attached as
   rt_info of the operation, so `ConvertPagedAttnInputs` can size each layer's cache independently.
 * **KV sharing.** A layer with a non-empty `kv_sharing_target` reuses the target layer's processed K/V, kept in
-  `VLLMPagedAttentionState::layer_kv`. vLLM hands such a layer raw K/V, and PagedAttention always writes, so the
-  write must be idempotent. The target is only found within one conversion; the backend refuses graphs where the
+  `VLLMPagedAttentionState::layer_kv`. vLLM passes such a layer no K/V (the rewrite fills in the target's), and
+  PagedAttention always writes, so the write must be idempotent. The target is only found within one conversion; the backend refuses graphs where the
   two are in different partitions.
 * Features the operation has no input for (logits soft-capping, non-decoder attention) or that are passed empty
   (ALiBi, sinks) are refused at model load, see [KV-cache ownership](vllm_integration.md#kv-cache-ownership).
