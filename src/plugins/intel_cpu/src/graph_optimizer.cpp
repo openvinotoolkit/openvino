@@ -394,6 +394,11 @@ static bool isAclMatMulEligibleWithoutBias(const NodePtr& node) {
         return false;
     }
 
+    // On SVE hosts, oneDNN dispatches rank-2 GEMV (M == 1) to jit_gemm before ACL, so preserve bias fusion.
+    if (ov::with_cpu_sve() && srcRank == 2 && weiRank == 2 && srcShape.getDims()[0] == 1) {
+        return false;
+    }
+
     auto batchProduct = [](const Shape& shape) -> std::optional<size_t> {
         const auto rank = shape.getRank();
         if (rank <= 2) {

@@ -165,5 +165,23 @@ INSTANTIATE_TEST_SUITE_P(
         MatMulPerChannelAddParams{{ov::Shape{2, 2, 4, 24, 32}, ov::Shape{2, 2, 4, 32, 40}}, ov::element::f32, false}),
     MatMulPerChannelAddTest::getTestCaseName);
 
+TEST(smoke_MatMulPerChannelAdd, SVEGemvKeepsBiasFused) {
+    if (!ov::with_cpu_sve()) {
+        GTEST_SKIP() << "Host does not support SVE.";
+    }
+    auto a = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 32});
+    auto b = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{32, 40});
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(a, b, false, false);
+    auto bias = ov::test::utils::make_constant(ov::element::f32, {40});
+    auto add = std::make_shared<ov::op::v1::Add>(matmul, bias);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{a, b});
+
+    auto compiled = ov::Core().compile_model(model, utils::DEVICE_CPU, {ov::hint::inference_precision(ov::element::f32)});
+    const auto runtime_model = compiled.get_runtime_model();
+    for (const auto& op : runtime_model->get_ops()) {
+        EXPECT_NE(op->get_rt_info().at(ov::exec_model_info::LAYER_TYPE).as<std::string>(), "Eltwise");
+    }
+}
+
 }  // namespace test
 }  // namespace ov
