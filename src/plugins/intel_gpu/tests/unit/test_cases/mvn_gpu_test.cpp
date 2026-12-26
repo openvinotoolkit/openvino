@@ -1721,6 +1721,7 @@ struct mvn_5d_forced_params {
     float offset;  // added to all inputs; large values stress single-pass variance stability
     float first_outlier = 0.f;  // if non-zero: first voxel of each channel is this value, all others are 0
     float alternating = 0.f;    // if non-zero: inputs alternate +alternating / -alternating
+    bool constant_channels = false;  // if true: no noise, every channel is constant
 };
 
 class mvn_5d_forced_kernel_test : public ::testing::TestWithParam<mvn_5d_forced_params> {};
@@ -1742,7 +1743,7 @@ TEST_P(mvn_5d_forced_kernel_test, run) {
     auto noise = rg.generate_random_1d<float>(src.size(), -2.f, 2.f);
     for (size_t i = 0; i < src.size(); ++i) {
         const size_t f = (i / S) % F;
-        src[i] = p.offset + 0.25f * static_cast<float>(f) + noise[i];
+        src[i] = p.offset + 0.25f * static_cast<float>(f) + (p.constant_channels ? 0.f : noise[i]);
         if (p.first_outlier != 0.f)
             src[i] = (i % S == 0) ? p.first_outlier : 0.f;
         if (p.alternating != 0.f)
@@ -1825,7 +1826,11 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 24, 144, 144}, true, true, 0.f},
         mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {2, 16, 150, 141}, true, false, 0.f},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 1000.f},
-        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 1024, 1024}, true, true, 0.f, 1024.f}));
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 1024, 1024}, true, true, 0.f, 1024.f},
+        // constant channels with a large offset: the mean must be exact so the output is 0, not noise * 1/sqrt(eps)
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 64, 64}, true, true, 1000.1f, 0.f, 0.f, true},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 1000.1f, 0.f, 0.f, true},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 20, 32, 32}, true, true, 1000.1f, 0.f, 0.f, true}));
 
 // f16 and f32 channels-last MVNs in one network are compiled into one program; each must keep its own statistics helpers.
 TEST(mvn_gpu_test, bzyxf_mixed_precision_in_one_program) {

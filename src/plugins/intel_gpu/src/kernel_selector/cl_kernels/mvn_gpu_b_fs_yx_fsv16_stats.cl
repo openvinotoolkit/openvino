@@ -22,6 +22,12 @@
 // Stats and finalize kernels share one program, so guard against redefinition.
 #ifndef MVN_FSV16_MERGE_STATS_DEFINED
 #define MVN_FSV16_MERGE_STATS_DEFINED
+// f32 partial means are combined relative to one partial's mean, so equal means stay exact.
+#if INPUT0_TYPE_SIZE == 4
+#   define REF_MEAN(n, mean) ((n) > 0.f ? (mean) : 0.f)
+#else
+#   define REF_MEAN(n, mean) 0.f
+#endif
 inline void mvn_fsv16_merge_stats(float* n, float* mean, float* m2, float nb, float mb, float m2b) {
     const float total = *n + nb;
     if (total > 0.f) {
@@ -54,18 +60,22 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
     uint cnt = 0;
 #if INPUT0_TYPE_SIZE == 4
     // f32 outliers can overflow shifted square sums, so merge per-block centered (mean, M2) instead.
+    // Means are tracked relative to this work-item's first value so a constant channel yields its exact value.
+    float shift = 0.f;
     float mean = 0.f;
     float m2 = 0.f;
     for (uint row = first_row; row < ITEMS_NUM; row += rows_step) {
         if (row + ROWS <= ITEMS_NUM) {
             MAKE_VECTOR_TYPE(INPUT0_TYPE, ROWS) v = BLOCK_READN(INPUT0_TYPE, ROWS, data, row * FSV);
+            if (cnt == 0)
+                shift = (float)v[0];
             float bsum = 0.f;
             unroll_for (uint i = 0; i < ROWS; ++i)
-                bsum += (float)v[i];
+                bsum += (float)v[i] - shift;
             const float bmean = bsum * (1.f / ROWS);
             float bm2 = 0.f;
             unroll_for (uint i = 0; i < ROWS; ++i) {
-                const float d = (float)v[i] - bmean;
+                const float d = ((float)v[i] - shift) - bmean;
                 bm2 = fma(d, d, bm2);
             }
             const float frac = (float)ROWS / (float)(cnt + ROWS);
@@ -74,8 +84,10 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
             m2 += bm2 + d * (d * ((float)cnt * frac));
             cnt += ROWS;
         } else {
+            if (cnt == 0)
+                shift = (float)data[row * FSV + lid];
             for (uint r = row; r < ITEMS_NUM; ++r) {
-                const float x = (float)data[r * FSV + lid];
+                const float x = (float)data[r * FSV + lid] - shift;
                 ++cnt;
                 const float d = x - mean;
                 mean += d / (float)cnt;
@@ -84,6 +96,7 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
         }
     }
     const float n = (float)cnt;
+    mean += shift;
 #else
     // f16 inputs are at most 65504, so these shifted square sums cannot overflow.
     // Shift by this work-item's own first value: its variance is then >= shift_error^2 / n,
@@ -130,13 +143,14 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
     const uint l = get_local_id(0);
     if (l < FSV) {
         // Two-pass combine: no serial divisions across SG_NUM.
+        const float ref = REF_MEAN(slm[l * 3], slm[l * 3 + 1]);
         float gn = 0.f, weighted = 0.f;
         for (uint i = 0; i < SG_NUM; ++i) {
             const uint idx = (i * FSV + l) * 3;
             gn += slm[idx];
-            weighted = fma(slm[idx], slm[idx + 1], weighted);
+            weighted = fma(slm[idx], slm[idx + 1] - ref, weighted);
         }
-        const float gmean = gn > 0.f ? weighted / gn : 0.f;
+        const float gmean = gn > 0.f ? ref + weighted / gn : 0.f;
         float gm2 = 0.f;
         for (uint i = 0; i < SG_NUM; ++i) {
             const uint idx = (i * FSV + l) * 3;
@@ -164,13 +178,14 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
 
     // Each part combines a strided slice of the group partials in two passes (no serial divisions).
     const __global float* p = partial + (flat_set * GROUPS * FSV + lane) * 3;
+    const float ref = part < GROUPS ? REF_MEAN(p[part * FSV * 3], p[part * FSV * 3 + 1]) : 0.f;
     float n = 0.f;
     float weighted = 0.f;
     for (uint g = part; g < GROUPS; g += FINALIZE_PARTS) {
         n += p[g * FSV * 3];
-        weighted = fma(p[g * FSV * 3], p[g * FSV * 3 + 1], weighted);
+        weighted = fma(p[g * FSV * 3], p[g * FSV * 3 + 1] - ref, weighted);
     }
-    const float mean = n > 0.f ? weighted / n : 0.f;
+    const float mean = n > 0.f ? ref + weighted / n : 0.f;
     float m2 = 0.f;
     for (uint g = part; g < GROUPS; g += FINALIZE_PARTS) {
         const float d = p[g * FSV * 3 + 1] - mean;
