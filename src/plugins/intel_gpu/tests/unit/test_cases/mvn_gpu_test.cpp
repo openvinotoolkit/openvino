@@ -1916,6 +1916,9 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 128, 128, 64}, true, true, 0.f, 10000.f},
         // outlier whose squared deviations alone are ~1e38: the merged M2 must not overflow
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 64, 32, 32}, true, true, 0.f, 1e19f},
+        // sparse 1e20 outlier: any local variance overflows although the channel variance (~1.5e35) is finite
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 64, 32, 32}, true, true, 0.f, 1e20f},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 3, 32, 32, 20}, true, true, 0.f, 1e20f},
         // all values +-1e19: variance ~1e38 is finite but M2 = n * variance is not
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 2, 2, 1}, true, true, 0.f, 0.f, 1e19f},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 3, 32, 32, 20}, true, true, 0.f, 0.f, 1e19f}));

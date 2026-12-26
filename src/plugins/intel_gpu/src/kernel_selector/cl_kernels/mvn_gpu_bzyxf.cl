@@ -16,8 +16,10 @@
 
 #if MVN_KERNEL_STATS || MVN_KERNEL_FINALIZE
 
-// f32 M2 = n * variance can overflow while the variance itself is finite, so f32 accumulates M2 / n instead.
+// f32 M2 can overflow while the channel variance is finite, so f32 accumulates M2 / S_SIZE, scaling each factor
+// by rsqrt(S_SIZE) before multiplying; every partial then stays below the final variance.
 #define SCALED_M2 (INPUT0_TYPE_SIZE == 4)
+#define RSQRT_S   rsqrt((float)S_SIZE)
 
 // Chan et al. merge of (count, mean, M2) accumulators; FUNC keeps it per kernel since SCALED_M2 depends on the type.
 inline void FUNC(merge_stats)(float* n, float* mean, float* m2, float nb, float mb, float m2b) {
@@ -27,8 +29,8 @@ inline void FUNC(merge_stats)(float* n, float* mean, float* m2, float nb, float 
         const float d = mb - *mean;
         *mean += d * frac;
 #if SCALED_M2
-        const float frac_a = *n / total;
-        *m2 = frac_a * (*m2) + frac * m2b + (d * frac_a) * (d * frac);
+        const float ds = d * RSQRT_S;
+        *m2 += m2b + ds * (ds * ((*n) * frac));
 #else
         // n * frac <= min(n, nb): scale before squaring so an outlier cannot overflow d * d * n.
         *m2 += m2b + d * (d * ((*n) * frac));
@@ -68,12 +70,10 @@ KERNEL(mvn_bzyxf_stats)(const __global INPUT0_TYPE* input, __global float* parti
         unroll_for (uint f = 0; f < F_NUM; ++f) {
             const float v = (float)p[f];
             const float d = v - mean[f];
-#if SCALED_M2
-            const float t = d * rcp;
-            mean[f] += t;
-            m2[f] = fma(t, v - mean[f], fma(-m2[f], rcp, m2[f]));
-#else
             mean[f] += d * rcp;
+#if SCALED_M2
+            m2[f] = fma(d * RSQRT_S, (v - mean[f]) * RSQRT_S, m2[f]);
+#else
             m2[f] = fma(d, v - mean[f], m2[f]);
 #endif
         }
@@ -179,3 +179,4 @@ KERNEL(mvn_bzyxf_normalize)(
 #undef IN_BATCH
 #undef SG_NUM
 #undef SCALED_M2
+#undef RSQRT_S
