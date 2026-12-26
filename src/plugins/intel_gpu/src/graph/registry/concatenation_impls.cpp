@@ -23,13 +23,20 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<conca
             [](const program_node& node) {
                 if (!not_in_shape_flow()(node))
                     return false;
-                // concatenation_gpu_channels_last is the only OCL concat kernel for bzyxf and handles the feature axis only.
+                // concatenation_gpu_channels_last is the only OCL concat kernel for bzyxf; it handles the
+                // feature axis of unpadded tensors only.
                 const auto& out = node.get_output_layout();
                 if (out.format != format::bzyxf)
                     return true;
                 const auto rank = static_cast<int64_t>(out.get_rank());
                 const auto axis = node.as<concatenation>().get_primitive()->axis;
-                return (axis < 0 ? axis + rank : axis) == 1;
+                if ((axis < 0 ? axis + rank : axis) != 1 || out.data_padding)
+                    return false;
+                for (const auto& dep : node.get_dependencies()) {
+                    if (dep.first->get_output_layout(false, dep.second).data_padding)
+                        return false;
+                }
+                return true;
         })
         OV_GPU_GET_INSTANCE_OCL(concatenation, shape_types::dynamic_shape, not_in_shape_flow())
         OV_GPU_GET_INSTANCE_CPU(concatenation, shape_types::static_shape, in_shape_flow())
