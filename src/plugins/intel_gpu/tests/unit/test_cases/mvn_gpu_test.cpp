@@ -1720,6 +1720,7 @@ struct mvn_5d_forced_params {
     bool eps_inside_sqrt;
     float offset;  // added to all inputs; large values stress single-pass variance stability
     float first_outlier = 0.f;  // if non-zero: first voxel of each channel is this value, all others are 0
+    float alternating = 0.f;    // if non-zero: inputs alternate +alternating / -alternating
 };
 
 class mvn_5d_forced_kernel_test : public ::testing::TestWithParam<mvn_5d_forced_params> {};
@@ -1740,6 +1741,8 @@ TEST_P(mvn_5d_forced_kernel_test, run) {
         src[i] = p.offset + 0.25f * static_cast<float>(f) + noise[i];
         if (p.first_outlier != 0.f)
             src[i] = (i % S == 0) ? p.first_outlier : 0.f;
+        if (p.alternating != 0.f)
+            src[i] = (i % 2 == 0) ? p.alternating : -p.alternating;
     }
 
     const layout in_l{ov::PartialShape(p.shape), p.dt, format::bfzyx};
@@ -1801,7 +1804,10 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         // first voxel is a large outlier: variance must not collapse
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 128, 128, 64}, true, true, 0.f, 10000.f},
         // outlier whose squared deviations alone are ~1e38: the merged M2 must not overflow
-        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 64, 32, 32}, true, true, 0.f, 1e19f}));
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 64, 32, 32}, true, true, 0.f, 1e19f},
+        // all values +-1e19: variance ~1e38 is finite but M2 = n * variance is not
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 2, 2, 1}, true, true, 0.f, 0.f, 1e19f},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 3, 32, 32, 20}, true, true, 0.f, 0.f, 1e19f}));
 
 // bzyxf MVN is only accepted when mvn_gpu_bzyxf can run it; otherwise a reorder to planar must be inserted.
 TEST(mvn_gpu_test, bzyxf_validate_mirrors_kernel_limits) {

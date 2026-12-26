@@ -16,6 +16,9 @@
 
 #if MVN_KERNEL_STATS || MVN_KERNEL_FINALIZE
 
+// f32 M2 = n * variance can overflow while the variance itself is finite, so f32 accumulates M2 / n instead.
+#define SCALED_M2 (INPUT0_TYPE_SIZE == 4)
+
 // Stats and finalize kernels share one program, so guard against redefinition.
 #ifndef MVN_BZYXF_MERGE_STATS_DEFINED
 #define MVN_BZYXF_MERGE_STATS_DEFINED
@@ -26,8 +29,13 @@ inline void merge_stats(float* n, float* mean, float* m2, float nb, float mb, fl
         const float frac = nb / total;
         const float d = mb - *mean;
         *mean += d * frac;
+#if SCALED_M2
+        const float frac_a = *n / total;
+        *m2 = frac_a * (*m2) + frac * m2b + (d * frac_a) * (d * frac);
+#else
         // n * frac <= min(n, nb): scale before squaring so an outlier cannot overflow d * d * n.
         *m2 += m2b + d * (d * ((*n) * frac));
+#endif
         *n = total;
     }
 }
@@ -64,8 +72,14 @@ KERNEL(mvn_bzyxf_stats)(const __global INPUT0_TYPE* input, __global float* parti
         unroll_for (uint f = 0; f < F_NUM; ++f) {
             const float v = (float)p[f];
             const float d = v - mean[f];
+#if SCALED_M2
+            const float t = d * rcp;
+            mean[f] += t;
+            m2[f] = fma(t, v - mean[f], fma(-m2[f], rcp, m2[f]));
+#else
             mean[f] += d * rcp;
             m2[f] = fma(d, v - mean[f], m2[f]);
+#endif
         }
     }
 
@@ -75,8 +89,8 @@ KERNEL(mvn_bzyxf_stats)(const __global INPUT0_TYPE* input, __global float* parti
         float m = mean[f];
         float q = m2[f];
         for (uint off = SIMD / 2; off > 0; off >>= 1) {
-            merge_stats(&n, &m, &q, sub_group_shuffle(n, sglid ^ off), sub_group_shuffle(m, sglid ^ off),
-                        sub_group_shuffle(q, sglid ^ off));
+            merge_stats(&n, &m, &q, _sub_group_shuffle(n, sglid ^ off), _sub_group_shuffle(m, sglid ^ off),
+                        _sub_group_shuffle(q, sglid ^ off));
         }
         if (sglid == 0) {
             slm[(sgid * F_NUM + f) * 3] = n;
@@ -111,7 +125,11 @@ KERNEL(mvn_bzyxf_finalize)(const __global INPUT0_TYPE* input, const __global flo
         const uint idx = ((b * GROUPS + g) * F_NUM + f) * 3;
         merge_stats(&n, &mean, &m2, partial[idx], partial[idx + 1], partial[idx + 2]);
     }
+#if SCALED_M2
+    const float var = fmax(m2, 0.f);
+#else
     const float var = fmax(m2 / S_SIZE, 0.f);
+#endif
 
     stats[(b * F_NUM + f) * 2] = mean;
 #if NORMALIZE_VARIANCE
@@ -164,3 +182,4 @@ KERNEL(mvn_bzyxf_normalize)(
 #undef S_SIZE
 #undef IN_BATCH
 #undef SG_NUM
+#undef SCALED_M2
