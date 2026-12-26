@@ -8,19 +8,21 @@
 #include <cstddef>
 #include <cstdlib>
 #include <memory>
+#include <numeric>
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "cpu_parallel.hpp"
 #include "cpu_types.h"
 #include "graph_context.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "node.h"
-#include "nodes/common/cpu_memcpy.h"
 #include "onednn/iml_type_mapper.h"
 #include "openvino/core/except.hpp"
 #include "openvino/core/node.hpp"
+#include "openvino/core/parallel.hpp"
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
@@ -29,6 +31,26 @@
 #include "shape_inference/shape_inference_cpu.hpp"
 
 namespace ov::intel_cpu::node {
+
+namespace {
+
+// Starting a parallel region costs more than processing a matrix smaller than this
+constexpr size_t PARALLEL_SIDE_THRESHOLD = 128;
+constexpr size_t COLUMNS_BLOCK = 32;
+
+// Runs sequentially when cpu_parallel is nullptr
+template <typename F>
+void for_each_index(const CpuParallel* cpu_parallel, size_t count, const F& func) {
+    if (cpu_parallel) {
+        cpu_parallel->parallel_for(count, func);
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        func(i);
+    }
+}
+
+}  // namespace
 
 Inverse::Inverse(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context)
     : Node(op, context, NgraphShapeInferFactory(op)) {
@@ -106,114 +128,120 @@ void Inverse::inverse() {
     const auto* data = getSrcDataAtPortAs<const float>(INPUT_PORT);
     auto* output = getDstDataAtPortAs<float>(OUTPUT_PORT);
 
-    std::vector<float> L(m_side_squared);
-    std::vector<float> U(m_side_squared);
-    std::vector<size_t> P(m_side);
+    // Threads work either on different matrices or inside of a matrix, never both, to avoid nested parallel regions
+    const auto cpu_parallel = context->getCpuParallel();
+    const auto threads_count = static_cast<size_t>(cpu_parallel->get_num_worker_threads());
+    const bool split_matrix = m_side >= PARALLEL_SIDE_THRESHOLD && m_batches_count < threads_count;
 
-    for (size_t b = 0; b < m_batches_count; ++b) {
-        lu_decomposition(data, L, U, P, b);
-        lu_solve(output, L, U, P, b);
+    const auto* matrix_parallel = split_matrix ? cpu_parallel.get() : nullptr;
+
+    const auto process_batches = [&](size_t start, size_t end) {
+        std::vector<float> LU(m_side_squared);
+        std::vector<size_t> P(m_side);
+        for (size_t b = start; b < end; ++b) {
+            lu_decomposition(data + b * m_side_squared, LU, P, matrix_parallel);
+            lu_solve(output + b * m_side_squared, LU, P, matrix_parallel);
+        }
+    };
+
+    if (split_matrix) {
+        process_batches(0, m_batches_count);
+        return;
     }
+
+    parallel_nt(static_cast<int>(std::min(m_batches_count, threads_count)), [&](const int ithr, const int nthr) {
+        size_t start = 0;
+        size_t end = 0;
+        splitter(m_batches_count, nthr, ithr, start, end);
+        if (start < end) {
+            process_batches(start, end);
+        }
+    });
 }
 
 void Inverse::lu_decomposition(const float* data,
-                               std::vector<float>& L,
-                               std::vector<float>& U,
+                               std::vector<float>& LU,
                                std::vector<size_t>& P,
-                               size_t b) const {
-    // Make L identity, U a copy of data and P a range(0, side)
-    const auto batch_idx = b * m_side_squared;
-    const auto& cpu_parallel = context->getCpuParallel();
-
-    std::fill(L.begin(), L.end(), 0.0F);
+                               const CpuParallel* cpu_parallel) const {
+    // L (unit diagonal is implied) and U share one buffer
     if (!m_adjoint) {
-        cpu_parallel_memcpy(U.data(), &data[batch_idx], sizeof(float) * m_side_squared);
+        std::copy_n(data, m_side_squared, LU.begin());
     } else {
-        cpu_parallel->parallel_for2d(m_side, m_side, [&](size_t i, size_t j) {
-            U[j * m_side + i] = data[batch_idx + i * m_side + j];
-        });
+        for (size_t i = 0; i < m_side; ++i) {
+            for (size_t j = 0; j < m_side; ++j) {
+                LU[j * m_side + i] = data[i * m_side + j];
+            }
+        }
     }
+    std::iota(P.begin(), P.end(), size_t{0});
 
-    cpu_parallel->parallel_for(m_side, [&](size_t i) {
-        L[i * m_side + i] = 1.0F;
-        P[i] = i;
-    });
-
-    for (size_t k = 0; k < m_side; ++k) {
+    for (size_t k = 0; k + 1 < m_side; ++k) {
         // Partial Pivoting
         auto pivot_row = k;
-        auto pivot_idx = pivot_row * m_side;
-        const auto k_idx = k * m_side;
-
-        // Find maximum value pivot - non-parallel
-        for (size_t i = (k + 1) * m_side, j = k + 1; i < m_side_squared; i += m_side, ++j) {
-            if (std::abs(U[i + k]) > std::abs(U[pivot_idx + k])) {
-                pivot_row = j;
-                pivot_idx = pivot_row * m_side;
+        for (size_t i = k + 1; i < m_side; ++i) {
+            if (std::abs(LU[i * m_side + k]) > std::abs(LU[pivot_row * m_side + k])) {
+                pivot_row = i;
             }
         }
 
+        float* k_row = LU.data() + k * m_side;
         if (pivot_row != k) {
-            // Swap rows in L, U and P
             std::swap(P[k], P[pivot_row]);
-            cpu_parallel->parallel_for(m_side, [&](size_t i) {
-                std::swap(L[k_idx + i], L[pivot_idx + i]);
-                std::swap(U[k_idx + i], U[pivot_idx + i]);
-            });
+            std::swap_ranges(k_row, k_row + m_side, LU.data() + pivot_row * m_side);
         }
 
-        const auto remaining_columns = m_side - k;
-        const auto remaining_rows = remaining_columns - 1;
-
-        cpu_parallel->parallel_for(remaining_rows, [&](size_t i) {
-            const auto i_idx = (i + k + 1) * m_side;
-            L[i_idx + k] = U[i_idx + k] / U[k_idx + k];
-        });
-
-        cpu_parallel->parallel_for(remaining_rows * remaining_columns, [&](size_t i) {
-            const auto i_idx = (i / remaining_columns + k + 1) * m_side;
-            const auto j_idx = i % remaining_columns + k;
-            U[i_idx + j_idx] = U[i_idx + j_idx] - L[i_idx + k] * U[k_idx + j_idx];
+        for_each_index(cpu_parallel, m_side - k - 1, [&](size_t i) {
+            float* row = LU.data() + (i + k + 1) * m_side;
+            const float factor = row[k] / k_row[k];
+            row[k] = factor;
+            for (size_t j = k + 1; j < m_side; ++j) {
+                row[j] = row[j] - factor * k_row[j];
+            }
         });
     }
 }
 
 void Inverse::lu_solve(float* output,
-                       std::vector<float>& L,
-                       std::vector<float>& U,
-                       std::vector<size_t>& P,
-                       size_t b) const {
-    const auto& cpu_parallel = context->getCpuParallel();
-    cpu_parallel->parallel_for(m_side, [&](size_t column) {
-        std::vector<float> X(m_side, 0.0F);
-        std::vector<float> Y(m_side, 0.0F);
+                       const std::vector<float>& LU,
+                       const std::vector<size_t>& P,
+                       const CpuParallel* cpu_parallel) const {
+    // Right-hand sides are solved together in independent blocks of columns, which keeps memory accesses contiguous
+    const size_t blocks_count = (m_side + COLUMNS_BLOCK - 1) / COLUMNS_BLOCK;
+
+    for_each_index(cpu_parallel, blocks_count, [&](size_t block_idx) {
+        const size_t begin = block_idx * COLUMNS_BLOCK;
+        const size_t end = std::min(begin + COLUMNS_BLOCK, m_side);
 
         // Forward substitution: Ly = Pb
         for (size_t i = 0; i < m_side; ++i) {
-            if (P[i] == column) {
-                Y[i] = 1.0F;
+            float* y = output + i * m_side;
+            std::fill(y + begin, y + end, 0.0F);
+            if (P[i] >= begin && P[i] < end) {
+                y[P[i]] = 1.0F;
             }
-            const auto i_idx = i * m_side;
             for (size_t j = 0; j < i; ++j) {
-                Y[i] = Y[i] - L[i_idx + j] * Y[j];
+                const float factor = LU[i * m_side + j];
+                const float* y_prev = output + j * m_side;
+                for (size_t c = begin; c < end; ++c) {
+                    y[c] = y[c] - factor * y_prev[c];
+                }
             }
         }
 
         // Backward substitution: Ux = y
-        for (size_t i = 0; i < m_side; ++i) {
-            size_t i_adj = m_side - i - 1;
-            size_t i_idx = i_adj * m_side;
-            X[i_adj] = Y[i_adj];
-            for (size_t j = i_adj + 1; j < m_side; ++j) {
-                X[i_adj] = X[i_adj] - U[i_idx + j] * X[j];
+        for (size_t i = m_side; i-- > 0;) {
+            float* x = output + i * m_side;
+            for (size_t j = i + 1; j < m_side; ++j) {
+                const float factor = LU[i * m_side + j];
+                const float* x_next = output + j * m_side;
+                for (size_t c = begin; c < end; ++c) {
+                    x[c] = x[c] - factor * x_next[c];
+                }
             }
-            X[i_adj] = X[i_adj] / U[i_idx + i_adj];
-        }
-
-        // Substitute back to get result
-        const auto batch_column_idx = b * m_side_squared + column;
-        for (size_t row = 0; row < m_side; ++row) {
-            output[batch_column_idx + row * m_side] = X[row];
+            const float diagonal = LU[i * m_side + i];
+            for (size_t c = begin; c < end; ++c) {
+                x[c] = x[c] / diagonal;
+            }
         }
     });
 }

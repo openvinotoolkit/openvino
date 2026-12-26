@@ -6,6 +6,7 @@
 
 #include <numeric>
 #include <random>
+#include <type_traits>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/inverse.hpp"
@@ -56,7 +57,28 @@ void InverseLayerTest::generate_inputs(const std::vector<ov::Shape>& targetInput
     in_data.range = 5;
     in_data.resolution = 1;
     in_data.seed = m_seed;
-    auto tensor = ov::test::utils::create_and_fill_tensor(in_prc, targetInputStaticShapes[0], in_data);
+    const auto& shape = targetInputStaticShapes[0];
+    auto tensor = ov::test::utils::create_and_fill_tensor(in_prc, shape, in_data);
+
+    // Purely random matrices can be close to singular, and then rounding differences between compilers and platforms
+    // decide the result. A dominant value in every row makes the matrices well-conditioned. It is placed off the
+    // diagonal, so pivoting is still needed.
+    const auto add_dominant_values = [&](auto* values) {
+        const auto side = shape.back();
+        for (size_t row = 0; row < ov::shape_size(shape) / side; ++row) {
+            auto& value = values[row * side + (row + 1) % side];
+            value = static_cast<std::decay_t<decltype(value)>>(static_cast<float>(value) + 10.0f * side);
+        }
+    };
+    if (in_prc == ov::element::f32) {
+        add_dominant_values(tensor.data<float>());
+    } else if (in_prc == ov::element::f16) {
+        add_dominant_values(tensor.data<ov::float16>());
+    } else if (in_prc == ov::element::bf16) {
+        add_dominant_values(tensor.data<ov::bfloat16>());
+    } else {
+        OPENVINO_THROW("Unsupported element type: ", in_prc);
+    }
     inputs.insert({func_input.get_node_shared_ptr(), tensor});
 }
 }  // namespace test
