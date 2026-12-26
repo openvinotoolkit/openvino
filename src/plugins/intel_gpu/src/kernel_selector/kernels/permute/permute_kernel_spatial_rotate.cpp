@@ -17,7 +17,8 @@ namespace {
 constexpr size_t tile = 32;
 constexpr size_t rows_per_item = 4;
 
-// cldnn orders of OV [0,1,3,4,2] (z,y,x -> y,x,z) and OV [0,1,4,2,3] (z,y,x -> x,z,y).
+// params.order is the inverse of the OV Transpose order: {0,1,4,2,3} is OV [0,1,3,4,2] (z,y,x -> y,x,z)
+// and {0,1,3,4,2} is OV [0,1,4,2,3] (z,y,x -> x,z,y).
 const std::vector<uint16_t> order_z_last = {0, 1, 4, 2, 3};
 const std::vector<uint16_t> order_x_first = {0, 1, 3, 4, 2};
 
@@ -72,6 +73,10 @@ bool PermuteKernel_spatial_rotate::Validate(const Params& p) const {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
     if (params.inputs[0].PitchesDifferFromLogicalDims() || params.outputs[0].PitchesDifferFromLogicalDims()) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+    // Empty tensors would divide by zero in GetFeaturesPerGroup.
+    if (params.inputs[0].LogicalSize() == 0 || params.outputs[0].LogicalSize() == 0) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
     // Broadcast fused-op inputs are left to permute_ref.

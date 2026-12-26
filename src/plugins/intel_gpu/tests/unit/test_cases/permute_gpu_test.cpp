@@ -3011,25 +3011,30 @@ TEST_P(permute_spatial_rotate_test, run) {
     topo.add(reorder("out", input_info(last), format::bfzyx, data_types::f32));
 
     // permute_spatial_rotate rejects broadcast fused Adds and planar output, so only the other cases force it.
+    // The output format is always forced so a fallback cannot come from a layout change.
     const bool expect_rotate = p.out_fmt == format::bzyxf && p.fused != spatial_rotate_fused::add_scalar &&
                                p.fused != spatial_rotate_fused::add_per_channel;
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::optimize_data(true));
-    if (expect_rotate) {
-        config.set_property(ov::intel_gpu::force_implementations(
-            ov::intel_gpu::ImplForcingMap{{"perm", {p.out_fmt, "permute_spatial_rotate", impl_types::ocl}}}));
-    }
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"perm", {p.out_fmt, expect_rotate ? "permute_spatial_rotate" : "", impl_types::ocl}}}));
     network net(engine, topo, config);
     net.set_input_data("input", input);
     // A redundant output reorder may be removed and "perm" renamed, so look the permute up by kernel or fused id.
     bool rotate_used = false;
     bool add_fused = false;
+    size_t permutes = 0;
     for (const auto& info : net.get_primitives_info()) {
         const bool is_rotate = info.kernel_id.find("permute_spatial_rotate") != std::string::npos;
         rotate_used |= is_rotate;
+        if (info.type_id == "permute") {
+            ++permutes;
+            ASSERT_EQ(info.output_layout.format, p.out_fmt) << "kernel: " << info.kernel_id;
+        }
         if (std::find(info.c_fused_ids.begin(), info.c_fused_ids.end(), "add") != info.c_fused_ids.end())
             add_fused = info.type_id == "permute";
     }
+    ASSERT_EQ(permutes, 1u);
     ASSERT_EQ(rotate_used, expect_rotate);
     if (is_add) {
         ASSERT_TRUE(add_fused);
@@ -3078,3 +3083,33 @@ INSTANTIATE_TEST_SUITE_P(permute_spatial_rotate, permute_spatial_rotate_test,
         permute_spatial_rotate_params{data_types::f32, format::bzyxf, format::bzyxf, {0, 1, 3, 4, 2}, {2, 3, 9, 35, 17}, spatial_rotate_fused::add_per_channel},
         // planar output stays on the existing permute kernels
         permute_spatial_rotate_params{data_types::f16, format::bfzyx, format::bfzyx, {0, 1, 4, 2, 3}, {1, 3, 20, 33, 40}, spatial_rotate_fused::none}));
+
+// Static empty tensors must not be offered to permute_spatial_rotate (its dispatch divides by the tile count).
+class permute_spatial_rotate_empty_test : public ::testing::TestWithParam<ov::Shape> {};
+
+TEST_P(permute_spatial_rotate_empty_test, falls_back) {
+    const auto shape = GetParam();
+    auto& engine = get_test_engine();
+    const layout in_l{ov::PartialShape(shape), data_types::f16, format::bfzyx};
+
+    topology topo;
+    topo.add(input_layout("input", in_l));
+    topo.add(reorder("to_fmt", input_info("input"), format::bzyxf, data_types::f16));
+    topo.add(permute("perm", input_info("to_fmt"), {0, 1, 4, 2, 3}));
+    topo.add(reorder("out", input_info("perm"), format::bfzyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"perm", {format::bzyxf, "", impl_types::ocl}}}));
+    network net(engine, topo, config);
+    net.set_input_data("input", engine.allocate_memory(in_l));
+    for (const auto& info : net.get_primitives_info())
+        ASSERT_EQ(info.kernel_id.find("permute_spatial_rotate"), std::string::npos);
+
+    auto output = net.execute().at("out").get_memory();
+    ASSERT_EQ(output->get_layout().count(), 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(permute_spatial_rotate, permute_spatial_rotate_empty_test,
+    ::testing::Values(ov::Shape{1, 2, 0, 3, 4}, ov::Shape{1, 0, 3, 4, 5}));
