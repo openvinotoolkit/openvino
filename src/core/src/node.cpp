@@ -708,7 +708,9 @@ bool ov::Node::can_constant_fold(const OutputVector& input_values) const {
         return false;
     }
 
-    // If all the inputs are constants, try to evaluate the outputs
+    // If all the inputs are constants, try to evaluate the outputs.
+    // Node without inputs is foldable by design (std::all_of is true for empty range): custom ops without inputs
+    // rely on it to be folded (e.g. `postponed_constant` nodes). Source ops like Parameter override it.
     bool all_constants = std::all_of(input_values.begin(), input_values.end(), [](const Output<Node>& input) {
         return ov::as_type_ptr<ov::op::v0::Constant>(input.get_node_shared_ptr());
     });

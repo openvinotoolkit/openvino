@@ -109,6 +109,9 @@ public:
 
     void getSupportedDescriptors() override;
     void initSupportedPrimitiveDescriptors() override;
+#if defined(OV_CPU_WITH_ACL)
+    void selectOptimalPrimitiveDescriptor() override;
+#endif
     void prepareParams() override;
     void createPrimitive() override;
     bool created() const override;
@@ -217,6 +220,7 @@ private:
 
 #if defined(OV_CPU_WITH_ACL)
     ReduceAttrs reduceAttrs;
+    // The ReduceExecutorFactory executors: ACL, and on AArch64 the f16 one with f32 accumulation
     bool canUseAclExecutor = false;
     std::shared_ptr<ReduceExecutor> aclExecPtr = nullptr;
 #endif

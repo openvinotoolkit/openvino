@@ -864,18 +864,19 @@ TYPED_TEST(detection_output_test, test_forward_share_location_cached) {
     this->forward_share_location(true);
 }
 
+// The CPU impl reads keep_top_k / top_k from the primitive at runtime. These two cached tests are the ones
+// where keep_top_k truncation and top_k != -1 actually change the output, so they check that both values
+// are restored after import (a default/unrestored value would give a different result).
 TYPED_TEST(detection_output_test, test_forward_num_detections_greater_than_keep_top_k_cached) {
     this->forward_num_detections_greater_than_keep_top_k(true);
-}
-
-TYPED_TEST(detection_output_test, test_forward_num_detections_smaller_than_keep_top_k_cached) {
-    this->forward_num_detections_smaller_than_keep_top_k(true);
 }
 
 TYPED_TEST(detection_output_test, test_forward_share_location_top_k_cached) {
     this->test_forward_share_location_top_k(true);
 }
 
+// Only cached test with decrease_label_id=true (nms_type MXNET): checks that the CPU impl's
+// separately serialized nms_type is restored after import.
 TYPED_TEST(detection_output_test, test_forward_decrease_label_id_cached) {
     this->test_forward_decrease_label_id(true);
 }
@@ -884,16 +885,8 @@ TYPED_TEST(detection_output_test, test_forward_no_share_location_cached) {
     this->forward_no_share_location(true);
 }
 
-TYPED_TEST(detection_output_test, test_forward_no_share_location_top_k_cached) {
-    this->forward_no_share_location_top_k(true);
-}
-
 TYPED_TEST(detection_output_test, test_forward_no_share_location_neg_0_cached) {
     this->forward_no_share_location_neg_0(true);
-}
-
-TYPED_TEST(detection_output_test, test_forward_no_share_location_neg_0_top_k_cached) {
-    this->forward_no_share_location_neg_0_top_k(true);
 }
 
 TYPED_TEST(detection_output_test, test_forward_no_share_location_top_k_input_padding_cached) {

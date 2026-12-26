@@ -9,7 +9,12 @@
 #include "intel_gpu/runtime/device.hpp"
 #include "sycl_common.hpp"
 
+#include <memory>
+#include <mutex>
+#include <string>
+
 namespace cldnn {
+namespace ocl { struct ocl_device; }
 namespace sycl {
 
 struct sycl_device : public device {
@@ -26,6 +31,14 @@ public:
     const ::sycl::context& get_context() const { return _context; }
     const ::sycl::platform& get_platform() const { return _platform; }
 
+    // The OpenCL device that is the same GPU as this SYCL device, initialized on first use, or nullptr. Only NVIDIA
+    // SYCL devices have one: their kernel builder compiles OpenCL C kernels with clBuildProgram on it. It is looked up
+    // once, when the device is created, and shared by every kernel builder of the device.
+    std::shared_ptr<ocl::ocl_device> get_ocl_device() const;
+    // Why get_ocl_device() returns nullptr for an NVIDIA SYCL device (no UUID, no matching OpenCL device, or a failed
+    // lookup), for the kernel builder's error; empty when there is an OpenCL device or none is looked up.
+    const std::string& get_ocl_device_error() const { return _ocl_device_error; }
+
     bool is_same(const device::ptr other) override;
 
     void set_mem_caps(const memory_capabilities& memory_capabilities) override;
@@ -39,6 +52,9 @@ private:
     device_info _info;
     memory_capabilities _mem_caps;
     bool _is_initialized = false;
+    std::shared_ptr<ocl::ocl_device> _ocl_device;
+    std::string _ocl_device_error;
+    mutable std::once_flag _ocl_device_init;
 };
 
 }  // namespace sycl

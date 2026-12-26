@@ -4894,8 +4894,8 @@ TEST(reorder_weights_gpu_i32, reorder_weights_in_dynamic_convolution)
     auto min_val = engine.allocate_memory(layout({ 1 }, data_types::f32, format::bfyx));
     auto max_val = engine.allocate_memory(layout({ 1 }, data_types::f32, format::bfyx));
     set_values(shape, { 1, 1, 91 });
-    set_values(min_val, { 0.0 });
-    set_values(max_val, { 6.283185 });
+    set_values(min_val, { 0.0f });
+    set_values(max_val, { 6.283185f });
 
     tests::random_generator rg(GET_SUITE_NAME);
 

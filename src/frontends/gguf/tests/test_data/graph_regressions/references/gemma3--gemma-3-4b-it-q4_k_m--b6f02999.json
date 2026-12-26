@@ -1,0 +1,137 @@
+{
+  "models": {
+    "embeds/language": {
+      "graph_sha256": "742eff3469b845526f46a087df7485750afe2a75df3118107bb650134ef25dc0",
+      "ops": [
+        ["Add","opset1",411],
+        ["Assign","opset6",68],
+        ["BitwiseAnd","opset13",4],
+        ["Broadcast","opset3",138],
+        ["Concat","opset1",210],
+        ["Constant","opset1",2308],
+        ["Convert","opset1",209],
+        ["Cos","opset1",68],
+        ["CumSum","opset3",2],
+        ["Equal","opset1",4],
+        ["GGUFPlannedWeight","gguf",444],
+        ["Gather","opset8",72],
+        ["Gelu","opset7",34],
+        ["Greater","opset1",1],
+        ["LessEqual","opset1",1],
+        ["LogicalAnd","opset1",3],
+        ["LogicalOr","opset1",4],
+        ["MatMul","opset1",239],
+        ["Multiply","opset1",1056],
+        ["NotEqual","opset1",1],
+        ["Parameter","opset1",5],
+        ["Power","opset1",410],
+        ["ReadValue","opset6",68],
+        ["ReduceMean","opset1",205],
+        ["Reshape","opset1",417],
+        ["Result","opset1",1],
+        ["ScaledDotProductAttention","opset13",34],
+        ["Select","opset1",3],
+        ["ShapeOf","opset3",3],
+        ["Sin","opset1",68],
+        ["Slice","opset8",3],
+        ["Sqrt","opset1",205],
+        ["Squeeze","opset1",69],
+        ["Subtract","opset1",3],
+        ["Transpose","opset1",476],
+        ["Unsqueeze","opset1",213],
+        ["VariadicSplit","opset1",68]
+      ],
+      "projections": [
+        ["MatMul","3","f32","ggml:14/group:16/weight:i8",1],
+        ["MatMul","4","f32","ggml:12/group:32/weight:u32",204],
+        ["MatMul","4","f32","ggml:14/group:16/weight:i8",34]
+      ],
+      "totals": {
+        "edges": 9076,
+        "inputs": 5,
+        "nodes": 7528,
+        "outputs": 1,
+        "states": 68,
+        "top_level_nodes": 7528
+      }
+    },
+    "embeds/text_embeddings": {
+      "graph_sha256": "ea17a8e0ba3e565531792348f0e783a185e59b97833bb797cc338b1a7850ddfd",
+      "ops": [
+        ["Constant","opset1",6],
+        ["Convert","opset1",1],
+        ["GGUFPlannedWeight","gguf",1],
+        ["Gather","opset8",1],
+        ["Multiply","opset1",1],
+        ["Parameter","opset1",1],
+        ["Result","opset1",1],
+        ["Squeeze","opset1",2],
+        ["Unsqueeze","opset1",2]
+      ],
+      "projections": [],
+      "totals": {
+        "edges": 15,
+        "inputs": 1,
+        "nodes": 16,
+        "outputs": 1,
+        "states": 0,
+        "top_level_nodes": 16
+      }
+    },
+    "ids/language": {
+      "graph_sha256": "7fcb598dcffd0f32e7a5b621bd9512d429cb1cc0bea812dcf52447f435ddec56",
+      "ops": [
+        ["Add","opset1",411],
+        ["Assign","opset6",68],
+        ["BitwiseAnd","opset13",4],
+        ["Broadcast","opset3",137],
+        ["Concat","opset1",209],
+        ["Constant","opset1",2307],
+        ["Convert","opset1",209],
+        ["Cos","opset1",68],
+        ["CumSum","opset3",1],
+        ["GGUFPlannedWeight","gguf",444],
+        ["Gather","opset8",72],
+        ["Gelu","opset7",34],
+        ["Greater","opset1",1],
+        ["LessEqual","opset1",1],
+        ["LogicalAnd","opset1",1],
+        ["MatMul","opset1",239],
+        ["Multiply","opset1",1057],
+        ["NotEqual","opset1",1],
+        ["Parameter","opset1",4],
+        ["Power","opset1",410],
+        ["ReadValue","opset6",68],
+        ["ReduceMean","opset1",205],
+        ["Reshape","opset1",414],
+        ["Result","opset1",1],
+        ["ScaledDotProductAttention","opset13",34],
+        ["Select","opset1",2],
+        ["ShapeOf","opset3",3],
+        ["Sin","opset1",68],
+        ["Slice","opset8",2],
+        ["Sqrt","opset1",205],
+        ["Squeeze","opset1",70],
+        ["Subtract","opset1",2],
+        ["Transpose","opset1",476],
+        ["Unsqueeze","opset1",212],
+        ["VariadicSplit","opset1",68]
+      ],
+      "projections": [
+        ["MatMul","3","f32","ggml:14/group:16/weight:i8",1],
+        ["MatMul","4","f32","ggml:12/group:32/weight:u32",204],
+        ["MatMul","4","f32","ggml:14/group:16/weight:i8",34]
+      ],
+      "totals": {
+        "edges": 9036,
+        "inputs": 4,
+        "nodes": 7508,
+        "outputs": 1,
+        "states": 68,
+        "top_level_nodes": 7508
+      }
+    }
+  },
+  "projectors": [],
+  "version": 3
+}

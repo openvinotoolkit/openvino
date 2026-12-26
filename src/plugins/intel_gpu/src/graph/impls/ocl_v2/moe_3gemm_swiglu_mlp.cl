@@ -5,27 +5,8 @@
 
 #include "include/batch_headers/sub_group_block_read.cl"
 
-// Fake group size for compatibility and computation performance balance.
-// Each gk-iteration of the inner GEMV loop processes FAKE_GROUP_SIZE K-elements
-// using a single (scale, zp) entry, so FAKE_GROUP_SIZE must divide both
-// GATE_UP_GROUP_SIZE and DOWN_GROUP_SIZE. The traditional value is 128 which
-// matches the sub_group_block_read tile widths below; for models whose weight
-// quantization uses a smaller group (e.g. 64) we shrink FAKE_GROUP_SIZE so the
-// per-iteration accumulation stays within one quant group.
-#if defined(GATE_UP_GROUP_SIZE) && defined(DOWN_GROUP_SIZE)
-#    if GATE_UP_GROUP_SIZE < DOWN_GROUP_SIZE
-#        define MOE_MIN_GROUP_SIZE GATE_UP_GROUP_SIZE
-#    else
-#        define MOE_MIN_GROUP_SIZE DOWN_GROUP_SIZE
-#    endif
-#    if MOE_MIN_GROUP_SIZE < 128
-#        define FAKE_GROUP_SIZE MOE_MIN_GROUP_SIZE
-#    else
-#        define FAKE_GROUP_SIZE 128
-#    endif
-#else
-#    define FAKE_GROUP_SIZE 128
-#endif
+// FAKE_GROUP_SIZE (set by the host, see get_gemv_iteration_size()): the K-elements of one gk-iteration of the inner
+// GEMV loop. An iteration lies inside one quantization group or, when the groups are smaller, is split between groups.
 
 // Number of K-elements each work-item handles per gk-iteration via the
 // intel_sub_group_block_read tile. Drives the inner-loop variant selection.
@@ -33,13 +14,67 @@
 // 4 (e.g. SG=32 + FAKE=128 or SG=16 + FAKE=64), and 8 (SG=16 + FAKE=128).
 #define ELEMS_PER_LANE (FAKE_GROUP_SIZE / SUBGROUP_SIZE)
 
-// Experts per token: MAX_TOPK for non-shared, MAX_TOPK+1 with shared expert.
-// Used by batched GEMV to decompose flat workgroup ID into (token_idx, expert_slot).
+// Groups smaller than a gk-iteration (e.g. 32-weight groups with 32-wide subgroups) change inside it, so each lane
+// uses the scale and zero point of its own elements. Of the iteration, a 4-bit lane holds K-elements 2 * lane, 2 * lane + 1
+// and, with 4 elements per lane, the same 2 * SUBGROUP_SIZE further; an 8-bit lane holds lane + j * SUBGROUP_SIZE.
+#define GATE_UP_SPLIT (GATE_UP_GROUP_SIZE < FAKE_GROUP_SIZE)
+#define DOWN_SPLIT    (DOWN_GROUP_SIZE < FAKE_GROUP_SIZE)
+#if (GATE_UP_SPLIT && GATE_UP_GROUP_SIZE != SUBGROUP_SIZE) || (DOWN_SPLIT && DOWN_GROUP_SIZE != SUBGROUP_SIZE)
+#    error "Split GEMV iterations require the group size to be SUBGROUP_SIZE"
+#endif
+
+// Expert slots per token of the batched GEMV buffers: MAX_TOPK, plus one with the shared expert. The work-groups map to
+// them through moe_grid_map().
 #if SHARED_EXPERT_ENABLE
 #define EXPERTS_PER_TOKEN (MAX_TOPK + 1)
 #else
 #define EXPERTS_PER_TOKEN MAX_TOPK
 #endif
+// MOE_SHARED_SPLIT (MOE_WIDE + SHARED_MIXED): grid slots of the 8-bit shared expert per token. Part p of the shared expert
+// computes rows [p, p + 1) * N / MOE_SHARED_SPLIT with N_BLOCK / MOE_SHARED_SPLIT rows per subgroup: its rows are twice as
+// long in bytes as the 4-bit routed ones, so with one part its subgroups would be the slowest of the dispatch. The buffers
+// keep EXPERTS_PER_TOKEN slots per token: the parts write disjoint rows of the one shared slot.
+#ifndef MOE_SHARED_SPLIT
+#    define MOE_SHARED_SPLIT 1
+#endif
+#if SHARED_EXPERT_ENABLE && SHARED_MIXED && MOE_WIDE
+#    define MOE_GRID_SLOTS (MAX_TOPK + MOE_SHARED_SPLIT)
+#    define MOE_SHARED_ROWS (N_BLOCK / MOE_SHARED_SPLIT)
+#    if N_BLOCK % MOE_SHARED_SPLIT != 0
+#        error "MOE_SHARED_SPLIT must divide N_BLOCK"
+#    endif
+#else
+#    define MOE_GRID_SLOTS EXPERTS_PER_TOKEN
+#    define MOE_SHARED_ROWS N_BLOCK
+#endif
+// MOE_SHARED_FIRST (MOE_WIDE + SHARED_MIXED): a token's work-groups are assigned in dispatch order (group id 0 fastest) to
+// the shared expert's blocks first, then to the routed ones. The GPU starts the groups in order, so the longest blocks (u8
+// rows) now start first instead of last; this shortens the dispatch even when all its groups fit in one wave.
+#ifndef MOE_SHARED_FIRST
+#    define MOE_SHARED_FIRST 0
+#endif
+// (token, grid slot, block) of the work-group: block = the group id of dim 2 of the unmapped grid
+inline void FUNC(moe_grid_map)(int* token, int* slot, int* block) {
+    const int g0 = get_group_id(0);
+    const int g2 = get_group_id(2);
+#if MOE_SHARED_FIRST && MOE_WIDE && MOE_GRID_SLOTS > MAX_TOPK
+    const int parts = MOE_GRID_SLOTS - MAX_TOPK;
+    const int l = g0 % MOE_GRID_SLOTS + MOE_GRID_SLOTS * g2;  // the group's position among its token's groups
+    const int sh = parts * (int)get_num_groups(2);           // the shared expert's groups
+    *token = g0 / MOE_GRID_SLOTS;
+    if (l < sh) {
+        *slot = MAX_TOPK + l % parts;
+        *block = l / parts;
+    } else {
+        *slot = (l - sh) % MAX_TOPK;
+        *block = (l - sh) / MAX_TOPK;
+    }
+#else
+    *token = g0 / MOE_GRID_SLOTS;
+    *slot = g0 % MOE_GRID_SLOTS;
+    *block = g2;
+#endif
+}
 
 #include "moe_gate_activation.cl"
 
@@ -65,6 +100,74 @@
 #    define DEQUANT_8BIT(v)    convert_half(v)
 #endif
 
+inline float FUNC(moe_zp4_lo)(uchar zb, bool zp_signed) {
+    const uchar v = zb & 0x0F;
+    return zp_signed ? (float)(char)((v & 0x08) ? (v | 0xF0) : v) : (float)v;
+}
+
+inline float FUNC(moe_zp4_hi)(uchar zb, bool zp_signed) {
+    return FUNC_CALL(moe_zp4_lo)(zb >> 4, zp_signed);
+}
+
+inline float FUNC(moe_zp8)(uchar v, bool zp_signed) {
+    return zp_signed ? (float)as_char(v) : (float)v;
+}
+
+// Split iteration (see GATE_UP_SPLIT): the iteration holds FAKE_GROUP_SIZE / GS whole groups. E.g. SUBGROUP_SIZE 32, GS 32:
+//   K-elements:       0..31 | 32..63 | 64..95 | 96..127
+//   group:              g0  |   g1   |   g2   |   g3
+//   MOE_SPLIT_LOAD:   lane k loads the scales/zero points of rows n, n + 1 for g_k (lanes past the last group repeat it)
+//   u4 term OFF = 0:  lane l holds K {2l, 2l + 1}        -> g0 (l < 16), g1 (l >= 16)
+//   u4 term OFF = 64: lane l holds K {64 + 2l, 65 + 2l}  -> g2 (l < 16), g3 (l >= 16)
+//   u8 element j:     lane l holds K 32j + l             -> g_j
+// Each lane then takes the scale/zero point of its own group from the loading lane (MOE_SPLIT_PICK_*).
+#if HAS_ZP
+#    define MOE_SPLIT_LOAD_ZP8(lg)                                  \
+        const float lz0_ = FUNC_CALL(moe_zp8)(Z[lg], zp_signed);    \
+        const float lz1_ = FUNC_CALL(moe_zp8)(Z[(lg) + 1], zp_signed);
+#    define MOE_SPLIT_LOAD_ZP4(lg)                                      \
+        float lz0_, lz1_;                                               \
+        if (zp_int4) {                                                  \
+            const uchar zb_ = Z[(lg) / 2];                              \
+            lz0_ = FUNC_CALL(moe_zp4_lo)(zb_, zp_signed);               \
+            lz1_ = FUNC_CALL(moe_zp4_hi)(zb_, zp_signed);               \
+        } else {                                                        \
+            lz0_ = FUNC_CALL(moe_zp8)(Z[lg], zp_signed);                \
+            lz1_ = FUNC_CALL(moe_zp8)(Z[(lg) + 1], zp_signed);          \
+        }
+#    define MOE_SPLIT_ZP(expr) (expr)
+#else
+#    define MOE_SPLIT_LOAD_ZP8(lg)
+#    define MOE_SPLIT_LOAD_ZP4(lg)
+#    define MOE_SPLIT_ZP(expr) 0.0f
+#endif
+#define MOE_SPLIT_LOAD(GS, LOAD_ZP)                                                                         \
+    const int lg_ = (gk * (FAKE_GROUP_SIZE / (GS)) + min(id_local, FAKE_GROUP_SIZE / (GS) - 1)) * N;        \
+    const float ls0_ = (float)S[lg_];                                                                       \
+    const float ls1_ = (float)S[lg_ + 1];                                                                   \
+    LOAD_ZP(lg_)
+// A 4-bit term's 2 * SUBGROUP_SIZE K-elements span two groups, the first in lanes below GS / 2. Two uniform broadcasts
+// and a select are ~3x faster on Xe2 than a shuffle whose source lane differs per lane; both broadcasts are evaluated by
+// every lane (as select arguments), since sub-group functions must not run divergently.
+#define MOE_SPLIT_PICK_U4(v, OFF, GS) \
+    select(sub_group_broadcast(v, (uint)((OFF) / (GS))), sub_group_broadcast(v, (uint)((OFF) / (GS) + 1)), (int)(id_local >= (GS) / 2))
+// One weight byte per row: K-elements OFF + 2 * lane (low nibble, activation A_LO) and OFF + 2 * lane + 1 (high, A_HI)
+#define MOE_SPLIT_U4_TERM(OFF, A_LO, A_HI, W0, W1, GS)                                                     \
+    {                                                                                                      \
+        const half p0_ = fma(A_HI, DEQUANT_4BIT_HI(W0), (A_LO) * DEQUANT_4BIT_LO(W0));                     \
+        const half p1_ = fma(A_HI, DEQUANT_4BIT_HI(W1), (A_LO) * DEQUANT_4BIT_LO(W1));                     \
+        const float x_ = (float)(A_LO) + (float)(A_HI);                                                    \
+        sum_all0 += ((float)p0_ - x_ * MOE_SPLIT_ZP(MOE_SPLIT_PICK_U4(lz0_, OFF, GS))) * MOE_SPLIT_PICK_U4(ls0_, OFF, GS); \
+        sum_all1 += ((float)p1_ - x_ * MOE_SPLIT_ZP(MOE_SPLIT_PICK_U4(lz1_, OFF, GS))) * MOE_SPLIT_PICK_U4(ls1_, OFF, GS); \
+    }
+// Block-read element J of a lane: K-element J * SUBGROUP_SIZE + lane, all in group J
+#define MOE_SPLIT_PICK_U8(v, J) sub_group_broadcast(v, (uint)(J))
+#define MOE_SPLIT_U8_TERM(J, A, W0, W1)                                                                                         \
+    {                                                                                                                           \
+        sum_all0 += (float)(A) * ((float)DEQUANT_8BIT(W0) - MOE_SPLIT_ZP(MOE_SPLIT_PICK_U8(lz0_, J))) * MOE_SPLIT_PICK_U8(ls0_, J); \
+        sum_all1 += (float)(A) * ((float)DEQUANT_8BIT(W1) - MOE_SPLIT_ZP(MOE_SPLIT_PICK_U8(lz1_, J))) * MOE_SPLIT_PICK_U8(ls1_, J); \
+    }
+
 // Per-expert byte strides for compression code DT (0=u4/i4, 1=u8/i8, 2=f16) and group size GS.
 // N*K is INTERMEDIATE_SIZE*HIDDEN_SIZE for all three GEMMs.
 #define MOE_WEI_PROD (INTERMEDIATE_SIZE * HIDDEN_SIZE)
@@ -72,8 +175,289 @@
 // Zero points follow their own dtype (ZP_INT4: packed u4/i4), e.g. GGUF Q4_1/Q4_K pair u4 weights with u8 zero points.
 #define MOE_EXPERT_ZP_BYTES(ZP_INT4, GS) ((ZP_INT4) ? (MOE_WEI_PROD) / 2 / (GS) : (MOE_WEI_PROD) / (GS))
 
+// SHARED_MIXED: the shared expert is the extra slot of the routed experts' dispatches although its weights are 8-bit
+// (SHARED_WEIGHT_IS_SIGNED) with SHARED_GATE_UP_GROUP_SIZE / SHARED_DOWN_GROUP_SIZE groups, multiples of FAKE_GROUP_SIZE,
+// and 8-bit zero points if SHARED_HAS_ZP, while the routed ones are 4-bit. The group sums of x (xg_sum) also serve its zero points.
+#define GATE_UP_XG_SUM ((HAS_ZP || (SHARED_MIXED && SHARED_HAS_ZP)) && !GATE_UP_SPLIT)
+#define DOWN_XG_SUM    ((HAS_ZP || (SHARED_MIXED && SHARED_HAS_ZP)) && !DOWN_SPLIT)
+
+#if SHARED_EXPERT_ENABLE && SHARED_MIXED
+// The 8-bit rows read x2 as interleaved for the 4-bit routed experts: of a gk-iteration, lane l holds the K-elements 2l and
+// 2l + 1 (+ 2 * SUBGROUP_SIZE * j) as its activations j and j + SH_NU, which are the bytes of the j-th ushort it block-reads
+// from a row.
+#    define SH_NU (ELEMS_PER_LANE / 2)
+#    if SHARED_WEIGHT_IS_SIGNED
+#        define SH_DQ(v) ((float)as_char((uchar)(v)))
+#    else
+#        define SH_DQ(v) ((float)(uchar)(v))
+#    endif
+#    define SH_TERM(T, W, A_LO, A_HI) T = fma((float)(A_LO), SH_DQ((W) & 0xff), fma((float)(A_HI), SH_DQ((W) >> 8), T))
+
+// Rows n and n + 1 of an 8-bit weight [N, K] with gs-wide groups (f16 scales, 8-bit zero points [K / gs, N]), reduced
+inline float2 FUNC(shared_u8_rows2)(const __global uchar* w,
+                                    const __global half* s,
+                                    const __global uchar* z,
+                                    int n,
+                                    int N,
+                                    int K,
+                                    int gs,
+                                    bool zp_signed,
+                                    const __local half* x2,
+                                    const __local float* xg_sum) {
+    const __global uchar* B0 = w + n * K;
+    const __global uchar* B1 = B0 + K;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    unroll_for(int g0 = 0; g0 < K; g0 += gs) {
+        const int gi = g0 / gs;
+        float t0 = 0.0f;
+        float t1 = 0.0f;
+        float xs = 0.0f;
+        unroll_for(int k = g0; k < g0 + gs; k += FAKE_GROUP_SIZE) {
+#    if SH_NU == 1
+            const half2 a = as_half2(_sub_group_block_read_slm_us2((const __local ushort*)x2 + k));
+            const ushort w0 = intel_sub_group_block_read_us((const __global ushort*)(B0 + k));
+            const ushort w1 = intel_sub_group_block_read_us((const __global ushort*)(B1 + k));
+            SH_TERM(t0, w0, a.s0, a.s1);
+            SH_TERM(t1, w1, a.s0, a.s1);
+#    elif SH_NU == 2
+            const half4 a = as_half4(_sub_group_block_read_slm_us4((const __local ushort*)x2 + k));
+            const ushort2 w0 = intel_sub_group_block_read_us2((const __global ushort*)(B0 + k));
+            const ushort2 w1 = intel_sub_group_block_read_us2((const __global ushort*)(B1 + k));
+            SH_TERM(t0, w0.s0, a.s0, a.s2);
+            SH_TERM(t0, w0.s1, a.s1, a.s3);
+            SH_TERM(t1, w1.s0, a.s0, a.s2);
+            SH_TERM(t1, w1.s1, a.s1, a.s3);
+#    else
+#        error "SHARED_MIXED needs 2 or 4 elements per lane"
+#    endif
+#    if SHARED_HAS_ZP
+            xs += xg_sum[k / FAKE_GROUP_SIZE];
+#    endif
+        }
+#    if SHARED_HAS_ZP
+        t0 -= xs * FUNC_CALL(moe_zp8)(z[gi * N + n], zp_signed);
+        t1 -= xs * FUNC_CALL(moe_zp8)(z[gi * N + n + 1], zp_signed);
+#    endif
+        acc0 = fma(t0, (float)s[gi * N + n], acc0);
+        acc1 = fma(t1, (float)s[gi * N + n + 1], acc1);
+    }
+    return (float2)(sub_group_reduce_add(acc0), sub_group_reduce_add(acc1));
+}
+#endif
+
+
+#if MOE_WIDE
+// MOE_WIDE (4-bit routed experts): a lane of a K step reads one uint of each row, so a subgroup block read moves
+// 4 * SUBGROUP_SIZE bytes of a row instead of SUBGROUP_SIZE, and x is read from global memory as it is (no SLM copy, no
+// barrier). 4-bit: lane l holds K-elements k0 + 8l .. k0 + 8l + 7 (nibble j = element j); 8-bit (the SHARED_MIXED slot):
+// k0 + 4l .. k0 + 4l + 3. A lane's elements lie in one quantization group, so the zero point term uses the lane's own x sum.
+// The K loop is unrolled MOE_W_UNR times: fully unrolled (all weight loads hoisted) the gate_up GEMV ran 2.7x slower.
+// MOE_W_VEC / MOE_S_VEC: dwords of a 4-bit routed / 8-bit shared row a lane reads per K step. 1: one subgroup block read
+// (128 B of the row, the lane's elements as above); 2: a lane-contiguous vload2 (256 B of the row, 16 4-bit or 8 8-bit
+// K-elements per lane, still in one group). With MOE_W_VEC 2 the 8-bit per-channel scale and zero point are applied once per
+// row after the K loop. MOE_W_UNR: unroll of the K loops. Both GEMVs ran faster with MOE_W_VEC 2 (gate_up with MOE_W_UNR 1, down
+// with MOE_S_VEC 2 too); 4 dwords, or 2 with the K loop unrolled 4 times, spilled and ran slower.
+#    ifndef MOE_W_VEC
+#        define MOE_W_VEC 1
+#    endif
+#    ifndef MOE_S_VEC
+#        define MOE_S_VEC 1
+#    endif
+#    if MOE_W_VEC != 1 && MOE_W_VEC != 2
+#        error "MOE_W_VEC must be 1 or 2"
+#    endif
+#    if MOE_S_VEC != 1 && (MOE_S_VEC != 2 || MOE_W_VEC == 1)
+#        error "MOE_S_VEC must be 1, or 2 with MOE_W_VEC 2"
+#    endif
+
+// The 4 low / high nibbles of 4 bytes of a 4-bit row as half4, sign-extended for i4
+#    if WEIGHT_IS_SIGNED
+#        define MOE_W_LO4(b) convert_half4(as_char4(select((b) & (uchar4)0x0F, (b) | (uchar4)0xF0, as_char4(((b) & (uchar4)0x08) != (uchar4)0))))
+#        define MOE_W_HI4(b) MOE_W_LO4((b) >> (uchar4)4)
+#    else
+#        define MOE_W_LO4(b) convert_half4((b) & (uchar4)0x0F)
+#        define MOE_W_HI4(b) convert_half4((b) >> (uchar4)4)
+#    endif
+#    if SHARED_EXPERT_ENABLE && SHARED_MIXED
+// 4 bytes of an 8-bit shared row as float4
+#        if SHARED_WEIGHT_IS_SIGNED
+#            define MOE_W_Q8(b) convert_float4(as_char4(b))
+#        else
+#            define MOE_W_Q8(b) convert_float4(b)
+#        endif
+#    endif
+
+// Zero point i of a 4-bit routed GEMM (packed two per byte if zp_int4, signed if zp_signed), 0 without HAS_ZP
+inline float FUNC(moe_w_zp)(const __global uchar* z, int i, bool zp_int4, bool zp_signed) {
+#    if HAS_ZP
+    if (zp_int4) {
+        const uchar zb = z[i / 2];
+        return (i & 1) ? FUNC_CALL(moe_zp4_hi)(zb, zp_signed) : FUNC_CALL(moe_zp4_lo)(zb, zp_signed);
+    }
+    return FUNC_CALL(moe_zp8)(z[i], zp_signed);
+#    else
+    return 0.0f;
+#    endif
+}
+
+#    if MOE_W_VEC > 1
+#        define MOE_W_CH4 (8 * MOE_W_VEC)
+#        define MOE_W_CH8 (4 * MOE_S_VEC)
+#        define MOE_W_KS4 (SUBGROUP_SIZE * MOE_W_CH4)
+#        define MOE_W_KS8 (SUBGROUP_SIZE * MOE_W_CH8)
+#        ifndef MOE_W_UNR
+#            define MOE_W_UNR 4
+#        endif
+
+// A . q over 8 K-elements of a 4-bit row (nibble j = element j)
+inline float FUNC(moe_w_dot4)(uint w, half8 a) {
+    const uchar4 b = as_uchar4(w);
+    const half4 p = fma(a.odd, MOE_W_HI4(b), a.even * MOE_W_LO4(b));
+    return (float)p.s0 + (float)p.s1 + (float)p.s2 + (float)p.s3;
+}
+
+#        if SHARED_EXPERT_ENABLE && SHARED_MIXED
+// Rows n .. n + MOE_SHARED_ROWS - 1 of an 8-bit [N, K] weight with gs-wide groups (8-bit zero points if SHARED_HAS_ZP), partial per lane
+inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, const __global uchar* z, int n0, int N, int K, int gs,
+                              bool zp_signed, const __global half* xv, float* acc) {
+    const int lane = get_sub_group_local_id();
+    const bool per_channel = gs >= K;
+    float dsum[MOE_SHARED_ROWS];
+    unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
+        dsum[r] = 0.0f;
+    }
+    float xsum = 0.0f;
+    __attribute__((opencl_unroll_hint(MOE_W_UNR))) for (int k0 = 0; k0 < K; k0 += MOE_W_KS8) {
+        const int kl = k0 + MOE_W_CH8 * lane;
+        float4 a[MOE_S_VEC];
+        float xs = 0.0f;
+        unroll_for(int j = 0; j < MOE_S_VEC; j++) {
+            a[j] = convert_float4(vload4(0, xv + kl + 4 * j));
+            xs += a[j].s0 + a[j].s1 + a[j].s2 + a[j].s3;
+        }
+        const int g = kl / gs;
+        unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
+            const int n = n0 + r;
+#            if MOE_S_VEC == 1
+            const uint wv[1] = {intel_sub_group_block_read((const __global uint*)(w + n * K + k0))};
+#            else
+            const uint2 w2 = vload2(0, (const __global uint*)(w + n * K + kl));
+            const uint wv[2] = {w2.s0, w2.s1};
+#            endif
+            float d = 0.0f;
+            unroll_for(int j = 0; j < MOE_S_VEC; j++) {
+                const float4 q = MOE_W_Q8(as_uchar4(wv[j]));
+                d += a[j].s0 * q.s0 + a[j].s1 * q.s1 + a[j].s2 * q.s2 + a[j].s3 * q.s3;
+            }
+            if (per_channel) {
+                dsum[r] += d;
+            } else {
+#            if SHARED_HAS_ZP
+                d -= xs * FUNC_CALL(moe_zp8)(z[g * N + n], zp_signed);
+#            endif
+                acc[r] = fma(d, (float)s[g * N + n], acc[r]);
+            }
+        }
+        xsum += xs;
+    }
+    if (per_channel) {
+        unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
+            const int n = n0 + r;
+#            if SHARED_HAS_ZP
+            dsum[r] -= xsum * FUNC_CALL(moe_zp8)(z[n], zp_signed);
+#            endif
+            acc[r] = fma(dsum[r], (float)s[n], acc[r]);
+        }
+    }
+}
+#        endif
+
+// Rows n .. n + N_BLOCK - 1 of a 4-bit [N, K] weight with gs-wide groups, partial per lane
+inline void FUNC(moe_w_rows4)(const __global uchar* w, const __global half* s, const __global uchar* z, int n0, int N, int K, int gs,
+                              bool zp_int4, bool zp_signed, const __global half* xv, float* acc) {
+    const int lane = get_sub_group_local_id();
+    __attribute__((opencl_unroll_hint(MOE_W_UNR))) for (int k0 = 0; k0 < K; k0 += MOE_W_KS4) {
+        const int kl = k0 + MOE_W_CH4 * lane;
+        half8 a[MOE_W_VEC];
+        float xs = 0.0f;
+        unroll_for(int j = 0; j < MOE_W_VEC; j++) {
+            a[j] = vload8(0, xv + kl + 8 * j);
+            const float4 af = convert_float4(a[j].even) + convert_float4(a[j].odd);
+            xs += af.s0 + af.s1 + af.s2 + af.s3;
+        }
+        const int g = kl / gs;
+        unroll_for(int r = 0; r < N_BLOCK; r++) {
+            const int n = n0 + r;
+            const uint2 w2 = vload2(0, (const __global uint*)(w + n * (K / 2) + kl / 2));
+            const uint wv[2] = {w2.s0, w2.s1};
+            float d = 0.0f;
+            unroll_for(int j = 0; j < MOE_W_VEC; j++) {
+                d += FUNC_CALL(moe_w_dot4)(wv[j], a[j]);
+            }
+            const float sv = (float)s[g * N + n];
+            const float zv = FUNC_CALL(moe_w_zp)(z, g * N + n, zp_int4, zp_signed);
+            acc[r] += (d - xs * zv) * sv;
+        }
+    }
+}
+
+#    else  // MOE_W_VEC == 1
+#    define MOE_W_KS4 (SUBGROUP_SIZE * 8)
+#    define MOE_W_KS8 (SUBGROUP_SIZE * 4)
+#    define MOE_W_UNR 4
+
+// (A . (q - zp)) * scale over the lane's 8 K-elements of a 4-bit row
+inline float FUNC(moe_w_term4)(uint w, half8 a, float xs, float s, float z) {
+    const uchar4 b = as_uchar4(w);
+    const half4 p = fma(a.odd, MOE_W_HI4(b), a.even * MOE_W_LO4(b));
+    return ((float)p.s0 + (float)p.s1 + (float)p.s2 + (float)p.s3 - xs * z) * s;
+}
+
+#    if SHARED_EXPERT_ENABLE && SHARED_MIXED
+// Rows n .. n + MOE_SHARED_ROWS - 1 of an 8-bit [N, K] weight with gs-wide groups (8-bit zero points if SHARED_HAS_ZP), partial per lane
+inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, const __global uchar* z, int n0, int N, int K, int gs,
+                              bool zp_signed, const __global half* xv, float* acc) {
+    const int lane = get_sub_group_local_id();
+    __attribute__((opencl_unroll_hint(MOE_W_UNR))) for (int k0 = 0; k0 < K; k0 += MOE_W_KS8) {
+        const float4 a = convert_float4(vload4(0, xv + k0 + 4 * lane));
+        const float xs = a.s0 + a.s1 + a.s2 + a.s3;
+        const int g = (k0 + 4 * lane) / gs;
+        unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
+            const int n = n0 + r;
+            const uint wv = intel_sub_group_block_read((const __global uint*)(w + n * K + k0));
+            const float4 q = MOE_W_Q8(as_uchar4(wv));
+            float d = a.s0 * q.s0 + a.s1 * q.s1 + a.s2 * q.s2 + a.s3 * q.s3;
+#        if SHARED_HAS_ZP
+            d -= xs * FUNC_CALL(moe_zp8)(z[g * N + n], zp_signed);
+#        endif
+            acc[r] = fma(d, (float)s[g * N + n], acc[r]);
+        }
+    }
+}
+#    endif
+
+// Rows n .. n + N_BLOCK - 1 of a 4-bit [N, K] weight with gs-wide groups, partial per lane
+inline void FUNC(moe_w_rows4)(const __global uchar* w, const __global half* s, const __global uchar* z, int n0, int N, int K, int gs,
+                              bool zp_int4, bool zp_signed, const __global half* xv, float* acc) {
+    const int lane = get_sub_group_local_id();
+    __attribute__((opencl_unroll_hint(MOE_W_UNR))) for (int k0 = 0; k0 < K; k0 += MOE_W_KS4) {
+        const half8 a = vload8(0, xv + k0 + 8 * lane);
+        const float4 af = convert_float4(a.even) + convert_float4(a.odd);
+        const float xs = af.s0 + af.s1 + af.s2 + af.s3;
+        const int g = (k0 + 8 * lane) / gs;
+        unroll_for(int r = 0; r < N_BLOCK; r++) {
+            const int n = n0 + r;
+            const uint wv = intel_sub_group_block_read((const __global uint*)(w + n * (K / 2) + k0 / 2));
+            acc[r] += FUNC_CALL(moe_w_term4)(wv, a, xs, (float)s[g * N + n], FUNC_CALL(moe_w_zp)(z, g * N + n, zp_int4, zp_signed));
+        }
+    }
+}
+#    endif  // MOE_W_VEC
+#endif
+
 #if GATE_UP_ENABLE
-inline void gate_up_gemv_n2x_u4(const __global uchar* weight,
+inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
                                 __global half* scales,
                                 __global uchar* zps,
                                 __global half* y,
@@ -82,7 +466,8 @@ inline void gate_up_gemv_n2x_u4(const __global uchar* weight,
                                 half* x2,
                                 float* xg_sum,
                                 const bool silu,
-                                const bool zp_int4) {
+                                const bool zp_int4,
+                                const bool zp_signed) {
     int num_sg = get_num_sub_groups();
     int id_local = get_sub_group_local_id();
 
@@ -97,6 +482,7 @@ inline void gate_up_gemv_n2x_u4(const __global uchar* weight,
         __global uchar* Z = zps + (zp_int4 ? n / 2 : n);
 #endif
         unroll_for(int gk = 0; gk < K / FAKE_GROUP_SIZE; gk++) {
+#    if !GATE_UP_SPLIT
             int scale_offset = (gk * FAKE_GROUP_SIZE / GATE_UP_GROUP_SIZE) * N;
             half s0 = S[scale_offset];
             half s1 = S[scale_offset + 1];
@@ -105,15 +491,23 @@ inline void gate_up_gemv_n2x_u4(const __global uchar* weight,
             half z_hf0, z_hf1;
             if (zp_int4) {
                 uchar z = Z[zp_offset / 2];
-                z_hf0 = convert_half(z & 0xf);
-                z_hf1 = convert_half(z >> 4);
+                z_hf0 = (half)FUNC_CALL(moe_zp4_lo)(z, zp_signed);
+                z_hf1 = (half)FUNC_CALL(moe_zp4_hi)(z, zp_signed);
             } else {
-                z_hf0 = convert_half(Z[zp_offset]);
-                z_hf1 = convert_half(Z[zp_offset + 1]);
+                z_hf0 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset], zp_signed);
+                z_hf1 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset + 1], zp_signed);
             }
 #endif
+#    endif
 
-#    if ELEMS_PER_LANE == 4
+#    if ELEMS_PER_LANE == 4 && GATE_UP_SPLIT
+            half4 a = as_half4(_sub_group_block_read_slm_us4((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
+            uchar2 b = intel_sub_group_block_read_uc2((const __global uchar*)B + gk * FAKE_GROUP_SIZE / 2);
+            uchar2 b2 = intel_sub_group_block_read_uc2((const __global uchar*)(B + (K / 2) + gk * FAKE_GROUP_SIZE / 2));
+            MOE_SPLIT_LOAD(GATE_UP_GROUP_SIZE, MOE_SPLIT_LOAD_ZP4)
+            MOE_SPLIT_U4_TERM(0, a.s0, a.s2, b.s0, b2.s0, GATE_UP_GROUP_SIZE)
+            MOE_SPLIT_U4_TERM(2 * SUBGROUP_SIZE, a.s1, a.s3, b.s1, b2.s1, GATE_UP_GROUP_SIZE)
+#    elif ELEMS_PER_LANE == 4
             half2 sum0;
             half2 sum1;
             half4 a = as_half4(_sub_group_block_read_slm_us4((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
@@ -137,6 +531,12 @@ inline void gate_up_gemv_n2x_u4(const __global uchar* weight,
             sum_all0 += (sum0[0] + sum0[1]) * s0;
             sum_all1 += (sum1[0] + sum1[1]) * s1;
 #endif
+#    elif ELEMS_PER_LANE == 2 && GATE_UP_SPLIT
+            half2 a = as_half2(_sub_group_block_read_slm_us2((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
+            uchar b = intel_sub_group_block_read_uc((const __global uchar*)B + gk * FAKE_GROUP_SIZE / 2);
+            uchar b2 = intel_sub_group_block_read_uc((const __global uchar*)(B + (K / 2) + gk * FAKE_GROUP_SIZE / 2));
+            MOE_SPLIT_LOAD(GATE_UP_GROUP_SIZE, MOE_SPLIT_LOAD_ZP4)
+            MOE_SPLIT_U4_TERM(0, a.s0, a.s1, b, b2, GATE_UP_GROUP_SIZE)
 #    elif ELEMS_PER_LANE == 2
             // Each lane reads 2 K-elements (1 byte = 2 nibbles).
             half sum0;
@@ -209,7 +609,7 @@ inline void gate_up_gemv_n2x_u4(const __global uchar* weight,
     }
 }
 
-inline void gate_up_gemv_n2x_u8(const __global uchar* weight,
+inline void FUNC(gate_up_gemv_n2x_u8)(const __global uchar* weight,
                                 __global half* scales,
                                 __global uchar* zps,
                                 __global half* y,
@@ -217,7 +617,8 @@ inline void gate_up_gemv_n2x_u8(const __global uchar* weight,
                                 int K,
                                 half* x2,
                                 float* xg_sum,
-                                const bool silu) {
+                                const bool silu,
+                                const bool zp_signed) {
     int num_sg = get_num_sub_groups();
     int id_local = get_sub_group_local_id();
 
@@ -232,16 +633,27 @@ inline void gate_up_gemv_n2x_u8(const __global uchar* weight,
         __global uchar* Z = zps + n;
 #endif
         unroll_for(int gk = 0; gk < K / FAKE_GROUP_SIZE; gk++) {
+#    if !GATE_UP_SPLIT
             int scale_offset = (gk * FAKE_GROUP_SIZE / GATE_UP_GROUP_SIZE) * N;
             half s0 = S[scale_offset];
             half s1 = S[scale_offset + 1];
 #if HAS_ZP
             int zp_offset = (gk * FAKE_GROUP_SIZE / GATE_UP_GROUP_SIZE) * N;
-            half z0 = convert_half(Z[zp_offset]);
-            half z1 = convert_half(Z[zp_offset + 1]);
+            half z0 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset], zp_signed);
+            half z1 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset + 1], zp_signed);
 #endif
+#    endif
 
-#    if ELEMS_PER_LANE == 4
+#    if ELEMS_PER_LANE == 4 && GATE_UP_SPLIT
+            half4 a = as_half4(_sub_group_block_read_slm_us4((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
+            uchar4 b = intel_sub_group_block_read_uc4((const __global uchar*)B + gk * FAKE_GROUP_SIZE);
+            uchar4 b2 = intel_sub_group_block_read_uc4((const __global uchar*)(B + K + gk * FAKE_GROUP_SIZE));
+            MOE_SPLIT_LOAD(GATE_UP_GROUP_SIZE, MOE_SPLIT_LOAD_ZP8)
+            MOE_SPLIT_U8_TERM(0, a.s0, b.s0, b2.s0)
+            MOE_SPLIT_U8_TERM(1, a.s1, b.s1, b2.s1)
+            MOE_SPLIT_U8_TERM(2, a.s2, b.s2, b2.s2)
+            MOE_SPLIT_U8_TERM(3, a.s3, b.s3, b2.s3)
+#    elif ELEMS_PER_LANE == 4
             float2 sum0;
             float2 sum1;
             half4 a = as_half4(_sub_group_block_read_slm_us4((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
@@ -265,6 +677,13 @@ inline void gate_up_gemv_n2x_u8(const __global uchar* weight,
             sum_all0 += (sum0[0] + sum0[1]) * s0;
             sum_all1 += (sum1[0] + sum1[1]) * s1;
 #endif
+#    elif ELEMS_PER_LANE == 2 && GATE_UP_SPLIT
+            half2 a = as_half2(_sub_group_block_read_slm_us2((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
+            uchar2 b = intel_sub_group_block_read_uc2((const __global uchar*)B + gk * FAKE_GROUP_SIZE);
+            uchar2 b2 = intel_sub_group_block_read_uc2((const __global uchar*)(B + K + gk * FAKE_GROUP_SIZE));
+            MOE_SPLIT_LOAD(GATE_UP_GROUP_SIZE, MOE_SPLIT_LOAD_ZP8)
+            MOE_SPLIT_U8_TERM(0, a.s0, b.s0, b2.s0)
+            MOE_SPLIT_U8_TERM(1, a.s1, b.s1, b2.s1)
 #    elif ELEMS_PER_LANE == 2
             // Each lane reads 2 K-elements (8-bit weights, 1 byte each).
             float sum0;
@@ -337,7 +756,7 @@ inline void gate_up_gemv_n2x_u8(const __global uchar* weight,
     }
 }
 
-inline void gate_up_gemv_n2x_f16(const __global half* weight, __global half* y, int N, int K, half* x2, const bool silu) {
+inline void FUNC(gate_up_gemv_n2x_f16)(const __global half* weight, __global half* y, int N, int K, half* x2, const bool silu) {
     int num_sg = get_num_sub_groups();
     int id_local = get_sub_group_local_id();
 
@@ -449,12 +868,14 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #    endif
     __global MOE_DTYPE* x,    // [token_num, HIDDEN_SIZE]
     __global MOE_DTYPE* y) {  // [token_num * EXPERTS_PER_TOKEN, INTERMEDIATE_SIZE]
-    // global: [token_num*EXPERTS_PER_TOKEN, SUBGROUP_SIZE, N//N_BLOCK],[1, SUBGROUP_SIZE, SUBGROUP_NUM]
-    // Batched GEMV: each workgroup handles one (token, expert) pair.
-    // For single token (token_num=1), flat_id == expert_slot and token_idx == 0.
-    int flat_id = get_global_id(0);
-    int token_idx = flat_id / EXPERTS_PER_TOKEN;
-    int expert_slot = flat_id % EXPERTS_PER_TOKEN;
+    // global: [token_num * MOE_GRID_SLOTS, SUBGROUP_SIZE, N / N_BLOCK], local: [1, SUBGROUP_SIZE, SUBGROUP_NUM]
+    // Batched GEMV: moe_grid_map() gives the work-group's (token, grid slot, row block); the order follows MOE_SHARED_FIRST.
+    // The MOE_SHARED_SPLIT grid slots of the shared expert all map to its one expert slot (MAX_TOPK) and write disjoint rows.
+    int token_idx, grid_slot, wg_block;
+    FUNC_CALL(moe_grid_map)(&token_idx, &grid_slot, &wg_block);
+    const int sub_id = wg_block * (int)get_local_size(2) + (int)get_local_id(2);  // get_global_id(2) of the unmapped grid
+    int expert_slot = min(grid_slot, EXPERTS_PER_TOKEN - 1);
+    int flat_id = token_idx * EXPERTS_PER_TOKEN + expert_slot;
     y += flat_id * INTERMEDIATE_SIZE;
 
     // Check if we are processing the Shared Expert
@@ -463,6 +884,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #    else
     bool is_shared = false;
 #    endif
+    const int shared_part = grid_slot - expert_slot;  // 0 .. MOE_SHARED_SPLIT - 1 of the shared expert, else 0
 
     const int gate_expert_wei_size = MOE_EXPERT_WEI_BYTES(GATE_WEIGHT_DT);
     const int up_expert_wei_size = MOE_EXPERT_WEI_BYTES(UP_WEIGHT_DT);
@@ -494,8 +916,8 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     }
 #    if SHARED_EXPERT_ENABLE
     else {
-        // Use shared expert pointers directly
-        // [HIDDEN_SIZE, SHARED_INTERMEDIATE_SIZE] - assume layout/size match sparse experts for now
+        // The shared expert's own weights, [HIDDEN_SIZE, INTERMEDIATE_SIZE] as the routed ones (the host checks the size):
+        // compressed as the routed slots, or with SHARED_MIXED 8-bit with SHARED_GATE_UP_GROUP_SIZE groups
         gate_weight = (__global MOE_WEI_DT*)shared_gate_weight;
         gate_scale = (__global MOE_SCALE_DT*)shared_gate_scale;
         gate_zp = (__global MOE_ZP_DT*)shared_gate_zp;
@@ -505,15 +927,15 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     }
 #    endif
 
-#    if GATE_UP_GROUP_SIZE % FAKE_GROUP_SIZE != 0
+#    if !GATE_UP_SPLIT && GATE_UP_GROUP_SIZE % FAKE_GROUP_SIZE != 0
     if (get_sub_group_id() == 0 && get_sub_group_local_id() == 0) {
-        printf("GATE_UP_GROUP_SIZE(%d) must be a multiple of FAKE_GROUP_SIZE(%d)", GATE_UP_GROUP_SIZE, FAKE_GROUP_SIZE);
+        printf("GATE_UP_GROUP_SIZE(%d) and FAKE_GROUP_SIZE(%d) must divide one another", GATE_UP_GROUP_SIZE, FAKE_GROUP_SIZE);
     }
     return;
 #    endif
 
     __local half x2[HIDDEN_SIZE];
-#if HAS_ZP
+#if GATE_UP_XG_SUM
     __local float xg_sum[HIDDEN_SIZE / FAKE_GROUP_SIZE];
 #else
     __local float xg_sum[1];  // unused placeholder for function signature
@@ -522,7 +944,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     __local float shared_gate_partial[SUBGROUP_NUM];  // one slot per subgroup for scalar gate reduction
 #    endif
 
-#    if GATE_WEIGHT_DT == 0
+#    if GATE_WEIGHT_DT == 0 && !MOE_WIDE
     //# interleaving x into x2
     int id_sg = get_sub_group_id();
     int num_sg = get_num_sub_groups();
@@ -530,7 +952,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     half* px = x + token_idx * HIDDEN_SIZE + id_sg * FAKE_GROUP_SIZE;
     half* px2 = x2 + id_sg * FAKE_GROUP_SIZE;
     unroll_for(int i = id_sg; i < HIDDEN_SIZE / FAKE_GROUP_SIZE; i += num_sg, px += num_sg * FAKE_GROUP_SIZE, px2 += num_sg * FAKE_GROUP_SIZE) {
-#if HAS_ZP
+#if GATE_UP_XG_SUM
         float x_group_sum = 0;
 #endif
         unroll_for(int j = id_local; j < FAKE_GROUP_SIZE / 2; j += SUBGROUP_SIZE) {
@@ -538,11 +960,11 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
             half odd = px[2 * j + 1];
             px2[j] = even;
             px2[j + FAKE_GROUP_SIZE / 2] = odd;
-#if HAS_ZP
-            x_group_sum += even + odd;
+#if GATE_UP_XG_SUM
+            x_group_sum += (float)even + (float)odd;
 #endif
         }
-#if HAS_ZP
+#if GATE_UP_XG_SUM
         x_group_sum = sub_group_reduce_add(x_group_sum);
         if (id_local == 0) {
             xg_sum[i] = x_group_sum / SUBGROUP_SIZE;
@@ -556,33 +978,37 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     int id_local = get_sub_group_local_id();
     half* px = x + token_idx * HIDDEN_SIZE + id_sg * FAKE_GROUP_SIZE;
     half* px2 = x2 + id_sg * FAKE_GROUP_SIZE;
+#        if !MOE_WIDE
     unroll_for(int i = id_sg; i < HIDDEN_SIZE / FAKE_GROUP_SIZE; i += num_sg, px += num_sg * FAKE_GROUP_SIZE, px2 += num_sg * FAKE_GROUP_SIZE) {
-#if HAS_ZP
+#if GATE_UP_XG_SUM
         float x_group_sum = 0;
 #endif
         unroll_for(int j = id_local; j < FAKE_GROUP_SIZE; j += SUBGROUP_SIZE) {
             half value = px[j];
             px2[j] = value;
-#if HAS_ZP
+#if GATE_UP_XG_SUM
             x_group_sum += value;
 #endif
         }
-#if HAS_ZP
+#if GATE_UP_XG_SUM
         x_group_sum = sub_group_reduce_add(x_group_sum);
         if (id_local == 0) {
             xg_sum[i] = x_group_sum / SUBGROUP_SIZE;
         }
 #endif
     }
+#        endif
 #    endif
 
+#    if !MOE_WIDE
     barrier(CLK_LOCAL_MEM_FENCE);
+#    endif
 
 #    if SHARED_EXPERT_ENABLE
     // Compute scalar gate for shared expert using all threads in the workgroup.
     // Only the N-block-0 workgroup writes shared_gate_out[token_idx]; other N-block workgroups
     // skip this entirely to avoid redundant work and races.
-    if (is_shared && get_group_id(2) == 0) {
+    if (is_shared && shared_part == 0 && wg_block == 0) {
         // Step 1: every thread accumulates a partial dot product over its slice of HIDDEN_SIZE.
         // With num_sg subgroups * SUBGROUP_SIZE threads, each thread handles ~14 elements
         // (HIDDEN_SIZE=3584 / 256 threads) instead of one thread doing all 3584.
@@ -614,25 +1040,81 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     // shared_gate_out[token_idx] is consumed by the next kernel (mlp_down) — no barrier needed here.
 #    endif
 
+#    if MOE_WIDE
+    {
+        const int n0 = sub_id * N_BLOCK;
+        float au[N_BLOCK];
+        float ag[N_BLOCK];
+        unroll_for(int r = 0; r < N_BLOCK; r++) {
+            au[r] = 0.0f;
+            ag[r] = 0.0f;
+        }
+#        if SHARED_EXPERT_ENABLE && SHARED_MIXED
+        if (is_shared) {
+            const int ns = shared_part * (INTERMEDIATE_SIZE / MOE_SHARED_SPLIT) + sub_id * MOE_SHARED_ROWS;
+            FUNC_CALL(moe_w_rows8)(up_weight, up_scale, up_zp, ns, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, SHARED_UP_ZP_SIGNED, x + token_idx * HIDDEN_SIZE, au);
+            FUNC_CALL(moe_w_rows8)(gate_weight, gate_scale, gate_zp, ns, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, SHARED_GATE_ZP_SIGNED, x + token_idx * HIDDEN_SIZE, ag);
+            unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
+                const float u = sub_group_reduce_add(au[r]);
+                const float g = sub_group_reduce_add(ag[r]);
+                if (id_local == 0) {
+                    y[ns + r] = (half)((float)(half)u * MOE_GATE_ACT(g));
+                }
+            }
+            return;
+        } else
+#        endif
+        {
+            FUNC_CALL(moe_w_rows4)(up_weight, up_scale, up_zp, n0, INTERMEDIATE_SIZE, HIDDEN_SIZE, GATE_UP_GROUP_SIZE, UP_ZP_INT4, UP_ZP_SIGNED, x + token_idx * HIDDEN_SIZE, au);
+            FUNC_CALL(moe_w_rows4)(gate_weight, gate_scale, gate_zp, n0, INTERMEDIATE_SIZE, HIDDEN_SIZE, GATE_UP_GROUP_SIZE, GATE_ZP_INT4, GATE_ZP_SIGNED, x + token_idx * HIDDEN_SIZE, ag);
+        }
+        unroll_for(int r = 0; r < N_BLOCK; r++) {
+            const float u = sub_group_reduce_add(au[r]);
+            const float g = sub_group_reduce_add(ag[r]);
+            if (id_local == 0) {
+                // rounded as y[n] = up, then y[n] *= act(gate)
+                y[n0 + r] = (half)((float)(half)u * MOE_GATE_ACT(g));
+            }
+        }
+        return;
+    }
+#    endif
+
+#    if SHARED_EXPERT_ENABLE && SHARED_MIXED
+    if (is_shared) {
+        const int n_start = get_global_id(2) * N_BLOCK;
+        unroll_for(int n = n_start; n < n_start + N_BLOCK; n += 2) {
+            const float2 u = FUNC_CALL(shared_u8_rows2)(up_weight, up_scale, up_zp, n, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, SHARED_UP_ZP_SIGNED, x2, xg_sum);
+            const float2 g = FUNC_CALL(shared_u8_rows2)(gate_weight, gate_scale, gate_zp, n, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, SHARED_GATE_ZP_SIGNED, x2, xg_sum);
+            if (id_local == 0) {
+                // rounded as y[n] = up, then y[n] *= act(gate)
+                y[n] = (half)((float)(half)u.s0 * MOE_GATE_ACT(g.s0));
+                y[n + 1] = (half)((float)(half)u.s1 * MOE_GATE_ACT(g.s1));
+            }
+        }
+        return;
+    }
+#    endif
+
 #    if UP_WEIGHT_DT == 0
-    gate_up_gemv_n2x_u4(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false, UP_ZP_INT4);
+    FUNC_CALL(gate_up_gemv_n2x_u4)(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false, UP_ZP_INT4, UP_ZP_SIGNED);
 #    elif UP_WEIGHT_DT == 1
-    gate_up_gemv_n2x_u8(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false);
+    FUNC_CALL(gate_up_gemv_n2x_u8)(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false, UP_ZP_SIGNED);
 #    elif UP_WEIGHT_DT == 2
-    gate_up_gemv_n2x_f16(up_weight, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, false);
+    FUNC_CALL(gate_up_gemv_n2x_f16)(up_weight, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, false);
 #    endif
 #    if GATE_WEIGHT_DT == 0
-    gate_up_gemv_n2x_u4(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_INT4);
+    FUNC_CALL(gate_up_gemv_n2x_u4)(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_INT4, GATE_ZP_SIGNED);
 #    elif GATE_WEIGHT_DT == 1
-    gate_up_gemv_n2x_u8(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true);
+    FUNC_CALL(gate_up_gemv_n2x_u8)(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_SIGNED);
 #    elif GATE_WEIGHT_DT == 2
-    gate_up_gemv_n2x_f16(gate_weight, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, true);
+    FUNC_CALL(gate_up_gemv_n2x_f16)(gate_weight, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, true);
 #    endif
 }
 
 #elif DOWN_ENABLE
 
-inline void down_gemv_n2x_u4(const __global uchar* weight,
+inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
                              __global half* scales,
                              __global uchar* zps,
                              MOE_DTYPE routing_weight_val,
@@ -641,7 +1123,8 @@ inline void down_gemv_n2x_u4(const __global uchar* weight,
                              int K,
                              half* x2,
                              float* xg_sum,
-                             const bool zp_int4) {
+                             const bool zp_int4,
+                             const bool zp_signed) {
     int id_local = get_sub_group_local_id();
     int n_start = get_global_id(2) * N_BLOCK;
     int n_end = n_start + N_BLOCK;
@@ -655,6 +1138,7 @@ inline void down_gemv_n2x_u4(const __global uchar* weight,
         float sum_all0 = 0;
         float sum_all1 = 0;
         unroll_for(int gk = 0; gk < K / FAKE_GROUP_SIZE; gk++) {
+#    if !DOWN_SPLIT
             int scale_offset = (gk * FAKE_GROUP_SIZE / DOWN_GROUP_SIZE) * N;
             half s0 = S[scale_offset];
             half s1 = S[scale_offset + 1];
@@ -662,16 +1146,24 @@ inline void down_gemv_n2x_u4(const __global uchar* weight,
             int zp_offset = (gk * FAKE_GROUP_SIZE / DOWN_GROUP_SIZE) * N;
             half z_hf0, z_hf1;
             if (zp_int4) {
-                ushort z = Z[zp_offset / 2];
-                z_hf0 = convert_half(z & 0xf);
-                z_hf1 = convert_half(z >> 4);
+                uchar z = Z[zp_offset / 2];
+                z_hf0 = (half)FUNC_CALL(moe_zp4_lo)(z, zp_signed);
+                z_hf1 = (half)FUNC_CALL(moe_zp4_hi)(z, zp_signed);
             } else {
-                z_hf0 = convert_half(Z[zp_offset]);
-                z_hf1 = convert_half(Z[zp_offset + 1]);
+                z_hf0 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset], zp_signed);
+                z_hf1 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset + 1], zp_signed);
             }
 #endif
+#    endif
 
-#    if ELEMS_PER_LANE == 4
+#    if ELEMS_PER_LANE == 4 && DOWN_SPLIT
+            half4 a = as_half4(_sub_group_block_read_slm_us4((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
+            uchar2 b = intel_sub_group_block_read_uc2((const __global uchar*)B + gk * FAKE_GROUP_SIZE / 2);
+            uchar2 b2 = intel_sub_group_block_read_uc2((const __global uchar*)(B + (K / 2) + gk * FAKE_GROUP_SIZE / 2));
+            MOE_SPLIT_LOAD(DOWN_GROUP_SIZE, MOE_SPLIT_LOAD_ZP4)
+            MOE_SPLIT_U4_TERM(0, a.s0, a.s2, b.s0, b2.s0, DOWN_GROUP_SIZE)
+            MOE_SPLIT_U4_TERM(2 * SUBGROUP_SIZE, a.s1, a.s3, b.s1, b2.s1, DOWN_GROUP_SIZE)
+#    elif ELEMS_PER_LANE == 4
             half2 sum0;
             half2 sum1;
             half4 a = as_half4(_sub_group_block_read_slm_us4((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
@@ -695,6 +1187,12 @@ inline void down_gemv_n2x_u4(const __global uchar* weight,
             sum_all0 += (sum0[0] + sum0[1]) * s0;
             sum_all1 += (sum1[0] + sum1[1]) * s1;
 #endif
+#    elif ELEMS_PER_LANE == 2 && DOWN_SPLIT
+            half2 a = as_half2(_sub_group_block_read_slm_us2((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
+            uchar b = intel_sub_group_block_read_uc((const __global uchar*)B + gk * FAKE_GROUP_SIZE / 2);
+            uchar b2 = intel_sub_group_block_read_uc((const __global uchar*)(B + (K / 2) + gk * FAKE_GROUP_SIZE / 2));
+            MOE_SPLIT_LOAD(DOWN_GROUP_SIZE, MOE_SPLIT_LOAD_ZP4)
+            MOE_SPLIT_U4_TERM(0, a.s0, a.s1, b, b2, DOWN_GROUP_SIZE)
 #    elif ELEMS_PER_LANE == 2
             // Each lane reads 2 K-elements (1 byte = 2 nibbles).
             half sum0;
@@ -761,7 +1259,7 @@ inline void down_gemv_n2x_u4(const __global uchar* weight,
     }
 }
 
-inline void down_gemv_n2x_u8(const __global uchar* weight,
+inline void FUNC(down_gemv_n2x_u8)(const __global uchar* weight,
                              __global half* scales,
                              __global uchar* zps,
                              MOE_DTYPE routing_weight_val,
@@ -769,7 +1267,8 @@ inline void down_gemv_n2x_u8(const __global uchar* weight,
                              int N,
                              int K,
                              half* x2,
-                             float* xg_sum) {
+                             float* xg_sum,
+                             const bool zp_signed) {
     int id_local = get_sub_group_local_id();
     int n_start = get_global_id(2) * N_BLOCK;
     int n_end = n_start + N_BLOCK;
@@ -783,16 +1282,27 @@ inline void down_gemv_n2x_u8(const __global uchar* weight,
         float sum_all0 = 0;
         float sum_all1 = 0;
         unroll_for(int gk = 0; gk < K / FAKE_GROUP_SIZE; gk++) {
+#    if !DOWN_SPLIT
             int scale_offset = (gk * FAKE_GROUP_SIZE / DOWN_GROUP_SIZE) * N;
             half s0 = S[scale_offset];
             half s1 = S[scale_offset + 1];
 #if HAS_ZP
             int zp_offset = (gk * FAKE_GROUP_SIZE / DOWN_GROUP_SIZE) * N;
-            half z0 = convert_half(Z[zp_offset]);
-            half z1 = convert_half(Z[zp_offset + 1]);
+            half z0 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset], zp_signed);
+            half z1 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset + 1], zp_signed);
 #endif
+#    endif
 
-#    if ELEMS_PER_LANE == 4
+#    if ELEMS_PER_LANE == 4 && DOWN_SPLIT
+            half4 a = as_half4(_sub_group_block_read_slm_us4((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
+            uchar4 b = intel_sub_group_block_read_uc4((const __global uchar*)B + gk * FAKE_GROUP_SIZE);
+            uchar4 b2 = intel_sub_group_block_read_uc4((const __global uchar*)B + K + gk * FAKE_GROUP_SIZE);
+            MOE_SPLIT_LOAD(DOWN_GROUP_SIZE, MOE_SPLIT_LOAD_ZP8)
+            MOE_SPLIT_U8_TERM(0, a.s0, b.s0, b2.s0)
+            MOE_SPLIT_U8_TERM(1, a.s1, b.s1, b2.s1)
+            MOE_SPLIT_U8_TERM(2, a.s2, b.s2, b2.s2)
+            MOE_SPLIT_U8_TERM(3, a.s3, b.s3, b2.s3)
+#    elif ELEMS_PER_LANE == 4
             float2 sum0;
             float2 sum1;
             half4 a = as_half4(_sub_group_block_read_slm_us4((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
@@ -816,6 +1326,13 @@ inline void down_gemv_n2x_u8(const __global uchar* weight,
             sum_all0 += (sum0[0] + sum0[1]) * s0;
             sum_all1 += (sum1[0] + sum1[1]) * s1;
 #endif
+#    elif ELEMS_PER_LANE == 2 && DOWN_SPLIT
+            half2 a = as_half2(_sub_group_block_read_slm_us2((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
+            uchar2 b = intel_sub_group_block_read_uc2((const __global uchar*)B + gk * FAKE_GROUP_SIZE);
+            uchar2 b2 = intel_sub_group_block_read_uc2((const __global uchar*)B + K + gk * FAKE_GROUP_SIZE);
+            MOE_SPLIT_LOAD(DOWN_GROUP_SIZE, MOE_SPLIT_LOAD_ZP8)
+            MOE_SPLIT_U8_TERM(0, a.s0, b.s0, b2.s0)
+            MOE_SPLIT_U8_TERM(1, a.s1, b.s1, b2.s1)
 #    elif ELEMS_PER_LANE == 2
             // Each lane reads 2 K-elements (8-bit weights, 1 byte each).
             float sum0;
@@ -882,7 +1399,7 @@ inline void down_gemv_n2x_u8(const __global uchar* weight,
     }
 }
 
-inline void down_gemv_n2x_f16(const __global half* weight, MOE_DTYPE routing_weight_val, __global half* y, int N, int K, half* x2) {
+inline void FUNC(down_gemv_n2x_f16)(const __global half* weight, MOE_DTYPE routing_weight_val, __global half* y, int N, int K, half* x2) {
     int id_local = get_sub_group_local_id();
     int n_start = get_global_id(2) * N_BLOCK;
     int n_end = n_start + N_BLOCK;
@@ -983,10 +1500,13 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
                                                                            const __global MOE_DTYPE* shared_gate_in,   // [token_num] separate shared expert gate values
 #    endif
                                                                            __global MOE_DTYPE* y) {              // [token_num * EXPERTS_PER_TOKEN, HIDDEN_SIZE]
-    // global: [token_num*EXPERTS_PER_TOKEN, SUBGROUP_SIZE, N//N_BLOCK],[1, SUBGROUP_SIZE, SUBGROUP_NUM]
-    int flat_id = get_global_id(0);
-    int token_idx = flat_id / EXPERTS_PER_TOKEN;
-    int expert_slot = flat_id % EXPERTS_PER_TOKEN;
+    // global: [token_num * MOE_GRID_SLOTS, SUBGROUP_SIZE, N / N_BLOCK], local: [1, SUBGROUP_SIZE, SUBGROUP_NUM]; the grid
+    // slots map to the expert slots as in mlp_gate_up
+    int token_idx, grid_slot, wg_block;
+    FUNC_CALL(moe_grid_map)(&token_idx, &grid_slot, &wg_block);
+    const int sub_id = wg_block * (int)get_local_size(2) + (int)get_local_id(2);  // get_global_id(2) of the unmapped grid
+    int expert_slot = min(grid_slot, EXPERTS_PER_TOKEN - 1);
+    int flat_id = token_idx * EXPERTS_PER_TOKEN + expert_slot;
     x += flat_id * INTERMEDIATE_SIZE;
     y += flat_id * HIDDEN_SIZE;
 
@@ -995,6 +1515,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
 #    else
     bool is_shared = false;
 #    endif
+    const int shared_part = grid_slot - expert_slot;  // 0 .. MOE_SHARED_SPLIT - 1 of the shared expert, else 0
 
     const int expert_wei_size = MOE_EXPERT_WEI_BYTES(DOWN_WEIGHT_DT);
     const int expert_scale_size = INTERMEDIATE_SIZE * HIDDEN_SIZE / DOWN_GROUP_SIZE;  // f16 scale, dtype-independent
@@ -1021,9 +1542,9 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
     }
 #    endif
 
-#    if DOWN_GROUP_SIZE % FAKE_GROUP_SIZE != 0
+#    if !DOWN_SPLIT && DOWN_GROUP_SIZE % FAKE_GROUP_SIZE != 0
     if (get_sub_group_id() == 0 && get_sub_group_local_id() == 0) {
-        printf("DOWN_GROUP_SIZE(%d) must be a multiple of FAKE_GROUP_SIZE(%d)", DOWN_GROUP_SIZE, FAKE_GROUP_SIZE);
+        printf("DOWN_GROUP_SIZE(%d) and FAKE_GROUP_SIZE(%d) must divide one another", DOWN_GROUP_SIZE, FAKE_GROUP_SIZE);
     }
     return;
 #    endif
@@ -1032,13 +1553,13 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
     int K = INTERMEDIATE_SIZE;
 
     __local half x2[INTERMEDIATE_SIZE];
-#if HAS_ZP
+#if DOWN_XG_SUM
     __local float xg_sum[INTERMEDIATE_SIZE / FAKE_GROUP_SIZE];
 #else
     __local float xg_sum[1];  // unused placeholder for function signature
 #endif
 
-#    if DOWN_WEIGHT_DT == 0
+#    if DOWN_WEIGHT_DT == 0 && !MOE_WIDE
     //# interleaving x into x2
     int id_sg = get_sub_group_id();
     int num_sg = get_num_sub_groups();
@@ -1046,7 +1567,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
     half* px = x + id_sg * FAKE_GROUP_SIZE;
     half* px2 = x2 + id_sg * FAKE_GROUP_SIZE;
     unroll_for(int i = id_sg; i < INTERMEDIATE_SIZE / FAKE_GROUP_SIZE; i += num_sg, px += num_sg * FAKE_GROUP_SIZE, px2 += num_sg * FAKE_GROUP_SIZE) {
-#if HAS_ZP
+#if DOWN_XG_SUM
         float x_group_sum = 0;
 #endif
         unroll_for(int j = id_local; j < FAKE_GROUP_SIZE / 2; j += SUBGROUP_SIZE) {
@@ -1054,11 +1575,11 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
             half odd = px[2 * j + 1];
             px2[j] = even;
             px2[j + FAKE_GROUP_SIZE / 2] = odd;
-#if HAS_ZP
-            x_group_sum += even + odd;
+#if DOWN_XG_SUM
+            x_group_sum += (float)even + (float)odd;
 #endif
         }
-#if HAS_ZP
+#if DOWN_XG_SUM
         x_group_sum = sub_group_reduce_add(x_group_sum);
         if (id_local == 0) {
             xg_sum[i] = x_group_sum / SUBGROUP_SIZE;
@@ -1072,27 +1593,31 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
     int id_local = get_sub_group_local_id();
     half* px = x + id_sg * FAKE_GROUP_SIZE;
     half* px2 = x2 + id_sg * FAKE_GROUP_SIZE;
+#        if !MOE_WIDE
     unroll_for(int i = id_sg; i < INTERMEDIATE_SIZE / FAKE_GROUP_SIZE; i += num_sg, px += num_sg * FAKE_GROUP_SIZE, px2 += num_sg * FAKE_GROUP_SIZE) {
-#if HAS_ZP
+#if DOWN_XG_SUM
         float x_group_sum = 0;
 #endif
         unroll_for(int j = id_local; j < FAKE_GROUP_SIZE; j += SUBGROUP_SIZE) {
             half value = px[j];
             px2[j] = value;
-#if HAS_ZP
+#if DOWN_XG_SUM
             x_group_sum += value;
 #endif
         }
-#if HAS_ZP
+#if DOWN_XG_SUM
         x_group_sum = sub_group_reduce_add(x_group_sum);
         if (id_local == 0) {
             xg_sum[i] = x_group_sum / SUBGROUP_SIZE;
         }
 #endif
     }
+#        endif
 #    endif
 
+#    if !MOE_WIDE
     barrier(CLK_LOCAL_MEM_FENCE);
+#    endif
 
     // Compute the routing weight for this (token, expert) work item.
     // routing_weights is compact [token_num * MAX_TOPK]; shared expert gate is separate.
@@ -1102,18 +1627,68 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
     MOE_DTYPE routing_weight_val = routing_weights[token_idx * MAX_TOPK + expert_slot];
 #    endif
 
+#    if MOE_WIDE
+    {
+        const int n0 = sub_id * N_BLOCK;
+        float acc[N_BLOCK];
+        unroll_for(int r = 0; r < N_BLOCK; r++) {
+            acc[r] = 0.0f;
+        }
+#        if SHARED_EXPERT_ENABLE && SHARED_MIXED
+        if (is_shared) {
+            const int ns = shared_part * (HIDDEN_SIZE / MOE_SHARED_SPLIT) + sub_id * MOE_SHARED_ROWS;
+            FUNC_CALL(moe_w_rows8)(weight, scales, zps, ns, HIDDEN_SIZE, INTERMEDIATE_SIZE, SHARED_DOWN_GROUP_SIZE, SHARED_DOWN_ZP_SIGNED, x, acc);
+            unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
+                const float v = sub_group_reduce_add(acc[r]);
+                if (id_local == 0) {
+                    y[ns + r] = v * routing_weight_val;
+                }
+            }
+            return;
+        } else
+#        endif
+        {
+            FUNC_CALL(moe_w_rows4)(weight, scales, zps, n0, HIDDEN_SIZE, INTERMEDIATE_SIZE, DOWN_GROUP_SIZE, DOWN_ZP_INT4, DOWN_ZP_SIGNED, x, acc);
+        }
+        unroll_for(int r = 0; r < N_BLOCK; r++) {
+            const float v = sub_group_reduce_add(acc[r]);
+            if (id_local == 0) {
+                y[n0 + r] = v * routing_weight_val;
+            }
+        }
+        return;
+    }
+#    endif
+
+#    if SHARED_EXPERT_ENABLE && SHARED_MIXED
+    if (is_shared) {
+        const int n_start = get_global_id(2) * N_BLOCK;
+        unroll_for(int n = n_start; n < n_start + N_BLOCK; n += 2) {
+            const float2 r = FUNC_CALL(shared_u8_rows2)(weight, scales, zps, n, HIDDEN_SIZE, INTERMEDIATE_SIZE, SHARED_DOWN_GROUP_SIZE, SHARED_DOWN_ZP_SIGNED, x2, xg_sum);
+            if (id_local == 0) {
+                y[n] = r.s0 * routing_weight_val;
+                y[n + 1] = r.s1 * routing_weight_val;
+            }
+        }
+        return;
+    }
+#    endif
+
 #    if DOWN_WEIGHT_DT == 0
-    down_gemv_n2x_u4(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_INT4);
+    FUNC_CALL(down_gemv_n2x_u4)(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_INT4, DOWN_ZP_SIGNED);
 #    elif DOWN_WEIGHT_DT == 1
-    down_gemv_n2x_u8(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum);
+    FUNC_CALL(down_gemv_n2x_u8)(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_SIGNED);
 #    elif DOWN_WEIGHT_DT == 2
-    down_gemv_n2x_f16(weight, routing_weight_val, y, N, K, x2);
+    FUNC_CALL(down_gemv_n2x_f16)(weight, routing_weight_val, y, N, K, x2);
 #    endif
 }
 
 #else
 __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_reduce)(const __global MOE_DTYPE* x,  // [token_num * REDUCE_COUNT, HIDDEN_SIZE]
-                                                                             __global MOE_DTYPE* y) {      // [token_num, HIDDEN_SIZE]
+#    if SHARED_EXPERT_INPUT
+                                                                             const __global MOE_DTYPE* shared_x,  // [token_num, HIDDEN_SIZE]
+#    endif
+                                                                             __global MOE_DTYPE* y) {  // [token_num, HIDDEN_SIZE]
     // gws={token_num, HIDDEN_SIZE}, lws={1, largest multiple of SUBGROUP_SIZE that divides HIDDEN_SIZE and is <= min(max_wgs, 1024)}
     int token_idx = get_global_id(0);
     int n = get_global_id(1);
@@ -1122,13 +1697,18 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_reduce)(con
 #    else
 #        define REDUCE_COUNT MAX_TOPK
 #    endif
-    half sum[REDUCE_COUNT] = {0};
+    half vals[REDUCE_COUNT];
     __attribute__((opencl_unroll_hint(REDUCE_COUNT))) for (int i = 0; i < REDUCE_COUNT; i++) {
-        sum[i] = as_half(intel_sub_group_block_read_us((const __global ushort*)(x + (token_idx * REDUCE_COUNT + i) * HIDDEN_SIZE + n)));
+        vals[i] = as_half(intel_sub_group_block_read_us((const __global ushort*)(x + (token_idx * REDUCE_COUNT + i) * HIDDEN_SIZE + n)));
     }
-    for (int i = 1; i < REDUCE_COUNT; i++) {
-        sum[0] += sum[i];
+    float sum = 0.0f;
+    unroll_for(int i = 0; i < REDUCE_COUNT; i++) {
+        sum += (float)vals[i];
     }
-    intel_sub_group_block_write_us((__global ushort*)(y + token_idx * HIDDEN_SIZE + n), as_ushort(sum[0]));
+#    if SHARED_EXPERT_INPUT
+    // The shared expert computed by its own dispatches
+    sum += (float)as_half(intel_sub_group_block_read_us((const __global ushort*)(shared_x + token_idx * HIDDEN_SIZE + n)));
+#    endif
+    intel_sub_group_block_write_us((__global ushort*)(y + token_idx * HIDDEN_SIZE + n), as_ushort((half)sum));
 }
 #endif
