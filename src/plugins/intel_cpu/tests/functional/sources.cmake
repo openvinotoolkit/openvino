@@ -256,6 +256,7 @@ set(CPU_FUNC_TESTS_CUSTOM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/fuse_scaleshift_and_fakequantize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/fuse_split_concat_pair_to_interpolate.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/fuse_transpose_reorder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/fused_is_inf.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/index_add_scatter_elements_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/init_state_inplace_conflicts.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/inplace_edge.cpp
@@ -834,6 +835,7 @@ set(TMP_LIST_OF_COMMON_SUBGRAPH_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/fuse_scaleshift_and_fakequantize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/fuse_split_concat_pair_to_interpolate.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/fuse_transpose_reorder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/fused_is_inf.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/index_add_scatter_elements_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/init_state_inplace_conflicts.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/inplace_edge.cpp
