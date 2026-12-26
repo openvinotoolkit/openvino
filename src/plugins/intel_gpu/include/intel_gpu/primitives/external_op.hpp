@@ -97,7 +97,7 @@ struct external_op : public primitive_base<external_op> {
         seed = hash_range(seed, attrs_blob.begin(), attrs_blob.end());
         seed = hash_range(seed, host_read_inputs.begin(), host_read_inputs.end());
         seed = hash_range(seed, inout_inputs.begin(), inout_inputs.end());
-        const auto provider_id = provider_identity();
+        const auto& provider_id = provider_identity();
         seed = hash_range(seed, provider_id.begin(), provider_id.end());
         return seed;
     }

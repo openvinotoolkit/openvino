@@ -188,7 +188,13 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
     }
     // The registry pins the extension libraries it was built from: a blob imported later resolves its providers in this
     // registry, which must keep the library loaded even when the caller drops its last reference to the extension. The
-    // state is deleted first because every provider the registry hands out is a member of one of its extensions.
+    // state is deleted first because every provider the registry hands out is a member of one of its extensions; the
+    // pins are released after that, so the code holding those members is still loaded when they are destroyed.
+    //
+    // The pins are not members of the registry: ordering m_owners first would only help when the registry is the last
+    // holder of the extension, while a provider shared_ptr outlives it here (test code creates a provider from an
+    // extension the test alone owns, and importing a blob resolves providers into the registry of the caller), so the
+    // pins must be released after whatever holds the extension objects, which a deleter does and a member order cannot.
     auto registry_state = new GpuExtensionRegistry();
     // Filled as the extensions are committed; empty (and unused) when nothing is committed.
     auto library_pins = std::make_shared<std::vector<std::shared_ptr<void>>>();

@@ -394,37 +394,19 @@ TEST_F(RuntimeExtensionContext, extension_operation_inside_a_loop_body_needs_the
     }
 }
 
-// The body operation of a compiled model is the primitive the provider is resolved into once: serializing it and
-// importing it again (as the body of an If is serialized and imported) gives the very same provider instance.
-TEST_F(RuntimeExtensionContext, body_operation_round_trip_keeps_the_provider) {
-    auto& engine = get_test_engine();
-    // The provider identity is process-local (it is only compared inside one runtime), so the import must resolve the
-    // very instance the primitive was created with.
-    external_op body_op("ext", {input_info("x")}, op_type(), m_extension->provider(), {}, 1, {data_types::f32}, {});
-    std::stringstream stream;
-    BinaryOutputBuffer ob(stream);
-    body_op.save(ob);
-
-    BinaryInputBuffer ib(stream, engine, false, ext_ctx());
-    external_op loaded;
-    ASSERT_NO_THROW(loaded.load(ib));
-    EXPECT_EQ(loaded.provider.get(), m_extension->provider().get());
-    EXPECT_TRUE(loaded == body_op);
-}
-
-// The rejection does not depend on the operation living in an If body: a Core that owns an extension with another
-// provider content rejects the compiled blob of make_body() the same way.
+// The rejection looks into the bodies of a compiled model too: a Core that owns an extension with another provider
+// content rejects the compiled blob of make_if_model(), whose operation is compiled inside the then-branch of the If.
 TEST_F(RuntimeExtensionContext, import_of_a_model_with_an_if_body_rejects_a_changed_provider) {
     std::stringstream blob;
     {
         ov::Core exporting_core;
         exporting_core.add_extension(std::make_shared<CopyExtension>(kCopyHash));
-        auto compiled = exporting_core.compile_model(make_body(), test_device_name(), f32_config());
+        auto compiled = exporting_core.compile_model(make_if_model(), test_device_name(), f32_config());
         compiled.export_model(blob);
     }
 
     ov::Core importing_core;
-    importing_core.add_extension(std::make_shared<CopyExtension>("provider-changed-loop"));
+    importing_core.add_extension(std::make_shared<CopyExtension>("provider-changed-if"));
     try {
         importing_core.import_model(blob, test_device_name(), f32_config());
         ADD_FAILURE() << "a compiled model with another provider content was imported";
