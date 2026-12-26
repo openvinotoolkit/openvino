@@ -11470,5 +11470,306 @@ TEST(fully_connected_compressed_f16_zp_fusion, quantize_after_flagged_fc_is_not_
         }
     }
 }
+
+// Legacy static shape inference pads 3D weights with batch == 1 to [1, N, K, 1] while keeping weights_rank == 3.
+// Both scale and zp_after_scale must use byfx when n_major ([1, N, G, 1]) and stay bfyx when groups_major ([1, G, N, 1]).
+TEST(fully_connected_compressed_f16_zp_fusion, legacy_3d_b1_uses_byfx_static_sbzp) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "static_sbzp requires XMX";
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    const long int m = 8;
+    const long int ifm_num = 256;
+    const long int ofm_num = 128;
+    const long int group_size = 32;
+    const long int group_num = ifm_num / group_size;
+
+    auto weights_mem = engine.allocate_memory({ov::PartialShape{1, ofm_num, ifm_num, 1}, data_types::u4, format::bfyx});
+    auto weights_data = rg.generate_random_1d<uint8_t>(ofm_num * ifm_num / 2, 0, 255, 1);
+    set_values(weights_mem, weights_data);
+
+    auto scale_data = rg.generate_random_1d<ov::float16>(ofm_num * group_num, 0.01f, 0.1f, 1000);
+    auto zp_data = rg.generate_random_1d<ov::float16>(ofm_num * group_num, 0.25f, 14.75f, 100);
+    auto input_data = rg.generate_random_1d<ov::float16>(m * ifm_num, -1.0f, 1.0f, 64);
+
+    for (size_t input_size : {size_t{3}, size_t{4}}) {
+        const ov::PartialShape in_shape =
+            input_size == 3 ? ov::PartialShape{1, m, ifm_num, 1} : ov::PartialShape{1, 1, m, ifm_num};
+        auto input_mem = engine.allocate_memory({in_shape, data_types::f16, format::bfyx});
+        set_values(input_mem, input_data);
+
+        for (bool groups_major : {false, true}) {
+            const ov::PartialShape param_shape =
+                groups_major ? ov::PartialShape{1, group_num, ofm_num, 1} : ov::PartialShape{1, ofm_num, group_num, 1};
+            auto scale_mem = engine.allocate_memory({param_shape, data_types::f16, format::bfyx});
+            auto zp_mem = engine.allocate_memory({param_shape, data_types::f16, format::bfyx});
+            set_values(scale_mem, scale_data);
+            set_values(zp_mem, zp_data);
+
+            const bool n_major = !groups_major;
+            topology topology(input_layout("input", input_mem->get_layout()),
+                              data("weights", weights_mem),
+                              data("scale", scale_mem),
+                              data("zp", zp_mem),
+                              fully_connected("fc",
+                                              input_info("input"),
+                                              "weights",
+                                              "",
+                                              "scale",
+                                              "zp",
+                                              data_types::f16,
+                                              input_size,
+                                              3,
+                                              true,
+                                              n_major,
+                                              n_major));
+
+            auto config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+            config.set_property(ov::intel_gpu::optimize_data(true));
+            network network(engine, topology, config);
+            network.set_input_data("input", input_mem);
+            auto outputs = network.execute();
+
+            auto fc_inst = network.get_primitive("fc");
+            ASSERT_NE(fc_inst->get_impl(), nullptr);
+            ASSERT_TRUE(fc_inst->get_impl()->is_onednn()) << "input_size=" << input_size << " groups_major=" << groups_major;
+            ASSERT_TRUE(fc_inst->get_impl_params()->typed_desc<fully_connected>()->decompression_zero_point_after_scale)
+                << "input_size=" << input_size << " groups_major=" << groups_major;
+
+            const auto expected_fmt = groups_major ? format::bfyx : format::byfx;
+            const auto& fc_node = network.get_program()->get_node("fc");
+            ASSERT_EQ(fc_node.get_dependency(2).get_output_layout().format, expected_fmt)
+                << "input_size=" << input_size << " groups_major=" << groups_major;
+            ASSERT_TRUE(fc_node.get_dependency(3).is_type<data>())
+                << "input_size=" << input_size << " groups_major=" << groups_major;
+            ASSERT_EQ(fc_node.get_dependency(3).get_output_layout().format, expected_fmt)
+                << "input_size=" << input_size << " groups_major=" << groups_major;
+
+            cldnn::mem_lock<ov::float16> output_ptr(outputs.at("fc").get_memory(), get_test_stream());
+            ASSERT_EQ(output_ptr.size(), static_cast<size_t>(m * ofm_num));
+            float err = 0.0f;
+            float err_rounded_zp = 0.0f;
+            for (long int b = 0; b < m; ++b) {
+                for (long int o = 0; o < ofm_num; ++o) {
+                    float ref = 0.0f;
+                    float ref_rounded = 0.0f;
+                    for (long int i = 0; i < ifm_num; ++i) {
+                        const size_t w_idx = static_cast<size_t>(o * ifm_num + i);
+                        const float w = static_cast<float>((weights_data[w_idx / 2] >> ((w_idx % 2) * 4)) & 0xF);
+                        const size_t g = groups_major ? static_cast<size_t>((i / group_size) * ofm_num + o)
+                                                      : static_cast<size_t>(o * group_num + i / group_size);
+                        const float s = static_cast<float>(scale_data[g]);
+                        const float z = static_cast<float>(zp_data[g]);
+                        const float a = static_cast<float>(input_data[b * ifm_num + i]);
+                        ref += a * (w - z) * s;
+                        ref_rounded += a * (w - std::round(z)) * s;
+                    }
+                    const float out = static_cast<float>(output_ptr[b * ofm_num + o]);
+                    ASSERT_NEAR(out, ref, 0.05f + 0.02f * std::abs(ref))
+                        << "input_size=" << input_size << " groups_major=" << groups_major << " b=" << b << " o=" << o;
+                    err += std::abs(out - ref);
+                    err_rounded_zp += std::abs(out - ref_rounded);
+                }
+            }
+            ASSERT_LT(err * 4, err_rounded_zp) << "input_size=" << input_size << " groups_major=" << groups_major;
+        }
+    }
+}
+}  // namespace
+
+namespace {
+
+enum class quantized_matmul_zp_mode { none, u4_int, f16_frac, f16_int };
+
+struct quantized_matmul_params {
+    std::string name;
+    ov::element::Type wei_type;
+    quantized_matmul_zp_mode zp_mode;
+    size_t batch;     // 1 for 2D weights [N, K], >1 for 3D weights [B, N, K]
+    size_t m;         // activation rows
+    size_t n;         // weight rows (output cols)
+    size_t k;         // inner dim
+    size_t group_size;
+    bool act_4d;      // true: [1, B, M, K], false: [B, M, K] (or [M, K] when batch==1)
+    bool is_dynamic;  // dynamic M dimension
+};
+
+class quantized_matmul_gpu : public ::testing::TestWithParam<quantized_matmul_params> {
+public:
+    static std::string GetTestCaseName(const testing::TestParamInfo<quantized_matmul_params>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(quantized_matmul_gpu, compile_and_compare) {
+    const auto p = GetParam();
+    auto& engine = get_test_engine();
+    if ((p.batch > 1 || p.zp_mode == quantized_matmul_zp_mode::f16_frac || p.zp_mode == quantized_matmul_zp_mode::f16_int) &&
+        !engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "3D batched compressed FC and static_sbzp require XMX";
+    }
+    tests::random_generator rg(GET_SUITE_NAME + "_" + p.name);
+    const size_t num_groups = p.k / p.group_size;
+    const bool is_3d_weights = p.batch > 1;
+
+    ov::Shape w_orig_shape = is_3d_weights ? ov::Shape{p.batch, p.n, p.k} : ov::Shape{p.n, p.k};
+    ov::Shape w_packed_shape = is_3d_weights ? ov::Shape{p.batch, p.n, num_groups, p.group_size} : ov::Shape{p.n, num_groups, p.group_size};
+    ov::Shape param_shape = is_3d_weights ? ov::Shape{p.batch, p.n, num_groups, 1} : ov::Shape{p.n, num_groups, 1};
+
+    const size_t total_w = p.batch * p.n * p.k;
+    const size_t total_groups = p.batch * p.n * num_groups;
+
+    // Generate weights
+    ov::Tensor w_tensor(p.wei_type, w_packed_shape);
+    std::vector<float> w_decoded(total_w);
+    if (p.wei_type == ov::element::u4) {
+        auto raw = rg.generate_random_1d<uint8_t>(w_tensor.get_byte_size(), 0, 255, 1);
+        std::memcpy(w_tensor.data(), raw.data(), w_tensor.get_byte_size());
+        for (size_t i = 0; i < total_w; ++i) {
+            w_decoded[i] = static_cast<float>((raw[i / 2] >> ((i % 2) * 4)) & 0xF);
+        }
+    } else if (p.wei_type == ov::element::i4) {
+        auto raw = rg.generate_random_1d<uint8_t>(w_tensor.get_byte_size(), 0, 255, 1);
+        std::memcpy(w_tensor.data(), raw.data(), w_tensor.get_byte_size());
+        for (size_t i = 0; i < total_w; ++i) {
+            uint8_t nib = (raw[i / 2] >> ((i % 2) * 4)) & 0xF;
+            int8_t s = (nib & 0x8) ? static_cast<int8_t>(nib | 0xF0) : static_cast<int8_t>(nib);
+            w_decoded[i] = static_cast<float>(s);
+        }
+    } else if (p.wei_type == ov::element::i8) {
+        auto raw = rg.generate_random_1d<int8_t>(total_w, -127, 127, 1);
+        std::memcpy(w_tensor.data(), raw.data(), raw.size());
+        for (size_t i = 0; i < total_w; ++i) {
+            w_decoded[i] = static_cast<float>(raw[i]);
+        }
+    } else {
+        FAIL() << "Unsupported weight type";
+    }
+
+    auto scale_data = rg.generate_random_1d<ov::float16>(total_groups, 0.01f, 0.1f, 1000);
+    ov::Tensor scale_tensor(ov::element::f16, param_shape);
+    std::memcpy(scale_tensor.data(), scale_data.data(), scale_data.size() * sizeof(ov::float16));
+
+    std::vector<float> zp_decoded(total_groups, 0.0f);
+    std::shared_ptr<ov::Node> zp_node;
+    if (p.zp_mode == quantized_matmul_zp_mode::f16_frac || p.zp_mode == quantized_matmul_zp_mode::f16_int) {
+        auto zp_data = rg.generate_random_1d<ov::float16>(total_groups, 0.25f, 14.75f, 100);
+        if (p.zp_mode == quantized_matmul_zp_mode::f16_int) {
+            for (auto& z : zp_data) {
+                z = ov::float16(std::round(static_cast<float>(z)));
+            }
+        }
+        ov::Tensor zp_tensor(ov::element::f16, param_shape);
+        std::memcpy(zp_tensor.data(), zp_data.data(), zp_data.size() * sizeof(ov::float16));
+        for (size_t i = 0; i < total_groups; ++i) {
+            zp_decoded[i] = static_cast<float>(zp_data[i]);
+        }
+        zp_node = std::make_shared<ov::op::v0::Constant>(zp_tensor);
+    } else if (p.zp_mode == quantized_matmul_zp_mode::u4_int) {
+        auto zp_raw = rg.generate_random_1d<uint8_t>((total_groups + 1) / 2, 0, 255, 1);
+        ov::Tensor zp_tensor(ov::element::u4, param_shape);
+        std::memcpy(zp_tensor.data(), zp_raw.data(), zp_tensor.get_byte_size());
+        for (size_t i = 0; i < total_groups; ++i) {
+            zp_decoded[i] = static_cast<float>((zp_raw[i / 2] >> ((i % 2) * 4)) & 0xF);
+        }
+        auto zp_const = std::make_shared<ov::op::v0::Constant>(zp_tensor);
+        zp_node = std::make_shared<ov::op::v0::Convert>(zp_const, ov::element::f16);
+    }
+
+    // Build exact llama.cpp decompression chain: Constant -> Convert(f16) -> [Subtract(zp)] -> Multiply(scale) -> Reshape -> Convert(f32)
+    auto w_const = std::make_shared<ov::op::v0::Constant>(w_tensor);
+    ov::Output<ov::Node> w_cur = std::make_shared<ov::op::v0::Convert>(w_const, ov::element::f16);
+    if (zp_node) {
+        w_cur = std::make_shared<ov::op::v1::Subtract>(w_cur, zp_node, ov::op::AutoBroadcastType::NUMPY);
+    }
+    auto scale_const = std::make_shared<ov::op::v0::Constant>(scale_tensor);
+    w_cur = std::make_shared<ov::op::v1::Multiply>(w_cur, scale_const, ov::op::AutoBroadcastType::NUMPY);
+    auto shape_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{w_orig_shape.size()}, w_orig_shape);
+    w_cur = std::make_shared<ov::op::v1::Reshape>(w_cur, shape_const, false);
+    w_cur = std::make_shared<ov::op::v0::Convert>(w_cur, ov::element::f32);
+
+    ov::Shape a_static_shape;
+    ov::PartialShape a_param_shape;
+    if (p.act_4d) {
+        a_static_shape = {1, p.batch, p.m, p.k};
+        a_param_shape = p.is_dynamic ? ov::PartialShape{1, static_cast<int64_t>(p.batch), -1, static_cast<int64_t>(p.k)}
+                                     : ov::PartialShape(a_static_shape);
+    } else if (is_3d_weights) {
+        a_static_shape = {p.batch, p.m, p.k};
+        a_param_shape = p.is_dynamic ? ov::PartialShape{static_cast<int64_t>(p.batch), -1, static_cast<int64_t>(p.k)}
+                                     : ov::PartialShape(a_static_shape);
+    } else {
+        a_static_shape = {p.m, p.k};
+        a_param_shape = p.is_dynamic ? ov::PartialShape{-1, static_cast<int64_t>(p.k)}
+                                     : ov::PartialShape(a_static_shape);
+    }
+
+    auto param_a = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, a_param_shape);
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(param_a, w_cur, false, true);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{param_a});
+
+    // Prepare input data
+    const size_t total_a = p.batch * p.m * p.k;
+    auto a_f16 = rg.generate_random_1d<ov::float16>(total_a, -1.0f, 1.0f, 64);
+    ov::Tensor a_tensor(ov::element::f32, a_static_shape);
+    auto* dst = a_tensor.data<float>();
+    for (size_t i = 0; i < total_a; ++i) {
+        dst[i] = static_cast<float>(a_f16[i]);
+    }
+
+    // Compute exact reference
+    std::vector<float> ref(p.batch * p.m * p.n, 0.0f);
+    for (size_t b = 0; b < p.batch; ++b) {
+        for (size_t mi = 0; mi < p.m; ++mi) {
+            for (size_t ni = 0; ni < p.n; ++ni) {
+                float acc = 0.0f;
+                for (size_t ki = 0; ki < p.k; ++ki) {
+                    const float a_val = static_cast<float>(a_f16[(b * p.m + mi) * p.k + ki]);
+                    const size_t w_idx = (b * p.n + ni) * p.k + ki;
+                    const size_t g_idx = (b * p.n + ni) * num_groups + (ki / p.group_size);
+                    const float w_val = (w_decoded[w_idx] - zp_decoded[g_idx]) * static_cast<float>(scale_data[g_idx]);
+                    acc += a_val * w_val;
+                }
+                ref[(b * p.m + mi) * p.n + ni] = acc;
+            }
+        }
+    }
+
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "GPU") == devices.end()) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+    auto compiled = core.compile_model(model, get_engine_gpu_device_name());
+    auto req = compiled.create_infer_request();
+    req.set_input_tensor(0, a_tensor);
+    req.infer();
+
+    auto out_tensor = req.get_output_tensor(0);
+    ASSERT_EQ(out_tensor.get_size(), ref.size());
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const float out = out_tensor.data<float>()[i];
+        ASSERT_NEAR(out, ref[i], 0.1f + 0.03f * std::abs(ref[i])) << p.name << " idx=" << i;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke,
+    quantized_matmul_gpu,
+    ::testing::Values(
+        quantized_matmul_params{"u4_2d_f16zp_n3_m2_k1024_static", ov::element::u4, quantized_matmul_zp_mode::f16_frac, 1, 2, 3, 1024, 32, true, false},
+        quantized_matmul_params{"u4_3d_f16zp_b4_m8_n128_k256_4d_static", ov::element::u4, quantized_matmul_zp_mode::f16_frac, 4, 8, 128, 256, 32, true, false},
+        quantized_matmul_params{"u4_3d_f16zp_b4_m8_n128_k256_4d_dynamic", ov::element::u4, quantized_matmul_zp_mode::f16_frac, 4, 8, 128, 256, 32, true, true},
+        quantized_matmul_params{"u4_3d_f16zp_b4_m8_n128_k256_3d_static", ov::element::u4, quantized_matmul_zp_mode::f16_frac, 4, 8, 128, 256, 32, false, false},
+        quantized_matmul_params{"u4_3d_f16zp_int_b4_m8_n128_k256_4d_static", ov::element::u4, quantized_matmul_zp_mode::f16_int, 4, 8, 128, 256, 32, true, false},
+        quantized_matmul_params{"u4_3d_u4zp_b4_m8_n128_k256_4d_static", ov::element::u4, quantized_matmul_zp_mode::u4_int, 4, 8, 128, 256, 32, true, false},
+        quantized_matmul_params{"u4_3d_u4zp_b4_m8_n128_k256_4d_dynamic", ov::element::u4, quantized_matmul_zp_mode::u4_int, 4, 8, 128, 256, 32, true, true},
+        quantized_matmul_params{"i4_3d_sym_b4_m8_n128_k256_4d_static", ov::element::i4, quantized_matmul_zp_mode::none, 4, 8, 128, 256, 32, true, false},
+        quantized_matmul_params{"i4_3d_sym_b4_m8_n128_k256_3d_static", ov::element::i4, quantized_matmul_zp_mode::none, 4, 8, 128, 256, 32, false, false},
+        quantized_matmul_params{"i8_3d_sym_b4_m8_n128_k256_4d_static", ov::element::i8, quantized_matmul_zp_mode::none, 4, 8, 128, 256, 32, true, false}),
+    quantized_matmul_gpu::GetTestCaseName);
+
 }  // namespace
 #endif

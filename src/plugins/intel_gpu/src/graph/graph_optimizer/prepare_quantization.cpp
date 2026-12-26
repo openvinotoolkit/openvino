@@ -616,22 +616,35 @@ static void use_zero_point_after_scale(fully_connected_node& fc_node, program& p
         return;
     }
 
-    // 2D weights; [N, groups] or [groups, N] scale and zero point with at least two groups along K
-    const auto& weights_shape = fc_node.get_input_layout(1).get_partial_shape();
-    auto weights_rank = std::count_if(weights_shape.begin(), weights_shape.end(), [](ov::Dimension d) {
-        return d.get_length() > 1;
-    });
-    if (!fc_prim->weights_transposed || weights_rank > 2 || fc_prim->transpose_b_scale != fc_prim->transpose_b_zp) {
+    // 2D or 3D weights: [N, groups] / [groups, N] or [B, N, groups] / [B, groups, N] (optionally padded with
+    // trailing 1s in legacy static shape inference) with at least two groups along K
+    const size_t weights_rank = fc_prim->weights_rank;
+    if (!fc_prim->weights_transposed || !one_of(weights_rank, {size_t{2}, size_t{3}}) || fc_prim->transpose_b_scale != fc_prim->transpose_b_zp) {
         return;
     }
-    const auto& param_shape = scale_layout.get_partial_shape();
-    if (param_shape.size() != 2 || !one_of(scale_layout.format, {format::bfyx, format::fbyx})) {
+    const auto& weights_pshape = fc_node.get_input_layout(1).get_partial_shape();
+    if (weights_pshape.rank().is_dynamic()) {
         return;
+    }
+    const size_t weights_batches = (weights_rank == 3 && weights_pshape.size() > 0 && weights_pshape[0].is_static())
+                                       ? static_cast<size_t>(weights_pshape[0].get_length())
+                                       : 1;
+    const auto target_fmt = (weights_rank == 3) ? format::byfx : format::fbyx;
+    const auto& param_shape = scale_layout.get_partial_shape();
+    if (param_shape.size() < weights_rank || !one_of(scale_layout.format, {format::bfyx, target_fmt})) {
+        return;
+    }
+    for (size_t i = weights_rank; i < param_shape.size(); i++) {
+        if (param_shape[i].get_length() != 1) {
+            return;
+        }
     }
     const bool n_major = fc_prim->transpose_b_zp;
-    const size_t rows = static_cast<size_t>(param_shape[n_major ? 0 : 1].get_length());
-    const size_t groups = static_cast<size_t>(param_shape[n_major ? 1 : 0].get_length());
-    if (groups < 2 || rows * groups != zp_layout.count()) {
+    const size_t batches = weights_rank == 3 ? static_cast<size_t>(param_shape[0].get_length()) : 1;
+    const size_t dim_offset = weights_rank == 3 ? 1 : 0;
+    const size_t rows = static_cast<size_t>(param_shape[dim_offset + (n_major ? 0 : 1)].get_length());
+    const size_t groups = static_cast<size_t>(param_shape[dim_offset + (n_major ? 1 : 0)].get_length());
+    if (groups < 2 || batches * rows * groups != zp_layout.count()) {
         return;
     }
     // the OpenCL kernels no longer take the FC once it is flagged, so the group size must be one oneDNN accepts
@@ -645,8 +658,9 @@ static void use_zero_point_after_scale(fully_connected_node& fc_node, program& p
     auto scale_mem = scale_node.as<data>().get_attached_memory_ptr();
     auto zp_mem = zp_node.as<data>().get_attached_memory_ptr();
 
-    // Some IRs store integer zero points as f16 / bf16. Their current path is already exact, so they keep it and only
-    // fractional zero points (e.g. GGUF Q4_K) use static_sbzp.
+    // Some IRs store integer zero points as f16 / bf16. For 2D weights their OpenCL path is already exact, so they
+    // keep it and only fractional zero points (e.g. GGUF Q4_K) use static_sbzp. For 3D batched weights (batches > 1)
+    // only oneDNN supports batched weights, so always use static_sbzp.
     auto has_fractional_zp = [&](auto tag) {
         using T = decltype(tag);
         mem_lock<T, mem_lock_type::read> zp_lock{zp_mem, stream};
@@ -658,14 +672,14 @@ static void use_zero_point_after_scale(fully_connected_node& fc_node, program& p
         }
         return false;
     };
-    if (!(in_dt == data_types::f16 ? has_fractional_zp(ov::float16{}) : has_fractional_zp(ov::bfloat16{}))) {
+    if (weights_batches == 1 && !(in_dt == data_types::f16 ? has_fractional_zp(ov::float16{}) : has_fractional_zp(ov::bfloat16{}))) {
         return;
     }
 
-    // Write [N, groups] in fbyx, the layout the later reorder would produce, to avoid another copy
+    // Write [N, groups] in fbyx (or [B, N, groups] in byfx), the layout the later reorder would produce, to avoid another copy
     auto out_layout = zp_layout;
     if (n_major) {
-        out_layout.format = format::fbyx;
+        out_layout.format = target_fmt;
     }
 
     auto zp_after_scale_mem = p.get_engine().allocate_memory(out_layout, false);
@@ -674,12 +688,15 @@ static void use_zero_point_after_scale(fully_connected_node& fc_node, program& p
         mem_lock<T, mem_lock_type::read> scale_lock{scale_mem, stream};
         mem_lock<T, mem_lock_type::read> zp_lock{zp_mem, stream};
         mem_lock<T, mem_lock_type::write> out_lock{zp_after_scale_mem, stream};
-        // the inputs are [groups][N] in memory when they are [groups, N], or [N, groups] already in fbyx
-        const bool in_groups_major = !n_major || scale_layout.format == format::fbyx;
-        for (size_t n = 0; n < rows; n++) {
-            for (size_t g = 0; g < groups; g++) {
-                const size_t i = in_groups_major ? (g * rows) + n : (n * groups) + g;
-                out_lock[(g * rows) + n] = T(static_cast<float>(zp_lock[i]) * static_cast<float>(scale_lock[i]));
+        // the inputs are [B][groups][N] in memory when they are [B, groups, N], or [B, N, groups] already in target_fmt
+        const bool in_groups_major = !n_major || scale_layout.format == target_fmt;
+        for (size_t b = 0; b < batches; b++) {
+            const size_t base = b * rows * groups;
+            for (size_t n = 0; n < rows; n++) {
+                for (size_t g = 0; g < groups; g++) {
+                    const size_t i = base + (in_groups_major ? (g * rows) + n : (n * groups) + g);
+                    out_lock[base + (g * rows) + n] = T(static_cast<float>(zp_lock[i]) * static_cast<float>(scale_lock[i]));
+                }
             }
         }
     };
@@ -731,24 +748,18 @@ std::vector<program_node*> cldnn::reorder_fc_decompression_params_if_needed(full
             // ConvertU4WeightsZeroPointToScalar pass generates scalar const layer
             return false;
         }
+        if (weight_rank == 0 || (dep_rank > 1 && weight_rank > dep_rank)) {
+            return false;
+        }
 
         auto groups_idx = dep_rank == 1 ? 0 : weight_rank - 1;
         auto groups_count = dep_pshape[groups_idx].get_length();
         return groups_count > 1;
     };
-    // possible cases
-    // legacy [K, N, 1, 1] => crop padded dims
-    // new shape [1, K, N] => preserve
-    auto weights_shape = fc_node.get_input_layout(1).get_partial_shape();
-    auto weight_rank = weights_shape.size();
-    if (weight_rank >= 3 && weights_shape[0] != 1) {
-        // legacy case
-        weight_rank = std::count_if(weights_shape.begin(), weights_shape.end(), [](ov::Dimension d) {
-            return d.get_length() > 1;
-        });
-
-        weight_rank = std::max(static_cast<size_t>(2), weight_rank);
-    }
+    // Use the primitive's logical weights rank so legacy rank-4 padded shapes
+    // (e.g. [N, K, 1, 1] -> 2, [1, N, K, 1] / [B, N, K, 1] -> 3) and new-shape-infer
+    // shapes ([N, K] -> 2, [1, N, K] / [B, N, K] -> 3) select the matching format and groups axis.
+    const auto weight_rank = fc_prim->weights_rank;
 
     cldnn::format format = format::fbyx;
     if (weight_rank == 3) {
