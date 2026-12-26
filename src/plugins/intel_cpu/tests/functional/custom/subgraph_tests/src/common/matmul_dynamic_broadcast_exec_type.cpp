@@ -107,5 +107,18 @@ TEST(smoke_MatMulDynamicBroadcastExecType, F16AsymmetricDynamicBatchRangeKeepsSu
     EXPECT_EQ(dynamic_exec_type, static_exec_type);
 }
 
+TEST(smoke_MatMulDynamicBroadcastExecType, DynamicOutputBatchNonSingletonIntersection) {
+    const auto static_exec_type =
+        get_matmul_exec_type({3, 4, 32, 32}, {3, 1, 32, 16}, {3, 4, 32, 32}, {3, 1, 32, 16}, element::f32);
+    const auto dynamic_exec_type = get_matmul_exec_type(PartialShape{Dimension(2, 4), 4, 32, 32},
+                                                        PartialShape{Dimension(3, 5), 1, 32, 16},
+                                                        {3, 4, 32, 32},
+                                                        {3, 1, 32, 16},
+                                                        element::f32);
+
+    EXPECT_FALSE(static_exec_type.empty());
+    EXPECT_EQ(dynamic_exec_type, static_exec_type);
+}
+
 }  // namespace
 }  // namespace ov::test
