@@ -203,19 +203,26 @@ bool AddTransformation::transform(ov::pass::pattern::Matcher &m) {
         //     newMultiply
 
         inputs[emptyPathIndex] = dequantizationEmptyPath.data;
-        inputs[fullPathIndex] = std::make_shared<ov::opset1::Multiply>(
-            newSubtractFullPathValues == nullptr ?
-                (fullPathInput.get_element_type() != newMultiplyFullPathValues->get_element_type() ?
-                     std::make_shared<ov::opset1::Convert>(fullPathInput, newMultiplyFullPathValues->get_element_type()) :
-                     fullPathInput) :
-                std::make_shared<ov::opset1::Subtract>(
-                    // precision on branch with dequantization operations can be different with dequantization precision,
-                    // for example: FP16 model with FP32 dequantization
-                    fullPathInput.get_element_type() != newSubtractFullPathValues->get_element_type() ?
-                        std::make_shared<ov::opset1::Convert>(fullPathInput, newSubtractFullPathValues->get_element_type()) :
-                        fullPathInput,
-                    newSubtractFullPathValues),
-            newMultiplyFullPathValues);
+
+        // full path: [Convert] -> [Subtract] -> Multiply
+        const auto fullPathPrecision = newSubtractFullPathValues == nullptr
+                                           ? newMultiplyFullPathValues->get_element_type()
+                                           : newSubtractFullPathValues->get_element_type();
+        ov::Output<ov::Node> fullPath = fullPathInput;
+        ov::NodeVector fullPathNodes;
+        // precision on branch with dequantization operations can be different with dequantization precision,
+        // for example: FP16 model with FP32 dequantization
+        if (fullPath.get_element_type() != fullPathPrecision) {
+            fullPathNodes.push_back(std::make_shared<ov::opset1::Convert>(fullPath, fullPathPrecision));
+            fullPath = fullPathNodes.back();
+        }
+        if (newSubtractFullPathValues != nullptr) {
+            fullPathNodes.push_back(std::make_shared<ov::opset1::Subtract>(fullPath, newSubtractFullPathValues));
+            fullPath = fullPathNodes.back();
+        }
+        fullPathNodes.push_back(std::make_shared<ov::opset1::Multiply>(fullPath, newMultiplyFullPathValues));
+        ov::copy_runtime_info(add, fullPathNodes);
+        inputs[fullPathIndex] = fullPathNodes.back();
 
         auto output_type = scalingMode ? add->get_output_element_type(0) : element::f32;
         newAddOrSubtract = std::make_shared<ov::op::TypeRelaxed<ov::opset1::Add>>(
