@@ -942,6 +942,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"aten.div.Tensor", op::translate_div_fx},
         {"aten.div.Tensor_mode", op::translate_div_fx},
         {"aten.div_.Tensor", op::translate_div_fx_},
+        {"aten.div_.Tensor_mode", op::translate_div_fx_},
         {"aten.empty_like.default", op::translate_zeros_like_fx},
         {"aten.empty.memory_format", op::translate_empty_fx},
         {"aten.eye.default", op::translate_eye_fx},
