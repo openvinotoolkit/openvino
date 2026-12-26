@@ -9,6 +9,15 @@ description: Add a new operation to the OpenVINO CPU plugin — node registratio
 When the Core OpSpec agent has produced a new op spec and you need to implement
 CPU plugin support: node class, executor strategy, and single-layer tests.
 
+## Reference documentation
+
+The CPU plugin conventions are documented next to the code. Use them together
+with the steps below:
+
+- [nodes/README.md](../../../../src/plugins/intel_cpu/src/nodes/README.md): node lifecycle, shape inference, bf16/f16 support;
+- [executors/README.md](../../../../src/plugins/intel_cpu/src/nodes/executors/README.md): executors and `CpuParallel`;
+- [tests/README.md](../../../../src/plugins/intel_cpu/tests/README.md): functional tests.
+
 ## Steps
 
 Execute in order — each step produces artifacts consumed by the next.

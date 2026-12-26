@@ -4,8 +4,15 @@
 
 #include "program_helpers.h"
 
+#include "assign_inst.h"
+#include "kv_cache_inst.h"
+#include "stateless_kv_inst.h"
+#include "condition_inst.h"
+#include "loop_inst.h"
+#include "lora_inst.h"
 #include <algorithm>
 #include <sstream>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -16,6 +23,12 @@
 #include "pooling_inst.h"
 #include "read_value_inst.h"
 #include "reshape_inst.h"
+#include "resample_inst.h"
+#include "reorder_inst.h"
+#include "strided_slice_inst.h"
+#include "concatenation_inst.h"
+#include "input_layout_inst.h"
+#include "mutable_data_inst.h"
 #include "transformations/symbolic_transformations/utils.hpp"
 
 namespace cldnn {
@@ -179,8 +192,139 @@ static bool is_f32_matmul_destination(const program_node& p_node, const layout& 
     return p_layout.data_type == data_types::f32 && (p_node.is_type<fully_connected>() || p_node.is_type<gemm>());
 }
 
+
+bool program_helpers::is_buffer_view_of_input0(const program_node& n, view_resolution mode) {
+    if (n.get_dependencies().empty()) {
+        return false;
+    }
+    // owners or stop points of the walk
+    if (n.is_type<concatenation>() || n.is_type<read_value>() || n.is_type<input_layout>() || n.is_type<data>() ||
+        n.is_type<mutable_data>()) {
+        return false;
+    }
+    if (n.can_be_optimized() || n.is_runtime_skippable()) {
+        return true;
+    }
+    if (mode == view_resolution::settled_only) {
+        return false;
+    }
+    // Candidates that become views only AFTER the oneDNN attribute freeze (they mirror the passes that run after
+    // add_onednn_optimization_attributes: mark_runtime_skippable_nodes and the post-phase remove_redundant_reorders).
+    if (n.is_dynamic() || n.has_fused_primitives()) {
+        return false;
+    }
+    if (n.is_type<resample>()) {
+        return n.get_input_layout(0) == n.get_output_layout();
+    }
+    if (n.is_type<strided_slice>()) {
+        const auto& in = n.get_input_layout(0);
+        const auto& out = n.get_output_layout();
+        return in.format == out.format && in.data_type == out.data_type;
+    }
+    if (n.is_type<reorder>()) {
+        // The post-freeze remove_redundant_reorders rewrites reorders freely (chain shrinking, padding merges,
+        // duplicate merges), but it only ever turns a reorder into a view when layout::compatible() holds or in the
+        // fsv16 -> bfyx spatial-1 case, and both require identical data types. A reorder that converts the data type
+        // always computes, so it is never a candidate (treating it as a view would reject safe sums).
+        return n.get_dependencies().size() == 1 && !n.as<reorder>().get_primitive()->has_surface_input() &&
+               n.get_input_layout(0).data_type == n.get_output_layout().data_type;
+    }
+    return false;
+}
+
+const program_node* program_helpers::in_place_concat_holder_of(const program_node& n) {
+    for (const auto* u : n.get_users()) {
+        if (u->is_type<concatenation>() && u->can_be_optimized()) {
+            return u;
+        }
+    }
+    return nullptr;
+}
+
+bool program_helpers::is_or_becomes_output(const program_node& n) {
+    if (n.is_output()) {
+        return true;
+    }
+    return std::ranges::any_of(n.get_users(), [](const program_node* u) {
+        return u->is_type<mutable_data>() && is_or_becomes_output(*u);
+    });
+}
+
+bool program_helpers::is_external_buffer_root(const program_node& n) {
+    // The list also covers condition and loop: they re-point their output buffers on every execution (condition
+    // postprocess_output_memory, loop back-edge rebinding), so a writer dst bound at construction time goes stale.
+    return n.is_type<condition>() || n.is_type<loop>() || n.is_type<input_layout>() || n.is_type<data>() ||
+           n.is_type<mutable_data>() || n.is_type<read_value>() || n.is_type<assign>() || n.is_type<kv_cache>() ||
+           n.is_type<stateless_kv>() || n.is_constant();
+}
+
+program_helpers::buffer_owner program_helpers::resolve_buffer_owner(const program_node& n, view_resolution mode) {
+    buffer_owner res;
+    // Backward view steps followed by forward slot steps; concat is never a view and settled views cannot be concat
+    // predecessors, so the walk is finite. The bound is a safety net only.
+    const size_t bound = n.get_program().get_processing_order().size();
+    size_t steps = 0;
+    const program_node* cur = &n;
+    res.path_has_output = is_or_becomes_output(*cur);
+    while (true) {
+        if (const auto* holder = in_place_concat_holder_of(*cur)) {
+            cur = holder;  // slot step takes precedence
+        } else if (is_buffer_view_of_input0(*cur, mode)) {
+            cur = &cur->get_dependency(0);
+        } else {
+            break;
+        }
+        OPENVINO_ASSERT(++steps <= bound, "[GPU] buffer owner walk does not terminate from node ", n.id());
+        res.path_has_output = res.path_has_output || is_or_becomes_output(*cur);
+    }
+    res.owner = cur;
+    return res;
+}
+
+namespace {
+// Helper for the in-place concat slot rule (allocation-free, recursive over concat cascades): true if any predecessor slot of the in-place concat
+// `holder` has a reader other than the holder (or is a network output), or is itself a concat holding such slots.
+bool concat_slots_have_other_readers(const program_node& holder) {
+    for (const auto& d : holder.get_dependencies()) {
+        const auto* s = d.first;
+        if (s->is_output()) {
+            return true;
+        }
+        for (const auto* u : s->get_users()) {
+            if (u != &holder) {
+                return true;
+            }
+        }
+        if (s->is_type<concatenation>() && s->can_be_optimized() && concat_slots_have_other_readers(*s)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// True if a view chain that starts at `cur` (views settled now or that may still be created after the oneDNN attribute freeze) reaches
+// a node that is or becomes a network output. Such a view shares the sum destination, so network::build_output_chain puts the writer
+// into the output chain and set_output_memory re-points the destination to the caller's buffer.
+bool sum_dst_reaches_output_through_views(const program_node& cur, const program_node& writer) {
+    for (const auto* u : cur.get_users()) {
+        if (u->get_dependencies().empty() || &u->get_dependency(0) != &cur ||
+            !program_helpers::is_buffer_view_of_input0(*u, program_helpers::view_resolution::include_post_freeze_candidates)) {
+            continue;
+        }
+        // remove_redundant_reorders keeps an output reorder whose input may fuse a sum (guard_superset), so it owns its buffer
+        if (&cur == &writer && u->is_type<reorder>() && !u->can_be_optimized() && u->is_output()) {
+            continue;
+        }
+        if (program_helpers::is_or_becomes_output(*u) || sum_dst_reaches_output_through_views(*u, writer)) {
+            return true;
+        }
+    }
+    return false;
+}
+}  // namespace
+
 add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
-    const program_node& p_node, const fused_primitive_desc& desc) {
+    const program_node& p_node, const fused_primitive_desc& desc, add_fusing_query q) {
     if (!desc.is_type<eltwise>()) {
         return add_fusing_type::not_supported;
     }
@@ -205,24 +349,92 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
         return add_fusing_type::not_supported;
     }
 
+    // dep_node's buffer owner, resolved at most once and only when a clause needs it; the view-read, concat-slot and
+    // visible-buffer clauses below share it. Exact queries can run per inference (static can_be_optimized resample users re-bind their sum dst via
+    // rebind_onednn_reuse_optimized_dst_if_needed -> get_reused_eltwmem_idx), so the walk is allocation-free:
+    // the sum-into-visible-buffer check reads the path_has_output summary.
+    std::optional<program_helpers::buffer_owner> dep_owner_cache;
+    auto dep_owner = [&]() -> const program_helpers::buffer_owner& {
+        if (!dep_owner_cache) {
+            dep_owner_cache = program_helpers::resolve_buffer_owner(
+                dep_node, program_helpers::view_resolution::include_post_freeze_candidates);
+        }
+        return *dep_owner_cache;
+    };
+
     // onednn accumulates a sum post-op into dep_node's buffer, so p_node must not also read it;
     // is_direct_ancestor answers yes for an own input too
     auto p_node_consumes_dep_node = [&]() {
         // has_outer_dep() above rejects a negative index.
         const auto outer_dep_start_idx = static_cast<size_t>(desc.outer_dep_start_idx);
         for (size_t i = 0; i < outer_dep_start_idx; i++) {
-            if (&p_node.get_dependency(i) == &dep_node) {
+            const auto& in = p_node.get_dependency(i);
+            if (&in == &dep_node) {
                 return true;
+            }
+            // The sum writer must not read dep_node's buffer through a view on its own inputs either (it must not read its
+            // destination through a view). Views that only
+            // appear after the freeze (static no-op resample/strided_slice, reorders) are included, so the freeze
+            // and the post-freeze callers resolve identically.
+            if (q == add_fusing_query::exact) {
+                if (program_helpers::resolve_buffer_owner(
+                        in, program_helpers::view_resolution::include_post_freeze_candidates).owner == dep_owner().owner) {
+                    return true;
+                }
             }
         }
         return false;
     };
 
+    // Sum must not overwrite in-place concat slots that have other readers: the dst would overwrite slots that have readers other than
+    // the concat. Conservative placeholder for a proper write-after-read rule: it does not compare execution order, because the
+    // readers that matter are the later readers of the holder and of its slots (not only the slot readers it inspects), and
+    // processing order is the device order only for static in-order networks. Replacing it needs an exec-order based
+    // write-after-read analysis planned for a follow-up PR; any relaxation must be applied to this predicate at the freeze, because
+    // the later re-validation can only downgrade.
+    // NOTE: until the frozen post-ops are re-validated, the frozen value and this live value can still diverge for reasons outside
+    // the concat-slot and view-read rules (users count, padding, the identity test after reorder removal).
+    auto overwrites_shared_concat_slot = [&]() {
+        if (q != add_fusing_query::exact) {
+            return false;
+        }
+        const auto* owner = dep_owner().owner;
+        return owner->is_type<concatenation>() && owner->can_be_optimized() && concat_slots_have_other_readers(*owner);
+    };
+
+    // Sum must not write into an external or user-visible buffer: the dst of the sum is dep_node's buffer, so it must be neither an externally owned buffer
+    // (input_layout is replaced by set_data without notifying the writer; data, mutable_data and variable buffers are not ours to overwrite) nor a buffer that
+    // is or becomes user-visible. Exact only: guard_superset stays a superset of exact.
+    auto writes_external_or_visible_buffer = [&]() {
+        if (q != add_fusing_query::exact) {
+            return false;
+        }
+        if (program_helpers::is_or_becomes_output(p_node)) {
+            return true;
+        }
+        if (sum_dst_reaches_output_through_views(p_node, p_node)) {
+            return true;
+        }
+        const auto& bo = dep_owner();
+        if (program_helpers::is_external_buffer_root(*bo.owner)) {
+            return true;
+        }
+        // any node from dep to owner (concat holders and view steps included) is or becomes a network output
+        return bo.path_has_output;
+    };
+
+    // The sum destination is bound to output port 0 of the dependency (primitive_inst constructor, rebind_reused_eltw_output), so a
+    // dependency read from another port of a multi-output producer would be accumulated into the wrong buffer. Same rule as the output port 0 rule of
+    // binary_mul_inplace. Unlike the other clauses it is a plain rejection: the node still falls through to a binary post-op.
+    const bool dep_on_output_port0 = p_node.get_dependency_with_port(desc.outer_dep_start_idx).second == 0;
+
     if (is_full_tensor(p_layout) && is_full_tensor(d_layout)) {
         if (data_type_traits::size_of(p_layout.data_type) == data_type_traits::size_of(d_layout.data_type) && p_layout.format == d_layout.format &&
             p_layout.get_tensor() == d_layout.get_tensor() && p_layout.data_padding == d_layout.data_padding &&
             (dep_node.get_users().size() == 1 || is_direct_ancestor(p_node, dep_node)) && !dep_node.is_constant() && !p_node.is_type<pooling>() &&
-            !p_node.is_output() && !p_node_consumes_dep_node() && !dep_is_network_input_or_state(dep_node) && !is_f32_matmul_destination(p_node, p_layout)) {
+            !p_node.is_output() && !p_node_consumes_dep_node() && !dep_is_network_input_or_state(dep_node) && !is_f32_matmul_destination(p_node, p_layout) &&
+            dep_on_output_port0 && !overwrites_shared_concat_slot() &&
+            !writes_external_or_visible_buffer()) {
             return add_fusing_type::sum;
         }
         if (p_layout.get_tensor() == d_layout.get_tensor()) {
@@ -231,6 +443,82 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
     }
 
     return add_fusing_type::binary_per_oc;
+}
+
+// Helper for the binary_mul_inplace visibility rules (allocation-free, recursion only over the forward view chain of `cur`): true if the buffer of `cur` is, or
+// is viewed by, a network output, or is a slot of a concat that is or may become in-place. The walk advances ONLY to users that are settled views of input 0 of
+// exactly `cur` (walk only through views of input 0 of exactly this node): other users own their buffers and do not share dst.
+bool onednn_eltwise_fusing_helpers::forward_view_chain_is_visible_or_concat_slot(const program_node& cur) {
+    if (program_helpers::is_or_becomes_output(cur)) {
+        return true;
+    }
+    for (const auto* u : cur.get_users()) {
+        if (u->is_type<concatenation>() && (u->can_be_optimized() || u->is_runtime_skippable())) {
+            return true;
+        }
+    }
+    for (const auto* u : cur.get_users()) {
+        if (!u->get_dependencies().empty() && &u->get_dependency(0) == &cur &&
+            program_helpers::is_buffer_view_of_input0(*u, program_helpers::view_resolution::settled_only) &&
+            forward_view_chain_is_visible_or_concat_slot(*u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The type recorded at the oneDNN attribute freeze (and possibly downgraded by the re-freeze) for the fused op whose
+// outer dependency is `outer_dep_idx`. Keyed by mem_dep, not by position (the list is reordered/pruned by post-op optimization).
+bool onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(const program_node& node, int32_t outer_dep_idx, eltwise_mode mode) {
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    return std::ranges::any_of(node.get_fused_primitives_onednn(), [&](const auto& e) {
+        if (e.mem_dep != static_cast<size_t>(outer_dep_idx)) {
+            return false;
+        }
+        if (mode == eltwise_mode::sum) {
+            return e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum;
+        }
+        return e.op_type == onednn_post_op_type::binary_mul_inplace;
+    });
+#else
+    (void)node;
+    (void)outer_dep_idx;
+    (void)mode;
+    return false;
+#endif
+}
+
+onednn_eltwise_fusing_helpers::sum_downgrade_reason onednn_eltwise_fusing_helpers::frozen_sum_downgrade_reason(const program_node& n,
+                                                                                                             int32_t mem_dep) {
+    // The single decision function of the sum downgrade: the re-freeze pass, the cache-import check and the debug assertions all call it.
+    if (n.get_preferred_impl_type() != impl_types::onednn) {
+        return sum_downgrade_reason::preferred_not_onednn;
+    }
+    if (n.is_in_shape_of_subgraph()) {
+        return sum_downgrade_reason::in_shape_of_subgraph;
+    }
+    if (!n.get_selected_impl() || !n.get_selected_impl()->is_onednn()) {
+        return sum_downgrade_reason::impl_not_onednn;
+    }
+    if (mem_dep < 0 || static_cast<size_t>(mem_dep) >= n.get_dependencies().size() || n.get_dependency_with_port(mem_dep).second != 0) {
+        return sum_downgrade_reason::dep_port_not_zero;
+    }
+    // the same predicate the unbound dst binding uses: the writer (or a view chain starting at it) must not be a concat slot
+    if (forward_view_chain_is_visible_or_concat_slot(n)) {
+        return sum_downgrade_reason::writer_is_concat_slot_or_visible;
+    }
+    const fused_primitive_desc* sum_op = nullptr;
+    for (const auto& fused_op : n.get_fused_primitives()) {
+        if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1 && fused_op.has_outer_dep() && fused_op.outer_dep_start_idx == mem_dep &&
+            fused_op.typed_desc<eltwise>()->mode == eltwise_mode::sum) {
+            sum_op = &fused_op;
+            break;
+        }
+    }
+    if (!sum_op || get_add_fusing_type(n, *sum_op) != add_fusing_type::sum) {
+        return sum_downgrade_reason::live_not_sum;
+    }
+    return sum_downgrade_reason::none;
 }
 
 // binary_mul_inplace: oneDNN matmul post-op whose src1 may alias dst. Unlike sum the alias is
@@ -265,7 +553,57 @@ bool onednn_eltwise_fusing_helpers::can_use_mul_inplace(const program_node& p_no
         return false;
     }
 
-    return dep_node.get_users().size() == 1 && !dep_node.is_constant() && !p_node.is_output() && !dep_is_network_input_or_state(dep_node);
+    // Basic conditions
+    if (dep_node.get_users().size() != 1 || dep_node.is_constant() || p_node.is_output()) {
+        return false;
+    }
+
+    // The alias is only safe if dep's buffer is exclusively dep's own, read by p_node alone through this one input, and
+    // invisible outside the network. Every rule below is a pure structural query: it runs at the freeze, at get_reused_eltwmem_idx
+    // callers (also per inference) and must give the same answer to all of them.
+    // The destination is bound to output port 0 of the dependency
+    if (p_node.get_dependency_with_port(desc.outer_dep_start_idx).second != 0) {
+        return false;
+    }
+    // Single read: p_node must not read dep through another input as well (users == 1 means that is the only way it can read it twice)
+    size_t reads_of_dep = 0;
+    for (const auto& d : p_node.get_dependencies()) {
+        if (d.first == &dep_node) {
+            reads_of_dep++;
+        }
+    }
+    if (reads_of_dep != 1) {
+        return false;
+    }
+    // The dependency must own its buffer. settled_only on purpose: for a mul, "accepted at the freeze, rejected live" is a harmless
+    // downgrade and the reverse is stopped by the frozen post-op type check; callers all run after the graph passes, when the flags are stable.
+    if (program_helpers::is_buffer_view_of_input0(dep_node, program_helpers::view_resolution::settled_only) ||
+        program_helpers::in_place_concat_holder_of(dep_node) != nullptr || dep_node.is_type<lora>()) {
+        return false;
+    }
+    // External buffers: input_layout (replaced by set_data), data, mutable_data, variables, condition, loop. A condition or loop output may be a
+    // forwarded outer buffer (a skipped or identity body returns its input) whose other readers the body cannot see, so a mul
+    // writing into it could corrupt them or the user's input tensor. Upstream #39820 only extends the memory dependencies of
+    // forwarded buffers; it does not make such an alias safe, so aliasing through a condition is rejected on purpose.
+    if (program_helpers::is_external_buffer_root(dep_node)) {
+        return false;
+    }
+    // Visibility: neither dep nor p_node may be or become user-visible (past_outputs bypasses the restriction carry-over for the latter)
+    if (program_helpers::is_or_becomes_output(dep_node) || program_helpers::is_or_becomes_output(p_node)) {
+        return false;
+    }
+    // Forward view chain: p_node itself, or a view chain starting at it, is visible or a concat slot (dst would write the concat's buffer)
+    if (onednn_eltwise_fusing_helpers::forward_view_chain_is_visible_or_concat_slot(p_node)) {
+        return false;
+    }
+    // In-place concat: dep is a concat that is or may become in-place
+    if (dep_node.is_type<concatenation>() && (dep_node.can_be_optimized() || dep_node.is_runtime_skippable())) {
+        return false;
+    }
+    // Placement: shape_of subgraphs and CPU impls (dynamic nodes that may land on CPU are not covered yet)
+    const bool may_be_cpu = dep_node.get_selected_impl() ? dep_node.get_selected_impl()->is_cpu()
+                                                          : dep_node.get_preferred_impl_type() == impl_types::cpu;
+    return !dep_node.is_in_shape_of_subgraph() && !may_be_cpu;
 }
 
 int32_t onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(const program_node& node) {
@@ -281,6 +619,15 @@ int32_t onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(const program_node
                 if (!fused_op.has_outer_dep()) {
                     continue;
                 }
+#ifdef ENABLE_ONEDNN_FOR_GPU
+                // Frozen post-op type check: only ever downgrade. A static node's attrs were frozen once; a live "eligible" answer that disagrees with the
+                // frozen post-op type of THIS fused op (e.g. frozen binary_mul / binary_add) must not alias dst, because oneDNN was not
+                // told that src1 and dst coincide. Dynamic nodes rebuild their attrs from the same live predicate in update_impl; the
+                // impl actually used is checked at the binding points (primitive_inst::reused_eltw_alias_allowed).
+                if (!node.is_dynamic() && !is_frozen_inplace_post_op(node, fused_op.outer_dep_start_idx, mode)) {
+                    continue;
+                }
+#endif
                 return fused_op.outer_dep_start_idx;
             }
         }

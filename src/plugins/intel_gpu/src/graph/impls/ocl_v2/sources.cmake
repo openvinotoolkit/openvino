@@ -30,6 +30,8 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_fsv16.hpp
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_ref.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/histc.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/histc.hpp
     ${CMAKE_CURRENT_LIST_DIR}/lora.cpp
     ${CMAKE_CURRENT_LIST_DIR}/lora.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/expert_weight_provider.hpp
@@ -40,6 +42,7 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_base.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_dyn_quan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_dyn_quan.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_expert_check.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_int3_gemm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_int3_gemm.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_int3_gemv.cpp
@@ -60,6 +63,8 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_scatter_reduction_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_scatter_reduction_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_scatter_reduction_ref.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_scatter_reduction_row_lut.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_scatter_reduction_row_lut.hpp
     ${CMAKE_CURRENT_LIST_DIR}/msda_opt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/msda_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/pa_kv_reorder.cpp
@@ -117,6 +122,17 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ternocl_int2/fully_connected_ternocl_int2.hpp
     ${CMAKE_CURRENT_LIST_DIR}/ternocl_int2/ternocl_int2_weights_reorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ternocl_int2/ternocl_int2_weights_reorder.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/tp/tp_allreduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/tp/tp_allreduce.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/tp/tp_allreduce_recorder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/tp/tp_allreduce_recorder.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/tp/tp_common.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/tp/tp_gather.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/tp/tp_gather.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/tp/tp_gather_recorder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/tp/tp_gather_recorder.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/tp/tp_recording.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/tp/tp_recording.hpp
     ${CMAKE_CURRENT_LIST_DIR}/utils/fused_ops_jitter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/utils/fused_ops_jitter.hpp
     ${CMAKE_CURRENT_LIST_DIR}/utils/jitter.cpp
@@ -144,6 +160,7 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_bfyx_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_fsv16.cl
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_ref.cl
+    ${CMAKE_CURRENT_LIST_DIR}/histc.cl
     ${CMAKE_CURRENT_LIST_DIR}/gr_common.cl
     ${CMAKE_CURRENT_LIST_DIR}/gr_read.cl
     ${CMAKE_CURRENT_LIST_DIR}/gr_read_dpas.cl
@@ -216,4 +233,5 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sparse_attention_scalar.cl
     ${CMAKE_CURRENT_LIST_DIR}/sparse_attention_split.cl
     ${CMAKE_CURRENT_LIST_DIR}/sparse_attention_split_reduce.cl
+    ${CMAKE_CURRENT_LIST_DIR}/tp_allreduce.cl
 )

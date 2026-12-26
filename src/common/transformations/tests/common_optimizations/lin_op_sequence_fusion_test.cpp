@@ -21,6 +21,7 @@
 #include "openvino/opsets/opset3_decl.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/visualize_tree.hpp"
+#include "ov_ops/type_relaxed.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/utils/utils.hpp"
 
@@ -121,6 +122,18 @@ TEST_F(TransformationTestsF, MulMulMulFusion_not_supported_type) {
         model = std::make_shared<ov::Model>(OutputVector{mul2}, ParameterVector{input});
         manager.register_pass<ov::pass::LinOpSequenceFusion>();
     }
+}
+
+TEST_F(TransformationTestsF, MulMulFusion_mixed_const_types) {
+    auto input = std::make_shared<opset3::Parameter>(element::f16, Shape{1, 128, 3072});
+    auto mul1 = std::make_shared<ov::op::TypeRelaxed<opset3::Multiply>>(
+        element::TypeVector{element::f32, element::f32},
+        element::TypeVector{element::f16},
+        ov::op::TemporaryReplaceOutputType(input, element::f32).get(),
+        ov::op::TemporaryReplaceOutputType(opset3::Constant::create(element::f32, Shape{}, {2}), element::f32).get());
+    auto mul2 = std::make_shared<opset3::Multiply>(mul1, opset3::Constant::create(element::f16, Shape{}, {3}));
+    model = std::make_shared<ov::Model>(OutputVector{mul2}, ParameterVector{input});
+    manager.register_pass<ov::pass::LinOpSequenceFusion>();
 }
 
 TEST_F(TransformationTestsF, AddAddAddFusion) {

@@ -35,9 +35,22 @@ std::string utils::getPlatformByDeviceName(const std::string_view deviceName) {
     return std::string(platformName);
 }
 
-std::string utils::getCompilationPlatform(const ov::SoPtr<IEngineBackend>& engineBackend,
-                                          const std::string_view platform,
-                                          const std::string_view deviceId) {
+std::optional<IDevice::DeviceProperties> utils::getOnlineDeviceProperties(const std::shared_ptr<IEngineDevice>& device,
+                                                                          const std::string_view platform) {
+    if (device == nullptr) {
+        return std::nullopt;
+    }
+
+    // A platform other than the one of the device means offline compilation for that platform
+    if (platform != ov::intel_npu::Platform::AUTO_DETECT &&
+        device->getName() != ov::intel_npu::Platform::standardize(platform)) {
+        return std::nullopt;
+    }
+
+    return device->getDeviceProperties();
+}
+
+std::string utils::getOfflinePlatform(const std::string_view platform, const std::string_view deviceId) {
     // Platform parameter has a higher priority than deviceID
     if (platform != ov::intel_npu::Platform::AUTO_DETECT) {
         return ov::intel_npu::Platform::standardize(platform);
@@ -48,21 +61,11 @@ std::string utils::getCompilationPlatform(const ov::SoPtr<IEngineBackend>& engin
         return ov::intel_npu::Platform::standardize(utils::getPlatformByDeviceName(deviceId));
     }
 
-    // Automatic detection of compilation platform
-    if (engineBackend == nullptr) {
-        return std::string();
-    }
-
-    const auto availableDevicesNames = engineBackend->getDeviceNames();
-    if (availableDevicesNames.empty()) {
-        return std::string();
-    }
-
-    return ov::intel_npu::Platform::standardize(utils::getPlatformByDeviceName(availableDevicesNames.at(0)));
+    return std::string();
 }
 
-std::shared_ptr<IDevice> utils::getDeviceById(const ov::SoPtr<IEngineBackend>& engineBackend,
-                                              const std::string& deviceId) {
+std::shared_ptr<IEngineDevice> utils::getDeviceById(const ov::SoPtr<IEngineBackend>& engineBackend,
+                                                    const std::string& deviceId) {
     if (engineBackend == nullptr) {
         return nullptr;
     }
