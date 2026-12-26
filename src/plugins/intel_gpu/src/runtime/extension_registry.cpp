@@ -11,6 +11,7 @@
 #include <tuple>
 #include <unordered_set>
 
+#include "intel_gpu/primitives/external_op.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/so_extension.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
@@ -68,7 +69,6 @@ namespace {
 struct StagedKernel {
     ov::DiscreteTypeInfo op_type;
     std::shared_ptr<const ext::IGpuKernelProvider> provider;
-    std::string provider_id;
 };
 
 /**
@@ -88,21 +88,12 @@ public:
             error = "kernel provider has no operation type name";
             return false;
         }
-        const auto id = provider->provider_id();
-        if (id.empty()) {
-            error = std::string("kernel provider of operation type '") + op_type.name + "' has an empty provider id";
-            return false;
-        }
         if (op_types.count(op_type)) {
-            error = std::string("operation type '") + op_type.name + "' is registered twice by the same extension";
-            return false;
-        }
-        if (!provider_ids.insert(id).second) {
-            error = "provider id '" + id + "' is registered twice by the same extension";
+            error = "operation type '" + cldnn::derive_provider_id(op_type) + "' is registered twice by the same extension";
             return false;
         }
         op_types.insert(op_type);
-        kernels.push_back({op_type, std::move(provider), id});
+        kernels.push_back({op_type, std::move(provider)});
         return true;
     }
 
@@ -132,7 +123,6 @@ public:
 
 private:
     std::set<ov::DiscreteTypeInfo> op_types;
-    std::set<std::string> provider_ids;
     std::set<std::string> pass_names;
 };
 
@@ -162,7 +152,6 @@ void add_claimant(std::vector<size_t>& claimants, size_t claimant) {
 /// resolved independently of the load order.
 struct KernelClaim {
     ov::DiscreteTypeInfo op_type;
-    std::string provider_id;
     std::shared_ptr<const ext::IGpuKernelProvider> provider;
     size_t ext_index = 0;  // index into the committed extension names
 };
@@ -245,7 +234,7 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
         const size_t ext_index = extension_names.size();
         extension_names.push_back(ext_name);
         for (auto& kernel : staging.kernels) {
-            claims.push_back({kernel.op_type, kernel.provider_id, std::move(kernel.provider), ext_index});
+            claims.push_back({kernel.op_type, std::move(kernel.provider), ext_index});
         }
         committed_passes.push_back({gpu_ext->content_hash(), std::move(staging.passes)});
         registry->m_owners.push_back(ext);
@@ -279,73 +268,27 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
         }
     }
 
-    // Resolve the conflicts over every committed kernel. An operation type or a provider id claimed by several
-    // extensions is conflicted, and so is the partner key of every kernel that touches a conflicted key: a kernel is
-    // only committed when both of its keys are claimed by one extension, so no key ever resolves to a kernel whose
-    // partner key does not. Consequently no extension wins silently, while the other kernels of those extensions stay
+    // Resolve the conflicts over every committed kernel. The operation type is the only key: a type claimed by several
+    // extensions is conflicted, and no extension wins silently, while the other kernels of those extensions stay
     // usable. The claimant lists are collected in one pass over all kernels, so a third claimant is named and the
     // outcome is independent of the load order.
     std::map<ov::DiscreteTypeInfo, std::vector<size_t>> type_claimants;
-    std::map<std::string, std::vector<size_t>> id_claimants;
     for (const auto& claim : claims) {
         add_claimant(type_claimants[claim.op_type], claim.ext_index);
-        add_claimant(id_claimants[claim.provider_id], claim.ext_index);
-    }
-    const auto is_disputed = [](const auto& entry) {
-        return entry.second.size() > 1;
-    };
-    // Pass A: the keys claimed by more than one extension, each reported once together with its root cause.
-    std::set<ov::DiscreteTypeInfo> disputed_types;
-    std::set<std::string> disputed_ids;
-    for (const auto& entry : type_claimants) {
-        if (is_disputed(entry)) {
-            disputed_types.insert(entry.first);
-        }
-    }
-    for (const auto& entry : id_claimants) {
-        if (is_disputed(entry)) {
-            disputed_ids.insert(entry.first);
-        }
     }
     for (const auto& entry : type_claimants) {
-        if (disputed_types.count(entry.first) == 0) {
+        if (entry.second.size() < 2) {
             continue;
         }
-        const std::string message = std::string("operation type '") + entry.first.name +
+        const std::string message = std::string("operation type '") + cldnn::derive_provider_id(entry.first) +
                                     "' is registered by runtime extensions " + join_claimants(entry.second, extension_names);
         registry->m_conflicted_types[entry.first] = message;
         errors.push_back(message);
     }
-    for (const auto& entry : id_claimants) {
-        if (disputed_ids.count(entry.first) == 0) {
-            continue;
-        }
-        const std::string message = "provider id '" + entry.first + "' is registered by runtime extensions " +
-                                    join_claimants(entry.second, extension_names);
-        registry->m_conflicted_ids[entry.first] = message;
-        errors.push_back(message);
-    }
-    // Pass B: the partner keys. A key that is not disputed itself but only belongs to a disputed one is unavailable as
-    // a consequence of the pass A conflict rather than on its own: its diagnostic names the disputed key it follows
-    // from and stays out of `errors`, so that every root cause is reported exactly once.
     for (const auto& claim : claims) {
-        if (disputed_types.count(claim.op_type) == 0 && disputed_ids.count(claim.provider_id) != 0) {
-            registry->m_conflicted_types[claim.op_type] =
-                std::string("operation type '") + claim.op_type.name + "' is unavailable: its " +
-                registry->m_conflicted_ids.at(claim.provider_id);
+        if (registry->m_conflicted_types.count(claim.op_type) == 0) {
+            registry->m_by_type.emplace(claim.op_type, claim.provider);
         }
-        if (disputed_ids.count(claim.provider_id) == 0 && disputed_types.count(claim.op_type) != 0) {
-            registry->m_conflicted_ids[claim.provider_id] =
-                "provider id '" + claim.provider_id + "' is unavailable: its " + registry->m_conflicted_types.at(claim.op_type);
-        }
-    }
-    // Pass C: only the kernels whose two keys are available are committed.
-    for (const auto& claim : claims) {
-        if (registry->m_conflicted_types.count(claim.op_type) != 0 || registry->m_conflicted_ids.count(claim.provider_id) != 0) {
-            continue;
-        }
-        registry->m_by_type.emplace(claim.op_type, claim.provider);
-        registry->m_by_id.emplace(claim.provider_id, claim.provider);
     }
 
     const auto join_errors = [](const std::vector<std::string>& messages) {
@@ -407,19 +350,9 @@ std::shared_ptr<const ext::IGpuKernelProvider> GpuExtensionRegistry::find_provid
     return it == m_by_type.end() ? nullptr : it->second;
 }
 
-std::shared_ptr<const ext::IGpuKernelProvider> GpuExtensionRegistry::find_provider(const std::string& provider_id) const {
-    auto it = m_by_id.find(provider_id);
-    return it == m_by_id.end() ? nullptr : it->second;
-}
-
 std::string GpuExtensionRegistry::conflict_error(const ov::DiscreteTypeInfo& op_type) const {
     auto it = m_conflicted_types.find(op_type);
     return it == m_conflicted_types.end() ? std::string{} : it->second;
-}
-
-std::string GpuExtensionRegistry::conflict_error(const std::string& provider_id) const {
-    auto it = m_conflicted_ids.find(provider_id);
-    return it == m_conflicted_ids.end() ? std::string{} : it->second;
 }
 
 bool GpuExtensionRegistry::run_passes(ext::GpuPassStage stage, const std::shared_ptr<ov::Model>& model, const ext::GpuPassContext& ctx) const {

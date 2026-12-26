@@ -213,16 +213,20 @@ bool external_op_inst::check_dense(const layout& l) {
 std::shared_ptr<const ov::intel_gpu::ext::IGpuKernelProvider> external_op_inst::get_provider(const kernel_impl_params& params) {
     const auto desc = params.typed_desc<external_op>();
     const auto& registry = params.get_program().get_extension_context().registry;
-    OPENVINO_ASSERT(registry != nullptr, "[GPU] external_op ", desc->id, ": no runtime extension is registered, required provider: ", desc->provider_id);
-    if (const auto conflict = registry->conflict_error(desc->provider_id); !conflict.empty()) {
+    OPENVINO_ASSERT(registry != nullptr,
+                    "[GPU] external_op ",
+                    desc->id,
+                    ": no runtime extension is registered, required provider: ",
+                    cldnn::derive_provider_id(desc->op_type()));
+    if (const auto conflict = registry->conflict_error(desc->op_type()); !conflict.empty()) {
         OPENVINO_THROW("[GPU] external_op ", desc->id, ": ", conflict);
     }
-    auto provider = registry->find_provider(desc->provider_id);
+    auto provider = registry->find_provider(desc->op_type());
     OPENVINO_ASSERT(provider != nullptr,
                     "[GPU] external_op ",
                     desc->id,
                     ": kernel provider ",
-                    desc->provider_id,
+                    cldnn::derive_provider_id(desc->op_type()),
                     " is not registered");
     return provider;
 }
@@ -238,7 +242,7 @@ ov::intel_gpu::ext::DeviceCaps external_op_inst::get_device_caps(const kernel_im
 ov::intel_gpu::ext::NodeView external_op_inst::make_input_view(const kernel_impl_params& params) {
     const auto desc = params.typed_desc<external_op>();
     ov::intel_gpu::ext::NodeView view;
-    view.provider_id = desc->provider_id;
+    view.provider_id = cldnn::derive_provider_id(desc->op_type());
     view.attrs = desc->attrs;
     for (const auto& l : params.input_layouts) {
         view.inputs.push_back(to_tensor_desc(l));
@@ -291,7 +295,7 @@ std::string external_op_inst::to_string(const external_op_node& node) {
     auto node_info = node.desc_to_json();
 
     json_composite external_info;
-    external_info.add("provider_id", desc->provider_id);
+    external_info.add("provider_id", cldnn::derive_provider_id(desc->op_type()));
     node_info->add("external_op info", external_info);
 
     std::stringstream primitive_description;

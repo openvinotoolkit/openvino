@@ -153,11 +153,10 @@ Methods and their meaning:
 
 | Method | What to do |
 |---|---|
-| `provider_id()` | `"<Op>@ve<N>"`; stored in exported compiled models, must be stable |
 | `content_hash()` | return `std::string(kernels::sources_hash) + ":" + kernels::<op>_cl_hash` (provider logic + kernel source; both **generated**, never hand written; name rule: file `<op>.cl` -> `<op>_cl`; add every further kernel hash with `+`). It is stored in exported blobs: a change recompiles cached models that contain the op (models without it are not affected). A provider that also needs a pass of the same release must include that pass in the hash too (the hash must change when the pass changes) |
 | attributes (`view.attrs`) | nothing to implement: the plugin reads them with `ov::read_attributes` through `visit_attributes` (R4). They arrive with the canonical types of `openvino/runtime/extension/op_attributes.hpp`: float as `double`, integers as `int64_t`, `ov::Shape` and integer vectors as `std::vector<int64_t>`, enums and `ov::element::Type` as `std::string` |
 | `validate(NodeView)` | dtype/rank/device checks (`view.device.supports_fp16`); `false` = op unsupported on this device |
-| `infer_outputs(NodeView)` | output `TensorDesc`s from inputs only, no values; `view.outputs` is empty here (`provider_id`, `attrs`, `inputs`, `device` are valid); in every other callback `view.outputs` is valid |
+| `infer_outputs(NodeView)` | output `TensorDesc`s from inputs only, no values; `view.outputs` is empty here (`provider_id`, `attrs`, `inputs`, `device` are valid); in every other callback `view.outputs` is valid. `view.provider_id` is filled by the plugin (`"<Op>@ve<N>"`, derived from the registered operation type) for diagnostics and exported compiled models; the provider does not declare it |
 | `make_stages(NodeView)` | one `StageSpec` per kernel: name, `KernelLanguage::OCL`, `source = kernels::<op>_cl`, JIT `defines`, `build_options`, `args` |
 | `dispatch(stage, RuntimeView, DispatchSpec&)` | `gws`, `lws`, `scalars` (all shapes static here) |
 | optional `internal_buffers`, `execution_order`, `host_read_inputs` | scratch buffers (shape/attr dependent only), multi-stage order, small host-read inputs (a provider that declares any gets its dispatch recomputed on every execution) |

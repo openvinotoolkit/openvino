@@ -93,6 +93,9 @@ using inout_test::InoutTestOp;
 
 constexpr size_t kN = 16;
 
+/// Operation type of InoutProvider: the registry key of the primitive (the provider id `InoutTest@test` derives from it).
+const ov::DiscreteTypeInfo kInoutType{"InoutTestOp", "test"};
+
 /// The device of the test engine (--device_suffix) for tests that compile through ov::Core.
 std::string test_device_name() {
     const int id = cldnn::device_query::device_id;
@@ -110,9 +113,6 @@ const char* const kInoutKernelSource =
 
 class InoutProvider final : public IGpuKernelProvider {
 public:
-    std::string provider_id() const override {
-        return "InoutTest@test";
-    }
     std::string content_hash() const override {
         return "inout-test-1";
     }
@@ -145,9 +145,6 @@ public:
 // no INOUT input, while make_stages() binds input 1 as ArgKind::INOUT (the binding is only created in create_impl()).
 class CreateImplOnlyInoutProvider final : public IGpuKernelProvider {
 public:
-    std::string provider_id() const override {
-        return "CreateImplOnlyInout@test";
-    }
     std::string content_hash() const override {
         return "create-impl-only-inout-test-1";
     }
@@ -176,16 +173,13 @@ public:
 class InoutExtension final : public GpuExtension {
 public:
     bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
-        return registry.register_provider(ov::DiscreteTypeInfo{"InoutTestOp", "test"}, std::make_shared<InoutProvider>(), error);
+        return registry.register_provider(kInoutType, std::make_shared<InoutProvider>(), error);
     }
 };
 
 // Declares both inputs INOUT: the same producer then feeds two INOUT indices.
 class BothInputsInoutProvider final : public IGpuKernelProvider {
 public:
-    std::string provider_id() const override {
-        return "BothInputsInout@test";
-    }
     std::string content_hash() const override {
         return "both-inputs-inout-test-1";
     }
@@ -217,14 +211,14 @@ public:
 class BothInputsInoutExtension final : public GpuExtension {
 public:
     bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
-        return registry.register_provider(ov::DiscreteTypeInfo{"InoutTestOp", "test"}, std::make_shared<BothInputsInoutProvider>(), error);
+        return registry.register_provider(kInoutType, std::make_shared<BothInputsInoutProvider>(), error);
     }
 };
 
 class CreateImplOnlyInoutExtension final : public GpuExtension {
 public:
     bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
-        return registry.register_provider(ov::DiscreteTypeInfo{"InoutTestOp", "test"}, std::make_shared<CreateImplOnlyInoutProvider>(), error);
+        return registry.register_provider(kInoutType, std::make_shared<CreateImplOnlyInoutProvider>(), error);
     }
 };
 
@@ -426,7 +420,7 @@ void expect_inout_error(ov::Core& core, const std::shared_ptr<ov::Model>& model,
 
 // The primitive named `id`, whose input index 1 is written in place (ArgKind::INOUT).
 static external_op inout_copy_op(const primitive_id& id, const std::vector<input_info>& inputs) {
-    return external_op(id, inputs, "InoutTest@test", {}, 1, {data_types::f32}, {}, {1});
+    return external_op(id, inputs, kInoutType, {}, 1, {data_types::f32}, {}, {1});
 }
 
 
@@ -445,13 +439,13 @@ std::vector<float> read_back(const ov::Tensor& device_tensor) {
 // The INOUT inputs are part of the primitive: they take part in hash and comparison and survive serialization.
 TEST(external_op_inout_primitive, inout_inputs_take_part_in_hash_compare_and_serialization) {
     const std::vector<input_info> inputs = {input_info("x"), input_info("cache")};
-    const external_op plain("ext", inputs, "InoutTest@test", {}, 1, {data_types::f32}, {});
-    const external_op inout("ext", inputs, "InoutTest@test", {}, 1, {data_types::f32}, {}, {1});
+    const external_op plain("ext", inputs, kInoutType, {}, 1, {data_types::f32}, {});
+    const external_op inout("ext", inputs, kInoutType, {}, 1, {data_types::f32}, {}, {1});
     EXPECT_TRUE(plain.inout_inputs.empty());
     EXPECT_EQ(inout.inout_inputs, (std::vector<uint32_t>{1}));
     EXPECT_NE(plain.hash(), inout.hash());
     EXPECT_FALSE(plain == inout);
-    EXPECT_TRUE(inout == external_op("ext", inputs, "InoutTest@test", {}, 1, {data_types::f32}, {}, {1}));
+    EXPECT_TRUE(inout == external_op("ext", inputs, kInoutType, {}, 1, {data_types::f32}, {}, {1}));
 
     auto& engine = get_test_engine();
     std::stringstream storage;
@@ -505,7 +499,7 @@ TEST_F(ExternalOpInout, stage_binding_an_undeclared_inout_input_is_rejected) {
         ADD_FAILURE() << "a stage that binds an input as ArgKind::INOUT without declaring it in inout_inputs() is accepted";
     } catch (const ov::Exception& e) {
         const std::string message = e.what();
-        EXPECT_NE(message.find("CreateImplOnlyInout@test"), std::string::npos) << message;
+        EXPECT_NE(message.find("InoutTestOp@test"), std::string::npos) << message;
         EXPECT_NE(message.find("inout_inputs() does not declare it"), std::string::npos) << message;
     }
 }

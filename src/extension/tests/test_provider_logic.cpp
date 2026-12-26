@@ -125,7 +125,6 @@ TEST(SampleScaleAddProviderLogic, InferOutputsEqualsInput) {
 TEST(SampleScaleAddProviderLogic, StagesAndDispatch) {
     SampleScaleAddProvider provider;
     const auto view = make_view(ov::element::f32, {1, 3, 8, 8});
-    EXPECT_EQ(provider.provider_id(), std::string("SampleScaleAdd@ve1"));
     const auto stages = provider.make_stages(view);
     ASSERT_EQ(stages.size(), 1u);
     const auto& s = stages[0];

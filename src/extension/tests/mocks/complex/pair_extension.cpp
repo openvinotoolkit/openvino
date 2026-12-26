@@ -189,9 +189,6 @@ class PairProvider : public IGpuKernelProvider {
 public:
     explicit PairProvider(bool two_stages) : m_two_stages(two_stages) {}
 
-    std::string provider_id() const override {
-        return m_two_stages ? "ExtPair2@test" : "ExtPair@test";
-    }
     std::string content_hash() const override {
         return "test-pair-1";
     }
@@ -252,9 +249,6 @@ __kernel void KERNEL_NAME(const __global float* x, __global float* y, uint n, fl
 
 class HostScaleProvider : public IGpuKernelProvider {
 public:
-    std::string provider_id() const override {
-        return "ExtHostScale@test";
-    }
     std::string content_hash() const override {
         return "test-host-scale-1";
     }

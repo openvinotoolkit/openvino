@@ -263,9 +263,6 @@ class IGpuKernelProvider {
 public:
     virtual ~IGpuKernelProvider() = default;
 
-    /// @brief Stable provider id, e.g. "ExtScaleAdd@ve1". Stored in exported compiled models.
-    virtual std::string provider_id() const = 0;
-
     /// @brief Hash of kernel sources and provider logic. A mismatch invalidates cached compiled models that contain
     /// the operation (it is stored in exported blobs and checked on import). The logic of the passes of the same
     /// extension is covered by GpuExtension::content_hash() and is not part of this hash.
@@ -337,8 +334,8 @@ public:
     ///       an extension operation with a plugin pass (IGpuPassRegistry).
     /// @param op_type Operation type implemented by the provider
     /// @param provider Kernel provider, must not be null
-    /// @param error Set to the concrete conflict (operation type or provider id already registered) on failure
-    /// @return false if the provider is null or the operation type / provider id is already registered in this batch
+    /// @param error Set to the concrete conflict (operation type already registered) on failure
+    /// @return false if the provider is null or the operation type is already registered in this batch
     virtual bool register_provider(const ov::DiscreteTypeInfo& op_type,
                                    std::shared_ptr<const IGpuKernelProvider> provider,
                                    std::string& error) = 0;

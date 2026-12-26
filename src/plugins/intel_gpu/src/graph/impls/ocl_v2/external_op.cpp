@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "intel_gpu/primitives/external_op.hpp"
 #include "external_op.hpp"
 
 #include <algorithm>
@@ -237,7 +238,7 @@ private:
 ExternalContextPtr make_context(const RuntimeParams& params, std::shared_ptr<const gpu_ext::IGpuKernelProvider> provider) {
     auto ctx = std::make_shared<ExternalContext>();
     ctx->provider = std::move(provider);
-    ctx->provider_id = ctx->provider->provider_id();
+    ctx->provider_id = cldnn::derive_provider_id(params.typed_desc<external_op>()->op_type());
     ctx->content_hash = ctx->provider->content_hash();
     ctx->caps = external_op_inst::get_device_caps(params);
     ctx->host_read_inputs = params.typed_desc<external_op>()->host_read_inputs;
@@ -282,27 +283,23 @@ public:
     }
 
     void save(cldnn::BinaryOutputBuffer& ob) const override {
-        ob << m_ctx->provider_id;
         ob << m_ctx->content_hash;
         ob << _stages.size();
         PrimitiveImplOCL::save(ob);
     }
 
     void load(cldnn::BinaryInputBuffer& ib) override {
-        std::string provider_id;
         std::string content_hash;
         size_t n_stages = 0;
-        ib >> provider_id;
         ib >> content_hash;
         ib >> n_stages;
 
         const auto* params = static_cast<const kernel_impl_params*>(ib.getKernelImplParams());
         OPENVINO_ASSERT(params != nullptr, "[GPU] external_op: kernel impl params are not available on import");
         auto provider = external_op_inst::get_provider(*params);
-        OPENVINO_ASSERT(provider->provider_id() == provider_id, "[GPU] external_op: provider id mismatch on import");
         OPENVINO_ASSERT(provider->content_hash() == content_hash,
                         "[GPU] external_op: kernel provider ",
-                        provider_id,
+                        cldnn::derive_provider_id(params->typed_desc<external_op>()->op_type()),
                         " changed since the model was exported (content hash mismatch)");
 
         init_stages(make_context(*params, std::move(provider)), n_stages);

@@ -77,7 +77,7 @@ flowchart LR
   once any host input is declared, before every execution of every stage,
   allocates `internal_buffers()` (shape dependent only, host values are not
   available there) and follows `execution_order()`.
-- Export stores `provider_id`, `content_hash` and the stage count; import fails
+- Export stores `provider_id` (derived from the operation type, the only registry key), `content_hash` and the stage count; import fails
   (and Core recompiles) if the provider is missing or its hash changed.
 - Extension op types and provider ids are also reported in the execution-graph
   info of the compiled model (`graph.cpp`), not only in the blob.

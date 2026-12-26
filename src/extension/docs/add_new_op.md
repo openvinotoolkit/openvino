@@ -17,7 +17,10 @@
    tests use the OpenVINO API only; tests that need the op class belong to
    `ov_runtime_extension_unit_tests`.
 6. **GPU provider** (`src/gpu/ve1/providers/<op>_provider.{hpp,cpp}`):
-   - `provider_id()` = `"<Type>@ve<N>"`;
+   - the provider declares no id: the only registry key is the
+     `ov::DiscreteTypeInfo` passed to `register_provider`, and the plugin
+     derives `"<Type>@ve<N>"` from it for `NodeView::provider_id` (diagnostics,
+     exported compiled models);
    - `content_hash()` = `kernels::sources_hash` + generated
      `kernels::<kernel>_hash` (provider logic + kernel source; add every
      further kernel hash);

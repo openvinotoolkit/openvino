@@ -159,7 +159,7 @@ void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, co
     const std::string layer_name = layer_type_name_ID(op);
 
     ext::NodeView view;
-    view.provider_id = provider->provider_id();
+    view.provider_id = cldnn::derive_provider_id(op->get_type_info());
     view.attrs = ov::read_attributes(*op);
     for (size_t i = 0; i < op->get_input_size(); i++) {
         view.inputs.push_back(to_tensor_desc(op->get_input_element_type(i), op->get_input_partial_shape(i)));
@@ -197,7 +197,7 @@ void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, co
 
     cldnn::external_op prim(layer_name,
                             inputs,
-                            view.provider_id,
+                            op->get_type_info(),
                             view.attrs,
                             op->get_output_size(),
                             std::move(output_types),

@@ -29,11 +29,13 @@ namespace {
 
 using namespace ov::intel_gpu::ext;
 
+/// Operation type ScriptedExtension registers: the only registry key, so the topology uses it as well.
+const ov::DiscreteTypeInfo kScriptedOpType{"MultistageTestOp", "test"};
+
 // A provider whose hooks are defined by the test.
 class ScriptedProvider final : public IGpuKernelProvider {
 public:
     struct Script {
-        std::string id;
         std::vector<uint32_t> host_reads;
         std::vector<StageSpec> stages;
         std::function<std::vector<uint32_t>(const RuntimeView&, size_t)> order;  // empty: default of IGpuKernelProvider
@@ -43,9 +45,6 @@ public:
 
     explicit ScriptedProvider(Script script) : m_script(std::move(script)) {}
 
-    std::string provider_id() const override {
-        return m_script.id;
-    }
     std::string content_hash() const override {
         return "multistage-test-1";
     }
@@ -84,7 +83,7 @@ class ScriptedExtension final : public GpuExtension {
 public:
     explicit ScriptedExtension(std::shared_ptr<const IGpuKernelProvider> provider) : m_provider(std::move(provider)) {}
     bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
-        return registry.register_provider(ov::DiscreteTypeInfo{"MultistageTestOp", "test"}, m_provider, error);
+        return registry.register_provider(kScriptedOpType, m_provider, error);
     }
 
 private:
@@ -188,15 +187,15 @@ std::vector<float> read(const memory::ptr& mem) {
 }
 
 // Topology with the input "x" (static [1, 16] or dynamic [1, ?]), optionally the host-read input "sel", and the
-// operation "ext".
-topology make_topology(bool dynamic, bool with_selector, const std::string& provider_id) {
+// operation "ext" of the type ScriptedExtension registers.
+topology make_topology(bool dynamic, bool with_selector) {
     topology topology;
     topology.add(input_layout("x", {dynamic ? ov::PartialShape{1, -1} : ov::PartialShape{1, 16}, data_types::f32, format::bfyx}));
     if (with_selector) {
         topology.add(input_layout("sel", {ov::PartialShape{1}, data_types::i32, format::bfyx}));
-        topology.add(external_op("ext", {input_info("x"), input_info("sel")}, provider_id, {}, 1, {data_types::f32}, {1}));
+        topology.add(external_op("ext", {input_info("x"), input_info("sel")}, kScriptedOpType, {}, 1, {data_types::f32}, {1}));
     } else {
-        topology.add(external_op("ext", {input_info("x")}, provider_id, {}, 1, {data_types::f32}, {}));
+        topology.add(external_op("ext", {input_info("x")}, kScriptedOpType, {}, 1, {data_types::f32}, {}));
     }
     return topology;
 }
@@ -224,7 +223,6 @@ std::string error_of(const std::function<void()>& body) {
 TEST(external_op_multistage, execution_order_selected_by_host_value) {
     auto& engine = get_test_engine();
     ScriptedProvider::Script script;
-    script.id = "Multistage.Select@test";
     script.host_reads = {1};
     script.stages = {ocl_stage("plus_one", kPlusOneSource, kXToYWithN), ocl_stage("double", kDoubleSource, kXToYWithN)};
     script.order = [](const RuntimeView& view, size_t) {
@@ -235,7 +233,7 @@ TEST(external_op_multistage, execution_order_selected_by_host_value) {
     script.dispatch = dispatch_plus_one_or_double;
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
-    auto network = build_scripted_network(engine, make_topology(false, true, script.id), make_config(engine), provider);
+    auto network = build_scripted_network(engine, make_topology(false, true), make_config(engine), provider);
     auto x = make_f32(engine, 16);
     network->set_input_data("x", x);
     const auto x_values = read(x);
@@ -267,7 +265,6 @@ TEST(external_op_multistage, execution_order_selected_by_host_value) {
 TEST(external_op_multistage, host_value_changes_dispatch_static_shape) {
     auto& engine = get_test_engine();
     ScriptedProvider::Script script;
-    script.id = "Multistage.HostBlock@test";
     script.host_reads = {1};
     script.stages = {ocl_stage("block", kBlockSource, {{ArgKind::INPUT, 0}, {ArgKind::OUTPUT, 0}, {ArgKind::SCALAR, 0}, {ArgKind::SCALAR, 1}})};
     script.dispatch = [](uint32_t, const RuntimeView& view, DispatchSpec& out) {
@@ -279,7 +276,7 @@ TEST(external_op_multistage, host_value_changes_dispatch_static_shape) {
     };
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
-    auto network = build_scripted_network(engine, make_topology(false, true, script.id), make_config(engine), provider);
+    auto network = build_scripted_network(engine, make_topology(false, true), make_config(engine), provider);
     auto x = make_f32(engine, 16);
     network->set_input_data("x", x);
     const auto x_values = read(x);
@@ -299,7 +296,6 @@ TEST(external_op_multistage, host_value_changes_dispatch_static_shape) {
 TEST(external_op_multistage, host_value_changes_dispatch_dynamic_shape) {
     auto& engine = get_test_engine();
     ScriptedProvider::Script script;
-    script.id = "Multistage.HostBlockDynamic@test";
     script.host_reads = {1};
     script.stages = {ocl_stage("block", kBlockSource, {{ArgKind::INPUT, 0}, {ArgKind::OUTPUT, 0}, {ArgKind::SCALAR, 0}, {ArgKind::SCALAR, 1}})};
     script.dispatch = [](uint32_t, const RuntimeView& view, DispatchSpec& out) {
@@ -311,7 +307,7 @@ TEST(external_op_multistage, host_value_changes_dispatch_dynamic_shape) {
     };
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
-    auto network = build_scripted_network(engine, make_topology(true, true, script.id), make_config(engine), provider);
+    auto network = build_scripted_network(engine, make_topology(true, true), make_config(engine), provider);
 
     // Same shape with a new value, then new shapes with new values
     const std::vector<std::pair<size_t, int32_t>> runs = {{16, 4}, {16, 2}, {16, 4}, {24, 8}, {24, 3}, {10, 4}, {10, 5}};
@@ -332,7 +328,6 @@ TEST(external_op_multistage, host_value_changes_dispatch_dynamic_shape) {
 TEST(external_op_multistage, internal_buffer_is_shared_between_stages) {
     auto& engine = get_test_engine();
     ScriptedProvider::Script script;
-    script.id = "Multistage.Scratch@test";
     script.stages = {ocl_stage("to_scratch", kToScratchSource, {{ArgKind::INPUT, 0}, {ArgKind::INTERNAL, 0}, {ArgKind::SCALAR, 0}}),
                      ocl_stage("from_scratch", kFromScratchSource, {{ArgKind::INTERNAL, 0}, {ArgKind::OUTPUT, 0}, {ArgKind::SCALAR, 0}})};
     script.buffers = [](const RuntimeView& view) {
@@ -348,7 +343,7 @@ TEST(external_op_multistage, internal_buffer_is_shared_between_stages) {
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
     const auto check = [&](bool dynamic, const std::vector<size_t>& sizes) {
-        auto network = build_scripted_network(engine, make_topology(dynamic, false, script.id), make_config(engine), provider);
+        auto network = build_scripted_network(engine, make_topology(dynamic, false), make_config(engine), provider);
         for (const auto n : sizes) {
             auto x = make_f32(engine, n);
             network->set_input_data("x", x);
@@ -366,7 +361,6 @@ TEST(external_op_multistage, internal_buffer_is_shared_between_stages) {
 TEST(external_op_multistage, empty_execution_order_throws) {
     auto& engine = get_test_engine();
     ScriptedProvider::Script script;
-    script.id = "Multistage.EmptyOrder@test";
     script.stages = {ocl_stage("plus_one", kPlusOneSource, kXToYWithN), ocl_stage("double", kDoubleSource, kXToYWithN)};
     script.order = [](const RuntimeView&, size_t) {
         return std::vector<uint32_t>{};
@@ -375,7 +369,7 @@ TEST(external_op_multistage, empty_execution_order_throws) {
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
     const auto message = error_of([&] {
-        auto network = build_scripted_network(engine, make_topology(false, false, script.id), make_config(engine), provider);
+        auto network = build_scripted_network(engine, make_topology(false, false), make_config(engine), provider);
         network->set_input_data("x", make_f32(engine, 16));
         network->execute();
     });
@@ -387,7 +381,6 @@ TEST(external_op_multistage, empty_execution_order_throws) {
 TEST(external_op_multistage, cm_stage_is_rejected_by_the_plugin_when_use_cm_is_off) {
     auto& engine = get_test_engine();
     ScriptedProvider::Script script;
-    script.id = "Multistage.CmGate@test";
     script.stages = {ocl_stage("cm_stage", kPlusOneSource, kXToYWithN)};
     script.stages[0].language = KernelLanguage::CM;
     script.dispatch = dispatch_plus_one_or_double;
@@ -396,7 +389,7 @@ TEST(external_op_multistage, cm_stage_is_rejected_by_the_plugin_when_use_cm_is_o
     config.set_property(ov::intel_gpu::use_cm(false));
 
     const auto message = error_of([&] {
-        auto network = build_scripted_network(engine, make_topology(false, false, script.id), config, provider);
+        auto network = build_scripted_network(engine, make_topology(false, false), config, provider);
         network->set_input_data("x", make_f32(engine, 16));
         network->execute();
     });
@@ -407,7 +400,6 @@ TEST(external_op_multistage, cm_stage_is_rejected_by_the_plugin_when_use_cm_is_o
 TEST(external_op_multistage, out_of_range_stage_index_throws) {
     auto& engine = get_test_engine();
     ScriptedProvider::Script script;
-    script.id = "Multistage.BadIndex@test";
     script.stages = {ocl_stage("plus_one", kPlusOneSource, kXToYWithN), ocl_stage("double", kDoubleSource, kXToYWithN)};
     script.order = [](const RuntimeView&, size_t n_stages) {
         return std::vector<uint32_t>{0u, static_cast<uint32_t>(n_stages)};
@@ -416,7 +408,7 @@ TEST(external_op_multistage, out_of_range_stage_index_throws) {
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
     const auto message = error_of([&] {
-        auto network = build_scripted_network(engine, make_topology(false, false, script.id), make_config(engine), provider);
+        auto network = build_scripted_network(engine, make_topology(false, false), make_config(engine), provider);
         network->set_input_data("x", make_f32(engine, 16));
         network->execute();
     });

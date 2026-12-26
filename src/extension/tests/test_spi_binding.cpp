@@ -41,7 +41,8 @@ public:
             error = std::string("operation type '") + op_type.name + "' is registered twice";
             return false;
         }
-        provider_ids.push_back(provider->provider_id());
+        // The provider id is derived by the plugin from the operation type; the registry key is the type alone.
+        provider_ids.push_back(std::string(op_type.name) + "@" + (op_type.version_id == nullptr ? "" : op_type.version_id));
         providers.emplace(op_type.name, std::move(provider));
         return true;
     }

@@ -512,7 +512,7 @@ std::shared_ptr<ov::Model> Graph::get_runtime_model(std::vector<cldnn::primitive
             if (node.is_type<cldnn::external_op>()) {
                 ext_prim = std::static_pointer_cast<const cldnn::external_op>(node.get_primitive());
                 info[ov::exec_model_info::LAYER_TYPE] = ext_prim->origin_op_type_name;
-                info["ext_provider"] = ext_prim->provider_id;
+                info["ext_provider"] = cldnn::derive_provider_id(ext_prim->op_type());
                 for (const auto& attr : ext_prim->attrs) {
                     // bool is printed as "true"/"false"; all other canonical attribute types (integers, floating point
                     // values and vectors of them) print through their stream operator instead of ov::Any::as<std::string>().

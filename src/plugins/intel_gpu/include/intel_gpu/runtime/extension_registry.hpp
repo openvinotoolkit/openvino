@@ -37,11 +37,11 @@ void validate_extension_registry(const cldnn::ExecutionConfig& config, const Ext
  *
  * Built from ICore::get_extensions_copy(): each ext::GpuExtension registers its kernel providers and plugin-side passes
  * in bind(). Binding is transactional per extension: an extension that fails to bind or registers a pass name twice
- * leaves no partial entry behind and does not affect the healthy ones. An operation type or provider id claimed by
- * several extensions is conflicted: no extension serves it and conflict_error() reports it, the other entries of those
- * extensions stay usable. A pass name claimed by several extensions makes all the passes of the involved extensions
- * unavailable, while their kernels stay usable: no load order wins. A conflict is resolved independently of the load
- * order. The
+ * leaves no partial entry behind and does not affect the healthy ones. The operation type is the only key: a type
+ * claimed by several extensions is conflicted, no extension serves it and conflict_error() reports it with the names of
+ * the claimants, the other entries of those extensions stay usable. A pass name claimed by several extensions makes all
+ * the passes of the involved extensions unavailable, while their kernels stay usable: no load order wins. A conflict is
+ * resolved independently of the load order. The
  * registry keeps the extension objects alive for as long as it is referenced (e.g. by a compiled model) and implements
  * no registration interface, so it cannot be modified after creation.
  */
@@ -59,13 +59,11 @@ public:
                       std::string* pass_error = nullptr);
 
     std::shared_ptr<const ext::IGpuKernelProvider> find_provider(const ov::DiscreteTypeInfo& op_type) const;
-    std::shared_ptr<const ext::IGpuKernelProvider> find_provider(const std::string& provider_id) const;
 
-    /// @brief Diagnostic of an operation type / provider id claimed by more than one extension, empty if there is no
+    /// @brief Diagnostic of an operation type claimed by more than one extension, empty if there is no
     /// conflict. A conflicted key has no provider (find_provider() returns nullptr): the first loaded extension never wins
     /// silently, the users of the key have to fail with this message.
     std::string conflict_error(const ov::DiscreteTypeInfo& op_type) const;
-    std::string conflict_error(const std::string& provider_id) const;
 
     /// @brief Runs passes registered for `stage` on the model. Returns true if any pass was run.
     bool run_passes(ext::GpuPassStage stage, const std::shared_ptr<ov::Model>& model, const ext::GpuPassContext& ctx) const;
@@ -100,10 +98,8 @@ private:
     GpuExtensionRegistry();
 
     std::map<ov::DiscreteTypeInfo, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_type;
-    std::map<std::string, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_id;
-    // Keys claimed by several extensions: removed from the tables above, the value names the conflicting extensions.
+    // Operation types claimed by several extensions: removed from the table above, the value names the claimants.
     std::map<ov::DiscreteTypeInfo, std::string> m_conflicted_types;
-    std::map<std::string, std::string> m_conflicted_ids;
     // Sorted by (priority, name): the execution order, and therefore part of pass_fingerprint()
     std::vector<RegisteredPass> m_passes;
     std::vector<ov::Extension::Ptr> m_owners;

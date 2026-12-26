@@ -35,14 +35,9 @@ namespace {
 
 using namespace ov::intel_gpu::ext;
 
-constexpr const char* kProviderId = "DenseIoCopy@test";
-
 // out = in, one stage, dense f32 tensors
 class CopyProvider final : public IGpuKernelProvider {
 public:
-    std::string provider_id() const override {
-        return kProviderId;
-    }
     std::string content_hash() const override {
         return "dense-io-test-1";
     }
@@ -86,9 +81,6 @@ public:
 // A copy provider that records the views it gets in infer_outputs() and in make_stages().
 class InferProbeProvider final : public IGpuKernelProvider {
 public:
-    std::string provider_id() const override {
-        return "InferProbe@test";
-    }
     std::string content_hash() const override {
         return "infer-probe-test-1";
     }
@@ -161,7 +153,7 @@ program::ptr make_program(engine& engine, const topology& topology, const Execut
 }
 
 external_op copy_op(const primitive_id& id, const input_info& input) {
-    return external_op(id, {input}, kProviderId, {}, 1, {data_types::f32}, {});
+    return external_op(id, {input}, ov::DiscreteTypeInfo{"DenseIoCopy", "test"}, {}, 1, {data_types::f32}, {});
 }
 
 std::vector<float> read(const memory::ptr& mem) {
@@ -394,7 +386,7 @@ TEST(external_op_stages, static_dim_rejects_a_dynamic_dimension) {
     EXPECT_THROW(d.static_dim(2), ov::Exception);
 }
 
-// Per-extension isolation: when two extensions claim the same operation type / provider id, that key is conflicted (the
+// Per-extension isolation: when two extensions claim the same operation type (the only registry key), it is conflicted (the
 // first loaded extension never wins silently) and reported in `error`, while an unrelated healthy extension stays usable.
 TEST(extension_registry, binding_failure_isolates_only_the_failing_extension) {
     std::string error;
@@ -406,22 +398,18 @@ TEST(extension_registry, binding_failure_isolates_only_the_failing_extension) {
     ASSERT_NE(registry, nullptr);
     const ov::DiscreteTypeInfo conflicted_type{"DenseIoCopy", "test"};
     EXPECT_EQ(registry->find_provider(conflicted_type), nullptr);
-    EXPECT_EQ(registry->find_provider(std::string(kProviderId)), nullptr);
     EXPECT_NE(registry->conflict_error(conflicted_type).find("DenseIoCopy"), std::string::npos);
-    EXPECT_NE(registry->conflict_error(std::string(kProviderId)).find(kProviderId), std::string::npos);
     EXPECT_NE(error.find("DenseIoCopy"), std::string::npos) << error;
 
     const ov::DiscreteTypeInfo healthy_type{"InferProbe", "test"};
     EXPECT_NE(registry->find_provider(healthy_type), nullptr);
-    EXPECT_NE(registry->find_provider(std::string("InferProbe@test")), nullptr);
     EXPECT_TRUE(registry->conflict_error(healthy_type).empty());
-    EXPECT_TRUE(registry->conflict_error(std::string("InferProbe@test")).empty());
 
     error.clear();
     const auto healthy = ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()}, &error);
     ASSERT_NE(healthy, nullptr) << error;
     EXPECT_TRUE(error.empty());
-    EXPECT_NE(healthy->find_provider(std::string(kProviderId)), nullptr);
+    EXPECT_NE(healthy->find_provider(conflicted_type), nullptr);
 }
 
 // The attribute blob accepts exactly the canonical attribute types of openvino/runtime/extension/op_attributes.hpp.
@@ -501,7 +489,7 @@ TEST(external_op_infer_outputs, view_has_device_and_no_outputs_static_shape) {
     const auto provider = std::make_shared<InferProbeProvider>();
     topology topology;
     topology.add(input_layout("x", {ov::PartialShape{1, 16}, data_types::f32, format::bfyx}));
-    topology.add(external_op("ext", {input_info("x")}, "InferProbe@test", {}, 1, {data_types::f32}, {}));
+    topology.add(external_op("ext", {input_info("x")}, ov::DiscreteTypeInfo{"InferProbe", "test"}, {}, 1, {data_types::f32}, {}));
 
     network network(make_program(engine, topology, make_probe_config(engine, provider), make_probe_ext_ctx(provider)));
     auto x = engine.allocate_memory({ov::PartialShape{1, 16}, data_types::f32, format::bfyx});
@@ -518,7 +506,7 @@ TEST(external_op_infer_outputs, view_has_device_and_no_outputs_dynamic_shape) {
     const auto provider = std::make_shared<InferProbeProvider>();
     topology topology;
     topology.add(input_layout("x", {ov::PartialShape{1, -1}, data_types::f32, format::bfyx}));
-    topology.add(external_op("ext", {input_info("x")}, "InferProbe@test", {}, 1, {data_types::f32}, {}));
+    topology.add(external_op("ext", {input_info("x")}, ov::DiscreteTypeInfo{"InferProbe", "test"}, {}, 1, {data_types::f32}, {}));
 
     network network(make_program(engine, topology, make_probe_config(engine, provider), make_probe_ext_ctx(provider)));
     for (const int64_t n : {16, 24}) {
@@ -552,7 +540,7 @@ TEST(external_op_stages, dynamic_node_sees_minus_one_in_make_stages) {
     const auto provider = std::make_shared<InferProbeProvider>();
     topology topology;
     topology.add(input_layout("x", {ov::PartialShape{1, -1}, data_types::f32, format::bfyx}));
-    topology.add(external_op("ext", {input_info("x")}, "InferProbe@test", {}, 1, {data_types::f32}, {}));
+    topology.add(external_op("ext", {input_info("x")}, ov::DiscreteTypeInfo{"InferProbe", "test"}, {}, 1, {data_types::f32}, {}));
 
     network network(make_program(engine, topology, make_probe_config(engine, provider), make_probe_ext_ctx(provider)));
     for (const int64_t n : {16, 24}) {
@@ -568,4 +556,32 @@ TEST(external_op_stages, dynamic_node_sees_minus_one_in_make_stages) {
         ASSERT_FALSE(view.inputs.empty());
         EXPECT_EQ(view.inputs.at(0).dims, (std::vector<int64_t>{1, -1})) << "make_stages() saw a run-time static shape";
     }
+}
+
+// The operation type of a deserialized external_op is reconstructed on demand from the stored strings: it never points
+// into the storage of the source primitive, so cloning or destroying the source cannot dangle it.
+TEST(external_op_serialization, op_type_survives_load_clone_and_source_destruction) {
+    std::shared_ptr<external_op> loaded;
+    {
+        const external_op source("ext", {input_info("x")}, ov::DiscreteTypeInfo{"ExtRoundTrip", "ve1"}, {{"scale", 2.5}}, 1,
+                                 {data_types::f32}, {});
+        std::stringstream stream;
+        {
+            BinaryOutputBuffer ob(stream);
+            source.save(ob);
+        }
+        BinaryInputBuffer ib(stream, get_test_engine());
+        loaded = std::make_shared<external_op>();
+        loaded->load(ib);
+    }
+    // The source primitive, which owned the strings of its type info, is destroyed here.
+    const std::shared_ptr<primitive> cloned = loaded->clone();
+    loaded.reset();
+    const auto clone = std::static_pointer_cast<cldnn::external_op>(cloned);
+    const ov::DiscreteTypeInfo op_type = clone->op_type();
+    EXPECT_EQ(std::string(op_type.name), "ExtRoundTrip");
+    EXPECT_EQ(std::string(op_type.version_id), "ve1");
+    EXPECT_EQ(op_type, (ov::DiscreteTypeInfo{"ExtRoundTrip", "ve1"}));
+    EXPECT_EQ(derive_provider_id(op_type), "ExtRoundTrip@ve1");
+    EXPECT_EQ(clone->attrs.at("scale").as<double>(), 2.5);
 }

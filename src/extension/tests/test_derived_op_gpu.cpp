@@ -40,9 +40,6 @@ public:
 // y = -x: differs from the built-in Relu, so that a silent fallback to the inherited implementation is visible.
 class NegateProvider final : public IGpuKernelProvider {
 public:
-    std::string provider_id() const override {
-        return "DerivedRelu@test";
-    }
     std::string content_hash() const override {
         return "derived-op-test-1";
     }

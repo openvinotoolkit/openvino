@@ -239,9 +239,6 @@ void fill_dispatch(const RuntimeView& view, DispatchSpec& out) {
 /// @brief Single stage OpenCL provider of ve1::SampleScaleAdd.
 class SampleScaleAddProvider final : public IGpuKernelProvider {
 public:
-    std::string provider_id() const override {
-        return "SampleScaleAdd@ve1";
-    }
     std::string content_hash() const override {
         // A literal: the sample is not built from the sources of the library, so there is no generated sources_hash.
         return "ov-ext-sample-scale-add-v1";
