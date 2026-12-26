@@ -6,13 +6,17 @@
 #include "exceptions.hpp"
 #include "openvino/decompositions/low_precision_dequantize.hpp"
 #include "openvino/frontend/exception.hpp"
-#include "openvino/op/add.hpp"
-#include "openvino/op/convert.hpp"
-#include "openvino/op/divide.hpp"
 #include "openvino/op/select.hpp"
 #include "utils/common.hpp"
 
 using namespace ov::op;
+
+namespace ov::frontend::onnx::ai_onnx::detail {
+// Link with an existing translator
+extern std::shared_ptr<ov::Node> make_fake_quantize(const ov::Output<ov::Node>& y_scale,
+                                                    const ov::Output<ov::Node>& y_zero_point,
+                                                    const ov::Output<ov::Node>& data);
+}  // namespace ov::frontend::onnx::ai_onnx::detail
 
 namespace ov::frontend::onnx::com_microsoft::opset_1 {
 
@@ -34,11 +38,7 @@ ov::OutputVector qlinear_where(const ov::frontend::onnx::Node& node) {
 
     auto selected = std::make_shared<v1::Select>(condition, x_dequant, y_dequant);
 
-    auto scaled_result = std::make_shared<v1::Divide>(selected, z_scale);
-    auto quantise_result = std::make_shared<v0::Convert>(scaled_result, x.get_element_type());
-    auto final_output = std::make_shared<v1::Add>(quantise_result, z_zero_point);
-
-    return {final_output};
+    return {ai_onnx::detail::make_fake_quantize(z_scale, z_zero_point, selected)};
 }
 
 ONNX_OP("QLinearWhere", OPSET_SINCE(1), com_microsoft::opset_1::qlinear_where, MICROSOFT_DOMAIN);
