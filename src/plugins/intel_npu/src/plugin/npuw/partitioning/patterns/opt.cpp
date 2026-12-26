@@ -4,9 +4,14 @@
 
 #include "opt.hpp"
 
+#include <algorithm>
+#include <unordered_map>
+#include <unordered_set>
+
 #include "../../logging.hpp"
 #include "../../npuw_transformations/insert_vocab_sub128.hpp"
 #include "../../util.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/pattern/op/label.hpp"  // any_input
@@ -2622,6 +2627,135 @@ void untangleWeightConverts(const std::shared_ptr<ov::Model>& model) {
             copy->set_friendly_name(node->get_friendly_name() + "_npuw_reader_" + reader->first->get_friendly_name() +
                                     "_" + std::to_string(reader->second));
             ov::copy_runtime_info(node, copy);
+            reader->first->input(reader->second).replace_source_output(copy);
+        }
+    }
+}
+
+namespace {
+// Collect a small constant-only (weight) subgraph which produces `root`, e.g.
+// Const(i4) -> Convert -> Multiply(Const scale) -> Reshape(Const) -> Convert.
+// Returns false if anything but Constants feeds the subgraph, if it contains an
+// unexpected operation, if an intermediate value has readers outside of the
+// subgraph or if the subgraph is too large. On success, `nodes` gets all nodes
+// of the subgraph (including Constants, excluding `root`) in topological order.
+bool collectWeightSubgraph(const std::shared_ptr<ov::Node>& node,
+                           const std::shared_ptr<ov::Node>& root,
+                           std::vector<std::shared_ptr<ov::Node>>& nodes,
+                           std::unordered_set<ov::Node*>& visited) {
+    constexpr std::size_t MAX_NODES = 16u;
+    if (visited.count(node.get())) {
+        return true;
+    }
+    const bool is_const = ov::op::util::is_constant(node);
+    if (node != root) {
+        if (node->get_output_size() != 1u) {
+            return false;
+        }
+        if (!is_const && node->output(0).get_target_inputs().size() != 1u) {
+            return false;  // Intermediate values must be private to this subgraph (Constants may be shared)
+        }
+    }
+    if (!is_const && !ov::is_type<ov::op::v0::Convert>(node) && !ov::is_type<ov::op::v1::Multiply>(node) &&
+        !ov::is_type<ov::op::v1::Subtract>(node) && !ov::is_type<ov::op::v1::Reshape>(node) &&
+        !ov::is_type<ov::op::v1::Transpose>(node) && !ov::is_type<ov::op::v0::Unsqueeze>(node) &&
+        !ov::is_type<ov::op::v0::Squeeze>(node)) {
+        return false;
+    }
+    visited.insert(node.get());
+    if (!is_const) {
+        for (const auto& input : node->input_values()) {
+            if (!collectWeightSubgraph(input.get_node_shared_ptr(), root, nodes, visited)) {
+                return false;
+            }
+        }
+    }
+    if (node != root) {
+        if (nodes.size() >= MAX_NODES) {
+            return false;
+        }
+        nodes.push_back(node);
+    }
+    return true;
+}
+}  // namespace
+
+void untangleSharedMatMulWeights(const std::shared_ptr<ov::Model>& model) {
+    // A weight (a Constant or a constant-only decompression subgraph) may be shared by
+    // several MatMuls when the same layer is reused multiple times in the model (e.g.
+    // looped / recurrent-depth transformers). Instances of a repeated block which contain
+    // such a weight then differ from the other instances: the weight is either seen as a
+    // shared (non-bankable) constant, or a weight-sized tensor is passed between
+    // submodels as an activation. Give every MatMul reader its own copy of the weight
+    // subgraph. Constant copies share the same data buffer, so no extra memory is used.
+    for (const auto& node : model->get_ordered_ops()) {
+        if (node->get_output_size() != 1u) {
+            continue;
+        }
+        const auto targets = node->output(0).get_target_inputs();
+        if (targets.size() <= 1u) {
+            continue;
+        }
+        const bool all_matmul_weights = std::all_of(targets.begin(), targets.end(), [](const ov::Input<ov::Node>& t) {
+            return ov::is_type<ov::op::v0::MatMul>(t.get_node()) && t.get_index() == 1u;
+        });
+        if (!all_matmul_weights) {
+            continue;
+        }
+        std::vector<std::shared_ptr<ov::Node>> weight_nodes;
+        if (ov::op::util::is_constant(node)) {
+            if (node->get_output_partial_shape(0).rank().get_length() < 2) {
+                continue;  // Not a weight
+            }
+        } else {
+            std::unordered_set<ov::Node*> visited;
+            if (!ov::is_type<ov::op::v0::Convert>(node) && !ov::is_type<ov::op::v1::Multiply>(node) &&
+                !ov::is_type<ov::op::v1::Reshape>(node) && !ov::is_type<ov::op::v1::Transpose>(node)) {
+                continue;
+            }
+            if (!collectWeightSubgraph(node, node, weight_nodes, visited)) {
+                continue;  // Not a weight - e.g. an activation
+            }
+        }
+
+        std::vector<std::pair<ov::Node*, std::size_t>> readers;
+        for (const auto& target : targets) {
+            readers.emplace_back(target.get_node(), target.get_index());
+        }
+        // Stable order and names, so a dumped partitioning plan can be reused
+        std::sort(readers.begin(), readers.end(), [](const auto& lhs, const auto& rhs) {
+            return std::make_pair(lhs.first->get_friendly_name(), lhs.second) <
+                   std::make_pair(rhs.first->get_friendly_name(), rhs.second);
+        });
+        auto reader = readers.begin();
+        while (++reader != readers.end()) {
+            const auto suffix =
+                "_npuw_reader_" + reader->first->get_friendly_name() + "_" + std::to_string(reader->second);
+            std::unordered_map<ov::Node*, std::shared_ptr<ov::Node>> cloned;
+            auto clone_node = [&](const std::shared_ptr<ov::Node>& orig) {
+                ov::OutputVector inputs;
+                for (const auto& input : orig->input_values()) {
+                    inputs.push_back(ov::Output<ov::Node>(cloned.at(input.get_node()), input.get_index()));
+                }
+                auto copy = orig->clone_with_new_inputs(inputs);
+                copy->set_friendly_name(orig->get_friendly_name() + suffix);
+                ov::copy_runtime_info(orig, copy);
+                if (ov::op::util::is_constant(orig)) {
+                    // The data is not changed (it is shared with the original Constant), so keep its
+                    // location in the weights file. WeightlessCacheAttribute is not copyable by design.
+                    const auto& orig_rt_info = orig->get_rt_info();
+                    auto wl_attr = orig_rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static());
+                    if (wl_attr != orig_rt_info.end()) {
+                        copy->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] = wl_attr->second;
+                    }
+                }
+                cloned[orig.get()] = copy;
+                return copy;
+            };
+            for (const auto& weight_node : weight_nodes) {
+                clone_node(weight_node);
+            }
+            auto copy = clone_node(node);
             reader->first->input(reader->second).replace_source_output(copy);
         }
     }
