@@ -277,8 +277,11 @@ Only if the op is produced by a fusion/decomposition. Two examples live in `test
 `FuseSampleScaleAdd` (`Add(Mul(x, alpha), beta) -> SampleScaleAdd`) and `FuseSampleScaleAddRelu`
 (`Relu(SampleScaleAdd) -> SampleScaleAdd(relu)`), registered right after it.
 Passes are registered through `IGpuPassRegistry::register_pass()`, reached from `GpuExtension::bind()`, at `PRE_GPU_TRANSFORMATIONS` only (`POST_GPU_TRANSFORMATIONS`
-does not exist in the SPI). **The registration order is the execution order**: a pass that consumes what another pass
-produces must be registered right after it. `GpuExtension::content_hash()` must change when any pass changes.
+does not exist in the SPI). **The execution order is `(GpuPassDescriptor::priority, name)` over all loaded extensions,
+not the registration order**: a lower `priority` runs first and ties are broken by `name`, so a pass that consumes what
+another pass produces gets a higher `priority` (the sample uses 0 and 1, see `kFuseScaleAddPriority` and
+`kFuseScaleAddReluPriority` in its `bind()`). `name` and `priority` are inputs of the pass fingerprint, so a different
+pass set or order never shares a model cache entry. `GpuExtension::content_hash()` must change when any pass changes.
 The passes run only for a compilation that sets `ov::internal::enable_runtime_extension_passes`
 (`ENABLE_RUNTIME_EXTENSION_PASSES`); tests must pass it in the compile config.
 Naming convention of a fused node (same as built-in fusions): keep the friendly
@@ -354,7 +357,11 @@ layout below are all in `tests/mocks/sample/sample_extension.cpp`.
 - `gws` not a multiple of `lws`.
 - Tests that include the op class in `ov_runtime_extension_tests` (belongs in the unit target).
 - Adding a version conditional on the SPI to any source: the tree is built for exactly one SPI (R9).
-- Registering a pass at `POST_GPU_TRANSFORMATIONS`: the SPI has PRE only, register the pass after the one it extends.
+- Registering a pass at `POST_GPU_TRANSFORMATIONS`: the SPI has PRE only.
+- Expecting the registration order to be the execution order: the passes run by `(priority, name)`, so a pass that
+  consumes the output of another one needs a higher `priority`, not a later `register_pass()`.
+- Reading the dimensions of a `TensorDesc` directly: its storage is private. Use `rank()`, `is_dynamic(i)`,
+  `static_dim(i)` and `element_count()` (`static_dim()` and `element_count()` throw on a dynamic dimension).
 - Changing an existing op's semantics instead of adding a new `ve<N>`.
 - Registering a provider for an OpenVINO op type (e.g. `ov::op::v1::Add`) to replace its kernel: the GPU plugin
   uses built-in factories first, so it is never called. Rewrite the op into a `ve<N>` op with a plugin pass instead.

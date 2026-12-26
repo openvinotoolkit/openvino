@@ -45,11 +45,12 @@ flowchart LR
 ## GPU plugin
 
 - `Plugin::get_config_for_device()` attaches a frozen `GpuExtensionRegistry`
-  (providers by op type / id, passes, content hash) to every
+  (providers keyed by `ov::DiscreteTypeInfo` — the operation type is the only
+  key —, passes, content hash) to every
   `ExecutionConfig` used for compile / import / query.
 - Every load of the library goes through `ov::Core::add_extension(path)`, which deduplicates by library handle, so the
   registry binds an extension once per `ov::Core`. Every extension is bound in isolation: one that fails, throws,
-  registers passes without a content hash, or registers a provider id or pass name that is already bound (two different
+  registers passes without a content hash, or registers an operation type or a pass name that is already bound (two different
   extensions, or two different copies of the library) is skipped and reported, while the healthy extensions stay usable;
   the error is reported by the compilations that need the extension.
 - Transformations: the passes registered through `GpuExtension::bind()` run at
@@ -77,8 +78,9 @@ flowchart LR
   once any host input is declared, before every execution of every stage,
   allocates `internal_buffers()` (shape dependent only, host values are not
   available there) and follows `execution_order()`.
-- Export stores `provider_id` (derived from the operation type, the only registry key), `content_hash` and the stage count; import fails
-  (and Core recompiles) if the provider is missing or its hash changed.
+- Export stores the name and version_id of the operation type (the only registry key, from which the provider identity
+  `"<name>@<version_id>"` is derived), `content_hash` and the stage count; import fails (and Core recompiles) if the provider is missing or its hash
+  changed.
 - Extension op types and provider ids are also reported in the execution-graph
   info of the compiled model (`graph.cpp`), not only in the blob.
 - Model cache compatibility, two independent mechanisms:

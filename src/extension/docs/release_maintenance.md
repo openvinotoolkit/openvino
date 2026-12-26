@@ -27,17 +27,34 @@ Each release branch carries its own source: `master` targets master OV, `extensi
 source carries a version conditional (R9, enforced by `check_purity.py`). On a release branch the SPI is the release's
 own, so the branch keeps neither a snapshot of an older SPI nor a simulation of the adaptation to it.
 
-A release branch adds an operation, a fix or a backport only; a change of the SPI layout is made on `master` and reaches
-N-1 only through a new release. Work that does not fit an N-1 branch (a new operation that also needs a new OpenVINO-side
-change) waits for the next release.
+## What a release branch accepts
+
+Here `<N>` is the newest released version (the "N-1" of the extension design, whose N is the next release on
+`master`). The same operation can be added on two different branches, and each of them has its own condition: on `master` it
+is a release feature, on the release branch of that release it is a backport that the release owner approves.
+
+| Branch | Accepts | Refuses |
+|---|---|---|
+| `master` | A new operation (or a change of existing semantics under a new `ve<N>`), a new SPI field, a new pass slot, a fix | — |
+| `extension/releases/<N>` | Fixes; a backport the release owner approves, **including a new operation**, provided it needs no OpenVINO-side change | A new operation that needs a change outside `src/extension/` (an SPI type or field, an `external_op` behaviour, `ArgKind`): that change belongs to the next release |
+| `extension/releases/<N-1>` | Fixes only: a correction of an operation or of the library that already ships in that release, cherry-picked from the branch of a newer release or written there directly | A new operation: this branch carries only the operations added while its release was the current one |
+
+Consequences:
+
+- A change of the SPI layout (any field or type of `gpu_extension_api.hpp`) is made on `master` and is never backported: it ships with the next release; no release branch carries it as an adaptation, because a release branch is built against the
+  SDK of its own release and the SPI has no version macro (see above).
+- An operation that also needs a new OpenVINO-side change is never added to a release branch: the OpenVINO side of the
+  change always comes from the next release, so the operation waits for it (it is developed on `master` and released
+  with the release that carries both).
+- A fix is accepted on every supported branch, because it changes no contract between the extension and its release.
 
 ## Branches
 
 | Branch | Content | Build | Support |
 |---|---|---|---|
-| `master` | `src/extension/` for master OV | in-tree, `ENABLE_OV_RUNTIME_EXTENSION=ON` | features, new ops |
-| `extension/releases/<N>` (fork) | snapshot at the release tag + backports | standalone against official N SDK | fixes, approved new ops |
-| `extension/releases/<N-1>` | same | standalone against official N-1 SDK | fixes only |
+| `master` | `src/extension/` for master OV | in-tree, `ENABLE_OV_RUNTIME_EXTENSION=ON` | features, new ops, SPI changes |
+| `extension/releases/<N>` (fork) | snapshot at the release tag + backports | standalone against official N SDK | fixes, approved new ops (no OpenVINO-side change) |
+| `extension/releases/<N-1>` | same | standalone against official N-1 SDK | fixes only (see "What a release branch accepts") |
 | older | frozen | — | EOL |
 
 Backports only touch `src/extension/**`, use `git cherry-pick -x`, keep

@@ -18,6 +18,9 @@ src/extension/
 │   └── gpu/binder/                        the GPU adapter layer, no version conditional at all
 ├── tests/
 │   ├── mocks/sample/      the sample extension (SampleScaleAdd, provider, two PRE passes), MODULE + unit tests
+│   ├── mocks/complex/     a multi-input / multi-output multi-stage extension (pair extension), host-read scalar, cache
+│   ├── mocks/protocol/    one mock library per C ABI handshake case (mismatch, reentrancy, legacy entry point,
+│   │                      entry points of a dependency)
 │   └── *.cpp              handshake, loading, lifecycle, sample op, provider logic, SPI binding
 ├── tools/                 check_purity.py, check_op_completeness.py, check_exports.py, test_version_script.py,
 │                          test_embed_kernels.py
@@ -104,8 +107,9 @@ Kernel providers implement `ov::intel_gpu::ext::IGpuKernelProvider`; everything 
 plugin-side passes — PRE transformations only). The GPU plugin executes providers through its
 generic `external_op` primitive (the exec graph reports the extension op type, e.g. `SampleScaleAdd` for the sample,
 with `ext_provider`, `ext_attr.*` and the fused op names), supports static and dynamic shapes, and stores
-`provider_id` + `content_hash` in exported blobs so cached models are rebuilt when the kernels change. The adapter
-`src/gpu/binder/` has no version conditional: it is built for exactly the SPI of this tree.
+the operation type (`"<Op>@ve<N>"`, from which the provider identity is derived) + `content_hash` in exported blobs so
+cached models are rebuilt when the kernels change. The adapter `src/gpu/binder/` has no version conditional: it is
+built for exactly the SPI of this tree.
 
 ## Tests
 
