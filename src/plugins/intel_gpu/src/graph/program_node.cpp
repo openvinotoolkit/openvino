@@ -1703,8 +1703,16 @@ program_node::onednn_binary_post_op program_node::make_onednn_binary_post_op(lay
         res.md = dnnl::memory::desc(res.dims, res.dt, res.tag);
     } else if (is_type<fully_connected>()) {
         auto input_size = this->as<fully_connected>().get_primitive()->input_size;
-        for (size_t i = 0; i < input_size; i++) {
-            res.dims.push_back(in.get_dim(i));
+        const auto& in_pshape = in.get_partial_shape();
+        if (get_program().is_new_shape_infer() && in_pshape.is_static() && in_pshape.size() < input_size) {
+            res.dims.assign(input_size - in_pshape.size(), 1);
+            for (const auto& d : in_pshape) {
+                res.dims.push_back(d.get_length());
+            }
+        } else {
+            for (size_t i = 0; i < input_size; i++) {
+                res.dims.push_back(in.get_dim(i));
+            }
         }
         res.dt = onednn::convert_data_type(in.data_type);
         res.tag = onednn::convert_gemm_data_format(res.dims, in.format);
