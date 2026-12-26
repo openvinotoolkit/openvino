@@ -19,16 +19,14 @@
 #   define DATA_SET_OFFSET(b, f) INPUT0_GET_INDEX(b, f, 0, 0)
 #endif
 
-// Stats and finalize kernels share one program, so guard against redefinition.
-#ifndef MVN_FSV16_MERGE_STATS_DEFINED
-#define MVN_FSV16_MERGE_STATS_DEFINED
 // f32 partial means are combined relative to one partial's mean, so equal means stay exact.
 #if INPUT0_TYPE_SIZE == 4
 #   define REF_MEAN(n, mean) ((n) > 0.f ? (mean) : 0.f)
 #else
 #   define REF_MEAN(n, mean) 0.f
 #endif
-inline void mvn_fsv16_merge_stats(float* n, float* mean, float* m2, float nb, float mb, float m2b) {
+
+inline void FUNC(mvn_fsv16_merge_stats)(float* n, float* mean, float* m2, float nb, float mb, float m2b) {
     const float total = *n + nb;
     if (total > 0.f) {
         const float frac = nb / total;
@@ -39,7 +37,6 @@ inline void mvn_fsv16_merge_stats(float* n, float* mean, float* m2, float nb, fl
         *n = total;
     }
 }
-#endif
 
 #if MVN_KERNEL_STATS
 
@@ -203,7 +200,7 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
     float tn = 0.f, tmean = 0.f, tm2 = 0.f;
     for (uint i = 0; i < FINALIZE_PARTS; ++i) {
         const uint idx = (i * FSV + lane) * 3;
-        mvn_fsv16_merge_stats(&tn, &tmean, &tm2, slm[idx], slm[idx + 1], slm[idx + 2]);
+        FUNC_CALL(mvn_fsv16_merge_stats)(&tn, &tmean, &tm2, slm[idx], slm[idx + 1], slm[idx + 2]);
     }
     const float var = fmax(tm2 / ITEMS_NUM, 0.f);
 
@@ -221,3 +218,4 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
 #undef ROWS
 #undef SG_NUM
 #undef DATA_SET_OFFSET
+#undef REF_MEAN
