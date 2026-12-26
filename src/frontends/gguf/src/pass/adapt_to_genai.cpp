@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -343,6 +345,31 @@ ov::Output<ov::Node> pad_media_placeholders(const ov::Model& model, const ov::Ou
     if (!media.get_node())
         return ids;
     return make_shared<ov::op::v1::Select>(media, ov::op::v0::Constant::create(ov::element::i64, {}, {pad}), ids);
+}
+
+// Shape simplification copies the tag to replacements and input squeezes; the last tagged node is the output.
+void publish_decoder_layer_outputs(const std::shared_ptr<ov::Model>& model) {
+    std::map<int64_t, std::shared_ptr<ov::Node>> layers;
+    std::unordered_map<std::string, size_t> names;
+    const auto ops = model->get_ordered_ops();
+    for (const auto& node : ops) {
+        ++names[node->get_friendly_name()];
+        auto& info = node->get_rt_info();
+        if (const auto it = info.find(decoder_layer_output_key()); it != info.end()) {
+            layers[it->second.as<int64_t>()] = node;
+            info.erase(it);
+        }
+    }
+    if (layers.empty())
+        return;
+    std::string json = "{\"layers\":{";
+    for (const auto& [layer, node] : layers) {
+        if (names[node->get_friendly_name()] != 1)
+            node->set_friendly_name(decoder_layer_output_key() + "." + std::to_string(layer));
+        json += (json.back() == '{' ? "\"" : ",\"") + std::to_string(layer) + "\":{\"producer\":\"" +
+                node->get_friendly_name() + "\",\"output_index\":0}";
+    }
+    model->set_rt_info(json + "}}", "hidden_states_decoder_layers");
 }
 
 }  // namespace
@@ -740,7 +767,9 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
         multimodal_positions ? ov::PartialShape{three_section_positions ? 3 : 4, -1, -1} : ov::PartialShape{-1, -1});
     name_output(position_ids, "position_ids");
     std::shared_ptr<v0::Parameter> token_type_ids;
-    if (inputs_embeds && contract.image_attention != ModelContract::ImageAttentionMode::CAUSAL) {
+    // A builder-visible row type (inp_token_types) is fed from token_type_ids in both input modes.
+    auto inp_token_types = find_parameter(model, "inp_token_types");
+    if (inp_token_types || (inputs_embeds && contract.image_attention != ModelContract::ImageAttentionMode::CAUSAL)) {
         token_type_ids = make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
         name_output(token_type_ids, "token_type_ids");
     }
@@ -811,6 +840,10 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     auto tokens_i32 = make_shared<v0::Convert>(input_ids, ov::element::i32);
     auto tokens_4d = make_shared<v1::Reshape>(tokens_i32, shape_1_1_batch_seq, false);
     inp_tokens->output(0).replace(tokens_4d->output(0));
+    if (inp_token_types) {
+        auto types_i32 = make_shared<v0::Convert>(token_type_ids, ov::element::i32);
+        inp_token_types->output(0).replace(make_shared<v1::Reshape>(types_i32, shape_1_1_batch_seq, false)->output(0));
+    }
 
     ov::Output<ov::Node> pos_i32 = make_shared<v0::Convert>(position_ids, ov::element::i32);
     if (multimodal_positions) {
@@ -1048,106 +1081,119 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     // Keep the input's batch dimension, including when beam search expands it.
     // Keep ownership while add_results() may reallocate the model's ResultVector below.
     const std::shared_ptr<ov::op::v0::Result> old_result = model->get_results()[0];
-    auto logits_src = old_result->input_value(0);
+    // A model whose first output is a declared sequence output returns hidden states only.
+    const bool has_logits =
+        std::none_of(contract.sequence_outputs.begin(), contract.sequence_outputs.end(), [&](const auto& name) {
+            return has_output_name(old_result, name);
+        });
+    ov::ResultVector auxiliary_results;
+    if (has_logits) {
+        auto logits_src = old_result->input_value(0);
 
-    // genai's gather/slice-before-matmul only finds the LM head as Result <- MatMul (optionally
-    // behind Add / Transpose / [Multiply ->] Divide -> Tanh -> Multiply) with a rank-3 input. Without it, PA
-    // prefill projects every prompt token to vocab, which exhausts GPU memory at long context.
-    std::shared_ptr<v0::MatMul> lm_head;
-    std::vector<std::shared_ptr<ov::Node>> head_chain;  // ops between the head and the Result
-    constexpr size_t max_head_chain = 5;
-    for (auto out = logits_src; head_chain.size() < max_head_chain;) {
-        const auto node = out.get_node_shared_ptr();
-        if ((lm_head = ov::as_type_ptr<v0::MatMul>(node))) {
-            break;
-        }
-        if (ov::is_type<v0::Unsqueeze>(node) || ov::is_type<v1::Reshape>(node)) {
-            const auto axes = ov::as_type_ptr<v0::Constant>(node->get_input_node_shared_ptr(1));
-            const bool restored_layout =
-                ov::is_type<v1::Reshape>(node) || (axes && axes->cast_vector<int64_t>() == std::vector<int64_t>{1});
-            const auto head = ov::as_type_ptr<v0::MatMul>(node->get_input_node_shared_ptr(0));
-            if (restored_layout && head && head->get_output_partial_shape(0).rank() == 3) {
-                ov::replace_output_update_name(node->output(0), head->output(0));
-                lm_head = head;
+        // genai's gather/slice-before-matmul only finds the LM head as Result <- MatMul (optionally
+        // behind Add / Transpose / [Multiply ->] Divide -> Tanh -> Multiply) with a rank-3 input. Without it, PA
+        // prefill projects every prompt token to vocab, which exhausts GPU memory at long context.
+        std::shared_ptr<v0::MatMul> lm_head;
+        std::vector<std::shared_ptr<ov::Node>> head_chain;  // ops between the head and the Result
+        constexpr size_t max_head_chain = 5;
+        for (auto out = logits_src; head_chain.size() < max_head_chain;) {
+            const auto node = out.get_node_shared_ptr();
+            if ((lm_head = ov::as_type_ptr<v0::MatMul>(node))) {
+                break;
             }
-            break;
-        }
-        if (!ov::is_type<v1::Multiply>(node) && !ov::is_type<v0::Tanh>(node)) {
-            break;
-        }
-        head_chain.push_back(node);
-        out = node->input_value(0);
-    }
-    const auto& hidden_ps = lm_head ? lm_head->get_input_partial_shape(0) : ov::PartialShape::dynamic();
-    if (lm_head && hidden_ps.rank().is_static() && (hidden_ps.size() == 3 || hidden_ps.size() == 4) &&
-        hidden_ps[hidden_ps.size() - 1].is_static() && lm_head->get_input_partial_shape(1).size() == 2) {
-        const auto sequence_and_hidden_dims =
-            v0::Constant::create(ov::element::i64, {2}, {int64_t{-1}, hidden_ps[hidden_ps.size() - 1].get_length()});
-        const auto hidden_3d_shape = make_shared<v0::Concat>(ov::OutputVector{batch_len, sequence_and_hidden_dims}, 0);
-        auto hidden_3d =
-            make_shared<v1::Reshape>(lm_head->input_value(0), hidden_3d_shape, false);  // [batch, seq, hidden]
-        lm_head->input(0).replace_source_output(hidden_3d);
-        lm_head->revalidate_and_infer_types();
-        // Softcap: scalar constants keep the chain rank-3, and the scale feeding Tanh becomes x / cap.
-        for (auto it = head_chain.rbegin(); it != head_chain.rend(); ++it) {
-            auto node = *it;
-            if (ov::is_type<v1::Multiply>(node)) {
-                const auto c = ov::as_type_ptr<v0::Constant>(node->get_input_node_shared_ptr(1));
-                if (c && ov::shape_size(c->get_shape()) == 1) {
-                    const float value = c->cast_vector<float>()[0];
-                    const bool first_scale =
-                        std::next(it) != head_chain.rend() && ov::is_type<v0::Tanh>(*std::next(it));
-                    const auto scalar =
-                        v0::Constant::create(c->get_element_type(), {}, {first_scale ? 1.0f / value : value});
-                    if (first_scale) {
-                        auto div = make_shared<v1::Divide>(node->input_value(0), scalar);
-                        ov::copy_runtime_info(node, div);
-                        ov::replace_node(node, div);
-                        continue;
-                    }
-                    if (head_chain.size() == 1 && lm_head->output(0).get_target_inputs().size() == 1) {
-                        // Scale activations instead of weights to keep the compressed head visible to GenAI.
-                        auto scaled_hidden = make_shared<v1::Multiply>(hidden_3d, scalar);
-                        ov::copy_runtime_info(node, scaled_hidden);
-                        lm_head->input(0).replace_source_output(scaled_hidden);
-                        lm_head->revalidate_and_infer_types();
-                        ov::replace_output_update_name(node->output(0), lm_head->output(0));
-                        continue;
-                    }
-                    node->input(1).replace_source_output(scalar);
+            if (ov::is_type<v0::Unsqueeze>(node) || ov::is_type<v1::Reshape>(node)) {
+                const auto axes = ov::as_type_ptr<v0::Constant>(node->get_input_node_shared_ptr(1));
+                const bool restored_layout =
+                    ov::is_type<v1::Reshape>(node) || (axes && axes->cast_vector<int64_t>() == std::vector<int64_t>{1});
+                const auto head = ov::as_type_ptr<v0::MatMul>(node->get_input_node_shared_ptr(0));
+                if (restored_layout && head && head->get_output_partial_shape(0).rank() == 3) {
+                    ov::replace_output_update_name(node->output(0), head->output(0));
+                    lm_head = head;
                 }
+                break;
             }
-            node->revalidate_and_infer_types();
+            if (!ov::is_type<v1::Multiply>(node) && !ov::is_type<v0::Tanh>(node)) {
+                break;
+            }
+            head_chain.push_back(node);
+            out = node->input_value(0);
         }
-        logits_src = old_result->input_value(0);
-    }
+        const auto& hidden_ps = lm_head ? lm_head->get_input_partial_shape(0) : ov::PartialShape::dynamic();
+        if (lm_head && hidden_ps.rank().is_static() && (hidden_ps.size() == 3 || hidden_ps.size() == 4) &&
+            hidden_ps[hidden_ps.size() - 1].is_static() && lm_head->get_input_partial_shape(1).size() == 2) {
+            const auto sequence_and_hidden_dims =
+                v0::Constant::create(ov::element::i64,
+                                     {2},
+                                     {int64_t{-1}, hidden_ps[hidden_ps.size() - 1].get_length()});
+            const auto hidden_3d_shape =
+                make_shared<v0::Concat>(ov::OutputVector{batch_len, sequence_and_hidden_dims}, 0);
+            auto hidden_3d =
+                make_shared<v1::Reshape>(lm_head->input_value(0), hidden_3d_shape, false);  // [batch, seq, hidden]
+            lm_head->input(0).replace_source_output(hidden_3d);
+            lm_head->revalidate_and_infer_types();
+            // Softcap: scalar constants keep the chain rank-3, and the scale feeding Tanh becomes x / cap.
+            for (auto it = head_chain.rbegin(); it != head_chain.rend(); ++it) {
+                auto node = *it;
+                if (ov::is_type<v1::Multiply>(node)) {
+                    const auto c = ov::as_type_ptr<v0::Constant>(node->get_input_node_shared_ptr(1));
+                    if (c && ov::shape_size(c->get_shape()) == 1) {
+                        const float value = c->cast_vector<float>()[0];
+                        const bool first_scale =
+                            std::next(it) != head_chain.rend() && ov::is_type<v0::Tanh>(*std::next(it));
+                        const auto scalar =
+                            v0::Constant::create(c->get_element_type(), {}, {first_scale ? 1.0f / value : value});
+                        if (first_scale) {
+                            auto div = make_shared<v1::Divide>(node->input_value(0), scalar);
+                            ov::copy_runtime_info(node, div);
+                            ov::replace_node(node, div);
+                            continue;
+                        }
+                        if (head_chain.size() == 1 && lm_head->output(0).get_target_inputs().size() == 1) {
+                            // Scale activations instead of weights to keep the compressed head visible to GenAI.
+                            auto scaled_hidden = make_shared<v1::Multiply>(hidden_3d, scalar);
+                            ov::copy_runtime_info(node, scaled_hidden);
+                            lm_head->input(0).replace_source_output(scaled_hidden);
+                            lm_head->revalidate_and_infer_types();
+                            ov::replace_output_update_name(node->output(0), lm_head->output(0));
+                            continue;
+                        }
+                        node->input(1).replace_source_output(scalar);
+                    }
+                }
+                node->revalidate_and_infer_types();
+            }
+            logits_src = old_result->input_value(0);
+        }
 
-    ov::Output<ov::Node> logits = logits_src;
-    if (logits_src.get_partial_shape().rank() != 3) {
-        const auto vocab_dim = logits_src.get_partial_shape()[logits_src.get_partial_shape().rank().get_length() - 1];
-        ov::Output<ov::Node> vocab =
-            vocab_dim.is_static() ? v0::Constant::create(ov::element::i64, {1}, {vocab_dim.get_length()})->output(0)
-                                  : get_dimensions(logits_src, {-1});
-        auto batch_seq_flat =
-            make_shared<v0::Concat>(ov::OutputVector{batch_len, v0::Constant::create(ov::element::i64, {1}, {-1})}, 0);
-        logits = make_shared<v1::Reshape>(logits_src,
-                                          make_shared<v0::Concat>(ov::OutputVector{batch_seq_flat, vocab}, 0),
-                                          false);  // [batch, seq, vocab]
-    }
-    name_output(logits, "logits");
-    auto new_result = make_shared<v0::Result>(logits);
-    new_result->set_friendly_name("logits");
-    // Result-owned name, so post-processing inserted before the Result keeps "logits".
-    new_result->output(0).set_names({"logits"});
+        ov::Output<ov::Node> logits = logits_src;
+        if (logits_src.get_partial_shape().rank() != 3) {
+            const auto vocab_dim =
+                logits_src.get_partial_shape()[logits_src.get_partial_shape().rank().get_length() - 1];
+            ov::Output<ov::Node> vocab =
+                vocab_dim.is_static() ? v0::Constant::create(ov::element::i64, {1}, {vocab_dim.get_length()})->output(0)
+                                      : get_dimensions(logits_src, {-1});
+            auto batch_seq_flat =
+                make_shared<v0::Concat>(ov::OutputVector{batch_len, v0::Constant::create(ov::element::i64, {1}, {-1})},
+                                        0);
+            logits = make_shared<v1::Reshape>(logits_src,
+                                              make_shared<v0::Concat>(ov::OutputVector{batch_seq_flat, vocab}, 0),
+                                              false);  // [batch, seq, vocab]
+        }
+        name_output(logits, "logits");
+        auto new_result = make_shared<v0::Result>(logits);
+        new_result->set_friendly_name("logits");
+        // Result-owned name, so post-processing inserted before the Result keeps "logits".
+        new_result->output(0).set_names({"logits"});
 
-    const auto auxiliary_results = model->get_results();
-    if (genai.logits_first) {
-        for (const auto& result : auxiliary_results)
-            model->remove_result(result);
-    } else {
-        model->remove_result(old_result);
+        auxiliary_results = model->get_results();
+        if (genai.logits_first) {
+            for (const auto& result : auxiliary_results)
+                model->remove_result(result);
+        } else {
+            model->remove_result(old_result);
+        }
+        model->add_results({new_result});
     }
-    model->add_results({new_result});
     for (const auto& [result, output] : auxiliary_outputs) {
         ov::Output<ov::Node> value = result->input_value(0);
         auto names = value.get_names();
@@ -1162,7 +1208,7 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
         result->input(0).replace_source_output(value);
         result->output(0).set_names({output.name});
     }
-    if (genai.logits_first)
+    if (has_logits && genai.logits_first)
         for (const auto& result : auxiliary_results)
             if (result != old_result)
                 model->add_results({result});
@@ -1260,6 +1306,7 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     ov::pass::Manager activation_shapes_manager;
     activation_shapes_manager.register_pass<SimplifyActivationShapes>();
     activation_shapes_manager.run_passes(model);
+    publish_decoder_layer_outputs(model);
     // After SimplifyActivationShapes, which drops shape-preserving rank-3 reshapes.
     const auto& ops = model->get_ops();
     if (std::any_of(ops.begin(), ops.end(), [](const auto& node) {

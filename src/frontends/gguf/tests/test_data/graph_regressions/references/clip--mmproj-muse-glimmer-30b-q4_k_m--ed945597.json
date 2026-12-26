@@ -1,12 +1,12 @@
 {
   "models": {
     "vision_embeddings": {
-      "graph_sha256": "943ea760212b06f6cbfcbbf5b385e00e14ba156cde0f4e5eb2efa88f422c9484",
+      "graph_sha256": "f71e2f4740b70372d88407690bd5d9ffeb4c2ad950f3aa4ba914be5b5514e660",
       "ops": [
         ["Add","opset1",717],
         ["Broadcast","opset3",400],
         ["Concat","opset1",302],
-        ["Constant","opset1",3983],
+        ["Constant","opset1",3984],
         ["Convert","opset1",205],
         ["Convolution","opset1",1],
         ["Cos","opset1",200],
@@ -32,7 +32,7 @@
         ["Slice","opset8",50],
         ["Split","opset1",200],
         ["Squeeze","opset1",11],
-        ["Transpose","opset1",405],
+        ["Transpose","opset1",406],
         ["Unsqueeze","opset1",403],
         ["VariadicSplit","opset1",100]
       ],
@@ -42,12 +42,12 @@
         ["MatMul","4","f32","ggml:30/group:1/weight:bf16",3]
       ],
       "totals": {
-        "edges": 12745,
+        "edges": 12747,
         "inputs": 2,
-        "nodes": 11288,
+        "nodes": 11290,
         "outputs": 1,
         "states": 0,
-        "top_level_nodes": 11288
+        "top_level_nodes": 11290
       }
     }
   },

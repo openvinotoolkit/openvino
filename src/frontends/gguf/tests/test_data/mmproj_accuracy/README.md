@@ -10,7 +10,7 @@ llama.cpp build or model download is needed unless they are regenerated.
 | Suite | Layout | Families |
 |---|---|---|
 | `GGUFMMProjAccuracy` | `inputs`, `embeddings` and family-specific index inputs | `gemma3` (+`_fused`, `_legacy`), `idefics3`, `janus_pro`, `mlp` (+`_norm`, `_feature`), `internvl` (+`_qknorm`), `resampler` (+`_v2`, `_v4`, `_legacy`), `qwen2vl_merger`, `qwen2.5vl_merger` (+`_window_video`), `qwen3vl_merger`, `qwen2a`, `ultravox`, `voxtral` (+`_odd`), `musicflamingo`, `meralion` (+`_frame_norm`), `glma` |
-| `GGUFMMProjDynamicAccuracy` | two input sizes as `0.*` and `1.*`; one compiled model must serve both | `muse-glimmer`, `inkling2v`, `pixtral` (+`_merge`), `phi4`, `gemma4v` (+`_one_sided`), `gemma4uv` (+`_low_contrast`), `gemma4ua`, `gemma4a`, `minicpmv4_6`, `minicpm_ocr_1_0_4x`, `deepseekocr` (+`_resize`, `_overview`), `deepseekocr2` (+`_overview`); `qwen2.5vl_merger_grids` and `resampler_grids` rerun single-grid fixture models |
+| `GGUFMMProjDynamicAccuracy` | two input sizes as `0.*` and `1.*`; one compiled model must serve both | `muse-glimmer`, `muse-glimmer-1.5` (+`_video`), `inkling2v`, `pixtral` (+`_merge`), `phi4`, `gemma4v` (+`_one_sided`), `gemma4uv` (+`_low_contrast`), `gemma4ua`, `gemma4a`, `minicpmv4_6`, `minicpm_ocr_1_0_4x`, `deepseekocr` (+`_resize`, `_overview`), `deepseekocr2` (+`_overview`); `qwen2.5vl_merger_grids` and `resampler_grids` rerun single-grid fixture models |
 
 Suffixes select fixture variants, for example fused QKV, legacy FFN names, concatenated CLIP
 feature layers, whole-tensor QK norms, an odd frame count, one-sided clipping bounds or OCR
@@ -34,6 +34,11 @@ Base fixtures and op expectations come from llama.cpp
 which has aligned-corner position interpolation, the Muse Glimmer encoder, and a `ggml_clamp`
 that no longer clamps its source in place. The Gemma4 fixtures clip only the Q input, so
 clipping that leaks into the shared K/V input fails them.
+
+The `muse-glimmer` fixtures use llama.cpp
+[`0376b39f91ade6d482b3a863771cb18114c6fa9e`](https://github.com/ggml-org/llama.cpp/commit/0376b39f91ade6d482b3a863771cb18114c6fa9e), which has the 1.0
+position-table orientation and the 1.5 projector. `muse-glimmer-1.5_video` encodes one frame
+pair with `GGUF_ORACLE_VIDEO=1`, which sets the oracle batch's video flag.
 
 `inkling2v` instead uses upstream `a6ac41c757c066941766164439f6876f2deaab04`.
 Its two-block, four-head fixture covers CLS insertion/removal, separate CLS positions,

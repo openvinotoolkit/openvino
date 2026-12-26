@@ -1592,6 +1592,9 @@ INSTANTIATE_TEST_SUITE_P(VisionEncoders,
                                            std::make_pair("muse-glimmer", "vision.patch_size"),
                                            std::make_pair("muse-glimmer", "vision.window_size"),
                                            std::make_pair("muse-glimmer", "vision.merge"),
+                                           std::make_pair("muse-glimmer-1.5", "vision.patch_size"),
+                                           std::make_pair("muse-glimmer-1.5", "vision.window_size"),
+                                           std::make_pair("muse-glimmer-1.5", "vision.merge"),
                                            std::make_pair("qwen3vl_merger", "clip.vision.embedding_length"),
                                            std::make_pair("qwen3vl_merger", "clip.vision.attention.head_count")));
 
@@ -1880,6 +1883,47 @@ TEST_F(GGUFMMProj, Qwen25OmniResolvesProjectorPerModality) {
         EXPECT_TRUE(std::any_of(inputs.begin(), inputs.end(), [&](const ov::Output<ov::Node>& input) {
             return input.get_names().count(name);
         })) << name;
+    }
+}
+
+TEST_F(GGUFMMProj, MuseGlimmerPatchSlabsAndActivationPrecision) {
+    const auto build =
+        [&](const std::string& projector, bool second_slab, const std::vector<uint64_t>& slab = {2, 2, 3, 8}) {
+            writer = ov_gguf_test::GgufWriter{};
+            writer.kv_str("general.architecture", "clip");
+            writer.kv_bool("clip.use_gelu", true);
+            encoder("vision", projector);
+            if (second_slab)
+                weight("v.patch_embd.weight.1", slab);
+            weight("mm.0.weight", {32, 10});
+            weight("mm.1.weight", {10, 10});
+            weight("mm.2.weight", {10, 6});
+            return convert();
+        };
+    const auto frames = [](const std::shared_ptr<ov::Model>& model) {
+        return model->input("vision.pixel_values").get_partial_shape()[0].get_length();
+    };
+
+    const auto single = build("muse-glimmer", true);
+    EXPECT_EQ(frames(single), 1);
+    const auto pooled = build("muse-glimmer-1.5", true);
+    EXPECT_EQ(frames(pooled), 2);
+
+    // Only the 1.5 encoder exceeds the f16 range.
+    const std::vector<std::string> scale_key{"runtime_options", "ACTIVATIONS_SCALE_FACTOR"};
+    EXPECT_FALSE(single->has_rt_info(scale_key));
+    for (const auto& [name, adapted] : ov::frontend::gguf::adapt_to_genai(pooled)) {
+        ASSERT_TRUE(adapted->has_rt_info(scale_key)) << name;
+        EXPECT_EQ(adapted->get_rt_info<std::string>(scale_key), "8") << name;
+    }
+
+    OV_EXPECT_THROW(build("muse-glimmer-1.5", false), ov::Exception, testing::HasSubstr("v.patch_embd.weight.1"));
+    for (const std::vector<uint64_t>& slab : {std::vector<uint64_t>{2, 2, 3, 1}, {1, 1, 3, 8}, {2, 2, 1, 8}}) {
+        for (const std::string projector : {"muse-glimmer", "muse-glimmer-1.5"}) {
+            OV_EXPECT_THROW(build(projector, true, slab),
+                            ov::Exception,
+                            testing::HasSubstr("must have the shape of v.patch_embd.weight"));
+        }
     }
 }
 
@@ -2319,6 +2363,8 @@ TEST_P(GGUFMMProjDynamicAccuracy, ReusesCompiledModelAcrossGrids) {
 INSTANTIATE_TEST_SUITE_P(Reference,
                          GGUFMMProjDynamicAccuracy,
                          ::testing::Values("muse-glimmer",
+                                           "muse-glimmer-1.5",
+                                           "muse-glimmer-1.5_video",
                                            "inkling2v",
                                            "qwen2.5vl_merger_grids",
                                            "resampler_grids",
@@ -2504,6 +2550,25 @@ TEST_P(GGUFMMProjGenAIVisionLayout, MatchesSourceGraph) {
             grid.data<int64_t>()[1] = int64_t(rows);
             grid.data<int64_t>()[2] = int64_t(cols);
             actual = infer(models.at("vision_embeddings"), {{"pixel_values", values}, {"image_grid_thw", grid}});
+        } else if (projector == "muse-glimmer-1.5") {
+            // A frame pair flattened per patch as (frame, channel, y, x); video pools 2x2 patches.
+            const size_t dim = 6 * patch * patch;
+            ov::Tensor values(ov::element::f32, {count, dim});
+            for (size_t i = 0; i < count; ++i)
+                for (size_t t = 0; t < 2; ++t)
+                    for (size_t c = 0; c < 3; ++c)
+                        for (size_t py = 0; py < patch; ++py)
+                            for (size_t px = 0; px < patch; ++px)
+                                values.data<float>()[i * dim + ((t * 3 + c) * patch + py) * patch + px] =
+                                    pixel(t, c, i, py, px);
+            ov::Tensor grid(ov::element::i64, {1, 3});
+            grid.data<int64_t>()[0] = 1;
+            grid.data<int64_t>()[1] = int64_t(rows);
+            grid.data<int64_t>()[2] = int64_t(cols);
+            ov::Tensor pool(ov::element::i64, {1});
+            pool.data<int64_t>()[0] = std::string(GetParam()).find("_video") != std::string::npos ? 2 : 1;
+            actual = infer(models.at("vision_embeddings"),
+                           {{"pixel_values", values}, {"image_grid_thw", grid}, {"pool_size", pool}});
         } else {
             ASSERT_EQ(projector, "qwen3vl_merger");
             const auto order = tensor("patch_indices", ov::element::i32);
@@ -2600,6 +2665,8 @@ INSTANTIATE_TEST_SUITE_P(Reference,
                                            "gemma4v_one_sided",
                                            "gemma4uv",
                                            "muse-glimmer",
+                                           "muse-glimmer-1.5",
+                                           "muse-glimmer-1.5_video",
                                            "qwen3vl_merger",
                                            "lfm2",
                                            "lfm2_no_norm"));

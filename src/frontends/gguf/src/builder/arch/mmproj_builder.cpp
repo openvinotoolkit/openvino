@@ -87,6 +87,7 @@ constexpr ProjectorTopology projector_catalog[] = {
     {"vision", "phi4", EncoderTopology::PHI4},
     {"vision", "lfm2", EncoderTopology::LFM2, 0, ProjectorLayout::Image},
     {"vision", "muse-glimmer", EncoderTopology::MUSE_GLIMMER, 0, ProjectorLayout::WindowedPatches},
+    {"vision", "muse-glimmer-1.5", EncoderTopology::MUSE_GLIMMER, 0, ProjectorLayout::WindowedPatches},
     {"vision", "inkling2v", EncoderTopology::INKLING2},
     {"vision", "gemma4v", EncoderTopology::GEMMA4, RMS_NORM, ProjectorLayout::PaddedPatches},
     {"vision", "gemma4uv", EncoderTopology::UNIFIED_VISION, 0, ProjectorLayout::PaddedPatches},
@@ -238,6 +239,8 @@ EncoderConfig config(const GgufMetadata& meta, const std::string& modality, cons
         }
         if (c.topology == EncoderTopology::MUSE_GLIMMER) {
             c.merge = meta.get_int(key + "spatial_merge_size").value_or(2);
+            // 1.5 keeps both temporal patch slabs and pools video patches before merging.
+            c.version = c.projector == "muse-glimmer-1.5" ? 2 : 1;
             c.window_pattern = 4;
             c.activation = "GGML_UNARY_OP_GELU_ERF";
             OPENVINO_ASSERT(c.merge > 0 && c.width / c.heads % 4 == 0,
@@ -972,11 +975,25 @@ private:
         return linear(norm(x, "resampler.ln_post", c.eps), "resampler.proj");
     }
     GgufValue muse_glimmer_vision(const EncoderConfig& c) {
-        auto pixels = g.add_input("vision.pixel_values", ov::element::f32, {1, 3, -1, -1});
-        auto spatial = convolution(pixels, "v.patch_embd.weight", c.patch);
-        auto x = patch_embeddings(spatial, c.width);
+        const bool frame_pair = c.version == 2;
+        auto weight = g.tensors().require("v.patch_embd.weight");
+        const auto second_slab =
+            frame_pair ? g.tensors().require("v.patch_embd.weight.1") : g.tensors()("v.patch_embd.weight.1");
+        if (second_slab) {
+            for (size_t axis = 0; axis < 4; ++axis)
+                OPENVINO_ASSERT(second_slab.ne(axis) == weight.ne(axis),
+                                "[GGUF] Muse Glimmer v.patch_embd.weight.1 must have the shape of v.patch_embd.weight");
+        }
+        auto pixels = g.add_input("vision.pixel_values", ov::element::f32, {frame_pair ? 2 : 1, 3, -1, -1});
+        // Both temporal slabs in one convolution: over a frame pair (a still image passed twice), or summed
+        // for a single frame. As in llama.cpp, the two-slab path has no patch bias.
+        auto spatial = frame_pair
+                           ? convolution(reshape(pixels, {1, -1, 0, 0}, true), concat(weight, second_slab, 2), c.patch)
+                           : convolution(pixels, second_slab ? add(weight, second_slab) : weight, c.patch);
+        auto x = patch_embeddings(spatial, c.width, !second_slab);
         auto table = g.tensors().require("v.position_embd.weight");
-        table = resize_square_table(table, spatial, c.width, 1, "Muse Glimmer");
+        // 1.0 resizes the table to the transposed patch grid and reads it in raster order.
+        table = resize_square_table(table, frame_pair ? spatial : transpose(spatial), c.width, 1, "Muse Glimmer");
         x = add(x, reshape(transpose(table, {0, 2, 3, 1}), {1, 1, -1, c.width}));
         x = gather_rows(x, "patch_indices");
         auto pos_x = index_input("position_x"), pos_y = index_input("position_y");
@@ -985,6 +1002,11 @@ private:
         auto mask = g.add_input("vision.window_mask", ov::element::f32, {-1, 1, 1, muse_window * muse_window});
         x = vit(x, c, {}, pos_x, mask, pos_y);
         x = gather_rows(x, "output_indices");
+        if (frame_pair) {
+            // Each pooled patch averages four raster patches; images repeat one patch in every slot.
+            x = transpose(reshape(gather_rows(x, "pool_indices"), {1, 1, 4, -1}));
+            x = reshape(g.node("GGML_OP_MEAN", {x}), {1, 1, -1, c.width});
+        }
         x = gather_rows(x, "merge_indices");
         // Channel-outer pixel shuffle: each channel's spatial neighbours stay together.
         x = reshape(x, {1, -1, c.merge * c.merge, c.width});
@@ -1667,6 +1689,9 @@ public:
         }
         for (const auto& entry : encoders.skipped)
             std::cerr << "[GGUF] notice: skipping mmproj encoder " << entry << '\n';
+        // The last Muse Glimmer 1.5 encoder FFN reaches ~2e5, beyond f16; f32 activations are far slower on GPU.
+        if (resolve_projector_type(ctx.metadata, "vision") == "muse-glimmer-1.5")
+            graph->model_rt_info["runtime_options"] = ov::AnyMap{{"ACTIVATIONS_SCALE_FACTOR", "8"}};
         return graph;
     }
 

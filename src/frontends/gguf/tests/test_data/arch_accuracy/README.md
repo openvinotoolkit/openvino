@@ -33,6 +33,7 @@ per-layer embeddings and shared KV layers that omit unused K/V weights (`gemma4-
 | `qwen35-mtp` | Upstream `5047748f114564fcf271e6a648f60e2d2eae6264` |
 | `qwen4exp-mtp` | Upstream `0ec4027a2a0183de87c007069adddc06e665f7de` |
 | `inkling2`, `inkling2-loop`, `inkling2-loop-varying` | Upstream `a6ac41c757c066941766164439f6876f2deaab04` |
+| `dflash2` | Upstream `0376b39f91ade6d482b3a863771cb18114c6fa9e` (2026-12-25) |
 
 The cases use distinct nonzero weights and nonuniform norm scales, four query heads,
 grouped-query attention (single KV head for Gemma), and token batches `[1,2,3]`, `[4]`,
@@ -134,6 +135,13 @@ as MiniCPM-OCR-Jev does. It stores `scores`, the per-token class scores that
 Gated-DeltaNet feature ordering. `dspark.npz` uses the DSpark API oracle for noncausal
 draft blocks with log-SNR conditioning; it also stores Markov and confidence projection
 weights for the head checks. The upstream oracle revision does not supply these Prism contracts.
+`dflash2.npz` uses `dflash2_oracle.cpp`: three context rows inject target features, then one
+block `[anchor, mask, mask, mask]` decodes non-causally after them. It stores the block logits
+and llama.cpp's selector lattice, whose rows hold the unsorted Top-K candidate IDs followed by
+the predecessor-major transition scores. `GGUFDFlash2` compares the backbone's block rows
+through the fixture's output head, with SDPA and PagedAttention, and the Markov head's scores
+by token ID. To regenerate, build the oracle like `dspark_oracle` above and run
+`PYTHONPATH="$LLAMA_SRC/gguf-py" python3 gen_dflash2_accuracy.py --oracle ./dflash2_oracle`.
 The `qwen3next-legacy-hadamard` case rotates the legacy fixture's fused weights and reuses its
 original logits; it always uses the committed fixture, even when `OV_GGUF_ACCURACY_DATA` is set.
 

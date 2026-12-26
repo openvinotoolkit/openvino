@@ -27,7 +27,7 @@ audio branch. Built-in entries come from `projector_catalog` in
 | Vision | `lfm2` | SigLIP, resized positions, pixel unshuffle, optional projector LayerNorm |
 | Vision | `lfm3vl` | temporal packed patches and streaming vision |
 | Vision | `gemma4v`, `gemma4uv` | two-axis positions, per-tensor clipping, pooling; unified patch normalization |
-| Vision | `muse-glimmer` | sparse/global windows, two-axis RoPE, pixel shuffle |
+| Vision | `muse-glimmer`, `muse-glimmer-1.5` | sparse/global windows, two-axis RoPE, pixel shuffle; temporal patch pairs and video pooling (1.5) |
 | Vision | `inkling2v` | CLS token, resized learned positions, two-axis pair RoPE, layer scales, spatial merging |
 | Vision | `deepseekocr`, `deepseekocr2` | SAM local/global attention, tiles, queries, view separators |
 | Audio | `gemma4a` | causal convolution, 12-position relative attention with softcap |
@@ -121,6 +121,38 @@ The converted graph mirrors the llama.cpp encoder graph:
 The exact inputs of each projector are defined by its builder.
 [`checkpoint_inputs`](../tests/mmproj_fixtures.py) shows how tests construct them; it creates
 random pixels/features and is not a media preprocessor.
+
+## Muse Glimmer vision
+
+`muse-glimmer` (1.0) and `muse-glimmer-1.5` share the encoder: bilinearly resized learned
+positions, windowed and global ViT layers with two-axis RoPE, a 2x2 channel-outer pixel shuffle
+and a three-layer GELU projector. 1.0 resizes its position table to the transposed patch grid
+and reads it in raster order; 1.5 resizes it to the patch grid.
+
+1.5 keeps both temporal patch slabs (`v.patch_embd.weight`, `v.patch_embd.weight.1`), so its
+native `vision.pixel_values` is a frame pair `[2,3,H,W]`; a still image is passed twice.
+`vision.pool_indices` holds four consecutive blocks of raster patch indices, one per corner of
+each pooled patch, and the encoder averages them after restoring raster order and before
+`vision.merge_indices`. Video frames use 2x2 pooling; images repeat each patch in all four
+blocks. `merge_indices` then addresses the pooled grid.
+
+Both slabs are applied in one convolution. A 1.5 file without `v.patch_embd.weight.1` is
+rejected; a 1.0 file that carries it takes one frame and sums the slabs, which equals passing the
+frame twice. The second slab must have the shape of the first, and, as in llama.cpp,
+`v.patch_embd.bias` is not applied when it is present.
+
+The feed-forward output of the last 1.5 encoder block reaches about `2e5`, beyond the f16 range
+and the default GPU inference precision. The 1.5 projector therefore sets model rt_info
+`runtime_options` `ACTIVATIONS_SCALE_FACTOR` = `8`, which the models returned by `adapt_to_genai()`
+keep. Keeping all activations in f32 instead also avoids the overflow, but disables the compressed
+f16 kernels and makes the GPU encoder orders of magnitude slower. The 1.0 projector sets no scale
+factor.
+
+In the `windowed_patches` layout, 1.5 takes `pixel_values [rows*cols, 2*3*patch*patch]`
+flattened per patch as (frame, channel, y, x), `image_grid_thw` and `pool_size` (`[1]`, I64:
+1 for images, 2 for video frames). Rows and columns must be multiples of
+`pool_size * spatial_merge_size`. Frame sampling, resizing and prompt layout are caller
+responsibilities.
 
 ## Inkling 2 vision
 

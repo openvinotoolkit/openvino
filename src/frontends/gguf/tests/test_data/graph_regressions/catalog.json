@@ -1037,6 +1037,22 @@
       ]
     },
     {
+      "id": "clip--mmproj-muse-glimmer-1.5-30b-int4--33c018c4",
+      "architecture": "clip",
+      "models": [
+        "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+      ],
+      "recipe": "recipes/clip--mmproj-muse-glimmer-1.5-30b-int4--33c018c4.json",
+      "reference": "references/clip--mmproj-muse-glimmer-1.5-30b-int4--33c018c4.json",
+      "source": {
+        "filename": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+        "header_sha256": "33c018c4138dfc46aed166b7ab76aebd3a0a4c0284ae2eb8f7cbc0c6be111fad"
+      },
+      "projectors": [
+        "vision.muse-glimmer-1.5"
+      ]
+    },
+    {
       "id": "qwen35--qwen3.5-0.8b-q4_0--0ee39436",
       "architecture": "qwen35",
       "input_modes": ["ids", "embeds"],

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -108,6 +109,8 @@ struct DecoderConfig {
     bool draft_norm_before_residual = false;
     std::vector<int32_t> draft_target_layers;
     int draft_mask_token_id = 0;
+    // Set for DFlash-2 drafts: block size, convolution and candidate-selector dimensions.
+    std::optional<DecoderDraft> dflash2;
     float residual_scale = 1.0f;
     float logit_scale = 1.0f;
     float attention_temperature_scale = 0.0f;

@@ -136,6 +136,22 @@ TEST_F(GGUFParser, QuantizedLoaderKeepsOneRawDescriptorPerTensor) {
     EXPECT_EQ(std::memcmp(weight.data.data<const uint8_t>(), bytes.data(), bytes.size()), 0);
 }
 
+TEST_F(GGUFParser, DropsTrailingUnitDimensionsLikeGgml) {
+    const auto bytes = load_npy<uint8_t>("q8_1_qbytes");
+    ASSERT_NO_FATAL_FAILURE(write_tensor("output.weight", GGUF_TYPE_Q8_1, 256, 4, bytes, {}, {1, 1}));
+    EXPECT_EQ(std::get<1>(get_gguf_data(m_path)).at("output.weight").shape, (ov::Shape{4, 256}));
+
+    const std::vector<float> values{1.f, 2.f, 3.f, 4.f};
+    const std::vector<uint8_t> raw(reinterpret_cast<const uint8_t*>(values.data()),
+                                   reinterpret_cast<const uint8_t*>(values.data() + values.size()));
+    ASSERT_NO_FATAL_FAILURE(write_tensor("output_norm.weight", GGUF_TYPE_F32, 4, 1, raw, {}, {1, 1}));
+    EXPECT_EQ(std::get<1>(get_gguf_data(m_path)).at("output_norm.weight").shape, (ov::Shape{4}));
+
+    ASSERT_NO_FATAL_FAILURE(
+        write_tensor("scale.weight", GGUF_TYPE_F32, 1, 1, std::vector<uint8_t>(raw.begin(), raw.begin() + 4)));
+    EXPECT_EQ(std::get<1>(get_gguf_data(m_path)).at("scale.weight").shape, (ov::Shape{1}));
+}
+
 TEST_F(GGUFParser, Q8_1KeepsHigherRankGroups) {
     const auto bytes = load_npy<uint8_t>("q8_1_qbytes");
     const auto reference = load_npy<float>("q8_1_deq");
