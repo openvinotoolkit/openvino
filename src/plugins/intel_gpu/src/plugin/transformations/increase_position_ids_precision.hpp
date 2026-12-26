@@ -5,18 +5,10 @@
 #pragma once
 
 #include <memory>
-#include <unordered_set>
 
 #include "openvino/pass/graph_rewrite.hpp"
-#include "transformations/fp16_compression/increase_sincos_angle_precision.hpp"
 
 namespace ov::intel_gpu {
-
-class CollectSinCosConstantsForPrecisionPreservation : public ov::pass::CollectSinCosAngleConstants {
-public:
-    OPENVINO_RTTI("CollectSinCosConstantsForPrecisionPreservation", "0", ov::pass::CollectSinCosAngleConstants);
-    explicit CollectSinCosConstantsForPrecisionPreservation(const std::shared_ptr<ConstantSet>& constants);
-};
 
 class IncreasePositionIdsPrecisionForRoPE : public ov::pass::MatcherPass {
 public:
@@ -34,12 +26,6 @@ class IncreasePositionIdsPrecisionForQwen3VL : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("IncreasePositionIdsPrecisionForQwen3VL");
     IncreasePositionIdsPrecisionForQwen3VL();
-};
-
-class IncreasePositionIdsPrecisionForLtxVideo : public ov::pass::IncreaseSinCosAnglePrecision {
-public:
-    OPENVINO_RTTI("IncreasePositionIdsPrecisionForLtxVideo", "0", ov::pass::IncreaseSinCosAnglePrecision);
-    IncreasePositionIdsPrecisionForLtxVideo();
 };
 
 class IncreasePositionIdsPrecisionForGPTOSS : public ov::pass::MatcherPass {

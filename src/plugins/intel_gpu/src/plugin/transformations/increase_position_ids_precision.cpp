@@ -46,9 +46,6 @@
 
 namespace ov::intel_gpu {
 
-CollectSinCosConstantsForPrecisionPreservation::CollectSinCosConstantsForPrecisionPreservation(const std::shared_ptr<ConstantSet>& constants)
-    : ov::pass::CollectSinCosAngleConstants(constants, {ov::intel_gpu::op::Gemm::get_type_info_static()}) {}
-
 IncreasePositionIdsPrecisionForRoPE::IncreasePositionIdsPrecisionForRoPE() {
     using namespace ov::pass::pattern;
     using ov::pass::pattern::op::Or;
@@ -329,9 +326,6 @@ IncreasePositionIdsPrecisionForQwen3VL::IncreasePositionIdsPrecisionForQwen3VL()
     this->register_matcher(m, callback);
 }
 
-IncreasePositionIdsPrecisionForLtxVideo::IncreasePositionIdsPrecisionForLtxVideo()
-    : ov::pass::IncreaseSinCosAnglePrecision({ov::intel_gpu::op::Gemm::get_type_info_static()}) {}
-
 IncreasePositionIdsPrecisionForGPTOSS::IncreasePositionIdsPrecisionForGPTOSS() {
     using namespace ov::pass::pattern;
     using ov::pass::pattern::op::Or;
@@ -531,17 +525,7 @@ bool IncreasePositionIdsPrecision::run_on_model(const std::shared_ptr<ov::Model>
     specialized_manager.register_pass<IncreasePositionIdsPrecisionForQwen25VL>();
     specialized_manager.register_pass<IncreasePositionIdsPrecisionForQwen3VL>();
     specialized_manager.register_pass<IncreasePositionIdsPrecisionForGPTOSS>();
-    // Temporary workaround: the generalized LTX pattern can rematch regions changed by specialized passes.
-    // Skip LTX for the entire model after any specialized change to avoid duplicate precision rewrites.
-    // TODO: Remove this gate once a unified general pass covers the specialized patterns without reprocessing.
-    if (specialized_manager.run_passes(model)) {
-        return true;
-    }
-
-    ov::pass::Manager ltx_manager(*get_pass_config());
-    ltx_manager.set_per_pass_validation(false);
-    ltx_manager.register_pass<IncreasePositionIdsPrecisionForLtxVideo>();
-    return ltx_manager.run_passes(model);
+    return specialized_manager.run_passes(model);
 }
 
 DisableFP16ComForGPTOSSROPEPattern::DisableFP16ComForGPTOSSROPEPattern() {

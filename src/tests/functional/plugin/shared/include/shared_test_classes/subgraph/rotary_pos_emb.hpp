@@ -257,6 +257,22 @@ private:
                                                   ov::element::Type element_type);
 
 protected:
+    // input * cos + rotated(input) * sin, with the input interleaved as (real, imag) pairs
+    static ov::Output<ov::Node> apply_rope_ltx_video(const ov::Output<ov::Node>& input,
+                                                     const ov::Output<ov::Node>& cos,
+                                                     const ov::Output<ov::Node>& sin,
+                                                     int rotary_dims);
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
+    void SetUp() override;
+
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<rope_params>& obj);
+};
+
+// LTX-Video RoPE with the cos/sin tables computed in the model from the position grid. The angles reach ~1.6e4 rad,
+// so they must stay f32 under the given inference precision.
+class RoPETestLtxVideoTables : public RoPETestLtxVideo {
+protected:
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
     void SetUp() override;
 
