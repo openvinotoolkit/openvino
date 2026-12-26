@@ -9,10 +9,19 @@
 #include "openvino/frontend/exception.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/elu.hpp"
+#include "openvino/op/greater.hpp"
+#include "openvino/op/hard_sigmoid.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/prelu.hpp"
 #include "openvino/op/relu.hpp"
+#include "openvino/op/selu.hpp"
+#include "openvino/op/sigmoid.hpp"
+#include "openvino/op/softplus.hpp"
+#include "openvino/op/softsign.hpp"
+#include "openvino/op/tanh.hpp"
 using namespace ov::op;
 using ov::Shape;
 
@@ -48,13 +57,45 @@ ov::OutputVector fusedgemm(const ov::frontend::onnx::Node& node) {
     const auto gemm_res = std::make_shared<v1::Add>(matmul_times_alpha, beta_times_input_c);
 
     const auto activation_type = node.get_attribute_value<std::string>("activation", "Relu");
-    if (activation_type == "LeakyRelu") {
-        double activation_alpha = node.get_attribute_value<double>("activation_alpha", 0.01);
-        std::shared_ptr<ov::Node> activation_alpha_node =
-            v0::Constant::create(input_c.get_element_type(), ov::Shape{1}, {activation_alpha});
-        return {std::make_shared<v0::PRelu>(gemm_res, activation_alpha_node)};
+    const auto element_type = input_b.get_element_type();
+    const auto activation_param = [&](const std::string& name, float default_value) {
+        return v0::Constant::create(element_type, ov::Shape{}, {node.get_attribute_value<float>(name, default_value)});
+    };
+
+    if (activation_type == "Relu") {
+        return {std::make_shared<v0::Relu>(gemm_res)};
+    } else if (activation_type == "LeakyRelu") {
+        return {std::make_shared<v0::PRelu>(
+            gemm_res,
+            v0::Constant::create(element_type,
+                                 ov::Shape{1},
+                                 {node.get_attribute_value<float>("activation_alpha", 0.01f)}))};
+    } else if (activation_type == "Sigmoid") {
+        return {std::make_shared<v0::Sigmoid>(gemm_res)};
+    } else if (activation_type == "Tanh") {
+        return {std::make_shared<v0::Tanh>(gemm_res)};
+    } else if (activation_type == "Elu") {
+        return {std::make_shared<v0::Elu>(gemm_res, node.get_attribute_value<float>("activation_alpha", 1.0f))};
+    } else if (activation_type == "HardSigmoid") {
+        return {std::make_shared<v0::HardSigmoid>(gemm_res,
+                                                  activation_param("activation_alpha", 0.2f),
+                                                  activation_param("activation_beta", 0.5f))};
+    } else if (activation_type == "Selu") {
+        return {std::make_shared<v0::Selu>(gemm_res,
+                                           activation_param("activation_alpha", 1.67326319217681884765625f),
+                                           activation_param("activation_gamma", 1.05070102214813232421875f))};
+    } else if (activation_type == "Softplus") {
+        return {std::make_shared<v4::SoftPlus>(gemm_res)};
+    } else if (activation_type == "Softsign") {
+        return {std::make_shared<v9::SoftSign>(gemm_res)};
+    } else if (activation_type == "ThresholdedRelu") {
+        const auto mask = std::make_shared<v0::Convert>(
+            std::make_shared<v1::Greater>(gemm_res, activation_param("activation_alpha", 1.0f)),
+            element_type);
+        return {std::make_shared<v1::Multiply>(gemm_res, mask)};
     }
-    return {std::make_shared<v0::Relu>(gemm_res)};
+    FRONT_END_GENERAL_CHECK(false, "FusedGemm: activation is not supported: " + activation_type);
+    return {gemm_res};
 }
 
 ONNX_OP("FusedGemm", OPSET_SINCE(1), com_microsoft::opset_1::fusedgemm, MICROSOFT_DOMAIN);
