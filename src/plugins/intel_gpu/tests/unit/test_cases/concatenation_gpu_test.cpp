@@ -3162,3 +3162,60 @@ INSTANTIATE_TEST_SUITE_P(concat_5d_bzyxf_impl, concat_5d_bzyxf_impl_test,
         concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 0, 4, 6, 5}, {1, 3, 4, 6, 5}}, true},
         // padded input is outside concatenation_gpu_channels_last and f32 has no oneDNN concat: falls back to planar
         concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}}, false, false, true}));
+
+// concatenation_gpu_channels_last needs matching input/output types: a following f16->f32 convert must not be folded
+// into a bzyxf concat, and mixed-type inputs must still get a working layout, all without forcing an implementation.
+TEST(concat_5d_bzyxf_impl, mixed_types_not_forced) {
+    auto& engine = get_test_engine();
+    const std::vector<ov::Shape> shapes = {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}};
+    const ov::Shape out_shape = {1, 11, 4, 6, 5};
+
+    for (bool mixed_inputs : {false, true}) {
+        topology topo;
+        std::vector<input_info> concat_inputs;
+        std::vector<std::vector<float>> data;
+        std::vector<memory::ptr> mems;
+        for (size_t i = 0; i < shapes.size(); ++i) {
+            const auto dt = (mixed_inputs && i == 1) ? data_types::f32 : data_types::f16;
+            const layout l{ov::PartialShape(shapes[i]), dt, format::bfzyx};
+            std::vector<float> vals(ov::shape_size(shapes[i]));
+            for (size_t k = 0; k < vals.size(); ++k)
+                vals[k] = static_cast<float>(static_cast<int>((k * 7 + i) % 17) - 8);
+            auto mem = engine.allocate_memory(l);
+            if (dt == data_types::f16)
+                set_values(mem, std::vector<ov::float16>(vals.begin(), vals.end()));
+            else
+                set_values(mem, vals);
+            topo.add(input_layout("input" + std::to_string(i), l));
+            topo.add(reorder("to_fmt" + std::to_string(i), input_info("input" + std::to_string(i)), format::bzyxf, dt));
+            concat_inputs.emplace_back("to_fmt" + std::to_string(i));
+            data.push_back(std::move(vals));
+            mems.push_back(mem);
+        }
+        if (mixed_inputs) {
+            topo.add(concatenation("concat", concat_inputs, 1, data_types::f32));
+            topo.add(reorder("out", input_info("concat"), format::bfzyx, data_types::f32));
+        } else {
+            topo.add(concatenation("concat", concat_inputs, 1));
+            topo.add(reorder("cvt", input_info("concat"), format::bzyxf, data_types::f32));
+            topo.add(reorder("out", input_info("cvt"), format::bfzyx, data_types::f32));
+        }
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network net(engine, topo, config);
+        for (size_t i = 0; i < mems.size(); ++i)
+            net.set_input_data("input" + std::to_string(i), mems[i]);
+
+        auto output = net.execute().at("out").get_memory();
+        mem_lock<float> out(output, get_test_stream());
+        const size_t spatial = 4 * 6 * 5;
+        for (size_t f = 0; f < out_shape[1]; ++f) {
+            const size_t i = f < shapes[0][1] ? 0 : 1;
+            const size_t fi = i == 0 ? f : f - shapes[0][1];
+            for (size_t s = 0; s < spatial; ++s)
+                ASSERT_EQ(out[f * spatial + s], data[i][fi * spatial + s])
+                    << "mixed_inputs=" << mixed_inputs << " f=" << f << " s=" << s;
+        }
+    }
+}
