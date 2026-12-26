@@ -2953,3 +2953,290 @@ TEST(concat_gpu_dynamic, shape_agnostic_fsv16_misaligned_features_f16) {
         }
     }
 }
+
+// 5D feature-axis concat through a forced kernel (blocked fsv16 or channels-last), including
+// channel splits that are not multiples of 16; the result must equal the plain bfzyx concat.
+struct concat_5d_forced_params {
+    data_types dt;
+    format fmt;
+    std::string kernel;
+    std::vector<size_t> features;
+    ov::Shape spatial;  // z, y, x
+    size_t batch;
+};
+
+class concat_5d_forced_kernel_test : public ::testing::TestWithParam<concat_5d_forced_params> {};
+
+TEST_P(concat_5d_forced_kernel_test, run) {
+    const auto p = GetParam();
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    topology topo;
+    std::vector<input_info> concat_inputs;
+    std::vector<std::vector<float>> data;
+    std::vector<memory::ptr> mems;
+    size_t total_f = 0;
+    for (size_t i = 0; i < p.features.size(); ++i) {
+        const ov::Shape shape{p.batch, p.features[i], p.spatial[0], p.spatial[1], p.spatial[2]};
+        const layout l{ov::PartialShape(shape), p.dt, format::bfzyx};
+        auto vals = rg.generate_random_1d<float>(ov::shape_size(shape), -8.f, 8.f);
+        auto mem = engine.allocate_memory(l);
+        if (p.dt == data_types::f16) {
+            std::vector<ov::float16> h(vals.begin(), vals.end());
+            set_values(mem, h);
+            for (size_t k = 0; k < vals.size(); ++k)
+                vals[k] = static_cast<float>(h[k]);
+        } else {
+            set_values(mem, vals);
+        }
+        const std::string in_id = "input" + std::to_string(i);
+        const std::string re_id = "to_fmt" + std::to_string(i);
+        topo.add(input_layout(in_id, l));
+        topo.add(reorder(re_id, input_info(in_id), p.fmt, p.dt));
+        concat_inputs.emplace_back(re_id);
+        data.push_back(std::move(vals));
+        mems.push_back(mem);
+        total_f += p.features[i];
+    }
+    topo.add(concatenation("concat", concat_inputs, 1));
+    topo.add(reorder("out", input_info("concat"), format::bfzyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    // Forcing an impl re-enables optimize_data; an output concat is never fused in place.
+    config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"concat", "out"}));
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"concat", {p.fmt, p.kernel, impl_types::ocl}}}));
+    network net(engine, topo, config);
+    for (size_t i = 0; i < mems.size(); ++i)
+        net.set_input_data("input" + std::to_string(i), mems[i]);
+    const auto concat_inst = net.get_primitive("concat");
+    const auto kernel_name = concat_inst->get_impl()->get_kernel_name();
+    ASSERT_EQ(kernel_name.find(p.kernel), 0u) << "selected kernel: " << kernel_name;
+
+    auto output = net.execute().at("out").get_memory();
+    mem_lock<float> out(output, get_test_stream());
+
+    const size_t S = ov::shape_size(p.spatial);
+    for (size_t b = 0; b < p.batch; ++b) {
+        size_t f_out = 0;
+        for (size_t i = 0; i < p.features.size(); ++i) {
+            for (size_t f = 0; f < p.features[i]; ++f, ++f_out) {
+                for (size_t s = 0; s < S; ++s) {
+                    const float ref = data[i][(b * p.features[i] + f) * S + s];
+                    ASSERT_EQ(out[(b * total_f + f_out) * S + s], ref) << "input " << i << " f " << f << " s " << s;
+                }
+            }
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(concat_5d_forced_kernel, concat_5d_forced_kernel_test,
+    ::testing::Values(
+        concat_5d_forced_params{data_types::f16, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {32, 24}, {6, 10, 8}, 1},
+        concat_5d_forced_params{data_types::f16, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {8, 8}, {5, 7, 9}, 2},
+        concat_5d_forced_params{data_types::f32, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {16, 5, 19}, {3, 4, 6}, 1},
+        // Misaligned full_write path (>= 32 channels after offset 8); TILE_XY=2 tiles cross Y/Z boundaries
+        concat_5d_forced_params{data_types::f16, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {8, 32}, {6, 3, 3}, 2},
+        concat_5d_forced_params{data_types::f32, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {8, 32}, {6, 3, 3}, 2},
+        concat_5d_forced_params{data_types::f16, format::bzyxf, "concatenation_gpu_channels_last", {8, 8}, {6, 10, 8}, 1},
+        concat_5d_forced_params{data_types::f16, format::bzyxf, "concatenation_gpu_channels_last", {3, 5, 2}, {5, 7, 9}, 2},
+        concat_5d_forced_params{data_types::f32, format::bzyxf, "concatenation_gpu_channels_last", {16, 1}, {4, 4, 4}, 1},
+        // more than 4 inputs: one kernel per input
+        concat_5d_forced_params{data_types::f16, format::bzyxf, "concatenation_gpu_channels_last", {3, 5, 2, 8, 4}, {3, 5, 7}, 2}));
+
+// 5D bzyxf concat without a forced kernel. Feature-axis concat must take concatenation_gpu_channels_last;
+// other axes are outside that kernel, so f16 must stay on oneDNN where available, and f32 (no oneDNN concat)
+// must not be left in bzyxf without a kernel.
+struct concat_5d_bzyxf_params {
+    data_types dt;
+    int64_t axis;
+    std::vector<ov::Shape> shapes;
+    bool force_bzyxf;
+    bool relu = false;
+    bool pad_input0 = false;
+};
+
+class concat_5d_bzyxf_impl_test : public ::testing::TestWithParam<concat_5d_bzyxf_params> {};
+
+TEST_P(concat_5d_bzyxf_impl_test, run) {
+    const auto p = GetParam();
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+    const size_t axis = static_cast<size_t>(p.axis);
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    const bool onednn_concat = p.dt == data_types::f16 && engine.get_device_info().supports_immad;
+#else
+    const bool onednn_concat = false;
+#endif
+    // Without oneDNN no kernel takes a non-feature-axis bzyxf concat, so only force it where one exists.
+    const bool force_bzyxf = p.force_bzyxf && (axis == 1 || onednn_concat);
+
+    topology topo;
+    std::vector<input_info> concat_inputs;
+    std::vector<std::vector<float>> data;
+    std::vector<memory::ptr> mems;
+    ov::Shape out_shape = p.shapes[0];
+    out_shape[axis] = 0;
+    for (size_t i = 0; i < p.shapes.size(); ++i) {
+        const layout l{ov::PartialShape(p.shapes[i]), p.dt, format::bfzyx};
+        auto vals = rg.generate_random_1d<float>(ov::shape_size(p.shapes[i]), -8.f, 8.f);
+        auto mem = engine.allocate_memory(l);
+        if (p.dt == data_types::f16) {
+            std::vector<ov::float16> h(vals.begin(), vals.end());
+            set_values(mem, h);
+            for (size_t k = 0; k < vals.size(); ++k)
+                vals[k] = static_cast<float>(h[k]);
+        } else {
+            set_values(mem, vals);
+        }
+        const std::string in_id = "input" + std::to_string(i);
+        const std::string re_id = "to_fmt" + std::to_string(i);
+        topo.add(input_layout(in_id, l));
+        if (i == 0 && p.pad_input0) {
+            topo.add(reorder(re_id, input_info(in_id),
+                             layout{ov::PartialShape(p.shapes[i]), p.dt, format::bzyxf, padding({0, 0, 0, 0, 1}, {0, 0, 0, 0, 1})}));
+        } else {
+            topo.add(reorder(re_id, input_info(in_id), format::bzyxf, p.dt));
+        }
+        concat_inputs.emplace_back(re_id);
+        data.push_back(std::move(vals));
+        mems.push_back(mem);
+        out_shape[axis] += p.shapes[i][axis];
+    }
+    topo.add(concatenation("concat", concat_inputs, p.axis));
+    if (p.relu) {
+        topo.add(activation("act", input_info("concat"), activation_func::relu));
+        topo.add(reorder("out", input_info("act"), format::bfzyx, data_types::f32));
+    } else {
+        topo.add(reorder("out", input_info("concat"), format::bfzyx, data_types::f32));
+    }
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    // Activation is fused into concat only on the non-oneDNN path (out-of-order queue or no IMAD).
+    if (p.relu) {
+        config.set_user_property(ov::intel_gpu::use_onednn(false));
+        config.set_property(ov::intel_gpu::queue_type(QueueTypes::out_of_order));
+    }
+    config.set_property(ov::intel_gpu::custom_outputs(p.relu ? std::vector<std::string>{"out"}
+                                                             : std::vector<std::string>{"concat", "out"}));
+    if (force_bzyxf) {
+        config.set_property(ov::intel_gpu::force_implementations(
+            ov::intel_gpu::ImplForcingMap{{"concat", {format::bzyxf, "", impl_types::any}}}));
+    }
+    network net(engine, topo, config);
+    for (size_t i = 0; i < mems.size(); ++i)
+        net.set_input_data("input" + std::to_string(i), mems[i]);
+
+    const auto impl = net.get_primitive("concat")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    if (axis == 1 && !p.pad_input0) {
+        ASSERT_EQ(impl->get_kernel_name().find("concatenation_gpu_channels_last"), 0u)
+            << "selected kernel: " << impl->get_kernel_name();
+    } else if (onednn_concat && !p.pad_input0) {
+        ASSERT_TRUE(impl->is_onednn()) << "selected kernel: " << impl->get_kernel_name();
+    } else {
+        ASSERT_NE(net.get_primitive("concat")->get_output_layout().format, format::bzyxf)
+            << "selected kernel: " << impl->get_kernel_name();
+    }
+    if (p.relu) {
+        ASSERT_TRUE(net.get_primitive("concat")->get_node().has_fused_primitives());
+    }
+
+    auto output = net.execute().at("out").get_memory();
+    mem_lock<float> out(output, get_test_stream());
+
+    const auto out_strides = ov::row_major_strides(out_shape);
+    for (size_t o = 0; o < ov::shape_size(out_shape); ++o) {
+        std::vector<size_t> c(5);
+        for (size_t k = 0; k < 5; ++k)
+            c[k] = (o / out_strides[k]) % out_shape[k];
+        size_t i = 0;
+        while (c[axis] >= p.shapes[i][axis]) {
+            c[axis] -= p.shapes[i][axis];
+            ++i;
+        }
+        const auto in_strides = ov::row_major_strides(p.shapes[i]);
+        size_t in_idx = 0;
+        for (size_t k = 0; k < 5; ++k)
+            in_idx += c[k] * in_strides[k];
+        const float ref = p.relu ? std::max(data[i][in_idx], 0.f) : data[i][in_idx];
+        ASSERT_EQ(out[o], ref) << "output index " << o;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(concat_5d_bzyxf_impl, concat_5d_bzyxf_impl_test,
+    ::testing::Values(
+        concat_5d_bzyxf_params{data_types::f16, 1, {{1, 8, 4, 6, 5}, {1, 8, 4, 6, 5}}, true},
+        concat_5d_bzyxf_params{data_types::f16, 0, {{1, 8, 4, 6, 5}, {2, 8, 4, 6, 5}}, true},
+        concat_5d_bzyxf_params{data_types::f16, 2, {{1, 8, 4, 6, 5}, {1, 8, 3, 6, 5}}, true},
+        concat_5d_bzyxf_params{data_types::f16, 4, {{1, 8, 4, 6, 5}, {1, 8, 4, 6, 7}}, true},
+        concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}}, true},
+        concat_5d_bzyxf_params{data_types::f32, 0, {{1, 8, 4, 6, 5}, {2, 8, 4, 6, 5}}, false},
+        concat_5d_bzyxf_params{data_types::f32, 3, {{1, 8, 4, 6, 5}, {1, 8, 4, 2, 5}}, false},
+        concat_5d_bzyxf_params{data_types::f16, 1, {{1, 8, 4, 6, 5}, {1, 8, 4, 6, 5}}, true, true},
+        concat_5d_bzyxf_params{data_types::f16, 1, {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}}, true, true},
+        concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}}, true, true},
+        concat_5d_bzyxf_params{data_types::f16, 1, {{1, 8, 4, 6, 5}, {1, 4, 4, 6, 5}, {1, 8, 4, 6, 5}, {1, 2, 4, 6, 5}, {1, 8, 4, 6, 5}}, true, true},
+        concat_5d_bzyxf_params{data_types::f16, 1, {{1, 0, 4, 6, 5}, {1, 8, 4, 6, 5}}, true},
+        concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 0, 4, 6, 5}, {1, 3, 4, 6, 5}}, true},
+        // padded input is outside concatenation_gpu_channels_last and f32 has no oneDNN concat: falls back to planar
+        concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}}, false, false, true}));
+
+// concatenation_gpu_channels_last needs matching input/output types: a following f16->f32 convert must not be folded
+// into a bzyxf concat, and mixed-type inputs must still get a working layout, all without forcing an implementation.
+TEST(concat_5d_bzyxf_impl, mixed_types_not_forced) {
+    auto& engine = get_test_engine();
+    const std::vector<ov::Shape> shapes = {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}};
+    const ov::Shape out_shape = {1, 11, 4, 6, 5};
+
+    for (bool mixed_inputs : {false, true}) {
+        topology topo;
+        std::vector<input_info> concat_inputs;
+        std::vector<std::vector<float>> data;
+        std::vector<memory::ptr> mems;
+        for (size_t i = 0; i < shapes.size(); ++i) {
+            const auto dt = (mixed_inputs && i == 1) ? data_types::f32 : data_types::f16;
+            const layout l{ov::PartialShape(shapes[i]), dt, format::bfzyx};
+            std::vector<float> vals(ov::shape_size(shapes[i]));
+            for (size_t k = 0; k < vals.size(); ++k)
+                vals[k] = static_cast<float>(static_cast<int>((k * 7 + i) % 17) - 8);
+            auto mem = engine.allocate_memory(l);
+            if (dt == data_types::f16)
+                set_values(mem, std::vector<ov::float16>(vals.begin(), vals.end()));
+            else
+                set_values(mem, vals);
+            topo.add(input_layout("input" + std::to_string(i), l));
+            topo.add(reorder("to_fmt" + std::to_string(i), input_info("input" + std::to_string(i)), format::bzyxf, dt));
+            concat_inputs.emplace_back("to_fmt" + std::to_string(i));
+            data.push_back(std::move(vals));
+            mems.push_back(mem);
+        }
+        if (mixed_inputs) {
+            topo.add(concatenation("concat", concat_inputs, 1, data_types::f32));
+            topo.add(reorder("out", input_info("concat"), format::bfzyx, data_types::f32));
+        } else {
+            topo.add(concatenation("concat", concat_inputs, 1));
+            topo.add(reorder("cvt", input_info("concat"), format::bzyxf, data_types::f32));
+            topo.add(reorder("out", input_info("cvt"), format::bfzyx, data_types::f32));
+        }
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network net(engine, topo, config);
+        for (size_t i = 0; i < mems.size(); ++i)
+            net.set_input_data("input" + std::to_string(i), mems[i]);
+
+        auto output = net.execute().at("out").get_memory();
+        mem_lock<float> out(output, get_test_stream());
+        const size_t spatial = 4 * 6 * 5;
+        for (size_t f = 0; f < out_shape[1]; ++f) {
+            const size_t i = f < shapes[0][1] ? 0 : 1;
+            const size_t fi = i == 0 ? f : f - shapes[0][1];
+            for (size_t s = 0; s < spatial; ++s)
+                ASSERT_EQ(out[f * spatial + s], data[i][fi * spatial + s])
+                    << "mixed_inputs=" << mixed_inputs << " f=" << f << " s=" << s;
+        }
+    }
+}

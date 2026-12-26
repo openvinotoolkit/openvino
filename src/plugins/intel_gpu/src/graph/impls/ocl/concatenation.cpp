@@ -160,6 +160,9 @@ attach_concatenation_impl::attach_concatenation_impl() {
     keys.emplace(data_types::f32, format::fyxb);
     keys.emplace(data_types::f16, format::fyxb);
 
+    keys.emplace(data_types::f32, format::bzyxf);
+    keys.emplace(data_types::f16, format::bzyxf);
+
     keys.emplace(data_types::f32, format::bs_fs_yx_bsv16_fsv16);
     keys.emplace(data_types::f16, format::bs_fs_yx_bsv16_fsv16);
 
