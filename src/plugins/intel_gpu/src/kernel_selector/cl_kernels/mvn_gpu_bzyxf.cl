@@ -19,11 +19,8 @@
 // f32 M2 = n * variance can overflow while the variance itself is finite, so f32 accumulates M2 / n instead.
 #define SCALED_M2 (INPUT0_TYPE_SIZE == 4)
 
-// Stats and finalize kernels share one program, so guard against redefinition.
-#ifndef MVN_BZYXF_MERGE_STATS_DEFINED
-#define MVN_BZYXF_MERGE_STATS_DEFINED
-// Chan et al. merge of (count, mean, M2) accumulators.
-inline void merge_stats(float* n, float* mean, float* m2, float nb, float mb, float m2b) {
+// Chan et al. merge of (count, mean, M2) accumulators; FUNC keeps it per kernel since SCALED_M2 depends on the type.
+inline void FUNC(merge_stats)(float* n, float* mean, float* m2, float nb, float mb, float m2b) {
     const float total = *n + nb;
     if (total > 0.f) {
         const float frac = nb / total;
@@ -39,7 +36,6 @@ inline void merge_stats(float* n, float* mean, float* m2, float nb, float mb, fl
         *n = total;
     }
 }
-#endif
 
 #endif
 
@@ -89,8 +85,8 @@ KERNEL(mvn_bzyxf_stats)(const __global INPUT0_TYPE* input, __global float* parti
         float m = mean[f];
         float q = m2[f];
         for (uint off = SIMD / 2; off > 0; off >>= 1) {
-            merge_stats(&n, &m, &q, _sub_group_shuffle(n, sglid ^ off), _sub_group_shuffle(m, sglid ^ off),
-                        _sub_group_shuffle(q, sglid ^ off));
+            FUNC_CALL(merge_stats)(&n, &m, &q, _sub_group_shuffle(n, sglid ^ off), _sub_group_shuffle(m, sglid ^ off),
+                                   _sub_group_shuffle(q, sglid ^ off));
         }
         if (sglid == 0) {
             slm[(sgid * F_NUM + f) * 3] = n;
@@ -105,7 +101,7 @@ KERNEL(mvn_bzyxf_stats)(const __global INPUT0_TYPE* input, __global float* parti
         float n = 0.f, m = 0.f, q = 0.f;
         for (uint i = 0; i < SG_NUM; ++i) {
             const uint idx = (i * F_NUM + lid) * 3;
-            merge_stats(&n, &m, &q, slm[idx], slm[idx + 1], slm[idx + 2]);
+            FUNC_CALL(merge_stats)(&n, &m, &q, slm[idx], slm[idx + 1], slm[idx + 2]);
         }
         const uint out = ((b * GROUPS + group) * F_NUM + lid) * 3;
         partial[out] = n;
@@ -123,7 +119,7 @@ KERNEL(mvn_bzyxf_finalize)(const __global INPUT0_TYPE* input, const __global flo
     float n = 0.f, mean = 0.f, m2 = 0.f;
     for (uint g = 0; g < GROUPS; ++g) {
         const uint idx = ((b * GROUPS + g) * F_NUM + f) * 3;
-        merge_stats(&n, &mean, &m2, partial[idx], partial[idx + 1], partial[idx + 2]);
+        FUNC_CALL(merge_stats)(&n, &mean, &m2, partial[idx], partial[idx + 1], partial[idx + 2]);
     }
 #if SCALED_M2
     const float var = fmax(m2, 0.f);

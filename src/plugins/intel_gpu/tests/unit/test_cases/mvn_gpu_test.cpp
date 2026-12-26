@@ -1809,6 +1809,45 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 2, 2, 1}, true, true, 0.f, 0.f, 1e19f},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 3, 32, 32, 20}, true, true, 0.f, 0.f, 1e19f}));
 
+// f16 and f32 channels-last MVNs in one network are compiled into one program; each must keep its own statistics helpers.
+TEST(mvn_gpu_test, bzyxf_mixed_precision_in_one_program) {
+    using namespace cldnn;
+    auto& engine = get_test_engine();
+    const layout in_l{ov::PartialShape{1, 1, 2, 2, 1}, data_types::f32, format::bfzyx};
+    const float expected = 1.f / std::sqrt(1.f + 1e-5f);
+
+    for (bool f16_first : {true, false}) {
+        auto input = engine.allocate_memory(in_l);
+        set_values<float>(input, {1.f, -1.f, 1.f, -1.f});
+
+        topology topo;
+        topo.add(input_layout("input", in_l));
+        auto add_branch = [&](const std::string& name, data_types dt) {
+            topo.add(reorder(name + "_in", input_info("input"), format::bzyxf, dt));
+            topo.add(mvn(name, input_info(name + "_in"), true, 1e-5f, true, {2, 3, 4}));
+            topo.add(reorder(name + "_out", input_info(name), format::bfzyx, data_types::f32));
+        };
+        add_branch(f16_first ? "mvn_f16" : "mvn_f32", f16_first ? data_types::f16 : data_types::f32);
+        add_branch(f16_first ? "mvn_f32" : "mvn_f16", f16_first ? data_types::f32 : data_types::f16);
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"mvn_f16", {format::bzyxf, "mvn_gpu_bzyxf", impl_types::ocl}},
+            {"mvn_f32", {format::bzyxf, "mvn_gpu_bzyxf", impl_types::ocl}}}));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network net(engine, topo, config);
+        net.set_input_data("input", input);
+        auto outputs = net.execute();
+
+        for (const auto* name : {"mvn_f16_out", "mvn_f32_out"}) {
+            mem_lock<float> out(outputs.at(name).get_memory(), get_test_stream());
+            for (size_t i = 0; i < 4; ++i)
+                ASSERT_NEAR(out[i], (i % 2 == 0 ? expected : -expected), 1e-2f)
+                    << name << " f16_first=" << f16_first << " i=" << i;
+        }
+    }
+}
+
 // bzyxf MVN is only accepted when mvn_gpu_bzyxf can run it; otherwise a reorder to planar must be inserted.
 TEST(mvn_gpu_test, bzyxf_validate_mirrors_kernel_limits) {
     using namespace cldnn;
