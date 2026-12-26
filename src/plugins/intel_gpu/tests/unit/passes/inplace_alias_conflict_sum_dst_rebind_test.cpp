@@ -165,7 +165,6 @@ void expect_match(const std::map<std::string, std::vector<float>>& got, const st
                 bad++;
             }
         }
-        std::cout << "[CMP " << tag << "] " << kv.first << " max_diff=" << max_diff << " mismatches=" << bad << "/" << g.size() << std::endl;
         EXPECT_EQ(bad, 0u) << tag << ": output " << kv.first << " does not match the reference";
     }
 }
@@ -173,7 +172,8 @@ void expect_match(const std::map<std::string, std::vector<float>>& got, const st
 struct sum_case_opts {
     QueueTypes queue = QueueTypes::in_order;
     bool legacy_shape_infer = false;  // do not force allow_new_shape_infer (conv/resample topologies)
-    bool expect_same_buffer = true;   // sum cases: W.out must alias dep.out right after construction
+    bool expect_same_buffer = true;  // sum cases: W.out must alias dep.out right after construction
+    bool expect_forced_in_order = false;  // oneDNN forces the in-order queue: assert the queue of the built program is in_order
 };
 
 // W (oneDNN) has a fused sum whose outer dep is `dep_id`. Returns via ASSERT_*.
@@ -192,9 +192,11 @@ void run_sum_case(const sum_dst_rebind_graph& g,
         cfg.set_property(ov::intel_gpu::allow_new_shape_infer(false));
     }
     auto prog = program::build_program(engine, g.t, cfg);
+    if (o.expect_forced_in_order) {
+        EXPECT_EQ(prog->get_config().get_queue_type(), QueueTypes::in_order) << "oneDNN must force the in-order queue ";
+    }
     network net(prog, 0);
     const std::string flags = dump_flags(*prog);
-    std::cout << "[" << tag << "]\n" << flags;
     auto& W = prog->get_node(w_id);
     ASSERT_EQ(W.get_preferred_impl_type(), impl_types::onednn) << flags;
     const auto* desc = fused_eltw(W, eltwise_mode::sum);
@@ -207,7 +209,6 @@ void run_sum_case(const sum_dst_rebind_graph& g,
     auto dep_inst = net.get_primitive(dep_id);
     ASSERT_GE(w_inst->get_reused_eltw_dep_idx(), 0);
     const bool same = engine.is_the_same_buffer(*w_inst->output_memory_ptr(), *dep_inst->output_memory_ptr());
-    std::cout << "[" << tag << "] same_buffer(W.out, dep.out) before execute = " << same << std::endl;
     EXPECT_EQ(same, o.expect_same_buffer) << "sum dst is not bound to the dependency buffer after construction";
 
     auto res = run_net(net, engine, g);
@@ -383,7 +384,6 @@ TEST(inplace_alias_conflict_sum_dst_rebind, two_writers_through_views_processing
     auto prog = program::build_program(engine, g.t, opt_config(engine, g.forced, g.custom_outputs));
     network net(prog, 0);
     const std::string flags = dump_flags(*prog);
-    std::cout << flags;
     auto& W1 = prog->get_node("W1");
     auto& W2 = prog->get_node("W2");
     ASSERT_NE(fused_eltw(W1, eltwise_mode::sum), nullptr) << "W1 has no fused sum\n" << flags;
@@ -440,7 +440,6 @@ TEST(inplace_alias_conflict_sum_dst_rebind, mul_inplace_into_view_guard) {
     auto prog = program::build_program(engine, g.t, opt_config(engine, g.forced, g.custom_outputs));
     network net(prog, 0);
     const std::string flags = dump_flags(*prog);
-    std::cout << flags;
     auto& W = prog->get_node("W");
     ASSERT_EQ(W.get_preferred_impl_type(), impl_types::onednn) << flags;
     ASSERT_NE(fused_eltw(W, eltwise_mode::prod), nullptr) << "the prod is expected to be fused into W\n" << flags;
@@ -500,13 +499,11 @@ TEST(inplace_alias_conflict_sum_dst_rebind, crop_view_dep) {
     auto prog = program::build_program(engine, g.t, opt_config(engine, g.forced, g.custom_outputs));
     network net(prog, 0);
     const std::string flags = dump_flags(*prog);
-    std::cout << flags;
     auto& W = prog->get_node("W");
     ASSERT_EQ(W.get_preferred_impl_type(), impl_types::onednn) << flags;
     const bool is_sum = fused_eltw(W, eltwise_mode::sum) != nullptr && fusing::get_reused_eltwmem_idx(W) != -1;
     auto w = net.get_primitive("W");
     if (!is_sum) {
-        std::cout << "[crop_view_dep] crop dep is not sum-eligible (unreachable for re-pointing the sum destination)\n";
         EXPECT_EQ(w->get_reused_eltw_dep_idx(), -1);
     } else {
         EXPECT_TRUE(engine.is_the_same_buffer(*w->output_memory_ptr(), *net.get_primitive("CR")->output_memory_ptr()));
@@ -518,21 +515,40 @@ TEST(inplace_alias_conflict_sum_dst_rebind, crop_view_dep) {
     expect_match(res, run_net(net_ref, engine, gref), "sum_dst_rebind_crop");
 }
 
-// 7. Case 1 topology on an out-of-order queue.
-TEST(inplace_alias_conflict_sum_dst_rebind, oooq_variant) {
+// 7. ExecutionConfig::finalize_impl forces the in-order queue whenever oneDNN is on, so a oneDNN sum never meets an
+// out-of-order queue: requesting OOOQ must still give the in_order behaviour (sum formed, output equals the reference).
+TEST(inplace_alias_conflict_sum_dst_rebind_queue_type, oooq_request_is_forced_in_order_with_onednn) {
     SKIP_IF_NO_IMMAD();
     auto g = build_base(get_test_engine());
     sum_case_opts o;
     o.queue = QueueTypes::out_of_order;
-    run_sum_case(
-        g,
-        [&] {
-            return build_base(get_test_engine());
-        },
-        "sum_dst_rebind_oooq",
-        "W",
-        "V",
-        o);
+    o.expect_forced_in_order = true;
+    run_sum_case(g, [&] { return build_base(get_test_engine()); }, "oooq_request", "W", "V", o);
+}
+
+// 7b. A genuine out-of-order queue needs use_onednn(false) as a user property: no oneDNN impl, no frozen in-place sum / mul entry, and the
+// output still matches the reference. Does not need a oneDNN device.
+TEST(inplace_alias_conflict_sum_dst_rebind_queue_type, true_oooq_without_onednn_has_no_inplace_sum) {
+    auto& engine = get_test_engine();
+    auto g = build_base(engine);
+    g.forced["W"] = impl_desc(impl_types::ocl);
+    auto cfg = opt_config(engine, g.forced, g.custom_outputs, QueueTypes::out_of_order);
+    cfg.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
+    auto prog = program::build_program(engine, g.t, cfg);
+    ASSERT_EQ(prog->get_config().get_queue_type(), QueueTypes::out_of_order) << "construction not formed: queue was not kept out_of_order";
+    for (auto* n : prog->get_processing_order()) {
+        EXPECT_FALSE(n->get_selected_impl() && n->get_selected_impl()->is_onednn()) << n->id();
+        for (const auto& e : n->get_fused_primitives_onednn()) {
+            EXPECT_TRUE(e.op_type != onednn_post_op_type::sum && e.op_type != onednn_post_op_type::optimized_sum &&
+                        e.op_type != onednn_post_op_type::binary_mul_inplace) << n->id();
+        }
+    }
+    network net(prog, 0);
+    auto res = run_net(net, engine, g);
+    // a consumed topology cannot feed a second build (see run_sum_case): rebuild it for the reference
+    auto gref = build_base(engine);
+    network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
+    expect_match(res, run_net(net_ref, engine, gref), "true_oooq");
 }
 
 // 8. A static view whose owner is a dynamic node. At construction the owner has no memory (dep_memory_ptr == nullptr),
@@ -563,12 +579,10 @@ TEST(inplace_alias_conflict_sum_dst_rebind, static_view_of_dynamic_owner) {
     g.forced.emplace("Z", impl_desc(impl_types::ocl));
     auto prog = program::build_program(eng, g.t, opt_config(eng, g.forced, g.custom_outputs));
     const std::string flags = dump_flags(*prog);
-    std::cout << flags;
     auto& W = prog->get_node("W");
     const auto* desc = fused_eltw(W, eltwise_mode::sum);
     const bool v_dynamic = prog->get_node("V").is_dynamic();
     const bool is_sum = desc != nullptr && fusing::get_reused_eltwmem_idx(W) != -1;
-    std::cout << "[dynamic_owner_view] V.is_dynamic=" << v_dynamic << " W_is_sum=" << is_sum << "\n";
     // Not reproducible when V is dynamic (the sum is rejected for a dynamic dependency).
     EXPECT_TRUE(v_dynamic);
     EXPECT_FALSE(is_sum) << "static sum with a dynamic-owner view: the stale destination is reproducible, mark DISABLED and file separately\n" << flags;
@@ -610,13 +624,10 @@ TEST(inplace_alias_conflict_sum_dst_rebind, view_of_inplace_concat_holder) {
     auto prog = program::build_program(engine, g.t, opt_config(engine, g.forced, g.custom_outputs));
     network net(prog, 0);
     const std::string flags = dump_flags(*prog);
-    std::cout << flags;
     auto& W = prog->get_node("W");
     ASSERT_EQ(W.get_preferred_impl_type(), impl_types::onednn) << flags;
     const bool is_sum = fused_eltw(W, eltwise_mode::sum) != nullptr && fusing::get_reused_eltwmem_idx(W) != -1;
     ASSERT_TRUE(prog->get_node("C").can_be_optimized()) << "concat is not an in-place holder: the test would be vacuous\n" << flags;
-    std::cout << "[sum_dst_rebind_concat_holder] W_is_sum=" << is_sum << " C.can_be_optimized=" << prog->get_node("C").can_be_optimized()
-              << " P1.can_share_buffer=" << prog->get_node("P1").can_share_buffer() << std::endl;
     if (is_sum) {
         EXPECT_FALSE(W.can_share_buffer());
         auto w = net.get_primitive("W");

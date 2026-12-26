@@ -220,7 +220,6 @@ void expect_match(const std::map<std::string, std::vector<float>>& got, const st
                 bad++;
             }
         }
-        std::cout << "[CMP " << tag << "] " << kv.first << " max_diff=" << max_diff << " mismatches=" << bad << "/" << g.size() << std::endl;
         EXPECT_EQ(bad, 0u) << tag << ": output " << kv.first << " does not match the reference";
     }
 }
@@ -332,10 +331,11 @@ void run_static_rejected(dep_kind kind, const std::string& tag, QueueTypes queue
     auto prog = program::build_program(engine, g.t, opt_config(engine, g.forced, g.custom_outputs, queue));
     network net(prog, 0);
     const std::string flags = dump_flags(*prog);
-    std::cout << "[" << tag << "]\n" << flags;
 
     auto& W = prog->get_node("W");
     ASSERT_EQ(W.get_preferred_impl_type(), impl_types::onednn) << flags;
+    // oneDNN forces the in-order queue even when out_of_order was requested
+    EXPECT_EQ(prog->get_config().get_queue_type(), QueueTypes::in_order) << "oneDNN must force the in-order queue\n" << flags;
     const auto* desc = fused_prod(W);
     ASSERT_NE(desc, nullptr) << "W has no fused eltwise prod\n" << flags;
     auto& DEP = W.get_dependency(desc->outer_dep_start_idx);
@@ -425,8 +425,37 @@ TEST(inplace_alias_conflict_mul_inplace, static_dep_is_mutable_data) {
 TEST(inplace_alias_conflict_mul_inplace, static_dep_is_in_place_concat) {
     run_static_rejected(dep_kind::concat_holder, "concat_holder");
 }
-TEST(inplace_alias_conflict_mul_inplace, ooo_queue_dep_is_input_layout) {
-    run_static_rejected(dep_kind::input, "ooo_input_dep", QueueTypes::out_of_order);
+// This test depends on oneDNN (W is forced onednn, binary_mul_inplace is a oneDNN post-op), and oneDNN forces the in-order
+// queue, so the old "OOOQ" variant was an in_order run. The request is kept; run_static_rejected asserts the queue was forced to in_order.
+TEST(inplace_alias_conflict_mul_inplace_queue_type, oooq_request_is_forced_in_order_with_onednn_dep_is_input_layout) {
+    run_static_rejected(dep_kind::input, "forced_in_order", QueueTypes::out_of_order);
+}
+// A genuine out-of-order queue (use_onednn(false) as a user property): no oneDNN impl, so no binary_mul_inplace and no reused
+// eltwise dependency; the result matches the reference. Does not need a oneDNN device.
+TEST(inplace_alias_conflict_mul_inplace_queue_type, true_oooq_without_onednn_has_no_mul_inplace) {
+    auto& engine = get_test_engine();
+    auto md_mem = make_f16(engine, kShape, 3);
+    auto g = build_static(engine, dep_kind::input, md_mem);
+    g.forced["W"] = impl_desc(impl_types::ocl);
+    auto cfg = opt_config(engine, g.forced, g.custom_outputs, QueueTypes::out_of_order);
+    cfg.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
+    auto prog = program::build_program(engine, g.t, cfg);
+    ASSERT_EQ(prog->get_config().get_queue_type(), QueueTypes::out_of_order) << "construction not formed: queue was not kept out_of_order";
+    auto& W = prog->get_node("W");
+    ASSERT_NE(W.get_preferred_impl_type(), impl_types::onednn);
+    EXPECT_FALSE(frozen_has_mul_inplace(W));
+    EXPECT_EQ(fusing::get_reused_eltwmem_idx(W), -1);
+    network net(prog, 0);
+    memmap in;
+    int v = 1;
+    for (const auto& i : g.inputs) {
+        in[i.first] = make_f16(engine, i.second, v++);
+    }
+    auto res = run_net(net, in, g.outs);
+    auto rmd = make_f16(engine, kShape, 3);
+    auto gref = build_static(engine, dep_kind::input, rmd);
+    network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
+    expect_match(res, run_net(net_ref, in, gref.outs), "true_oooq_without_onednn");
 }
 
 // dep is a read_value. Structural only (no variable set up): the freeze and the live predicate must both reject.
@@ -651,7 +680,6 @@ TEST(inplace_alias_conflict_mul_inplace, dynamic_dep_is_input_layout) {
     }
     ASSERT_NE(fcp, nullptr) << dump_flags(*prog);
     const std::string fc_id = fcp->id();
-    std::cout << "[dyn_input_dep] writer=" << fc_id << " reused_idx=" << fusing::get_reused_eltwmem_idx(*fcp) << "\n" << dump_flags(*prog);
     ASSERT_EQ(fcp->get_preferred_impl_type(), impl_types::onednn);
     EXPECT_FALSE(frozen_has_mul_inplace(*fcp));
     EXPECT_EQ(fusing::get_reused_eltwmem_idx(*fcp), -1);
@@ -793,8 +821,6 @@ TEST(inplace_alias_conflict_mul_inplace, dynamic_shared_impl_cache_alias_implies
         // ground truth, independent of reused_eltw_alias_allowed: W_a carries exactly one post-op (the prod), a binary at slot 0
         ASSERT_NE(wa_inst->get_impl(), nullptr);
         const bool impl_inplace = wa_inst->get_impl()->is_binary_mul_inplace_post_op({post_op_kind::binary}, 0);
-        std::cout << "[shared_params] batch=" << batch << " aliased=" << aliased << " allowed=" << allowed << " impl_compiled_inplace=" << impl_inplace
-                  << std::endl;
         EXPECT_EQ(wa_inst->get_fused_primitives_onednn().size(), 1u) << "the {binary},0 ground-truth call assumes W_a has exactly one post-op";
         if (aliased) {
             EXPECT_TRUE(impl_inplace) << "W_a dst aliases the dependency while its actual impl was not compiled with binary_mul_inplace";

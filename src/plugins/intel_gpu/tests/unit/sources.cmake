@@ -92,18 +92,26 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/ops/moe_scatter_reduce_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/add_onednn_optimization_attributes_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/add_required_reorders_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/alias_analysis_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/alias_validation_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/basic_memory_dependencies_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/clamp_fp16_output_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/concat_holder_pool_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/dynamic_concat_holder_pool_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/fuse_primitives_with_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/handle_reshape.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f12_f14_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f8_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_external_buffer_predicate_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_sum_into_view_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_conflict_resolution_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/kernels_cache_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/mark_shape_of_subgraphs_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/memory_mode_legacy_neutral_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/mark_state_init_subgraphs_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/memory_dependency_construction_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/memory_pool_stale_user_records_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/oooq_memory_dependencies_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/post_optimize_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/prepare_buffer_fusing_test.cpp
@@ -117,6 +125,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/reorder_inputs_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/reorder_transfer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/select_preferred_formats_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/sum_root_pool_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/test_module_fusing_reorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/trim_to_outputs_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_infer/activation_si_test.cpp
@@ -179,6 +188,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/adaptive_avg_pooling_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/adaptive_max_pooling_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/add_reorders_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/alloc_failure_state_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/arg_max_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/barriers_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/batch_to_space_gpu_test.cpp
@@ -229,6 +239,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/group_normalization_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/hash_key_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/histc_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/internal_buffer_zero_size_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/istft_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/loop_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/lora_gpu_test.cpp
@@ -265,6 +276,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/paged_selective_ssm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/permute_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/pooling_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/port_fixes_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/prior_box_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/propagate_constants_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/proposal_cpu_test.cpp
@@ -281,6 +293,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reorder_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reorg_yolo_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/resample_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/reshape_ctor_alloc_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reshape_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reverse_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reverse_sequence_gpu_test.cpp

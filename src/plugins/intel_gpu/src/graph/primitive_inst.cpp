@@ -945,7 +945,9 @@ void primitive_inst::realloc_intermediates() {
     GPU_DEBUG_CODE(std::string memalloc_info);
     for (size_t i = 0; i < buffer_descs.size(); ++i) {
         auto need_lockable = buffer_descs[i].m_lockable;
-        auto alloc_type = i < _intermediates_memory.size() ? _intermediates_memory[i]->get_allocation_type() : allocation_type::unknown;
+        // the slot can be empty after a failed reallocation
+        auto alloc_type = (i < _intermediates_memory.size() && _intermediates_memory[i] != nullptr) ? _intermediates_memory[i]->get_allocation_type()
+                                                                                                    : allocation_type::unknown;
         bool can_reuse = true;
         can_reuse &= alloc_type != allocation_type::unknown && buffer_descs[i].m_layout.bytes_count() <= _max_intermediates_memory_sizes[i];
         can_reuse &= (need_lockable && alloc_type != cldnn::allocation_type::usm_device) || (!need_lockable && alloc_type != cldnn::allocation_type::usm_host);
@@ -958,11 +960,28 @@ void primitive_inst::realloc_intermediates() {
             // we'll need additional handle for that purpose like need_reset_output_memory
             const bool need_reset = false;
             if (i < _intermediates_memory.size()) {
-                _intermediates_memory[i] = allocate_internal_buffer(buffer_descs[i].m_layout, i, need_reset, need_lockable, buffer_descs[i].m_shareable);
+                try {
+                    _intermediates_memory[i] = allocate_internal_buffer(buffer_descs[i].m_layout, i, need_reset, need_lockable, buffer_descs[i].m_shareable);
+                } catch (...) {
+                    // The old block may already be released to the pool when the new request fails: do not keep a buffer the pool no longer
+                    // knows about (a retry sees an empty slot and allocates).
+                    _intermediates_memory[i] = nullptr;
+                    _max_intermediates_memory_sizes[i] = 0;
+                    _output_reallocation_requested = true;
+                    throw;
+                }
                 _max_intermediates_memory_sizes[i] = _intermediates_memory[i]->size();
             } else {
                 // i-th layout has not been allocated yet
-                _intermediates_memory.push_back(allocate_internal_buffer(buffer_descs[i].m_layout, i, need_reset, need_lockable, buffer_descs[i].m_shareable));
+                memory::ptr new_buffer;
+                try {
+                    new_buffer = allocate_internal_buffer(buffer_descs[i].m_layout, i, need_reset, need_lockable, buffer_descs[i].m_shareable);
+                } catch (...) {
+                    // nothing was added to the vectors, so they stay parallel; the next round asks for the buffer again
+                    _output_reallocation_requested = true;
+                    throw;
+                }
+                _intermediates_memory.push_back(std::move(new_buffer));
                 _max_intermediates_memory_sizes.push_back(_intermediates_memory[i]->size());
             }
             GPU_DEBUG_CODE(memalloc_info += (((_intermediates_memory.size() > 1) ? ("i" + to_string(i) + ":") : "") +
@@ -1298,6 +1317,11 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
                 auto* ext_block = get_network().get_output_memory_block(next->id());
                 if (ext_block) {
                     ext_block->resize(actual_layouts[0]);
+                    // The previous output of this node may be its own pool block: drop the stale pool user record before the buffer is
+                    // replaced (no-op if the node is not a pool user of it).
+                    if (_outputs[0] != nullptr && get_node().get_program().get_config().get_enable_memory_pool()) {
+                        get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), id(), get_network_id());
+                    }
                     _outputs[0] = ext_block->memory();
                     _max_output_layout_count[0] = _outputs[0]->get_mem_tracker()->size() / cldnn::data_type_traits::size_of(actual_layouts[0].data_type);
                     GPU_DEBUG_TRACE_DETAIL << id() << ": use ext output memory block via forward probe -> " << next->id() << " - "
@@ -1725,18 +1749,27 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
             // allocate_output() sizes the buffer from these params, so they must carry the edited layouts
             auto& output_alloc_params = use_fake_aligned_params ? fake_aligned_params : *alloc_params;
             output_alloc_params.output_layouts = updated_output_layouts;
-            _outputs[i] = allocate_output(get_network().get_engine(),
-                                          get_network().get_memory_pool(),
-                                          *_node,
-                                          output_alloc_params,
-                                          _runtime_memory_dependencies,
-                                          get_network_id(),
-                                          get_network().is_internal(),
-                                          i,
-                                          false /* reset */,
-                                          is_output_buffer(this, true),
-                                          output_memory_ptr(i).get(),
-                                          true);
+            try {
+                _outputs[i] = allocate_output(get_network().get_engine(),
+                                              get_network().get_memory_pool(),
+                                              *_node,
+                                              output_alloc_params,
+                                              _runtime_memory_dependencies,
+                                              get_network_id(),
+                                              get_network().is_internal(),
+                                              i,
+                                              false /* reset */,
+                                              is_output_buffer(this, true),
+                                              output_memory_ptr(i).get(),
+                                              true);
+            } catch (...) {
+                // The old block may already be released to the pool when the new request fails: do not keep a buffer the pool no longer
+                // knows about (a retry sees an empty port and allocates).
+                _outputs[i] = nullptr;
+                _max_output_layout_count[i] = 0;
+                _output_reallocation_requested = true;
+                throw;
+            }
             _max_output_layout_count[i] = updated_output_layouts[i].get_linear_size();
             set_flag(ExecutionFlags::MEMORY_CHANGED);
             GPU_DEBUG_CODE(std::string memalloc_info);
@@ -1839,8 +1872,81 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
     _mem_allocated = true;
 }
 
+bool primitive_inst::is_dynamic_pool_class_holder() const {
+    // cheap flags first: is_dynamic() walks the dependencies
+    return _node != nullptr && _node->is_pool_class_root() && _node->can_share_buffer() && !_node->is_output() && _node->is_type<concatenation>() &&
+           _node->is_dynamic();
+}
+
+void primitive_inst::rebind_concat_slots(const memory::ptr& old_block) {
+    auto& eng = get_network().get_engine();
+    const memory::ptr cur = _outputs.empty() ? nullptr : _outputs[0];
+    const bool changed = old_block && (!cur || !eng.is_the_same_buffer(*old_block, *cur));
+    const bool fused = can_be_optimized();
+    for (auto& d : _deps) {
+        primitive_inst* p = d.first;
+        if (p == nullptr || p->_outputs.empty()) {
+            continue;
+        }
+        memory::ptr& po = p->_outputs[0];
+        if (fused) {
+            // every predecessor, SKIP ones and those not yet prepared in this round included; same binding as the concat path of realloc_outputs()
+            if (cur && (!po || !eng.is_the_same_buffer(*po, *cur))) {
+                // All builds: the holder block must not change after a non-SKIP predecessor was enqueued in this round: its data would stay in
+                // the old block. Unreachable by construction (the predecessors are scheduled right before the concat, the first non-SKIP predecessor's
+                // realloc_outputs triggers the holder allocation before its own enqueue); a violation is reported instead of silently re-pointing.
+                // (also when the holder block did not change: a late re-point of an enqueued predecessor means its data is in another buffer)
+                OPENVINO_ASSERT(p->get_flag(ExecutionFlags::SKIP) || !p->_enqueued_this_round,
+                                "[GPU] in-place concat: predecessor ", p->id(), " of ", id(), " was re-pointed after it was enqueued in this round (holder block changed: ", changed, ")");
+                po = cur;
+                p->set_flag(ExecutionFlags::MEMORY_CHANGED);
+            }
+        } else if (changed && cur && po && eng.is_the_same_buffer(*po, *old_block)) {
+            const bool skip_pred = !p->_impl_params->get_output_layout().is_static() || p->_impl_params->get_output_layout().count() == 0;
+            // All builds: only an empty (SKIP) predecessor may still alias the replaced block. A non-empty one was cleared by the decision point of
+            // do_runtime_in_place_concat before it could be enqueued; clearing it here would be too late (its data is in the old block), so report.
+            OPENVINO_ASSERT(skip_pred, "[GPU] in-place concat: non-empty predecessor ", p->id(), " of non-fused holder ", id(), " still aliases the replaced holder block");
+            // re-point to the holder's CURRENT block with count 0: no untracked orphan of old_block, never reused as an own buffer
+            po = cur;
+            p->_max_output_layout_count[0] = 0;
+            p->set_flag(ExecutionFlags::MEMORY_CHANGED);
+        }
+    }
+#ifndef NDEBUG
+    // the predecessors are consistent with the holder block after the decision point
+    for (auto& d : _deps) {
+        primitive_inst* p = d.first;
+        if (p == nullptr || p->_outputs.empty() || !p->_outputs[0] || !cur) {
+            continue;
+        }
+        if (fused) {
+            if (p->_impl_params->get_output_layout().is_static() && p->_impl_params->get_output_layout().count() > 0) {
+                OPENVINO_ASSERT(eng.is_the_same_buffer(*p->_outputs[0], *cur), "[GPU] in-place concat: fused holder ", id(), " predecessor ", p->id(),
+                                " is not bound to the holder block");
+            }
+        } else {
+            // in a non-fused round no non-empty predecessor shares a buffer with the holder's current block (after the decision point)
+            const auto& pl = p->_impl_params->get_output_layout();
+            if (pl.is_static() && pl.count() > 0) {
+                OPENVINO_ASSERT(!eng.is_the_same_buffer(*p->_outputs[0], *cur), "[GPU] in-place concat: non-empty predecessor ", p->id(),
+                                " shares the block of the non-fused holder ", id());
+            }
+        }
+        if (!fused && changed) {
+            OPENVINO_ASSERT(!eng.is_the_same_buffer(*p->_outputs[0], *old_block) || p->_max_output_layout_count[0] == 0, "[GPU] in-place concat: predecessor ",
+                            p->id(), " of holder ", id(), " keeps the replaced holder block with a non-zero count");
+        }
+    }
+#endif
+}
+
 void primitive_inst::realloc_if_needed(bool prev_execution_skipped) {
+    const bool dyn_holder = is_dynamic_pool_class_holder();
+    memory::ptr old_block = (dyn_holder && !_outputs.empty()) ? _outputs[0] : nullptr;
     realloc_outputs(prev_execution_skipped);
+    if (dyn_holder) {
+        rebind_concat_slots(old_block);
+    }
     realloc_intermediates();
 }
 
@@ -2474,6 +2580,17 @@ void primitive_inst::do_runtime_in_place_concat() const {
         concat_inst->set_can_be_optimized(false);
         return;
     }
+    // Per-round enqueue marker (read by the re-point check of rebind_concat_slots). This is the decision point of the round: it runs in the prepare of the
+    // FIRST predecessor, before any predecessor of the round is enqueued (later predecessors return at the _update_shape_done_by_other check above), so a
+    // stale 'true' left by a round that was aborted by an exception (reset_flags() did not run) cannot make that check fire for the next round.
+    if (concat_inst->is_dynamic_pool_class_holder()) {
+        concat_inst->_enqueued_this_round = false;
+        for (const auto& d : concat_inst->_deps) {
+            if (d.first != nullptr) {
+                d.first->_enqueued_this_round = false;
+            }
+        }
+    }
     // Currently does not support cascaded concats
     std::vector<primitive_inst*> concat_preds;
     for (auto pred : concat_inst->_deps) {
@@ -2516,6 +2633,28 @@ void primitive_inst::do_runtime_in_place_concat() const {
         // If the in-place concat optimization is not possible on this iteration, but it is applied
         // previously, we need to reset the paddings of its deps' output layouts to the natural
         // values.
+
+        // A predecessor of a promoted holder that is non-empty this round and still aliases the holder block (it was fused in an earlier
+        // round) must write into its OWN buffer now. Its runtime padding may be unchanged (only the dynamic mask), so nothing else triggers a realloc,
+        // and the holder may move to another block later in this round. This runs in the first predecessor's prepare, before any predecessor of the
+        // round is enqueued. Empty (SKIP) predecessors are re-pointed by rebind_concat_slots instead (null input memory is not relied on).
+        if (concat_inst->is_dynamic_pool_class_holder() && !concat_inst->_outputs.empty() && concat_inst->_outputs[0]) {
+            auto& eng = concat_inst->get_network().get_engine();
+            for (auto& dep : concat_inst->_deps) {
+                primitive_inst* p = dep.first;
+                if (p == nullptr || p->_outputs.empty() || !p->_outputs[0]) {
+                    continue;
+                }
+                const auto& pl = p->_impl_params->get_output_layout();
+                if (pl.is_static() && pl.count() > 0 && eng.is_the_same_buffer(*p->_outputs[0], *concat_inst->_outputs[0])) {
+                    GPU_DEBUG_TRACE_DETAIL << "[In place concat] " << p->id() << " aliases the holder block of the rejected concat: own buffer" << std::endl;
+                    OPENVINO_ASSERT(!p->_enqueued_this_round, "[GPU] in-place concat: predecessor ", p->id(), " of holder ", concat_inst->id(),
+                                    " was enqueued before the rejected-concat decision of this round");
+                    p->clear_output_memory();
+                    p->set_flag(ExecutionFlags::MEMORY_CHANGED);
+                }
+            }
+        }
 
         bool padding_reverted = false;
         size_t dep_idx = 0;
@@ -2562,6 +2701,31 @@ void primitive_inst::do_runtime_in_place_concat() const {
     }
     concat_inst->_impl_params->output_layouts[0] =
         concat_layout;  // TODO : Once this primitive_inst::can_be_optimized, consolidate it to impl_params->optimized
+
+    // Mirror case: a predecessor of a promoted holder that was last bound to its OWN buffer (a rejected round) and whose layout did not change
+    // (the runtime padding is back to the same values, the buffer binding is not part of the layout) gets no flag from the padding update above and would
+    // keep writing into its own buffer while the fused holder is read from the holder block. Drop the binding now, before any predecessor of the round is
+    // enqueued (first predecessor's prepare): it takes the re-acquire path, realloc_outputs() binds it to the holder and triggers the holder allocation
+    // before its own enqueue. Empty (SKIP) predecessors are re-pointed by rebind_concat_slots.
+    if (concat_inst->is_dynamic_pool_class_holder()) {
+        auto& eng = concat_inst->get_network().get_engine();
+        const memory::ptr holder_mem = concat_inst->_outputs.empty() ? nullptr : concat_inst->_outputs[0];
+        size_t k = 0;
+        for (auto& dep : concat_inst->_deps) {
+            primitive_inst* p = dep.first;
+            const auto& pl = preds_layouts[k++];
+            if (p == nullptr || p->_outputs.empty() || !p->_outputs[0] || !pl.is_static() || pl.count() == 0) {
+                continue;
+            }
+            if (!holder_mem || !eng.is_the_same_buffer(*p->_outputs[0], *holder_mem)) {
+                GPU_DEBUG_TRACE_DETAIL << "[In place concat] " << p->id() << " is not bound to the holder block of the accepted concat: re-acquire" << std::endl;
+                OPENVINO_ASSERT(!p->_enqueued_this_round, "[GPU] in-place concat: predecessor ", p->id(), " of holder ", concat_inst->id(),
+                                " was enqueued before the accepted-concat decision of this round");
+                p->clear_output_memory();
+                p->set_flag(ExecutionFlags::MEMORY_CHANGED);
+            }
+        }
+    }
 
     concat_inst->set_can_be_optimized(true);
     GPU_DEBUG_TRACE_DETAIL << "[In place concat] " << concat_inst->id() << ": can_be_optimized " << std::endl;
@@ -2814,6 +2978,7 @@ bool primitive_inst::get_flag(size_t flag) const {
 
 void primitive_inst::reset_flags() {
     _impl_params->flags.reset();
+    _enqueued_this_round = false;
 }
 
 static bool has_non_constant_weights(const program_node& node) {
@@ -2978,9 +3143,9 @@ void primitive_inst::prepare_primitive() {
     _update_shape_done_by_other = false;  // reset
     OPENVINO_ASSERT(_impl != nullptr, "[GPU] Implementation is nullptr for ", primitive_id, " primitive");
 
-    // Re-acquire output memory after an external binding change or a double-buffer flip.
-    if (is_dynamic() && !has_inner_networks() && !_outputs.empty() &&
-        (!_outputs[0] || (!outputs_reallocated && output_reallocation_requested))) {
+    // Re-acquire output memory after an external binding change, a double-buffer flip, or a failed reallocation of an earlier round
+    // (the layouts of the failed round are already stored, so a retry with an unchanged shape would not reallocate on its own).
+    if (is_dynamic() && !has_inner_networks() && !_outputs.empty() && (!_outputs[0] || (!outputs_reallocated && output_reallocation_requested))) {
         realloc_if_needed(prev_execution_skipped);
         set_flag(ExecutionFlags::MEMORY_CHANGED);
     }
@@ -3151,6 +3316,7 @@ void primitive_inst::execute() {
     }
 
     set_out_event(_impl->execute(_impl_params->dep_events, *this));
+    _enqueued_this_round = true;
 
     GPU_DEBUG_IF(!get_config().get_dump_profiling_data_path().empty() || !get_config().get_average_counters().empty()) {
         auto ev = _impl_params->out_event;
@@ -3262,7 +3428,11 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
             allocate_memory = _mem_allocated = false;
         }
     }
-
+    // A predecessor slot of a promoted in-place concat class never owns memory; the holder constructor (concatenation.cpp, build_deps)
+    // binds its buffer. Placed here (not in do_allocate_memory) because reorder/permute call the parent constructor directly.
+    if (allocate_memory && allocation_route(node, 0, node.can_be_optimized()) == alloc_route::ZERO_ALLOC_MEMBER) {
+        allocate_memory = _mem_allocated = false;
+    }
 
     if (allocate_memory) {
         // In case when output is mutable_data primitive, and other users dependencies are only used for
@@ -3380,9 +3550,12 @@ memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_
         }
         auto res = a;
         for (size_t i = 0; i < b.first->outputs_memory_count(); ++i) {
+            if (!b.first->output_memory_ptr(i)) {
+                continue;
+            }
             if (b.first->output_memory(i).get_allocation_type() == allocation_type::usm_device ||
                 b.first->output_memory(i).get_allocation_type() == allocation_type::cl_mem) {
-                return a + b.first->output_memory().size();
+                return a + b.first->output_memory(i).size();
             }
         }
         return res;
@@ -3454,16 +3627,19 @@ void primitive_inst::allocate_internal_buffers(bool reset) {
         return;
     }
 
-    // allocate intermediate memory for the updated layout of buffer
+    // allocate intermediate memory for the updated layout of buffer. Zero-size descriptors are not skipped: the vector is indexed by the
+    // descriptor index (here and in realloc_intermediates()), so skipping an entry shifts every following buffer.
     std::vector<memory::ptr> intermediates_memory;
+    intermediates_memory.reserve(buffer_descs.size());
+    std::vector<size_t> max_intermediates_memory_sizes;
+    max_intermediates_memory_sizes.reserve(buffer_descs.size());
     for (size_t i = 0; i < buffer_descs.size(); ++i) {
-        if (buffer_descs[i].m_layout.get_linear_size() == 0) {
-            continue;
-        }
         intermediates_memory.push_back(allocate_internal_buffer(buffer_descs[i].m_layout, i, reset, buffer_descs[i].m_lockable, buffer_descs[i].m_shareable));
-        _max_intermediates_memory_sizes.push_back(intermediates_memory[i]->size());
+        max_intermediates_memory_sizes.push_back(intermediates_memory[i]->size());
     }
-    _intermediates_memory = intermediates_memory;
+    // both vectors are replaced together, so an exception above leaves them parallel
+    _intermediates_memory = std::move(intermediates_memory);
+    _max_intermediates_memory_sizes = std::move(max_intermediates_memory_sizes);
 }
 
 void primitive_inst::update_weights() {
@@ -3612,6 +3788,36 @@ static bool user_requesting_mem_reuse_false(const program_node& node) {
     });
 }
 
+primitive_inst::alloc_route primitive_inst::allocation_route(const program_node& node, size_t port, bool runtime_cbo) {
+    if (port == 0) {
+        if (node.is_pool_class_root() && node.can_share_buffer() && !node.is_output()) {
+            // the generator writes the flag on a dynamic node only for an in-place concat holder in the unified mode
+            if (!node.is_dynamic() || node.is_type<concatenation>()) {
+                return alloc_route::POOL_AS_ROOT;
+            }
+        }
+        // ZERO_ALLOC_MEMBER stays static-only: a dynamic predecessor edge is MAY_SUBREGION and never a zero-allocation member
+        if (!node.is_dynamic() && node.has_alias_pool_root() && node.get_alias_pool_root_uid() != static_cast<uint32_t>(node.get_unique_id())) {
+            return alloc_route::ZERO_ALLOC_MEMBER;
+        }
+    }
+    // the same predicate allocate_output used inline before the class routes existed
+    if (!node.can_share_buffer() || runtime_cbo || node.is_output()) {
+        return alloc_route::DIRECT;
+    }
+    return alloc_route::LEGACY_POOL;
+}
+
+bool primitive_inst::holder_layout_is_plain(const layout& l) {
+    const auto& pad = l.data_padding;
+    for (size_t i = 0; i < SHAPE_RANK_MAX; ++i) {
+        if (pad._lower_size[i] != 0 || pad._upper_size[i] != 0) {
+            return false;
+        }
+    }
+    return l.format.block_sizes().empty();
+}
+
 memory::ptr primitive_inst::allocate_output(engine& _engine,
                                             memory_pool& pool,
                                             const program_node& node,
@@ -3701,8 +3907,39 @@ memory::ptr primitive_inst::allocate_output(engine& _engine,
         GPU_DEBUG_LOG << "[" << node.id() << ": constant]" << std::endl;
         return _engine.allocate_memory(layout, alloc_type, reset);
     }
-    if (!node.can_share_buffer() || impl_params.can_be_optimized() || node.is_output()) {
+    auto route = allocation_route(node, idx, impl_params.can_be_optimized());
+#ifndef NDEBUG
+    OPENVINO_ASSERT(route != alloc_route::ZERO_ALLOC_MEMBER, "[GPU] ", node.id(), ": a zero-allocation class member must not allocate its output");
+#endif
+    if (route == alloc_route::ZERO_ALLOC_MEMBER) {
+        // Release builds: never reached by design; degrade to the pre-existing per-node behaviour instead of guessing. The degraded node
+        // owns a private buffer that the holder constructor already replaced or will replace, so it is wasted memory, not wrong data.
+        GPU_DEBUG_LOG << "[class route] zero-allocation member " << node.id() << " reached allocate_output: falling back to the legacy route" << std::endl;
+        route = (!node.can_share_buffer() || impl_params.can_be_optimized() || node.is_output()) ? alloc_route::DIRECT : alloc_route::LEGACY_POOL;
+    }
+    if (route == alloc_route::POOL_AS_ROOT && node.is_dynamic() && !holder_layout_is_plain(impl_params.get_output_layout(idx))) {
+        // Per-round gate: a fused holder with padding or in a blocked format has bytes nobody writes; a pool block could expose
+        // stale data of other users there. Only ever a downgrade (like the retained runtime_cbo predicate).
+        route = alloc_route::DIRECT;
+    }
+#ifndef NDEBUG
+    if (route == alloc_route::POOL_AS_ROOT && node.is_dynamic()) {
+        OPENVINO_ASSERT(holder_layout_is_plain(impl_params.get_output_layout(idx)), "[GPU] pooled dynamic holder ", node.id(), " has padding or a blocked format");
+    }
+#endif
+    if (route == alloc_route::POOL_AS_ROOT) {
+        // The holder of a promoted in-place concat class is the only pool user of the class (restrictions were merged by the class
+        // level generator). Same call as the LEGACY_POOL branch below.
+        return get_memory_from_pool(_engine, net_id, pool, node, layout, alloc_type, reusable_across_network, memory_dependencies, reset, curr_memory);
+    }
+    if (route == alloc_route::DIRECT) {
         GPU_DEBUG_LOG << "[" << node.id() << ": output]" << std::endl;
+        // The node may have obtained a pool block in an earlier iteration (e.g. a dynamic concat that was not optimized in a previous round and
+        // is now fused in place). A direct allocation bypasses the pool, so drop the stale user record of this node; otherwise it stays a ghost
+        // user that keeps conflicting with other nodes. release_memory is a no-op if the node is not a user of the block.
+        if (curr_memory != nullptr && node.get_program().get_config().get_enable_memory_pool()) {
+            pool.release_memory(curr_memory, node.get_unique_id(), node.id(), net_id);
+        }
         return _engine.allocate_memory(layout, alloc_type, reset);
     }
     return get_memory_from_pool(_engine, net_id, pool, node, layout, alloc_type, reusable_across_network, memory_dependencies, reset, curr_memory);
