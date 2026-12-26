@@ -652,6 +652,8 @@ set(GPU_KERNEL_SELECTOR_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/kernels/roll/roll_kernel_ref.hpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/roll/roll_kernel_selector.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/roll/roll_kernel_selector.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/scatter_update/scatter_elements_update_kernel_opt_local_sum.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/scatter_update/scatter_elements_update_kernel_opt_local_sum.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/scatter_update/scatter_elements_update_kernel_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/scatter_update/scatter_elements_update_kernel_ref.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/scatter_update/scatter_elements_update_kernel_row_reduce.cpp
@@ -1002,6 +1004,7 @@ set(GPU_KERNEL_SELECTOR_CL_KERNELS
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/roi_pooling_ps_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/roi_pooling_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/roll_ref.cl
+    ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/scatter_elements_update_opt_local_sum.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/scatter_elements_update_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/scatter_elements_update_row_reduce.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/scatter_update_ref.cl
