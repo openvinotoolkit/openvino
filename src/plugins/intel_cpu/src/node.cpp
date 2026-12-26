@@ -492,6 +492,8 @@ bool Node::canBeInPlace() const {
         return false;
     }
 
+    // Never run in place on a constant input, even for a constant node: the output would not be
+    // owned by the weights cache, so each stream would rerun the node on the shared buffer.
     if (getParentEdges().size() != 1 || getParentEdgeAt(0)->getParent()->getChildEdges().size() != 1 ||
         getParentEdgeAt(0)->getParent()->isConstant()) {
         return false;
