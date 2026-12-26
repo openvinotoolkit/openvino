@@ -14,7 +14,7 @@ which are bound to the runtime build.
 | OV major.minor | Same as the host | handshake |
 | OV patch | Same on Linux (SONAME `libopenvino.so.<soversion>`; the extension library has the same suffix, `ov_add_library_version` is called unconditionally and `ENABLE_LIBRARY_VERSIONING` decides) | loader, `check_exports.py` |
 | Cross-release compatibility window | None: no compatibility mode. A library built for another release is refused (SONAME, OpenVINO version, C ABI, toolchain) instead of being half-supported | handshake + `check_exports.py` |
-| C ABI | Incompatible manifest change → MAJOR; tail-only append → MINOR | handshake |
+| C ABI | Single-component MAJOR, bumped by any layout change (no field is appended without it: the host requires the exact `struct_size` and `static_assert` freezes the layout) | handshake |
 | GPU SPI | No version macro and no negotiation field: `GpuExtension::bind()` receives one `IGpuExtensionRegistry` holding both registries (`IGpuKernelRegistry`, `IGpuPassRegistry`) and the SPI is the one of the release the extension is built for. An extension built for another release is refused before any SPI type is used | handshake, `GpuExtension::bind()` |
 | Toolchain | C++ ABI flags fingerprint must match | handshake |
 | Op semantics | `ve<N>`, independent from all of the above | `ops.yaml` |

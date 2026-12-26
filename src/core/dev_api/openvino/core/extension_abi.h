@@ -21,8 +21,10 @@
  *
  * Stability: this header is OpenVINO developer API (no cross-release compatibility promise), except that the
  * `OvRuntimeExtensionInfo` prefix of OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE bytes and the signature of both entry points
- * are frozen forever, so that the host can always read the version of any library and report a version mismatch.
- * The frozen layout is enforced by static_assert in this header. Fields are only ever appended after a prefix.
+ * are frozen forever, so that the host can always read the ABI version and the OpenVINO version of any library and
+ * report a mismatch. The frozen layout of both structs on 32- and 64-bit platforms, the implicit alignment padding that
+ * layout contains and the sizes of both structs are enforced by static_assert in this header. A change of the layout of
+ * either struct is a change of the C ABI major version.
  *
  * Re-entrancy: none of the callbacks (`ov_query_runtime_extension`, `ov_create_runtime_extensions`, `get_extension`,
  * `destroy_payload`) may re-enter OpenVINO extension loading, i.e. call `ov::Core::add_extension` /
@@ -50,11 +52,11 @@ extern "C" {
 
 /**
  * @brief Version of the C ABI handshake contract.
- * MAJOR changes on incompatible struct/lifetime contract changes.
- * MINOR changes when optional fields are appended to the end of the structs.
+ * The version has a single component: it changes on any change of the struct/lifetime contract. The layout of both
+ * structs is frozen by this version: the host requires the size the library declares to be exactly the size of its own
+ * struct, so a field cannot be added without a new major version.
  */
 #define OV_RUNTIME_EXTENSION_ABI_MAJOR 1u
-#define OV_RUNTIME_EXTENSION_ABI_MINOR 0u
 
 /** @brief Binary compatibility flags that must match bit by bit between host and extension. */
 enum OvRuntimeExtensionToolchainFlags {
@@ -98,83 +100,91 @@ typedef void* (*ov_runtime_extension_get_fn)(void* payload, size_t index);
 typedef void (*ov_runtime_extension_destroy_fn)(void* payload);
 
 /**
- * @brief Phase 1 result: identity of the runtime extension library. Standard layout; new fields may only be appended.
+ * @brief Phase 1 result: identity of the runtime extension library. Standard layout: every field offset, the implicit
+ * padding of the layout and the size of the struct are asserted below.
  * The extension zeroes the buffer, writes back min(host size, own size) into struct_size and must not write fields
- * beyond the size the host passed.
+ * beyond the size the host passed. An ABI 1 host then requires that size to be exactly sizeof(OvRuntimeExtensionInfo).
  */
 typedef struct OvRuntimeExtensionInfo {
-    /* ---- permanently frozen 24-byte prefix ---- */
+    /* ---- permanently frozen 20-byte prefix ---- */
     uint32_t struct_size;          /* [in/out] host passes sizeof(info); extension writes back the size it used */
     uint32_t abi_major;            /* [out] OV_RUNTIME_EXTENSION_ABI_MAJOR used to build the extension */
-    uint32_t abi_minor;            /* [out] OV_RUNTIME_EXTENSION_ABI_MINOR used to build the extension */
     uint32_t ov_version_major;     /* [out] OPENVINO_VERSION_MAJOR used to build the extension */
     uint32_t ov_version_minor;     /* [out] OPENVINO_VERSION_MINOR used to build the extension */
     uint32_t ov_version_patch;     /* [out] OPENVINO_VERSION_PATCH (diagnostic) */
-    /* ---- ABI 1.0 fields (append-only) ---- */
     uint32_t toolchain_abi_flags;  /* [out] must equal the host flags bit by bit */
     uint32_t compiler_id;          /* [out] OvRuntimeExtensionCompilerId (diagnostic) */
-    uint32_t reserved0;            /* [out] must be 0 */
-    uint32_t reserved;             /* [out] must be 0 */
     const char* extension_name;    /* [out] static UTF-8 string, non-null and non-empty */
     const char* extension_version; /* [out] static UTF-8 string, non-null and non-empty */
 } OvRuntimeExtensionInfo;
 
-/** @brief Frozen size of the `OvRuntimeExtensionInfo` prefix that identifies the ABI and the OpenVINO version. */
+/**
+ * @brief Frozen size of the `OvRuntimeExtensionInfo` prefix that identifies the ABI version and the OpenVINO version of
+ * the library. It ends at the last frozen field, so that the host can always read the version of any library.
+ */
 #define OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE \
     (offsetof(OvRuntimeExtensionInfo, ov_version_patch) + sizeof(((const OvRuntimeExtensionInfo*)0)->ov_version_patch))
 
-/** @brief Minimal valid info size for ABI 1.0: it ends at the last ABI 1.0 field and must not grow. */
-#define OV_RUNTIME_EXTENSION_INFO_V1_0_SIZE                   \
-    (offsetof(OvRuntimeExtensionInfo, extension_version) +    \
-     sizeof(((const OvRuntimeExtensionInfo*)0)->extension_version))
-
 /**
- * @brief Phase 2 result: the extension objects of the library. Standard layout; new fields may only be appended.
+ * @brief Phase 2 result: the extension objects of the library. Standard layout: every field offset, the implicit
+ * padding of the layout and the size of the struct are asserted below.
  * The extension writes back min(host size, own size) into struct_size and must not write fields beyond the size the
- * host passed.
+ * host passed. An ABI 1 host then requires that size to be exactly sizeof(OvRuntimeExtensionPayload).
  */
 typedef struct OvRuntimeExtensionPayload {
     uint32_t struct_size;                            /* [in/out] host passes sizeof(payload) */
-    uint32_t reserved;                               /* [out] must be 0 */
     void* extension_payload;                         /* [out] opaque payload owned by the extension library */
     size_t extension_count;                          /* [out] number of ov::Extension objects in the payload */
     ov_runtime_extension_get_fn get_extension;       /* [out] non-null if extension_count > 0 */
     ov_runtime_extension_destroy_fn destroy_payload; /* [out] non-null if extension_payload != NULL */
 } OvRuntimeExtensionPayload;
 
-/** @brief Minimal valid payload size for ABI 1.0: it ends at the last ABI 1.0 field and must not grow. */
-#define OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE                       \
-    (offsetof(OvRuntimeExtensionPayload, destroy_payload) +          \
-     sizeof(((const OvRuntimeExtensionPayload*)0)->destroy_payload))
-
 /** @brief Upper bound on `OvRuntimeExtensionPayload::extension_count`, checked by the host before any allocation. */
 #define OV_RUNTIME_EXTENSION_MAX_COUNT 65536u
 
 /*
- * The info prefix and the ABI 1.0 sizes are frozen: the host must be able to read the version fields of a library built
- * against any OpenVINO release. Enforced here, so that every translation unit (host or extension, C or C++) sees it.
+ * The info prefix and the layout of both structs are frozen: the host must be able to read the version fields of a
+ * library built against any OpenVINO release, and a field added without a new ABI major would move the ones after it.
+ * Enforced here, so that every translation unit (host or extension, C or C++) sees it. Every offset and the size are
+ * asserted exactly, for both pointer sizes, so no field can be added or moved and no byte of implicit padding can be
+ * taken over: a check of the pointer offsets alone would not catch a field for which the toolchain finds a hole.
  */
 #if defined(__cplusplus)
 static_assert(std::is_standard_layout<OvRuntimeExtensionInfo>::value, "Info must be standard layout");
 static_assert(std::is_standard_layout<OvRuntimeExtensionPayload>::value, "Payload must be standard layout");
 static_assert(offsetof(OvRuntimeExtensionInfo, struct_size) == 0 &&
                   offsetof(OvRuntimeExtensionInfo, abi_major) == 4 &&
-                  offsetof(OvRuntimeExtensionInfo, abi_minor) == 8 &&
-                  offsetof(OvRuntimeExtensionInfo, ov_version_major) == 12 &&
-                  offsetof(OvRuntimeExtensionInfo, ov_version_minor) == 16 &&
-                  offsetof(OvRuntimeExtensionInfo, ov_version_patch) == 20,
-              "The first six info fields are frozen");
-static_assert(sizeof(decltype(OvRuntimeExtensionInfo::struct_size)) == 4 &&
-                  sizeof(decltype(OvRuntimeExtensionInfo::abi_major)) == 4 &&
-                  sizeof(decltype(OvRuntimeExtensionInfo::abi_minor)) == 4 &&
-                  sizeof(decltype(OvRuntimeExtensionInfo::ov_version_major)) == 4 &&
-                  sizeof(decltype(OvRuntimeExtensionInfo::ov_version_minor)) == 4 &&
-                  sizeof(decltype(OvRuntimeExtensionInfo::ov_version_patch)) == 4,
-              "The first six info fields are 32-bit");
-static_assert(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE == 24, "The frozen info prefix is 24 bytes");
-static_assert(sizeof(void*) != 8 || (OV_RUNTIME_EXTENSION_INFO_V1_0_SIZE == 56 &&
-                                     OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE == 40),
-              "The ABI 1.0 info and payload sizes are frozen");
+                  offsetof(OvRuntimeExtensionInfo, ov_version_major) == 8 &&
+                  offsetof(OvRuntimeExtensionInfo, ov_version_minor) == 12 &&
+                  offsetof(OvRuntimeExtensionInfo, ov_version_patch) == 16,
+              "The first five info fields are frozen");
+static_assert(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE == 20, "The frozen info prefix is 20 bytes");
+static_assert(offsetof(OvRuntimeExtensionInfo, toolchain_abi_flags) == 20 &&
+                  offsetof(OvRuntimeExtensionInfo, compiler_id) == 24,
+              "The info fields between the frozen prefix and the pointers are frozen");
+/*
+ * The seven 32-bit fields end at offset 28, and the first pointer starts at 32 on a 64-bit platform: the 4 bytes at
+ * [28, 32) are implicit alignment padding, and they are part of the frozen layout. The two pointers end at 48, which is
+ * also the size of the info: no tail padding. On a 32-bit platform the first pointer starts at 28 and both structs are
+ * free of padding. Asserting the sizes exactly is what pins the padding down: a field that a toolchain is free to place
+ * into a hole would leave every asserted offset in place, while the check of the layout stops compiling.
+ */
+static_assert(offsetof(OvRuntimeExtensionInfo, extension_name) == (sizeof(void*) == 8 ? 32 : 28) &&
+                  offsetof(OvRuntimeExtensionInfo, extension_version) ==
+                      (sizeof(void*) == 8 ? 32 : 28) + sizeof(void*),
+              "The OvRuntimeExtensionInfo pointer fields are frozen");
+static_assert(sizeof(OvRuntimeExtensionInfo) == (sizeof(void*) == 8 ? 48 : 36),
+              "The OvRuntimeExtensionInfo layout is frozen");
+static_assert(offsetof(OvRuntimeExtensionPayload, struct_size) == 0 &&
+                  offsetof(OvRuntimeExtensionPayload, extension_payload) == sizeof(void*) &&
+                  offsetof(OvRuntimeExtensionPayload, extension_count) == 2 * sizeof(void*) &&
+                  offsetof(OvRuntimeExtensionPayload, get_extension) == 3 * sizeof(void*) &&
+                  offsetof(OvRuntimeExtensionPayload, destroy_payload) == 4 * sizeof(void*),
+              "The OvRuntimeExtensionPayload fields are frozen");
+/* The payload layout has the same shape: struct_size ends at offset 4 and the first pointer starts at 8 on a 64-bit
+ * platform, so [4, 8) is implicit padding and the struct ends at 40 without any tail padding. */
+static_assert(sizeof(OvRuntimeExtensionPayload) == (sizeof(void*) == 8 ? 40 : 20),
+              "The OvRuntimeExtensionPayload layout is frozen");
 #endif
 
 /** @brief Signature of the phase 1 entry point (must not throw, must not re-enter extension loading). */

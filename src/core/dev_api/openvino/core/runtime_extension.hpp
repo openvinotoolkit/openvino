@@ -93,17 +93,14 @@ const char* runtime_extension_static_name(const char (&value)[N]) noexcept {
         /* written >= OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE is already guaranteed above. */                            \
         info->struct_size = written;                                                                                   \
         info->abi_major = OV_RUNTIME_EXTENSION_ABI_MAJOR;                                                              \
-        info->abi_minor = OV_RUNTIME_EXTENSION_ABI_MINOR;                                                              \
         info->ov_version_major = static_cast<uint32_t>(OPENVINO_VERSION_MAJOR);                                        \
         info->ov_version_minor = static_cast<uint32_t>(OPENVINO_VERSION_MINOR);                                        \
         info->ov_version_patch = static_cast<uint32_t>(OPENVINO_VERSION_PATCH);                                        \
-        if (written < static_cast<uint32_t>(OV_RUNTIME_EXTENSION_INFO_V1_0_SIZE)) {                                    \
+        if (written < sizeof(OvRuntimeExtensionInfo)) {                                                                \
             return OV_EXT_STATUS_OK;                                                                                   \
         }                                                                                                              \
         info->toolchain_abi_flags = ov_runtime_extension_current_toolchain_flags();                                    \
         info->compiler_id = ov_runtime_extension_current_compiler_id();                                                \
-        info->reserved0 = 0u;                                                                                          \
-        info->reserved = 0u;                                                                                           \
         info->extension_name = ::ov::detail::runtime_extension_static_name(ext_name);                                  \
         info->extension_version = ::ov::detail::runtime_extension_static_name(ext_version);                            \
         return OV_EXT_STATUS_OK;                                                                                       \
@@ -114,7 +111,7 @@ const char* runtime_extension_static_name(const char (&value)[N]) noexcept {
             return OV_EXT_STATUS_INVALID_ARGUMENT;                                                                     \
         }                                                                                                              \
         const uint32_t host_size = payload->struct_size;                                                               \
-        if (host_size < static_cast<uint32_t>(OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE)) {                               \
+        if (host_size < sizeof(OvRuntimeExtensionPayload)) {                                                           \
             return OV_EXT_STATUS_STRUCT_SIZE_TOO_SMALL;                                                                \
         }                                                                                                              \
         try {                                                                                                          \
@@ -123,7 +120,6 @@ const char* runtime_extension_static_name(const char (&value)[N]) noexcept {
             const uint32_t own_size = static_cast<uint32_t>(sizeof(OvRuntimeExtensionPayload));                        \
             const uint32_t written = host_size < own_size ? host_size : own_size;                                      \
             payload->struct_size = written;                                                                            \
-            payload->reserved = 0u;                                                                                    \
             payload->extension_payload = created;                                                                      \
             payload->extension_count = created->extensions.size();                                                     \
             payload->get_extension = &ov_detail_runtime_ext_get;                                                       \

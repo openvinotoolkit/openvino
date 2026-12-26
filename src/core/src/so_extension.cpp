@@ -5,7 +5,6 @@
 #include "openvino/core/so_extension.hpp"
 
 #include <cstddef>
-#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -54,20 +53,6 @@ void* find_entry(const std::shared_ptr<void>& so, const char* name) {
     }
 }
 
-/**
- * @brief Copies at most `struct_size` bytes (a whole number of `T`) from the buffer the library filled.
- * Only the bytes the library declared are read, so a library built against a newer minor ABI is handled safely.
- */
-template <typename T>
-T truncated_copy(const void* buffer, size_t struct_size) noexcept {
-    const size_t available = struct_size < sizeof(T) ? struct_size : sizeof(T);
-    T out{};
-    if (available > 0) {
-        std::memcpy(&out, buffer, available);
-    }
-    return out;
-}
-
 constexpr const char* kPreReleaseAbiMessage =
     "Cannot load runtime extension: library was built against a pre-release runtime-extension ABI; rebuild against the "
     "current OpenVINO SDK";
@@ -76,42 +61,34 @@ constexpr const char* kPreReleaseAbiMessage =
 
 void ov::detail::validate_runtime_extension_info(const OvRuntimeExtensionInfo& info,
                                                  uint32_t host_abi_major,
-                                                 uint32_t host_abi_minor,
                                                  uint32_t host_ov_major,
                                                  uint32_t host_ov_minor,
                                                  uint32_t expected_toolchain_flags) {
-    // Nothing beyond the size declared by the library is read.
-    OPENVINO_ASSERT(info.struct_size >= OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE,
+    // The prefix is the only part of the info any library reports the same way: it is checked first, so that the fields
+    // inside it (the ABI major version) can be read whatever the size the library declared. A smaller info is a
+    // diagnostic here; it is rejected below as well.
+    OPENVINO_ASSERT(info.struct_size >= static_cast<uint32_t>(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE),
                     "Runtime extension info is too small: ",
                     info.struct_size,
                     " < ",
-                    OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE);
-    OPENVINO_ASSERT(info.struct_size <= sizeof(OvRuntimeExtensionInfo),
-                    "Runtime extension info size ",
-                    info.struct_size,
-                    " exceeds the host OvRuntimeExtensionInfo size ",
-                    sizeof(OvRuntimeExtensionInfo),
-                    ": the library was built against a newer ABI minor version than this OpenVINO supports");
+                    static_cast<uint32_t>(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE));
     // The remaining fields are only trusted once the ABI major version is known to match: a different major may change
     // the layout.
-    OPENVINO_ASSERT(info.abi_major == host_abi_major && info.abi_minor <= host_abi_minor,
-                    "Runtime extension C ABI ",
+    OPENVINO_ASSERT(info.abi_major == host_abi_major,
+                    "Runtime extension C ABI version ",
                     info.abi_major,
-                    ".",
-                    info.abi_minor,
-                    " is not supported by OpenVINO C ABI ",
-                    host_abi_major,
-                    ".",
-                    host_abi_minor);
-    OPENVINO_ASSERT(info.struct_size >= OV_RUNTIME_EXTENSION_INFO_V1_0_SIZE,
-                    "Runtime extension info is too small for ABI ",
-                    host_abi_major,
-                    ".",
-                    host_abi_minor,
-                    ": ",
+                    " is not supported by OpenVINO C ABI version ",
+                    host_abi_major);
+    // ABI 1 has exactly one layout: the struct is frozen and every field of it is required. A library reports the size
+    // it was built with, so a different size means it was built against another C ABI version.
+    OPENVINO_ASSERT(info.struct_size == static_cast<uint32_t>(sizeof(OvRuntimeExtensionInfo)),
+                    "Runtime extension info size ",
                     info.struct_size,
-                    " < ",
-                    OV_RUNTIME_EXTENSION_INFO_V1_0_SIZE);
+                    " is not the size of OvRuntimeExtensionInfo this OpenVINO C ABI ",
+                    host_abi_major,
+                    " expects (",
+                    static_cast<uint32_t>(sizeof(OvRuntimeExtensionInfo)),
+                    "): the library was built against another C ABI version");
     const auto name = info_name(info);
     OPENVINO_ASSERT(info.toolchain_abi_flags == expected_toolchain_flags,
                     "Runtime extension '",
@@ -140,10 +117,6 @@ void ov::detail::validate_runtime_extension_info(const OvRuntimeExtensionInfo& i
                     "Runtime extension info has no name or version");
     OPENVINO_ASSERT(info.extension_name[0] != '\0' && info.extension_version[0] != '\0',
                     "Runtime extension info has an empty name or version");
-    OPENVINO_ASSERT(info.reserved0 == 0 && info.reserved == 0,
-                    "Runtime extension '",
-                    name,
-                    "' returned a non-zero reserved info field");
 }
 
 namespace {
@@ -233,19 +206,18 @@ std::vector<ov::Extension::Ptr> RuntimeExtensionLibraryRegistry::load(const std:
         return entry.first;
     }
 
-    // Phase 1: identify the library. A failure here does not pin the module and is not cached.
-    OvRuntimeExtensionInfo raw_info{};
-    raw_info.struct_size = sizeof(raw_info);
-    const int32_t query_status = reinterpret_cast<ov_query_runtime_extension_fn>(query_symbol)(&raw_info);
+    // Phase 1: identify the library. A failure here does not pin the module and is not cached. The buffer is exactly
+    // sizeof(OvRuntimeExtensionInfo) bytes and everything in it is validated before any field is used (see
+    // validate_runtime_extension_info).
+    OvRuntimeExtensionInfo info{};
+    info.struct_size = sizeof(info);
+    const int32_t query_status = reinterpret_cast<ov_query_runtime_extension_fn>(query_symbol)(&info);
     OPENVINO_ASSERT(query_status == OV_EXT_STATUS_OK,
                     "Runtime extension query entry point failed with status ",
                     query_status);
-    // Only the bytes the library declared are copied: bytes beyond raw_info.struct_size stay zeroed.
-    const auto info = truncated_copy<OvRuntimeExtensionInfo>(&raw_info, raw_info.struct_size);
 
     ov::detail::validate_runtime_extension_info(info,
                                                 OV_RUNTIME_EXTENSION_ABI_MAJOR,
-                                                OV_RUNTIME_EXTENSION_ABI_MINOR,
                                                 OPENVINO_VERSION_MAJOR,
                                                 OPENVINO_VERSION_MINOR,
                                                 ov_runtime_extension_current_toolchain_flags());
@@ -293,24 +265,20 @@ std::vector<ov::Extension::Ptr> RuntimeExtensionLibraryRegistry::load(const std:
     if (create_status != OV_EXT_STATUS_OK) {
         fail("create entry point failed with status " + std::to_string(create_status));
     }
-    // Everything the library declared is bounded here; only the fields inside the declared size are read.
-    if (payload.struct_size < OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE) {
-        fail("returned a payload that is too small: " + std::to_string(payload.struct_size) +
-             " < " + std::to_string(OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE));
-    }
-    if (payload.struct_size > sizeof(OvRuntimeExtensionPayload)) {
-        fail("returned a payload of " + std::to_string(payload.struct_size) +
-             " bytes, larger than the host OvRuntimeExtensionPayload size " +
-             std::to_string(sizeof(OvRuntimeExtensionPayload)) +
-             ": the library was built against a newer ABI minor version than this OpenVINO supports");
+    // ABI 1 has exactly one payload layout: the struct is frozen and every field of it is required.
+    if (payload.struct_size != static_cast<uint32_t>(sizeof(OvRuntimeExtensionPayload))) {
+        fail("returned a payload of " + std::to_string(payload.struct_size) + " bytes, which is not the size of "
+             "OvRuntimeExtensionPayload this OpenVINO C ABI " + std::to_string(OV_RUNTIME_EXTENSION_ABI_MAJOR) +
+             " expects (" + std::to_string(sizeof(OvRuntimeExtensionPayload)) +
+             "): the library was built against another C ABI version");
     }
     // A payload without a destroy callback cannot be released: taking it over would leak it inside the library.
     if (payload.extension_payload != nullptr && payload.destroy_payload == nullptr) {
         fail("returned a payload without a destroy callback: the payload could never be released");
     }
 
-    // The owner releases the payload through destroy_payload: it is destroyed when the last extension object is released
-    // and also when any of the checks below fail, so the payload never leaks.
+    // The owner releases the payload through destroy_payload: it is destroyed when the last extension object is
+    // released and also when any of the checks below fail, so the payload never leaks.
     // The library is pinned, so the payload owner does not need to keep it loaded: the SOExtension wrappers below are
     // the only holders of the library handle.
     std::shared_ptr<void> payload_owner;
@@ -323,9 +291,6 @@ std::vector<ov::Extension::Ptr> RuntimeExtensionLibraryRegistry::load(const std:
                                               });
     }
 
-    if (payload.reserved != 0) {
-        fail("returned a non-zero reserved payload field");
-    }
     // Bound checked before anything is allocated or iterated.
     if (payload.extension_count > OV_RUNTIME_EXTENSION_MAX_COUNT) {
         fail("returned " + std::to_string(payload.extension_count) +

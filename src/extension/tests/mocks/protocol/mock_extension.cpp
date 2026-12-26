@@ -116,20 +116,17 @@ int32_t mock_query_impl(OvRuntimeExtensionInfo* info) noexcept {
                                                                              OvRuntimeExtensionInfo));
     info->struct_size = written;
     info->abi_major = OV_RUNTIME_EXTENSION_ABI_MAJOR;
-    info->abi_minor = OV_RUNTIME_EXTENSION_ABI_MINOR;
     if (written < static_cast<uint32_t>(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE)) {
         return OV_EXT_STATUS_OK;
     }
     info->ov_version_major = OPENVINO_VERSION_MAJOR;
     info->ov_version_minor = OPENVINO_VERSION_MINOR;
     info->ov_version_patch = OPENVINO_VERSION_PATCH;
-    if (written < static_cast<uint32_t>(OV_RUNTIME_EXTENSION_INFO_V1_0_SIZE)) {
+    if (written < sizeof(OvRuntimeExtensionInfo)) {
         return OV_EXT_STATUS_OK;
     }
     info->toolchain_abi_flags = ov_runtime_extension_current_toolchain_flags();
     info->compiler_id = ov_runtime_extension_current_compiler_id();
-    info->reserved0 = 0u;
-    info->reserved = 0u;
     info->extension_name = MOCK_EXTENSION_NAME;
     info->extension_version = "0.0.0";
 #    if defined(MOCK_KIND_OV_NEXT_MINOR)
@@ -143,15 +140,10 @@ int32_t mock_query_impl(OvRuntimeExtensionInfo* info) noexcept {
     info->ov_version_patch = OV_EXT_PREV_RELEASE_PATCH;
 #    elif defined(MOCK_KIND_ABI_MAJOR)
     info->abi_major += 1;
-#    elif defined(MOCK_KIND_ABI_MINOR)
-    info->abi_minor += 1;
 #    elif defined(MOCK_KIND_TOOLCHAIN)
     info->toolchain_abi_flags ^= OV_EXT_TOOLCHAIN_DEBUG_CRT_MASK;
 #    elif defined(MOCK_KIND_SMALL_STRUCT)
     info->struct_size = 16;
-#    elif defined(MOCK_KIND_RESERVED_NON_NULL)
-    // A future field the host does not know is not 0: the host must reject the library instead of ignoring it.
-    info->reserved = 1u;
 #    elif defined(MOCK_KIND_STRUCT_SIZE_TOO_LARGE)
     // A size larger than the info the host knows: the host must reject it instead of reading past its own layout.
     info->struct_size = static_cast<uint32_t>(sizeof(OvRuntimeExtensionInfo)) + 64u;
@@ -164,13 +156,16 @@ int32_t mock_query_impl(OvRuntimeExtensionInfo* info) noexcept {
 #if !defined(MOCK_KIND_LEGACY)
 
 int32_t mock_create_impl(OvRuntimeExtensionPayload* payload) noexcept {
-    if (!payload || payload->struct_size < OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE) {
+    if (!payload || payload->struct_size < sizeof(OvRuntimeExtensionPayload)) {
         return OV_EXT_STATUS_STRUCT_SIZE_TOO_SMALL;
     }
     try {
         auto* created = new ov::detail::RuntimeExtensionPayload{{std::make_shared<DummyExtension>()}};
-        payload->struct_size = static_cast<uint32_t>(sizeof(OvRuntimeExtensionPayload));
-        payload->reserved = 0u;
+        // min(host size, own size): a field beyond the size the host passed is never written. The host is told a
+        // payload of the requested size, which is what it validates (MOCK_KIND_PAYLOAD_SIZE_TOO_LARGE reports its own).
+        const uint32_t own_size = static_cast<uint32_t>(sizeof(OvRuntimeExtensionPayload));
+        const uint32_t written = payload->struct_size < own_size ? payload->struct_size : own_size;
+        payload->struct_size = written;
         payload->extension_payload = created;
         payload->extension_count = created->extensions.size();
         payload->get_extension = [](void* raw, size_t index) noexcept -> void* {
@@ -178,8 +173,10 @@ int32_t mock_create_impl(OvRuntimeExtensionPayload* payload) noexcept {
             return index < typed->extensions.size() ? typed->extensions[index].get() : nullptr;
         };
         payload->destroy_payload = &mock_destroy_payload;
-#    if defined(MOCK_KIND_PAYLOAD_RESERVED)
-        payload->reserved = 1u;
+#    if defined(MOCK_KIND_PAYLOAD_SIZE_TOO_LARGE)
+        // A size larger than the payload the host knows: the host must reject it instead of adopting the fields of its
+        // own layout and assuming they belong to a bigger struct.
+        payload->struct_size = own_size + 64u;
 #    elif defined(MOCK_KIND_PAYLOAD_COUNT_OVERFLOW)
         // More extensions than the payload can ever return and more than the host supports: the count alone must
         // reject the payload.

@@ -32,7 +32,6 @@ OvRuntimeExtensionInfo make_valid_info() {
     OvRuntimeExtensionInfo info{};
     info.struct_size = sizeof(info);
     info.abi_major = OV_RUNTIME_EXTENSION_ABI_MAJOR;
-    info.abi_minor = OV_RUNTIME_EXTENSION_ABI_MINOR;
     info.ov_version_major = OPENVINO_VERSION_MAJOR;
     info.ov_version_minor = OPENVINO_VERSION_MINOR;
     info.ov_version_patch = OPENVINO_VERSION_PATCH;
@@ -45,7 +44,6 @@ OvRuntimeExtensionInfo make_valid_info() {
 void validate(const OvRuntimeExtensionInfo& info, uint32_t host_major = OPENVINO_VERSION_MAJOR) {
     ov::detail::validate_runtime_extension_info(info,
                                                 OV_RUNTIME_EXTENSION_ABI_MAJOR,
-                                                OV_RUNTIME_EXTENSION_ABI_MINOR,
                                                 host_major,
                                                 OPENVINO_VERSION_MINOR,
                                                 ov_runtime_extension_current_toolchain_flags());
@@ -120,9 +118,6 @@ TEST(RuntimeExtensionHandshake, ValidateRejectsAbiAndToolchainMismatch) {
     auto abi_major = make_valid_info();
     abi_major.abi_major += 1;
     EXPECT_THROW(validate(abi_major), ov::Exception);
-    auto abi_minor = make_valid_info();
-    abi_minor.abi_minor += 1;
-    EXPECT_THROW(validate(abi_minor), ov::Exception);
     auto toolchain = make_valid_info();
     toolchain.toolchain_abi_flags ^= OV_EXT_TOOLCHAIN_CXX11_ABI_MASK;
     EXPECT_THROW(validate(toolchain), ov::Exception);
@@ -139,7 +134,7 @@ TEST(RuntimeExtensionHandshake, ValidateRejectsAbiAndToolchainMismatch) {
         FAIL() << "an extension built against another ABI major must be rejected";
     } catch (const ov::Exception& e) {
         const std::string msg = e.what();
-        EXPECT_NE(msg.find("is not supported by OpenVINO C ABI"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("is not supported by OpenVINO C ABI version"), std::string::npos) << msg;
     }
 }
 
@@ -166,10 +161,10 @@ TEST(RuntimeExtensionHandshake, ValidateRejectsMissingOrEmptyIdentity) {
     prefix_only.struct_size = OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE;
     try {
         validate(prefix_only);
-        FAIL() << "the name/version are beyond the declared size";
+        FAIL() << "an info that ends at the frozen prefix must be rejected";
     } catch (const ov::Exception& e) {
         const std::string msg = e.what();
-        EXPECT_NE(msg.find("is too small for ABI"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("is not the size of OvRuntimeExtensionInfo"), std::string::npos) << msg;
     }
     auto no_name = make_valid_info();
     no_name.extension_name = nullptr;
@@ -185,14 +180,24 @@ TEST(RuntimeExtensionHandshake, ValidateRejectsMissingOrEmptyIdentity) {
     }
 }
 
-TEST(RuntimeExtensionHandshake, Abi1_0SizesAreFrozen) {
-    // New fields are appended after the ABI 1.0 ones; the frozen prefix and the ABI 1.0 sizes must not follow them.
-    EXPECT_EQ(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE, 24u);
+TEST(RuntimeExtensionHandshake, Abi1SizesAreFrozen) {
+    // The layout of both structs is frozen by the C ABI major version: a field cannot be added to it.
+    EXPECT_EQ(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE, 20u);
     EXPECT_EQ(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE, offsetof(OvRuntimeExtensionInfo, ov_version_patch) + 4u);
-    EXPECT_EQ(OV_RUNTIME_EXTENSION_INFO_V1_0_SIZE, sizeof(OvRuntimeExtensionInfo));
-    EXPECT_EQ(OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE,
-              offsetof(OvRuntimeExtensionPayload, destroy_payload) + sizeof(ov_runtime_extension_destroy_fn));
-    EXPECT_LE(OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE, sizeof(OvRuntimeExtensionPayload));
+    // Neither struct has a required-to-be-zero slot: the tail of each one is its last real field.
+    EXPECT_EQ(sizeof(OvRuntimeExtensionInfo), sizeof(void*) == 8 ? 48u : 36u);
+    EXPECT_EQ(sizeof(OvRuntimeExtensionPayload), sizeof(void*) == 8 ? 40u : 20u);
+    EXPECT_EQ(offsetof(OvRuntimeExtensionInfo, toolchain_abi_flags), 20u);
+    EXPECT_EQ(offsetof(OvRuntimeExtensionInfo, extension_name), sizeof(void*) == 8 ? 32u : 28u);
+    // The layout is not padding-free on a 64-bit platform: the 32-bit fields of the info end at 28 and its first
+    // pointer starts at 32, the payload's struct_size ends at 4 and its first pointer starts at 8. Those 4 bytes are
+    // not a field, and the exact sizes above are what keeps a field from being placed into them.
+    EXPECT_EQ(offsetof(OvRuntimeExtensionInfo, compiler_id) + sizeof(uint32_t),
+              offsetof(OvRuntimeExtensionInfo, extension_name) - (sizeof(void*) == 8 ? 4u : 0u));
+    EXPECT_EQ(offsetof(OvRuntimeExtensionPayload, struct_size) + sizeof(uint32_t),
+              offsetof(OvRuntimeExtensionPayload, extension_payload) - (sizeof(void*) == 8 ? 4u : 0u));
+    EXPECT_EQ(offsetof(OvRuntimeExtensionPayload, destroy_payload) + sizeof(ov_runtime_extension_destroy_fn),
+              sizeof(OvRuntimeExtensionPayload));
 }
 
 // The entry points generated by OPENVINO_RUNTIME_EXTENSION_ENTRY (the "pair" test library is built with the macro).
@@ -213,7 +218,8 @@ TEST(RuntimeExtensionHandshake, GeneratedQueryHonoursTheHostInfoSize) {
     EXPECT_EQ(call(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE, written, info), OV_EXT_STATUS_OK);
     EXPECT_EQ(written, OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE);
     EXPECT_EQ(info.abi_major, OV_RUNTIME_EXTENSION_ABI_MAJOR);
-    EXPECT_EQ(call(static_cast<uint32_t>(sizeof(OvRuntimeExtensionInfo)) + 64, written, info), OV_EXT_STATUS_OK);
+    EXPECT_EQ(info.ov_version_major, static_cast<uint32_t>(OPENVINO_VERSION_MAJOR));
+    EXPECT_EQ(call(sizeof(OvRuntimeExtensionInfo), written, info), OV_EXT_STATUS_OK);
     EXPECT_EQ(written, sizeof(OvRuntimeExtensionInfo));
     EXPECT_STREQ(info.extension_name, "test_pair_extension");
     EXPECT_EQ(call(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE - 1, written, info), OV_EXT_STATUS_STRUCT_SIZE_TOO_SMALL);
@@ -235,11 +241,9 @@ TEST(RuntimeExtensionHandshake, GeneratedCreateHonoursTheHostPayloadSize) {
     };
 
     uint32_t written = 0;
-    EXPECT_EQ(call(OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE, written), OV_EXT_STATUS_OK);
-    EXPECT_EQ(written, OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE);
-    EXPECT_EQ(call(static_cast<uint32_t>(sizeof(OvRuntimeExtensionPayload)) + 64, written), OV_EXT_STATUS_OK);
+    EXPECT_EQ(call(sizeof(OvRuntimeExtensionPayload), written), OV_EXT_STATUS_OK);
     EXPECT_EQ(written, sizeof(OvRuntimeExtensionPayload));
-    EXPECT_EQ(call(OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE - 1, written), OV_EXT_STATUS_STRUCT_SIZE_TOO_SMALL);
+    EXPECT_EQ(call(sizeof(OvRuntimeExtensionPayload) - 1, written), OV_EXT_STATUS_STRUCT_SIZE_TOO_SMALL);
 }
 
 TEST(RuntimeExtensionHandshake, IncompleteEntryPointsAreRejectedWithATargetedDiagnostic) {
@@ -274,7 +278,6 @@ TEST(RuntimeExtensionHandshake, PhaseOneFailuresNeverCallCreate) {
                              "ov_prev_major",
                              "ov_prev_release",
                              "abi_major",
-                             "abi_minor",
                              "toolchain",
                              "small_struct"}) {
         SCOPED_TRACE(kind);
@@ -311,7 +314,6 @@ struct LoadedInfo {
 void validate_as_host(const OvRuntimeExtensionInfo& info, uint32_t host_major, uint32_t host_minor) {
     ov::detail::validate_runtime_extension_info(info,
                                                 OV_RUNTIME_EXTENSION_ABI_MAJOR,
-                                                OV_RUNTIME_EXTENSION_ABI_MINOR,
                                                 host_major,
                                                 host_minor,
                                                 ov_runtime_extension_current_toolchain_flags());
@@ -520,52 +522,44 @@ TEST(RuntimeExtensionRegistry, SameFileBySymlinkIsTheSameModule) {
 // phase 1 nor a rejected payload pins the module, so each library is loaded afresh here.
 //
 
-TEST(RuntimeExtensionValidation, RejectsNonZeroReservedFields) {
-    // The library declares the ABI 1.0 size and leaves a field the host does not know at a non-zero value.
-    auto info = make_valid_info();
-    info.reserved = 1;
-    EXPECT_THROW(validate(info), ov::Exception);
-    try {
-        auto so = ov::util::load_shared_object(mock_library("reserved_non_null"));
-        ov::detail::load_extensions(so);
-        FAIL() << "an info with reserved != 0 must be rejected";
-    } catch (const ov::Exception& e) {
-        const std::string msg = e.what();
-        EXPECT_NE(msg.find("reserved"), std::string::npos) << msg;
-        EXPECT_NE(msg.find("ov_runtime_ext_mock_reserved_non_null"), std::string::npos) << msg;
-    }
-    expect_not_pinned(mock_library("reserved_non_null"));
-
-    try {
-        auto so = ov::util::load_shared_object(mock_library("payload_reserved"));
-        ov::detail::load_extensions(so);
-        FAIL() << "a payload with reserved != 0 must be rejected";
-    } catch (const ov::Exception& e) {
-        const std::string msg = e.what();
-        EXPECT_NE(msg.find("reserved payload field"), std::string::npos) << msg;
-        EXPECT_NE(msg.find("ov_runtime_ext_mock_payload_reserved"), std::string::npos) << msg;
-    }
-    expect_pinned(mock_library("payload_reserved"));
-}
-
-TEST(RuntimeExtensionValidation, RejectsAStructSizeLargerThanTheHostLayout) {
-    // The library writes back the size of its own, larger info: the fields beyond the host layout cannot be read, so the
-    // library is rejected instead of being accepted on the strength of a size the host never passed.
-    auto bigger = make_valid_info();
-    bigger.struct_size = static_cast<uint32_t>(sizeof(OvRuntimeExtensionInfo)) + 1;
-    try {
-        validate(bigger);
-        FAIL() << "an info larger than the host layout must be rejected";
-    } catch (const ov::Exception& e) {
-        const std::string msg = e.what();
-        EXPECT_NE(msg.find("exceeds the host OvRuntimeExtensionInfo size"), std::string::npos) << msg;
+TEST(RuntimeExtensionValidation, RejectsAStructSizeThatDiffersFromTheHostLayout) {
+    // The C ABI version freezes the layout: a library reports the size it was built with, and any size other than the
+    // one of the host struct means it was built against another version. Nothing bigger than the host struct is read.
+    // Both deltas must stay below the size of the struct: the smaller info is derived by subtracting them as uint32_t.
+    for (const uint32_t delta : {1u, 8u}) {
+        auto bigger = make_valid_info();
+        bigger.struct_size = static_cast<uint32_t>(sizeof(OvRuntimeExtensionInfo)) + delta;
+        try {
+            validate(bigger);
+            FAIL() << "an info of another size must be rejected";
+        } catch (const ov::Exception& e) {
+            const std::string msg = e.what();
+            EXPECT_NE(msg.find("is not the size of OvRuntimeExtensionInfo"), std::string::npos) << msg;
+            EXPECT_NE(msg.find("another C ABI version"), std::string::npos) << msg;
+        }
+        auto smaller = make_valid_info();
+        smaller.struct_size = static_cast<uint32_t>(sizeof(OvRuntimeExtensionInfo)) - delta;
+        EXPECT_THROW(validate(smaller), ov::Exception);
     }
 
+    // A library that writes back the size of its own, larger info is rejected before phase 2 runs.
     auto so = ov::util::load_shared_object(mock_library("struct_size_too_large"));
     EXPECT_THROW(ov::detail::load_extensions(so), ov::Exception);
     EXPECT_EQ(create_calls(so), 0u) << "phase 2 must never run for a rejected phase 1";
     so.reset();
     expect_not_pinned(mock_library("struct_size_too_large"));
+}
+
+TEST(RuntimeExtensionValidation, RejectsAPayloadSizeThatDiffersFromTheHostLayout) {
+    // The same exact-size rule as phase 1, on the payload: a library that reports the size of its own, larger payload
+    // was built against another C ABI version, and phase 2 already ran for the (pinned) module, so the failure is
+    // cached.
+    auto so = ov::util::load_shared_object(mock_library("payload_size_too_large"));
+    EXPECT_EQ(create_calls(so), 0u);
+    EXPECT_THROW(ov::detail::load_extensions(so), ov::Exception);
+    EXPECT_EQ(create_calls(so), 1u);
+    so.reset();
+    expect_pinned(mock_library("payload_size_too_large"));
 }
 
 TEST(RuntimeExtensionValidation, RejectsAnExtensionCountAboveTheUpperBound) {

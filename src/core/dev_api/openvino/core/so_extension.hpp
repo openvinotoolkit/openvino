@@ -45,15 +45,13 @@ inline std::filesystem::path resolve_extension_path(const std::filesystem::path&
 
 /**
  * @brief Validates the phase 1 result of a runtime extension library against host parameters.
- * The checks run in this order and never read beyond the size declared by the library: frozen prefix -> size upper
- * bound -> ABI major/minor -> full ABI 1.0 size -> toolchain flags -> OpenVINO major/minor -> extension name/version ->
- * reserved field.
+ * The checks run in this order and never read beyond the size declared by the library: frozen prefix -> ABI major ->
+ * exact struct size -> toolchain flags -> OpenVINO major/minor -> extension name/version.
  * Exposed separately so that version/toolchain combinations can be unit tested without rebuilding OpenVINO.
  * @throws ov::Exception if the info is not acceptable.
  */
 OPENVINO_API void validate_runtime_extension_info(const OvRuntimeExtensionInfo& info,
                                                   uint32_t host_abi_major,
-                                                  uint32_t host_abi_minor,
                                                   uint32_t host_ov_major,
                                                   uint32_t host_ov_minor,
                                                   uint32_t expected_toolchain_flags);
