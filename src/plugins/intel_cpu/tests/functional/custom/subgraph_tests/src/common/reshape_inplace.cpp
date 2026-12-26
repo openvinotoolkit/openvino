@@ -182,6 +182,8 @@ TEST_F(InPlaceReshapeShareInputCheck, smoke_CPU_InPlaceReshapeShareInputCheck) {
  *  must not run in place on its constant input.
  *  With 2 streams, each stream sets up its own graph on the same cached constant
  *  buffer, so an in-place writer would apply its op twice (Add: 0.5 -> 1.5 -> 2.5).
+ *  NormalizeL2 (eps 1) and GRN (bias 1) also change on a second run. FloorMod does not,
+ *  so its 2-stream case only checks that nothing else breaks.
  *  See https://github.com/openvinotoolkit/openvino/issues/40894
  *  and https://github.com/openvinotoolkit/openvino/issues/41269
  */
@@ -260,11 +262,11 @@ protected:
             writer = std::make_shared<ov::op::v0::NormalizeL2>(
                 reshape,
                 ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}),
-                1e-9f,
+                1.0f,
                 ov::op::EpsMode::ADD);
             break;
         case ConstInPlaceWriter::GRNF32:
-            writer = std::make_shared<ov::op::v0::GRN>(reshape, 1e-9f);
+            writer = std::make_shared<ov::op::v0::GRN>(reshape, 1.0f);
             break;
         }
         auto flat = std::make_shared<ov::op::v1::Reshape>(
@@ -338,6 +340,7 @@ ConstInPlaceWriter::GRNF32),
  *
  *  With 2 streams, an in-place Softmax would run once per stream on the same cached buffer,
  *  giving softmax(softmax(x)). That differs from softmax(x) because x is not uniform.
+ *  The 1-stream case is a control: with one stream the result is correct either way.
  */
 class ConstantInPlaceSoftmaxCheck : public testing::WithParamInterface<int32_t>, public SubgraphBaseTest {
 public:
