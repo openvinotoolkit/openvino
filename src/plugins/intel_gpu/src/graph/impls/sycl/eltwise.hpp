@@ -3,6 +3,9 @@
 //
 // Copyright (C) 2026 FUJITSU LIMITED
 //
+// The example of a SYCL implementation for the SYCL runtime (with eltwise.cpp and mem_adapter.hpp). It is neither built
+// nor registered (see sources.cmake): it is the starting point for SYCL implementations added later, so add it back to
+// the build and check that it still compiles when using it.
 
 #pragma once
 

@@ -38,6 +38,10 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/cum_sum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom_gpu_primitive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/data.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/debug_buffer_inspect.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/debug_buffer_inspect.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/debug_buffer_inspect_gpu.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/debug_buffer_inspect_gpu.hpp
     ${CMAKE_CURRENT_LIST_DIR}/debug_helper.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug_helper.hpp
     ${CMAKE_CURRENT_LIST_DIR}/deconvolution.cpp
@@ -80,6 +84,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/mark_shape_of_subgraphs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/mark_state_init_subgraphs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/oooq_memory_dependencies.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/order_runtime_concat_predecessors.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/post_input_reorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/post_optimize_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/pre_replace_deconv.cpp
@@ -102,6 +107,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization.cpp
     ${CMAKE_CURRENT_LIST_DIR}/grouped_matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gru_seq.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/histc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/include/activation_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/adaptive_pooling_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/allocation_order.hpp
@@ -152,6 +158,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/group_normalization_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/grouped_matmul_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gru_seq_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/histc_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/input_layout_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/istft_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/json_object.h
@@ -241,6 +248,8 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/swiglu_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/tile_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/to_string_utils.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/tp_allreduce_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/tp_gather_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/unique_inst.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/variable.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/vl_sdpa_inst.h
@@ -320,6 +329,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/registry/group_normalization_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/grouped_matmul_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gru_seq_impls.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/histc_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/implementation_manager.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/implementation_manager.hpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/implementation_map.hpp
@@ -369,6 +379,8 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/registry/sparse_sdpa_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/strided_slice_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/tile_impls.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/tp_allreduce_impls.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/tp_gather_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/vl_sdpa_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/reorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/reorg_yolo.cpp
@@ -406,6 +418,8 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/tensor_conversion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/tile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/topology.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/tp_allreduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/tp_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unique.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vl_sdpa.cpp
 )

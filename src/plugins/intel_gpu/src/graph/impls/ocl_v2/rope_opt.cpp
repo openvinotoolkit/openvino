@@ -3,6 +3,8 @@
 //
 #include "rope_opt.hpp"
 
+#include <algorithm>
+
 #include "common_utils/dispatch_utils.hpp"
 #include "common_utils/jitter.hpp"
 #include "intel_gpu/primitives/rope.hpp"
@@ -50,6 +52,11 @@ size_t get_vec_size(const RuntimeParams& params) {
     return vec_size;
 }
 
+// On a device with sub-groups (see use_rms_sub_group()), heads of at most this many work items reduce the fused RMSNorm
+// with sub-group shuffles and can share a workgroup; other heads take one workgroup each and reduce in local memory
+// (see rope_opt.cl).
+constexpr size_t rms_sub_group_size = 16;
+
 // The fused RMSNorm reduction relies on the non-reversed GWS layout, which is only used when VEC_SIZE > 1.
 bool fused_rms_enabled(const RuntimeParams& params) {
     if (!params.typed_desc<rope>()->fuse_rms_norm) {
@@ -57,6 +64,13 @@ bool fused_rms_enabled(const RuntimeParams& params) {
     }
     OPENVINO_ASSERT(get_vec_size(params) > 1, "[GPU] rope: a fused RMSNorm needs the vectorized RoPE kernel");
     return true;
+}
+
+// Whether the fused RMSNorm of a head with rms_workers work items reduces with sub-group shuffles. On a device without
+// sub-groups every head takes one workgroup and reduces in local memory instead, so the JIT constants and the dispatch
+// must both decide with this function.
+bool use_rms_sub_group(const RuntimeParams& params, size_t rms_workers) {
+    return rms_workers <= rms_sub_group_size && params.get_device_info().supports_sub_groups();
 }
 
 class RopeGenerator : public KernelGenerator {
@@ -122,10 +136,14 @@ protected:
         }
         jit.make("VEC_SIZE", get_vec_size(params));
         if (fused_rms_enabled(params)) {
-            // One workgroup owns a whole head along gws[2], so the RMS reduction is workgroup-local.
+            // The work items of one head are adjacent along gws[2] in one workgroup.
+            const size_t rms_workers = desc->config.rotary_ndims / (2 * get_vec_size(params));
             jit.make("FUSE_RMS_NORM", true);
             jit.make("RMS_EPSILON", desc->rms_epsilon);
-            jit.make("RMS_WORKERS", desc->config.rotary_ndims / (2 * get_vec_size(params)));
+            jit.make("RMS_WORKERS", rms_workers);
+            if (use_rms_sub_group(params, rms_workers)) {
+                jit.make("RMS_SUB_GROUP_SIZE", rms_sub_group_size);
+            }
         }
         if (in_l.data_type == ov::element::bf16) {
             jit.add(make_type_jit_constants("ACCUMULATOR", ov::element::f32));
@@ -214,8 +232,27 @@ protected:
 
                 // We need to set the 1st local workgroup size as large as possible for better performance.
                 if (fused_rms_enabled(params)) {
-                    // Keep every work item of one head in a single workgroup for the RMS reduction.
-                    wgs.local = {1, 1, cfg.rotary_ndims / (2 * vec_size)};
+                    // A head's work items share a workgroup for the RMS reduction. One head per workgroup leaves most
+                    // SIMD lanes idle when a head has only a few work items, so heads reduced with sub-group shuffles
+                    // are packed into one sub-group: first whole heads along gws[2], then along gws[1], which holds
+                    // the heads when the input is laid out as [tokens, heads, 1, head_size].
+                    const size_t rms_workers = cfg.rotary_ndims / (2 * vec_size);
+                    size_t heads_along_2 = 1;
+                    size_t heads_along_1 = 1;
+                    if (use_rms_sub_group(params, rms_workers)) {
+                        const auto largest_divisor = [](size_t count, size_t limit) {
+                            size_t best = 1;
+                            for (size_t n = 2; n <= std::min(count, limit); ++n) {
+                                if (count % n == 0) {
+                                    best = n;
+                                }
+                            }
+                            return best;
+                        };
+                        heads_along_2 = largest_divisor(wgs.global[2] / rms_workers, rms_sub_group_size / rms_workers);
+                        heads_along_1 = largest_divisor(wgs.global[1], rms_sub_group_size / (heads_along_2 * rms_workers));
+                    }
+                    wgs.local = {1, heads_along_1, heads_along_2 * rms_workers};
                 } else if (vec_size == 1) {
                     auto get_max_lws = [](size_t gws, size_t max_workgroup_size) -> size_t {
                         size_t val = 1;
@@ -229,14 +266,19 @@ protected:
                         return lws;
                     };
 
-                    size_t max_workgroup_size = static_cast<size_t>(params.get_device_info().max_work_group_size);
+                    const auto& info = params.get_device_info();
+                    size_t max_workgroup_size = static_cast<size_t>(info.max_work_group_size);
+                    // Each dimension also has to stay within its own limit (CUDA allows at most 64 along z).
+                    auto max_lws_for = [&](size_t dim) {
+                        return std::min(max_workgroup_size, static_cast<size_t>(info.get_max_work_item_size(dim)));
+                    };
 
                     wgs.local = {1, 1, 1};
-                    wgs.local[0] = get_max_lws(wgs.global[0], max_workgroup_size);
+                    wgs.local[0] = get_max_lws(wgs.global[0], max_lws_for(0));
                     max_workgroup_size /= wgs.local[0];
-                    wgs.local[1] = get_max_lws(wgs.global[1], max_workgroup_size);
+                    wgs.local[1] = get_max_lws(wgs.global[1], max_lws_for(1));
                     max_workgroup_size /= wgs.local[1];
-                    wgs.local[2] = get_max_lws(wgs.global[2], max_workgroup_size);
+                    wgs.local[2] = get_max_lws(wgs.global[2], max_lws_for(2));
                 } else {
                     wgs.local = ov::intel_gpu::get_optimal_lws(wgs.global, params.get_device_info(), in_l.format, out_l.format, dims_by_gws);
                 }

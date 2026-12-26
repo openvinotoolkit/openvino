@@ -3,12 +3,16 @@
 //
 
 #include "scatter_elements_update_kernel_selector.h"
-#include "scatter_elements_update_kernel_ref.h"
+
 #include "scatter_elements_update_kernel_opt_local_sum.h"
+#include "scatter_elements_update_kernel_ref.h"
+#include "scatter_elements_update_kernel_row_reduce.h"
 
 namespace kernel_selector {
 
 scatter_elements_update_kernel_selector::scatter_elements_update_kernel_selector() {
+    // The optimized kernels decline unsupported configurations, so the reference stays the fallback.
+    Attach<ScatterElementsUpdateKernelRowReduce>();
     Attach<ScatterElementsUpdateKernelOptLocalSum>();
     Attach<ScatterElementsUpdateKernelRef>();
 }

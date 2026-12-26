@@ -17,6 +17,7 @@ import openvino.properties.intel_gpu.hint as intel_gpu_hint
 import openvino.properties.intel_npu as intel_npu
 import openvino.properties.device as device
 import openvino.properties.log as log
+import openvino.properties.mp as mp
 import openvino.properties.streams as streams
 from openvino import Core, Type, OVAny
 from openvino import properties
@@ -149,6 +150,14 @@ def test_properties_rw_base():
                 (props.QoS.LOW, "QoS.LOW", 3),
                 (props.QoS.UTILITY, "QoS.UTILITY", 4),
                 (props.QoS.ECO, "QoS.ECO", 5),
+            ),
+        ),
+        (
+            mp.Parallelism,
+            (
+                (mp.Parallelism.TENSOR, "Parallelism.TENSOR", 0),
+                (mp.Parallelism.PIPELINE, "Parallelism.PIPELINE", 1),
+                (mp.Parallelism.DATA, "Parallelism.DATA", 2),
             ),
         ),
     ],
@@ -389,6 +398,16 @@ def test_properties_ro(ov_property_ro, expected_value):
             ((True, True),),
         ),
         (
+            intel_cpu.multi_app_thread_sync_execution,
+            "CPU_MULTI_APP_THREAD_SYNC_EXECUTION",
+            (
+                (True, True),
+                (False, False),
+                (1, True),
+                (0, False),
+            ),
+        ),
+        (
             intel_cpu.sparse_weights_decompression_rate,
             "CPU_SPARSE_WEIGHTS_DECOMPRESSION_RATE",
             (
@@ -493,7 +512,7 @@ def test_properties_ro(ov_property_ro, expected_value):
         (
             intel_npu.compilation_mode_params,
             "NPU_COMPILATION_MODE_PARAMS",
-            (("dummy-op-replacement=true", "dummy-op-replacement=true"),),
+            (("optimization-level=1", "optimization-level=1"),),
         ),
         (
             intel_npu.turbo,
@@ -555,6 +574,16 @@ def test_properties_ro(ov_property_ro, expected_value):
              (intel_npu.CompilerType.PREFER_PLUGIN, intel_npu.CompilerType.PREFER_PLUGIN),),
         ),
         (props.enable_weightless, "ENABLE_WEIGHTLESS", ((True, True), (False, False))),
+        (
+            mp.parallelism,
+            "MP_PARALLELISM",
+            ((mp.Parallelism.TENSOR, mp.Parallelism.TENSOR),
+             (mp.Parallelism.PIPELINE, mp.Parallelism.PIPELINE),
+             (mp.Parallelism.DATA, mp.Parallelism.DATA),),
+        ),
+        (mp.communication_backend, "MP_COMMUNICATION_BACKEND", (("AUTO", "AUTO"),)),
+        (mp.communication_timeout_ms, "MP_COMMUNICATION_TIMEOUT_MS", ((0, 0), (5000, 5000))),
+        (mp.communication_buffer_size, "MP_COMMUNICATION_BUFFER_SIZE", ((0, 0), (4096, 4096))),
     ],
 )
 def test_properties_rw(ov_property_rw, expected_value, test_values):
@@ -891,6 +920,7 @@ def test_property_pathlib_path(device):
                 hints.scheduling_core_type(hints.SchedulingCoreType.PCORE_ONLY),
                 hints.enable_hyper_threading(True),
                 hints.num_requests(12),
+                intel_cpu.multi_app_thread_sync_execution(True),
                 streams.num(5),
             ],
         ),
@@ -905,6 +935,7 @@ def test_property_pathlib_path(device):
             hints.scheduling_core_type: hints.SchedulingCoreType.PCORE_ONLY,
             hints.enable_hyper_threading: True,
             hints.num_requests: 12,
+            intel_cpu.multi_app_thread_sync_execution: True,
             streams.num: 5,
         },
         # Mixed dict
@@ -916,6 +947,7 @@ def test_property_pathlib_path(device):
             hints.performance_mode: hints.PerformanceMode.LATENCY,
             hints.scheduling_core_type: hints.SchedulingCoreType.PCORE_ONLY,
             hints.num_requests: 12,
+            "CPU_MULTI_APP_THREAD_SYNC_EXECUTION": True,
             "NUM_STREAMS": streams.Num(5),
             "ENABLE_MMAP": False,
         },
@@ -932,6 +964,7 @@ def test_core_cpu_properties(properties_to_set):
     assert core.get_property("CPU", props.enable_profiling) is True
     assert core.get_property("CPU", props.cache_dir) == "./"
     assert core.get_property("CPU", props.inference_num_threads) == 9
+    assert core.get_property("CPU", intel_cpu.multi_app_thread_sync_execution) is True
     assert core.get_property("CPU", streams.num) == 5
 
     # RO properties
@@ -942,3 +975,56 @@ def test_core_cpu_properties(properties_to_set):
     assert isinstance(core.get_property("CPU", props.range_for_async_infer_requests), tuple)
     assert isinstance(core.get_property("CPU", device.full_name), str)
     assert isinstance(core.get_property("CPU", device.capabilities), list)
+
+
+@pytest.mark.skipif(
+    os.environ.get("TEST_DEVICE", "CPU") != "CPU",
+    reason=f"Cannot run test on device {os.environ.get('TEST_DEVICE')}, Plugin specific test"
+)
+def test_compiled_model_cpu_multi_app_thread_sync_execution_property():
+    from tests.utils.helpers import generate_add_model
+
+    core = Core()
+
+    if "Intel" not in core.get_property("CPU", "FULL_DEVICE_NAME"):
+        pytest.skip("This test runs only on openvino intel cpu plugin")
+
+    compiled_model = core.compile_model(
+        generate_add_model(),
+        "CPU",
+        dict([
+            intel_cpu.multi_app_thread_sync_execution(True),
+            # Pinning must be disabled: it's rejected when combined with this property.
+            hints.enable_cpu_pinning(False),
+            streams.num(4),
+        ]),
+    )
+
+    supported_properties = compiled_model.get_property(props.supported_properties)
+    assert intel_cpu.multi_app_thread_sync_execution() in supported_properties
+
+
+@pytest.mark.skipif(
+    os.environ.get("TEST_DEVICE", "CPU") != "CPU",
+    reason=f"Cannot run test on device {os.environ.get('TEST_DEVICE')}, Plugin specific test"
+)
+def test_compiled_model_cpu_multi_app_thread_sync_execution_rejects_cpu_pinning():
+    from tests.utils.helpers import generate_add_model
+
+    core = Core()
+
+    if "Intel" not in core.get_property("CPU", "FULL_DEVICE_NAME"):
+        pytest.skip("This test runs only on openvino intel cpu plugin")
+
+    # Caller-thread sync alters the caller's own affinity under pinning, so the plugin must
+    # reject this combination explicitly.
+    with pytest.raises(RuntimeError):
+        core.compile_model(
+            generate_add_model(),
+            "CPU",
+            dict([
+                intel_cpu.multi_app_thread_sync_execution(True),
+                hints.enable_cpu_pinning(True),
+                streams.num(4),
+            ]),
+        )
