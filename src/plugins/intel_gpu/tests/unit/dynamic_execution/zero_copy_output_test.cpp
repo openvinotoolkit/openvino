@@ -656,11 +656,9 @@ TEST_F(ZeroCopyMultiOutputProducerTest, infer_request_indices_only_caller_usm_ho
     run_infer_request(true);
 }
 
-// ===================================================================
 // Dynamic output rebinding tests: USM host / USM device <-> plain host
 // across dynamic shape transitions (smaller -> larger, larger -> smaller,
 // unchanged shape after switch, and runtime-skippable producers).
-// ===================================================================
 class ZeroCopyDynamicOutputRebindTest : public ::testing::Test {
 protected:
     cldnn::engine& engine = get_test_engine();

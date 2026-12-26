@@ -1064,7 +1064,9 @@ void network::release_user_output_memory(const primitive_id& id) {
     auto& eng = get_engine();
     std::unordered_set<primitive_inst*> visited;
     std::stack<primitive_inst*> pending;
-    pending.push(find_primitive(id).get());
+    if (auto out_prim = find_primitive(id)) {
+        pending.push(out_prim.get());
+    }
     if (auto chain_it = _remote_output_chains.find(id); chain_it != _remote_output_chains.end()) {
         for (auto* prim : chain_it->second) {
             pending.push(prim);
