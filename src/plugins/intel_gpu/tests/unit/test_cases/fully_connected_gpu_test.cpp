@@ -11613,6 +11613,10 @@ TEST_P(quantized_matmul_gpu, compile_and_compare) {
     }
 
     ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "GPU") == devices.end()) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
     auto compiled = core.compile_model(model, get_engine_gpu_device_name());
     auto req = compiled.create_infer_request();
     req.set_input_tensor(0, a_tensor);
