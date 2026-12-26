@@ -36,12 +36,14 @@
 #include "npuw_transformations/replace_deepstack_scatter_with_add.hpp"
 #include "npuw_transformations/reshape_sliced_head_to_static.hpp"
 #include "npuw_transformations/reshape_to_static.hpp"
+#include "npuw_transformations/restore_contiguous_kv.hpp"
 #include "npuw_transformations/restore_u2_gather_dequant.hpp"
 #include "npuw_transformations/rewrite_gqa_attention_mask.hpp"
 #include "npuw_transformations/right_align_mask_slice_for_conv.hpp"
 #include "npuw_transformations/shrink_sliding_window_kv_cache.hpp"
 #include "npuw_transformations/slice_out_embeds.hpp"
 #include "npuw_transformations/split_kvcache_into_blocks.hpp"
+#include "npuw_transformations/tile_flat_moe.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/greater.hpp"
 #include "openvino/op/ops.hpp"
@@ -983,6 +985,16 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     ov::npuw::DetectAttentionMask().run_on_model(kvcache_model);
     ov::npuw::log_detected_masks(kvcache_model);
 
+    // No-op unless the model derives query-key distances from KV slot indices (e.g. Inkling), which
+    // is wrong for the gapped static KV cache used below.
+    ov::npuw::RestoreContiguousKV().run_on_model(kvcache_model);
+
+    // MoE experts folded into the feature axis (e.g. Inkling) are invisible to the MoE patterns until
+    // rewritten into the tiled batched form. Done before the prefill and generate models are cloned, so
+    // that they keep sharing the re-laid out weights.
+    ov::npuw::TileFlatMoE tile_flat_moe;
+    tile_flat_moe.run_on_model(kvcache_model);
+
     const bool is_per_layer_inputs_model = has_per_layer_inputs(kvcache_model);
     // Gemma-4 E2B/E4B cross-group KV sharing models benefit the most from shrinking the SWA KV
     // cache and from hoisting the LM-head output slice through the SWA/Global boundary, so
@@ -1045,7 +1057,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // Must run on the still-dynamic models, before ReshapeToStatic below: the GatherMatmul-based
     // fusion pattern relies on dynamic per-token routing shapes and leaves stale shape-compute
     // chains if applied after the model is forced static.
-    const bool is_moe = ov::npuw::moe::is_moe_model(model, m_cfg);
+    const bool is_moe = tile_flat_moe.rewritten_layers() > 0 || ov::npuw::moe::is_moe_model(model, m_cfg);
     if (is_moe) {
         ov::npuw::moe::fuse_requested_stages(m_cfg, prefill_model, kvcache_model);
     }
