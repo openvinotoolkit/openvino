@@ -446,12 +446,14 @@ TEST_F(SampleScaleAddGpu, EnableRuntimeExtensionWithoutExtensionIsNoOp) {
 }
 
 // Padding required by neighbouring OpenCL convolutions must not reach the dense external_op kernel. On devices where
-// convolutions run through oneDNN (no padded inputs) the model must still compile and match the reference.
+// convolutions run through oneDNN (no padded inputs) the model must still compile and match the reference. The reference
+// is the equivalent model of built-in operations on the same device: two independent f32 chains on different devices
+// drift apart by more than the extension operation could be held to.
 TEST_F(SampleScaleAddGpu, ConvolutionPaddingAroundExtensionOp) {
     const ov::AnyMap cfg{ov::hint::inference_precision(ov::element::f32)};
     auto actual = m_core->compile_model(make_conv_model(m_core.get()), "GPU", cfg);
-    auto expected = m_core->compile_model(make_conv_model(nullptr), "CPU");
-    compare_with_reference(actual, expected, {1, 8, 16, 16});
+    auto expected = m_core->compile_model(make_conv_model(nullptr), "GPU", cfg);
+    compare_with_reference(actual, expected, {1, 8, 16, 16}, 1e-5f);
 }
 
 // Sub-views produced by (runtime) in-place crop optimization must not be passed to the dense external_op kernel.
