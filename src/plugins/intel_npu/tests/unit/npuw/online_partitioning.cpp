@@ -18,6 +18,7 @@
 #include "partitioning/online/group.hpp"
 #include "partitioning/online/snapshot.hpp"
 #include "partitioning/partitioning.hpp"
+#include "partitioning/patterns/opt.hpp"
 
 using ov::test::npuw::LLMConfig;
 using ov::test::npuw::ModelBuilder;
@@ -913,3 +914,340 @@ INSTANTIATE_TEST_SUITE_P(OnlinePartitioningTest,
                                            std::vector<std::size_t>{9},
                                            std::vector<std::size_t>{},
                                            std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+
+// Instances of a repeated block may differ in which internal outputs are consumed outside
+// of the block (e.g. Gemma4 KV-sharing, or a looped/weight-shared layer in Inkling-2).
+// When such blocks are folded into a single function, the function must expose the union
+// of these outputs, otherwise Partitioner::matchResults() fails to find a prototype Result
+// for an instance which has an extra external consumer (std::out_of_range from map::at).
+class FoldAsymmetricOutputsParametrized : public ::testing::TestWithParam<std::vector<std::size_t>> {};
+
+TEST_P(FoldAsymmetricOutputsParametrized, GetPartitioningFoldsAllInstances) {
+    constexpr std::size_t kBlocks = 10u;
+    ModelBuilder mb;
+    auto model = mb.get_model_with_kv_sharing_repeated_blocks(kBlocks, GetParam());
+
+    auto cfg = createConfigWithKeepBlockSize(4);
+    cfg.update({{"NPUW_FOLD", "YES"}});
+
+    ov::npuw::Partitioning partitioning;
+    ASSERT_NO_THROW(partitioning = ov::npuw::getPartitioning(model, cfg));
+
+    // Folding stays intact: all repeated blocks are calls to the same single function
+    std::map<std::string, std::size_t> calls_per_function;
+    for (const auto& sg : partitioning.subgraphs) {
+        if (!sg._funcall.empty()) {
+            calls_per_function[sg._funcall]++;
+        }
+    }
+    ASSERT_EQ(calls_per_function.size(), 1u);
+    EXPECT_EQ(calls_per_function.begin()->second, kBlocks);
+    ASSERT_EQ(partitioning.functions.size(), 1u);
+    const auto& function_model = partitioning.functions.begin()->second._model;
+
+    // Every link which originates from a function call points to an existing function output
+    for (const auto& [to, from] : partitioning.input_to_prev_output) {
+        const auto& from_sg = partitioning.subgraphs.at(from.first);
+        if (!from_sg._funcall.empty()) {
+            EXPECT_LT(from.second, function_model->get_results().size());
+        }
+    }
+
+    // Every "kv projection" MatMul is either a part of the folded block (when all blocks
+    // have it) or is fed from a function call through a link (i.e. its input is not lost
+    // when folding)
+    std::size_t matmuls_in_function = 0u;
+    for (const auto& node : function_model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v0::MatMul>(node)) {
+            ++matmuls_in_function;
+        }
+    }
+    std::size_t linked_matmuls = 0u;
+    for (std::size_t sg_idx = 0; sg_idx < partitioning.subgraphs.size(); ++sg_idx) {
+        const auto& sg = partitioning.subgraphs[sg_idx];
+        if (!sg._funcall.empty()) {
+            continue;
+        }
+        for (std::size_t p_idx = 0; p_idx < sg._parameters.size(); ++p_idx) {
+            const auto& param = sg._parameters[p_idx];
+            for (const auto& reader : param->output(0).get_target_inputs()) {
+                if (ov::is_type<ov::op::v0::MatMul>(reader.get_node()) && reader.get_index() == 0u) {
+                    auto it = partitioning.input_to_prev_output.find({sg_idx, p_idx});
+                    if (it != partitioning.input_to_prev_output.end() &&
+                        !partitioning.subgraphs.at(it->second.first)._funcall.empty()) {
+                        ++linked_matmuls;
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(linked_matmuls + matmuls_in_function * kBlocks, GetParam().size());
+}
+
+INSTANTIATE_TEST_SUITE_P(OnlinePartitioningTest,
+                         FoldAsymmetricOutputsParametrized,
+                         ::testing::Values(std::vector<std::size_t>{2, 5, 8},  // proto (block 0) has no tap
+                                           std::vector<std::size_t>{9},        // only the last block has a tap
+                                           std::vector<std::size_t>{0},        // only the proto has a tap
+                                           std::vector<std::size_t>{},         // symmetric: no taps
+                                           std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));  // all taps
+
+// Like above, but different instances export *different* internal outputs, so there's no
+// single instance whose outputs are a superset of all others (the prototype can't be just
+// "picked right" - the function must expose the union of the outputs).
+TEST(OnlinePartitioningTest, FoldAsymmetricOutputs_DisjointExtraOutputs) {
+    constexpr std::size_t kBlocks = 10u;
+    const auto f32 = ov::element::f32;
+    auto input = std::make_shared<ov::op::v0::Parameter>(f32, ov::Shape{1, 1, 8});
+    auto tap_weight = std::make_shared<ov::op::v0::Parameter>(f32, ov::Shape{8, 4});
+    auto bias = ov::op::v0::Constant::create(f32, ov::Shape{1, 1, 8}, std::vector<float>(8, 0.1f));
+    auto scale = ov::op::v0::Constant::create(f32, ov::Shape{1}, std::vector<float>{0.5f});
+    auto pre_const = ov::op::v0::Constant::create(f32, ov::Shape{1, 1, 8}, std::vector<float>(8, 1.f));
+    ov::Output<ov::Node> current =
+        std::make_shared<ov::op::v0::Relu>(std::make_shared<ov::op::v1::Add>(input, pre_const));
+
+    ov::ResultVector results;
+    std::size_t num_taps = 0u;
+    for (std::size_t i = 0; i < kBlocks; ++i) {
+        // Add -> Relu(a) -> Multiply -> Relu(b) -> Multiply -> Relu(boundary)
+        auto add = std::make_shared<ov::op::v1::Add>(current, bias);
+        auto relu_a = std::make_shared<ov::op::v0::Relu>(add);
+        auto mul_a = std::make_shared<ov::op::v1::Multiply>(relu_a, scale);
+        auto relu_b = std::make_shared<ov::op::v0::Relu>(mul_a);
+        auto mul_b = std::make_shared<ov::op::v1::Multiply>(relu_b, scale);
+        auto relu_c = std::make_shared<ov::op::v0::Relu>(mul_b);
+        std::shared_ptr<ov::Node> tap;
+        if (i == 3) {
+            tap = relu_a;  // block 3 exports Relu(a)
+        } else if (i == 6) {
+            tap = relu_b;  // block 6 exports Relu(b)
+        }
+        if (tap) {
+            auto mm = std::make_shared<ov::op::v0::MatMul>(tap, tap_weight);
+            results.push_back(std::make_shared<ov::op::v0::Result>(mm));
+            ++num_taps;
+        }
+        current = relu_c;
+    }
+    auto post_const = ov::op::v0::Constant::create(f32, ov::Shape{1, 1, 8}, std::vector<float>(8, 2.f));
+    auto tail =
+        std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(current, post_const), post_const);
+    results.push_back(std::make_shared<ov::op::v0::Result>(tail));
+    auto model = std::make_shared<ov::Model>(results, ov::ParameterVector{input, tap_weight});
+    for (const auto& node : model->get_ordered_ops()) {
+        node->set_friendly_name(node->get_type_name() + std::string("_") + std::to_string(node->get_instance_id()));
+    }
+
+    auto cfg = createConfigWithKeepBlockSize(6);
+    cfg.update({{"NPUW_FOLD", "YES"}});
+
+    // Precondition: the blocks stay in a single repeated family
+    auto ens = ov::npuw::online::buildPartitioning(model, cfg);
+    ASSERT_EQ(ens.repeated.size(), 1u);
+    // NB: the outermost block(s) may be fused with the non-repeated head/tail
+    const std::size_t num_instances = ens.repeated.begin()->second.matches.front().size();
+    ASSERT_GE(num_instances, kBlocks - 2);
+
+    ov::npuw::Partitioning partitioning;
+    ASSERT_NO_THROW(partitioning = ov::npuw::getPartitioning(model, cfg));
+    ASSERT_EQ(partitioning.functions.size(), 1u);
+    std::size_t calls = 0u;
+    for (const auto& sg : partitioning.subgraphs) {
+        calls += sg._funcall.empty() ? 0u : 1u;
+    }
+    EXPECT_EQ(calls, num_instances);
+
+    // Both taps are fed from the function calls
+    std::size_t linked_taps = 0u;
+    for (std::size_t sg_idx = 0; sg_idx < partitioning.subgraphs.size(); ++sg_idx) {
+        const auto& sg = partitioning.subgraphs[sg_idx];
+        if (!sg._funcall.empty()) {
+            continue;
+        }
+        for (std::size_t p_idx = 0; p_idx < sg._parameters.size(); ++p_idx) {
+            for (const auto& reader : sg._parameters[p_idx]->output(0).get_target_inputs()) {
+                if (ov::is_type<ov::op::v0::MatMul>(reader.get_node()) && reader.get_index() == 0u) {
+                    auto it = partitioning.input_to_prev_output.find({sg_idx, p_idx});
+                    if (it != partitioning.input_to_prev_output.end() &&
+                        !partitioning.subgraphs.at(it->second.first)._funcall.empty()) {
+                        ++linked_taps;
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(linked_taps, num_taps);
+}
+
+// A looped (weight-shared) layer: the same MatMul weight Constant is read by several
+// instances of a repeated block, while other instances have their own (single-reader)
+// weights. Such a shared weight can't be banked consistently across the function calls,
+// so folding fails in sanityCheck(). untangleSharedMatMulWeights() gives each reader its
+// own (data-sharing) copy and makes the instances regular again.
+namespace {
+std::shared_ptr<ov::Model> buildLoopedWeightsModel(std::size_t blocks, std::size_t shared_from) {
+    const auto f32 = ov::element::f32;
+    auto input = std::make_shared<ov::op::v0::Parameter>(f32, ov::Shape{1, 1, 16});
+    auto pre_const = ov::op::v0::Constant::create(f32, ov::Shape{1, 1, 16}, std::vector<float>(16, 1.f));
+    ov::Output<ov::Node> current =
+        std::make_shared<ov::op::v0::Relu>(std::make_shared<ov::op::v1::Add>(input, pre_const));
+    std::vector<std::shared_ptr<ov::op::v0::Constant>> weights;
+    for (std::size_t i = 0; i < blocks; ++i) {
+        // Blocks [shared_from, blocks) reuse the weights of blocks [shared_from - k ...], like a loop
+        std::shared_ptr<ov::op::v0::Constant> w;
+        if (i >= shared_from) {
+            w = weights.at(i - shared_from + 1);
+        } else {
+            w = ov::op::v0::Constant::create(f32, ov::Shape{16, 16}, std::vector<float>(256, 0.01f * (i + 1)));
+            weights.push_back(w);
+        }
+        auto bias = ov::op::v0::Constant::create(f32, ov::Shape{1, 1, 16}, std::vector<float>(16, 0.1f));
+        auto mm = std::make_shared<ov::op::v0::MatMul>(current, w);
+        auto add = std::make_shared<ov::op::v1::Add>(mm, bias);
+        auto relu = std::make_shared<ov::op::v0::Relu>(add);
+        auto mul = std::make_shared<ov::op::v1::Multiply>(relu, relu);
+        current = std::make_shared<ov::op::v0::Relu>(mul);
+    }
+    auto post_const = ov::op::v0::Constant::create(f32, ov::Shape{1, 1, 16}, std::vector<float>(16, 2.f));
+    auto tail =
+        std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(current, post_const), post_const);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(tail)},
+                                             ov::ParameterVector{input});
+    for (const auto& node : model->get_ordered_ops()) {
+        node->set_friendly_name(node->get_type_name() + std::string("_") + std::to_string(node->get_instance_id()));
+    }
+    return model;
+}
+}  // namespace
+
+TEST(OnlinePartitioningTest, FoldLoopedSharedWeights) {
+    constexpr std::size_t kBlocks = 10u;
+    auto cfg = createConfigWithKeepBlockSize(4);
+    cfg.update({{"NPUW_FOLD", "YES"}});
+
+    // Without untangling, the shared weights break the const banks of the function
+    {
+        auto model = buildLoopedWeightsModel(kBlocks, 7);
+        EXPECT_ANY_THROW(ov::npuw::getPartitioning(model, cfg));
+    }
+    // With untangling, all instances are regular and fold into a single function
+    {
+        auto model = buildLoopedWeightsModel(kBlocks, 7);
+        ov::npuw::patterns::opt::untangleSharedMatMulWeights(model);
+        ov::npuw::Partitioning partitioning;
+        ASSERT_NO_THROW(partitioning = ov::npuw::getPartitioning(model, cfg));
+        ASSERT_EQ(partitioning.functions.size(), 1u);
+        std::size_t calls = 0u;
+        for (const auto& sg : partitioning.subgraphs) {
+            calls += sg._funcall.empty() ? 0u : 1u;
+        }
+        EXPECT_GE(calls, kBlocks - 2);
+    }
+}
+
+// Instances of a repeated block may also differ in how their external inputs are shared:
+// in most instances both inputs of the Add read the same tensor, but in some instances the
+// second input comes from a different (earlier) block. Function Parameters are matched by
+// the set of their readers, so the Parameters must not be shared in such blocks.
+TEST(OnlinePartitioningTest, FoldAsymmetricInputSharing) {
+    constexpr std::size_t kBlocks = 10u;
+    const auto f32 = ov::element::f32;
+    auto input = std::make_shared<ov::op::v0::Parameter>(f32, ov::Shape{1, 1, 8});
+    auto scale = ov::op::v0::Constant::create(f32, ov::Shape{1}, std::vector<float>{0.5f});
+    auto pre_const = ov::op::v0::Constant::create(f32, ov::Shape{1, 1, 8}, std::vector<float>(8, 1.f));
+    ov::Output<ov::Node> current =
+        std::make_shared<ov::op::v0::Relu>(std::make_shared<ov::op::v1::Add>(input, pre_const));
+    std::vector<ov::Output<ov::Node>> block_outputs;
+    for (std::size_t i = 0; i < kBlocks; ++i) {
+        // Block 6 reads the output of block 2 as its 2nd input (a "skip" connection)
+        ov::Output<ov::Node> second = (i == 6u) ? block_outputs.at(2) : current;
+        auto add = std::make_shared<ov::op::v1::Add>(current, second);
+        auto relu = std::make_shared<ov::op::v0::Relu>(add);
+        auto mul = std::make_shared<ov::op::v1::Multiply>(relu, scale);
+        auto sig = std::make_shared<ov::op::v0::Sigmoid>(mul);
+        current = std::make_shared<ov::op::v0::Relu>(sig);
+        block_outputs.push_back(current);
+    }
+    auto post_const = ov::op::v0::Constant::create(f32, ov::Shape{1, 1, 8}, std::vector<float>(8, 2.f));
+    auto tail =
+        std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(current, post_const), post_const);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(tail)},
+                                             ov::ParameterVector{input});
+    for (const auto& node : model->get_ordered_ops()) {
+        node->set_friendly_name(node->get_type_name() + std::string("_") + std::to_string(node->get_instance_id()));
+    }
+
+    auto cfg = createConfigWithKeepBlockSize(4);
+    cfg.update({{"NPUW_FOLD", "YES"}});
+
+    // Precondition: the blocks stay in a single repeated family
+    auto ens = ov::npuw::online::buildPartitioning(model, cfg);
+    ASSERT_EQ(ens.repeated.size(), 1u);
+    const std::size_t num_instances = ens.repeated.begin()->second.matches.front().size();
+    ASSERT_GE(num_instances, kBlocks - 2);
+
+    // Block 6 is structurally different (its Add reads an external tensor where other
+    // instances read an internal one) - it is not folded, all other instances are.
+    ov::npuw::Partitioning partitioning;
+    ASSERT_NO_THROW(partitioning = ov::npuw::getPartitioning(model, cfg));
+    ASSERT_EQ(partitioning.functions.size(), 1u);
+    std::size_t calls = 0u;
+    for (const auto& sg : partitioning.subgraphs) {
+        calls += sg._funcall.empty() ? 0u : 1u;
+    }
+    EXPECT_EQ(calls, num_instances - 1);
+}
+
+// The first block reads the same tensor via both inputs of its Add, while all other blocks
+// read two different tensors there (the previous block's output and a shared "side" input).
+// Function Parameters are matched by the set of their readers, so in such blocks every
+// external input gets its own Parameter.
+TEST(OnlinePartitioningTest, FoldAsymmetricInputSharing_SharedSource) {
+    constexpr std::size_t kBlocks = 10u;
+    const auto f32 = ov::element::f32;
+    auto input = std::make_shared<ov::op::v0::Parameter>(f32, ov::Shape{1, 1, 8});
+    auto scale = ov::op::v0::Constant::create(f32, ov::Shape{1}, std::vector<float>{0.5f});
+    auto pre_const = ov::op::v0::Constant::create(f32, ov::Shape{1, 1, 8}, std::vector<float>(8, 1.f));
+    auto side = std::make_shared<ov::op::v0::Relu>(std::make_shared<ov::op::v1::Add>(input, pre_const));
+    ov::Output<ov::Node> current = side;
+    for (std::size_t i = 0; i < kBlocks; ++i) {
+        auto add = std::make_shared<ov::op::v1::Add>(current, side);
+        auto relu = std::make_shared<ov::op::v0::Relu>(add);
+        auto mul = std::make_shared<ov::op::v1::Multiply>(relu, scale);
+        auto sig = std::make_shared<ov::op::v0::Sigmoid>(mul);
+        current = std::make_shared<ov::op::v0::Tanh>(sig);
+    }
+    auto post_const = ov::op::v0::Constant::create(f32, ov::Shape{1, 1, 8}, std::vector<float>(8, 2.f));
+    auto tail =
+        std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(current, post_const), post_const);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(tail)},
+                                             ov::ParameterVector{input});
+    for (const auto& node : model->get_ordered_ops()) {
+        node->set_friendly_name(node->get_type_name() + std::string("_") + std::to_string(node->get_instance_id()));
+    }
+
+    auto cfg = createConfigWithKeepBlockSize(4);
+    cfg.update({{"NPUW_FOLD", "YES"}});
+
+    auto ens = ov::npuw::online::buildPartitioning(model, cfg);
+    ASSERT_EQ(ens.repeated.size(), 1u);
+    const std::size_t num_instances = ens.repeated.begin()->second.matches.front().size();
+    ASSERT_GE(num_instances, kBlocks - 2);
+
+    ov::npuw::Partitioning partitioning;
+    ASSERT_NO_THROW(partitioning = ov::npuw::getPartitioning(model, cfg));
+    ASSERT_EQ(partitioning.functions.size(), 1u);
+    std::size_t calls = 0u;
+    for (std::size_t sg_idx = 0; sg_idx < partitioning.subgraphs.size(); ++sg_idx) {
+        const auto& sg = partitioning.subgraphs[sg_idx];
+        if (sg._funcall.empty()) {
+            continue;
+        }
+        ++calls;
+        // Every call's inputs are connected
+        for (std::size_t p_idx = 0; p_idx < sg._parameters.size(); ++p_idx) {
+            EXPECT_TRUE(partitioning.input_to_prev_output.count({sg_idx, p_idx}) > 0 || sg._parameters[p_idx] == input);
+        }
+    }
+    EXPECT_EQ(calls, num_instances);
+}

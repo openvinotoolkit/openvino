@@ -4,9 +4,11 @@
 
 #include "partitioning.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <set>
+#include <tuple>
 
 #include "../logging.hpp"
 #include "../npuw_transformations/detect_causal_mask.hpp"
@@ -493,6 +495,231 @@ struct Precalculated_Bound_Const {
     static constexpr const char* name = "NPUW::Precalculated_Bound_Const";
 };
 
+namespace {
+
+struct RepeatedBlockFixes {
+    // Layer name -> output ports which must become subgraph Results even without external readers
+    std::unordered_map<std::string, std::set<std::size_t>> forced_output_ports;
+    // Repeated block ids whose external inputs must not share Parameters
+    std::unordered_set<std::string> split_input_blocks;
+};
+
+// Instances of a repeated block (later folded into calls of a single function) may
+// differ in how they are connected to the rest of the model. This happens e.g. when a
+// layer is reused multiple times in the model (looped / recurrent-depth transformers),
+// or with KV-sharing / skip connections where only some layers forward an internal
+// tensor to other layers or read an extra tensor from another layer. The function
+// body is built from the first instance (the prototype), and the Parameters/Results
+// of every other call are matched to the prototype's ones by their readers/writers
+// (see matchParameters() and matchResults()). Regularize the instances here:
+// 1. Instances which read a value from outside of the block where the prototype
+//    computes it inside (or vice versa) are structurally different - split them into
+//    separate repeated blocks (or don't fold at all if an instance remains alone).
+// 2. If an internal output is consumed outside of the block in some instances only,
+//    expose it in all instances. Results not consumed by a call stay unconnected.
+// 3. If a single external tensor feeds several layers in some instances while these
+//    layers read different tensors in other instances, give every external input
+//    its own Parameter in all instances of such a block.
+RepeatedBlockFixes regularizeRepeatedBlocks(
+    ov::npuw::Ensemble& ens,
+    const std::unordered_map<std::string, std::shared_ptr<ov::Node>>& node_id_cache) {
+    RepeatedBlockFixes fixes;
+    auto& [forced_output_ports, split_input_blocks] = fixes;
+    auto& partitions = ens.groups;
+    std::unordered_map<std::string, std::size_t> layer_to_group;
+    for (std::size_t group_idx = 0u; group_idx < partitions.size(); ++group_idx) {
+        for (auto&& layer : partitions[group_idx].all_layers) {
+            layer_to_group[layer] = group_idx;
+        }
+    }
+    using BankPort = std::pair<std::size_t, std::size_t>;  // bank index, input port
+    std::unordered_map<std::string, std::size_t> layer_to_bank;
+    auto update_layer_to_bank = [&]() {
+        layer_to_bank.clear();
+        for (auto&& rep_block : ens.repeated) {
+            const auto& banks = rep_block.second.matches;
+            for (std::size_t bank_idx = 0u; bank_idx < banks.size(); ++bank_idx) {
+                for (auto&& layer : banks[bank_idx]) {
+                    layer_to_bank[layer] = bank_idx;
+                }
+            }
+        }
+    };
+    update_layer_to_bank();
+    // Visit every input of the group's banked layers which is fed from outside of the
+    // group. Constants (weights) are not considered: those become closures/parameters
+    // independently.
+    auto for_each_external_input = [&](std::size_t group_idx, auto&& callback) {
+        for (auto&& layer : partitions[group_idx].all_layers) {
+            auto node_it = node_id_cache.find(layer);
+            auto bank_it = layer_to_bank.find(layer);
+            if (node_it == node_id_cache.end() || bank_it == layer_to_bank.end()) {
+                continue;
+            }
+            for (auto&& input : node_it->second->inputs()) {
+                const auto source = input.get_source_output();
+                const auto source_node = source.get_node_shared_ptr();
+                if (ov::op::util::is_constant(source_node) ||
+                    (ov::is_type<ov::op::v0::Convert>(source_node) &&
+                     ov::op::util::is_constant(source_node->input_value(0).get_node_shared_ptr()))) {
+                    continue;
+                }
+                auto src_group_it = layer_to_group.find(source_node->get_friendly_name());
+                if (src_group_it != layer_to_group.end() && src_group_it->second == group_idx) {
+                    continue;  // Internal connection
+                }
+                callback(source, BankPort{bank_it->second, input.get_index()});
+            }
+        }
+    };
+
+    // 1. Split structurally different instances
+    std::vector<std::string> rep_ids;
+    for (auto&& rep_block : ens.repeated) {
+        rep_ids.push_back(rep_block.first);
+    }
+    bool families_changed = false;
+    for (auto&& rep_id : rep_ids) {
+        // External input signature -> instances (group indices), in the topological order
+        std::vector<std::pair<std::set<BankPort>, std::vector<std::size_t>>> variants;
+        for (std::size_t group_idx = 0u; group_idx < partitions.size(); ++group_idx) {
+            if (partitions[group_idx].repeated_id != rep_id) {
+                continue;
+            }
+            std::set<BankPort> signature;
+            for_each_external_input(group_idx, [&](const ov::Output<ov::Node>&, const BankPort& bp) {
+                signature.insert(bp);
+            });
+            auto it = std::find_if(variants.begin(), variants.end(), [&](const auto& v) {
+                return v.first == signature;
+            });
+            if (it == variants.end()) {
+                variants.push_back({std::move(signature), {group_idx}});
+            } else {
+                it->second.push_back(group_idx);
+            }
+        }
+        if (variants.size() <= 1u) {
+            continue;
+        }
+        families_changed = true;
+        // The biggest variant keeps the original id
+        auto biggest = std::max_element(variants.begin(), variants.end(), [](const auto& a, const auto& b) {
+            return a.second.size() < b.second.size();
+        });
+        const auto orig_matches = ens.repeated.at(rep_id).matches;
+        auto filtered_matches = [&](const std::vector<std::size_t>& groups) {
+            const std::unordered_set<std::size_t> group_set(groups.begin(), groups.end());
+            std::vector<std::set<std::string>> matches;
+            for (auto&& bank : orig_matches) {
+                matches.push_back({});
+                for (auto&& layer : bank) {
+                    auto group_it = layer_to_group.find(layer);
+                    if (group_it != layer_to_group.end() && group_set.count(group_it->second)) {
+                        matches.back().insert(layer);
+                    }
+                }
+            }
+            return matches;
+        };
+        std::size_t sub_id = 0u;
+        for (auto it = variants.begin(); it != variants.end(); ++it) {
+            std::string new_id;
+            if (it == biggest) {
+                new_id = rep_id;
+            } else if (it->second.size() > 1u) {
+                new_id = rep_id + "_" + std::to_string(++sub_id);
+            }  // else: a single instance is not folded at all
+            LOG_INFO("Repeated block " << rep_id << ": " << it->second.size()
+                                       << " instance(s) with a different external input structure "
+                                       << (new_id.empty() ? std::string("won't be folded")
+                                                          : std::string("are folded as ") + new_id));
+            for (auto&& group_idx : it->second) {
+                partitions[group_idx].repeated_id = new_id;
+            }
+            if (!new_id.empty()) {
+                ens.repeated[new_id].matches = filtered_matches(it->second);
+            }
+        }
+    }
+    if (families_changed) {
+        update_layer_to_bank();
+    }
+
+    // 2. Expose outputs consumed outside of the block in any instance in all instances
+    auto has_external_readers = [&](const ov::Output<ov::Node>& output, std::size_t group_idx) {
+        for (auto&& reader : output.get_target_inputs()) {
+            // Note: ov::Result readers are not a part of any group, so they're external too
+            auto it = layer_to_group.find(reader.get_node()->get_friendly_name());
+            if (it == layer_to_group.end() || it->second != group_idx) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (auto&& rep_block : ens.repeated) {
+        for (auto&& bank : rep_block.second.matches) {
+            std::set<std::size_t> union_ports;
+            std::vector<std::set<std::size_t>> instance_ports;
+            for (auto&& layer : bank) {
+                auto node_it = node_id_cache.find(layer);
+                auto group_it = layer_to_group.find(layer);
+                if (node_it == node_id_cache.end() || group_it == layer_to_group.end()) {
+                    continue;  // Will be reported elsewhere
+                }
+                std::set<std::size_t> ports;
+                for (auto&& output : node_it->second->outputs()) {
+                    if (has_external_readers(output, group_it->second)) {
+                        ports.insert(output.get_index());
+                    }
+                }
+                union_ports.insert(ports.begin(), ports.end());
+                instance_ports.push_back(std::move(ports));
+            }
+            const bool asymmetric =
+                std::any_of(instance_ports.begin(), instance_ports.end(), [&](const std::set<std::size_t>& ports) {
+                    return ports != union_ports;
+                });
+            if (asymmetric) {
+                LOG_VERB("Repeated block " << rep_block.first << ": layer " << *bank.begin()
+                                           << " (and its matches) has asymmetric external readers, "
+                                           << "exposing " << union_ports.size() << " output(s) in all instances");
+                for (auto&& layer : bank) {
+                    forced_output_ports[layer] = union_ports;
+                }
+            }
+        }
+    }
+
+    // 3. Don't share Parameters in blocks with asymmetric external input sharing
+    std::map<std::string, std::set<std::set<std::set<BankPort>>>> input_sharing_signatures;
+    for (std::size_t group_idx = 0u; group_idx < partitions.size(); ++group_idx) {
+        const auto& rep_id = partitions[group_idx].repeated_id;
+        if (rep_id.empty() || ens.repeated.count(rep_id) == 0) {
+            continue;
+        }
+        std::map<ov::Output<ov::Node>, std::set<BankPort>> readers_of_source;
+        for_each_external_input(group_idx, [&](const ov::Output<ov::Node>& source, const BankPort& bp) {
+            readers_of_source[source].insert(bp);
+        });
+        std::set<std::set<BankPort>> signature;
+        for (auto&& src_and_readers : readers_of_source) {
+            signature.insert(src_and_readers.second);
+        }
+        input_sharing_signatures[rep_id].insert(std::move(signature));
+    }
+    for (auto&& rep_and_signatures : input_sharing_signatures) {
+        if (rep_and_signatures.second.size() > 1u) {
+            LOG_VERB("Repeated block " << rep_and_signatures.first << " has asymmetric input sharing, "
+                                       << "every external input will get its own Parameter");
+            split_input_blocks.insert(rep_and_signatures.first);
+        }
+    }
+    return fixes;
+}
+
+}  // namespace
+
 void Partitioner::identifySubgraphs() {
     LOG_INFO("Identifying subgraphs for model " << model->get_friendly_name() << "...");
     LOG_BLOCK();
@@ -511,6 +738,14 @@ void Partitioner::identifySubgraphs() {
         node_id_cache[node_ptr->get_friendly_name()] = node_ptr;
     }
     LOG_INFO("Caching done: " << node_id_cache.size() << " layers.");
+
+    // Make the instances of every repeated block foldable into one function
+    RepeatedBlockFixes fixes;
+    if (cfg.get<::intel_npu::NPUW_FOLD>() || !cfg.get<::intel_npu::NPUW_FOLD_ONLY>().empty()) {
+        fixes = regularizeRepeatedBlocks(ens, node_id_cache);
+    }
+    const auto& forced_output_ports = fixes.forced_output_ports;
+    const auto& split_input_blocks = fixes.split_input_blocks;
 
     // Accumulate knowledge about known OV layers when walking
     // over a topologically-sorted list.
@@ -585,13 +820,7 @@ void Partitioner::identifySubgraphs() {
             }
             return true;
         };
-        auto parameter_from = [&input_mapping, is_hp_tag, connect_in_f16](ov::Output<ov::Node> output) {
-            auto orig_node = output.get_node_shared_ptr();
-            auto it = input_mapping.find(output);
-            if (it != input_mapping.end()) {
-                return it->second;
-            }
-
+        auto create_parameter = [is_hp_tag, connect_in_f16](ov::Output<ov::Node> output) {
             // In some weird combinations we can substitute a run-time parameter
             // with a Constant. Normally this happens on ShapeOf/... subgraphs.
             // In this case, adding a new parameter in a subnode will only break
@@ -622,9 +851,26 @@ void Partitioner::identifySubgraphs() {
                 auto new_param = std::make_shared<ov::op::v0::Parameter>(otype, output.get_partial_shape());
                 result = std::static_pointer_cast<ov::Node>(new_param);
             }
+            return result;
+        };
+        auto parameter_from = [&input_mapping, &create_parameter](ov::Output<ov::Node> output) {
+            auto it = input_mapping.find(output);
+            if (it != input_mapping.end()) {
+                return it->second;
+            }
+            auto result = create_parameter(output);
             input_mapping[output] = result;
             return result;
         };
+        // Per-reader Parameters for repeated blocks with asymmetric input sharing (see above)
+        struct SplitInput {
+            ov::Output<ov::Node> source;
+            NodeSPtr param;
+            std::string reader;
+            std::size_t port;
+        };
+        std::vector<SplitInput> split_inputs;
+        const bool split_group_inputs = split_input_blocks.count(group.repeated_id) > 0;
         for (auto&& input_layer_name : group.input_layers) {
             LOG_VERB("Processing group's input layer " << input_layer_name);
             auto input_layer_ptr = node_id_cache.at(input_layer_name);
@@ -688,7 +934,14 @@ void Partitioner::identifySubgraphs() {
                     if (group_nodes.find(input_node) == group_nodes.end()) {
                         // Can't use input_node here directly since parameter_from converts
                         // ov::Node to Output<Node> which some layers don't support by default.
-                        auto new_param = parameter_from(input_desc.get_source_output());
+                        NodeSPtr new_param;
+                        if (split_group_inputs) {
+                            new_param = create_parameter(input_desc.get_source_output());
+                            split_inputs.push_back(
+                                {input_desc.get_source_output(), new_param, input_layer_name, input_desc.get_index()});
+                        } else {
+                            new_param = parameter_from(input_desc.get_source_output());
+                        }
 
                         std::shared_ptr<ov::Node> new_src;
                         if (new_param->get_element_type() != input_desc.get_element_type()) {
@@ -757,6 +1010,16 @@ void Partitioner::identifySubgraphs() {
                 // assert is_constant(), there's no other way
             }
         }  // for(input_mapping_sorted)
+        std::sort(split_inputs.begin(), split_inputs.end(), [](const SplitInput& a, const SplitInput& b) {
+            return std::tie(a.reader, a.port) < std::tie(b.reader, b.port);
+        });
+        for (auto&& split_input : split_inputs) {
+            if (ov::op::util::is_parameter(split_input.param)) {
+                auto this_param = std::static_pointer_cast<ov::op::v0::Parameter>(split_input.param);
+                group.sg._parameters.push_back(this_param);
+                subgraph_ptr_links[LinkPtrTo{this_group_idx, this_param}] = result_cache.at(split_input.source);
+            }  // else it is a Constant - nothing to link
+        }
 
         // The same logic for group's final layers: replace their direct
         // connections with Result stubs (but remember where these outputs
@@ -786,6 +1049,11 @@ void Partitioner::identifySubgraphs() {
                     output_layers_cache.insert(op_name);
                     group.output_layers.push_back(op_name);
                 }
+                if (forced_output_ports.count(op_name) && !output_layers_cache.count(op_name)) {
+                    LOG_VERB("Adding " << op_name << " as an extra output layer to align repeated block outputs");
+                    output_layers_cache.insert(op_name);
+                    group.output_layers.push_back(op_name);
+                }
                 for (auto&& oport : layer_ptr->outputs()) {
                     for (auto&& inport : oport.get_target_inputs()) {
                         auto reader_ptr = inport.get_node();
@@ -801,6 +1069,10 @@ void Partitioner::identifySubgraphs() {
             }  // for(all_layers)
             // clang-format on
         }
+        auto is_forced_output = [&forced_output_ports](const ov::Output<ov::Node>& output) {
+            auto it = forced_output_ports.find(output.get_node()->get_friendly_name());
+            return it != forced_output_ports.end() && it->second.count(output.get_index()) > 0;
+        };
         std::size_t num_optimized_out_layers = 0u;
         for (auto&& output_layer_name : group.output_layers) {
             LOG_VERB("Processing group's output layer " << output_layer_name);
@@ -852,7 +1124,7 @@ void Partitioner::identifySubgraphs() {
                     group.sg._results.push_back(ov::as_type_ptr<ov::op::v0::Result>(maybe_result));
                     result_cache[output_desc] =
                         LinkPtrFrom{this_group_idx, ov::as_type_ptr<ov::op::v0::Result>(maybe_result)};
-                } else if (has_external_readers) {
+                } else if (has_external_readers || is_forced_output(output_desc)) {
                     // Introduce and record a new Result
                     // As the graph is processed in the topological order,
                     // details recorded about this output at this point will
