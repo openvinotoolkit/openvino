@@ -24,7 +24,7 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<conca
                 if (!not_in_shape_flow()(node))
                     return false;
                 // concatenation_gpu_channels_last is the only OCL concat kernel for bzyxf; it handles the
-                // feature axis of unpadded tensors with matching input/output types only.
+                // feature axis of unpadded bzyxf tensors with matching input/output types only.
                 const auto& out = node.get_output_layout();
                 if (out.format != format::bzyxf)
                     return true;
@@ -34,7 +34,7 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<conca
                     return false;
                 for (const auto& dep : node.get_dependencies()) {
                     const auto& in = dep.first->get_output_layout(false, dep.second);
-                    if (in.data_padding || in.data_type != out.data_type)
+                    if (in.format != out.format || in.data_padding || in.data_type != out.data_type)
                         return false;
                 }
                 return true;

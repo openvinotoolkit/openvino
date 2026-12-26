@@ -372,8 +372,15 @@ void add_required_reorders::run(program& p) {
                        formats
                     */
                     layout current_layout(original_layout.get_partial_shape(), original_layout.data_type, node.first->get_output_layout().format);
-                    usr->set_output_layout(current_layout, false);
-                    if (usr->type()->has_impl_for(*usr)) {
+                    bool supported = false;
+                    if (usr->is_type<concatenation>()) {
+                        // Concat kernels may need every input in the output format, so reorder runtime inputs too.
+                        supported = test_format(*usr, current_layout.format);
+                    } else {
+                        usr->set_output_layout(current_layout, false);
+                        supported = usr->type()->has_impl_for(*usr);
+                    }
+                    if (supported) {
                         correct_layout_selected = true;
                         break;
                     }

@@ -3240,3 +3240,54 @@ TEST(concat_5d_bzyxf_impl, mixed_types_not_forced) {
         }
     }
 }
+
+// A bzyxf runtime input concatenated with a bfzyx runtime input or constant must fall back, not fail to compile.
+TEST(concat_5d_bzyxf_impl, mixed_layouts_not_forced) {
+    auto& engine = get_test_engine();
+    const std::vector<ov::Shape> shapes = {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}};
+    const ov::Shape out_shape = {1, 11, 4, 6, 5};
+    const size_t spatial = 4 * 6 * 5;
+
+    for (bool const_input : {false, true}) {
+        for (bool optimize : {false, true}) {
+            topology topo;
+            std::vector<std::vector<float>> ref;
+            std::vector<memory::ptr> mems;
+            for (size_t i = 0; i < shapes.size(); ++i) {
+                const layout l{ov::PartialShape(shapes[i]), data_types::f32, format::bfzyx};
+                std::vector<float> vals(ov::shape_size(shapes[i]));
+                for (size_t k = 0; k < vals.size(); ++k)
+                    vals[k] = static_cast<float>(static_cast<int>((k * 7 + i) % 17) - 8);
+                auto mem = engine.allocate_memory(l);
+                set_values(mem, vals);
+                ref.push_back(std::move(vals));
+                mems.push_back(mem);
+            }
+            topo.add(input_layout("input0", mems[0]->get_layout()));
+            topo.add(reorder("to_fmt0", input_info("input0"), format::bzyxf, data_types::f32));
+            if (const_input)
+                topo.add(data("input1", mems[1]));
+            else
+                topo.add(input_layout("input1", mems[1]->get_layout()));
+            topo.add(concatenation("concat", {input_info("to_fmt0"), input_info("input1")}, 1));
+            topo.add(reorder("out", input_info("concat"), format::bfzyx, data_types::f32));
+
+            ExecutionConfig config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::optimize_data(optimize));
+            network net(engine, topo, config);
+            net.set_input_data("input0", mems[0]);
+            if (!const_input)
+                net.set_input_data("input1", mems[1]);
+
+            auto output = net.execute().at("out").get_memory();
+            mem_lock<float> out(output, get_test_stream());
+            for (size_t f = 0; f < out_shape[1]; ++f) {
+                const size_t i = f < shapes[0][1] ? 0 : 1;
+                const size_t fi = i == 0 ? f : f - shapes[0][1];
+                for (size_t s = 0; s < spatial; ++s)
+                    ASSERT_EQ(out[f * spatial + s], ref[i][fi * spatial + s])
+                        << "const_input=" << const_input << " optimize=" << optimize << " f=" << f << " s=" << s;
+            }
+        }
+    }
+}
