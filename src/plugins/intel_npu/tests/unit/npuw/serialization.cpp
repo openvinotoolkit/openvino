@@ -172,11 +172,20 @@ constexpr char kExpectedOobIndexMessage[] = "CPU closure index is out of range";
 constexpr char kExpectedClosureUidSizeMessage[] = "closure_uid size does not match closure size";
 constexpr char kExpectedIsRemoteSizeMessage[] = "is_remote size does not match closure size";
 constexpr char kExpectedLazyClosureSizeMessage[] = "lazy_closure size does not match closure size";
+constexpr char kExpectedScalesSizeMessage[] = "scales size does not match closure size";
+constexpr char kExpectedZeropsSizeMessage[] = "zerops size does not match closure size";
 constexpr char kExpectedCpuCountMismatchMessage[] = "CPU closure ids count does not match CPU closure tensor count";
 constexpr char kExpectedNonCpuCountMismatchMessage[] = "non-CPU closure ids count does not match non-CPU tensor count";
 constexpr char kExpectedNonCpuOobIndexMessage[] = "non-CPU closure index is out of range";
+constexpr char kExpectedCpuClassificationMismatchMessage[] = "CPU closure id does not match closure_uid classification";
+constexpr char kExpectedNonCpuClassificationMismatchMessage[] =
+    "non-CPU closure id does not match closure_uid classification";
+constexpr char kExpectedDuplicateClosureIndexMessage[] = "duplicate closure index";
+constexpr char kExpectedIncompleteClosurePartitionMessage[] = "closure ids do not cover the closure";
+constexpr char kExpectedUninitializedCpuTensorMessage[] = "CPU closure tensor is uninitialized";
+constexpr char kExpectedUninitializedNonCpuTensorMessage[] = "non-CPU closure tensor is uninitialized";
 
-// Writes the fixed CompiledModelDesc::serialize() prefix (funcall/spatial metadata) that
+// Writes the fixed CompiledModelDesc prefix (funcall/spatial metadata) that
 // precedes is_remote/closure_uid in every ORC blob, regardless of weightless mode.
 void write_compiled_model_desc_prefix(ov::npuw::orc::Stream& writer) {
     std::optional<std::size_t> replaced_by = std::size_t{0};
@@ -191,7 +200,7 @@ void write_compiled_model_desc_prefix(ov::npuw::orc::Stream& writer) {
 std::string make_blob_with_oob_cpu_closure_id(bool is_weightless) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(is_weightless, {});
+    ExportWeightsContext ctx{is_weightless, {}};
 
     ov::Tensor cpu_tensor(ov::element::u8, ov::Shape{1u});
     cpu_tensor.data<uint8_t>()[0] = 0x7F;
@@ -243,16 +252,18 @@ std::string make_blob_with_oob_cpu_closure_id(bool is_weightless) {
     return blob;
 }
 
-// Builds a blob that stops right after closure_size, with is_remote/closure_uid sized to
-// (mis)match closure_size as requested. The importer is expected to throw before reading
+// Builds a blob that stops right after closure_size, with is_remote/closure_uid/scales/zerops sized
+// to (mis)match closure_size as requested. The importer is expected to throw before reading
 // any further fields, so no closure/cpu-id payload needs to be written.
 std::string make_blob_with_metadata_size(bool is_weightless,
                                          std::size_t closure_size,
                                          std::size_t is_remote_size,
-                                         std::size_t closure_uid_size) {
+                                         std::size_t closure_uid_size,
+                                         std::size_t scales_size = 0u,
+                                         std::size_t zerops_size = 0u) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(is_weightless, {});
+    ExportWeightsContext ctx{is_weightless, {}};
 
     std::stringstream serialized(std::ios::in | std::ios::out | std::ios::binary);
     auto writer = Stream::writer(serialized);
@@ -263,8 +274,8 @@ std::string make_blob_with_metadata_size(bool is_weightless,
     std::vector<int64_t> closure_uid(closure_uid_size, -1);
     writer & is_remote & closure_uid;
 
-    std::vector<ov::Tensor> scales;
-    std::vector<ov::Tensor> zerops;
+    std::vector<ov::Tensor> scales(scales_size, ov::Tensor(ov::element::f32, ov::Shape{1u}));
+    std::vector<ov::Tensor> zerops(zerops_size, ov::Tensor(ov::element::f32, ov::Shape{1u}));
     if (is_weightless) {
         serialize_weightless(writer, scales, ctx);
         serialize_weightless(writer, zerops, ctx);
@@ -289,7 +300,7 @@ std::string make_weightless_blob_with_cpu_or_non_cpu_mismatch(std::size_t cpu_id
     using namespace ov::npuw::s11n;
 
     constexpr bool is_weightless = true;
-    WeightsContext ctx(is_weightless, {});
+    ExportWeightsContext ctx{is_weightless, {}};
 
     std::stringstream serialized(std::ios::in | std::ios::out | std::ios::binary);
     auto writer = Stream::writer(serialized);
@@ -321,6 +332,52 @@ std::string make_weightless_blob_with_cpu_or_non_cpu_mismatch(std::size_t cpu_id
 
     std::vector<std::size_t> non_cpu_tensors_ids(non_cpu_ids_count, non_cpu_index);
     std::vector<ov::npuw::weights::LazyTensor> non_cpu_tensors(non_cpu_tensors_count);
+    writer & non_cpu_tensors_ids & non_cpu_tensors;
+
+    return serialized.str();
+}
+
+std::string make_weightless_blob_with_closure_classification(const std::vector<std::size_t>& cpu_closure_ids,
+                                                             const std::vector<std::size_t>& non_cpu_tensors_ids,
+                                                             bool initialize_cpu = true,
+                                                             bool initialize_non_cpu = true) {
+    using namespace ov::npuw::s11n;
+
+    ExportWeightsContext ctx{true, {}};
+
+    std::stringstream serialized(std::ios::in | std::ios::out | std::ios::binary);
+    auto writer = Stream::writer(serialized);
+
+    write_compiled_model_desc_prefix(writer);
+
+    std::vector<bool> is_remote{false, false};
+    std::vector<int64_t> closure_uid{-1, 1};
+    writer & is_remote & closure_uid;
+
+    std::vector<ov::Tensor> scales;
+    std::vector<ov::Tensor> zerops;
+    serialize_weightless(writer, scales, ctx);
+    serialize_weightless(writer, zerops, ctx);
+
+    std::size_t closure_size = 2u;
+    writer & closure_size;
+
+    writer & cpu_closure_ids;
+    std::vector<ov::Tensor> cpu_closures(cpu_closure_ids.size());
+    if (initialize_cpu) {
+        for (auto& cpu_tensor : cpu_closures) {
+            cpu_tensor = ov::Tensor(ov::element::u8, ov::Shape{1u});
+            cpu_tensor.data<uint8_t>()[0] = 0x41;
+        }
+    }
+    serialize_weightless(writer, cpu_closures, ctx);
+
+    std::vector<ov::npuw::weights::LazyTensor> non_cpu_tensors(non_cpu_tensors_ids.size());
+    if (initialize_non_cpu) {
+        auto constant =
+            std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{1u}, std::vector<uint8_t>{0x42});
+        std::fill(non_cpu_tensors.begin(), non_cpu_tensors.end(), ov::npuw::weights::LazyTensor(constant));
+    }
     writer & non_cpu_tensors_ids & non_cpu_tensors;
 
     return serialized.str();
@@ -426,7 +483,7 @@ void expect_lazy_weightless_mmap_roundtrip(const ov::element::Type& type,
         auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
 
         // Non-null weights + weights_path + empty consts_cache -> lazy-mmap branch.
-        WeightsContext import_ctx(weights, weights_file.path.string(), {}, {});
+        ImportWeightsContext import_ctx{true, weights, weights_file.path.string(), {}, {}};
         ASSERT_NO_THROW(res.read_weight(import_ctx));
     }  // import-time mapping released here; eval() maps the file on its own
 
@@ -468,7 +525,7 @@ void expect_lazy_weightless_mmap_rejected(
         ASSERT_NE(mapped, nullptr);
         auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
 
-        WeightsContext import_ctx(weights, weights_file.path.string(), {}, {});
+        ImportWeightsContext import_ctx{true, weights, weights_file.path.string(), {}, {}};
         // Match the message - read_weight() has several asserts, and ASSERT_THROW would pass on any of them.
         OV_EXPECT_THROW_HAS_SUBSTRING(res.read_weight(import_ctx), ov::AssertFailure, expected_message);
     }
@@ -527,14 +584,14 @@ void expect_lazy_weightless_mmap_crafted_rejected(
         ASSERT_NE(mapped, nullptr);
         auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
 
-        WeightsContext import_ctx(weights, weights_file.path.string(), {}, {});
+        ImportWeightsContext import_ctx{true, weights, weights_file.path.string(), {}, {}};
         OV_EXPECT_THROW_HAS_SUBSTRING(res.read_weight(import_ctx), ov::AssertFailure, expected_message);
     }
 }
 
-ov::npuw::s11n::WeightsContext::ConstsCache make_consts_cache(
+ov::npuw::s11n::ImportWeightsContext::ConstsCache make_consts_cache(
     const std::vector<std::shared_ptr<ov::op::v0::Constant>>& constants) {
-    ov::npuw::s11n::WeightsContext::ConstsCache cache;
+    ov::npuw::s11n::ImportWeightsContext::ConstsCache cache;
     for (const auto& constant : constants) {
         const auto attr = constant->get_rt_info()
                               .at(ov::WeightlessCacheAttribute::get_type_info_static())
@@ -615,6 +672,10 @@ void expect_host_flash_attention_equal(const ov::npuw::compiled::HostFlashAttent
     EXPECT_EQ(lhs._sdpa_indices.present_key, rhs._sdpa_indices.present_key);
     EXPECT_EQ(lhs._sdpa_indices.present_value, rhs._sdpa_indices.present_value);
     EXPECT_EQ(lhs._sdpa_indices.attention_mask, rhs._sdpa_indices.attention_mask);
+    EXPECT_EQ(lhs._sdpa_indices.past_key_scale_blocks, rhs._sdpa_indices.past_key_scale_blocks);
+    EXPECT_EQ(lhs._sdpa_indices.past_key_zp_blocks, rhs._sdpa_indices.past_key_zp_blocks);
+    EXPECT_EQ(lhs._sdpa_indices.past_value_scale_blocks, rhs._sdpa_indices.past_value_scale_blocks);
+    EXPECT_EQ(lhs._sdpa_indices.past_value_zp_blocks, rhs._sdpa_indices.past_value_zp_blocks);
     EXPECT_EQ(lhs._tile_input_indices.q, rhs._tile_input_indices.q);
     EXPECT_EQ(lhs._tile_input_indices.k, rhs._tile_input_indices.k);
     EXPECT_EQ(lhs._tile_input_indices.v, rhs._tile_input_indices.v);
@@ -622,6 +683,10 @@ void expect_host_flash_attention_equal(const ov::npuw::compiled::HostFlashAttent
     EXPECT_EQ(lhs._tile_input_indices.acc, rhs._tile_input_indices.acc);
     EXPECT_EQ(lhs._tile_input_indices.max, rhs._tile_input_indices.max);
     EXPECT_EQ(lhs._tile_input_indices.d, rhs._tile_input_indices.d);
+    EXPECT_EQ(lhs._tile_input_indices.k_scale, rhs._tile_input_indices.k_scale);
+    EXPECT_EQ(lhs._tile_input_indices.k_zp, rhs._tile_input_indices.k_zp);
+    EXPECT_EQ(lhs._tile_input_indices.v_scale, rhs._tile_input_indices.v_scale);
+    EXPECT_EQ(lhs._tile_input_indices.v_zp, rhs._tile_input_indices.v_zp);
     EXPECT_EQ(lhs._tile_output_indices.acc, rhs._tile_output_indices.acc);
     EXPECT_EQ(lhs._tile_output_indices.max, rhs._tile_output_indices.max);
     EXPECT_EQ(lhs._tile_output_indices.d, rhs._tile_output_indices.d);
@@ -678,10 +743,11 @@ std::shared_ptr<ov::MockICore> make_host_tensor_core() {
 namespace ov::npuw {
 class CompiledModelDescSerializationAccess {
 public:
-    static void deserialize_compiled_model_desc(std::stringstream& input, const ov::npuw::s11n::WeightsContext& ctx) {
+    static void deserialize_compiled_model_desc(std::stringstream& input,
+                                                const ov::npuw::s11n::ImportWeightsContext& ctx) {
         auto reader = ov::npuw::s11n::Stream::reader(input);
         CompiledModel::CompiledModelDesc imported_desc;
-        imported_desc.serialize(reader, ctx);
+        imported_desc.deserialize(reader, ctx);
     }
 
     static std::shared_ptr<CompiledModel> make_serialized_compiled_model() {
@@ -1208,6 +1274,42 @@ TEST(SerializationTest, OVTypes_HostFlashAttention) {
     expect_host_flash_attention_equal(var, res);
 }
 
+// int8-compressed past KV: the scale / zero-point block indices and the dequantization inputs of the regular
+// tile survive the round trip, including the kNoInput marker of an absent (symmetric) zero-point.
+TEST(SerializationTest, OVTypes_HostFlashAttention_CompressedKV) {
+    using namespace ov::npuw::s11n;
+
+    ov::npuw::compiled::HostFlashAttention var;
+    var._sdpa_attention_info._query_size = 8;
+    var._sdpa_attention_info._context_size = 32;
+    var._sdpa_attention_info._k_seq_dim = 2;
+    var._sdpa_attention_info._v_seq_dim = 3;
+    var._sdpa_attention_info._sdpa_indices = {3, {4, 5}, {6, 7}, 8, 9, 10};
+    var._sdpa_attention_info._sdpa_indices.past_key_scale_blocks = {11, 12};
+    var._sdpa_attention_info._sdpa_indices.past_key_zp_blocks = {13, 14};
+    var._sdpa_attention_info._sdpa_indices.past_value_scale_blocks = {15, 16};
+    var._sdpa_attention_info._tile_input_indices = {0, 1, 2, 3, 4, 5, 6};
+    var._sdpa_attention_info._tile_input_indices.k_scale = 7;
+    var._sdpa_attention_info._tile_input_indices.k_zp = 8;
+    var._sdpa_attention_info._tile_input_indices.v_scale = 9;
+    var._sdpa_attention_info._tile_output_indices = {0, 1, 2};
+    var._past_tile_size = 8;
+    var._final_tile_size = 8;
+    var._can_use_tensor_view = true;
+
+    ov::npuw::compiled::HostFlashAttention res;
+
+    std::stringstream ss;
+
+    write(ss, var);
+    read(ss, res);
+
+    expect_host_flash_attention_equal(var, res);
+    EXPECT_EQ(res._sdpa_attention_info._tile_input_indices.v_zp, ov::npuw::compiled::HostFlashAttentionInfo::kNoInput);
+    EXPECT_TRUE(res._sdpa_attention_info._sdpa_indices.past_value_zp_blocks.empty());
+    EXPECT_EQ(res._sdpa_attention_info.quant_input_count(), 3u);
+}
+
 /**
  * @brief Raw tile indices deserialize without validation; SIZE_MAX would OOB-index
  * _compiled_tile_model->inputs() at attn_subgraph.cpp:372/915.
@@ -1429,6 +1531,23 @@ TEST(SerializationTest, HostFlashAttention_MaskSkippingConfigurationAccepted) {
     EXPECT_FALSE(hfa.is_valid());
 }
 
+// A forged blob with K/V index == regular tile input count (still in range for the 7-input final
+// tile model) must be rejected, otherwise process_tile reads _compiled_tile_model->inputs()[k] OOB.
+TEST(SerializationTest, HostFlashAttention_KVIndexOutOfRangeForRegularTileRejected) {
+    auto plugin = std::make_shared<HFAFakePlugin>();
+    auto make_hfa = [&](std::size_t k, std::size_t v) {
+        auto hfa = make_deserialized_hfa(/*k_seq_dim=*/1, /*v_seq_dim=*/2);
+        hfa._sdpa_attention_info._tile_input_indices = {/*q=*/5, k, v, /*mask=*/6, /*acc=*/0, /*max=*/1, /*d=*/2};
+        hfa._compiled_tile_model = make_hfa_fake_compiled_model(plugin, /*num_inputs=*/6, /*num_outputs=*/3);
+        hfa._compiled_final_tile_model = make_hfa_fake_compiled_model(plugin, /*num_inputs=*/7, /*num_outputs=*/3);
+        return hfa;
+    };
+
+    EXPECT_TRUE(make_hfa(/*k=*/3, /*v=*/4).is_valid());
+    EXPECT_FALSE(make_hfa(/*k=*/6, /*v=*/4).is_valid());
+    EXPECT_FALSE(make_hfa(/*k=*/3, /*v=*/6).is_valid());
+}
+
 // _context_size feeds the mask tile buffer allocation loop in
 // HFARuntimeContext::initialize_mask_cache (ceil(context_size / past_tile_size) device allocations),
 // so zero and absurdly large values must be rejected while a partial final interval remains valid.
@@ -1497,11 +1616,11 @@ TEST(SerializationTest, OVTypes_Tensor_with_weights) {
 
     std::unordered_map<const void*, std::size_t> const_offset;
     const_offset[nullptr] = 0;
-    WeightsContext ctx(false, const_offset);
+    ExportWeightsContext ctx{false, const_offset};
 
-    WeightsContext::ConstsCache consts_cache;
+    ImportWeightsContext::ConstsCache consts_cache;
     consts_cache[{0, 0}] = nullptr;
-    WeightsContext des_ctx(nullptr, "", consts_cache, {});
+    ImportWeightsContext des_ctx{false, nullptr, "", consts_cache, {}};
 
     write_weightless(ss, {var}, ctx);
     read_weightless(ss, res, des_ctx);
@@ -1579,7 +1698,7 @@ TEST(SerializationTest, OVTypes_Tensor_weightless_bf16_to_f16) {
     ov::Tensor var(ov::element::f16, ov::Shape{3}, expected_values.data());
 
     std::stringstream ss;
-    WeightsContext export_ctx(true, {{var.data(), 0}});
+    ExportWeightsContext export_ctx{true, {{var.data(), 0}}};
     write_weightless(ss, {var}, export_ctx);
 
     std::filesystem::path file_path = ov::test::utils::generateTestFilePrefix() + "_npuw_bf16_weights.bin";
@@ -1596,7 +1715,7 @@ TEST(SerializationTest, OVTypes_Tensor_weightless_bf16_to_f16) {
         ASSERT_NE(mapped, nullptr);
         auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
 
-        WeightsContext import_ctx(weights, file_path.string(), {}, {{0, var.get_byte_size()}});
+        ImportWeightsContext import_ctx{true, weights, file_path.string(), {}, {{0, var.get_byte_size()}}};
         read_weightless(ss, res, import_ctx);
     }  // mapped + weights released here, file handle closed on Windows
 
@@ -1605,9 +1724,9 @@ TEST(SerializationTest, OVTypes_Tensor_weightless_bf16_to_f16) {
     std::filesystem::remove(file_path);
 }
 
-// The weightless-import mmap path in serialize_weightless() reads `byte_size` and `offset`
+// The weightless-import mmap path in deserialize_weightless() reads `byte_size` and `offset`
 // straight from the (untrusted) stream and then does
-//     std::memcpy(t.data(), ctx.weights->get_ptr(offset), byte_size);
+//     std::memcpy(t.data(), ctx.weights->data() + offset, byte_size);
 // without checking either
 //   (a) offset + byte_size <= ctx.weights->size()   (source / mmap over-read), or
 //   (b) byte_size <= t.get_byte_size()               (destination heap over-write).
@@ -1617,13 +1736,13 @@ TEST(SerializationTest, OVTypes_Tensor_weightless_bf16_to_f16) {
 //
 // This test crafts such a blob: a 4-byte destination tensor, an 8-byte backing weights
 // file, but byte_size = 64 KiB. Without importer-side validation this may corrupt the heap and crash
-// nondeterministically; with validation in place, read_weightless() is expected to throw (ov::AssertFailure)
+// nondeterministically; with validation in place, deserialize_weightless() is expected to throw (ov::AssertFailure)
 // instead of reaching the memcpy.
 TEST(SerializationTest, OVTypes_Tensor_weightless_mmap_oob_overflow) {
     using namespace ov::npuw::s11n;
 
     // Hand-craft the serialized weightless entry in the exact field order the importer
-    // reads it (serialize_weightless, is_weightless branch):
+    // reads it (deserialize_weightless, is_weightless branch):
     //   size, is_initialized, is_weightless, type_str, shape, byte_size, offset
     std::stringstream ss;
     write(ss, std::size_t(1));                         // one tensor in the vector
@@ -1650,7 +1769,7 @@ TEST(SerializationTest, OVTypes_Tensor_weightless_mmap_oob_overflow) {
         auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
 
         // No bf16 entry and empty consts_cache -> forces the unguarded mmap memcpy branch.
-        WeightsContext import_ctx(weights, file_path.string(), {}, {});
+        ImportWeightsContext import_ctx{true, weights, file_path.string(), {}, {}};
 
         // memcpy reads 64 KiB from an 8-byte mmap region into a 4-byte tensor:
         // out-of-bounds READ past the mapping AND out-of-bounds WRITE past the heap tensor.
@@ -1754,7 +1873,7 @@ TEST(SerializationTest, OVTypes_LazyTensor_const_roundtrip) {
     std::stringstream ss;
     write(ss, var);
     read(ss, res);
-    res.read_weight(WeightsContext(nullptr, "", make_consts_cache({constant}), {}));
+    res.read_weight(ImportWeightsContext{true, nullptr, "", make_consts_cache({constant}), {}});
 
     expect_lazy_tensor_transform_types_equal(var, res);
     EXPECT_EQ(var.eval_meta().shape, res.eval_meta().shape);
@@ -1796,7 +1915,7 @@ TEST(SerializationTest, OVTypes_LazyTensor_concat_permute_convert_roundtrip) {
     std::stringstream ss;
     write(ss, var);
     read(ss, res);
-    res.read_weight(WeightsContext(nullptr, "", make_consts_cache({first, second}), {}));
+    res.read_weight(ImportWeightsContext{true, nullptr, "", make_consts_cache({first, second}), {}});
 
     expect_lazy_tensor_transform_types_equal(var, res);
     EXPECT_EQ(var.get_hash(), res.get_hash());
@@ -1816,7 +1935,7 @@ TEST(SerializationTest, OVTypes_LazyTensor_subtract128_roundtrip) {
     write(ss, var);
     var.detach();
     read(ss, res);
-    res.read_weight(WeightsContext(nullptr, "", make_consts_cache({constant}), {}));
+    res.read_weight(ImportWeightsContext{true, nullptr, "", make_consts_cache({constant}), {}});
 
     expect_lazy_tensor_transform_types_equal(var, res);
     EXPECT_EQ(var.get_hash(), res.get_hash());
@@ -1857,7 +1976,7 @@ TEST(SerializationTest, OVTypes_LazyTensor_unpack_roundtrip) {
     std::stringstream ss;
     write(ss, var);
     read(ss, res);
-    res.read_weight(WeightsContext(nullptr, "", make_consts_cache({w, s}), {}));
+    res.read_weight(ImportWeightsContext{true, nullptr, "", make_consts_cache({w, s}), {}});
 
     expect_lazy_tensor_transform_types_equal(var, res);
     EXPECT_EQ(var.eval_meta().shape, res.eval_meta().shape);
@@ -1879,7 +1998,7 @@ TEST(SerializationTest, OVTypes_LazyTensor_gather_roundtrip) {
     std::stringstream ss;
     write(ss, var);
     read(ss, res);
-    res.read_weight(WeightsContext(nullptr, "", make_consts_cache({w}), {}));
+    res.read_weight(ImportWeightsContext{true, nullptr, "", make_consts_cache({w}), {}});
 
     expect_lazy_tensor_transform_types_equal(var, res);
     EXPECT_EQ(var.eval_meta().shape, res.eval_meta().shape);
@@ -2340,6 +2459,9 @@ TEST(SerializationTest, FuncallSubmodelRoundTripThroughReadPath) {
     closure1.get().closure.resize(4);
     closure1.get().closure_uid.resize(4, -1);
     closure1.get().is_remote.resize(4, false);
+    for (auto& tensor : closure1.get().closure) {
+        tensor = ov::Tensor(ov::element::u8, ov::Shape{1u});
+    }
 
     std::stringstream ss;
     auto writer = Stream::writer(ss);
@@ -2353,8 +2475,8 @@ TEST(SerializationTest, FuncallSubmodelRoundTripThroughReadPath) {
     // Reading a funcall desc must not trip the in-codec index check, which is skipped
     // because the funcall has no compiled model of its own at this point.
     auto reader = Stream::reader(ss);
-    ASSERT_NO_THROW(imported[0].serialize(reader, {}));
-    ASSERT_NO_THROW(imported[1].serialize(reader, {}));
+    ASSERT_NO_THROW(imported[0].deserialize(reader, {}));
+    ASSERT_NO_THROW(imported[1].deserialize(reader, {}));
 
     ASSERT_EQ(ov::npuw::CompiledModelDescTestAccessor::host_gather(imported[1]).dst_idx, 5);
     ASSERT_FALSE(ov::npuw::CompiledModelDescTestAccessor::compiled_model(imported[1]));
@@ -2470,6 +2592,63 @@ TEST(SerializationTest, ReconstructClosureRejectsMismatchedClosureMetadata) {
                                   kExpectedIsRemoteSizeMessage);
 }
 
+TEST(SerializationTest, ReconstructClosureRejectsMismatchedScalesMetadata) {
+    auto compiled = ov::npuw::CompiledModelDescSerializationAccess::make_serialized_compiled_model();
+    auto& submodel = ov::npuw::CompiledModelDescSerializationAccess::append_submodel(*compiled);
+
+    submodel.replaced_by = 0;
+    auto& closure = submodel.closure.get();
+    closure.closure.resize(1);
+    closure.closure[0] = ov::Tensor(ov::element::f32, ov::Shape{1});
+    closure.is_remote.resize(1, false);
+    closure.closure_uid.resize(1, -1);
+    submodel.scales.resize(2, ov::Tensor(ov::element::f32, ov::Shape{1}));
+    submodel.zerops.resize(2, ov::Tensor(ov::element::f32, ov::Shape{1}));
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::CompiledModelDescSerializationAccess::run_reconstruct_closure(*compiled),
+                                  ov::Exception,
+                                  kExpectedScalesSizeMessage);
+}
+
+TEST(SerializationTest, ReconstructClosureAcceptsAlignedScalesAndZerops) {
+    auto compiled = ov::npuw::CompiledModelDescSerializationAccess::make_serialized_compiled_model();
+    auto& submodel = ov::npuw::CompiledModelDescSerializationAccess::append_submodel(*compiled);
+
+    submodel.replaced_by = 0;
+    auto& closure = submodel.closure.get();
+    closure.closure.resize(1);
+    closure.closure[0] = ov::Tensor(ov::element::f32, ov::Shape{1});
+    closure.is_remote.resize(1, false);
+    closure.closure_uid.resize(1, -1);
+    submodel.scales.resize(1, ov::Tensor(ov::element::f32, ov::Shape{1}));
+    submodel.zerops.resize(1, ov::Tensor(ov::element::f32, ov::Shape{1}));
+
+    EXPECT_NO_THROW(ov::npuw::CompiledModelDescSerializationAccess::run_reconstruct_closure(*compiled));
+}
+
+TEST(SerializationTest, FinalizeWeightsBankRejectsMismatchedZeropsMetadata) {
+    auto compiled = ov::npuw::CompiledModelDescSerializationAccess::make_serialized_compiled_model();
+    auto& submodel = ov::npuw::CompiledModelDescSerializationAccess::append_submodel(*compiled);
+
+    submodel.replaced_by = 0;
+    auto& closure = submodel.closure.get();
+    closure.closure.resize(1);
+    closure.closure[0] = ov::Tensor(ov::element::f32, ov::Shape{1});
+    closure.is_remote.resize(1, false);
+    closure.closure_uid.resize(1, -1);
+    submodel.lazy_closure.resize(1);
+    submodel.scales.resize(1, ov::Tensor(ov::element::f32, ov::Shape{1}));
+    submodel.zerops.resize(2, ov::Tensor(ov::element::f32, ov::Shape{1}));
+
+    ov::npuw::CompiledModelDescSerializationAccess::set_weights_bank(
+        *compiled,
+        std::make_shared<ov::npuw::weights::Bank>(nullptr, "CPU", "test-bank"));
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::CompiledModelDescSerializationAccess::run_finalize_and_wait(*compiled),
+                                  ov::Exception,
+                                  kExpectedZeropsSizeMessage);
+}
+
 TEST(SerializationTest, FinalizeWeightsBankRejectsMismatchedLazyClosureMetadata) {
     auto compiled = ov::npuw::CompiledModelDescSerializationAccess::make_serialized_compiled_model();
     auto& submodel = ov::npuw::CompiledModelDescSerializationAccess::append_submodel(*compiled);
@@ -2517,8 +2696,7 @@ TEST(SerializationTest, FinalizeWeightsBankRejectsMismatchedClosureAndLazyClosur
 TEST(SerializationTest, CompiledModelDesc_rejects_oob_cpu_closure_index_weightful) {
     using namespace ov::npuw::s11n;
 
-    std::unordered_map<const void*, std::size_t> const_to_offset;
-    WeightsContext ctx(false, const_to_offset);
+    ImportWeightsContext ctx{false};
     const auto malformed_blob = make_blob_with_oob_cpu_closure_id(false);
 
     std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
@@ -2531,8 +2709,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_oob_cpu_closure_index_weightfu
 TEST(SerializationTest, CompiledModelDesc_rejects_oob_cpu_closure_index_weightless) {
     using namespace ov::npuw::s11n;
 
-    std::unordered_map<const void*, std::size_t> const_to_offset;
-    WeightsContext ctx(true, const_to_offset);
+    ImportWeightsContext ctx{true};
     const auto malformed_blob = make_blob_with_oob_cpu_closure_id(true);
 
     std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
@@ -2545,7 +2722,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_oob_cpu_closure_index_weightle
 TEST(SerializationTest, CompiledModelDesc_rejects_closure_uid_size_mismatch_weightful) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(false, {});
+    ImportWeightsContext ctx{false};
     const auto malformed_blob = make_blob_with_metadata_size(false,
                                                              /*closure_size=*/1u,
                                                              /*is_remote_size=*/1u,
@@ -2561,7 +2738,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_closure_uid_size_mismatch_weig
 TEST(SerializationTest, CompiledModelDesc_rejects_closure_uid_size_mismatch_weightless) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(true, {});
+    ImportWeightsContext ctx{true};
     const auto malformed_blob = make_blob_with_metadata_size(true,
                                                              /*closure_size=*/1u,
                                                              /*is_remote_size=*/1u,
@@ -2577,7 +2754,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_closure_uid_size_mismatch_weig
 TEST(SerializationTest, CompiledModelDesc_rejects_is_remote_size_mismatch_weightful) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(false, {});
+    ImportWeightsContext ctx{false};
     const auto malformed_blob = make_blob_with_metadata_size(false,
                                                              /*closure_size=*/1u,
                                                              /*is_remote_size=*/2u,
@@ -2593,7 +2770,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_is_remote_size_mismatch_weight
 TEST(SerializationTest, CompiledModelDesc_rejects_is_remote_size_mismatch_weightless) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(true, {});
+    ImportWeightsContext ctx{true};
     const auto malformed_blob = make_blob_with_metadata_size(true,
                                                              /*closure_size=*/1u,
                                                              /*is_remote_size=*/2u,
@@ -2606,10 +2783,100 @@ TEST(SerializationTest, CompiledModelDesc_rejects_is_remote_size_mismatch_weight
         kExpectedIsRemoteSizeMessage);
 }
 
+TEST(SerializationTest, CompiledModelDesc_rejects_scales_size_mismatch_weightful) {
+    using namespace ov::npuw::s11n;
+
+    ImportWeightsContext ctx{false};
+    const auto malformed_blob = make_blob_with_metadata_size(false,
+                                                             /*closure_size=*/2u,
+                                                             /*is_remote_size=*/2u,
+                                                             /*closure_uid_size=*/2u,
+                                                             /*scales_size=*/1u,
+                                                             /*zerops_size=*/2u);
+
+    std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ov::npuw::CompiledModelDescSerializationAccess::deserialize_compiled_model_desc(input, ctx),
+        ov::Exception,
+        kExpectedScalesSizeMessage);
+}
+
+TEST(SerializationTest, CompiledModelDesc_rejects_scales_size_mismatch_weightless) {
+    using namespace ov::npuw::s11n;
+
+    ImportWeightsContext ctx{true};
+    const auto malformed_blob = make_blob_with_metadata_size(true,
+                                                             /*closure_size=*/2u,
+                                                             /*is_remote_size=*/2u,
+                                                             /*closure_uid_size=*/2u,
+                                                             /*scales_size=*/1u,
+                                                             /*zerops_size=*/2u);
+
+    std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ov::npuw::CompiledModelDescSerializationAccess::deserialize_compiled_model_desc(input, ctx),
+        ov::Exception,
+        kExpectedScalesSizeMessage);
+}
+
+TEST(SerializationTest, CompiledModelDesc_rejects_missing_zerops_for_scaled_closure_weightful) {
+    using namespace ov::npuw::s11n;
+
+    ImportWeightsContext ctx{false};
+    const auto malformed_blob = make_blob_with_metadata_size(false,
+                                                             /*closure_size=*/2u,
+                                                             /*is_remote_size=*/2u,
+                                                             /*closure_uid_size=*/2u,
+                                                             /*scales_size=*/2u,
+                                                             /*zerops_size=*/0u);
+
+    std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ov::npuw::CompiledModelDescSerializationAccess::deserialize_compiled_model_desc(input, ctx),
+        ov::Exception,
+        kExpectedZeropsSizeMessage);
+}
+
+TEST(SerializationTest, CompiledModelDesc_rejects_missing_zerops_for_scaled_closure_weightless) {
+    using namespace ov::npuw::s11n;
+
+    ImportWeightsContext ctx{true};
+    const auto malformed_blob = make_blob_with_metadata_size(true,
+                                                             /*closure_size=*/2u,
+                                                             /*is_remote_size=*/2u,
+                                                             /*closure_uid_size=*/2u,
+                                                             /*scales_size=*/2u,
+                                                             /*zerops_size=*/0u);
+
+    std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ov::npuw::CompiledModelDescSerializationAccess::deserialize_compiled_model_desc(input, ctx),
+        ov::Exception,
+        kExpectedZeropsSizeMessage);
+}
+
+TEST(SerializationTest, CompiledModelDesc_rejects_missing_scales_for_zeropped_closure_weightful) {
+    using namespace ov::npuw::s11n;
+
+    ImportWeightsContext ctx{false};
+    const auto malformed_blob = make_blob_with_metadata_size(false,
+                                                             /*closure_size=*/2u,
+                                                             /*is_remote_size=*/2u,
+                                                             /*closure_uid_size=*/2u,
+                                                             /*scales_size=*/0u,
+                                                             /*zerops_size=*/2u);
+
+    std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ov::npuw::CompiledModelDescSerializationAccess::deserialize_compiled_model_desc(input, ctx),
+        ov::Exception,
+        kExpectedScalesSizeMessage);
+}
+
 TEST(SerializationTest, CompiledModelDesc_rejects_weightless_cpu_closure_count_mismatch) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(true, {});
+    ImportWeightsContext ctx{true};
     // 1 CPU id but 0 CPU tensors actually written -> ids/tensor count mismatch.
     const auto malformed_blob = make_weightless_blob_with_cpu_or_non_cpu_mismatch(/*cpu_ids_count=*/1u,
                                                                                   /*cpu_tensors_count=*/0u,
@@ -2627,7 +2894,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_weightless_cpu_closure_count_m
 TEST(SerializationTest, CompiledModelDesc_rejects_weightless_non_cpu_closure_count_mismatch) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(true, {});
+    ImportWeightsContext ctx{true};
     // CPU side is well-formed (0 ids / 0 tensors), but 1 non-CPU id with 0 non-CPU tensors
     // actually written -> non-CPU ids/tensor count mismatch.
     const auto malformed_blob = make_weightless_blob_with_cpu_or_non_cpu_mismatch(/*cpu_ids_count=*/0u,
@@ -2646,7 +2913,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_weightless_non_cpu_closure_cou
 TEST(SerializationTest, CompiledModelDesc_rejects_weightless_non_cpu_closure_index_out_of_range) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(true, {});
+    ImportWeightsContext ctx{true};
     // CPU side is well-formed (0 ids / 0 tensors); non-CPU ids/tensors counts match (1/1), but
     // the single non-CPU index (5) is out of range for closure_size == 1.
     const auto malformed_blob = make_weightless_blob_with_cpu_or_non_cpu_mismatch(/*cpu_ids_count=*/0u,
@@ -2660,6 +2927,87 @@ TEST(SerializationTest, CompiledModelDesc_rejects_weightless_non_cpu_closure_ind
         ov::npuw::CompiledModelDescSerializationAccess::deserialize_compiled_model_desc(input, ctx),
         ov::Exception,
         kExpectedNonCpuOobIndexMessage);
+}
+
+TEST(SerializationTest, CompiledModelDesc_rejects_swapped_weightless_closure_classification) {
+    using namespace ov::npuw::s11n;
+
+    ImportWeightsContext ctx{true};
+    const auto malformed_blob = make_weightless_blob_with_closure_classification({1u}, {0u});
+
+    std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ov::npuw::CompiledModelDescSerializationAccess::deserialize_compiled_model_desc(input, ctx),
+        ov::Exception,
+        kExpectedCpuClassificationMismatchMessage);
+}
+
+TEST(SerializationTest, CompiledModelDesc_rejects_non_cpu_closure_with_cpu_uid) {
+    using namespace ov::npuw::s11n;
+
+    ImportWeightsContext ctx{true};
+    const auto malformed_blob = make_weightless_blob_with_closure_classification({}, {0u});
+
+    std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ov::npuw::CompiledModelDescSerializationAccess::deserialize_compiled_model_desc(input, ctx),
+        ov::Exception,
+        kExpectedNonCpuClassificationMismatchMessage);
+}
+
+TEST(SerializationTest, CompiledModelDesc_rejects_duplicate_weightless_closure_id) {
+    using namespace ov::npuw::s11n;
+
+    ImportWeightsContext ctx{true};
+    const auto malformed_blob = make_weightless_blob_with_closure_classification({0u, 0u}, {1u});
+
+    std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ov::npuw::CompiledModelDescSerializationAccess::deserialize_compiled_model_desc(input, ctx),
+        ov::Exception,
+        kExpectedDuplicateClosureIndexMessage);
+}
+
+TEST(SerializationTest, CompiledModelDesc_rejects_incomplete_weightless_closure_partition) {
+    using namespace ov::npuw::s11n;
+
+    ImportWeightsContext ctx{true};
+    const auto malformed_blob = make_weightless_blob_with_closure_classification({0u}, {});
+
+    std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ov::npuw::CompiledModelDescSerializationAccess::deserialize_compiled_model_desc(input, ctx),
+        ov::Exception,
+        kExpectedIncompleteClosurePartitionMessage);
+}
+
+TEST(SerializationTest, CompiledModelDesc_rejects_uninitialized_weightless_closure_payloads) {
+    using namespace ov::npuw::s11n;
+
+    ImportWeightsContext ctx{true};
+    const auto uninitialized_cpu_blob = make_weightless_blob_with_closure_classification({0u}, {1u}, false);
+    std::stringstream cpu_input(uninitialized_cpu_blob, std::ios::in | std::ios::out | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ov::npuw::CompiledModelDescSerializationAccess::deserialize_compiled_model_desc(cpu_input, ctx),
+        ov::Exception,
+        kExpectedUninitializedCpuTensorMessage);
+
+    const auto uninitialized_non_cpu_blob = make_weightless_blob_with_closure_classification({0u}, {1u}, true, false);
+    std::stringstream non_cpu_input(uninitialized_non_cpu_blob, std::ios::in | std::ios::out | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ov::npuw::CompiledModelDescSerializationAccess::deserialize_compiled_model_desc(non_cpu_input, ctx),
+        ov::Exception,
+        kExpectedUninitializedNonCpuTensorMessage);
+}
+
+TEST(SerializationTest, CompiledModelDesc_accepts_weightless_closure_classification) {
+    using namespace ov::npuw::s11n;
+
+    ImportWeightsContext ctx{true};
+    const auto valid_blob = make_weightless_blob_with_closure_classification({0u}, {1u});
+
+    std::stringstream input(valid_blob, std::ios::in | std::ios::out | std::ios::binary);
+    EXPECT_NO_THROW(ov::npuw::CompiledModelDescSerializationAccess::deserialize_compiled_model_desc(input, ctx));
 }
 
 // Sub-byte coverage: the byte size is the *packed* size (ov::util::get_memory_size), which is what
@@ -2781,7 +3129,7 @@ TEST(SerializationTest, OVTypes_LazyTensor_weightless_mmap_file_shrunk_after_imp
         auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
 
         // The description is valid against the file as it is right now, so import succeeds.
-        WeightsContext import_ctx(weights, weights_file.path.string(), {}, {});
+        ImportWeightsContext import_ctx{true, weights, weights_file.path.string(), {}, {}};
         ASSERT_NO_THROW(res.read_weight(import_ctx));
     }  // import-time mapping released here - the file can be rewritten now
 
@@ -2794,6 +3142,27 @@ TEST(SerializationTest, OVTypes_LazyTensor_weightless_mmap_file_shrunk_after_imp
 
     // offset (8) <= weights_size (8), but byte_size (8) > weights_size - offset (0)
     OV_EXPECT_THROW_HAS_SUBSTRING(res.eval(), ov::AssertFailure, "[NPU] ORC weight offset/size out of range");
+}
+
+TEST(SerializationTest, MmapWeights_releases_provider_handle) {
+    // FileHandleProvider hands over handle ownership to mmap_weights().
+    const std::vector<uint8_t> file_bytes(64, 0x5Au);
+    const ScopedFile weights_file = write_binary_file("handle_provider", file_bytes);
+
+    ov::FileHandle last_handle{};
+    const ov::FileHandleProvider provider = [&] {
+        last_handle = ov::test::utils::open_ro_file(weights_file.path);
+        return last_handle;
+    };
+
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        {
+            auto mapped = ov::npuw::s11n::mmap_weights(provider);
+            ASSERT_NE(mapped, nullptr);
+            ASSERT_EQ(mapped->size(), file_bytes.size());
+        }
+        EXPECT_FALSE(ov::test::utils::is_file_handle_open(last_handle)) << "cycle " << cycle;
+    }
 }
 
 // TODO: add tests on CompiledModel and LLMCompiledModel once tests have access to any model to test on

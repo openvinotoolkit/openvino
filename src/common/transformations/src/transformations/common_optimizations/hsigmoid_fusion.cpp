@@ -40,7 +40,7 @@ HSigmoidFusionWithReluDiv::HSigmoidFusionWithReluDiv() {
     auto div_constant = pattern::wrap_type<v0::Constant>();
     auto div = pattern::wrap_type<v1::Divide>({min, div_constant});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         auto& pattern_to_output = m.get_pattern_value_map();
         auto x_output = pattern_to_output.at(input);
 
@@ -87,7 +87,7 @@ HSigmoidFusionWithReluMul::HSigmoidFusionWithReluMul() {
     auto mul_constant = pattern::wrap_type<v0::Constant>();
     auto mul_second = pattern::wrap_type<v1::Multiply>({min, mul_constant});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         auto& pattern_to_output = m.get_pattern_value_map();
         auto x_output = pattern_to_output.at(input);
 
@@ -133,7 +133,7 @@ HSigmoidFusionWithoutRelu::HSigmoidFusionWithoutRelu() {
     auto div = pattern::wrap_type<v1::Divide>({min, div_constant});
     auto mul = pattern::wrap_type<v1::Multiply>({input, div});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         auto& pattern_to_output = m.get_pattern_value_map();
         auto x_output = pattern_to_output.at(input);
 
@@ -177,7 +177,7 @@ HSigmoidFusionWithClampMul::HSigmoidFusionWithClampMul() {
     auto mul_constant = pattern::wrap_type<v0::Constant>();
     auto mul_first = pattern::wrap_type<v1::Multiply>({clamp, mul_constant});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         auto& pattern_to_output = m.get_pattern_value_map();
         auto x_output = pattern_to_output.at(input);
 
@@ -220,7 +220,7 @@ HSigmoidFusionWithClampDiv::HSigmoidFusionWithClampDiv() {
     auto div_constant = pattern::wrap_type<v0::Constant>();
     auto div = pattern::wrap_type<v1::Divide>({clamp, div_constant});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         auto& pattern_to_output = m.get_pattern_value_map();
         auto x_output = pattern_to_output.at(input);
 

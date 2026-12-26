@@ -71,7 +71,7 @@ These are the most commonly used GPU debug knobs.
 | `OV_GPU_HOST_TIME_PROFILING` | Measures and prints host-side time spent from the beginning of inference until all host work is done and the plugin is ready to block on the final `clFinish()` call. It reports enqueue and wait times separately. Set to `1` for enqueue time only; set to `2` for detailed breakdown (`input processing`, `enqueue`, `wait`, and `output processing`). |
 | `OV_GPU_NETWORK_MARKER` | Inserts named OpenCL marker kernels at the start and end of network execution for tools such as CLIntercept. Useful for low-level debugging of execution traces and device timeline data. |
 | `OV_GPU_PRINT_INPUT_DATA_SHAPES` | Prints network input tensor shapes. Useful for understanding runtime behavior and shape-related issues. |
-| `OV_GPU_VALIDATE_OUTPUT_BUFFER` | Validates output buffers for all layers with `fp16` data type to detect `inf` and `nan` values. |
+| `OV_GPU_VALIDATE_OUTPUT_BUFFER` | Validates output buffers of all layers with `f32`, `f16`, `bf16`, `i8` or `u8` data type: logs `min, max = A, B  : <layer>  is_packed X` per output (`OV_VERBOSE=1`) and `[VALIDATE_OUTPUT_BUFFER: ERROR] <inf\|nan> WAS FOUND: ... (inf I, nan N, first at index K)` when `inf` or `nan` values are found. `2` additionally throws on detection. |
 
 #### Family of debug configuration options for inspecting intermediate data (primitive output)
 These options enable inspection of intermediate tensor data and are primarily used for accuracy troubleshooting.
@@ -182,6 +182,14 @@ Tag naming convention: a short string literal of lowercase letters and digits on
 | Tag | Feature | Useful `OV_VERBOSE` level |
 |---|---|---|
 | `dynquan` | Dynamic quantization of fully connected activations | `3` |
+
+## Verbose logs of concurrent threads
+
+The lines of `GPU_DEBUG_<level>` statements from threads that log at the same time can be mixed. Code that logs from several threads at once, such as the ranks of a model-parallel model, uses `GPU_DEBUG_THREAD_SAFE_<level>` with the same levels instead: a line is written whole once it ends, also when several statements of one thread build it.
+
+```cpp
+GPU_DEBUG_THREAD_SAFE_INFO << "[GPU][MP] group ready: " << world_size << " ranks" << std::endl;
+```
 
 ## Why was dynamic quantization (not) applied?
 

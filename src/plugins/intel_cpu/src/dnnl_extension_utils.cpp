@@ -272,6 +272,13 @@ dnnl_primitive_desc_t DnnlExtensionUtils::clone_primitive_desc(const_dnnl_primit
     return cloned_md;
 }
 
+dnnl_primitive_attr_t DnnlExtensionUtils::clone_primitive_attr(const_dnnl_primitive_attr_t cattr) {
+    dnnl_primitive_attr_t cloned_attr = nullptr;
+    const auto status = dnnl_primitive_attr_clone(&cloned_attr, cattr);
+    OPENVINO_ASSERT(status == dnnl_success, "clone_primitive_attr failed.");
+    return cloned_attr;
+}
+
 const char* DnnlExtensionUtils::query_pd_info(const_dnnl_primitive_desc_t pd) {
     return pd->info();
 }

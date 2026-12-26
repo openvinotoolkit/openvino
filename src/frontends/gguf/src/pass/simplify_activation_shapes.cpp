@@ -31,6 +31,7 @@
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "ov_ops/gather_matmul.hpp"
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/rms_fusion.hpp"
 #include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
@@ -71,7 +72,7 @@ ov::Output<ov::Node> unwrapped(const ov::Output<ov::Node>& value) {
 bool feeds_matmul(const ov::Node& node) {
     const auto targets = node.output(0).get_target_inputs();
     return std::any_of(targets.begin(), targets.end(), [](const ov::Input<ov::Node>& target) {
-        return ov::is_type<ov::op::v0::MatMul>(target.get_node());
+        return ov::is_type_any_of<ov::op::v0::MatMul, ov::op::internal::GatherMatmul>(target.get_node());
     });
 }
 
@@ -111,10 +112,8 @@ std::unordered_set<const ov::Node*> rms_matmul_nodes(const ov::NodeVector& nodes
         }
         return true;
     };
-    for (const auto& node : nodes) {
-        if (!ov::is_type<ov::op::v0::MatMul>(node) || !activation_shape(node->get_output_partial_shape(0)))
-            continue;
-        for (const auto& target : node->output(0).get_target_inputs()) {
+    const auto preserve_norms_of = [&](const ov::Node& input) {
+        for (const auto& target : input.output(0).get_target_inputs()) {
             const auto root = target.get_node()->shared_from_this();
             if (!ov::is_type_any_of<ov::op::v1::Multiply, ov::op::v1::Divide>(root) || !preserve_match(root))
                 continue;
@@ -124,6 +123,15 @@ std::unordered_set<const ov::Node*> rms_matmul_nodes(const ov::NodeVector& nodes
                     preserve_match(gamma);
             }
         }
+    };
+    for (const auto& node : nodes) {
+        if (ov::is_type<ov::op::v0::MatMul>(node) && activation_shape(node->get_output_partial_shape(0)))
+            preserve_norms_of(*node);
+    }
+    // Norms of a preserved residual (sandwich-norm models) read the Add directly, as in Optimum IRs.
+    for (const auto& node : nodes) {
+        if (ov::is_type<ov::op::v1::Add>(node) && preserved.count(node.get()))
+            preserve_norms_of(*node);
     }
     return preserved;
 }
