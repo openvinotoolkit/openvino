@@ -23,6 +23,7 @@ except ImportError:
 from openvino.frontend.pytorch.py_pytorch_frontend import _Type as DecoderType
 from openvino.frontend.pytorch.decoder_base import TorchDecoderBase
 from openvino import Dimension, PartialShape, Type as OVType, OVAny, Shape
+from openvino.frontend.pytorch.op_decomposition import has_decomposition, trace_decomposition
 from openvino.frontend.pytorch.utils import (
     make_constant, fetch_attr, pt_to_ov_type_map, pt_to_scalar_type_map,
     to_ov_float_type, torch_tensor_to_ov_const)
@@ -80,6 +81,14 @@ class IndexedNodes:
         if position is None:
             raise ValueError(f"{node} is not in the graph")
         return position
+
+    def append(self, node):
+        self._positions[node] = len(self._nodes)
+        self._nodes.append(node)
+
+    def add_alias(self, node, existing):
+        """Resolve node to the position of an existing node."""
+        self._positions[node] = self.index(existing)
 
 
 class BaseFXDecoder(TorchDecoderBase):
@@ -251,6 +260,7 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         self._module_extension_target_ops = op_type_mapping or {}
         self._shared_memory = shared_memory
         self._is_exported_program = constant_inputs is not None
+        self._decomposition = None
         self._flat_input_is_constant = []
         self.input_types = input_types or []
         self.input_types = [OVAny(pt_to_ov_type_map[str(t)])
@@ -712,6 +722,8 @@ class TorchFXPythonDecoder (BaseFXDecoder):
     def get_attribute(self, name):
         if name == "__openvino_fx_output_dtype" and isinstance(self.pt_module, torch.fx.Node):
             return OVAny(_real_dtype_from_meta(self.pt_module))
+        if name == "__openvino_has_decomposition":
+            return OVAny(self._has_decomposition())
         if name == "__openvino_legacy_op_type":
             return OVAny(self.get_legacy_op_type())
         if name in self.pt_module.kwargs:
@@ -744,9 +756,12 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         raise RuntimeError("This input is not a Node")
 
     def visit_subgraph(self, node_visitor):
-        output_names = self._named_outputs()
+        # Decomposed operators append their nodes to the list during the visit.
+        self._visit_nodes(list(self._nodes), self._named_outputs(), node_visitor)
+
+    def _visit_nodes(self, nodes, output_names, node_visitor):
         # make sure topological order is satisfied
-        for node in self._nodes:
+        for node in nodes:
             if node.op in {"placeholder", "output"}:
                 continue  # skipping non-operational nodes
             if self._is_exported_program and self._is_export_guard(node):
@@ -782,8 +797,30 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             return []
         return [sg.graph_module for sg in self._subgraph_inputs]
 
+    def _has_decomposition(self):
+        node = self.pt_module
+        return (isinstance(node, torch.fx.Node) and node.op == "call_function" and "val" in node.meta
+                and str(node.target) not in self._module_extension_target_ops
+                and has_decomposition(self._functional_out_target(node.target)))
+
+    def get_decomposition_decoder(self):
+        """Return decoder for the PyTorch decomposition of this operator.
+
+        Its nodes extend the node list of the graph which contains the operator, so they
+        are converted in place and refer to the operands by their original ids.
+        """
+        node = self.pt_module
+        target = self._functional_out_target(node.target)
+        kwargs = {name: value for name, value in node.kwargs.items() if target is node.target or name != "out"}
+        operands, body = trace_decomposition(node, target, kwargs, self.fx_gm)
+        self._decomposition = DecompositionDecoder(body, operands, self)
+        self.m_decoders.append(self._decomposition)
+        return self._decomposition
+
     def get_subgraph_decoder(self, index):
         """Return decoder for subgraph at given index."""
+        if index == 0 and not self.get_subgraphs() and self._has_decomposition():
+            return self.get_decomposition_decoder()
         subgraphs = self.get_subgraphs()
         if index >= len(subgraphs):
             raise IndexError(f"Subgraph index {index} out of range (have {len(subgraphs)} subgraphs)")
@@ -830,9 +867,13 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         return str(schema) if schema is not None else "NONE"
 
     def may_produce_alias(self, in_index: int, out_index: int) -> bool:
-        if not isinstance(self.pt_module, torch.fx.Node):
+        if not isinstance(self.pt_module, torch.fx.Node) or self._decomposition is not None:
+            # Aliases of a decomposed operator come from the nodes of its decomposition.
             return False
-        input_node = self._raw_input(in_index)
+        # An operand of a decomposition shares its id with a node of the outer graph, but only the argument itself has
+        # metadata from the same trace as the output, which is required to compare their storages.
+        args = self.pt_module.args
+        input_node = args[in_index] if in_index < len(args) else self._raw_input(in_index)
         input_value = input_node.meta.get("val") if isinstance(input_node, torch.fx.Node) else None
         output_value = self.pt_module.meta.get("val")
         if self.pt_module.target is operator.getitem:
@@ -909,6 +950,32 @@ class TorchFXPythonDecoder (BaseFXDecoder):
 
     def debug(self):
         self.pt_module.print()
+
+
+class DecompositionDecoder (TorchFXPythonDecoder):
+    """Decoder for the traced decomposition of an operator, sharing node ids with the graph of this operator."""
+
+    def __init__(self, body, operands, parent) -> None:
+        super().__init__(None, body, parent._nodes,
+                         mark_node_callback=parent.mark_node_callback,
+                         op_type_mapping=parent._module_extension_target_ops,
+                         shared_memory=parent._shared_memory)
+        self._nodes = parent._nodes
+        self._body_nodes = []
+        placeholders = iter(operands)
+        for node in body.graph.nodes:
+            if node.op == "placeholder":
+                self._nodes.add_alias(node, next(placeholders))
+            elif node.op == "output":
+                if not all(isinstance(value, torch.fx.Node) for value in node.args[0]):
+                    raise RuntimeError(f"Decomposition of {parent.get_op_type()} returns a non-tensor value.")
+                self._outputs = [("", self._nodes.index(value)) for value in node.args[0]]
+            else:
+                self._nodes.append(node)
+                self._body_nodes.append(node)
+
+    def visit_subgraph(self, node_visitor):
+        self._visit_nodes(self._body_nodes, {}, node_visitor)
 
 
 class InlinedInput:

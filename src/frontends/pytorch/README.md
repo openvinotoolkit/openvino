@@ -110,6 +110,18 @@ This region trace runs after export for both models and supplied exported graphs
 The original graph stays unchanged, no OpenVINO loops are introduced, and the
 trace must not introduce new shape guards.
 
+### Exported operations without a translator
+
+When an exported operation has no translator, and no conversion extension is
+registered for it, the frontend converts its PyTorch decomposition instead. Only this
+operation is traced, `ExportedProgram.run_decompositions()` is not called, and the
+exported program stays unchanged. Operations with a translator are never decomposed.
+If a decomposition is inefficient, add a translator for the operation.
+
+Conversion fails if the decomposition would specialize a dynamic dimension to its
+example value. In this case, call `ExportedProgram.run_decompositions()` before
+conversion and validate the model with several input sizes.
+
 ### Exported symbolic shape arithmetic
 
 Exported symbolic shape minima and maxima (`torch.sym_min` and `torch.sym_max`)
