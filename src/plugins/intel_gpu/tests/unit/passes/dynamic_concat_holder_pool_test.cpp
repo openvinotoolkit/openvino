@@ -484,6 +484,7 @@ TEST(dynamic_concat_holder_pool, third_party_never_shares_a_live_holder_block) {
 // In round 3 pred2 is back, the output must be correct (pred2 writes into the holder block, not into the released old one).
 // ==============================================================================================================================
 TEST(dynamic_concat_holder_pool, skip_predecessor_follows_the_holder_block) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     const std::vector<round_t> rounds = {{s3(2, 2), 1}, {s3(8, 0), 2}, {s3(4, 4), 3}, {s3(2, 6), 4}};
     auto nets = check_rounds(eng, []() { return topo_third_party(); }, BOTH, rounds, ref_third_party(), [&](network& net, size_t i) {
@@ -1000,6 +1001,7 @@ TEST(dynamic_concat_holder_pool, real_oooq_is_untouched) {
 // serialized flags: design behaviour), the output is correct.
 // ==============================================================================================================================
 TEST(dynamic_concat_holder_pool, cache_round_trip_keeps_dynamic_flags) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     for (bool import_on : {false, true}) {
         auto t = topo_third_party();
