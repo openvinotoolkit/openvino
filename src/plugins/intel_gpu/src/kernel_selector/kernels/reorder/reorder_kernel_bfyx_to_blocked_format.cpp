@@ -153,14 +153,18 @@ static std::vector<size_t> GetBestLwsFromGws(const reorder_params& params, const
 
     for (size_t i = 0; i < dims.size(); ++i) {
         size_t dim = dims[i];
+        // Also respect the device's per-dimension limit (CUDA allows at most 64 along z). Each work-item only
+        // touches its own slice of transpose_buf, so a smaller local size keeps the kernel correct, and
+        // TRANS_BUF_SIZE is derived from this same function.
+        const size_t max_lws_in_dim = std::min(max_num_work_items, params.engineInfo.GetMaxWorkItemSize(dim));
         size_t max_divider = static_cast<size_t>(std::sqrt(gws[dim]) + 1);
         for (size_t divider = 1; divider <= max_divider; ++divider) {
             if (gws[dim] % divider == 0) {
                 const size_t lws0 = gws[dim] / divider;
-                if (lws0 <= max_num_work_items) {
+                if (lws0 <= max_lws_in_dim) {
                     lws[dim] = std::max(lws[dim], lws0);
                 }
-                if (divider <= max_num_work_items) {
+                if (divider <= max_lws_in_dim) {
                     lws[dim] = std::max(lws[dim], divider);
                 }
             }

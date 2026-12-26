@@ -154,7 +154,7 @@
     #define _sub_group_block_read2(ptr) intel_sub_group_block_read2(ptr)
     #define _sub_group_block_read4(ptr) intel_sub_group_block_read4(ptr)
     #define _sub_group_block_read8(ptr) intel_sub_group_block_read8(ptr)
-#elif (__OPENCL_C_VERSION__ >= 200)
+#elif SUB_GROUP_EMULATION_SUPPORTED
     DECLARE_BLOCK_READ_EMULATION(4, 1)
     DECLARE_BLOCK_READ_EMULATION(4, 2)
     DECLARE_BLOCK_READ_EMULATION(4, 4)
@@ -166,7 +166,7 @@
     #define _sub_group_block_read_slm2(ptr) intel_sub_group_block_read2(ptr)
     #define _sub_group_block_read_slm4(ptr) intel_sub_group_block_read4(ptr)
     #define _sub_group_block_read_slm8(ptr) intel_sub_group_block_read8(ptr)
-#elif (__OPENCL_C_VERSION__ >= 200)
+#elif SUB_GROUP_EMULATION_SUPPORTED
     DECLARE_BLOCK_READ_SLM_EMULATION(4, 1)
     DECLARE_BLOCK_READ_SLM_EMULATION(4, 2)
     DECLARE_BLOCK_READ_SLM_EMULATION(4, 4)
@@ -178,7 +178,7 @@
     #define _sub_group_block_read_us2(ptr) intel_sub_group_block_read_us2(ptr)
     #define _sub_group_block_read_us4(ptr) intel_sub_group_block_read_us4(ptr)
     #define _sub_group_block_read_us8(ptr) intel_sub_group_block_read_us8(ptr)
-#elif (__OPENCL_C_VERSION__ >= 200)
+#elif SUB_GROUP_EMULATION_SUPPORTED
     DECLARE_BLOCK_READ_EMULATION(2, 1)
     DECLARE_BLOCK_READ_EMULATION(2, 2)
     DECLARE_BLOCK_READ_EMULATION(2, 4)
@@ -190,7 +190,7 @@
     #define _sub_group_block_read_slm_us2(ptr) intel_sub_group_block_read_us2(ptr)
     #define _sub_group_block_read_slm_us4(ptr) intel_sub_group_block_read_us4(ptr)
     #define _sub_group_block_read_slm_us8(ptr) intel_sub_group_block_read_us8(ptr)
-#elif (__OPENCL_C_VERSION__ >= 200)
+#elif SUB_GROUP_EMULATION_SUPPORTED
     DECLARE_BLOCK_READ_SLM_EMULATION(2, 1)
     DECLARE_BLOCK_READ_SLM_EMULATION(2, 2)
     DECLARE_BLOCK_READ_SLM_EMULATION(2, 4)
@@ -203,7 +203,7 @@
     #define _sub_group_block_read_uc4(ptr) intel_sub_group_block_read_uc4(ptr)
     #define _sub_group_block_read_uc8(ptr) intel_sub_group_block_read_uc8(ptr)
     #define _sub_group_block_read_uc16(ptr) intel_sub_group_block_read_uc16(ptr)
-#elif (__OPENCL_C_VERSION__ >= 200)
+#elif SUB_GROUP_EMULATION_SUPPORTED
     DECLARE_BLOCK_READ_EMULATION(1, 1)
     DECLARE_BLOCK_READ_EMULATION(1, 2)
     DECLARE_BLOCK_READ_EMULATION(1, 4)
@@ -217,7 +217,7 @@
     #define _sub_group_block_read_slm_uc4(ptr)  intel_sub_group_block_read_uc4(ptr)
     #define _sub_group_block_read_slm_uc8(ptr)  intel_sub_group_block_read_uc8(ptr)
     #define _sub_group_block_read_slm_uc16(ptr) intel_sub_group_block_read_uc16(ptr)
-#elif (__OPENCL_C_VERSION__ >= 200)
+#elif SUB_GROUP_EMULATION_SUPPORTED
     DECLARE_BLOCK_READ_SLM_EMULATION(1, 1)
     DECLARE_BLOCK_READ_SLM_EMULATION(1, 2)
     DECLARE_BLOCK_READ_SLM_EMULATION(1, 4)
@@ -230,7 +230,7 @@
     #define _sub_group_block_read_ul2(ptr) intel_sub_group_block_read_ul2(ptr)
     #define _sub_group_block_read_ul4(ptr) intel_sub_group_block_read_ul4(ptr)
     #define _sub_group_block_read_ul8(ptr) intel_sub_group_block_read_ul8(ptr)
-#elif (__OPENCL_C_VERSION__ >= 200)
+#elif SUB_GROUP_EMULATION_SUPPORTED
     DECLARE_BLOCK_READ_EMULATION(8, 1)
     DECLARE_BLOCK_READ_EMULATION(8, 2)
     DECLARE_BLOCK_READ_EMULATION(8, 4)
@@ -242,7 +242,7 @@
     #define _sub_group_block_read_slm_ul2(ptr) intel_sub_group_block_read_ul2(ptr)
     #define _sub_group_block_read_slm_ul4(ptr) intel_sub_group_block_read_ul4(ptr)
     #define _sub_group_block_read_slm_ul8(ptr) intel_sub_group_block_read_ul8(ptr)
-#elif (__OPENCL_C_VERSION__ >= 200)
+#elif SUB_GROUP_EMULATION_SUPPORTED
     DECLARE_BLOCK_READ_SLM_EMULATION(8, 1)
     DECLARE_BLOCK_READ_SLM_EMULATION(8, 2)
     DECLARE_BLOCK_READ_SLM_EMULATION(8, 4)

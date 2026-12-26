@@ -8,6 +8,10 @@
 #include <intel_gpu/primitives/fully_connected.hpp>
 #include <intel_gpu/primitives/activation.hpp>
 
+#include <algorithm>
+#include <numeric>
+
+#include "non_max_suppression/non_max_suppression_kernel_ref.h"
 #include "primitive_inst.h"
 #include "test_utils.h"
 
@@ -1082,9 +1086,50 @@ TEST_P(nms_rotated_test_f16_i32, basic) {
     ASSERT_NO_FATAL_FAILURE(test());
 }
 
+// Rotated NMS over num_boxes disjoint boxes with distinct scores: nothing is suppressed, so every box is selected, in
+// descending score order. The scores are shuffled against the box order, so the selected boxes come from every stage-0
+// work-item. Every score is a multiple of 1/256 below 1, exact in f16 as well, so no two scores tie.
+template <typename T, typename T_IND>
+NmsRotatedParams<T, T_IND> getNmsRotatedDisjointBoxesParams(const std::string& test_name, int num_boxes) {
+    // A prime above every box count used here, so i * kScoreStride % num_boxes visits each rank exactly once.
+    constexpr int kScoreStride = 131;
+    const auto num_boxes_size = static_cast<size_t>(num_boxes);
+
+    std::vector<T> boxes;
+    std::vector<T> scores;
+    std::vector<int> ranks;
+    boxes.reserve(num_boxes_size * 5);
+    scores.reserve(num_boxes_size);
+    ranks.reserve(num_boxes_size);
+    for (int i = 0; i < num_boxes; ++i) {
+        // x_ctr, y_ctr, width, height, angle: 2x2 boxes 10 apart along x never overlap.
+        boxes.insert(boxes.end(), {static_cast<T>(10.0f * i), static_cast<T>(0.0f), static_cast<T>(2.0f), static_cast<T>(2.0f), static_cast<T>(0.0f)});
+        const int rank = i * kScoreStride % num_boxes;
+        ranks.push_back(rank);
+        scores.push_back(static_cast<T>((rank + 1) / 256.0f));
+    }
+
+    std::vector<size_t> order(num_boxes_size);
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::sort(order.begin(), order.end(), [&ranks](size_t a, size_t b) {
+        return ranks[a] > ranks[b];
+    });
+
+    std::vector<T_IND> expected_indices;
+    std::vector<T> expected_scores;
+    expected_indices.reserve(num_boxes_size * 3);
+    expected_scores.reserve(num_boxes_size * 3);
+    for (const size_t box : order) {
+        expected_indices.insert(expected_indices.end(), {0, 0, static_cast<T_IND>(box)});
+        expected_scores.insert(expected_scores.end(), {static_cast<T>(0.0f), static_cast<T>(0.0f), scores[box]});
+    }
+
+    return {test_name, 1, num_boxes, 1, boxes, scores, 5000, 0.5f, 0.0f, false, true, expected_indices, expected_scores};
+}
+
 template<typename T, typename T_IND>
 std::vector<NmsRotatedParams<T, T_IND>> getNmsRotatedParams() {
-    const std::vector<NmsRotatedParams<T, T_IND>> params = {
+    std::vector<NmsRotatedParams<T, T_IND>> params = {
             {"basic",
              1, 4, 1,
              std::vector<T>{
@@ -1167,6 +1212,11 @@ std::vector<NmsRotatedParams<T, T_IND>> getNmsRotatedParams() {
             }
     };
 
+    // Stage 0 must dispatch only NUM_SCORE_BLOCK work-items along z: 50 boxes is not a multiple of 8, and 130 boxes is
+    // more than a 64-wide work-group dimension allows if one work-item were launched per box.
+    params.push_back(getNmsRotatedDisjointBoxesParams<T, T_IND>("disjoint_50", 50));
+    params.push_back(getNmsRotatedDisjointBoxesParams<T, T_IND>("disjoint_130", 130));
+
     return params;
 }
 INSTANTIATE_TEST_SUITE_P(multiclass_nms_gpu_test,
@@ -1179,3 +1229,38 @@ INSTANTIATE_TEST_SUITE_P(multiclass_nms_gpu_test,
                      ::testing::ValuesIn(getNmsRotatedParams<ov::float16, int32_t>()),
                      PrintToStringParamName());
 } // namespace
+
+// Selector-level check of stage 0's dispatch, independent of the device that runs the tests: with a 64-wide z
+// dimension, as on NVIDIA, stage 0 must launch exactly NUM_SCORE_BLOCK work-items along z, one per NUM_SCORE_PER_ITEM
+// boxes. More would write past the kernel's local block_num array, and above 64 GetKernelsData() would throw.
+TEST(non_max_suppression_kernel_ref, stage0_dispatches_num_score_block_work_items) {
+    struct Case {
+        size_t num_boxes;
+        size_t num_score_block;  // CeilDiv(num_boxes, NUM_SCORE_PER_ITEM)
+    };
+    // 50 is not a multiple of 8, 130 needs more than 64 work-items at one per box, and 1000 needs 16 boxes per item.
+    const std::vector<Case> cases = {{50, 7}, {130, 17}, {1000, 63}};
+
+    for (const auto& c : cases) {
+        SCOPED_TRACE("num_boxes=" + std::to_string(c.num_boxes));
+        kernel_selector::non_max_suppression_params params;
+        // bfyx dims run innermost first: boxes [1, num_boxes, 4], scores [1, 1, num_boxes], selected indices [num_boxes, 3].
+        params.inputs = {
+            kernel_selector::DataTensor(std::vector<size_t>{1, 4, c.num_boxes, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx),
+            kernel_selector::DataTensor(std::vector<size_t>{1, c.num_boxes, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx)};
+        params.outputs = {
+            kernel_selector::DataTensor(std::vector<size_t>{1, 1, 3, c.num_boxes}, kernel_selector::Datatype::INT32, kernel_selector::DataLayout::bfyx)};
+        params.num_select_per_class = static_cast<int>(c.num_boxes);
+        params.engineInfo.maxWorkGroupSize = 1024;
+        params.engineInfo.maxWorkItemSizes = {1024, 1024, 64};
+
+        kernel_selector::NonMaxSuppressionKernelRef kernel;
+        kernel_selector::KernelsData kernels_data;
+        ASSERT_NO_THROW(kernels_data = kernel.GetKernelsData(params));
+        ASSERT_EQ(kernels_data.size(), size_t{1});
+        ASSERT_EQ(kernels_data[0].kernels.size(), size_t{4});
+        const auto& work_groups = kernels_data[0].kernels[0].params.workGroups;
+        EXPECT_EQ(work_groups.global, (std::vector<size_t>{1, 1, c.num_score_block}));
+        EXPECT_EQ(work_groups.local, (std::vector<size_t>{1, 1, c.num_score_block}));
+    }
+}
