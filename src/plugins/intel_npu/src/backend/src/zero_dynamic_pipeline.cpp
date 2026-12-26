@@ -234,7 +234,7 @@ void DynamicPipeline::push() {
 
     if (commandQueueVersionChanged && commandQueueDesc.sharedCommonQueue()) {
         // The outgoing queue stays alive in _vm_referenced_command_queues until Execute2 rebinds off it.
-        _command_queue = ZeroCmdQueuePool::getInstance().getCommandQueue(_init_structs, commandQueueDesc);
+        _command_queue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, commandQueueDesc);
     }
 
     if (_runtime_config_command_queue_desc_valid) {

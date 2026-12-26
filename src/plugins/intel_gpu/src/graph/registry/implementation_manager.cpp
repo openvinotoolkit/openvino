@@ -5,8 +5,27 @@
 #include "implementation_manager.hpp"
 #include "program_node.h"
 #include "primitive_inst.h"
+#include "intel_gpu/graph/program.hpp"
+#include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/engine.hpp"
 
 namespace cldnn {
+
+bool ImplementationManager::validate(const program_node& node) const {
+    if (requires_sub_groups() && !node.get_program().get_engine().get_device_info().supports_sub_groups()) {
+        GPU_DEBUG_TRACE_DETAIL << get_type_info().name << " is skipped for " << node.id()
+                               << ": its kernels may use sub-group built-ins, which the device lacks" << std::endl;
+        return false;
+    }
+    if (!validate_impl(node)) {
+        return false;
+    }
+    if (m_vf) {
+        return m_vf(node);
+    }
+
+    return true;
+}
 
 shape_types ImplementationManager::get_shape_type(const kernel_impl_params& impl_params) {
     for (const auto& in_shape : impl_params.input_layouts) {

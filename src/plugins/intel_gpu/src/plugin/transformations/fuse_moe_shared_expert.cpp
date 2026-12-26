@@ -274,7 +274,7 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
             }
             ov::NodeVector result_nodes;
             const auto [weights, scale, zp] =
-                ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(shared.block, pm, false, false, true, true, result_nodes);
+                ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(shared.block, pm, {}, false, true, true, result_nodes);
             // Weights compressed per output channel, [N, K] with an [N, 1] scale, are a single group of K.
             auto w_shape = weights->get_output_shape(0);
             auto s_shape = scale->get_output_shape(0);
