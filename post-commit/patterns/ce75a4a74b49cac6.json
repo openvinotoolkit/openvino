@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Please check your internet connection and try again.|Network",
+  "signature_hash": "ce75a4a74b49cac6",
+  "title": "TF Hub convert test: snapshot_download of Hub model fails with LocalEntryNotFoundError after hf-proxy read timeouts (NPU Models Tests)",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-26T20:40:14Z",
+  "last_seen": "2026-12-26T20:40:14Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51992789260"
+  ],
+  "affected_commits": [
+    "47074d4bca0ea4a0603b2568faed7c94a42a3d45"
+  ],
+  "recent_timestamps": [
+    "2026-12-26T20:40:14Z"
+  ]
+}

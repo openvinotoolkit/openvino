@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-26-20-40-14-272-51992789260",
+  "timestamp": "2026-12-26T20:40:14Z",
+  "run_id": "51992789260",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51992789260",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "47074d4bca0ea4a0603b2568faed7c94a42a3d45",
+  "pr_number": "37458",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/37458",
+  "author": "da3dsoul",
+  "category": "Network",
+  "title": "NPU TF Hub convert test fails: snapshot_download of facebook/convnext-tiny-224 raises LocalEntryNotFoundError after hf-proxy read timeouts",
+  "signature": "LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Please check your internet connection and try again.|Network",
+  "signature_hash": "ce75a4a74b49cac6",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 6010",
+      "conclusion": "failure",
+      "symptom": "1 failed, 7 passed, 7 skipped: test_convert_model_precommit[NPU-facebook/convnext-tiny-224-hf_transformers] fails in snapshot_download with LocalEntryNotFoundError"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exits 1 because NPU Models Tests failed (secondary, not a root cause)"
+    }
+  ],
+  "key_errors": [
+    "E           facebook/convnext-tiny-224 running failed:\nE             File \"...\\tensorflow\\test_tf_convert_model.py\", line 48, in load_model\nE               model_cached = snapshot_download(model_name)  # required to avoid HF rate limits\nE           LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Please check your internet connection and try again.  (job log lines 4911-4919)",
+    "Error while downloading from http://hf-proxy.hf-proxy.svc.cluster.local/Qwen/Qwen3-0.6B/resolve/c1899de289a04d12100db370d81485cdf75e47ca/model.safetensors: HTTPConnectionPool(host='hf-proxy.hf-proxy.svc.cluster.local', port=80): Read timed out.  (job log line 5564)",
+    "Error while downloading from http://hf-proxy.hf-proxy.svc.cluster.local/timm/inception_v4.tf_in1k/resolve/main/model.safetensors: HTTPConnectionPool(host='hf-proxy.hf-proxy.svc.cluster.local', port=80): Read timed out.  (job log line 6238)",
+    "FAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-facebook\\convnext-tiny-224-hf_transformers-None-None]  (job log line 4934)",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 155.76s (0:02:35) =  (job log line 4950 area)"
+  ],
+  "root_cause": "The TF Hub convert test calls huggingface_hub.snapshot_download() in load_model (tests/model_hub_tests/tensorflow/test_tf_convert_model.py:48) with no retry wrapper; the JAX variant wraps the same call in @retry. On this runner the Hub request failed and no local snapshot existed, so huggingface_hub raised LocalEntryNotFoundError, whose message points at connectivity. The same job logged other Hub downloads failing with 'Read timed out' against hf-proxy.hf-proxy.svc.cluster.local (10 s read timeout) for Qwen2.5-0.5B-Instruct, Qwen3-0.6B, bert-base-uncased, siglip and timm/inception_v4, within the same run, which points to the proxy or network path rather than the model. The underlying HTTP exception for convnext itself is not in the log, so the Network attribution is inferred. The snapshot's 6 changed files are all under src/plugins/intel_gpu and do not touch the Hub download path.",
+  "reproduction_steps": "N/A (requires the internal hf-proxy.hf-proxy.svc.cluster.local mirror and the Windows NPU runner). Approximate local check: with an empty HF cache and HF_ENDPOINT pointing to an unreachable host, run huggingface_hub.snapshot_download('facebook/convnext-tiny-224') and expect LocalEntryNotFoundError. Not executed in this investigation.",
+  "recommended_actions": [
+    "Re-run the failed job once; the failure is consistent with a transient proxy or network timeout and needs no code change from PR #37458.",
+    "Wrap the TF load_model snapshot_download call in the same @retry(3, exceptions=(OSError,), delay=1) decorator used by tests/model_hub_tests/jax/test_hf_transformers.py.",
+    "Raise HF_HUB_DOWNLOAD_TIMEOUT and HF_HUB_ETAG_TIMEOUT for the model_hub jobs, or pre-warm the HF cache at C:\\mount\\caches\\huggingface, so a single slow proxy response does not fail the test.",
+    "Ask infrastructure to check hf-proxy.hf-proxy.svc.cluster.local health from the AKS Windows runners (read timeouts recur across several models in this run)."
+  ],
+  "prevention_strategies": "Add retry and timeout handling to every Hub download path in model_hub_tests, as already done for JAX. Track hf-proxy read-timeout rate across runs in the Network patterns so a proxy outage is recognised quickly and not attributed to unrelated PRs.",
+  "historical_context": "Pattern 5eeaabef67b354b1 (run 51327866550, GGUF precommit, hf-proxy read timeout -> LocalEntryNotFoundError) and pattern 2927ab6a0a2f360e (runs 46943977542 and 47267156652, PyTorch RoPE tests, ConnectionRefused / MaxRetry to hf-proxy) are the same Network family. Pattern 4dd69b5f0be10a15 (HF HTTP 429 rate limit, External Service) was considered and ruled out because this log shows no 429. The new signature ce75a4a74b49cac6 is recorded separately because its normalized error text differs from both existing Network signatures; it is not a new root cause."
+}
