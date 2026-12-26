@@ -88,45 +88,31 @@ void set_arguments_impl(ocl_kernel_type& kernel, const arguments_desc& args, con
         cl_int status = CL_INVALID_ARG_VALUE;
         switch (args[i].t) {
         case args_t::INPUT:
-            OPENVINO_ASSERT(args[i].index < data.inputs.size() && data.inputs[args[i].index],
-                            "The allocated input memory is necessary to set kernel arguments.");
-            status = set_kernel_arg(kernel, i, data.inputs[args[i].index]);
-            break;
         case args_t::INPUT_OF_FUSED_PRIMITIVE:
-            OPENVINO_ASSERT(args[i].index < data.fused_op_inputs.size() && data.fused_op_inputs[args[i].index],
-                            "The allocated fused_op_input memory is necessary to set kernel arguments.");
-            status = set_kernel_arg(kernel, i, data.fused_op_inputs[args[i].index]);
-            break;
         case args_t::INTERNAL_BUFFER:
-            OPENVINO_ASSERT(args[i].index < data.intermediates.size() && data.intermediates[args[i].index],
-                            "The allocated intermediate memory is necessary to set kernel arguments.");
-            status = set_kernel_arg(kernel, i, data.intermediates[args[i].index]);
+        case args_t::OUTPUT: {
+            const auto* mem = get_arg_memory(args[i], data);
+            OPENVINO_ASSERT(mem != nullptr && *mem != nullptr,
+                            "The allocated memory of kernel argument ",
+                            i,
+                            " (type ",
+                            static_cast<int>(args[i].t),
+                            ", index ",
+                            args[i].index,
+                            ") is necessary to set kernel arguments.");
+            status = set_kernel_arg(kernel, i, *mem);
             break;
-        case args_t::OUTPUT:
-            OPENVINO_ASSERT(args[i].index < data.outputs.size() && data.outputs[args[i].index],
-                            "The allocated output memory is necessary to set kernel arguments.");
-            status = set_kernel_arg(kernel, i, data.outputs[args[i].index]);
-            break;
+        }
         case args_t::WEIGHTS:
-            status = set_kernel_arg(kernel, i, data.weights);
-            break;
         case args_t::BIAS:
-            status = set_kernel_arg(kernel, i, data.bias);
-            break;
         case args_t::WEIGHTS_ZERO_POINTS:
-            status = set_kernel_arg(kernel, i, data.weights_zero_points);
-            break;
         case args_t::ACTIVATIONS_ZERO_POINTS:
-            status = set_kernel_arg(kernel, i, data.activations_zero_points);
-            break;
         case args_t::COMPENSATION:
-            status = set_kernel_arg(kernel, i, data.compensation);
-            break;
         case args_t::SCALE_TABLE:
-            status = set_kernel_arg(kernel, i, data.scale_table);
-            break;
         case args_t::SLOPE:
-            status = set_kernel_arg(kernel, i, data.slope);
+        case args_t::CELL:
+        case args_t::SHAPE_INFO:
+            status = set_kernel_arg(kernel, i, *get_arg_memory(args[i], data));
             break;
         case args_t::SCALAR:
             if (data.scalars && args[i].index < data.scalars->size()) {
@@ -176,12 +162,6 @@ void set_arguments_impl(ocl_kernel_type& kernel, const arguments_desc& args, con
                     break;
                 }
             }
-            break;
-        case args_t::CELL:
-            status = set_kernel_arg(kernel, i, data.cell);
-            break;
-        case args_t::SHAPE_INFO:
-            status = set_kernel_arg(kernel, i, data.shape_info);
             break;
         case args_t::LOCAL_MEMORY_SIZE:
             OPENVINO_ASSERT(args[i].index < data.local_memory_args->size() && data.local_memory_args->at(args[i].index),
@@ -246,6 +226,7 @@ ocl_stream::ocl_stream(const ocl_engine& engine, const ExecutionConfig& config, 
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 dnnl::stream& ocl_stream::get_onednn_stream() {
+#ifdef OV_GPU_VENDOR_INTEL
     OPENVINO_ASSERT(m_queue_type == QueueTypes::in_order, "[GPU] Can't create onednn stream handle as onednn doesn't support out-of-order queue");
     OPENVINO_ASSERT(_engine.get_device_info().vendor_id == INTEL_VENDOR_ID, "[GPU] Can't create onednn stream handle as for non-Intel devices");
     if (!_onednn_stream) {
@@ -257,6 +238,9 @@ dnnl::stream& ocl_stream::get_onednn_stream() {
     }
 
     return *_onednn_stream;
+#else
+    OPENVINO_THROW("[GPU] get_onednn_stream can be used for Intel GPUs only");
+#endif
 }
 #endif
 

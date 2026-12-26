@@ -30,11 +30,13 @@
 #include "program_node.h"
 
 // TODO: add generic interface for weights_reorder_params and get rid of this dependency
-#include "impls/ocl/kernel_selector_helper.h"
-
+#include <initializer_list>
 #include <memory>
-#include <vector>
+#include <optional>
 #include <string>
+#include <vector>
+
+#include "impls/ocl/kernel_selector_helper.h"
 
 namespace cldnn {
 
@@ -64,6 +66,29 @@ struct BufferDescriptor {
 // Structural kind of one compiled oneDNN post-op slot, derived from the node-side fused_desc_onednn list so that an impl
 // can verify its compiled attrs really correspond to that list before trusting an index into it.
 enum class post_op_kind : uint8_t { eltwise, binary, prelu, sum, unsupported };
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+// the node-side description of the compiled oneDNN post-op chain. `kinds` has one entry per compiled slot of `list` (entries of type
+// `optimized` occupy no slot; a type without a compiled kind maps to post_op_kind::unsupported). `slot` is the compiled slot of the entry
+// whose mem_dep is `mem_dep` and whose type is one of `wanted` (empty if there is none). Shared by the mul guard, the sum re-freeze guard
+// and the cache-import check, so that all of them index the compiled chain identically.
+struct compiled_post_op_slots {
+    std::vector<post_op_kind> kinds;
+    std::optional<size_t> slot;
+};
+compiled_post_op_slots get_compiled_post_op_slots(const std::vector<fused_primitive_desc_onednn>& list,
+                                                  size_t mem_dep,
+                                                  std::initializer_list<onednn_post_op_type> wanted);
+
+// Whether a list entry occupies a compiled post-op slot. Entries of type `optimized` are folded into a neighbour and occupy none.
+inline bool occupies_compiled_post_op_slot(const fused_primitive_desc_onednn& entry) {
+    return entry.op_type != onednn_post_op_type::optimized;
+}
+
+// The single mapping between the compiled post-op chain and the node-side list: result[slot] is the index in `list` of the entry that was
+// compiled at `slot`. Everything that walks the compiled chain next to the list (cache import, sum downgrade, slot lookup) goes through it.
+std::vector<size_t> compiled_slot_list_indices(const std::vector<fused_primitive_desc_onednn>& list);
+#endif  // ENABLE_ONEDNN_FOR_GPU
 
 /*
     Base class for all implementations.
@@ -95,6 +120,29 @@ struct primitive_impl {
         (void)expected;
         (void)onednn_idx;
         return false;
+    }
+    // true only if the compiled post-op chain has exactly the structure `expected` (one entry per compiled slot, every kind known).
+    // Meaningful for oneDNN impls only; other impls have no compiled chain and answer true.
+    virtual bool post_op_structure_matches(const std::vector<post_op_kind>& expected) const {
+        (void)expected;
+        return true;
+    }
+    // true only if the compiled chain has the structure `expected` and slot `onednn_idx` is an in-place sum (dst already holds the
+    // addend). Fail-safe like is_binary_mul_inplace_post_op; non-oneDNN impls answer false.
+    virtual bool is_sum_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const {
+        (void)expected;
+        (void)onednn_idx;
+        return false;
+    }
+
+    // false if a oneDNN impl was created without compiled attributes (e.g. a gemm with a zero-element input has no primitive at all), so
+    // there is no compiled post-op chain to compare with the node-side list. Non-oneDNN impls have none either way.
+    virtual bool has_compiled_post_op_chain() const {
+        return false;
+    }
+    // The compiled post-op slots that hold an in-place sum (dst already holds the addend). Meaningful for oneDNN impls only; others have none.
+    virtual std::vector<size_t> compiled_sum_post_op_slots() const {
+        return {};
     }
 
     // Recording captures GPU API calls made during execute()
@@ -278,9 +326,12 @@ public:
     // Static oneDNN sum writer only. Index of the reused (outer) dependency recorded by the constructor, or -1.
     int32_t get_reused_eltw_dep_idx() const { return _reused_eltw_dep_idx; }
     // Re-points dst to the (possibly re-bound) output of the reused dependency. No-op unless dst is still the ctor-bound buffer.
-    void rebind_reused_eltw_output();
-    // May dst alias the reused (outer) dependency `idx` of the fused eltwise sum/prod? A sum is always allowed (its legality is decided by the
-    // frozen sum predicate); a prod needs the CURRENT impl to be a oneDNN impl whose compiled post-op at that slot is binary_mul_inplace.
+    // Returns false only when a pending rebind could not run (dst bound externally, or the addend buffer is not allocated yet); the
+    // Debug assertion in network::allocate_primitives applies to the other outcomes.
+    bool rebind_reused_eltw_output();
+    // May dst alias the reused (outer) dependency `idx` of the fused eltwise sum/prod? Both need the CURRENT impl to be a oneDNN impl whose
+    // compiled post-op at that slot is the in-place kind: a sum post-op (sum or optimized_sum) for a sum, binary_mul_inplace for a prod.
+    // An impl compiled with a binary_add (or any other kind) at that slot, a non-oneDNN impl, or a missing impl is never allowed.
     bool reused_eltw_alias_allowed(int32_t idx) const;
     // Binds dst to `mem` (a view of the reused dependency's buffer) and records that dst now aliases it.
     void bind_output_as_reused_eltw_alias(memory::ptr mem);
@@ -352,6 +403,8 @@ public:
 
     void prepare_primitive();
     void execute();
+    // A gated_delta_net with an empty sequence output still copies its input state to present_state.
+    bool is_empty_state_passthrough() const;
     void init_kernels(const kernels_cache& kernels_cache) {
         _impl->init_kernels(kernels_cache, *_impl_params);
     }
@@ -374,6 +427,7 @@ public:
     size_t get_fused_mem_count() const { return _fused_mem_count; }
     size_t get_fused_mem_offset() const { return _fused_mem_offset; }
     bool has_mutable_input() const { return _has_mutable_input; }
+    const std::vector<size_t>& shape_infer_dependencies() const { return _shape_infer_deps; }
     void set_mutable_input(bool val) { _has_mutable_input = val; }
     bool is_input() const { return _is_input; }
     bool is_output() const { return _is_output; }
@@ -459,6 +513,9 @@ protected:
     std::vector<size_t> _runtime_dep_idx;
     // the layouts of the constant dependencies in the impl params are verified once, with the first update_shape()
     bool _const_deps_checked = false;
+    // Computed once in build_deps(): the node does not change at runtime. The runtime ones skip constant memory deps.
+    std::vector<size_t> _shape_infer_deps;
+    std::vector<size_t> _runtime_shape_infer_deps;
 
     // List of dependant shape_of primitives for shape_of subgraphs
     std::vector<primitive_inst*> _dependant_shape_of_insts;

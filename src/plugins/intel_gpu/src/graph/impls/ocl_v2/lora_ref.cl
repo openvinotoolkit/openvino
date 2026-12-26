@@ -33,7 +33,7 @@ KERNEL(lora_ref)(OPTIONAL_SHAPE_INFO_ARG
 
     acc *= TO_ACCUMULATOR_TYPE(state_alpha[local_id]);
 
-    __local ACCUMULATOR_TYPE tmp_buf[MAX_LORA_RANK];
+    __local ACCUMULATOR_TYPE tmp_buf[LORA_REF_MAX_RANK];
     tmp_buf[local_id] = acc;
 
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -103,7 +103,7 @@ KERNEL(lora_ref)(OPTIONAL_SHAPE_INFO_ARG
     acc2 *= TO_ACCUMULATOR_TYPE(state_alpha_2[local_id]);
 #endif
 
-    __local ACCUMULATOR_TYPE tmp_buf[LORA_COUNT * MAX_LORA_RANK];
+    __local ACCUMULATOR_TYPE tmp_buf[LORA_COUNT * LORA_REF_MAX_RANK];
     tmp_buf[local_id] = acc0;
     tmp_buf[local_id + LORA_RANK] = acc1;
 #if LORA_COUNT == 3
