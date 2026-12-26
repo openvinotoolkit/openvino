@@ -50,8 +50,8 @@ Before implementing a JIT emitter, check if oneDNN already supports the op as a 
 ## File Structure
 
 All files follow **`snake_case`** for filenames, **`CamelCase`** for class names.
-The build system uses `file(GLOB_RECURSE)` — new files under `src/` are
-automatically picked up by CMake. No CMakeLists.txt edits needed for source files.
+Add the new files to the plugin sources list, as described in
+[nodes/README.md](../../../../src/plugins/intel_cpu/src/nodes/README.md#node-header-and-source-skeleton).
 
 ### Files to Create
 

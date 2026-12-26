@@ -233,8 +233,13 @@ void SyncInferRequest::infer() {
     OV_ITT_SCOPED_TASK_BASE(itt::domains::intel_gpu_inference, m_itt_infer_request_str.c_str());
     setup_stream_graph();
     std::lock_guard<std::mutex> lk(m_graph->get_mutex());
-    enqueue();
-    wait();
+    try {
+        enqueue();
+        wait();
+    } catch (const std::exception& e) {
+        m_graph->abort_collectives(e.what());
+        throw;
+    }
 }
 
 std::vector<ov::ProfilingInfo> SyncInferRequest::get_profiling_info() const {
@@ -300,6 +305,7 @@ void SyncInferRequest::set_tensor(const ov::Output<const ov::Node>& port, const 
     if (is_input) {
         auto inputs = m_user_inputs.write();
         update_tensors_maps(port_index, *inputs, m_plugin_inputs, tensor);
+        m_bound_remote_inputs.erase(port_index);
     } else {
         auto outputs = m_user_outputs.write();
         update_tensors_maps(port_index, *outputs, m_plugin_outputs, tensor);
@@ -361,30 +367,35 @@ ov::SoPtr<ov::ITensor> SyncInferRequest::get_tensor(const ov::Output<const ov::N
 }
 
 void SyncInferRequest::check_tensors() const {
-    const auto& inputs = get_compiled_model()->inputs();
-    for (size_t i = 0; i < inputs.size(); i++) {
-        if (!is_batched_input(inputs[i])) {
-            // Skip not-yet-materialized lazy slots.
-            const bool not_allocated = [&] {
-                auto inputs = m_user_inputs.read();
-                auto it = inputs->find(i);
-                return it != inputs->end() && !it->second.ptr;
-            }();
-            if (not_allocated) {
+    try {
+        const auto& inputs = get_compiled_model()->inputs();
+        for (size_t i = 0; i < inputs.size(); i++) {
+            if (!is_batched_input(inputs[i])) {
+                // Skip not-yet-materialized lazy slots.
+                const bool not_allocated = [&] {
+                    auto inputs = m_user_inputs.read();
+                    auto it = inputs->find(i);
+                    return it != inputs->end() && !it->second.ptr;
+                }();
+                if (not_allocated) {
+                    continue;
+                }
+                check_tensor(inputs[i], get_tensor_ptr(inputs[i]));
+            }
+        }
+        const auto& outputs = get_compiled_model()->outputs();
+        for (size_t i = 0; i < outputs.size(); i++) {
+            auto user_outputs = m_user_outputs.read();
+            const auto it = user_outputs->find(i);
+            if (it != user_outputs->end() && !it->second.ptr) {
                 continue;
             }
-            check_tensor(inputs[i], get_tensor_ptr(inputs[i]));
-        }
-    }
-    const auto& outputs = get_compiled_model()->outputs();
-    for (size_t i = 0; i < outputs.size(); i++) {
-        auto user_outputs = m_user_outputs.read();
-        const auto it = user_outputs->find(i);
-        if (it != user_outputs->end() && !it->second.ptr) {
-            continue;
-        }
 
-        check_tensor(outputs[i], get_tensor_ptr(outputs[i]));
+            check_tensor(outputs[i], get_tensor_ptr(outputs[i]));
+        }
+    } catch (const std::exception& e) {
+        m_graph->abort_collectives(e.what());
+        throw;
     }
 }
 
@@ -460,8 +471,26 @@ void SyncInferRequest::enqueue() {
             if (m_identity_beam_idx_inputs.count(internal_name) != 0) {
                 check_identity_beam_idx(user_tensor.ptr, internal_name);
             }
-            auto events = prepare_input(internal_name, port_idx, port, user_tensor, is_repacked);
-            std::move(events.begin(), events.end(), std::back_inserter(dependencies));
+            // Requests on one stream share the network, so the memory bound to the network input is compared too
+            auto network = m_graph->get_network();
+            auto bound = m_bound_remote_inputs.find(port_idx);
+            const bool already_bound = bound != m_bound_remote_inputs.end() && bound->second.user_tensor == user_tensor.ptr &&
+                                       user_tensor.ptr->get_shape() == bound->second.shape &&
+                                       bound->second.user_tensor->get_original_memory() == bound->second.user_memory.lock() &&
+                                       !bound->second.memory.expired() && network->get_output_memory(internal_name) == bound->second.memory.lock();
+            if (!already_bound) {
+                m_bound_remote_inputs.erase(port_idx);
+                auto events = prepare_input(internal_name, port_idx, port, user_tensor, is_repacked);
+                auto remote_tensor = std::dynamic_pointer_cast<RemoteTensorImpl>(user_tensor.ptr);
+                if (remote_tensor && events.empty() && !is_repacked &&
+                    !is_convert_required(remote_tensor->get_element_type(), convert_to_supported_device_type(remote_tensor->get_element_type()))) {
+                    m_bound_remote_inputs[port_idx] = {remote_tensor,
+                                                       remote_tensor->get_original_memory(),
+                                                       network->get_output_memory(internal_name),
+                                                       remote_tensor->get_shape()};
+                }
+                std::move(events.begin(), events.end(), std::back_inserter(dependencies));
+            }
         }
 
         if (need_alias_detection) {
@@ -575,6 +604,7 @@ void SyncInferRequest::wait() {
         GPU_DEBUG_IF(true)
         sync_total_time = std::chrono::duration_cast<std::chrono::microseconds>(sync_end - sync_start).count();
     }
+    m_graph->throw_if_collectives_failed();
 
     std::vector<cldnn::event::ptr> copy_events;
 

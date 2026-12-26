@@ -173,6 +173,32 @@ INSTANTIATE_TEST_SUITE_P(GGUFActivationShapes,
                                          MatMulRmsFusionParams{false, true, {-1, 1, 8}}),
                          GGUFMatMulRmsFusion::getTestCaseName);
 
+std::shared_ptr<ov::Model> sandwich_norm_model(bool fused) {
+    const auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{2, 1, -1, 8});
+    const auto weights = v0::Constant::create(ov::element::f32, {8, 8}, {0.25f});
+    const auto gamma = v0::Constant::create(ov::element::f32, {8}, {0.5f});
+    const auto norm = [&](const ov::Output<ov::Node>& input) -> ov::Output<ov::Node> {
+        if (fused)
+            return std::make_shared<ov::op::internal::RMS>(input, gamma, 1e-5f, ov::element::f32);
+        ov::pass::NodeRegistry reg;
+        return ov::decomposition::rms_norm(reg,
+                                           input,
+                                           v0::Constant::create(ov::element::i64, {1}, {-1}),
+                                           v0::Constant::create(ov::element::f32, {}, {1e-5f}),
+                                           gamma);
+    };
+    const auto post_norm = norm(std::make_shared<v0::MatMul>(x, weights, false, true));
+    const auto residual = std::make_shared<v1::Add>(post_norm, x);
+    const auto out = std::make_shared<v0::MatMul>(norm(residual), weights, false, true);
+    return std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{x});
+}
+
+TEST_F(GGUFActivationShapes, KeepsPreNormOfPostNormResidualAtRankFour) {
+    model = sandwich_norm_model(false);
+    model_ref = sandwich_norm_model(true);
+    manager.register_pass<ov::pass::RMSFusion>(false, true, true);
+}
+
 std::shared_ptr<ov::Model> rotary_model(bool compact,
                                         int64_t split_axis,
                                         int64_t concat_axis,

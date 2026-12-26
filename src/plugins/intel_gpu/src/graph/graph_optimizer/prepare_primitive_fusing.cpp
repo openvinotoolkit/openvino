@@ -46,6 +46,7 @@
 #include "scatter_elements_update_inst.h"
 #include "scatter_nd_update_inst.h"
 #include "scatter_update_inst.h"
+#include "select_inst.h"
 #include "shuffle_channels_inst.h"
 #include "softmax_inst.h"
 #include "space_to_batch_inst.h"
@@ -62,6 +63,36 @@
 #endif
 
 using namespace cldnn;
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+namespace {
+// The oneDNN FullyConnected kernel is the only implementation that executes the non-transposed (KN)
+// weight layout, and for uncompressed f16/bf16 weights it only produces {f16, f32, i8} output
+// (fully_connected_onednn.hpp f16f16_case / bf16bf16_case). The OCL FC implementations do accept u8
+// output, but they reject non-transposed weights (fully_connected_impls.cpp requires weights_transposed).
+// Hence an uncompressed f16/bf16 FC with weights_transposed == false and a final u8 output has no
+// executable implementation. Declining the quantize fusion keeps the FC on its float output type and
+// leaves the u8 conversion to the separate quantize primitive, which is executable on every backend and
+// leaves the KN layout selection untouched.
+//
+// The predicate is deliberately narrow: only the impossible intersection is rejected. f32 and i8/u8
+// inputs keep u8-output fusion (oneDNN f32f32_case has no output restriction and u8s8_case accepts u8),
+// transposed (NK) f16 FCs keep it on the OCL path, and compressed/WOQ FCs run their own kernels with
+// their own post-op admission.
+bool fc_output_dtype_is_executable(const program_node& fc, const data_types out_dt) {
+    if (!fc.is_type<fully_connected>() || out_dt != data_types::u8) {
+        return true;
+    }
+    const auto& prim = fc.as<fully_connected>().get_primitive();
+    if (prim->compressed_weights || prim->weights_transposed) {
+        return true;
+    }
+    const auto in_dt = fc.get_input_layout(0).data_type;
+    const bool uncompressed_half = in_dt == data_types::f16 || in_dt == data_types::bf16;
+    return !uncompressed_half;
+}
+}  // namespace
+#endif  // ENABLE_ONEDNN_FOR_GPU
 
 void prepare_primitive_fusing::run(program& p) {
     GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 0) {
@@ -303,6 +334,8 @@ void prepare_primitive_fusing::fuse_bias(program &p) {
 
         auto non_const_dep_idx = 1 - const_dep_idx.value();
 
+        // fuse_bias_f() replaces the node by a new one, which would lose the fused swiglu
+        bool has_fused_swiglu = false;
         for (const auto& dep : eltw_node.get_dependencies()) {
             auto& fused_prims = dep.first->get_fused_primitives();
             if (std::any_of(fused_prims.begin(), fused_prims.end(), [](const fused_primitive_desc& f_desc) {
@@ -310,17 +343,13 @@ void prepare_primitive_fusing::fuse_bias(program &p) {
             })) {
                 GPU_DEBUG_TRACE_DETAIL << "Skip fusing " << eltw_node.id() << " to " << dep.first->id() << " because "
                                        << dep.first->id() << " has fused swiglu." << std::endl;
-                continue;
+                has_fused_swiglu = true;
+                break;
             }
         }
-
-        auto is_3d_fully_connected = [](program_node& node) {
-            if (!node.is_type<fully_connected>()) {
-                return false;
-            }
-
-            return node.as<fully_connected>().get_primitive()->input_size == 3;
-        };
+        if (has_fused_swiglu) {
+            continue;
+        }
 
         auto broadcast_type = eltw_node.get_primitive()->broadcast_spec.m_type;
         if (node->get_output_layout().is_dynamic()) {
@@ -348,28 +377,72 @@ void prepare_primitive_fusing::fuse_bias(program &p) {
                     (idx_element_not_one != (static_cast<int32_t>(const_shape.size()) - 1))) {
                     continue;
                 }
+            } else if (eltw_node.get_dependency(non_const_dep_idx).is_type<deconvolution>()) {
+                if (broadcast_type != ov::op::AutoBroadcastType::NUMPY && broadcast_type != ov::op::AutoBroadcastType::NONE) {
+                    continue;
+                }
+                // Same per channel check as for static shapes; the output may be dynamic, so take the features from the weights
+                auto& deconv = eltw_node.get_dependency(non_const_dep_idx).as<deconvolution>();
+                const auto& weights_layout = deconv.weights().get_output_layout();
+                if (weights_layout.is_dynamic()) {
+                    continue;
+                }
+                const auto oiyx_weights = weights_layout.convert_to_weights_layout(deconv.get_primitive()->grouped_weights_shape);
+                const auto out_features = oiyx_weights.group() * oiyx_weights.ofm();
+                const auto& const_layout = eltw_node.get_dependency(const_dep_idx.value()).get_output_layout();
+                // NUMPY broadcasting right-aligns a lower rank constant, so its dim 1 would not be the channel axis
+                if (const_layout.get_partial_shape().size() != deconv.get_output_layout().get_partial_shape().size() ||
+                    const_layout.feature() != out_features || const_layout.count() != static_cast<size_t>(out_features)) {
+                    continue;
+                }
             } else if (!eltw_node.get_dependency(non_const_dep_idx).is_type<convolution>()) {
                 continue;
             }
         } else {
+            auto& non_const_dep = eltw_node.get_dependency(non_const_dep_idx);
+            const auto& const_layout = eltw_node.get_dependency(const_dep_idx.value()).get_output_layout();
             ov::Dimension::value_type out_features = node->get_output_layout().feature();
-            bool is_3d_fc = false;
+            ov::Dimension::value_type const_features = const_layout.feature();
 
-            // Change out_features value to proper dimension for 3D FC case
-            if (is_3d_fully_connected(node->get_dependency(0))) {
-                out_features = node->get_input_layout(0).spatial(1);
-                is_3d_fc = true;
-            } else if (is_3d_fully_connected(node->get_dependency(1))) {
-                out_features = node->get_input_layout(1).spatial(1);
-                is_3d_fc = true;
+            // FC computes its output features in the innermost of its input_size dimensions
+            if (non_const_dep.is_type<fully_connected>()) {
+                const auto& fc_layout = non_const_dep.get_output_layout();
+                if (fc_layout.is_dynamic()) {
+                    continue;
+                }
+                if (p.is_new_shape_infer()) {
+                    // NUMPY broadcasting aligns the constant with the innermost dimensions of the output
+                    const auto& fc_pshape = fc_layout.get_partial_shape();
+                    const auto& const_pshape = const_layout.get_partial_shape();
+                    if (const_pshape.size() > fc_pshape.size() ||
+                        (const_pshape.size() < fc_pshape.size() && broadcast_type != ov::op::AutoBroadcastType::NUMPY)) {
+                        continue;
+                    }
+                    out_features = fc_pshape[fc_pshape.size() - 1].get_length();
+                    const_features = const_pshape.size() > 0 ? const_pshape[const_pshape.size() - 1].get_length() : 1;
+                } else {
+                    // Legacy shape infer aligns the layouts as tensors, which keep the output features in the feature axis of a 2D FC,
+                    // in y of a 3D FC and in x of a 4D or 5D FC. It may flatten higher ranks, so these are not fused
+                    const auto input_size = non_const_dep.as<fully_connected>().get_primitive()->input_size;
+                    if (input_size > 5) {
+                        continue;
+                    }
+                    auto get_features = [input_size](const layout& l) {
+                        if (input_size < 3) {
+                            return l.feature();
+                        }
+                        return l.spatial(input_size == 3 ? 1 : 0);
+                    };
+                    out_features = get_features(fc_layout);
+                    const_features = get_features(const_layout);
+                }
             }
-            auto& const_dep = eltw_node.get_dependency(const_dep_idx.value());
-            if ((const_dep.get_output_layout().feature() != out_features && !is_3d_fc) ||
-                const_dep.get_output_layout().count() != static_cast<size_t>(out_features)) {
+            // The constant is a bias only when all its values lie along the output features
+            if (const_features != out_features || const_layout.count() != static_cast<size_t>(out_features)) {
                 continue;
             }
             // Handle eltw as a bias only when eltw's shape is to be broadcasted to parent node
-            if (const_dep.get_output_layout().count() > node->get_dependency(non_const_dep_idx).get_output_layout().count()) {
+            if (const_layout.count() > non_const_dep.get_output_layout().count()) {
                 continue;
             }
         }
@@ -408,6 +481,10 @@ void prepare_primitive_fusing::fuse_bias(program &p) {
         };
 
         auto recalculate_biases = [&](data_node& original_node, data_node& second_node) -> bool {
+            // The sum is attached to original_node, so its other users or a requested output would see it as well
+            if (original_node.is_output() || original_node.get_users().size() != 1) {
+                return false;
+            }
             auto original_mem = original_node.get_attached_memory_ptr();
             auto second_mem = second_node.get_attached_memory_ptr();
             if (original_mem->count() != second_mem->count() || original_mem->get_layout().data_type != second_mem->get_layout().data_type) {
@@ -496,6 +573,10 @@ void prepare_primitive_fusing::fuse_bias(program &p) {
             fuse_bias_f(conv, new_conv_node, bias_node, eltw_node);
         } else if (replace_candidate.is_type<deconvolution>()) {
             auto& deconv = replace_candidate.as<deconvolution>();
+            // A requested output must keep the unbiased value
+            if (deconv.is_output()) {
+                continue;
+            }
             auto desc = deconv.get_primitive();
 
             // If the primitive has biases, then we try to combine the values, or do nothing and keep as fused sum.
@@ -511,21 +592,13 @@ void prepare_primitive_fusing::fuse_bias(program &p) {
                 continue;
             }
 
-            auto deconv_with_bias_prim = std::make_shared<deconvolution>(desc->id + "_tmp",
-                                                                         desc->input[0],
-                                                                         desc->weights.pid,
-                                                                         bias_name,
-                                                                         desc->groups,
-                                                                         desc->stride,
-                                                                         desc->pad,
-                                                                         desc->dilations,
-                                                                         deconv.get_output_layout().get_tensor(),
-                                                                         desc->grouped_weights_shape);
-
-            deconv_with_bias_prim->pads_begin = desc->pads_begin;
-            deconv_with_bias_prim->pads_end = desc->pads_end;
-            deconv_with_bias_prim->out_padding = desc->out_padding;
-            deconv_with_bias_prim->auto_pad = desc->auto_pad;
+            auto deconv_with_bias_prim = desc->typed_clone();
+            deconv_with_bias_prim->id = desc->id + "_tmp";
+            deconv_with_bias_prim->bias = bias_name;
+            if (deconv.get_output_layout().is_static()) {
+                deconv_with_bias_prim->with_output_size = true;
+                deconv_with_bias_prim->output_size = deconv.get_output_layout().get_tensor();
+            }
             auto& new_deconv_node = p.get_or_create(deconv_with_bias_prim);
             fuse_bias_f(deconv, new_deconv_node, bias_node, eltw_node);
         } else if (replace_candidate.is_type<fully_connected>()) {
@@ -572,15 +645,19 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
     auto& lo = p.get_layout_optimizer();
 
     const auto supports_immad = p.get_engine().get_device_info().supports_immad;
+    auto has_fused_dynamic_quantize = [](const program_node& n) {
+        const auto& fused = n.get_fused_primitives();
+        return std::any_of(fused.begin(), fused.end(), [](const fused_primitive_desc& f_desc) {
+            return f_desc.is_type<dynamic_quantize>();
+        });
+    };
+
     auto itr = p.get_processing_order().begin();
     while (itr != p.get_processing_order().end()) {
         auto node_itr = itr++;
         const auto& node = (*node_itr);
 
-        auto& fused_primitives = node->get_fused_primitives();
-        if (std::any_of(fused_primitives.begin(), fused_primitives.end(), [](const fused_primitive_desc& f_desc) {
-                return f_desc.is_type<dynamic_quantize>();
-            })) {
+        if (has_fused_dynamic_quantize(*node)) {
             GPU_DEBUG_TRACE_DETAIL << node->id() << " has fused dynamic_quantize. Skip fusing more primitives" << std::endl;
             continue;
         }
@@ -893,6 +970,41 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             return false;
         };
 
+        auto select_supports_fusings = [&p](select_node& node, eltwise_node& post_op, program_node& peer) -> bool {
+            // The fused eltwise code computes in floating point and ignores per-input coefficients, so integer arithmetic
+            // and weighted sums stay in a standalone eltwise. Keeping the select type also keeps the eltwise accumulator type.
+            const auto data_type = node.get_output_layout().data_type;
+            if (!cldnn::one_of(data_type, {data_types::f32, data_types::f16, data_types::bf16}) || post_op.get_output_layout().data_type != data_type) {
+                return false;
+            }
+            const auto& coefficients = post_op.get_primitive()->coefficients;
+            if (std::any_of(coefficients.begin(), coefficients.end(), [](float c) {
+                    return c != 1.0F;
+                })) {
+                return false;
+            }
+
+            // The select output shape is inferred from the select inputs only, so the eltwise must keep the select shape.
+            // Fused inputs are extended from the front, while inserted layout reorders (e.g. bfyx -> byxf/yxfb) and
+            // legacy shape inference extend lower-rank peers from the back. Allow only same-rank peers, or rank-0
+            // scalars under new shape inference.
+            const auto select_shape = node.get_output_pshape();
+            const auto eltwise_shape = post_op.get_output_pshape();
+            const auto peer_rank = peer.get_output_pshape().rank();
+            const auto rank = select_shape.rank();
+            if (rank.is_dynamic() || peer_rank.is_dynamic() || rank != eltwise_shape.rank() ||
+                (peer_rank != rank && (!p.is_new_shape_infer() || peer_rank != 0)) ||
+                (select_shape.is_static() && eltwise_shape.is_static() && select_shape != eltwise_shape)) {
+                return false;
+            }
+
+            // The fused-op code skips a fused reorder, so an eltwise fused after it would miss its type conversion.
+            const auto& fused_prims = node.get_fused_primitives();
+            return std::none_of(fused_prims.begin(), fused_prims.end(), [](const fused_primitive_desc& fd) {
+                return fd.is_type<reorder>();
+            });
+        };
+
         auto fuse_activation_f = [&](activation_node& activation_node) {
             GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 0) {
                 GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 11)
@@ -909,7 +1021,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             }
 
             auto& input = activation_node.get_dependency(0);
-            if (activation_node.get_dependencies().size() >= 3) {
+            if (has_fused_dynamic_quantize(input) || activation_node.get_dependencies().size() >= 3) {
                 return;
             }
 
@@ -932,6 +1044,12 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                     try {
                         onednn::convert_activation_func(activation_func);
                     } catch (...) {
+                        return;
+                    }
+                    // oneDNN can't take this slope, so fusing it would move the producer to OCL; keep the PReLU separate
+                    if (activation_func == cldnn::activation_func::relu_negative_slope && activation_node.get_primitive()->additional_params_input.is_valid() &&
+                        !onednn::is_supported_prelu_slope(input, input.get_output_layout(), activation_node.get_dependency(1).get_output_layout()) &&
+                        lo.get_preferred_impl_type(input, format::any) == impl_types::onednn) {
                         return;
                     }
 #endif
@@ -1069,7 +1187,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                     return;
             }
             auto& input_data = quantize_node.get_dependency(0);
-            if (input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
+            if (has_fused_dynamic_quantize(input_data) || input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
                 return;
             }
 
@@ -1116,7 +1234,19 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
 
             should_fuse |= input_data.is_type<pooling>() && quantize_node.get_scale_shift_opt();
 
-            should_fuse |= input_data.is_type<fully_connected>() && quantize_node.get_scale_shift_opt();
+            // oneDNN has no optimized static_sbzp kernel with an int8 output, so a flagged FC keeps its f16 output
+            should_fuse |= input_data.is_type<fully_connected>() && quantize_node.get_scale_shift_opt() &&
+                           !input_data.as<fully_connected>().get_primitive()->decompression_zero_point_after_scale;
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+            // A non-transposed (KN) f16/bf16 FullyConnected has no implementation that both executes the
+            // layout and produces u8 output: oneDNN covers KN but not u8 out, OCL covers u8 out but not KN.
+            // Do not fuse u8-typed quantize into the FC; keep it a separate primitive (float FC output).
+            if (input_data.is_type<fully_connected>() && should_fuse &&
+                !fc_output_dtype_is_executable(input_data, out_dt)) {
+                return;
+            }
+#endif
 
             should_fuse |= input_data.is_type<lrn>() && quantize_node.get_scale_shift_opt();
 
@@ -1214,6 +1344,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             std::vector<bool> can_fuse_parents = { false, false };
 
             for (size_t i = 0; i < parents.size(); i++) {
+                if (has_fused_dynamic_quantize(*parents[i].first)) {
+                    continue;
+                }
                 can_fuse_parents[i] = (parents[i].first->is_type<convolution>() &&
                                        conv_supports_fusings(parents[i].first->as<convolution>())) ||
                                       (parents[i].first->is_type<mvn>() &&
@@ -1247,7 +1380,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                                       (parents[i].first->is_type<lora>() &&
                                        lora_supports_fusings(parents[i].first->as<lora>())) ||
                                        (parents[i].first->is_type<broadcast>() &&
-                                       broadcast_supports_fusings(parents[i].first->as<broadcast>()));
+                                       broadcast_supports_fusings(parents[i].first->as<broadcast>())) ||
+                                      (parents[i].first->is_type<select>() &&
+                                       select_supports_fusings(parents[i].first->as<select>(), node, *parents[parents.size() - 1 - i].first));
             }
 
             // Disable fusion to a node on constant path when second input is in data flow
@@ -1277,6 +1412,11 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                         }
                         can_fuse_parents[1] = false;
                     }
+                }
+                if (p.is_new_shape_infer()) {
+                    const auto& out_pshape = node.get_output_pshape(0);
+                    can_fuse_parents[0] = can_fuse_parents[0] && parent1.first->get_output_pshape(0) == out_pshape;
+                    can_fuse_parents[1] = can_fuse_parents[1] && parent2.first->get_output_pshape(0) == out_pshape;
                 }
             } else {
                 // In case of dynamic shapes we check that parent & peer shapes are compatible to allow merge
@@ -1533,6 +1673,15 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 return;
             }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+            // An eltwise fusion installs its own output dtype on the producer (program::fuse_nodes ->
+            // set_output_layouts). Reject the same impossible KN + u8 combination the quantize path
+            // rejects, so a non-transposed f16/bf16 FC cannot acquire a u8 output it cannot execute.
+            if (!fc_output_dtype_is_executable(*fused_node, node.get_output_layout().data_type)) {
+                return;
+            }
+#endif
+
             if (p.get_processing_order().get_processing_number(fused_node) < p.get_processing_order().get_processing_number(peer_node)) {
                 recalc_processing_order = true;
             }
@@ -1552,7 +1701,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                     return;
             }
             auto& input_data = dynamic_quantize_node.get_dependency(0);
-            if (!input_data.is_type<rms>() || input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
+            const bool base_is_rms = input_data.is_type<rms>();
+            if (has_fused_dynamic_quantize(input_data) || (!base_is_rms && !input_data.is_type<mvn>()) || input_data.get_users().size() != 1 ||
+                input_data.get_dependencies().empty()) {
                 return;
             }
 
@@ -1560,10 +1711,32 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 return;
             }
 
-            // Incompatible with feature axis.
-            const auto rms_prim = input_data.as<rms>().get_primitive();
-            if (rms_prim->axis != static_cast<int64_t>(input_data.get_output_layout().get_rank()) - 1 && rms_prim->axis != -1) {
-                return;
+            // Both fused kernels read unpadded rows, so a padded base node has no fused impl.
+            const auto unpadded = [](const layout& l) {
+                const auto& pad = l.get_padding();
+                return !static_cast<bool>(pad) && !pad.is_dynamic();
+            };
+
+            if (base_is_rms) {
+                // Incompatible with feature axis.
+                const auto rms_prim = input_data.as<rms>().get_primitive();
+                if (rms_prim->axis != static_cast<int64_t>(input_data.get_output_layout().get_rank()) - 1 && rms_prim->axis != -1) {
+                    return;
+                }
+            } else {
+                // The fused kernel normalizes one row per work group; the DQ row must be that row.
+                const auto mvn_prim = input_data.as<mvn>().get_primitive();
+                const auto out_layout = input_data.get_output_layout();
+                const auto in_layout = input_data.get_input_layout(0);
+                const auto mvn_declared_dt = mvn_prim->output_data_types[0].value_or(in_layout.data_type);
+                const auto row_size = mvn_prim->reduction_row_size(out_layout.get_partial_shape());
+                // Reject mixed-type MVN (e.g., f32 MVN with an f16 post-op or output type) because the fused
+                // kernel caches and quantizes in the MVN activation type rather than the DQ input type.
+                if (!mvn_prim->normalize_variance || out_layout.is_dynamic() || out_layout.format != format::bfyx || mvn_declared_dt != in_layout.data_type ||
+                    out_layout.data_type != in_layout.data_type || row_size == 0 || row_size != dynamic_quantize_node.get_primitive()->innermost_size ||
+                    !unpadded(out_layout) || !unpadded(in_layout)) {
+                    return;
+                }
             }
 
             auto dyn_quan_prim = dynamic_quantize_node.get_primitive();
@@ -1571,9 +1744,98 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
 
             bool is_mxfp8 = attrs.scale_dt == ov::element::f8e8m0 &&
                             (attrs.quantization_dt == ov::element::f8e4m3 || attrs.quantization_dt == ov::element::f8e5m2) && attrs.group_sizes.back() == 32;
+            // The MXFP8 payload is emitted by the fused RMS kernel only.
+            const bool is_mxfp8_over_rms = is_mxfp8 && base_is_rms;
 
-            if (!is_mxfp8) {
+            // The fused path must reproduce the standalone dynamic_quantize math.
+            const bool is_sym_i8 = attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Symmetric &&
+                                   attrs.quantization_dt == ov::element::i8 && attrs.scale_dt == ov::element::f16;
+            bool is_sym_i8_over_mvn = is_sym_i8 && !base_is_rms;
+            bool is_sym_i8_over_rms = is_sym_i8 && base_is_rms;
+
+            if (!is_mxfp8_over_rms && !is_sym_i8_over_mvn && !is_sym_i8_over_rms) {
                 return;
+            }
+
+            if (is_sym_i8_over_mvn || is_sym_i8_over_rms) {
+                // Every quantization block has to be a part of exactly one normalized row.
+                const auto rank = dyn_quan_prim->input_size;
+                const auto row_size = dyn_quan_prim->innermost_size;
+                const uint64_t group_size = attrs.group_sizes.back();
+                // The RMS kernel addresses the row as dim 1, so only ranks 2 and 3 work.
+                const bool rank_is_served = base_is_rms ? (rank == 2 || rank == 3) : true;
+                // Other axes need one scale per batch element; the fused kernel has one row index.
+                const bool other_axes_are_alone = std::all_of(attrs.group_sizes.begin(),
+                                                              attrs.group_sizes.end() - 1,
+                                                              [](uint64_t g) { return g == 1; });
+                if (!rank_is_served || !other_axes_are_alone || row_size == 0 ||
+                    group_size < 32 || group_size == std::numeric_limits<uint64_t>::max() ||
+                    group_size > row_size || row_size % group_size != 0) {
+                    return;
+                }
+                // Fused kernels write scales flat, so only identity scales_zp_output_order may fuse.
+                bool scales_order_is_identity = true;
+                for (size_t i = 0; i < attrs.scales_zp_output_order.size(); ++i) {
+                    if (attrs.scales_zp_output_order[i] != i) {
+                        scales_order_is_identity = false;
+                        break;
+                    }
+                }
+                if (!scales_order_is_identity) {
+                    return;
+                }
+                if (!base_is_rms) {
+                    // No fallback without a block layout; keep 16/64 in sync with
+                    // get_dq_split/get_max_lws in mvn_kernel_bfyx_opt.cpp.
+                    const size_t subgroup_size = 16;
+                    const size_t max_items_num = 64;
+                    const auto& device_info = p.get_engine().get_device_info();
+                    // The reduction needs 2 local-memory elements per work item, in the input type.
+                    const auto local_mem_per_wi = 2 * ov::element::Type(input_data.get_input_layout(0).data_type).size();
+                    const auto max_lws = std::min<uint64_t>(device_info.max_work_group_size,
+                                                            device_info.max_local_mem_size / local_mem_per_wi);
+                    const size_t blocks = row_size / group_size;
+                    bool has_block_layout = false;
+                    if (group_size % subgroup_size == 0) {
+                        for (size_t blocks_per_subgroup = 1; blocks_per_subgroup <= blocks; ++blocks_per_subgroup) {
+                            if (blocks % blocks_per_subgroup != 0) {
+                                continue;
+                            }
+                            if ((blocks / blocks_per_subgroup) * subgroup_size > max_lws) {
+                                continue;
+                            }
+                            if (blocks_per_subgroup * (group_size / subgroup_size) <= max_items_num) {
+                                has_block_layout = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!has_block_layout) {
+                        return;
+                    }
+                }
+                if (base_is_rms) {
+                    // Mirrors RMSKernelBfyxOpt::Validate so the fused node always gets an impl.
+                    const size_t subgroup_size = 16;
+                    const size_t max_items_num = 64;
+                    const auto rms_output = input_data.get_output_layout();
+                    const auto rms_input = input_data.get_input_layout(0);
+                    const auto rms_prim = input_data.as<rms>().get_primitive();
+                    const auto rms_declared_dt = rms_prim->output_data_types[0].value_or(rms_input.data_type);
+                    // lws = row/group_size * 16 must fit get_max_lws in rms_kernel_bfyx_opt.cpp.
+                    const auto lws = (row_size / group_size) * subgroup_size;
+                    const auto& device_info = p.get_engine().get_device_info();
+                    const auto local_mem_per_wi = 2 * ov::element::Type(rms_input.data_type).size();
+                    const auto max_lws = std::min<uint64_t>(device_info.max_work_group_size,
+                                                            device_info.max_local_mem_size / local_mem_per_wi);
+                    // Keep mixed-precision RMS unfused: the fused kernel stages in the input type rather than
+                    // RMS's declared output type.
+                    if (rms_output.is_dynamic() || rms_output.format != format::bfyx || rms_input.format != format::bfyx ||
+                        rms_declared_dt != rms_input.data_type || rms_output.data_type != rms_input.data_type || !unpadded(rms_output) ||
+                        !unpadded(rms_input) || group_size % subgroup_size != 0 || group_size / subgroup_size > max_items_num || lws > max_lws) {
+                        return;
+                    }
+                }
             }
 
             p.fuse_nodes(input_data, dynamic_quantize_node, &fusing_history);

@@ -173,6 +173,20 @@ TEST(GraphComparatorTests, ConstCheckNegative) {
     ASSERT_FALSE(res.valid) << res.message;
 }
 
+TEST(GraphComparatorTests, EmptyConstantValues) {
+    const auto make_model = [](const ov::element::Type& type, const ov::Shape& shape) {
+        auto constant = std::make_shared<ov::op::v0::Constant>(type, shape);
+        return std::make_shared<ov::Model>(ov::OutputVector{constant}, ov::ParameterVector{});
+    };
+    auto comparator = FunctionsComparator::no_default();
+    comparator.enable(FunctionsComparator::CONST_VALUES).enable(FunctionsComparator::NODES);
+    const auto empty = make_model(ov::element::dynamic, {0});
+    const auto result = comparator.compare(empty, make_model(ov::element::dynamic, {0}));
+    EXPECT_TRUE(result.valid) << result.message;
+    EXPECT_FALSE(comparator.compare(empty, make_model(ov::element::f32, {0})).valid);
+    EXPECT_FALSE(comparator.compare(empty, make_model(ov::element::dynamic, {0, 1})).valid);
+}
+
 TEST(GraphComparatorTests, TensorNamesCheckNegative) {
     FunctionsComparator comparator(FunctionsComparator::no_default());
     std::shared_ptr<ov::Model> function, function_ref;

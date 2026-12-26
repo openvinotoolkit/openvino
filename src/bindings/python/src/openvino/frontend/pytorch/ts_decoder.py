@@ -21,6 +21,7 @@ from openvino.frontend.pytorch.utils import (
     convert_quantized_tensor,
     graph_has_ops,
     patch_none_example,
+    to_ov_float_type,
 )
 from openvino import opset11 as ops
 from openvino.frontend.pytorch import quantized, patch_model
@@ -55,8 +56,10 @@ class TorchScriptPythonDecoder(TorchDecoderBase):
         module_extensions=None,
         trace_kwargs=None,
         getattr_cache=None,
+        default_float_type=None,
     ):
         super().__init__()
+        self._set_default_float_type(to_ov_float_type(default_float_type))
         self._shared_memory = shared_memory
         self._input_is_list = False
         self.constant_cache = constant_cache if constant_cache is not None else dict()  # noqa: C408
@@ -571,6 +574,30 @@ class TorchScriptPythonDecoder(TorchDecoderBase):
                     pt_value, _ = self._value_from_getattr(in_node)
                     return pt_value is None
         return False
+
+    def output_list_size(self):
+        """Return the known size of a ModuleExtension tensor tuple, or 0 when unavailable."""
+        if not isinstance(self.graph_element, torch.Node):
+            return 0
+
+        extension = self.get_op_extension()
+        if extension is None or not isinstance(extension[1], ModuleExtension):
+            return 0
+
+        if len(self.raw_outputs) != 1:
+            return 0
+
+        output_type = self.raw_outputs[0].type()
+        if not isinstance(output_type, torch.TupleType):
+            return 0
+
+        elements = output_type.elements()
+        if not all(isinstance(element, torch.TensorType) for element in elements):
+            raise RuntimeError(
+                "ModuleExtension tuple adaptation supports only flat tuples of tensors"
+            )
+
+        return len(elements)
 
     def get_input_sequences(self) -> dict:
         if (isinstance(self.graph_element, torch.Node)
