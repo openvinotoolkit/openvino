@@ -1030,8 +1030,12 @@ TEST(concat_holder_pool, reorder_and_permute_predecessors_have_no_direct_allocat
             auto t_on = mk();
             auto off = get_network(eng, t_off, make_cfg(eng, false, QueueTypes::in_order), get_test_stream_ptr(), false);
             auto on = get_network(eng, t_on, make_cfg(eng, true, QueueTypes::in_order), get_test_stream_ptr(), false);
-            const std::vector<run_input> ins = kind == 2 ? std::vector<run_input>{{"in1", {1, 16, 1024, 1}, 1}, {"in2", {1, 16, 1024, 1}, 2}}
-                                                          : std::vector<run_input>{{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}};
+            std::vector<run_input> ins;
+            if (kind == 2) {
+                ins = {{"in1", {1, 16, 1024, 1}, 1}, {"in2", {1, 16, 1024, 1}, 2}};
+            } else {
+                ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}};
+            }
             auto o_off = run_net(*off, eng, ins);
             auto o_on = run_net(*on, eng, ins);  // must build and run without tripping the Debug assertions
             EXPECT_EQ(o_off, o_on) << what;
