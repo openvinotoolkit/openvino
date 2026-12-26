@@ -160,7 +160,7 @@ Methods and their meaning:
 | `infer_outputs(NodeView)` | output `TensorDesc`s from inputs only, no values; `view.outputs` is empty here (`provider_id`, `attrs`, `inputs`, `device` are valid); in every other callback `view.outputs` is valid |
 | `make_stages(NodeView)` | one `StageSpec` per kernel: name, `KernelLanguage::OCL`, `source = kernels::<op>_cl`, JIT `defines`, `build_options`, `args` |
 | `dispatch(stage, RuntimeView, DispatchSpec&)` | `gws`, `lws`, `scalars` (all shapes static here) |
-| optional `internal_buffers`, `execution_order`, `host_read_inputs`, `dispatch_depends_on_values` | scratch buffers (shape/attr dependent only), multi-stage order, small host-read inputs |
+| optional `internal_buffers`, `execution_order`, `host_read_inputs` | scratch buffers (shape/attr dependent only), multi-stage order, small host-read inputs (a provider that declares any gets its dispatch recomputed on every execution) |
 
 Dynamic shapes: for a node with a dynamic dimension the plugin builds the
 stages of `make_stages()` once and reuses them for every later shape. Kernel

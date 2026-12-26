@@ -26,7 +26,6 @@ struct ExternalContext {
     std::string content_hash;
     gpu_ext::DeviceCaps caps;
     std::vector<uint32_t> host_read_inputs;
-    bool values_dependent = false;
 };
 using ExternalContextPtr = std::shared_ptr<const ExternalContext>;
 
@@ -242,7 +241,6 @@ ExternalContextPtr make_context(const RuntimeParams& params, std::shared_ptr<con
     ctx->content_hash = ctx->provider->content_hash();
     ctx->caps = external_op_inst::get_device_caps(params);
     ctx->host_read_inputs = params.typed_desc<external_op>()->host_read_inputs;
-    ctx->values_dependent = ctx->provider->dispatch_depends_on_values(external_op_inst::make_node_view(params));
     return ctx;
 }
 
@@ -391,7 +389,9 @@ public:
         }
 
         for (auto* stage : _stages) {
-            if (m_ctx->values_dependent) {
+            // Host values are readable in dispatch() only: a provider that reads inputs on the host gets its dispatch
+            // parameters recomputed on every execution, not only when the shapes change.
+            if (!m_ctx->host_read_inputs.empty()) {
                 stage->kd.need_dispatch_data_update = true;
             }
             // Scalars are bound together with the other arguments

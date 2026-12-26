@@ -3,9 +3,9 @@
 //
 
 // Hooks of the GPU kernel provider SPI that a multi-stage provider depends on and that the
-// default provider behaviour never reaches: host_read_inputs(), dispatch_depends_on_values(), execution_order() and
-// internal_buffers() with ArgKind::INTERNAL. The tests use in-process OpenCL providers whose stages have different
-// dispatch parameters, so that a stage with stale or never computed dispatch data produces a wrong result.
+// default provider behaviour never reaches: host_read_inputs(), execution_order() and internal_buffers() with
+// ArgKind::INTERNAL. The tests use in-process OpenCL providers whose stages have different dispatch parameters, so that
+// a stage with stale or never computed dispatch data produces a wrong result.
 
 #include <array>
 #include <atomic>
@@ -35,7 +35,6 @@ public:
     struct Script {
         std::string id;
         std::vector<uint32_t> host_reads;
-        std::optional<bool> values_dependent;  // nullopt: default of IGpuKernelProvider
         std::vector<StageSpec> stages;
         std::function<std::vector<uint32_t>(const RuntimeView&, size_t)> order;  // empty: default of IGpuKernelProvider
         std::function<std::vector<BufferSpec>(const RuntimeView&)> buffers;
@@ -72,10 +71,6 @@ public:
         m_dispatch_calls.at(stage_idx)++;
         m_script.dispatch(stage_idx, view, out);
     }
-    bool dispatch_depends_on_values(const NodeView& view) const override {
-        return m_script.values_dependent ? *m_script.values_dependent : IGpuKernelProvider::dispatch_depends_on_values(view);
-    }
-
     size_t dispatch_calls(size_t stage_idx) const {
         return m_dispatch_calls.at(stage_idx).load();
     }
@@ -224,15 +219,13 @@ std::string error_of(const std::function<void()>& body) {
 
 }  // namespace
 
-// The stage is chosen from a host value with dispatch_depends_on_values() == false. The stages have different dispatch
-// parameters: a stage that is skipped for some executions must still get its arguments and dispatch data computed
-// when it runs for the first time, and nothing may be recomputed while the shapes stay the same.
+// The stage is chosen from a host value. The stages have different dispatch parameters: a stage that is skipped for some
+// executions must still get its arguments and dispatch data computed when it runs for the first time.
 TEST(external_op_multistage, execution_order_selected_by_host_value) {
     auto& engine = get_test_engine();
     ScriptedProvider::Script script;
     script.id = "Multistage.Select@test";
     script.host_reads = {1};
-    script.values_dependent = false;
     script.stages = {ocl_stage("plus_one", kPlusOneSource, kXToYWithN), ocl_stage("double", kDoubleSource, kXToYWithN)};
     script.order = [](const RuntimeView& view, size_t) {
         const auto* selector = view.host_input(1);
@@ -264,9 +257,10 @@ TEST(external_op_multistage, execution_order_selected_by_host_value) {
         }
     }
 
-    // Shapes did not change and dispatch does not depend on values: every stage is dispatched once
-    EXPECT_EQ(provider->dispatch_calls(0), 1u);
-    EXPECT_EQ(provider->dispatch_calls(1), 1u);
+    // Declaring a host input makes dispatch() run before every execution for every stage, also for the stage this
+    // execution_order() skipped: 5 executions select the first stage and 3 the second one.
+    EXPECT_EQ(provider->dispatch_calls(0), 5u);
+    EXPECT_EQ(provider->dispatch_calls(1), 3u);
 }
 
 // A host value that changes the global work size and the scalars: the dispatch is recomputed for every execution.
@@ -331,6 +325,7 @@ TEST(external_op_multistage, host_value_changes_dispatch_dynamic_shape) {
             return v + static_cast<float>(block);
         }, "execution " + std::to_string(run) + ", n " + std::to_string(n) + ", block " + std::to_string(block));
     }
+    EXPECT_GE(provider->dispatch_calls(0), runs.size());
 }
 
 // A scratch buffer of the operation is written by the first stage and read by the second one.

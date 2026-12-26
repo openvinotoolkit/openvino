@@ -73,9 +73,10 @@ flowchart LR
   `query_model` reports unsupported nodes. New shape inference is forced for
   such models.
 - `ocl_v2::ExternalImpl` builds one stage per `StageSpec` (OpenCL C or CM,
-  compiled as separate programs), calls `dispatch()` when shapes (or host-read
-  values) change, allocates `internal_buffers()` (shape dependent only, host
-  values are not available there) and follows `execution_order()`.
+  compiled as separate programs), calls `dispatch()` when the shapes change and,
+  once any host input is declared, before every execution of every stage,
+  allocates `internal_buffers()` (shape dependent only, host values are not
+  available there) and follows `execution_order()`.
 - Export stores `provider_id`, `content_hash` and the stage count; import fails
   (and Core recompiles) if the provider is missing or its hash changed.
 - Extension op types and provider ids are also reported in the execution-graph

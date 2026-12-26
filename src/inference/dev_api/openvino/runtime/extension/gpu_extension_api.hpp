@@ -280,6 +280,8 @@ public:
     virtual std::vector<TensorDesc> infer_outputs(const NodeView& view) const = 0;
 
     /// @brief Inputs whose values must be copied to the host before each execution (small tensors only).
+    /// @note Declaring any host input makes dispatch() run on every execution (for every stage), not only when the
+    /// shapes change.
     /// @note Cost: the plugin waits for the producers of these inputs (the event of the producer on an out-of-order
     /// queue; on an in-order queue the queue is drained unless the copy is already blocking) and performs a
     /// device -> host transfer before every execution, so the stream is synchronized once per execution. Keep the list
@@ -322,11 +324,6 @@ public:
 
     /// @brief Dispatch parameters for one stage.
     virtual void dispatch(uint32_t stage_idx, const RuntimeView& view, DispatchSpec& out) const = 0;
-
-    /// @brief If true, dispatch() is called on every execution, not only when shapes change.
-    virtual bool dispatch_depends_on_values(const NodeView& view) const {
-        return !host_read_inputs(view).empty();
-    }
 };
 
 /// @brief Registry the plugin passes to IGpuExtensionRegistry (via GpuExtension::bind()).
