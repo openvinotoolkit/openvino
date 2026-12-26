@@ -246,10 +246,6 @@ add_test(NAME ov_ext_op_completeness
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_op_completeness.py)
 add_test(NAME ov_ext_purity_ext_includes
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --ext-includes)
-# R9: src/extension/src/ (the binder included) has no version conditional; the synthetic branches of the test mock are
-# the only allowed place for OV_GPU_EXTENSION_SPI_VERSION.
-add_test(NAME ov_ext_purity_no_version_ifs
-         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --no-version-ifs)
 add_test(NAME ov_ext_purity_dev_api
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --dev-api)
 add_test(NAME ov_ext_purity_ov_tree
@@ -265,22 +261,19 @@ add_test(NAME ov_ext_version_script
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_version_script.py --cxx ${CMAKE_CXX_COMPILER})
 add_test(NAME ov_ext_exports
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_exports.py --lib $<TARGET_FILE:${TARGET_NAME}>)
-add_test(NAME ov_ext_spi_snapshot
-         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_spi_snapshot.py)
 add_test(NAME ov_ext_embed_kernels_hash
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_embed_kernels.py)
-set_tests_properties(ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_no_version_ifs ov_ext_purity_dev_api
-                     ov_ext_purity_ov_tree ov_ext_purity_interface_libs ov_ext_purity_public_api ov_ext_embed_kernels_hash
-                     ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot
+set_tests_properties(ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_dev_api ov_ext_purity_ov_tree
+                     ov_ext_purity_interface_libs ov_ext_purity_public_api ov_ext_embed_kernels_hash ov_ext_version_script
+                     ov_ext_exports
                      PROPERTIES LABELS OV_EXT)
 # The gates that need this source tree (or a git checkout) and are therefore not installed: they run in the build tree
 # after the build, in CI by `ctest -L OV_EXT_SOURCE` (job_build_linux.yml). The installed package only runs the gates
 # that a package can satisfy (ctest -L OV_EXT in <package>/tests/tests).
-set_property(TEST ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_no_version_ifs ov_ext_purity_dev_api
-             ov_ext_purity_ov_tree ov_ext_purity_interface_libs ov_ext_version_script ov_ext_exports
-             ov_ext_spi_snapshot ov_ext_embed_kernels_hash
+set_property(TEST ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_dev_api ov_ext_purity_ov_tree
+             ov_ext_purity_interface_libs ov_ext_version_script ov_ext_exports ov_ext_embed_kernels_hash
              APPEND PROPERTY LABELS OV_EXT_SOURCE)
-set_tests_properties(ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(ov_ext_version_script ov_ext_exports PROPERTIES SKIP_RETURN_CODE 77)
 set_tests_properties(ov_ext_purity_public_api PROPERTIES SKIP_RETURN_CODE 77)
 
 if(ENABLE_TESTS OR OV_EXT_STANDALONE)
@@ -288,13 +281,12 @@ if(ENABLE_TESTS OR OV_EXT_STANDALONE)
 endif()
 
 # Every extension test binary is part of ctest -L OV_EXT. GPU cases skip themselves when no GPU device is available.
-# A target that is not built (UT-DEVAPI with no developer API header, the prev SPI tests with no snapshot) is skipped:
-# add_test on a missing target would be a configure error.
+# A target that is not built (UT-DEVAPI with no developer API header) is skipped: add_test on a missing target would be a
+# configure error.
 foreach(ov_ext_test_entry
         "ov_ext_functional_tests:ov_runtime_extension_tests"
         "ov_ext_unit_tests:ov_runtime_extension_unit_tests"
-        "ov_ext_devapi_tests:ov_runtime_extension_devapi_tests"
-        "ov_ext_prev_spi_tests:ov_runtime_extension_prev_spi_tests")
+        "ov_ext_devapi_tests:ov_runtime_extension_devapi_tests")
     string(REPLACE ":" ";" ov_ext_test_entry ${ov_ext_test_entry})
     list(GET ov_ext_test_entry 0 ov_ext_test_name)
     list(GET ov_ext_test_entry 1 ov_ext_test_target)

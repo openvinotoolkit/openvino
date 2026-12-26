@@ -133,8 +133,7 @@ list(APPEND OV_EXT_MOCK_TARGETS ${pair_target})
 # passes, and it is not installed: the shipped library is a pure framework skeleton (src/extension/src/).
 #
 # As a MODULE it is the library the functional tests load (add_extension(path)); the unit test targets below include the
-# same file, so they see the providers and passes it declares in its anonymous namespace. The same source is also compiled
-# for the SPI 0 snapshot (mocks/sdk_synthetic_v0), which keeps the two-release adaptation mechanism exercised.
+# same file, so they see the providers and passes it declares in its anonymous namespace.
 #
 set(SAMPLE_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/mocks/sample/sample_extension.cpp)
 set(SAMPLE_TARGET ov_ext_sample_extension)
@@ -303,36 +302,6 @@ endif()
 
 install(TARGETS ${UNIT_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
 
-#
-# Prev SPI tests: the white-box test compiled against the SPI 0 snapshot (mocks/sdk_synthetic_v0), with the sample
-# extension source compiled against the snapshot as well (the same file, included as a whole). This is the mechanism
-# test of R31-5: with SPI 0 there is no pass slot and a provider that needs ArgKind::INOUT fails fast in validate().
-#
-# The snapshot directory comes first in the include path, so the SPI header is the snapshot one while every other header
-# is still the one of this tree (only the SPI layer is simulated, see mocks/sdk_synthetic_v0/README.md).
-#
-set(SDK_PREV_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/mocks/sdk_synthetic_v0/include)
-if(EXISTS ${SDK_PREV_INCLUDE_DIR}/openvino/runtime/extension/gpu_extension_api.hpp)
-    set(PREV_TEST_TARGET ov_runtime_extension_prev_spi_tests)
-    # One translation unit, the sample source first: its synthetic SPI 0 branch is then visible to the test that follows
-    # (the object and the binder it checks are the ones the sample MODULE would ship).
-    set(PREV_TEST_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/test_prev_spi_sample_under_test.cpp)
-    file(WRITE ${PREV_TEST_SOURCE}
-         "// Generated: tests/mocks/sample/sample_extension.cpp and tests/test_prev_spi.cpp, in one translation unit.\n"
-         "#define OV_EXT_SAMPLE_NO_ENTRY\n"
-         "#include \"${SAMPLE_SOURCE}\"\n"
-         "#include \"${CMAKE_CURRENT_SOURCE_DIR}/test_prev_spi.cpp\"\n")
-    add_executable(${PREV_TEST_TARGET} ${PREV_TEST_SOURCE})
-    # The snapshot comes first, so gpu_extension_api.hpp is the SPI 0 one. src/ is deliberately not on the include path:
-    # the binder of the library is SPI 1 code and is not compiled against the snapshot (R9); the SPI 0 half of the
-    # sample and of the test needs the SPI header only.
-    target_include_directories(${PREV_TEST_TARGET} BEFORE PRIVATE ${SDK_PREV_INCLUDE_DIR})
-    target_link_libraries(${PREV_TEST_TARGET} PRIVATE gtest_main openvino::runtime openvino::runtime::dev)
-    install(TARGETS ${PREV_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
-else()
-    message(STATUS "prev SPI tests are skipped: mocks/sdk_synthetic_v0 has no gpu_extension_api.hpp")
-endif()
-
 # The extension gates next to the tests they check, with the same layout as the build tree, so that
 # `ctest -L OV_EXT` in <ov package>/tests/tests runs them unchanged (the CI job job_cxx_unit_tests.yml does that).
 # OV_EXT_GATES_INSTALL_DIR is defined above, before the conditional targets that install into it.
@@ -348,10 +317,6 @@ install(TARGETS ${TEST_TARGET} ${UNIT_TEST_TARGET}
         RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
 install(TARGETS ${OV_EXT_MOCK_TARGETS}
         ${OV_EXT_MOCK_ARTIFACT_DESTINATION} COMPONENT tests EXCLUDE_FROM_ALL)
-if(TARGET ${PREV_TEST_TARGET})
-    install(TARGETS ${PREV_TEST_TARGET}
-            RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
-endif()
 # The check script of the installed gates, in its own directory as in the build tree, with the modules it imports (the
 # registry parser it shares with the op completeness check). ops.yaml is the input of check_exports.py.
 install(PROGRAMS ${OV_EXT_ROOT}/tools/check_exports.py ${OV_EXT_ROOT}/tools/check_op_completeness.py

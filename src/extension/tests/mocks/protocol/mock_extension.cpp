@@ -137,7 +137,7 @@ int32_t mock_query_impl(OvRuntimeExtensionInfo* info) noexcept {
 #    elif defined(MOCK_KIND_OV_PREV_MAJOR)
     info->ov_version_major -= 1;
 #    elif defined(MOCK_KIND_OV_PREV_RELEASE)
-    // A library built for the previous release N-1 (see mocks/sdk_prev/README.md).
+    // A library built for the previous release N-1.
     info->ov_version_major = OV_EXT_PREV_RELEASE_MAJOR;
     info->ov_version_minor = OV_EXT_PREV_RELEASE_MINOR;
     info->ov_version_patch = OV_EXT_PREV_RELEASE_PATCH;

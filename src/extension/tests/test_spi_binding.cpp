@@ -2,14 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// SPI binding of the GPU adapter layer. This file is compiled twice: against the SPI of this OpenVINO tree
-// (ov_runtime_extension_unit_tests) and against the SPI 0 snapshot of the previous release
-// (ov_runtime_extension_prev_spi_tests, see mocks/sdk_synthetic_v0/README.md). The SPI 1 binary checks:
+// SPI binding of the GPU adapter layer, against the single SPI of this OpenVINO tree (compiled into
+// ov_runtime_extension_unit_tests). It checks:
 //  - the framework skeleton of the library (src/extension/src/gpu/binder) is a GpuExtension that binds no provider and
 //    no pass (PR #30 ships the framework only);
-//  - the sample extension (mocks/sample/sample_extension.cpp) binds one provider and two PRE passes, ordered by priority;
-//  - the only version conditional of the repository, the synthetic branch of the sample, is compiled on SPI 1.
-// The SPI 0 binary has its own test, compiled only there (test_prev_spi.cpp).
+//  - the sample extension (mocks/sample/sample_extension.cpp) binds one provider and two PRE passes, ordered by priority.
 
 #include <gtest/gtest.h>
 
@@ -21,9 +18,6 @@
 #include "openvino/core/extension.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
 
-static_assert(OV_GPU_EXTENSION_SPI_VERSION >= 1,
-              "this file is the SPI 1 half; the SPI 0 test is test_prev_spi.cpp");
-
 #include "embedded_kernels.hpp"
 #include "gpu/binder/gpu_runtime_kernel_extension.hpp"
 
@@ -31,7 +25,7 @@ namespace {
 
 using namespace ov::intel_gpu::ext;
 
-// The sample extension (and its synthetic branch) lives in the anonymous namespace of
+// The sample extension lives in the anonymous namespace of
 // mocks/sample/sample_extension.cpp, which this executable compiles in (sample_extension_under_test.cpp).
 
 class MockRegistry final : public IGpuExtensionRegistry {
@@ -84,10 +78,6 @@ const GpuExtension& sample_gpu_extension() {
 }
 
 }  // namespace
-
-TEST(SpiBinding, SpiVersionIsDefined) {
-    EXPECT_GE(OV_GPU_EXTENSION_SPI_VERSION, 1);
-}
 
 //
 // Framework skeleton of the library (src/extension/src/gpu/binder): no version conditional, no provider, no pass.
@@ -143,13 +133,4 @@ TEST(SpiBinding, SecondBindingIntoTheSameRegistryFails) {
     error.clear();
     EXPECT_FALSE(ext.bind(registry, error));
     EXPECT_FALSE(error.empty());
-}
-
-// SPI 1 carries ArgKind::INOUT: a provider that needs an input written in place can express it, and the sample shows
-// both providers of its file.
-TEST(SpiBinding, InoutInputIsExpressible) {
-    static const ArgKind inout = ArgKind::INOUT;
-    EXPECT_EQ(static_cast<uint8_t>(inout), 4u);
-    EXPECT_NE(static_cast<uint8_t>(inout), static_cast<uint8_t>(ArgKind::INPUT));
-    EXPECT_NE(static_cast<uint8_t>(inout), static_cast<uint8_t>(ArgKind::OUTPUT));
 }

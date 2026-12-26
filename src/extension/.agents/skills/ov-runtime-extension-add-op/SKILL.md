@@ -1,6 +1,6 @@
 ---
 name: ov-runtime-extension-add-op
-description: Add a new public operation (ve<N>) with a GPU OpenCL (ocl) kernel to the OpenVINO runtime extension (src/extension) end to end - ops.yaml, spec, op class, entry registration, CMake, GPU provider, kernel, binder, tests and checks. Use when asked to add, implement, or scaffold a new extension op / kernel / provider, or to understand which files an extension op touches. Do NOT use for OpenVINO release or backport work (see ov-runtime-extension-release), for changing semantics of an existing op (needs a new ve<N>), or for ops inside the OpenVINO core/plugin (outside src/extension).
+description: Add a new public operation (ve<N>) with a GPU OpenCL (ocl) kernel to the OpenVINO runtime extension (src/extension) end to end - ops.yaml, spec, op class, entry registration, CMake, GPU provider, kernel, binder, tests and checks. Use when asked to add, implement, or scaffold a new extension op / kernel / provider, or to understand which files an extension op touches. Do NOT use for OpenVINO release or backport work (see `docs/release_maintenance.md`), for changing semantics of an existing op (needs a new ve<N>), or for ops inside the OpenVINO core/plugin (outside src/extension).
 ---
 
 # Add a public op with a GPU OCL kernel to the runtime extension
@@ -181,10 +181,9 @@ order**. `{ArgKind::INPUT, i}`, `{ArgKind::INOUT, i}` (an input also written in 
 
 `ArgKind::INOUT` (KV cache style operations): the kernel may write an input only when the argument is declared `INOUT`,
 and the GPU plugin enforces the three-layer rule (producer must be a `Parameter` / `ReadValueBase`, final graph and
-inference checks, see AGENTS.md). A provider that needs it must reject the node in `validate()` when the graphics stack
-it is built against cannot express it - never degrade the input to `ArgKind::INPUT`. SPI 1 (the first released SPI)
-carries `INOUT`, so production code never branches on the SPI; the mechanism is covered by the synthetic SPI 0 branch of
-the sample extension and `ov_runtime_extension_prev_spi_tests`.
+inference checks, see AGENTS.md). A provider that needs it must never degrade the input to `ArgKind::INPUT`. The SPI
+carries `INOUT`, so production code never branches on the SPI. See
+`src/plugins/intel_gpu/tests/unit/passes/external_op_inout_test.cpp` for the plugin-side contract of an `INOUT` input.
 
 ## Step 7 - OCL kernel
 
@@ -244,7 +243,8 @@ Kernel rules:
   kernel also writes in place (KV cache); the GPU plugin enforces a direct `Parameter` / `ReadValue` producer, no
   conversion or padding, and ordered sibling readers, and at inference rejects a bound tensor it has to copy (use a
   remote tensor or a USM host tensor of the same context). Declare it as `ArgKind::INOUT` — the released SPI always has
-  it, so no version conditional is needed (R9). See `tests/mocks/sample/sample_extension.cpp` (`SampleInoutProvider`) for a complete example.
+  it, so no version conditional is needed (R9). See `src/plugins/intel_gpu/tests/unit/passes/external_op_inout_test.cpp`
+  for the plugin-side contract of an `INOUT` input.
 - Different dtype needs `half` pragma (`cl_khr_fp16`) and `validate()` must check
   `device.supports_fp16`.
 - Only OpenCL C kernels are built and tested in this tree: `KernelLanguage` of the SPI has `OCL` only, there is no CM
@@ -310,13 +310,12 @@ build dir `build/`, binaries in `bin/intel64/Release/`):
 
 ```bash
 cmake --build build --target openvino_runtime_extension ov_ext_sample_extension ov_runtime_extension_tests \
-      ov_runtime_extension_unit_tests ov_runtime_extension_prev_spi_tests openvino_intel_gpu_plugin -j
+      ov_runtime_extension_unit_tests openvino_intel_gpu_plugin -j
 bin/intel64/Release/ov_runtime_extension_tests
 bin/intel64/Release/ov_runtime_extension_unit_tests
-bin/intel64/Release/ov_runtime_extension_prev_spi_tests
 python3 src/extension/tools/check_purity.py --all
 python3 src/extension/tools/check_op_completeness.py
-(cd build && ctest -L OV_EXT --output-on-failure)   # every gate, incl. exports, SONAME, snapshot and hash tests
+(cd build && ctest -L OV_EXT --output-on-failure)   # every gate, incl. exports, SONAME and hash tests
 ```
 
 Also check `git diff --stat`: adding an op should change only `src/extension/**`
@@ -341,7 +340,7 @@ layout below are all in `tests/mocks/sample/sample_extension.cpp`.
 | Build | `src/extension/CMakeLists.txt` (globs, no per-file edits), `src/extension/tests/CMakeLists.txt` |
 | Tests | `src/extension/tests/test_public_op.cpp`, `src/extension/tests/test_provider_logic.cpp`, `src/extension/tests/test_spi_binding.cpp`, `src/extension/tests/test_ext_scale_add_gpu.cpp`, `src/extension/tests/test_utils.hpp` |
 | Sample (reference, test only) | `src/extension/tests/mocks/sample/sample_extension.cpp` |
-| Checks | `src/extension/tools/check_op_completeness.py`, `src/extension/tools/check_purity.py`, `src/extension/tools/check_spi_snapshot.py`, `src/extension/tools/test_embed_kernels.py` (all run by `ctest -L OV_EXT`) |
+| Checks | `src/extension/tools/check_op_completeness.py`, `src/extension/tools/check_purity.py`, `src/extension/tools/test_embed_kernels.py` (all run by `ctest -L OV_EXT`) |
 | Read only (OV side, do not edit) | `src/inference/dev_api/openvino/runtime/extension/{gpu_extension_api,kernel_provider_extension}.hpp` |
 
 ## Common mistakes
@@ -355,7 +354,7 @@ layout below are all in `tests/mocks/sample/sample_extension.cpp`.
 - `internal_buffers()` or `infer_outputs()` depending on tensor values.
 - `gws` not a multiple of `lws`.
 - Tests that include the op class in `ov_runtime_extension_tests` (belongs in the unit target).
-- Adding an `#if OV_GPU_EXTENSION_SPI_VERSION` to production code: the SPI of a release is single (R9).
+- Adding a version conditional on the SPI to any source: the tree is built for exactly one SPI (R9).
 - Registering a pass at `POST_GPU_TRANSFORMATIONS`: the SPI has PRE only, register the pass after the one it extends.
 - Changing an existing op's semantics instead of adding a new `ve<N>`.
 - Registering a provider for an OpenVINO op type (e.g. `ov::op::v1::Add`) to replace its kernel: the GPU plugin

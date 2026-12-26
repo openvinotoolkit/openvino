@@ -13,12 +13,9 @@
 // Layout: one file, one MODULE, like tests/mocks/complex/pair_extension.cpp. The kernel source is an inline string and
 // the content hash is a literal, so the sample depends neither on generated headers nor on the sources of the library.
 //
-// The same source is compiled twice (tests/CMakeLists.txt):
-//   * against the GPU SPI of this tree: ov_ext_sample_extension (the MODULE the functional tests load) and, compiled
-//     into the unit tests, the implementation of the tests of the SPI 1 layout;
-//   * against the SPI 0 snapshot sdk_synthetic_v0: compiled into ov_runtime_extension_prev_spi_tests.
-// The only `#if OV_GPU_EXTENSION_SPI_VERSION` of the repository lives in this file, in the synthetic branches marked
-// "synthetic" below; `check_purity.py --no-version-ifs` allows it there and nowhere else.
+// The same source is compiled twice (tests/CMakeLists.txt): as ov_ext_sample_extension (the MODULE the functional tests
+// load) and, compiled into the unit tests, as the implementation of the tests of the SPI. It is built against the single
+// SPI of this tree and carries no version conditional.
 //
 // Two compile-time macros build the order-sensitive variants of the pass fingerprint (tests/CMakeLists.txt):
 //   OV_EXT_SAMPLE_EXT_NAME          the extension_name of the MODULE (default "ov_ext_sample_extension");
@@ -124,9 +121,6 @@ private:
 
 }  // namespace ov::op::extension::ve1
 
-// synthetic -- the passes are bound by a binder that carries their content hash, an interface SPI 0 does not have.
-#if OV_GPU_EXTENSION_SPI_VERSION >= 1
-
 namespace ov::op::extension::pass {
 namespace {
 
@@ -206,8 +200,6 @@ public:
 
 }  // namespace ov::op::extension::pass
 
-#endif  // synthetic: OV_GPU_EXTENSION_SPI_VERSION >= 1 (passes)
-
 namespace {
 
 using namespace ov::intel_gpu::ext;
@@ -228,26 +220,13 @@ __kernel void KERNEL_NAME(const __global T* restrict x, __global T* restrict y, 
 }
 )CL";
 
-// The kernel of a provider that writes one of its inputs in place (ArgKind::INOUT).
-constexpr const char* kInoutKernel = R"CL(
-// y = x + 1.0, where y is the same buffer as x.
-__kernel void KERNEL_NAME(__global float* x, __global float* y, uint n) {
-    const uint i = get_global_id(0);
-    if (i < n) {
-        y[i] = x[i] + 1.0f;
-    }
-}
-)CL";
-
-#if OV_GPU_EXTENSION_SPI_VERSION >= 1
-// synthetic -- SPI 1 provider only: an attribute as an OpenCL C float literal with enough precision.
+// An attribute as an OpenCL C float literal with enough precision.
 std::string float_literal(double v) {
     std::ostringstream ss;
     ss.imbue(std::locale::classic());
     ss << std::setprecision(9) << std::showpoint << static_cast<float>(v) << "f";
     return ss.str();
 }
-#endif
 
 void fill_dispatch(const RuntimeView& view, DispatchSpec& out) {
     const size_t n = view.inputs.at(0).element_count();
@@ -256,8 +235,6 @@ void fill_dispatch(const RuntimeView& view, DispatchSpec& out) {
     out.lws = {kLocalSize, 1, 1};
     out.scalars = {Scalar::make_u32(static_cast<uint32_t>(n))};
 }
-
-#if OV_GPU_EXTENSION_SPI_VERSION >= 1
 
 /// @brief Single stage OpenCL provider of ve1::SampleScaleAdd.
 class SampleScaleAddProvider final : public IGpuKernelProvider {
@@ -307,38 +284,6 @@ public:
     }
 };
 
-/// @brief Provider that needs an input written in place (ArgKind::INOUT). SPI 1 expresses it; the extension does not
-/// bind it (a plugin would refuse such an input outside a Parameter / ReadValue producer), the test host binds it.
-class SampleInoutProvider final : public IGpuKernelProvider {
-public:
-    std::string provider_id() const override {
-        return "SampleInout@ve1";
-    }
-    std::string content_hash() const override {
-        return "ov-ext-sample-inout-v1";
-    }
-    bool validate(const NodeView& view) const override {
-        return view.inputs.size() == 1 && view.outputs.size() == 1 && view.inputs[0].type == ov::element::f32;
-    }
-    std::vector<TensorDesc> infer_outputs(const NodeView& view) const override {
-        return {view.inputs.at(0)};
-    }
-    std::vector<uint32_t> inout_inputs(const NodeView&) const override {
-        return {0};
-    }
-    std::vector<StageSpec> make_stages(const NodeView& view) const override {
-        StageSpec stage;
-        stage.name = "inplace";
-        stage.language = KernelLanguage::OCL;
-        stage.source = kInoutKernel;
-        stage.args = {{ArgKind::INOUT, 0}, {ArgKind::OUTPUT, 0}, {ArgKind::SCALAR, 0}};
-        return {stage};
-    }
-    void dispatch(uint32_t /*stage_idx*/, const RuntimeView& view, DispatchSpec& out) const override {
-        fill_dispatch(view, out);
-    }
-};
-
 class SampleGpuExtension final : public GpuExtension {
 public:
     const char* content_hash() const noexcept override {
@@ -379,121 +324,20 @@ public:
     }
 };
 
-#else
-
-// synthetic -- SPI 0 (tests/mocks/sdk_synthetic_v0, see its README): one binder interface carrying its version as a
-// separate argument, no ArgKind::INOUT, no GpuExtension and no pass content hash, so no plugin pass.
-
-constexpr ArgKind kSpi0Input = ArgKind::INPUT;
-constexpr ArgKind kSpi0Output = ArgKind::OUTPUT;
-constexpr ArgKind kSpi0Scalar = ArgKind::SCALAR;
-
-/// @brief ve1::SampleScaleAdd under SPI 0 (the op outlives the SPI of the binder).
-class SampleScaleAddProvider final : public IGpuKernelProvider {
-public:
-    std::string provider_id() const override {
-        return "SampleScaleAdd@ve1";
-    }
-    std::string content_hash() const override {
-        return "ov-ext-sample-scale-add-spi0-v1";
-    }
-    bool validate(const NodeView& view) const override {
-        return view.inputs.size() == 1 && view.outputs.size() == 1 && view.inputs[0].type == ov::element::f32;
-    }
-    std::vector<TensorDesc> infer_outputs(const NodeView& view) const override {
-        return {view.inputs.at(0)};
-    }
-    std::vector<StageSpec> make_stages(const NodeView& view) const override {
-        StageSpec stage;
-        stage.name = "main";
-        stage.language = KernelLanguage::OCL;
-        stage.source = kScaleAddKernel;
-        stage.args = {{kSpi0Input, 0}, {kSpi0Output, 0}, {kSpi0Scalar, 0}};
-        return {stage};
-    }
-    void dispatch(uint32_t /*stage_idx*/, const RuntimeView& view, DispatchSpec& out) const override {
-        fill_dispatch(view, out);
-    }
-};
-
-/// @brief A provider that needs an input written in place.
-/// @details SPI 0 cannot express ArgKind::INOUT. Silently degrading the input to ArgKind::INPUT would let the kernel
-/// write a read-only input, so validate() fails fast with the reason instead (the R31-5 mechanism).
-class SampleInoutProvider final : public IGpuKernelProvider {
-public:
-    std::string provider_id() const override {
-        return "SampleInout@ve1";
-    }
-    std::string content_hash() const override {
-        return "ov-ext-sample-inout-spi0-v1";
-    }
-    bool validate(const NodeView& /*view*/) const override {
-        OPENVINO_THROW("SampleInoutProvider: ArgKind::INOUT is not available in OV_GPU_EXTENSION_SPI_VERSION ",
-                       OV_GPU_EXTENSION_SPI_VERSION,
-                       ": the operation needs an input written in place, and this SPI cannot express it. "
-                       "An input is never silently degraded to ArgKind::INPUT.");
-    }
-    std::vector<TensorDesc> infer_outputs(const NodeView& view) const override {
-        return {view.inputs.at(0)};
-    }
-    std::vector<StageSpec> make_stages(const NodeView& view) const override {
-        StageSpec stage;
-        stage.name = "inplace";
-        stage.language = KernelLanguage::OCL;
-        stage.source = kInoutKernel;
-        stage.args = {{kSpi0Input, 0}, {kSpi0Output, 0}, {kSpi0Scalar, 0}};
-        return {stage};
-    }
-    void dispatch(uint32_t /*stage_idx*/, const RuntimeView& /*view*/, DispatchSpec& /*out*/) const override {}
-};
-
-/// @brief SPI 0 binder: the plugin passes of the SPI 1 layout do not exist, and neither does the capability the binder
-/// is looked up by, so the extension reports no GPU capability at all.
-class SampleSpi0Binder final : public IGpuExtensionBinder_v1 {
-public:
-    bool bind_kernels(IGpuKernelRegistry& registry) const override {
-        return registry.register_provider(ov::op::extension::ve1::SampleScaleAdd::get_type_info_static(),
-                                          std::make_shared<SampleScaleAddProvider>());
-    }
-    bool bind_passes(IGpuPassRegistry& /*registry*/) const override {
-        return true;
-    }
-};
-
-class SampleGpuExtensionSpi0 final : public ov::KernelProviderExtension {
-public:
-    const char* get_target_device() const noexcept override {
-        return "GPU";
-    }
-    // SPI 0 keeps the SPI 1 binder id: the id of a binder that does not exist here, so no capability is reported.
-    const void* query_interface(const char* interface_id) const noexcept override {
-        (void)interface_id;
-        return nullptr;
-    }
-};
-
-#endif
-
 // The extension objects of the sample.
 #if defined(OV_EXT_SAMPLE_NO_ENTRY)
 // Only the unit tests, which check the binders directly, compile this file in: nothing calls the factory there.
 [[maybe_unused]]
 #endif
 std::vector<ov::Extension::Ptr> make_sample_extensions() {
-    // synthetic
-#if OV_GPU_EXTENSION_SPI_VERSION >= 1
     return {std::make_shared<ov::OpExtension<ov::op::extension::ve1::SampleScaleAdd>>(),
             std::make_shared<SampleGpuExtension>()};
-#else
-    return {std::make_shared<ov::OpExtension<ov::op::extension::ve1::SampleScaleAdd>>(),
-            std::make_shared<SampleGpuExtensionSpi0>()};
-#endif
 }
 
 }  // namespace
 
-// The entry point exists only in the sample MODULE: the unit tests and the prev SPI test compile this file in as well
-// (one copy of the providers and passes), and the two C entry points would then be defined twice in one executable.
+// The entry point exists only in the sample MODULE: the unit tests compile this file in as well (one copy of the
+// providers and passes), and the two C entry points would then be defined twice in one executable.
 #if !defined(OV_EXT_SAMPLE_NO_ENTRY)
 OPENVINO_RUNTIME_EXTENSION_ENTRY(OV_EXT_SAMPLE_EXT_NAME,
                                  "0.0.0",

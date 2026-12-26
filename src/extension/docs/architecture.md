@@ -94,17 +94,13 @@ flowchart LR
     the same `runtime_requirements_version` with and without the passes, and the import does not compare it against
     anything (a stale pass set is excluded by the cache key, not detected on import).
 
-## Two OpenVINO releases from one source
+## One source per OpenVINO release
 
-The same `src/extension/` source is built once for master and once for the previous release (N-1), each time against the
-SDK of the release it is meant for (never one binary for two releases). The production sources carry no
-`#if OV_GPU_EXTENSION_SPI_VERSION` at all: the first released SPI already contains `ArgKind::INOUT` and
-`GpuExtension`, so the binder is written against exactly one SPI (`check_purity.py --no-version-ifs`, R9). The
-adaptation mechanism is executed, not documented, by the sample extension: the same
-`tests/mocks/sample/sample_extension.cpp` is compiled against the synthetic SPI 0 snapshot
-(`tests/mocks/sdk_synthetic_v0`) and checked by `ov_runtime_extension_prev_spi_tests` (no pass slot under SPI 0, an
-`INOUT` requirement fails fast in `validate()`). The real N-1 snapshot (`tests/mocks/sdk_prev`) stays empty until the
-first release branch is cut. The SONAME of the library follows the one of `libopenvino`.
+Each release branch carries its own `src/extension/` source and is built against the SDK of the release it is meant for:
+`master` for master OV, `extension/releases/<N>` for OV N and `extension/releases/<N-1>` for OV N-1. Every source of the
+tree, the tests included, is written against exactly one SPI: the SPI has no version macro and the code carries no
+version conditional (`check_purity.py`: R9). N-1 is a release branch of its own, so the tree keeps no simulation of an
+older SPI. The SONAME of the library follows the one of `libopenvino`.
 
 ## Lifetime
 

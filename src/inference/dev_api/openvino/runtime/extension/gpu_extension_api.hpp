@@ -44,13 +44,6 @@
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/pass/manager.hpp"
 
-/**
- * @brief Version of this SPI (binder, providers, registries and the data description). Incremented by one with every
- * change of the SPI. A runtime extension that supports more than one OpenVINO release selects the code of an older SPI
- * with it (only in the thin adapter layer of the extension, never in operation, provider or pass code).
- */
-#define OV_GPU_EXTENSION_SPI_VERSION 1
-
 namespace ov::intel_gpu::ext {
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -383,11 +376,7 @@ enum class GpuPassStage : uint32_t {
 };
 
 /// @brief Read-only device / compilation context passed to pass callbacks.
-/// @details `struct_size` and `version` guard append-only evolution: a future field is appended after `device` and the
-/// reader checks `struct_size` before reading past the version it knows.
 struct GpuPassContext {
-    uint32_t struct_size = sizeof(GpuPassContext);
-    uint32_t version = 1;
     ov::element::Type inference_precision = ov::element::dynamic;
     DeviceCaps device;
 };

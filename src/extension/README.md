@@ -18,12 +18,10 @@ src/extension/
 │   └── gpu/binder/                        the GPU adapter layer, no version conditional at all
 ├── tests/
 │   ├── mocks/sample/      the sample extension (SampleScaleAdd, provider, two PRE passes), MODULE + unit tests
-│   ├── mocks/sdk_prev/    the real N-1 snapshot (README only until the Baseline B release branch is cut)
-│   ├── mocks/sdk_synthetic_v0/   synthetic SPI 0 snapshot: executes the two-release adaptation mechanism
-│   └── *.cpp              handshake, loading, lifecycle, sample op, provider logic, SPI binding, prev SPI
-├── tools/                 check_purity.py, check_op_completeness.py, check_exports.py, check_spi_snapshot.py,
-│                          test_version_script.py, test_embed_kernels.py
-└── .agents/skills/        ov-runtime-extension-add-op, ov-runtime-extension-release
+│   └── *.cpp              handshake, loading, lifecycle, sample op, provider logic, SPI binding
+├── tools/                 check_purity.py, check_op_completeness.py, check_exports.py, test_version_script.py,
+│                          test_embed_kernels.py
+└── .agents/skills/        ov-runtime-extension-add-op
 ```
 
 ## Build
@@ -107,15 +105,14 @@ plugin-side passes — PRE transformations only). The GPU plugin executes provid
 generic `external_op` primitive (the exec graph reports the extension op type, e.g. `SampleScaleAdd` for the sample,
 with `ext_provider`, `ext_attr.*` and the fused op names), supports static and dynamic shapes, and stores
 `provider_id` + `content_hash` in exported blobs so cached models are rebuilt when the kernels change. The adapter
-`src/gpu/binder/` has no `#if OV_GPU_EXTENSION_SPI_VERSION`: it is built for exactly one SPI.
+`src/gpu/binder/` has no version conditional: it is built for exactly the SPI of this tree.
 
 ## Tests
 
 ```bash
 bin/intel64/Release/ov_runtime_extension_tests       # functional: OpenVINO API only (handshake, loading, sample op)
 bin/intel64/Release/ov_runtime_extension_unit_tests  # white-box: framework binder + sample provider logic and passes
-bin/intel64/Release/ov_runtime_extension_prev_spi_tests  # the same sample against the synthetic SPI 0 snapshot
-(cd build && ctest -L OV_EXT --output-on-failure)    # every extension gate: checks, exports, SONAME, snapshots, tests
+(cd build && ctest -L OV_EXT --output-on-failure)    # every extension gate: checks, exports, SONAME, tests
 ```
 
 GPU tests are skipped when no GPU device is available. `ov_runtime_extension_devapi_tests` and the header compile tests

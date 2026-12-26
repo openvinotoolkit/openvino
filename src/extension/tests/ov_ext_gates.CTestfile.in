@@ -50,10 +50,9 @@ set(OV_EXT_ENV
 add_test(ov_ext_exports ${OV_EXT_PYTHON} "${OV_EXT_GATES_DIR}/tools/check_exports.py" --lib ${OV_EXT_PKG_LIB})
 add_test(ov_ext_functional_tests "${OV_EXT_GATES_DIR}/ov_runtime_extension_tests")
 add_test(ov_ext_unit_tests "${OV_EXT_GATES_DIR}/ov_runtime_extension_unit_tests")
-add_test(ov_ext_prev_spi_tests "${OV_EXT_GATES_DIR}/ov_runtime_extension_prev_spi_tests")
 @OV_EXT_DEVAPI_TEST_BLOCK@
 
-set_tests_properties(ov_ext_functional_tests ov_ext_unit_tests ov_ext_prev_spi_tests
+set_tests_properties(ov_ext_functional_tests ov_ext_unit_tests
                      PROPERTIES LABELS "OV_EXT" ENVIRONMENT "${OV_EXT_ENV}")
 set_tests_properties(ov_ext_exports PROPERTIES LABELS "OV_EXT" SKIP_RETURN_CODE 77)
 @OV_EXT_DEVAPI_TEST_PROPERTIES@

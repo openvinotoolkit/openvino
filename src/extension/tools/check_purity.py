@@ -6,12 +6,9 @@
 
 --ov-tree       R1: OpenVINO sources outside src/extension do not reference the extension.
 --ext-includes  R3/R5: the extension includes only public / dev API OpenVINO headers and its own headers;
-                R14: it does not include GenAI headers (openvino/genai/**).
+                R14: it does not include GenAI headers (openvino/genai/**); R9: no OpenVINO version conditional.
 --dev-api       R12: the developer API headers (include/openvino/extension/dev) include only OpenVINO public headers and
                 developer API headers of the extension.
---no-version-ifs R9: no OpenVINO version conditionals in the extension sources; OV_GPU_EXTENSION_SPI_VERSION (adaptation to
-                the SPI of the previous release) only in tests/mocks/sample/sample_extension.cpp: the production sources
-                (src/) have none at all, the binder included; the tests (tests/, snapshot headers included) only define it.
 --interface-libs D5: the PUBLIC interface of openvino::runtime::extension exposes no dev-internal target
                 (no *::dev, no *::util), neither in the install export
                 (OpenVINORuntimeExtensionTargets.cmake) nor in the PUBLIC / INTERFACE section of the exported SHARED target
@@ -21,7 +18,7 @@
                 a ';'-separated list in which no entry is dev-internal.
 --public-api BASE R11: no diff against BASE (a git revision, or 'auto' for the merge-base with master) in the OpenVINO
                 public API paths. Exits with 77 (ctest skip) if BASE cannot be resolved.
---all           --ov-tree, --ext-includes, --dev-api, --no-version-ifs and --interface-libs.
+--all           --ov-tree, --ext-includes, --dev-api and --interface-libs.
 """
 
 import argparse
@@ -73,17 +70,8 @@ OV_DEV_API_INCLUDE_PREFIXES = (
     "ov_ops/",
     "transformations/",
 )
-# R9: the SPI version conditional exists only in the synthetic branch of the test mock. The production sources (src/,
-# src/gpu/binder/ included) have none: the first released SPI already carries ArgKind::INOUT and
-# GpuExtension::bind(), so the adapter the library ships is built for exactly one SPI. The tests (tests/, the tests of the
-# extension library and of the mocks included) neither: they select their SPI half with a static_assert.
-SPI_VERSION_ALLOWED_FILES = (EXT_DIR / "tests" / "mocks" / "sample" / "sample_extension.cpp",)
-# A snapshot directory may define the macro (that is its SPI), but it never selects between branches.
-SPI_SNAPSHOT_DIRS = (EXT_DIR / "tests" / "mocks" / "sdk_prev", EXT_DIR / "tests" / "mocks" / "sdk_synthetic_v0")
-SPI_CONDITIONAL_RE = re.compile(r"^\s*#\s*(if|elif|ifdef|ifndef)\b.*OV_GPU_EXTENSION_SPI_VERSION", re.MULTILINE)
-SPI_DEFINE_RE = re.compile(r"^\s*#\s*define\s+OV_GPU_EXTENSION_SPI_VERSION", re.MULTILINE)
-# R9 scans the production sources (include/, src/) and the tests (tests/, the snapshot headers and tests/mocks/
-# included): a test that needs one SPI half selects it with static_assert, never with an #if on the macro.
+# R9 scans the production sources (include/, src/) and the tests (tests/ and tests/mocks/ included): the extension is
+# built for exactly one SPI, the one of this tree, so no source selects a branch on a version of it.
 VERSION_IF_SCAN_DIRS = ("include", "src", "tests")
 # D5: what the consumers of the library link, and must never see.
 VERSION_IF_RE = re.compile(r"^\s*#\s*(if|elif|ifdef|ifndef)\b.*OPENVINO_VERSION", re.MULTILINE)
@@ -189,10 +177,6 @@ def check_dev_api() -> list:
     return errors
 
 
-def is_snapshot(path: Path) -> bool:
-    return any(snapshot in path.parents for snapshot in SPI_SNAPSHOT_DIRS)
-
-
 def version_if_sources():
     for sub in VERSION_IF_SCAN_DIRS:
         for path in sorted((EXT_DIR / sub).rglob("*")):
@@ -200,7 +184,7 @@ def version_if_sources():
                 yield path
 
 
-def check_no_version_ifs() -> list:
+def check_version_conditionals() -> list:
     errors = []
     for path in version_if_sources():
         rel = path.relative_to(OV_ROOT).as_posix()
@@ -208,23 +192,6 @@ def check_no_version_ifs() -> list:
         for match in VERSION_IF_RE.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
             errors.append(f"R9 {rel}:{line}: OpenVINO version conditional")
-        if is_snapshot(path):
-            # A snapshot defines its SPI; it must not contain a branch on it (that would be a dead branch detector for
-            # a snapshot equal to master, see check_spi_snapshot.py).
-            for match in SPI_CONDITIONAL_RE.finditer(text):
-                line = text.count("\n", 0, match.start()) + 1
-                errors.append(f"R9 {rel}:{line}: a snapshot defines OV_GPU_EXTENSION_SPI_VERSION and must not branch on it")
-            continue
-        if path in SPI_VERSION_ALLOWED_FILES:
-            continue
-        # A production or test source may quote the macro (e.g. static_assert(OV_GPU_EXTENSION_SPI_VERSION >= 1)), but
-        # neither select a branch on it nor define it.
-        for pattern, what in ((SPI_CONDITIONAL_RE, "branch"), (SPI_DEFINE_RE, "define")):
-            for match in pattern.finditer(text):
-                line = text.count("\n", 0, match.start()) + 1
-                errors.append(f"R9 {rel}:{line}: OV_GPU_EXTENSION_SPI_VERSION is allowed only in "
-                              f"tests/mocks/sample/sample_extension.cpp (synthetic branch); no other file may {what} on "
-                              "it, the production sources and the tests alike")
     return errors
 
 
@@ -323,7 +290,6 @@ def main() -> int:
     parser.add_argument("--ov-tree", action="store_true")
     parser.add_argument("--ext-includes", action="store_true")
     parser.add_argument("--dev-api", action="store_true")
-    parser.add_argument("--no-version-ifs", action="store_true")
     parser.add_argument("--interface-libs", action="store_true")
     parser.add_argument("--interface-link-libraries", metavar="LIST",
                         help="INTERFACE_LINK_LIBRARIES of openvino_runtime_extension, ';'-separated (implies --interface-libs)")
@@ -332,8 +298,7 @@ def main() -> int:
     args = parser.parse_args()
     if args.interface_link_libraries is not None:
         args.interface_libs = True
-    if not (args.ov_tree or args.ext_includes or args.dev_api or args.no_version_ifs or args.interface_libs or
-            args.public_api or args.all):
+    if not (args.ov_tree or args.ext_includes or args.dev_api or args.interface_libs or args.public_api or args.all):
         args.all = True
 
     errors = []
@@ -347,10 +312,9 @@ def main() -> int:
         errors += check_ov_tree()
     if args.all or args.ext_includes:
         errors += check_ext_includes()
+        errors += check_version_conditionals()
     if args.all or args.dev_api:
         errors += check_dev_api()
-    if args.all or args.no_version_ifs:
-        errors += check_no_version_ifs()
     if args.all or args.interface_libs:
         errors += check_interface_libraries(args.interface_link_libraries)
 
