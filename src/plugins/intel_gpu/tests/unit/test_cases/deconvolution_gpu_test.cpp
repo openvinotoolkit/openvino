@@ -123,6 +123,27 @@ VVVF<OutputT> reference_deconvolution(
 
     const OutputT bias_out = static_cast<OutputT>(bias);
 
+    // Convert to the accumulator type once and flatten, so the hot loop does no
+    // per-product type conversion and no nested-vector indexing.
+    const size_t uin_z = static_cast<size_t>(in_z), uin_y = static_cast<size_t>(in_y), uin_x = static_cast<size_t>(in_x);
+    const size_t uf_z = static_cast<size_t>(filter_z), uf_y = static_cast<size_t>(filter_y), uf_x = static_cast<size_t>(filter_x);
+    const size_t in_ch_size = uin_z * uin_y * uin_x;
+    const size_t wei_ch_size = uf_z * uf_y * uf_x;
+    std::vector<AccumulatorT> in_flat(ifm * in_ch_size);
+    std::vector<AccumulatorT> wei_flat(ifm * wei_ch_size);
+    for (size_t c = 0; c < ifm; ++c) {
+        size_t idx = c * in_ch_size;
+        for (size_t z = 0; z < uin_z; ++z)
+            for (size_t y = 0; y < uin_y; ++y)
+                for (size_t x = 0; x < uin_x; ++x)
+                    in_flat[idx++] = static_cast<AccumulatorT>(input[input_f_start + c][z][y][x]);
+        idx = c * wei_ch_size;
+        for (size_t z = 0; z < uf_z; ++z)
+            for (size_t y = 0; y < uf_y; ++y)
+                for (size_t x = 0; x < uf_x; ++x)
+                    wei_flat[idx++] = static_cast<AccumulatorT>(weights[c][z][y][x]);
+    }
+
     for (size_t oz = 0; oz < static_cast<size_t>(out_z); ++oz) {
         for (size_t oy = 0; oy < static_cast<size_t>(out_y); ++oy) {
             for (size_t ox = 0; ox < static_cast<size_t>(out_x); ++ox) {
@@ -130,10 +151,10 @@ VVVF<OutputT> reference_deconvolution(
                 for (const auto& tz : taps_z[oz]) {
                     for (const auto& ty : taps_y[oy]) {
                         for (const auto& tx : taps_x[ox]) {
+                            const size_t in_off = (tz.in * uin_y + ty.in) * uin_x + tx.in;
+                            const size_t wei_off = (tz.wei * uf_y + ty.wei) * uf_x + tx.wei;
                             for (size_t ifi = 0; ifi < ifm; ++ifi) {
-                                auto in_val = input[input_f_start + ifi][tz.in][ty.in][tx.in];
-                                auto wei_val = weights[ifi][tz.wei][ty.wei][tx.wei];
-                                values.push_back(static_cast<AccumulatorT>(in_val) * static_cast<AccumulatorT>(wei_val));
+                                values.push_back(in_flat[ifi * in_ch_size + in_off] * wei_flat[ifi * wei_ch_size + wei_off]);
                             }
                         }
                     }
