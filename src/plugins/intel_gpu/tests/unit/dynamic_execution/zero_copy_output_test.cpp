@@ -14,7 +14,9 @@
 #include "intel_gpu/plugin/output_memory_block.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/topk.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/reference/matmul.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
@@ -652,4 +654,288 @@ TEST_F(ZeroCopyMultiOutputProducerTest, infer_request_indices_only) {
 
 TEST_F(ZeroCopyMultiOutputProducerTest, infer_request_indices_only_caller_usm_host) {
     run_infer_request(true);
+}
+
+// Dynamic output rebinding tests: USM host / USM device <-> plain host
+// across dynamic shape transitions (smaller -> larger, larger -> smaller,
+// unchanged shape after switch, and runtime-skippable producers).
+class ZeroCopyDynamicOutputRebindTest : public ::testing::Test {
+protected:
+    cldnn::engine& engine = get_test_engine();
+
+    void SetUp() override {
+        if (!engine.get_device_info().supports_usm) {
+            GTEST_SKIP() << "USM not supported on this device";
+        }
+    }
+
+    static std::shared_ptr<ov::Model> make_dynamic_relu_model(size_t cols) {
+        auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, static_cast<int64_t>(cols)});
+        auto relu = std::make_shared<ov::op::v0::Relu>(param);
+        return std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{param});
+    }
+
+    static std::shared_ptr<ov::Model> make_dynamic_relu_transpose_model(size_t d2) {
+        auto param = std::make_shared<ov::op::v0::Parameter>(
+            ov::element::f32, ov::PartialShape{-1, -1, static_cast<int64_t>(d2)});
+        auto relu = std::make_shared<ov::op::v0::Relu>(param);
+        auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 2, 1});
+        auto transpose = std::make_shared<ov::op::v1::Transpose>(relu, order);
+        return std::make_shared<ov::Model>(ov::OutputVector{transpose}, ov::ParameterVector{param});
+    }
+
+    static ov::Tensor make_input_tensor(const ov::Shape& shape, float base) {
+        ov::Tensor t(ov::element::f32, shape);
+        auto* data = t.data<float>();
+        for (size_t i = 0; i < t.get_size(); ++i) {
+            data[i] = base + static_cast<float>((i % 17) + 1) * 0.25f;
+        }
+        return t;
+    }
+
+    static void expect_relu_values(const ov::Tensor& actual, const ov::Shape& expected_shape, float base) {
+        ASSERT_EQ(actual.get_shape(), expected_shape);
+        const auto* data = actual.data<const float>();
+        for (size_t i = 0; i < actual.get_size(); ++i) {
+            const float expected = base + static_cast<float>((i % 17) + 1) * 0.25f;
+            ASSERT_FLOAT_EQ(data[i], expected) << "mismatch at index " << i;
+        }
+    }
+};
+
+TEST_F(ZeroCopyDynamicOutputRebindTest, usm_host_to_plain_host_growing_shapes) {
+    constexpr size_t cols = 16;
+    constexpr float sentinel = -99.0f;
+
+    ov::Core core;
+    auto context = core.get_default_context(get_engine_gpu_device_name()).as<ov::intel_gpu::ocl::ClContext>();
+    auto compiled = core.compile_model(make_dynamic_relu_model(cols), context, ov::hint::inference_precision(ov::element::f32));
+    auto request = compiled.create_infer_request();
+
+    // Call 1: small USM host tensor (remote USMTensor)
+    const ov::Shape shape1{1, cols};
+    auto usm_host = context.create_usm_host_tensor(ov::element::f32, shape1);
+    request.set_input_tensor(make_input_tensor(shape1, 1.0f));
+    request.set_output_tensor(usm_host);
+    OV_ASSERT_NO_THROW(request.infer());
+    {
+        const auto* ptr = static_cast<const float*>(usm_host.get());
+        for (size_t i = 0; i < ov::shape_size(shape1); ++i) {
+            ASSERT_FLOAT_EQ(ptr[i], 1.0f + static_cast<float>((i % 17) + 1) * 0.25f);
+        }
+    }
+
+    // Fill USM host buffer with sentinel to detect any stale writes after rebinding
+    std::fill_n(static_cast<float*>(usm_host.get()), ov::shape_size(shape1), sentinel);
+
+    // Call 2: switch to plain host tensor with larger shape
+    const ov::Shape shape2{2, cols};
+    ov::Tensor plain2(ov::element::f32, shape2);
+    request.set_input_tensor(make_input_tensor(shape2, 2.0f));
+    request.set_output_tensor(plain2);
+    OV_ASSERT_NO_THROW(request.infer());
+    expect_relu_values(plain2, shape2, 2.0f);
+
+    // Call 3: plain host tensor grows much larger
+    const ov::Shape shape3{1024, cols};
+    ov::Tensor plain3(ov::element::f32, shape3);
+    request.set_input_tensor(make_input_tensor(shape3, 3.0f));
+    request.set_output_tensor(plain3);
+    OV_ASSERT_NO_THROW(request.infer());
+    expect_relu_values(plain3, shape3, 3.0f);
+
+    // Call 4: plain host tensor at the SAME large shape (exposes stale small m_plugin_outputs re-bind)
+    ov::Tensor plain4(ov::element::f32, shape3);
+    request.set_input_tensor(make_input_tensor(shape3, 4.0f));
+    request.set_output_tensor(plain4);
+    OV_ASSERT_NO_THROW(request.infer());
+    expect_relu_values(plain4, shape3, 4.0f);
+
+    // Call 5: shrink back down to a smaller plain host tensor
+    const ov::Shape shape5{1, cols};
+    ov::Tensor plain5(ov::element::f32, shape5);
+    request.set_input_tensor(make_input_tensor(shape5, 5.0f));
+    request.set_output_tensor(plain5);
+    OV_ASSERT_NO_THROW(request.infer());
+    expect_relu_values(plain5, shape5, 5.0f);
+
+    // Original USM host buffer must remain untouched across all plain-host calls
+    const auto* usm_ptr = static_cast<const float*>(usm_host.get());
+    for (size_t i = 0; i < ov::shape_size(shape1); ++i) {
+        ASSERT_FLOAT_EQ(usm_ptr[i], sentinel) << "USM host buffer corrupted at index " << i;
+    }
+}
+
+TEST_F(ZeroCopyDynamicOutputRebindTest, usm_host_to_empty_plain_host_same_shape) {
+    constexpr size_t cols = 16;
+    constexpr float sentinel = -88.0f;
+
+    ov::Core core;
+    auto context = core.get_default_context(get_engine_gpu_device_name()).as<ov::intel_gpu::ocl::ClContext>();
+    auto compiled = core.compile_model(make_dynamic_relu_model(cols), context, ov::hint::inference_precision(ov::element::f32));
+    auto request = compiled.create_infer_request();
+
+    const ov::Shape shape{256, cols};
+    auto usm_host = context.create_usm_host_tensor(ov::element::f32, shape);
+    request.set_input_tensor(make_input_tensor(shape, 1.0f));
+    request.set_output_tensor(usm_host);
+    OV_ASSERT_NO_THROW(request.infer());
+
+    std::fill_n(static_cast<float*>(usm_host.get()), ov::shape_size(shape), sentinel);
+
+    // Rebind to an empty dynamic plain host tensor (shape {0}) at the SAME input shape
+    ov::Tensor plain_empty(ov::element::f32, ov::Shape{0});
+    request.set_input_tensor(make_input_tensor(shape, 2.0f));
+    request.set_output_tensor(plain_empty);
+    OV_ASSERT_NO_THROW(request.infer());
+    expect_relu_values(request.get_output_tensor(), shape, 2.0f);
+
+    const auto* usm_ptr = static_cast<const float*>(usm_host.get());
+    for (size_t i = 0; i < ov::shape_size(shape); ++i) {
+        ASSERT_FLOAT_EQ(usm_ptr[i], sentinel) << "USM host buffer corrupted at index " << i;
+    }
+}
+
+TEST_F(ZeroCopyDynamicOutputRebindTest, usm_host_to_plain_host_canary_and_runtime_skippable_producer) {
+    if (engine.get_device_info().dev_type != cldnn::device_type::integrated_gpu) {
+        GTEST_SKIP() << "Raw caller USM host output binding is iGPU-only";
+    }
+    constexpr size_t d1_skip = 1;
+    constexpr size_t d1_large = 4;
+    constexpr size_t d2 = 8;
+    constexpr float canary = -77.0f;
+
+    ov::Core core;
+    auto context = core.get_default_context(get_engine_gpu_device_name()).as<ov::intel_gpu::ocl::ClContext>();
+    auto compiled =
+        core.compile_model(make_dynamic_relu_transpose_model(d2), context, ov::hint::inference_precision(ov::element::f32));
+    auto request = compiled.create_infer_request();
+
+    // Allocate 2x space in USM host so the second half acts as canary guard bytes
+    auto usm_backing = context.create_usm_host_tensor(ov::element::f32, ov::Shape{2, d2, d1_skip});
+    auto* usm_data = static_cast<float*>(usm_backing.get());
+    const size_t single_elems = d1_skip * d2;
+    std::fill_n(usm_data, 2 * single_elems, canary);
+
+    // Call 1: d1 == 1 lets Transpose skip at runtime so the Relu producer borrows the bound USM host view
+    ov::Tensor usm_view(ov::element::f32, ov::Shape{1, d2, d1_skip}, usm_data);
+    request.set_input_tensor(make_input_tensor(ov::Shape{1, d1_skip, d2}, 1.0f));
+    request.set_output_tensor(usm_view);
+    OV_ASSERT_NO_THROW(request.infer());
+    for (size_t i = single_elems; i < 2 * single_elems; ++i) {
+        ASSERT_FLOAT_EQ(usm_data[i], canary) << "Canary overwritten on Call 1 at index " << i;
+    }
+
+    // Reset entire USM allocation to canary
+    std::fill_n(usm_data, 2 * single_elems, canary);
+
+    // Call 2: switch to plain host tensor at the SAME skippable shape and verify values
+    ov::Tensor plain_same(ov::element::f32, ov::Shape{1, d2, d1_skip});
+    request.set_input_tensor(make_input_tensor(ov::Shape{1, d1_skip, d2}, 2.0f));
+    request.set_output_tensor(plain_same);
+    OV_ASSERT_NO_THROW(request.infer());
+    expect_relu_values(plain_same, ov::Shape{1, d2, d1_skip}, 2.0f);
+
+    // Call 3 & 4: grow to a larger non-trivial transpose shape and repeat
+    const ov::Shape large_in{8, d1_large, d2};
+    const ov::Shape large_out{8, d2, d1_large};
+    for (float base : {3.0f, 4.0f}) {
+        ov::Tensor plain_large(ov::element::f32, large_out);
+        auto in = make_input_tensor(large_in, base);
+        request.set_input_tensor(in);
+        request.set_output_tensor(plain_large);
+        OV_ASSERT_NO_THROW(request.infer());
+        ASSERT_EQ(plain_large.get_shape(), large_out);
+        const auto* in_ptr = in.data<const float>();
+        const auto* out_ptr = plain_large.data<const float>();
+        for (size_t b = 0; b < 8; ++b) {
+            for (size_t i = 0; i < d1_large; ++i) {
+                for (size_t j = 0; j < d2; ++j) {
+                    ASSERT_FLOAT_EQ(out_ptr[(b * d2 + j) * d1_large + i], in_ptr[(b * d1_large + i) * d2 + j]);
+                }
+            }
+        }
+    }
+
+    // Entire USM host buffer (active region + canary) must remain untouched
+    for (size_t i = 0; i < 2 * single_elems; ++i) {
+        ASSERT_FLOAT_EQ(usm_data[i], canary) << "USM host buffer overwritten after plain-host rebind at index " << i;
+    }
+}
+
+TEST_F(ZeroCopyDynamicOutputRebindTest, plain_host_usm_host_usm_device_roundtrip) {
+    constexpr size_t cols = 16;
+    constexpr float sentinel = -66.0f;
+
+    ov::Core core;
+    auto context = core.get_default_context(get_engine_gpu_device_name()).as<ov::intel_gpu::ocl::ClContext>();
+    auto compiled = core.compile_model(make_dynamic_relu_model(cols), context, ov::hint::inference_precision(ov::element::f32));
+    auto request = compiled.create_infer_request();
+
+    // 1. Plain host
+    {
+        const ov::Shape s{2, cols};
+        ov::Tensor out(ov::element::f32, s);
+        request.set_input_tensor(make_input_tensor(s, 1.0f));
+        request.set_output_tensor(out);
+        OV_ASSERT_NO_THROW(request.infer());
+        expect_relu_values(out, s, 1.0f);
+    }
+
+    // 2. Plain host -> USM host (larger)
+    auto usm_host = context.create_usm_host_tensor(ov::element::f32, ov::Shape{4, cols});
+    {
+        const ov::Shape s{4, cols};
+        request.set_input_tensor(make_input_tensor(s, 2.0f));
+        request.set_output_tensor(usm_host);
+        OV_ASSERT_NO_THROW(request.infer());
+        const auto* ptr = static_cast<const float*>(usm_host.get());
+        for (size_t i = 0; i < ov::shape_size(s); ++i) {
+            ASSERT_FLOAT_EQ(ptr[i], 2.0f + static_cast<float>((i % 17) + 1) * 0.25f);
+        }
+        std::fill_n(static_cast<float*>(usm_host.get()), ov::shape_size(s), sentinel);
+    }
+
+    // 3. USM host -> USM device (larger)
+    {
+        const ov::Shape s{8, cols};
+        auto usm_dev = context.create_usm_device_tensor(ov::element::f32, s);
+        request.set_input_tensor(make_input_tensor(s, 3.0f));
+        request.set_output_tensor(usm_dev);
+        OV_ASSERT_NO_THROW(request.infer());
+        ov::Tensor host_copy(ov::element::f32, s);
+        usm_dev.copy_to(host_copy);
+        expect_relu_values(host_copy, s, 3.0f);
+    }
+
+    // 4. USM device -> Plain host (smaller, then larger, then repeated larger)
+    for (const auto& [rows, base] : std::vector<std::pair<size_t, float>>{{2, 4.0f}, {512, 5.0f}, {512, 6.0f}, {1, 7.0f}}) {
+        const ov::Shape s{rows, cols};
+        ov::Tensor out(ov::element::f32, s);
+        request.set_input_tensor(make_input_tensor(s, base));
+        request.set_output_tensor(out);
+        OV_ASSERT_NO_THROW(request.infer());
+        expect_relu_values(out, s, base);
+    }
+
+    // Verify USM host sentinel remained untouched during USM-device and plain-host calls
+    {
+        const ov::Shape s{4, cols};
+        const auto* ptr = static_cast<const float*>(usm_host.get());
+        for (size_t i = 0; i < ov::shape_size(s); ++i) {
+            ASSERT_FLOAT_EQ(ptr[i], sentinel) << "USM host buffer corrupted before step 5 at index " << i;
+        }
+    }
+
+    // 5. Plain host -> USM host again
+    {
+        const ov::Shape s{4, cols};
+        request.set_input_tensor(make_input_tensor(s, 8.0f));
+        request.set_output_tensor(usm_host);
+        OV_ASSERT_NO_THROW(request.infer());
+        const auto* ptr = static_cast<const float*>(usm_host.get());
+        for (size_t i = 0; i < ov::shape_size(s); ++i) {
+            ASSERT_FLOAT_EQ(ptr[i], 8.0f + static_cast<float>((i % 17) + 1) * 0.25f);
+        }
+    }
 }
