@@ -525,6 +525,7 @@ Json runtime_keys(const ov::RTMap& info, bool node = false) {
     static const std::set<std::string> semantic{"gguf.token_embedding",
                                                 "gguf.per_layer_token_embedding",
                                                 "gguf.draft_context",
+                                                "gguf.decoder_layer_output",
                                                 "gguf.token_indices",
                                                 "gguf.token_history_offset",
                                                 "gguf.padding_token_id",

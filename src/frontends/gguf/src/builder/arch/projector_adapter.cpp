@@ -39,6 +39,7 @@
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/squeeze.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/tensor_iterator.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -146,26 +147,31 @@ Value require_weight(const std::shared_ptr<ov::Model>& model, const std::string&
     return value;
 }
 
-Value image_shape(const Value& rows, const Value& cols, int64_t patch) {
+Value image_shape(const Value& rows, const Value& cols, int64_t patch, int64_t frames = 1) {
     auto patch_size = scalar(patch);
     return std::make_shared<v0::Concat>(
-        ov::OutputVector{ints({1, 3}), multiply(rows, patch_size), multiply(cols, patch_size)},
+        ov::OutputVector{ints({frames, 3}), multiply(rows, patch_size), multiply(cols, patch_size)},
         0);
 }
 
+// Patches flattened as ([frame,] channel, y, x), or (y, x, channel) when channels_last, to [frames,3,H,W].
 Value image_from_patches(const Value& patches,
                          const Value& rows,
                          const Value& cols,
                          int64_t patch,
-                         bool channels_last) {
+                         bool channels_last,
+                         int64_t frames = 1) {
+    OPENVINO_ASSERT(frames == 1 || !channels_last, "[GGUF] channels-last patches carry one frame");
     auto p = ints({patch});
     auto c = ints({3});
-    auto grid = channels_last ? ov::OutputVector{rows, cols, p, p, c} : ov::OutputVector{rows, cols, c, p, p};
+    auto grid = channels_last ? ov::OutputVector{rows, cols, p, p, c}
+                : frames > 1  ? ov::OutputVector{rows, cols, ints({frames, 3}), p, p}
+                              : ov::OutputVector{rows, cols, c, p, p};
     auto grid_shape = std::make_shared<v0::Concat>(grid, 0);
     auto patch_grid = std::make_shared<v1::Reshape>(patches, grid_shape, false);
-    auto order = channels_last ? ints({4, 0, 2, 1, 3}) : ints({2, 0, 3, 1, 4});
+    auto order = channels_last ? ints({4, 0, 2, 1, 3}) : frames > 1 ? ints({2, 3, 0, 4, 1, 5}) : ints({2, 0, 3, 1, 4});
     auto image_grid = std::make_shared<v1::Transpose>(patch_grid, order);
-    return std::make_shared<v1::Reshape>(image_grid, image_shape(rows, cols, patch), false);
+    return std::make_shared<v1::Reshape>(image_grid, image_shape(rows, cols, patch, frames), false);
 }
 
 void squeeze_output(const std::shared_ptr<ov::Model>& model) {
@@ -205,12 +211,15 @@ void windowed_patch_layout(const std::shared_ptr<ov::Model>& model, int64_t patc
     require_square_fits(patch, 3, "vision.patch_size");
     require_square_fits(window, 1, "vision.window_size");
     require_square_fits(merge, 1, "vision.merge");
-    auto pixels = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 3 * patch * patch});
+    // Encoders with pooled outputs take frame pairs, flattened per patch as (frame, channel, y, x).
+    const bool frame_pair = find_parameter(model, "pool_indices") != nullptr;
+    const int64_t frames = frame_pair ? 2 : 1;
+    auto pixels = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, frames * 3 * patch * patch});
     auto grid = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, 3});
     auto thw = std::make_shared<v0::Squeeze>(grid, ints({0}));
     auto rows = gather_dims(thw, {1});
     auto cols = gather_dims(thw, {2});
-    replace_input(model, "pixel_values", image_from_patches(pixels, rows, cols, patch, false));
+    replace_input(model, "pixel_values", image_from_patches(pixels, rows, cols, patch, false, frames));
 
     // Slots outside the image repeat the window's first patch and are masked out as keys.
     const int64_t slots = window * window;
@@ -243,15 +252,37 @@ void windowed_patch_layout(const std::shared_ptr<ov::Model>& model, int64_t patc
     auto raster_in_window = add(multiply(modulo(r, window_size), window_size), modulo(c, window_size));
     replace_input(model, "output_indices", flat_index(add(multiply(raster_window, window_slots), raster_in_window)));
 
+    // pool_size 1 keeps every patch; 2 averages each 2x2 block of raster patches (video frames).
+    std::shared_ptr<v0::Parameter> pool_size;
+    Value merged_rows = rows, merged_cols = cols, merged = raster;
+    if (frame_pair) {
+        pool_size = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1});
+        merged_rows = divide(rows, pool_size);
+        merged_cols = divide(cols, pool_size);
+        auto pooled = multiply(merged_rows, merged_cols);
+        auto slot = range(multiply(pooled, scalar(4)));
+        auto corner = divide(slot, pooled);
+        auto target = modulo(slot, pooled);
+        auto step = std::make_shared<v1::Subtract>(pool_size, scalar(1));
+        auto y = add(multiply(divide(target, merged_cols), pool_size), multiply(divide(corner, scalar(2)), step));
+        auto x = add(multiply(modulo(target, merged_cols), pool_size), multiply(modulo(corner, scalar(2)), step));
+        replace_input(model, "pool_indices", flat_index(add(multiply(y, cols), x)));
+        merged = range(pooled);
+    }
+
     auto merge_size = scalar(merge);
     auto merge_slots = scalar(merge * merge);
-    auto block = divide(raster, merge_slots);
-    auto within = modulo(raster, merge_slots);
-    auto block_cols = divide(cols, merge_size);
+    auto block = divide(merged, merge_slots);
+    auto within = modulo(merged, merge_slots);
+    auto block_cols = divide(merged_cols, merge_size);
     auto merged_row = add(multiply(divide(block, block_cols), merge_size), divide(within, merge_size));
     auto merged_col = add(multiply(modulo(block, block_cols), merge_size), modulo(within, merge_size));
-    replace_input(model, "merge_indices", flat_index(add(multiply(merged_row, cols), merged_col)));
-    add_inputs(model, {{"pixel_values", pixels}, {"image_grid_thw", grid}});
+    replace_input(model, "merge_indices", flat_index(add(multiply(merged_row, merged_cols), merged_col)));
+    std::vector<std::pair<std::string, std::shared_ptr<v0::Parameter>>> inputs{{"pixel_values", pixels},
+                                                                               {"image_grid_thw", grid}};
+    if (pool_size)
+        inputs.emplace_back("pool_size", pool_size);
+    add_inputs(model, inputs);
     squeeze_output(model);
 }
 

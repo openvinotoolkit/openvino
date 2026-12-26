@@ -14,6 +14,13 @@
 
 namespace ov::frontend::gguf {
 
+// Node rt_info key on a decoder layer's output; the value is the layer index. AdaptToGenAI
+// publishes these outputs as GenAI hidden-state locators for draft models.
+inline const std::string& decoder_layer_output_key() {
+    static const std::string key = "gguf.decoder_layer_output";
+    return key;
+}
+
 inline int64_t model_contract_integer(const std::string& value, int64_t maximum) {
     OPENVINO_ASSERT(!value.empty() && value.find_first_not_of("0123456789") == std::string::npos,
                     "[GGUF] invalid model contract integer");

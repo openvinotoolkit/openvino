@@ -354,6 +354,8 @@ def import_header_with_digest(path, source_size=None):
             if rank == 0 or rank > 4:
                 raise ValueError(f"Invalid GGUF rank for {name}: {rank}")
             dimensions = [reader.number("Q") for _ in range(rank)]
+            while len(dimensions) > 1 and dimensions[-1] == 1:
+                dimensions.pop()
             kind = reader.number("I")
             offset = reader.number("Q")
             if kind not in BLOCKS or any(d <= 0 for d in dimensions):

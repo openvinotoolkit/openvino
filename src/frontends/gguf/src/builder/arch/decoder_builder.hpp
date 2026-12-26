@@ -49,6 +49,8 @@ private:
     std::string build_gemma3n(const std::string& embeddings);
     std::string build_eagle3(const std::string& embeddings);
     std::string build_dflash(const std::string& embeddings);
+    std::string build_dflash2(const std::string& embeddings);
+    void build_dflash2_markov_head();
     bool selects_output_rows(int il) const {
         return il == m_cfg.n_layer - 1 && !m_cfg.embedding_model && !m_cfg.classifier_head && !m_export_hidden;
     }

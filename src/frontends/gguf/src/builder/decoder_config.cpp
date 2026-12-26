@@ -36,16 +36,18 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
         return weights.count(name) > 0;
     };
     arch = p.architecture;
+    const bool is_dflash2 = p.draft.selector_rank > 0;
     if (arch == "dflash") {
         for (const auto& [name, tensor] : weights) {
+            const bool dflash2_tensor = name.rfind("selector_", 0) == 0 ||
+                                        name.find(".attn_conv_") != std::string::npos ||
+                                        name.find(".ffn_conv_") != std::string::npos;
             const bool auxiliary = name.rfind("markov_", 0) == 0 || name.rfind("conf_proj.", 0) == 0 ||
-                                   name.rfind("selector_", 0) == 0 || name.rfind("lilicorr.", 0) == 0 ||
-                                   name.find(".attn_conv_") != std::string::npos ||
-                                   name.find(".ffn_conv_") != std::string::npos;
+                                   name.rfind("lilicorr.", 0) == 0 || (dflash2_tensor && !is_dflash2);
             OPENVINO_ASSERT(!auxiliary,
                             "[GGUF] unsupported DFlash auxiliary tensor '",
                             name,
-                            "'; only the base DFlash architecture is supported");
+                            "'; only base DFlash and DFlash-2 drafts are supported");
         }
     }
     model_contract = p.model_contract;
@@ -55,6 +57,8 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     draft_norm_before_residual = p.draft.norm_before_residual;
     draft_target_layers = p.draft.target_layers;
     draft_mask_token_id = p.draft.mask_token_id;
+    if (is_dflash2)
+        dflash2 = p.draft;
     n_layer = p.dimensions.layers;
     n_embd = p.dimensions.embedding;
     const int query_heads = p.dimensions.query_heads;

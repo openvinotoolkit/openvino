@@ -23,7 +23,7 @@ Tested models list real checkpoints and their quantization. `—` means no check
 | `bailingmoe2` | Ling-mini-2.0 Q2_K | Sigmoid routing, biased/grouped selection, shared experts |
 | `cohere2` | c4ai-command-r7b-12-2024 Q4_0 | Parallel LayerNorm attention/FFN; RoPE on local layers |
 | `deepseek2-ocr` | DeepSeek-OCR-2 Q4_K_M | Language backbone: dense lead layers, shared/routed experts |
-| `dflash` | Qwen3.6-35B-A3B Q4_K_M / DFlash BF16 | Context-only cache commits, noncausal noise block, optional post-norms/scales and shared V |
+| `dflash` | Qwen3.6-35B-A3B Q4_K_M / DFlash BF16; Muse-Glimmer-1.5-30B INT4-Q4_K / DFlash-2 INT4-Q4_K | Context-only cache commits, noncausal noise block, optional post-norms/scales and shared V; DFlash-2 block convolutions and Markov candidate scorer |
 | `eagle3` | Qwen3-8B Q8_0 / EAGLE3 F16 | Target feature fusion, optional pre-FC/residual norms and vocabulary mapping |
 | `ernie4_5-moe` | ERNIE-4.5-21B-A3B-PT Q4_K_M | Interleaved MoE, biased selection, normalized weights, shared experts |
 | `exaone-moe` | K-EXAONE-236B-A23B Q2_K | Dense lead, shared/routed experts, RoPE on SWA layers only |
@@ -53,7 +53,7 @@ Tested models list real checkpoints and their quantization. `—` means no check
 | `minicpm` | MiniCPM-2B-sft Q4_0 | Embedding/residual scales, inverse logit scale |
 | `minimax-m2` | MiniMax-M2.1-REAP-50 Q2_K | Full-width QK-norm, partial RoPE, normalized experts; see [memory limits](quantization.md#memory-and-packaging-limits) |
 | `mistral3` | Devstral Small 2 24B; Ministral-3-3B-Instruct-2512 Q4_K_M | Dense, NORMAL RoPE, attention temperature |
-| `muse-glimmer` | Muse-Glimmer-30B Q4_0 | RoPE on SWA layers, attention output gate, pre/post norms |
+| `muse-glimmer` | Muse-Glimmer-30B Q4_0; Muse-Glimmer-1.5-30B INT4-Q4_K | RoPE on SWA layers, attention output gate, pre/post norms |
 | `nemotron_h` | Nemotron-H-8B-Reasoning-128K Q4_K_M | Hybrid Mamba 2 / attention / ReLU² FFN; one-sequence greedy decoding |
 | `olmoe` | OLMoE-1B-7B-0924-Instruct Q4_0 | Full-width QK-norm, MoE |
 | `phi3` | Phi-3-mini-4k-instruct Q4_0 | Fused QKV |
@@ -244,3 +244,35 @@ endpoints to 1000 and 0, independent of the bounds. Both bounds must still be pr
 finite and strictly ordered, as required by the model's conditioning metadata.
 Hidden-correction checkpoints and generic GenAI decoder adaptation are not supported.
 Draft blocks up to 4096 tokens are supported.
+
+### DFlash-2
+
+A `dflash` file with `dflash.selector_rank`, `selector_top_k`, `conv_kernel_size`,
+`conv_group_size` and `block_size` is a DFlash-2 draft; these keys must appear together. It has no
+token embedding or output head of its own: the runtime supplies the target's.
+
+`adapt_to_genai()` in an embeddings mode returns two models:
+
+- `language`, the backbone. It reads one row stream per sequence, context rows followed by the
+  rows of a draft block, through `inputs_embeds [B,T,D]`, `token_type_ids [B,T]` (0 context,
+  1 block), `position_ids` and `attention_mask`. `hidden_states [B,T,n*D]` carries the captured
+  target-layer features for the context rows; its only consumer is the data input of the feature
+  FC MatMul, so a runtime can move that FC into the target. Context rows provide keys and values
+  from the normalized features; block rows run every layer, and each contiguous run of block rows
+  attends bidirectionally. The grouped convolutions around attention and the FFN read only
+  earlier rows of the same block run, so blocks of different sequences in one batch must be
+  separated by context rows. The only output is `last_hidden_state [B,T,D]` after the final norm,
+  zero in context rows.
+- `markov_head`, the stateless candidate scorer. For the rows of N draft blocks packed back to
+  back, it maps `draft_logits [T,V]`, `draft_hidden_states [T,D]`, `anchor_token_ids [N]` and
+  `subsequence_begins [N+1]` to `candidate_ids [T,K]` (one TopK) and `edge_scores [T,K,K]`.
+  `edge_scores[t,i,j]` is the transition score from predecessor i to candidate j plus the unary
+  score of j, where the predecessors are the candidates of row t-1, or the block's anchor token
+  on the first row of a block.
+
+Both models carry `dflash` rt_info: `version`, `mask_token_id`, `target_layer_ids` (target layer
+outputs, one less than the GGUF `target_layers`), `block_size`, `candidate_position_offset`,
+`markov_rank`, `markov_head_type`, `top_k`, `vocab_size`, `output_multiplier` and
+`final_logit_softcapping`. The target's `hidden_states_decoder_layers` rt_info locates the
+captured layer outputs ([runtime](runtime.md)). A soft cap applied after the Markov correction is
+not supported. DFlash-2 is converted only from a native GGUF file.
