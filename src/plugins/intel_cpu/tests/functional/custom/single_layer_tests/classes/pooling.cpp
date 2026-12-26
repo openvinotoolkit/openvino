@@ -88,7 +88,7 @@ TEST_P(AvgPoolingV14DivisorCPUTest, CompareExplicitDivisors) {
         request.set_input_tensor(tensor);
         request.infer();
         const auto output = request.get_output_tensor();
-        EXPECT_EQ(output.get_shape(), expectedShapes[i]);
+        ASSERT_EQ(output.get_shape(), expectedShapes[i]);
         EXPECT_FLOAT_EQ(output.data<const float>()[output.get_size() - 1], expectedValues[i]);
     }
 }
