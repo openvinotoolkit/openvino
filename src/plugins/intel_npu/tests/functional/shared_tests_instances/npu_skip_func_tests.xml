@@ -421,6 +421,27 @@ Example:
         </filters>
     </skip_config>
 
+    <!-- E#249696 -->
+    <skip_config>
+        <message>HostCompile_Interpreter VM runtime returns Unsupported case for the affected dynamic model tests on NPU4000, NPU5010, and NPU6010.</message>
+        <enable_rules>
+            <device>4000</device>
+            <device>5010</device>
+            <device>6010</device>
+        </enable_rules>
+        <filters>
+            <filter>.*InferWithHostCompileTests.CompileAndInferWithIncreasedSize.*</filter>
+            <filter>.*InferWithHostCompileTests.DynamicBatchUsesOneVMExecution.*</filter>
+            <filter>.*InferWithHostCompileTests.MemRefReuse_SamePtrSameShape.*</filter>
+            <filter>.*InferWithHostCompileTests.SetProperty_CombinedPriorityAndWorkload.*</filter>
+            <filter>.*InferWithHostCompileTests.SharedCommonQueue_ZeroTensorInputOutputSet.*</filter>
+            <filter>.*InferWithHostCompileMultithreadTests.MT_CompileAndInferOverlap.*</filter>
+            <filter>.*InferWithHostCompileMultithreadTests.MT_ConcurrentInferThenSetPriorityAndInfer.*</filter>
+            <filter>.*InferWithHostCompileMultithreadTests.MT_PerThreadCompileZeroInputOutputTensorInfer.*</filter>
+            <filter>.*InferWithHostCompileMultithreadTests.MT_SingleCompileParallelCreateRequestAndInfer.*</filter>
+        </filters>
+    </skip_config>
+
     <!-- C#199570  -->
     <skip_config>
         <message>Tests with abnomally large durations, covered by the remaining HostCompile tests</message>

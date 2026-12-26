@@ -43,16 +43,9 @@ struct ImplementationManager {
 public:
     std::unique_ptr<primitive_impl> create(const program_node& node, const kernel_impl_params& params) const;
     std::unique_ptr<primitive_impl> create(const kernel_impl_params& params) const;
-    bool validate(const program_node& node) const {
-        if (!validate_impl(node)) {
-            return false;
-        }
-        if (m_vf) {
-            return m_vf(node);
-        }
-
-        return true;
-    }
+    // Whether the implementation can be used for the node: requires_sub_groups() against the device, then
+    // validate_impl() and the ValidateFunc given at registration.
+    bool validate(const program_node& node) const;
 
     virtual const ov::DiscreteTypeInfo& get_type_info() const = 0;
     virtual std::unique_ptr<primitive_impl> create_impl(const program_node& node, const kernel_impl_params& params) const = 0;
@@ -60,6 +53,10 @@ public:
     virtual bool validate_impl(const program_node& node) const { return true; }
     virtual bool support_shapes(const kernel_impl_params& param) const { return true; }
     virtual in_out_fmts_t query_formats(const program_node& node) const { OPENVINO_NOT_IMPLEMENTED; }
+    // Whether the kernels of the implementation may use sub-group built-ins, which validate() checks the device for in
+    // one place. OpenCL implementations are written for Intel GPUs and may use them, so on a device without sub-groups
+    // only the ones that override this to return false are considered: those are the ones validated on such a device.
+    virtual bool requires_sub_groups() const { return m_impl_type == impl_types::ocl; }
 
     ImplementationManager(impl_types impl_type, shape_types shape_type, ValidateFunc vf = nullptr)
         : m_impl_type(impl_type)
@@ -95,6 +92,11 @@ struct ImplementationManagerLegacy : public ImplementationManager {
     }
     bool validate_impl(const program_node& node) const override {
         return ImplementationManager::is_supported(node, m_keys, m_shape_type);
+    }
+
+    // kernel_selector filters each kernel by the device features it requires.
+    bool requires_sub_groups() const override {
+        return false;
     }
 
     bool support_shapes(const kernel_impl_params& params) const override {

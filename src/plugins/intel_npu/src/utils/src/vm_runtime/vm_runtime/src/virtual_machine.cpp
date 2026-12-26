@@ -745,6 +745,8 @@ class VMEngine {
     std::shared_ptr<BytecodeModule> _bytecodeModule;
     ConstantPool _constantPool;
     EngineState _state{};
+    // Unset when the load provides no device info (V1); GET_DEVICE_TILE_COUNT halts in that case
+    std::optional<uint32_t> _tileCount;
 
     // Advances the program counter by the given bytes
     // No-op if the VM is not in the Running state
@@ -829,6 +831,7 @@ bool VMEngine::loadModule(std::shared_ptr<BytecodeModule> bytecodeModule, npu_vm
     _bytecodeModule = std::move(bytecodeModule);
     _state.reset(/*resetExecutionContext=*/true);
     _state.destroyGraphHandles();  // Ensure any graph handles from a previous module are released
+    _tileCount = loadParams ? std::optional<uint32_t>(loadParams->tileCount) : std::nullopt;
     auto metadata = _bytecodeModule->getNetworkMetadata();
 
     uint32_t concurrentJobCount = 1;
@@ -2420,6 +2423,18 @@ void VMEngine::execute(CallFrame entryFrame) {
                 NPU_VM_LOG_ERROR("buffer.copy failed: {}", e.what());
                 _state.setExecState(ExecState::Halted);
             }
+            break;
+        }
+        case OpCode::GET_DEVICE_TILE_COUNT: {
+            const auto regNum = getOperand(pc, 0);
+            if (!_tileCount.has_value()) {
+                NPU_VM_LOG_ERROR(
+                        "get_device_tile_count requires a device tile count, which this load path does not provide");
+                _state.setExecState(ExecState::Halted);
+                break;
+            }
+            frame.setReg(regNum, static_cast<int64_t>(*_tileCount));
+            NPU_VM_LOG_INFO("  get_device_tile_count reg[{}] = {}", regNum, *_tileCount);
             break;
         }
         case OpCode::CMD_LIST_CREATE: {

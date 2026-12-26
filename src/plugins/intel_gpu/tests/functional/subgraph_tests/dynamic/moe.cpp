@@ -580,24 +580,26 @@ INSTANTIATE_TEST_SUITE_P(smoke_MoE2GemmCompressedFusion,
                                             ::testing::Values(true)),   // use_weight_decompression
                          MoECompressedFusionTest::getTestCaseName);
 
+// Unfused GatherMatmul. u3 zero points are converted to u8 by the GPU pipeline. With a scalar zero point,
+// u3 uses compressed weights, while u4/u8 keep the decompression subgraph and exercise the numeric fallback.
 INSTANTIATE_TEST_SUITE_P(smoke_MoEGatherMatmul,
                          MoECompressedFusionTest,
                          ::testing::Combine(::testing::ValuesIn(moe_params_smoke),
                                             ::testing::Values(MoePatternType::GEMM3),
                                             ::testing::ValuesIn(routing_types),
-                                            ::testing::ValuesIn(weights_precisions),
+                                            ::testing::Values(ov::element::u8, ov::element::u4, ov::element::u3),
                                             ::testing::Values(ov::element::f16),  // decompression_precision
                                             ::testing::Values(ov::element::f16),  // scale_precision
                                             ::testing::Values(ov::test::utils::DecompressionType::full),
-                                            ::testing::Values(ov::test::utils::DecompressionType::full),
+                                            ::testing::Values(ov::test::utils::DecompressionType::full, ov::test::utils::DecompressionType::scalar),
                                             ::testing::Values(true),  // reshape_on_decompression
                                             ::testing::Values(128),
                                             ::testing::Values(size_t{0}),  // gate_idx unused for GEMM3
                                             ::testing::Values(true),       // force_gather_matmul
                                             ::testing::Values(MoEActivationType::SWISH),
-                                            ::testing::Values(false),   // use_per_expert_scale
-                                            ::testing::Values(false),   // use_layernorm_multiply
-                                            ::testing::Values(true)),   // use_weight_decompression
+                                            ::testing::Values(false),  // use_per_expert_scale
+                                            ::testing::Values(false),  // use_layernorm_multiply
+                                            ::testing::Values(true)),  // use_weight_decompression
                          MoECompressedFusionTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MoEGatherMatmulSymmetricI8,
