@@ -135,11 +135,9 @@ std::vector<TRShape> shape_infer(const StridedSlice* op,
                 }
             }
 
-            if (begin) {
-                for (size_t i = axis + 1; i < begin->size(); ++i) {
-                    if (new_axis_mask.count(i)) {
-                        num_new_axis_after_ellipses++;
-                    }
+            for (int64_t i = axis + 1; i < number_axes; ++i) {
+                if (new_axis_mask.count(i)) {
+                    num_new_axis_after_ellipses++;
                 }
             }
 

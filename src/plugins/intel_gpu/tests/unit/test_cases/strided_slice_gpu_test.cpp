@@ -3108,6 +3108,58 @@ TEST(strided_slice_gpu_mark_skippable, runtime_strides_not_skippable) {
     ASSERT_FALSE(node.is_runtime_skippable());
 }
 
+TEST(strided_slice_gpu_mixed_params, runtime_begin_const_end_strides_shrink_axis) {
+    auto& engine = get_test_engine();
+    auto input = engine.allocate_memory({ ov::PartialShape{2, 3}, data_types::f32, format::bfyx });
+    auto begin = engine.allocate_memory({ ov::PartialShape{1}, data_types::i64, format::bfyx });
+    auto end = engine.allocate_memory({ ov::PartialShape{1}, data_types::i64, format::bfyx });
+    auto strides = engine.allocate_memory({ ov::PartialShape{1}, data_types::i64, format::bfyx });
+
+    set_values<float>(input, {0.f, 1.f, 2.f, 3.f, 4.f, 5.f});
+    set_values<int64_t>(begin, {1});
+    set_values<int64_t>(end, {0});
+    set_values<int64_t>(strides, {1});
+
+    topology topology;
+    topology.add(input_layout("input", input->get_layout()));
+    topology.add(input_layout("begin", begin->get_layout()));
+    topology.add(data("end", end));
+    topology.add(data("strides", strides));
+    topology.add(strided_slice("strided_slice",
+                               std::vector<input_info>{input_info("input"),
+                                                       input_info("begin"),
+                                                       input_info("end"),
+                                                       input_info("strides")},
+                               {},    // runtime begin
+                               {0},   // const end
+                               {1},   // const strides
+                               {0},
+                               {0},
+                               {},
+                               {1},   // shrink_axis_mask
+                               {},
+                               ov::Shape{}));
+    topology.add(reorder("output", input_info("strided_slice"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+    network.set_input_data("begin", begin);
+
+    auto outputs = network.execute();
+    ASSERT_EQ(outputs.size(), 1u);
+    auto output = outputs.at("output").get_memory();
+    ASSERT_EQ(output->get_layout().get_shape(), (ov::Shape{3}));
+
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(output, get_test_stream());
+    std::vector<float> expected = {3.f, 4.f, 5.f};
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(out_ptr[i], expected[i]);
+    }
+}
+
 TEST(strided_slice_gpu_dynamic_prefix, gdn_snapshots_prefix_slice_matches_gather) {
     ov::Core core;
     const auto devices = core.get_available_devices();

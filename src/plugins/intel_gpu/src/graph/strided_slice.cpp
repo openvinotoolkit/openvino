@@ -54,9 +54,48 @@ std::vector<layout> strided_slice_inst::calc_output_layouts(strided_slice_node c
         return ShapeType::dynamic(1);
     };
 
+    auto fallback_layout = [&]() -> std::vector<layout> {
+        auto num_of_axis_mask_bit = [](const std::vector<int64_t>& mask) -> size_t {
+            size_t count = 0;
+            for (size_t i = 0; i < mask.size(); i++) {
+                if (mask[i]) {
+                    count++;
+                }
+            }
+            return count;
+        };
+        const auto& input0_pshape = input0_layout.get_partial_shape();
+        if (input0_pshape.rank().is_static()) {
+            auto output_len = input0_pshape.size();
+            const size_t num_of_new_axis_bit = num_of_axis_mask_bit(desc->new_axis_mask);
+            size_t num_of_shrink_axis_bit = 0;
+            for (size_t i = 0; i < desc->shrink_axis_mask.size(); i++) {
+                // new_axis_mask has higher priority than shrink_axis_mask at the same position.
+                const bool is_new_axis = i < desc->new_axis_mask.size() && desc->new_axis_mask[i];
+                if (desc->shrink_axis_mask[i] && !is_new_axis) {
+                    num_of_shrink_axis_bit++;
+                }
+            }
+            output_len += num_of_new_axis_bit;
+            if (output_len >= num_of_shrink_axis_bit) {
+                output_len -= num_of_shrink_axis_bit;
+            }
+            return { layout{ov::PartialShape::dynamic(output_len), input0_layout.data_type, format::get_default_format(output_len)} };
+        }
+        return { layout{ov::PartialShape::dynamic(), input0_layout.data_type, input0_layout.format} };
+    };
+
     ShapeType begin_shape = get_param_shape(begin_data, 1);
     ShapeType end_shape = get_param_shape(end_data, 2);
     ShapeType strides_shape = get_param_shape(strides_data, 3);
+
+    const bool all_const_params = (!begin_data.empty() || constant_mem.count(1) > 0)
+        && (!end_data.empty() || constant_mem.count(2) > 0)
+        && (!strides_data.empty() || constant_mem.count(3) > 0);
+    if (!all_const_params &&
+        (!begin_shape.rank().compatible(1) || !end_shape.rank().compatible(1) || !strides_shape.rank().compatible(1))) {
+        return fallback_layout();
+    }
 
     std::vector<ShapeType> input_shapes = {
         std::move(input0_shape),
@@ -93,34 +132,7 @@ std::vector<layout> strided_slice_inst::calc_output_layouts(strided_slice_node c
 
     auto output_shapes = ov::op::v1::shape_infer(&op, input_shapes, ov::make_tensor_accessor(const_data));
     if (output_shapes[0].rank().is_dynamic()) {
-        auto num_of_axis_mask_bit = [](const std::vector<int64_t>& mask) -> size_t {
-            size_t count = 0;
-            for (size_t i = 0; i < mask.size(); i++) {
-                if (mask[i]) {
-                    count++;
-                }
-            }
-            return count;
-        };
-        const auto& input0_pshape = input0_layout.get_partial_shape();
-        if (input0_pshape.rank().is_static()) {
-            auto output_len = input0_pshape.size();
-            const size_t num_of_new_axis_bit = num_of_axis_mask_bit(desc->new_axis_mask);
-            size_t num_of_shrink_axis_bit = 0;
-            for (size_t i = 0; i < desc->shrink_axis_mask.size(); i++) {
-                // new_axis_mask has higher priority than shrink_axis_mask at the same position.
-                const bool is_new_axis = i < desc->new_axis_mask.size() && desc->new_axis_mask[i];
-                if (desc->shrink_axis_mask[i] && !is_new_axis) {
-                    num_of_shrink_axis_bit++;
-                }
-            }
-            output_len += num_of_new_axis_bit;
-            if (output_len >= num_of_shrink_axis_bit) {
-                output_len -= num_of_shrink_axis_bit;
-            }
-            return { layout{ov::PartialShape::dynamic(output_len), input0_layout.data_type, format::get_default_format(output_len)} };
-        }
-        return { layout{output_shapes[0], input0_layout.data_type, input0_layout.format} };
+        return fallback_layout();
     }
 
     auto output_format = format::get_default_format(output_shapes[0].size());
