@@ -7,6 +7,7 @@
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/op/log_softmax.hpp"
 #include "openvino/op/parameter.hpp"
+#include "shape_inference/shape_inference.hpp"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "utils.hpp"
 
