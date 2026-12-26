@@ -10,6 +10,14 @@
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
 #endif
 
+// Sub-group built-ins (Intel or Khronos) under OpenCL C 2.0+, which the emulation of the Intel block read / write and
+// shuffle helpers needs. Devices without sub-groups (e.g. NVIDIA) get none of the emulation.
+#if (__OPENCL_C_VERSION__ >= 200) && (defined(cl_intel_subgroups) || defined(cl_khr_subgroups))
+#define SUB_GROUP_EMULATION_SUPPORTED 1
+#else
+#define SUB_GROUP_EMULATION_SUPPORTED 0
+#endif
+
 #define __CAT(x, y) x##y
 #define CAT(x, y) __CAT(x, y)
 
