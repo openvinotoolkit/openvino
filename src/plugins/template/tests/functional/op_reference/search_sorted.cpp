@@ -102,6 +102,32 @@ std::vector<SearchSortedParams> generateParams() {
 #include "unit_test_utils/tests_data/search_sorted_data.h"
 #undef TEST_DATA
 
+    // Many values: the element offset has to be computed directly, not by stepping from the first element.
+    // Row r of the sorted input is {r, r + 1, ..., r + sortedDim - 1}, so using a wrong row changes the result.
+    const size_t rows = 50, sortedDim = 100, valuesDim = 1000;
+    std::vector<T> sortedData, valuesData;
+    std::vector<int64_t> expectedLeft, expectedRight;
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t i = 0; i < sortedDim; ++i) {
+            sortedData.push_back(static_cast<T>(r + i));
+        }
+        for (size_t i = 0; i < valuesDim; ++i) {
+            const auto idx = i % sortedDim;
+            valuesData.push_back(static_cast<T>(r + idx));
+            expectedLeft.push_back(static_cast<int64_t>(idx));
+            expectedRight.push_back(static_cast<int64_t>(idx + 1));
+        }
+    }
+    for (const bool rightMode : {false, true}) {
+        params.push_back(PrepareTestCaseParams<T>({5, 1, 10, 100},
+                                                  {5, 1, 10, 1000},
+                                                  rightMode,
+                                                  sortedData,
+                                                  valuesData,
+                                                  rightMode ? expectedRight : expectedLeft,
+                                                  "nd_tensor_many_values"));
+    }
+
     return params;
 }
 
