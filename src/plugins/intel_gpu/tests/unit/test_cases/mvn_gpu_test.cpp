@@ -20,6 +20,8 @@
 #include <type_traits>
 
 #include "mvn_inst.h"
+#include "program_wrapper.h"
+#include "registry/registry.hpp"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -1816,4 +1818,166 @@ TEST(mvn_gpu_test, crop_then_mvn_last_axis_contiguous_input) {
     for (size_t i = 0; i < reference.size(); ++i) {
         ASSERT_NEAR(out_ptr[i], reference[i], tolerance) << " mismatch at index " << i;
     }
+}
+
+// 5D within-channel MVN with a forced kernel: plain bfzyx data is reordered to the tested layout,
+// normalized over (z, y, x) and reordered back, then compared with a double-precision reference.
+struct mvn_5d_forced_params {
+    cldnn::data_types dt;
+    cldnn::format fmt;
+    std::string kernel;
+    ov::Shape shape;  // b, f, z, y, x
+    bool normalize_variance;
+    bool eps_inside_sqrt;
+    float offset;  // added to all inputs; large values stress single-pass variance stability
+    float first_outlier = 0.f;  // if non-zero: first voxel of each channel is this value, all others are 0
+    float alternating = 0.f;    // if non-zero: inputs alternate +alternating / -alternating
+};
+
+class mvn_5d_forced_kernel_test : public ::testing::TestWithParam<mvn_5d_forced_params> {};
+
+TEST_P(mvn_5d_forced_kernel_test, run) {
+    using namespace cldnn;
+    const auto p = GetParam();
+    auto& engine = get_test_engine();
+
+    const size_t B = p.shape[0], F = p.shape[1], S = p.shape[2] * p.shape[3] * p.shape[4];
+    const float eps = 1e-5f;
+
+    std::vector<float> src(B * F * S);
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto noise = rg.generate_random_1d<float>(src.size(), -2.f, 2.f);
+    for (size_t i = 0; i < src.size(); ++i) {
+        const size_t f = (i / S) % F;
+        src[i] = p.offset + 0.25f * static_cast<float>(f) + noise[i];
+        if (p.first_outlier != 0.f)
+            src[i] = (i % S == 0) ? p.first_outlier : 0.f;
+        if (p.alternating != 0.f)
+            src[i] = (i % 2 == 0) ? p.alternating : -p.alternating;
+    }
+
+    const layout in_l{ov::PartialShape(p.shape), p.dt, format::bfzyx};
+    auto input = engine.allocate_memory(in_l);
+    if (p.dt == data_types::f16) {
+        std::vector<ov::float16> h(src.begin(), src.end());
+        set_values(input, h);
+        for (size_t i = 0; i < src.size(); ++i)
+            src[i] = static_cast<float>(h[i]);
+    } else {
+        set_values(input, src);
+    }
+
+    topology topo;
+    topo.add(input_layout("input", in_l));
+    topo.add(reorder("to_fmt", input_info("input"), p.fmt, p.dt));
+    topo.add(mvn("mvn", input_info("to_fmt"), p.normalize_variance, eps, p.eps_inside_sqrt, {2, 3, 4}));
+    topo.add(reorder("out", input_info("mvn"), format::bfzyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"mvn", {p.fmt, p.kernel, impl_types::ocl}}}));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topo, config);
+    net.set_input_data("input", input);
+    ASSERT_EQ(net.get_primitive("mvn")->get_impl()->get_kernel_name().find(p.kernel), 0u);
+
+    auto output = net.execute().at("out").get_memory();
+    mem_lock<float> out(output, get_test_stream());
+
+    const float tol = p.dt == data_types::f16 ? 2e-2f : 1e-3f;
+    for (size_t g = 0; g < B * F; ++g) {
+        double mean = 0.0, var = 0.0;
+        for (size_t s = 0; s < S; ++s)
+            mean += src[g * S + s];
+        mean /= S;
+        for (size_t s = 0; s < S; ++s)
+            var += (src[g * S + s] - mean) * (src[g * S + s] - mean);
+        var /= S;
+        const double scale = !p.normalize_variance ? 1.0
+                             : p.eps_inside_sqrt   ? 1.0 / std::sqrt(var + eps)
+                                                   : 1.0 / (std::sqrt(var) + eps);
+        for (size_t s = 0; s < S; ++s) {
+            const double ref = (src[g * S + s] - mean) * scale;
+            ASSERT_NEAR(out[g * S + s], ref, tol + tol * std::fabs(ref)) << "group " << g << " s " << s;
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
+    ::testing::Values(
+        // channels-last kernel, odd spatial sizes and batch > 1
+        mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 8, 9, 10, 11}, true, true, 0.f},
+        mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 3, 4, 5, 7}, true, false, 0.f},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 32, 6, 5, 4}, false, true, 0.f},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 8, 16, 16, 16}, true, true, 1000.f},
+        // more than one stats work-group (spatial > 4096), batch > 1
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 8, 32, 32, 20}, true, false, 0.f},
+        // first voxel is a large outlier: variance must not collapse
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 128, 128, 64}, true, true, 0.f, 10000.f},
+        // outlier whose squared deviations alone are ~1e38: the merged M2 must not overflow
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 64, 32, 32}, true, true, 0.f, 1e19f},
+        // all values +-1e19: variance ~1e38 is finite but M2 = n * variance is not
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 2, 2, 1}, true, true, 0.f, 0.f, 1e19f},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 3, 32, 32, 20}, true, true, 0.f, 0.f, 1e19f}));
+
+// f16 and f32 channels-last MVNs in one network are compiled into one program; each must keep its own statistics helpers.
+TEST(mvn_gpu_test, bzyxf_mixed_precision_in_one_program) {
+    using namespace cldnn;
+    auto& engine = get_test_engine();
+    const layout in_l{ov::PartialShape{1, 1, 2, 2, 1}, data_types::f32, format::bfzyx};
+    const float expected = 1.f / std::sqrt(1.f + 1e-5f);
+
+    for (bool f16_first : {true, false}) {
+        auto input = engine.allocate_memory(in_l);
+        set_values<float>(input, {1.f, -1.f, 1.f, -1.f});
+
+        topology topo;
+        topo.add(input_layout("input", in_l));
+        auto add_branch = [&](const std::string& name, data_types dt) {
+            topo.add(reorder(name + "_in", input_info("input"), format::bzyxf, dt));
+            topo.add(mvn(name, input_info(name + "_in"), true, 1e-5f, true, {2, 3, 4}));
+            topo.add(reorder(name + "_out", input_info(name), format::bfzyx, data_types::f32));
+        };
+        add_branch(f16_first ? "mvn_f16" : "mvn_f32", f16_first ? data_types::f16 : data_types::f32);
+        add_branch(f16_first ? "mvn_f32" : "mvn_f16", f16_first ? data_types::f32 : data_types::f16);
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"mvn_f16", {format::bzyxf, "mvn_gpu_bzyxf", impl_types::ocl}},
+            {"mvn_f32", {format::bzyxf, "mvn_gpu_bzyxf", impl_types::ocl}}}));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network net(engine, topo, config);
+        net.set_input_data("input", input);
+        auto outputs = net.execute();
+
+        for (const auto* name : {"mvn_f16_out", "mvn_f32_out"}) {
+            mem_lock<float> out(outputs.at(name).get_memory(), get_test_stream());
+            for (size_t i = 0; i < 4; ++i)
+                ASSERT_NEAR(out[i], (i % 2 == 0 ? expected : -expected), 1e-2f)
+                    << name << " f16_first=" << f16_first << " i=" << i;
+        }
+    }
+}
+
+// bzyxf MVN is only accepted when mvn_gpu_bzyxf can run it; otherwise a reorder to planar must be inserted.
+TEST(mvn_gpu_test, bzyxf_validate_mirrors_kernel_limits) {
+    using namespace cldnn;
+    auto& engine = get_test_engine();
+    const auto& impl = ov::intel_gpu::Registry<mvn>::get_implementations().front();
+    ASSERT_EQ(impl->get_shape_type(), shape_types::static_shape);
+
+    auto validate = [&](int64_t features, const padding& pad) {
+        program prog(engine);
+        auto& in_node = prog.get_or_create(std::make_shared<input_layout>(
+            "input", layout{ov::PartialShape{1, features, 4, 4, 4}, data_types::f16, format::bzyxf, pad}));
+        auto& mvn_node = prog.get_or_create(
+            std::make_shared<mvn>("mvn", input_info("input"), true, 1e-5f, false, std::vector<int64_t>{2, 3, 4}));
+        program_wrapper::add_connection(prog, in_node, mvn_node);
+        mvn_node.recalc_output_layout();
+        return impl->validate(mvn_node);
+    };
+
+    EXPECT_TRUE(validate(32, padding()));
+    EXPECT_FALSE(validate(33, padding()));
+    EXPECT_FALSE(validate(8, padding({0, 0, 1, 1, 1}, {0, 0, 1, 1, 1})));
 }
