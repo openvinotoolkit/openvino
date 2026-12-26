@@ -109,49 +109,34 @@ public:
         std::vector<int32_t> strides = to_i32_vec(prim->strides);
 
         // Getting data from constant inputs. There are 3 args: Begin, End, Stride
-        if (!begin.empty() && !params.has_dynamic_tensors()) {
+        // Keep mixed constant/runtime parameters on the runtime-argument path so striding_params
+        // stays aligned with GetJitConstants indexing and begin/end clamping.
+        const bool use_const_params = !params.has_dynamic_tensors() && !begin.empty() && !end.empty() && !strides.empty();
+        if (use_const_params) {
             pad_vector_to_size(begin, dims_num, 0, prim->ellipsis_mask);
             params.begin_type = kernel_selector::base_params::ArgType::Constant;
             params.striding_params.push_back(begin);
+
+            pad_vector_to_size(end, dims_num, 1, prim->ellipsis_mask);
+            params.end_type = kernel_selector::base_params::ArgType::Constant;
+            params.striding_params.push_back(end);
+
+            pad_vector_to_size(strides, dims_num, 1, prim->ellipsis_mask);
+            params.stride_type = kernel_selector::base_params::ArgType::Constant;
+            params.striding_params.push_back(strides);
         } else {
             params.begin_type = kernel_selector::base_params::ArgType::Input;
             auto begin_layout = impl_param.get_input_layout(1);
             params.inputs.push_back(convert_data_tensor(begin_layout));
             params.begin_dims = begin_layout.count();
-        }
 
-        auto get_index_end = [&]() {
-            size_t offset = 1;
-            if ((begin.empty() || params.has_dynamic_tensors()) && params.begin_type == kernel_selector::base_params::ArgType::Input) {
-                offset++;
-            }
-            return offset;
-        };
-        if (!end.empty() && !params.has_dynamic_tensors()) {
-            pad_vector_to_size(end, dims_num, 1, prim->ellipsis_mask);
-            params.end_type = kernel_selector::base_params::ArgType::Constant;
-            params.striding_params.push_back(end);
-        } else {
             params.end_type = kernel_selector::base_params::ArgType::Input;
-            auto end_layout = impl_param.get_input_layout(get_index_end());
+            auto end_layout = impl_param.get_input_layout(2);
             params.inputs.push_back(convert_data_tensor(end_layout));
             params.end_dims = end_layout.count();
-        }
 
-        auto get_index_stride = [&]() {
-            size_t offset = get_index_end();
-            if ((end.empty() || params.has_dynamic_tensors()) && params.end_type == kernel_selector::base_params::ArgType::Input) {
-                offset++;
-            }
-            return offset;
-        };
-        if (!strides.empty() && !params.has_dynamic_tensors()) {
-            pad_vector_to_size(strides, dims_num, 1, prim->ellipsis_mask);
-            params.stride_type = kernel_selector::base_params::ArgType::Constant;
-            params.striding_params.push_back(strides);
-        } else {
             params.stride_type = kernel_selector::base_params::ArgType::Input;
-            auto stride_layout = impl_param.get_input_layout(get_index_stride());
+            auto stride_layout = impl_param.get_input_layout(3);
             params.inputs.push_back(convert_data_tensor(stride_layout));
             params.stride_dims = stride_layout.count();
         }

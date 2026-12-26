@@ -19,6 +19,12 @@
 #include "reshape_inst.h"
 #include "program_wrapper.h"
 
+#include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/runtime/core.hpp"
+
 
 using namespace cldnn;
 using namespace ::tests;
@@ -2016,4 +2022,57 @@ TEST(reshape_gpu_f32, followed_by_convolution_dynamic_w_pad) {
             }
         }
     }
+}
+
+TEST(reshape_gpu_squeeze_zero_dim, static_zero_dim_squeeze) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "GPU") == devices.end()) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    const auto device_name = get_engine_gpu_device_name();
+    for (const auto& [shape, expected] : std::vector<std::pair<ov::Shape, ov::Shape>>{
+             {{1, 1, 1, 0}, {1, 0}},
+             {{1, 1, 0, 4}, {0, 4}},
+         }) {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape(shape));
+        auto axes_const = ov::op::v0::Constant::create(ov::element::i64, {2}, {0, 1});
+        auto squeeze = std::make_shared<ov::op::v0::Squeeze>(input, axes_const);
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{squeeze}, ov::ParameterVector{input});
+
+        auto compiled = core.compile_model(model, device_name);
+        auto req = compiled.create_infer_request();
+        ov::Tensor in_tensor(ov::element::i32, shape);
+        req.set_input_tensor(in_tensor);
+        req.infer();
+        EXPECT_EQ(req.get_output_tensor().get_shape(), expected) << "shape=" << shape;
+    }
+}
+
+TEST(reshape_gpu_squeeze_zero_dim, static_zero_dim_squeeze_to_gather) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "GPU") == devices.end()) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    const auto device_name = get_engine_gpu_device_name();
+    const ov::Shape idx_shape{1, 1, 1, 0};
+    auto table = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{8, 16});
+    auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape(idx_shape));
+    auto axes_const = ov::op::v0::Constant::create(ov::element::i64, {2}, {0, 1});
+    auto squeezed = std::make_shared<ov::op::v0::Squeeze>(indices, axes_const);
+    auto axis0 = ov::op::v0::Constant::create(ov::element::i32, {}, {0});
+    auto gather = std::make_shared<ov::op::v8::Gather>(table, squeezed, axis0);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{gather}, ov::ParameterVector{table, indices});
+
+    auto compiled = core.compile_model(model, device_name);
+    auto req = compiled.create_infer_request();
+    ov::Tensor table_t(ov::element::f32, {8, 16});
+    ov::Tensor idx_t(ov::element::i32, idx_shape);
+    req.set_input_tensor(0, table_t);
+    req.set_input_tensor(1, idx_t);
+    req.infer();
+    EXPECT_EQ(req.get_output_tensor().get_shape(), (ov::Shape{1, 0, 16}));
 }
