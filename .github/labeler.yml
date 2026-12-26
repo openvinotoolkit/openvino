@@ -126,6 +126,9 @@
 'category: HETERO':
 - 'src/plugins/hetero/**/*'
 
+'category: MP':
+- 'src/plugins/mp/**/*'
+
 'category: PROXY':
 - 'src/plugins/proxy/**/*'
 

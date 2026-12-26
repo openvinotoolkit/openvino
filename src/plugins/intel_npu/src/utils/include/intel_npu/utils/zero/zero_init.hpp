@@ -90,6 +90,9 @@ public:
     inline bool isCommandQueueQosSupported() const {
         return _driver->isCommandQueueQosSupported();
     }
+    inline bool isCommandQueueDeviceSyncSupported() const {
+        return _driver->isCommandQueueDeviceSyncSupported();
+    }
     inline uint32_t getCommandQueueGroupOrdinal() const {
         return _device->getCommandQueueGroupOrdinal();
     }

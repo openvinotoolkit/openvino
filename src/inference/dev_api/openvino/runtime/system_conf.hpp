@@ -98,6 +98,13 @@ OPENVINO_RUNTIME_API bool with_cpu_arm_dotprod();
 OPENVINO_RUNTIME_API bool with_cpu_arm_i8mm();
 
 /**
+ * @brief      Checks whether CPU supports ARM FHM capability (FEAT_FHM: FMLAL, FMLAL2)
+ * @ingroup    ov_dev_api_system_conf
+ * @return     `True` if ARM FP16 to FP32 multiply-add long instructions are available, `false` otherwise
+ */
+OPENVINO_RUNTIME_API bool with_cpu_arm_fhm();
+
+/**
  * @brief      Checks whether CPU supports ARM SVE capability
  * @ingroup    ov_dev_api_system_conf
  * @return     `True` if ARM SVE instructions are available, `false` otherwise
