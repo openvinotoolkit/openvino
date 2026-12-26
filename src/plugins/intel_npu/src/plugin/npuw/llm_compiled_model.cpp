@@ -36,6 +36,7 @@
 #include "npuw_transformations/replace_deepstack_scatter_with_add.hpp"
 #include "npuw_transformations/reshape_sliced_head_to_static.hpp"
 #include "npuw_transformations/reshape_to_static.hpp"
+#include "npuw_transformations/restore_contiguous_kv.hpp"
 #include "npuw_transformations/restore_u2_gather_dequant.hpp"
 #include "npuw_transformations/rewrite_gqa_attention_mask.hpp"
 #include "npuw_transformations/right_align_mask_slice_for_conv.hpp"
@@ -982,6 +983,10 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // decide whether the regular-tile mask-skipping optimization is safe for that layer.
     ov::npuw::DetectAttentionMask().run_on_model(kvcache_model);
     ov::npuw::log_detected_masks(kvcache_model);
+
+    // No-op unless the model derives query-key distances from KV slot indices (e.g. Inkling), which
+    // is wrong for the gapped static KV cache used below.
+    ov::npuw::RestoreContiguousKV().run_on_model(kvcache_model);
 
     const bool is_per_layer_inputs_model = has_per_layer_inputs(kvcache_model);
     // Gemma-4 E2B/E4B cross-group KV sharing models benefit the most from shrinking the SWA KV
