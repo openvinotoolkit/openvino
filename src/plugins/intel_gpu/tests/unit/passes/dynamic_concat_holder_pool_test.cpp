@@ -426,6 +426,16 @@ ref_fn ref_third_party() {
 // Rounds: growth, same shape, shrink, zero-length predecessors, zero-length round. Holder is flagged and a pool user,
 // predecessors are never pool users, outputs of the switch off / on networks equal the reference.
 // ==============================================================================================================================
+// On devices without supports_immad (e.g. UHD 770, no oneDNN) prepare_primitive_fusing keeps its legacy rule and fuses a single-user activation into
+// the concatenation (the oneDNN-attribute path returns early). A concat with fused primitives is never an in-place concat, so the topologies of the
+// tests below cannot form the in-place holder there: SKIP (counted as "not covered").
+#define SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY()                                                                                 \
+    do {                                                                                                                         \
+        if (!get_test_engine().get_device_info().supports_immad) {                                                               \
+            GTEST_SKIP() << "legacy concat+activation fusion (no supports_immad) prevents the in-place concat premise (NOT covered)"; \
+        }                                                                                                                        \
+    } while (0)
+
 TEST(dynamic_concat_holder_pool, rounds_grow_same_shrink_zero_length) {
     auto& eng = get_test_engine();
     const std::vector<round_t> rounds = {{s2(4, 4), 1},  {s2(4, 4), 2}, {s2(16, 16), 3}, {s2(2, 2), 4},
@@ -456,6 +466,7 @@ TEST(dynamic_concat_holder_pool, rounds_grow_same_shrink_zero_length) {
 // round, growth and shrink included.
 // ==============================================================================================================================
 TEST(dynamic_concat_holder_pool, third_party_never_shares_a_live_holder_block) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     const std::vector<round_t> rounds = {{s3(4, 4), 1}, {s3(4, 4), 2}, {s3(16, 16), 3}, {s3(2, 2), 4}, {s3(8, 0), 5}, {s3(4, 12), 6}, {s3(4, 4), 7}};
     auto nets = check_rounds(eng, []() { return topo_third_party(); }, BOTH, rounds, ref_third_party(), [&](network& net, size_t i) {
@@ -781,7 +792,6 @@ TEST(dynamic_concat_holder_pool_hand, reject_masks_of_a_dynamic_class) {
         }
     }
     {  // maybe-CPU reader: for a dynamic node it is has_impl_for(cpu), not the preferred impl type. Find the reader types that qualify.
-        size_t qualified = 0;
         for (const char* kind : {"reorder", "eltwise", "tile", "reduce", "broadcast", "select"}) {
             auto t = hand_dyn_topology();
             const std::string k = kind;
@@ -795,7 +805,6 @@ TEST(dynamic_concat_holder_pool_hand, reject_masks_of_a_dynamic_class) {
             auto prog = hand_dyn(eng, t, BOTH, {"O", "RD"});
             const uint32_t m = mask_of(*prog, "C");
             if (m & class_level::rj_placement) {
-                ++qualified;
                 program_wrapper::prepare_memory_dependencies(*prog);
                 expect_no_class_flags(*prog, "maybe-cpu reader");
             }
@@ -931,6 +940,7 @@ TEST(dynamic_concat_holder_pool, member_uid_and_holder_block) {
 // assumed to always happen); a third party that is alive next to a predecessor never shares the holder block.
 // ==============================================================================================================================
 TEST(dynamic_concat_holder_pool, root_restrictions_cover_all_predecessors) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     auto t_off = topo_third_party();
     auto off = make_net(eng, t_off, OFF);  // LEGACY restrictions
@@ -1323,6 +1333,7 @@ std::vector<float> ref_serial(const ov::Shape& s, int seed, size_t k_stages) {
 }  // namespace
 
 TEST(dynamic_concat_holder_pool, ab_serial_slice_activation_concat) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     const size_t K = 3;
     const std::string last = "A_" + std::to_string(K - 1);
@@ -1556,7 +1567,7 @@ TEST(dynamic_concat_holder_pool, exception_in_a_later_node_then_retry) {
     bool threw = false;
     try {
         run_round(*net, eng, bad, 2);
-    } catch (const std::exception& e) {
+    } catch (const std::exception&) {
         threw = true;
     }
     ASSERT_TRUE(threw) << "the injected shape mismatch did not throw: the exception path is NOT covered";
