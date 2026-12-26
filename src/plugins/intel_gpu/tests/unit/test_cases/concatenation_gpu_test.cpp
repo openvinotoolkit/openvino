@@ -3033,6 +3033,7 @@ struct concat_5d_bzyxf_params {
     std::vector<ov::Shape> shapes;
     bool force_bzyxf;
     bool relu = false;
+    bool pad_input0 = false;
 };
 
 class concat_5d_bzyxf_impl_test : public ::testing::TestWithParam<concat_5d_bzyxf_params> {};
@@ -3042,6 +3043,13 @@ TEST_P(concat_5d_bzyxf_impl_test, run) {
     auto& engine = get_test_engine();
     tests::random_generator rg(GET_SUITE_NAME);
     const size_t axis = static_cast<size_t>(p.axis);
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    const bool onednn_concat = p.dt == data_types::f16 && engine.get_device_info().supports_immad;
+#else
+    const bool onednn_concat = false;
+#endif
+    // Without oneDNN no kernel takes a non-feature-axis bzyxf concat, so only force it where one exists.
+    const bool force_bzyxf = p.force_bzyxf && (axis == 1 || onednn_concat);
 
     topology topo;
     std::vector<input_info> concat_inputs;
@@ -3064,7 +3072,12 @@ TEST_P(concat_5d_bzyxf_impl_test, run) {
         const std::string in_id = "input" + std::to_string(i);
         const std::string re_id = "to_fmt" + std::to_string(i);
         topo.add(input_layout(in_id, l));
-        topo.add(reorder(re_id, input_info(in_id), format::bzyxf, p.dt));
+        if (i == 0 && p.pad_input0) {
+            topo.add(reorder(re_id, input_info(in_id),
+                             layout{ov::PartialShape(p.shapes[i]), p.dt, format::bzyxf, padding({0, 0, 0, 0, 1}, {0, 0, 0, 0, 1})}));
+        } else {
+            topo.add(reorder(re_id, input_info(in_id), format::bzyxf, p.dt));
+        }
         concat_inputs.emplace_back(re_id);
         data.push_back(std::move(vals));
         mems.push_back(mem);
@@ -3087,7 +3100,7 @@ TEST_P(concat_5d_bzyxf_impl_test, run) {
     }
     config.set_property(ov::intel_gpu::custom_outputs(p.relu ? std::vector<std::string>{"out"}
                                                              : std::vector<std::string>{"concat", "out"}));
-    if (p.force_bzyxf) {
+    if (force_bzyxf) {
         config.set_property(ov::intel_gpu::force_implementations(
             ov::intel_gpu::ImplForcingMap{{"concat", {format::bzyxf, "", impl_types::any}}}));
     }
@@ -3097,10 +3110,10 @@ TEST_P(concat_5d_bzyxf_impl_test, run) {
 
     const auto impl = net.get_primitive("concat")->get_impl();
     ASSERT_NE(impl, nullptr);
-    if (axis == 1) {
+    if (axis == 1 && !p.pad_input0) {
         ASSERT_EQ(impl->get_kernel_name().find("concatenation_gpu_channels_last"), 0u)
             << "selected kernel: " << impl->get_kernel_name();
-    } else if (p.dt == data_types::f16 && engine.get_device_info().supports_immad) {
+    } else if (onednn_concat && !p.pad_input0) {
         ASSERT_TRUE(impl->is_onednn()) << "selected kernel: " << impl->get_kernel_name();
     } else {
         ASSERT_NE(net.get_primitive("concat")->get_output_layout().format, format::bzyxf)
@@ -3146,4 +3159,6 @@ INSTANTIATE_TEST_SUITE_P(concat_5d_bzyxf_impl, concat_5d_bzyxf_impl_test,
         concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}}, true, true},
         concat_5d_bzyxf_params{data_types::f16, 1, {{1, 8, 4, 6, 5}, {1, 4, 4, 6, 5}, {1, 8, 4, 6, 5}, {1, 2, 4, 6, 5}, {1, 8, 4, 6, 5}}, true, true},
         concat_5d_bzyxf_params{data_types::f16, 1, {{1, 0, 4, 6, 5}, {1, 8, 4, 6, 5}}, true},
-        concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 0, 4, 6, 5}, {1, 3, 4, 6, 5}}, true}));
+        concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 0, 4, 6, 5}, {1, 3, 4, 6, 5}}, true},
+        // padded input is outside concatenation_gpu_channels_last and f32 has no oneDNN concat: falls back to planar
+        concat_5d_bzyxf_params{data_types::f32, 1, {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}}, false, false, true}));
