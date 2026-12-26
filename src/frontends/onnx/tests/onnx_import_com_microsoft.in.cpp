@@ -2431,6 +2431,102 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_fusedgemm_abc) {
     test_case.run_with_tolerance_as_fp(1e-6f);
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_fusedgemm_sigmoid) {
+    const auto model = convert_model("com.microsoft/fusedgemm_sigmoid.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<float>(Shape{2, 3}, {1.0f, -2.0f, 3.0f, -1.0f, 0.5f, 2.0f});
+    test_case.add_input<float>(Shape{3, 2}, {1.0f, 0.0f, -1.0f, 0.5f, 1.0f, -2.0f});
+    test_case.add_input<float>(Shape{2}, {0.5f, -1.0f});
+    test_case.add_expected_output<float>(Shape{2, 2}, {0.9984988f, 0.0003354251f, 0.7310586f, 0.008577526f});
+
+    test_case.run_with_tolerance_as_fp();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_fusedgemm_tanh) {
+    const auto model = convert_model("com.microsoft/fusedgemm_tanh.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<float>(Shape{2, 3}, {1.0f, -2.0f, 3.0f, -1.0f, 0.5f, 2.0f});
+    test_case.add_input<float>(Shape{3, 2}, {1.0f, 0.0f, -1.0f, 0.5f, 1.0f, -2.0f});
+    test_case.add_input<float>(Shape{2}, {0.5f, -1.0f});
+    test_case.add_expected_output<float>(Shape{2, 2}, {0.9999955f, -0.9999998f, 0.7615942f, -0.9998504f});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_fusedgemm_elu) {
+    const auto model = convert_model("com.microsoft/fusedgemm_elu.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<float>(Shape{2, 3}, {1.0f, -2.0f, 3.0f, -1.0f, 0.5f, 2.0f});
+    test_case.add_input<float>(Shape{3, 2}, {1.0f, 0.0f, -1.0f, 0.5f, 1.0f, -2.0f});
+    test_case.add_input<float>(Shape{2}, {0.5f, -1.0f});
+    test_case.add_expected_output<float>(Shape{2, 2}, {6.5f, -0.4998323f, 1.0f, -0.4956742f});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_fusedgemm_hard_sigmoid) {
+    const auto model = convert_model("com.microsoft/fusedgemm_hard_sigmoid.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<float>(Shape{2, 3}, {1.0f, -2.0f, 3.0f, -1.0f, 0.5f, 2.0f});
+    test_case.add_input<float>(Shape{3, 2}, {1.0f, 0.0f, -1.0f, 0.5f, 1.0f, -2.0f});
+    test_case.add_input<float>(Shape{2}, {0.5f, -1.0f});
+    test_case.add_expected_output<float>(Shape{2, 2}, {1.0f, 0.0f, 0.75f, 0.0f});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_fusedgemm_selu) {
+    const auto model = convert_model("com.microsoft/fusedgemm_selu.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<float>(Shape{2, 3}, {1.0f, -2.0f, 3.0f, -1.0f, 0.5f, 2.0f});
+    test_case.add_input<float>(Shape{3, 2}, {1.0f, 0.0f, -1.0f, 0.5f, 1.0f, -2.0f});
+    test_case.add_input<float>(Shape{2}, {0.5f, -1.0f});
+    test_case.add_expected_output<float>(Shape{2, 2}, {19.5f, -5.997987f, 3.0f, -5.94809f});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_fusedgemm_softplus) {
+    const auto model = convert_model("com.microsoft/fusedgemm_softplus.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<float>(Shape{2, 3}, {1.0f, -2.0f, 3.0f, -1.0f, 0.5f, 2.0f});
+    test_case.add_input<float>(Shape{3, 2}, {1.0f, 0.0f, -1.0f, 0.5f, 1.0f, -2.0f});
+    test_case.add_input<float>(Shape{2}, {0.5f, -1.0f});
+    test_case.add_expected_output<float>(Shape{2, 2}, {6.501503f, 0.0003354064f, 1.313262f, 0.008614483f});
+
+    test_case.run_with_tolerance_as_fp();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_fusedgemm_softsign) {
+    const auto model = convert_model("com.microsoft/fusedgemm_softsign.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<float>(Shape{2, 3}, {1.0f, -2.0f, 3.0f, -1.0f, 0.5f, 2.0f});
+    test_case.add_input<float>(Shape{3, 2}, {1.0f, 0.0f, -1.0f, 0.5f, 1.0f, -2.0f});
+    test_case.add_input<float>(Shape{2}, {0.5f, -1.0f});
+    test_case.add_expected_output<float>(Shape{2, 2}, {0.8666667f, -0.8888889f, 0.5f, -0.826087f});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_fusedgemm_thresholded_relu) {
+    const auto model = convert_model("com.microsoft/fusedgemm_thresholded_relu.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<float>(Shape{2, 3}, {1.0f, -2.0f, 3.0f, -1.0f, 0.5f, 2.0f});
+    test_case.add_input<float>(Shape{3, 2}, {1.0f, 0.0f, -1.0f, 0.5f, 1.0f, -2.0f});
+    test_case.add_input<float>(Shape{2}, {0.5f, -1.0f});
+    test_case.add_expected_output<float>(Shape{2, 2}, {6.5f, 0.0f, 0.0f, 0.0f});
+
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_fused_conv_hard_sigmoid) {
     const auto model = convert_model("com.microsoft/fused_conv_hard_sigmoid.onnx");
     auto test_case = ov::test::TestCase(model, s_device);
