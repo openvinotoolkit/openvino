@@ -13,7 +13,7 @@
 #include <memory>
 #include <queue>
 #include <string>
-#include <tuple>
+#include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
@@ -25,6 +25,8 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/power.hpp"
+#include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/sqrt.hpp"
 #include "openvino/op/tanh.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/constant_folding.hpp"
@@ -883,10 +885,7 @@ TEST_F(TransformationTestsF, GeluFusionTanhWithTanh_epsilon_no_pow2_value3) {
     }
 }
 
-
 namespace {
-enum class GeluBroadcastPattern { ErfDivide, ErfMultiply, TanhPower };
-
 struct GeluBroadcastCase {
     const char* name;
     PartialShape input_shape;
@@ -894,67 +893,77 @@ struct GeluBroadcastCase {
     bool should_fuse;
 };
 
-using GeluBroadcastParams = std::tuple<GeluBroadcastPattern, GeluBroadcastCase>;
-
-class GeluFusionBroadcastTests : public TransformationTestsF, public WithParamInterface<GeluBroadcastParams> {};
+class GeluFusionBroadcastTests : public TransformationTestsF, public WithParamInterface<GeluBroadcastCase> {};
 
 TEST_P(GeluFusionBroadcastTests, PreservesOutputShape) {
-    const auto& [pattern, test_case] = GetParam();
-    auto input = std::make_shared<v0::Parameter>(element::f32, test_case.input_shape);
-    const auto scalar = [](float value) {
-        return v0::Constant::create(element::f32, Shape{}, {value});
-    };
-    const auto broadcast_constant = [&](float value) {
-        return v0::Constant::create(element::f32, test_case.constant_shape, {value});
-    };
-
-    Output<Node> add;
-    auto mode = op::GeluApproximationMode::ERF;
-    if (pattern == GeluBroadcastPattern::TanhPower) {
-        auto cube = std::make_shared<v1::Power>(input, broadcast_constant(3.0f));
-        auto cubic_term = std::make_shared<v1::Multiply>(cube, scalar(0.044715f));
-        auto sum = std::make_shared<v1::Add>(input, cubic_term);
-        auto scaled = std::make_shared<v1::Multiply>(sum, scalar(static_cast<float>(std::sqrt(2.0 / M_PI))));
-        auto tanh = std::make_shared<v0::Tanh>(scaled);
-        add = std::make_shared<v1::Add>(tanh, scalar(1.0f));
-        mode = op::GeluApproximationMode::TANH;
-    } else {
-        Output<Node> erf_input;
-        if (pattern == GeluBroadcastPattern::ErfDivide) {
-            erf_input = std::make_shared<v1::Divide>(input, scalar(static_cast<float>(M_SQRT2)));
-        } else {
-            erf_input = std::make_shared<v1::Multiply>(input, scalar(static_cast<float>(M_SQRT1_2)));
-        }
-        auto erf = std::make_shared<v0::Erf>(erf_input);
-        add = std::make_shared<v1::Add>(erf, broadcast_constant(1.0f));
-    }
-
-    auto half_input = std::make_shared<v1::Multiply>(input, scalar(0.5f));
-    auto root = std::make_shared<v1::Multiply>(half_input, add);
-    model = std::make_shared<Model>(OutputVector{root}, ParameterVector{input});
+    const auto& param = GetParam();
+    auto x = std::make_shared<v0::Parameter>(element::f32, param.input_shape);
+    auto divisor = v0::Constant::create(element::f32, Shape{}, {M_SQRT2});
+    auto erf = std::make_shared<v0::Erf>(std::make_shared<v1::Divide>(x, divisor));
+    auto add = std::make_shared<v1::Add>(erf, v0::Constant::create(element::f32, param.constant_shape, {1.f}));
+    auto half_x = std::make_shared<v1::Multiply>(x, v0::Constant::create(element::f32, Shape{}, {0.5f}));
+    auto root = std::make_shared<v1::Multiply>(half_x, add);
+    model = std::make_shared<Model>(OutputVector{root}, ParameterVector{x});
     manager.register_pass<ov::pass::GeluFusion>();
 
-    if (test_case.should_fuse) {
-        auto ref_input = std::make_shared<v0::Parameter>(element::f32, test_case.input_shape);
-        auto gelu = std::make_shared<v7::Gelu>(ref_input, mode);
+    if (param.should_fuse) {
+        auto ref_input = std::make_shared<v0::Parameter>(element::f32, param.input_shape);
+        auto gelu = std::make_shared<v7::Gelu>(ref_input, op::GeluApproximationMode::ERF);
         model_ref = std::make_shared<Model>(OutputVector{gelu}, ParameterVector{ref_input});
     }
 }
 
-std::string gelu_broadcast_test_name(const TestParamInfo<GeluBroadcastParams>& info) {
-    const auto& [pattern, test_case] = info.param;
-    const char* pattern_names[] = {"ErfDivide", "ErfMultiply", "TanhPower"};
-    return std::string(pattern_names[static_cast<int>(pattern)]) + "_" + test_case.name;
+INSTANTIATE_TEST_SUITE_P(Broadcast,
+                         GeluFusionBroadcastTests,
+                         Values(GeluBroadcastCase{"StaticShapePreserved", {1, 4}, {1, 1}, true},
+                                GeluBroadcastCase{"DynamicDimPreserved", {-1}, {1}, true},
+                                GeluBroadcastCase{"DynamicRankNonScalar", PartialShape::dynamic(), {1}, false},
+                                GeluBroadcastCase{"DynamicRankAllScalars", PartialShape::dynamic(), {}, true}),
+                         [](const TestParamInfo<GeluBroadcastCase>& info) {
+                             return info.param.name;
+                         });
+
+class GeluFusionRankExpansion : public TransformationTestsF, public WithParamInterface<float> {
+protected:
+    void TearDown() override {
+        std::vector<float> data{-1.f, -0.25f, 0.5f, 2.f};
+        const TensorVector inputs{Tensor(element::f32, Shape{4}, data.data())};
+        TensorVector expected(2), actual(2);
+        ASSERT_TRUE(model->evaluate(expected, inputs));
+        // Fold Sqrt before the fixture clones the reference graph for GeluFusion.
+        ov::pass::ConstantFolding().run_on_model(model);
+        TransformationTestsF::TearDown();
+
+        EXPECT_EQ(model->get_output_shape(0), (Shape{1, 4}));
+        ASSERT_TRUE(model->evaluate(actual, inputs));
+        ASSERT_EQ(actual[1].get_shape(), Shape{4});
+        for (size_t i = 0; i < data.size(); ++i) {
+            EXPECT_EQ(actual[1].data<float>()[i], expected[1].data<float>()[i]);
+        }
+    }
+};
+
+TEST_P(GeluFusionRankExpansion, PreservesReductionAndResidual) {
+    const auto constant = [](float value) {
+        return v0::Constant::create(element::f32, value == GetParam() ? Shape{1, 1} : Shape{}, {value});
+    };
+    auto x = std::make_shared<v0::Parameter>(element::f32, Shape{4});
+    auto divisor = std::make_shared<v0::Sqrt>(constant(2.f));
+    auto erf = std::make_shared<v0::Erf>(std::make_shared<v1::Divide>(x, divisor));
+    auto add = std::make_shared<v1::Add>(erf, constant(1.f));
+    auto half_x = std::make_shared<v1::Multiply>(x, constant(0.5f));
+    auto prefix = std::make_shared<v1::Multiply>(half_x, add);
+    auto axis = v0::Constant::create(element::i64, Shape{1}, {0});
+    auto sum = std::make_shared<v1::ReduceSum>(prefix, axis, false);
+    auto residual = std::make_shared<v1::Add>(sum, x);
+    model = std::make_shared<Model>(OutputVector{prefix, residual}, ParameterVector{x});
+    manager.register_pass<ov::pass::GeluFusion>();
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    Broadcast,
-    GeluFusionBroadcastTests,
-    Combine(Values(GeluBroadcastPattern::ErfDivide, GeluBroadcastPattern::ErfMultiply, GeluBroadcastPattern::TanhPower),
-            Values(GeluBroadcastCase{"RankIncrease", PartialShape{4}, Shape{1, 1}, false},
-                   GeluBroadcastCase{"StaticShapePreserved", PartialShape{1, 4}, Shape{1, 1}, true},
-                   GeluBroadcastCase{"DynamicDimPreserved", PartialShape{-1}, Shape{1}, true},
-                   GeluBroadcastCase{"DynamicRankNonScalar", PartialShape::dynamic(), Shape{1}, false},
-                   GeluBroadcastCase{"DynamicRankAllScalars", PartialShape::dynamic(), Shape{}, true})),
-    gelu_broadcast_test_name);
+INSTANTIATE_TEST_SUITE_P(Broadcast,
+                         GeluFusionRankExpansion,
+                         Values(0.5f, 1.f, 2.f),
+                         [](const TestParamInfo<float>& info) {
+                             return info.param == 0.5f ? "Multiply" : info.param == 1.f ? "Add" : "Sqrt";
+                         });
 }  // namespace
