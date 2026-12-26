@@ -8,6 +8,7 @@ import numpy as np
 from collections import defaultdict
 from pathlib import Path
 from importlib.util import find_spec
+from math import lcm
 
 from openvino import Tensor, PartialShape, Type
 from openvino.utils.types import get_dtype
@@ -133,9 +134,9 @@ def get_input_data(paths_to_input, app_input_info):
             data[port] = get_binary_tensors(binary_mapping[info.name][:binaries_to_be_used_map[info.name]], info, batch_sizes_map[info.name])
 
         elif info.is_image_info and len(image_sizes) == 1:
-            image_size = image_sizes[0]
-            logger.info(f"Create input tensors for input '{info.name}' with image sizes: {image_size}")
-            data[port] = get_image_info_tensors(image_size, info)
+            sizes = image_sizes[0]
+            logger.info(f"Create input tensors for input '{info.name}' with image sizes: {sizes}")
+            data[port] = get_image_info_tensors(sizes, info)
         else:
             logger.info(f"Fill input '{info.name}' with random values ")
             data[port] = fill_tensors_with_random(info)
@@ -325,24 +326,24 @@ def get_image_sizes(app_input_info):
     for info in app_input_info:
         if info.is_image:
             if info.is_static:
-                image_sizes.append((info.width, info.height))
+                image_sizes.append([(info.width, info.height)])
             else:
-                info_image_sizes = []
-                for w, h in zip(info.widths, info.heights):
-                    info_image_sizes.append((w, h))
-                image_sizes.append(info_image_sizes)
+                image_sizes.append(list(zip(info.widths, info.heights)))
     return image_sizes
 
 
 def get_image_info_tensors(image_sizes, layer):
     im_infos = []
-    for shape, image_size in zip(layer.shapes, image_sizes):
-        im_info = np.ndarray(shape, dtype=get_dtype(layer.element_type))
-        for b in range(shape[0]):
-            for i in range(shape[1]):
-                im_info[b][i] = image_size if i in [0, 1] else 1
+    shapes = layer.shapes
+    # Match DataQueue's independent cycling of input shapes across requests.
+    for i in range(lcm(len(shapes), len(image_sizes))):
+        shape = shapes[i % len(shapes)]
+        width, height = image_sizes[i % len(image_sizes)]
+        im_info = np.ones(shape, dtype=get_dtype(layer.element_type))
+        im_info[:, :2] = (width, height)[:shape[1]]
         im_infos.append(Tensor(im_info))
     return im_infos
+
 
 def get_random_4bit_tensor(shape, element_type, rs):
     pack_shape = [x for x in shape]
