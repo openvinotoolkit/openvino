@@ -92,11 +92,7 @@ public:
         return {stage};
     }
     void dispatch(uint32_t, const ov::intel_gpu::ext::RuntimeView& view, ov::intel_gpu::ext::DispatchSpec& out) const override {
-        const auto& dims = view.outputs.at(0).dims;
-        size_t n = 1;
-        for (const auto d : dims) {
-            n *= static_cast<size_t>(d);
-        }
+        const size_t n = view.outputs.at(0).element_count();
         out.lws = {64, 1, 1};
         out.gws = {(n + 63) / 64 * 64, 1, 1};
         out.scalars = {ov::intel_gpu::ext::Scalar::make_u32(static_cast<uint32_t>(n))};
@@ -436,4 +432,89 @@ TEST_F(RuntimeExtensionContext, import_of_a_model_with_an_if_body_rejects_a_chan
         const std::string message = e.what();
         EXPECT_NE(message.find("content hash mismatch"), std::string::npos) << message;
     }
+}
+
+namespace {
+
+/// Supports (and copies) only nodes whose input shape is fully static: it declines every dynamic dimension through
+/// TensorDesc::is_dynamic(), the query a provider must use instead of reading a dimension.
+class StaticOnlyProvider final : public ov::intel_gpu::ext::IGpuKernelProvider {
+public:
+    std::string content_hash() const override {
+        return "provider-test-static-only-1";
+    }
+    bool validate(const ov::intel_gpu::ext::NodeView& view) const override {
+        for (const auto& d : view.inputs) {
+            for (size_t i = 0; i < d.rank(); i++) {
+                if (d.is_dynamic(i)) {
+                    return false;
+                }
+            }
+        }
+        return view.inputs.size() == 1;
+    }
+    std::vector<ov::intel_gpu::ext::TensorDesc> infer_outputs(const ov::intel_gpu::ext::NodeView& view) const override {
+        return {view.inputs.at(0)};
+    }
+    std::vector<ov::intel_gpu::ext::StageSpec> make_stages(const ov::intel_gpu::ext::NodeView&) const override {
+        ov::intel_gpu::ext::StageSpec stage;
+        stage.name = "copy";
+        stage.language = ov::intel_gpu::ext::KernelLanguage::OCL;
+        stage.source = "__kernel void KERNEL_NAME(const __global float* x, __global float* y, uint n) {\n"
+                       "    const uint i = get_global_id(0);\n"
+                       "    if (i < n) { y[i] = x[i]; }\n"
+                       "}\n";
+        stage.args = {{ov::intel_gpu::ext::ArgKind::INPUT, 0}, {ov::intel_gpu::ext::ArgKind::OUTPUT, 0}, {ov::intel_gpu::ext::ArgKind::SCALAR, 0}};
+        return {stage};
+    }
+    void dispatch(uint32_t, const ov::intel_gpu::ext::RuntimeView& view, ov::intel_gpu::ext::DispatchSpec& out) const override {
+        const size_t n = view.outputs.at(0).element_count();
+        out.lws = {64, 1, 1};
+        out.gws = {(n + 63) / 64 * 64, 1, 1};
+        out.scalars = {ov::intel_gpu::ext::Scalar::make_u32(static_cast<uint32_t>(n))};
+    }
+};
+
+class StaticOnlyExtension final : public ov::intel_gpu::ext::GpuExtension {
+public:
+    bool bind(ov::intel_gpu::ext::IGpuExtensionRegistry& registry, std::string& error) const override {
+        return registry.register_provider(op_type(), std::make_shared<StaticOnlyProvider>(), error);
+    }
+};
+
+/// Parameter(dynamic last dimension) -> CopyOp -> Result.
+std::shared_ptr<ov::Model> make_dynamic_body() {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1});
+    auto copy = std::make_shared<CopyOp>(input);
+    return std::make_shared<ov::Model>(ov::OutputVector{copy}, ov::ParameterVector{input}, "provider_test_dynamic_body");
+}
+
+}  // namespace
+
+// The negative half of the dynamic shape contract: a provider that does not support dynamic dimensions rejects the node
+// in validate(), and the rejection reaches compile_model() instead of surfacing as a wrong kernel at run time.
+TEST(RuntimeExtensionProvider, dynamic_dimension_rejected_by_validate_fails_compile_model) {
+    ov::Core core;
+    core.add_extension(std::make_shared<StaticOnlyExtension>());
+    const auto model = make_dynamic_body();
+
+    try {
+        core.compile_model(model, test_device_name(), f32_config());
+        ADD_FAILURE() << "an extension operation with a dynamic dimension was compiled by a provider that rejects it";
+    } catch (const ov::Exception& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("ProviderTestCopyOp@test"), std::string::npos) << message;
+        EXPECT_NE(message.find("does not support this node on the current device"), std::string::npos) << message;
+    }
+}
+
+// The same provider and model with a static shape: the rejection is about the dynamic dimension, not about the provider.
+TEST(RuntimeExtensionProvider, static_dimension_is_accepted_by_validate) {
+    ov::Core core;
+    core.add_extension(std::make_shared<StaticOnlyExtension>());
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 4});
+    auto copy = std::make_shared<CopyOp>(input);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{copy}, ov::ParameterVector{input}, "provider_test_static");
+
+    EXPECT_NO_THROW(core.compile_model(model, test_device_name(), f32_config()));
 }

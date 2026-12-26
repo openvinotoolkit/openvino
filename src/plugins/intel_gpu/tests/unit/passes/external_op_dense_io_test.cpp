@@ -7,8 +7,6 @@
 // not merge padding into its outputs. The tests use an in-process kernel provider and force OpenCL convolutions, so
 // that the padding paths are reached on every device.
 
-#include <numeric>
-
 #include "convolution_inst.h"
 #include "crop_inst.h"
 #include "data_inst.h"
@@ -61,10 +59,7 @@ public:
         return {stage};
     }
     void dispatch(uint32_t, const RuntimeView& view, DispatchSpec& out) const override {
-        const auto& dims = view.outputs.at(0).dims;
-        const size_t n = std::accumulate(dims.begin(), dims.end(), size_t{1}, [](size_t a, int64_t d) {
-            return a * static_cast<size_t>(d);
-        });
+        const size_t n = view.outputs.at(0).element_count();
         out.lws = {64, 1, 1};
         out.gws = {(n + 63) / 64 * 64, 1, 1};
         out.scalars = {Scalar::make_u32(static_cast<uint32_t>(n))};
@@ -521,8 +516,12 @@ TEST(external_op_infer_outputs, view_has_device_and_no_outputs_dynamic_shape) {
     bool saw16 = false;
     bool saw24 = false;
     for (const auto& view : views) {
-        saw16 |= view.inputs.at(0).dims == std::vector<int64_t>{1, 16};
-        saw24 |= view.inputs.at(0).dims == std::vector<int64_t>{1, 24};
+        const auto& in = view.inputs.at(0);
+        if (in.is_dynamic(1)) {
+            continue;  // the make_stages() view of a dynamic node
+        }
+        saw16 |= in.static_dim(1) == 16;
+        saw24 |= in.static_dim(1) == 24;
     }
     EXPECT_TRUE(saw16);
     EXPECT_TRUE(saw24);
@@ -552,7 +551,9 @@ TEST(external_op_stages, dynamic_node_sees_minus_one_in_make_stages) {
     ASSERT_FALSE(stage_views.empty());
     for (const auto& view : stage_views) {
         ASSERT_FALSE(view.inputs.empty());
-        EXPECT_EQ(view.inputs.at(0).dims, (std::vector<int64_t>{1, -1})) << "make_stages() saw a run-time static shape";
+        EXPECT_EQ(view.inputs.at(0).rank(), 2u);
+        EXPECT_EQ(view.inputs.at(0).static_dim(0), 1) << "make_stages() saw a run-time static shape";
+        EXPECT_TRUE(view.inputs.at(0).is_dynamic(1)) << "make_stages() saw a run-time static shape";
     }
 }
 

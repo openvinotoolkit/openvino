@@ -79,23 +79,22 @@ private:
 
 ov::PartialShape to_partial_shape(const ov::intel_gpu::ext::TensorDesc& desc) {
     std::vector<ov::Dimension> dims;
-    dims.reserve(desc.dims.size());
-    for (auto d : desc.dims) {
-        dims.emplace_back(d < 0 ? ov::Dimension::dynamic() : ov::Dimension(d));
+    dims.reserve(desc.rank());
+    for (size_t i = 0; i < desc.rank(); i++) {
+        dims.emplace_back(desc.is_dynamic(i) ? ov::Dimension::dynamic() : ov::Dimension(desc.static_dim(i)));
     }
     return ov::PartialShape(dims);
 }
 
 ov::intel_gpu::ext::TensorDesc to_tensor_desc(const layout& l) {
-    ov::intel_gpu::ext::TensorDesc desc;
-    desc.type = l.data_type;
     const auto& ps = l.get_partial_shape();
     OPENVINO_ASSERT(ps.rank().is_static(), "[GPU] external_op: dynamic rank is not supported");
-    desc.dims.reserve(ps.size());
+    std::vector<int64_t> dims;
+    dims.reserve(ps.size());
     for (const auto& d : ps) {
-        desc.dims.push_back(d.is_static() ? d.get_length() : -1);
+        dims.push_back(d.is_static() ? d.get_length() : -1);
     }
-    return desc;
+    return ov::intel_gpu::ext::TensorDesc{l.data_type, std::move(dims)};
 }
 
 }  // namespace

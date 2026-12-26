@@ -28,12 +28,12 @@ namespace {
 
 ext::TensorDesc to_tensor_desc(const ov::element::Type& type, const ov::PartialShape& shape) {
     OPENVINO_ASSERT(shape.rank().is_static(), "[GPU] Runtime extension operations do not support dynamic rank");
-    ext::TensorDesc desc;
-    desc.type = type;
+    std::vector<int64_t> dims;
+    dims.reserve(shape.size());
     for (const auto& d : shape) {
-        desc.dims.push_back(d.is_static() ? d.get_length() : -1);
+        dims.push_back(d.is_static() ? d.get_length() : -1);
     }
-    return desc;
+    return ext::TensorDesc{type, std::move(dims)};
 }
 
 // Input indices that the provider declares as written in place by one of its stages (sorted, unique). The declaration

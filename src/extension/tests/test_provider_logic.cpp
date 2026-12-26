@@ -118,8 +118,33 @@ TEST(SampleScaleAddProviderLogic, InferOutputsEqualsInput) {
     const auto outputs = provider.infer_outputs(view);
     ASSERT_EQ(outputs.size(), 1u);
     EXPECT_EQ(outputs[0].type, ov::element::f16);
-    EXPECT_EQ(outputs[0].dims, (std::vector<int64_t>{-1, 3, -1, 8}));
+    EXPECT_EQ(outputs[0].rank(), 4u);
+    EXPECT_EQ(outputs[0].static_dim(1), 3);
+    EXPECT_EQ(outputs[0].static_dim(3), 8);
+    EXPECT_TRUE(outputs[0].is_dynamic(0));
+    EXPECT_TRUE(outputs[0].is_dynamic(2));
+    EXPECT_FALSE(outputs[0].is_dynamic(1));
     EXPECT_FALSE(outputs[0].is_static());
+}
+
+// A dynamic dimension is never read as a value: static_dim() and element_count() throw instead of yielding -1 or 0,
+// and is_dynamic() is the query that tells the two cases apart.
+TEST(SampleScaleAddProviderLogic, DynamicDimensionIsNeverRead) {
+    const TensorDesc desc{ov::element::f32, {1, -1, 4}};
+    EXPECT_EQ(desc.rank(), 3u);
+    EXPECT_FALSE(desc.is_dynamic(0));
+    EXPECT_TRUE(desc.is_dynamic(1));
+    EXPECT_THROW(desc.static_dim(1), ov::Exception);
+    EXPECT_THROW(desc.static_dim(3), ov::Exception);
+    EXPECT_THROW(desc.element_count(), ov::Exception);
+
+    const TensorDesc scalar{ov::element::f32, {}};
+    EXPECT_EQ(scalar.rank(), 0u);
+    EXPECT_TRUE(scalar.is_static());
+    EXPECT_EQ(scalar.element_count(), 1u);
+
+    const TensorDesc static_desc{ov::element::f32, {1, 3, 8, 8}};
+    EXPECT_EQ(static_desc.element_count(), 192u);
 }
 
 TEST(SampleScaleAddProviderLogic, StagesAndDispatch) {
@@ -150,7 +175,7 @@ TEST(SampleScaleAddProviderLogic, StagesAndDispatch) {
     ASSERT_EQ(d.scalars.size(), 1u);
     EXPECT_EQ(d.scalars[0].v.u32, 192u);
 
-    rv.inputs[0].dims = {1, 1, 1, 65};
+    rv.inputs[0] = TensorDesc{ov::element::f32, {1, 1, 1, 65}};
     provider.dispatch(0, rv, d);
     EXPECT_EQ(d.gws[0], 128u);
     EXPECT_EQ(d.scalars[0].v.u32, 65u);

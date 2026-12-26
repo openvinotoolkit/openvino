@@ -38,12 +38,13 @@ struct ExternalRtParams : public ImplRuntimeParams {
 const std::vector<gpu_ext::HostValue> kNoHostValues;
 
 gpu_ext::TensorDesc to_tensor_desc(const cldnn::layout& l) {
-    gpu_ext::TensorDesc desc;
-    desc.type = l.data_type;
-    for (const auto& d : l.get_partial_shape()) {
-        desc.dims.push_back(d.is_static() ? d.get_length() : -1);
+    const auto& ps = l.get_partial_shape();
+    std::vector<int64_t> dims;
+    dims.reserve(ps.size());
+    for (const auto& d : ps) {
+        dims.push_back(d.is_static() ? d.get_length() : -1);
     }
-    return desc;
+    return gpu_ext::TensorDesc{l.data_type, std::move(dims)};
 }
 
 gpu_ext::HostValue read_host_value(uint32_t idx, const memory::ptr& mem, stream& strm) {
