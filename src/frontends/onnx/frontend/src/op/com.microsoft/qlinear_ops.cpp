@@ -9,13 +9,18 @@
 #include "openvino/frontend/exception.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/convert.hpp"
-#include "openvino/op/divide.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "utils/common.hpp"
 
 using namespace ov::op;
+
+namespace ov::frontend::onnx::ai_onnx::detail {
+// Link with an existing translator
+extern std::shared_ptr<ov::Node> make_fake_quantize(const ov::Output<ov::Node>& y_scale,
+                                                    const ov::Output<ov::Node>& y_zero_point,
+                                                    const ov::Output<ov::Node>& data);
+}  // namespace ov::frontend::onnx::ai_onnx::detail
 
 namespace ov::frontend::onnx::com_microsoft::opset_1 {
 
@@ -37,7 +42,7 @@ ov::OutputVector qlinear_op(const ov::frontend::onnx::Node& node, BinaryOp binar
     auto C_scale = inputs[6];
 
     auto C_zero_point =
-        (common::is_input_valid(node, 7)) ? inputs[7] : v0::Constant::create(C_scale.get_element_type(), {}, {0});
+        (common::is_input_valid(node, 7)) ? inputs[7] : v0::Constant::create(A.get_element_type(), {}, {0});
 
     CHECK_VALID_NODE(
         node,
@@ -59,14 +64,7 @@ ov::OutputVector qlinear_op(const ov::frontend::onnx::Node& node, BinaryOp binar
 
     auto result_scaled = binary_op(A_scaled, B_scaled);
 
-    auto result_divided = std::make_shared<v1::Divide>(result_scaled, C_scale);
-
-    auto C_zero_point_float = std::make_shared<v0::Convert>(C_zero_point, C_scale.get_element_type());
-
-    auto C_float = std::make_shared<v1::Add>(result_divided, C_zero_point_float);
-    auto C = std::make_shared<v0::Convert>(C_float, A.get_element_type());
-
-    return ov::OutputVector{C->output(0)};
+    return {ai_onnx::detail::make_fake_quantize(C_scale, C_zero_point, result_scaled)};
 }
 
 ov::OutputVector qlinear_add(const ov::frontend::onnx::Node& node) {

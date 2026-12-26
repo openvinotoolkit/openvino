@@ -7,14 +7,18 @@
 #include "exceptions.hpp"
 #include "openvino/decompositions/low_precision_dequantize.hpp"
 #include "openvino/frontend/exception.hpp"
-#include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
-#include "openvino/op/convert.hpp"
-#include "openvino/op/divide.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "utils/common.hpp"
 
 using namespace ov::op;
+
+namespace ov::frontend::onnx::ai_onnx::detail {
+// Link with an existing translator
+extern std::shared_ptr<ov::Node> make_fake_quantize(const ov::Output<ov::Node>& y_scale,
+                                                    const ov::Output<ov::Node>& y_zero_point,
+                                                    const ov::Output<ov::Node>& data);
+}  // namespace ov::frontend::onnx::ai_onnx::detail
 
 namespace ov::frontend::onnx::com_microsoft::opset_1 {
 
@@ -27,7 +31,7 @@ ov::OutputVector qlinear_concat(const ov::frontend::onnx::Node& node) {
 
     auto Y_scale = inputs[0];
     auto Y_zero_point =
-        ov::op::util::is_null(inputs[1]) ? v0::Constant::create(Y_scale.get_element_type(), {}, {0}) : inputs[1];
+        ov::op::util::is_null(inputs[1]) ? v0::Constant::create(inputs[2].get_element_type(), {}, {0}) : inputs[1];
 
     ov::OutputVector dequantized_inputs;
     for (size_t i = 2; i < inputs.size(); i += 3) {
@@ -42,12 +46,7 @@ ov::OutputVector qlinear_concat(const ov::frontend::onnx::Node& node) {
     auto axis = node.get_attribute_value<int64_t>("axis");
     auto concatenated = std::make_shared<v0::Concat>(dequantized_inputs, axis);
 
-    auto requantized = std::make_shared<v1::Divide>(concatenated, Y_scale);
-    auto Y_zero_point_float = std::make_shared<v0::Convert>(Y_zero_point, Y_scale.get_element_type());
-    auto Y_float = std::make_shared<v1::Add>(requantized, Y_zero_point_float);
-    auto Y = std::make_shared<v0::Convert>(Y_float, inputs[2].get_element_type());
-
-    return {Y->output(0)};
+    return {ai_onnx::detail::make_fake_quantize(Y_scale, Y_zero_point, concatenated)};
 }
 
 ONNX_OP("QLinearConcat", OPSET_SINCE(1), com_microsoft::opset_1::qlinear_concat, MICROSOFT_DOMAIN);
