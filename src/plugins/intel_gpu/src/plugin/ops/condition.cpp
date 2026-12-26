@@ -29,14 +29,15 @@ static cldnn::condition::branch gen_branch(ProgramBuilder& p, const std::shared_
     config.set_property(ov::intel_gpu::allow_new_shape_infer(op->is_dynamic() || p.use_new_shape_infer() || body_has_ext_op));
     config.finalize(p.get_engine());
 
+    // The If body resolves its own providers in the same context: runtime extension operations are allowed inside it.
     ProgramBuilder prog(internal_body,
                         p.get_engine(),
                         config,
+                        p.get_extension_context(),
                         p.get_task_executor(),
                         p.get_compilation_context(),
                         true,
-                        nullptr,
-                        p.get_extension_context());
+                        nullptr);
     branch.inner_program = prog.get_compiled_program();
 
     auto& input_map = branch.input_map;

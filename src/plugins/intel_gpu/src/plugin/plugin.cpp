@@ -424,7 +424,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     {
         OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Plugin::compile_model::CreateCompiledModel");
-        return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context, config, weight_sharing_context, ext_ctx);
+        return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context, config, ext_ctx, weight_sharing_context);
     }
 }
 
@@ -458,7 +458,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     }
 
 
-    return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context_impl, config, weight_sharing_context, ext_ctx);
+    return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context_impl, config, ext_ctx, weight_sharing_context);
 }
 
 ov::SoPtr<ov::IRemoteContext> Plugin::create_context(const ov::AnyMap& remote_properties) const {
@@ -704,8 +704,7 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
                                            context_impl,
                                            config,
                                            loaded_from_cache,
-                                           weight_sharing_context,
-                                           ext_ctx);
+                                           weight_sharing_context);
 }
 }  // namespace
 
@@ -1276,7 +1275,7 @@ uint32_t Plugin::get_max_batch_size(const ov::AnyMap& options) const {
 
         TransformationsPipeline transformations(config, context, ext_ctx);
         transformations.apply(cloned_model);
-        program = std::make_shared<ProgramBuilder>(cloned_model, engine, config, nullptr, ext_ctx);
+        program = std::make_shared<ProgramBuilder>(cloned_model, engine, config, ext_ctx);
         std::pair<int64_t, int64_t> device_memory_usage = program->get_compiled_program()->get_estimated_device_mem_usage();
         if (device_memory_usage.first == static_cast<int64_t>(-1L) && device_memory_usage.second == static_cast<int64_t>(-1L)) {
             return static_cast<uint32_t>(max_batch_size);

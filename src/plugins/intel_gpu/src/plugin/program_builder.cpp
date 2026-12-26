@@ -65,17 +65,17 @@ std::string layer_type_name_ID(const std::shared_ptr<ov::Node>& op) {
 ProgramBuilder::ProgramBuilder(std::shared_ptr<ov::Model> model,
                                cldnn::engine& engine,
                                const ExecutionConfig& config,
-                               ov::internal::WeightSharingCtxPtr weight_sharing_ctx,
-                               ExtensionContext ext_ctx) :
-    ProgramBuilder(model, engine, config, nullptr, nullptr, false, weight_sharing_ctx, std::move(ext_ctx)) {
+                               ExtensionContext ext_ctx,
+                               ov::internal::WeightSharingCtxPtr weight_sharing_ctx) :
+    ProgramBuilder(model, engine, config, std::move(ext_ctx), nullptr, nullptr, false, weight_sharing_ctx) {
 }
 
 ProgramBuilder::ProgramBuilder(std::shared_ptr<ov::Model> model, cldnn::engine& engine, const ExecutionConfig& config,
+                               ExtensionContext ext_ctx,
                                std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
                                std::shared_ptr<cldnn::ICompilationContext> compilation_context,
                                bool is_inner_program,
-                               ov::internal::WeightSharingCtxPtr weight_sharing_ctx,
-                               ExtensionContext ext_ctx)
+                               ov::internal::WeightSharingCtxPtr weight_sharing_ctx)
     : m_model(model)
     , m_config(config)
     , m_ext_ctx(std::move(ext_ctx))
@@ -191,8 +191,7 @@ std::shared_ptr<cldnn::program> ProgramBuilder::build(const std::vector<std::sha
                                                 get_compilation_context(),
                                                 false,
                                                 false,
-                                                is_inner_program,
-                                                m_ext_ctx);
+                                                is_inner_program);
     } catch (std::exception& e) {
         OPENVINO_ASSERT(false, "[GPU] ProgramBuilder build failed!\n", e.what());
     }

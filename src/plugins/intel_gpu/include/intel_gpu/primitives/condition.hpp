@@ -76,8 +76,7 @@ struct condition : public primitive_base<condition> {
                 output_map.insert({output_index, output_second});
             }
             inner_program = std::make_shared<cldnn::program>(ib.get_engine(),
-                                                             ib.get_program_config() ? *ib.get_program_config() : ExecutionConfig{},
-                                                             ib.get_extension_context());
+                                                             ib.get_program_config() ? *ib.get_program_config() : ExecutionConfig{});
             inner_program->load(ib);
         }
     };

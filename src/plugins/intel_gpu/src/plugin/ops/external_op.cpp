@@ -198,6 +198,7 @@ void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, co
     cldnn::external_op prim(layer_name,
                             inputs,
                             op->get_type_info(),
+                            provider,
                             view.attrs,
                             op->get_output_size(),
                             std::move(output_types),

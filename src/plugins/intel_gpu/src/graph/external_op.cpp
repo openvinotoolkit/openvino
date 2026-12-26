@@ -7,6 +7,7 @@
 #include <sstream>
 
 #include "external_op_inst.h"
+#include "common_utils/device_queries.hpp"
 #include "input_layout_inst.h"
 #include "intel_gpu/runtime/extension_registry.hpp"
 #include "json_object.h"
@@ -212,31 +213,22 @@ bool external_op_inst::check_dense(const layout& l) {
 
 std::shared_ptr<const ov::intel_gpu::ext::IGpuKernelProvider> external_op_inst::get_provider(const kernel_impl_params& params) {
     const auto desc = params.typed_desc<external_op>();
-    const auto& registry = params.get_program().get_extension_context().registry;
-    OPENVINO_ASSERT(registry != nullptr,
+    // The provider is resolved once, by the entry that created the primitive (ProgramBuilder or the cache import).
+    OPENVINO_ASSERT(desc->provider != nullptr,
                     "[GPU] external_op ",
                     desc->id,
-                    ": no runtime extension is registered, required provider: ",
+                    ": no kernel provider was resolved for this operation, required provider: ",
                     cldnn::derive_provider_id(desc->op_type()));
-    if (const auto conflict = registry->conflict_error(desc->op_type()); !conflict.empty()) {
-        OPENVINO_THROW("[GPU] external_op ", desc->id, ": ", conflict);
-    }
-    auto provider = registry->find_provider(desc->op_type());
-    OPENVINO_ASSERT(provider != nullptr,
-                    "[GPU] external_op ",
-                    desc->id,
-                    ": kernel provider ",
-                    cldnn::derive_provider_id(desc->op_type()),
-                    " is not registered");
-    return provider;
+    return desc->provider;
 }
 
 ov::intel_gpu::ext::DeviceCaps external_op_inst::get_device_caps(const kernel_impl_params& params) {
-    // CM JIT support is cached on the program: dynamic shape inference must not probe under the global lock.
     const auto& prog = params.get_program();
+    // check_cm_jit_support() answers from a process wide per-device cache, so repeated shape inference calls are cheap.
     return ov::intel_gpu::make_ext_device_caps(params.get_device_info(),
                                                prog.get_config().get_use_cm(),
-                                               prog.get_cm_jit_supported());
+                                               prog.get_config().get_use_cm() &&
+                                                   cldnn::check_cm_jit_support(prog.get_engine(), prog.get_config()));
 }
 
 ov::intel_gpu::ext::NodeView external_op_inst::make_input_view(const kernel_impl_params& params) {

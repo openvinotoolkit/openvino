@@ -164,12 +164,10 @@ program::program(engine& engine_ref,
                  std::shared_ptr<ICompilationContext> compilation_context,
                  bool is_internal,
                  bool no_optimizations,
-                 bool is_body_program,
-                 ov::intel_gpu::ExtensionContext ext_ctx)
+                 bool is_body_program)
     : _engine(engine_ref),
       _stream(_engine.create_stream(config)),
       _config(config),
-      _ext_ctx(std::move(ext_ctx)),
       _task_executor(std::move(task_executor)),
       processing_order(),
       is_internal(is_internal),
@@ -177,7 +175,6 @@ program::program(engine& engine_ref,
       _compilation_context(compilation_context) {
     init_primitives();
     _config.finalize(_engine);
-    update_cm_jit_support();
     _engine.set_enable_large_allocations(_config.get_enable_large_allocations());
     GPU_DEBUG_INFO << "Program config\n" << _config.to_string();
     init_program();
@@ -216,26 +213,19 @@ program::program(engine& engine_ref,
     }
 }
 
-program::program(engine& engine, const ExecutionConfig& config, ov::intel_gpu::ExtensionContext ext_ctx)
+program::program(engine& engine, const ExecutionConfig& config)
     : _engine(engine),
       _stream(_engine.create_stream({})),
       _config(config),
-      _ext_ctx(std::move(ext_ctx)),
       processing_order() {
     init_primitives();
     _config.finalize(_engine);
-    update_cm_jit_support();
     _engine.set_enable_large_allocations(_config.get_enable_large_allocations());
     new_shape_infer = _config.get_allow_new_shape_infer();
     _layout_optimizer = std::make_unique<layout_optimizer>();
 }
 
 program::~program() = default;
-
-void program::update_cm_jit_support() {
-    _cm_jit_supported =
-        _ext_ctx.registry != nullptr && _config.get_use_cm() && check_cm_jit_support(_engine, _config);
-}
 
 void program::init_program() {
     set_options();
@@ -289,8 +279,7 @@ program::ptr program::build_program(engine& engine,
                                     std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
                                     bool is_internal,
                                     bool no_optimizations,
-                                    bool is_body_program,
-                                    ov::intel_gpu::ExtensionContext ext_ctx) {
+                                    bool is_body_program) {
     return std::make_shared<program>(engine,
                                      std::make_shared<cldnn::topology>(topology),
                                      config,
@@ -298,8 +287,7 @@ program::ptr program::build_program(engine& engine,
                                      nullptr,
                                      is_internal,
                                      no_optimizations,
-                                     is_body_program,
-                                     std::move(ext_ctx));
+                                     is_body_program);
 }
 
 program::ptr program::build_program(engine& engine,
@@ -309,8 +297,7 @@ program::ptr program::build_program(engine& engine,
                                     std::shared_ptr<ICompilationContext> compilation_context,
                                     bool is_internal,
                                     bool no_optimizations,
-                                    bool is_body_program,
-                                    ov::intel_gpu::ExtensionContext ext_ctx) {
+                                    bool is_body_program) {
     return std::make_shared<program>(engine,
                                      std::make_shared<cldnn::topology>(topology),
                                      config,
@@ -318,8 +305,7 @@ program::ptr program::build_program(engine& engine,
                                      compilation_context,
                                      is_internal,
                                      no_optimizations,
-                                     is_body_program,
-                                     std::move(ext_ctx));
+                                     is_body_program);
 }
 
 program::ptr program::build_program(engine& engine,
@@ -329,9 +315,8 @@ program::ptr program::build_program(engine& engine,
                                     std::shared_ptr<ICompilationContext> compilation_context,
                                     bool is_internal,
                                     bool no_optimizations,
-                                    bool is_body_program,
-                                    ov::intel_gpu::ExtensionContext ext_ctx) {
-    return std::make_shared<program>(engine, std::move(topology), config, task_executor, compilation_context, is_internal, no_optimizations, is_body_program, std::move(ext_ctx));
+                                    bool is_body_program) {
+    return std::make_shared<program>(engine, std::move(topology), config, task_executor, compilation_context, is_internal, no_optimizations, is_body_program);
 }
 
 program::ptr program::build_program(engine& engine,
@@ -339,8 +324,7 @@ program::ptr program::build_program(engine& engine,
                                     const ExecutionConfig& config,
                                     bool is_internal,
                                     bool no_optimizations,
-                                    bool is_body_program,
-                                    ov::intel_gpu::ExtensionContext ext_ctx) {
+                                    bool is_body_program) {
     return std::make_shared<program>(engine,
                                      std::make_shared<cldnn::topology>(topology),
                                      config,
@@ -348,8 +332,7 @@ program::ptr program::build_program(engine& engine,
                                      nullptr,
                                      is_internal,
                                      no_optimizations,
-                                     is_body_program,
-                                     std::move(ext_ctx));
+                                     is_body_program);
 }
 
 program_node& program::get_node(primitive_id const& id) {

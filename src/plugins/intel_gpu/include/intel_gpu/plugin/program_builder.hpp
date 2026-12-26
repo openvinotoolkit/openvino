@@ -87,17 +87,17 @@ public:
     ProgramBuilder(std::shared_ptr<ov::Model> model,
                    cldnn::engine& engine,
                    const ExecutionConfig& config,
+                   ExtensionContext ext_ctx,
                    std::shared_ptr<ov::threading::IStreamsExecutor> task_executor = nullptr,
                    std::shared_ptr<cldnn::ICompilationContext> compilation_context = nullptr,
                    bool is_inner_program = false,
-                   ov::internal::WeightSharingCtxPtr weight_sharing_ctx = nullptr,
-                   ExtensionContext ext_ctx = {});
+                   ov::internal::WeightSharingCtxPtr weight_sharing_ctx = nullptr);
     ProgramBuilder(std::shared_ptr<ov::Model> model,
                    cldnn::engine& engine,
                    const ExecutionConfig& config,
-                   ov::internal::WeightSharingCtxPtr weight_sharing_ctx,
-                   ExtensionContext ext_ctx = {});
-    ProgramBuilder(cldnn::engine& engine, const ExecutionConfig& config, ExtensionContext ext_ctx = {});
+                   ExtensionContext ext_ctx,
+                   ov::internal::WeightSharingCtxPtr weight_sharing_ctx);
+    ProgramBuilder(cldnn::engine& engine, const ExecutionConfig& config, ExtensionContext ext_ctx);
 
     static const cldnn::primitive_id m_preProcessTag;
     static const cldnn::primitive_id m_preCustomLayerTag;

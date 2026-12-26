@@ -30,7 +30,7 @@ public:
     /// Collects and validates the sections, and rejects incompatible runtime requirements before the payload is read.
     ReaderHandler(const runtime::hsm::Reader& reader,
                   cldnn::engine& engine,
-                  ExtensionContext ext_ctx = {},
+                  ExtensionContext ext_ctx,
                   std::shared_ptr<const ExecutionConfig> program_config = {});
     ~ReaderHandler() override;
 

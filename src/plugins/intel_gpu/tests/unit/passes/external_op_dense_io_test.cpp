@@ -74,7 +74,9 @@ public:
 class TestExtension final : public GpuExtension {
 public:
     bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
-        return registry.register_provider(ov::DiscreteTypeInfo{"DenseIoCopy", "test"}, std::make_shared<CopyProvider>(), error);
+        // "ExtRoundTrip" is the type of the primitive the serialization test deserializes.
+        return registry.register_provider(ov::DiscreteTypeInfo{"DenseIoCopy", "test"}, std::make_shared<CopyProvider>(), error) &&
+               registry.register_provider(ov::DiscreteTypeInfo{"ExtRoundTrip", "ve1"}, std::make_shared<CopyProvider>(), error);
     }
 };
 
@@ -144,16 +146,17 @@ ExecutionConfig make_config(engine& engine, bool has_conv = true) {
     return config;
 }
 
-ov::intel_gpu::ExtensionContext make_ext_ctx() {
-    return {ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()}), {}, {}};
+// A plain cldnn program build: runtime extensions do not take part in it (the ProgramBuilder resolves the providers of
+// its external ops, a hand-built topology carries them in the primitive).
+program::ptr make_program(engine& engine, const topology& topology, const ExecutionConfig& config) {
+    return program::build_program(engine, topology, config, false, false, false);
 }
 
-program::ptr make_program(engine& engine, const topology& topology, const ExecutionConfig& config, ov::intel_gpu::ExtensionContext ext_ctx) {
-    return program::build_program(engine, topology, config, false, false, false, std::move(ext_ctx));
-}
-
+// The primitive holds the provider it was created with (the ProgramBuilder resolves it during compilation): the
+// provider of "DenseIoCopy@test" is the TestExtension binding.
 external_op copy_op(const primitive_id& id, const input_info& input) {
-    return external_op(id, {input}, ov::DiscreteTypeInfo{"DenseIoCopy", "test"}, {}, 1, {data_types::f32}, {});
+    static const auto provider = std::make_shared<CopyProvider>();
+    return external_op(id, {input}, ov::DiscreteTypeInfo{"DenseIoCopy", "test"}, provider, {}, 1, {data_types::f32}, {});
 }
 
 std::vector<float> read(const memory::ptr& mem) {
@@ -180,7 +183,7 @@ TEST(external_op_dense_io, padded_producer_is_not_fed_to_the_kernel) {
     topology.add(convolution("conv", input_info("producer"), "weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
     topology.add(copy_op("ext", input_info("producer")));
 
-    network network(make_program(engine, topology, make_config(engine), make_ext_ctx()));
+    network network(make_program(engine, topology, make_config(engine)));
     network.set_input_data("input", input);
     auto outputs = network.execute();
 
@@ -213,7 +216,7 @@ TEST(external_op_dense_io, padding_is_not_merged_into_the_kernel_output) {
     topology.add(convolution("conv", input_info("ext"), "weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
     topology.add(activation("tap", input_info("ext"), activation_func::relu));
 
-    network network(make_program(engine, topology, make_config(engine), make_ext_ctx()));
+    network network(make_program(engine, topology, make_config(engine)));
     network.set_input_data("input", input);
     auto outputs = network.execute();
 
@@ -242,7 +245,7 @@ TEST(external_op_dense_io, crop_feeding_the_kernel_is_not_in_place) {
     topology.add(crop("crop", input_info("input"), tensor{1, 3, 4, 4}, tensor{0, 3, 0, 0}));
     topology.add(copy_op("ext", input_info("crop")));
 
-    network network(make_program(engine, topology, make_config(engine, false), make_ext_ctx()));
+    network network(make_program(engine, topology, make_config(engine, false)));
     network.set_input_data("input", input);
     auto outputs = network.execute();
 
@@ -285,8 +288,7 @@ TEST(external_op_dense_io, padding_is_not_folded_into_the_kernel_output) {
         topology.add(convolution("conv", input_info("producer"), "weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
         // A second consumer of the producer keeps the topology of both networks identical.
         topology.add(activation("tap", input_info("producer"), activation_func::relu));
-        auto ext_ctx = with_extension ? make_ext_ctx() : ov::intel_gpu::ExtensionContext{};
-        return network(make_program(engine, topology, config, std::move(ext_ctx)));
+        return network(make_program(engine, topology, config));
     };
 
     ExecutionConfig ext_config = make_config(engine, false);
@@ -357,7 +359,7 @@ TEST(external_op_dense_io, fsv16_reorder_feeding_the_kernel_is_not_reinterpreted
     ExecutionConfig config = make_config(engine, false);
     config.set_property(ov::intel_gpu::force_implementations(
         ov::intel_gpu::ImplForcingMap{{"producer", {format::b_fs_yx_fsv16, "", impl_types::ocl}}}));
-    network network(make_program(engine, topology, config, make_ext_ctx()));
+    network network(make_program(engine, topology, config));
     network.set_input_data("input", input);
     auto outputs = network.execute();
 
@@ -477,10 +479,6 @@ ExecutionConfig make_probe_config(engine& engine, const std::shared_ptr<const IG
     return config;
 }
 
-ov::intel_gpu::ExtensionContext make_probe_ext_ctx(const std::shared_ptr<const IGpuKernelProvider>& provider) {
-    return {ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<InferProbeExtension>(provider)}), {}, {}};
-}
-
 }  // namespace
 
 // infer_outputs() gets the device capabilities and no output descriptors (static shapes).
@@ -489,9 +487,9 @@ TEST(external_op_infer_outputs, view_has_device_and_no_outputs_static_shape) {
     const auto provider = std::make_shared<InferProbeProvider>();
     topology topology;
     topology.add(input_layout("x", {ov::PartialShape{1, 16}, data_types::f32, format::bfyx}));
-    topology.add(external_op("ext", {input_info("x")}, ov::DiscreteTypeInfo{"InferProbe", "test"}, {}, 1, {data_types::f32}, {}));
+    topology.add(external_op("ext", {input_info("x")}, ov::DiscreteTypeInfo{"InferProbe", "test"}, provider, {}, 1, {data_types::f32}, {}));
 
-    network network(make_program(engine, topology, make_probe_config(engine, provider), make_probe_ext_ctx(provider)));
+    network network(make_program(engine, topology, make_probe_config(engine, provider)));
     auto x = engine.allocate_memory({ov::PartialShape{1, 16}, data_types::f32, format::bfyx});
     set_values(x, std::vector<float>(16, 1.0f));
     network.set_input_data("x", x);
@@ -506,9 +504,9 @@ TEST(external_op_infer_outputs, view_has_device_and_no_outputs_dynamic_shape) {
     const auto provider = std::make_shared<InferProbeProvider>();
     topology topology;
     topology.add(input_layout("x", {ov::PartialShape{1, -1}, data_types::f32, format::bfyx}));
-    topology.add(external_op("ext", {input_info("x")}, ov::DiscreteTypeInfo{"InferProbe", "test"}, {}, 1, {data_types::f32}, {}));
+    topology.add(external_op("ext", {input_info("x")}, ov::DiscreteTypeInfo{"InferProbe", "test"}, provider, {}, 1, {data_types::f32}, {}));
 
-    network network(make_program(engine, topology, make_probe_config(engine, provider), make_probe_ext_ctx(provider)));
+    network network(make_program(engine, topology, make_probe_config(engine, provider)));
     for (const int64_t n : {16, 24}) {
         auto x = engine.allocate_memory({ov::PartialShape{1, n}, data_types::f32, format::bfyx});
         set_values(x, std::vector<float>(static_cast<size_t>(n), 2.0f));
@@ -540,9 +538,9 @@ TEST(external_op_stages, dynamic_node_sees_minus_one_in_make_stages) {
     const auto provider = std::make_shared<InferProbeProvider>();
     topology topology;
     topology.add(input_layout("x", {ov::PartialShape{1, -1}, data_types::f32, format::bfyx}));
-    topology.add(external_op("ext", {input_info("x")}, ov::DiscreteTypeInfo{"InferProbe", "test"}, {}, 1, {data_types::f32}, {}));
+    topology.add(external_op("ext", {input_info("x")}, ov::DiscreteTypeInfo{"InferProbe", "test"}, provider, {}, 1, {data_types::f32}, {}));
 
-    network network(make_program(engine, topology, make_probe_config(engine, provider), make_probe_ext_ctx(provider)));
+    network network(make_program(engine, topology, make_probe_config(engine, provider)));
     for (const int64_t n : {16, 24}) {
         auto x = engine.allocate_memory({ov::PartialShape{1, n}, data_types::f32, format::bfyx});
         set_values(x, std::vector<float>(static_cast<size_t>(n), 2.0f));
@@ -563,14 +561,16 @@ TEST(external_op_stages, dynamic_node_sees_minus_one_in_make_stages) {
 TEST(external_op_serialization, op_type_survives_load_clone_and_source_destruction) {
     std::shared_ptr<external_op> loaded;
     {
-        const external_op source("ext", {input_info("x")}, ov::DiscreteTypeInfo{"ExtRoundTrip", "ve1"}, {{"scale", 2.5}}, 1,
+        const external_op source("ext", {input_info("x")}, ov::DiscreteTypeInfo{"ExtRoundTrip", "ve1"}, nullptr, {{"scale", 2.5}}, 1,
                                  {data_types::f32}, {});
         std::stringstream stream;
         {
             BinaryOutputBuffer ob(stream);
             source.save(ob);
         }
-        BinaryInputBuffer ib(stream, get_test_engine());
+        // The deserialization resolves the provider of the primitive in the context of the importing buffer.
+        ov::intel_gpu::ExtensionContext ext_ctx{ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()}), {}, {}};
+        BinaryInputBuffer ib(stream, get_test_engine(), false, std::move(ext_ctx));
         loaded = std::make_shared<external_op>();
         loaded->load(ib);
     }

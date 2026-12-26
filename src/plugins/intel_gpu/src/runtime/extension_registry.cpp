@@ -186,7 +186,16 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
     if (extensions.empty()) {
         return nullptr;
     }
-    std::shared_ptr<GpuExtensionRegistry> registry(new GpuExtensionRegistry());
+    // The registry pins the extension libraries it was built from: a blob imported later resolves its providers in this
+    // registry, which must keep the library loaded even when the caller drops its last reference to the extension. The
+    // state is deleted first because every provider the registry hands out is a member of one of its extensions.
+    auto registry_state = new GpuExtensionRegistry();
+    // Filled as the extensions are committed; empty (and unused) when nothing is committed.
+    auto library_pins = std::make_shared<std::vector<std::shared_ptr<void>>>();
+    std::shared_ptr<GpuExtensionRegistry> registry(registry_state, [pins = library_pins](GpuExtensionRegistry* state) {
+        delete state;
+        pins->clear();
+    });
     std::unordered_set<const ov::Extension*> seen_extensions;
     std::vector<std::string> errors;
     // The subset of `errors` that says that the registered pass set may be incomplete: a failed binding (the extension
@@ -206,7 +215,10 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
     std::vector<CommittedPasses> committed_passes;
     for (const auto& ext : extensions) {
         auto ext_obj = ext;
+        // The library a user-provided extension was loaded from (null for an in-process extension).
+        std::shared_ptr<void> library;
         if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
+            library = so_ext->shared_object();
             ext_obj = so_ext->extension();
         }
         // The same extension may be reported more than once (e.g. by the core and by a plugin): bind it only once.
@@ -237,7 +249,11 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
             claims.push_back({kernel.op_type, std::move(kernel.provider), ext_index});
         }
         committed_passes.push_back({gpu_ext->content_hash(), std::move(staging.passes)});
+        // The owner keeps the extension object (and its providers) alive; the deleter above keeps the library pinned.
         registry->m_owners.push_back(ext);
+        if (library) {
+            library_pins->push_back(std::move(library));
+        }
     }
 
     // Passes are not keyed by an operation, so a pass name claimed by several extensions has no owner: every pass of

@@ -29,7 +29,7 @@ namespace {
 
 using namespace ov::intel_gpu::ext;
 
-/// Operation type ScriptedExtension registers: the only registry key, so the topology uses it as well.
+/// Operation type the topologies below execute (the provider is held by the primitive itself).
 const ov::DiscreteTypeInfo kScriptedOpType{"MultistageTestOp", "test"};
 
 // A provider whose hooks are defined by the test.
@@ -77,17 +77,6 @@ public:
 private:
     Script m_script;
     mutable std::array<std::atomic<size_t>, 2> m_dispatch_calls{};
-};
-
-class ScriptedExtension final : public GpuExtension {
-public:
-    explicit ScriptedExtension(std::shared_ptr<const IGpuKernelProvider> provider) : m_provider(std::move(provider)) {}
-    bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
-        return registry.register_provider(kScriptedOpType, m_provider, error);
-    }
-
-private:
-    std::shared_ptr<const IGpuKernelProvider> m_provider;
 };
 
 // out = x + 1
@@ -156,13 +145,10 @@ ExecutionConfig make_config(engine& engine) {
     return config;
 }
 
-// Builds a network whose program sees the extension that serves `provider`.
-network::ptr build_scripted_network(engine& engine,
-                                    const topology& topology,
-                                    const ExecutionConfig& config,
-                                    const std::shared_ptr<const IGpuKernelProvider>& provider) {
-    ov::intel_gpu::ExtensionContext ext_ctx{ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<ScriptedExtension>(provider)}), {}, {}};
-    return network::allocate_network(engine, program::build_program(engine, topology, config, false, false, false, std::move(ext_ctx)), false, true);
+// Builds a network over the topology built by make_topology(): the primitives carry the provider of `provider`, so the
+// program itself needs no extension context.
+network::ptr build_scripted_network(engine& engine, const topology& topology, const ExecutionConfig& config) {
+    return network::allocate_network(engine, program::build_program(engine, topology, config, false, false, false), false, true);
 }
 
 memory::ptr make_f32(engine& engine, size_t n) {
@@ -187,15 +173,15 @@ std::vector<float> read(const memory::ptr& mem) {
 }
 
 // Topology with the input "x" (static [1, 16] or dynamic [1, ?]), optionally the host-read input "sel", and the
-// operation "ext" of the type ScriptedExtension registers.
-topology make_topology(bool dynamic, bool with_selector) {
+// operation "ext" served by `provider`, which the primitive holds directly (no registry involved).
+topology make_topology(bool dynamic, bool with_selector, const std::shared_ptr<const IGpuKernelProvider>& provider) {
     topology topology;
     topology.add(input_layout("x", {dynamic ? ov::PartialShape{1, -1} : ov::PartialShape{1, 16}, data_types::f32, format::bfyx}));
     if (with_selector) {
         topology.add(input_layout("sel", {ov::PartialShape{1}, data_types::i32, format::bfyx}));
-        topology.add(external_op("ext", {input_info("x"), input_info("sel")}, kScriptedOpType, {}, 1, {data_types::f32}, {1}));
+        topology.add(external_op("ext", {input_info("x"), input_info("sel")}, kScriptedOpType, provider, {}, 1, {data_types::f32}, {1}));
     } else {
-        topology.add(external_op("ext", {input_info("x")}, kScriptedOpType, {}, 1, {data_types::f32}, {}));
+        topology.add(external_op("ext", {input_info("x")}, kScriptedOpType, provider, {}, 1, {data_types::f32}, {}));
     }
     return topology;
 }
@@ -233,7 +219,7 @@ TEST(external_op_multistage, execution_order_selected_by_host_value) {
     script.dispatch = dispatch_plus_one_or_double;
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
-    auto network = build_scripted_network(engine, make_topology(false, true), make_config(engine), provider);
+    auto network = build_scripted_network(engine, make_topology(false, true, provider), make_config(engine));
     auto x = make_f32(engine, 16);
     network->set_input_data("x", x);
     const auto x_values = read(x);
@@ -276,7 +262,7 @@ TEST(external_op_multistage, host_value_changes_dispatch_static_shape) {
     };
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
-    auto network = build_scripted_network(engine, make_topology(false, true), make_config(engine), provider);
+    auto network = build_scripted_network(engine, make_topology(false, true, provider), make_config(engine));
     auto x = make_f32(engine, 16);
     network->set_input_data("x", x);
     const auto x_values = read(x);
@@ -307,7 +293,7 @@ TEST(external_op_multistage, host_value_changes_dispatch_dynamic_shape) {
     };
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
-    auto network = build_scripted_network(engine, make_topology(true, true), make_config(engine), provider);
+    auto network = build_scripted_network(engine, make_topology(true, true, provider), make_config(engine));
 
     // Same shape with a new value, then new shapes with new values
     const std::vector<std::pair<size_t, int32_t>> runs = {{16, 4}, {16, 2}, {16, 4}, {24, 8}, {24, 3}, {10, 4}, {10, 5}};
@@ -343,7 +329,7 @@ TEST(external_op_multistage, internal_buffer_is_shared_between_stages) {
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
     const auto check = [&](bool dynamic, const std::vector<size_t>& sizes) {
-        auto network = build_scripted_network(engine, make_topology(dynamic, false), make_config(engine), provider);
+        auto network = build_scripted_network(engine, make_topology(dynamic, false, provider), make_config(engine));
         for (const auto n : sizes) {
             auto x = make_f32(engine, n);
             network->set_input_data("x", x);
@@ -369,7 +355,7 @@ TEST(external_op_multistage, empty_execution_order_throws) {
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
     const auto message = error_of([&] {
-        auto network = build_scripted_network(engine, make_topology(false, false), make_config(engine), provider);
+        auto network = build_scripted_network(engine, make_topology(false, false, provider), make_config(engine));
         network->set_input_data("x", make_f32(engine, 16));
         network->execute();
     });
@@ -389,7 +375,7 @@ TEST(external_op_multistage, cm_stage_is_rejected_by_the_plugin_when_use_cm_is_o
     config.set_property(ov::intel_gpu::use_cm(false));
 
     const auto message = error_of([&] {
-        auto network = build_scripted_network(engine, make_topology(false, false), config, provider);
+        auto network = build_scripted_network(engine, make_topology(false, false, provider), config);
         network->set_input_data("x", make_f32(engine, 16));
         network->execute();
     });
@@ -408,7 +394,7 @@ TEST(external_op_multistage, out_of_range_stage_index_throws) {
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
     const auto message = error_of([&] {
-        auto network = build_scripted_network(engine, make_topology(false, false), make_config(engine), provider);
+        auto network = build_scripted_network(engine, make_topology(false, false, provider), make_config(engine));
         network->set_input_data("x", make_f32(engine, 16));
         network->execute();
     });

@@ -125,10 +125,10 @@ void propagate_constants::run(program& p) {
                                                  topology(),
                                                  context_config,
                                                  p.get_task_executor(),
+                                                 {},
                                                  true,
                                                  false,
-                                                 false,
-                                                 p.get_extension_context());
+                                                 false);
         build_kernels(subgraphs, context->get_kernels_cache());
         auto net = network::allocate_network(p.get_engine(), context, true, true);
 

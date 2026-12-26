@@ -420,13 +420,13 @@ void expect_inout_error(ov::Core& core, const std::shared_ptr<ov::Model>& model,
 
 // The primitive named `id`, whose input index 1 is written in place (ArgKind::INOUT).
 static external_op inout_copy_op(const primitive_id& id, const std::vector<input_info>& inputs) {
-    return external_op(id, inputs, kInoutType, {}, 1, {data_types::f32}, {}, {1});
+    // The primitive holds the provider, so these tests must pass the one they register.
+    static const auto provider = std::make_shared<InoutProvider>();
+    return external_op(id, inputs, kInoutType, provider, {}, 1, {data_types::f32}, {}, {1});
 }
 
 
-// Copying host data into a remote tensor goes through the remote tensor interface (a remote tensor created by
-// create_tensor() of the context), not through ov::Tensor.
-// Reads the cache parameter back from a device tensor.
+// Copies a device tensor back to the host: the tests compare the INOUT input buffer against the written values.
 std::vector<float> read_back(const ov::Tensor& device_tensor) {
     ov::Tensor host(device_tensor.get_element_type(), device_tensor.get_shape());
     device_tensor.copy_to(host);
@@ -439,22 +439,28 @@ std::vector<float> read_back(const ov::Tensor& device_tensor) {
 // The INOUT inputs are part of the primitive: they take part in hash and comparison and survive serialization.
 TEST(external_op_inout_primitive, inout_inputs_take_part_in_hash_compare_and_serialization) {
     const std::vector<input_info> inputs = {input_info("x"), input_info("cache")};
-    const external_op plain("ext", inputs, kInoutType, {}, 1, {data_types::f32}, {});
-    const external_op inout("ext", inputs, kInoutType, {}, 1, {data_types::f32}, {}, {1});
+    const auto provider = std::make_shared<InoutProvider>();
+    const external_op plain("ext", inputs, kInoutType, provider, {}, 1, {data_types::f32}, {});
+    const external_op inout("ext", inputs, kInoutType, provider, {}, 1, {data_types::f32}, {}, {1});
     EXPECT_TRUE(plain.inout_inputs.empty());
     EXPECT_EQ(inout.inout_inputs, (std::vector<uint32_t>{1}));
     EXPECT_NE(plain.hash(), inout.hash());
     EXPECT_FALSE(plain == inout);
-    EXPECT_TRUE(inout == external_op("ext", inputs, kInoutType, {}, 1, {data_types::f32}, {}, {1}));
+    // The provider instance is not serialized, only the identity it derives from it is compared: the same primitive
+    // created with another instance of an equal-content provider is still equal.
+    EXPECT_TRUE(inout == external_op("ext", inputs, kInoutType, std::make_shared<InoutProvider>(), {}, 1, {data_types::f32}, {}, {1}));
 
     auto& engine = get_test_engine();
     std::stringstream storage;
     BinaryOutputBuffer ob(storage);
     inout.save(ob);
-    BinaryInputBuffer ib(storage, engine);
+    // The provider is not serialized: the deserialization resolves it in the context of the importing buffer.
+    ov::intel_gpu::ExtensionContext ext_ctx{ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<InoutExtension>()}), {}, {}};
+    BinaryInputBuffer ib(storage, engine, false, std::move(ext_ctx));
     external_op loaded;
     loaded.load(ib);
     EXPECT_EQ(loaded.inout_inputs, (std::vector<uint32_t>{1}));
+    EXPECT_NE(loaded.provider, nullptr);
     EXPECT_EQ(loaded.hash(), inout.hash());
     EXPECT_TRUE(loaded == inout);
 }
@@ -782,7 +788,8 @@ protected:
                                       bool is_internal = false,
                                       bool no_optimizations = false,
                                       bool is_body_program = false) {
-        return cldnn::program::build_program(get_test_engine(), topology, cfg, is_internal, no_optimizations, is_body_program, ext_ctx());
+        // A plain cldnn program build: the primitives of these topologies carry their providers themselves.
+        return cldnn::program::build_program(get_test_engine(), topology, cfg, is_internal, no_optimizations, is_body_program);
     }
 
     ov::intel_gpu::GpuExtensionRegistry::Ptr m_registry;
@@ -851,7 +858,7 @@ TEST_F(ExternalOpInoutGraph, unoptimized_read_value_and_inserted_reorder_are_rej
 
         // A fresh program loaded directly from the blob: constructing cldnn::network triggers external_op_inst Layer 2
         // validation on the imported graph itself (no topology rebuild or optimizer in between).
-        auto imported_prog = std::make_shared<cldnn::program>(get_test_engine(), config(), ext_ctx());
+        auto imported_prog = std::make_shared<cldnn::program>(get_test_engine(), config());
         {
             std::istream in_mem(&mem_buf);
             cldnn::BinaryInputBuffer ib(in_mem, get_test_engine(), false, ext_ctx());

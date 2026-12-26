@@ -96,6 +96,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/external_op_dense_io_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/external_op_inout_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/external_op_multistage_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/external_op_provider_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/external_op_registry_dedup_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/fuse_primitives_with_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/handle_reshape.cpp
