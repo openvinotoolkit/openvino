@@ -3,16 +3,25 @@
 //
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 #include "dummy_node.hpp"
 #include "graph.h"
 #include "memory_control.hpp"
 #include "nodes/concat.h"
+#include "nodes/eltwise.h"
 #include "nodes/input.h"
+#include "nodes/normalize.h"
 #include "nodes/rnn.h"
+#include "nodes/transpose.h"
+#include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/gru_sequence.hpp"
+#include "openvino/op/normalize_l2.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/transpose.hpp"
 
 using namespace ov::intel_cpu;
 using namespace ov::op;
@@ -395,4 +404,137 @@ TEST_F(InputReshapeOutputCPUTest, smoke_resolve_inplace_io) {
                           std::string("reshape0"),
                           0 /*inport*/,
                           Edge::LOOK::LOOK_DOWN /*undesired edge look direction*/);
+}
+
+namespace {
+
+struct MultiStreamConstGraph {
+    Graph graph;
+    NodePtr transposeNode;
+    NodePtr writerNode;
+    NodePtr outputNode;
+    const void* transposeOutData = nullptr;
+};
+
+template <typename WriterNodeT>
+MultiStreamConstGraph buildConstWriterGraph(const std::shared_ptr<WeightsSharing>& weightsCache,
+                                            const std::string& graphName,
+                                            const std::shared_ptr<v0::Constant>& dataConst,
+                                            const std::shared_ptr<v0::Constant>& orderConst,
+                                            const std::shared_ptr<v1::Transpose>& transposeOp,
+                                            const std::shared_ptr<v0::Constant>& auxConst,
+                                            const std::shared_ptr<ov::Node>& writerOp,
+                                            const std::shared_ptr<v0::Result>& resultOp) {
+    Config conf;
+    conf.rtCacheCapacity = 100;
+    auto context = std::make_shared<GraphContext>(conf, weightsCache, false);
+
+    auto dataNode = std::make_shared<node::Input>(dataConst, context);
+    auto orderNode = std::make_shared<node::Input>(orderConst, context);
+    auto transposeNode = std::make_shared<node::Transpose>(transposeOp, context);
+    auto auxConstNode = std::make_shared<node::Input>(auxConst, context);
+    auto writerNode = std::make_shared<WriterNodeT>(writerOp, context);
+    auto outputNode = std::make_shared<node::Input>(resultOp, context);
+
+    std::vector<NodePtr> nodes{dataNode, orderNode, transposeNode, auxConstNode, writerNode, outputNode};
+    std::vector<EdgePtr> edges;
+    auto connect = [&](const NodePtr& parent, const NodePtr& child, size_t parentPort, size_t childPort) {
+        auto edge = std::make_shared<Edge>(parent, child, parentPort, childPort);
+        Node::addEdge(edge);
+        edges.push_back(edge);
+    };
+    connect(dataNode, transposeNode, 0, 0);
+    connect(orderNode, transposeNode, 0, 1);
+    connect(transposeNode, writerNode, 0, 0);
+    connect(auxConstNode, writerNode, 0, 1);
+    connect(writerNode, outputNode, 0, 0);
+
+    MultiStreamConstGraph res;
+    res.graph.CreateGraph(nodes, edges, context, graphName);
+    res.transposeNode = transposeNode;
+    res.writerNode = writerNode;
+    res.outputNode = outputNode;
+    res.transposeOutData = transposeNode->getChildEdgeAt(0)->getMemory().getData();
+    return res;
+}
+
+void verifyMultiStreamOutputs(const MultiStreamConstGraph& stream0,
+                              const MultiStreamConstGraph& stream1,
+                              size_t count,
+                              float expected) {
+    ASSERT_NE(stream0.transposeOutData, nullptr);
+    ASSERT_EQ(stream0.transposeOutData, stream1.transposeOutData);
+    EXPECT_FALSE(stream0.writerNode->isInPlace());
+    EXPECT_FALSE(stream1.writerNode->isInPlace());
+    EXPECT_FALSE(stream0.writerNode->getParentEdgeAt(0)->inPlace(Edge::LOOK_BOTH));
+    EXPECT_FALSE(stream1.writerNode->getParentEdgeAt(0)->inPlace(Edge::LOOK_BOTH));
+
+    for (const auto* stream : {&stream0, &stream1}) {
+        const float* outData = stream->outputNode->getParentEdgeAt(0)->getMemory().getDataAs<const float>();
+        ASSERT_NE(outData, nullptr);
+        for (size_t i = 0; i < count; ++i) {
+            EXPECT_NEAR(outData[i], expected, 1e-5F);
+        }
+    }
+}
+
+}  // namespace
+
+TEST(ConstantInplaceMultiStreamCPUTest, ConstantEltwiseDoesNotMutateSharedWeightsCache) {
+    auto weightsCache = std::make_shared<WeightsSharing>();
+    auto dataConst = std::make_shared<v0::Constant>(ov::element::f32, ov::Shape{4, 2}, 0.5F);
+    auto orderConst = std::make_shared<v0::Constant>(ov::element::i32, ov::Shape{2}, std::vector<int32_t>{1, 0});
+    auto transposeOp = std::make_shared<v1::Transpose>(dataConst, orderConst);
+    auto addConst = std::make_shared<v0::Constant>(ov::element::f32, ov::Shape{1, 1}, 1.0F);
+    auto addOp = std::make_shared<v1::Add>(transposeOp, addConst);
+    auto resultOp = std::make_shared<v0::Result>(addOp);
+
+    auto stream0 = buildConstWriterGraph<node::Eltwise>(weightsCache,
+                                                      "stream_0",
+                                                      dataConst,
+                                                      orderConst,
+                                                      transposeOp,
+                                                      addConst,
+                                                      addOp,
+                                                      resultOp);
+    auto stream1 = buildConstWriterGraph<node::Eltwise>(weightsCache,
+                                                      "stream_1",
+                                                      dataConst,
+                                                      orderConst,
+                                                      transposeOp,
+                                                      addConst,
+                                                      addOp,
+                                                      resultOp);
+
+    verifyMultiStreamOutputs(stream0, stream1, 8, 1.5F);
+}
+
+TEST(ConstantInplaceMultiStreamCPUTest, ConstantNormalizeL2DoesNotMutateSharedWeightsCache) {
+    auto weightsCache = std::make_shared<WeightsSharing>();
+    auto dataConst = std::make_shared<v0::Constant>(ov::element::f32, ov::Shape{16, 1}, 0.5F);
+    auto orderConst = std::make_shared<v0::Constant>(ov::element::i32, ov::Shape{2}, std::vector<int32_t>{1, 0});
+    auto transposeOp = std::make_shared<v1::Transpose>(dataConst, orderConst);
+    auto axesConst = std::make_shared<v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int32_t>{1});
+    auto normOp = std::make_shared<v0::NormalizeL2>(transposeOp, axesConst, 1.0F, ov::op::EpsMode::ADD);
+    auto resultOp = std::make_shared<v0::Result>(normOp);
+
+    auto stream0 = buildConstWriterGraph<node::NormalizeL2>(weightsCache,
+                                                          "stream_0",
+                                                          dataConst,
+                                                          orderConst,
+                                                          transposeOp,
+                                                          axesConst,
+                                                          normOp,
+                                                          resultOp);
+    auto stream1 = buildConstWriterGraph<node::NormalizeL2>(weightsCache,
+                                                          "stream_1",
+                                                          dataConst,
+                                                          orderConst,
+                                                          transposeOp,
+                                                          axesConst,
+                                                          normOp,
+                                                          resultOp);
+
+    const float expected = 0.5F / std::sqrt(16.0F * 0.25F + 1.0F);
+    verifyMultiStreamOutputs(stream0, stream1, 16, expected);
 }
