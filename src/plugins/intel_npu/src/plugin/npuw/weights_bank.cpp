@@ -127,8 +127,12 @@ static void merge_tensor_params(std::optional<ov::AnyMap>& stored_params,
     }
 }
 
+std::string Bank::bank_key_for(const std::string& device) const {
+    return (m_alloc_device.empty() || device == kOffDeviceBank) ? device : m_alloc_device;
+}
+
 int64_t Bank::registerLT(const LazyTensor& tensor, const std::string& device, ov::AnyMap params) {
-    const std::string& device_for_alloc = m_alloc_device.empty() ? device : m_alloc_device;
+    const std::string device_for_alloc = bank_key_for(device);
 
     std::unique_lock guard(m_mutex);
 
@@ -156,7 +160,7 @@ int64_t Bank::registerLT(const LazyTensor& tensor, const std::string& device, ov
 }
 
 ov::Tensor Bank::get(int64_t uid, const std::string& device) {
-    const std::string& device_for_alloc = m_alloc_device.empty() ? device : m_alloc_device;
+    const std::string device_for_alloc = bank_key_for(device);
 
     std::unique_lock guard(m_mutex);
 
@@ -218,15 +222,17 @@ void Bank::evaluate_and_allocate() {
             }
         }
 
-        if (device_for_alloc == "CPU") {
-            evaluate_cpu(device_bank, to_process);
+        if (is_host_bank(device_for_alloc)) {
+            evaluate_cpu(device_bank, to_process, wire_bank_name(device_for_alloc));
         } else {
             evaluate_and_allocate_on_device(device_bank, to_process, device_for_alloc);
         }
     }  // for (m_device_banks)
 }
 
-void Bank::evaluate_cpu(Bank::DeviceBank& device_bank, const std::vector<LazyTensor>& to_process) {
+void Bank::evaluate_cpu(Bank::DeviceBank& device_bank,
+                        const std::vector<LazyTensor>& to_process,
+                        const std::string& bank_key) {
     // Note: not locking here. This is a private function, so Bank should handle the locks around it
     // as we lock in evaluate_and_allocate() now.
     ov::parallel_for(to_process.size(), [&](std::size_t idx) {
@@ -258,7 +264,7 @@ void Bank::evaluate_cpu(Bank::DeviceBank& device_bank, const std::vector<LazyTen
             // Serialize mapper and context updates among workers in this parallel_for.
             std::lock_guard weight_sharing_guard(m_weight_sharing_mutex);
             auto shared_source =
-                this->request_shared_weight_source_buffer(uid, t.get_element_type(), t.get_shape(), "CPU");
+                this->request_shared_weight_source_buffer(uid, t.get_element_type(), t.get_shape(), bank_key);
             stored_tensor.tensor = tensor_factory(nullptr, t.get_element_type(), t.get_shape(), shared_source);
         }
         // Get ownership of the weights, might be a mmaped object during import
@@ -384,7 +390,8 @@ void Bank::serialize(ov::npuw::orc::Stream& stream) {
         const auto& device = elem.first;
         const auto& device_bank = elem.second;
         auto storage_size = device_bank.storage.size();
-        stream & device & storage_size;
+        const std::string wire_name = wire_bank_name(device);
+        stream & wire_name & storage_size;
         // Write tensors sequentially according to sorted uids for better memory allocation and utilization
         std::set<int64_t> uids;
         for (const auto& t_pair : device_bank.storage) {
@@ -447,7 +454,7 @@ void Bank::deserialize(ov::npuw::orc::Stream& stream) {
                     auto iter_device = device_bank.storage.find(uid /* not constant_id! */);
                     NPUW_ASSERT(iter_device == device_bank.storage.end() &&
                                 "Bank::deserialize: Tensor with this UID already exists in the device bank");
-                    if (device == "CPU") {
+                    if (is_host_bank(device)) {
                         device_bank.storage[uid].tensor = tensor_factory(nullptr,
                                                                          weight_meta.m_type,
                                                                          ov_transformed_constant.get_shape(),
@@ -501,7 +508,7 @@ void Bank::read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const
     auto& device_bank = m_device_banks[device];
     uid_count = std::max(uid_count, uid + 1);
 
-    if (device == "CPU") {
+    if (is_host_bank(device)) {
         // Just read deserialized tensor into the bank
         transfer_tensor(stream, device_bank.storage[uid].tensor);
         return;

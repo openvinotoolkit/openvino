@@ -4,10 +4,19 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstring>
 #include <map>
+#include <sstream>
 
 #include "npuw/test_engine/models/model_builder.hpp"
 #include "openvino/core/parallel.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/tanh.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
 
@@ -206,3 +215,154 @@ TEST(SerializationTestNPUW, CompiledModelPhase0CompatibilityRejectsCpuPinnedSubg
     }
 }
 
+namespace {
+
+// f32 chain of MatMul+Add+Tanh blocks with distinct, non-zero weights that all reach the output (an all-zero or
+// integer model would hide wrong weights after import)
+std::shared_ptr<ov::Model> make_offline_test_model() {
+    constexpr size_t kN = 64;
+    constexpr size_t kBlocks = 6;
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, kN});
+    std::shared_ptr<ov::Node> cur = param;
+    for (size_t b = 0; b < kBlocks; ++b) {
+        std::vector<float> w(kN * kN), bias(kN);
+        for (size_t i = 0; i < w.size(); ++i) {
+            w[i] = 0.01f * static_cast<float>(((i * 7 + b * 13) % 17) + 1) / 8.f;
+        }
+        for (size_t i = 0; i < kN; ++i) {
+            bias[i] = 0.05f * static_cast<float>((i + b) % 5);
+        }
+        auto mm =
+            std::make_shared<ov::op::v0::MatMul>(cur,
+                                                 ov::op::v0::Constant::create(ov::element::f32, ov::Shape{kN, kN}, w));
+        auto add =
+            std::make_shared<ov::op::v1::Add>(mm,
+                                              ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, kN}, bias));
+        cur = std::make_shared<ov::op::v0::Tanh>(add);
+    }
+    return std::make_shared<ov::Model>(ov::OutputVector{cur}, ov::ParameterVector{param}, "offline_test_model");
+}
+
+std::vector<float> infer_deterministic(ov::CompiledModel& compiled) {
+    auto request = compiled.create_infer_request();
+    auto in = request.get_input_tensor();
+    for (size_t i = 0; i < in.get_size(); ++i) {
+        in.data<float>()[i] = 0.1f * static_cast<float>((i % 9) + 1) - 0.4f;
+    }
+    request.infer();
+    auto out = request.get_output_tensor();
+    return {out.data<float>(), out.data<float>() + out.get_size()};
+}
+
+// Compile WITHOUT a selectable physical NPU: NPU_PLATFORM pins the compilation target to the installed
+// architecture, and a DEVICE_ID that matches no physical device makes the plugin pick no device object, so the
+// submodels report no execution device. A platform other than the installed one can't be used here: its blob would
+// not import on the real NPU.
+ov::CompiledModel compile_offline(ov::Core& core,
+                                  const std::string& npuw_devices,
+                                  const std::string& device_id,
+                                  const std::string& compiler_type) {
+    ov::AnyMap config = {{"NPU_USE_NPUW", "YES"},
+                         {"NPUW_DEVICES", npuw_devices},
+                         {"NPUW_FUNCALL_FOR_ALL", "YES"},
+                         {"NPUW_FOLD", "YES"},
+                         {"CACHE_MODE", "OPTIMIZE_SPEED"},
+                         {"NPU_COMPILER_TYPE", compiler_type},  // as a string: NPUW can only serialize plain types
+                         {"NPU_PLATFORM", core.get_property("NPU", ov::device::architecture)},
+                         ov::device::id(device_id)};
+    return core.compile_model(make_offline_test_model(), "NPU", config);
+}
+
+// The plugin resolves DEVICE_ID as a device key, an index into the available devices, or an architecture name (see
+// ZeroEngineBackend::getDevice). The compile below is offline only if none of those matches a physical device.
+bool device_id_selects_no_physical_device(ov::Core& core, const std::string& id) {
+    const auto available = core.get_property("NPU", ov::available_devices);
+    if (std::find(available.begin(), available.end(), id) != available.end()) {
+        return false;
+    }
+    const bool numeric = !id.empty() && std::all_of(id.begin(), id.end(), [](unsigned char c) {
+        return std::isdigit(c) != 0;
+    });
+    if (numeric && std::stoul(id) < available.size()) {
+        return false;
+    }
+    for (const auto& dev : available) {
+        if (core.get_property("NPU." + dev, ov::device::architecture) == id) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void expect_import_matches_online(ov::Core& core,
+                                  const std::string& npuw_devices,
+                                  const std::string& device_id,
+                                  const std::string& compiler_type) {
+    // Precondition of the whole test: the compile must really be offline
+    ASSERT_TRUE(device_id_selects_no_physical_device(core, device_id))
+        << "DEVICE_ID " << device_id << " selects a physical NPU, so this would not be an offline compile";
+    std::stringstream blob;
+    {
+        auto offline = compile_offline(core, npuw_devices, device_id, compiler_type);
+        ASSERT_NO_THROW(offline.export_model(blob));
+    }
+    // The exported weights bank is written under the un-indexed "NPU" name, never under the in-memory key
+    EXPECT_EQ(std::string::npos, blob.str().find("OFF_DEVICE"));
+
+    ov::CompiledModel imported;
+    ASSERT_NO_THROW(imported = core.import_model(blob, "NPU"));
+    const auto actual = infer_deterministic(imported);
+
+    // An imported model reports its physical device (NPU.0), not the selector it was imported on. It can be exported
+    // again, and the second blob must import and give the same result.
+    std::stringstream reexported;
+    ASSERT_NO_THROW(imported.export_model(reexported));
+    // Both blobs name the same weights bank. A live bank cannot take its weights twice, so release the first model
+    // before the second import.
+    imported = {};
+    ov::CompiledModel reimported;
+    ASSERT_NO_THROW(reimported = core.import_model(reexported, "NPU"));
+    const auto reimported_result = infer_deterministic(reimported);
+    ASSERT_EQ(actual.size(), reimported_result.size());
+    EXPECT_EQ(0, std::memcmp(actual.data(), reimported_result.data(), actual.size() * sizeof(float)));
+
+    ov::AnyMap online_config = {{"NPU_USE_NPUW", "YES"},
+                                {"NPUW_DEVICES", "NPU"},
+                                {"NPUW_FUNCALL_FOR_ALL", "YES"},
+                                {"NPUW_FOLD", "YES"},
+                                {"CACHE_MODE", "OPTIMIZE_SPEED"},
+                                {"NPU_COMPILER_TYPE", compiler_type}};  // same compiler for the reference
+    auto online = core.compile_model(make_offline_test_model(), "NPU", online_config);
+    const auto expected = infer_deterministic(online);
+
+    ASSERT_EQ(expected.size(), actual.size());
+    // Guard: an all-zero reference would make the comparison meaningless
+    EXPECT_TRUE(std::any_of(expected.begin(), expected.end(), [](float v) {
+        return v != 0.f;
+    }));
+    EXPECT_EQ(0, std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)));
+}
+
+}  // namespace
+
+// Offline compile, export, import on the real NPU: the result must be identical to an ordinary on-device compile,
+// with each compiler type (a failure with either one is a failure of the test)
+TEST(SerializationTestNPUW, OfflineExportOnDeviceImport) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    ov::Core core;
+    skip_if_no_npu(core);
+    if (::testing::Test::IsSkipped()) {
+        return;
+    }
+    expect_import_matches_online(core, "NPU", "99", "PLUGIN");
+}
+
+TEST(SerializationTestNPUW, OfflineExportOnDeviceImportDriverCompiler) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    ov::Core core;
+    skip_if_no_npu(core);
+    if (::testing::Test::IsSkipped()) {
+        return;
+    }
+    expect_import_matches_online(core, "NPU", "99", "DRIVER");
+}
