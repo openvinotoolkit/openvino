@@ -310,7 +310,18 @@ topology hand_concat_topology() {
 // ===============================================================================================================================
 // The holder enters the pool as the class root, a later node shares its block, bytes go down, outputs are identical.
 // ===============================================================================================================================
+// On devices without supports_immad (e.g. UHD 770, no oneDNN) prepare_primitive_fusing keeps its legacy rule and fuses a single-user activation into
+// the concatenation (the oneDNN-attribute path returns early). A concat with fused primitives is never an in-place concat, so the topologies of the
+// tests below cannot form the in-place holder there: SKIP (counted as "not covered").
+#define SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY()                                                                                 \
+    do {                                                                                                                         \
+        if (!get_test_engine().get_device_info().supports_immad) {                                                               \
+            GTEST_SKIP() << "legacy concat+activation fusion (no supports_immad) prevents the in-place concat premise (NOT covered)"; \
+        }                                                                                                                        \
+    } while (0)
+
 TEST(concat_holder_pool, holder_enters_pool_and_later_node_shares_its_block) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     auto mk = [&]() { return topo_chain(eng); };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}};
@@ -355,6 +366,7 @@ TEST(concat_holder_pool, holder_enters_pool_and_later_node_shares_its_block) {
 // (they are mutually restricted, so they get different blocks); the oracle (simulated execution order) finds no lifetime overlap in a shared buffer.
 // ===============================================================================================================================
 TEST(concat_holder_pool, parallel_branches_two_holders) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     auto mk = [&]() {
         topology t;
@@ -446,6 +458,7 @@ topology topo_cascade(bool inner_two_users) {
 }  // namespace
 
 TEST(concat_holder_pool, cascade_single_user_inner) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     auto mk = []() { return topo_cascade(false); };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}, {"in3", {1, 16, 32, 32}, 3}};
@@ -464,6 +477,7 @@ TEST(concat_holder_pool, cascade_single_user_inner) {
 }
 
 TEST(concat_holder_pool, cascade_two_user_inner) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     auto mk = []() { return topo_cascade(true); };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}, {"in3", {1, 16, 32, 32}, 3}};
@@ -1274,6 +1288,7 @@ size_t po_index(program& p, const std::string& id) {
 // related to pred1 (not to pred2 or C). Without the class merge the holder could take X's block (X is dead when C starts); the slot of pred1 lives
 // in the holder buffer from pred1 on, so that would corrupt pred1's data.
 TEST(concat_holder_pool, dead_before_holder_but_alive_over_a_slot) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     auto mk = [&]() {
         topology t;
@@ -1364,6 +1379,7 @@ TEST(concat_holder_pool, view_of_view_reader_with_x_in_between) {
 // Cross class: a slot predecessor of the second holder reads the first holder. Both classes are promoted, the roots contain each other and
 // the two holders live in different blocks.
 TEST(concat_holder_pool, two_classes_where_a_slot_reads_the_other_holder) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     auto mk = []() {
         topology t;
@@ -1440,6 +1456,7 @@ TEST(concat_holder_pool, shared_predecessor_two_holders) {
 // Mixed network: a static holder and a dynamic branch whose outputs are (re)allocated at run time from the same pool. The dynamic
 // nodes must never be handed the block of the holder while the holder is alive.
 TEST(concat_holder_pool, mixed_dynamic_branch_never_takes_the_holder_block) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     auto mk = []() {
         topology t;
