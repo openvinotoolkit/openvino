@@ -7,7 +7,9 @@ from pytorch_layer_test_class import PytorchLayerTest, skip_if_export
 
 
 class TestClamp(PytorchLayerTest):
-    def _prepare_input(self):
+    def _prepare_input(self, input_dtype="float32"):
+        if input_dtype in ("int32", "int64"):
+            return (self.random.randint(-10, 10, size=(1, 3, 224, 224), dtype=input_dtype),)
         return (self.random.randn(1, 3, 224, 224),)
 
     def create_model(self, minimum, maximum, as_tensors=False, op_type='clamp'):
@@ -50,6 +52,32 @@ class TestClamp(PytorchLayerTest):
     def test_clamp(self, minimum, maximum, as_tensors, op_type, ie_device, precision, ir_version):
         self._test(*self.create_model(minimum, maximum, as_tensors,
                    op_type), ie_device, precision, ir_version, fx_kind=f"aten.{op_type}")
+
+    @pytest.mark.parametrize("input_dtype", ["int32", "int64"])
+    @pytest.mark.parametrize("minimum,maximum",
+                             [(-0.5, 1.5), (-0.5, None), (None, 1.5), (-1, 1.5), (-0.5, 1), (-1, 1), (10.5, 5.5)])
+    @pytest.mark.parametrize("as_tensors", [skip_if_export(True), False])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    def test_clamp_int_promotion(self, input_dtype, minimum, maximum, as_tensors, ie_device, precision, ir_version):
+        self._test(*self.create_model(minimum, maximum, as_tensors, "clamp"),
+                   ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"input_dtype": input_dtype},
+                   fx_kind="aten.clamp")
+
+    @pytest.mark.parametrize("input_dtype", ["int32", "int64"])
+    @pytest.mark.parametrize("as_tensors", [skip_if_export(True), False])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    def test_clamp_int_inplace(self, input_dtype, as_tensors, ie_device, precision, ir_version):
+        self._test(*self.create_model(-1, 1, as_tensors, "clamp_"),
+                   ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"input_dtype": input_dtype},
+                   fx_kind="aten.clamp_")
 
 
 class TestClampMin(PytorchLayerTest):
