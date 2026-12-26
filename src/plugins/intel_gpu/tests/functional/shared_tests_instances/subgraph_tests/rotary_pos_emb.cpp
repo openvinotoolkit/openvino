@@ -140,6 +140,11 @@ INSTANTIATE_TEST_SUITE_P(smoke_RoPETestLtxVideo,
                             ::testing::Values(ov::test::utils::DEVICE_GPU)),
                          RoPETestLtxVideo::getTestCaseName);
 
+INSTANTIATE_TEST_SUITE_P(smoke_RoPETestLtxVideoTables,
+                         RoPETestLtxVideoTables,
+                         ::testing::Combine(::testing::Values(ov::element::f16), ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         RoPETestLtxVideoTables::getTestCaseName);
+
 INSTANTIATE_TEST_SUITE_P(smoke_RoPETestCohere,
                          RoPETestCohere,
                          ::testing::Combine(

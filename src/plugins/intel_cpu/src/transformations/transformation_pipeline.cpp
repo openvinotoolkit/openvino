@@ -117,6 +117,7 @@
 #include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
 #include "transformations/fp16_compression/convert_compression_only_to_legacy.hpp"
 #include "transformations/fp16_compression/disable_bf16_comp_ltx_rope.hpp"
+#include "transformations/fp16_compression/disable_fp16_comp_ltx_rope.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/fp16_compression/mark_floatpoint_range.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
@@ -621,6 +622,7 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         // ConvertPrecision doesn't mark precision sensitive subgraphs by itself. No passes that change the graph are
         // allowed between the marking and ConvertPrecision, as the marks are not copied to the new nodes.
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkSugraphsToKeepInMixedPrecision);
+        CPU_REGISTER_PASS_COMMON(manager, ov::pass::DisableFP16CompForLtxVideoRopePattern);
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkSumDivCount);
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::AlignMixedFP32FP16Types);
         CPU_REGISTER_PASS_COMMON(manager,

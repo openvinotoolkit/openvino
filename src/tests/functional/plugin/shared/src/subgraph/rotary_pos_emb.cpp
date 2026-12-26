@@ -1624,21 +1624,17 @@ void RoPETestGPTOSS::SetUp() {
     function = buildROPE_GPTOSS(num_head, rotary_dims, element_type);
 }
 
-std::shared_ptr<ov::Model> RoPETestLtxVideo::buildROPE_LtxVideo(int batch,
-                                                                int seq_length,
-                                                                int rotary_dims,
-                                                                ov::element::Type element_type) {
-    auto input = std::make_shared<ov::opset1::Parameter>(element_type, PartialShape{batch, seq_length, rotary_dims});
-    auto cos_cache = std::make_shared<ov::opset1::Parameter>(element_type, PartialShape{1, seq_length, rotary_dims});
-    auto sin_cache = std::make_shared<ov::opset1::Parameter>(element_type, PartialShape{1, seq_length, rotary_dims});
-
+ov::Output<ov::Node> RoPETestLtxVideo::apply_rope_ltx_video(const ov::Output<ov::Node>& input,
+                                                            const ov::Output<ov::Node>& cos,
+                                                            const ov::Output<ov::Node>& sin,
+                                                            int rotary_dims) {
     auto reshape_shape = makeConst(element::i64, ov::Shape({4}), {0, 0, rotary_dims / 2, 2});
     auto reshape = std::make_shared<ov::op::v1::Reshape>(input, reshape_shape, true);
 
     auto split_axis = makeConst(element::i64, ov::Shape(), {-1});
     auto split = std::make_shared<ov::op::v1::Split>(reshape, split_axis, 2);
 
-    auto neg_const = makeConst(element_type, ov::Shape({}), {-1.0f});
+    auto neg_const = makeConst(input.get_element_type(), ov::Shape({}), {-1.0f});
     auto neg_imag = std::make_shared<ov::op::v1::Multiply>(split->output(1), neg_const);
 
     auto concat = std::make_shared<ov::op::v0::Concat>(OutputVector{neg_imag, split->output(0)}, -1);
@@ -1646,10 +1642,19 @@ std::shared_ptr<ov::Model> RoPETestLtxVideo::buildROPE_LtxVideo(int batch,
     auto reshape_back_shape = makeConst(element::i64, ov::Shape({3}), {0, 0, rotary_dims});
     auto reshape_back = std::make_shared<ov::op::v1::Reshape>(concat, reshape_back_shape, true);
 
-    auto mul_cos = std::make_shared<ov::op::v1::Multiply>(input, cos_cache);
-    auto mul_sin = std::make_shared<ov::op::v1::Multiply>(reshape_back, sin_cache);
-    auto result = std::make_shared<ov::op::v1::Add>(mul_cos, mul_sin);
+    auto mul_cos = std::make_shared<ov::op::v1::Multiply>(input, cos);
+    auto mul_sin = std::make_shared<ov::op::v1::Multiply>(reshape_back, sin);
+    return std::make_shared<ov::op::v1::Add>(mul_cos, mul_sin);
+}
 
+std::shared_ptr<ov::Model> RoPETestLtxVideo::buildROPE_LtxVideo(int batch,
+                                                                int seq_length,
+                                                                int rotary_dims,
+                                                                ov::element::Type element_type) {
+    auto input = std::make_shared<ov::opset1::Parameter>(element_type, PartialShape{batch, seq_length, rotary_dims});
+    auto cos_cache = std::make_shared<ov::opset1::Parameter>(element_type, PartialShape{1, seq_length, rotary_dims});
+    auto sin_cache = std::make_shared<ov::opset1::Parameter>(element_type, PartialShape{1, seq_length, rotary_dims});
+    auto result = apply_rope_ltx_video(input, cos_cache, sin_cache, rotary_dims);
     return std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{input, cos_cache, sin_cache});
 }
 
@@ -1698,6 +1703,82 @@ std::string RoPETestLtxVideo::getTestCaseName(const testing::TestParamInfo<rope_
     const auto& [element_type, targetDevice] = obj.param;
     std::ostringstream result;
     result << "targetDevice=" << targetDevice << "_element_type=" << element_type.to_string();
+    return result.str();
+}
+
+// As LTXVideoRotaryPosEmbed in diffusers, with (grid * 2 - 1) * freqs folded into Multiply -> Add:
+// grid -> Unsqueeze -> Multiply -> Add -> Transpose -> Reshape -> Sin/Cos -> repeat_interleave -> pad -> RoPE
+void RoPETestLtxVideoTables::SetUp() {
+    const auto& [inference_precision, device] = this->GetParam();
+    targetDevice = device;
+    configuration.insert({ov::hint::inference_precision.name(), inference_precision});
+    // low precision angles give O(1) errors
+    abs_threshold = 0.05;
+    rel_threshold = 0.01;
+
+    constexpr int seq_length = 128;
+    constexpr int rotary_dims = 2048;
+    constexpr int bands = rotary_dims / 6;
+    constexpr int padding = rotary_dims - 6 * bands;
+    init_input_shapes(
+        {{{1, seq_length, rotary_dims}, {{1, seq_length, rotary_dims}}}, {{1, seq_length, 3}, {{1, seq_length, 3}}}});
+
+    auto input = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{1, seq_length, rotary_dims});
+    auto grid = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{1, seq_length, 3});
+
+    // freqs = theta ** linspace(0, 1, bands) * pi / 2, up to ~1.6e4
+    constexpr double pi = 3.14159265358979323846;
+    std::vector<float> coefficient(bands);
+    std::vector<float> offset(bands);
+    for (int i = 0; i < bands; ++i) {
+        const auto freq = std::pow(10000.0, static_cast<double>(i) / (bands - 1)) * pi / 2.0;
+        coefficient[i] = static_cast<float>(2.0 * freq);
+        offset[i] = static_cast<float>(-freq);
+    }
+    auto unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(grid, makeConst(element::i64, ov::Shape{}, {-1}));
+    auto multiply = std::make_shared<ov::op::v1::Multiply>(unsqueeze, makeConst(element::f32, {bands}, coefficient));
+    auto add = std::make_shared<ov::op::v1::Add>(multiply, makeConst(element::f32, {bands}, offset));
+    auto transpose = std::make_shared<ov::op::v1::Transpose>(add, makeConst(element::i64, {4}, {0, 1, 3, 2}));
+    auto angles = std::make_shared<ov::op::v1::Reshape>(transpose, makeConst(element::i64, {3}, {0, 0, -1}), true);
+
+    std::vector<int64_t> interleave(6 * bands);
+    for (size_t i = 0; i < interleave.size(); ++i) {
+        interleave[i] = static_cast<int64_t>(i / 2);
+    }
+    auto make_table = [&](const std::shared_ptr<ov::Node>& trig, float pad_value) {
+        auto repeated = std::make_shared<ov::op::v8::Gather>(trig,
+                                                             makeConst(element::i64, {interleave.size()}, interleave),
+                                                             makeConst(element::i64, ov::Shape{}, {-1}));
+        auto pad = makeConst(element::f32,
+                             {1, seq_length, padding},
+                             std::vector<float>(static_cast<size_t>(seq_length * padding), pad_value));
+        return std::make_shared<ov::op::v0::Concat>(OutputVector{pad, repeated}, -1);
+    };
+    auto cos_table = make_table(std::make_shared<ov::op::v0::Cos>(angles), 1.0f);
+    auto sin_table = make_table(std::make_shared<ov::op::v0::Sin>(angles), 0.0f);
+
+    auto result = apply_rope_ltx_video(input, cos_table, sin_table, rotary_dims);
+    function = std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{input, grid});
+}
+
+void RoPETestLtxVideoTables::generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) {
+    const auto& funcInputs = function->inputs();
+    ov::test::utils::InputGenerateData input_data(-1, 2, 32768, 1);
+    // fractional positions in [0, 1]
+    ov::test::utils::InputGenerateData grid_data(0, 1, 1000, 2);
+    inputs.clear();
+    inputs.insert(
+        {funcInputs[0].get_node_shared_ptr(),
+         utils::create_and_fill_tensor(funcInputs[0].get_element_type(), targetInputStaticShapes[0], input_data)});
+    inputs.insert(
+        {funcInputs[1].get_node_shared_ptr(),
+         utils::create_and_fill_tensor(funcInputs[1].get_element_type(), targetInputStaticShapes[1], grid_data)});
+}
+
+std::string RoPETestLtxVideoTables::getTestCaseName(const testing::TestParamInfo<rope_params>& obj) {
+    const auto& [inference_precision, targetDevice] = obj.param;
+    std::ostringstream result;
+    result << "targetDevice=" << targetDevice << "_inference_precision=" << inference_precision;
     return result.str();
 }
 
