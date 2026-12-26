@@ -357,11 +357,11 @@ std::vector<tensor::value_type> layout::get_pitches() const {
 
 
 size_t layout::get_linear_offset(tensor element) const {
-    const size_t fmt_dim = format.dimension();
-    auto default_fmt = format::get_default_format(fmt_dim, format::is_weights_format(format), format::is_grouped(format));
-
-    const tensor l_padd(default_fmt, data_padding._lower_size.data(), fmt_dim, 0);
-    const tensor u_padd(default_fmt, data_padding._upper_size.data(), fmt_dim, 0);
+    const auto is_zero = [](ov::Dimension::value_type v) {
+        return v == 0;
+    };
+    const bool no_padding = std::all_of(data_padding._lower_size.begin(), data_padding._lower_size.end(), is_zero) &&
+                            std::all_of(data_padding._upper_size.begin(), data_padding._upper_size.end(), is_zero);
 
     auto t = get_tensor();
     for (auto& d : t.raw) {
@@ -369,6 +369,32 @@ size_t layout::get_linear_offset(tensor element) const {
             d = 1;
         }
     }
+
+    const auto out_of_range = []() {
+        return std::invalid_argument("Requested to calculate linear offset for an element which lies outside of the buffer range.");
+    };
+
+    if (no_padding) {
+        // Zero padding: padding tensors are all zeros, so skip building them and the adds.
+        if ((element.batch[0] < 0) || (element.feature[0] < 0) ||
+            (element.spatial[0] < 0) || (element.spatial[1] < 0) ||
+            (element.spatial[2] < 0) || (element.spatial[3] < 0) ||
+            (element.batch[0] >= t.batch[0]) ||
+            (element.feature[0] >= t.feature[0]) ||
+            (element.spatial[0] >= t.spatial[0]) ||
+            (element.spatial[1] >= t.spatial[1]) ||
+            (element.spatial[2] >= t.spatial[2]) ||
+            (element.spatial[3] >= t.spatial[3])) {
+            throw out_of_range();
+        }
+        return t.get_linear_offset(element, format);
+    }
+
+    const size_t fmt_dim = format.dimension();
+    auto default_fmt = format::get_default_format(fmt_dim, format::is_weights_format(format), format::is_grouped(format));
+
+    const tensor l_padd(default_fmt, data_padding._lower_size.data(), fmt_dim, 0);
+    const tensor u_padd(default_fmt, data_padding._upper_size.data(), fmt_dim, 0);
 
     if ((element.batch[0] < 0 && -element.batch[0] > l_padd.batch[0]) ||
         (element.feature[0] < 0 && -element.feature[0] > l_padd.feature[0]) ||
@@ -382,7 +408,7 @@ size_t layout::get_linear_offset(tensor element) const {
         (element.spatial[1] >= t.spatial[1] + u_padd.spatial[1]) ||
         (element.spatial[2] >= t.spatial[2] + u_padd.spatial[2]) ||
         (element.spatial[3] >= t.spatial[3] + u_padd.spatial[3])) {
-        throw std::invalid_argument("Requested to calculate linear offset for an element which lies outside of the buffer range.");
+        throw out_of_range();
     }
 
     // In-place adds: avoid creating temporary tensors
