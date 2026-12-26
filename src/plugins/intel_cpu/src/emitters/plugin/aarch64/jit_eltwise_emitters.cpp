@@ -545,8 +545,8 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     h->fmin(vmm_aux2.s, vmm_src.s, vmm_aux0.s);
 
     h->ld1r(vmm_aux0.s, table_val2("exp_ln_flt_min_f"));
-    // get mask of values lower than log(FLT_MIN) to zero them in the output
-    h->fcmgt(vmm_mask.s, vmm_src.s, vmm_aux0.s);
+    // get mask of values lower than log(FLT_MIN) (false for NaN and values >= log(FLT_MIN))
+    h->fcmgt(vmm_mask.s, vmm_aux0.s, vmm_src.s);
     h->fmax(vmm_dst.s, vmm_aux2.s, vmm_aux0.s);
 
     h->mov(vmm_aux1.b16, vmm_dst.b16);
@@ -567,46 +567,44 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     h->ld1r(vmm_aux0.s, table_val2("ln2f"));
     h->fmls(vmm_aux1.s, vmm_aux2.s, vmm_aux0.s);
 
-    // We do not count 2^n here, because n can reach 128 and 2^128 is not
-    // representable by fp32, so to get around this problem, instead of computing
-    // 2^n * exp(r) will be counted 2*2^(n-1)*exp(r), because 2^127
-    // and 2 are numbers representable in fp32.
-
-    // compute 2^(n-1)
-    h->ld1r(vmm_aux0.s, table_val2("one"));
-    h->fsub(vmm_dst.s, vmm_dst.s, vmm_aux0.s);
-    h->fcvtzs(vmm_aux2.s, vmm_dst.s);
-
-    h->ld1r(vmm_aux0.s, table_val2("exponent_bias"));
-    h->add(vmm_aux2.s, vmm_aux2.s, vmm_aux0.s);
-
-    const int n_mantissa_bits = 23;
-    h->sqshl(vmm_aux2.s, vmm_aux2.s, n_mantissa_bits);
-
-    // set zeroes at those points which were < log(FLT_MIN)
-    h->and_(vmm_aux2.b16, vmm_mask.b16, vmm_aux2.b16);
-
-    // compute polynomial
+    // compute polynomial y = exp(r) into vmm_aux2, freeing vmm_aux1 afterwards
     h->ld1r(vmm_aux0.s, table_val2("exp_pol5"));
-    h->ld1r(vmm_dst.s, table_val2("exp_pol4"));
-    h->fmla(vmm_dst.s, vmm_aux1.s, vmm_aux0.s);
+    h->ld1r(vmm_aux2.s, table_val2("exp_pol4"));
+    h->fmla(vmm_aux2.s, vmm_aux1.s, vmm_aux0.s);
 
     h->ld1r(vmm_aux0.s, table_val2("exp_pol3"));
-    h->fmla(vmm_aux0.s, vmm_dst.s, vmm_aux1.s);
+    h->fmla(vmm_aux0.s, vmm_aux2.s, vmm_aux1.s);
 
-    h->ld1r(vmm_dst.s, table_val2("exp_pol2"));
-    h->fmla(vmm_dst.s, vmm_aux0.s, vmm_aux1.s);
+    h->ld1r(vmm_aux2.s, table_val2("exp_pol2"));
+    h->fmla(vmm_aux2.s, vmm_aux0.s, vmm_aux1.s);
 
     h->ld1r(vmm_aux0.s, table_val2("exp_pol1"));
-    h->fmla(vmm_aux0.s, vmm_dst.s, vmm_aux1.s);
+    h->fmla(vmm_aux0.s, vmm_aux2.s, vmm_aux1.s);
 
-    h->ld1r(vmm_dst.s, table_val2("one"));
-    h->fmla(vmm_dst.s, vmm_aux0.s, vmm_aux1.s);
+    h->ld1r(vmm_aux2.s, table_val2("one"));
+    h->fmla(vmm_aux2.s, vmm_aux0.s, vmm_aux1.s);
 
-    // y = y * 2^n
+    // Split 2^n = 2^n1 * 2^n2 (n1 = trunc(n / 2), n2 = n - n1) so both factors stay in normal fp32 range
+    // for all n in [-126, 128], avoiding both 2^128 overflow and 2^-127 premature underflow.
+    h->ld1r(vmm_aux0.s, table_val2("half"));
+    h->fmul(vmm_aux1.s, vmm_dst.s, vmm_aux0.s);
+    h->fcvtzs(vmm_aux1.s, vmm_aux1.s);         // n1
+    h->fcvtzs(vmm_dst.s, vmm_dst.s);           // n
+    h->sub(vmm_dst.s, vmm_dst.s, vmm_aux1.s);  // n2 = n - n1
+
+    h->ld1r(vmm_aux0.s, table_val2("exponent_bias"));
+    const int n_mantissa_bits = 23;
+    h->add(vmm_aux1.s, vmm_aux1.s, vmm_aux0.s);
+    h->sqshl(vmm_aux1.s, vmm_aux1.s, n_mantissa_bits);  // 2^n1
+    h->add(vmm_dst.s, vmm_dst.s, vmm_aux0.s);
+    h->sqshl(vmm_dst.s, vmm_dst.s, n_mantissa_bits);  // 2^n2
+
+    // y = (y * 2^n2) * 2^n1
     h->fmul(vmm_dst.s, vmm_dst.s, vmm_aux2.s);
-    h->ld1r(vmm_aux0.s, table_val2("two"));
-    h->fmul(vmm_dst.s, vmm_dst.s, vmm_aux0.s);
+    h->fmul(vmm_dst.s, vmm_dst.s, vmm_aux1.s);
+
+    // set zeroes at those points which were < log(FLT_MIN); NaN lanes have mask=0 so they stay NaN
+    h->bic(vmm_dst.b16, vmm_dst.b16, vmm_mask.b16);
 }
 
 void jit_exp_emitter::register_table_entries() {
@@ -614,7 +612,6 @@ void jit_exp_emitter::register_table_entries() {
     push_arg_entry_of("exp_ln_flt_min_f", 0xc2aeac50, true);
     push_arg_entry_of("exp_log2ef", 0x3fb8aa3b, true);
     push_arg_entry_of("one", 0x3f800000, true);
-    push_arg_entry_of("two", 0x40000000, true);
     push_arg_entry_of("half", 0x3f000000, true);
     push_arg_entry_of("ln2f", 0x3f317218, true);
     push_arg_entry_of("exponent_bias", 0x0000007f, true);

@@ -15,6 +15,7 @@
 #include "intel_npu/utils/logger/logger.hpp"
 #include "intel_npu/utils/zero/idriver.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
+#include "intel_npu/utils/zero/zero_ext_tables.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"
 
 namespace intel_npu {
@@ -65,17 +66,19 @@ public:
     uint32_t getApiVersion() const override {
         return static_cast<uint32_t>(_ze_drv_api_version);
     }
-    inline ze_graph_dditable_ext_curr_t& getGraphDdiTable() const {
-        return *_graph_dditable_ext_decorator;
+    /**
+     * @brief The extension tables, shared with the components that call the extension functions.
+     */
+    std::shared_ptr<IExtTables> getExtTables() const override {
+        return _ext_tables;
     }
-    inline ze_command_queue_npu_dditable_ext_curr_t& getCommandQueueDdiTable() const {
-        return *_command_queue_npu_dditable_ext_decorator;
-    }
-    inline ze_graph_profiling_dditable_ext_curr_t& getProfilingDdiTable() const {
-        return *_graph_profiling_npu_dditable_ext_decorator;
-    }
-    inline ze_context_npu_dditable_ext_curr_t& getContextDdiTable() const {
-        return *_context_npu_dditable_ext_decorator;
+    /**
+     * @brief The context extension table. Only the context uses it, so it is not part of IExtTables, the creator of
+     * the context takes it from here and gives it to the context.
+     */
+    std::shared_ptr<ze_context_npu_dditable_ext_curr_t> getContextExt() const {
+        OPENVINO_ASSERT(_ext_tables->context != nullptr, "The context extension table is not available");
+        return _ext_tables->context;
     }
     inline uint32_t getDriverVersion() const override {
         return _driver_properties.driverVersion;
@@ -96,7 +99,19 @@ public:
         return isExtensionSupported(ZE_COMMAND_QUEUE_SET_PRIORITY_EXT_NAME);
     }
     inline bool isCommandQueueQosSupported() const override {
+#ifdef _WIN32
+        // The UD44 driver implements the extension, but it does not report correctly whether the OS supports it.
+        constexpr uint32_t UD44_DRIVER_VERSION = 1005600;
+        if (getDriverVersion() == UD44_DRIVER_VERSION) {
+            return false;
+        }
+#endif
         return isExtensionSupported(ZE_COMMAND_QUEUE_QOS_EXT_NAME);
+    }
+    inline bool isCommandQueueDeviceSyncSupported() const override {
+        // The extension is registered only when its major version matches the target one
+        return isExtensionSupported(ZE_COMMAND_QUEUE_NPU_EXT_NAME) &&
+               getExtensionVersion(ZE_COMMAND_QUEUE_NPU_EXT_NAME) >= ZE_MAKE_VERSION(1, 1);
     }
     inline bool isExternalMemoryMappingSupported() const override {
         return isExtensionSupported(ZE_EXTERNAL_MEMORY_MAPPING_EXT_NAME);
@@ -124,11 +139,7 @@ private:
     // The value is the negotiated version: the plugin target version, or an older version if the driver doesn't
     // support the target one. Extensions with a major version different from the plugin target are not stored.
     std::map<std::string, uint32_t, std::less<>> _supported_extensions;
-    std::unique_ptr<ze_graph_dditable_ext_decorator> _graph_dditable_ext_decorator;
-    std::unique_ptr<ze_command_queue_npu_dditable_ext_decorator> _command_queue_npu_dditable_ext_decorator;
-    std::unique_ptr<ze_graph_profiling_dditable_ext_decorator> _graph_profiling_npu_dditable_ext_decorator;
-    std::unique_ptr<ze_driver_npu_dditable_ext_decorator> _driver_npu_dditable_ext_decorator;
-    std::unique_ptr<ze_context_npu_dditable_ext_decorator> _context_npu_dditable_ext_decorator;
+    std::shared_ptr<ZeroExtTables> _ext_tables;
 
     ze_api_version_t _ze_drv_api_version = {};
     ze_driver_properties_t _driver_properties = {};

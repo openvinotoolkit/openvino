@@ -10,6 +10,9 @@
 #include "include/batch_headers/sub_group_shuffle.cl"
 #include "paged_gated_delta_net_type_utils.cl"
 
+// Tokens whose gate and beta one SLM tile holds (PGDN_FUSED_GATE)
+#define PGDN_GB_TILE 256
+
 #ifndef FUSE_QK_L2NORM
 #    define FUSE_QK_L2NORM 0
 #endif
@@ -95,6 +98,10 @@ KERNEL(paged_gated_delta_net_short)
  __global INPUT8_TYPE* block_indices_begins,
  __global INPUT9_TYPE* past_lens,
  __global INPUT10_TYPE* cache_interval,
+#if PGDN_FUSED_GATE
+ const __global INPUT11_TYPE* gate_bias,
+ const __global INPUT12_TYPE* gate_scale,
+#endif
  __global OUTPUT_TYPE* output,
  int num_sequences,
  int query_head_offset,
@@ -105,7 +112,11 @@ KERNEL(paged_gated_delta_net_short)
  int k_token_stride,
  int k_head_stride,
  int v_token_stride,
- int v_head_stride) {
+ int v_head_stride,
+ int g_token_stride,
+ int g_offset,
+ int b_token_stride,
+ int b_offset) {
     const int seq = get_global_id(0);
     const int h = get_global_id(1);
     const int v_block = get_group_id(2);
@@ -150,6 +161,14 @@ KERNEL(paged_gated_delta_net_short)
 
     int token = token_begin;
     int slot = 1;
+#if PGDN_FUSED_GATE
+    // exp(gate) and beta of a tile of upcoming tokens are computed by the lanes in parallel into SLM: computed inline, the
+    // softplus and sigmoid sit on the serial token chain and slow prefill by about 10%. The work-group is one subgroup.
+    __local float slm_g[PGDN_GB_TILE];
+    __local float slm_beta[PGDN_GB_TILE];
+    int tile_begin = token_begin;
+    int tile_end = token_begin;
+#endif
     int tokens_to_next_boundary = interval > 0 ? (prev_nums > 0 ? (interval - prev_nums) : interval) : (token_end - token_begin);
     while (token < token_end) {
         const int chunk_end = min(token + tokens_to_next_boundary, token_end);
@@ -157,9 +176,25 @@ KERNEL(paged_gated_delta_net_short)
         int q_base = token * q_token_stride + q_head_base;
         int k_base = token * k_token_stride + k_head_base;
         int v_base = token * v_token_stride + v_head_base;
-        int g_idx = token * V_HEAD_NUM + h;
 
-        for (; token < chunk_end; token++, q_base += q_token_stride, k_base += k_token_stride, v_base += v_token_stride, g_idx += V_HEAD_NUM) {
+#if PGDN_FUSED_GATE
+        while (token < chunk_end) {
+            if (token == tile_end) {
+                const int n = min(PGDN_GB_TILE, token_end - token);
+                barrier(CLK_LOCAL_MEM_FENCE);  // the previous tile is read
+                for (int i = lid; i < n; i += SUBGROUP_SIZE) {
+                    slm_g[i] = exp(PGDN_GATE_VAL(gate[(token + i) * g_token_stride + g_offset + h], h));
+                    slm_beta[i] = PGDN_BETA_VAL(beta[(token + i) * b_token_stride + b_offset + h]);
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+                tile_begin = token;
+                tile_end = token + n;
+            }
+            const int seg_end = min(chunk_end, tile_end);
+#else
+        const int seg_end = chunk_end;
+#endif
+        for (; token < seg_end; token++, q_base += q_token_stride, k_base += k_token_stride, v_base += v_token_stride) {
 #if (K_VEC_SIZE == 8) && (K_VEC_COUNT == 1)
             q_norm[0] = K_VEC_LOAD_Q(query, q_base);
             k_norm[0] = K_VEC_LOAD_K(key, k_base);
@@ -192,8 +227,13 @@ KERNEL(paged_gated_delta_net_short)
             }
 #endif
 
-            const float b_g = exp(PGDN_SDEC(G_KT, gate[g_idx]));
-            const float b_beta = PGDN_SDEC(B_KT, beta[g_idx]);
+#if PGDN_FUSED_GATE
+            const float b_g = slm_g[token - tile_begin];
+            const float b_beta = slm_beta[token - tile_begin];
+#else
+            const float b_g = exp(PGDN_GATE_VAL(gate[token * g_token_stride + g_offset + h], h));
+            const float b_beta = PGDN_BETA_VAL(beta[token * b_token_stride + b_offset + h]);
+#endif
 
             float b_v_block[V_BLOCK_SIZE];
             float h_k_block[V_BLOCK_SIZE];
@@ -256,6 +296,9 @@ KERNEL(paged_gated_delta_net_short)
                 }
             }
         }
+#if PGDN_FUSED_GATE
+        }
+#endif
 
         const int block_id = block_indices[block_begin + slot];
         slot++;

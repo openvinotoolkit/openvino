@@ -41,10 +41,6 @@ on:
         type: boolean
         required: false
         default: false
-      cmake-build-parallel-level:
-        description: 'Number of threads for parallel build (hard-coded; nproc and NUMBER_OF_PROCESSORS do not respect container CPU limits)'
-        type: string
-        required: true
       build-graph-compiler:
         description: 'Whether to pre-build LLVM/MLIR and Graph Compiler before OpenVINO'
         type: boolean
@@ -94,7 +90,7 @@ env:
 
 jobs:
   Build:
-    timeout-minutes: ${{ inputs.target-arch == 'arm64' && 300 || 180 }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
     defaults:
       run:
         shell: pwsh
@@ -120,9 +116,6 @@ jobs:
       ARTIFACTS_SHARE: "C:\\mount\\build-artifacts"
       MANIFEST_PATH: "${{ github.workspace }}\\manifest.yml"
       PRODUCT_TYPE: "public_windows_${{ inputs.build-variant }}_${{ inputs.build-type }}"
-      # Hard-coded at workflow call site; nproc and NUMBER_OF_PROCESSORS do not respect Kubernetes pod CPU limits.
-      # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build.
-      CMAKE_BUILD_PARALLEL_LEVEL: ${{ inputs.cmake-build-parallel-level }}
     steps:
       - name: Clone OpenVINO
         uses: ababushk/checkout@dd591a6a2ac25618db4eda86e7e0d938f88cf01b # cherry_pick_retries
@@ -245,6 +238,12 @@ jobs:
         if: ${{ inputs.target-arch != 'arm64' && inputs.build-variant == 'vs2026' }}
         with:
           toolset: "14.50" # v2026
+          
+      - name: Configure build parallelism
+        run: |
+          Write-Output "NUMBER_OF_PROCESSORS: $env:NUMBER_OF_PROCESSORS"
+          # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build
+          "CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV
 
       - name: Build LLVM and Graph Compiler
         if: ${{ inputs.build-graph-compiler }}
@@ -252,7 +251,7 @@ jobs:
         with:
           graph-compiler-ref: ${{ inputs.graph-compiler-ref }}
           build-type: ${{ inputs.build-type }}
-          parallel-level: ${{ inputs.cmake-build-parallel-level }}
+          parallel-level: ${{ env.CMAKE_BUILD_PARALLEL_LEVEL }}
 
       - name: Show ccache stats (LLVM and Graph Compiler)
         if: ${{ !cancelled() && inputs.build-graph-compiler }}
@@ -264,7 +263,7 @@ jobs:
 
       - name: Install ccache (ARM64)
         if: ${{ inputs.target-arch == 'arm64' }}
-        uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639 # v1.2.20
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
         with:
           save: false
           restore: false

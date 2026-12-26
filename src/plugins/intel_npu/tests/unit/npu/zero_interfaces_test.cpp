@@ -9,7 +9,6 @@
 #include <string>
 #include <type_traits>
 
-#include "fake_backend_utils.hpp"
 #include "intel_npu/common/npu.hpp"
 #include "intel_npu/utils/zero/icontext.hpp"
 #include "intel_npu/utils/zero/idevice.hpp"
@@ -17,6 +16,7 @@
 #include "intel_npu/utils/zero/zero_context.hpp"
 #include "intel_npu/utils/zero/zero_device.hpp"
 #include "intel_npu/utils/zero/zero_driver.hpp"
+#include "npu/utils/fake_backend_utils.hpp"
 #include "openvino/core/except.hpp"
 
 namespace {
@@ -26,11 +26,57 @@ using ::intel_npu::IDevice;
 using ::intel_npu::IDriver;
 using ::intel_npu::IEngineDevice;
 
+class StubDriver final : public IDriver {
+public:
+    void* getHandle() const override {
+        return &_handle;
+    }
+    uint32_t getApiVersion() const override {
+        return 1;
+    }
+    uint32_t getDriverVersion() const override {
+        return 2;
+    }
+    uint32_t getMutableCommandListExtVersion() const override {
+        return 0;
+    }
+    bool isCommandQueueExtSupported() const override {
+        return false;
+    }
+    bool isLUIDExtSupported() const override {
+        return false;
+    }
+    bool isContextExtSupported() const override {
+        return false;
+    }
+    bool isCommandQueueSetPrioritySupported() const override {
+        return false;
+    }
+    bool isCommandQueueQosSupported() const override {
+        return false;
+    }
+    bool isCommandQueueDeviceSyncSupported() const override {
+        return false;
+    }
+    bool isExternalMemoryMappingSupported() const override {
+        return false;
+    }
+    std::shared_ptr<::intel_npu::IExtTables> getExtTables() const override {
+        return nullptr;
+    }
+
+private:
+    mutable int _handle = 0;
+};
+
 // Answers what the device interface asks and leaves the engine device defaults (memory sizes) untouched.
 class StubEngineDevice final : public IEngineDevice {
 public:
     void* getHandle() const override {
         return &_handle;
+    }
+    std::shared_ptr<IDriver> getDriver() const override {
+        return _driver;
     }
     std::string getName() const override {
         return "3720";
@@ -93,6 +139,7 @@ public:
 
 private:
     mutable int _handle = 0;
+    std::shared_ptr<IDriver> _driver = std::make_shared<StubDriver>();
 };
 
 }  // namespace
@@ -129,6 +176,15 @@ TEST(ZeroInterfacesTests, DeviceHandleIsReturnedThroughTheInterface) {
     const std::shared_ptr<IDevice> asInterface = device;
 
     EXPECT_EQ(asInterface->getHandle(), device->handle());
+}
+
+TEST(ZeroInterfacesTests, DeviceDriverIsReturnedThroughTheInterface) {
+    const auto device = std::make_shared<StubEngineDevice>();
+    const std::shared_ptr<IDevice> asInterface = device;
+
+    ASSERT_NE(asInterface->getDriver(), nullptr);
+    EXPECT_EQ(asInterface->getDriver()->getDriverVersion(), 2u);
+    EXPECT_EQ(asInterface->getDriver(), asInterface->getDriver());
 }
 
 TEST(ZeroInterfacesTests, EngineDeviceMemorySizesFailByDefault) {
