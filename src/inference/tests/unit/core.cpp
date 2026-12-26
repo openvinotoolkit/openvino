@@ -337,6 +337,26 @@ TEST(CoreTests, check_if_virtual_device) {
     ASSERT_EQ(ov::is_virtual_device("BATCH:DEVICE.MULTI_DETECT"), true);
     ASSERT_EQ(ov::is_virtual_device("BATCH:DEVICE.HETERO_DETECT"), true);
     ASSERT_EQ(ov::is_virtual_device("BATCH:DEVICE.BATCH_DETECT"), true);
+
+    // MP: the exact name or an MP: prefix only
+    ASSERT_EQ(ov::is_virtual_device("MP"), true);
+    ASSERT_EQ(ov::is_virtual_device("MP:DEVICE.x"), true);
+    ASSERT_EQ(ov::is_virtual_device("MP:DEVICE.x,DEVICE.y"), true);
+    ASSERT_EQ(ov::is_virtual_device("MPU"), false);
+    ASSERT_EQ(ov::is_virtual_device("MPU.0"), false);
+    ASSERT_EQ(ov::is_virtual_device("MP.0"), false);
+    ASSERT_EQ(ov::is_virtual_device("DEVICE:MP"), false);
+}
+
+// As with HETERO:, MULTI:, AUTO: and BATCH:, properties belong to MP itself, not to "MP:<devices>".
+TEST(CoreTests, rejects_properties_of_mp_with_its_devices) {
+    ov::CoreImpl core;
+    OV_EXPECT_THROW(core.set_property("MP:DEVICE.0,DEVICE.1", ov::AnyMap{}),
+                    ov::Exception,
+                    ::testing::HasSubstr("set_property is supported only for MP itself (without devices)"));
+    OV_EXPECT_THROW(std::ignore = core.get_property("MP:DEVICE.0,DEVICE.1", ov::supported_properties.name(), {}),
+                    ov::Exception,
+                    ::testing::HasSubstr("You can only get_property of the MP itself (without devices)"));
 }
 
 TEST(CoreTests_parse_device_config, get_device_config) {
@@ -523,6 +543,21 @@ TEST(CoreTests_parse_device_config, get_device_config) {
         "HETERO",
         ov::AnyMap{ov::device::priorities("MULTI,DEVICE"),
                    ov::device::properties(ov::AnyMap{{"MULTI", ov::AnyMap{ov::device::priorities("DEVICE")}}})});
+
+    // MP: the device list becomes the priorities, device properties are kept for the ranks, core properties stay
+    check_parsed_config("MP:DEVICE.0,DEVICE.1",
+                        ov::AnyMap{},
+                        "MP",
+                        ov::AnyMap{ov::device::priorities("DEVICE.0,DEVICE.1")});
+    check_parsed_config(
+        "MP:DEVICE.0,DEVICE.1",
+        ov::AnyMap{ov::cache_dir("cache"), ov::device::properties("DEVICE", ov::log::level(ov::log::Level::ERR))},
+        "MP",
+        ov::AnyMap{ov::cache_dir("cache"),
+                   ov::device::priorities("DEVICE.0,DEVICE.1"),
+                   ov::device::properties(ov::AnyMap{{"DEVICE", ov::AnyMap{ov::log::level(ov::log::Level::ERR)}}})});
+    // MPU is a hardware device: no priorities, core properties removed
+    check_parsed_config("MPU.0", ov::AnyMap{ov::cache_dir("cache")}, "MPU", ov::AnyMap{ov::device::id("0")});
 
     // invalid device name with characters after parenthesis except comma
     EXPECT_THROW(ov::parse_device_name_into_config("DEVICE(0)ov", ov::AnyMap{}), ov::Exception);

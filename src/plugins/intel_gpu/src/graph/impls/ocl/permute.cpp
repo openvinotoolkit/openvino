@@ -104,6 +104,7 @@ attach_permute_impl::attach_permute_impl() {
         format::bfwzyx,
         format::bfuwzyx,
         format::bfvuwzyx,
+        format::b_fs_yx_fsv16,
     };
 
     implementation_map<permute>::add(impl_types::ocl,

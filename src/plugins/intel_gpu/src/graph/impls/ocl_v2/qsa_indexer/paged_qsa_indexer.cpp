@@ -58,9 +58,10 @@ JitConstants make_jit(JitConstants jit, const std::shared_ptr<const paged_qsa_in
     return jit;
 }
 
+// Occupancy-driven cap on the SLM one score work-group stages (half of a 128KB Xe2 core), further limited by the device.
 constexpr size_t max_slm_bytes = 64 * 1024;
-constexpr size_t score_wg_size = 16;  // subgroups per query tile in the systolic score kernel
-constexpr size_t score_partition_blocks = 32;
+// Subgroups per score work-group (lane = query, so 16 SIMD16 subgroups = 256 work-items); each takes 8 block rows per pass.
+constexpr size_t score_wg_size = 16;
 
 bool is_decode_shape(const kernel_impl_params& params) {
     const auto& q_layout = params.get_input_layout(QSAIn::INDEX_QUERY);
@@ -82,8 +83,12 @@ bool may_prefill(const kernel_impl_params& params) {
 }
 
 /// Whether the systolic qsa_indexer_score_dpas kernel can be used (a property of the descriptor and the device).
-bool can_use_dpas_score(const paged_qsa_indexer& desc, size_t page_size, size_t h_iq, const cldnn::device_info& info) {
-    if (!qsa::xmx_allowed(info)) {
+bool can_use_dpas_score(const paged_qsa_indexer& desc,
+                        size_t page_size,
+                        size_t h_iq,
+                        const cldnn::device_info& info,
+                        const ov::intel_gpu::ExecutionConfig& config) {
+    if (!qsa::xmx_allowed(info, config)) {
         return false;
     }
     if (desc.indexer_head_dim % qsa::dpas_k_step != 0 || desc.indexer_head_dim * sizeof(ov::float16) < 64) {
@@ -94,13 +99,17 @@ bool can_use_dpas_score(const paged_qsa_indexer& desc, size_t page_size, size_t 
         return false;
     }
     const auto staged_bytes = h_iq * (desc.indexer_head_dim / qsa::dpas_k_step) * qsa::dpas_k_step * qsa::dpas_query_tile * sizeof(ov::float16);
-    return staged_bytes <= max_slm_bytes;
+    return staged_bytes <= std::min<size_t>(info.max_local_mem_size, max_slm_bytes);
 }
 
 bool use_dpas_score(const kernel_impl_params& params) {
     const auto desc = params.typed_desc<paged_qsa_indexer>();
     const auto h_iq = index_heads(params.get_input_layout(QSAIn::INDEX_QUERY), desc->indexer_head_dim);
-    return can_use_dpas_score(*desc, page_size_of(params), h_iq, params.get_device_info());
+    return can_use_dpas_score(*desc, page_size_of(params), h_iq, params.get_device_info(), params.get_program().get_config());
+}
+
+bool use_dpas_prefill(const kernel_impl_params& params) {
+    return !is_decode_shape(params) && use_dpas_score(params);
 }
 
 /// Row pitch the scorer / finalizer agree on when the pool holds the most blocks it can ever list.
@@ -109,16 +118,13 @@ size_t pool_pitch(const kernel_impl_params& params, const paged_qsa_indexer& des
     return qsa::score_pitch(kcache_shape[0] * page_size_of(params) / desc.key_block_size);
 }
 
-/// f32 element capacity of BLOCK_SCORES. Only the systolic prefill scorer writes one row per token; every other path
-/// is row-chunked under the score budget. Static shapes only, so allocation and per-call planning agree.
+/// f32 element capacity of BLOCK_SCORES: every path is row-chunked under the score budget. Static shapes only, so
+/// allocation and per-call planning agree.
 size_t score_scratch_elems(const kernel_impl_params& params, const paged_qsa_indexer& desc) {
-    const auto tokens = std::max<size_t>(1, params.get_input_layout(QSAIn::INDEX_QUERY).get_shape()[0]);
+    const auto tokens = params.get_input_layout(QSAIn::INDEX_QUERY).get_shape()[0];
     const auto pitch = pool_pitch(params, desc);
-    if (!is_decode_shape(params) && use_dpas_score(params)) {
-        return tokens * pitch;
-    }
-    const auto budget_rows = std::max<size_t>(1, qsa::score_budget_bytes() / (pitch * sizeof(float)));
-    return std::min(tokens, budget_rows) * pitch;
+    const size_t min_rows = use_dpas_prefill(params) ? qsa::dpas_query_tile : 1;
+    return qsa::score_scratch_rows(tokens, pitch, params.get_program().get_config(), min_rows) * pitch;
 }
 
 class PagedPrepareGenerator : public qsa::QsaGenerator {
@@ -190,7 +196,7 @@ protected:
             args.push_back({ArgumentDescriptor::Types::INPUT, static_cast<uint32_t>(idx)});
         }
         args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, PagedQSAIndexerInternalBufIdx::BLOCK_SCORES});
-        for (uint32_t i = 0; i < 3; i++) {
+        for (uint32_t i = 0; i < 5; i++) {
             args.push_back({ArgumentDescriptor::Types::SCALAR, i});
         }
         return args;
@@ -205,13 +211,15 @@ protected:
             const auto sg = qsa::subgroup_size(params.get_device_info());
             auto& wgs = kd.params.workGroups;
             // One work-group owns one 16-query tile.
-            wgs.global = {std::max<size_t>(1, rtp->score_tile_count) * score_wg_size * sg, 1, 1};
+            wgs.global = {std::max<size_t>(1, rtp->chunk_tile_count) * score_wg_size * sg, 1, 1};
             wgs.local = {score_wg_size * sg, 1, 1};
 
             kd.params.scalars.clear();
-            qsa::push_u32(kd, rtp->score_tile_count);
+            qsa::push_u32(kd, rtp->chunk_tile_count);
             qsa::push_u32(kd, rtp->num_seqs);
             qsa::push_u32(kd, rtp->pitch);
+            qsa::push_u32(kd, rtp->chunk_row_begin);
+            qsa::push_u32(kd, rtp->chunk_row_end);
         }};
     }
 };
@@ -225,7 +233,7 @@ public:
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = make_jit(QsaGenerator::get_jit_constants(params), params.typed_desc<paged_qsa_indexer>(), params);
-        jit.make("QSA_TOPK_WG", qsa::topk_max_subgroups);
+        jit.make("QSA_TOPK_WG", m_decode ? qsa::topk_decode_subgroups : qsa::topk_max_subgroups);
         if (m_decode) {
             jit.make("QSA_TOPK_FIXED_WG", 1);
         }
@@ -254,8 +262,8 @@ protected:
             }
             auto* rtp = rt_of(rt);
             const auto sg = qsa::subgroup_size(params.get_device_info());
-            // A decode row is one latency-bound work-group: use all subgroups.
-            const auto wg = (decode ? qsa::topk_max_subgroups : qsa::topk_wg_subgroups(rtp->pitch)) * sg;
+            // A decode row is one latency-bound work-group of topk_decode_subgroups.
+            const auto wg = (decode ? qsa::topk_decode_subgroups : qsa::topk_wg_subgroups(rtp->pitch)) * sg;
             auto& wgs = kd.params.workGroups;
             // One work-group cooperatively finalizes one token's row.
             wgs.global = {std::max<size_t>(1, rtp->chunk_row_end - rtp->chunk_row_begin) * wg, 1, 1};
@@ -281,7 +289,7 @@ public:
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = make_jit(QsaGenerator::get_jit_constants(params), params.typed_desc<paged_qsa_indexer>(), params);
-        jit.make("QSA_SCORE_PARTITION_BLOCKS", score_partition_blocks);
+        jit.make("QSA_SCORE_PARTITION_BLOCKS", qsa::score_partition_blocks);
         // Rows whose blocks are all selected are never read by qsa_indexer_topk.
         jit.make("QSA_DENSE_SCORE_BYPASS", 1);
         return jit;
@@ -343,8 +351,8 @@ public:
         return *static_cast<PagedQSAIndexerRuntimeParams*>(m_rt_params.get());
     }
 
-    // Decode: prepare -> [score_partition -> topk_decode] per row chunk. Prefill/mixed: score_dpas -> topk when the
-    // systolic scorer is available, otherwise the same row-chunked partition scorer with the prefill top-k.
+    // Decode: prepare -> [score_partition -> topk_decode] per row chunk. Prefill/mixed: [score_dpas -> topk] per row chunk
+    // when the systolic scorer is available, otherwise the partition scorer with the prefill top-k.
     explicit PagedQSAIndexerImpl(const RuntimeParams& params) : PagedQSAIndexerImpl() {
         const bool xmx = use_dpas_score(params);
         add_stage(prepare, params);
@@ -392,29 +400,25 @@ public:
         auto* rtp = &rt();
         auto last = execute_stage(events, instance, prepare);
         const bool decode = is_decode_shape(params);
-        if (!decode && use_dpas_score(params)) {
-            rtp->chunk_row_begin = 0;
-            rtp->chunk_row_end = rtp->num_tokens;
-            auto scored = execute_stage({last}, instance, score_dpas);
-            return execute_stage({scored}, instance, topk);
-        }
-        // Chunks reuse one bounded BLOCK_SCORES buffer, so they run strictly in sequence; the stages are
-        // re-dispatched per chunk, hence the explicit refresh.
+        // A chunk of n rows spans at most n sequences.
+        Stage& scorer = use_dpas_prefill(params) ? *score_dpas : *score_partition;
         Stage& finalizer = decode ? *topk_decode : *topk;
-        for (size_t begin = 0; begin < rtp->num_tokens; begin += rtp->chunk_rows) {
-            rtp->chunk_row_begin = begin;
-            rtp->chunk_row_end = std::min(rtp->num_tokens, begin + rtp->chunk_rows);
-            qsa::force_stage_refresh(*score_partition);
-            qsa::force_stage_refresh(finalizer);
-            auto scored = execute_stage({last}, instance, score_partition);
-            last = execute_stage({scored}, instance, finalizer);
-        }
+        last = qsa::run_score_chunks(
+            *rtp,
+            last,
+            scorer,
+            finalizer,
+            [rtp](size_t rows) {
+                return std::min(rtp->num_seqs, rows);
+            },
+            [&](const std::vector<event::ptr>& deps, Stage& stage) {
+                return execute_stage(deps, instance, stage);
+            });
         return last;
     }
 
     void update_rt_params(const primitive_inst& instance) override {
         update_stages_flags(instance);
-        qsa::force_stages_refresh(*this);
         auto* rtp = &rt();
 
         const auto& params = *instance.get_impl_params();
@@ -438,12 +442,13 @@ public:
         const size_t used_pages = params.get_input_layout(QSAIn::BLOCK_INDICES).get_shape()[0];
         const size_t max_blocks = std::max<size_t>(1, used_pages * page_size_of(params) / r);
         rtp->pitch = qsa::score_pitch(max_blocks);
-        rtp->num_partitions = std::max<size_t>(1, (max_blocks + score_partition_blocks - 1) / score_partition_blocks);
+        rtp->num_partitions = std::max<size_t>(1, (max_blocks + qsa::score_partition_blocks - 1) / qsa::score_partition_blocks);
         // The runtime pitch never exceeds the pool-wide pitch the buffer was sized for, so a chunk can hold more rows
         // than the static budget alone would allow.
-        rtp->chunk_rows = std::max<size_t>(1, std::min(rtp->num_tokens, score_scratch_elems(params, *desc) / rtp->pitch));
+        rtp->chunk_rows = qsa::score_chunk_rows(rtp->num_tokens, score_scratch_elems(params, *desc) / rtp->pitch, use_dpas_prefill(params));
         rtp->chunk_row_begin = 0;
         rtp->chunk_row_end = rtp->num_tokens;
+        rtp->chunk_tile_count = rtp->score_tile_count;
     }
 };
 

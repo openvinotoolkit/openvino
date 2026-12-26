@@ -132,7 +132,7 @@ def test_dict_output_names_export(model, keys, expected_names, ie_device, precis
 
     x = torch.randn(2, 5, 3, 4)
     m = model()
-    ov_model = convert_model(torch.export.export(m, (x,)))
+    ov_model = convert_model(torch.export.export(m, (x,)), dynamo=True)
     fw_res = tree_leaves(m(x))
     assert len(ov_model.outputs) == len(expected_names)
     for ov_out, expected in zip(ov_model.outputs, expected_names):

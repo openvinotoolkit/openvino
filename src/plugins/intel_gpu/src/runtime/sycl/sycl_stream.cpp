@@ -51,6 +51,11 @@ sycl_stream::sycl_stream(const sycl_engine &engine, const ExecutionConfig& confi
     : stream(sycl_stream::detect_queue_type(handle), stream::get_expected_sync_method(config))
     , _engine(engine) {
     auto casted_handle = static_cast<::sycl::queue*>(handle);
+    // All memory of the engine is allocated in its SYCL context, so a queue of another context or device can't use it.
+    OPENVINO_ASSERT(casted_handle->get_context() == engine.get_sycl_context(),
+                    "[GPU] The external SYCL queue does not belong to the SYCL context of the engine");
+    OPENVINO_ASSERT(casted_handle->get_device() == engine.get_sycl_device(),
+                    "[GPU] The external SYCL queue does not belong to the SYCL device of the engine");
     _command_queue = *casted_handle;
 }
 

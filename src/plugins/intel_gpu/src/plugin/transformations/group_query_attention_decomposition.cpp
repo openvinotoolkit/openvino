@@ -11,6 +11,7 @@
 #include "intel_gpu/op/sdpa.hpp"
 #include "intel_gpu/op/stateless_kv.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/convert.hpp"
@@ -133,15 +134,36 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
     KVCacheOutputs outputs;
     const bool sliding_window = node->get_sliding_window_cache();
     const int64_t local_window_size = node->get_local_window_size();
-    std::optional<ov::Output<ov::Node>> cur_seq_len;
-    if (query_seqlens) {
-        cur_seq_len = node->input_value(static_cast<size_t>(ov::op::internal::GroupQueryAttentionInputs::QUERY_SEQLENS));
-    }
+    using GQAInputs = ov::op::internal::GroupQueryAttentionInputs;
+    const auto total_seq_len = node->input_value(static_cast<size_t>(GQAInputs::TOTAL_SEQUENCE_LENGTH));
+    OPENVINO_ASSERT(!ov::util::is_empty_constant_tensor(total_seq_len), "[GPU] ONNX spec requires total_sequence_length for GQA");
+    // ONNX fixed capacity: a static non-windowed past with static length being the same with present length, KV should never grow.
+    const bool fixed_capacity =
+        !sliding_window && !query_seqlens && node->get_present_kv() == ov::op::internal::GroupQueryAttentionPresentKV::AUTO && node->has_static_kv_inputs();
     const auto make_stateless_kv = [&](const ov::Output<ov::Node>& past, const ov::Output<ov::Node>& current, int64_t concat_axis) {
         if (query_seqlens) {
-            return register_new_node<op::StatelessKV>(past, current, seqlens_1d, *cur_seq_len, concat_axis, true, local_window_size, sliding_window);
+            return register_new_node<op::StatelessKV>(past,
+                                                      current,
+                                                      seqlens_1d,
+                                                      concat_axis,
+                                                      true,
+                                                      total_seq_len,
+                                                      node->input_value(static_cast<size_t>(GQAInputs::QUERY_SEQLENS)),
+                                                      local_window_size,
+                                                      sliding_window,
+                                                      true,
+                                                      op::StatelessKV::GrowthBehavior::ONNX);
         }
-        return register_new_node<op::StatelessKV>(past, current, seqlens_1d, concat_axis, true, local_window_size, sliding_window);
+        return register_new_node<op::StatelessKV>(past,
+                                                  current,
+                                                  seqlens_1d,
+                                                  concat_axis,
+                                                  true,
+                                                  total_seq_len,
+                                                  local_window_size,
+                                                  sliding_window,
+                                                  true,
+                                                  fixed_capacity ? op::StatelessKV::GrowthBehavior::FIXED : op::StatelessKV::GrowthBehavior::ONNX);
     };
 
     const auto value_transpose_order = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{4}, transpose_v_order));
@@ -190,7 +212,7 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
                                                                                      past_seqlen,
                                                                                      current_seqlen_scalar,
                                                                                      metadata_);
-        if (!use_explicit_attention && node->get_causal() && !node->get_sliding_window_cache() && node->has_fixed_kv_capacity()) {
+        if (!use_explicit_attention && node->get_causal() && !node->get_sliding_window_cache() && node->has_static_kv_inputs()) {
             // static path put full buffer to SDPA, trim it for causal.
             const auto slice_start = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
             const auto slice_step = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
@@ -225,19 +247,15 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
 
     outputs.present_key = key_cache->output(0);
     outputs.present_value = value_cache->output(0);
-    if (need_qk_output) {
-        outputs.sdpa_key = key_cache->output(0);
-        outputs.sdpa_value = value_cache->output(0);
-    } else {
-        outputs.sdpa_key = key_cache->output(1);
-        outputs.sdpa_value = value_cache->output(1);
-    }
+    // qk_output also uses output1 since common logic already pads to total_seq_len
+    outputs.sdpa_key = key_cache->output(1);
+    outputs.sdpa_value = value_cache->output(1);
 
     const auto zero = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
     if (sliding_window) {
         OPENVINO_ASSERT(!need_qk_output, "[GPU] SWA does not support qk output");
     }
-    if (local_window_size > 0 && !need_qk_output) {
+    if (local_window_size > 0) {
         // Must match StatelessKV's sdpa_front = max(0, P - window + 1).
         const auto zero_scalar = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
         const auto window_minus_one = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {local_window_size - 1}));
@@ -275,6 +293,10 @@ std::shared_ptr<ov::Node> GroupQueryAttentionDecomposition::make_sdpa(const ov::
     ov::OutputVector inputs{query, key, value};
     if (mask.get_node()) {
         inputs.push_back(mask);
+    } else if (scale.get_node()) {
+        // make_attention_mask() elided the mask (causal). SDPA inputs are positional, so a scalar zero mask keeps
+        // the scale in its slot, as SDPAScaleFusion does.
+        inputs.push_back(register_new_node(v0::Constant::create(query.get_element_type(), ov::Shape{}, {0.0F})));
     }
     if (scale.get_node()) {
         inputs.push_back(scale);
@@ -346,9 +368,9 @@ std::shared_ptr<ov::Node> GroupQueryAttentionDecomposition::make_attention_mask(
                                                                                 float scale,
                                                                                 bool has_sink,
                                                                                 [[maybe_unused]] const KVCacheMetadata& metadata_) {
-    // The kernel applies the window natively via is_causal + sliding_window_size (see make_sdpa),
+    // The kernel applies the causal mask and the window natively via is_causal + sliding_window_size (see make_sdpa),
     // so the explicit mask subgraph is unneeded whenever that path is reachable.
-    if (causal && !external_bias.get_node() && scale == 0.0F && !has_sink) {
+    if (causal && !external_bias.get_node() && !has_sink) {
         return nullptr;
     }
 

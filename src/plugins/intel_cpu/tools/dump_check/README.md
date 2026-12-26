@@ -10,7 +10,7 @@ pip3 install -r ./requirements.txt
 
  2. Build CPU plugin with `-DENABLE_DEBUG_CAPS=ON` and install it.
 
- 3. Initialize OpenVINO enviroment:
+ 3. Initialize OpenVINO environment:
  
  ```bash
  # suppose CMAKE_INSTALL_PREFIX=~/openvino/build/install
