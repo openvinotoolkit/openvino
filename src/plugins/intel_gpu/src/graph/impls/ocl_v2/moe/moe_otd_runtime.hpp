@@ -103,6 +103,7 @@ struct SlicedTensor {
     size_t slice_size = 0;      // bytes
     cldnn::memory::ptr source;  // device-resident tensor with every slice; null: the slices are read from the weights file
     size_t file_offset = 0;     // of slice 0 in the weights file, used without `source`
+    size_t projection = 0;
 };
 
 /// Loads slice `index` of each tensor into slot `slot` of its slot buffer.

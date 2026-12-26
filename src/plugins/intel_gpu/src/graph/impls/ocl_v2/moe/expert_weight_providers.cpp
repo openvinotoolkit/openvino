@@ -87,11 +87,11 @@ std::vector<moe_otd::SlicedTensor> OffloadExpertWeightProvider::get_sliced_tenso
     std::vector<moe_otd::SlicedTensor> tensors;
     for (size_t i = 0; i < 3; i++) {
         if (slots.weight[i]) {
-            tensors.push_back({slots.weight[i], slots.weight[i]->get_layout().bytes_count() / num_expert, nullptr, _weight_bin_offsets[i]});
+            tensors.push_back({slots.weight[i], slots.weight[i]->get_layout().bytes_count() / num_expert, nullptr, _weight_bin_offsets[i], i});
         }
         for (const auto& [slot_mem, source] : {std::pair{slots.scale[i], inputs.scale[i]}, std::pair{slots.zp[i], inputs.zp[i]}}) {
             if (slot_mem) {
-                tensors.push_back({slot_mem, source->get_layout().bytes_count() / num_expert, source});
+                tensors.push_back({slot_mem, source->get_layout().bytes_count() / num_expert, source, 0, i});
             }
         }
     }

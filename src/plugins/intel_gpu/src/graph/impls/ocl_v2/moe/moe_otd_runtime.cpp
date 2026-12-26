@@ -13,6 +13,7 @@
 #include <cstring>
 #include <exception>
 #include <future>
+#include <iterator>
 #include <mutex>
 #include <string_view>
 #include <thread>
@@ -28,7 +29,7 @@ static void fill_weights_memory_batch_impl(cldnn::stream& exec_stream,
                                            ParallelWeightReader& weight_reader,
                                            const std::vector<SlicedTensor>& tensors,
                                            const std::vector<std::pair<size_t, size_t>>& misses,
-                                           bool concurrent_resident_enqueue);
+                                           bool use_copy_stream);
 
 }  // namespace ov::intel_gpu::ocl::moe_otd
 
@@ -36,7 +37,11 @@ namespace cldnn {
 
 class SplitWeightLoader {
 public:
-    explicit SplitWeightLoader(cldnn::stream::ptr stream) : _stream(std::move(stream)), _worker([this] { run(); }) {}
+    explicit SplitWeightLoader(cldnn::stream::ptr stream)
+        : _stream(std::move(stream)),
+          _worker([this] {
+              run();
+          }) {}
 
     ~SplitWeightLoader() {
         {
@@ -51,10 +56,22 @@ public:
                              const std::vector<ov::intel_gpu::ocl::moe_otd::SlicedTensor>& tensors,
                              const std::vector<std::pair<size_t, size_t>>& misses) {
         std::packaged_task<void()> task([&] {
-            const auto* concurrent = std::getenv("MOE_CONCURRENT_SCALE_ZP_ENQUEUE");
-            const bool enabled = concurrent != nullptr && std::string_view(concurrent) == "1";
-            ov::intel_gpu::ocl::moe_otd::fill_weights_memory_batch_impl(*_stream, reader, tensors, misses, enabled);
-            _stream->finish();
+            std::exception_ptr error;
+            try {
+                ov::intel_gpu::ocl::moe_otd::fill_weights_memory_batch_impl(*_stream, reader, tensors, misses, true);
+            } catch (...) {
+                error = std::current_exception();
+            }
+            try {
+                _stream->finish();
+            } catch (...) {
+                if (!error) {
+                    throw;
+                }
+            }
+            if (error) {
+                std::rethrow_exception(error);
+            }
         });
         auto done = task.get_future();
         {
@@ -72,7 +89,9 @@ private:
             std::packaged_task<void()> task;
             {
                 std::unique_lock<std::mutex> lock(_mutex);
-                _wake.wait(lock, [&] { return _stop || _task.valid(); });
+                _wake.wait(lock, [&] {
+                    return _stop || _task.valid();
+                });
                 if (!_task.valid()) {
                     return;
                 }
@@ -170,7 +189,7 @@ int expert_worker_count() {
         }
         const std::string_view value(env);
         int count = 0;
-        const auto end = value.data() + value.size();
+        const auto* const end = value.data() + value.size();
         const auto result = std::from_chars(value.data(), end, count);
         OPENVINO_ASSERT(result.ec == std::errc{} && result.ptr == end && count > 0, "MOE_EXPERT_WORKERS must be a positive integer");
         return count;
@@ -287,7 +306,7 @@ static void fill_weights_memory_batch_impl(cldnn::stream& exec_stream,
                                            ParallelWeightReader& weight_reader,
                                            const std::vector<SlicedTensor>& tensors,
                                            const std::vector<std::pair<size_t, size_t>>& misses,
-                                           bool concurrent_resident_enqueue) {
+                                           bool use_copy_stream) {
     std::vector<SlicedTensor> file_tensors;
     std::vector<const SlicedTensor*> resident_tensors;
     for (const auto& tensor : tensors) {
@@ -299,14 +318,16 @@ static void fill_weights_memory_batch_impl(cldnn::stream& exec_stream,
     }
 
     std::mutex queue_mutex;
-    auto* resident_queue_mutex = concurrent_resident_enqueue ? nullptr : &queue_mutex;
     const auto resident_task_count = misses.size() * resident_tensors.size();
     const auto resident_workers = static_cast<int>(std::min(resident_task_count, static_cast<size_t>(expert_worker_count())));
-    if (resident_workers > 0) {
+    const auto copy_resident_batch = [&] {
+        if (resident_workers == 0) {
+            return;
+        }
         ov::parallel_nt(resident_workers, [&](int worker, int worker_count) {
             for (size_t task = worker; task < resident_task_count; task += worker_count) {
                 const auto& [index, slot] = misses[task / resident_tensors.size()];
-                copy_resident_slice(exec_stream, *resident_tensors[task % resident_tensors.size()], index, slot, resident_queue_mutex);
+                copy_resident_slice(exec_stream, *resident_tensors[task % resident_tensors.size()], index, slot, &queue_mutex);
             }
         });
         if (std::any_of(resident_tensors.begin(), resident_tensors.end(), [](const SlicedTensor* tensor) {
@@ -314,29 +335,36 @@ static void fill_weights_memory_batch_impl(cldnn::stream& exec_stream,
             })) {
             exec_stream.flush();
         }
-    }
+    };
 
     const auto load_serially = [&] {
+        if (use_copy_stream) {
+            copy_resident_batch();
+        }
         for (const auto& [index, slot] : misses) {
             fill_weights_memory(exec_stream, weight_reader, file_tensors, index, slot);
         }
     };
+    if (!use_copy_stream) {
+        copy_resident_batch();
+    }
     const auto task_count = misses.size() * file_tensors.size();
     const auto workers = static_cast<int>(std::min(task_count, static_cast<size_t>(expert_worker_count())));
     cldnn::engine* staging_engine = nullptr;
     size_t staging_bytes = 0;
-    const bool parallel_reads = workers > 1 && std::all_of(file_tensors.begin(), file_tensors.end(), [&](const SlicedTensor& tensor) {
-                                    if (can_read_directly(tensor)) {
-                                        return true;
-                                    }
-                                    auto* engine = tensor.slots->get_engine();
-                                    if (!can_stage(tensor) || (staging_engine && staging_engine != engine)) {
-                                        return false;
-                                    }
-                                    staging_engine = engine;
-                                    staging_bytes = std::max(staging_bytes, tensor.slice_size);
-                                    return true;
-                                });
+    const auto can_use_worker = [&](const SlicedTensor& tensor) {
+        if (can_read_directly(tensor)) {
+            return true;
+        }
+        auto* engine = tensor.slots->get_engine();
+        if (!can_stage(tensor) || (staging_engine && staging_engine != engine)) {
+            return false;
+        }
+        staging_engine = engine;
+        staging_bytes = std::max(staging_bytes, tensor.slice_size);
+        return true;
+    };
+    const bool parallel_reads = workers >= (use_copy_stream ? 1 : 2) && std::all_of(file_tensors.begin(), file_tensors.end(), can_use_worker);
     if (!parallel_reads) {
         load_serially();
         return;
@@ -370,6 +398,20 @@ static void fill_weights_memory_batch_impl(cldnn::stream& exec_stream,
         }
     }
 
+    std::vector<std::vector<const SlicedTensor*>> slices_by_weight(file_tensors.size());
+    if (use_copy_stream) {
+        for (const auto* slice : resident_tensors) {
+            const auto weight = std::find_if(file_tensors.begin(), file_tensors.end(), [&](const SlicedTensor& tensor) {
+                return tensor.projection == slice->projection;
+            });
+            if (weight == file_tensors.end()) {
+                load_serially();
+                return;
+            }
+            slices_by_weight[std::distance(file_tensors.begin(), weight)].push_back(slice);
+        }
+    }
+
     auto* perf = get_perf_counters();
     weight_reader.prepare_workers(workers);
     std::vector<std::exception_ptr> errors(workers);
@@ -391,7 +433,17 @@ static void fill_weights_memory_batch_impl(cldnn::stream& exec_stream,
             auto& reader = weight_reader.worker(worker);
             for (size_t task = worker; task < task_count; task += worker_count) {
                 const auto& [index, slot] = misses[task / file_tensors.size()];
-                const auto& tensor = file_tensors[task % file_tensors.size()];
+                const auto weight = task % file_tensors.size();
+                const auto& tensor = file_tensors[weight];
+                if (use_copy_stream) {
+                    const auto& slices = slices_by_weight[weight];
+                    for (const auto* slice : slices) {
+                        copy_resident_slice(exec_stream, *slice, index, slot, nullptr);
+                    }
+                    if (!slices.empty()) {
+                        exec_stream.flush();
+                    }
+                }
                 const auto src_offset = checked_file_offset(reader, tensor, index);
                 const auto dst_offset = slot * tensor.slice_size;
                 const bool direct = can_read_directly(tensor);
@@ -404,7 +456,9 @@ static void fill_weights_memory_batch_impl(cldnn::stream& exec_stream,
                 reader.read(destination, tensor.slice_size, src_offset);
                 const auto read_done = std::chrono::steady_clock::now();
                 if (!direct) {
-                    {
+                    if (use_copy_stream) {
+                        uploads[buffer] = tensor.slots->copy_from(exec_stream, *staging[worker][buffer], 0, dst_offset, tensor.slice_size, false);
+                    } else {
                         std::lock_guard<std::mutex> lock(queue_mutex);
                         uploads[buffer] = tensor.slots->copy_from(exec_stream, *staging[worker][buffer], 0, dst_offset, tensor.slice_size, false);
                     }
