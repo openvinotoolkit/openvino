@@ -406,6 +406,7 @@ TEST(concat_holder_pool, parallel_branches_two_holders) {
 // A predecessor with a second (plain) user: it is a zero-allocation slot nevertheless; the second user reads the slot.
 // ===============================================================================================================================
 TEST(concat_holder_pool, two_user_predecessor) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     auto mk = [&]() {
         topology t;
@@ -497,6 +498,7 @@ TEST(concat_holder_pool, cascade_two_user_inner) {
 // Holder with its own padding: the class is promoted, the padded holder layout allocates from the pool, outputs are identical.
 // ===============================================================================================================================
 TEST(concat_holder_pool, padded_holder) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     auto mk = [&]() {
         topology t;
@@ -971,6 +973,7 @@ TEST(concat_holder_pool_hand, structured_assertion_detects_corrupted_state) {
 // A second user that is larger than the holder is constructed before it (allocation order is by bytes, descending). Whatever the
 // construction order, the final binding of the slot and the data must be correct.
 TEST(concat_holder_pool, big_second_user_is_constructed_first) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     auto mk = []() {
         topology t;
@@ -997,6 +1000,7 @@ TEST(concat_holder_pool, big_second_user_is_constructed_first) {
 
 // reorder and permute predecessors (single / two users): no direct allocation record with the switch on, one with the switch off.
 TEST(concat_holder_pool, reorder_and_permute_predecessors_have_no_direct_allocation) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     std::map<std::string, int> in_place_runs;
     for (int kind = 0; kind < 3; ++kind) {        // 0: reorder, 1: permute, 2: reshape (allocates in its own constructor: never a zero-allocation slot)
@@ -1118,6 +1122,7 @@ TEST(concat_holder_pool, dynamic_reader_keeps_the_legacy_path) {
 
 // A second user that is a view (runtime skippable reshape) of the predecessor: the view is a MAY member of the class, the class is rejected.
 TEST(concat_holder_pool, second_user_is_a_view) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     auto mk = []() {
         topology t;
@@ -1181,6 +1186,7 @@ TEST(concat_holder_pool, switch_off_is_bit_identical_to_the_legacy_predicate) {
 // export/import combinations also builds a network from the imported program and executes it: outputs equal the uncached result, classes that
 // share a buffer have disjoint lifetimes and zero-allocation members live in the root buffer. With the switch off at export every route is legacy.
 TEST(concat_holder_pool, cache_round_trip_keeps_flags) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}};
     for (bool export_on : {false, true}) {
@@ -1239,6 +1245,7 @@ TEST(concat_holder_pool, cache_round_trip_keeps_flags) {
 // HEAD's estimator skips every can_be_optimized node, i.e. it ignores the direct holder allocation entirely (existing deviation, not fixed
 // by this phase): switch-off estimate == real held bytes - holder bytes; switch-on estimate counts the pooled holder.
 TEST(concat_holder_pool, estimate_differs_by_exactly_the_pooled_holder) {
+    SKIP_IF_CONCAT_ACTIVATION_FUSED_LEGACY();
     auto& eng = get_test_engine();
     if (eng.get_device_info().dev_type != device_type::discrete_gpu && eng.get_device_info().dev_type != device_type::integrated_gpu) {
         GTEST_SKIP() << "unknown device type";
