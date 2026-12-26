@@ -1,4 +1,3 @@
-//
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -221,7 +220,7 @@ static void visit(NodeHandle nh, std::unordered_map<NodeHandle, NodeState>& stat
 namespace passes {
 
 // NB: Throw an exception if there is a cycle in graph
-void throwIfCycle(Graph& graph) {
+static void throwIfCycle(Graph& graph) {
     std::unordered_map<NodeHandle, NodeState> state;
     for (const auto& nh : graph.nodes()) {
         if (state.find(nh) == state.end()) {
@@ -232,7 +231,7 @@ void throwIfCycle(Graph& graph) {
 
 // NB: Determines what would be the computation graph
 // inputs and outputs and marks intermediate data nodes
-void init(Graph& graph) {
+static void init(Graph& graph) {
     ASSERT(!graph.nodes().empty());
     uint32_t num_sources = 0;
     for (auto nh : graph.nodes()) {
@@ -257,7 +256,7 @@ void init(Graph& graph) {
 
 // NB: Fuses delay to the inference nodes as the delay can be performed
 // as part of the model dummy preprocessing
-void fuseDelays(Graph& graph) {
+static void fuseDelays(Graph& graph) {
     // NB: Iterate over graph nodes until all delays are fused.
     while (true) {
         bool is_fused = false;
@@ -284,7 +283,7 @@ void fuseDelays(Graph& graph) {
 
 // NB: Finds the maximum parallelism depth to tell concurrent executor
 // how many threads should be used for execution
-void findMaxParallelBranches(Graph& graph, uint32_t& max_parallel_branches) {
+static void findMaxParallelBranches(Graph& graph, uint32_t& max_parallel_branches) {
     // NB: Basically the maximum parallelism in computational graph
     // is the maximum width of its level in BFS traversal, taking into
     // account that dependencies for the node are resolved
@@ -337,7 +336,7 @@ void findMaxParallelBranches(Graph& graph, uint32_t& max_parallel_branches) {
 }
 
 // NB: Build "G" operations according to scenario graph nodes
-void buildOperations(Graph& graph, IBuildStrategy::Ptr strategy, const InferenceParamsMap& params_map) {
+static void buildOperations(Graph& graph, IBuildStrategy::Ptr strategy, const InferenceParamsMap& params_map) {
     OpBuilder builder{graph, strategy, params_map};
     for (auto nh : graph.nodes()) {
         // NB: Skip data nodes
@@ -361,7 +360,7 @@ void buildOperations(Graph& graph, IBuildStrategy::Ptr strategy, const Inference
     }
 };
 
-void buildComputation(Graph& graph, Protocol& proto) {
+static void buildComputation(Graph& graph, Protocol& proto) {
     cv::GProtoArgs graph_inputs;
     cv::GProtoArgs graph_outputs;
 

@@ -153,7 +153,7 @@ public:
             sliced_mems(sliced_mems),
             stream(stream),
             engine(engine),
-            concat_data_prim(std::move(concat_data_prim)),
+            concat_data_prim(concat_data_prim),
             sliced_data_prim(std::move(sliced_data_prim)),
             io_prim_map(io_prim_map) {}
 
@@ -204,7 +204,8 @@ public:
         std::string to_string() const {
             std::stringstream ss;
             ss << "concatenated_memory_mapping [" << std::endl;
-            ss << "* concat_data_prim               : " << ((concat_data_prim != nullptr)? concat_data_prim->id() : "nullptr") << std::endl;
+            const auto concat_prim = concat_data_prim.lock();
+            ss << "* concat_data_prim               : " << ((concat_prim != nullptr)? concat_prim->id() : "nullptr") << std::endl;
             ss << "* sliced_data_prim               : " << ((sliced_data_prim != nullptr)? sliced_data_prim->id()  : "nullptr") << std::endl;
             ss << "* concatenated_mem               : "
                 << ((concatenated_mem != nullptr)? concatenated_mem->get_layout().to_short_string() : "nullptr") << std::endl;
@@ -232,7 +233,10 @@ private:
         mutable std::vector<memory::ptr> sliced_mems;
         cldnn::stream& stream;
         cldnn::engine& engine;
-        std::shared_ptr<primitive_inst> concat_data_prim;
+        // Non-owning: for output mappings the concatenated primitive is the loop itself, so a shared_ptr here would be a
+        // reference cycle (loop_inst -> mapping -> loop_inst) which keeps the loop, its body network/program and the
+        // compilation context (with its executor threads) alive after the main network is destroyed.
+        std::weak_ptr<primitive_inst> concat_data_prim;
         std::shared_ptr<primitive_inst> sliced_data_prim;
         const cldnn::loop::io_primitive_map& io_prim_map;
     };

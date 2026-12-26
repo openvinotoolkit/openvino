@@ -42,7 +42,7 @@ std::string BufferAllocationTest::getTestCaseName(testing::TestParamInfo<ov::tes
     result << "Split=" << ov::test::utils::bool2str(with_split_loops) << "_";
     result << "ExpBufferSize=" << expected_size << "_";
     result << "ExpBufferRegGroupCount=" << expected_reg_group_count << "_";
-    result << "ExpBufferClustersCount=" << expected_reg_group_count << "_";
+    result << "ExpBufferClustersCount=" << expected_cluster_count << "_";
     return result.str();
 }
 
