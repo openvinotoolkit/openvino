@@ -6,7 +6,6 @@
 #include <cstring>
 #include <sstream>
 
-#include "assign_inst.h"
 #include "external_op_inst.h"
 #include "input_layout_inst.h"
 #include "intel_gpu/runtime/extension_registry.hpp"
@@ -202,37 +201,6 @@ bool single_use_read_value(const program_node& dep) {
     return users == 1;
 }
 
-// An aliased output can take over the memory of its input only when that memory is the memory of a variable: it is
-// owned by the variable (a buffer of the memory pool would be handed out again after the last reader of the input, while
-// the output is still alive), and nothing else observes it. Static shapes only; every other case copies the input.
-bool can_share_memory(const external_op_node& node, uint32_t out_idx, uint32_t in_idx) {
-    if (node.is_dynamic() || node.is_output() || in_idx >= node.get_dependencies().size() || out_idx >= node.get_outputs_count()) {
-        return false;
-    }
-    const auto& dep = node.get_dependency(in_idx);
-    if (!dep.is_type<read_value>() || !dep.can_be_optimized() || !single_use_read_value(dep)) {
-        return false;
-    }
-    // Only share the variable's memory when every user of this node writes it back to the exact same variable;
-    // otherwise writing in place would silently corrupt the persistent state.
-    const auto& users = node.get_users();
-    if (users.empty()) {
-        return false;
-    }
-    const auto& var_id = dep.as<read_value>().get_primitive()->variable_id;
-    const bool all_same_assign = std::all_of(users.begin(), users.end(), [&](const program_node* user) {
-        return user->is_type<assign>() && user->as<assign>().get_primitive()->variable_id == var_id;
-    });
-    if (!all_same_assign) {
-        return false;
-    }
-    // The same variable read through two inputs: the kernel would overwrite what it reads through the other one.
-    const auto& deps = node.get_dependencies();
-    const auto readers = std::count_if(deps.begin(), deps.end(), [&](const auto& d) {
-        return d.first == &dep;
-    });
-    return readers == 1 && node.get_input_layout(in_idx) == node.get_output_layout(out_idx);
-}
 }  // namespace
 
 bool external_op_inst::check_dense(const layout& l) {
@@ -369,53 +337,6 @@ external_op_inst::typed_primitive_inst(network& network, const external_op_node&
                         " produces a ",
                         dep.get_output_layout().to_string(),
                         ": the kernel would write the wrong elements");
-    }
-
-    for (const auto& alias : desc->output_aliases) {
-        if (can_share_memory(node, alias.first, alias.second)) {
-            m_shared_aliases.push_back(alias);
-        }
-    }
-}
-
-void external_op_inst::on_execute() {
-    for (const auto& [out_idx, in_idx] : m_shared_aliases) {
-        if (const auto mem = input_memory_ptr(in_idx)) {
-            set_output_memory(mem, false, out_idx);
-        }
-    }
-}
-
-void external_op_inst::copy_unshared_aliases(const std::vector<event::ptr>& events) const {
-    auto& stream = get_network().get_stream();
-    // On an in-order queue the copy is ordered after the producers of the input and before the kernels by the queue. On an
-    // out-of-order queue the producers are waited for and the copy completes before the kernels are enqueued.
-    const bool in_order = stream.get_queue_type() == QueueTypes::in_order;
-    bool producers_done = in_order;
-    for (const auto& [out_idx, in_idx] : argument->output_aliases) {
-        auto& out = output_memory(out_idx);
-        const auto& in = input_memory(in_idx);
-        if (get_network().get_engine().is_the_same_buffer(out, in)) {
-            continue;
-        }
-        const auto& out_layout = _impl_params->get_output_layout(out_idx);
-        const auto& in_layout = _impl_params->get_input_layout(in_idx);
-        OPENVINO_ASSERT(out_layout.data_type == in_layout.data_type && out_layout.get_partial_shape() == in_layout.get_partial_shape(),
-                        "[GPU] external_op ",
-                        id(),
-                        ": output ",
-                        out_idx,
-                        " aliases input ",
-                        in_idx,
-                        " but their layouts differ: ",
-                        out_layout.to_short_string(),
-                        " vs ",
-                        in_layout.to_short_string());
-        if (!producers_done) {
-            stream.wait_for_events(events);
-            producers_done = true;
-        }
-        out.copy_from(stream, in, 0, 0, out_layout.bytes_count(), !in_order);
     }
 }
 

@@ -31,9 +31,6 @@
 #include "intel_gpu/graph/serialization/binary_buffer.hpp"
 #include "intel_gpu/graph/serialization/utils.hpp"
 #include "intel_gpu/op/read_value.hpp"
-#include "intel_gpu/plugin/remote_context.hpp"
-#include "intel_gpu/plugin/variable_state.hpp"
-#include "intel_gpu/primitives/assign.hpp"
 #include "intel_gpu/primitives/eltwise.hpp"
 #include "intel_gpu/primitives/external_op.hpp"
 #include "intel_gpu/primitives/read_value.hpp"
@@ -87,32 +84,11 @@ public:
     }
 };
 
-// out = state + x, where the output is an alias of `state` (input 1): the kernel updates the output in place
-class AliasTestOp : public ov::op::Op {
-public:
-    OPENVINO_OP("AliasTestOp", "test");
-
-    AliasTestOp() = default;
-    AliasTestOp(const ov::Output<ov::Node>& x, const ov::Output<ov::Node>& state) : Op({x, state}) {
-        constructor_validate_and_infer_types();
-    }
-    void validate_and_infer_types() override {
-        set_output_type(0, get_input_element_type(1), get_input_partial_shape(1));
-    }
-    std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& args) const override {
-        return std::make_shared<AliasTestOp>(args.at(0), args.at(1));
-    }
-    bool visit_attributes(ov::AttributeVisitor&) override {
-        return true;
-    }
-};
-
 }  // namespace inout_test
 
 namespace {
 
 using namespace ov::intel_gpu::ext;
-using inout_test::AliasTestOp;
 using inout_test::InoutTestOp;
 
 constexpr size_t kN = 16;
@@ -249,55 +225,6 @@ class CreateImplOnlyInoutExtension final : public GpuExtension {
 public:
     bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
         return registry.register_provider(ov::DiscreteTypeInfo{"InoutTestOp", "test"}, std::make_shared<CreateImplOnlyInoutProvider>(), error);
-    }
-};
-
-const char* const kAliasKernelSource =
-    "__kernel void KERNEL_NAME(const __global float* restrict x, __global float* restrict y, uint n) {\n"
-    "    const uint i = get_global_id(0);\n"
-    "    if (i < n) {\n"
-    "        y[i] = y[i] + x[i];\n"
-    "    }\n"
-    "}\n";
-
-// Output 0 is declared as an alias of input 1: the kernel reads and writes only the output.
-class AliasProvider final : public IGpuKernelProvider {
-public:
-    std::string provider_id() const override {
-        return "AliasTest@test";
-    }
-    std::string content_hash() const override {
-        return "alias-test-1";
-    }
-    bool validate(const NodeView& view) const override {
-        return view.inputs.size() == 2 && view.inputs[0].type == ov::element::f32 && view.inputs[1].type == ov::element::f32;
-    }
-    std::vector<TensorDesc> infer_outputs(const NodeView& view) const override {
-        return {view.inputs.at(1)};
-    }
-    std::vector<OutputAlias> output_aliases(const NodeView&) const override {
-        return {OutputAlias{0, 1}};
-    }
-    std::vector<StageSpec> make_stages(const NodeView&) const override {
-        StageSpec stage;
-        stage.name = "accumulate";
-        stage.language = KernelLanguage::OCL;
-        stage.source = kAliasKernelSource;
-        stage.args = {{ArgKind::INPUT, 0}, {ArgKind::OUTPUT, 0}, {ArgKind::SCALAR, 0}};
-        return {stage};
-    }
-    void dispatch(uint32_t, const RuntimeView& view, DispatchSpec& out) const override {
-        const size_t n = view.outputs.at(0).element_count();
-        out.lws = {16, 1, 1};
-        out.gws = {(n + 15) / 16 * 16, 1, 1};
-        out.scalars = {Scalar::make_u32(static_cast<uint32_t>(n))};
-    }
-};
-
-class AliasExtension final : public GpuExtension {
-public:
-    bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
-        return registry.register_provider(ov::DiscreteTypeInfo{"AliasTestOp", "test"}, std::make_shared<AliasProvider>(), error);
     }
 };
 
@@ -439,12 +366,6 @@ std::shared_ptr<ov::Model> make_if_model() {
     return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(out)}, ov::ParameterVector{cond, x, cache});
 }
 
-enum class AliasInput {
-    PARAMETER,           // the aliased input is a Parameter: the caller's buffer
-    READ_VALUE,          // the aliased input is the output of a ReadValue whose only consumer is the operation
-    READ_VALUE_SIBLING,  // a ReadValue that also feeds a second consumer (output 1 of the model)
-};
-
 // The same producer feeding two inputs of the INOUT operation: the kernel binds one buffer, so the INOUT index it
 // declares cannot be distinguished from the other index bound to the same buffer.
 enum class DoubleBound {
@@ -478,35 +399,6 @@ std::shared_ptr<ov::Model> make_double_bound_model(DoubleBound kind) {
     return std::make_shared<ov::Model>(results, sinks, params);
 }
 
-// Output 0 of the model is the aliased output; the ReadValue variants assign it back to the state.
-std::shared_ptr<ov::Model> make_alias_model(AliasInput kind) {
-    const ov::Shape shape = {1, kN};
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
-    x->output(0).set_names({"x"});
-    ov::ParameterVector params{x};
-    ov::SinkVector sinks;
-    std::shared_ptr<ov::Node> state;
-    std::shared_ptr<ov::op::util::Variable> variable;
-    if (kind == AliasInput::PARAMETER) {
-        auto p = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
-        p->output(0).set_names({"state"});
-        params.push_back(p);
-        state = p;
-    } else {
-        variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{shape, ov::element::f32, "state"});
-        state = std::make_shared<ov::op::v6::ReadValue>(ov::op::v0::Constant::create(ov::element::f32, shape, std::vector<float>(kN, 0.0f)), variable);
-    }
-    auto op = std::make_shared<AliasTestOp>(x, state);
-    ov::ResultVector results{std::make_shared<ov::op::v0::Result>(op)};
-    if (variable) {
-        sinks.push_back(std::make_shared<ov::op::v6::Assign>(op, variable));
-    }
-    if (kind == AliasInput::READ_VALUE_SIBLING) {
-        results.push_back(std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v0::Relu>(state)));
-    }
-    return std::make_shared<ov::Model>(results, sinks, params);
-}
-
 ov::AnyMap f32_config() {
     return {ov::hint::inference_precision(ov::element::f32)};
 }
@@ -537,10 +429,6 @@ static external_op inout_copy_op(const primitive_id& id, const std::vector<input
     return external_op(id, inputs, "InoutTest@test", {}, 1, {data_types::f32}, {}, {1});
 }
 
-// The primitive named `id`, whose output 0 is an alias of input 1.
-static external_op alias_op(const primitive_id& id, const std::vector<input_info>& inputs) {
-    return external_op(id, inputs, "AliasTest@test", {}, 1, {data_types::f32}, {}, {}, {{0, 1}});
-}
 
 // Copying host data into a remote tensor goes through the remote tensor interface (a remote tensor created by
 // create_tensor() of the context), not through ov::Tensor.
@@ -1123,221 +1011,4 @@ TEST_F(ExternalOpInout, batched_set_tensors_on_an_inout_input_is_rejected) {
         remote_tensors.push_back(context.create_tensor(ov::element::f32, ov::Shape{1, kN}));
     }
     expect_batched_rejection(remote_tensors, "remote");
-}
-
-// Output aliases (IGpuKernelProvider::output_aliases()): the output starts as the value of the aliased input and the kernel
-// updates it in place. The output shares the memory of the input when that is the memory of a variable (no copy, and an
-// Assign of the same variable skips its copy), and starts as a copy of the input otherwise.
-TEST(external_op_alias_primitive, output_aliases_take_part_in_hash_compare_and_serialization) {
-    const std::vector<input_info> inputs = {input_info("x"), input_info("state")};
-    const external_op plain("ext", inputs, "AliasTest@test", {}, 1, {data_types::f32}, {});
-    const auto aliased = alias_op("ext", inputs);
-    EXPECT_TRUE(plain.output_aliases.empty());
-    EXPECT_EQ(aliased.output_aliases, (std::vector<std::pair<uint32_t, uint32_t>>{{0, 1}}));
-    EXPECT_NE(plain.hash(), aliased.hash());
-    EXPECT_FALSE(plain == aliased);
-    EXPECT_TRUE(aliased == alias_op("ext", inputs));
-
-    auto& engine = get_test_engine();
-    std::stringstream storage;
-    BinaryOutputBuffer ob(storage);
-    aliased.save(ob);
-    BinaryInputBuffer ib(storage, engine);
-    external_op loaded;
-    loaded.load(ib);
-    EXPECT_EQ(loaded.output_aliases, aliased.output_aliases);
-    EXPECT_TRUE(loaded == aliased);
-}
-
-// ReadValue -> external_op(OutputAlias) -> Assign on the graph level: the output of the operation is the memory of the
-// variable, so the kernel updates the state in place and the Assign has nothing to copy.
-TEST(external_op_alias_graph, read_value_output_is_the_variable_memory_and_assign_skips_the_copy) {
-    auto registry = ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<AliasExtension>()});
-    ASSERT_NE(registry, nullptr);
-    auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{get_test_engine().get_device()});
-    auto& engine = context->get_engine();
-
-    const auto lay = layout{{1, kN}, data_types::f32, format::bfyx};
-    topology topology;
-    topology.add(input_layout("x", lay));
-    topology.add(input_layout("init", lay));
-    topology.add(read_value("state", {input_info("init")}, "alias_var", {lay}));
-    topology.add(alias_op("ext", {input_info("x"), input_info("state")}));
-    topology.add(assign("assign", {input_info("ext")}, "alias_var", lay));
-
-    ExecutionConfig cfg = get_test_default_config(engine);
-    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    cfg.set_property(ov::intel_gpu::optimize_data(true));
-    auto program = cldnn::program::build_program(engine, topology, cfg, false, false, false, ov::intel_gpu::ExtensionContext{registry, {}, {}});
-    auto net = std::make_shared<cldnn::network>(program);
-    ASSERT_TRUE(net->get_primitive("state")->can_be_optimized());
-    ov::intel_gpu::VariableStateInfo var_info{"alias_var", lay};
-    auto variable = std::make_shared<ov::intel_gpu::VariableState>(var_info, context, net->get_shape_predictor());
-    net->set_variable("alias_var", variable);
-
-    std::vector<float> x(kN), state0(kN);
-    for (size_t i = 0; i < kN; ++i) {
-        x[i] = static_cast<float>(i);
-        state0[i] = 10.0f + static_cast<float>(i);
-    }
-    auto x_mem = engine.allocate_memory(lay);
-    auto init_mem = engine.allocate_memory(lay);
-    set_values(x_mem, x);
-    set_values(init_mem, state0);
-    set_values(variable->get_memory(), state0);
-    variable->set();
-    net->set_input_data("x", x_mem);
-    net->set_input_data("init", init_mem);
-
-    for (size_t step = 1; step <= 2; ++step) {
-        net->execute();
-        EXPECT_TRUE(engine.is_the_same_buffer(*net->get_primitive("ext")->output_memory_ptr(), *variable->get_memory())) << "step " << step;
-        mem_lock<float, mem_lock_type::read> values(variable->get_memory(), net->get_stream());
-        for (size_t i = 0; i < kN; ++i) {
-            ASSERT_FLOAT_EQ(values[i], state0[i] + static_cast<float>(step) * x[i]) << "step " << step << " index " << i;
-        }
-    }
-}
-
-class ExternalOpAlias : public ::testing::Test {
-protected:
-    void SetUp() override {
-        m_core.add_extension(std::make_shared<AliasExtension>());
-        m_x.assign(kN, 1.0f);
-    }
-
-    ov::InferRequest make_request(AliasInput kind) {
-        m_request = m_core.compile_model(make_alias_model(kind), test_device_name(), f32_config()).create_infer_request();
-        m_request.set_input_tensor(0, ov::Tensor(ov::element::f32, ov::Shape{1, kN}, m_x.data()));
-        return m_request;
-    }
-
-    ov::VariableState state() {
-        for (auto& s : m_request.query_state()) {
-            if (s.get_name() == "state") {
-                return s;
-            }
-        }
-        OPENVINO_THROW("the state of the ReadValue is not reported by query_state()");
-    }
-
-    ov::Core m_core;
-    ov::InferRequest m_request;
-    std::vector<float> m_x;
-};
-
-// The ReadValue -> operation -> Assign loop accumulates x in the state; the output is the updated state.
-TEST_F(ExternalOpAlias, read_value_to_assign_accumulates_in_the_state) {
-    auto request = make_request(AliasInput::READ_VALUE);
-    for (size_t step = 1; step <= 2; ++step) {
-        request.infer();
-        const auto* out = request.get_output_tensor(0).data<const float>();
-        const auto in_state = read_back(state().get_state());
-        for (size_t i = 0; i < kN; ++i) {
-            ASSERT_FLOAT_EQ(out[i], static_cast<float>(step)) << "step " << step << " index " << i;
-            ASSERT_FLOAT_EQ(in_state[i], static_cast<float>(step)) << "step " << step << " index " << i;
-        }
-    }
-}
-
-// A Parameter is the buffer of the caller: the output is a copy, the kernel must never write the input.
-TEST_F(ExternalOpAlias, parameter_input_is_copied_and_never_modified) {
-    auto request = make_request(AliasInput::PARAMETER);
-    auto state_dev = request.get_input_tensor(1);
-    std::vector<float> state0(kN);
-    for (size_t i = 0; i < kN; ++i) {
-        state0[i] = 10.0f + static_cast<float>(i);
-    }
-    std::copy(state0.begin(), state0.end(), state_dev.data<float>());
-
-    for (size_t step = 0; step < 2; ++step) {
-        request.infer();
-        const auto* out = request.get_output_tensor(0).data<const float>();
-        for (size_t i = 0; i < kN; ++i) {
-            ASSERT_FLOAT_EQ(out[i], state0[i] + m_x[i]) << "step " << step << " index " << i;
-        }
-    }
-    EXPECT_EQ(read_back(state_dev), state0);
-}
-
-// A sibling consumer must keep reading the value the state had before the operation.
-TEST_F(ExternalOpAlias, read_value_with_a_sibling_consumer_is_copied) {
-    auto request = make_request(AliasInput::READ_VALUE_SIBLING);
-    std::vector<float> state0(kN);
-    for (size_t i = 0; i < kN; ++i) {
-        state0[i] = 10.0f + static_cast<float>(i);
-    }
-    state().set_state(ov::Tensor(ov::element::f32, ov::Shape{1, kN}, state0.data()));
-
-    request.infer();
-    const auto* out = request.get_output_tensor(0).data<const float>();
-    const auto* sibling = request.get_output_tensor(1).data<const float>();
-    const auto in_state = read_back(state().get_state());
-    for (size_t i = 0; i < kN; ++i) {
-        ASSERT_FLOAT_EQ(out[i], state0[i] + m_x[i]) << "index " << i;
-        ASSERT_FLOAT_EQ(sibling[i], state0[i]) << "index " << i;
-        ASSERT_FLOAT_EQ(in_state[i], state0[i] + m_x[i]) << "index " << i;
-    }
-}
-
-// ReadValue(X) -> op(alias) -> Assign(Y): X is not assigned and must remain unmodified via the copy fallback.
-TEST_F(ExternalOpAlias, read_value_to_different_assign_does_not_mutate_source_state) {
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, kN});
-    auto init_x = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, kN}, std::vector<float>(kN, 5.0f));
-    auto init_y = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, kN}, std::vector<float>(kN, 0.0f));
-    auto var_x = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{ov::PartialShape{1, kN}, ov::element::f32, "state_x"});
-    auto var_y = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{ov::PartialShape{1, kN}, ov::element::f32, "state_y"});
-    auto rv_x = std::make_shared<ov::op::v6::ReadValue>(init_x, var_x);
-    auto rv_y = std::make_shared<ov::op::v6::ReadValue>(init_y, var_y);
-    auto op = std::make_shared<inout_test::AliasTestOp>(x, rv_x);
-    auto assign_y = std::make_shared<ov::op::v6::Assign>(op, var_y);
-    auto y_out = std::make_shared<ov::op::v0::Relu>(rv_y);
-    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(op),
-                                                              std::make_shared<ov::op::v0::Result>(y_out)},
-                                             ov::SinkVector{assign_y},
-                                             ov::ParameterVector{x});
-    auto compiled = m_core.compile_model(model, "GPU", f32_config());
-    auto req = compiled.create_infer_request();
-    req.set_input_tensor(0, ov::Tensor(ov::element::f32, ov::Shape{1, kN}, m_x.data()));
-    req.infer();
-    req.infer();
-
-    for (auto&& s : req.query_state()) {
-        const auto vals = read_back(s.get_state());
-        if (s.get_name() == "state_x") {
-            for (size_t i = 0; i < kN; ++i) {
-                ASSERT_FLOAT_EQ(vals[i], 5.0f) << "state_x was corrupted at index " << i;
-            }
-        } else if (s.get_name() == "state_y") {
-            for (size_t i = 0; i < kN; ++i) {
-                ASSERT_FLOAT_EQ(vals[i], 6.0f) << "state_y mismatch at index " << i;
-            }
-        }
-    }
-}
-
-// ReadValue(X) -> op(alias) -> Relu -> Result (no Assign): X must remain unmodified via the copy fallback.
-TEST_F(ExternalOpAlias, read_value_without_assign_does_not_mutate_source_state) {
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, kN});
-    auto init_x = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, kN}, std::vector<float>(kN, 7.0f));
-    auto var_x = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{ov::PartialShape{1, kN}, ov::element::f32, "state_x"});
-    auto rv_x = std::make_shared<ov::op::v6::ReadValue>(init_x, var_x);
-    auto op = std::make_shared<inout_test::AliasTestOp>(x, rv_x);
-    auto relu = std::make_shared<ov::op::v0::Relu>(op);
-    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(relu)},
-                                             ov::ParameterVector{x});
-    auto compiled = m_core.compile_model(model, "GPU", f32_config());
-    auto req = compiled.create_infer_request();
-    req.set_input_tensor(0, ov::Tensor(ov::element::f32, ov::Shape{1, kN}, m_x.data()));
-    for (int step = 0; step < 2; ++step) {
-        req.infer();
-        const auto* out = req.get_output_tensor(0).data<const float>();
-        for (size_t i = 0; i < kN; ++i) {
-            ASSERT_FLOAT_EQ(out[i], 8.0f) << "step " << step << " index " << i;
-        }
-    }
-    const auto vals = read_back(req.query_state().at(0).get_state());
-    for (size_t i = 0; i < kN; ++i) {
-        ASSERT_FLOAT_EQ(vals[i], 7.0f) << "state_x was corrupted at index " << i;
-    }
 }

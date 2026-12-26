@@ -68,17 +68,6 @@ public:
     /// @brief Compile time view: make_input_view() plus the output descriptors of `params`.
     /// Dynamic dimensions are reported as -1.
     static ov::intel_gpu::ext::NodeView make_node_view(const kernel_impl_params& params);
-
-    /// @brief Copies every aliased input that did not share its memory with the output (see external_op::output_aliases),
-    /// so that the kernel can update the output in place. Must be called before the kernels are enqueued.
-    void copy_unshared_aliases(const std::vector<event::ptr>& events) const;
-
-protected:
-    /// Binds the outputs whose alias can share the memory of the input (see external_op::output_aliases).
-    void on_execute() override;
-
-private:
-    std::vector<std::pair<uint32_t, uint32_t>> m_shared_aliases;
 };
 
 using external_op_inst = typed_primitive_inst<external_op>;

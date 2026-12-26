@@ -29,15 +29,13 @@ struct external_op : public primitive_base<external_op> {
                 size_t num_outputs,
                 std::vector<optional_data_type> output_data_types,
                 std::vector<uint32_t> host_read_inputs,
-                std::vector<uint32_t> inout_inputs = {},
-                std::vector<std::pair<uint32_t, uint32_t>> output_aliases = {})
+                std::vector<uint32_t> inout_inputs = {})
         : primitive_base(id, inputs, num_outputs, std::move(output_data_types)),
           provider_id(std::move(provider_id)),
           attrs_blob(encode_attrs(attrs)),
           attrs(decode_attrs(attrs_blob)),
           host_read_inputs(std::move(host_read_inputs)),
-          inout_inputs(std::move(inout_inputs)),
-          output_aliases(std::move(output_aliases)) {}
+          inout_inputs(std::move(inout_inputs)) {}
 
     std::string provider_id;
     /// Canonical encoding of `attrs` (source of truth for hashing, comparison and serialization)
@@ -46,9 +44,6 @@ struct external_op : public primitive_base<external_op> {
     std::vector<uint32_t> host_read_inputs;
     /// Inputs that any stage of the provider declares ArgKind::INOUT (written in place by a kernel); sorted, unique.
     std::vector<uint32_t> inout_inputs;
-    /// `{output_index, input_index}` pairs: the output starts as a copy of the input (a kernel updates it in place) and
-    /// shares the memory of the input when the final graph allows it. Indices are unique and disjoint from `inout_inputs`.
-    std::vector<std::pair<uint32_t, uint32_t>> output_aliases;
     /// Friendly names of the operations fused into this one by transformations (debug / execution graph only,
     /// does not affect hashing or comparison)
     std::vector<std::string> fused_names;
@@ -64,9 +59,6 @@ struct external_op : public primitive_base<external_op> {
         seed = hash_range(seed, attrs_blob.begin(), attrs_blob.end());
         seed = hash_range(seed, host_read_inputs.begin(), host_read_inputs.end());
         seed = hash_range(seed, inout_inputs.begin(), inout_inputs.end());
-        for (const auto& [output_index, input_index] : output_aliases) {
-            seed = hash_combine(hash_combine(seed, output_index), input_index);
-        }
         return seed;
     }
 
@@ -76,7 +68,7 @@ struct external_op : public primitive_base<external_op> {
         }
         auto rhs_casted = downcast<const external_op>(rhs);
         return provider_id == rhs_casted.provider_id && attrs_blob == rhs_casted.attrs_blob && host_read_inputs == rhs_casted.host_read_inputs &&
-               inout_inputs == rhs_casted.inout_inputs && output_aliases == rhs_casted.output_aliases;
+               inout_inputs == rhs_casted.inout_inputs;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -85,10 +77,6 @@ struct external_op : public primitive_base<external_op> {
         ob << attrs_blob;
         ob << host_read_inputs;
         ob << inout_inputs;
-        ob << output_aliases.size();
-        for (const auto& [output_index, input_index] : output_aliases) {
-            ob << output_index << input_index;
-        }
         ob << fused_names;
     }
 
@@ -98,12 +86,6 @@ struct external_op : public primitive_base<external_op> {
         ib >> attrs_blob;
         ib >> host_read_inputs;
         ib >> inout_inputs;
-        size_t num_aliases = 0;
-        ib >> num_aliases;
-        output_aliases.resize(num_aliases);
-        for (auto& [output_index, input_index] : output_aliases) {
-            ib >> output_index >> input_index;
-        }
         ib >> fused_names;
         attrs = decode_attrs(attrs_blob);
     }

@@ -46,32 +46,6 @@ std::vector<uint32_t> get_inout_inputs(const ext::IGpuKernelProvider& provider, 
     return {indices.begin(), indices.end()};
 }
 
-// {output_index, input_index} pairs declared by the provider. An output may alias an input only once and an input may be
-// aliased by one output only; an INOUT input is already written in place and cannot be aliased as well.
-std::vector<std::pair<uint32_t, uint32_t>> get_output_aliases(const ext::IGpuKernelProvider& provider,
-                                                              const ext::NodeView& view,
-                                                              const ov::Node& op,
-                                                              const std::vector<uint32_t>& inout_inputs) {
-    const std::string& name = op.get_friendly_name();
-    std::set<uint32_t> outputs;
-    std::set<uint32_t> inputs;
-    std::vector<std::pair<uint32_t, uint32_t>> aliases;
-    for (const auto& alias : provider.output_aliases(view)) {
-        OPENVINO_ASSERT(alias.output_index < op.get_output_size(), "[GPU] ", name, ": output alias output index ", alias.output_index, " is out of range");
-        OPENVINO_ASSERT(alias.input_index < op.get_input_size(), "[GPU] ", name, ": output alias input index ", alias.input_index, " is out of range");
-        OPENVINO_ASSERT(outputs.insert(alias.output_index).second, "[GPU] ", name, ": output ", alias.output_index, " is aliased more than once");
-        OPENVINO_ASSERT(inputs.insert(alias.input_index).second, "[GPU] ", name, ": input ", alias.input_index, " is aliased by more than one output");
-        OPENVINO_ASSERT(std::find(inout_inputs.begin(), inout_inputs.end(), alias.input_index) == inout_inputs.end(),
-                        "[GPU] ",
-                        name,
-                        ": input ",
-                        alias.input_index,
-                        " is declared both as an output alias and as an ArgKind::INOUT input");
-        aliases.emplace_back(alias.output_index, alias.input_index);
-    }
-    return aliases;
-}
-
 bool is_shape_of(const ov::Node* node) {
     return ov::is_type<ov::op::v0::ShapeOf>(node) || ov::is_type<ov::op::v3::ShapeOf>(node);
 }
@@ -215,7 +189,6 @@ void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, co
                     op->get_friendly_name(),
                     ": ArgKind::INOUT inputs are not allowed inside subgraph bodies (If/Loop): the in-place write cannot be bound to the caller's buffer");
     check_inout_inputs(op, inout_inputs);
-    auto output_aliases = get_output_aliases(*provider, view, *op, inout_inputs);
 
     std::vector<cldnn::optional_data_type> output_types;
     for (size_t i = 0; i < op->get_output_size(); i++) {
@@ -229,8 +202,7 @@ void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, co
                             op->get_output_size(),
                             std::move(output_types),
                             std::move(host_read_inputs),
-                            std::move(inout_inputs),
-                            std::move(output_aliases));
+                            std::move(inout_inputs));
     prim.fused_names = ov::getFusedNamesVector(op);
     p.add_primitive(*op, prim);
 }

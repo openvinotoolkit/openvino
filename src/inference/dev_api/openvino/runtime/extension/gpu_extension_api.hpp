@@ -170,13 +170,6 @@ struct RuntimeView : NodeView {
 /// in place (for example a KV cache updated by the operation). Only an argument declared INOUT may be written.
 enum class ArgKind : uint8_t { INPUT = 0, OUTPUT = 1, INTERNAL = 2, SCALAR = 3, INOUT = 4 };
 
-/// @brief An output that shares the memory of an input: the plugin binds both to the same buffer (see
-/// IGpuKernelProvider::output_aliases()).
-struct OutputAlias {
-    uint32_t output_index = 0;
-    uint32_t input_index = 0;
-};
-
 /// @brief Kernel argument binding. `index` is the input / output / internal buffer / scalar index.
 struct ArgBinding {
     ArgKind kind = ArgKind::INPUT;
@@ -304,18 +297,6 @@ public:
     /// shapes, or at implementation creation on first inference for dynamic shapes). These inputs must be produced
     /// directly by a Parameter or by the only consumer of a ReadValue, and an infer request must bind them without a copy.
     virtual std::vector<uint32_t> inout_inputs(const NodeView& /*view*/) const {
-        return {};
-    }
-
-    /// @brief Zero-copy sharing happens only for `ReadValue -> Op -> Assign` (static shapes); otherwise the plugin
-    /// copies the input into the output before the kernels run.
-    /// @details Scope: this method ONLY serves the `ReadValue -> Op -> Assign` pattern, where the plugin can prove that
-    /// the producer state buffer is exclusively owned by the op for this execution and writes the result back through
-    /// the matching `Assign`. It CANNOT replace ArgKind::INOUT: an alias is a hint for an output, it does not declare an
-    /// input the kernel writes in place (KV cache, in-place transpose), so it does not lift the `inout_inputs()` /
-    /// `ArgKind::INOUT` obligation nor its validation. An input a kernel writes must still be declared in
-    /// `inout_inputs()` and bound as ArgKind::INOUT, or the plugin is free to bind it to a copy and the write is lost.
-    virtual std::vector<OutputAlias> output_aliases(const NodeView& /*view*/) const {
         return {};
     }
 

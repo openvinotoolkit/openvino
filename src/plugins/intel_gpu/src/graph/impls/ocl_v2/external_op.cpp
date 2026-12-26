@@ -283,13 +283,6 @@ public:
         return copy;
     }
 
-    cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance) override {
-        // An aliased output that does not share the memory of its input is initialized here, before the first stage:
-        // the kernels then update it in place, and never touch the memory of the input.
-        static_cast<const cldnn::external_op_inst&>(instance).copy_unshared_aliases(events);
-        return PrimitiveImplOCL::execute(events, instance);
-    }
-
     void save(cldnn::BinaryOutputBuffer& ob) const override {
         ob << m_ctx->provider_id;
         ob << m_ctx->content_hash;
