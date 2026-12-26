@@ -114,6 +114,7 @@ set(OV_TEMPLATE_TESTS_OP_REFERENCE_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/istft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/less.cpp
     ${CMAKE_CURRENT_LIST_DIR}/less_eq.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/log_softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/logical.cpp
@@ -134,6 +135,7 @@ set(OV_TEMPLATE_TESTS_OP_REFERENCE_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/minimum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mish.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mod.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/multi_head_latent_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/multiclass_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/multinomial.cpp
     ${CMAKE_CURRENT_LIST_DIR}/multiply.cpp
@@ -183,6 +185,7 @@ set(OV_TEMPLATE_TESTS_OP_REFERENCE_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/roll.cpp
     ${CMAKE_CURRENT_LIST_DIR}/round.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scaled_dot_product_attention.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sparse_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scatter_elements_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scatter_update.cpp

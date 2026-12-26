@@ -115,7 +115,12 @@ class Computation(object):
             target_dtype = target_dtypes[i]
             # custom conversion for bf16
             if self.results[i].get_output_element_type(0) == Type.bf16:
-                converted_buffers.append((source_buffers[key].view(target_dtype)).astype(target_dtype))
+                try:
+                    # onnx >= 1.19 reference outputs are ml_dtypes.bfloat16 and the runner compares dtypes
+                    import ml_dtypes
+                    converted_buffers.append(source_buffers[key].view(np.uint16).view(ml_dtypes.bfloat16))
+                except ImportError:
+                    converted_buffers.append((source_buffers[key].view(target_dtype)).astype(target_dtype))
             elif self.results[i].get_output_element_type(0) == Type.f8e5m2:
                 data_f8 = source_buffers[key].tobytes()
                 converted_buffers.append(float8e5m2_to_float32(np.frombuffer(data_f8, dtype=np.uint8), fn=False, uz=False).reshape(source_buffers[key].shape).view(target_dtype))

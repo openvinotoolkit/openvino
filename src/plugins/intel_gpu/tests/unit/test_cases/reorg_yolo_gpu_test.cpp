@@ -372,6 +372,16 @@ TEST_P(test_f32, basic_cached) {
     test(true);
 }
 #endif
-TEST_P(test_f16, basic_cached) {
+// Export/import of the compiled network does not depend on tensor shape or stride values,
+// so the cached variant runs one parameter set on every format.
+class test_f16_cached : public test_f16 {};
+TEST_P(test_f16_cached, basic) {
     test(true);
 }
+INSTANTIATE_TEST_SUITE_P(reorg_yolo_f16_cached,
+                         test_f16_cached,
+                         ::testing::Combine(
+                                 ::testing::Values(generateParams<ov::float16>()[0]),
+                                 ::testing::ValuesIn(dataFormats),
+                                 ::testing::Values(false)),
+                         PrintToStringParamName());

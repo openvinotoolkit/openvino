@@ -7,6 +7,9 @@
 #include <string>
 
 namespace kernel_selector {
+// Devices without sub-groups (e.g. NVIDIA, see EngineInfo::SupportsSubGroups()) accumulate the per-work-item counts
+// with global atomics instead.
+
 ParamsKey CountNonzeroKernelRef::GetSupportedKey() const {
     ParamsKey k;
     k.EnableInputDataType(Datatype::F16);
@@ -48,8 +51,10 @@ CountNonzeroKernelRef::DispatchData CountNonzeroKernelRef::SetDefault(const coun
 
 DeviceFeaturesKey CountNonzeroKernelRef::get_required_device_features_key(const Params& params) const {
     DeviceFeaturesKey k;
-    k.requires_subgroups();
-    k.requires_subgroup_reduce();
+    if (params.engineInfo.SupportsSubGroups()) {
+        k.requires_subgroups();
+        k.requires_subgroup_reduce();
+    }
 
     return k;
 }
@@ -82,6 +87,7 @@ KernelsData CountNonzeroKernelRef::GetKernelsData(const Params& params) const {
     } else {
         cldnn_jit.AddConstants({MakeJitConstant("DATA_SIZE", dispatchData.dataSize)});
     }
+    cldnn_jit.AddConstant(MakeJitConstant("USE_SUB_GROUPS", params.engineInfo.SupportsSubGroups()));
     auto jit = CreateJit(kernelName, cldnn_jit, entry_point);
 
     auto& kernel = kd.kernels[0];

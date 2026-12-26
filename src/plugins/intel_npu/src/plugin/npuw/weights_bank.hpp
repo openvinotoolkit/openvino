@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 
 #include "lazy_tensor.hpp"
@@ -49,8 +50,8 @@ public:
          const std::string& bank_name,
          std::shared_ptr<ov::weight_sharing::Context> weight_sharing_context = nullptr);
 
-    // Register LazyTensor in a bank if it's not there. Returns LazyTensor's unique id
-    int64_t registerLT(const LazyTensor& tensor, const std::string& device);
+    // Register LazyTensor in a bank if it's not there. Returns LazyTensor's unique id.
+    int64_t registerLT(const LazyTensor& tensor, const std::string& device, ov::AnyMap params = {});
 
     // Get registered, allocated and evaluated tensor on a specified device
     ov::Tensor get(int64_t uid, const std::string& device);
@@ -60,7 +61,17 @@ public:
 
     bool is_remote(int64_t uid) const;
 
+    // Record the NPUW_WEIGHTS_BANK_NONCOHERENT policy of a model that puts NPU weights in this bank. Weights keep their
+    // first allocation, so a model asking for the other policy gets the first model's memory type: warns then and keeps
+    // the first policy.
+    void claim_noncoherent_policy(bool noncoherent);
+
     std::string get_name() const;
+
+    struct Statistics {
+        std::string to_string() const;
+        std::unordered_map<std::string, std::size_t> values;
+    };
 
 private:
     friend class ov::npuw::LLMCompiledModel;
@@ -70,6 +81,7 @@ private:
     struct StoredTensor {
         LazyTensor lt;
         ov::Tensor tensor;
+        std::optional<ov::AnyMap> params;
         bool is_evaluated() const;
     };
     // Bank for specified device and their allocated memory
@@ -94,7 +106,9 @@ private:
     std::shared_ptr<const ov::ICore> m_core = nullptr;
     std::string m_alloc_device;
     int64_t uid_count = 0;
+    std::optional<bool> m_noncoherent_policy;
     std::string m_bank_name;
+    std::unordered_map<std::string, Statistics> m_statistics;
 };
 
 std::shared_ptr<Bank> bank(const std::string& bank_name,

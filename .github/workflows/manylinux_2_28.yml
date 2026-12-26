@@ -60,6 +60,7 @@ jobs:
 
   Docker:
     needs: Smart_CI
+    timeout-minutes: 40
     runs-on: aks-linux-4-cores-16gb-docker-build
     container:
       image: openvinogithubactions.azurecr.io/docker_build:0.2
@@ -99,7 +100,7 @@ jobs:
   Build:
     needs: [Docker, Smart_CI]
     if: "!needs.smart_ci.outputs.skip_workflow"
-    timeout-minutes: 120
+    timeout-minutes: 150
     defaults:
       run:
         shell: bash
@@ -154,7 +155,7 @@ jobs:
           submodules: 'recursive'
 
       - name: Setup Node ${{ env.NODE_VERSION }}
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 

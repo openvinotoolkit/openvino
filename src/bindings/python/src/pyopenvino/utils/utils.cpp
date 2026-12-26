@@ -24,6 +24,7 @@
 #include "openvino/runtime/intel_cpu/properties.hpp"
 #include "openvino/runtime/intel_gpu/remote_properties.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
+#include "openvino/runtime/mp/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 
 using Version = ov::pass::Serialize::Version;
@@ -273,6 +274,10 @@ py::object from_ov_any(const ov::Any& any) {
         return py::cast(any.as<ov::WorkloadType>());
     } else if (any.is<ov::CacheMode>()) {
         return py::cast(any.as<ov::CacheMode>());
+    } else if (any.is<ov::QoS>()) {
+        return py::cast(any.as<ov::QoS>());
+    } else if (any.is<ov::QoSInfo>()) {
+        return py::cast(any.as<ov::QoSInfo>());
     } else if (any.is<ov::device::UUID>()) {
         std::stringstream uuid_stream;
         uuid_stream << any.as<ov::device::UUID>();
@@ -285,6 +290,8 @@ py::object from_ov_any(const ov::Any& any) {
         return py::cast(any.as<ov::device::PCIInfo>());
     } else if (any.is<ov::intel_npu::CompilerType>()) {
         return py::cast(any.as<ov::intel_npu::CompilerType>());
+    } else if (any.is<ov::mp::Parallelism>()) {
+        return py::cast(any.as<ov::mp::Parallelism>());
         // Custom FrontEnd Types
     } else if (any.is<ov::frontend::type::List>()) {
         return py::cast(any.as<ov::frontend::type::List>());
@@ -634,8 +641,12 @@ ov::Any py_object_to_any(const py::object& py_obj) {
         return py::cast<ov::streams::Num>(py_obj);
     } else if (py::isinstance<ov::WorkloadType>(py_obj)) {
         return py::cast<ov::WorkloadType>(py_obj);
+    } else if (py::isinstance<ov::QoS>(py_obj)) {
+        return py::cast<ov::QoS>(py_obj);
     } else if (py::isinstance<ov::intel_npu::CompilerType>(py_obj)) {
         return py::cast<ov::intel_npu::CompilerType>(py_obj);
+    } else if (py::isinstance<ov::mp::Parallelism>(py_obj)) {
+        return py::cast<ov::mp::Parallelism>(py_obj);
     } else if (py::isinstance<ov::Tensor>(py_obj)) {
         return py::cast<ov::Tensor>(py_obj);
     } else if (py::isinstance<ov::Output<ov::Node>>(py_obj)) {
