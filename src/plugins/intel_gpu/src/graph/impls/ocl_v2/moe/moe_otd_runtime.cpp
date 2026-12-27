@@ -116,30 +116,42 @@ namespace ov::intel_gpu::ocl::moe_otd {
 static cldnn::stream::ptr create_split_copy_stream(cldnn::network& network) {
 #if CL_TARGET_OPENCL_VERSION >= 200
     auto* engine = dynamic_cast<cldnn::ocl::ocl_engine*>(&network.get_engine());
-    if (!engine || !engine->get_device_info().supports_queue_families) {
+    if (!engine) {
         return {};
     }
     const auto& device = engine->get_cl_device();
     const auto& context = engine->get_cl_context();
-    const auto families = device.getInfo<CL_DEVICE_QUEUE_FAMILY_PROPERTIES_INTEL>();
-    constexpr auto required = CL_QUEUE_CAPABILITY_TRANSFER_BUFFER_INTEL | CL_QUEUE_CAPABILITY_CREATE_SINGLE_QUEUE_EVENTS_INTEL;
-    for (size_t family = 0; family < families.size(); ++family) {
-        const auto capabilities = families[family].capabilities;
-        if (families[family].count == 0 || (capabilities & required) != required || (capabilities & CL_QUEUE_CAPABILITY_KERNEL_INTEL) != 0) {
-            continue;
-        }
-        const cl_queue_properties properties[] = {CL_QUEUE_FAMILY_INTEL, static_cast<cl_queue_properties>(family), CL_QUEUE_INDEX_INTEL, 0, 0};
+    const auto create_stream = [&](const cl_queue_properties* properties) -> cldnn::stream::ptr {
         cl_int status = CL_SUCCESS;
         cl::CommandQueue queue(clCreateCommandQueueWithProperties(context.get(), device.get(), properties, &status));
-        if (status == CL_SUCCESS) {
-            auto stream = engine->create_stream(network.get_config(), queue.get());
-            constexpr size_t probe_bytes = 64;
-            const cldnn::layout layout{ov::Shape{1, 1, 1, probe_bytes}, cldnn::data_types::u8, cldnn::format::bfyx};
-            auto host = engine->allocate_memory(layout, cldnn::allocation_type::usm_host, false);
-            auto device_memory = engine->allocate_memory(layout, cldnn::allocation_type::usm_device, false);
-            device_memory->copy_from(*stream, *host, 0, 0, probe_bytes, false)->wait();
-            return stream;
+        if (status != CL_SUCCESS) {
+            return {};
         }
+        auto stream = engine->create_stream(network.get_config(), queue.get());
+        constexpr size_t probe_bytes = 64;
+        const cldnn::layout layout{ov::Shape{1, 1, 1, probe_bytes}, cldnn::data_types::u8, cldnn::format::bfyx};
+        auto host = engine->allocate_memory(layout, cldnn::allocation_type::usm_host, false);
+        auto device_memory = engine->allocate_memory(layout, cldnn::allocation_type::usm_device, false);
+        device_memory->copy_from(*stream, *host, 0, 0, probe_bytes, false)->wait();
+        return stream;
+    };
+    const auto& info = engine->get_device_info();
+    if (info.supports_queue_families) {
+        const auto families = device.getInfo<CL_DEVICE_QUEUE_FAMILY_PROPERTIES_INTEL>();
+        constexpr auto required = CL_QUEUE_CAPABILITY_TRANSFER_BUFFER_INTEL | CL_QUEUE_CAPABILITY_CREATE_SINGLE_QUEUE_EVENTS_INTEL;
+        for (size_t family = 0; family < families.size(); ++family) {
+            const auto capabilities = families[family].capabilities;
+            if (families[family].count == 0 || (capabilities & required) != required || (capabilities & CL_QUEUE_CAPABILITY_KERNEL_INTEL) != 0) {
+                continue;
+            }
+            const cl_queue_properties properties[] = {CL_QUEUE_FAMILY_INTEL, static_cast<cl_queue_properties>(family), CL_QUEUE_INDEX_INTEL, 0, 0};
+            if (auto stream = create_stream(properties)) {
+                return stream;
+            }
+        }
+    }
+    if (info.dev_type == cldnn::device_type::integrated_gpu) {
+        return create_stream(nullptr);
     }
 #else
     (void)network;
@@ -318,36 +330,14 @@ static void fill_weights_memory_batch_impl(cldnn::stream& exec_stream,
     }
 
     std::mutex queue_mutex;
-    const auto resident_task_count = misses.size() * resident_tensors.size();
-    const auto resident_workers = static_cast<int>(std::min(resident_task_count, static_cast<size_t>(expert_worker_count())));
-    const auto copy_resident_batch = [&] {
-        if (resident_workers == 0) {
-            return;
-        }
-        ov::parallel_nt(resident_workers, [&](int worker, int worker_count) {
-            for (size_t task = worker; task < resident_task_count; task += worker_count) {
-                const auto& [index, slot] = misses[task / resident_tensors.size()];
-                copy_resident_slice(exec_stream, *resident_tensors[task % resident_tensors.size()], index, slot, &queue_mutex);
-            }
-        });
-        if (std::any_of(resident_tensors.begin(), resident_tensors.end(), [](const SlicedTensor* tensor) {
-                return !is_host_accessible(*tensor->source) || !is_host_accessible(*tensor->slots);
-            })) {
-            exec_stream.flush();
-        }
-    };
-
     const auto load_serially = [&] {
-        if (use_copy_stream) {
-            copy_resident_batch();
-        }
         for (const auto& [index, slot] : misses) {
+            for (const auto* slice : resident_tensors) {
+                copy_resident_slice(exec_stream, *slice, index, slot, nullptr);
+            }
             fill_weights_memory(exec_stream, weight_reader, file_tensors, index, slot);
         }
     };
-    if (!use_copy_stream) {
-        copy_resident_batch();
-    }
     const auto task_count = misses.size() * file_tensors.size();
     const auto workers = static_cast<int>(std::min(task_count, static_cast<size_t>(expert_worker_count())));
     cldnn::engine* staging_engine = nullptr;
@@ -364,7 +354,7 @@ static void fill_weights_memory_batch_impl(cldnn::stream& exec_stream,
         staging_bytes = std::max(staging_bytes, tensor.slice_size);
         return true;
     };
-    const bool parallel_reads = workers >= (use_copy_stream ? 1 : 2) && std::all_of(file_tensors.begin(), file_tensors.end(), can_use_worker);
+    const bool parallel_reads = workers > 0 && std::all_of(file_tensors.begin(), file_tensors.end(), can_use_worker);
     if (!parallel_reads) {
         load_serially();
         return;
@@ -399,17 +389,15 @@ static void fill_weights_memory_batch_impl(cldnn::stream& exec_stream,
     }
 
     std::vector<std::vector<const SlicedTensor*>> slices_by_weight(file_tensors.size());
-    if (use_copy_stream) {
-        for (const auto* slice : resident_tensors) {
-            const auto weight = std::find_if(file_tensors.begin(), file_tensors.end(), [&](const SlicedTensor& tensor) {
-                return tensor.projection == slice->projection;
-            });
-            if (weight == file_tensors.end()) {
-                load_serially();
-                return;
-            }
-            slices_by_weight[std::distance(file_tensors.begin(), weight)].push_back(slice);
+    for (const auto* slice : resident_tensors) {
+        const auto weight = std::find_if(file_tensors.begin(), file_tensors.end(), [&](const SlicedTensor& tensor) {
+            return tensor.projection == slice->projection;
+        });
+        if (weight == file_tensors.end()) {
+            load_serially();
+            return;
         }
+        slices_by_weight[std::distance(file_tensors.begin(), weight)].push_back(slice);
     }
 
     auto* perf = get_perf_counters();
@@ -435,14 +423,13 @@ static void fill_weights_memory_batch_impl(cldnn::stream& exec_stream,
                 const auto& [index, slot] = misses[task / file_tensors.size()];
                 const auto weight = task % file_tensors.size();
                 const auto& tensor = file_tensors[weight];
-                if (use_copy_stream) {
-                    const auto& slices = slices_by_weight[weight];
-                    for (const auto* slice : slices) {
-                        copy_resident_slice(exec_stream, *slice, index, slot, nullptr);
-                    }
-                    if (!slices.empty()) {
-                        exec_stream.flush();
-                    }
+                bool has_queued_copy = false;
+                for (const auto* slice : slices_by_weight[weight]) {
+                    copy_resident_slice(exec_stream, *slice, index, slot, use_copy_stream ? nullptr : &queue_mutex);
+                    has_queued_copy |= !is_host_accessible(*slice->source) || !is_host_accessible(*slice->slots);
+                }
+                if (has_queued_copy) {
+                    exec_stream.flush();
                 }
                 const auto src_offset = checked_file_offset(reader, tensor, index);
                 const auto dst_offset = slot * tensor.slice_size;
@@ -512,9 +499,14 @@ void fill_split_weights(cldnn::network* network,
                     [](const SlicedTensor& tensor) {
                         return !tensor.source;
                     }) &&
+        std::any_of(tensors.begin(),
+                    tensors.end(),
+                    [](const SlicedTensor& tensor) {
+                        return tensor.source ? !is_host_accessible(*tensor.source) || !is_host_accessible(*tensor.slots) : can_stage(tensor);
+                    }) &&
         std::all_of(tensors.begin(), tensors.end(), [](const SlicedTensor& tensor) {
             if (!tensor.source) {
-                return can_stage(tensor);
+                return can_read_directly(tensor) || can_stage(tensor);
             }
             const auto slot_type = tensor.slots->get_allocation_type();
             return (slot_type == cldnn::allocation_type::usm_host || slot_type == cldnn::allocation_type::usm_device) &&

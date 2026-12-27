@@ -179,6 +179,14 @@ TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from
     set_values(scales, scale_data);
     const layout shared_zp_layout{ov::Shape{1}, data_types::u8, format::bfyx};
     auto shared_zp = engine.allocate_memory(shared_zp_layout);
+    const layout expert_zp_layout{ov::Shape{num_expert, rows, groups, 1}, data_types::u8, format::byfx};
+    auto expert_zp = engine.allocate_memory(expert_zp_layout);
+    constexpr size_t parameter_count = rows * groups;
+    std::vector<uint8_t> zp_data(num_expert * parameter_count);
+    for (size_t expert = 0; expert < num_expert; ++expert) {
+        std::fill_n(zp_data.begin() + expert * parameter_count, parameter_count, static_cast<uint8_t>(expert + 1));
+    }
+    set_values(expert_zp, zp_data);
 
     MOECompressed::Config config{};
     config.num_expert = num_expert;
@@ -187,24 +195,29 @@ TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from
         RoutedWeightViews inputs;
         inputs.scale[0] = scales;
         inputs.zp[0] = shared_zp;
+        inputs.zp[1] = expert_zp;
         // The scale slots are an internal buffer of the primitive instance; a zero point shared by all the experts has none
         RoutedWeightViews slots;
         for (auto& weight : slots.weight) {
             weight = allocate_weight_slots();
         }
         slots.scale[0] = engine.allocate_memory(get_slot_layout(scales_layout, capacity, num_expert));
+        slots.zp[1] = engine.allocate_memory(get_slot_layout(expert_zp_layout, capacity, num_expert));
 
-        constexpr size_t scale_count = rows * groups;
         std::vector<uint8_t> loaded_weights(weight_bytes);
-        std::vector<ov::float16> loaded_scales(scale_count);
+        std::vector<ov::float16> loaded_scales(parameter_count);
+        std::vector<uint8_t> loaded_zp(parameter_count);
         const auto verify_slot = [&](uint32_t expert, size_t slot) {
             ASSERT_LT(slot, capacity);
             for (size_t projection = 0; projection < offsets.size(); ++projection) {
                 slots.weight[projection]->copy_to(stream, loaded_weights.data(), slot * weight_bytes, 0, weight_bytes, true);
                 EXPECT_EQ(loaded_weights, std::vector<uint8_t>(weight_bytes, static_cast<uint8_t>(projection * num_expert + expert)));
             }
-            slots.scale[0]->copy_to(stream, loaded_scales.data(), slot * scale_count * sizeof(ov::float16), 0, scale_count * sizeof(ov::float16), true);
-            EXPECT_EQ(loaded_scales, std::vector<ov::float16>(scale_data.begin() + expert * scale_count, scale_data.begin() + (expert + 1) * scale_count));
+            slots.scale[0]->copy_to(stream, loaded_scales.data(), slot * parameter_count * sizeof(ov::float16), 0, parameter_count * sizeof(ov::float16), true);
+            EXPECT_EQ(loaded_scales,
+                      std::vector<ov::float16>(scale_data.begin() + expert * parameter_count, scale_data.begin() + (expert + 1) * parameter_count));
+            slots.zp[1]->copy_to(stream, loaded_zp.data(), slot * parameter_count, 0, parameter_count, true);
+            EXPECT_EQ(loaded_zp, std::vector<uint8_t>(parameter_count, static_cast<uint8_t>(expert + 1)));
         };
 
         const auto verify_batch = [&](const std::vector<uint32_t>& experts) {
@@ -234,8 +247,9 @@ TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from
         slots.scale[0]->fill(stream, 0u);
         const auto reloaded_slot = provider.acquire_one(expert, inputs, slots, stream);
         std::fill(loaded_scales.begin(), loaded_scales.end(), ov::float16(0.f));
-        slots.scale[0]->copy_to(stream, loaded_scales.data(), reloaded_slot * scale_count * sizeof(ov::float16), 0, scale_count * sizeof(ov::float16), true);
-        EXPECT_EQ(loaded_scales, std::vector<ov::float16>(scale_data.begin() + expert * scale_count, scale_data.begin() + (expert + 1) * scale_count));
+        slots.scale[0]
+            ->copy_to(stream, loaded_scales.data(), reloaded_slot * parameter_count * sizeof(ov::float16), 0, parameter_count * sizeof(ov::float16), true);
+        EXPECT_EQ(loaded_scales, std::vector<ov::float16>(scale_data.begin() + expert * parameter_count, scale_data.begin() + (expert + 1) * parameter_count));
     }
     std::filesystem::remove(path);
 }
