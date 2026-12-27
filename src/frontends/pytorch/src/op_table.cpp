@@ -103,6 +103,7 @@ OP_CONVERTER(translate_fake_quantize_learnable_per_channel_affine);
 OP_CONVERTER(translate_fake_quantize_per_tensor_affine);
 OP_CONVERTER(translate_fft_fft);
 OP_CONVERTER(translate_fft_fft2);
+OP_CONVERTER(translate_fft_fftfreq);
 OP_CONVERTER(translate_fft_fftn);
 OP_CONVERTER(translate_fft_ifft);
 OP_CONVERTER(translate_fft_ifft2);
@@ -557,6 +558,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::feature_dropout", op::skip_node},
         {"aten::fft_fft", op::translate_fft_fft},
         {"aten::fft_fft2", op::translate_fft_fft2},
+        {"aten::fft_fftfreq", op::translate_fft_fftfreq},
         {"aten::fft_fftn", op::translate_fft_fftn},
         {"aten::fft_ifft", op::translate_fft_ifft},
         {"aten::fft_ifft2", op::translate_fft_ifft2},
