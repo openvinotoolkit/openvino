@@ -5,6 +5,7 @@
 #include "reduce.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <string>
@@ -223,6 +224,38 @@ void ReduceNonFiniteLayerTest::generate_inputs(const std::vector<ov::Shape>& sha
     // Only the second reduction group contains an infinity.
     constexpr float inf = std::numeric_limits<float>::infinity();
     data[input.get_size() - 1] = reductionType == utils::ReductionType::Min ? inf : -inf;
+    inputs = {{function->get_parameters().front(), input}};
+}
+
+void ReduceAllNegativeInfinityLayerTest::runAndCheck() {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    compile_model();
+    ASSERT_FALSE(targetStaticShapes.empty());
+    for (const auto& targetShapes : targetStaticShapes) {
+        generate_inputs(targetShapes);
+        const auto actualOutputs = get_plugin_outputs();
+        ASSERT_EQ(actualOutputs.size(), 1U);
+        ASSERT_EQ(actualOutputs[0].get_element_type(), ov::element::f32);
+        ASSERT_GT(actualOutputs[0].get_size(), 0U);
+        const auto* data = actualOutputs[0].data<const float>();
+        for (size_t i = 0; i < actualOutputs[0].get_size(); ++i) {
+            EXPECT_TRUE(std::isinf(data[i]) && data[i] < 0.0f)
+                << "Output index: " << i << ", value: " << data[i];
+        }
+    }
+    const auto nodes = compiledModel.get_runtime_model()->get_ops();
+    ASSERT_TRUE(std::any_of(nodes.begin(), nodes.end(), [](const auto& node) {
+        const auto& info = node->get_rt_info();
+        const auto layerType = info.find(ov::exec_model_info::LAYER_TYPE);
+        return layerType != info.end() && layerType->second.template as<std::string>() == "Reduce";
+    })) << "Reduce node is missing from the runtime model";
+    CheckPluginRelatedResults(compiledModel, "Reduce");
+}
+
+void ReduceAllNegativeInfinityLayerTest::generate_inputs(const std::vector<ov::Shape>& shapes) {
+    auto input = ov::Tensor(ov::element::f32, shapes.at(0));
+    auto* data = input.data<float>();
+    std::fill_n(data, input.get_size(), -std::numeric_limits<float>::infinity());
     inputs = {{function->get_parameters().front(), input}};
 }
 

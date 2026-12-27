@@ -70,6 +70,13 @@ TEST_P(ReduceNonFiniteLayerTest, KeepsInitialValue) {
     runAndCheck();
 }
 
+TEST_P(ReduceAllNegativeInfinityLayerTest, ReturnsNegativeInfinity) {
+    if (isJitUnsupported(selectedType)) {
+        GTEST_SKIP() << "Reduce JIT requires AVX2";
+    }
+    runAndCheck();
+}
+
 INSTANTIATE_TEST_SUITE_P(smoke_ReduceNaN,
                          ReduceNaNLayerTest,
                          testing::ValuesIn(reduceNaNJitCases),
@@ -86,6 +93,13 @@ INSTANTIATE_TEST_SUITE_P(smoke_ReduceNonFinite,
                                          reduceNaNParams(ReductionType::Min, {2, 2, 2, 1, 1, 1}, {0, 2}, {}, false),
                                          reduceNaNParams(ReductionType::Max, {2, 17}, {1}, {}, true)),
                          ReduceNonFiniteLayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_ReduceAllNegativeInfinity,
+    ReduceAllNegativeInfinityLayerTest,
+    testing::Values(reduceNaNParams(ReductionType::Max, {2, 17}, {1}, {}, true),
+                    reduceNaNParams(ReductionType::Max, {2, 2, 2, 1, 1, 1}, {0, 2}, {}, false)),
+    ReduceAllNegativeInfinityLayerTest::getTestCaseName);
 
 std::vector<std::vector<ov::test::InputShape>> inputShapes_dyn = {
     {{{{1, 5}, 19, {1, 5}, {1, 10}}, {{2, 19, 2, 2}, {2, 19, 2, 9}}}},
