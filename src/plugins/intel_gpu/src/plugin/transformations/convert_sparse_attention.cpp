@@ -75,7 +75,7 @@ ConvertSparseAttentionToInternal::ConvertSparseAttentionToInternal() {
 
     auto sparse_attention = wrap_type<ov::op::v17::SparseAttention>();
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto attention = ov::as_type_ptr<ov::op::v17::SparseAttention>(m.get_match_root());
         if (!attention || transformation_callback(attention)) {
             return false;
