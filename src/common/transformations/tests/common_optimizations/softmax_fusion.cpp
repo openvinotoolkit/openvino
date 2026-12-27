@@ -135,12 +135,12 @@ TEST_P(NegativeSoftmaxFusionFixture, NegativeSoftmaxFusion) {
     auto data = std::make_shared<opset6::Parameter>(element::f32, shape);
     auto reduce_max_axes =
         opset6::Constant::create(element::i64, Shape{reduce_max_axes_val.size()}, reduce_max_axes_val);
-    auto reduce_max = std::make_shared<opset6::ReduceMax>(data, reduce_max_axes);
+    auto reduce_max = std::make_shared<opset6::ReduceMax>(data, reduce_max_axes, true);
     auto sub = std::make_shared<opset6::Subtract>(data, reduce_max);
     auto exp = std::make_shared<opset6::Exp>(sub);
     auto reduce_sum_axes =
         opset6::Constant::create(element::i64, Shape{reduce_sum_axes_val.size()}, reduce_sum_axes_val);
-    auto reduce_sum = std::make_shared<opset6::ReduceSum>(exp, reduce_sum_axes);
+    auto reduce_sum = std::make_shared<opset6::ReduceSum>(exp, reduce_sum_axes, true);
     auto div = std::make_shared<opset6::Divide>(exp, reduce_sum);
     f = std::make_shared<Model>(OutputVector{div}, ParameterVector{data});
 
