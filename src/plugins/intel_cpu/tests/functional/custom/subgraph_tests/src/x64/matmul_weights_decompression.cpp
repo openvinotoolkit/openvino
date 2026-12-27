@@ -603,7 +603,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_mxfp4,
                                             ::testing::Values(DecompressionType::empty),
                                             // todo: zero points converted to fp32 for reshape == true case
                                             ::testing::Values(false),
-                                            ::testing::ValuesIn(filter_additional_config_basic()),
+                                            ::testing::ValuesIn(filter_additional_config_dyn_quant()),
                                             ::testing::ValuesIn(fusing_params_dyn_quant),
                                             ::testing::Values(true)),
                          MatmulWeightsDecompression::getTestCaseName);
