@@ -74,7 +74,7 @@ public:
 
 private:
     void run(program& p) override;
-    static void add_reorder(program& p, program_node* node, program_node* usr, bool keep_original_dt = false);
+    static void add_reorder(program& p, program_node* usr, size_t idx, bool keep_original_dt = false);
     static bool test_format(cldnn::program_node& node, format requested_format);
 };
 

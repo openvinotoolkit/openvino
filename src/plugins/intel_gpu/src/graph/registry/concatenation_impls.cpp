@@ -4,6 +4,7 @@
 
 #include "registry/predicates.hpp"
 #include "registry.hpp"
+#include "intel_gpu/primitives/activation.hpp"
 #include "intel_gpu/primitives/concatenation.hpp"
 #include "concatenation_inst.h"
 #include "primitive_inst.h"
@@ -37,7 +38,9 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<conca
                     if (in.format != out.format || in.data_padding || in.data_type != out.data_type)
                         return false;
                 }
-                return true;
+                // The kernel has no fused-op support; only a single activation is applied through legacy activations.
+                const auto& fused = node.get_fused_primitives();
+                return fused.empty() || (fused.size() == 1 && fused[0].is_type<activation>() && fused[0].deps.empty());
         })
         OV_GPU_GET_INSTANCE_OCL(concatenation, shape_types::dynamic_shape, not_in_shape_flow())
         OV_GPU_GET_INSTANCE_CPU(concatenation, shape_types::static_shape, in_shape_flow())

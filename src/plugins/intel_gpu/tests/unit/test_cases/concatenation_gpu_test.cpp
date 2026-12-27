@@ -3359,3 +3359,58 @@ TEST(concat_5d_bzyxf_impl, shared_reorder_with_constant_fallback) {
         }
     }
 }
+
+// Two fused activations are not legacy activations, which concatenation_gpu_channels_last needs: fall back to planar.
+TEST(concat_5d_bzyxf_impl, two_fused_activations) {
+    auto& engine = get_test_engine();
+    const std::vector<ov::Shape> shapes = {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}};
+    const ov::Shape out_shape = {1, 11, 4, 6, 5};
+    const size_t spatial = 4 * 6 * 5;
+
+    topology topo;
+    std::vector<std::vector<float>> ref;
+    std::vector<memory::ptr> mems;
+    for (size_t i = 0; i < shapes.size(); ++i) {
+        const layout l{ov::PartialShape(shapes[i]), data_types::f32, format::bfzyx};
+        std::vector<float> vals(ov::shape_size(shapes[i]));
+        for (size_t k = 0; k < vals.size(); ++k)
+            vals[k] = static_cast<float>(static_cast<int>((k * 7 + i) % 17) - 8);
+        auto mem = engine.allocate_memory(l);
+        set_values(mem, vals);
+        topo.add(input_layout("input" + std::to_string(i), l));
+        topo.add(reorder("to_fmt" + std::to_string(i), input_info("input" + std::to_string(i)), format::bzyxf, data_types::f32));
+        ref.push_back(std::move(vals));
+        mems.push_back(mem);
+    }
+    topo.add(concatenation("concat", {input_info("to_fmt0"), input_info("to_fmt1")}, 1));
+    topo.add(activation("relu", input_info("concat"), activation_func::relu));
+    topo.add(activation("clamp", input_info("relu"), activation_func::clamp, {0.f, 5.f}));
+    topo.add(reorder("out", input_info("clamp"), format::bfzyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_user_property(ov::intel_gpu::use_onednn(false));
+    config.set_property(ov::intel_gpu::queue_type(QueueTypes::out_of_order));
+    network net(engine, topo, config);
+    for (size_t i = 0; i < mems.size(); ++i)
+        net.set_input_data("input" + std::to_string(i), mems[i]);
+
+    // The output reorder can be merged into the concat, so find it by type rather than by id.
+    const auto infos = net.get_primitives_info();
+    const auto concat_info = std::find_if(infos.begin(), infos.end(), [](const primitive_info& info) {
+        return info.type_id == "concatenation";
+    });
+    ASSERT_NE(concat_info, infos.end());
+    for (const auto* id : {"relu", "clamp"})
+        ASSERT_NE(std::find(concat_info->c_fused_ids.begin(), concat_info->c_fused_ids.end(), id), concat_info->c_fused_ids.end()) << id;
+    ASSERT_NE(concat_info->kernel_id.find("concatenation_gpu_channels_last"), 0u) << concat_info->kernel_id;
+
+    auto output = net.execute().at("out").get_memory();
+    mem_lock<float> out(output, get_test_stream());
+    for (size_t f = 0; f < out_shape[1]; ++f) {
+        const size_t i = f < shapes[0][1] ? 0 : 1;
+        const size_t fi = i == 0 ? f : f - shapes[0][1];
+        for (size_t s = 0; s < spatial; ++s)
+            ASSERT_EQ(out[f * spatial + s], std::min(std::max(ref[i][fi * spatial + s], 0.f), 5.f)) << "f=" << f << " s=" << s;
+    }
+}
