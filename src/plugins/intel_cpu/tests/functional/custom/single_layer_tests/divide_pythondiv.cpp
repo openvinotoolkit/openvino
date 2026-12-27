@@ -172,8 +172,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_IntegerDivide,
                                                               utils::EltwiseTypes::SUBTRACT,
                                                               utils::EltwiseTypes::MULTIPLY),
                                             ::testing::Values(ov::element::i32, ov::element::i64),
-                                            ::testing::Values(InputShape{{12}, {{12}}},
-                                                              InputShape{{-1}, {{12}, {7}, {12}}}),
+                                            ::testing::Values(InputShape{{37}, {{37}}},
+                                                              InputShape{{-1}, {{37}, {7}, {12}}}),
                                             ::testing::Values(false, true)),
                          DividePythonDivPostOpCPUTest::getTestCaseName);
 
