@@ -225,10 +225,14 @@ void CommandList::appendGraphInitialize(const ze_graph_handle_t& graph_handle) c
     ze_result_t result = _graph_ext->pfnAppendGraphInitialize(_handle, graph_handle, nullptr, 0, nullptr);
     THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnAppendGraphInitialize", result, (*_graph_ext));
 }
-void CommandList::appendGraphExecute(const ze_graph_handle_t& graph_handle,
-                                     const ze_graph_profiling_query_handle_t& profiling_query_handle) const {
+void CommandList::appendGraphExecute(void* graph_handle, void* profiling_query_handle) const {
     ze_result_t result =
-        _graph_ext->pfnAppendGraphExecute(_handle, graph_handle, profiling_query_handle, nullptr, 0, nullptr);
+        _graph_ext->pfnAppendGraphExecute(_handle,
+                                          static_cast<ze_graph_handle_t>(graph_handle),
+                                          static_cast<ze_graph_profiling_query_handle_t>(profiling_query_handle),
+                                          nullptr,
+                                          0,
+                                          nullptr);
     THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnAppendGraphExecute", result, (*_graph_ext));
 }
 void CommandList::appendNpuTimestamp(uint64_t* timestamp_buff) const {

@@ -11,6 +11,10 @@
 #include <string>
 #include <memory>
 
+namespace cldnn::mp {
+struct DeviceGroup;
+}  // namespace cldnn::mp
+
 namespace ov::intel_gpu {
 
 class Plugin : public ov::IPlugin {
@@ -36,6 +40,13 @@ private:
     static std::string get_device_id_from_config(const ov::AnyMap& config);
     std::string get_device_id(const ov::AnyMap& config) const;
     std::shared_ptr<RemoteContextImpl> get_default_context(const std::string& device_id, bool initialize = true) const;
+
+    /// create_context() with ov::mp::internal parameters: the context of one rank of a model-parallel group.
+    std::shared_ptr<RemoteContextImpl> create_mp_context(const ov::AnyMap& params) const;
+    /// The devices behind `names` and their ids; does not throw for names that cannot form a group.
+    cldnn::mp::DeviceGroup describe_mp_device_group(const std::vector<std::string>& names, std::vector<std::string>& ids) const;
+    /// ov::mp::internal::communication_backends / communication_support for the device group in `arguments`.
+    ov::Any query_mp_collectives(const std::string& name, const ov::AnyMap& arguments) const;
 
     static std::vector<ov::PropertyName> get_caching_properties();
     static std::vector<ov::PropertyName> get_supported_properties();

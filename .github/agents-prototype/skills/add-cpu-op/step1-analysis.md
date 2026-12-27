@@ -98,7 +98,10 @@ Choose one of these approaches based on the op characteristics:
 > CPU nodes. Even JIT-optimised and oneDNN-backed ops use the executor framework
 > — the JIT kernel becomes an `ExecutorType::Jit` implementation, the oneDNN
 > primitive becomes an `ExecutorType::Dnnl` implementation, and a portable C++
-> reference becomes an `ExecutorType::Reference` fallback. Study
+> reference becomes an `ExecutorType::Reference` fallback. Portable code that should
+> stay in the selection next to the other implementations is `ExecutorType::Common`;
+> see [Guidelines for executors](../../../../src/plugins/intel_cpu/src/nodes/executors/README.md#guidelines-for-executors)
+> for when to use which. Study
 > `eltwise_implementations.cpp`, `fullyconnected_implementations.cpp`, and
 > `convolution_implementations.cpp` as canonical examples.
 
@@ -116,8 +119,8 @@ Standard precision support matrix:
 | Precision | Common Support | Notes |
 |-----------|---------------|-------|
 | `f32` | Always | Baseline precision |
-| `bf16` | If ISA >= AVX-512 BF16 | Check `mayiuse(avx512_core_bf16)` |
-| `f16` | If ISA >= AVX-512 FP16 | Check `mayiuse(avx512_core_fp16)` |
+| `bf16` | Depends on the host ISA | See [Supporting bf16 and f16](../../../../src/plugins/intel_cpu/src/nodes/README.md#supporting-bf16-and-f16) |
+| `f16` | Depends on the host ISA | See [Supporting bf16 and f16](../../../../src/plugins/intel_cpu/src/nodes/README.md#supporting-bf16-and-f16) |
 | `i8` / `u8` | For quantized ops | INT8 path |
 | `i32` / `i64` | For index/integer ops | Index types |
 
