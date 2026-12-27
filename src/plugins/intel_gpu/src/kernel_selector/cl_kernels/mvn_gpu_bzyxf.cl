@@ -26,12 +26,16 @@ inline void FUNC(merge_stats)(float* n, float* mean, float* m2, float nb, float 
     const float total = *n + nb;
     if (total > 0.f) {
         const float frac = nb / total;
-        const float d = mb - *mean;
-        *mean += d * frac;
 #if SCALED_M2
-        const float ds = d * RSQRT_S;
+        // Halved difference: mb - mean can overflow for opposite extremes; each step stays between the two means.
+        const float dh = mb * 0.5f - *mean * 0.5f;
+        *mean += dh * frac;
+        *mean += dh * frac;
+        const float ds = dh * RSQRT_S * 2.f;
         *m2 += m2b + ds * (ds * ((*n) * frac));
 #else
+        const float d = mb - *mean;
+        *mean += d * frac;
         // n * frac <= min(n, nb): scale before squaring so an outlier cannot overflow d * d * n.
         *m2 += m2b + d * (d * ((*n) * frac));
 #endif
@@ -69,11 +73,14 @@ KERNEL(mvn_bzyxf_stats)(const __global INPUT0_TYPE* input, __global float* parti
         const float rcp = 1.f / cnt;
         unroll_for (uint f = 0; f < F_NUM; ++f) {
             const float v = (float)p[f];
+#if SCALED_M2
+            const float dh = v * 0.5f - mean[f] * 0.5f;
+            mean[f] += dh * rcp;
+            mean[f] += dh * rcp;
+            m2[f] = fma(dh * RSQRT_S * 2.f, (v * 0.5f - mean[f] * 0.5f) * RSQRT_S * 2.f, m2[f]);
+#else
             const float d = v - mean[f];
             mean[f] += d * rcp;
-#if SCALED_M2
-            m2[f] = fma(d * RSQRT_S, (v - mean[f]) * RSQRT_S, m2[f]);
-#else
             m2[f] = fma(d, v - mean[f], m2[f]);
 #endif
         }
