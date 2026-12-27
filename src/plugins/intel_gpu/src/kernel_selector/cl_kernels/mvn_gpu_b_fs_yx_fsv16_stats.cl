@@ -20,10 +20,13 @@
 #endif
 
 // f32 partial means are combined relative to one partial's mean, so equal means stay exact.
+// f32 M2 terms are pre-divided by the full spatial size (both factors by rsqrt) so sparse outliers cannot overflow.
 #if INPUT0_TYPE_SIZE == 4
 #   define REF_MEAN(n, mean) ((n) > 0.f ? (mean) : 0.f)
+#   define SCALE_M2(x) ((x) * rsqrt((float)ITEMS_NUM))
 #else
 #   define REF_MEAN(n, mean) 0.f
+#   define SCALE_M2(x) (x)
 #endif
 
 inline void FUNC(mvn_fsv16_merge_stats)(float* n, float* mean, float* m2, float nb, float mb, float m2b) {
@@ -33,7 +36,8 @@ inline void FUNC(mvn_fsv16_merge_stats)(float* n, float* mean, float* m2, float 
         const float d = mb - *mean;
         *mean += d * frac;
         // n * frac <= min(n, nb): scale before squaring so an outlier cannot overflow d * d * n.
-        *m2 += m2b + d * (d * ((*n) * frac));
+        const float ds = SCALE_M2(d);
+        *m2 += m2b + ds * (ds * ((*n) * frac));
         *n = total;
     }
 }
@@ -72,13 +76,14 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
             const float bmean = bsum * (1.f / ROWS);
             float bm2 = 0.f;
             unroll_for (uint i = 0; i < ROWS; ++i) {
-                const float d = ((float)v[i] - shift) - bmean;
+                const float d = SCALE_M2(((float)v[i] - shift) - bmean);
                 bm2 = fma(d, d, bm2);
             }
             const float frac = (float)ROWS / (float)(cnt + ROWS);
             const float d = bmean - mean;
             mean = fma(d, frac, mean);
-            m2 += bm2 + d * (d * ((float)cnt * frac));
+            const float ds = SCALE_M2(d);
+            m2 += bm2 + ds * (ds * ((float)cnt * frac));
             cnt += ROWS;
         } else {
             if (cnt == 0)
@@ -88,7 +93,7 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
                 ++cnt;
                 const float d = x - mean;
                 mean += d / (float)cnt;
-                m2 = fma(d, x - mean, m2);
+                m2 = fma(SCALE_M2(d), SCALE_M2(x - mean), m2);
             }
         }
     }
@@ -151,7 +156,7 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
         float gm2 = 0.f;
         for (uint i = 0; i < SG_NUM; ++i) {
             const uint idx = (i * FSV + l) * 3;
-            const float d = slm[idx + 1] - gmean;
+            const float d = SCALE_M2(slm[idx + 1] - gmean);
             gm2 += fma(slm[idx] * d, d, slm[idx + 2]);
         }
         const uint out = ((flat_set * GROUPS + group) * FSV + l) * 3;
@@ -185,7 +190,7 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
     const float mean = n > 0.f ? ref + weighted / n : 0.f;
     float m2 = 0.f;
     for (uint g = part; g < GROUPS; g += FINALIZE_PARTS) {
-        const float d = p[g * FSV * 3 + 1] - mean;
+        const float d = SCALE_M2(p[g * FSV * 3 + 1] - mean);
         m2 += fma(p[g * FSV * 3] * d, d, p[g * FSV * 3 + 2]);
     }
 
@@ -202,7 +207,11 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
         const uint idx = (i * FSV + lane) * 3;
         FUNC_CALL(mvn_fsv16_merge_stats)(&tn, &tmean, &tm2, slm[idx], slm[idx + 1], slm[idx + 2]);
     }
+#if INPUT0_TYPE_SIZE == 4
+    const float var = fmax(tm2, 0.f);
+#else
     const float var = fmax(tm2 / ITEMS_NUM, 0.f);
+#endif
 
     means[flat_set * FSV + lane] = tmean;
 #if defined EPS_OUTSIDE_SQRT
@@ -219,3 +228,4 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
 #undef SG_NUM
 #undef DATA_SET_OFFSET
 #undef REF_MEAN
+#undef SCALE_M2
