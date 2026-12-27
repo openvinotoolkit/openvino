@@ -39,6 +39,7 @@ struct MoeGemvSchemeParams {
     bool cached = false;
     // A shared expert compressed as the routed ones, computed in the routed GEMV dispatches as one more expert slot
     bool shared = false;
+    size_t top_k = 8;
 };
 
 class moe_3gemm_gemv_scheme : public ::testing::TestWithParam<MoeGemvSchemeParams> {
@@ -48,7 +49,6 @@ protected:
     static constexpr size_t hidden = 2048;
     static constexpr size_t intermediate = 512;
     static constexpr size_t experts = 256;
-    static constexpr size_t top_k = 8;
     static constexpr size_t group = 64;
     // Expert index of the shared expert in the value generators, distinct from the routed ones
     static constexpr size_t shared_expert = experts;
@@ -95,10 +95,11 @@ protected:
     topology make_topology(const MoeGemvSchemeParams& param) {
         auto& engine = get_test_engine();
         const auto tokens = static_cast<int64_t>(param.tokens);
+        const auto topk_dim = static_cast<int64_t>(param.top_k);
         topology topo;
         topo.add(input_layout("hidden", layout{ov::PartialShape{1, tokens, hidden}, data_types::f16, format::bfyx}));
-        topo.add(input_layout("routing", layout{ov::PartialShape{1, tokens, top_k}, data_types::f16, format::bfyx}));
-        topo.add(input_layout("indices", layout{ov::PartialShape{1, tokens, top_k}, data_types::i32, format::bfyx}));
+        topo.add(input_layout("routing", layout{ov::PartialShape{1, tokens, topk_dim}, data_types::f16, format::bfyx}));
+        topo.add(input_layout("indices", layout{ov::PartialShape{1, tokens, topk_dim}, data_types::i32, format::bfyx}));
         std::vector<input_info> inputs{input_info("hidden"), input_info("routing"), input_info("indices")};
         // The routed experts, then the shared expert (one expert of the same compression)
         for (size_t part = 0; part < (param.shared ? 2U : 1U); ++part) {
@@ -175,7 +176,7 @@ protected:
         config.hidden_size = hidden;
         config.inter_size = intermediate;
         config.num_expert = experts;
-        config.top_k = top_k;
+        config.top_k = param.top_k;
         config.group_size = group;
         config.num_shared_expert = param.shared ? 1 : 0;
         config.out_type = data_types::f16;
@@ -195,6 +196,7 @@ TEST_P(moe_3gemm_gemv_scheme, accuracy_and_selected_path) {
         GTEST_SKIP() << "U4_GROUP_LOAD8 requires 32-wide subgroups (Xe2 or newer; IMMAD is not required)";
     }
     const auto param = GetParam();
+    const size_t top_k = param.top_k;
     auto topo = make_topology(param);
     auto cfg = get_test_default_config(engine);
     cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
@@ -230,9 +232,10 @@ TEST_P(moe_3gemm_gemv_scheme, accuracy_and_selected_path) {
     generated.reset();
 
     const auto tokens = static_cast<int64_t>(param.tokens);
+    const auto topk_dim = static_cast<int64_t>(top_k);
     auto hidden_mem = engine.allocate_memory(layout{ov::PartialShape{1, tokens, hidden}, data_types::f16, format::bfyx});
-    auto routing_mem = engine.allocate_memory(layout{ov::PartialShape{1, tokens, top_k}, data_types::f16, format::bfyx});
-    auto indices_mem = engine.allocate_memory(layout{ov::PartialShape{1, tokens, top_k}, data_types::i32, format::bfyx});
+    auto routing_mem = engine.allocate_memory(layout{ov::PartialShape{1, tokens, topk_dim}, data_types::f16, format::bfyx});
+    auto indices_mem = engine.allocate_memory(layout{ov::PartialShape{1, tokens, topk_dim}, data_types::i32, format::bfyx});
     net->set_input_data("hidden", hidden_mem);
     net->set_input_data("routing", routing_mem);
     net->set_input_data("indices", indices_mem);
@@ -328,7 +331,11 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            MoeGemvSchemeParams{1, data_types::u4, data_types::u4, data_types::u4, false, true},
                                            MoeGemvSchemeParams{32, data_types::u4, data_types::u4, data_types::u4, false, true},
                                            MoeGemvSchemeParams{2, data_types::dynamic, data_types::u4, data_types::u4, true, true},
-                                           MoeGemvSchemeParams{1, data_types::u8, data_types::u4, data_types::u8, false, true}));
+                                           MoeGemvSchemeParams{1, data_types::u8, data_types::u4, data_types::u8, false, true},
+                                           // top_k 16: 512 subgroups per token, so dGPUs up to 1024 threads (e.g. CI B50) take load8 too
+                                           MoeGemvSchemeParams{1, data_types::u4, data_types::u4, data_types::u4, false, false, 16},
+                                           MoeGemvSchemeParams{2, data_types::u4, data_types::u4, data_types::u4, true, false, 16},
+                                           MoeGemvSchemeParams{2, data_types::u8, data_types::u4, data_types::u4, false, true, 16}));
 
 }  // namespace
 
@@ -1433,8 +1440,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_hidden_not_multiple_of_1024,
 // Expert weights offloaded to disk (OFFLOAD_RATIO) with 4 of 8 experts resident. Two tokens with top-2 routing
 // always fit the resident slots, so the batched GEMV kernels run on remapped slot ids; eight tokens can exceed
 // them and fall back to the per-expert loop. The fourth case calls execute() twice with new inputs of the same size,
-// so the second call's kernels read the slot-id buffer the first call allocated. The last two take U4_GROUP_LOAD8 on GPUs with
-// up to 256 hardware threads (u4 groups of 64, sizes of whole 8-group loads, 128 subgroups per token).
+// so the second call's kernels read the slot-id buffer the first call allocated. The last four take U4_GROUP_LOAD8 on GPUs with
+// up to 256 or 1024 hardware threads (u4 groups of 64, sizes of whole 8-group loads, 128 or 512 subgroups per token).
 INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_offload,
                          moe_3gemm_compressed_gpu_random,
                          ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX),
@@ -1443,7 +1450,9 @@ INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_offload,
                                                               Moe3GemmTestParams{8, false, 256, 256, 8, 2, 256, false, 4},
                                                               Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4, 2},
                                                               Moe3GemmTestParams{1, true, 512, 1024, 8, 2, 64, false, 4},
-                                                              Moe3GemmTestParams{2, true, 512, 1024, 8, 2, 64, false, 4})));
+                                                              Moe3GemmTestParams{2, true, 512, 1024, 8, 2, 64, false, 4},
+                                                              Moe3GemmTestParams{1, true, 512, 2048, 16, 4, 64, false, 8},
+                                                              Moe3GemmTestParams{2, true, 512, 2048, 16, 4, 64, false, 8})));
 
 class moe_3gemm_compressed_gpu_u4 : public ::testing::TestWithParam<cldnn::MoERouterFused::RoutingType> {};
 
@@ -2751,10 +2760,12 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              MoeMixedDtypeParams{1, {true}, {false, true}, 32}.with_shared({false}, SIZE_MAX).on_own_gemv(),
                              // u4 groups of 64, sizes of whole 8-group loads, 128 subgroups per token (U4_GROUP_LOAD8 on GPUs with up
                              // to 256 hardware threads): the SHARED_MIXED slot, and the shared expert's own GEMV on load8 (its N_BLOCK 16
-                             // dispatch) with routed u8 experts
+                             // dispatch) with routed u8 experts. The 4096 / 8192 inter sizes give 512 subgroups, up to 1024 threads.
                              MoeMixedDtypeParams{1, {true}, {true}, 64}.with_shared({false}, SIZE_MAX).with_sizes(512, 1024).in_routed_slot(),
                              MoeMixedDtypeParams{4, {true}, {true}, 64}.with_shared({false}, SIZE_MAX).with_sizes(512, 1024).in_routed_slot(),
-                             MoeMixedDtypeParams{4, {false}, {false}, 64}.with_shared({true}, 0).with_sizes(512, 2048).on_own_gemv()),
+                             MoeMixedDtypeParams{4, {false}, {false}, 64}.with_shared({true}, 0).with_sizes(512, 2048).on_own_gemv(),
+                             MoeMixedDtypeParams{1, {true}, {true}, 64}.with_shared({false}, SIZE_MAX).with_sizes(512, 4096).in_routed_slot(),
+                             MoeMixedDtypeParams{4, {false}, {false}, 64}.with_shared({true}, 0).with_sizes(512, 8192).on_own_gemv()),
                          moe_3gemm_compressed_gpu_mixed_dtype::GetTestCaseName);
 
 // u3 experts: decode on the moe_3gemm_int3 batched GEMV, prefill on the moe_3gemm_int3_gemm int8 GEMMs where dynamic
