@@ -46,8 +46,11 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
                                                                         _logger)) {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "CompiledModel::CompiledModel");
 
-    OPENVINO_ASSERT(_graph != nullptr, "Invalid graph handle! Failed to initialize compiled model!");
-    _logger.info("The current compiled model is a %s one", to_string(_graph->get_kind()));
+    if (_graph != nullptr) {
+        _logger.info("The current compiled model is a %s one", to_string(_graph->get_kind()));
+    } else {
+        _logger.debug("The current compiled model doesn't have any graph handle.");
+    }
 
     // Register the compiler schedules and IO layouts sections if not already present
     if (!_hsmSectionsRegistry.has_section_of_type(SectionTypeCode::IO_LAYOUTS)) {
@@ -67,9 +70,9 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
             std::make_shared<IOLayoutsSection>(std::move(inputLayouts), std::move(outputLayouts)));
     }
 
-    if (!_hsmSectionsRegistry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) &&
+    if (_graph != nullptr && !_hsmSectionsRegistry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) &&
         !_hsmSectionsRegistry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE)) {
-        switch (graph->get_kind()) {
+        switch (_graph->get_kind()) {
         case GraphKind::Weightless:
             _hsmSectionsRegistry.register_section(std::make_shared<ELFInitSchedulesSection>(graph));
             [[fallthrough]];
@@ -88,7 +91,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
 
     // Immediate-init path: when weights load is not deferred, initialize the graph now.
     // The deferred path (CREATE_EXECUTOR off or DEFER_WEIGHTS_LOAD on) is handled in create_infer_request().
-    if (config.get<CREATE_EXECUTOR>() && !config.get<DEFER_WEIGHTS_LOAD>()) {
+    if (_graph != nullptr && config.get<CREATE_EXECUTOR>() && !config.get<DEFER_WEIGHTS_LOAD>()) {
         _graph->initialize(config);
     } else {
         _logger.info("Graph initialize is deferred; weights will be loaded on the first infer request creation.");

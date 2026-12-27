@@ -26,7 +26,8 @@ public:
      * @param model The IR of the model to be compiled
      * @param plugin Pointer towards the NPU plugin instance
      * @param device Backend specific object through which inference requests can be created
-     * @param graph Object holding the graph handle along with distinct fields for metadata
+     * @param graph Object holding the graph handle along with distinct fields for metadata. Can be set to nullptr, in
+     * which case several compiled model operations will not be available (e.g. cannot @ref create_infer_request ).
      * @param hsmSectionsRegistry Contains the information required to export the compiled model and provides the API
      * to do so
      * @param config Custom configuration object
