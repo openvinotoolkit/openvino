@@ -558,6 +558,7 @@ def parse_input_parameters(parameter_string, input_names, ports=None):
 def parse_scale_or_mean(parameter_string, input_info, ports=None):
     # Parse parameter string like "input0[value0],input1[value1]" or "[value]" (applied to all inputs)
     return_value = {}
+    named_inputs = set()
     if parameter_string:
         matches = re.findall(r'(.*?)\[(.*?)\],?', parameter_string)
         if matches:
@@ -567,6 +568,9 @@ def parse_scale_or_mean(parameter_string, input_info, ports=None):
                 if input_name != '':
                     if ports is not None:
                         input_name = resolve_input_name(input_name, ports)
+                    if input_name in named_inputs:
+                        raise Exception(f"Multiple values are provided for input '{input_name}' in '{parameter_string}'.")
+                    named_inputs.add(input_name)
                     return_value[input_name] = f_value
                 else:
                     for input in input_info:

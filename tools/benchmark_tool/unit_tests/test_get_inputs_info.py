@@ -95,6 +95,16 @@ class TestGetInputsInfo(unittest.TestCase):
             get_inputs_info("87[2,3,8,8],input.1[4,3,8,8]", "", "", 0, "", "", model.inputs)
         with self.assertRaisesRegex(Exception, "Multiple values"):
             get_inputs_info("", "", "pixel_values[NCHW],87[NHWC]", 0, "", "", model.inputs)
+        with self.assertRaisesRegex(Exception, "Multiple values"):
+            get_inputs_info("", "", "", 0, "87[1,2,3],input.1[4,5,6]", "", model.inputs)
+        with self.assertRaisesRegex(Exception, "Multiple values"):
+            get_inputs_info("", "", "", 0, "", "input.1[4,5,6],pixel_values[1,2,3]", model.inputs)
+
+    def test_named_mean_and_scale_override_value_for_all_inputs(self):
+        model = make_model()
+        info, _ = get_inputs_info("", "", "[NCHW]", 0, "[2,2,2],input.1[4,4,4]", "[1,1,1],87[3,3,3]", model.inputs)
+        np.testing.assert_array_equal(info[0].scale, [4.0, 4.0, 4.0])
+        np.testing.assert_array_equal(info[0].mean, [3.0, 3.0, 3.0])
 
     def test_data_shapes_from_several_names_are_combined(self):
         model = make_dynamic_model()
