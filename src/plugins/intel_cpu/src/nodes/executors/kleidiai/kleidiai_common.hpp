@@ -3,6 +3,7 @@
 //
 #pragma once
 
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -438,6 +439,51 @@ private:
                mopaInterface.get_n_step() == m_packed_n_step && mopaInterface.get_m_step() == m_packed_m_step;
     }
 
+    static void restoreNonFiniteF32Sme2Outputs(const float* lhsTile,
+                                               size_t lhsStrideBytes,
+                                               const uint8_t* rhsPackedTile,
+                                               float* dstTile,
+                                               size_t dstStrideRowBytes,
+                                               size_t dstStrideColBytes,
+                                               size_t mIter,
+                                               size_t nIter,
+                                               size_t K,
+                                               size_t nr) {
+        if (nr == 0 || mIter == 0 || nIter == 0) {
+            return;
+        }
+
+        const size_t rhsBlockStrideFloats = nr * (K + 1);
+        const auto* lhsBytes = reinterpret_cast<const uint8_t*>(lhsTile);
+        auto* dstBytes = reinterpret_cast<uint8_t*>(dstTile);
+
+        for (size_t r = 0; r < mIter; ++r) {
+            const auto* lhsRow = reinterpret_cast<const float*>(lhsBytes + r * lhsStrideBytes);
+            auto* dstRowBytes = dstBytes + r * dstStrideRowBytes;
+
+            for (size_t c = 0; c < nIter; ++c) {
+                auto* outPtr = reinterpret_cast<float*>(dstRowBytes + c * dstStrideColBytes);
+                // Unclamped [-inf, +inf] fclamp turns NaN into -inf, so !isfinite catches NaN, +inf, and -inf.
+                if (std::isfinite(*outPtr)) {
+                    continue;
+                }
+
+                const size_t blockIdx = c / nr;
+                const size_t colInBlock = c % nr;
+                const float* block = reinterpret_cast<const float*>(rhsPackedTile) + blockIdx * rhsBlockStrideFloats;
+
+                // Keep FP32 accumulation so FiniteOverflowCancellation produces NaN rather than cancelling in FP64.
+                float acc = 0.0F;
+                for (size_t k = 0; k < K; ++k) {
+                    const float prod = lhsRow[k] * block[(k + 1) * nr + colInBlock];
+                    acc += prod;
+                }
+                acc += block[colInBlock];
+                *outPtr = acc;
+            }
+        }
+    }
+
 public:
     uKernel(size_t N, size_t K, MemoryPtr& lhsPackedMem) : lhsPackedMem(lhsPackedMem) {
         this->N = N;
@@ -552,6 +598,9 @@ public:
             cpu_parallel->parallel_for(num_chunks, [&](size_t chunk_idx) {
                 const size_t start_block = (chunk_idx * n_blocks) / num_chunks;
                 const size_t end_block = ((chunk_idx + 1) * n_blocks) / num_chunks;
+                size_t n_iter = 0;
+                size_t rhs_offset = 0;
+                size_t dst_offset = 0;
                 bool layoutValid = false;
                 const bool svlValid = runWithSmeSvL(m_packed_svl, [&] {
                     layoutValid =
@@ -560,9 +609,9 @@ public:
                         return;
                     }
                     const size_t n_start = start_block * n_step;
-                    const size_t n_iter = std::min(N, end_block * n_step) - n_start;
-                    const size_t rhs_offset = mlaInterface.get_rhs_packed_offset(n_start, K);
-                    const size_t dst_offset = mlaInterface.get_dst_offset(0, n_start, dst_stride_row);
+                    n_iter = std::min(N, end_block * n_step) - n_start;
+                    rhs_offset = mlaInterface.get_rhs_packed_offset(n_start, K);
+                    dst_offset = mlaInterface.get_dst_offset(0, n_start, dst_stride_row);
                     kai_run_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla(1,
                                                                             n_iter,
                                                                             K,
@@ -576,6 +625,16 @@ public:
                                                                             std::numeric_limits<float>::infinity());
                 });
                 OPENVINO_ASSERT(svlValid && layoutValid, "Incompatible KleidiAI SME2 GEMV worker state");
+                restoreNonFiniteF32Sme2Outputs(lhs,
+                                               static_cast<size_t>(K) * sizeof(float),
+                                               rhs_packed + rhs_offset,
+                                               dst + dst_offset / sizeof(float),
+                                               dst_stride_row,
+                                               dst_stride_col,
+                                               1,
+                                               n_iter,
+                                               K,
+                                               m_packed_n_step);
             });
         } else {
             const size_t m_blocks = (M + m_packed_m_step - 1) / m_packed_m_step;
@@ -629,6 +688,8 @@ public:
                 const size_t m_iter = std::min(M, end_m_block * m_packed_m_step) - m_start;
                 const size_t n_start = start_n_block * m_packed_n_step;
                 const size_t n_iter = std::min(N, end_n_block * m_packed_n_step) - n_start;
+                size_t rhs_offset = 0;
+                size_t dst_offset = 0;
                 bool layoutValid = false;
                 const bool svlValid = runWithSmeSvL(m_packed_svl, [&] {
                     layoutValid = hasCompatiblePackedLayout(mopaInterface.get_n_step());
@@ -636,8 +697,8 @@ public:
                         return;
                     }
                     const size_t lhs_offset = mopaInterface.get_lhs_packed_offset(m_start, K);
-                    const size_t rhs_offset = mopaInterface.get_rhs_packed_offset(n_start, K);
-                    const size_t dst_offset = mopaInterface.get_dst_offset(m_start, n_start, dst_stride_row);
+                    rhs_offset = mopaInterface.get_rhs_packed_offset(n_start, K);
+                    dst_offset = mopaInterface.get_dst_offset(m_start, n_start, dst_stride_row);
                     mopaInterface.run_matmul(m_iter,
                                              n_iter,
                                              K,
@@ -650,6 +711,16 @@ public:
                                              std::numeric_limits<float>::infinity());
                 });
                 OPENVINO_ASSERT(svlValid && layoutValid, "Incompatible KleidiAI SME2 MOPA worker state");
+                restoreNonFiniteF32Sme2Outputs(lhs + static_cast<size_t>(m_start) * static_cast<size_t>(K),
+                                               static_cast<size_t>(K) * sizeof(float),
+                                               rhs_packed + rhs_offset,
+                                               dst + dst_offset / sizeof(float),
+                                               dst_stride_row,
+                                               dst_stride_col,
+                                               m_iter,
+                                               n_iter,
+                                               K,
+                                               m_packed_n_step);
             });
         }
     }
