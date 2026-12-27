@@ -107,7 +107,7 @@ Glossary of terms used in OpenVINO™
 |   Represents basic inference profiling information per operation.
 
 | *ov::Layout*
-|   Image data layout refers to the representation of images batch. Layout shows a sequence of 4D or 5D tensor data in memory. A typical NCHW format represents pixel in horizontal direction, rows by vertical dimension, planes by channel and images into batch. See also [Layout API Overview](./OV_Runtime_UG/layout_overview.md).
+|   Image data layout refers to the representation of images batch. Layout shows a sequence of 4D or 5D tensor data in memory. A typical NCHW format represents pixel in horizontal direction, rows by vertical dimension, planes by channel and images into batch. See also :doc:`Layout API Overview <../../openvino-workflow/running-inference/optimize-inference/optimize-preprocessing/layout-api-overview>`.
 
 | *ov::element::Type*
 |   Represents data element type. For example, f32 is 32-bit floating point, f16 is 16-bit floating point.
