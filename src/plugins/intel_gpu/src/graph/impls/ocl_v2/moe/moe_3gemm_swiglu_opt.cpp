@@ -523,7 +523,15 @@ bool can_use_u4_group_load8(const RuntimeParams& params) {
     // the N_BLOCK 16 dispatch {.., SG, N / 16} / {1, SG, SUBGROUP_NUM} uniform.
     const bool whole_loads = config.hidden_size % (8 * 64) == 0 && config.inter_size % (8 * 64) == 0;
     static_assert((8 * 64) % (16 * SUBGROUP_NUM) == 0, "U4_GROUP_LOAD8 needs N a multiple of 16 * SUBGROUP_NUM");
-    return sg32 && fills_gpu && f16_activations && u4_weights && groups_of_64 && whole_loads;
+    // Unlike MOE_WIDE, it stages x2[K] (half) and xg_sum[K / FAKE_GROUP_SIZE] (float) in SLM, K = hidden or inter size
+    const size_t fake_gs = get_gemv_iteration_size(params);
+    const auto slm_bytes = [&](size_t k) {
+        return k * sizeof(uint16_t) + k / fake_gs * sizeof(float);
+    };
+    // Headroom for the kernel's other __local arrays and compiler-owned SLM
+    constexpr size_t slm_headroom = 1024;
+    const bool fits_slm = std::max(slm_bytes(config.hidden_size), slm_bytes(config.inter_size)) + slm_headroom <= info.max_local_mem_size;
+    return sg32 && fills_gpu && f16_activations && u4_weights && groups_of_64 && whole_loads && fits_slm;
 }
 
 // MOE_WIDE of moe_3gemm_swiglu_mlp.cl: 4-bit routed experts read 4 bytes of a row per lane (8 K-elements, inside one group)
