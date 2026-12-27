@@ -46,7 +46,9 @@ ov::pass::MVNFusionWithoutConstants::MVNFusionWithoutConstants() {
     // (x - ReduceMean(x, axes))
     //     `------mean1-------'
     auto mean1_axes = wrap_type<v0::Constant>();
-    auto mean1 = wrap_type<v1::ReduceMean>({x, mean1_axes});
+    // MVN keeps reduced axes; skip fusion when keep_dims=false so NumPy-style
+    // broadcasting of the reduction output is not rewritten as MVN.
+    auto mean1 = wrap_type<v1::ReduceMean>({x, mean1_axes}, {{"keep_dims", true}});
 
     // (x - ReduceMean(x, axes))
     // `-sub1------------------'
@@ -55,7 +57,7 @@ ov::pass::MVNFusionWithoutConstants::MVNFusionWithoutConstants() {
     // Sqrt(ReduceMean((x - ReduceMean(x, axes)) ^ 2))
     //                     `---mean2----------'
     auto mean2_axes = wrap_type<v0::Constant>();
-    auto mean2 = wrap_type<v1::ReduceMean>({x, mean2_axes});
+    auto mean2 = wrap_type<v1::ReduceMean>({x, mean2_axes}, {{"keep_dims", true}});
 
     // Sqrt(ReduceMean((x - ReduceMean(x, axes)) ^ 2))
     //                 `-sub2------------------'
@@ -75,7 +77,7 @@ ov::pass::MVNFusionWithoutConstants::MVNFusionWithoutConstants() {
     // Sqrt(ReduceMean((x - ReduceMean(x, axes)) ^ 2))
     //     `---mean3--------------------------------'
     auto mean3_axes = wrap_type<v0::Constant>();
-    auto mean3 = wrap_type<v1::ReduceMean>({squareOperation, mean3_axes});
+    auto mean3 = wrap_type<v1::ReduceMean>({squareOperation, mean3_axes}, {{"keep_dims", true}});
 
     auto const_0_5 = wrap_type<v0::Constant>(pattern::value_matches("0.5"));
     auto eps = wrap_type<v0::Constant>();
@@ -229,7 +231,7 @@ ov::pass::MVNFusionWithConstantsInside::MVNFusionWithConstantsInside() {
     // (x - ReduceMean(x, axes))^2
     //     `------mean1-------'
     auto mean1_axes = wrap_type<v0::Constant>();
-    auto mean1 = wrap_type<v1::ReduceMean>({x, mean1_axes});
+    auto mean1 = wrap_type<v1::ReduceMean>({x, mean1_axes}, {{"keep_dims", true}});
 
     // (x - ReduceMean(x, axes))^2
     // `-squared_difference------'
@@ -238,7 +240,7 @@ ov::pass::MVNFusionWithConstantsInside::MVNFusionWithConstantsInside() {
     // 1 / Sqrt(ReduceMean((x - ReduceMean(x, axes)) ^ 2) + eps)
     //         `---mean2--------------------------------'
     auto mean2_axes = wrap_type<v0::Constant>();
-    auto mean2 = wrap_type<v1::ReduceMean>({squared_difference, mean2_axes});
+    auto mean2 = wrap_type<v1::ReduceMean>({squared_difference, mean2_axes}, {{"keep_dims", true}});
 
     // 1 / Sqrt(ReduceMean((x - ReduceMean(x, axes)) ^ 2) + eps)
     //         `------------------------------------------add--'

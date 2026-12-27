@@ -25,6 +25,7 @@ class TRANSFORMATIONS_API MVNFusionWithConstantsInside;
  * @ingroup ov_transformation_common_api
  * @brief MVNFusion transformation replaces group of
  * operations: (x - ReduceMean(x, axes)) / (Sqrt(ReduceMean((x - ReduceMean(x, axes)) ^ 2)) + eps) to MVN op.
+ * ReduceMean nodes in the pattern must have keep_dims=true so fusion does not change broadcast semantics.
  */
 class ov::pass::MVNFusionWithoutConstants : public ov::pass::MatcherPass {
 public:
@@ -36,7 +37,7 @@ public:
  * @ingroup ov_transformation_common_api
  * @brief MVNFusion transformation replaces group of
  * operations: gamma * (x - ReduceMean(x, axes)) / (Sqrt(ReduceMean((x - ReduceMean(x, axes)) ^ 2)) + eps) + beta to MVN
- * op.
+ * op. ReduceMean nodes in the pattern must have keep_dims=true so fusion does not change broadcast semantics.
  */
 class ov::pass::MVNFusionWithConstantsInside : public ov::pass::MatcherPass {
 public:
