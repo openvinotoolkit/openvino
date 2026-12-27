@@ -10,6 +10,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/io_layouts_section.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/read_write.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/hsm_sections_registry.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/compiler_schedules_pack_info_section.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/cre_token.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/cre.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/isection_instance_evaluator.hpp

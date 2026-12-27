@@ -40,15 +40,15 @@ std::optional<std::shared_ptr<ISection>> BatchSizeSection::decode(const ov::runt
 
     int64_t batch_size;
     if (section.tag().is_pointer()) {
-        logger.warning("Malformed section tag: the received tag has pointer type instead of inline");
+        logger.error("Malformed section tag: the received tag has pointer type instead of inline");
         return std::nullopt;
     }
     // Inline sections are expected to have a fixed size of 24 bytes. For this reason, we are not checking the two sides
     // to be equal
     if (section.size() < sizeof(batch_size)) {
-        logger.warning("Malformed payload: received a payload of size %zu. Expected size: %zu",
-                       section.size(),
-                       sizeof(batch_size));
+        logger.error("Malformed payload: received a payload of size %zu. Expected size: %zu",
+                     section.size(),
+                     sizeof(batch_size));
         return std::nullopt;
     }
 

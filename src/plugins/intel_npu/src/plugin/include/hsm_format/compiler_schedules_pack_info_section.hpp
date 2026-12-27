@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <map>
+#include <set>
+#include <vector>
+
 #include "hsm_format/isection.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
 
@@ -12,7 +16,7 @@ namespace intel_npu {
 class CompilerSchedulesPackInfoSection final : public ISection {
 public:
     explicit CompilerSchedulesPackInfoSection(std::vector<SectionID> priority_queue,
-                                              std::map<SectionID, std::vector<SectionID>> main_to_inits);
+                                              std::map<SectionID, std::set<SectionID>> main_to_inits);
 
     std::vector<std::shared_ptr<CREToken>> get_cre_tokens(
         const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const override;
@@ -23,7 +27,7 @@ public:
 
 private:
     std::vector<SectionID> m_priority_queue;
-    std::map<SectionID, std::vector<SectionID>> m_main_to_inits;
+    std::map<SectionID, std::set<SectionID>> m_main_to_inits;
 
     Logger m_logger;
 };

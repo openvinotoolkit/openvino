@@ -157,13 +157,13 @@ std::optional<std::shared_ptr<ISection>> RuntimeRequirementsSection::decode(cons
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::RUNTIME_REQUIREMENTS),
                     "Logic error: the decoder received a section of the wrong type");
     if (section.tag().is_inline()) {
-        logger.warning("Malformed section tag: the received tag has inline type instead of pointer");
+        logger.error("Malformed section tag: the received tag has inline type instead of pointer");
         return std::nullopt;
     }
 
     const size_t section_length = section.size();
     if (section_length < MINIMUM_RUNTIME_REQUIREMENTS_SIZE) {
-        logger.warning("The runtime requirements section is too small");
+        logger.error("The runtime requirements section is too small");
         return std::nullopt;
     }
 
@@ -187,12 +187,12 @@ std::optional<std::shared_ptr<ISection>> RuntimeRequirementsSection::decode(cons
         compat::Parser parser(full_payload_view, std::vector<std::string>());
         parsed_content = parser.getAttributes();
     } catch (const std::exception& ex) {
-        logger.warning("The content of the runtime requirements section is malformed: %s", ex.what());
+        logger.error("The content of the runtime requirements section is malformed: %s", ex.what());
         return std::nullopt;
     }
 
     if (!parsed_content.contains(VERSION_KEY.data())) {
-        logger.warning("Missing runtime requirements version");
+        logger.error("Missing runtime requirements version");
         return std::nullopt;
     }
 
@@ -204,12 +204,12 @@ std::optional<std::shared_ptr<ISection>> RuntimeRequirementsSection::decode(cons
     try {
         parsed_version = MajorMinorVersion::from_string(serialized_version);
     } catch (const std::exception& ex) {
-        logger.warning("Failed to parse the runtime requirements version. Exception: %s", ex.what());
+        logger.error("Failed to parse the runtime requirements version. Exception: %s", ex.what());
         return std::nullopt;
     }
     if (parsed_version.get_major() != CURRENT_RUNTIME_REQUIREMENTS_VERSION.get_major() ||
         parsed_version.get_minor() > CURRENT_RUNTIME_REQUIREMENTS_VERSION.get_minor()) {
-        logger.warning("Unsupported runtime requirements version: %s", parsed_version.to_string().data());
+        logger.error("Unsupported runtime requirements version: %s", parsed_version.to_string().data());
         return std::nullopt;
     }
     parsed_content.erase(VERSION_KEY.data());
@@ -223,7 +223,7 @@ std::optional<std::shared_ptr<ISection>> RuntimeRequirementsSection::decode(cons
         try {
             cre = CRE::from_string(serialized_cre);
         } catch (const std::exception& ex) {
-            logger.warning("Failed to parse the CRE. Exception: %s", ex.what());
+            logger.error("Failed to parse the CRE. Exception: %s", ex.what());
             return std::nullopt;
         }
 
@@ -247,19 +247,18 @@ std::optional<std::shared_ptr<ISection>> RuntimeRequirementsSection::decode(cons
         try {
             std::tie(section_type, section_id) = section_type_and_id_from_string(section_type_and_id_string);
         } catch (const std::exception& ex) {
-            logger.warning("Failed to parse the runtime requiements key %s. Exception: %s",
-                           section_type_and_id_string.data(),
-                           ex.what());
+            logger.error("Failed to parse the runtime requiements key %s. Exception: %s",
+                         section_type_and_id_string.data(),
+                         ex.what());
             return std::nullopt;
         }
         if (!section_id.has_value()) {
-            logger.warning(
-                "Missing section ID. The keys within the NPU plugin runtime requirements should contain both "
-                "section type and ID");
+            logger.error("Missing section ID. The keys within the NPU plugin runtime requirements should contain both "
+                         "section type and ID");
             return std::nullopt;
         }
         if (sections_requirements.contains(section_id.value()) || section_id_to_type.contains(section_id.value())) {
-            logger.warning("Found the same section ID more than once within the runtime requirements");
+            logger.error("Found the same section ID more than once within the runtime requirements");
             return std::nullopt;
         }
 

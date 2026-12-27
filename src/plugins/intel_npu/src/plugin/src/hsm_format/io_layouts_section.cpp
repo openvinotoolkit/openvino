@@ -60,7 +60,7 @@ std::optional<std::shared_ptr<ISection>> IOLayoutsSection::decode(const ov::runt
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::IO_LAYOUTS),
                     "Logic error: the decoder received a section of the wrong type");
     if (section.tag().is_inline()) {
-        logger.warning("Malformed section tag: the received tag has inline type instead of pointer");
+        logger.error("Malformed section tag: the received tag has inline type instead of pointer");
         return std::nullopt;
     }
 

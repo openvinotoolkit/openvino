@@ -19,7 +19,6 @@ constexpr std::string_view INVALID_STATE_MESSAGE = "Invalid state";
 constexpr std::string_view NEW_PAGE_ALIGNED_BUFFER_MESSAGE =
     "A new, page aligned buffer of size %zu has been allocated to host a compiled model";
 constexpr std::string_view NULL_GRAPH_MESSAGE = "The section's code cannot operate on a null \"graph\" object";
-constexpr std::string_view SECTION_TOO_SHORT_MESSAGE = "The given section is too short";
 constexpr size_t SIZE_OF_INIT_SCHEDULE_SIZE = sizeof(uint64_t);
 
 constexpr size_t NUMBER_OF_INITS_SIZE = sizeof(uint16_t);
@@ -121,7 +120,7 @@ std::optional<std::shared_ptr<ISection>> ELFMainScheduleSection::decode(const ov
                         section.tag().id() == static_cast<uint32_t>(SectionTypeCode::DYNAMIC_SCHEDULE),
                     "Logic error: the decoder received a section of the wrong type");
     if (section.tag().is_inline()) {
-        logger.warning("Malformed section tag: the received tag has inline type instead of pointer");
+        logger.error("Malformed section tag: the received tag has inline type instead of pointer");
         return std::nullopt;
     }
 
@@ -264,11 +263,11 @@ std::optional<std::shared_ptr<ISection>> ELFInitSchedulesSection::decode(const o
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::ELF_INIT_SCHEDULES),
                     "Logic error: the decoder received a section of the wrong type");
     if (section.tag().is_inline()) {
-        logger.warning("Malformed section tag: the received tag has inline type instead of pointer");
+        logger.error("Malformed section tag: the received tag has inline type instead of pointer");
         return std::nullopt;
     }
     if (section.size() < MINIMUM_INIT_SCHEDULES_SECTION_SIZE) {
-        logger.error(SECTION_TOO_SHORT_MESSAGE.data());
+        logger.error("The given section is too short");
         return std::nullopt;
     }
 
@@ -403,7 +402,7 @@ std::optional<std::shared_ptr<ISection>> DynamicScheduleSection::decode(const ov
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::DYNAMIC_SCHEDULE),
                     "Logic error: the decoder received a section of the wrong type");
     if (section.tag().is_inline()) {
-        logger.warning("Malformed section tag: the received tag has inline type instead of pointer");
+        logger.error("Malformed section tag: the received tag has inline type instead of pointer");
         return std::nullopt;
     }
 

@@ -57,15 +57,15 @@ std::optional<std::shared_ptr<ISection>> EncryptedSchedulesFlagSection::decode(
 
     uint8_t flag;
     if (section.tag().is_pointer()) {
-        logger.warning("Malformed section tag: the received tag has pointer type instead of inline");
+        logger.error("Malformed section tag: the received tag has pointer type instead of inline");
         return std::nullopt;
     }
     // Inline sections are expected to have a fixed size of 24 bytes. For this reason, we are not checking the two sides
     // to be equal
     if (section.size() < sizeof(flag)) {
-        logger.warning("Malformed payload: received a payload of size %zu. Expected size: %zu",
-                       section.size(),
-                       sizeof(flag));
+        logger.error("Malformed payload: received a payload of size %zu. Expected size: %zu",
+                     section.size(),
+                     sizeof(flag));
         return std::nullopt;
     }
 
@@ -75,7 +75,7 @@ std::optional<std::shared_ptr<ISection>> EncryptedSchedulesFlagSection::decode(
     logger.debug("Read the encryption flag %" PRIu8, flag);
 
     if (flag != FLAG_TRUE_VALUE && flag != FLAG_FALSE_VALUE) {
-        logger.warning("Invalid encryption flag value read while decoding the section. Value: %" PRIu8, flag);
+        logger.error("Invalid encryption flag value read while decoding the section. Value: %" PRIu8, flag);
         return std::nullopt;
     }
 
