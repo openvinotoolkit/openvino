@@ -1833,6 +1833,7 @@ struct mvn_5d_forced_params {
     float first_outlier = 0.f;  // if non-zero: first voxel of each channel is this value, all others are 0
     float alternating = 0.f;    // if non-zero: inputs alternate +alternating / -alternating
     float last_outlier = 0.f;   // if non-zero: last voxel of each channel is this value
+    float half_step = 0.f;      // if non-zero: no noise, second half of each channel is offset + half_step
 };
 
 class mvn_5d_forced_kernel_test : public ::testing::TestWithParam<mvn_5d_forced_params> {};
@@ -1857,6 +1858,8 @@ TEST_P(mvn_5d_forced_kernel_test, run) {
             src[i] = (i % 2 == 0) ? p.alternating : -p.alternating;
         if (p.last_outlier != 0.f && i % S == S - 1)
             src[i] = p.last_outlier;
+        if (p.half_step != 0.f)
+            src[i] = p.offset + (i % S >= S / 2 ? p.half_step : 0.f);
     }
 
     const layout in_l{ov::PartialShape(p.shape), p.dt, format::bfzyx};
@@ -1931,7 +1934,12 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 3, 32, 32, 20}, true, true, 0.f, 0.f, 1e19f},
         // opposite extremes: the difference of the means overflows although the mean is 0
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 2}, false, true, 0.f, 0.f, 3e38f},
-        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 257}, false, true, 0.f, 3e38f, 0.f, -3e38f}));
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 257}, false, true, 0.f, 3e38f, 0.f, -3e38f},
+        // {1e8, 1e8 + 16}: the mean 1e8 + 8 is representable and must not be lost to split rounding (merge and per-item paths)
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 2}, false, true, 1e8f, 0.f, 0.f, 0.f, 16.f},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 512}, false, true, 1e8f, 0.f, 0.f, 0.f, 16.f},
+        // two samples per work-item, {1e6, 1e6 + 0.125}: biased partial means would double the variance
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 512}, true, true, 1e6f, 0.f, 0.f, 0.f, 0.125f}));
 
 // f16 and f32 channels-last MVNs in one network are compiled into one program; each must keep its own statistics helpers.
 TEST(mvn_gpu_test, bzyxf_mixed_precision_in_one_program) {

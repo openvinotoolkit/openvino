@@ -21,17 +21,26 @@
 #define SCALED_M2 (INPUT0_TYPE_SIZE == 4)
 #define RSQRT_S   rsqrt((float)S_SIZE)
 
+// mean + (x - mean) * w with one rounding; only when x - mean overflows (opposite extremes) is it formed at half scale.
+inline float FUNC(mean_step)(float mean, float x, float w) {
+    const float d = x - mean;
+    return isinf(d) ? (mean * 0.5f + (x * 0.5f - mean * 0.5f) * w) * 2.f : mean + d * w;
+}
+
+// (x - mean) / sqrt(S_SIZE) without overflowing the difference.
+inline float FUNC(scaled_diff)(float x, float mean) {
+    const float d = x - mean;
+    return isinf(d) ? (x * 0.5f - mean * 0.5f) * RSQRT_S * 2.f : d * RSQRT_S;
+}
+
 // Chan et al. merge of (count, mean, M2) accumulators; FUNC keeps it per kernel since SCALED_M2 depends on the type.
 inline void FUNC(merge_stats)(float* n, float* mean, float* m2, float nb, float mb, float m2b) {
     const float total = *n + nb;
     if (total > 0.f) {
         const float frac = nb / total;
 #if SCALED_M2
-        // Halved difference: mb - mean can overflow for opposite extremes; each step stays between the two means.
-        const float dh = mb * 0.5f - *mean * 0.5f;
-        *mean += dh * frac;
-        *mean += dh * frac;
-        const float ds = dh * RSQRT_S * 2.f;
+        const float ds = FUNC_CALL(scaled_diff)(mb, *mean);
+        *mean = FUNC_CALL(mean_step)(*mean, mb, frac);
         *m2 += m2b + ds * (ds * ((*n) * frac));
 #else
         const float d = mb - *mean;
@@ -74,10 +83,9 @@ KERNEL(mvn_bzyxf_stats)(const __global INPUT0_TYPE* input, __global float* parti
         unroll_for (uint f = 0; f < F_NUM; ++f) {
             const float v = (float)p[f];
 #if SCALED_M2
-            const float dh = v * 0.5f - mean[f] * 0.5f;
-            mean[f] += dh * rcp;
-            mean[f] += dh * rcp;
-            m2[f] = fma(dh * RSQRT_S * 2.f, (v * 0.5f - mean[f] * 0.5f) * RSQRT_S * 2.f, m2[f]);
+            const float ds = FUNC_CALL(scaled_diff)(v, mean[f]);
+            mean[f] = FUNC_CALL(mean_step)(mean[f], v, rcp);
+            m2[f] = fma(ds, FUNC_CALL(scaled_diff)(v, mean[f]), m2[f]);
 #else
             const float d = v - mean[f];
             mean[f] += d * rcp;
