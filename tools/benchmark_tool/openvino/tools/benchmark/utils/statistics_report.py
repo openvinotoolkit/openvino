@@ -23,6 +23,10 @@ class StatisticsReport(metaclass = abc.ABCMeta):
         def __init__(self, report_type, report_folder):
             self.report_type = report_type
             self.report_folder = report_folder
+            # All writers join report_folder with a file name; create it so a
+            # finished benchmark is not lost when the folder does not exist yet.
+            if report_folder:
+                os.makedirs(report_folder, exist_ok=True)
 
     class Category(Enum):
         COMMAND_LINE_PARAMETERS = 0,
