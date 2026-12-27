@@ -3291,3 +3291,71 @@ TEST(concat_5d_bzyxf_impl, mixed_layouts_not_forced) {
         }
     }
 }
+
+// Two concats share a bzyxf reorder; the one falling back to a bfzyx constant's format must not retarget it.
+TEST(concat_5d_bzyxf_impl, shared_reorder_with_constant_fallback) {
+    auto& engine = get_test_engine();
+    const std::vector<ov::Shape> shapes = {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}};
+    const ov::Shape out_shape = {1, 11, 4, 6, 5};
+    const size_t spatial = 4 * 6 * 5;
+
+    for (bool const_concat_first : {false, true}) {
+        for (bool optimize : {false, true}) {
+            std::vector<std::vector<float>> ref;
+            std::vector<memory::ptr> mems;
+            for (size_t i = 0; i < shapes.size(); ++i) {
+                const layout l{ov::PartialShape(shapes[i]), data_types::f32, format::bfzyx};
+                std::vector<float> vals(ov::shape_size(shapes[i]));
+                for (size_t k = 0; k < vals.size(); ++k)
+                    vals[k] = static_cast<float>(static_cast<int>((k * 7 + i) % 17) - 8);
+                auto mem = engine.allocate_memory(l);
+                set_values(mem, vals);
+                ref.push_back(std::move(vals));
+                mems.push_back(mem);
+            }
+            auto const_mem = engine.allocate_memory(mems[1]->get_layout());
+            set_values(const_mem, ref[1]);
+
+            topology topo;
+            topo.add(input_layout("input0", mems[0]->get_layout()));
+            topo.add(input_layout("input1", mems[1]->get_layout()));
+            topo.add(data("const1", const_mem));
+            topo.add(reorder("to_fmt0", input_info("input0"), format::bzyxf, data_types::f32));
+            topo.add(reorder("to_fmt1", input_info("input1"), format::bzyxf, data_types::f32));
+            auto add_runtime_concat = [&] {
+                topo.add(concatenation("concat_rt", {input_info("to_fmt0"), input_info("to_fmt1")}, 1));
+                topo.add(reorder("out_rt", input_info("concat_rt"), format::bfzyx, data_types::f32));
+            };
+            auto add_const_concat = [&] {
+                topo.add(concatenation("concat_const", {input_info("to_fmt0"), input_info("const1")}, 1));
+                topo.add(reorder("out_const", input_info("concat_const"), format::bfzyx, data_types::f32));
+            };
+            if (const_concat_first) {
+                add_const_concat();
+                add_runtime_concat();
+            } else {
+                add_runtime_concat();
+                add_const_concat();
+            }
+
+            ExecutionConfig config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::optimize_data(optimize));
+            network net(engine, topo, config);
+            net.set_input_data("input0", mems[0]);
+            net.set_input_data("input1", mems[1]);
+
+            auto outputs = net.execute();
+            for (const auto* name : {"out_rt", "out_const"}) {
+                mem_lock<float> out(outputs.at(name).get_memory(), get_test_stream());
+                for (size_t f = 0; f < out_shape[1]; ++f) {
+                    const size_t i = f < shapes[0][1] ? 0 : 1;
+                    const size_t fi = i == 0 ? f : f - shapes[0][1];
+                    for (size_t s = 0; s < spatial; ++s)
+                        ASSERT_EQ(out[f * spatial + s], ref[i][fi * spatial + s])
+                            << name << " const_concat_first=" << const_concat_first << " optimize=" << optimize
+                            << " f=" << f << " s=" << s;
+                }
+            }
+        }
+    }
+}

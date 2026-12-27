@@ -223,7 +223,8 @@ bool add_required_reorders::test_format(cldnn::program_node& node, format reques
             continue;
         }
 
-        if (dep->is_type<reorder>()) {
+        // Retargeting a shared reorder would change the input layout of its other users.
+        if (dep->is_type<reorder>() && dep->get_users().size() == 1) {
             const auto& port = dep_with_port.second;
             auto new_layout = dep->get_output_layout(false, port);
             new_layout.format = requested_format;
