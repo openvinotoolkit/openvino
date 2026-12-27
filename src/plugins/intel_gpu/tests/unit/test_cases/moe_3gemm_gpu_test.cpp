@@ -2676,7 +2676,9 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     for (size_t i = 0; i < ref_output.size(); ++i) {
         if (static_cast<float>(output_ptr[i]) != 0.0f)
             all_zero = false;
-        ASSERT_NEAR(static_cast<float>(output_ptr[i]), static_cast<float>(ref_output[i]), tolerance) << "i = " << i;
+        const float ref_value = static_cast<float>(ref_output[i]);
+        // Plus one f16 ULP of the output (at most |x| / 1024), which large K sizes reach
+        ASSERT_NEAR(static_cast<float>(output_ptr[i]), ref_value, tolerance + std::abs(ref_value) / 1024.0F) << "i = " << i;
     }
     ASSERT_FALSE(all_zero) << "output is all zeros - the MoE stage was silently skipped";
 }
