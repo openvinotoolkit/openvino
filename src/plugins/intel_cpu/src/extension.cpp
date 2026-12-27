@@ -18,6 +18,9 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/depth_to_space.hpp"
+#include "openvino/op/dsv4_attention.hpp"
+#include "openvino/op/dsv4_compressor.hpp"
+#include "openvino/op/dsv4_indexer.hpp"
 #include "openvino/op/equal.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/gated_delta_net.hpp"
@@ -223,6 +226,12 @@ OPENVINO_CREATE_EXTENSIONS(std::vector<ov::Extension::Ptr>({
     std::make_shared<ov::OpExtension<ov::op::internal::SelectiveSSM>>(),
     std::make_shared<ov::OpExtension<ov::op::internal::PagedSelectiveSSM>>(),
     std::make_shared<ov::OpExtension<ov::op::internal::PagedCausalConv1D>>(),
+    std::make_shared<ov::OpExtension<ov::op::internal::DSV4Compressor>>(),
+    std::make_shared<ov::OpExtension<ov::op::internal::PagedDSV4Compressor>>(),
+    std::make_shared<ov::OpExtension<ov::op::internal::DSV4Indexer>>(),
+    std::make_shared<ov::OpExtension<ov::op::internal::PagedDSV4Indexer>>(),
+    std::make_shared<ov::OpExtension<ov::op::internal::DSV4Attention>>(),
+    std::make_shared<ov::OpExtension<ov::op::internal::PagedDSV4Attention>>(),
     std::make_shared<ov::OpExtension<ov::op::internal::GatedResidual>>(),
     std::make_shared<ov::OpExtension<ov::op::internal::PagedQSAIndexer>>(),
     std::make_shared<ov::OpExtension<ov::op::internal::QSAIndexer>>(),

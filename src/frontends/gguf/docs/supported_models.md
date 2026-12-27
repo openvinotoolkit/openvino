@@ -23,6 +23,7 @@ Tested models list real checkpoints and their quantization. `—` means no check
 | `bailingmoe2` | Ling-mini-2.0 Q2_K | Sigmoid routing, biased/grouped selection, shared experts |
 | `cohere2` | c4ai-command-r7b-12-2024 Q4_0 | Parallel LayerNorm attention/FFN; RoPE on local layers |
 | `deepseek2-ocr` | DeepSeek-OCR-2 Q4_K_M | Language backbone: dense lead layers, shared/routed experts |
+| `deepseek41` | — | DeepSeek-V4.1 backbone; hyper-connections, sliding-window plus compressed sparse attention, Engram, sqrt-softplus MoE; F32 CPU oracle fixtures; see [DeepSeek-V4.1](#deepseek-v41) |
 | `dflash` | Qwen3.6-35B-A3B Q4_K_M / DFlash BF16 | Context-only cache commits, noncausal noise block, optional post-norms/scales and shared V |
 | `eagle3` | Qwen3-8B Q8_0 / EAGLE3 F16 | Target feature fusion, optional pre-FC/residual norms and vocabulary mapping |
 | `ernie4_5-moe` | ERNIE-4.5-21B-A3B-PT Q4_K_M | Interleaved MoE, biased selection, normalized weights, shared experts |
@@ -158,6 +159,45 @@ Limitations:
   (`EMBEDS_TO_LOGITS` or `split_ngram_embeddings`) and run on the CPU. The GPU `QSAIndexer` accepts only f16 inputs, and the
   GPU does not fuse the hyper-connection mixer.
 - The vision projector is not covered.
+
+## DeepSeek-V4.1
+
+`deepseek41` is the llama.cpp architecture of DeepSeek-V4.1 (for example DeepSeek-V4.1-Flash):
+
+- Four hyper-connection streams mixed by Sinkhorn-normalized matrices (`DSV4_HC_PRE`,
+  `DSV4_HC_POST`), including the output mixer.
+- One shared key/value head with RoPE on the trailing dimensions and inverse RoPE on the output.
+- A raw sliding-window cache plus, per `attention.compress_ratios`, compressed rows: ratio 1 keeps
+  every token, ratio 2 pools token pairs with a softmax gate. Layers may reuse the compressed cache
+  and top-k selection of an earlier layer.
+- A lightning indexer that selects compressed rows, optionally restricted to the candidate blocks
+  of one layer.
+- Engram hashed n-gram embeddings (`NGRAM_HASH` with the file's token map) before listed layers.
+- Sqrt-softplus routed experts with clamped SwiGLU and shared experts.
+
+Design decisions:
+- Compression, indexing and attention are internal operations (`DSV4Compressor`, `DSV4Indexer`,
+  `DSV4Attention`), emitted through `DSV4_COMPRESS`, `DSV4_INDEXER` and `DSV4_ATTENTION`. Their
+  stateful forms keep the raw cache, the compressed rows (F16, latent and index key in one row) and
+  the unfinished pooling pair as states, so prompt chunking does not change the result.
+- `SDPAToPagedAttention` replaces them with `PagedDSV4Compressor`, `PagedDSV4Indexer` and
+  `PagedDSV4Attention`. All caches share the KV block table: the raw and pooling caches hold one row
+  per token, a compressed cache one row per `ratio` tokens of a block, so the block size must be a
+  multiple of the ratio. Positions are contiguous per sequence: a compressed row is visible from the
+  position of its last pooled token.
+- The n-gram lookups of all Engram layers share one token history; `split_ngram_embeddings` moves
+  them to one lookup model whose `ngram_embeddings` output stacks the rows of every lookup layer.
+
+Limitations:
+- Hash-routed layers, NextN (MTP) blocks and gating functions other than sqrt-softplus are rejected.
+- Cache eviction and sparse attention of the continuous batching scheduler cannot be used: the
+  indexer selects compressed rows by logical position.
+- The GPU implementations of the operations are reference OpenCL kernels without subgroup or
+  matrix-engine optimizations. GPU expert layers need a `GatherMatmul` weight type that the GPU
+  plugin supports, as for other MoE architectures.
+- llama.cpp drops prompt rows after the last layer that writes a compressed cache. Its prefill
+  output differs from the unpruned computation that the frontend performs when two or more layers
+  follow that point and the prompt is longer than the window.
 
 ## Inkling 2
 

@@ -73,6 +73,8 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/paged_causal_conv1d_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/paged_causal_conv1d_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/paged_causal_conv1d_ref.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/dsv4.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/dsv4.hpp
     ${CMAKE_CURRENT_LIST_DIR}/paged_gated_delta_net.cpp
     ${CMAKE_CURRENT_LIST_DIR}/paged_gated_delta_net.hpp
     ${CMAKE_CURRENT_LIST_DIR}/paged_gated_delta_net_jit_utils.hpp
@@ -191,6 +193,7 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/paged_attention_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/paged_causal_conv1d_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/paged_causal_conv1d_ref.cl
+    ${CMAKE_CURRENT_LIST_DIR}/dsv4.cl
     ${CMAKE_CURRENT_LIST_DIR}/paged_gated_delta_net_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/paged_gated_delta_net_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/paged_gated_delta_net_short.cl

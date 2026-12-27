@@ -8,10 +8,11 @@ weights are allocated.
 
 ## Coverage status
 
-The catalog contains original-dimensional profiles for 51 of the 52 native architecture
+The catalog contains original-dimensional profiles for 51 of the 53 native architecture
 handlers, including the separate LFM2.5 vocoder, and all 37 supported projector contracts.
 `inkling2` (Inkling 2 Small) is exempt: its published GGUFs store experts as NVFP4 or IQ
-types, which the frontend does not load.
+types, which the frontend does not load. `deepseek41` (DeepSeek-V4.1) is exempt until a
+checkpoint profile is recorded; it is covered by tiny numerical fixtures only.
 It also records the unsupported Gemma3n audio identity in the combined vision checkpoint.
 Tiny numerical fixtures do not substitute for original-dimensional profiles.
 `GGUFGraphRegression.CatalogCoversEveryNativeHandler` and

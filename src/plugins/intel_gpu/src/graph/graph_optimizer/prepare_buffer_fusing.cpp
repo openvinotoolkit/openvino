@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "mvn_inst.h"
+#include "dsv4_inst.h"
 #include "paged_qsa_indexer_inst.h"
 #include "pass_manager.h"
 #include "program_helpers.h"
@@ -664,7 +665,8 @@ bool crop_in_place_optimization::match(const program_node& node,
             return false;
         }
         // The QSA kernels address their activations as dense arrays.
-        if (user->is_type<qsa_indexer>() || user->is_type<paged_qsa_indexer>() || user->is_type<sparse_pa>() || user->is_type<sparse_sdpa>()) {
+        if (user->is_type<qsa_indexer>() || user->is_type<paged_qsa_indexer>() || user->is_type<sparse_pa>() || user->is_type<sparse_sdpa>() ||
+            user->is_type<dsv4>()) {
             return false;
         }
 #ifdef ENABLE_MLIR_FOR_GPU

@@ -154,6 +154,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/nodes/detection_output.cpp
     ${CPU_SRC_DIR}/nodes/detection_output.h
     ${CPU_SRC_DIR}/nodes/dft.cpp
+    ${CPU_SRC_DIR}/nodes/dsv4.cpp
+    ${CPU_SRC_DIR}/nodes/dsv4.h
     ${CPU_SRC_DIR}/nodes/dft.h
     ${CPU_SRC_DIR}/nodes/eltwise.cpp
     ${CPU_SRC_DIR}/nodes/eltwise.h

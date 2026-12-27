@@ -276,6 +276,12 @@ static const TypeToNameMap& get_type_to_name_tbl() {
         {"SelectiveSSM", Type::SelectiveSSM},
         {"PagedSelectiveSSM", Type::PagedSelectiveSSM},
         {"PagedCausalConv1D", Type::PagedCausalConv1D},
+        {"DSV4Compressor", Type::DSV4Compressor},
+        {"PagedDSV4Compressor", Type::PagedDSV4Compressor},
+        {"DSV4Indexer", Type::DSV4Indexer},
+        {"PagedDSV4Indexer", Type::PagedDSV4Indexer},
+        {"DSV4Attention", Type::DSV4Attention},
+        {"PagedDSV4Attention", Type::PagedDSV4Attention},
         {"GatedResidual", Type::GatedResidual},
         {"QSAIndexer", Type::QSAIndexer},
         {"SparseAttention", Type::SparseSDPA},
@@ -426,6 +432,12 @@ std::string NameFromType(const Type type) {
         CASE(SelectiveSSM);
         CASE(PagedSelectiveSSM);
         CASE(PagedCausalConv1D);
+        CASE(DSV4Compressor);
+        CASE(PagedDSV4Compressor);
+        CASE(DSV4Indexer);
+        CASE(PagedDSV4Indexer);
+        CASE(DSV4Attention);
+        CASE(PagedDSV4Attention);
         CASE(GatedResidual);
         CASE(QSAIndexer);
         CASE(SparseSDPA);

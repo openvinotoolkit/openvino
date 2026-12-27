@@ -20,6 +20,7 @@
 #include "crop_inst.h"
 #include "data_inst.h"
 #include "deconvolution_inst.h"
+#include "dsv4_inst.h"
 #include "dynamic_quantize_inst.h"
 #include "eltwise_inst.h"
 #include "experimental_detectron_roi_feature_extractor_inst.hpp"
@@ -2851,7 +2852,8 @@ void primitive_inst::prepare_primitive() {
         do_runtime_in_place_concat();
         update_shape();
 
-        if (_impl_params->output_layouts[0].count() == 0) {
+        // DSV4 ops still write their other outputs and paged caches when no compressed row is produced.
+        if (_impl_params->output_layouts[0].count() == 0 && !get_node().is_type<dsv4>()) {
             GPU_DEBUG_TRACE_DETAIL << id() << " : Skipping because output data is empty " << std::endl;
             set_flag(ExecutionFlags::SKIP);
             // An empty sequence still has to hand the recurrent state through: output 1 is the input state. The copy

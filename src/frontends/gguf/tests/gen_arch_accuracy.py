@@ -9,6 +9,7 @@ Build architecture_oracle.cpp against a CPU-only llama.cpp (include/, ggml/inclu
 link libllama, libggml, libggml-base). The generated NPZs are consumed without llama.cpp.
 """
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -39,6 +40,16 @@ CASES = {
     # Two-token QSA blocks with a two-token budget make the six-token schedule select blocks.
     "qwen4exp": {},
     "qwen4exp-tied": {"architecture": "qwen4exp", "tied": True},
+    # A three-token window, top-2 rows and two-row candidate blocks make the 14-token schedule cross the
+    # window, the ratio-2 carry and both selection levels; layers 2 and 4 read shared caches and picks.
+    "deepseek41": {"ratios": [0, 2, 2, 1, 1, 1], "kv_sources": [1, 3], "index_sources": [1, 3, 5],
+                   "candidate": 3, "engram": [1, 4], "schedule": "1,2,3,4,5;6;7,8,9;10;11;12,13;14"},
+    # Candidate blocks over ratio-2 rows, one routed expert (no renormalization) and no Engram. The
+    # last layer is a kv source: llama.cpp then keeps every row, while its row pruning after the last
+    # kv source drops window rows that later layers still read.
+    "deepseek41-csa": {"architecture": "deepseek41", "ratios": [0, 2, 2, 2, 2], "kv_sources": [1, 4],
+                       "index_sources": [1, 3, 4], "candidate": 1, "used": 1, "window": 4,
+                       "schedule": "1,2,3,4,5,6,7;8;9,10;11;12,13,14,15,16;17"},
     "qwen3next": {}, "qwen3next-legacy": {"architecture": "qwen3next", "legacy": True},
     "qwen3vl": {"qk": True, "mrope": True},
     "qwen3tts": {"qk": True, "mrope": True, "vocab": 3072, "output_vocab": 3072},
@@ -455,7 +466,7 @@ def write_qwen4exp_model(path, tied=False, nextn=False, mtp_head=None):
     w.add_hyper_connection_low_rank(rank)
     w.add_indexer_head_count(index_heads)
     w.add_indexer_key_length(index_dim)
-    w.add_indexer_top_k(2)
+    w.add_indexer_top_k(opts.get("top_k", 2))
     w.add_attention_compress_ratios([0 if r else 2 for r in recurrent])
     w.add_ple_layers([1])
     w.add_ple_ngram_size(ngram)
@@ -737,6 +748,130 @@ def write_lfm_model(path, arch, opts):
     finish(w)
 
 
+def write_deepseek41_model(path, opts):
+    """DeepSeek-V4.1: mHC streams, a sliding raw window, pair (ratio 2) and per-token (ratio 1)
+    compressed caches shared across layers, lightning-indexer top-k with optional two-level
+    candidate blocks, Engram n-gram rows and sqrt-softplus MoE with clamped SwiGLU."""
+    arch = "deepseek41"
+    w = gguf.GGUFWriter(path, arch)
+    d, head, rot, heads, groups, o_rank, q_rank = 16, 32, 8, 4, 2, 8, 12
+    index_dim, hc, experts, ff = 16, 4, 4, 8
+    vocab = opts.get("vocab", 32)
+    index_heads = opts.get("index_heads", 8)
+    ratios = opts["ratios"]
+    layers = len(ratios)
+    used = opts.get("used", 2)
+    w.add_context_length(128)
+    w.add_embedding_length(d)
+    w.add_block_count(layers)
+    w.add_head_count(heads)
+    w.add_head_count_kv(1)
+    w.add_key_length(head)
+    w.add_value_length(head)
+    w.add_rope_dimension_count(rot)
+    w.add_rope_freq_base(10000.)
+    if opts.get("yarn", True):
+        w.add_rope_scaling_type(gguf.RopeScalingType.YARN)
+        w.add_rope_scaling_factor(4.)
+        w.add_rope_scaling_orig_ctx_len(16)
+        w.add_rope_scaling_yarn_beta_fast(32.)
+        w.add_rope_scaling_yarn_beta_slow(1.)
+    w.add_layer_norm_rms_eps(1e-6)
+    w.add_vocab_size(vocab)
+    w.add_tokenizer_model("none")
+    w.add_q_lora_rank(q_rank)
+    w.add_sliding_window(opts.get("window", 3))
+    w.add_expert_count(experts)
+    w.add_expert_used_count(used)
+    w.add_expert_feed_forward_length(ff)
+    w.add_expert_shared_count(1)
+    w.add_expert_weights_scale(1.5)
+    w.add_expert_weights_norm(True)
+    w.add_expert_gating_func(gguf.ExpertGatingFuncType.SQRTSOFTPLUS)
+    w.add_swiglu_clamp_exp([0.3] * layers)
+    w.add_swiglu_clamp_shexp([0.4] * layers)
+    w.add_indexer_head_count(index_heads)
+    w.add_indexer_key_length(index_dim)
+    w.add_indexer_top_k(opts.get("top_k", 2))
+    w.add_attention_output_group_count(groups)
+    w.add_attention_output_lora_rank(o_rank)
+    w.add_attention_compress_ratios(ratios)
+    w.add_attention_compress_rope_freq_base(1000.)
+    w.add_hyper_connection_count(hc)
+    w.add_hyper_connection_sinkhorn_iterations(3)
+    w.add_hyper_connection_epsilon(1e-6)
+    w.add_hash_layer_count(0)
+    w.add_attention_kv_source_layers(opts["kv_sources"])
+    w.add_indexer_source_layers(opts["index_sources"])
+    if "candidate" in opts:
+        w.add_indexer_candidate_source_layer(opts["candidate"])
+        w.add_indexer_candidate_top_k_blocks(2)
+        w.add_indexer_candidate_block_size(2)
+    engram_layers = opts.get("engram", [])
+    ngram, per_ngram, ple_dim = 3, 2, 4
+    columns = (ngram - 1) * per_ngram
+    primes = [7, 11, 13, 17, 19, 23, 29, 31][:columns * len(engram_layers)]
+    offsets = [int(x) for x in np.cumsum([0] + primes[:-1])]
+    token_map = [t % 20 for t in range(vocab)]
+    if engram_layers:
+        w.add_ple_layers(engram_layers)
+        w.add_ple_ngram_size(ngram)
+        w.add_ple_heads_per_ngram(per_ngram)
+        w.add_embedding_length_per_layer_input(ple_dim)
+        w.add_ple_layer_multipliers([23703573157769, 20109073645365, 8052911324071,
+                                     17432519842313, 9876543210987, 31415926535897][:ngram * len(engram_layers)])
+        w.add_ple_head_offsets(offsets)
+        w.add_ple_head_vocab_sizes(primes)
+        w.add_engram_pad_token_id(2)
+        w.add_engram_token_map(token_map)
+    rng = np.random.default_rng(20261226)
+    tensor = tensor_writer(w, rng)
+
+    mix = (2 + hc) * hc
+    tensor("token_embd.weight", (vocab, d))
+    tensor("output_norm.weight", (d,), True)
+    tensor("output.weight", (vocab, d))
+    if engram_layers:
+        tensor("per_layer_token_embd.weight", (sum(primes), ple_dim))
+    kv_sources, index_sources = opts["kv_sources"], opts["index_sources"]
+    for layer in range(layers):
+        p = f"blk.{layer}."
+        tensor(p + "attn_norm.weight", (d,), True)
+        tensor(p + "attn_sinks.weight", (heads,))
+        tensor(p + "attn_q_a.weight", (q_rank, d))
+        tensor(p + "attn_q_a_norm.weight", (q_rank,), True)
+        tensor(p + "attn_q_b.weight", (heads * head, q_rank))
+        tensor(p + "attn_kv.weight", (head, d))
+        tensor(p + "attn_kv_a_norm.weight", (head,), True)
+        tensor(p + "attn_output_a.weight", (groups, o_rank, heads * head // groups))
+        tensor(p + "attn_output_b.weight", (d, groups * o_rank))
+        for mixer in ("attn", "ffn"):
+            tensor(p + f"hc_{mixer}_fn.weight", (mix, hc * d))
+            tensor(p + f"hc_{mixer}_base.weight", (mix,))
+            tensor(p + f"hc_{mixer}_scale.weight", (3,), True)
+        if layer in kv_sources:
+            tensor(p + "attn_compressor_kv.weight", (head, d))
+            tensor(p + "attn_compressor_norm.weight", (head,), True)
+            if ratios[layer] > 1:
+                tensor(p + "attn_compressor_gate.weight", (head, d))
+            tensor(p + "indexer.attn_k.weight", (index_dim, head))
+            tensor(p + "indexer.k_norm.weight", (index_dim,), True)
+        if layer in index_sources:
+            tensor(p + "indexer.attn_q_b.weight", (index_heads * index_dim, q_rank))
+            tensor(p + "indexer.proj.weight", (index_heads, d))
+        if layer in engram_layers:
+            tensor(p + "engram_kv.weight", (d * (hc + 1), columns * ple_dim))
+            tensor(p + "engram_gate.weight", (hc, d))
+        tensor(p + "ffn_norm.weight", (d,), True)
+        tensor(p + "ffn_gate_inp.weight", (experts, d))
+        tensor(p + "exp_probs_b.bias", (experts,))
+        for name, shape in (("gate", (experts, ff, d)), ("up", (experts, ff, d)), ("down", (experts, d, ff))):
+            tensor(p + f"ffn_{name}_exps.weight", shape)
+        for name, shape in (("gate", (ff, d)), ("up", (ff, d)), ("down", (d, ff))):
+            tensor(p + f"ffn_{name}_shexp.weight", shape)
+    finish(w)
+
+
 def write_model(path, arch, opts):
     arch = opts.get("architecture", arch)
     if arch.startswith("inkling2"):
@@ -749,6 +884,8 @@ def write_model(path, arch, opts):
         return write_gemma4_model(path, opts)
     if arch == "qwen4exp":
         return write_qwen4exp_model(path, opts.get("tied", False))
+    if arch == "deepseek41":
+        return write_deepseek41_model(path, opts)
     if arch in ("qwen35", "qwen35moe", "qwen3next"):
         return write_qwen35_model(path, arch, opts.get("fused_experts", False), opts.get("f16", ()), opts.get("hadamard", False), legacy=opts.get("legacy", False), zero_scales=opts.get("zero_scales", False), classifier=opts.get("classifier", ()),
                                    classifier_bias=opts.get("classifier_bias", False))
@@ -935,6 +1072,19 @@ def write_model(path, arch, opts):
     finish(w)
 
 
+def check_top_k_margins(dump, steps, top_k=2, blocks=2, margin=1e-3):
+    """llama.cpp breaks top-k ties in an unspecified order, so every live selection must be clear."""
+    for step, tokens in enumerate(steps):
+        for path in (dump / str(step)).glob("*.bin"):
+            k = top_k if path.name.startswith("idx_score-") else blocks if path.name.startswith("cand_block_score-") else 0
+            if not k or "(" in path.name:
+                continue
+            for row in np.fromfile(path, dtype="<f4").reshape(len(tokens), -1):
+                values = np.sort(row[row > -1e30])[::-1]
+                if values.size > k and values[k - 1] - values[k] <= margin * max(abs(values[k - 1]), 1e-6):
+                    raise RuntimeError(f"near tie at step {step} in {path.name}: {values[k - 1]} vs {values[k]}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--oracle", required=True)
@@ -983,9 +1133,19 @@ def main():
                 extra["deepstack"] = features
             if CASES[arch].get("whole_prompt"):
                 command.append("--whole-prompt")
-            result = subprocess.run(command, capture_output=True)
+            environment = None
+            steps = [[1, 2, 3], [4], [5, 6]]
+            if CASES[arch].get("schedule"):
+                environment = dict(os.environ, GGUF_ARCH_ORACLE_SCHEDULE=CASES[arch]["schedule"])
+                steps = [[int(t) for t in step.split(",")] for step in CASES[arch]["schedule"].split(";")]
+                extra["schedule"] = np.array([v for step in steps for v in [len(step), *step]], dtype=np.int64)
+            if CASES[arch].get("architecture", arch) == "deepseek41":
+                environment = dict(environment or os.environ, GGUF_ARCH_ORACLE_DUMP=str(Path(tmp) / f"{arch}.dump"))
+            result = subprocess.run(command, capture_output=True, env=environment)
             if result.returncode:
                 raise RuntimeError(f"{arch}: oracle failed\n{result.stderr.decode()}")
+            if CASES[arch].get("architecture", arch) == "deepseek41":
+                check_top_k_margins(Path(tmp) / f"{arch}.dump", steps)
             if classifier:
                 dim, count = np.fromfile(reference, dtype="<i4", count=2)
                 assert dim == len(classifier)

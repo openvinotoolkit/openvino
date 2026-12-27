@@ -191,6 +191,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/pa_kv_reorder_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/paged_attention_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/paged_causal_conv1d_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/dsv4_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/paged_gated_delta_net_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/paged_qsa_indexer_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/paged_selective_ssm_inst.h
@@ -286,6 +287,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/pa_kv_reorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/paged_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/paged_causal_conv1d.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/dsv4.cpp
     ${CMAKE_CURRENT_LIST_DIR}/paged_gated_delta_net.cpp
     ${CMAKE_CURRENT_LIST_DIR}/paged_qsa_indexer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/paged_selective_ssm.cpp
@@ -350,6 +352,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/registry/pa_kv_reorder_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/paged_attention_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/paged_causal_conv1d_impls.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/dsv4_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/paged_gated_delta_net_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/paged_qsa_indexer_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/paged_selective_ssm_impls.cpp

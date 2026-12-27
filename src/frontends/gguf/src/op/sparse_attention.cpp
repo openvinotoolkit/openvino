@@ -21,17 +21,28 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/dsv4_attention.hpp"
+#include "openvino/op/dsv4_compressor.hpp"
+#include "openvino/op/dsv4_indexer.hpp"
 #include "openvino/op/equal.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/greater_eq.hpp"
+#include "openvino/op/less.hpp"
 #include "openvino/op/logical_and.hpp"
+#include "openvino/op/maximum.hpp"
+#include "openvino/op/minimum.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/ngram_hash_function.hpp"
 #include "openvino/op/not_equal.hpp"
 #include "openvino/op/qsa_indexer.hpp"
+#include "openvino/op/range.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/softmax.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
@@ -196,16 +207,110 @@ OutputVector translate_sparse_attention(const NodeContext& context) {
     return rename_outputs_with_suffix({output}, context.get_name());
 }
 
+namespace {
+
+// Leading zeros keep the batch axis, which holds the tokens after SDPAToPagedAttention.
+ov::Output<ov::Node> dsv4_reshape(const ov::Output<ov::Node>& value, std::vector<int64_t> shape) {
+    return std::make_shared<v1::Reshape>(value, i64s(shape), true);
+}
+
+}  // namespace
+
+// DeepSeek-V4 KV compressor (internal DSV4Compressor). Inputs: kv and score [1, 1, T, D], positions
+// [1, 1, 1, T] (contiguous) and the carry [1, 1, C, 2D] (kv | score of the C < ratio tokens of the
+// incomplete block before them). Outputs: pooled rows [1, 1, blocks, D], the position of the first
+// token of each block [1, 1, 1, blocks] and the new carry.
+OutputVector translate_dsv4_compress(const NodeContext& context) {
+    num_inputs_check(context, 4, 4);
+    const auto ratio = context.get_attribute<int64_t>("ratio");
+    FRONT_END_OP_CONVERSION_CHECK(ratio > 1, "DSV4_COMPRESS requires a ratio above 1");
+    const int64_t width = static_last_dim(context, 0, "DSV4_COMPRESS kv");
+    auto kv = dsv4_reshape(to_type(context.get_input(0), ov::element::f32), {0, -1, width});
+    auto score = dsv4_reshape(to_type(context.get_input(1), ov::element::f32), {0, -1, width});
+    auto positions = dsv4_reshape(to_type(context.get_input(2), ov::element::i32), {0, -1});
+    auto carry = dsv4_reshape(to_type(context.get_input(3), ov::element::f32), {0, -1, 2 * width});
+    auto op = std::make_shared<ov::op::internal::DSV4Compressor>(ov::OutputVector{kv, score, positions, carry}, ratio);
+    return rename_outputs_with_suffix({dsv4_reshape(op->output(0), {0, 1, -1, width}),
+                                       dsv4_reshape(op->output(1), {0, 1, 1, -1}),
+                                       dsv4_reshape(op->output(2), {0, 1, -1, 2 * width})},
+                                      context.get_name());
+}
+
+// DeepSeek-V4 lightning indexer (internal DSV4Indexer). Inputs: queries [1, T, H, E], head weights
+// [1, 1, T, H], compressed rows [1, C, 1, W], positions [1, 1, 1, T] and, in "restrict" mode, the
+// candidate blocks [1, 1, T, Kc]. Outputs: selected rows [1, 1, T, top_k] and, in "select" mode,
+// candidate blocks [1, 1, T, candidate_top_k].
+OutputVector translate_dsv4_indexer(const NodeContext& context) {
+    using Config = ov::op::internal::DSV4IndexerConfig;
+    Config config;
+    config.key_offset = context.get_attribute<int64_t>("key_offset");
+    config.ratio = context.get_attribute<int64_t>("ratio");
+    config.top_k = context.get_attribute<int64_t>("top_k");
+    const auto mode = context.get_attribute<std::string>("candidate_mode", "none");
+    config.candidate_mode = mode == "select"     ? Config::CandidateMode::select
+                            : mode == "restrict" ? Config::CandidateMode::restrict
+                                                 : Config::CandidateMode::none;
+    config.candidate_block = context.get_attribute<int64_t>("candidate_block", 1);
+    config.candidate_top_k = context.get_attribute<int64_t>("candidate_top_k", 0);
+    const bool restrict = config.candidate_mode == Config::CandidateMode::restrict;
+    num_inputs_check(context, restrict ? 5 : 4, restrict ? 5 : 4);
+    const auto q = to_type(context.get_input(0), ov::element::f32);
+    const int64_t width = static_dim(q, -1, "DSV4_INDEXER query");
+    const int64_t heads = static_dim(q, -2, "DSV4_INDEXER query");
+    const int64_t row_width = static_last_dim(context, 2, "DSV4_INDEXER rows");
+    ov::OutputVector inputs{dsv4_reshape(q, {0, -1, heads, width}),
+                            dsv4_reshape(to_type(context.get_input(1), ov::element::f32), {0, -1, heads}),
+                            dsv4_reshape(context.get_input(2), {0, -1, row_width}),
+                            dsv4_reshape(to_type(context.get_input(3), ov::element::i32), {0, -1})};
+    if (restrict)
+        inputs.push_back(
+            dsv4_reshape(to_type(context.get_input(4), ov::element::i32), {0, -1, config.candidate_top_k}));
+    auto op = std::make_shared<ov::op::internal::DSV4Indexer>(inputs, config);
+    ov::OutputVector outputs{dsv4_reshape(op->output(0), {0, 1, -1, config.top_k})};
+    if (config.candidate_mode == Config::CandidateMode::select)
+        outputs.push_back(dsv4_reshape(op->output(1), {0, 1, -1, config.candidate_top_k}));
+    return rename_outputs_with_suffix(outputs, context.get_name());
+}
+
+// DeepSeek-V4 attention (internal DSV4Attention). Inputs: queries [1, T, H, D], kv [1, T, 1, D],
+// the raw cache [1, P, 1, D], compressed rows [1, C, 1, W], selected rows [1, 1, T, K], sinks [H]
+// and positions [1, 1, 1, T]. Outputs: [1, T, H, D] and the raw cache with the new keys appended.
+OutputVector translate_dsv4_attention(const NodeContext& context) {
+    num_inputs_check(context, 7, 7);
+    ov::op::internal::DSV4AttentionConfig config;
+    config.scale = context.get_attribute<float>("scale");
+    config.window = context.get_attribute<int64_t>("window");
+    config.ratio = context.get_attribute<int64_t>("ratio");
+    const auto q = to_type(context.get_input(0), ov::element::f32);
+    const int64_t width = static_dim(q, -1, "DSV4_ATTENTION query");
+    const int64_t heads = static_dim(q, -2, "DSV4_ATTENTION query");
+    const int64_t row_width = static_last_dim(context, 3, "DSV4_ATTENTION rows");
+    const int64_t picks = static_last_dim(context, 4, "DSV4_ATTENTION selection");
+    auto op = std::make_shared<ov::op::internal::DSV4Attention>(
+        ov::OutputVector{dsv4_reshape(q, {0, -1, heads, width}),
+                         dsv4_reshape(to_type(context.get_input(1), ov::element::f32), {0, -1, width}),
+                         dsv4_reshape(context.get_input(2), {0, -1, width}),
+                         dsv4_reshape(context.get_input(3), {0, -1, row_width}),
+                         dsv4_reshape(to_type(context.get_input(4), ov::element::i32), {0, -1, picks}),
+                         dsv4_reshape(to_type(context.get_input(5), ov::element::f32), {heads}),
+                         dsv4_reshape(to_type(context.get_input(6), ov::element::i32), {0, -1})},
+        config);
+    return rename_outputs_with_suffix({op->output(0), dsv4_reshape(op->output(1), {0, -1, 1, width})},
+                                      context.get_name());
+}
+
 // Hashed n-gram rows: for the order-n context of every token (the token and its n-1
-// predecessors, EOS before the sequence start and across an EOS),
+// predecessors, EOS before the sequence start and, unless "block_on_eos" is false, across an EOS),
 //   row[h] = (XOR_k back(k) * multipliers[k]) % head_vocab_sizes[h] + head_offsets[h]
-// with unsigned 64-bit products. Inputs: tokens [.., batch, tokens] and the history of the
-// previous n-1 tokens [batch, n-1], stored as token - "history_offset" so a zero state is all EOS.
-// Outputs: rows [1, 1, batch, tokens * heads] (head fastest) and the updated history.
-// NGramHashFunction keeps the 64-bit arithmetic inside the operation; its signed floor modulo equals
-// the unsigned one because every product of a token below "token_limit" stays below 2^63.
+// with unsigned 64-bit products. Inputs: tokens [.., batch, tokens], the history of the
+// previous n-1 tokens [batch, n-1], stored as token - "history_offset" so a zero state is all EOS,
+// and an optional token map [V] applied to every context token: a token outside the map and all
+// older ones read as the mapped EOS. Outputs: rows [1, 1, batch, tokens * heads] (head fastest) and
+// the updated history. NGramHashFunction keeps the 64-bit arithmetic inside the operation; its
+// signed floor modulo equals the unsigned one because every hashed id below "token_limit" keeps
+// the products below 2^63.
 OutputVector translate_ngram_hash(const NodeContext& context) {
-    num_inputs_check(context, 2, 2);
+    num_inputs_check(context, 2, 3);
     const auto ngram = context.get_attribute<int64_t>("ngram_size");
     const auto per_ngram = context.get_attribute<int64_t>("heads_per_ngram");
     const auto multipliers = context.get_attribute<std::vector<int64_t>>("multipliers");
@@ -219,8 +324,21 @@ OutputVector translate_ngram_hash(const NodeContext& context) {
                                       vocab_sizes.size() >= heads && offsets.size() >= heads,
                                   "Invalid n-gram hash configuration");
     const auto token_limit = context.get_attribute<int64_t>("token_limit");
-    FRONT_END_OP_CONVERSION_CHECK(eos >= 0 && eos < token_limit && token_limit <= (int64_t{1} << 31),
-                                  "N-gram tokens and EOS must be non-negative int32 values below token_limit");
+    const bool mapped = context.get_input_size() == 3;
+    const bool block_on_eos = context.get_attribute<bool>("block_on_eos", true);
+    ov::Output<ov::Node> token_map;
+    int64_t map_size = 0;
+    if (mapped) {
+        token_map = to_type(context.get_input(2), ov::element::i32);
+        const auto shape = token_map.get_partial_shape();
+        FRONT_END_OP_CONVERSION_CHECK(shape.rank().is_static() && shape.rank().get_length() == 1 &&
+                                          shape[0].is_static() && shape[0].get_length() > 0,
+                                      "The n-gram token map must be a static nonempty vector");
+        map_size = shape[0].get_length();
+    }
+    FRONT_END_OP_CONVERSION_CHECK(
+        eos >= 0 && (mapped ? eos < map_size : eos < token_limit) && token_limit <= (int64_t{1} << 31),
+        "N-gram tokens and EOS must be non-negative int32 values below token_limit");
     for (size_t h = 0; h < heads; ++h) {
         FRONT_END_OP_CONVERSION_CHECK(
             vocab_sizes[h] > 0 && offsets[h] >= 0 && offsets[h] + vocab_sizes[h] <= (int64_t{1} << 31),
@@ -255,13 +373,36 @@ OutputVector translate_ngram_hash(const NodeContext& context) {
         return std::make_shared<v8::Slice>(sequence, i64s({context_tokens - k}), stop, i64s({1}), i64s({1}));
     };
     auto eos_c = i32(eos);
-    std::vector<ov::Output<ov::Node>> back{shifted(0)};
+    const auto lookup = [&](const ov::Output<ov::Node>& token) -> ov::Output<ov::Node> {
+        if (!mapped)
+            return token;
+        auto safe = std::make_shared<v1::Minimum>(std::make_shared<v1::Maximum>(token, i32(0)), i32(map_size - 1));
+        return std::make_shared<v8::Gather>(token_map, safe, v0::Constant::create(ov::element::i64, {}, {0}));
+    };
+    const auto both = [](const ov::Output<ov::Node>& a, const ov::Output<ov::Node>& b) -> ov::Output<ov::Node> {
+        if (!a.get_node())
+            return b;
+        if (!b.get_node())
+            return a;
+        return std::make_shared<v1::LogicalAnd>(a, b);
+    };
+    const ov::Output<ov::Node> pad = mapped ? lookup(eos_c) : eos_c->output(0);
+    // A token outside the map reads as the pad token, as does every older one. An EOS context token
+    // (not the current one) also cuts off the older tokens when block_on_eos is set.
+    std::vector<ov::Output<ov::Node>> back;
     ov::Output<ov::Node> valid;
-    for (int64_t k = 1; k <= context_tokens; ++k) {
+    for (int64_t k = 0; k <= context_tokens; ++k) {
         auto token = shifted(k);
-        back.push_back(valid.get_node() ? std::make_shared<v1::Select>(valid, token, eos_c)->output(0) : token);
-        auto not_eos = std::make_shared<v1::NotEqual>(token, eos_c);
-        valid = valid.get_node() ? std::make_shared<v1::LogicalAnd>(valid, not_eos)->output(0) : not_eos->output(0);
+        ov::Output<ov::Node> in_map;
+        if (mapped)
+            in_map = std::make_shared<v1::LogicalAnd>(std::make_shared<v1::GreaterEqual>(token, i32(0)),
+                                                      std::make_shared<v1::Less>(token, i32(map_size)));
+        const auto live = both(valid, in_map);
+        back.push_back(live.get_node() ? std::make_shared<v1::Select>(live, lookup(token), pad)->output(0)
+                                       : lookup(token));
+        valid = live;
+        if (k > 0 && block_on_eos)
+            valid = both(valid, std::make_shared<v1::NotEqual>(token, eos_c));
     }
     // Windows [batch, tokens, n], oldest first.
     ov::OutputVector window;

@@ -105,6 +105,7 @@ set(REFERENCE_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/depth_to_space.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/detection_output.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/divide.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/dsv4.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/einsum.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/elu.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/embedding_bag_offsets.hpp

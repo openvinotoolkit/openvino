@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "builder/api/metadata_store.hpp"
+#include "builder/arch/deepseek41_builder.hpp"
 #include "builder/arch/dspark_builder.hpp"
 #include "builder/arch/inkling_builder.hpp"
 #include "builder/arch/lfm_builder.hpp"
@@ -55,6 +56,7 @@ const ArchitectureEntry architectures[] = {
     {"cohere2", RopeMode::Normal},
     {"gemma3n", RopeMode::Neox},
     {"deepseek2-ocr", RopeMode::Neox},
+    {"deepseek41", make_deepseek41_builder},
     {"dspark", make_dspark_builder},
     {"dflash", RopeMode::Neox},
     {"eagle3", RopeMode::Normal},

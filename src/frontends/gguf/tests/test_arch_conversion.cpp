@@ -6,7 +6,7 @@
 //
 // The single-op tests in test_ops.cpp cover translators in isolation; nothing there exercises
 // architecture detection, the GGUF metadata reader, or the builder's whole-graph assembly.  This
-// file does, over every architecture llama.cpp can emit a model for -- 101 fixtures -- and asserts a
+// file does, over every architecture llama.cpp can emit a model for -- 159 fixtures -- and asserts a
 // definite outcome for each:
 //
 //   convert  the graph builds, and its fingerprint (op count / input count) matches the pinned
@@ -123,7 +123,7 @@ size_t count_present_fixtures(const std::vector<ArchFixture>& fixtures) {
     return present;
 }
 
-// Cached: every parameterized test consults this, and there are ~101 of them.
+// Cached: every parameterized test consults this, and there are ~159 of them.
 size_t present_fixture_count() {
     static const size_t count = count_present_fixtures(read_manifest());
     return count;
@@ -181,39 +181,30 @@ struct Fingerprint {
 
 const std::map<std::string, Fingerprint>& fingerprints() {
     static const std::map<std::string, Fingerprint> fp{
-        {"mamba2-dense.gguf.hdr", {241, 6}},
-        {"nemotron_h-dense.gguf.hdr", {254, 8}},
-        {"bailingmoe2-moe.gguf.hdr", {467, 10}},
-        {"ernie4_5-moe-moe.gguf.hdr", {442, 10}},
-        {"exaone4-dense.gguf.hdr", {422, 11}},
-        {"gemma-dense.gguf.hdr", {372, 10}},
-        {"gemma2-dense.gguf.hdr", {422, 11}},
-        {"glm4moe-moe.gguf.hdr", {479, 10}},
-        {"gpt-oss-moe.gguf.hdr", {598, 11}},
-        {"hunyuan-dense-dense.gguf.hdr", {421, 10}},
-        {"hunyuan-moe-moe.gguf.hdr", {545, 10}},
-        {"llama-dense.gguf.hdr", {407, 10}},
-        {"lfm2-dense.gguf.hdr", {307, 9}},
-        {"lfm2moe-moe.gguf.hdr", {353, 8}},
-        {"llama-moe.gguf.hdr", {476, 10}},
-        {"maincoder-dense.gguf.hdr", {437, 10}},
-        {"minicpm-dense.gguf.hdr", {415, 10}},
-        {"minicpm-moe.gguf.hdr", {484, 10}},
-        {"minimax-m2-moe.gguf.hdr", {514, 10}},
-        {"mistral3-dense.gguf.hdr", {407, 10}},
-        {"mistral3-moe.gguf.hdr", {476, 10}},
-        {"olmoe-moe.gguf.hdr", {502, 10}},
-        {"phi3-dense.gguf.hdr", {358, 10}},
-        {"qwen2-dense.gguf.hdr", {373, 10}},
-        {"qwen3-dense.gguf.hdr", {421, 10}},
-        {"qwen3moe-moe.gguf.hdr", {510, 10}},
-        {"qwen35-dense.gguf.hdr", {392, 10}},
-        {"qwen35moe-moe.gguf.hdr", {560, 10}},
-        {"smollm3-dense.gguf.hdr", {389, 10}},
-        {"jais2-dense.gguf.hdr", {334, 10}},
-        {"lfm3.gguf.hdr", {702, 12}},
-        {"qwen3vl-dense.gguf.hdr", {469, 10}},
-        {"qwen3vlmoe-moe.gguf.hdr", {558, 10}},
+        {"mamba2-dense.gguf.hdr", {241, 6}},     {"nemotron_h-dense.gguf.hdr", {254, 8}},
+        {"bailingmoe2-moe.gguf.hdr", {457, 10}}, {"ernie4_5-moe-moe.gguf.hdr", {451, 10}},
+        {"exaone4-dense.gguf.hdr", {383, 11}},   {"gemma-dense.gguf.hdr", {372, 10}},
+        {"gemma2-dense.gguf.hdr", {422, 11}},    {"glm4moe-moe.gguf.hdr", {469, 10}},
+        {"gpt-oss-moe.gguf.hdr", {582, 11}},     {"hunyuan-dense-dense.gguf.hdr", {421, 10}},
+        {"hunyuan-moe-moe.gguf.hdr", {525, 10}}, {"llama-dense.gguf.hdr", {407, 10}},
+        {"lfm2-dense.gguf.hdr", {307, 9}},       {"lfm2moe-moe.gguf.hdr", {345, 8}},
+        {"llama-moe.gguf.hdr", {456, 10}},       {"maincoder-dense.gguf.hdr", {437, 10}},
+        {"minicpm-dense.gguf.hdr", {415, 10}},   {"minicpm-moe.gguf.hdr", {464, 10}},
+        {"minimax-m2-moe.gguf.hdr", {498, 10}},  {"mistral3-dense.gguf.hdr", {407, 10}},
+        {"mistral3-moe.gguf.hdr", {456, 10}},    {"olmoe-moe.gguf.hdr", {482, 10}},
+        {"phi3-dense.gguf.hdr", {358, 10}},      {"qwen2-dense.gguf.hdr", {373, 10}},
+        {"qwen3-dense.gguf.hdr", {421, 10}},     {"qwen3moe-moe.gguf.hdr", {490, 10}},
+        {"qwen35moe-moe.gguf.hdr", {544, 10}},   {"smollm3-dense.gguf.hdr", {389, 10}},
+        {"jais2-dense.gguf.hdr", {334, 10}},     {"lfm3.gguf.hdr", {702, 12}},
+        {"qwen3vl-dense.gguf.hdr", {469, 10}},   {"qwen3vlmoe-moe.gguf.hdr", {538, 10}},
+        {"afmoe-moe.gguf.hdr", {561, 11}},       {"cohere2-dense.gguf.hdr", {301, 11}},
+        {"deepseek41-moe.gguf.hdr", {3509, 13}}, {"exaone-moe-moe.gguf.hdr", {431, 11}},
+        {"flint-moe.gguf.hdr", {453, 11}},       {"gemma3-dense.gguf.hdr", {466, 11}},
+        {"gemma4-dense.gguf.hdr", {2208, 17}},   {"gemma4-moe.gguf.hdr", {3428, 17}},
+        {"inkling2-moe.gguf.hdr", {1262, 25}},   {"lfm3-dense.gguf.hdr", {595, 11}},
+        {"mellum-moe.gguf.hdr", {492, 11}},      {"muse-glimmer-dense.gguf.hdr", {489, 11}},
+        {"plamo3-dense.gguf.hdr", {444, 11}},    {"qwen3tts-dense.gguf.hdr", {472, 10}},
+        {"qwen4exp-moe.gguf.hdr", {910, 13}},    {"spark2_5-dense.gguf.hdr", {397, 11}},
     };
     return fp;
 }
@@ -377,7 +368,7 @@ TEST(GGUFArchConversionManifest, IsPresentAndComplete) {
     ASSERT_FALSE(fixtures.empty()) << "no fixtures parsed from " << fixture_dir()
                                    << "/manifest.txt -- is the test_data directory installed?";
     // Guards against a manifest that parses but lost most of its lines.
-    EXPECT_GE(fixtures.size(), 90u) << "manifest has far fewer fixtures than the ~101 architectures llama.cpp "
+    EXPECT_GE(fixtures.size(), 90u) << "manifest has far fewer fixtures than the ~159 architectures llama.cpp "
                                     << "emits; regenerate with gen_arch_fixtures.py";
 
     // Fixture files are generated, so "none present" is a valid platform configuration and only

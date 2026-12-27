@@ -3,6 +3,7 @@
 //
 // Frontend operations for block-sparse attention and hashed n-gram embeddings.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -127,6 +128,301 @@ TEST(GGUFSparseAttentionOps, NgramHashRejectsProductsThatReachTheSignBit) {
             EXPECT_NO_THROW(builder.build());
         else
             EXPECT_THROW(builder.build(), ov::Exception);
+    }
+}
+
+// llama.cpp deepseek41 Engram: context tokens go through a token map; a token outside it (and every
+// older one) reads as the mapped pad token, and the pad token itself does not end the n-gram.
+TEST(GGUFSparseAttentionOps, NgramHashTokenMapBlocksOnlyUnmappedTokens) {
+    const int64_t ngram = 3, per_ngram = 1, pad = 2;
+    const std::vector<int64_t> multipliers{23703573157769, 20109073645365, 8052911324071};
+    const std::vector<int64_t> vocab{13, 17};
+    const std::vector<int64_t> offsets{0, 13};
+    const std::vector<int32_t> map{5, 3, 7, 0, 9, 1, 4, 8};
+    const size_t batch = 2, tokens = 5, heads = 2, context = 2;
+    const std::vector<int32_t> ids{4, 2, 6, 11, 1, 3, 0, -1, 7, 2};
+    // A zero history is a sequence start; the second sequence continues after tokens 6 and 1.
+    const std::vector<int32_t> history{0, 0, 6 - pad, 1 - pad};
+
+    ov::Tensor map_tensor(ov::element::i32, {map.size()});
+    std::copy(map.begin(), map.end(), map_tensor.data<int32_t>());
+    auto model = SingleOpBuilder()
+                     .op("GGUF_OP_NGRAM_HASH")
+                     .input("tokens", ov::element::i32, {1, 1, -1, -1})
+                     .input("history", ov::element::i32, {-1, static_cast<int64_t>(context)})
+                     .input("map", ov::element::i32, {static_cast<int64_t>(map.size())})
+                     .output("rows", ov::element::i32, {1, 1, -1, -1})
+                     .extra_output("new_history")
+                     .attr("ngram_size", ngram)
+                     .attr("heads_per_ngram", per_ngram)
+                     .attr("multipliers", multipliers)
+                     .attr("head_vocab_sizes", vocab)
+                     .attr("head_offsets", offsets)
+                     .attr("eos_token_id", pad)
+                     .attr("history_offset", pad)
+                     .attr("block_on_eos", false)
+                     .attr("token_limit", int64_t{10})
+                     .build();
+    ov::Tensor ids_tensor(ov::element::i32, {1, 1, batch, tokens});
+    std::copy(ids.begin(), ids.end(), ids_tensor.data<int32_t>());
+    ov::Tensor history_tensor(ov::element::i32, {batch, context});
+    std::copy(history.begin(), history.end(), history_tensor.data<int32_t>());
+    const auto outputs =
+        ov_gguf_test::run_all_on_cpu(model, {{"tokens", ids_tensor}, {"history", history_tensor}, {"map", map_tensor}});
+    ASSERT_EQ(outputs[0].get_shape(), (ov::Shape{1, 1, batch, tokens * heads}));
+
+    const auto mapped = [&](int64_t token) -> int64_t {
+        return token < 0 || token >= static_cast<int64_t>(map.size()) ? -1 : map[token];
+    };
+    for (size_t b = 0; b < batch; ++b) {
+        // Positions before the start are dead, as in llama.cpp.
+        std::vector<int64_t> sequence;
+        for (size_t c = 0; c < context; ++c)
+            sequence.push_back(b == 0 ? -1 : history[b * context + c] + pad);
+        for (size_t t = 0; t < tokens; ++t)
+            sequence.push_back(ids[b * tokens + t]);
+        for (size_t t = 0; t < tokens; ++t) {
+            std::vector<uint64_t> window(ngram);
+            bool blocked = false;
+            for (int64_t s = 0; s < ngram; ++s) {
+                const auto id = mapped(sequence[context + t - s]);
+                blocked = blocked || id < 0;
+                window[s] = static_cast<uint64_t>(blocked ? map[pad] : id);
+            }
+            uint64_t mixed = window[0] * static_cast<uint64_t>(multipliers[0]);
+            for (int64_t order = 1; order < ngram; ++order) {
+                mixed ^= window[order] * static_cast<uint64_t>(multipliers[order]);
+                const auto h = static_cast<size_t>(order - 1);
+                EXPECT_EQ(outputs[0].data<int32_t>()[(b * tokens + t) * heads + h],
+                          static_cast<int32_t>(mixed % static_cast<uint64_t>(vocab[h]) + offsets[h]))
+                    << "batch " << b << " token " << t << " head " << h;
+            }
+        }
+        for (size_t c = 0; c < context; ++c)
+            EXPECT_EQ(outputs[1].data<int32_t>()[b * context + c], sequence[tokens + c] - pad);
+    }
+}
+
+// DeepSeek-V4 compressor: rows of `ratio` tokens pooled per channel with softmax(score) weights, the
+// rotary position of each row its first token, and the tokens of an unfinished row carried over.
+TEST(GGUFSparseAttentionOps, Dsv4CompressPoolsCompleteRowsAndCarriesTheRest) {
+    const size_t width = 3, tokens = 4, carried = 1, ratio = 2;
+    const int32_t first = 5;
+    std::vector<float> kv(tokens * width), score(tokens * width), carry_kv(carried * width),
+        carry_score(carried * width);
+    for (size_t i = 0; i < kv.size(); ++i) {
+        kv[i] = 0.25f * static_cast<float>(i) - 1.f;
+        score[i] = std::sin(static_cast<float>(i));
+    }
+    for (size_t i = 0; i < carry_kv.size(); ++i) {
+        carry_kv[i] = 0.5f + static_cast<float>(i);
+        carry_score[i] = -0.3f * static_cast<float>(i);
+    }
+    const auto tensor = [](const std::vector<float>& values, size_t rows, size_t columns) {
+        ov::Tensor t(ov::element::f32, {1, 1, rows, columns});
+        std::copy(values.begin(), values.end(), t.data<float>());
+        return t;
+    };
+    ov::Tensor positions(ov::element::i32, {1, 1, 1, tokens});
+    for (size_t t = 0; t < tokens; ++t)
+        positions.data<int32_t>()[t] = first + static_cast<int32_t>(t);
+    const auto w = static_cast<int64_t>(width);
+    std::vector<float> carry;
+    for (size_t i = 0; i < carried; ++i) {
+        carry.insert(carry.end(), carry_kv.begin() + i * width, carry_kv.begin() + (i + 1) * width);
+        carry.insert(carry.end(), carry_score.begin() + i * width, carry_score.begin() + (i + 1) * width);
+    }
+    auto model = SingleOpBuilder()
+                     .op("GGUF_OP_DSV4_COMPRESS")
+                     .input("kv", ov::element::f32, {1, 1, -1, w})
+                     .input("score", ov::element::f32, {1, 1, -1, w})
+                     .input("positions", ov::element::i32, {1, 1, 1, -1})
+                     .input("carry", ov::element::f32, {1, 1, -1, 2 * w})
+                     .output("pooled", ov::element::f32, {1, 1, -1, w})
+                     .extra_output("block_positions")
+                     .extra_output("new_carry")
+                     .attr("ratio", static_cast<int64_t>(ratio))
+                     .build();
+    const auto outputs = ov_gguf_test::run_all_on_cpu(model,
+                                                      {{"kv", tensor(kv, tokens, width)},
+                                                       {"score", tensor(score, tokens, width)},
+                                                       {"positions", positions},
+                                                       {"carry", tensor(carry, carried, 2 * width)}});
+    std::vector<float> all_kv(carry_kv), all_score(carry_score);
+    all_kv.insert(all_kv.end(), kv.begin(), kv.end());
+    all_score.insert(all_score.end(), score.begin(), score.end());
+    const size_t rows = (carried + tokens) / ratio;
+    ASSERT_EQ(outputs[0].get_shape(), (ov::Shape{1, 1, rows, width}));
+    ASSERT_EQ(outputs[1].get_shape(), (ov::Shape{1, 1, 1, rows}));
+    for (size_t r = 0; r < rows; ++r) {
+        EXPECT_EQ(outputs[1].data<int32_t>()[r],
+                  first - static_cast<int32_t>(carried) + static_cast<int32_t>(r * ratio));
+        for (size_t c = 0; c < width; ++c) {
+            float denominator = 0.f, numerator = 0.f;
+            for (size_t j = 0; j < ratio; ++j) {
+                const auto e = std::exp(all_score[(r * ratio + j) * width + c]);
+                denominator += e;
+                numerator += e * all_kv[(r * ratio + j) * width + c];
+            }
+            EXPECT_NEAR(outputs[0].data<float>()[r * width + c], numerator / denominator, 1e-6f);
+        }
+    }
+    const size_t rest = carried + tokens - rows * ratio;
+    ASSERT_EQ(outputs[2].get_shape(), (ov::Shape{1, 1, rest, 2 * width}));
+    for (size_t i = 0; i < rest; ++i) {
+        for (size_t c = 0; c < width; ++c) {
+            EXPECT_EQ(outputs[2].data<float>()[i * 2 * width + c], all_kv[(rows * ratio + i) * width + c]);
+            EXPECT_EQ(outputs[2].data<float>()[i * 2 * width + width + c], all_score[(rows * ratio + i) * width + c]);
+        }
+    }
+}
+
+// DeepSeek-V4 lightning indexer: row c (complete at position (c + 1) * ratio - 1) scores
+// sum_h w[h] * relu(q[h] . key), key = row[key_offset:]; top-k visible rows, -1 padded. In "select"
+// mode the candidate blocks are the best blocks with the block of the newest visible row first.
+TEST(GGUFSparseAttentionOps, Dsv4IndexerSelectsTopVisibleRowsAndCandidateBlocks) {
+    const size_t tokens = 2, heads = 2, dim = 2, rows = 4, width = 3, top_k = 3, ratio = 2, block = 2;
+    const std::vector<int32_t> positions{4, 7};
+    std::vector<float> q(tokens * heads * dim), w(tokens * heads), comp(rows * width);
+    for (size_t i = 0; i < q.size(); ++i)
+        q[i] = std::cos(1.3f * static_cast<float>(i)) + 0.2f;
+    for (size_t i = 0; i < w.size(); ++i)
+        w[i] = 0.5f + 0.25f * static_cast<float>(i);
+    for (size_t i = 0; i < comp.size(); ++i)
+        comp[i] = std::sin(0.7f * static_cast<float>(i) + 0.4f);
+    const auto tensor = [](const std::vector<float>& values, const ov::Shape& shape) {
+        ov::Tensor t(ov::element::f32, shape);
+        std::copy(values.begin(), values.end(), t.data<float>());
+        return t;
+    };
+    ov::Tensor pos(ov::element::i32, {1, 1, 1, tokens});
+    std::copy(positions.begin(), positions.end(), pos.data<int32_t>());
+    auto model = SingleOpBuilder()
+                     .op("GGUF_OP_DSV4_INDEXER")
+                     .input("q", ov::element::f32, {1, -1, 2, 2})
+                     .input("weights", ov::element::f32, {1, 1, -1, 2})
+                     .input("rows", ov::element::f32, {1, -1, 1, 3})
+                     .input("positions", ov::element::i32, {1, 1, 1, -1})
+                     .output("selected", ov::element::i32, {1, 1, -1, 3})
+                     .extra_output("candidates")
+                     .attr("key_offset", int64_t{1})
+                     .attr("ratio", static_cast<int64_t>(ratio))
+                     .attr("top_k", static_cast<int64_t>(top_k))
+                     .attr("candidate_mode", std::string("select"))
+                     .attr("candidate_block", static_cast<int64_t>(block))
+                     .attr("candidate_top_k", int64_t{1})
+                     .build();
+    const auto outputs = ov_gguf_test::run_all_on_cpu(model,
+                                                      {{"q", tensor(q, {1, tokens, heads, dim})},
+                                                       {"weights", tensor(w, {1, 1, tokens, heads})},
+                                                       {"rows", tensor(comp, {1, rows, 1, width})},
+                                                       {"positions", pos}});
+    ASSERT_EQ(outputs[0].get_shape(), (ov::Shape{1, 1, tokens, top_k}));
+    ASSERT_EQ(outputs[1].get_shape(), (ov::Shape{1, 1, tokens, 1}));
+    for (size_t t = 0; t < tokens; ++t) {
+        std::vector<std::pair<float, int32_t>> visible;
+        for (size_t c = 0; c < rows; ++c) {
+            if (static_cast<int32_t>((c + 1) * ratio - 1) > positions[t])
+                continue;
+            float score = 0.f;
+            for (size_t h = 0; h < heads; ++h) {
+                float dot = 0.f;
+                for (size_t d = 0; d < dim; ++d)
+                    dot += q[(t * heads + h) * dim + d] * comp[c * width + 1 + d];
+                score += w[t * heads + h] * std::max(dot, 0.f);
+            }
+            visible.emplace_back(-score, static_cast<int32_t>(c));
+        }
+        std::sort(visible.begin(), visible.end());
+        for (size_t i = 0; i < top_k; ++i)
+            EXPECT_EQ(outputs[0].data<int32_t>()[t * top_k + i], i < visible.size() ? visible[i].second : -1)
+                << "token " << t << " pick " << i;
+        EXPECT_EQ(outputs[1].data<int32_t>()[t], static_cast<int32_t>((positions[t] + 1) / ratio - 1) / block);
+    }
+}
+
+// DeepSeek-V4 attention: every head attends to the raw keys of the last `window` positions and to
+// the selected compressed rows complete at its position (keys = values = row[:D]), with a per-head
+// sink logit in the softmax denominator. The raw cache output appends the new keys.
+TEST(GGUFSparseAttentionOps, Dsv4AttentionCombinesWindowSelectedRowsAndSinks) {
+    const size_t heads = 2, dim = 3, past = 3, tokens = 2, rows = 2, width = 4, picks = 2;
+    const int64_t window = 2, ratio = 2;
+    const float scale = 0.6f;
+    const std::vector<int32_t> positions{3, 4}, selected{1, 0, -1, 1};
+    const std::vector<float> sinks{0.3f, -0.5f};
+    std::vector<float> q(tokens * heads * dim), kv(tokens * dim), cache(past * dim), comp(rows * width);
+    for (size_t i = 0; i < q.size(); ++i)
+        q[i] = std::sin(0.9f * static_cast<float>(i) + 0.1f);
+    for (size_t i = 0; i < kv.size(); ++i)
+        kv[i] = std::cos(0.8f * static_cast<float>(i));
+    for (size_t i = 0; i < cache.size(); ++i)
+        cache[i] = 0.1f * static_cast<float>(i) - 0.3f;
+    for (size_t i = 0; i < comp.size(); ++i)
+        comp[i] = std::sin(1.7f * static_cast<float>(i));
+    const auto tensor = [](const std::vector<float>& values, const ov::Shape& shape) {
+        ov::Tensor t(ov::element::f32, shape);
+        std::copy(values.begin(), values.end(), t.data<float>());
+        return t;
+    };
+    const auto ints = [](const std::vector<int32_t>& values, const ov::Shape& shape) {
+        ov::Tensor t(ov::element::i32, shape);
+        std::copy(values.begin(), values.end(), t.data<int32_t>());
+        return t;
+    };
+    auto model = SingleOpBuilder()
+                     .op("GGUF_OP_DSV4_ATTENTION")
+                     .input("q", ov::element::f32, {1, -1, 2, 3})
+                     .input("kv", ov::element::f32, {1, -1, 1, 3})
+                     .input("cache", ov::element::f32, {1, -1, 1, 3})
+                     .input("rows", ov::element::f32, {1, -1, 1, 4})
+                     .input("selected", ov::element::i32, {1, 1, -1, 2})
+                     .input("sinks", ov::element::f32, {2})
+                     .input("positions", ov::element::i32, {1, 1, 1, -1})
+                     .output("out", ov::element::f32, {1, -1, 2, 3})
+                     .extra_output("new_cache")
+                     .attr("scale", scale)
+                     .attr("window", window)
+                     .attr("ratio", ratio)
+                     .build();
+    const auto outputs = ov_gguf_test::run_all_on_cpu(model,
+                                                      {{"q", tensor(q, {1, tokens, heads, dim})},
+                                                       {"kv", tensor(kv, {1, tokens, 1, dim})},
+                                                       {"cache", tensor(cache, {1, past, 1, dim})},
+                                                       {"rows", tensor(comp, {1, rows, 1, width})},
+                                                       {"selected", ints(selected, {1, 1, tokens, picks})},
+                                                       {"sinks", tensor(sinks, {heads})},
+                                                       {"positions", ints(positions, {1, 1, 1, tokens})}});
+    std::vector<float> raw(cache);
+    raw.insert(raw.end(), kv.begin(), kv.end());
+    ASSERT_EQ(outputs[1].get_shape(), (ov::Shape{1, past + tokens, 1, dim}));
+    for (size_t i = 0; i < raw.size(); ++i)
+        EXPECT_EQ(outputs[1].data<float>()[i], raw[i]);
+    ASSERT_EQ(outputs[0].get_shape(), (ov::Shape{1, tokens, heads, dim}));
+    for (size_t t = 0; t < tokens; ++t) {
+        std::vector<const float*> keys;
+        for (int64_t j = positions[t] - window + 1; j <= positions[t]; ++j)
+            keys.push_back(raw.data() + j * dim);
+        for (size_t i = 0; i < picks; ++i) {
+            const int32_t c = selected[t * picks + i];
+            if (c >= 0 && (c + 1) * ratio - 1 <= positions[t])
+                keys.push_back(comp.data() + c * width);
+        }
+        for (size_t h = 0; h < heads; ++h) {
+            float denominator = std::exp(sinks[h]);
+            std::vector<float> numerator(dim, 0.f);
+            for (const auto* key : keys) {
+                float dot = 0.f;
+                for (size_t d = 0; d < dim; ++d)
+                    dot += q[(t * heads + h) * dim + d] * key[d];
+                const float e = std::exp(dot * scale);
+                denominator += e;
+                for (size_t d = 0; d < dim; ++d)
+                    numerator[d] += e * key[d];
+            }
+            for (size_t d = 0; d < dim; ++d)
+                EXPECT_NEAR(outputs[0].data<float>()[(t * heads + h) * dim + d], numerator[d] / denominator, 1e-5f)
+                    << "token " << t << " head " << h << " dim " << d;
+        }
     }
 }
 

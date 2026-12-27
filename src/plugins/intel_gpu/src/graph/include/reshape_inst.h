@@ -7,6 +7,7 @@
 #include "intel_gpu/runtime/tensor_accessor.hpp"
 #include "openvino/core/partial_shape.hpp"
 #include "crop_inst.h"
+#include "dsv4_inst.h"
 #include "mvn_inst.h"
 #include "paged_qsa_indexer_inst.h"
 #include "primitive_inst.h"
@@ -205,7 +206,7 @@ public:
     static bool feeds_qsa_op(const program_node& node) {
         return std::any_of(node.get_users().begin(), node.get_users().end(), [](const program_node* user) {
             return user->is_type<qsa_indexer>() || user->is_type<paged_qsa_indexer>() || user->is_type<sparse_pa>() || user->is_type<sparse_sdpa>() ||
-                   (user->is_type<reshape>() && feeds_qsa_op(*user));
+                   user->is_type<dsv4>() || (user->is_type<reshape>() && feeds_qsa_op(*user));
         });
     }
 

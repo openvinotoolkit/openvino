@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -98,7 +99,23 @@ int main(int argc, char** argv) {
     std::ifstream embedding_file;
     if (embeddings || draft)
         embedding_file.open(argv[4], std::ios::binary);
-    std::vector<llama_token> tokens{1, 2, 3};
+    // GGUF_ARCH_ORACLE_SCHEDULE="1,2,3;4;5,6" replaces the default token batches.
+    std::vector<std::vector<llama_token>> batches{{1, 2, 3}, {4}, {5, 6}};
+    if (const char* text = std::getenv("GGUF_ARCH_ORACLE_SCHEDULE")) {
+        batches.clear();
+        std::stringstream steps(text);
+        for (std::string step; std::getline(steps, step, ';');) {
+            std::stringstream ids(step);
+            batches.emplace_back();
+            for (std::string id; std::getline(ids, id, ',');)
+                batches.back().push_back(static_cast<llama_token>(std::stoi(id)));
+            if (batches.back().empty())
+                return 2;
+        }
+        if (batches.empty())
+            return 2;
+    }
+    std::vector<llama_token> tokens = batches.front();
     if (generation) {
         const std::string prompt = argv[3];
         tokens.resize(64);
@@ -114,7 +131,8 @@ int main(int argc, char** argv) {
         tokens.resize(count);
     }
     std::ofstream schedule(std::string(argv[2]) + ".tokens");
-    for (int step = 0; step < (generation ? 13 : 3); ++step) {
+    const int steps = generation ? 13 : static_cast<int>(batches.size());
+    for (int step = 0; step < steps; ++step) {
         if (const auto directory = std::getenv("GGUF_ARCH_ORACLE_DUMP")) {
             const auto path = std::filesystem::path(directory) / std::to_string(step);
             std::filesystem::create_directories(path);
@@ -219,10 +237,10 @@ int main(int argc, char** argv) {
             }))
             return 13;
         out.write(reinterpret_cast<const char*>(logits), vocab * sizeof(float));
-        tokens = generation  ? std::vector<llama_token>{static_cast<llama_token>(
+        tokens = generation         ? std::vector<llama_token>{static_cast<llama_token>(
                                   std::max_element(logits, logits + vocab) - logits + vocab_offset)}
-                 : step == 0 ? std::vector<llama_token>{4}
-                             : std::vector<llama_token>{5, 6};
+                 : step + 1 < steps ? batches[step + 1]
+                                    : std::vector<llama_token>{};
     }
     llama_free(ctx);
     llama_model_free(model);

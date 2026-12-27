@@ -386,7 +386,7 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     };
     const bool batchable_recurrent =
         has_recurrent_states && (contract.batchable_recurrent ? *contract.batchable_recurrent : has_gated_delta_net());
-    const bool recurrent_only = !inp_pos && !self_kq_mask && has_recurrent_states;
+    const bool recurrent_only = !self_kq_mask && has_recurrent_states;
     if (!inp_tokens || (!recurrent_only && !self_kq_mask)) {
         return false;
     }
@@ -468,71 +468,95 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
         }
     }
 
-    // Hashed n-gram embeddings (Qwen4) read the token history from a state. In
+    // Hashed n-gram embeddings (Qwen4, DeepSeek-V4 Engram) read the token history from a state. In
     // EMBEDS_TO_LOGITS mode, or when a split is requested, they move to a lookup model with
     // explicit history IO, as exported by optimum-intel: input_ids [B,T] and ngram_history
-    // [B,n-1] (absolute ids, EOS for a new sequence) -> ngram_embeddings [B,T,1,W] and
-    // new_ngram_history. The language model takes ngram_embeddings instead.
+    // [B,n-1] (absolute ids, EOS for a new sequence) -> ngram_embeddings [B,T,L,W] and
+    // new_ngram_history, with one of the L slots per lookup of the shared history. The language
+    // model takes ngram_embeddings instead.
     std::shared_ptr<v0::Parameter> ngram_embeddings;
     if (m_mode == InputMode::EMBEDS_TO_LOGITS || m_split_ngram_embeddings) {
+        struct Lookup {
+            std::shared_ptr<ov::Node> node, history;
+            std::shared_ptr<v6::ReadValue> read;
+            int64_t row_width = 0, width = 0, offset = 0, padding = 0;
+        };
+        std::vector<Lookup> lookups;
         for (const auto& node : model->get_ops()) {
             const auto gather = token_embedding_lookup(node);
             const auto indices = gather ? token_derived_indices(gather) : nullptr;
             if (!indices)
                 continue;
-            OPENVINO_ASSERT(!m_ngram_embedding_model, "[GGUF] more than one hashed n-gram embedding lookup");
+            Lookup lookup;
+            lookup.node = node;
             const auto heads = indices->get_rt_info().at("gguf.token_indices").as<int64_t>();
             const auto row_width = node->get_output_partial_shape(0)[3];
             OPENVINO_ASSERT(row_width.is_static(), "[GGUF] n-gram embedding rows require a static width");
-            const int64_t width = heads * row_width.get_length();
+            lookup.row_width = row_width.get_length();
+            lookup.width = heads * lookup.row_width;
             // The absolute history and the state that feeds it.
-            std::shared_ptr<ov::Node> history;
-            int64_t offset = 0;
             std::optional<int64_t> padding_token;
             std::vector<std::shared_ptr<ov::Node>> pending{indices};
             std::unordered_set<ov::Node*> visited;
-            while (!pending.empty() && (!history || !padding_token)) {
+            while (!pending.empty() && (!lookup.history || !padding_token)) {
                 auto current = pending.back();
                 pending.pop_back();
                 if (!visited.insert(current.get()).second)
                     continue;
                 const auto& info = current->get_rt_info();
-                if (const auto it = info.find("gguf.token_history_offset"); !history && it != info.end()) {
-                    history = current;
-                    offset = it->second.as<int64_t>();
+                if (const auto it = info.find("gguf.token_history_offset"); !lookup.history && it != info.end()) {
+                    lookup.history = current;
+                    lookup.offset = it->second.as<int64_t>();
                 }
                 if (const auto padding = info.find("gguf.padding_token_id"); !padding_token && padding != info.end())
                     padding_token = padding->second.as<int64_t>();
                 for (const auto& input : current->input_values())
                     pending.push_back(input.get_node_shared_ptr());
             }
-            OPENVINO_ASSERT(history, "[GGUF] n-gram embedding lookup without a token history");
+            OPENVINO_ASSERT(lookup.history, "[GGUF] n-gram embedding lookup without a token history");
             OPENVINO_ASSERT(padding_token, "[GGUF] n-gram embedding lookup without a padding token");
-            std::shared_ptr<v6::ReadValue> read;
-            for (auto source = history->input_value(0).get_node_shared_ptr(); source && !read;) {
-                read = ov::as_type_ptr<v6::ReadValue>(source);
+            lookup.padding = *padding_token;
+            for (auto source = lookup.history->input_value(0).get_node_shared_ptr(); source && !lookup.read;) {
+                lookup.read = ov::as_type_ptr<v6::ReadValue>(source);
                 source = source->get_input_size() ? source->input_value(0).get_node_shared_ptr() : nullptr;
             }
-            OPENVINO_ASSERT(read, "[GGUF] n-gram token history is not a state");
+            OPENVINO_ASSERT(lookup.read, "[GGUF] n-gram token history is not a state");
+            lookups.push_back(lookup);
+        }
+        if (!lookups.empty()) {
+            const auto& first = lookups.front();
+            for (const auto& lookup : lookups)
+                OPENVINO_ASSERT(lookup.read->get_variable_id() == first.read->get_variable_id() &&
+                                    lookup.offset == first.offset && lookup.padding == first.padding &&
+                                    lookup.width == first.width,
+                                "[GGUF] split n-gram embedding lookups must share one history and one row width");
             std::shared_ptr<ov::op::util::AssignBase> assign;
             for (const auto& sink : model->get_sinks()) {
                 const auto candidate = ov::as_type_ptr<ov::op::util::AssignBase>(sink);
-                if (candidate && candidate->get_variable_id() == read->get_variable_id())
+                if (candidate && candidate->get_variable_id() == first.read->get_variable_id())
                     assign = candidate;
             }
             OPENVINO_ASSERT(assign, "[GGUF] n-gram token history has no update");
-            const auto context = read->get_output_partial_shape(0)[1];
+            const auto context = first.read->get_output_partial_shape(0)[1];
+            const auto width = first.width;
 
             auto history_ids = make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{-1, context});
             name_output(history_ids, "ngram_history");
-            history->output(0).replace(make_shared<v0::Convert>(history_ids, ov::element::i32)->output(0));
+            const auto history_i32 = make_shared<v0::Convert>(history_ids, ov::element::i32);
+            std::unordered_set<ov::Node*> replaced_histories;
+            for (const auto& lookup : lookups)
+                if (replaced_histories.insert(lookup.history.get()).second)
+                    lookup.history->output(0).replace(history_i32->output(0));
             auto new_history = make_shared<v1::Add>(make_shared<v0::Convert>(assign->input_value(0), ov::element::i64),
-                                                    v0::Constant::create(ov::element::i64, {}, {offset}));
-            auto rows = make_shared<v1::Reshape>(
-                node,
-                v0::Constant::create(ov::element::i64, {4}, {int64_t{0}, int64_t{-1}, int64_t{1}, width}),
-                true);
-            auto extracted = make_shared<ov::Model>(ov::OutputVector{rows, new_history},
+                                                    v0::Constant::create(ov::element::i64, {}, {first.offset}));
+            ov::OutputVector rows;
+            for (const auto& lookup : lookups)
+                rows.push_back(make_shared<v1::Reshape>(
+                    lookup.node,
+                    v0::Constant::create(ov::element::i64, {4}, {int64_t{0}, int64_t{-1}, int64_t{1}, width}),
+                    true));
+            const auto stacked = rows.size() == 1 ? rows.front() : make_shared<v0::Concat>(rows, 2)->output(0);
+            auto extracted = make_shared<ov::Model>(ov::OutputVector{stacked, new_history},
                                                     ov::ParameterVector{inp_tokens, history_ids})
                                  ->clone();
             auto ids = make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
@@ -547,24 +571,34 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
             extracted->output(1).get_tensor().set_names({"new_ngram_history"});
             extracted->validate_nodes_and_infer_types();
             // The token that fills the history of a new sequence.
-            extracted->set_rt_info(*padding_token, "ngram_padding_token_id");
+            extracted->set_rt_info(first.padding, "ngram_padding_token_id");
             m_ngram_embedding_model = extracted;
 
-            auto embeddings =
-                make_shared<v0::Parameter>(node->get_output_element_type(0), ov::PartialShape{-1, -1, 1, width});
+            const auto slots = static_cast<int64_t>(lookups.size());
+            auto embeddings = make_shared<v0::Parameter>(first.node->get_output_element_type(0),
+                                                         ov::PartialShape{-1, -1, slots, width});
             ngram_embeddings = embeddings;
             name_output(embeddings, "ngram_embeddings");
-            node->output(0).replace(
-                make_shared<v1::Reshape>(
-                    embeddings,
-                    v0::Constant::create(ov::element::i64,
-                                         {4},
-                                         {int64_t{0}, int64_t{1}, int64_t{-1}, row_width.get_length()}),
-                    true)
-                    ->output(0));
+            for (int64_t e = 0; e < slots; ++e) {
+                const auto& lookup = lookups[e];
+                ov::Output<ov::Node> slot = embeddings;
+                if (slots > 1)
+                    slot = make_shared<v8::Slice>(embeddings,
+                                                  v0::Constant::create(ov::element::i64, {1}, {e}),
+                                                  v0::Constant::create(ov::element::i64, {1}, {e + 1}),
+                                                  v0::Constant::create(ov::element::i64, {1}, {1}),
+                                                  v0::Constant::create(ov::element::i64, {1}, {2}));
+                lookup.node->output(0).replace(
+                    make_shared<v1::Reshape>(
+                        slot,
+                        v0::Constant::create(ov::element::i64,
+                                             {4},
+                                             {int64_t{0}, int64_t{1}, int64_t{-1}, lookup.row_width}),
+                        true)
+                        ->output(0));
+            }
             model->remove_sink(assign);
-            model->remove_variable(read->get_variable());
-            break;
+            model->remove_variable(first.read->get_variable());
         }
     }
 

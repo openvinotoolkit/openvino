@@ -134,10 +134,11 @@ per-layer token embeddings, `text_embeddings_per_layer`.
   left padding. `qwen4exp` states follow `beam_idx` as well, and left-padded positions read as the
   n-gram EOS token in the n-gram hash. Mamba 2 and `nemotron_h` states stay at one sequence: greedy, batch-1 decoding only.
   A consumer must reset, not trim, the states listed in `gguf_recurrent_states`.
-- In `EMBEDS_TO_LOGITS` mode, hashed n-gram embeddings (`qwen4exp`) move to a separate lookup
+- In `EMBEDS_TO_LOGITS` mode, hashed n-gram embeddings (`qwen4exp`, `deepseek41`) move to a separate lookup
   model, `GenAIExtension::get_ngram_embedding_model()`, with the optimum-intel IO: `input_ids [B,T]`
   and `ngram_history [B,n-1]` (absolute ids, EOS for a new sequence) produce
-  `ngram_embeddings [B,T,1,width]` and `new_ngram_history`. The language model takes
+  `ngram_embeddings [B,T,L,width]` and `new_ngram_history`, with one row set per lookup layer
+  (`L` > 1 when several layers share the history). The language model takes
   `ngram_embeddings`; the caller keeps the history, resets it per sequence and reorders it for beams.
   `GenAIAdaptOptions::split_ngram_embeddings` extracts the same lookup model in the other modes too,
   so a token-input language model can run on a device while the lookup and its table stay on the
@@ -253,7 +254,8 @@ These core `ov::op::internal` operations can remain in the converted model:
 | `GatedDeltaNet` | `GATED_DELTA_NET`, scalar gate | `Loop` reference path for per-key gating or `force_ref`; not available with `split_outputs` |
 | `GatherMatmul` | `MUL_MAT_ID`, eligible constant expert weights | Generic Gather/MatMul for other weights |
 | `QSAIndexer` | Qwen Sparse Attention block selection (`qwen4exp`) | None |
-| `NGramHashFunction` | Hashed n-gram embedding rows (`qwen4exp`) | None |
+| `NGramHashFunction` | Hashed n-gram embedding rows (`qwen4exp`, `deepseek41`) | None |
+| `DSV4Compressor`, `DSV4Indexer`, `DSV4Attention` | DeepSeek-V4.1 compressed sparse attention (`deepseek41`) | None; `SDPAToPagedAttention` makes the `PagedDSV4*` forms |
 
 See [`ssm_scan.cpp`](../src/op/ssm_scan.cpp), [`gated_delta_net.cpp`](../src/op/gated_delta_net.cpp)
 and [`mul_mat_id.cpp`](../src/op/mul_mat_id.cpp) for exact selection conditions.
