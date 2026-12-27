@@ -91,7 +91,7 @@ EliminatePartialSplitConcat::EliminatePartialSplitConcat() {
             return false;
         }
 
-        auto new_concat = concat->clone_with_new_inputs(new_inputs);
+        auto new_concat = register_new_node(concat->clone_with_new_inputs(new_inputs));
         new_concat->set_friendly_name(concat->get_friendly_name());
         ov::copy_runtime_info(concat, new_concat);
         ov::replace_node(concat, new_concat);
