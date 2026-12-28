@@ -285,7 +285,7 @@ KernelsData MVNKernel_b_fs_yx_fsv16::GetSinglePassStatsKernelsData(const mvn_par
         kernel.params.arguments.clear();
         kernel.params.arguments.push_back({ArgumentDescriptor::Types::INPUT, 0});
         kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});
-        kd.internalBuffers.push_back(set_floats * groups * 3 * sizeof(float));
+        kd.internalBuffers.push_back(set_floats * groups * 5 * sizeof(float));
     }
     {
         auto jit = GetJitConstants(params, finalize);

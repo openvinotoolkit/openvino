@@ -19,27 +19,48 @@
 #   define DATA_SET_OFFSET(b, f) INPUT0_GET_INDEX(b, f, 0, 0)
 #endif
 
-// f32 partial means are combined relative to one partial's mean, so equal means stay exact.
-// f32 M2 terms are pre-divided by the full spatial size (both factors by rsqrt) so sparse outliers cannot overflow.
+// Means are carried as unevaluated sums hi + lo (a work-item's shift plus its relative mean) and reductions work on
+// differences to a reference partial, so relative means are never rounded to the ulp of the shift.
+// f32 keeps a raw M2, exact for small variances, and one pre-divided by the spatial size (both factors by rsqrt)
+// that cannot overflow for sparse outliers; the raw one is used unless it overflowed.
 #if INPUT0_TYPE_SIZE == 4
-#   define REF_MEAN(n, mean) ((n) > 0.f ? (mean) : 0.f)
 #   define SCALE_M2(x) ((x) * rsqrt((float)ITEMS_NUM))
 #else
-#   define REF_MEAN(n, mean) 0.f
 #   define SCALE_M2(x) (x)
 #endif
+#define NSTATS 5
 
-inline void FUNC(mvn_fsv16_merge_stats)(float* n, float* mean, float* m2, float nb, float mb, float m2b) {
-    const float total = *n + nb;
-    if (total > 0.f) {
-        const float frac = nb / total;
-        const float d = mb - *mean;
-        *mean += d * frac;
-        // n * frac <= min(n, nb): scale before squaring so an outlier cannot overflow d * d * n.
-        const float ds = SCALE_M2(d);
-        *m2 += m2b + ds * (ds * ((*n) * frac));
-        *n = total;
+// Renormalizes hi + lo so that hi is the rounded sum and lo its exact error.
+inline void FUNC(mvn_fsv16_two_sum)(float* hi, float* lo) {
+    const float s = *hi + *lo;
+    const float bh = s - *hi;
+    *lo = (*hi - (s - bh)) + (*lo - bh);
+    *hi = s;
+}
+
+inline void FUNC(mvn_fsv16_merge_stats)(float* n, float* hi, float* lo, float* m2, float* m2s,
+                                        float nb, float hb, float lb, float m2b, float m2sb) {
+    if (nb == 0.f)
+        return;
+    if (*n == 0.f) {
+        *n = nb;
+        *hi = hb;
+        *lo = lb;
+        *m2 = m2b;
+        *m2s = m2sb;
+        return;
     }
+    const float total = *n + nb;
+    const float frac = nb / total;
+    const float d = (hb - *hi) + (lb - *lo);
+    *lo += d * frac;
+    FUNC_CALL(mvn_fsv16_two_sum)(hi, lo);
+    // n * frac <= min(n, nb): scale before squaring so an outlier cannot overflow d * d * n.
+    const float w = (*n) * frac;
+    const float ds = SCALE_M2(d);
+    *m2 += m2b + d * (d * w);
+    *m2s += m2sb + ds * (ds * w);
+    *n = total;
 }
 
 #if MVN_KERNEL_STATS
@@ -65,6 +86,7 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
     float shift = 0.f;
     float mean = 0.f;
     float m2 = 0.f;
+    float m2s = 0.f;
     for (uint row = first_row; row < ITEMS_NUM; row += rows_step) {
         if (row + ROWS <= ITEMS_NUM) {
             MAKE_VECTOR_TYPE(INPUT0_TYPE, ROWS) v = BLOCK_READN(INPUT0_TYPE, ROWS, data, row * FSV);
@@ -75,15 +97,19 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
                 bsum += (float)v[i] - shift;
             const float bmean = bsum * (1.f / ROWS);
             float bm2 = 0.f;
+            float bm2s = 0.f;
             unroll_for (uint i = 0; i < ROWS; ++i) {
-                const float d = SCALE_M2(((float)v[i] - shift) - bmean);
+                const float d = ((float)v[i] - shift) - bmean;
                 bm2 = fma(d, d, bm2);
+                bm2s = fma(SCALE_M2(d), SCALE_M2(d), bm2s);
             }
             const float frac = (float)ROWS / (float)(cnt + ROWS);
             const float d = bmean - mean;
             mean = fma(d, frac, mean);
+            const float w = (float)cnt * frac;
             const float ds = SCALE_M2(d);
-            m2 += bm2 + ds * (ds * ((float)cnt * frac));
+            m2 += bm2 + d * (d * w);
+            m2s += bm2s + ds * (ds * w);
             cnt += ROWS;
         } else {
             if (cnt == 0)
@@ -93,12 +119,12 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
                 ++cnt;
                 const float d = x - mean;
                 mean += d / (float)cnt;
-                m2 = fma(SCALE_M2(d), SCALE_M2(x - mean), m2);
+                m2 = fma(d, x - mean, m2);
+                m2s = fma(SCALE_M2(d), SCALE_M2(x - mean), m2s);
             }
         }
     }
     const float n = (float)cnt;
-    mean += shift;
 #else
     // f16 inputs are at most 65504, so these shifted square sums cannot overflow.
     // Shift by this work-item's own first value: its variance is then >= shift_error^2 / n,
@@ -131,38 +157,52 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
         }
     }
     const float n = (float)cnt;
-    const float shifted_mean = cnt ? sum / n : 0.f;
-    const float mean = shift + shifted_mean;
-    const float m2 = fmax(sq - sum * shifted_mean, 0.f);
+    const float mean = cnt ? sum / n : 0.f;
+    const float m2 = fmax(sq - sum * mean, 0.f);
+    const float m2s = 0.f;
 #endif
 
-    __local float slm[SG_NUM * FSV * 3];
-    slm[(sgid * FSV + lid) * 3] = n;
-    slm[(sgid * FSV + lid) * 3 + 1] = mean;
-    slm[(sgid * FSV + lid) * 3 + 2] = m2;
+    __local float slm[SG_NUM * FSV * NSTATS];
+    {
+        float hi = shift, lo = mean;
+        FUNC_CALL(mvn_fsv16_two_sum)(&hi, &lo);
+        __local float* s = slm + (sgid * FSV + lid) * NSTATS;
+        s[0] = n;
+        s[1] = hi;
+        s[2] = lo;
+        s[3] = m2;
+        s[4] = m2s;
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     const uint l = get_local_id(0);
     if (l < FSV) {
-        // Two-pass combine: no serial divisions across SG_NUM.
-        const float ref = REF_MEAN(slm[l * 3], slm[l * 3 + 1]);
+        // Two-pass combine relative to subgroup 0, which holds the group's first rows: no serial divisions.
+        const float rh = slm[l * NSTATS + 1];
+        const float rl = slm[l * NSTATS + 2];
         float gn = 0.f, weighted = 0.f;
         for (uint i = 0; i < SG_NUM; ++i) {
-            const uint idx = (i * FSV + l) * 3;
-            gn += slm[idx];
-            weighted = fma(slm[idx], slm[idx + 1] - ref, weighted);
+            const __local float* s = slm + (i * FSV + l) * NSTATS;
+            gn += s[0];
+            weighted = fma(s[0], (s[1] - rh) + (s[2] - rl), weighted);
         }
-        const float gmean = gn > 0.f ? ref + weighted / gn : 0.f;
-        float gm2 = 0.f;
+        const float rel = gn > 0.f ? weighted / gn : 0.f;
+        float gm2 = 0.f, gm2s = 0.f;
         for (uint i = 0; i < SG_NUM; ++i) {
-            const uint idx = (i * FSV + l) * 3;
-            const float d = SCALE_M2(slm[idx + 1] - gmean);
-            gm2 += fma(slm[idx] * d, d, slm[idx + 2]);
+            const __local float* s = slm + (i * FSV + l) * NSTATS;
+            const float d = ((s[1] - rh) + (s[2] - rl)) - rel;
+            const float ds = SCALE_M2(d);
+            gm2 += fma(s[0] * d, d, s[3]);
+            gm2s += fma(s[0] * ds, ds, s[4]);
         }
-        const uint out = ((flat_set * GROUPS + group) * FSV + l) * 3;
-        partial[out] = gn;
-        partial[out + 1] = gmean;
-        partial[out + 2] = gm2;
+        float gh = rh, gl = rl + rel;
+        FUNC_CALL(mvn_fsv16_two_sum)(&gh, &gl);
+        __global float* out = partial + ((flat_set * GROUPS + group) * FSV + l) * NSTATS;
+        out[0] = gn;
+        out[1] = gh;
+        out[2] = gl;
+        out[3] = gm2;
+        out[4] = gm2s;
     }
 }
 
@@ -179,41 +219,51 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
     const uint flat_set = b * CEIL_DIV(INPUT0_FEATURE_NUM, FSV) + f_block;
 
     // Each part combines a strided slice of the group partials in two passes (no serial divisions).
-    const __global float* p = partial + (flat_set * GROUPS * FSV + lane) * 3;
-    const float ref = part < GROUPS ? REF_MEAN(p[part * FSV * 3], p[part * FSV * 3 + 1]) : 0.f;
+    const __global float* p = partial + (flat_set * GROUPS * FSV + lane) * NSTATS;
+    const float rh = part < GROUPS ? p[part * FSV * NSTATS + 1] : 0.f;
+    const float rl = part < GROUPS ? p[part * FSV * NSTATS + 2] : 0.f;
     float n = 0.f;
     float weighted = 0.f;
     for (uint g = part; g < GROUPS; g += FINALIZE_PARTS) {
-        n += p[g * FSV * 3];
-        weighted = fma(p[g * FSV * 3], p[g * FSV * 3 + 1] - ref, weighted);
+        const __global float* s = p + g * FSV * NSTATS;
+        n += s[0];
+        weighted = fma(s[0], (s[1] - rh) + (s[2] - rl), weighted);
     }
-    const float mean = n > 0.f ? ref + weighted / n : 0.f;
-    float m2 = 0.f;
+    const float rel = n > 0.f ? weighted / n : 0.f;
+    float m2 = 0.f, m2s = 0.f;
     for (uint g = part; g < GROUPS; g += FINALIZE_PARTS) {
-        const float d = SCALE_M2(p[g * FSV * 3 + 1] - mean);
-        m2 += fma(p[g * FSV * 3] * d, d, p[g * FSV * 3 + 2]);
+        const __global float* s = p + g * FSV * NSTATS;
+        const float d = ((s[1] - rh) + (s[2] - rl)) - rel;
+        const float ds = SCALE_M2(d);
+        m2 += fma(s[0] * d, d, s[3]);
+        m2s += fma(s[0] * ds, ds, s[4]);
     }
+    float hi = rh, lo = rl + rel;
+    FUNC_CALL(mvn_fsv16_two_sum)(&hi, &lo);
 
-    __local float slm[FINALIZE_PARTS * FSV * 3];
-    slm[(part * FSV + lane) * 3] = n;
-    slm[(part * FSV + lane) * 3 + 1] = mean;
-    slm[(part * FSV + lane) * 3 + 2] = m2;
+    __local float slm[FINALIZE_PARTS * FSV * NSTATS];
+    __local float* s = slm + (part * FSV + lane) * NSTATS;
+    s[0] = n;
+    s[1] = hi;
+    s[2] = lo;
+    s[3] = m2;
+    s[4] = m2s;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (part != 0)
         return;
 
-    float tn = 0.f, tmean = 0.f, tm2 = 0.f;
+    float tn = 0.f, th = 0.f, tl = 0.f, tm2 = 0.f, tm2s = 0.f;
     for (uint i = 0; i < FINALIZE_PARTS; ++i) {
-        const uint idx = (i * FSV + lane) * 3;
-        FUNC_CALL(mvn_fsv16_merge_stats)(&tn, &tmean, &tm2, slm[idx], slm[idx + 1], slm[idx + 2]);
+        const __local float* t = slm + (i * FSV + lane) * NSTATS;
+        FUNC_CALL(mvn_fsv16_merge_stats)(&tn, &th, &tl, &tm2, &tm2s, t[0], t[1], t[2], t[3], t[4]);
     }
 #if INPUT0_TYPE_SIZE == 4
-    const float var = fmax(tm2, 0.f);
+    const float var = fmax(isinf(tm2) ? tm2s : tm2 / ITEMS_NUM, 0.f);
 #else
     const float var = fmax(tm2 / ITEMS_NUM, 0.f);
 #endif
 
-    means[flat_set * FSV + lane] = tmean;
+    means[flat_set * FSV + lane] = th + tl;
 #if defined EPS_OUTSIDE_SQRT
     inv_variances[flat_set * FSV + lane] = 1.f / (sqrt(var) + EPSILON);
 #else
@@ -227,5 +277,5 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
 #undef ROWS
 #undef SG_NUM
 #undef DATA_SET_OFFSET
-#undef REF_MEAN
+#undef NSTATS
 #undef SCALE_M2

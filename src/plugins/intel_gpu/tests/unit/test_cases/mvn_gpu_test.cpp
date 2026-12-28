@@ -1840,6 +1840,8 @@ struct mvn_5d_forced_params {
     float epsilon = 1e-5f;
     size_t alternating_run = 1;  // the sign of alternating inputs flips every alternating_run voxels
     bool constant_channels = false;  // if true: no noise, every channel is constant
+    size_t block_skew = 0;  // if non-zero: offset + half_step on one row of each 8-row block in the first half of every
+                            // block_skew blocks and on seven rows in the second half
 };
 
 class mvn_5d_forced_kernel_test : public ::testing::TestWithParam<mvn_5d_forced_params> {};
@@ -1870,6 +1872,11 @@ TEST_P(mvn_5d_forced_kernel_test, run) {
             src[i] = p.last_outlier;
         if (p.half_step != 0.f)
             src[i] = p.offset + (i % S >= S / 2 ? p.half_step : 0.f);
+        if (p.block_skew != 0) {
+            const size_t s = i % S;
+            const bool high = (s % 8 == 7) != ((s / 8) % p.block_skew >= p.block_skew / 2);
+            src[i] = p.offset + (high ? p.half_step : 0.f);
+        }
     }
 
     const layout in_l{ov::PartialShape(p.shape), p.dt, plain_fmt};
@@ -1989,7 +1996,13 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         // constant channels with a large offset: the mean must be exact so the output is 0, not noise * 1/sqrt(eps)
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 64, 64}, true, true, 1000.1f, 0.f, 0.f, 0.f, 0.f, 1e-5f, 1, true},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 1000.1f, 0.f, 0.f, 0.f, 0.f, 1e-5f, 1, true},
-        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 20, 32, 32}, true, true, 1000.1f, 0.f, 0.f, 0.f, 0.f, 1e-5f, 1, true}));
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 20, 32, 32}, true, true, 1000.1f, 0.f, 0.f, 0.f, 0.f, 1e-5f, 1, true},
+        // +-1.5e-19 with epsilon 0: the variance 2.25e-38 is normal, but each contribution divided by the size is not
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 0.f, 0.f, 1.5e-19f, 0.f, 0.f, 0.f},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 1024, 1024}, true, true, 0.f, 0.f, 1.5e-19f, 0.f, 0.f, 0.f},
+        // 1e6 with one or seven +0.125 rows per block in groups 0-19 / 20-39 (40 groups): partial means relative to
+        // their shifts must not be rounded to the ulp of 1e6
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 1e6f, 0.f, 0.f, 0.f, 0.125f, 1e-5f, 1, false, 640}));
 
 // f16 and f32 channels-last MVNs in one network are compiled into one program; each must keep its own statistics helpers.
 TEST(mvn_gpu_test, bzyxf_mixed_precision_in_one_program) {
