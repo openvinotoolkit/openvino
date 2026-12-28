@@ -516,7 +516,8 @@ def test_benchmark_app_sub_ms_console_output_only(sample_language, json_stats, c
         '-d', 'CPU',
         '-api', 'sync',
         '-nireq', '1',
-        '-niter', '20',
+        # Many iterations dilute the effect of a single scheduling outlier on the average latency
+        '-niter', '1000',
         '-report_type', 'no_counters',
         '-report_folder', report_folder,
         *(('-json_stats=true',) if json_stats else ()),
