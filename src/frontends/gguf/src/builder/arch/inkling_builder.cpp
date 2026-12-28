@@ -93,7 +93,8 @@ public:
         e.add_input("cache_positions", ov::element::i32, ps({1, -1, 1, 1}));
         e.add_op("GGML_OP_SET_ROWS",
                  "cache_positions",
-                 {save(reshape(positions, {1, -1, 1, 1})), "inp_kv_idx", "cache_positions"});
+                 {save(reshape(positions, {1, -1, 1, 1})), "inp_kv_idx", "cache_positions"},
+                 {{"whole_token_write", true}});
         graph.model_output_names.push_back("cache_positions");
         auto ratio = scale(add(cast(positions, ov::element::f32), scalar(1.f)), 1.f / floor);
         ratio = operation("GGML_OP_CLAMP", {ratio, scalar(1.f)});
@@ -368,7 +369,7 @@ private:
 
     Value cache(const Value& value, const std::string& name, int64_t heads, int64_t head) {
         e.add_input(name, ov::element::f16, ps({1, -1, heads, head}));
-        e.add_op("GGML_OP_SET_ROWS", name, {save(value), "inp_kv_idx", name});
+        e.add_op("GGML_OP_SET_ROWS", name, {save(value), "inp_kv_idx", name}, {{"whole_token_write", true}});
         e.graph()->model_output_names.push_back(name);
         return e.value(name);
     }
@@ -425,13 +426,13 @@ private:
         auto sinks_zero =
             constant(ov::element::f32, {1, 1, 1, static_cast<size_t>(heads)}, std::vector<float>(heads, 0.f));
         // FLASH_ATTN_EXT takes ggml's operand layout [B, n_head, n_tokens, head_size].
-        auto out = operation("GGML_OP_FLASH_ATTN_EXT",
-                             {transpose(q, {0, 2, 1, 3}), transpose(k, {0, 2, 1, 3}), transpose(v, {0, 2, 1, 3}), bias,
-                              sinks_zero},
-                             {{"scale", 1.f / std::sqrt(static_cast<float>(head))},
-                              {"has_mask", true},
-                              {"is_swa", swa},
-                              {"explicit_mask", true}});
+        auto out = operation(
+            "GGML_OP_FLASH_ATTN_EXT",
+            {transpose(q, {0, 2, 1, 3}), transpose(k, {0, 2, 1, 3}), transpose(v, {0, 2, 1, 3}), bias, sinks_zero},
+            {{"scale", 1.f / std::sqrt(static_cast<float>(head))},
+             {"has_mask", true},
+             {"is_swa", swa},
+             {"explicit_mask", true}});
         out = reshape(out, {0, 1, -1, heads * head}, true);
         out = mul(out, unary("SIGMOID", mm(weight(p + "attn_gate.weight", {heads * head, width}), inputs[0])));
         out = mm(weight(p + "attn_output.weight", {width, heads * head}), out);

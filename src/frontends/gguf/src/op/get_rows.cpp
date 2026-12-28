@@ -66,7 +66,9 @@ OutputVector translate_get_rows(const NodeContext& context) {
     //   "gather_batched_rows": gather rows of axis 2 per batch (data [b3,b2,rows,n], indices [1,b3,b2,k]);
     //   "gather_row_elements": per-row gather over the last axis (MoE gating: probs [1,1,T,E] by selected
     //                          experts [1,1,T,K]), reshaped to [1,T,K,1] for the broadcast against the
-    //                          experts' outputs; "shared_row" gathers one shared row (per-expert scales).
+    //                          experts' outputs; "shared_row" gathers one shared row (per-expert scales);
+    //   "shared_table":        plain row gather whose data batch slices are all the same table (a
+    //                          ggml_repeat_4d to the captured token count), broadcast to the indices' batch.
     if (context.get_attribute<bool>("gather_elements", false) || relative_shift) {
         auto shape = std::make_shared<ov::op::v0::Concat>(
             ov::OutputVector{get_dimensions(data, {0, 1, 2}), get_dimensions(indices, {3})},
@@ -106,7 +108,8 @@ OutputVector translate_get_rows(const NodeContext& context) {
             auto row = std::make_shared<ov::op::v1::Reshape>(data,
                                                              ov::op::v0::Constant::create(ov::element::i64, {1}, {-1}),
                                                              false);
-            ge = std::make_shared<ov::op::v8::Gather>(row, idx, ov::op::v0::Constant::create(ov::element::i32, {}, {0}));
+            ge =
+                std::make_shared<ov::op::v8::Gather>(row, idx, ov::op::v0::Constant::create(ov::element::i32, {}, {0}));
         } else {
             ge = std::make_shared<ov::op::v6::GatherElements>(data, idx, -1);  // [1,1,T,K]
         }
@@ -134,12 +137,16 @@ OutputVector translate_get_rows(const NodeContext& context) {
                 std::make_shared<ov::op::v0::Squeeze>(data, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
             // A batched gather needs equal batch extents, but a token-independent table tiled to the
             // captured token count (ggml_repeat_4d of a per-expert scale) has a fixed batch while the
-            // indices carry the runtime count. Its batch slices are identical, so gather from one slice
-            // broadcast to the indices' batch instead of fixing the token count.
+            // indices carry the runtime count. Only when the decoder states that every batch slice is the
+            // same table ("shared_table") may one slice be broadcast to the indices' batch; differing
+            // extents alone do not prove that, so every other input keeps the ordinary batched Gather.
+            // (A single-slice table, batch 1, is handled by the squeezing branch above.)
             const auto data_ps = data.get_partial_shape();
             const auto idx_ps = indices.get_partial_shape();
-            if (data_ps.rank().is_static() && data_ps[0].is_static() && idx_ps.rank().is_static() &&
-                idx_ps[0].is_dynamic()) {
+            const bool same_batch = data_ps.rank().is_static() && idx_ps.rank().is_static() && data_ps[0].is_static() &&
+                                    idx_ps[0].is_static() && data_ps[0] == idx_ps[0];
+            if (context.get_attribute<bool>("shared_table", false) && data_ps.rank().is_static() &&
+                idx_ps.rank().is_static() && !same_batch) {
                 auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
                 auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
                 auto first = std::make_shared<ov::op::v8::Slice>(data, zero, one, one, zero);

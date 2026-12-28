@@ -32,5 +32,14 @@ inline const std::string& kv_cache_write_key() {
     return key;
 }
 
+// rt_info key translate_set_rows puts on a SetRows whose decoder declared "whole_token_write": the indices
+// address whole tokens of a [1, ctx, n_heads_kv, head_size] cache (one index per token), not the flattened
+// context/head rows. Only then does LowerSetRowsStateless emit the in-place per-token ScatterUpdate; a dynamic
+// context axis alone does not establish that interpretation.
+inline const std::string& set_rows_whole_token_key() {
+    static const std::string key = "gguf_set_rows_whole_token";
+    return key;
+}
+
 }  // namespace pass
 }  // namespace ov::frontend::gguf

@@ -66,8 +66,11 @@ void copy_cache_write_runtime_info(const std::shared_ptr<ov::Node>& write,
                                    const std::shared_ptr<ov::Node>& cache,
                                    const ov::NodeVector& replacements) {
     ov::copy_runtime_info({write, cache}, replacements);
-    for (const auto& replacement : replacements)
+    // Both markers are frontend-internal descriptions of the SetRows write being replaced here.
+    for (const auto& replacement : replacements) {
         replacement->get_rt_info().erase(kv_cache_write_key());
+        replacement->get_rt_info().erase(set_rows_whole_token_key());
+    }
 }
 
 // The axis the cache grows along. An un-preallocated cache Parameter states it by construction: it

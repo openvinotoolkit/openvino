@@ -94,7 +94,8 @@ void translate_node(const std::shared_ptr<GgufDecoder>& decoder,
             inputs += i ? ", " : "";
             const auto& name = input_names[i];
             const auto it = tensor_map->find(name);
-            inputs += it == tensor_map->end() ? "'" + name + "' (not translated)" : it->second.get_partial_shape().to_string();
+            inputs += it == tensor_map->end() ? "'" + name + "' (not translated)"
+                                              : it->second.get_partial_shape().to_string();
         }
         FRONT_END_OP_CONVERSION_CHECK(false,
                                       operation_type,
@@ -125,13 +126,15 @@ void translate_node(const std::shared_ptr<GgufDecoder>& decoder,
     // Operations that return their whole destination with a region rewritten update that storage in
     // place: every later read of the storage, and the model output written back to it, must see the
     // new value. SET_ROWS writes rows of input 2, a CPY update ("axis") writes a range of input 1, and a
-    // ranged SCALE (start/length inputs) rescales a range of input 0.
+    // ranged SCALE or FILL (start/length inputs) rescales or clears a range of input 0 (the recurrent-state
+    // reset of a cache).
     int updated_input = -1;
     if (operation_type == "GGML_OP_SET_ROWS") {
         updated_input = 2;
     } else if (operation_type == "GGML_OP_CPY" && !decoder->get_attribute("axis").empty()) {
         updated_input = 1;
-    } else if (operation_type == "GGML_OP_SCALE" && decoder->get_input_size() == 3) {
+    } else if ((operation_type == "GGML_OP_SCALE" || operation_type == "GGML_OP_FILL") &&
+               decoder->get_input_size() == 3) {
         updated_input = 0;
     }
     std::string output_storage;
@@ -143,8 +146,9 @@ void translate_node(const std::shared_ptr<GgufDecoder>& decoder,
             previous_root == destination
                 ? converted_outputs.at(0)
                 : std::make_shared<v1::Reshape>(converted_outputs.at(0),
-                                               std::make_shared<v3::ShapeOf>(previous_root, ov::element::i64),
-                                               false)->output(0);
+                                                std::make_shared<v3::ShapeOf>(previous_root, ov::element::i64),
+                                                false)
+                      ->output(0);
         std::unordered_map<Node*, std::shared_ptr<Node>> rebound_nodes;
         const auto rebind = [&](auto&& self, const ov::Output<Node>& value) -> ov::Output<Node> {
             if (value == previous_root) {
@@ -174,9 +178,8 @@ void translate_node(const std::shared_ptr<GgufDecoder>& decoder,
         // Replay their shape expressions on the new value, including ShapeOf, so growing state stays dynamic.
         for (const auto& entry : *tensor_map) {
             if (storage_name(entry.first) == output_storage) {
-                updates[entry.first] = entry.second == destination
-                                           ? converted_outputs.at(0)
-                                           : rebind(rebind, entry.second);
+                updates[entry.first] =
+                    entry.second == destination ? converted_outputs.at(0) : rebind(rebind, entry.second);
             }
         }
         for (const auto& update : updates) {

@@ -6,7 +6,10 @@
 
 #include <cmath>
 #include <memory>
+#include <optional>
+#include <vector>
 
+#include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/constant.hpp"
@@ -20,33 +23,67 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/pattern/op/label.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 namespace ov::frontend::gguf::pass {
 
 namespace {
 constexpr float min_scale = 1.0f / 64.0f;
 
-// The scalar constant behind `value`, looking through the precision conversions a translator puts in front
-// of it (SCALE emits Multiply(x, ConvertLike(c, x))) and the shape-only ops that give it the rank of the tensor
-// it scales (Unsqueeze of a scalar, as the residual multiplier is emitted). Null when `value` is anything else.
-std::shared_ptr<ov::op::v0::Constant> scalar_constant(ov::Output<ov::Node> value) {
-    const auto is_transparent = [](const ov::Node* node) {
-        return ov::is_type<ov::op::v0::Convert>(node) || ov::is_type<ov::op::v1::ConvertLike>(node) ||
-               ov::is_type<ov::op::v0::Unsqueeze>(node) || ov::is_type<ov::op::v0::Squeeze>(node) ||
-               ov::is_type<ov::op::v1::Reshape>(node);
-    };
-    while (is_transparent(value.get_node())) {
-        value = value.get_node()->input_value(0);
+// The value of the one-element scale `value`. A translator puts precision conversions in front of the
+// constant (SCALE emits Multiply(x, ConvertLike(c, x))) and shape-only ops that give it the rank of the tensor
+// it scales (Unsqueeze of a scalar, as the residual multiplier is emitted). The shape-only ops do not change a
+// one-element value, but the conversions do (Convert(Convert(0.25f, i32), f32) is 0, and real-to-real
+// conversions round), so they are folded in order on the source constant. The conversions are re-created
+// rather than folded in place so that a decompression Convert marked to skip constant folding still counts.
+// Empty when `value` is anything else or the result is not real.
+std::optional<float> scalar_value(ov::Output<ov::Node> value) {
+    std::vector<ov::element::Type> conversions;  // outermost first
+    for (;;) {
+        const auto node = value.get_node();
+        if (ov::is_type<ov::op::v0::Convert>(node) || ov::is_type<ov::op::v1::ConvertLike>(node)) {
+            conversions.push_back(node->get_output_element_type(0));
+        } else if (!ov::is_type<ov::op::v0::Unsqueeze>(node) && !ov::is_type<ov::op::v0::Squeeze>(node) &&
+                   !ov::is_type<ov::op::v1::Reshape>(node)) {
+            break;
+        }
+        value = node->input_value(0);
     }
-    auto constant = ov::as_type_ptr<ov::op::v0::Constant>(value.get_node_shared_ptr());
-    if (!constant || ov::shape_size(constant->get_shape()) != 1 || !constant->get_element_type().is_real()) {
-        return nullptr;
+    const auto source = ov::as_type_ptr<ov::op::v0::Constant>(value.get_node_shared_ptr());
+    if (!source || ov::shape_size(source->get_shape()) != 1) {
+        return std::nullopt;
     }
-    return constant;
+    ov::Output<ov::Node> folded = source;
+    for (auto it = conversions.rbegin(); it != conversions.rend(); ++it) {
+        if (!it->is_static()) {
+            return std::nullopt;
+        }
+        ov::OutputVector outputs(1);
+        if (!std::make_shared<ov::op::v0::Convert>(folded, *it)->constant_fold(outputs, {folded})) {
+            return std::nullopt;
+        }
+        folded = outputs[0];
+    }
+    const auto result = ov::as_type_ptr<ov::op::v0::Constant>(folded.get_node_shared_ptr());
+    if (!result || !result->get_element_type().is_real()) {
+        return std::nullopt;
+    }
+    return result->cast_vector<float>()[0];
+}
+
+// DisablePrecisionConversion (GGML_PREC_F32 on a MatMul) is not copyable, so copy_runtime_info drops it;
+// a node that replaces a precision-protected one keeps the protection deliberately.
+void copy_precision_restriction(const std::shared_ptr<ov::Node>& from, const std::shared_ptr<ov::Node>& to) {
+    const auto& key = ov::DisablePrecisionConversion::get_type_info_static();
+    const auto& source = from->get_rt_info();
+    if (const auto found = source.find(key); found != source.end()) {
+        to->get_rt_info()[key] = found->second;
+    }
 }
 }  // namespace
 
 PushScaleBeforeMatMul::PushScaleBeforeMatMul() {
+    MATCHER_SCOPE(PushScaleBeforeMatMul);
     using namespace ov::pass::pattern;
     auto matmul_pattern = wrap_type<ov::op::v0::MatMul>();
     auto multiply_pattern = wrap_type<ov::op::v1::Multiply>({matmul_pattern, any_input()});
@@ -59,11 +96,20 @@ PushScaleBeforeMatMul::PushScaleBeforeMatMul() {
             return false;
         }
         const size_t scale_input = multiply->input_value(0).get_node() == matmul.get() ? 1 : 0;
-        const auto scale_const = scalar_constant(multiply->input_value(scale_input));
-        if (!scale_const) {
+        // The scale must be a single element that does not broadcast the MatMul result to a higher rank
+        // (a [1,1,1,1] scale on a rank-2 MatMul gives a rank-4 product, the rewritten MatMul would be rank 2).
+        const auto& scale_shape = multiply->get_input_partial_shape(scale_input);
+        const auto matmul_rank = matmul->get_output_partial_shape(0).rank();
+        const auto multiply_rank = multiply->get_output_partial_shape(0).rank();
+        if (!scale_shape.is_static() || ov::shape_size(scale_shape.to_shape()) != 1 || matmul_rank.is_dynamic() ||
+            multiply_rank.is_dynamic() || matmul_rank.get_length() != multiply_rank.get_length()) {
             return false;
         }
-        const float scale = scale_const->cast_vector<float>()[0];
+        const auto scale_value = scalar_value(multiply->input_value(scale_input));
+        if (!scale_value) {
+            return false;
+        }
+        const float scale = *scale_value;
         if (!(std::abs(scale) >= min_scale && std::abs(scale) < 1.0f)) {
             return false;
         }
@@ -79,10 +125,12 @@ PushScaleBeforeMatMul::PushScaleBeforeMatMul() {
         }
 
         const auto activations = matmul->input_value(0);
+        // `value` * scale; the scaling nodes take over the runtime info of the Multiply they replace.
         const auto scaled = [&](const ov::Output<ov::Node>& value) -> ov::Output<ov::Node> {
-            return std::make_shared<ov::op::v1::Multiply>(
-                value,
-                ov::op::v0::Constant::create(value.get_element_type(), ov::Shape{}, {scale}));
+            const auto scale_const = ov::op::v0::Constant::create(value.get_element_type(), ov::Shape{}, {scale});
+            const auto scaling = std::make_shared<ov::op::v1::Multiply>(value, scale_const);
+            ov::copy_runtime_info(multiply, {scale_const, scaling});
+            return scaling;
         };
 
         ov::Output<ov::Node> new_activations;
@@ -92,10 +140,12 @@ PushScaleBeforeMatMul::PushScaleBeforeMatMul() {
             !ov::is_type<ov::op::v0::Constant>(product->get_input_node_shared_ptr(1))) {
             // Gated product: scale the factor that is not the activation function's output.
             const size_t scaled_input = ov::is_type<ov::op::v4::Swish>(product->get_input_node_shared_ptr(0)) ? 1 : 0;
-            const size_t other_input = 1 - scaled_input;
-            new_activations = std::make_shared<ov::op::v1::Multiply>(product->input_value(other_input),
-                                                                     scaled(product->input_value(scaled_input)));
-            ov::copy_runtime_info(product, new_activations.get_node_shared_ptr());
+            ov::OutputVector factors{product->input_value(0), product->input_value(1)};
+            factors[scaled_input] = scaled(factors[scaled_input]);
+            const auto new_product = std::make_shared<ov::op::v1::Multiply>(factors[0], factors[1]);
+            ov::copy_runtime_info(product, new_product);
+            copy_precision_restriction(product, new_product);
+            new_activations = new_product;
         } else {
             new_activations = scaled(activations);
         }
@@ -105,11 +155,12 @@ PushScaleBeforeMatMul::PushScaleBeforeMatMul() {
                                                                matmul->get_transpose_a(),
                                                                matmul->get_transpose_b());
         ov::copy_runtime_info({matmul, multiply}, new_matmul);
+        copy_precision_restriction(matmul, new_matmul);
         ov::replace_node_update_name(multiply, new_matmul);
         return true;
     };
 
-    register_matcher(std::make_shared<Matcher>(multiply_pattern, "PushScaleBeforeMatMul"), callback);
+    register_matcher(std::make_shared<Matcher>(multiply_pattern, matcher_name), callback);
 }
 
 }  // namespace ov::frontend::gguf::pass

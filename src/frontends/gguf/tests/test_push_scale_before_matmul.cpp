@@ -6,137 +6,200 @@
 
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
-#include "op_test_utils.hpp"
+#include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/type/bfloat16.hpp"
 #include "openvino/frontend/gguf/push_scale_before_matmul.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/op/unsqueeze.hpp"
-#include "openvino/pass/manager.hpp"
-
-using namespace ov_gguf_test;
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 namespace {
 
+using namespace ov::op;
 using ov::Output;
-using ov::op::v0::Constant;
 
-// Parameter a [1, 3, 8] and a constant weight [8, 6]; `build` wires the MatMul(a, w) into a result.
-std::shared_ptr<ov::Model> make_model(
-    const std::function<Output<ov::Node>(const Output<ov::Node>& a, const Output<ov::Node>& matmul)>& build) {
-    auto a = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 3, 8});
-    a->output(0).set_names({"a"});
+using ScaleBuilder = std::function<Output<ov::Node>(const Output<ov::Node>& matmul)>;
+
+const ov::Shape default_input_shape{1, 3, 8};
+
+std::shared_ptr<v0::Constant> weights() {
     std::vector<float> w(8 * 6);
     for (size_t i = 0; i < w.size(); ++i) {
         w[i] = 0.01f * static_cast<float>(i % 13) - 0.05f;
     }
-    auto matmul = std::make_shared<ov::op::v0::MatMul>(a, Constant::create(ov::element::f32, {8, 6}, w));
-    return std::make_shared<ov::Model>(ov::OutputVector{build(a, matmul)}, ov::ParameterVector{a});
+    return v0::Constant::create(ov::element::f32, {8, 6}, w);
 }
 
-void run_pass(const std::shared_ptr<ov::Model>& model) {
-    ov::pass::Manager manager;
-    manager.register_pass<ov::frontend::gguf::pass::PushScaleBeforeMatMul>();
-    manager.run_passes(model);
+std::shared_ptr<v0::Constant> scalar(float value, ov::element::Type type = ov::element::f32) {
+    return v0::Constant::create(type, {}, {value});
 }
 
-ov::Tensor run(const std::shared_ptr<ov::Model>& model) {
-    ov::Tensor input(ov::element::f32, ov::Shape{1, 3, 8});
-    for (size_t i = 0; i < input.get_size(); ++i) {
-        input.data<float>()[i] = 0.1f * static_cast<float>(i) - 1.0f;
+// GGML_PREC_F32, as the MUL_MAT translator marks it.
+void mark_prec_f32(const std::shared_ptr<ov::Node>& node) {
+    ov::disable_conversion(node, ov::element::f16);
+    ov::disable_conversion(node, ov::element::bf16);
+}
+
+// a -> MatMul(a, W) -> Multiply(MatMul, scale(MatMul)) -> Result.
+std::shared_ptr<ov::Model> matmul_then_scale(const ScaleBuilder& scale,
+                                             bool prec_f32 = false,
+                                             const ov::Shape& input_shape = default_input_shape) {
+    const auto a = std::make_shared<v0::Parameter>(ov::element::f32, input_shape);
+    const auto matmul = std::make_shared<v0::MatMul>(a, weights());
+    if (prec_f32)
+        mark_prec_f32(matmul);
+    const auto multiply = std::make_shared<v1::Multiply>(matmul, scale(matmul));
+    return std::make_shared<ov::Model>(ov::OutputVector{multiply}, ov::ParameterVector{a});
+}
+
+ScaleBuilder constant_scale(float value) {
+    return [value](const Output<ov::Node>&) -> Output<ov::Node> {
+        return scalar(value);
+    };
+}
+
+// a -> Multiply(a, c) -> MatMul(scaled, W) -> Result: the expected rewrite.
+std::shared_ptr<ov::Model> scale_then_matmul(float value, bool prec_f32 = false) {
+    const auto a = std::make_shared<v0::Parameter>(ov::element::f32, default_input_shape);
+    const auto scaled = std::make_shared<v1::Multiply>(a, scalar(value));
+    const auto matmul = std::make_shared<v0::MatMul>(scaled, weights());
+    if (prec_f32)
+        mark_prec_f32(matmul);
+    return std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{a});
+}
+
+// silu(gate) * up (or up * silu(gate)) -> MatMul -> optional * c; with `scale_up` the expected rewrite, where
+// the scale sits on `up` because silu(c * x) != c * silu(x).
+std::shared_ptr<ov::Model> gated_ffn(bool swish_first, bool scale_after_matmul, bool scale_up) {
+    const auto a = std::make_shared<v0::Parameter>(ov::element::f32, default_input_shape);
+    const auto gate = std::make_shared<v4::Swish>(a);
+    Output<ov::Node> up = std::make_shared<v1::Multiply>(a, scalar(1.5f));
+    if (scale_up)
+        up = std::make_shared<v1::Multiply>(up, scalar(0.5f));
+    const auto product =
+        swish_first ? std::make_shared<v1::Multiply>(gate, up) : std::make_shared<v1::Multiply>(up, gate);
+    Output<ov::Node> out = std::make_shared<v0::MatMul>(product, weights());
+    if (scale_after_matmul)
+        out = std::make_shared<v1::Multiply>(out, scalar(0.5f));
+    return std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{a});
+}
+
+class GGUFPushScaleBeforeMatMul : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::frontend::gguf::pass::PushScaleBeforeMatMul>();
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+        // The rewrite must be exact: compare the outputs of the original and the rewritten model.
+        comparator.enable(FunctionsComparator::ACCURACY);
     }
-    return run_on_cpu(model, {{"a", input}});
+};
+
+TEST_F(GGUFPushScaleBeforeMatMul, ScaleMovesInFrontOfMatMul) {
+    model = matmul_then_scale(constant_scale(0.25f));
+    model_ref = scale_then_matmul(0.25f);
 }
 
-std::vector<float> run_vector(const std::shared_ptr<ov::Model>& model) {
-    const auto out = run(model);
-    return {out.data<float>(), out.data<float>() + out.get_size()};
+TEST_F(GGUFPushScaleBeforeMatMul, ScaleBehindUnsqueezeIsFound) {
+    // The residual multiplier reaches the Multiply as Unsqueeze(scalar), not as a bare scalar.
+    model = matmul_then_scale([](const Output<ov::Node>&) -> Output<ov::Node> {
+        return std::make_shared<v0::Unsqueeze>(scalar(0.263f), v0::Constant::create(ov::element::i64, {1}, {0}));
+    });
+    model_ref = scale_then_matmul(0.263f);
 }
 
-std::shared_ptr<ov::Node> result_producer(const std::shared_ptr<ov::Model>& model) {
-    return model->get_results()[0]->input_value(0).get_node_shared_ptr();
+TEST_F(GGUFPushScaleBeforeMatMul, ScaleBehindConvertLikeIsFound) {
+    // SCALE emits Multiply(x, ConvertLike(c, x)); the ConvertLike only takes the MatMul's element type.
+    model = matmul_then_scale([](const Output<ov::Node>& matmul) -> Output<ov::Node> {
+        return std::make_shared<v1::ConvertLike>(scalar(0.25f), matmul);
+    });
+    model_ref = scale_then_matmul(0.25f);
 }
+
+TEST_F(GGUFPushScaleBeforeMatMul, OneElementScaleOfSameRankMoves) {
+    model = matmul_then_scale([](const Output<ov::Node>&) -> Output<ov::Node> {
+        return v0::Constant::create(ov::element::f32, {1, 1, 1}, {0.25f});
+    });
+    model_ref = scale_then_matmul(0.25f);
+}
+
+TEST_F(GGUFPushScaleBeforeMatMul, ScaleConversionsAreEvaluated) {
+    // The moved scale is the converted value (0.7 rounded to bf16, 0.69921875), not the source constant's.
+    model = matmul_then_scale([](const Output<ov::Node>&) -> Output<ov::Node> {
+        return std::make_shared<v0::Convert>(std::make_shared<v0::Convert>(scalar(0.7f), ov::element::bf16),
+                                             ov::element::f32);
+    });
+    model_ref = scale_then_matmul(static_cast<float>(ov::bfloat16(0.7f)));
+}
+
+TEST_F(GGUFPushScaleBeforeMatMul, ScaleConvertedToZeroIsLeftAlone) {
+    // Convert(Convert(0.25f, i32), f32) is 0: the product is zero and must stay zero.
+    model = matmul_then_scale([](const Output<ov::Node>&) -> Output<ov::Node> {
+        return std::make_shared<v0::Convert>(std::make_shared<v0::Convert>(scalar(0.25f), ov::element::i32),
+                                             ov::element::f32);
+    });
+}
+
+TEST_F(GGUFPushScaleBeforeMatMul, RankIncreasingScaleIsLeftAlone) {
+    // A [1,1,1,1] scale on a rank-2 MatMul broadcasts the result to rank 4.
+    model = matmul_then_scale(
+        [](const Output<ov::Node>&) -> Output<ov::Node> {
+            return v0::Constant::create(ov::element::f32, {1, 1, 1, 1}, {0.25f});
+        },
+        false,
+        ov::Shape{3, 8});
+}
+
+TEST_F(GGUFPushScaleBeforeMatMul, PrecF32MatMulKeepsPrecisionRestriction) {
+    // DisablePrecisionConversion is not copyable: the replacement MatMul must carry it deliberately.
+    model = matmul_then_scale(constant_scale(0.25f), true);
+    model_ref = scale_then_matmul(0.25f, true);
+}
+
+TEST_F(GGUFPushScaleBeforeMatMul, GatedProductScalesTheNonSwishFactor) {
+    model = gated_ffn(true, true, false);
+    model_ref = gated_ffn(true, false, true);
+}
+
+TEST_F(GGUFPushScaleBeforeMatMul, GatedProductScalesTheNonSwishFactorSwishSecond) {
+    model = gated_ffn(false, true, false);
+    model_ref = gated_ffn(false, false, true);
+}
+
+TEST_F(GGUFPushScaleBeforeMatMul, MatMulWithAnotherConsumerIsLeftAlone) {
+    const auto a = std::make_shared<v0::Parameter>(ov::element::f32, default_input_shape);
+    const auto matmul = std::make_shared<v0::MatMul>(a, weights());
+    const auto scaled = std::make_shared<v1::Multiply>(matmul, scalar(0.25f));
+    const auto outer = std::make_shared<v1::Multiply>(scaled, matmul);
+    model = std::make_shared<ov::Model>(ov::OutputVector{outer}, ov::ParameterVector{a});
+}
+
+class GGUFPushScaleBeforeMatMulOutOfRange : public GGUFPushScaleBeforeMatMul,
+                                            public testing::WithParamInterface<float> {};
+
+TEST_P(GGUFPushScaleBeforeMatMulOutOfRange, ScaleIsLeftAlone) {
+    model = matmul_then_scale(constant_scale(GetParam()));
+}
+
+std::string out_of_range_scale_name(const testing::TestParamInfo<float>& info) {
+    static const std::vector<std::string> names{"two", "one", "minus_one", "tiny"};
+    return names.at(info.index);
+}
+
+INSTANTIATE_TEST_SUITE_P(GGUFPushScaleBeforeMatMul,
+                         GGUFPushScaleBeforeMatMulOutOfRange,
+                         testing::Values(2.0f, 1.0f, -1.0f, 0.001f),
+                         out_of_range_scale_name);
 
 }  // namespace
-
-TEST(PushScaleBeforeMatMul, ScaleMovesInFrontOfMatMul) {
-    const auto build = [](const Output<ov::Node>&, const Output<ov::Node>& matmul) -> Output<ov::Node> {
-        return std::make_shared<ov::op::v1::Multiply>(matmul, Constant::create(ov::element::f32, {}, {0.25f}));
-    };
-    auto reference = make_model(build);
-    auto model = make_model(build);
-    run_pass(model);
-
-    const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(result_producer(model));
-    ASSERT_NE(matmul, nullptr) << "the MatMul is now the last op";
-    EXPECT_TRUE(ov::is_type<ov::op::v1::Multiply>(matmul->get_input_node_shared_ptr(0)));
-    expect_near(run(model), run_vector(reference), 1e-6f);
-}
-
-TEST(PushScaleBeforeMatMul, ScaleBehindUnsqueezeIsFound) {
-    // The residual multiplier reaches the Multiply as Unsqueeze(scalar), not as a bare scalar.
-    const auto build = [](const Output<ov::Node>&, const Output<ov::Node>& matmul) -> Output<ov::Node> {
-        auto scale = std::make_shared<ov::op::v0::Unsqueeze>(Constant::create(ov::element::f32, {}, {0.263f}),
-                                                             Constant::create(ov::element::i64, {1}, {0}));
-        return std::make_shared<ov::op::v1::Multiply>(matmul, scale);
-    };
-    auto reference = make_model(build);
-    auto model = make_model(build);
-    run_pass(model);
-
-    EXPECT_TRUE(ov::is_type<ov::op::v0::MatMul>(result_producer(model)));
-    expect_near(run(model), run_vector(reference), 1e-6f);
-}
-
-TEST(PushScaleBeforeMatMul, GatedProductScalesTheNonSwishFactor) {
-    // silu(gate) * up -> MatMul -> * c: the scale goes onto `up`, since silu(c * x) != c * silu(x).
-    const auto build = [](const Output<ov::Node>& a, const Output<ov::Node>&) -> Output<ov::Node> {
-        auto gate = std::make_shared<ov::op::v4::Swish>(a);
-        auto up = std::make_shared<ov::op::v1::Multiply>(a, Constant::create(ov::element::f32, {}, {1.5f}));
-        auto product = std::make_shared<ov::op::v1::Multiply>(gate, up);
-        std::vector<float> w(8 * 6, 0.02f);
-        auto matmul = std::make_shared<ov::op::v0::MatMul>(product, Constant::create(ov::element::f32, {8, 6}, w));
-        return std::make_shared<ov::op::v1::Multiply>(matmul, Constant::create(ov::element::f32, {}, {0.5f}));
-    };
-    auto reference = make_model(build);
-    auto model = make_model(build);
-    run_pass(model);
-
-    const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(result_producer(model));
-    ASSERT_NE(matmul, nullptr);
-    const auto product = ov::as_type_ptr<ov::op::v1::Multiply>(matmul->get_input_node_shared_ptr(0));
-    ASSERT_NE(product, nullptr);
-    // The Swish branch is untouched; the other factor carries the scale.
-    const bool swish_first = ov::is_type<ov::op::v4::Swish>(product->get_input_node_shared_ptr(0));
-    EXPECT_TRUE(ov::is_type<ov::op::v4::Swish>(product->get_input_node_shared_ptr(swish_first ? 0 : 1)));
-    EXPECT_TRUE(ov::is_type<ov::op::v1::Multiply>(product->get_input_node_shared_ptr(swish_first ? 1 : 0)));
-    expect_near(run(model), run_vector(reference), 1e-5f);
-}
-
-TEST(PushScaleBeforeMatMul, ScalesOutsideTheRangeAreLeftAlone) {
-    for (const float scale : {2.0f, 1.0f, 0.001f}) {
-        auto model = make_model([scale](const Output<ov::Node>&, const Output<ov::Node>& matmul) -> Output<ov::Node> {
-            return std::make_shared<ov::op::v1::Multiply>(matmul, Constant::create(ov::element::f32, {}, {scale}));
-        });
-        run_pass(model);
-        EXPECT_TRUE(ov::is_type<ov::op::v1::Multiply>(result_producer(model))) << "scale " << scale;
-    }
-}
-
-TEST(PushScaleBeforeMatMul, MatMulWithAnotherConsumerIsLeftAlone) {
-    auto model = make_model([](const Output<ov::Node>&, const Output<ov::Node>& matmul) -> Output<ov::Node> {
-        auto scaled = std::make_shared<ov::op::v1::Multiply>(matmul, Constant::create(ov::element::f32, {}, {0.25f}));
-        return std::make_shared<ov::op::v1::Multiply>(scaled, matmul);
-    });
-    run_pass(model);
-    const auto outer = result_producer(model);
-    ASSERT_TRUE(ov::is_type<ov::op::v1::Multiply>(outer));
-    EXPECT_TRUE(ov::is_type<ov::op::v1::Multiply>(outer->get_input_node_shared_ptr(0)));
-    EXPECT_TRUE(ov::is_type<ov::op::v0::MatMul>(outer->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0)));
-}

@@ -182,41 +182,74 @@ OutputVector translate_im2col_3d(const NodeContext& context) {
     const auto output_type = context.get_attribute<ov::element::Type>("dst_type", ov::element::f32);
 
     ov::Output<Node> image = context.get_input(1);
+    FRONT_END_OP_CONVERSION_CHECK(
+        context.get_input(0).get_partial_shape().is_static() && image.get_partial_shape().is_static(),
+        "IM2COL_3D requires static kernel and image shapes");
     const ov::Shape kernel_shape = context.get_input(0).get_shape();
     const ov::Shape image_shape = image.get_shape();
+    FRONT_END_OP_CONVERSION_CHECK(kernel_shape.size() == 4 && image_shape.size() == 4,
+                                  "IM2COL_3D requires rank-4 kernel and image operands");
+    // Validate the decoder-supplied parameters before any native division or unsigned size arithmetic.
+    FRONT_END_OP_CONVERSION_CHECK(IC > 0, "IM2COL_3D requires a positive channel count, got ", IC);
+    FRONT_END_OP_CONVERSION_CHECK(s0 > 0 && s1 > 0 && s2 > 0, "IM2COL_3D requires positive strides");
+    FRONT_END_OP_CONVERSION_CHECK(d0 > 0 && d1 > 0 && d2 > 0, "IM2COL_3D requires positive dilations");
+    FRONT_END_OP_CONVERSION_CHECK(p0 >= 0 && p1 >= 0 && p2 >= 0, "IM2COL_3D requires non-negative padding");
+    FRONT_END_OP_CONVERSION_CHECK(image_shape[0] % static_cast<size_t>(IC) == 0,
+                                  "IM2COL_3D image batch ",
+                                  image_shape[0],
+                                  " is not a multiple of the channel count ",
+                                  IC);
 
     const size_t KD = kernel_shape[1];
     const size_t KH = kernel_shape[2];
     const size_t KW = kernel_shape[3];
+    FRONT_END_OP_CONVERSION_CHECK(KD > 0 && KH > 0 && KW > 0, "IM2COL_3D requires a non-empty kernel");
 
     const size_t N = image_shape[0] / static_cast<size_t>(IC);
     const size_t ID = image_shape[1];
     const size_t IH = image_shape[2];
     const size_t IW = image_shape[3];
 
-    const size_t OD = (ID + 2 * p2 - d2 * (KD - 1) - 1) / s2 + 1;
-    const size_t OH = (IH + 2 * p1 - d1 * (KH - 1) - 1) / s1 + 1;
-    const size_t OW = (IW + 2 * p0 - d0 * (KW - 1) - 1) / s0 + 1;
+    // Output size per axis: (input + 2 * pad - effective_kernel) / stride + 1, with
+    // effective_kernel = dilation * (kernel - 1) + 1. Compute the numerator signed: an effective kernel
+    // larger than the padded input is invalid rather than an unsigned wrap-around.
+    const auto output_size =
+        [](size_t input, int32_t pad, int32_t dilation, size_t kernel, int32_t stride, const char* axis) {
+            const int64_t numerator = static_cast<int64_t>(input) + 2 * static_cast<int64_t>(pad) -
+                                      static_cast<int64_t>(dilation) * (static_cast<int64_t>(kernel) - 1) - 1;
+            FRONT_END_OP_CONVERSION_CHECK(numerator >= 0,
+                                          "IM2COL_3D effective kernel exceeds the padded input along ",
+                                          axis);
+            return static_cast<size_t>(numerator / stride + 1);
+        };
+    const size_t OD = output_size(ID, p2, d2, KD, s2, "depth");
+    const size_t OH = output_size(IH, p1, d1, KH, s1, "height");
+    const size_t OW = output_size(IW, p0, d0, KW, s0, "width");
 
     if (N == 0 || OD == 0 || OH == 0 || OW == 0) {
-        ov::Output<Node> res = ov::op::v0::Constant::create(
-            output_type, ov::Shape{N * OD, OH, OW, static_cast<size_t>(IC * KD * KH * KW)}, {});
+        ov::Output<Node> res =
+            ov::op::v0::Constant::create(output_type,
+                                         ov::Shape{N * OD, OH, OW, static_cast<size_t>(IC * KD * KH * KW)},
+                                         {});
         return rename_outputs_with_suffix({res}, context.get_name());
     }
 
     const size_t IH_pad = IH + 2 * p1;
     const size_t IW_pad = IW + 2 * p0;
 
-    auto image_5d_shape = ov::op::v0::Constant::create(
-        ov::element::i64, ov::Shape{5},
-        std::vector<int64_t>{static_cast<int64_t>(N), static_cast<int64_t>(IC), static_cast<int64_t>(ID),
-                             static_cast<int64_t>(IH), static_cast<int64_t>(IW)});
+    auto image_5d_shape = ov::op::v0::Constant::create(ov::element::i64,
+                                                       ov::Shape{5},
+                                                       std::vector<int64_t>{static_cast<int64_t>(N),
+                                                                            static_cast<int64_t>(IC),
+                                                                            static_cast<int64_t>(ID),
+                                                                            static_cast<int64_t>(IH),
+                                                                            static_cast<int64_t>(IW)});
     auto image_5d = std::make_shared<ov::op::v1::Reshape>(image, image_5d_shape, false);
 
-    auto pads_begin = ov::op::v0::Constant::create(
-        ov::element::i64, ov::Shape{5}, std::vector<int64_t>{0, 0, p2, p1, p0});
-    auto pads_end = ov::op::v0::Constant::create(
-        ov::element::i64, ov::Shape{5}, std::vector<int64_t>{0, 0, p2, p1, p0});
+    auto pads_begin =
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, std::vector<int64_t>{0, 0, p2, p1, p0});
+    auto pads_end =
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, std::vector<int64_t>{0, 0, p2, p1, p0});
     auto pad_3d = std::make_shared<ov::op::v1::Pad>(image_5d, pads_begin, pads_end, ov::op::PadMode::CONSTANT);
 
     const ov::Shape patch_sizes = {KH, KW};
@@ -227,34 +260,45 @@ OutputVector translate_im2col_3d(const NodeContext& context) {
     kd_slices.reserve(KD);
 
     auto perm_nod = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, {0, 2, 1, 3, 4});
-    auto reshape_4d_shape = ov::op::v0::Constant::create(
-        ov::element::i64, ov::Shape{4},
-        std::vector<int64_t>{static_cast<int64_t>(N * OD), static_cast<int64_t>(IC),
-                             static_cast<int64_t>(IH_pad), static_cast<int64_t>(IW_pad)});
+    auto reshape_4d_shape = ov::op::v0::Constant::create(ov::element::i64,
+                                                         ov::Shape{4},
+                                                         std::vector<int64_t>{static_cast<int64_t>(N * OD),
+                                                                              static_cast<int64_t>(IC),
+                                                                              static_cast<int64_t>(IH_pad),
+                                                                              static_cast<int64_t>(IW_pad)});
     auto perm1 = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 2, 3, 1});
-    auto r1_shape = ov::op::v0::Constant::create(
-        ov::element::i64, ov::Shape{5},
-        std::vector<int64_t>{static_cast<int64_t>(N * OD), static_cast<int64_t>(OH), static_cast<int64_t>(OW),
-                             static_cast<int64_t>(KH * KW), static_cast<int64_t>(IC)});
+    auto r1_shape = ov::op::v0::Constant::create(ov::element::i64,
+                                                 ov::Shape{5},
+                                                 std::vector<int64_t>{static_cast<int64_t>(N * OD),
+                                                                      static_cast<int64_t>(OH),
+                                                                      static_cast<int64_t>(OW),
+                                                                      static_cast<int64_t>(KH * KW),
+                                                                      static_cast<int64_t>(IC)});
     auto perm2 = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, {0, 1, 2, 4, 3});
-    auto r2_shape = ov::op::v0::Constant::create(
-        ov::element::i64, ov::Shape{6},
-        std::vector<int64_t>{static_cast<int64_t>(N * OD), static_cast<int64_t>(OH), static_cast<int64_t>(OW),
-                             static_cast<int64_t>(IC), 1, static_cast<int64_t>(KH * KW)});
+    auto r2_shape = ov::op::v0::Constant::create(ov::element::i64,
+                                                 ov::Shape{6},
+                                                 std::vector<int64_t>{static_cast<int64_t>(N * OD),
+                                                                      static_cast<int64_t>(OH),
+                                                                      static_cast<int64_t>(OW),
+                                                                      static_cast<int64_t>(IC),
+                                                                      1,
+                                                                      static_cast<int64_t>(KH * KW)});
     auto step_c = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {static_cast<int64_t>(s2)});
     auto axes_c = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
 
     for (size_t ikd = 0; ikd < KD; ++ikd) {
-        auto start_c = ov::op::v0::Constant::create(
-            ov::element::i64, ov::Shape{1}, {static_cast<int64_t>(ikd * d2)});
-        auto stop_c = ov::op::v0::Constant::create(
-            ov::element::i64, ov::Shape{1}, {static_cast<int64_t>(ikd * d2 + OD * s2)});
+        auto start_c = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {static_cast<int64_t>(ikd * d2)});
+        auto stop_c =
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {static_cast<int64_t>(ikd * d2 + OD * s2)});
         auto depth_slice = std::make_shared<ov::op::v8::Slice>(pad_3d, start_c, stop_c, step_c, axes_c);
         auto depth_slice_trans = std::make_shared<ov::op::v1::Transpose>(depth_slice, perm_nod);
         auto depth_slice_4d = std::make_shared<ov::op::v1::Reshape>(depth_slice_trans, reshape_4d_shape, false);
 
-        auto patches = std::make_shared<ov::op::v3::ExtractImagePatches>(
-            depth_slice_4d, patch_sizes, strides, rates, ov::op::PadType::VALID);
+        auto patches = std::make_shared<ov::op::v3::ExtractImagePatches>(depth_slice_4d,
+                                                                         patch_sizes,
+                                                                         strides,
+                                                                         rates,
+                                                                         ov::op::PadType::VALID);
         auto t1 = std::make_shared<ov::op::v1::Transpose>(patches, perm1);
         auto r1 = std::make_shared<ov::op::v1::Reshape>(t1, r1_shape, false);
         auto t2 = std::make_shared<ov::op::v1::Transpose>(r1, perm2);
@@ -269,10 +313,12 @@ OutputVector translate_im2col_3d(const NodeContext& context) {
         res = std::make_shared<ov::op::v0::Concat>(kd_slices, 4);
     }
 
-    auto final_shape = ov::op::v0::Constant::create(
-        ov::element::i64, ov::Shape{4},
-        std::vector<int64_t>{static_cast<int64_t>(N * OD), static_cast<int64_t>(OH), static_cast<int64_t>(OW),
-                             static_cast<int64_t>(IC * KD * KH * KW)});
+    auto final_shape = ov::op::v0::Constant::create(ov::element::i64,
+                                                    ov::Shape{4},
+                                                    std::vector<int64_t>{static_cast<int64_t>(N * OD),
+                                                                         static_cast<int64_t>(OH),
+                                                                         static_cast<int64_t>(OW),
+                                                                         static_cast<int64_t>(IC * KD * KH * KW)});
     res = std::make_shared<ov::op::v1::Reshape>(res, final_shape, false);
 
     if (res.get_element_type() != output_type) {

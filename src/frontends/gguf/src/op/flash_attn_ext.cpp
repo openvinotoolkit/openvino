@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -18,7 +19,6 @@
 #include "openvino/op/divide.hpp"
 #include "openvino/op/exp.hpp"
 #include "openvino/op/matmul.hpp"
-#include "openvino/op/tile.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reduce_max.hpp"
@@ -29,6 +29,7 @@
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
+#include "openvino/op/tile.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "utils.hpp"
@@ -43,16 +44,18 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
     // Decoders that compact null source slots expose mask presence explicitly.
     const bool has_mask = context.get_attribute<bool>("has_mask", context.get_input_size() >= 4);
     const size_t sinks_index = has_mask ? 4 : 3;
-    FRONT_END_OP_CONVERSION_CHECK(context.get_input_size() >= sinks_index &&
-                                     context.get_input_size() <= sinks_index + 1,
-                                 "FLASH_ATTN_EXT inputs do not match has_mask");
+    FRONT_END_OP_CONVERSION_CHECK(
+        context.get_input_size() >= sinks_index && context.get_input_size() <= sinks_index + 1,
+        "FLASH_ATTN_EXT inputs do not match has_mask");
     const bool has_sinks = context.get_input_size() > sinks_index;
 
     float scale = context.get_attribute<float>("scale");
     float kq_soft_cap = context.get_attribute<float>("kq_soft_cap", 0.0f);
     const float max_bias = context.get_attribute<float>("max_bias", 0.0f);
-    FRONT_END_CHECK_IMPLEMENTED(max_bias == 0.0f || context.get_input_size() >= 4,
-                                "FLASH_ATTN_EXT with nonzero max_bias requires an attention mask");
+    // ALiBi scales the additive mask, so it needs one. Check has_mask itself: a maskless node with sinks also has
+    // four operands.
+    FRONT_END_CHECK_IMPLEMENTED(max_bias == 0.0f || has_mask,
+                                "FLASH_ATTN_EXT with nonzero max_bias (ALiBi) requires an attention mask");
 
     // ggml's FLASH_ATTN_EXT operands are [B, n_head, n_tokens, head_size] (the graph PERMUTEs q/k/v first).
     constexpr size_t head_axis = 1;
@@ -63,8 +66,8 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
     const auto sdpa_type = context.get_attribute<bool>("f32_attention", false) ? ov::element::f32 : ov::element::f16;
     const auto token_major_source = [](const ov::Output<Node>& value) -> ov::Output<Node> {
         const auto transpose = ov::as_type_ptr<ov::op::v1::Transpose>(value.get_node_shared_ptr());
-        const auto order = transpose ? ov::as_type_ptr<ov::op::v0::Constant>(transpose->get_input_node_shared_ptr(1))
-                                     : nullptr;
+        const auto order =
+            transpose ? ov::as_type_ptr<ov::op::v0::Constant>(transpose->get_input_node_shared_ptr(1)) : nullptr;
         if (!order || order->cast_vector<int64_t>() != std::vector<int64_t>{0, 2, 1, 3}) {
             return {};
         }
@@ -131,38 +134,40 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
 
     // Expand K/V from n_head_kv to n_head (GQA): insert a repeat axis after the head axis, broadcast it to
     // `factor`, then fold it back in. `kv_head_axis` is 1 for [B, H, L, S] and 2 for token-major [B, L, H, S].
-    auto tile_kv = [&](int64_t num_heads, int64_t num_heads_kv, int64_t head_size, ov::Output<Node> kv, size_t kv_head_axis) {
-        int64_t factor = num_heads / num_heads_kv;
-        if (factor > 1 && num_heads_kv > 1) {
-            auto unsqueeze_axes = ov::op::v0::Constant::create(ov::element::i64, Shape{}, {(int64_t)kv_head_axis + 1});
-            auto kv_unsqueezed = std::make_shared<ov::op::v0::Unsqueeze>(kv, unsqueeze_axes);
-            std::vector<int64_t> bcast(5, 1);
-            bcast[kv_head_axis + 1] = factor;
-            auto kv_broadcast_shape = ov::op::v0::Constant::create(ov::element::i64, {5}, bcast);
-            // special_zero keeps the leading dims (incl. the dynamic token axis) as-is.
-            std::vector<int64_t> new_shape = kv_head_axis == 2 ? std::vector<int64_t>{0, 0, num_heads, head_size}
-                                                               : std::vector<int64_t>{0, num_heads, -1, head_size};
-            auto new_kv_shape = ov::op::v0::Constant::create(ov::element::i64, {4}, new_shape);
-            kv = std::make_shared<ov::op::v3::Broadcast>(kv_unsqueezed,
-                                                         kv_broadcast_shape,
-                                                         ov::op::BroadcastType::BIDIRECTIONAL);
-            kv = std::make_shared<ov::op::v1::Reshape>(kv, new_kv_shape, true);
-        }
-        return kv;
-    };
+    auto tile_kv =
+        [&](int64_t num_heads, int64_t num_heads_kv, int64_t head_size, ov::Output<Node> kv, size_t kv_head_axis) {
+            int64_t factor = num_heads / num_heads_kv;
+            if (factor > 1 && num_heads_kv > 1) {
+                auto unsqueeze_axes =
+                    ov::op::v0::Constant::create(ov::element::i64, Shape{}, {(int64_t)kv_head_axis + 1});
+                auto kv_unsqueezed = std::make_shared<ov::op::v0::Unsqueeze>(kv, unsqueeze_axes);
+                std::vector<int64_t> bcast(5, 1);
+                bcast[kv_head_axis + 1] = factor;
+                auto kv_broadcast_shape = ov::op::v0::Constant::create(ov::element::i64, {5}, bcast);
+                // special_zero keeps the leading dims (incl. the dynamic token axis) as-is.
+                std::vector<int64_t> new_shape = kv_head_axis == 2 ? std::vector<int64_t>{0, 0, num_heads, head_size}
+                                                                   : std::vector<int64_t>{0, num_heads, -1, head_size};
+                auto new_kv_shape = ov::op::v0::Constant::create(ov::element::i64, {4}, new_shape);
+                kv = std::make_shared<ov::op::v3::Broadcast>(kv_unsqueezed,
+                                                             kv_broadcast_shape,
+                                                             ov::op::BroadcastType::BIDIRECTIONAL);
+                kv = std::make_shared<ov::op::v1::Reshape>(kv, new_kv_shape, true);
+            }
+            return kv;
+        };
 
     auto q_shape = q.get_partial_shape();
     auto k_shape = k.get_partial_shape();
     auto v_shape = v.get_partial_shape();
     for (const auto& shape : {q_shape, k_shape, v_shape}) {
         FRONT_END_OP_CONVERSION_CHECK(shape.rank().is_static() && shape.rank().get_length() == 4 &&
-                                         shape[head_axis].is_static() && shape[head_axis].get_length() > 0 &&
-                                         shape[3].is_static(),
-                                     "FLASH_ATTN_EXT requires rank-4 inputs with static head dimensions");
+                                          shape[head_axis].is_static() && shape[head_axis].get_length() > 0 &&
+                                          shape[3].is_static(),
+                                      "FLASH_ATTN_EXT requires rank-4 inputs with static head dimensions");
     }
     FRONT_END_OP_CONVERSION_CHECK(q_shape[head_axis].get_length() % k_shape[head_axis].get_length() == 0 &&
-                                     k_shape[head_axis] == v_shape[head_axis],
-                                 "FLASH_ATTN_EXT requires matching K/V heads dividing the query heads");
+                                      k_shape[head_axis] == v_shape[head_axis],
+                                  "FLASH_ATTN_EXT requires matching K/V heads dividing the query heads");
     if (max_bias > 0.0f && has_mask) {
         // ALiBi: ggml scales the additive mask by a per-head slope (ggml_compute_forward_flash_attn_ext).
         const uint32_t n_head = static_cast<uint32_t>(q_shape[head_axis].get_length());
@@ -202,44 +207,57 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
         ov::Output<Node> x = token_major ? source : kv;
         x = tile_kv(q_shape[head_axis].get_length(), kv_heads, kv_head_size, x, token_major ? 2 : 1);
         if (key_len.get_node_shared_ptr()) {
-            x = std::make_shared<ov::op::v8::Slice>(x,
-                                                    ov::op::v0::Constant::create(ov::element::i64, {1}, {0}),
-                                                    key_len,
-                                                    ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
-                                                    ov::op::v0::Constant::create(ov::element::i64,
-                                                                                 {1},
-                                                                                 {token_major ? 1 : token_axis}));
+            x = std::make_shared<ov::op::v8::Slice>(
+                x,
+                ov::op::v0::Constant::create(ov::element::i64, {1}, {0}),
+                key_len,
+                ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
+                ov::op::v0::Constant::create(ov::element::i64, {1}, {token_major ? 1 : token_axis}));
         }
         // SDPA requires q/k/v to share an element type; match k/v to q (ConvertConvertLike lowers these).
         x = std::make_shared<ov::op::v1::ConvertLike>(x, q);
         if (token_major) {
-            x = std::make_shared<ov::op::v1::Transpose>(x, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
+            x = std::make_shared<ov::op::v1::Transpose>(
+                x,
+                ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
         }
         return x;
     };
     // Explicit grouped-query attention, requested by the decoder for stateless GPU graphs. K and V stay the direct
     // [B, n_head_kv, L, S] transposes of the KV cache, with no broadcast to n_head in between: the GPU plugin then
     // fuses the cache read (StatelessKV) and folds the transposes into the Gemm. The query heads that share a KV head
-    // are stacked along the row axis (a pure reshape, they are adjacent) and the mask is tiled to match:
+    // are stacked along the row axis (a pure reshape, they are adjacent) and the mask is regrouped the same way:
     //   Q [B, n_head, L, S] -> [B, n_head_kv, factor * L, S],  scores [B, n_head_kv, factor * L, Lk]
-    // The leading 0 with special_zero copies the (possibly dynamic) batch.
+    // Row g * L + t of KV head j is query head j * factor + g, token t. The leading 0 with special_zero copies the
+    // (possibly dynamic) batch.
     const int64_t n_head = q_shape[head_axis].get_length();
     const int64_t n_head_kv = k_shape[head_axis].get_length();
     const int64_t gqa_factor = n_head / n_head_kv;
+    // The mask must broadcast to [Bm, n_head, L, Lk] (rank <= 4, head axis 1 or n_head) to be regrouped like Q;
+    // otherwise use regular attention. Missing leading axes of a lower-rank mask are 1.
+    const auto mask_ps = mask_sliced.get_partial_shape();
+    const bool mask_rank_known = mask_ps.rank().is_static() && mask_ps.rank().get_length() <= 4;
+    const auto mask_dim = [&](int64_t axis) -> ov::Dimension {
+        const int64_t offset = 4 - mask_ps.rank().get_length();
+        return axis < offset ? ov::Dimension(1) : mask_ps[axis - offset];
+    };
+    const bool mask_head_compatible =
+        !has_mask || (mask_rank_known && (mask_dim(1).is_dynamic() || mask_dim(1) == 1 || mask_dim(1) == n_head));
     const bool manual_gqa = context.get_attribute<bool>("manual_gqa_attention", false) && gqa_factor > 1 &&
                             n_head_kv > 1 && kq_soft_cap == 0.0f && !has_sinks && k_shape[3] == q_shape[3] &&
-                            v_shape[3] == q_shape[3];
+                            v_shape[3] == q_shape[3] && mask_head_compatible;
 
     ov::Output<ov::Node> sdpa;
     if (manual_gqa) {
         const int64_t head_size = q_shape[3].get_length();
         const auto prepare_gqa_kv = [&](ov::Output<Node> kv) {
             if (key_len.get_node_shared_ptr()) {
-                kv = std::make_shared<ov::op::v8::Slice>(kv,
-                                                         ov::op::v0::Constant::create(ov::element::i64, {1}, {0}),
-                                                         key_len,
-                                                         ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
-                                                         ov::op::v0::Constant::create(ov::element::i64, {1}, {token_axis}));
+                kv = std::make_shared<ov::op::v8::Slice>(
+                    kv,
+                    ov::op::v0::Constant::create(ov::element::i64, {1}, {0}),
+                    key_len,
+                    ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
+                    ov::op::v0::Constant::create(ov::element::i64, {1}, {token_axis}));
             }
             if (kv.get_element_type() != sdpa_type) {
                 kv = std::make_shared<ov::op::v0::Convert>(kv, sdpa_type);
@@ -247,23 +265,48 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
             return kv;
         };
         auto q_r = std::make_shared<ov::op::v1::Reshape>(
-            q, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, n_head_kv, -1, head_size}), true);
+            q,
+            ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, n_head_kv, -1, head_size}),
+            true);
         ov::Output<Node> scores = std::make_shared<ov::op::v0::MatMul>(q_r, prepare_gqa_kv(k), false, true);
         scores = std::make_shared<ov::op::v1::Multiply>(scores, scale_node);
         if (has_mask) {
-            // A finite mask value: the fused SDPA kernel works on blocks of keys and a block fully masked with -inf
-            // gives NaN.
-            auto mask_finite = std::make_shared<ov::op::v1::Maximum>(
-                mask_sliced, ov::op::v0::Constant::create(sdpa_type, ov::Shape{}, std::vector<float>{-30000.0f}));
-            auto mask_tiled = std::make_shared<ov::op::v0::Tile>(
-                mask_finite,
-                ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 1, gqa_factor, 1}));
-            scores = std::make_shared<ov::op::v1::Add>(scores, mask_tiled);
+            // Regroup the mask exactly like Q. A mask shared by all heads and with a single query row already
+            // broadcasts over the factor * L rows. A mask shared by all heads is broadcast to L rows, then repeated
+            // once per grouped head. A per-head mask (incl. ALiBi-scaled) is broadcast to [Bm, n_head, L, Lk] and
+            // reshaped as Q, which moves each query head's rows to its KV head's row block.
+            ov::Output<Node> mask_grouped = mask_sliced;
+            const bool shared_head = mask_dim(1) == 1;
+            if (!(shared_head && mask_dim(2) == 1)) {
+                const auto target = std::make_shared<ov::op::v0::Concat>(
+                    OutputVector{i64s({1, shared_head ? 1 : n_head}), get_dimensions(q, {token_axis}), i64s({1})},
+                    0);
+                mask_grouped =
+                    std::make_shared<ov::op::v3::Broadcast>(mask_grouped, target, ov::op::BroadcastType::BIDIRECTIONAL);
+                if (shared_head) {
+                    mask_grouped = std::make_shared<ov::op::v0::Tile>(mask_grouped, i64s({1, 1, gqa_factor, 1}));
+                } else {
+                    mask_grouped =
+                        std::make_shared<ov::op::v1::Reshape>(mask_grouped, i64s({0, n_head_kv, -1, 0}), true);
+                }
+            }
+            scores = std::make_shared<ov::op::v1::Add>(scores, mask_grouped);
+            // The mask stays additive and unclamped. Clamping the masked *score* (after the add) to the lowest finite
+            // value of the type keeps a masked key at or below every unmasked score, so whatever its QK value it
+            // gets zero weight next to any unmasked key (unlike clamping the mask itself, which a large positive
+            // score can overcome). A fully masked row then gives uniform weights instead of the NaN of
+            // softmax(-inf, ..., -inf).
+            const float lowest = sdpa_type == ov::element::f16 ? -65504.0f : std::numeric_limits<float>::lowest();
+            scores = std::make_shared<ov::op::v1::Maximum>(
+                scores,
+                ov::op::v0::Constant::create(sdpa_type, ov::Shape{}, std::vector<float>{lowest}));
         }
         auto weights = std::make_shared<ov::op::v8::Softmax>(scores, -1);
         auto attn = std::make_shared<ov::op::v0::MatMul>(weights, prepare_gqa_kv(v));
         sdpa = std::make_shared<ov::op::v1::Reshape>(
-            attn, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, n_head, -1, head_size}), true);
+            attn,
+            ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, n_head, -1, head_size}),
+            true);
     } else {
         k = prepare_kv(k, k_shape[head_axis].get_length(), q_shape[3].get_length());
         v = prepare_kv(v, v_shape[head_axis].get_length(), v_shape[3].get_length());
@@ -271,13 +314,10 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
 
     ov::Output<ov::Node> q_t = q, k_t = k, v_t = v;
 
-    // The GPU plugin's fused SDPA kernel works on blocks of keys: a block fully masked with -inf for a row gives
-    // exp(-inf - -inf) = NaN, which spreads through the row (garbage output after a few decode steps). A large
-    // finite value masks identically (exp underflows to 0) without the NaN.
-    if (has_mask && kq_soft_cap == 0.0f) {
-        mask_sliced = std::make_shared<ov::op::v1::Maximum>(
-            mask_sliced, ov::op::v0::Constant::create(sdpa_type, ov::Shape{}, std::vector<float>{-30000.0f}));
-    }
+    // The SDPA gets the original additive mask: replacing -inf with a finite value would let a masked key whose
+    // score exceeds that value take weight. Key blocks or rows fully masked with -inf are the plugin's to handle,
+    // and the GPU kernels do (sdpa_opt clamps the masked score to a finite minimum, sdpa_ocl guards a -inf row
+    // maximum).
 
     if (manual_gqa) {
         // Attention is already computed above.
@@ -323,10 +363,10 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
         Output<Node> attn_weights = std::make_shared<v8::Softmax>(qk_masked, -1);
         if (has_sinks) {
             attn_weights = std::make_shared<v8::Slice>(attn_weights,
-                                                      v0::Constant::create(element::i64, {1}, {0}),
-                                                      key_len,
-                                                      v0::Constant::create(element::i64, {1}, {1}),
-                                                      v0::Constant::create(element::i64, {1}, {3}));
+                                                       v0::Constant::create(element::i64, {1}, {0}),
+                                                       key_len,
+                                                       v0::Constant::create(element::i64, {1}, {1}),
+                                                       v0::Constant::create(element::i64, {1}, {3}));
         }
 
         // Weighted sum over values: [B, H, L, Lk] x [B, H, Lk, S] -> [B, H, L, S]
@@ -343,9 +383,8 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
         // over [B, n_head, q, 1] (rank must equal the query rank, last dim 1).
         using namespace ov::op;
         auto sink = context.get_input(static_cast<int>(sinks_index));
-        auto sink_converted = sink.get_element_type() != sdpa_type
-                                 ? std::make_shared<v0::Convert>(sink, sdpa_type)->output(0)
-                                 : sink;
+        auto sink_converted =
+            sink.get_element_type() != sdpa_type ? std::make_shared<v0::Convert>(sink, sdpa_type)->output(0) : sink;
         auto sink_shape = v0::Constant::create(element::i64,
                                                {4},
                                                std::vector<int64_t>{1, (int64_t)q_shape[head_axis].get_length(), 1, 1});

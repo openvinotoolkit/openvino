@@ -287,8 +287,9 @@ std::string attention(GraphEmitter& e,
                 // SET_ROWS(cur, idx, cache) -> the cache with this step's rows written in. Lowered by
                 // the frontend to a stateless ScatterUpdate, or by the caller-registered MakeStateful
                 // extension to a ReadValue/Concat/Assign OpenVINO state.
-                k = e.add_op("GGML_OP_SET_ROWS", kc, {k, "inp_kv_idx", kc});
-                v = e.add_op("GGML_OP_SET_ROWS", vc, {v, "inp_kv_idx", vc});
+                // inp_kv_idx holds one cache slot per token, so the writes are declared whole-token.
+                k = e.add_op("GGML_OP_SET_ROWS", kc, {k, "inp_kv_idx", kc}, {{"whole_token_write", true}});
+                v = e.add_op("GGML_OP_SET_ROWS", vc, {v, "inp_kv_idx", vc}, {{"whole_token_write", true}});
                 // The written-through caches are model outputs, so the stateless graph returns each
                 // updated cache as a Result (which MakeStateful, when registered, turns into an Assign
                 // sink paired with the cache's ReadValue).

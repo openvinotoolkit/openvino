@@ -19,6 +19,7 @@
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/tile.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "pass/lower_set_rows_stateless.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::gguf::op {
@@ -98,6 +99,16 @@ OutputVector translate_set_rows(const NodeContext& context) {
         true);
 
     auto set_rows = std::make_shared<SetRows>(data_reshaped, ind_squeezed, dst);
+    // "whole_token_write": the decoder states that the indices address whole tokens of a
+    // [1, ctx, n_heads_kv, head_size] cache (one index per token) rather than its flattened context/head rows.
+    // LowerSetRowsStateless needs this to write the tokens in place; without it the rows stay flattened.
+    if (context.get_attribute<bool>("whole_token_write", false)) {
+        FRONT_END_OP_CONVERSION_CHECK(dst_ps.rank().get_length() == 4 && dst_ps[2].is_static(),
+                                      "SET_ROWS whole_token_write requires a [1, ctx, n_heads_kv, head_size] "
+                                      "destination, got ",
+                                      dst_ps);
+        set_rows->get_rt_info()[ov::frontend::gguf::pass::set_rows_whole_token_key()] = true;
+    }
     return rename_outputs_with_suffix({std::move(set_rows)}, context.get_name());
 }
 

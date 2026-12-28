@@ -418,9 +418,11 @@ KERNEL(rope_opt)
     uint input_idx = INPUT0_GET_INDEX(b, p, h, 0);
 #else
     uint input_idx = INPUT0_GET_INDEX(b, h, p, 0);
-    #ifdef ENABLE_SLICE
-        input_idx += SLICED_FROM_START;
-    #endif
+#endif
+#ifdef ENABLE_SLICE
+    // The slice is taken on the innermost axis, which the 0213 input transpose leaves in place, so it applies in both
+    // layouts (RoPEFusionPreprocess always sets input_trans0213 together with a slice).
+    input_idx += SLICED_FROM_START;
 #endif
 uint cos_sin_p = p;
 #ifdef ENABLE_GATHER
@@ -625,6 +627,9 @@ KERNEL(rope_opt)(
     uint input_idx = INPUT0_GET_INDEX(b, p, h, 0);
 #else
     uint input_idx = INPUT0_GET_INDEX(b, h, p, 0);
+#endif
+#ifdef ENABLE_SLICE
+    input_idx += SLICED_FROM_START;
 #endif
 
     uint cos_sin_b = b < INPUT1_BATCH_NUM ? b : 0;

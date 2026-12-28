@@ -143,6 +143,7 @@ set(TEST_SRCS
     "${CMAKE_CURRENT_SOURCE_DIR}/test_extensions.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_half_experts.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_op_coverage.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_op_contracts.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_ops.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_gdn_normalization.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_isolate_precision_sensitive_outputs.cpp"
