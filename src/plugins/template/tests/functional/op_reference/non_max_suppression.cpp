@@ -165,6 +165,20 @@ std::vector<NonMaxSuppressionParams> generateParams() {
     using T_IND = typename element_type_traits<ET_IND>::value_type;
     std::vector<NonMaxSuppressionParams> params{
         Builder{}
+            .boxes(reference_tests::Tensor(ET, {1, 2, 4}, std::vector<T>{0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 2.0, 1.0}))
+            .scores(reference_tests::Tensor(ET, {1, 1, 2}, std::vector<T>{0.9, 0.8}))
+            .maxOutputBoxesPerClass(reference_tests::Tensor(ET_BOX, {}, std::vector<T_BOX>{2}))
+            .iouThreshold(reference_tests::Tensor(ET_TH, {}, std::vector<T_TH>{0.5f}))
+            .scoreThreshold(reference_tests::Tensor(ET_TH, {}, std::vector<T_TH>{0.0f}))
+            .softNmsSigma(reference_tests::Tensor(ET_TH, {}, std::vector<T_TH>{0.0f}))
+            .boxEncoding(op::v5::NonMaxSuppression::BoxEncodingType::CORNER)
+            .expectedSelectedIndices(reference_tests::Tensor(ET_IND, {2, 3}, std::vector<T_IND>{0, 0, 0, 0, 0, 1}))
+            .expectedSelectedScores(
+                reference_tests::Tensor(ET_TH, {2, 3}, std::vector<T_TH>{0.0, 0.0, 0.9, 0.0, 0.0, 0.8}))
+            .expectedValidOutputs(reference_tests::Tensor(ET_IND, {1}, std::vector<T_IND>{2}))
+            .testcaseName("nonmaxsuppression_iou_threshold_boundary"),
+
+        Builder{}
             .boxes(reference_tests::Tensor(ET, {1, 6, 4}, std::vector<T>{0.5, 0.5,  1.0, 1.0, 0.5, 0.6,   1.0, 1.0,
                                                                          0.5, 0.4,  1.0, 1.0, 0.5, 10.5,  1.0, 1.0,
                                                                          0.5, 10.6, 1.0, 1.0, 0.5, 100.5, 1.0, 1.0}))

@@ -78,7 +78,7 @@ std::vector<result_indices> run_nms(
                     float iou_boxes = iou(boxes[bi][currBox.idx], boxes[bi][fb[idx].box_index]);
 
                     currBox.score *= coeff(iou_boxes);
-                    if (iou_boxes >= iou_threshold && !soft_nms) {
+                    if (iou_boxes > iou_threshold && !soft_nms) {
                         box_is_selected = false;
                         break;
                     }
@@ -502,4 +502,4 @@ attach_non_max_suppression_gather_impl::attach_non_max_suppression_gather_impl()
 }  // namespace cldnn
 
 BIND_BINARY_BUFFER_WITH_TYPE(cldnn::cpu::non_max_suppression_impl)
-BIND_BINARY_BUFFER_WITH_TYPE(cldnn::non_max_suppression)
+BIND_BINARY_BUFFER_WITH_TYPE(non_max_suppression)
