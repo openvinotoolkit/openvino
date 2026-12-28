@@ -1939,6 +1939,7 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 3, 32, 32, 20}, true, true, 0.f, 0.f, 1e19f},
         // opposite extremes: the difference of the means overflows although the mean is 0
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 2}, false, true, 0.f, 0.f, 3e38f},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 2}, true, true, 0.f, 0.f, 3e38f},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 257}, false, true, 0.f, 3e38f, 0.f, -3e38f},
         // {1e8, 1e8 + 16}: the mean 1e8 + 8 is representable and must not be lost to split rounding (merge and per-item paths)
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 2}, false, true, 1e8f, 0.f, 0.f, 0.f, 16.f},

@@ -64,7 +64,8 @@ inline void FUNC(merge_stats)(float* n, float* hi, float* lo, float* m2, float* 
     const float w = (*n) * frac;
     *m2 += m2b + (RAW_UNIT * d) * (d * w);
 #if SCALED_M2
-    *m2s += m2sb + M2_PROD(d, d) * w;
+    const float ds = d * (sqrt(w / (float)S_SIZE) * 0x1p-63f);
+    *m2s += m2sb + ds * ds;
 #endif
     *n = total;
 }
