@@ -1991,6 +1991,8 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         // a single 1e20 outlier: n * variance ~1e40 overflows unless M2 is kept at variance scale
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 64, 128, 128}, true, true, 0.f, 1e20f},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 0.f, 1e20f},
+        // a single 1e38 outlier: seven -1e38 deviations overflow an 8-row block sum and the variance overflows f32
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 0.f, 1e38f},
         // all values +-1e19: variance ~1e38 is finite but an unscaled 8-row block M2 is not
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 0.f, 0.f, 1e19f},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 20, 32, 32}, true, true, 0.f, 0.f, 1e19f},

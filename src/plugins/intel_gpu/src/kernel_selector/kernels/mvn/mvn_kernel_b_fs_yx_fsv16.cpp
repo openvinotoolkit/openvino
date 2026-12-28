@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <limits>
 #include <string>
 
 #include "common_tools.h"
@@ -248,7 +249,8 @@ bool MVNKernel_b_fs_yx_fsv16::CanUseSinglePassStats(const mvn_params& params) {
     const auto in_dt = in.GetDType();
     return !params.has_dynamic_tensors() && params.mvnNormalizeVariance &&
            (in_dt == Datatype::F16 || in_dt == Datatype::F32) &&
-           (in.GetLayout() == DataLayout::b_fs_yx_fsv16 || in.GetLayout() == DataLayout::b_fs_zyx_fsv16);
+           (in.GetLayout() == DataLayout::b_fs_yx_fsv16 || in.GetLayout() == DataLayout::b_fs_zyx_fsv16) &&
+           in.X().v * in.Y().v * in.Z().v <= static_cast<size_t>(std::numeric_limits<int32_t>::max());
 }
 
 KernelsData MVNKernel_b_fs_yx_fsv16::GetSinglePassStatsKernelsData(const mvn_params& params) const {

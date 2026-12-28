@@ -21,10 +21,10 @@
 
 // Means are carried as unevaluated sums hi + lo (a work-item's shift plus its relative mean) and reductions work on
 // differences to a reference partial, so relative means are never rounded to the ulp of the shift.
-// f32 keeps a raw M2, exact for small variances, and one pre-divided by the spatial size (both factors by rsqrt)
-// that cannot overflow for sparse outliers; the raw one is used unless it overflowed.
+// f32 keeps a raw M2, exact for small variances, and one pre-divided by the spatial size and 2^128 (both factors by
+// rsqrt(size) * 2^-64) that stays finite even when the variance overflows; the raw one is used unless it overflowed.
 #if INPUT0_TYPE_SIZE == 4
-#   define SCALE_M2(x) ((x) * rsqrt((float)ITEMS_NUM))
+#   define SCALE_M2(x) ((x) * (rsqrt((float)ITEMS_NUM) * 0x1p-64f))
 #else
 #   define SCALE_M2(x) (x)
 #endif
@@ -95,7 +95,12 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
             float bsum = 0.f;
             unroll_for (uint i = 0; i < ROWS; ++i)
                 bsum += (float)v[i] - shift;
-            const float bmean = bsum * (1.f / ROWS);
+            float bmean = bsum * (1.f / ROWS);
+            if (isinf(bsum)) {
+                bmean = 0.f;
+                unroll_for (uint i = 0; i < ROWS; ++i)
+                    bmean += ((float)v[i] - shift) * (1.f / ROWS);
+            }
             float bm2 = 0.f;
             float bm2s = 0.f;
             unroll_for (uint i = 0; i < ROWS; ++i) {
@@ -186,7 +191,15 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
             gn += s[0];
             weighted = fma(s[0], (s[1] - rh) + (s[2] - rl), weighted);
         }
-        const float rel = gn > 0.f ? weighted / gn : 0.f;
+        float rel = gn > 0.f ? weighted / gn : 0.f;
+        if (!isfinite(weighted)) {
+            const float inv_gn = 1.f / gn;
+            rel = 0.f;
+            for (uint i = 0; i < SG_NUM; ++i) {
+                const __local float* s = slm + (i * FSV + l) * NSTATS;
+                rel = fma(s[0] * inv_gn, (s[1] - rh) + (s[2] - rl), rel);
+            }
+        }
         float gm2 = 0.f, gm2s = 0.f;
         for (uint i = 0; i < SG_NUM; ++i) {
             const __local float* s = slm + (i * FSV + l) * NSTATS;
@@ -229,7 +242,15 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
         n += s[0];
         weighted = fma(s[0], (s[1] - rh) + (s[2] - rl), weighted);
     }
-    const float rel = n > 0.f ? weighted / n : 0.f;
+    float rel = n > 0.f ? weighted / n : 0.f;
+    if (!isfinite(weighted)) {
+        const float inv_n = 1.f / n;
+        rel = 0.f;
+        for (uint g = part; g < GROUPS; g += FINALIZE_PARTS) {
+            const __global float* s = p + g * FSV * NSTATS;
+            rel = fma(s[0] * inv_n, (s[1] - rh) + (s[2] - rl), rel);
+        }
+    }
     float m2 = 0.f, m2s = 0.f;
     for (uint g = part; g < GROUPS; g += FINALIZE_PARTS) {
         const __global float* s = p + g * FSV * NSTATS;
@@ -258,12 +279,19 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
         FUNC_CALL(mvn_fsv16_merge_stats)(&tn, &th, &tl, &tm2, &tm2s, t[0], t[1], t[2], t[3], t[4]);
     }
 #if INPUT0_TYPE_SIZE == 4
-    const float var = fmax(isinf(tm2) ? tm2s : tm2 / ITEMS_NUM, 0.f);
+    const float var = fmax(isinf(tm2) ? tm2s * 0x1p64f * 0x1p64f : tm2 / ITEMS_NUM, 0.f);
 #else
     const float var = fmax(tm2 / ITEMS_NUM, 0.f);
 #endif
 
     means[flat_set * FSV + lane] = th + tl;
+#if INPUT0_TYPE_SIZE == 4
+    // epsilon is negligible against an overflowing variance; take its rsqrt from the scaled M2
+    if (isinf(var)) {
+        inv_variances[flat_set * FSV + lane] = rsqrt(tm2s) * 0x1p-64f;
+        return;
+    }
+#endif
 #if defined EPS_OUTSIDE_SQRT
     inv_variances[flat_set * FSV + lane] = 1.f / (sqrt(var) + EPSILON);
 #else
