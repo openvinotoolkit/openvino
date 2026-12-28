@@ -169,8 +169,9 @@ KERNEL(mvn_bzyxf_finalize)(const __global INPUT0_TYPE* input, const __global flo
                                partial[idx + 4]);
     }
 #if SCALED_M2
-    // m2 is in (x / 2)^2 units
-    const float var = fmax(isinf(m2) ? m2s : m2 / S_SIZE * 4.f, 0.f);
+    // m2 is in (x / 2)^2 units; the scaled sum also covers a raw M2 that underflowed to zero
+    const float raw_var = m2 / ((float)S_SIZE * 0.25f);
+    const float var = fmax(isinf(m2) || raw_var == 0.f ? m2s : raw_var, 0.f);
 #else
     const float var = fmax(m2 / S_SIZE, 0.f);
 #endif

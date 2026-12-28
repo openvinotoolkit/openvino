@@ -10,6 +10,9 @@
 #include <intel_gpu/primitives/mvn.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/crop.hpp>
+#include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/runtime/debug_configuration.hpp>
 
 #include <iostream>
@@ -1983,6 +1986,116 @@ TEST(mvn_gpu_test, bzyxf_mixed_precision_in_one_program) {
             for (size_t i = 0; i < 4; ++i)
                 ASSERT_NEAR(out[i], (i % 2 == 0 ? expected : -expected), 1e-2f)
                     << name << " f16_first=" << f16_first << " i=" << i;
+        }
+    }
+}
+
+// {-3e-23, 3e-23}: the raw M2 underflows to zero while the scaled one keeps the smallest subnormal variance.
+TEST(mvn_gpu_test, bzyxf_raw_m2_underflow_stays_finite) {
+    using namespace cldnn;
+    auto& engine = get_test_engine();
+    const layout in_l{ov::PartialShape{1, 1, 1, 1, 2}, data_types::f32, format::bfzyx};
+    auto input = engine.allocate_memory(in_l);
+    set_values<float>(input, {-3e-23f, 3e-23f});
+
+    topology topo;
+    topo.add(input_layout("input", in_l));
+    topo.add(reorder("to_fmt", input_info("input"), format::bzyxf, data_types::f32));
+    topo.add(mvn("mvn", input_info("to_fmt"), true, 0.f, true, {2, 3, 4}));
+    topo.add(reorder("out", input_info("mvn"), format::bfzyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"mvn", {format::bzyxf, "mvn_gpu_bzyxf", impl_types::ocl}}}));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topo, config);
+    net.set_input_data("input", input);
+
+    mem_lock<float> out(net.execute().at("out").get_memory(), get_test_stream());
+    // The true variance 9e-46 is not representable, so only finite, sign-correct outputs of about unit size are defined.
+    for (size_t i = 0; i < 2; ++i) {
+        ASSERT_TRUE(std::isfinite(out[i])) << "i=" << i;
+        ASSERT_NEAR(std::fabs(out[i]), 1.f, 0.5f) << "i=" << i;
+        ASSERT_EQ(out[i] > 0.f, i == 1) << "i=" << i;
+    }
+}
+
+// Fused activation, per-channel and spatially broadcast eltwise operands on the forced channels-last MVN must match a host reference.
+TEST(mvn_gpu_test, bzyxf_fused_ops_match_reference) {
+    using namespace cldnn;
+    auto& engine = get_test_engine();
+    const ov::Shape shape = {2, 8, 4, 5, 6};
+    const size_t F = shape[1], S = shape[2] * shape[3] * shape[4];
+    const ov::Shape channel_shape = {1, F, 1, 1, 1};
+    const ov::Shape spatial_shape = {1, 1, shape[2], shape[3], shape[4]};
+    const float eps = 1e-5f, slope = 0.1f;
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    const auto src0 = rg.generate_random_1d<float>(ov::shape_size(shape), -2.f, 2.f);
+    const auto scale0 = rg.generate_random_1d<float>(F, 0.5f, 2.f);
+    const auto shift0 = rg.generate_random_1d<float>(S, -1.f, 1.f);
+
+    for (auto dt : {data_types::f16, data_types::f32}) {
+        auto make_mem = [&](const ov::Shape& s, std::vector<float> vals, std::vector<float>& used) {
+            auto mem = engine.allocate_memory({ov::PartialShape(s), dt, format::bfzyx});
+            if (dt == data_types::f16) {
+                std::vector<ov::float16> h(vals.begin(), vals.end());
+                set_values(mem, h);
+                vals.assign(h.begin(), h.end());
+            } else {
+                set_values(mem, vals);
+            }
+            used = std::move(vals);
+            return mem;
+        };
+        std::vector<float> src, scale, shift;
+        auto input = make_mem(shape, src0, src);
+        auto scale_mem = make_mem(channel_shape, scale0, scale);
+        auto shift_mem = make_mem(spatial_shape, shift0, shift);
+
+        topology topo;
+        topo.add(input_layout("input", input->get_layout()));
+        topo.add(data("scale", scale_mem));
+        topo.add(data("shift", shift_mem));
+        topo.add(reorder("to_fmt", input_info("input"), format::bzyxf, dt));
+        topo.add(mvn("mvn", input_info("to_fmt"), true, eps, true, {2, 3, 4}));
+        topo.add(activation("act", input_info("mvn"), activation_func::relu_negative_slope, {slope, 0.f}));
+        topo.add(eltwise("mul", {input_info("act"), input_info("scale")}, eltwise_mode::prod, dt));
+        topo.add(eltwise("add", {input_info("mul"), input_info("shift")}, eltwise_mode::sum, dt));
+        topo.add(reorder("out", input_info("add"), format::bfzyx, data_types::f32));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::force_implementations(
+            ov::intel_gpu::ImplForcingMap{{"mvn", {format::bzyxf, "mvn_gpu_bzyxf", impl_types::ocl}}}));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network net(engine, topo, config);
+        net.set_input_data("input", input);
+        ASSERT_EQ(net.get_primitive("mvn")->get_impl()->get_kernel_name().find("mvn_gpu_bzyxf"), 0u) << "dt=" << dt;
+
+        const auto infos = net.get_primitives_info();
+        const auto mvn_info = std::find_if(infos.begin(), infos.end(), [](const primitive_info& info) {
+            return info.original_id == "mvn";
+        });
+        ASSERT_NE(mvn_info, infos.end());
+        for (const auto* id : {"act", "mul", "add"})
+            ASSERT_NE(std::find(mvn_info->c_fused_ids.begin(), mvn_info->c_fused_ids.end(), id), mvn_info->c_fused_ids.end())
+                << id << " dt=" << dt;
+
+        mem_lock<float> out(net.execute().at("out").get_memory(), get_test_stream());
+        const float tol = dt == data_types::f16 ? 2e-2f : 1e-4f;
+        for (size_t g = 0; g < shape[0] * F; ++g) {
+            double mean = 0.0, var = 0.0;
+            for (size_t s = 0; s < S; ++s)
+                mean += src[g * S + s];
+            mean /= S;
+            for (size_t s = 0; s < S; ++s)
+                var += (src[g * S + s] - mean) * (src[g * S + s] - mean);
+            var /= S;
+            for (size_t s = 0; s < S; ++s) {
+                double v = (src[g * S + s] - mean) / std::sqrt(var + eps);
+                v = (v < 0.0 ? v * slope : v) * scale[g % F] + shift[s];
+                ASSERT_NEAR(out[g * S + s], v, tol + tol * std::fabs(v)) << "dt=" << dt << " group " << g << " s " << s;
+            }
         }
     }
 }
