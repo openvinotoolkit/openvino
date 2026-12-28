@@ -89,7 +89,7 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
     float m2s = 0.f;
     for (uint row = first_row; row < ITEMS_NUM; row += rows_step) {
         if (row + ROWS <= ITEMS_NUM) {
-            MAKE_VECTOR_TYPE(INPUT0_TYPE, ROWS) v = BLOCK_READN(INPUT0_TYPE, ROWS, data, row * FSV);
+            MAKE_VECTOR_TYPE(INPUT0_TYPE, ROWS) v = BLOCK_READN(INPUT0_TYPE, ROWS, data + (size_t)row * FSV, 0);
             if (cnt == 0)
                 shift = (float)v[0];
             float bsum = 0.f;
@@ -113,9 +113,9 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
             cnt += ROWS;
         } else {
             if (cnt == 0)
-                shift = (float)data[row * FSV + lid];
+                shift = (float)data[(size_t)row * FSV + lid];
             for (uint r = row; r < ITEMS_NUM; ++r) {
-                const float x = (float)data[r * FSV + lid] - shift;
+                const float x = (float)data[(size_t)r * FSV + lid] - shift;
                 ++cnt;
                 const float d = x - mean;
                 mean += d / (float)cnt;
@@ -136,7 +136,7 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
 
     for (uint row = first_row; row < ITEMS_NUM; row += rows_step) {
         if (row + ROWS <= ITEMS_NUM) {
-            MAKE_VECTOR_TYPE(INPUT0_TYPE, ROWS) v = BLOCK_READN(INPUT0_TYPE, ROWS, data, row * FSV);
+            MAKE_VECTOR_TYPE(INPUT0_TYPE, ROWS) v = BLOCK_READN(INPUT0_TYPE, ROWS, data + (size_t)row * FSV, 0);
             if (cnt == 0)
                 shift = (float)v[0];
             unroll_for (uint i = 0; i < ROWS; ++i) {
@@ -147,9 +147,9 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
             cnt += ROWS;
         } else {
             if (cnt == 0)
-                shift = (float)data[row * FSV + lid];
+                shift = (float)data[(size_t)row * FSV + lid];
             for (uint r = row; r < ITEMS_NUM; ++r) {
-                const float d = (float)data[r * FSV + lid] - shift;
+                const float d = (float)data[(size_t)r * FSV + lid] - shift;
                 sum += d;
                 sq = fma(d, d, sq);
             }
