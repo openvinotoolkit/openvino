@@ -4,13 +4,12 @@
 
 #include "zero_pipeline.hpp"
 
-#include <level_zero/ze_api.h>
-#include <ze_graph_ext.h>
-
 #include <algorithm>
+#include <exception>
 
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/config/options.hpp"
+#include "intel_npu/profiling.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
 #include "intel_npu/utils/zero/zero_cmd_queue_pool.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"
@@ -22,6 +21,29 @@ namespace {
 uint32_t get_graph_unique_id_or_throw(const std::shared_ptr<intel_npu::IGraph>& graph) {
     OPENVINO_ASSERT(graph != nullptr, "Failed to create pipeline: graph is null");
     return graph->get_unique_id();
+}
+
+// Gives the layer statistics of a query. The decoder of the graph reads the raw data of the query when the graph has
+// one, otherwise (or when the decoder fails) the statistics come from level zero through the query. The query is
+// missing when the profiling was not enabled or could not be created.
+std::vector<ov::ProfilingInfo> get_model_layer_statistics(const intel_npu::IGraph& graph,
+                                                          const intel_npu::zeroProfiling::ProfilingQuery* query) {
+    OPENVINO_ASSERT(query != nullptr, "Profiling query is unavailable for model-level profiling");
+
+    if (!graph.has_profiling_decoder()) {
+        return intel_npu::profiling::convertLayersToIeProfilingInfo(query->getLayerInfo());
+    }
+
+    try {
+        // Level Zero provides raw profiling bytes; the graph's decoder converts them to layer statistics.
+        return graph.process_profiling_output(query->getData<uint8_t>());
+    } catch (const std::exception& ex) {
+        intel_npu::Logger::global().warning(
+            "get_model_layer_statistics - graph profiling decoder failed, falling back to level-zero layer "
+            "statistics: %s",
+            ex.what());
+        return intel_npu::profiling::convertLayersToIeProfilingInfo(query->getLayerInfo());
+    }
 }
 
 }  // namespace
@@ -44,28 +66,37 @@ IPipeline::IPipeline(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                      const Config& config,
                      const char* logName)
     : _init_structs(init_structs),
+      _context(init_structs->getZeroContext()),
+      _device(init_structs->getZeroDevice()),
       _graph(graph),
       _config(config),
       _batch_size(batch_size),
-      _extension_version(init_structs->getCommandQueueDdiTable().version()),
-      _run_inferences_sequentially(_extension_version < ZE_MAKE_VERSION(1, 1) &&
+      _run_inferences_sequentially(!init_structs->isCommandQueueDeviceSyncSupported() &&
                                    _config.get<RUN_INFERENCES_SEQUENTIALLY>()),
       _pipeline_unique_id_per_graph(get_graph_unique_id_or_throw(graph)),
       _logger(logName, _config.get<LOG_LEVEL>()) {
-    _command_queue = ZeroCmdQueuePool::getInstance().getCommandQueue(_init_structs, _graph->get_command_queue_desc());
+    _command_queue =
+        ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, _graph->get_command_queue_desc());
 }
 
 void Pipeline::configure_profiling() {
     const auto enable_profiling = [this]() {
-        auto profiling_pool =
-            std::make_shared<zeroProfiling::ProfilingPool>(_init_structs, _graph, zeroProfiling::POOL_SIZE);
-        _profiling_query = std::make_unique<zeroProfiling::ProfilingQuery>(_init_structs, 0);
-
-        if (profiling_pool->create()) {
-            _profiling_query->create(profiling_pool);
-        } else {
-            _logger.warning("enable_profiling - failed to create profiling pool, profiling will not be available");
+        // A dynamic graph has no level zero graph handle, casting it is not supported, so there is no profiling pool
+        // for it.
+        if (_graph->get_kind() != GraphKind::Dynamic) {
+            const auto profiling_ext = _device->getDriver()->getExtTables()->getProfilingExt();
+            auto profiling_pool = std::make_shared<zeroProfiling::ProfilingPool>(_context,
+                                                                                 profiling_ext,
+                                                                                 _graph->get_handle(),
+                                                                                 zeroProfiling::POOL_SIZE);
+            if (profiling_pool->create()) {
+                // the query exists only when the profiling pool was created, otherwise there is no profiling
+                _profiling_query = std::make_unique<zeroProfiling::ProfilingQuery>(_context, _device, 0);
+                _profiling_query->create(profiling_pool);
+                return;
+            }
         }
+        _logger.warning("enable_profiling - failed to create profiling pool, profiling will not be available");
     };
 
     bool perf_count_enabled = _config.has<PERF_COUNT>() && _config.get<PERF_COUNT>();
@@ -75,7 +106,7 @@ void Pipeline::configure_profiling() {
         if (perf_count_enabled) {
             _logger.debug("IPipeline - profiling type == ov::intel_npu::ProfilingType::INFER");
             _npu_profiling =
-                std::make_shared<zeroProfiling::NpuInferProfiling>(_init_structs, _config.get<LOG_LEVEL>());
+                std::make_shared<zeroProfiling::NpuInferProfiling>(_context, _device, _config.get<LOG_LEVEL>());
             if (compiled_with_profiling.value_or(false)) {
                 _logger.warning("IPipeline - model was compiled with layer profiling enabled, but the current "
                                 "profiling type is 'INFER'");
@@ -122,9 +153,7 @@ std::vector<ov::ProfilingInfo> Pipeline::get_profiling_info() const {
     }
 
     /// PROFILING_TYPE = MODEL or undefined = fallback to model profiling
-    OPENVINO_ASSERT(_profiling_query != nullptr, "Profiling query is unavailable for model-level profiling");
-
-    return zeroProfiling::getModelLayerStatistics(*_graph, *_profiling_query);
+    return get_model_layer_statistics(*_graph, _profiling_query.get());
 }
 
 Pipeline::Pipeline(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
@@ -149,7 +178,8 @@ Pipeline::Pipeline(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                     "In-order execution doesn't work in case synchronization of the inferences is done using events");
 
     if (!_sync_output_with_fences || _run_inferences_sequentially) {
-        _event_pool = std::make_shared<EventPool>(_init_structs, _batch_size ? static_cast<uint32_t>(_batch_size) : 1);
+        _event_pool =
+            std::make_shared<EventPool>(_context, _device, _batch_size ? static_cast<uint32_t>(_batch_size) : 1);
 
         _events.reserve(_batch_size);
         for (size_t i = 0; i < _batch_size; i++) {
@@ -166,7 +196,7 @@ Pipeline::Pipeline(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
 
     _command_lists.reserve(_batch_size);
     for (size_t i = 0; i < _batch_size; i++) {
-        _command_lists.emplace_back(std::make_unique<CommandList>(_init_structs));
+        _command_lists.emplace_back(std::make_unique<CommandList>(_context, _device));
     }
 
     for (size_t i = 0; i < _batch_size; i++) {
@@ -239,7 +269,7 @@ Pipeline::Pipeline(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
             _command_lists.at(i)->appendNpuTimestamp(reinterpret_cast<uint64_t*>(_npu_profiling->npu_ts_infer_start));
         }
 
-        _command_lists.at(i)->appendGraphExecute(static_cast<ze_graph_handle_t>(_graph->get_handle()),
+        _command_lists.at(i)->appendGraphExecute(_graph->get_handle(),
                                                  _profiling_query ? _profiling_query->getHandle() : nullptr);
 
         /// append timestamp command if feature was activated
@@ -284,7 +314,7 @@ void Pipeline::push() {
     const auto command_queue_desc = _graph->get_command_queue_desc();
     const bool command_queue_version_changed = (command_queue_desc.key() != _command_queue->desc().key());
     if (command_queue_version_changed) {
-        _command_queue = ZeroCmdQueuePool::getInstance().getCommandQueue(_init_structs, command_queue_desc);
+        _command_queue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, command_queue_desc);
 
         if (_sync_output_with_fences) {
             for (size_t i = 0; i < _fences.size(); i++) {

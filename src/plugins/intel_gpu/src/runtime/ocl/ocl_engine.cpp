@@ -70,17 +70,21 @@ ocl_engine::ocl_engine(const device::ptr dev, runtime_types runtime_type) : engi
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 void ocl_engine::create_onednn_engine(const ExecutionConfig& config) {
+#    ifdef OV_GPU_VENDOR_INTEL
     const std::lock_guard<std::mutex> lock(onednn_mutex);
     OPENVINO_ASSERT(_device->get_info().vendor_id == INTEL_VENDOR_ID, "[GPU] OneDNN engine can be used for Intel GPUs only");
     if (!_onednn_engine) {
         auto casted = std::dynamic_pointer_cast<ocl_device>(_device);
         OPENVINO_ASSERT(casted, "[GPU] Invalid device type stored in ocl_engine");
-#    ifdef OV_GPU_WITH_ZE_RT
+#        ifdef OV_GPU_WITH_ZE_RT
         OPENVINO_THROW("[GPU] Using OCL OneDNN API with Level Zero runtime");
-#    else
+#        else
         _onednn_engine = std::make_shared<dnnl::engine>(dnnl::ocl_interop::make_engine(casted->get_device().get(), casted->get_context().get()));
-#    endif
+#        endif
     }
+#    else
+    OPENVINO_THROW("[GPU] OneDNN engine can be used for Intel GPUs only");
+#    endif
 }
 #endif
 
