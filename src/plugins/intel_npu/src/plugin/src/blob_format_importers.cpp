@@ -538,7 +538,7 @@ private:
 
     /**
      * @brief Checks if the type and count of sections are aligned with the expectations of the format.
-     * @details Expectations:
+     * @details Expectations: TODO update
      *   * The compiled model doesn't contain more than one section of any type
      *   * Either an @ref ELFMainScheduleSection (with or without init schedules) or a @ref DynamicScheduleSection
      * (without any init schedule) exists
@@ -546,21 +546,20 @@ private:
     void verify_valid_sections() {
         const bool has_elf_main_schedule =
             m_hsm_sections_registry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE);
-        const bool has_init_schedules =
-            m_hsm_sections_registry.has_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES);
         const bool has_dynamic_schedule =
             m_hsm_sections_registry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE);
-
         OPENVINO_ASSERT(has_elf_main_schedule || has_dynamic_schedule, MISSING_MAIN_SCHEDULE_MESSAGE);
-        OPENVINO_ASSERT((has_elf_main_schedule && !has_dynamic_schedule) ||
-                            (has_dynamic_schedule && !has_elf_main_schedule && !has_init_schedules),
-                        "Found an unsupported combination of compiler schedules within the blob");
 
-        for (const auto& [section_type, count] : m_hsm_sections_registry.get_content_summary()) {
-            OPENVINO_ASSERT(count <= 1,
-                            "Multiple instances of the same section type found inside the blob. This feature is not "
-                            "supported yet.");
-        }
+        OPENVINO_ASSERT(m_hsm_sections_registry.count_sections_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) >=
+                        m_hsm_sections_registry.count_sections_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
+
+        OPENVINO_ASSERT(m_hsm_sections_registry.count_sections_of_type(SectionTypeCode::BATCH_SIZE) <= 1);
+        OPENVINO_ASSERT(m_hsm_sections_registry.count_sections_of_type(SectionTypeCode::COMPILER_VERSION) <= 1);
+        OPENVINO_ASSERT(m_hsm_sections_registry.count_sections_of_type(SectionTypeCode::IO_LAYOUTS) <= 1);
+        OPENVINO_ASSERT(m_hsm_sections_registry.count_sections_of_type(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG) <= 1);
+        OPENVINO_ASSERT(m_hsm_sections_registry.count_sections_of_type(SectionTypeCode::RUNTIME_REQUIREMENTS) <= 1);
+        OPENVINO_ASSERT(m_hsm_sections_registry.count_sections_of_type(SectionTypeCode::COMPILER_SCHEDULES_PACK_INFO) <=
+                        1);
     }
 
     /**
@@ -588,26 +587,17 @@ private:
         const std::function<std::string(const std::string&)> decryption_callback =
             m_config.get<CACHE_ENCRYPTION_CALLBACKS>().decrypt;
 
-        auto dynamic_schedule_section = std::dynamic_pointer_cast<DynamicScheduleSection>(
-            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
-        if (dynamic_schedule_section) {
-            m_logger.debug("Decrypting the dynamic compiler schedule");
-            dynamic_schedule_section->decrypt(decryption_callback);
-            return;
+        for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::ELF_MAIN_SCHEDULE)) {
+            m_logger.debug("Decrypting a compiler main schedule");
+            std::dynamic_pointer_cast<ELFMainScheduleSection>(section)->decrypt(decryption_callback);
         }
-
-        auto main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(
-            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
-        OPENVINO_ASSERT(main_schedule_section, MISSING_MAIN_SCHEDULE_MESSAGE);
-
-        m_logger.debug("Decrypting the compiler main schedule");
-        main_schedule_section->decrypt(decryption_callback);
-
-        auto init_schedules_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
-            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
-        if (init_schedules_section) {
-            m_logger.debug("Decrypting the compiler init schedules");
-            init_schedules_section->decrypt(decryption_callback);
+        for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::ELF_INIT_SCHEDULES)) {
+            m_logger.debug("Decrypting some compiler init schedules");
+            std::dynamic_pointer_cast<ELFInitSchedulesSection>(section)->decrypt(decryption_callback);
+        }
+        for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::DYNAMIC_SCHEDULE)) {
+            m_logger.debug("Decrypting a dynamic compiler schedule");
+            std::dynamic_pointer_cast<DynamicScheduleSection>(section)->decrypt(decryption_callback);
         }
     }
 
