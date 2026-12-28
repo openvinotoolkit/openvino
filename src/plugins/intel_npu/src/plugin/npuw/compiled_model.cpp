@@ -258,8 +258,11 @@ namespace npuw {
 namespace {
 ov::AnyMap make_submodel_import_config(const std::string& device, const ::intel_npu::Config& cfg) {
     ov::AnyMap import_config;
-    if (ov::npuw::util::starts_with(device, "NPU") && cfg.get<::intel_npu::NPUW_UNFOLD_IREQS>()) {
-        import_config["NPU_RUN_INFERENCES_SEQUENTIALLY"] = "YES";
+    if (ov::npuw::util::starts_with(device, "NPU")) {
+        import_config[ov::intel_npu::use_npuw.name()] = false;
+        if (cfg.get<::intel_npu::NPUW_UNFOLD_IREQS>()) {
+            import_config["NPU_RUN_INFERENCES_SEQUENTIALLY"] = "YES";
+        }
     }
     return import_config;
 }
@@ -439,6 +442,8 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::import_model
     std::istream& stream,
     const std::shared_ptr<const ov::IPlugin>& plugin,
     const ov::AnyMap& properties) {
+    [[maybe_unused]] const ov::npuw::s11n::ImportDepthGuard import_depth_guard;
+
     LOG_INFO("Choosing which NPUW CompiledModel to import");
     LOG_BLOCK();
 
@@ -1312,7 +1317,8 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize_impl(
                 std::string model_blob;
                 stream & model_blob;
                 std::stringstream buffer(model_blob, std::ios::in | std::ios::out | std::ios::binary);
-                imported_compiled_model = submodel_ctx->plugin->get_core()->import_model(buffer, device, import_config);
+                imported_compiled_model =
+                    ov::npuw::s11n::import_backend_model(submodel_ctx->plugin, buffer, device, import_config);
             }
             compiled_model = imported_compiled_model;
             resolved_submodel_ctx.emplace(submodel_ctx->plugin, device, compiled_model, import_config);
@@ -1694,6 +1700,8 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
     const ov::AnyMap& properties,
     bool require_weights_bank,
     const std::function<std::string(const std::string&)>& decrypt) {
+    [[maybe_unused]] const ov::npuw::s11n::ImportDepthGuard import_depth_guard(/*only_if_depth_is_zero=*/true);
+
     ov::npuw::orc::ScopedReadSection root(stream);
     if (root.header().type != kOrcType || root.header().version > kOrcVersion ||
         ov::npuw::orc::has_flag(root.header().flags, ov::npuw::orc::SectionFlag::LEAF)) {

@@ -312,9 +312,10 @@ void serialize_compiled_state(v1::subgraphs::Context& context,
                     stream & model_str;
                     std::stringstream ss(model_str);
                     mutable_moe_experts->_compiled_models[chunk_size] =
-                        submodel_ctx->plugin->get_core()->import_model(ss,
-                                                                       submodel_ctx->device,
-                                                                       submodel_ctx->import_config);
+                        ov::npuw::s11n::import_backend_model(submodel_ctx->plugin,
+                                                             ss,
+                                                             submodel_ctx->device,
+                                                             submodel_ctx->import_config);
                     LOG_DEBUG("Imported MoE compiled model for chunk_size=" << chunk_size);
                 }
             }
@@ -349,9 +350,10 @@ void serialize_compiled_state(v1::subgraphs::Context& context,
                 stream & model_str;
                 std::stringstream ss(model_str);
                 mutable_moe_downstream->_compiled_model =
-                    submodel_ctx->plugin->get_core()->import_model(ss,
-                                                                   submodel_ctx->device,
-                                                                   submodel_ctx->import_config);
+                    ov::npuw::s11n::import_backend_model(submodel_ctx->plugin,
+                                                         ss,
+                                                         submodel_ctx->device,
+                                                         submodel_ctx->import_config);
                 LOG_DEBUG("Imported MoE downstream compiled model");
             }
         }
