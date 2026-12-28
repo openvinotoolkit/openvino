@@ -12,52 +12,49 @@
 #include <memory>
 #include <string>
 #include <tuple>
-#include <type_traits>
 #include <unordered_set>
 #include <vector>
+#include <type_traits>
 
 #include "common_utils/device_queries.hpp"
 #include "graph/impls/ocl_v2/moe/moe_3gemm_expert_check.hpp"
-#include "intel_gpu/op/fully_connected.hpp"
-#include "intel_gpu/op/fully_connected_compressed.hpp"
-#include "intel_gpu/op/indirect_sdpa.hpp"
-#include "intel_gpu/op/read_value.hpp"
-#include "intel_gpu/op/sdpa.hpp"
-#include "intel_gpu/primitives/gated_residual_caps.hpp"
-#include "intel_gpu/primitives/paged_attention.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/itt.hpp"
+#include "intel_gpu/primitives/paged_attention.hpp"
+#include "intel_gpu/op/fully_connected_compressed.hpp"
+#include "intel_gpu/op/indirect_sdpa.hpp"
+#include "intel_gpu/op/sdpa.hpp"
+#include "intel_gpu/op/read_value.hpp"
 #include "low_precision/add.hpp"
 #include "low_precision/concat.hpp"
 #include "low_precision/convolution_backprop_data.hpp"
 #include "low_precision/fold_convert.hpp"
 #include "low_precision/fuse_convert.hpp"
+#include "low_precision/qdq_stripping.hpp"
 #include "low_precision/low_precision.hpp"
 #include "low_precision/multiply_to_group_convolution.hpp"
 #include "low_precision/mvn.hpp"
 #include "low_precision/network_helper.hpp"
-#include "low_precision/prelu.hpp"
-#include "low_precision/qdq_stripping.hpp"
 #include "low_precision/recurrent_cell.hpp"
 #include "low_precision/reshape.hpp"
+#include "low_precision/prelu.hpp"
 #include "low_precision/transpose.hpp"
 #include "low_precision/variadic_split.hpp"
-#include "openvino/core/partial_shape.hpp"
-#include "openvino/core/shape.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/validation_util.hpp"
-#include "openvino/op/abs.hpp"
-#include "openvino/op/ceiling.hpp"
-#include "openvino/op/clamp.hpp"
+#include "openvino/core/partial_shape.hpp"
+#include "openvino/core/shape.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/gather.hpp"
-#include "openvino/op/group_conv.hpp"
 #include "openvino/op/grouped_matmul.hpp"
+#include "openvino/op/group_conv.hpp"
 #include "openvino/op/gru_cell.hpp"
 #include "openvino/op/gru_sequence.hpp"
 #include "openvino/op/histc.hpp"
@@ -66,135 +63,145 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/normalize_l2.hpp"
-#include "openvino/op/paged_attention.hpp"
-#include "openvino/op/paged_gated_delta_net.hpp"
-#include "openvino/op/paged_sparse_attention.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_max.hpp"
+#include "openvino/op/abs.hpp"
+#include "openvino/op/ceiling.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/rnn_cell.hpp"
 #include "openvino/op/rnn_sequence.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
-#include "openvino/op/squeeze.hpp"
+#include "scaled_dot_product_attention_shape_inference.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/paged_attention.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/paged_gated_delta_net.hpp"
+#include "openvino/op/paged_sparse_attention.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/read_value_base.hpp"
 #include "openvino/op/util/sdpa_util.hpp"
 #include "openvino/op/util/sub_graph_base.hpp"
-#include "openvino/opsets/opset10_decl.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
+#include "openvino/opsets/opset10_decl.hpp"
 #include "openvino/pass/backward_graph_rewrite.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/sdpa_to_vlsdpa.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
-#include "plugin/transformations/batch_replicated_branches.hpp"
 #include "plugin/transformations/bcast_and_pad_zp_buffers.hpp"
 #include "plugin/transformations/binary_conv_to_conv.hpp"
 #include "plugin/transformations/clamp_fp16_output.hpp"
 #include "plugin/transformations/convert_convolution.hpp"
 #include "plugin/transformations/convert_fc_to_compressed.hpp"
 #include "plugin/transformations/convert_gated_residual_scale_layout.hpp"
+#include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
+#include "transformations/op_conversions/convert_linear_attention_to_gated_delta_net.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
+#include "plugin/transformations/convert_power_half_to_sqrt.hpp"
+#include "plugin/transformations/fuse_moe_expert_sort.hpp"
+#include "plugin/transformations/fuse_moe_scatter_reduce.hpp"
+#include "plugin/transformations/fuse_moe_shared_expert.hpp"
+#include "plugin/transformations/batch_replicated_branches.hpp"
+#include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
+#include "transformations/common_optimizations/moe_op_fusion.hpp"
+#include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
 #include "plugin/transformations/convert_paged_qsa_indexer_inputs.hpp"
 #include "plugin/transformations/convert_paged_sparse_attn_inputs.hpp"
-#include "plugin/transformations/convert_power_half_to_sqrt.hpp"
 #include "plugin/transformations/convert_sparse_attention.hpp"
 #include "plugin/transformations/convert_stridedslices_to_variadicsplit.hpp"
 #include "plugin/transformations/decompose_one_hot_non_const_values.hpp"
 #include "plugin/transformations/decompose_reduce_scalar_output.hpp"
-#include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
-#include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
-#include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
-#include "plugin/transformations/disable_fp16_comp_gaussian_topk.hpp"
-#include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
-#include "plugin/transformations/disable_fp16_comp_rms.hpp"
-#include "plugin/transformations/disable_fp16_comp_sin_gen.hpp"
 #include "plugin/transformations/dynamic_quantize_fully_connected.hpp"
 #include "plugin/transformations/dynamic_same_padding_fusion.hpp"
-#include "plugin/transformations/expand_broadcast_reshape_sdpa_fusion.hpp"
 #include "plugin/transformations/fc_convert_fusion.hpp"
 #include "plugin/transformations/fc_horizontal_fusion.hpp"
 #include "plugin/transformations/fold_activation_transpose.hpp"
-#include "plugin/transformations/force_fp32_selective.hpp"
-#include "plugin/transformations/fuse_atan2_decomposed.hpp"
 #include "plugin/transformations/fuse_avg_down.hpp"
+#include "plugin/transformations/fuse_atan2_decomposed.hpp"
 #include "plugin/transformations/fuse_grouped_depth_to_space.hpp"
 #include "plugin/transformations/fuse_hadamard_fc.hpp"
-#include "plugin/transformations/fuse_moe_expert_sort.hpp"
 #include "plugin/transformations/fuse_moe_router.hpp"
 #include "plugin/transformations/fuse_moe_router_scale.hpp"
-#include "plugin/transformations/fuse_moe_scatter_reduce.hpp"
-#include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/fuse_paged_gdn_gates.hpp"
 #include "plugin/transformations/fuse_rms_rope.hpp"
-#include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
 #include "plugin/transformations/gated_residual_fusion.hpp"
 #include "plugin/transformations/group_query_attention_decomposition.hpp"
 #include "plugin/transformations/increase_position_ids_precision.hpp"
-#include "plugin/transformations/increase_rms_input_precision.hpp"
 #include "plugin/transformations/indirect_kv_cache.hpp"
 #include "plugin/transformations/keep_gqa_kv_scale_precision.hpp"
 #include "plugin/transformations/keep_moe_3gemm_const_precision.hpp"
 #include "plugin/transformations/keep_xattention_threshold_precision.hpp"
+#include "plugin/transformations/preserve_single_selective_ssm_output.hpp"
 #include "plugin/transformations/kv_cache_compression.hpp"
 #include "plugin/transformations/kv_cache_fusion.hpp"
-#include "plugin/transformations/l2_norm_to_rms.hpp"
 #include "plugin/transformations/lora_horizontal_fusion.hpp"
 #include "plugin/transformations/lora_subgraph_horizontal_fusion.hpp"
 #include "plugin/transformations/mark_uniform_scatter_indices.hpp"
+#include "plugin/transformations/stateless_kv_fusion.hpp"
+#include "plugin/transformations/swoosh_fusion.hpp"
+#include "intel_gpu/op/fully_connected.hpp"
+#include "intel_gpu/primitives/gated_residual_caps.hpp"
+#include "transformations/common_optimizations/move_fc_reshape_to_weights.hpp"
 #include "plugin/transformations/optimize_subsequent_reshapes.hpp"
-#include "plugin/transformations/preserve_single_selective_ssm_output.hpp"
 #include "plugin/transformations/print_model_statistics.hpp"
 #include "plugin/transformations/reduce_fc_dimensions.hpp"
 #include "plugin/transformations/remove_fq_before_dw_conv.hpp"
-#include "plugin/transformations/scale_down_gated_mlp_input.hpp"
-#include "plugin/transformations/sdpa_boolean_mask_to_additive.hpp"
-#include "plugin/transformations/sdpa_transpose_fusion.hpp"
 #include "plugin/transformations/sink_reshape.hpp"
-#include "plugin/transformations/stateless_kv_fusion.hpp"
-#include "plugin/transformations/swiglu_fusion_with_clamp.hpp"
-#include "plugin/transformations/swoosh_fusion.hpp"
 #include "plugin/transformations/transpose_fusion.hpp"
+#include "plugin/transformations/sdpa_transpose_fusion.hpp"
 #include "plugin/transformations/unsqueeze_broadcast_reshape_matmul_fusion.hpp"
-#include "scaled_dot_product_attention_shape_inference.hpp"
+#include "plugin/transformations/expand_broadcast_reshape_sdpa_fusion.hpp"
+#include "plugin/transformations/sdpa_boolean_mask_to_additive.hpp"
+#include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
+#include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
+#include "plugin/transformations/scale_down_gated_mlp_input.hpp"
+#include "plugin/transformations/disable_fp16_comp_gaussian_topk.hpp"
+#include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
+#include "plugin/transformations/disable_fp16_comp_rms.hpp"
+#include "plugin/transformations/swiglu_fusion_with_clamp.hpp"
+#include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
+#include "plugin/transformations/disable_fp16_comp_sin_gen.hpp"
+#include "plugin/transformations/increase_rms_input_precision.hpp"
+#include "plugin/transformations/force_fp32_selective.hpp"
+#include "plugin/transformations/l2_norm_to_rms.hpp"
 #include "transformations/common_optimizations/activations_scaling.hpp"
 #include "transformations/common_optimizations/broadcast_elementwise_fusion.hpp"
 #include "transformations/common_optimizations/broadcast_transition.hpp"
 #include "transformations/common_optimizations/common_optimizations.hpp"
-#include "transformations/common_optimizations/constants_reduce.hpp"
 #include "transformations/common_optimizations/convert_quantize_dequantize.hpp"
-#include "transformations/common_optimizations/convert_tiled_moe_block_to_gather_matmuls.hpp"
-#include "transformations/common_optimizations/fuse_gated_delta_net.hpp"
 #include "transformations/common_optimizations/fuse_qsa_indexer.hpp"
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
+#include "transformations/common_optimizations/fuse_gated_delta_net.hpp"
 #include "transformations/common_optimizations/glu_fusion.hpp"
 #include "transformations/common_optimizations/group_normalization_fusion.hpp"
 #include "transformations/common_optimizations/lora_subgraph_fusion.hpp"
 #include "transformations/common_optimizations/lstm_cell_fusion.hpp"
-#include "transformations/common_optimizations/moe_op_fusion.hpp"
 #include "transformations/common_optimizations/move_eltwise_up_data_movement.hpp"
-#include "transformations/common_optimizations/move_fc_reshape_to_weights.hpp"
 #include "transformations/common_optimizations/multi_scale_deformable_attn_grid_sample_fusion.hpp"
 #include "transformations/common_optimizations/mvn_fusion.hpp"
+#include "transformations/common_optimizations/convert_tiled_moe_block_to_gather_matmuls.hpp"
+#include "transformations/op_conversions/convert_grouped_matmul_to_gather_matmul.hpp"
+#include "transformations/op_conversions/convert_grouped_matmul_to_matmul.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
 #include "transformations/common_optimizations/rms_fusion.hpp"
+#include "transformations/fold_rms_transposes.hpp"
 #include "transformations/common_optimizations/sdpa_scale_fusion.hpp"
 #include "transformations/common_optimizations/shared_ops_optimization.hpp"
 #include "transformations/common_optimizations/softmax_fusion.hpp"
-#include "transformations/common_optimizations/transpose_sinking.hpp"
 #include "transformations/common_optimizations/transpose_to_reshape.hpp"
+#include "transformations/common_optimizations/transpose_sinking.hpp"
 #include "transformations/common_optimizations/weights_dequantize_to_fake_quantize.hpp"
 #include "transformations/common_optimizations/wrap_interpolate_into_transposes.hpp"
+#include "transformations/common_optimizations/constants_reduce.hpp"
 #include "transformations/control_flow/unroll_tensor_iterator.hpp"
 #include "transformations/convert_pooling_to_reduce.hpp"
 #include "transformations/convert_precision.hpp"
 #include "transformations/convert_shapeof.hpp"
 #include "transformations/decompose_reduce_for_false_keepdims.hpp"
 #include "transformations/einsum_decomposition.hpp"
-#include "transformations/fold_rms_transposes.hpp"
 #include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
 #include "transformations/fp16_compression/convert_compression_only_to_legacy.hpp"
 #include "transformations/fp16_compression/disable_fp16_comp_ltx_rope.hpp"
@@ -202,13 +209,8 @@
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/fp16_compression/mark_sum_div_count.hpp"
 #include "transformations/init_node_info.hpp"
-#include "transformations/low_precision/mark_dequantization_subgraph.hpp"
 #include "transformations/normalize_l2_decomposition.hpp"
-#include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
-#include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
-#include "transformations/op_conversions/convert_grouped_matmul_to_gather_matmul.hpp"
-#include "transformations/op_conversions/convert_grouped_matmul_to_matmul.hpp"
-#include "transformations/op_conversions/convert_linear_attention_to_gated_delta_net.hpp"
+#include "transformations/low_precision/mark_dequantization_subgraph.hpp"
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
 #    include "transformations/mlir/interface/convert.hpp"
 #endif  // OV_GPU_MLIR_BACKEND_LINKED
@@ -708,12 +710,26 @@ bool is_hybrid_linear_attention_model(const ov::Model& model) {
 
 // LPT's Split/VariadicSplitTransformation moves the dequantization from above the split to
 // below it, once per split output. That only pays off if the moved dequantization can be
-// absorbed by one of the consumers (a layer with quantized weights). If it cannot, the plugin
+// absorbed by one of the consumers (a layer with quantized weights or a FakeQuantize). If it cannot, the plugin
 // is left with one standalone per-channel eltwise per split output and, on top of that, the
 // single original dequantization can no longer be fused into the producer.
 // Typical case: the QKV VariadicSplit of a transformer block, whose outputs feed
 // bias Add -> Reshape -> SDPA and whose producer is the quantized QKV MatMul.
-bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>& split) {
+bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>& split, const ov::element::TypeVector& default_precisions) {
+    // LPT moves the dequantization through an Add or Multiply only if it is per tensor or per channel, where the
+    // channel axis of a split output is 1: the per-output-channel dequantization of a MatMul, along the last axis,
+    // stays in front of them, e.g. of the bias Adds behind a QKV split (CVS-193540).
+    const auto dequantization = ov::pass::low_precision::NetworkHelper::getDequantization(split, default_precisions);
+    const ov::pass::low_precision::FakeQuantizeDequantization below_split(std::const_pointer_cast<ov::Node>(split)->output(0),
+                                                                          dequantization.convert,
+                                                                          dequantization.subtract,
+                                                                          dequantization.subtractConvert,
+                                                                          dequantization.subtractConstant,
+                                                                          dequantization.multiply,
+                                                                          dequantization.multiplyConstant);
+    const bool moves_through_eltwise = (dequantization.subtract == nullptr || below_split.checkElementwise(dequantization.subtract)) &&
+                                       (dequantization.multiply == nullptr || below_split.checkElementwise(dequantization.multiply));
+
     constexpr size_t max_visited = 32;
     std::deque<std::shared_ptr<ov::Node>> queue;
     for (const auto& user : split->get_users()) {
@@ -728,8 +744,19 @@ bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>
                            ov::op::v1::Convolution,
                            ov::op::v1::GroupConvolution,
                            ov::op::v1::ConvolutionBackpropData,
-                           ov::op::v1::GroupConvolutionBackpropData>(node)) {
+                           ov::op::v1::GroupConvolutionBackpropData,
+                           ov::op::v0::FakeQuantize>(node)) {
             return true;
+        }
+
+        // An Add or Multiply which LPT moves the dequantization through into the FakeQuantize behind it.
+        if (moves_through_eltwise && is_type_any_of<ov::op::v1::Add, ov::op::v1::Multiply>(node)) {
+            const auto users = node->get_users();
+            if (std::any_of(users.begin(), users.end(), [](const std::shared_ptr<ov::Node>& user) {
+                    return ov::is_type<ov::op::v0::FakeQuantize>(user);
+                })) {
+                return true;
+            }
         }
 
         // Data movement ops LPT propagates the dequantization further through, so a quantized
@@ -865,8 +892,8 @@ void TransformationsPipeline::apply_low_precision_transformations(const std::sha
     lptPassConfig->disable<ov::pass::low_precision::RecurrentCellTransformation>();
     // Ticket 168015: Low precision PRelu is not supported on GPU
     lptPassConfig->disable<ov::pass::low_precision::PReluTransformation>();
-    lptPassConfig->set_callback<SplitTransformation, VariadicSplitTransformation>([](const_node_ptr& node) -> bool {
-        return !has_dequantization_absorbing_consumer(node);
+    lptPassConfig->set_callback<SplitTransformation, VariadicSplitTransformation>([default_precisions](const_node_ptr& node) -> bool {
+        return !has_dequantization_absorbing_consumer(node, default_precisions);
     });
     auto isFp32LptAddWithFp16Scale = [default_precisions](const_node_ptr& node) -> bool {
         const auto dequantization = NetworkHelper::getDequantization(node, default_precisions);
@@ -1180,8 +1207,18 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         if (device_info.supports_immad && config.get_use_onednn() && f16_activations_possible) {
             // The weight types the fused MoE primitive takes
             const auto& supported_compressed_weights_types = ocl::get_moe_compressed_weight_types();
-            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
-                supported_compressed_weights_types);
+
+            // oneDNN grouped matmul accepts a per-tensor zero point only for u3 weights. Keep the original decompression
+            // for other scalar zero points. The 3Dx3D form uses batched FullyConnected, which supports them.
+            // oneDNN has no u3 zero points, so the pass converts them to u8.
+            auto supports_grouped_compression = [](const std::shared_ptr<ov::op::internal::GroupedMatMulCompressed>& op, size_t, size_t, size_t) {
+                constexpr size_t zp_idx = 4;
+                return !op->has_offsets() || op->get_input_size() <= zp_idx || ov::shape_size(op->get_input_shape(zp_idx)) > 1 ||
+                       op->get_input_element_type(1) == ov::element::u3;
+            };
+            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(supported_compressed_weights_types,
+                                                                                           supports_grouped_compression,
+                                                                                           ov::element::TypeVector{ov::element::u3});
 
             // With f16 inference precision, f32 and bf16 activations are also supported: the MoE passes run before ConvertPrecision,
             // which converts them to f16. With dynamic inference precision, the model activation types are kept as is.
