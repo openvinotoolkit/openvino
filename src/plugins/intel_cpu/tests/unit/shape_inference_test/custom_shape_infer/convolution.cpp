@@ -96,6 +96,47 @@ TEST(CpuShapeInfer, Conv3D_DataAndFiltersNumChannelsMismatch) {
                     testing::HasSubstr("Input and filter channels must match"));
 }
 
+TEST(CpuShapeInfer, Conv3D_KernelLargerThanInput) {
+    auto data = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{1, 1, -1, 4, 4});
+    auto filters = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{1, 1, 3, 1, 1});
+    auto op = std::make_shared<ov::op::v1::Convolution>(data,
+                                                       filters,
+                                                       Strides{1, 1, 1},
+                                                       CoordinateDiff{0, 0, 0},
+                                                       CoordinateDiff{0, 0, 0},
+                                                       Strides{1, 1, 1},
+                                                       op::PadType::VALID);
+    std::vector<StaticShape> input_shapes = {{1, 1, 2, 4, 4}, {1, 1, 3, 1, 1}};
+    std::vector<StaticShape> output_shapes;
+
+    OV_EXPECT_THROW(unit_test::cpu_test_shape_infer(op.get(), input_shapes, output_shapes),
+                    ov::Exception,
+                    testing::HasSubstr("Kernel after dilation has size (dim: 3) larger than the data shape after "
+                                       "padding (dim: 2) at axis 0"));
+}
+
+TEST(CpuShapeInfer, Conv3D_DilatedKernelFitsOnlyWithPadding) {
+    auto data = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{-1, 1, -1, 4, 4});
+    auto filters = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{1, 1, 2, 1, 1});
+    auto op = std::make_shared<ov::op::v1::Convolution>(data,
+                                                       filters,
+                                                       Strides{1, 1, 1},
+                                                       CoordinateDiff{1, 0, 0},
+                                                       CoordinateDiff{0, 0, 0},
+                                                       Strides{2, 1, 1},
+                                                       op::PadType::EXPLICIT);
+    std::vector<StaticShape> input_shapes = {{1, 1, 1, 4, 4}, {1, 1, 2, 1, 1}};
+    std::vector<StaticShape> output_shapes;
+
+    OV_EXPECT_THROW(unit_test::cpu_test_shape_infer(op.get(), input_shapes, output_shapes),
+                    ov::Exception,
+                    testing::HasSubstr("Kernel after dilation"));
+
+    input_shapes[0] = StaticShape{0, 1, 2, 4, 4};
+    output_shapes = {{0, 1, 1, 4, 4}};
+    unit_test::cpu_test_shape_infer(op.get(), input_shapes, output_shapes);
+}
+
 }  // namespace cpu_shape_infer
 }  // namespace unit_test
 }  // namespace intel_cpu
