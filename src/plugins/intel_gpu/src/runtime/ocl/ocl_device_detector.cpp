@@ -204,7 +204,7 @@ std::optional<device_info> ocl_device_detector::try_get_single_probe_device() {
     try {
         cl::Device candidate;
         cl::Platform candidate_platform;
-        for (const auto id : get_platform_ids()) {
+        for (auto* const id : get_platform_ids()) {
             cl::Platform platform(id);
             std::vector<cl::Device> devices;
             platform.getDevices(CL_DEVICE_TYPE_ALL, &devices);
@@ -212,7 +212,7 @@ std::optional<device_info> ocl_device_detector::try_get_single_probe_device() {
                 if (!does_device_match_config(device)) {
                     continue;
                 }
-                if (candidate.get() || device.getInfo<CL_DEVICE_VENDOR_ID>() != INTEL_VENDOR_ID) {
+                if (candidate.get() != nullptr || device.getInfo<CL_DEVICE_VENDOR_ID>() != INTEL_VENDOR_ID) {
                     return std::nullopt;
                 }
                 candidate = device;
@@ -220,7 +220,8 @@ std::optional<device_info> ocl_device_detector::try_get_single_probe_device() {
             }
         }
 
-        if (!candidate.get() || !candidate.getInfo<CL_DEVICE_AVAILABLE>() || !getSubDevices(candidate).empty()) {
+        if (candidate.get() == nullptr || candidate.getInfo<CL_DEVICE_AVAILABLE>() == CL_FALSE ||
+            !getSubDevices(candidate).empty()) {
             return std::nullopt;
         }
 
@@ -238,7 +239,7 @@ std::optional<device_info> ocl_device_detector::try_get_single_probe_device() {
 
 std::vector<device::ptr> ocl_device_detector::create_device_list() {
     std::vector<device::ptr> supported_devices;
-    for (const auto id : get_platform_ids()) {
+    for (auto* const id : get_platform_ids()) {
         cl::Platform platform = cl::Platform(id);
 
         try {
