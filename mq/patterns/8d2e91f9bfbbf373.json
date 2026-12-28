@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "Failed to ListArtifacts: Unable to make request: ECONNRESET|Network",
+  "signature_hash": "8d2e91f9bfbbf373",
+  "title": "Artifact download fails with ECONNRESET from GitHub artifact service",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-28T15:11:30Z",
+  "last_seen": "2026-12-28T15:11:30Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52307057188"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41680"
+  ],
+  "recent_timestamps": [
+    "2026-12-28T15:11:30Z"
+  ],
+  "rerun_search_string": "Unable to make request: ECONNRESET"
+}

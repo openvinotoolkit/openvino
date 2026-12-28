@@ -1,0 +1,39 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-28-15-11-30-000-52307057188",
+  "timestamp": "2026-12-28T15:11:30Z",
+  "run_id": "52307057188",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52307057188",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "41680",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41680",
+  "author": "davidsnam-intel",
+  "category": "Network",
+  "title": "Artifact download fails with ECONNRESET from GitHub artifact service",
+  "signature": "Failed to ListArtifacts: Unable to make request: ECONNRESET|Network",
+  "signature_hash": "8d2e91f9bfbbf373",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Pytorch Layer Tests / PyTorch Layer Tests",
+      "conclusion": "failure",
+      "symptom": "Download OpenVINO artifacts (wheels) step failed: ListArtifacts ECONNRESET"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Overall status gate failed because of the PyTorch Layer Tests job"
+    }
+  ],
+  "key_errors": [
+    "[VERBOSE] Failed download: 'openvino_wheels' - Error: Failed to ListArtifacts: Unable to make request: ECONNRESET",
+    "##[error]Unable to download artifact(s): Failed to ListArtifacts: Unable to make request: ECONNRESET"
+  ],
+  "root_cause": "The download-artifact action lost its connection (ECONNRESET) to the GitHub Actions artifact service while listing the openvino_wheels artifact, about 1 minute into the job. Transient connectivity failure on the runner; unrelated to the PR (GPU plugin files only).",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Re-run the failed jobs of the merge-queue run or re-queue the PR."
+  ],
+  "prevention_strategies": "Add retry around artifact download steps for transient network errors.",
+  "historical_context": "Sibling signature with ECONNREFUSED (1808e665f1f70825) was seen 11 times."
+}
