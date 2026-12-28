@@ -3,19 +3,25 @@
 //
 
 #include <algorithm>
+#include <limits>
 
 #include "core/null_node.hpp"
 #include "core/operator_set.hpp"
 #include "exceptions.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/frontend/exception.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/fake_convert.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "utils/common.hpp"
 #include "utils/reshape.hpp"
 using namespace ov::op;
@@ -261,6 +267,44 @@ ov::OutputVector quantize_linear(ov::Output<ov::Node> x,
     const auto& y_zero_point_shape = y_zero_point.get_partial_shape();
 
     if (block_size > 1) {
+        if (x_shape.rank().is_static() && x_shape.rank().get_length() > 0 && x_shape[axis].is_static() &&
+            x_shape.is_dynamic()) {
+            // Only the quantization axis has to be static. The other dimensions may be dynamic (e.g. batch),
+            // so the blocked shape is built at runtime instead of with ov::Shape.
+            CHECK_VALID_NODE(node,
+                             x_shape[axis].get_length() % block_size == 0,
+                             "The input data axis size: ",
+                             x_shape[axis],
+                             " must be divisible by the block size: ",
+                             block_size);
+            const auto num_blocks = x_shape[axis].get_length() / block_size;
+            const auto x_dims = std::make_shared<v3::ShapeOf>(x, ov::element::i64);
+            const auto step = v0::Constant::create(ov::element::i64, Shape{1}, {1});
+            const auto dims_before_axis =
+                std::make_shared<v8::Slice>(x_dims,
+                                            v0::Constant::create(ov::element::i64, Shape{1}, {0}),
+                                            v0::Constant::create(ov::element::i64, Shape{1}, {axis}),
+                                            step);
+            const auto dims_after_axis = std::make_shared<v8::Slice>(
+                x_dims,
+                v0::Constant::create(ov::element::i64, Shape{1}, {axis + 1}),
+                v0::Constant::create(ov::element::i64, Shape{1}, {std::numeric_limits<int64_t>::max()}),
+                step);
+            const auto blocked_dims = std::make_shared<v0::Concat>(
+                ov::OutputVector{dims_before_axis,
+                                 v0::Constant::create(ov::element::i64, Shape{2}, {num_blocks, block_size}),
+                                 dims_after_axis},
+                0);
+            const auto input_x = std::make_shared<v1::Reshape>(x, blocked_dims, false);
+
+            // [..., num_blocks, ...] -> [..., num_blocks, 1, ...] so scale and zero point broadcast over each block
+            const auto block_axis = v0::Constant::create(ov::element::i64, Shape{1}, {axis + 1});
+            y_scale = std::make_shared<v0::Unsqueeze>(y_scale, block_axis);
+            y_zero_point = std::make_shared<v0::Unsqueeze>(y_zero_point, block_axis);
+
+            auto fake_quantize = detail::make_fake_quantize(y_scale, y_zero_point, input_x);
+            return {std::make_shared<v1::Reshape>(fake_quantize, x_dims, false)};
+        }
         if (x_shape.rank().is_static() && x_shape.rank().get_length() > 0 && x_shape[axis].is_static()) {
             CHECK_VALID_NODE(node,
                              x_shape[axis].get_length() % block_size == 0,
