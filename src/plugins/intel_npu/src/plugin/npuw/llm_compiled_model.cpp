@@ -1597,7 +1597,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                             " has no NPUW dynamic-quantization scale or zero-point, so it cannot be re-rotated when "
                             "the LongRoPE mode changes.");
         }
-    } else if (!m_is_encoder_embedding) {
+    } else if (!m_is_embedding) {
+        // Embedding models run the whole prompt at once and never turn a cached key.
         OPENVINO_ASSERT(m_longrope_context_limit == 0u || m_longrope_context_limit >= m_kvcache_desc.total_size ||
                             m_longrope_tables.rotary_ndims > 0,
                         "NPUW: the model switches to its long LongRoPE factors at position ",

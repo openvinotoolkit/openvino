@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <type_traits>
 #include <vector>
@@ -308,6 +309,38 @@ TEST(LongRopeRerotate, QuantizedI8SymmetricCacheBecomesLongCache) {
 
 TEST(LongRopeRerotate, QuantizedU8CacheBecomesLongCache) {
     check_quantized_rerotation<uint8_t>(true);
+}
+
+// Subnormal rows give a scale that rounds to zero; turning them must not divide by it.
+template <typename Q>
+void check_subnormal_rerotation(bool asymmetric) {
+    const auto type = std::is_same_v<Q, uint8_t> ? ov::element::u8 : ov::element::i8;
+    auto tables = make_tables(true);
+    const auto delta = lr::make_mode_delta(tables, 0, kSeqLen, true);
+
+    std::vector<Q> q(kHeads * kSeqLen * kHeadDim, 1);
+    std::vector<float> scale(kHeads * kSeqLen, std::numeric_limits<float>::denorm_min());
+    std::vector<Q> zp(kHeads * kSeqLen, 0);
+    auto key = ov::get_tensor_impl(ov::Tensor(type, ov::Shape{1, kHeads, kSeqLen, kHeadDim}, q.data()));
+    auto scale_t = ov::get_tensor_impl(ov::Tensor(ov::element::f32, ov::Shape{1, kHeads, kSeqLen, 1}, scale.data()));
+    ov::SoPtr<ov::ITensor> zp_t;
+    if (asymmetric) {
+        zp_t = ov::get_tensor_impl(ov::Tensor(type, ov::Shape{1, kHeads, kSeqLen, 1}, zp.data()));
+    }
+    const auto layout = lr::check_key_tensor(key, kSeqDim, kSeqLen, delta, scale_t, zp_t);
+    lr::rerotate_keys(layout, kSeqLen, delta);
+
+    const auto actual = dequantize_rows<Q>(q, scale, asymmetric ? &zp : nullptr);
+    for (size_t i = 0; i < actual.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(actual[i])) << "at element " << i;
+        EXPECT_LE(std::abs(actual[i]), 1e-30f) << "at element " << i;
+    }
+}
+
+TEST(LongRopeRerotate, QuantizedSubnormalRowsStayFinite) {
+    check_subnormal_rerotation<int8_t>(true);
+    check_subnormal_rerotation<int8_t>(false);
+    check_subnormal_rerotation<uint8_t>(true);
 }
 
 // u8 is only ever stored asymmetric, so a u8 key without its zero-point is refused.

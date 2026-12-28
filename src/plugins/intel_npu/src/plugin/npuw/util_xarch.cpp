@@ -2198,15 +2198,19 @@ void rerotate_quantized_rows(Q* plane,
             float div = 0.0f;
             if (is_u8) {
                 div = hi - lo;
-                if (div == 0.0f) {
-                    // An all-zero row stays all-zero and its codes already decode to zero.
+                s = div / 255.0f;
+                if (s == 0.0f) {
+                    // An all-zero (or subnormal) row is left as is; its codes decode to (almost) zero.
                     continue;
                 }
-                s = div / 255.0f;
                 mul = 255.0f;
             } else {
                 const float range = zp ? hi - lo : amax;
-                s = range == 0.0f ? 1.0f : range * (1.0f / (zp ? 254.0f : 127.0f));
+                s = range * (1.0f / (zp ? 254.0f : 127.0f));
+                if (s == 0.0f) {
+                    // A zero or subnormal range would divide by zero.
+                    s = 1.0f;
+                }
                 div = s;
             }
             float z = 0.0f;
