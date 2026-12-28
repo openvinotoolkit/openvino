@@ -183,7 +183,7 @@ jobs:
             # An existing (even empty) cache file makes run_parallel.py save timings to this path
             touch "${PARALLEL_TEST_CACHE}"
             # Batch whole suites per process to avoid paying GPU runtime init for every test
-            python3 ${PARALLEL_TEST_SCRIPT} -e "${INSTALL_TEST_DIR}/ov_gpu_${TEST_TYPE}_tests" -c "${PARALLEL_TEST_CACHE}" -w ${INSTALL_TEST_DIR}/${TEST_RESULTS_DIR} -s suite -rf 1 -- --gtest_print_time=1 --report_unique_name "--gtest_filter=${test_filter}"
+            python3 ${PARALLEL_TEST_SCRIPT} -e "${INSTALL_TEST_DIR}/ov_gpu_${TEST_TYPE}_tests" -c "${PARALLEL_TEST_CACHE}" -w ${INSTALL_TEST_DIR}/${TEST_RESULTS_DIR} -s suite -rf 0 -- --gtest_print_time=1 --report_unique_name "--gtest_filter=${test_filter}"
           else
             python3 ${GTEST_PARALLEL_SCRIPT} ${INSTALL_TEST_DIR}/ov_gpu_"${TEST_TYPE}"_tests --dump_json_test_results=${INSTALL_TEST_DIR}/${TEST_RESULTS_DIR}/ov_gpu_"${TEST_TYPE}"_tests.json -- --report_unique_name --gtest_filter=$test_filter
           fi
