@@ -125,6 +125,9 @@ private:
     bool canCpuVaBeImported(const void* data, size_t size) const;
 
     std::shared_ptr<ZeroInitStructsHolder> _zeroInitStruct;
+    // Kept next to the holder, they are what the command list and the command queue of the graph initialization use
+    std::shared_ptr<IContext> _context;
+    std::shared_ptr<IDevice> _device;
     uint32_t _graphExtVersion;
     bool _isCompilerOptionQuerySupported;
 

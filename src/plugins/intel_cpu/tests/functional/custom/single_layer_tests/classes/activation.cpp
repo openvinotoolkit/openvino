@@ -3,6 +3,7 @@
 //
 
 #include <cmath>
+#include <limits>
 
 #include "activation.hpp"
 #include "gtest/gtest.h"
@@ -363,6 +364,66 @@ TEST_P(ActivationLayerCPUTest, CompareWithRefs) {
 #if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64) || defined(OPENVINO_ARCH_RISCV64)
     const auto enforceSnippets = std::get<7>(this->GetParam());
     if (enforceSnippets) {
+        CheckNumberOfNodesWithType(compiledModel, "Subgraph", 1);
+    }
+#endif
+    CheckPluginRelatedResults(compiledModel, "Eltwise");
+}
+
+void ExpBoundaryLayerCPUTest::generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) {
+    // Values in [127.5 * ln(2), ln(FLT_MAX)) have n = round(x / ln(2)) == 128,
+    // where 2^128 overflows fp32 even though exp(x) <= FLT_MAX is finite.
+    // Values in [ln(FLT_MIN), -125.5 * ln(2)) have n == -126, where 2^(n-1) = 2^-127
+    // would underflow to 0 even though exp(x) >= FLT_MIN is normal.
+    // Also verify special values (-inf, +inf, NaN) are preserved.
+    static const std::vector<float> boundary_values = {
+        -std::numeric_limits<float>::infinity(),
+        -100.0f, -88.0f, -87.3365f, -87.3f, -87.0f, -86.99f, -86.98f,
+        -1.0f, 0.0f, 1.0f, 88.0f,
+        88.376266f, 88.3763f, 88.4f, 88.5f, 88.6f, 88.7f, 88.7228f, 88.72283f,
+        88.72285f, 89.0f, 100.0f,
+        std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::quiet_NaN(),
+    };
+    ActivationLayerCPUTest::generate_inputs(targetInputStaticShapes);
+    auto& tensor = inputs.begin()->second;
+    ASSERT_EQ(tensor.get_size(), boundary_values.size());
+    std::copy(boundary_values.begin(), boundary_values.end(), tensor.data<float>());
+}
+
+// Generic comparison skips elements that are NaN or inf in both results, so check all values explicitly.
+void ExpBoundaryLayerCPUTest::compare(const std::vector<ov::Tensor>& expected,
+                                      const std::vector<ov::Tensor>& actual) {
+    const auto* in = inputs.begin()->second.data<const float>();
+    const auto* exp_data = expected[0].data<const float>();
+    const auto* act_data = actual[0].data<const float>();
+    ASSERT_EQ(expected[0].get_size(), actual[0].get_size());
+    for (size_t i = 0; i < actual[0].get_size(); ++i) {
+        const float x = in[i];
+        const float ref = exp_data[i];
+        if (std::isnan(ref)) {
+            EXPECT_TRUE(std::isnan(act_data[i])) << "Expected NaN for x=" << x << ", got " << act_data[i];
+        } else if (std::isinf(ref)) {
+            EXPECT_TRUE(std::isinf(act_data[i]) && act_data[i] > 0.0f)
+                << "Expected +inf for x=" << x << ", got " << act_data[i];
+        } else if (std::isinf(x) && x < 0.0f) {
+            EXPECT_EQ(act_data[i], 0.0f) << "Expected exact 0 for x=" << x << ", got " << act_data[i];
+        } else if (ref == 0.0f || x < -87.33655f) {
+            EXPECT_NEAR(act_data[i], ref, 1e-37f) << "Mismatch at x=" << x;
+        } else {
+            ASSERT_TRUE(std::isfinite(act_data[i]))
+                << "Unexpected non-finite output for x=" << x << ": got " << act_data[i] << ", expected " << ref;
+            const float rel_err = std::abs(act_data[i] - ref) / ref;
+            EXPECT_LT(rel_err, 1e-5f)
+                << "Relative error too large for x=" << x << ": got " << act_data[i] << ", expected " << ref;
+        }
+    }
+}
+
+TEST_P(ExpBoundaryLayerCPUTest, CompareWithRefs) {
+    run();
+#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64) || defined(OPENVINO_ARCH_RISCV64)
+    if (std::get<7>(GetParam())) {
         CheckNumberOfNodesWithType(compiledModel, "Subgraph", 1);
     }
 #endif

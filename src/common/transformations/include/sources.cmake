@@ -3,6 +3,7 @@ set(TRANSFORMATIONS_VISIBILITY_HEADERS
 )
 
 set(DECOMPOSITIONS_HEADERS
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/decompositions/linear_attention.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/decompositions/low_precision_dequantize.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/decompositions/rms_norm.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/decompositions/rope.hpp
@@ -184,6 +185,7 @@ set(FP16_COMPRESSION_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_floatpoint_range.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_sum_div_count.hpp
 )
 
 set(LOW_PRECISION_HEADERS
@@ -220,6 +222,7 @@ set(OP_CONVERSIONS_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_grouped_matmul_to_matmul.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_interpolate11_downgrade.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_interpolate1_to_interpolate4.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_linear_attention_to_gated_delta_net.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_matrix_nms_to_matrix_nms_ie.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_maxpool_downgrade.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_maxpool_upgrade.hpp
@@ -274,6 +277,7 @@ set(OP_CONVERSIONS_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hard_sigmoid_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hsigmoid_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hswish_decomposition.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/linear_attention_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/log_softmax_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/lstm_cell_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/mvn6_decomposition.hpp
