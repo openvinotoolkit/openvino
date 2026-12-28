@@ -320,7 +320,7 @@ is checked by that suite, so no device plugin's tests depend on MP.
 | `TPRankPassesNibbleTest`                  | A packed 4-bit weight cut where a rank's range starts or ends inside a byte                                                              | no         |
 | `TPRankPassesWeightlessTest`              | The weightless-cache attribute of a rank's weight: moved to the rank's bytes on a view, dropped on a copy or a converted weight          | no         |
 | `TPRankWeightsTest`                       | The rank weights read off the analyzed model against the built rank models, the fewest devices that fit                                 | no         |
-| `TPAnalyzerModels/*`                      | Real IRs listed in `OV_MP_TEST_MODELS` (paths separated by `:`): every rank model, one case per model on 2 and on 4 ranks; skipped without the variable | no |
+| `TPAnalyzerModels/*`                      | Real IRs listed in `OV_MP_TEST_MODELS` (paths separated by `:`): every rank model, one case per model on 2 and on 4 ranks; no cases without the variable | no |
 | `HsmOstreamSectionEncoderTest`, `HsmSectionStreamBufTest`, `HsmSectionTensorTest` | The HSM section streams and tensors of `src/hsm_section_io.{hpp,cpp}`: patching what was written, reads bounded by the section, views and copies | no |
 | `HsmReaderHandlerTest`, `HsmReaderHandler/*` | A blob read back as untrusted input: corrupted metadata, sections missing, duplicated or inline, not exactly one runtime requirements section | no |
 | `RankWorkersTest`                         | The rank threads: one per rank, every rank finishes a failed call, the lowest failing rank's error is rethrown, the pool runs again     | no         |
@@ -341,7 +341,7 @@ runs `MPCollectiveContractTest` on it (`MPMockDevice/*`).
 
 | Suite                     | What it covers                                                                                                                           |
 |---------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
-| `TP/TPAccuracyTest`       | Compiles the same synthetic block on one rank device and on MP, feeds both the same input and compares outputs.                          |
+| `TP/TPAccuracy*`          | Compiles the same synthetic block on one rank device and on MP, feeds both the same input and compares outputs.                          |
 |                           | Parametrized over world size {2, 3, 4}, in f32                                                                                           |
 | `TPPagedAttentionTest`    | PagedAttention path at world size 2 through `ov::AttentionCache`: offered only for PA models, the model-level group,                      |
 |                           | allocate/reallocate/deallocate, available memory following the allocation, a failed reallocation keeping the cache, cache ports          |
@@ -430,7 +430,7 @@ OV_MP_TEST_MODELS=/path/a.xml:/path/b.xml ./ov_mp_unit_tests --gtest_filter='TPA
 
 # Parametrized suites carry the parameter in the name: world2/3/4, ranks=2/3/4.
 ./ov_mp_func_tests --gtest_filter='*world4*'
-./ov_mp_func_tests --gtest_filter='TP/TPAccuracyTest.*/world2'
+./ov_mp_func_tests --gtest_filter='TP/TPAccuracy*world2'
 
 # Chasing something intermittent:
 ./ov_mp_func_tests --gtest_filter='*world4*' --gtest_repeat=20 --gtest_break_on_failure

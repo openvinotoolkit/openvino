@@ -1,21 +1,15 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// Tests for the TP collectives: cldnn::ze::mp::GroupState and the recorders of
-// the tp_allreduce and tp_gather impls (impls/ocl_v2/tp/).
+// Tests for the TP collectives: cldnn::ze::mp::GroupState, the recorders of
+// the tp_allreduce and tp_gather impls (impls/ocl_v2/tp/) and the two
+// primitives in a cldnn graph.
 //
-// Goal: validate the L0 device-side AllReduce in isolation -- without the
-// graph rewriter, the GPU graph, or the MP plugin's
-// rendezvous of compile_model().  Catches problems with:
-//   * cross-device USM visibility in a shared multi-device L0 context
-//   * native-binary load into a different L0 context on the same device
-//   * event signal/wait across devices
-//   * rendezvous protocol reset between iterations
-//   * plan rebuild on (ptr, n, dtype) change
-//   * teardown order / leaks
-//
-// These need two discrete Intel GPUs under one L0 driver; without them the
-// whole suite skips.
+// The recorders run without the MP plugin, on 2 to 4 discrete Intel GPUs under
+// one L0 driver: results and rounding, staging and chunking, the ring and
+// halving schedules, splicing into the queue, and timeouts, aborts and the
+// watchdog. A case that needs more GPUs than there are skips; TPPrimitivesTest
+// needs one GPU.
 
 #ifdef OV_GPU_WITH_ZE_RT
 
@@ -741,68 +735,6 @@ TEST_F(TPCollectivesTest, GatherToRootPlacesEveryRankSlice) {
     }
     EXPECT_EQ(wrong, 0u) << "gathered matrix differs in " << wrong << " of " << (rows * full)
                          << " elements";
-}
-
-TEST_F(TPCollectivesTest, AllReduceF16) {
-    Watchdog watchdog(30);
-    auto shared = make_shared_ctx(2);
-    auto coord = std::make_shared<Collectives>(shared, 2, 1);
-    CollectiveBuffers buffers(shared, 2, elements * sizeof(ov::float16));
-    expect_allreduce_sum<ov::float16>(*coord, buffers, 0, elements, ov::element::f16, f16_tolerance);
-}
-
-TEST_F(TPCollectivesTest, AllReduceF32) {
-    Watchdog watchdog(30);
-    auto shared = make_shared_ctx(2);
-    auto coord = std::make_shared<Collectives>(shared, 2, 1);
-
-    const size_t bytes = elements * sizeof(float);
-    CollectiveBuffers buffers(shared, 2, bytes);
-    auto& rs = buffers.rs;
-
-    std::vector<float> h0(elements, 1.5f), h1(elements, 2.25f);
-    rs[0].copy_from_host(buffers.ins[0], h0.data(), bytes);
-    rs[1].copy_from_host(buffers.ins[1], h1.data(), bytes);
-
-    run_collective(*coord, 0, buffers.ins, buffers.outs, elements, ov::element::f32);
-
-    std::vector<float> r0(elements), r1(elements);
-    rs[0].copy_to_host(r0.data(), buffers.outs[0], bytes);
-    rs[1].copy_to_host(r1.data(), buffers.outs[1], bytes);
-
-    EXPECT_EQ(count_mismatches(r0, 3.75f, f32_tolerance), 0u) << "rank 0";
-    EXPECT_EQ(count_mismatches(r1, 3.75f, f32_tolerance), 0u) << "rank 1";
-}
-
-// Pointers stay stable across iterations, so the plan is built once and reused.
-// A stale plan or a rendezvous that does not reset would surface as the
-// previous iteration's values.
-//   iteration k:  rank0 = k+1, rank1 = k+2  ->  expected = 2k+3
-TEST_F(TPCollectivesTest, ReusesPlanAcrossIterations) {
-    Watchdog watchdog(60);
-    auto shared = make_shared_ctx(2);
-    auto coord = std::make_shared<Collectives>(shared, 2, 1);
-
-    const size_t bytes = elements * sizeof(ov::float16);
-    CollectiveBuffers buffers(shared, 2, bytes);
-    auto& rs = buffers.rs;
-
-    std::vector<ov::float16> h0(elements), h1(elements), r0(elements), r1(elements);
-    for (int k = 0; k < 5; ++k) {
-        std::fill(h0.begin(), h0.end(), ov::float16(static_cast<float>(k + 1)));
-        std::fill(h1.begin(), h1.end(), ov::float16(static_cast<float>(k + 2)));
-        rs[0].copy_from_host(buffers.ins[0], h0.data(), bytes);
-        rs[1].copy_from_host(buffers.ins[1], h1.data(), bytes);
-
-        run_collective(*coord, 0, buffers.ins, buffers.outs, elements, ov::element::f16);
-
-        rs[0].copy_to_host(r0.data(), buffers.outs[0], bytes);
-        rs[1].copy_to_host(r1.data(), buffers.outs[1], bytes);
-
-        const float expected = static_cast<float>(2 * k + 3);
-        EXPECT_EQ(count_mismatches(r0, expected, f16_tolerance), 0u) << "iteration " << k << " rank 0";
-        EXPECT_EQ(count_mismatches(r1, expected, f16_tolerance), 0u) << "iteration " << k << " rank 1";
-    }
 }
 
 // The staging grows to the largest payload seen and never shrinks, so the

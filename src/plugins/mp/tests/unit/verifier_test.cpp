@@ -113,16 +113,6 @@ TEST(TPShardingVerifierTest, ProvesAColumnThenRowParallelPair) {
     OV_ASSERT_NO_THROW(verify({row(std::make_shared<ov::op::v4::Swish>(column(x)))}, {x}));
 }
 
-TEST(TPShardingVerifierTest, RejectsAPartialSumOutsideACollectiveAllReduce) {
-    auto x = input();
-    auto act = std::make_shared<ov::op::v4::Swish>(row(column(x), /*role=*/false));
-    act->set_friendly_name("act");
-    OV_EXPECT_THROW(
-        verify({act}, {x}),
-        ov::Exception,
-        AllOf(HasSubstr("failed at node \"act\" (Swish)"), HasSubstr("may only enter a CollectiveAllReduce")));
-}
-
 TEST(TPShardingVerifierTest, DumpsEverySplitOrAnnotatedNode) {
     auto x = input();
     auto act = std::make_shared<ov::op::v4::Swish>(column(x));
@@ -160,49 +150,12 @@ TEST(TPShardingVerifierTest, DumpsTheStatesUpToAFailure) {
     EXPECT_THAT(text, ::testing::Not(HasSubstr("# Verified")));
 }
 
-TEST(TPShardingVerifierTest, RejectsASplitModelOutput) {
-    auto x = input();
-    OV_EXPECT_THROW(verify({column(x)}, {x}), ov::Exception, HasSubstr("a model output must be Replicated"));
-}
-
-TEST(TPShardingVerifierTest, RejectsARowParallelRoleWithoutAPartialSum) {
-    auto x = input();
-    auto mm = std::make_shared<ov::op::v0::MatMul>(x, weight({hidden, hidden}, -1), false, true);
-    set_role(mm, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test"));
-    OV_EXPECT_THROW(verify({mm}, {x}), ov::Exception, HasSubstr("must produce a Partial sum"));
-}
-
 TEST(TPShardingVerifierTest, ProvesAnnotatedHeadReshapes) {
     auto x = input();
     auto split_heads = std::make_shared<ov::op::v1::Reshape>(column(x), shape({0, 0, heads, head_dim}, {2}), true);
     auto act = std::make_shared<ov::op::v4::Swish>(split_heads);
     auto merge = std::make_shared<ov::op::v1::Reshape>(act, shape({0, 0, features}, {2}), true);
     OV_ASSERT_NO_THROW(verify({row(merge)}, {x}));
-}
-
-TEST(TPShardingVerifierTest, RejectsAGlobalHeadCountInAShape) {
-    auto x = input();
-    auto split_heads = std::make_shared<ov::op::v1::Reshape>(column(x), shape({0, 0, heads, head_dim}), true);
-    split_heads->set_friendly_name("heads");
-    auto merge = std::make_shared<ov::op::v1::Reshape>(split_heads, shape({0, 0, features}, {2}), true);
-    OV_EXPECT_THROW(verify({row(merge)}, {x}),
-                    ov::Exception,
-                    AllOf(HasSubstr("\"heads\" (Reshape)"), HasSubstr("holds 4 for the split output axis 2")));
-}
-
-TEST(TPShardingVerifierTest, RejectsMergingTheSplitAxisBehindAnother) {
-    // [1, S, heads, head_dim] -> [1, S * heads, head_dim]: the split no longer is one axis.
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 3, hidden});
-    auto split_heads = std::make_shared<ov::op::v1::Reshape>(column(x), shape({1, 3, heads, head_dim}, {2}), false);
-    auto merged = std::make_shared<ov::op::v1::Reshape>(split_heads, shape({1, -1, head_dim}), false);
-    OV_EXPECT_THROW(verify({merged}, {x}), ov::Exception, HasSubstr("does not map to one output axis"));
-}
-
-TEST(TPShardingVerifierTest, RejectsAReductionOverTheSplitAxis) {
-    auto x = input();
-    auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
-    auto mean = std::make_shared<ov::op::v1::ReduceMean>(column(x), axes, true);
-    OV_EXPECT_THROW(verify({mean}, {x}), ov::Exception, HasSubstr("a reduction over the split axis 2"));
 }
 
 TEST(TPShardingVerifierTest, ProvesANormOverTheHeadDimension) {
@@ -231,47 +184,6 @@ TEST(TPShardingVerifierTest, ProvesTheSizeOfAnotherAxis) {
     OV_ASSERT_NO_THROW(verify({row(projected), positions}, {x}));
 }
 
-TEST(TPShardingVerifierTest, RejectsTheSizeOfTheSplitAxisAsData) {
-    auto x = input();
-    auto projected = column(x);
-    auto sizes = std::make_shared<ov::op::v3::ShapeOf>(projected);
-    auto index = ov::op::v0::Constant::create(ov::element::i64, {}, {2});
-    auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {0});
-    auto width = std::make_shared<ov::op::v8::Gather>(sizes, index, axis);
-    auto as_float = std::make_shared<ov::op::v0::Convert>(width, ov::element::f32);
-    auto scaled = std::make_shared<ov::op::v1::Multiply>(x, as_float);
-    scaled->set_friendly_name("scaled");
-    OV_EXPECT_THROW(verify({row(projected), scaled}, {x}),
-                    ov::Exception,
-                    AllOf(HasSubstr("\"scaled\" (Multiply)"), HasSubstr("rank-dependent sizes")));
-}
-
-TEST(TPShardingVerifierTest, RejectsAnOpWithoutARule) {
-    auto x = input();
-    auto k = ov::op::v0::Constant::create(ov::element::i64, {}, {2});
-    auto top = std::make_shared<ov::op::v11::TopK>(column(x), k, 1, "max", "value");
-    OV_EXPECT_THROW(verify({top->output(0)}, {x}), ov::Exception, HasSubstr("no sharding rule for this op type"));
-}
-
-TEST(TPShardingVerifierTest, RejectsAnAssignThatWritesAnotherState) {
-    auto info = ov::op::util::VariableInfo{ov::PartialShape{1, heads, -1, head_dim}, ov::element::f32, "cache"};
-    auto variable = std::make_shared<ov::op::util::Variable>(info);
-    auto read = std::make_shared<ov::op::v6::ReadValue>(variable);
-    set_shard(read, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, 1, {{heads, 1}}, "test"));
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, heads, -1, head_dim});
-    auto assign = std::make_shared<ov::op::v6::Assign>(x, variable);
-    // The cache length, read from the split cache.
-    auto sizes = std::make_shared<ov::op::v3::ShapeOf>(read);
-    auto index = ov::op::v0::Constant::create(ov::element::i64, {}, {2});
-    auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {0});
-    auto length = std::make_shared<ov::op::v8::Gather>(sizes, index, axis);
-    auto model =
-        std::make_shared<ov::Model>(ov::OutputVector{x, length}, ov::SinkVector{assign}, ov::ParameterVector{x});
-    OV_EXPECT_THROW(TPShardingVerifier(2).run_on_model(model),
-                    ov::Exception,
-                    HasSubstr("what one inference writes must be what the next one reads"));
-}
-
 // The analyzer runs the verifier: an export whose computed shape holds the global feature count
 // in front of the O projection fails the compilation instead of producing wrong output.
 TEST(TPShardingVerifierTest, FailsTheAnalysisOfAnUnadjustedComputedShape) {
@@ -298,22 +210,6 @@ TEST(TPShardingVerifierTest, FailsTheAnalysisOfAnUnadjustedComputedShape) {
                     ov::Exception,
                     AllOf(HasSubstr("Sharding verification failed"),
                           HasSubstr("holds " + q_features + " for the split output axis 2")));
-}
-
-// A fused gate_up_proj split with the global lengths would hand rank 0 only gate features and
-// rank 1 only up features.
-TEST(TPShardingVerifierTest, RejectsAFusedSplitWithGlobalLengths) {
-    BlockConfig config;
-    config.gate_up = Fused::VARIADIC_SPLIT;
-    auto model = make_transformer_block(config);
-    analyze(model, 2);
-    for (const auto& node : model->get_ordered_ops()) {
-        if (ov::is_type<ov::op::v1::VariadicSplit>(node))
-            node->get_input_node_ptr(2)->get_rt_info().erase(ShardAnnotation::get_type_info_static());
-    }
-    OV_EXPECT_THROW(TPShardingVerifier(2).run_on_model(model),
-                    ov::Exception,
-                    AllOf(HasSubstr("(VariadicSplit)"), HasSubstr("is not its share of the global part")));
 }
 
 // ALiBi slopes and attention sinks hold one value per head; they are not split with the heads yet.
@@ -366,15 +262,6 @@ INSTANTIATE_TEST_SUITE_P(TPShardingVerifier,
                          [](const ::testing::TestParamInfo<HeadSize>& info) {
                              return info.param.first + (info.param.second == 0 ? "_zero" : "_negative");
                          });
-
-// Slice-8 without an axes input cuts the first len(start) axes: unknown for a start of unknown length.
-TEST(TPShardingVerifierTest, RejectsASliceWhoseAxesAreUnknown) {
-    auto x = input();
-    auto bound = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
-    auto slice = std::make_shared<ov::op::v8::Slice>(column(x), bound, bound, bound);
-    ASSERT_EQ(slice->get_input_size(), 4u);
-    OV_EXPECT_THROW(verify({row(slice)}, {x, bound}), ov::Exception, HasSubstr("the Slice start has no static length"));
-}
 
 // Slice-8 takes empty start, stop and step and then copies its input, here a rank-dependent size vector.
 TEST(TPShardingVerifierTest, ProvesASliceOverNoAxes) {
@@ -447,6 +334,119 @@ void PrintTo(const Refusal& refusal, std::ostream* os) {
 std::vector<Refusal> refusals() {
     using ov::op::v0::MatMul;
     return {
+        {"PartialSumOutsideACollectiveAllReduce",
+         [] {
+             auto x = input();
+             return model_of(refused(std::make_shared<ov::op::v4::Swish>(partial(x))), {x});
+         },
+         "(Swish): input 0 is a Partial sum, which may only enter a CollectiveAllReduce"},
+        {"SplitModelOutput",
+         [] {
+             auto x = input();
+             auto result = std::make_shared<ov::op::v0::Result>(column(x));
+             refused(result);
+             return std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{x});
+         },
+         "(Result): a model output must be Replicated"},
+        {"RowParallelRoleWithoutAPartialSum",
+         [] {
+             auto x = input();
+             auto mm = refused(std::make_shared<MatMul>(x, whole_weight({hidden, hidden}), false, true));
+             set_role(mm, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test"));
+             return model_of(mm, {x});
+         },
+         "(MatMul): a row-parallel projection must produce a Partial sum for its CollectiveAllReduce"},
+        {"GlobalHeadCountInAShape",
+         [] {
+             auto x = input();
+             auto split_heads =
+                 refused(std::make_shared<ov::op::v1::Reshape>(column(x), shape({0, 0, heads, head_dim}), true));
+             auto merge = std::make_shared<ov::op::v1::Reshape>(split_heads, shape({0, 0, features}, {2}), true);
+             return model_of(row(merge), {x});
+         },
+         "(Reshape): the shape input holds 4 for the split output axis 2"},
+        // [1, S, heads, head_dim] -> [1, S * heads, head_dim]: the split no longer is one axis.
+        {"MergingTheSplitAxisBehindAnother",
+         [] {
+             auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 3, hidden});
+             auto split_heads =
+                 std::make_shared<ov::op::v1::Reshape>(column(x), shape({1, 3, heads, head_dim}, {2}), false);
+             return model_of(
+                 refused(std::make_shared<ov::op::v1::Reshape>(split_heads, shape({1, -1, head_dim}), false)),
+                 {x});
+         },
+         "(Reshape): the split axis 2 does not map to one output axis"},
+        {"ReductionOverTheSplitAxis",
+         [] {
+             auto x = input();
+             return model_of(refused(std::make_shared<ov::op::v1::ReduceMean>(column(x), i64({1}, {-1}), true)), {x});
+         },
+         "(ReduceMean): a reduction over the split axis 2"},
+        {"TheSizeOfTheSplitAxisAsData",
+         [] {
+             auto x = input();
+             auto projected = column(x);
+             auto width = std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(projected),
+                                                               i64({}, {2}),
+                                                               i64({}, {0}));
+             auto as_float = std::make_shared<ov::op::v0::Convert>(width, ov::element::f32);
+             auto scaled = refused(std::make_shared<ov::op::v1::Multiply>(x, as_float));
+             return std::make_shared<ov::Model>(ov::OutputVector{row(projected), scaled}, ov::ParameterVector{x});
+         },
+         "(Multiply): input 1 holds rank-dependent sizes, which may only enter a shape input"},
+        {"OpWithoutARule",
+         [] {
+             auto x = input();
+             auto top = refused(std::make_shared<ov::op::v11::TopK>(column(x), i64({}, {2}), 1, "max", "value"));
+             return std::make_shared<ov::Model>(ov::OutputVector{top->output(0)}, ov::ParameterVector{x});
+         },
+         "(TopK): no sharding rule for this op type"},
+        {"AssignThatWritesAnotherState",
+         [] {
+             auto info =
+                 ov::op::util::VariableInfo{ov::PartialShape{1, heads, -1, head_dim}, ov::element::f32, "cache"};
+             auto variable = std::make_shared<ov::op::util::Variable>(info);
+             auto read = std::make_shared<ov::op::v6::ReadValue>(variable);
+             set_shard(read, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, 1, {{heads, 1}}, "test"));
+             auto x =
+                 std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, heads, -1, head_dim});
+             auto assign = std::make_shared<ov::op::v6::Assign>(x, variable);
+             refused(assign);
+             // The cache length, read from the split cache.
+             auto length = std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(read),
+                                                                i64({}, {2}),
+                                                                i64({}, {0}));
+             return std::make_shared<ov::Model>(ov::OutputVector{x, length},
+                                                ov::SinkVector{assign},
+                                                ov::ParameterVector{x});
+         },
+         "(Assign): what one inference writes must be what the next one reads"},
+        // A fused gate_up_proj split with the global lengths would hand rank 0 only gate features and rank 1 only up
+        // features.
+        {"FusedSplitWithGlobalLengths",
+         [] {
+             BlockConfig config;
+             config.gate_up = Fused::VARIADIC_SPLIT;
+             auto model = make_transformer_block(config);
+             analyze(model, 2);
+             for (const auto& node : model->get_ordered_ops()) {
+                 if (ov::is_type<ov::op::v1::VariadicSplit>(node)) {
+                     refused(node);
+                     node->get_input_node_ptr(2)->get_rt_info().erase(ShardAnnotation::get_type_info_static());
+                 }
+             }
+             return model;
+         },
+         "(VariadicSplit): rank 0's part 0 is not its share of the global part"},
+        // Slice-8 without an axes input cuts the first len(start) axes: unknown for a start of unknown length.
+        {"SliceWhoseAxesAreUnknown",
+         [] {
+             auto x = input();
+             auto bound = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+             auto slice = refused(std::make_shared<ov::op::v8::Slice>(column(x), bound, bound, bound));
+             return model_of(row(slice), {x, bound});
+         },
+         "(Slice): the Slice start has no static length"},
         {"MatMulOverAVector",
          [] {
              auto x = input();
@@ -596,7 +596,7 @@ class TPShardingVerifierRefusalTest : public ::testing::TestWithParam<Refusal> {
 
 }  // namespace
 
-// Refusals of the MatMul, Concat, Gather and Broadcast rules: each names the node it refuses and why.
+// Each refusal names the node it refuses and the rule.
 TEST_P(TPShardingVerifierRefusalTest, NamesTheRefusedNodeAndTheRule) {
     const auto model = GetParam().build();
     OV_EXPECT_THROW(TPShardingVerifier(2).run_on_model(model),

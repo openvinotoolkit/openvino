@@ -19,10 +19,10 @@ Payload payload_of(uint32_t rank, uint32_t round) {
 }
 
 /// The world size of the group.
-class MPCollectiveExchangeTest : public ::testing::TestWithParam<uint32_t> {};
+class InProcessExchangeWorldTest : public ::testing::TestWithParam<uint32_t> {};
 }  // namespace
 
-TEST_P(MPCollectiveExchangeTest, EndpointsKnowTheirRank) {
+TEST_P(InProcessExchangeWorldTest, EndpointsKnowTheirRank) {
     const uint32_t world_size = GetParam();
     const auto group = InProcessExchange::create_group(world_size, std::chrono::milliseconds{1000});
     ASSERT_EQ(group.size(), world_size);
@@ -33,7 +33,7 @@ TEST_P(MPCollectiveExchangeTest, EndpointsKnowTheirRank) {
 }
 
 // One thread publishes for every rank first and collects afterwards: the way the MP plugin creates contexts.
-TEST_P(MPCollectiveExchangeTest, PublishAllThenCollectOnOneThread) {
+TEST_P(InProcessExchangeWorldTest, PublishAllThenCollectOnOneThread) {
     const uint32_t world_size = GetParam();
     const auto group = InProcessExchange::create_group(world_size, std::chrono::milliseconds{1000});
     for (uint32_t rank = 0; rank < world_size; ++rank) {
@@ -48,7 +48,7 @@ TEST_P(MPCollectiveExchangeTest, PublishAllThenCollectOnOneThread) {
     }
 }
 
-TEST_P(MPCollectiveExchangeTest, ConcurrentRanksExchangeManyRounds) {
+TEST_P(InProcessExchangeWorldTest, ConcurrentRanksExchangeManyRounds) {
     const uint32_t world_size = GetParam();
     constexpr uint32_t rounds = 50;
     const auto group = InProcessExchange::create_group(world_size, std::chrono::milliseconds{10000});
@@ -74,14 +74,14 @@ TEST_P(MPCollectiveExchangeTest, ConcurrentRanksExchangeManyRounds) {
 }
 
 INSTANTIATE_TEST_SUITE_P(MP,
-                         MPCollectiveExchangeTest,
+                         InProcessExchangeWorldTest,
                          ::testing::Values(1u, 2u, 3u, 4u, 8u),
                          [](const ::testing::TestParamInfo<uint32_t>& info) {
                              return "world" + std::to_string(info.param);
                          });
 
 // A rank may run a round ahead of a peer that has not collected yet.
-TEST(MPCollectiveContractTest, RoundsStaySeparateWhenRanksRunAhead) {
+TEST(InProcessExchangeTest, RoundsStaySeparateWhenRanksRunAhead) {
     const auto group = InProcessExchange::create_group(2, std::chrono::milliseconds{1000});
     group[0]->publish(payload_of(0, 0));
     group[1]->publish(payload_of(1, 0));
@@ -93,25 +93,25 @@ TEST(MPCollectiveContractTest, RoundsStaySeparateWhenRanksRunAhead) {
     EXPECT_EQ(group[1]->collect(), (std::vector<Payload>{payload_of(0, 1), payload_of(1, 1)}));
 }
 
-TEST(MPCollectiveContractTest, CollectTimesOutWhenARankNeverPublishes) {
+TEST(InProcessExchangeTest, CollectTimesOutWhenARankNeverPublishes) {
     const auto group = InProcessExchange::create_group(2, std::chrono::milliseconds{50});
     group[0]->publish({});
     EXPECT_THROW(group[0]->collect(), ov::Exception);
 }
 
-TEST(MPCollectiveContractTest, RejectsCallsOutOfOrder) {
+TEST(InProcessExchangeTest, RejectsCallsOutOfOrder) {
     const auto group = InProcessExchange::create_group(2, std::chrono::milliseconds{50});
     EXPECT_THROW(group[0]->collect(), ov::Exception);
     group[0]->publish({});
     EXPECT_THROW(group[0]->publish({}), ov::Exception);
 }
 
-TEST(MPCollectiveContractTest, RejectsInvalidGroups) {
+TEST(InProcessExchangeTest, RejectsInvalidGroups) {
     EXPECT_THROW(InProcessExchange::create_group(0, std::chrono::milliseconds{50}), ov::Exception);
     EXPECT_THROW(InProcessExchange::create_group(2, std::chrono::milliseconds{-1}), ov::Exception);
 }
 
-TEST(MPCollectiveContractTest, PayloadHeaderLayout) {
+TEST(MPCollectiveGroupTest, PayloadHeaderLayout) {
     ov::mp::PayloadHeader header;
     EXPECT_EQ(header.magic, 0x504D564Fu);
     EXPECT_EQ(header.backend, (std::array<char, 32>{}));
@@ -119,7 +119,7 @@ TEST(MPCollectiveContractTest, PayloadHeaderLayout) {
 }
 
 // The groups travel through an ov::AnyMap and may end up printed in a log.
-TEST(MPCollectiveContractTest, GroupsSurviveAnAnyMap) {
+TEST(MPCollectiveGroupTest, GroupsSurviveAnAnyMap) {
     const auto endpoints = InProcessExchange::create_group(2, std::chrono::milliseconds{50});
     const std::map<uint32_t, ov::mp::CollectiveGroup> groups{{0, {endpoints[1], "L0_P2P"}}};
     const ov::AnyMap params{ov::mp::internal::groups(groups), ov::mp::internal::channels(1u)};

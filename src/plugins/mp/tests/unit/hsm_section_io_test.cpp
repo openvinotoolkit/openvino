@@ -51,7 +51,7 @@ std::string read_all(std::istream& stream) {
 
 }  // namespace
 
-TEST(HsmOstreamSectionEncoderTest, producer_can_patch_what_it_wrote) {
+TEST(HsmOstreamSectionEncoderTest, ProducerCanPatchWhatItWrote) {
     std::stringstream stream;
     auto writer = hsm::DeferredWriter::open(stream);
     ASSERT_TRUE(writer);
@@ -77,7 +77,7 @@ TEST(HsmOstreamSectionEncoderTest, producer_can_patch_what_it_wrote) {
     EXPECT_EQ(std::string(reinterpret_cast<const char*>(bytes->data()), bytes->size()), "HEADpayload!");
 }
 
-TEST(HsmOstreamSectionEncoderTest, producer_cannot_seek_past_what_it_wrote) {
+TEST(HsmOstreamSectionEncoderTest, ProducerCannotSeekPastWhatItWrote) {
     std::stringstream stream;
     auto writer = hsm::DeferredWriter::open(stream);
     ASSERT_TRUE(writer);
@@ -107,7 +107,7 @@ protected:
     }
 };
 
-TEST_P(HsmSectionStreamBufTest, reads_the_section_and_stops_at_its_end) {
+TEST_P(HsmSectionStreamBufTest, ReadsTheSectionAndStopsAtItsEnd) {
     auto reader = open();
     ASSERT_TRUE(reader);
     hsm::SectionStreamBuf buffer{*reader->section(fake_device_id, first_tag)};
@@ -116,7 +116,7 @@ TEST_P(HsmSectionStreamBufTest, reads_the_section_and_stops_at_its_end) {
     EXPECT_EQ(section.peek(), std::char_traits<char>::eof());
 }
 
-TEST_P(HsmSectionStreamBufTest, reads_in_one_call) {
+TEST_P(HsmSectionStreamBufTest, ReadsInOneCall) {
     auto reader = open();
     ASSERT_TRUE(reader);
     hsm::SectionStreamBuf buffer{*reader->section(fake_device_id, first_tag)};
@@ -128,7 +128,7 @@ TEST_P(HsmSectionStreamBufTest, reads_in_one_call) {
     EXPECT_EQ(bytes, m_first);
 }
 
-TEST_P(HsmSectionStreamBufTest, seeks_within_the_section) {
+TEST_P(HsmSectionStreamBufTest, SeeksWithinTheSection) {
     auto reader = open();
     ASSERT_TRUE(reader);
     hsm::SectionStreamBuf buffer{*reader->section(fake_device_id, first_tag)};
@@ -147,7 +147,7 @@ TEST_P(HsmSectionStreamBufTest, seeks_within_the_section) {
     EXPECT_FALSE(section.seekg(static_cast<std::streamoff>(m_first.size() + 1)));
 }
 
-TEST_P(HsmSectionStreamBufTest, an_empty_section_reads_nothing) {
+TEST_P(HsmSectionStreamBufTest, AnEmptySectionReadsNothing) {
     const auto container = write_container({}, m_second);
     std::istringstream container_stream{container};
     auto reader = GetParam() ? hsm::Reader::open(reinterpret_cast<const std::byte*>(container.data()), container.size())
@@ -165,7 +165,7 @@ INSTANTIATE_TEST_SUITE_P(Source,
                              return info.param ? "buffer" : "stream";
                          });
 
-TEST(HsmSectionTensorTest, a_section_inside_the_container_is_a_view_of_it) {
+TEST(HsmSectionTensorTest, ASectionInsideTheContainerIsAViewOfIt) {
     auto bytes = write_container(pattern(1000), "second");
     const ov::Tensor container(ov::element::u8, ov::Shape{bytes.size()}, bytes.data());
     auto reader = hsm::Reader::open(static_cast<const std::byte*>(container.data()), container.get_byte_size());
@@ -179,7 +179,7 @@ TEST(HsmSectionTensorTest, a_section_inside_the_container_is_a_view_of_it) {
     EXPECT_EQ(std::string(data, 6), "second");
 }
 
-TEST(HsmSectionTensorTest, a_section_read_from_a_stream_is_copied) {
+TEST(HsmSectionTensorTest, ASectionReadFromAStreamIsCopied) {
     const auto bytes = write_container(pattern(1000), "second");
     std::istringstream stream{bytes};
     auto reader = hsm::Reader::open(stream);
@@ -190,7 +190,7 @@ TEST(HsmSectionTensorTest, a_section_read_from_a_stream_is_copied) {
     EXPECT_EQ(std::string(static_cast<const char*>(tensor.data()), 6), "second");
 }
 
-TEST(HsmSectionTensorTest, an_empty_section_is_an_empty_tensor) {
+TEST(HsmSectionTensorTest, AnEmptySectionIsAnEmptyTensor) {
     const auto bytes = write_container({}, "second");
     std::istringstream stream{bytes};
     auto reader = hsm::Reader::open(stream);

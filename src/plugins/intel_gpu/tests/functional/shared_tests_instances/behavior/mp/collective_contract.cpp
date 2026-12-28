@@ -9,6 +9,7 @@
 namespace {
 
 using ov::test::behavior::MPCollectiveContractPrecisionTest;
+using ov::test::behavior::MPCollectiveContractRejectionTest;
 using ov::test::behavior::MPCollectiveContractShapeTest;
 using ov::test::behavior::MPCollectiveContractTest;
 
@@ -26,5 +27,10 @@ INSTANTIATE_TEST_SUITE_P(smoke_MP,
                          MPCollectiveContractShapeTest,
                          ::testing::Combine(gpu, world_sizes, ::testing::Values(ov::Shape{2, 3, 128}, ov::Shape{4, 128}, ov::Shape{1, 512})),
                          MPCollectiveContractShapeTest::get_test_case_name);
+
+INSTANTIATE_TEST_SUITE_P(smoke_MP,
+                         MPCollectiveContractRejectionTest,
+                         ::testing::Combine(gpu, world_sizes, ::testing::ValuesIn(MPCollectiveContractRejectionTest::cases())),
+                         MPCollectiveContractRejectionTest::get_test_case_name);
 
 }  // namespace

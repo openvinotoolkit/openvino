@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <memory>
+#include <ostream>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -114,6 +115,32 @@ class MPCollectiveContractShapeTest : public MPCollectiveContractBase,
                                       public ::testing::WithParamInterface<MPCollectiveShapeParams> {
 public:
     static std::string get_test_case_name(const ::testing::TestParamInfo<MPCollectiveShapeParams>& info);
+
+protected:
+    MPCollectiveContractParams device_and_ranks() const override;
+};
+
+class MPCollectiveContractRejectionTest;
+
+/// A context or a compilation the device refuses, and its twin that differs only in what is refused and is accepted,
+/// each on fresh contexts: no other failure passes for the refusal.
+struct MPCollectiveRejection {
+    std::string name;
+    std::function<void(MPCollectiveContractRejectionTest& test, bool twin)> make;
+    /// What the message names; the message is otherwise the device's own.
+    std::string names;
+};
+
+void PrintTo(const MPCollectiveRejection& rejection, std::ostream* os);
+
+/// Device type, number of ranks and a refusal.
+using MPCollectiveRejectionParams = std::tuple<std::string, uint32_t, MPCollectiveRejection>;
+
+class MPCollectiveContractRejectionTest : public MPCollectiveContractBase,
+                                          public ::testing::WithParamInterface<MPCollectiveRejectionParams> {
+public:
+    static std::string get_test_case_name(const ::testing::TestParamInfo<MPCollectiveRejectionParams>& info);
+    static std::vector<MPCollectiveRejection> cases();
 
 protected:
     MPCollectiveContractParams device_and_ranks() const override;

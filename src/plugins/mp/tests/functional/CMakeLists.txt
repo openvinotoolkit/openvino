@@ -15,6 +15,7 @@ ov_add_test_target(
     SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/accuracy_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/device_name_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/device_properties_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/mock_device_contract_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/options_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/paged_attention_test.cpp

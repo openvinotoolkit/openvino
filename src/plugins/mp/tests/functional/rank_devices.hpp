@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <string>
 #include <utility>
 
@@ -49,5 +50,27 @@ inline std::string mp_device(size_t world_size) {
 inline std::pair<std::string, ov::Any> tensor_parallel() {
     return ov::mp::parallelism(ov::mp::Parallelism::TENSOR);
 }
+
+/// Sets an environment variable for the lifetime of the object.
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const std::string& value) : m_name(name) {
+#ifdef _WIN32
+        _putenv_s(name, value.c_str());
+#else
+        setenv(name, value.c_str(), 1);
+#endif
+    }
+    ~ScopedEnv() {
+#ifdef _WIN32
+        _putenv_s(m_name, "");
+#else
+        unsetenv(m_name);
+#endif
+    }
+
+private:
+    const char* m_name;
+};
 
 }  // namespace ov::mp::tp::tests

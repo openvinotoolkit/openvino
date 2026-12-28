@@ -196,6 +196,93 @@ MPCollectiveContractParams MPCollectiveContractShapeTest::device_and_ranks() con
     return {std::get<0>(GetParam()), std::get<1>(GetParam())};
 }
 
+void PrintTo(const MPCollectiveRejection& rejection, std::ostream* os) {
+    *os << rejection.name;
+}
+
+std::string MPCollectiveContractRejectionTest::get_test_case_name(
+    const ::testing::TestParamInfo<MPCollectiveRejectionParams>& info) {
+    const auto& [device, world_size, rejection] = info.param;
+    std::ostringstream name;
+    name << "device=" << device << "_ranks=" << world_size << "_" << rejection.name;
+    return name.str();
+}
+
+MPCollectiveContractParams MPCollectiveContractRejectionTest::device_and_ranks() const {
+    return {std::get<0>(GetParam()), std::get<1>(GetParam())};
+}
+
+std::vector<MPCollectiveRejection> MPCollectiveContractRejectionTest::cases() {
+    using Test = MPCollectiveContractRejectionTest;
+    return {
+        {"AContextOnAnotherDeviceThanItsRank",
+         [](Test& test, bool twin) {
+             test.m_core.create_context(test.m_devices[twin ? 0 : 1], test.rank_params(test.make_group(), 0));
+         }},
+        {"AnUnknownParameter",
+         [](Test& test, bool twin) {
+             auto params = test.rank_params(test.make_group(), 0);
+             if (!twin)
+                 params["NO_SUCH_TP_PARAMETER"] = 1;
+             test.m_core.create_context(test.m_devices[0], params);
+         },
+         "NO_SUCH_TP_PARAMETER"},
+        {"AContextWithoutItsGroup",
+         [](Test& test, bool twin) {
+             auto params = test.rank_params(test.make_group(), 0);
+             if (!twin)
+                 params.erase(ov::mp::internal::groups.name());
+             test.m_core.create_context(test.m_devices[0], params);
+         }},
+        {"ACollectiveWithoutATPContext",
+         [](Test& test, bool twin) {
+             const auto model = make_allreduce_model(0, test.ranks());
+             if (twin) {
+                 auto contexts = test.create_contexts();
+                 test.m_core.compile_model(model, contexts[0]);
+             } else {
+                 test.m_core.compile_model(model, test.m_devices[0]);
+             }
+         }},
+        // A context is the only way to bind a rank to its group.
+        {"TheContextParametersAsACompileConfig",
+         [](Test& test, bool twin) {
+             const auto model = make_allreduce_model(0, test.ranks());
+             if (twin) {
+                 auto contexts = test.create_contexts();
+                 test.m_core.compile_model(model, contexts[0]);
+             } else {
+                 test.m_core.compile_model(model, test.m_devices[0], test.rank_params(test.make_group(), 0));
+             }
+         }},
+        {"ACollectiveOfAnotherRank",
+         [](Test& test, bool twin) {
+             auto contexts = test.create_contexts();
+             test.m_core.compile_model(make_allreduce_model(1, test.ranks()), contexts[twin ? 1 : 0]);
+         }},
+        {"ACollectiveOfAnotherWorldSize",
+         [](Test& test, bool twin) {
+             auto contexts = test.create_contexts();
+             test.m_core.compile_model(make_allreduce_model(0, test.ranks() + (twin ? 0 : 1)), contexts[0]);
+         }},
+        {"ACollectiveOfAGroupTheContextDoesNotHave",
+         [](Test& test, bool twin) {
+             auto contexts = test.create_contexts();
+             test.m_core.compile_model(make_allreduce_model(0, test.ranks(), twin ? 0 : 1), contexts[0]);
+         }},
+        {"TwoCollectivesWithOneId",
+         [](Test& test, bool twin) {
+             auto x = make_input();
+             auto first = std::make_shared<CollectiveAllReduce>(x, 0, test.ranks(), 0, 5, ReduceOp::SUM);
+             auto second =
+                 std::make_shared<CollectiveAllReduce>(first, 0, test.ranks(), 0, twin ? 6 : 5, ReduceOp::SUM);
+             auto contexts = test.create_contexts();
+             test.m_core.compile_model(std::make_shared<ov::Model>(ov::OutputVector{second}, ov::ParameterVector{x}),
+                                       contexts[0]);
+         }},
+    };
+}
+
 std::function<void(ov::Core&)>& MPCollectiveContractBase::core_setup() {
     static std::function<void(ov::Core&)> setup;
     return setup;
@@ -349,9 +436,6 @@ ov::mp::internal::DeviceMemory device_memory(ov::Core& core, const std::string& 
 
 // ---- MP context creation ----
 
-// A rejection, whose message is the device's own, comes with its twin that differs only in what is rejected and is
-// accepted, in a fresh group: no other failure passes for the rejection.
-
 TEST_P(MPCollectiveContractTest, ContextsAreCreatedOneAfterAnotherWithoutWaiting) {
     const auto started = std::chrono::steady_clock::now();
     {
@@ -362,10 +446,10 @@ TEST_P(MPCollectiveContractTest, ContextsAreCreatedOneAfterAnotherWithoutWaiting
     EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::milliseconds{default_timeout_ms});
 }
 
-TEST_P(MPCollectiveContractTest, RejectsAContextOnAnotherDeviceThanItsRank) {
-    const auto params = rank_params(make_group(), 0);
-    OV_EXPECT_THROW_HAS_SUBSTRING(m_core.create_context(m_devices[1], params), ov::Exception, "");
-    EXPECT_NO_THROW(m_core.create_context(m_devices[0], rank_params(make_group(), 0)));
+TEST_P(MPCollectiveContractRejectionTest, Rejects) {
+    const auto& rejection = std::get<2>(GetParam());
+    OV_EXPECT_THROW_HAS_SUBSTRING(rejection.make(*this, false), ov::Exception, rejection.names);
+    EXPECT_NO_THROW(rejection.make(*this, true));
 }
 
 TEST_P(MPCollectiveContractTest, RejectsAnUnknownBackendListingTheValidOnes) {
@@ -383,28 +467,7 @@ TEST_P(MPCollectiveContractTest, RejectsAnUnknownBackendListingTheValidOnes) {
     }
 }
 
-TEST_P(MPCollectiveContractTest, RejectsAnUnknownParameter) {
-    const auto group = make_group();
-    auto params = rank_params(group, 0);
-    params["NO_SUCH_TP_PARAMETER"] = 1;
-    OV_EXPECT_THROW_HAS_SUBSTRING(m_core.create_context(m_devices[0], params), ov::Exception, "NO_SUCH_TP_PARAMETER");
-}
-
-TEST_P(MPCollectiveContractTest, RejectsAContextWithoutItsGroup) {
-    auto params = rank_params(make_group(), 0);
-    params.erase(ov::mp::internal::groups.name());
-    OV_EXPECT_THROW_HAS_SUBSTRING(m_core.create_context(m_devices[0], params), ov::Exception, "");
-    EXPECT_NO_THROW(m_core.create_context(m_devices[0], rank_params(make_group(), 0)));
-}
-
 // ---- Compile and import with the context ----
-
-TEST_P(MPCollectiveContractTest, ACollectiveNeedsATPContext) {
-    const auto model = make_allreduce_model(0, ranks());
-    OV_EXPECT_THROW_HAS_SUBSTRING(m_core.compile_model(model, m_devices[0]), ov::Exception, "");
-    auto contexts = create_contexts();
-    EXPECT_NO_THROW(m_core.compile_model(model, contexts[0]));
-}
 
 TEST_P(MPCollectiveContractTest, RanksReduceThroughTheirContexts) {
     auto contexts = create_contexts();
@@ -469,33 +532,6 @@ TEST_P(MPCollectiveContractTest, ImportedRanksFromViewsOfALargerBufferReduce) {
     expect_exact_sum(requests);
 }
 
-TEST_P(MPCollectiveContractTest, RejectsACollectiveOfAnotherRank) {
-    auto contexts = create_contexts();
-    const auto model = make_allreduce_model(1, ranks());
-    OV_EXPECT_THROW_HAS_SUBSTRING(m_core.compile_model(model, contexts[0]), ov::Exception, "");
-    auto fresh = create_contexts();
-    EXPECT_NO_THROW(m_core.compile_model(model, fresh[1]));
-}
-
-TEST_P(MPCollectiveContractTest, RejectsACollectiveOfAnotherWorldSize) {
-    auto contexts = create_contexts();
-    const auto model = make_allreduce_model(0, ranks() + 1);
-    OV_EXPECT_THROW_HAS_SUBSTRING(m_core.compile_model(model, contexts[0]), ov::Exception, "");
-    auto fresh = create_contexts();
-    EXPECT_NO_THROW(m_core.compile_model(make_allreduce_model(0, ranks()), fresh[0]));
-}
-
-// ---- The only binding route ----
-
-TEST_P(MPCollectiveContractTest, TheContextParametersAreNotACompileConfig) {
-    const auto model = make_allreduce_model(0, ranks());
-    OV_EXPECT_THROW_HAS_SUBSTRING(m_core.compile_model(model, m_devices[0], rank_params(make_group(), 0)),
-                                  ov::Exception,
-                                  "");
-    auto contexts = create_contexts();
-    EXPECT_NO_THROW(m_core.compile_model(model, contexts[0]));
-}
-
 // ---- Collective ops and the op contract ----
 
 TEST_P(MPCollectiveContractPrecisionTest, AllReduceIsWithinTheToleranceAndBitwiseEqualOnAllRanks) {
@@ -522,28 +558,6 @@ TEST_P(MPCollectiveContractPrecisionTest, AllReduceIsWithinTheToleranceAndBitwis
     for (size_t rank = 0; rank < m_world_size; ++rank)
         expect_values(requests[rank].get_output_tensor(), expected, tolerance, rank);
     expect_same_bits(requests);
-}
-
-TEST_P(MPCollectiveContractTest, RejectsACollectiveOfAGroupTheContextDoesNotHave) {
-    auto contexts = create_contexts();
-    const auto model = make_allreduce_model(0, ranks(), 1);
-    OV_EXPECT_THROW_HAS_SUBSTRING(m_core.compile_model(model, contexts[0]), ov::Exception, "");
-    auto fresh = create_contexts();
-    EXPECT_NO_THROW(m_core.compile_model(make_allreduce_model(0, ranks(), 0), fresh[0]));
-}
-
-TEST_P(MPCollectiveContractTest, RejectsTwoCollectivesWithOneId) {
-    const auto make_model = [&](uint64_t second_id) {
-        auto x = make_input();
-        auto first = std::make_shared<CollectiveAllReduce>(x, 0, ranks(), 0, 5, ReduceOp::SUM);
-        auto second = std::make_shared<CollectiveAllReduce>(first, 0, ranks(), 0, second_id, ReduceOp::SUM);
-        return std::make_shared<ov::Model>(ov::OutputVector{second}, ov::ParameterVector{x});
-    };
-    auto contexts = create_contexts();
-    const auto model = make_model(5);
-    OV_EXPECT_THROW_HAS_SUBSTRING(m_core.compile_model(model, contexts[0]), ov::Exception, "");
-    auto fresh = create_contexts();
-    EXPECT_NO_THROW(m_core.compile_model(make_model(6), fresh[0]));
 }
 
 // One graph, but rank 0 numbers its two collectives the other way round: the ranks reach different

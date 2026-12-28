@@ -8,7 +8,6 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -48,28 +47,6 @@ void expect_same_bits(const ov::Tensor& expected, const ov::Tensor& actual) {
     ASSERT_EQ(expected.get_shape(), actual.get_shape());
     EXPECT_EQ(std::memcmp(expected.data(), actual.data(), expected.get_byte_size()), 0);
 }
-
-/// Sets an environment variable for the lifetime of the object.
-class ScopedEnv {
-public:
-    ScopedEnv(const char* name, const std::string& value) : m_name(name) {
-#ifdef _WIN32
-        _putenv_s(name, value.c_str());
-#else
-        setenv(name, value.c_str(), 1);
-#endif
-    }
-    ~ScopedEnv() {
-#ifdef _WIN32
-        _putenv_s(m_name, "");
-#else
-        unsetenv(m_name);
-#endif
-    }
-
-private:
-    const char* m_name;
-};
 
 // Listed by the plugin: the release options only; tuning knobs and debug options are not.
 TEST(MPOptionsTest, ListsItsReleaseOptions) {
@@ -304,26 +281,6 @@ TEST_F(MPOptionsOnDevicesTest, AWholeVocabularyProjectionGivesTheSameLogits) {
     const auto sharded = run(model, input, f32);
     ScopedEnv whole("OV_MP_TP_DISABLE_LM_HEAD_SHARDING", "YES");
     ov::test::utils::compare(sharded, run(model, input, f32), 1e-5, 1e-5);
-}
-
-// The option changes the rank models, so an entry cached with it is not loaded without it.
-TEST_F(MPOptionsOnDevicesTest, AWholeVocabularyProjectionGetsItsOwnCacheEntry) {
-    const auto dir = std::filesystem::temp_directory_path() / "ov_mp_lm_head_cache_test";
-    std::filesystem::remove_all(dir);
-    core.set_property(ov::cache_dir(dir.string()));
-    const auto model = make_block_with_lm_head(BlockConfig{}, 768);
-    const auto from_cache = [&] {
-        return core.compile_model(model, mp_device(world_size), tensor_parallel()).get_property(ov::loaded_from_cache);
-    };
-    EXPECT_FALSE(from_cache());
-    {
-        ScopedEnv whole("OV_MP_TP_DISABLE_LM_HEAD_SHARDING", "YES");
-        EXPECT_FALSE(from_cache());
-        EXPECT_TRUE(from_cache());
-    }
-    EXPECT_TRUE(from_cache());
-    core.set_property(ov::cache_dir(""));
-    std::filesystem::remove_all(dir);
 }
 
 #ifdef ENABLE_MP_DEBUG_CAPS

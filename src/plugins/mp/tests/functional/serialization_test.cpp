@@ -22,6 +22,7 @@
 #include <ostream>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
@@ -168,9 +169,17 @@ private:
     std::string m_cache_dir;
 };
 
-TEST_F(MPSerializationTest, ImportedModelMatchesExportedOne) {
+/// The model exported, and what the blob is imported from.
+using RoundTrip = std::tuple<std::string, std::string>;
+
+class MPSerializationRoundTripTest : public MPSerializationTest, public ::testing::WithParamInterface<RoundTrip> {};
+
+// The Gather of a vocabulary projection is a collective without a kernel of its own: its impl has to survive the
+// round trip as well. Core hands a mapped cache entry over as a tensor; the ranks then import views of their sections.
+TEST_P(MPSerializationRoundTripTest, ImportedModelMatchesExportedOne) {
     BlockConfig config;
-    auto model = make_transformer_block(config);
+    const auto model =
+        std::get<0>(GetParam()) == "lm_head" ? make_block_with_lm_head(config, 768) : make_transformer_block(config);
     const auto input = make_block_input(config, sequence_length);
 
     std::stringstream blob;
@@ -180,31 +189,28 @@ TEST_F(MPSerializationTest, ImportedModelMatchesExportedOne) {
         exported = infer_to_host(compiled, input);
         compiled.export_model(blob);
     }
-    ASSERT_GT(blob.str().size(), 0u);
 
-    auto imported = core.import_model(blob, mp_device(world_size), tp_config());
+    ov::Tensor tensor;
+    ov::CompiledModel imported;
+    if (std::get<1>(GetParam()) == "tensor") {
+        const auto bytes = blob.str();
+        tensor = ov::Tensor(ov::element::u8, ov::Shape{bytes.size()});
+        std::memcpy(tensor.data(), bytes.data(), bytes.size());
+        imported = core.import_model(tensor, mp_device(world_size), tp_config());
+    } else {
+        imported = core.import_model(blob, mp_device(world_size), tp_config());
+    }
     EXPECT_TRUE(imported.get_property(ov::loaded_from_cache));
     expect_identical(exported, infer_to_host(imported, input));
 }
 
-// The same with a vocabulary projection, whose Gather is a collective without
-// a kernel of its own: its impl has to survive the round trip as well.
-TEST_F(MPSerializationTest, ImportedModelWithAGatherMatchesExportedOne) {
-    BlockConfig config;
-    auto model = make_block_with_lm_head(config, 768);
-    const auto input = make_block_input(config, sequence_length);
-
-    std::stringstream blob;
-    ov::Tensor exported;
-    {
-        auto compiled = core.compile_model(model, mp_device(world_size), tp_config());
-        exported = infer_to_host(compiled, input);
-        compiled.export_model(blob);
-    }
-
-    auto imported = core.import_model(blob, mp_device(world_size), tp_config());
-    expect_identical(exported, infer_to_host(imported, input));
-}
+INSTANTIATE_TEST_SUITE_P(MP,
+                         MPSerializationRoundTripTest,
+                         ::testing::Combine(::testing::Values("transformer", "lm_head"),
+                                            ::testing::Values("stream", "tensor")),
+                         [](const ::testing::TestParamInfo<RoundTrip>& info) {
+                             return std::get<0>(info.param) + "_from_" + std::get<1>(info.param);
+                         });
 
 // With fewer KV heads than ranks the ranks share their KV-cache slices; an imported model reads
 // and writes the whole state with one copy of each head, like the compiled one.
@@ -262,29 +268,6 @@ INSTANTIATE_TEST_SUITE_P(MP,
                              return info.param;
                          });
 
-// The end users never call export_model themselves; they set ov::cache_dir and
-// expect the second compile to be a load.  That path goes through Core, which
-// only offers it to a plugin that advertises EXPORT_IMPORT and a non-empty set
-// of caching properties -- neither of which the plugin can be asked about here
-// directly, so the observable effect stands in for both.
-TEST_F(MPSerializationTest, CacheDirTurnsSecondCompileIntoImport) {
-    BlockConfig config;
-    auto model = make_transformer_block(config);
-    const auto input = make_block_input(config, sequence_length);
-
-    core.set_property(ov::cache_dir(cache_dir()));
-
-    auto first = core.compile_model(model, mp_device(world_size), tp_config());
-    EXPECT_FALSE(first.get_property(ov::loaded_from_cache));
-    const auto reference = infer_to_host(first, input);
-
-    auto second = core.compile_model(model, mp_device(world_size), tp_config());
-    EXPECT_TRUE(second.get_property(ov::loaded_from_cache));
-    expect_identical(reference, infer_to_host(second, input));
-
-    core.set_property(ov::cache_dir(""));
-}
-
 // The MP blob already holds the rank blobs: the ranks must not write cache
 // entries of their own, even with a core-wide cache directory.
 TEST_F(MPSerializationTest, RanksAddNoCacheEntries) {
@@ -331,7 +314,8 @@ TEST_F(MPSerializationTest, CacheEntryIsAnHsmContainer) {
     core.set_property(ov::cache_dir(""));
 }
 
-// Core maps the cache entry, or without mmap hands it over as a stream; either way it loads the compiled model.
+// With ov::cache_dir the second compile is a load, which Core offers only to a plugin advertising EXPORT_IMPORT and
+// caching properties. Core maps the cache entry, or without mmap hands it over as a stream.
 class MPSerializationMmapTest : public MPSerializationTest, public ::testing::WithParamInterface<bool> {};
 
 TEST_P(MPSerializationMmapTest, CacheEntryLoadsTheCompiledModel) {
@@ -341,6 +325,7 @@ TEST_P(MPSerializationMmapTest, CacheEntryLoadsTheCompiledModel) {
 
     core.set_property(ov::cache_dir(cache_dir()));
     auto first = core.compile_model(model, mp_device(world_size), tp_config());
+    EXPECT_FALSE(first.get_property(ov::loaded_from_cache));
     const auto reference = infer_to_host(first, input);
     core.set_property(ov::enable_mmap(GetParam()));
     auto loaded = core.compile_model(model, mp_device(world_size), tp_config());
@@ -356,23 +341,91 @@ INSTANTIATE_TEST_SUITE_P(MP,
                              return info.param ? "mmap" : "stream";
                          });
 
-// A cache entry is keyed on the rank topology as well as on the model: the same
-// IR split two ways and three ways produces different blobs, and handing one to
-// the other would run a graph whose collectives expect ranks that are not there.
-TEST_F(MPSerializationTest, DifferentWorldSizeGetsItsOwnCacheEntry) {
-    BlockConfig config;
-    auto model = make_transformer_block(config);
+/// Two settings of one thing that changes the rank blobs: `compile` with variant 0 or 1.
+struct CacheKeyCase {
+    std::string name;
+    std::function<ov::CompiledModel(ov::Core& core, size_t variant)> compile;
+};
 
-    core.set_property(ov::cache_dir(cache_dir()));
-
-    auto two_ranks = core.compile_model(model, mp_device(2), tensor_parallel());
-    EXPECT_FALSE(two_ranks.get_property(ov::loaded_from_cache));
-
-    auto three_ranks = core.compile_model(model, mp_device(3), tensor_parallel());
-    EXPECT_FALSE(three_ranks.get_property(ov::loaded_from_cache));
-
-    core.set_property(ov::cache_dir(""));
+void PrintTo(const CacheKeyCase& key, std::ostream* os) {
+    *os << key.name;
 }
+
+class MPSerializationCacheKeyTest : public MPSerializationTest, public ::testing::WithParamInterface<CacheKeyCase> {};
+
+// Neither variant loads the entry of the other, and the second one then loads its own, so a cache that never loads
+// cannot pass.
+TEST_P(MPSerializationCacheKeyTest, EachVariantGetsItsOwnCacheEntry) {
+    const auto& compile = GetParam().compile;
+    core.set_property(ov::cache_dir(cache_dir()));
+    EXPECT_FALSE(compile(core, 0).get_property(ov::loaded_from_cache));
+    EXPECT_FALSE(compile(core, 1).get_property(ov::loaded_from_cache));
+    EXPECT_TRUE(compile(core, 1).get_property(ov::loaded_from_cache));
+}
+
+const ov::element::Type precisions[] = {ov::element::f32, ov::element::f16};
+
+std::vector<CacheKeyCase> cache_key_cases() {
+    return {
+        // Given for the rank devices only.
+        {"RankDeviceProperty",
+         [](ov::Core& core, size_t variant) {
+             auto compiled = core.compile_model(
+                 make_transformer_block(BlockConfig{}),
+                 mp_device(world_size),
+                 tensor_parallel(),
+                 ov::device::properties(rank_device_type(), ov::hint::inference_precision(precisions[variant])));
+             EXPECT_EQ(compiled.get_property(ov::hint::inference_precision), precisions[variant]);
+             return compiled;
+         }},
+        // Set on the MP plugin, which forwards it to the ranks.
+        {"PropertySetOnMP",
+         [](ov::Core& core, size_t variant) {
+             core.set_property("MP", ov::hint::inference_precision(precisions[variant]));
+             auto compiled =
+                 core.compile_model(make_transformer_block(BlockConfig{}), mp_device(world_size), tensor_parallel());
+             EXPECT_EQ(compiled.get_property(ov::hint::inference_precision), precisions[variant]);
+             return compiled;
+         }},
+        {"CommunicationBackend",
+         [](ov::Core& core, size_t variant) {
+             const auto backends = core.get_property(rank_device_type(),
+                                                     ov::mp::internal::communication_backends.name(),
+                                                     {{ov::mp::internal::device_group.name(),
+                                                       std::vector<std::string>{rank_device(0), rank_device(1)}}})
+                                       .as<std::vector<std::string>>();
+             const auto backend = variant == 0 ? std::string(ov::mp::auto_backend) : backends.at(0);
+             return core.compile_model(make_transformer_block(BlockConfig{}),
+                                       mp_device(world_size),
+                                       tensor_parallel(),
+                                       ov::mp::communication_backend(backend));
+         }},
+        // The same IR split two ways and three ways: one blob run on the other topology would wait for ranks that
+        // are not there.
+        {"WorldSize",
+         [](ov::Core& core, size_t variant) {
+             return core.compile_model(make_transformer_block(BlockConfig{}),
+                                       mp_device(2 + variant),
+                                       tensor_parallel());
+         }},
+        // An environment-only option that leaves the vocabulary projection whole.
+        {"WholeVocabularyProjection",
+         [](ov::Core& core, size_t variant) {
+             const auto model = make_block_with_lm_head(BlockConfig{}, 768);
+             if (variant == 0)
+                 return core.compile_model(model, mp_device(world_size), tensor_parallel());
+             ScopedEnv whole("OV_MP_TP_DISABLE_LM_HEAD_SHARDING", "YES");
+             return core.compile_model(model, mp_device(world_size), tensor_parallel());
+         }},
+    };
+}
+
+INSTANTIATE_TEST_SUITE_P(MP,
+                         MPSerializationCacheKeyTest,
+                         ::testing::ValuesIn(cache_key_cases()),
+                         [](const ::testing::TestParamInfo<CacheKeyCase>& info) {
+                             return info.param.name;
+                         });
 
 // Explicit import bypasses the cache key, so the mismatch has to be caught by
 // the blob itself.
@@ -467,27 +520,6 @@ TEST_F(MPSerializationTest, ExportWritesAnHsmContainer) {
         }
     }
     EXPECT_EQ(ranks, (std::vector<uint32_t>{0, 1}));
-}
-
-// Core hands a mapped cache entry over as a tensor; the ranks then import views of their sections.
-TEST_F(MPSerializationTest, ImportFromATensorMatchesExportedOne) {
-    BlockConfig config;
-    const auto input = make_block_input(config, sequence_length);
-
-    std::stringstream blob;
-    ov::Tensor exported;
-    {
-        auto compiled = core.compile_model(make_transformer_block(config), mp_device(world_size), tp_config());
-        exported = infer_to_host(compiled, input);
-        compiled.export_model(blob);
-    }
-    const auto bytes = blob.str();
-    ov::Tensor tensor(ov::element::u8, ov::Shape{bytes.size()});
-    std::memcpy(tensor.data(), bytes.data(), bytes.size());
-
-    auto imported = core.import_model(tensor, mp_device(world_size), tp_config());
-    EXPECT_TRUE(imported.get_property(ov::loaded_from_cache));
-    expect_identical(exported, infer_to_host(imported, input));
 }
 
 // Like any import, one from a stream stops right after the blob: whatever follows is the caller's.
@@ -615,59 +647,6 @@ TEST_F(MPSerializationTest, ImportSkipsUnknownSectionsButNotMissingOnes) {
     OV_EXPECT_THROW(core.import_model(with_empty_rank, mp_device(world_size), tp_config()),
                     ov::Exception,
                     ::testing::HasSubstr("the section of a rank is empty"));
-}
-
-// A property that changes the rank blobs, given for the rank devices only,
-// must still lead to a cache entry of its own.
-TEST_F(MPSerializationTest, CacheKeyCoversRankDeviceProperties) {
-    auto model = make_transformer_block(BlockConfig{});
-    core.set_property(ov::cache_dir(cache_dir()));
-    for (const auto precision : {ov::element::f32, ov::element::f16}) {
-        auto compiled =
-            core.compile_model(model,
-                               mp_device(world_size),
-                               tensor_parallel(),
-                               ov::device::properties(rank_device_type(), ov::hint::inference_precision(precision)));
-        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache)) << precision;
-        EXPECT_EQ(compiled.get_property(ov::hint::inference_precision), precision);
-    }
-    core.set_property(ov::cache_dir(""));
-}
-
-// The same for a property set on the MP plugin, which forwards it to the ranks.
-TEST_F(MPSerializationTest, CacheKeyCoversPropertiesSetOnMP) {
-    auto model = make_transformer_block(BlockConfig{});
-    core.set_property(ov::cache_dir(cache_dir()));
-    for (const auto precision : {ov::element::f32, ov::element::f16}) {
-        core.set_property("MP", ov::hint::inference_precision(precision));
-        auto compiled = core.compile_model(model, mp_device(world_size), tensor_parallel());
-        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache)) << precision;
-        EXPECT_EQ(compiled.get_property(ov::hint::inference_precision), precision);
-    }
-    core.set_property(ov::cache_dir(""));
-}
-
-// The communication backend asked for is part of the cache key: an entry compiled for one is not loaded for another.
-TEST_F(MPSerializationTest, CacheKeyCoversTheCommunicationBackend) {
-    auto model = make_transformer_block(BlockConfig{});
-    const std::vector<std::string> devices{rank_device(0), rank_device(1)};
-    const auto backends = core.get_property(rank_device_type(),
-                                            ov::mp::internal::communication_backends.name(),
-                                            {{ov::mp::internal::device_group.name(), devices}})
-                              .as<std::vector<std::string>>();
-    ASSERT_FALSE(backends.empty());
-    core.set_property(ov::cache_path(cache_dir()));
-    for (const auto& backend : {std::string(ov::mp::auto_backend), backends.front()}) {
-        auto compiled =
-            core.compile_model(model, mp_device(world_size), tensor_parallel(), ov::mp::communication_backend(backend));
-        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache)) << backend;
-    }
-    auto again = core.compile_model(model,
-                                    mp_device(world_size),
-                                    tensor_parallel(),
-                                    ov::mp::communication_backend(backends.front()));
-    EXPECT_TRUE(again.get_property(ov::loaded_from_cache));
-    core.set_property(ov::cache_path(""));
 }
 
 // Weightless caching keeps the weights out of the blob and reads them back from
