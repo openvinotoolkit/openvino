@@ -472,7 +472,13 @@ static std::shared_ptr<ov::op::internal::MOECompressed> make_moe_compressed(cons
     config.inter_size = inter;
     config.num_expert = 4;
     config.num_shared_expert = fused_shared ? 1 : 0;
-    config.group_size = 128;
+    config.group_size = std::numeric_limits<size_t>::max();
+    for (const auto& c : cfg.routed) {
+        if (c.group_size != 0) {
+            config.group_size = c.group_size;
+            break;
+        }
+    }
     config.top_k = 2;
     config.out_type = out_type;
     return std::make_shared<ov::op::internal::MOECompressed>(inputs, config);
@@ -630,7 +636,20 @@ INSTANTIATE_TEST_SUITE_P(
                     SharedExpertCase{"RoutedDownZeroPointPacking",
                                      with_compression({GemmCompression{}, GemmCompression{}, {element::u4, true, 128, element::u8}}, all_gemms({element::u8}))},
                     SharedExpertCase{"RoutedDownWeightType",
-                                     with_compression({symmetric[0], symmetric[1], {element::i8, false}}, all_gemms({element::i8, false}))}),
+                                     with_compression({symmetric[0], symmetric[1], {element::i8, false}}, all_gemms({element::i8, false}))},
+                    SharedExpertCase{"SharedMixedPerChannelAndGrouped",
+                                     with_compression({}, {GemmCompression{element::u4, true, 0}, GemmCompression{element::u4, true, 0}, GemmCompression{}})},
+                    SharedExpertCase{"SharedGroupSizeNextToPerChannel",
+                                     with_compression({}, {GemmCompression{}, GemmCompression{}, GemmCompression{element::u4, true, 0}})},
+                    SharedExpertCase{"SharedGateUpWeightWidth",
+                                     with_compression({}, {GemmCompression{element::u4}, GemmCompression{element::u8}, GemmCompression{element::u4}})},
+                    SharedExpertCase{"SharedGateUpWeightWidthReversed",
+                                     with_compression({}, {GemmCompression{element::u8}, GemmCompression{element::u4}, GemmCompression{element::u8}})},
+                    SharedExpertCase{"RoutedGateUpWeightWidth",
+                                     with_compression({GemmCompression{element::u4}, GemmCompression{element::u8}, GemmCompression{element::u4}}, {})},
+                    SharedExpertCase{"RoutedMixedPerChannelU8AndGroupedU4",
+                                     with_compression({GemmCompression{element::u8, true, 0}, GemmCompression{element::u4, true, 32}, GemmCompression{element::u4, true, 32}},
+                                                      all_gemms({element::u8, true, 0}))}),
     case_name);
 
 class FuseMOECompressedSharedExpertNotFusedTest : public testing::WithParamInterface<SharedExpertCase>, public TransformationTestsF {
@@ -667,23 +686,13 @@ INSTANTIATE_TEST_SUITE_P(
     testing::Values(
         SharedExpertCase{"WithoutGating", without_gating()},
         SharedExpertCase{"WithoutTransposeB", without_transpose_b()},
-        SharedExpertCase{"SharedMixedPerChannelAndGrouped",
-                         with_compression({}, {GemmCompression{element::u4, true, 0}, GemmCompression{element::u4, true, 0}, GemmCompression{}})},
         SharedExpertCase{"SharedGateUpSignedness",
                          with_compression({}, {GemmCompression{element::i4, false}, GemmCompression{element::u4, false}, GemmCompression{element::u4, false}})},
-        SharedExpertCase{"SharedGateUpWeightWidth",
-                         with_compression({}, {GemmCompression{element::u4}, GemmCompression{element::u8}, GemmCompression{element::u4}})},
-        SharedExpertCase{"SharedGateUpWeightWidthReversed",
-                         with_compression({}, {GemmCompression{element::u8}, GemmCompression{element::u4}, GemmCompression{element::u8}})},
-        SharedExpertCase{"RoutedGateUpWeightWidth",
-                         with_compression({GemmCompression{element::u4}, GemmCompression{element::u8}, GemmCompression{element::u4}}, {})},
         // The OneDNN path that decodes the shared expert where no GEMV kernel does takes groups of a multiple of 32 values only
         SharedExpertCase{"SharedGroupSize16", with_compression({}, all_gemms(GemmCompression{element::u4, true, 16}))},
         SharedExpertCase{"SharedGroupSize8", with_compression({}, all_gemms(GemmCompression{element::u8, true, 8}))},
-        // one group size for the three shared GEMMs, or a single group in each
+        // At most one grouped group_size across the three shared GEMMs (two different grouped sizes are rejected)
         SharedExpertCase{"SharedDownGroupSizeDiffers", with_compression({}, {GemmCompression{}, GemmCompression{}, GemmCompression{element::u4, true, 64}})},
-        SharedExpertCase{"SharedGroupSizeNextToPerChannel",
-                         with_compression({}, {GemmCompression{}, GemmCompression{}, GemmCompression{element::u4, true, 0}})},
         SharedExpertCase{"SharedGateUpZeroPoint", with_compression({}, {GemmCompression{}, GemmCompression{element::u4, false}, GemmCompression{}})},
         SharedExpertCase{"SharedZeroPointWidth", with_compression({}, all_gemms({element::u8, true, 128, element::u4}))},
         // The u3 kernels take 8-bit zero points only

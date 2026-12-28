@@ -37,8 +37,9 @@ void MOECompressed::validate_and_infer_types() {
                           " must be compatible with router_topk_output_indices shape ",
                           topk_indices_shape);
 
-    // Config carries a single group_size; gate/up/down must share it.
-    auto check_scale = [&](size_t scale_idx, size_t K, const char* name) {
+    // Config carries the grouped group_size (or SIZE_MAX when all projections are per-channel).
+    // For GEMM3_SWIGLU, per-channel projections (num_groups == 1) may coexist with grouped projections.
+    auto check_scale = [&](size_t scale_idx, size_t K, const char* name, bool allow_per_channel_mix = false) {
         if (scale_idx >= get_input_size())
             return;
         const auto& s = get_input_partial_shape(scale_idx);
@@ -57,7 +58,7 @@ void MOECompressed::validate_and_infer_types() {
                         num_groups);
         const size_t expected_group_size = K / num_groups;
         if (m_config.group_size != std::numeric_limits<size_t>::max()) {
-            OPENVINO_ASSERT(expected_group_size == m_config.group_size,
+            OPENVINO_ASSERT(expected_group_size == m_config.group_size || (allow_per_channel_mix && num_groups == 1),
                             "MOECompressed ",
                             name,
                             " scale shape implies group_size=",
@@ -144,9 +145,9 @@ void MOECompressed::validate_and_infer_types() {
         check_weight_K(3, m_config.hidden_size, "GEMM3 gate");
         check_weight_K(6, m_config.hidden_size, "GEMM3 up");
         check_weight_K(9, m_config.inter_size, "GEMM3 down");
-        check_scale(4, m_config.hidden_size, "GEMM3 gate");
-        check_scale(7, m_config.hidden_size, "GEMM3 up");
-        check_scale(10, m_config.inter_size, "GEMM3 down");
+        check_scale(4, m_config.hidden_size, "GEMM3 gate", true);
+        check_scale(7, m_config.hidden_size, "GEMM3 up", true);
+        check_scale(10, m_config.inter_size, "GEMM3 down", true);
         // A symmetric GEMM keeps its placeholder next to asymmetric ones (e.g. GGUF Q8_0 down with Q4_K gate/up)
         check_zp(5, "GEMM3 gate", true);
         check_zp(8, "GEMM3 up", true);

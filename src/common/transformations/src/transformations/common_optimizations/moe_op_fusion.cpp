@@ -59,7 +59,8 @@ static size_t weight_group_size(const ov::Output<ov::Node>& weights, const ov::O
     return groups <= 1 ? std::numeric_limits<size_t>::max() : weight_logical_K(weights.get_shape()) / groups;
 }
 
-Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t group_size_alignment) {
+Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t group_size_alignment,
+                                                                       bool allow_mixed_group_size) {
     MATCHER_SCOPE(Convert3GatherMatmulMoeBlockToMoeOp);
 
     auto hidden_states_m = pattern::any_input(pattern::rank_equals(2) || pattern::rank_equals(3));
@@ -207,10 +208,18 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
             }
             if (group_size != per_channel && group_size % group_size_alignment != 0)
                 return false;
-            for (size_t i = 0; i < weights.size(); ++i) {
-                if (group_sizes[i] == per_channel && group_size != per_channel &&
-                    weight_logical_K(weights[i].get_shape()) != group_size)
-                    return false;
+            if (!allow_mixed_group_size || any_u3) {
+                for (size_t i = 0; i < weights.size(); ++i) {
+                    if (group_sizes[i] == per_channel && group_size != per_channel &&
+                        weight_logical_K(weights[i].get_shape()) != group_size)
+                        return false;
+                }
+            } else {
+                for (size_t i = 0; i < weights.size(); ++i) {
+                    if (group_sizes[i] == per_channel && group_size != per_channel &&
+                        weight_logical_K(weights[i].get_shape()) % group_size_alignment != 0)
+                        return false;
+                }
             }
             for (size_t i = 1; i < weights.size(); ++i) {
                 // Gate and up share a kernel; down may differ in signedness and zero point, except for u3

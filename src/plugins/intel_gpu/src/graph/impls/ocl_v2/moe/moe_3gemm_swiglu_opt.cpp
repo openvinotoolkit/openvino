@@ -439,7 +439,7 @@ size_t get_gemv_subgroup_size(const RuntimeParams& params) {
 size_t get_gemv_iteration_size(const RuntimeParams& params) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const size_t sg = get_gemv_subgroup_size(params);
-    const size_t group_size = std::min(get_group_size(config, config.hidden_size), get_group_size(config, config.inter_size));
+    const size_t group_size = std::min({get_proj_group_size(params, 0), get_proj_group_size(params, 1), get_proj_group_size(params, 2)});
     if (group_size >= 2 * sg) {
         return std::min(group_size, size_t{128});
     }
@@ -461,7 +461,7 @@ bool is_gemv_shape_supported(const RuntimeParams& params) {
     // An iteration holds whole groups or lies within one, and K is a whole number of iterations. As fake_gs is then a
     // multiple of 32, N is a multiple of N_BLOCK * SUBGROUP_NUM, which keeps the dispatch {.., SG, N / N_BLOCK} /
     // {1, SG, SUBGROUP_NUM} uniform.
-    const bool sizes_ok = fits(get_group_size(config, config.hidden_size)) && fits(get_group_size(config, config.inter_size)) &&
+    const bool sizes_ok = fits(get_proj_group_size(params, 0)) && fits(get_proj_group_size(params, 1)) && fits(get_proj_group_size(params, 2)) &&
                           config.hidden_size % fake_gs == 0 && config.inter_size % fake_gs == 0;
     return iteration_ok && sizes_ok;
 }
@@ -473,10 +473,12 @@ void check_gemv_shape(const RuntimeParams& params) {
                     config.hidden_size,
                     ", inter_size=",
                     config.inter_size,
-                    ", gate_up_group_size=",
-                    get_group_size(config, config.hidden_size),
+                    ", gate_group_size=",
+                    get_proj_group_size(params, 0),
+                    ", up_group_size=",
+                    get_proj_group_size(params, 1),
                     ", down_group_size=",
-                    get_group_size(config, config.inter_size),
+                    get_proj_group_size(params, 2),
                     " with SUBGROUP_SIZE=",
                     get_gemv_subgroup_size(params),
                     ": the iteration size ",
@@ -518,7 +520,7 @@ bool can_use_u4_group_load8(const RuntimeParams& params) {
     const bool u4_weights = routed_weights_are_4bit(params) && is_unsigned(MOE3GemmInputIndex::WEIGHT_0) && is_unsigned(MOE3GemmInputIndex::WEIGHT_1) &&
                             is_unsigned(MOE3GemmInputIndex::WEIGHT_2);
     // With 32-wide subgroups, groups of 64 make the 64-element iterations (get_gemv_iteration_size()) whole groups
-    const bool groups_of_64 = get_group_size(config, config.hidden_size) == 64 && get_group_size(config, config.inter_size) == 64;
+    const bool groups_of_64 = get_proj_group_size(params, 0) == 64 && get_proj_group_size(params, 1) == 64 && get_proj_group_size(params, 2) == 64;
     // K a whole number of 8-group loads. N, the K of the other GEMV, is then a multiple of 16 * SUBGROUP_NUM, which keeps
     // the N_BLOCK 16 dispatch {.., SG, N / 16} / {1, SG, SUBGROUP_NUM} uniform.
     const bool whole_loads = config.hidden_size % (8 * 64) == 0 && config.inter_size % (8 * 64) == 0;
@@ -543,8 +545,8 @@ bool can_use_moe_wide(const RuntimeParams& params) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const size_t sg = get_gemv_subgroup_size(params);
     const size_t ks = 8 * sg;
-    return sg == 32 && config.hidden_size % ks == 0 && config.inter_size % ks == 0 && get_group_size(config, config.hidden_size) % 8 == 0 &&
-           get_group_size(config, config.inter_size) % 8 == 0;
+    return sg == 32 && config.hidden_size % ks == 0 && config.inter_size % ks == 0 && get_proj_group_size(params, 0) % 8 == 0 &&
+           get_proj_group_size(params, 1) % 8 == 0 && get_proj_group_size(params, 2) % 8 == 0;
 }
 
 // The batched GEMV variant of moe_3gemm_swiglu_mlp.cl: the JIT constants (MOE_WIDE, U4_GROUP_LOAD8 and N_BLOCK) and the
@@ -589,16 +591,19 @@ size_t get_gemv_n_block(const RuntimeParams& params, bool down, bool shared_slot
 bool use_moe_w_vec2(const RuntimeParams& params, bool down) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const size_t k = down ? config.inter_size : config.hidden_size;
-    return get_gemv_scheme(params) == GemvScheme::wide && k % (16 * get_gemv_subgroup_size(params)) == 0 && get_group_size(config, k) % 16 == 0;
+    const bool gs_ok = down ? (get_proj_group_size(params, 2) % 16 == 0)
+                            : (get_proj_group_size(params, 0) % 16 == 0 && get_proj_group_size(params, 1) % 16 == 0);
+    return get_gemv_scheme(params) == GemvScheme::wide && k % (16 * get_gemv_subgroup_size(params)) == 0 && gs_ok;
 }
 
 void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down = false) {
     auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
-    const auto gate_up_group_size = get_group_size(desc->_config, desc->_config.hidden_size);
-    const auto down_group_size = get_group_size(desc->_config, desc->_config.inter_size);
+    const auto gate_group_size = get_proj_group_size(params, 0);
+    const auto up_group_size = get_proj_group_size(params, 1);
+    const auto down_group_size = get_proj_group_size(params, 2);
 
-    GPU_DEBUG_TRACE_DETAIL << "[DEBUG] moe_3gemm_swiglu_opt: group_size=" << desc->_config.group_size << ", gate_up_group_size=" << gate_up_group_size
-                           << ", down_group_size=" << down_group_size << std::endl;
+    GPU_DEBUG_TRACE_DETAIL << "[DEBUG] moe_3gemm_swiglu_opt: group_size=" << desc->_config.group_size << ", gate_group_size=" << gate_group_size
+                           << ", up_group_size=" << up_group_size << ", down_group_size=" << down_group_size << std::endl;
 
     jit.make("MAX_TOPK", desc->_config.top_k);
     jit.make("EXPERT_NUM", desc->_config.num_expert);
@@ -617,7 +622,8 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     jit.make("SUBGROUP_SIZE", get_gemv_subgroup_size(params));
     jit.make("FAKE_GROUP_SIZE", get_gemv_iteration_size(params));
     jit.make("SUBGROUP_NUM", SUBGROUP_NUM);
-    jit.make("GATE_UP_GROUP_SIZE", gate_up_group_size);
+    jit.make("GATE_GROUP_SIZE", gate_group_size);
+    jit.make("UP_GROUP_SIZE", up_group_size);
     jit.make("DOWN_GROUP_SIZE", down_group_size);
     jit.make("MOE_DTYPE", params.get_input_layout(0).data_type == ov::element::f16 ? "half" : "float");
     jit.make("MOE_DTYPE_SIZE", params.get_input_layout(0).data_type == ov::element::f16 ? 2 : 4);
@@ -714,17 +720,23 @@ RuntimeParams make_routed_params(const RuntimeParams& params) {
     return routed;
 }
 
-// Group size of the shared expert, one for all its GEMMs (FuseMOECompressedSharedExpert requires it):
-// numeric_limits<size_t>::max() if it is compressed per output channel, a single group in each GEMM.
+// Group size of the shared expert: numeric_limits<size_t>::max() if all GEMMs are per-channel, else the grouped size.
 size_t get_shared_group_size(const RuntimeParams& params) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-    // Scales [1, N, groups, 1]: N is inter_size for gate, hidden_size for down
+    // Scales [1, N, groups, 1]: N is inter_size for gate/up, hidden_size for down
     const size_t gate_groups = params.get_input_layout(moe_weight_input(0, true) + 1).count() / config.inter_size;
+    const size_t up_groups = params.get_input_layout(moe_weight_input(1, true) + 1).count() / config.inter_size;
     const size_t down_groups = params.get_input_layout(moe_weight_input(2, true) + 1).count() / config.hidden_size;
-    if (gate_groups <= 1 && down_groups <= 1) {
-        return std::numeric_limits<size_t>::max();
+    if (gate_groups > 1) {
+        return config.hidden_size / gate_groups;
     }
-    return config.hidden_size / std::max<size_t>(gate_groups, 1);
+    if (up_groups > 1) {
+        return config.hidden_size / up_groups;
+    }
+    if (down_groups > 1) {
+        return config.inter_size / down_groups;
+    }
+    return std::numeric_limits<size_t>::max();
 }
 
 // The params the GEMV dispatches of a shared expert compressed otherwise than the routed experts are compiled with: the
@@ -758,7 +770,7 @@ bool is_shared_mixed_supported(const RuntimeParams& params) {
     if (elems_per_lane != 2 && elems_per_lane != 4) {
         return false;
     }
-    if (get_group_size(config, config.hidden_size) < fake_gs || get_group_size(config, config.inter_size) < fake_gs) {
+    if (get_proj_group_size(params, 0) < fake_gs || get_proj_group_size(params, 1) < fake_gs || get_proj_group_size(params, 2) < fake_gs) {
         return false;
     }
     const auto shared_wdt = params.get_input_layout(moe_weight_input(0, true)).data_type;
@@ -774,11 +786,11 @@ bool is_shared_mixed_supported(const RuntimeParams& params) {
             return false;
         }
     }
-    const auto shared_params = make_shared_params(params);
-    const auto& shared_config = shared_params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-    const size_t gate_up_gs = get_group_size(shared_config, config.hidden_size);
-    const size_t down_gs = get_group_size(shared_config, config.inter_size);
-    return gate_up_gs % fake_gs == 0 && config.hidden_size % gate_up_gs == 0 && down_gs % fake_gs == 0 && config.inter_size % down_gs == 0;
+    const size_t shared_gate_gs = get_proj_group_size(params, 0, true);
+    const size_t shared_up_gs = get_proj_group_size(params, 1, true);
+    const size_t shared_down_gs = get_proj_group_size(params, 2, true);
+    return shared_gate_gs == shared_up_gs && shared_gate_gs % fake_gs == 0 && config.hidden_size % shared_gate_gs == 0 &&
+           shared_down_gs % fake_gs == 0 && config.inter_size % shared_down_gs == 0;
 }
 
 // Grid slots per token of the 8-bit shared expert in the routed experts' MOE_WIDE GEMV dispatches (MOE_SHARED_SPLIT of
@@ -1113,7 +1125,8 @@ public:
     int _hidden_size;
     int _intermediate_size;
     int _shared_intermediate_size;
-    int _gate_up_group_size;
+    int _gate_group_size;
+    int _up_group_size;
     int _down_group_size;
     // Group sizes of the shared expert's GEMMs
     int _shared_gate_up_group_size = 0;
@@ -1650,7 +1663,7 @@ public:
         if (m_rt_params == nullptr) {
             m_rt_params = std::make_unique<MoE3GemmRuntimeParams>();
         }
-        init(node.as<moe_3gemm_fused_compressed>().get_primitive());
+        init(params);
 
         const auto& config = params.get_program().get_config();
 
@@ -1810,11 +1823,26 @@ public:
     void init(const std::shared_ptr<const moe_3gemm_fused_compressed>& cur_moe) {
         _hidden_size = static_cast<int>(cur_moe->_config.hidden_size);
         _intermediate_size = static_cast<int>(cur_moe->_config.inter_size);
-        _gate_up_group_size = static_cast<int>(get_group_size(cur_moe->_config, cur_moe->_config.hidden_size));
+        _gate_group_size = static_cast<int>(get_group_size(cur_moe->_config, cur_moe->_config.hidden_size));
+        _up_group_size = _gate_group_size;
         _down_group_size = static_cast<int>(get_group_size(cur_moe->_config, cur_moe->_config.inter_size));
         _activation_type = cur_moe->_config.activation_type;
         GPU_DEBUG_TRACE_DETAIL << "[DEBUG] moe_3gemm_swiglu_opt prefill: group_size=" << cur_moe->_config.group_size
-                               << ", gate_up_group_size=" << _gate_up_group_size << ", down_group_size=" << _down_group_size << std::endl;
+                               << ", gate_group_size=" << _gate_group_size << ", up_group_size=" << _up_group_size
+                               << ", down_group_size=" << _down_group_size << std::endl;
+    }
+
+    void init(const RuntimeParams& params) {
+        auto cur_moe = params.typed_desc<moe_3gemm_fused_compressed>();
+        _hidden_size = static_cast<int>(cur_moe->_config.hidden_size);
+        _intermediate_size = static_cast<int>(cur_moe->_config.inter_size);
+        _gate_group_size = static_cast<int>(get_proj_group_size(params, 0));
+        _up_group_size = static_cast<int>(get_proj_group_size(params, 1));
+        _down_group_size = static_cast<int>(get_proj_group_size(params, 2));
+        _activation_type = cur_moe->_config.activation_type;
+        GPU_DEBUG_TRACE_DETAIL << "[DEBUG] moe_3gemm_swiglu_opt prefill: group_size=" << cur_moe->_config.group_size
+                               << ", gate_group_size=" << _gate_group_size << ", up_group_size=" << _up_group_size
+                               << ", down_group_size=" << _down_group_size << std::endl;
     }
 
     void init_dnnl_weights(const std::shared_ptr<const moe_3gemm_fused_compressed>& cur_moe,
@@ -1832,20 +1860,26 @@ public:
             const size_t num_groups = (scale_shape.size() >= 3) ? scale_shape[2] : 1;
             return (num_groups <= 1) ? static_cast<int>(ic) : static_cast<int>(ic / num_groups);
         };
+        if (moe_fusion_wei_addr.scale[0]) {
+            _gate_group_size = ic_group_size_from_scale(_hidden_size, moe_fusion_wei_addr.scale[0]);
+        }
+        if (moe_fusion_wei_addr.scale[1]) {
+            _up_group_size = ic_group_size_from_scale(_hidden_size, moe_fusion_wei_addr.scale[1]);
+        }
+        if (moe_fusion_wei_addr.scale[2]) {
+            _down_group_size = ic_group_size_from_scale(_intermediate_size, moe_fusion_wei_addr.scale[2]);
+        }
         for (size_t j = 0; j < cur_moe->_config.num_expert; j++) {
             auto& dnnl_weights = _dnnl_weights[j];
             dnnl_weights.resize(3);
             dnnl_weights[0].ic = _hidden_size;
-            dnnl_weights[0].ic_group_size =
-                moe_fusion_wei_addr.scale[0] ? ic_group_size_from_scale(_hidden_size, moe_fusion_wei_addr.scale[0]) : _gate_up_group_size;
+            dnnl_weights[0].ic_group_size = _gate_group_size;
             dnnl_weights[0].oc = _intermediate_size;
             dnnl_weights[1].ic = _hidden_size;
-            dnnl_weights[1].ic_group_size =
-                moe_fusion_wei_addr.scale[1] ? ic_group_size_from_scale(_hidden_size, moe_fusion_wei_addr.scale[1]) : _gate_up_group_size;
+            dnnl_weights[1].ic_group_size = _up_group_size;
             dnnl_weights[1].oc = _intermediate_size;
             dnnl_weights[2].ic = _intermediate_size;
-            dnnl_weights[2].ic_group_size =
-                moe_fusion_wei_addr.scale[2] ? ic_group_size_from_scale(_intermediate_size, moe_fusion_wei_addr.scale[2]) : _down_group_size;
+            dnnl_weights[2].ic_group_size = _down_group_size;
             dnnl_weights[2].oc = _hidden_size;
             if (should_validate_dnnl_weights()) {
                 for (int i = 0; i < 3; i++) {
@@ -1930,6 +1964,17 @@ public:
         const auto is_valid_zp = [&](const memory::ptr& m) {
             return gemm_has_zp(config_has_zp, m);
         };
+        const auto shared_gs_from_scale = [](int ic, const memory::ptr& scale_mem, int fallback) {
+            if (!scale_mem) {
+                return fallback;
+            }
+            const auto& s = scale_mem->get_layout().get_shape();
+            const size_t num_groups = s.size() >= 3 ? s[2] : 1;
+            return num_groups <= 1 ? ic : static_cast<int>(ic / num_groups);
+        };
+        const int shared_gate_gs = shared_gs_from_scale(_hidden_size, addr.shared_scale[0], _shared_gate_up_group_size);
+        const int shared_up_gs = shared_gs_from_scale(_hidden_size, addr.shared_scale[1], _shared_gate_up_group_size);
+        const int shared_down_gs = shared_gs_from_scale(_shared_intermediate_size, addr.shared_scale[2], _shared_down_group_size);
 
         auto entry = std::make_shared<SharedExpertCached>();
 
@@ -1938,9 +1983,9 @@ public:
         auto up_w = convert2dnnl(addr.shared_weight[1], {_hidden_size, _shared_intermediate_size}, dnnl::memory::format_tag::ba);
         auto up_s =
             addr.shared_scale[1]
-                ? convert2dnnl(addr.shared_scale[1], {_hidden_size / _shared_gate_up_group_size, _shared_intermediate_size}, dnnl::memory::format_tag::ab)
+                ? convert2dnnl(addr.shared_scale[1], {_hidden_size / shared_up_gs, _shared_intermediate_size}, dnnl::memory::format_tag::ab)
                 : dnnl::memory();
-        auto up_z = is_valid_zp(addr.shared_zp[1]) ? convert_zp2dnnl(addr.shared_zp[1], _hidden_size / _shared_gate_up_group_size, _shared_intermediate_size, 0)
+        auto up_z = is_valid_zp(addr.shared_zp[1]) ? convert_zp2dnnl(addr.shared_zp[1], _hidden_size / shared_up_gs, _shared_intermediate_size, 0)
                                                    : dnnl::memory();
         entry->up_proj = onednn_linear::create(eng,
                                                dnnl::memory::data_type::f16,
@@ -1948,7 +1993,7 @@ public:
                                                batch,
                                                _hidden_size,
                                                _shared_intermediate_size,
-                                               _shared_gate_up_group_size,
+                                               shared_up_gs,
                                                t::none,
                                                up_w,
                                                up_s,
@@ -1959,10 +2004,10 @@ public:
         auto gate_w = convert2dnnl(addr.shared_weight[0], {_hidden_size, _shared_intermediate_size}, dnnl::memory::format_tag::ba);
         auto gate_s =
             addr.shared_scale[0]
-                ? convert2dnnl(addr.shared_scale[0], {_hidden_size / _shared_gate_up_group_size, _shared_intermediate_size}, dnnl::memory::format_tag::ab)
+                ? convert2dnnl(addr.shared_scale[0], {_hidden_size / shared_gate_gs, _shared_intermediate_size}, dnnl::memory::format_tag::ab)
                 : dnnl::memory();
         auto gate_z = is_valid_zp(addr.shared_zp[0])
-                          ? convert_zp2dnnl(addr.shared_zp[0], _hidden_size / _shared_gate_up_group_size, _shared_intermediate_size, 0)
+                          ? convert_zp2dnnl(addr.shared_zp[0], _hidden_size / shared_gate_gs, _shared_intermediate_size, 0)
                           : dnnl::memory();
         entry->gate_proj = onednn_linear::create(eng,
                                                  dnnl::memory::data_type::f16,
@@ -1970,7 +2015,7 @@ public:
                                                  batch,
                                                  _hidden_size,
                                                  _shared_intermediate_size,
-                                                 _shared_gate_up_group_size,
+                                                 shared_gate_gs,
                                                  t::with_gate_act_bin_mul,
                                                  gate_w,
                                                  gate_s,
@@ -2006,9 +2051,9 @@ public:
         auto down_w = convert2dnnl(addr.shared_weight[2], {_shared_intermediate_size, _hidden_size}, dnnl::memory::format_tag::ba);
         auto down_s =
             addr.shared_scale[2]
-                ? convert2dnnl(addr.shared_scale[2], {_shared_intermediate_size / _shared_down_group_size, _hidden_size}, dnnl::memory::format_tag::ab)
+                ? convert2dnnl(addr.shared_scale[2], {_shared_intermediate_size / shared_down_gs, _hidden_size}, dnnl::memory::format_tag::ab)
                 : dnnl::memory();
-        auto down_z = is_valid_zp(addr.shared_zp[2]) ? convert_zp2dnnl(addr.shared_zp[2], _shared_intermediate_size / _shared_down_group_size, _hidden_size, 0)
+        auto down_z = is_valid_zp(addr.shared_zp[2]) ? convert_zp2dnnl(addr.shared_zp[2], _shared_intermediate_size / shared_down_gs, _hidden_size, 0)
                                                      : dnnl::memory();
         entry->down_proj = onednn_linear::create(eng,
                                                  dnnl::memory::data_type::f16,
@@ -2016,7 +2061,7 @@ public:
                                                  batch,
                                                  _shared_intermediate_size,
                                                  _hidden_size,
-                                                 _shared_down_group_size,
+                                                 shared_down_gs,
                                                  t::with_bin_mul_sum,
                                                  down_w,
                                                  down_s,
@@ -2107,7 +2152,7 @@ public:
         }
         const kernel_impl_params* impl_params = reinterpret_cast<kernel_impl_params*>(ib.getKernelImplParams());
         auto cur_moe = impl_params->typed_desc<moe_3gemm_fused_compressed>();
-        init(cur_moe);
+        init(*impl_params);
         if (cur_moe->_otd.lru_expert_num > 0) {
             _weight_provider = std::make_shared<OffloadExpertWeightProvider>(cur_moe->_otd.lru_expert_num,
                                                                              cur_moe->_config,
@@ -2128,7 +2173,8 @@ public:
         cur_moe->_dnnl_weights = _dnnl_weights;
         cur_moe->_hidden_size = _hidden_size;
         cur_moe->_intermediate_size = _intermediate_size;
-        cur_moe->_gate_up_group_size = _gate_up_group_size;
+        cur_moe->_gate_group_size = _gate_group_size;
+        cur_moe->_up_group_size = _up_group_size;
         cur_moe->_down_group_size = _down_group_size;
         cur_moe->_weight_provider = _weight_provider;  // shared across clones within the same network
         cur_moe->force_gpu_mask_gen_prefill = force_gpu_mask_gen_prefill;
@@ -2864,21 +2910,21 @@ public:
             auto bin_md = dnnl::memory::desc::grouped(dnnl::memory::dims{total_tokens, N_gu}, a_dt, 0, num_experts, dnnl::memory::data_type::s32);
             gate_po.append_binary(dnnl::algorithm::binary_mul, bin_md);
 
-            gk->gate_pd = make_pd(K_gu, N_gu, _gate_up_group_size, gw_dt, 0, gate_po);
+            gk->gate_pd = make_pd(K_gu, N_gu, _gate_group_size, gw_dt, 0, gate_po);
             gk->gate_prim = dnnl::matmul(gk->gate_pd);
             gk->gate_has_post_ops = true;
             gk->gate_bin_po_idx = 1;  // eltwise is index 0, binary is index 1
         }
-        gk->gate_scale_md = make_quant_md(num_experts, K_gu, _gate_up_group_size, N_gu, dnnl::memory::data_type::f16);
+        gk->gate_scale_md = make_quant_md(num_experts, K_gu, _gate_group_size, N_gu, dnnl::memory::data_type::f16);
         if (has_zp[0]) {
-            gk->gate_zp_md = make_quant_md(num_experts, K_gu, _gate_up_group_size, N_gu, zp_dts[0]);
+            gk->gate_zp_md = make_quant_md(num_experts, K_gu, _gate_group_size, N_gu, zp_dts[0]);
         }
 
-        gk->up_pd = make_pd(K_gu, N_gu, _gate_up_group_size, uw_dt, 1, dnnl::post_ops());
+        gk->up_pd = make_pd(K_gu, N_gu, _up_group_size, uw_dt, 1, dnnl::post_ops());
         gk->up_prim = dnnl::matmul(gk->up_pd);
-        gk->up_scale_md = gk->gate_scale_md;
+        gk->up_scale_md = make_quant_md(num_experts, K_gu, _up_group_size, N_gu, dnnl::memory::data_type::f16);
         if (has_zp[1]) {
-            gk->up_zp_md = make_quant_md(num_experts, K_gu, _gate_up_group_size, N_gu, zp_dts[1]);
+            gk->up_zp_md = make_quant_md(num_experts, K_gu, _up_group_size, N_gu, zp_dts[1]);
         }
 
         gk->down_pd = make_pd(K_d, N_d, _down_group_size, dw_dt, 2, dnnl::post_ops());
