@@ -41,7 +41,7 @@ bool only_inserts_unit_axis(const ov::Node& expansion, size_t axis) {
     }
     if (ov::is_type<ov::op::v0::Unsqueeze>(&expansion)) {
         const auto axes = ov::as_type_ptr<ov::op::v0::Constant>(expansion.get_input_node_shared_ptr(1));
-        if (!axes || axes->get_size() != 1) {
+        if (!axes || ov::shape_size(axes->get_shape()) != 1) {
             return false;
         }
         const auto inserted_axis = axes->cast_vector<int64_t>().front();
@@ -71,10 +71,11 @@ std::optional<size_t> get_broadcast_axis(const ov::op::v3::Broadcast& broadcast)
     if (target && values.size() != in.size()) {
         return std::nullopt;
     }
+    const bool static_output = out.is_static();
     size_t target_differences = 0;
     std::optional<size_t> axis;
     for (size_t i = 0; i < in.size(); ++i) {
-        if (target && (out.is_static() ? in[i] != values[i] : values[i] != 1)) {
+        if (target && (static_output ? in[i] != values[i] : values[i] != 1)) {
             ++target_differences;
         }
         if (in[i] == 1 && out[i].is_static() && out[i].get_length() > 1) {
