@@ -147,6 +147,12 @@ std::optional<std::string> ELFMainScheduleSection::get_individual_runtime_requir
                                     : std::nullopt;
 }
 
+void ELFMainScheduleSection::set_tensor_source(const std::shared_ptr<ov::Tensor>& tensor_source) {
+    auto* schedule = std::get_if<ov::Tensor>(&m_graph_or_schedule);
+    OPENVINO_ASSERT(schedule, INVALID_STATE_MESSAGE);
+    *schedule = ov::Tensor(*schedule, tensor_source);
+}
+
 ELFInitSchedulesSection::ELFInitSchedulesSection(
     const std::shared_ptr<IGraph>& weightless_graph,
     const std::function<std::string(const std::string&)>& encryption_callback)
@@ -329,6 +335,14 @@ std::optional<std::shared_ptr<ISection>> ELFInitSchedulesSection::decode(const o
     return std::make_shared<ELFInitSchedulesSection>(std::move(init_schedules), nullptr);
 }
 
+void ELFInitSchedulesSection::set_tensor_source(const std::shared_ptr<ov::Tensor>& tensor_source) {
+    auto* schedules = std::get_if<std::vector<ov::Tensor>>(&m_graph_or_schedules);
+    OPENVINO_ASSERT(schedules, INVALID_STATE_MESSAGE);
+    for (ov::Tensor& schedule : *schedules) {
+        schedule = ov::Tensor(schedule, tensor_source);
+    }
+}
+
 DynamicScheduleSection::DynamicScheduleSection(
     const std::shared_ptr<IGraph>& graph,
     const std::function<std::string(const std::string&)>& encryption_callback)
@@ -397,6 +411,10 @@ std::optional<std::shared_ptr<ISection>> DynamicScheduleSection::decode(const ov
 
 std::optional<std::string> DynamicScheduleSection::get_individual_runtime_requirements() const {
     return m_impl.get_individual_runtime_requirements();
+}
+
+void DynamicScheduleSection::set_tensor_source(const std::shared_ptr<ov::Tensor>& tensor_source) {
+    m_impl.set_tensor_source(tensor_source);
 }
 
 }  // namespace intel_npu

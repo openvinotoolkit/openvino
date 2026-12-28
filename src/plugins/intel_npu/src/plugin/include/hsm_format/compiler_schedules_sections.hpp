@@ -83,6 +83,8 @@ public:
      */
     std::optional<std::string> get_individual_runtime_requirements() const override;
 
+    void set_tensor_source(const std::shared_ptr<ov::Tensor>& tensor_source);
+
 private:
     /**
      * @brief Where the compiler schedule is found. Either the graph or the current class handles ownership.
@@ -172,6 +174,8 @@ public:
      */
     void decrypt(const std::function<std::string(const std::string&)>& decryption_callback);
 
+    void set_tensor_source(const std::shared_ptr<ov::Tensor>& tensor_source);
+
 private:
     /**
      * @brief Where the compiler schedules are found. Either the graph or the current class handles ownership.
@@ -256,6 +260,8 @@ public:
      * @brief Extracts the compiler requirements for the current schedule
      */
     std::optional<std::string> get_individual_runtime_requirements() const override;
+
+    void set_tensor_source(const std::shared_ptr<ov::Tensor>& tensor_source);
 
 private:
     /**

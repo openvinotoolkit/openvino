@@ -94,12 +94,6 @@ std::shared_ptr<ov::Tensor> get_tensor_source_as_pointer(BlobSource& blob_source
     return nullptr;
 }
 
-bool is_encryption_flag_true(const HSMSectionsRegistry& hsm_sections_registry) {
-    const auto encryption_flag_section = std::dynamic_pointer_cast<EncryptedSchedulesFlagSection>(
-        hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG));
-    return encryption_flag_section != nullptr ? encryption_flag_section->get_flag() : false;
-}
-
 /**
  * @brief Creates an "ov::Model" object which contains only the given "parameter" and "result" nodes.
  * @details Using an "ov::Model" object to create the "CompiledModel" is the preferred way of using the OV API.
@@ -476,6 +470,8 @@ public:
         }
 
         verify_valid_sections();
+        // TODO deleted comment
+        set_tensor_source();
     }
 
     /**
@@ -562,6 +558,21 @@ private:
                         1);
     }
 
+    void set_tensor_source() {
+        for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::ELF_MAIN_SCHEDULE)) {
+            m_logger.debug("Decrypting a compiler main schedule");
+            std::dynamic_pointer_cast<ELFMainScheduleSection>(section)->set_tensor_source(m_tensor_source);
+        }
+        for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::ELF_INIT_SCHEDULES)) {
+            m_logger.debug("Decrypting some compiler init schedules");
+            std::dynamic_pointer_cast<ELFInitSchedulesSection>(section)->set_tensor_source(m_tensor_source);
+        }
+        for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::DYNAMIC_SCHEDULE)) {
+            m_logger.debug("Decrypting a dynamic compiler schedule");
+            std::dynamic_pointer_cast<DynamicScheduleSection>(section)->set_tensor_source(m_tensor_source);
+        }
+    }
+
     /**
      * @brief Decrypts all compiler payloads (either a dynamic schedule or main schedule + init schedules if applicable)
      * if:
@@ -602,43 +613,23 @@ private:
     }
 
     ov::Tensor extract_main_schedule() const override {
-        const bool payload_was_encrypted = is_encryption_flag_true(m_hsm_sections_registry);
-
         const auto main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(
             m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
         if (main_schedule_section) {
-            // If `import_model(ov::Tensor)` was called, then we may want to keep the original tensor source alive. We
-            // do so by attaching its shared pointer to the view tensors corresponding to compiler schedules.
-            // However, if the schedules were decrypted, then the schedules are actually allocated tensors, so we
-            // shouldn't keep the original tensor alive in this case
-            return ov::Tensor(main_schedule_section->get_schedule(),
-                              !payload_was_encrypted ? m_tensor_source : nullptr);
+            return main_schedule_section->get_schedule();
         }
 
         const auto dynamic_schedule_section = std::dynamic_pointer_cast<DynamicScheduleSection>(
             m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
         OPENVINO_ASSERT(dynamic_schedule_section, MISSING_MAIN_SCHEDULE_MESSAGE);
-        return ov::Tensor(dynamic_schedule_section->get_schedule(), !payload_was_encrypted ? m_tensor_source : nullptr);
+        return dynamic_schedule_section->get_schedule();
     }
 
     std::optional<std::vector<ov::Tensor>> extract_init_schedules() const override {
         const auto init_schedules_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
             m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
-        if (!init_schedules_section) {
-            return std::nullopt;
-        }
 
-        const bool payload_was_encrypted = is_encryption_flag_true(m_hsm_sections_registry);
-        std::vector<ov::Tensor> init_schedules = init_schedules_section->get_schedules();
-        for (ov::Tensor& schedule : init_schedules) {
-            // If `import_model(ov::Tensor)` was called, then we may want to keep the original tensor source alive. We
-            // do so by attaching its shared pointer to the view tensors corresponding to compiler schedules.
-            // However, if the schedules were decrypted, then the schedules are actually allocated tensors, so we
-            // shouldn't keep the original tensor alive in this case
-            schedule = ov::Tensor(schedule, !payload_was_encrypted ? m_tensor_source : nullptr);
-        }
-
-        return init_schedules;
+        return init_schedules_section ? std::make_optional(init_schedules_section->get_schedules()) : std::nullopt;
     }
 
     std::optional<int64_t> extract_batch_size() const override {
