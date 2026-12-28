@@ -51,6 +51,10 @@
 
 // to access and change C pooling primitive desc internal padding field
 
+#if defined(OPENVINO_ARCH_X86_64)
+#    include <cpu/x64/cpu_isa_traits.hpp>
+#endif
+
 #if defined(OV_CPU_WITH_ACL)
 #    include <arm_compute/core/CoreTypes.h>
 #    include <arm_compute/core/TensorInfo.h>
@@ -624,12 +628,31 @@ bool Pooling::created() const {
 bool Pooling::canFuse(const NodePtr& node) const {
     // The oneDNN reference pooling applies a FakeQuantize fused into an average pooling twice, so the FakeQuantize
     // stays a separate node when the pooling runs on it. A dilated pooling always does, because the x64 jit pooling
-    // does not support dilation.
+    // does not support dilation. So does a small pooling on x64 without AVX-512 (see below).
     if (std::any_of(poolingAttrs.dilation.begin(), poolingAttrs.dilation.end(), [](const ptrdiff_t d) {
             return d != 1;
         })) {
         return false;
     }
+#if defined(OPENVINO_ARCH_X86_64)
+    // Without AVX-512, the oneDNN int8 jit pooling rejects tensors with fewer than 16 elements (safe_load_n_store)
+    // and the reference pooling runs (openvinotoolkit/openvino#41022). Dynamic shapes are checked at their min dims.
+    if (!dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core)) {
+        const auto& inDims = getInputShapeAtPort(0).getMinDims();
+        const auto& outDims = getOutputShapeAtPort(0).getMinDims();
+        auto atLeastOne = [](const Dim d) {
+            return std::max<Dim>(d, 1);
+        };
+        size_t work = atLeastOne(inDims[0]) * atLeastOne(inDims[1]);
+        for (size_t i = 2; i < inDims.size(); i++) {
+            work *= std::min(atLeastOne(inDims[i]), atLeastOne(outDims[i]));
+        }
+        constexpr size_t minJitWork = 16;  // u8/i8 dst limit, conservative for f32 dst
+        if (work < minJitWork) {
+            return false;
+        }
+    }
+#endif
 #if defined(OV_CPU_WITH_ACL)
     // A pooling that the ACL executor does not support runs on the oneDNN reference pooling.
     // This is the same check that getSupportedDescriptors uses to select the executor.
