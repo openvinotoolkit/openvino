@@ -3414,3 +3414,55 @@ TEST(concat_5d_bzyxf_impl, two_fused_activations) {
             ASSERT_EQ(out[f * spatial + s], std::min(std::max(ref[i][fi * spatial + s], 0.f), 5.f)) << "f=" << f << " s=" << s;
     }
 }
+
+// A bzyxf reorder that is also a network output must keep its format when its concat falls back to a bfzyx constant.
+TEST(concat_5d_bzyxf_impl, output_reorder_with_constant_fallback) {
+    auto& engine = get_test_engine();
+    const std::vector<ov::Shape> shapes = {{1, 8, 4, 6, 5}, {1, 3, 4, 6, 5}};
+    const ov::Shape out_shape = {1, 11, 4, 6, 5};
+    const size_t spatial = 4 * 6 * 5;
+
+    std::vector<std::vector<float>> ref;
+    for (size_t i = 0; i < shapes.size(); ++i) {
+        std::vector<float> vals(ov::shape_size(shapes[i]));
+        for (size_t k = 0; k < vals.size(); ++k)
+            vals[k] = static_cast<float>(static_cast<int>((k * 7 + i) % 17) - 8);
+        ref.push_back(std::move(vals));
+    }
+    const layout in_layout{ov::PartialShape(shapes[0]), data_types::f32, format::bfzyx};
+    auto input = engine.allocate_memory(in_layout);
+    set_values(input, ref[0]);
+    auto const_mem = engine.allocate_memory({ov::PartialShape(shapes[1]), data_types::f32, format::bfzyx});
+    set_values(const_mem, ref[1]);
+
+    topology topo;
+    topo.add(input_layout("input0", in_layout));
+    topo.add(data("const1", const_mem));
+    topo.add(reorder("to_fmt0", input_info("input0"), format::bzyxf, data_types::f32));
+    topo.add(concatenation("concat", {input_info("to_fmt0"), input_info("const1")}, 1));
+    topo.add(reorder("out", input_info("concat"), format::bfzyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(false));
+    config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"to_fmt0", "out"}));
+    network net(engine, topo, config);
+    net.set_input_data("input0", input);
+
+    auto outputs = net.execute();
+    auto fmt_mem = outputs.at("to_fmt0").get_memory();
+    ASSERT_EQ(fmt_mem->get_layout().format, format::bzyxf);
+    {
+        const size_t features = shapes[0][1];
+        mem_lock<float> out(fmt_mem, get_test_stream());
+        for (size_t f = 0; f < features; ++f)
+            for (size_t s = 0; s < spatial; ++s)
+                ASSERT_EQ(out[s * features + f], ref[0][f * spatial + s]) << "to_fmt0 f=" << f << " s=" << s;
+    }
+    mem_lock<float> out(outputs.at("out").get_memory(), get_test_stream());
+    for (size_t f = 0; f < out_shape[1]; ++f) {
+        const size_t i = f < shapes[0][1] ? 0 : 1;
+        const size_t fi = i == 0 ? f : f - shapes[0][1];
+        for (size_t s = 0; s < spatial; ++s)
+            ASSERT_EQ(out[f * spatial + s], ref[i][fi * spatial + s]) << "out f=" << f << " s=" << s;
+    }
+}
