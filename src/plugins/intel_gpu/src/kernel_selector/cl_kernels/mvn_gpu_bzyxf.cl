@@ -16,40 +16,55 @@
 
 #if MVN_KERNEL_STATS || MVN_KERNEL_FINALIZE
 
-// f32 M2 can overflow while the channel variance is finite, so f32 accumulates M2 / S_SIZE, scaling each factor
-// by rsqrt(S_SIZE) before multiplying; every partial then stays below the final variance.
+// Means are kept as unevaluated sums hi + lo: each work-item runs Welford on x minus its first value and merges
+// renormalize with an exact two-sum, so rounding follows the spread of the data rather than the ulp of its magnitude.
+// f32 works on x / 2, so differences of opposite extremes cannot overflow, and keeps two M2 accumulators: a raw one,
+// exact for small variances, and one pre-divided by S_SIZE (each factor by rsqrt) that cannot overflow while the
+// variance is finite. The raw one is used unless it overflowed, in which case scaled-away contributions are negligible.
 #define SCALED_M2 (INPUT0_TYPE_SIZE == 4)
-#define RSQRT_S   rsqrt((float)S_SIZE)
-
-// mean + (x - mean) * w with one rounding; only when x - mean overflows (opposite extremes) is it formed at half scale.
-inline float FUNC(mean_step)(float mean, float x, float w) {
-    const float d = x - mean;
-    return isinf(d) ? (mean * 0.5f + (x * 0.5f - mean * 0.5f) * w) * 2.f : mean + d * w;
-}
-
-// (x - mean) / sqrt(S_SIZE) without overflowing the difference.
-inline float FUNC(scaled_diff)(float x, float mean) {
-    const float d = x - mean;
-    return isinf(d) ? (x * 0.5f - mean * 0.5f) * RSQRT_S * 2.f : d * RSQRT_S;
-}
-
-// Chan et al. merge of (count, mean, M2) accumulators; FUNC keeps it per kernel since SCALED_M2 depends on the type.
-inline void FUNC(merge_stats)(float* n, float* mean, float* m2, float nb, float mb, float m2b) {
-    const float total = *n + nb;
-    if (total > 0.f) {
-        const float frac = nb / total;
 #if SCALED_M2
-        const float ds = FUNC_CALL(scaled_diff)(mb, *mean);
-        *mean = FUNC_CALL(mean_step)(*mean, mb, frac);
-        *m2 += m2b + ds * (ds * ((*n) * frac));
+#   define TO_STAT(x)    ((x) * 0.5f)
+#   define FROM_STAT(m)  ((m) * 2.f)
+#   define M2_PROD(a, b) (((a) * rsqrt((float)S_SIZE)) * (((b) * rsqrt((float)S_SIZE)) * 4.f))
 #else
-        const float d = mb - *mean;
-        *mean += d * frac;
-        // n * frac <= min(n, nb): scale before squaring so an outlier cannot overflow d * d * n.
-        *m2 += m2b + d * (d * ((*n) * frac));
+#   define TO_STAT(x)    (x)
+#   define FROM_STAT(m)  (m)
 #endif
-        *n = total;
+
+// Renormalizes hi + lo so that hi is the rounded sum and lo its exact error.
+inline void FUNC(two_sum)(float* hi, float* lo) {
+    const float s = *hi + *lo;
+    const float bh = s - *hi;
+    *lo = (*hi - (s - bh)) + (*lo - bh);
+    *hi = s;
+}
+
+// Chan et al. merge of (count, mean = hi + lo, raw M2, scaled M2) accumulators; FUNC keeps it per kernel since
+// SCALED_M2 depends on the type.
+inline void FUNC(merge_stats)(float* n, float* hi, float* lo, float* m2, float* m2s,
+                              float nb, float hb, float lb, float m2b, float m2sb) {
+    if (nb == 0.f)
+        return;
+    if (*n == 0.f) {
+        *n = nb;
+        *hi = hb;
+        *lo = lb;
+        *m2 = m2b;
+        *m2s = m2sb;
+        return;
     }
+    const float total = *n + nb;
+    const float frac = nb / total;
+    const float d = (hb - *hi) + (lb - *lo);
+    *lo += d * frac;
+    FUNC_CALL(two_sum)(hi, lo);
+    // n * frac <= min(n, nb): scale before squaring so an outlier cannot overflow d * d * n.
+    const float w = (*n) * frac;
+    *m2 += m2b + d * (d * w);
+#if SCALED_M2
+    *m2s += m2sb + M2_PROD(d, d * w);
+#endif
+    *n = total;
 }
 
 #endif
@@ -70,58 +85,74 @@ KERNEL(mvn_bzyxf_stats)(const __global INPUT0_TYPE* input, __global float* parti
     float cnt = 0.f;
     float mean[F_NUM];
     float m2[F_NUM];
+#if SCALED_M2
+    float m2s[F_NUM];
+#endif
     unroll_for (uint f = 0; f < F_NUM; ++f) {
         mean[f] = 0.f;
         m2[f] = 0.f;
+#if SCALED_M2
+        m2s[f] = 0.f;
+#endif
     }
 
-    // Per-work-item Welford update.
+    // Per-work-item Welford update on x minus the work-item's first value.
+    const __global INPUT0_TYPE* first = in_b + min((uint)get_global_id(0), (uint)S_SIZE - 1) * F_NUM;
     for (uint s = get_global_id(0); s < S_SIZE; s += GWS) {
         const __global INPUT0_TYPE* p = in_b + s * F_NUM;
         cnt += 1.f;
         const float rcp = 1.f / cnt;
         unroll_for (uint f = 0; f < F_NUM; ++f) {
-            const float v = (float)p[f];
-#if SCALED_M2
-            const float ds = FUNC_CALL(scaled_diff)(v, mean[f]);
-            mean[f] = FUNC_CALL(mean_step)(mean[f], v, rcp);
-            m2[f] = fma(ds, FUNC_CALL(scaled_diff)(v, mean[f]), m2[f]);
-#else
-            const float d = v - mean[f];
+            const float y = TO_STAT((float)p[f]) - TO_STAT((float)first[f]);
+            const float d = y - mean[f];
             mean[f] += d * rcp;
-            m2[f] = fma(d, v - mean[f], m2[f]);
+            m2[f] = fma(d, y - mean[f], m2[f]);
+#if SCALED_M2
+            m2s[f] += M2_PROD(d, y - mean[f]);
 #endif
         }
     }
 
-    __local float slm[SG_NUM * F_NUM * 3];
+    __local float slm[SG_NUM * F_NUM * 5];
     unroll_for (uint f = 0; f < F_NUM; ++f) {
         float n = cnt;
-        float m = mean[f];
+        float h = TO_STAT((float)first[f]);
+        float l = mean[f];
         float q = m2[f];
+#if SCALED_M2
+        float qs = m2s[f];
+#else
+        float qs = 0.f;
+#endif
+        FUNC_CALL(two_sum)(&h, &l);
         for (uint off = SIMD / 2; off > 0; off >>= 1) {
-            FUNC_CALL(merge_stats)(&n, &m, &q, _sub_group_shuffle(n, sglid ^ off), _sub_group_shuffle(m, sglid ^ off),
-                                   _sub_group_shuffle(q, sglid ^ off));
+            FUNC_CALL(merge_stats)(&n, &h, &l, &q, &qs, _sub_group_shuffle(n, sglid ^ off),
+                                   _sub_group_shuffle(h, sglid ^ off), _sub_group_shuffle(l, sglid ^ off),
+                                   _sub_group_shuffle(q, sglid ^ off), _sub_group_shuffle(qs, sglid ^ off));
         }
         if (sglid == 0) {
-            slm[(sgid * F_NUM + f) * 3] = n;
-            slm[(sgid * F_NUM + f) * 3 + 1] = m;
-            slm[(sgid * F_NUM + f) * 3 + 2] = q;
+            slm[(sgid * F_NUM + f) * 5] = n;
+            slm[(sgid * F_NUM + f) * 5 + 1] = h;
+            slm[(sgid * F_NUM + f) * 5 + 2] = l;
+            slm[(sgid * F_NUM + f) * 5 + 3] = q;
+            slm[(sgid * F_NUM + f) * 5 + 4] = qs;
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     const uint lid = get_local_id(0);
     if (lid < F_NUM) {
-        float n = 0.f, m = 0.f, q = 0.f;
+        float n = 0.f, h = 0.f, l = 0.f, q = 0.f, qs = 0.f;
         for (uint i = 0; i < SG_NUM; ++i) {
-            const uint idx = (i * F_NUM + lid) * 3;
-            FUNC_CALL(merge_stats)(&n, &m, &q, slm[idx], slm[idx + 1], slm[idx + 2]);
+            const uint idx = (i * F_NUM + lid) * 5;
+            FUNC_CALL(merge_stats)(&n, &h, &l, &q, &qs, slm[idx], slm[idx + 1], slm[idx + 2], slm[idx + 3], slm[idx + 4]);
         }
-        const uint out = ((b * GROUPS + group) * F_NUM + lid) * 3;
+        const uint out = ((b * GROUPS + group) * F_NUM + lid) * 5;
         partial[out] = n;
-        partial[out + 1] = m;
-        partial[out + 2] = q;
+        partial[out + 1] = h;
+        partial[out + 2] = l;
+        partial[out + 3] = q;
+        partial[out + 4] = qs;
     }
 }
 
@@ -131,18 +162,20 @@ KERNEL(mvn_bzyxf_finalize)(const __global INPUT0_TYPE* input, const __global flo
     const uint f = get_global_id(0);
     const uint b = get_global_id(1);
 
-    float n = 0.f, mean = 0.f, m2 = 0.f;
+    float n = 0.f, h = 0.f, l = 0.f, m2 = 0.f, m2s = 0.f;
     for (uint g = 0; g < GROUPS; ++g) {
-        const uint idx = ((b * GROUPS + g) * F_NUM + f) * 3;
-        FUNC_CALL(merge_stats)(&n, &mean, &m2, partial[idx], partial[idx + 1], partial[idx + 2]);
+        const uint idx = ((b * GROUPS + g) * F_NUM + f) * 5;
+        FUNC_CALL(merge_stats)(&n, &h, &l, &m2, &m2s, partial[idx], partial[idx + 1], partial[idx + 2], partial[idx + 3],
+                               partial[idx + 4]);
     }
 #if SCALED_M2
-    const float var = fmax(m2, 0.f);
+    // m2 is in (x / 2)^2 units
+    const float var = fmax(isinf(m2) ? m2s : m2 / S_SIZE * 4.f, 0.f);
 #else
     const float var = fmax(m2 / S_SIZE, 0.f);
 #endif
 
-    stats[(b * F_NUM + f) * 2] = mean;
+    stats[(b * F_NUM + f) * 2] = FROM_STAT(h + l);
 #if NORMALIZE_VARIANCE
 #   if defined EPS_OUTSIDE_SQRT
     stats[(b * F_NUM + f) * 2 + 1] = 1.f / (sqrt(var) + EPSILON);
@@ -194,4 +227,6 @@ KERNEL(mvn_bzyxf_normalize)(
 #undef IN_BATCH
 #undef SG_NUM
 #undef SCALED_M2
-#undef RSQRT_S
+#undef TO_STAT
+#undef FROM_STAT
+#undef M2_PROD
