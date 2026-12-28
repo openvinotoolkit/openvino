@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-28-09-36-16-608-52252796291",
+  "timestamp": "2026-12-28T09:36:16Z",
+  "run_id": "52252796291",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52252796291",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "01bc676cf5492b10c15701f7511ed804acf1397a",
+  "pr_number": "41561",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41561",
+  "author": "ArtemySkrebkov",
+  "category": "Infrastructure",
+  "title": "iGPU unit and func tests cancelled by runner shutdown signal; overall-status gate fails",
+  "signature": "The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled. The operation was canceled.|Infrastructure",
+  "signature_hash": "14c5d48b24e7f016",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "Runner ov-dmz-68 received a shutdown signal about 16 s after job start, while downloading the openvino_package artifact; no tests executed"
+    },
+    {
+      "name": "iGPU Tests (func) / GPU",
+      "conclusion": "failure",
+      "symptom": "Runner ov-dmz-10 received a shutdown signal about 18 s after job start, while downloading the openvino_tests artifact (second download step); no tests executed"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because the two iGPU jobs failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-28T08:47:43.1252876Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.\n2026-12-28T08:47:43.1279087Z context canceled\n2026-12-28T08:47:43.1402958Z ##[error]The operation was canceled.  (job-161610349369, iGPU Tests (unit) / GPU)",
+    "2026-12-28T08:47:45.3460742Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.\n2026-12-28T08:47:45.3540739Z context canceled\n2026-12-28T08:47:45.3629475Z ##[error]The operation was canceled.  (job-161610349451, iGPU Tests (func) / GPU)",
+    "2026-12-28T08:47:44.0679708Z Attempt 1/5 to download and extract artifact\n2026-12-28T08:47:44.0691847Z Making HTTP GET request to blob storage  (job-161610349451, artifact openvino_tests)",
+    "2026-12-28T09:21:20.5945905Z ##[error]Process completed with exit code 1.  (job-161627857584, ci/gha_overall_status)"
+  ],
+  "root_cause": "Both self-hosted iGPU runners in the intel-gpu runner group (ov-dmz-68 for the unit job, ov-dmz-10 for the func job) received a runner shutdown signal within about 2 seconds of each other, roughly 16-18 s after their jobs started. The jobs were still in the artifact download step (openvino_package for unit, openvino_tests for func), so no test binary ran and no test assertion failed. The runner service was stopped or the job was cancelled from outside the repository. The gha_overall_status gate exits 1 only because both iGPU jobs have conclusion failure. The triggering commit 01bc676cf5492b10c15701f7511ed804acf1397a (PR #41561, test-only addition of GPU custom-op import tests) is not implicated: the failure occurs before any test code runs. The near-simultaneous shutdown on two runners of the same group suggests a pool-level event such as a runner service restart or maintenance. This cannot be verified from the logs alone.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Re-run the failed iGPU Tests (unit) and iGPU Tests (func) jobs for run 52252796291. No code change is needed.",
+    "Ask the Intel GPU runner owners to check ov-dmz-10 and ov-dmz-68 (intel-gpu group) for service restarts, maintenance or cancellations around 2026-12-28 08:47 UTC.",
+    "Track recurrence of signature 14c5d48b24e7f016. It has now been seen 4 times. Escalate to CI infrastructure if it recurs on the intel-gpu pool."
+  ],
+  "prevention_strategies": "Drain or pause intel-gpu runners before maintenance, and alert on runner service restarts. Treat runner-shutdown cancellations as infrastructure retries rather than test failures, for example by re-running the iGPU jobs automatically when the only error is the runner shutdown signal.",
+  "historical_context": "Pattern 14c5d48b24e7f016 had count 3 before this run: runs 48916624450 and 48916624720 (2026-12-12), and run 52252606640 (2026-12-28 09:21 UTC, commit 80f6058a, where the shutdown hit during gtest-parallel worker execution). Run 48213511273 (2026-12-09) hit the same shutdown message during worker execution under a different hash, efec781c56f4b549. Pattern a9c74b1ea2c2e7f5 covers iGPU unit jobs cancelled by the 80-minute timeout."
+}
