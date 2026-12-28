@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <arm_compute/function_info/ActivationLayerInfo.h>
+#include <arm_compute/runtime/NEON/functions/NEActivationLayer.h>
+
+#include <memory>
 #include <vector>
 
 #include "acl_common_executor.hpp"
@@ -21,6 +25,8 @@ public:
     void updateTensorsShapes(ACLShapes& aclMemoryShapes) override;
 
     arm_compute::Status validateTensorsInfo(const ACLInfos& aclMemoryInfos) override;
+
+    void execute(const MemoryArgs& memory) override;
 
     ACLFunction configureFunction(const ACLTensors& aclMemoryTensors) override;
 
@@ -40,6 +46,9 @@ private:
     std::vector<float> fqInputScale;
     std::vector<float> fqInputShift;
     bool hasQuantizedDst = false;
+    bool scaleDstPerChannel = false;
+    arm_compute::ActivationLayerInfo postScaleActivationInfo;
+    std::unique_ptr<arm_compute::NEActivationLayer> postScaleActivation;
 };
 
 using ACLLowpFullyConnectedExecutorPtr = std::shared_ptr<ACLLowpFullyConnectedExecutor>;

@@ -25,6 +25,7 @@
 #include "nodes/executors/implementation_utils.hpp"
 #include "nodes/executors/memory_arguments.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/core/parallel.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "post_ops.hpp"
 #include "utils/general_utils.h"
@@ -98,6 +99,14 @@ ACLLowpFullyConnectedExecutor::ACLLowpFullyConnectedExecutor(const FCAttrs& attr
         }
     }
 
+    // ACL has no per-channel dequantization for f32 output: get the accumulators (with bias) in f32 and scale them
+    // here. The activation must see the scaled values, so it is taken out of the GEMM and applied after the scales.
+    scaleDstPerChannel = dequantizationScales.size() > 1 && memory.at(ARG_DST)->getPrecision() == ov::element::f32;
+    if (scaleDstPerChannel) {
+        postScaleActivationInfo = gemmInfo.activation_info();
+        gemmInfo.set_activation_info(arm_compute::ActivationLayerInfo());
+    }
+
     packedWeights =
         acl_fc_executor::prepareWeightMemory(memory, context, attrs, aclfcAttrs, expectedWeightFormat, weiTensorInfo);
 }
@@ -110,9 +119,11 @@ bool ACLLowpFullyConnectedExecutor::supports(const FCConfig& config) {
     VERIFY(any_of(dstType(config), ov::element::f32, ov::element::i8, ov::element::u8), UNSUPPORTED_DST_PRECISIONS);
     VERIFY(checkPostOps(config.attrs.postOps), UNSUPPORTED_TYPE_OF_POSTOPS);
     const bool isQuantizedDst = any_of(dstType(config), ov::element::i8, ov::element::u8);
+    const bool hasFakeQuantize = !config.attrs.postOps.empty() &&
+                                 std::any_cast<const FakeQuantizePostOp>(config.attrs.postOps.data()) != nullptr;
+    // FakeQuantize is applied only as the output stage of a quantized destination.
+    VERIFY(isQuantizedDst || !hasFakeQuantize || config.attrs.dqScales.size() <= 1, UNSUPPORTED_TYPE_OF_POSTOPS);
     if (isQuantizedDst) {
-        const bool hasFakeQuantize = !config.attrs.postOps.empty() &&
-                                     std::any_cast<const FakeQuantizePostOp>(config.attrs.postOps.data()) != nullptr;
         VERIFY(hasFakeQuantize, UNSUPPORTED_TYPE_OF_POSTOPS);
         if (!config.descs.at(ARG_BIAS)->empty()) {
             VERIFY(config.descs.at(ARG_BIAS)->getPrecision() == ov::element::i32, UNSUPPORTED_BIAS_PRECISIONS);
@@ -132,7 +143,7 @@ arm_compute::Status ACLLowpFullyConnectedExecutor::validateTensorsInfo(const ACL
     tensor_info->set_quantization_info(arm_compute::QuantizationInfo(1.F));
 
     const auto& tensor_info_weights = aclMemoryInfos[ACLArgs::ACL_WEI];
-    tensor_info_weights->set_quantization_info(dequantizationScales.empty()
+    tensor_info_weights->set_quantization_info(dequantizationScales.empty() || scaleDstPerChannel
                                                    ? arm_compute::QuantizationInfo(1.F)
                                                    : arm_compute::QuantizationInfo(dequantizationScales));
 
@@ -167,12 +178,49 @@ arm_compute::Status ACLLowpFullyConnectedExecutor::validateTensorsInfo(const ACL
         gemmInfo.set_gemmlowp_output_stage(outputStage);
     }
 
+    // Tensor parallelism splits the output channels but not the scales: leave such a layer to another executor.
+    if (scaleDstPerChannel && tensor_info_dst->dimension(0) != dequantizationScales.size()) {
+        return arm_compute::Status(arm_compute::ErrorCode::RUNTIME_ERROR,
+                                   "Number of scales does not match the output channels");
+    }
+
+    if (postScaleActivationInfo.enabled()) {
+        const auto activationStatus =
+            arm_compute::NEActivationLayer::validate(tensor_info_dst.get(), nullptr, postScaleActivationInfo);
+        if (!activationStatus) {
+            return activationStatus;
+        }
+    }
+
     auto matMulValid = arm_compute::NEGEMMLowpMatrixMultiplyCore::validate(aclMemoryInfos[ACLArgs::ACL_SRC_0].get(),
                                                                            aclMemoryInfos[ACLArgs::ACL_WEI].get(),
                                                                            aclMemoryInfos[ACLArgs::ACL_BIAS].get(),
                                                                            aclMemoryInfos[ACLArgs::ACL_DST].get(),
                                                                            gemmInfo);
     return matMulValid;
+}
+
+void ACLLowpFullyConnectedExecutor::execute(const MemoryArgs& memory) {
+    ACLCommonExecutor::execute(memory);
+    if (!scaleDstPerChannel) {
+        return;
+    }
+
+    const auto& dst = memory.at(ARG_DST);
+    const size_t channels = dequantizationScales.size();
+    const size_t count = dst->getShape().getElementsCount();
+    auto* data = dst->getDataAs<float>();
+    const float* scales = dequantizationScales.data();
+    ov::parallel_for(count / channels, [&](size_t row) {
+        float* rowData = data + row * channels;
+        for (size_t i = 0; i < channels; i++) {
+            rowData[i] *= scales[i];
+        }
+    });
+
+    if (postScaleActivation) {
+        postScaleActivation->run();
+    }
 }
 
 ACLFunction ACLLowpFullyConnectedExecutor::configureFunction(const ACLTensors& aclMemoryTensors) {
@@ -186,6 +234,12 @@ ACLFunction ACLLowpFullyConnectedExecutor::configureFunction(const ACLTensors& a
     if (aclfcAttrs.isConvertedWeights || !aclfcAttrs.weightsNonTransposed) {
         aclTensorAttrs.memoryUsageIndicator[ACLArgs::ACL_WEI] = false;
         aclMemoryTensors[ACLArgs::ACL_WEI]->allocator()->import_memory(packedWeights->getData());
+    }
+
+    if (postScaleActivationInfo.enabled()) {
+        // nullptr output means that the activation is computed in place
+        postScaleActivation = std::make_unique<arm_compute::NEActivationLayer>();
+        postScaleActivation->configure(aclMemoryTensors[ACLArgs::ACL_DST].get(), nullptr, postScaleActivationInfo);
     }
     return gemm;
 }
