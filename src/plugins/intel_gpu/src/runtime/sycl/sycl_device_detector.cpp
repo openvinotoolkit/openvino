@@ -10,6 +10,7 @@
 #include "sycl_common.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <functional>
 #include <iterator>
 #include <map>

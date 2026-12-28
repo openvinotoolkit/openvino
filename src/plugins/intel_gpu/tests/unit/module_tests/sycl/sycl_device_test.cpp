@@ -23,6 +23,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -129,6 +130,50 @@ TEST(sycl_devices_test, sort_order_three_vendors) {
     });
 
     ASSERT_EQ(expected_devices_order, actual_devices_order);
+}
+
+TEST(sycl_devices_test, device_identity_matches_sycl_queries) {
+    const std::regex bdf("([[:xdigit:]]{4}):([[:xdigit:]]{2}):([01][[:xdigit:]])\\.([0-7])");
+    bool checked = false;
+    for (const auto& device : ::sycl::device::get_devices(::sycl::info::device_type::gpu)) {
+        if (device.get_info<::sycl::info::device::vendor_id>() != INTEL_VENDOR_ID) {
+            continue;
+        }
+        SCOPED_TRACE(testing::Message() << device.get_backend() << ": " << device.get_info<::sycl::info::device::name>());
+        std::optional<ov::device::UUID> expected_uuid;
+        if (device.has(::sycl::aspect::ext_intel_device_info_uuid)) {
+            const auto bytes = device.get_info<::sycl::ext::intel::info::device::uuid>();
+            if (std::any_of(bytes.begin(), bytes.end(), [](uint8_t byte) {
+                    return byte != 0;
+                })) {
+                expected_uuid = ov::device::UUID{bytes};
+            }
+        }
+        const auto uuid = cldnn::sycl::get_device_uuid(device);
+        ASSERT_EQ(uuid.has_value(), expected_uuid.has_value());
+        if (expected_uuid) {
+            EXPECT_EQ(uuid->uuid, expected_uuid->uuid);
+        }
+
+        checked = true;
+        const auto pci = cldnn::sycl::get_pci_bus_info(device);
+        if (!device.has(::sycl::aspect::ext_intel_pci_address)) {
+            EXPECT_FALSE(pci.has_value());
+            continue;
+        }
+        const auto address = device.get_info<::sycl::ext::intel::info::device::pci_address>();
+        std::smatch fields;
+        if (std::regex_match(address, fields, bdf)) {
+            ASSERT_TRUE(pci.has_value()) << address;
+            EXPECT_EQ(pci->pci_domain, std::stoul(fields[1].str(), nullptr, 16));
+            EXPECT_EQ(pci->pci_bus, std::stoul(fields[2].str(), nullptr, 16));
+            EXPECT_EQ(pci->pci_device, std::stoul(fields[3].str(), nullptr, 16));
+            EXPECT_EQ(pci->pci_function, std::stoul(fields[4].str(), nullptr, 16));
+        }
+    }
+    if (!checked) {
+        GTEST_SKIP() << "No Intel GPU available";
+    }
 }
 
 TEST(sycl_devices_test, is_same_device) {
@@ -264,9 +309,7 @@ const std::vector<grouping_case> grouping_cases = {
      {{l0(0), ocl(1)}, {l0(1), ocl(0)}}},
     // A UUID alone cannot tell a GPU seen through two backends from cards of the same model sharing a UUID,
     // so the candidates without a PCI address match neither each other nor the candidate with the complete key
-    {"pci_address_missing",
-     {candidate(l0(0), uuid_a), candidate(ocl(0), uuid_a), candidate(other(0), uuid_a, pci_card0)},
-     {{l0(0)}, {ocl(0)}, {other(0)}}},
+    {"pci_address_missing", {candidate(l0(0), uuid_a), candidate(ocl(0), uuid_a), candidate(other(0), uuid_a, pci_card0)}, {{l0(0)}, {ocl(0)}, {other(0)}}},
     // A PCI address alone does not identify a GPU either
     {"uuid_missing",
      {candidate(l0(0), std::nullopt, pci_card0), candidate(ocl(0), std::nullopt, pci_card0), candidate(other(0), uuid_a, pci_card0)},
@@ -278,9 +321,7 @@ const std::vector<grouping_case> grouping_cases = {
      {{l0(0), ocl(0)}, {ocl(1)}}},
     // Level Zero may expose a tile of a card as a root device, while OpenCL exposes the whole card.
     // They share the PCI address of the card, but not its UUID.
-    {"card_and_its_tile",
-     {candidate(l0(0), uuid_a_tile0, pci_card0), candidate(ocl(0), uuid_a, pci_card0)},
-     {{l0(0)}, {ocl(0)}}},
+    {"card_and_its_tile", {candidate(l0(0), uuid_a_tile0, pci_card0), candidate(ocl(0), uuid_a, pci_card0)}, {{l0(0)}, {ocl(0)}}},
     // A platform exposes a GPU once, so a UUID and a PCI address found twice on one platform do not identify one GPU.
     // The candidates of the other platforms are not matched with each other either, although each of them is found once.
     {"same_uuid_and_pci_twice_on_one_of_three_platforms",
@@ -310,6 +351,19 @@ INSTANTIATE_TEST_SUITE_P(sycl_devices_test, sycl_device_candidate_grouping, ::te
 
 namespace {
 
+struct creation_case {
+    std::string name;
+    std::vector<std::vector<device_candidate_id>> groups;
+    std::optional<device_candidate_id> successful_candidate;
+    std::vector<device_candidate_id> expected_attempts;
+};
+
+const std::vector<creation_case> creation_cases = {
+    {"tries_next_group_when_all_candidates_fail", {{l0(0), ocl(0)}, {l0(1), ocl(1)}}, l0(1), {l0(0), ocl(0), l0(1)}},
+    {"falls_back_when_preferred_candidate_fails", {{l0(0), ocl(0)}}, ocl(0), {l0(0), ocl(0)}},
+    {"creates_nothing_when_all_candidates_fail", {{l0(0), ocl(0)}}, std::nullopt, {l0(0), ocl(0)}},
+};
+
 // The groups to create devices from; create_device_per_group does not look at the identities
 std::vector<std::vector<device_candidate_info>> unidentified_groups(const std::vector<std::vector<device_candidate_id>>& id_groups) {
     std::vector<std::vector<device_candidate_info>> groups;
@@ -324,50 +378,32 @@ std::vector<std::vector<device_candidate_info>> unidentified_groups(const std::v
 
 }  // namespace
 
-TEST(sycl_devices_test, create_device_per_group_tries_next_group_when_all_candidates_fail) {
-    const device::ptr l0_1_device = std::make_shared<dummy_device>(INTEL_VENDOR_ID, device_type::discrete_gpu, 0);
-    std::vector<device_candidate_id> attempts;
-    const auto devices = cldnn::sycl::create_device_per_group(unidentified_groups({{l0(0), ocl(0)}, {l0(1), ocl(1)}}),
-                                                              [&](const device_candidate_info& info) -> device::ptr {
-                                                                  attempts.push_back(info.id);
-                                                                  if (info.id != l0(1)) {
-                                                                      OPENVINO_THROW("Device creation failure");
-                                                                  }
-                                                                  return l0_1_device;
-                                                              });
+class sycl_device_creation : public ::testing::TestWithParam<creation_case> {};
 
-    // ocl(1) is not tried once the preferred candidate of its group is created
-    EXPECT_THAT(attempts, ::testing::ElementsAre(l0(0), ocl(0), l0(1)));
-    EXPECT_THAT(devices, ::testing::ElementsAre(l0_1_device));
+TEST_P(sycl_device_creation, create_device_per_group) {
+    const auto& param = GetParam();
+    const device::ptr created = std::make_shared<dummy_device>(INTEL_VENDOR_ID, device_type::discrete_gpu, 0);
+    std::vector<device_candidate_id> attempts;
+    const auto create = [&](const device_candidate_info& info) -> device::ptr {
+        attempts.push_back(info.id);
+        if (info.id != param.successful_candidate) {
+            OPENVINO_THROW("Device creation failure");
+        }
+        return created;
+    };
+    const auto devices = cldnn::sycl::create_device_per_group(unidentified_groups(param.groups), create);
+
+    EXPECT_THAT(attempts, ::testing::ElementsAreArray(param.expected_attempts));
+    if (param.successful_candidate) {
+        EXPECT_THAT(devices, ::testing::ElementsAre(created));
+    } else {
+        EXPECT_THAT(devices, ::testing::IsEmpty());
+    }
 }
 
-TEST(sycl_devices_test, create_device_per_group_falls_back_when_preferred_candidate_fails) {
-    const device::ptr ocl_0_device = std::make_shared<dummy_device>(INTEL_VENDOR_ID, device_type::discrete_gpu, 0);
-    std::vector<device_candidate_id> attempts;
-    const auto devices = cldnn::sycl::create_device_per_group(unidentified_groups({{l0(0), ocl(0)}}),
-                                                              [&](const device_candidate_info& info) -> device::ptr {
-                                                                  attempts.push_back(info.id);
-                                                                  if (info.id == l0(0)) {
-                                                                      OPENVINO_THROW("Device creation failure");
-                                                                  }
-                                                                  return ocl_0_device;
-                                                              });
-
-    EXPECT_THAT(attempts, ::testing::ElementsAre(l0(0), ocl(0)));
-    EXPECT_THAT(devices, ::testing::ElementsAre(ocl_0_device));
-}
-
-TEST(sycl_devices_test, create_device_per_group_creates_nothing_when_all_candidates_fail) {
-    std::vector<device_candidate_id> attempts;
-    const auto devices = cldnn::sycl::create_device_per_group(unidentified_groups({{l0(0), ocl(0)}}),
-                                                              [&](const device_candidate_info& info) -> device::ptr {
-                                                                  attempts.push_back(info.id);
-                                                                  OPENVINO_THROW("Device creation failure");
-                                                              });
-
-    EXPECT_THAT(attempts, ::testing::ElementsAre(l0(0), ocl(0)));
-    EXPECT_TRUE(devices.empty());
-}
+INSTANTIATE_TEST_SUITE_P(sycl_devices_test, sycl_device_creation, ::testing::ValuesIn(creation_cases), [](const testing::TestParamInfo<creation_case>& info) {
+    return info.param.name;
+});
 
 // A device which cannot be identified is still a candidate, and the next devices are still enumerated
 TEST(sycl_devices_test, enumerate_platform_candidates_keeps_device_failing_identification) {

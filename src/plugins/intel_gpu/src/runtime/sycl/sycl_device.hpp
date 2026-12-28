@@ -6,10 +6,10 @@
 
 #pragma once
 
+#include <optional>
+
 #include "intel_gpu/runtime/device.hpp"
 #include "sycl_common.hpp"
-
-#include <optional>
 
 namespace cldnn {
 namespace sycl {

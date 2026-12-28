@@ -11,6 +11,7 @@
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/remote_tensor.hpp"
+#include "intel_gpu/runtime/device.hpp"
 #include "intel_gpu/runtime/memory_caps.hpp"
 #include "intel_gpu/runtime/utils.hpp"
 #include "openvino/core/model.hpp"
@@ -19,10 +20,12 @@
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_gpu/remote_properties.hpp"
 #include "openvino/runtime/make_tensor.hpp"
+#include "runtime/sycl/sycl_device.hpp"
 #include "runtime/sycl/sycl_engine.hpp"
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -443,6 +446,16 @@ protected:
         return std::make_shared<RemoteContextImpl>(known_contexts, params);
     }
 
+    void set_known_devices(const std::vector<::sycl::device>& devices) {
+        known_contexts.clear();
+        for (size_t index = 0; index < devices.size(); ++index) {
+            const auto& device = devices[index];
+            auto listed = std::make_shared<cldnn::sycl::sycl_device>(device, ::sycl::context(device), device.get_platform());
+            const auto id = std::to_string(index);
+            known_contexts.emplace(id, std::make_shared<RemoteContextImpl>("GPU." + id, std::vector<cldnn::device::ptr>{listed}, false));
+        }
+    }
+
     sycl_test_context ctx;
     std::shared_ptr<RemoteContextImpl> default_context;
     std::map<std::string, RemoteContextImpl::Ptr> known_contexts;
@@ -660,6 +673,7 @@ TEST_F(sycl_remote_shared_context, multi_device_context) {
     ::sycl::context multi_context(gpus);
     const auto context_devices = multi_context.get_devices();
     ASSERT_GE(context_devices.size(), 2u);
+    set_known_devices(context_devices);
     const auto params_with = [&](std::optional<int> index, ::sycl::queue* queue = nullptr) {
         ov::AnyMap params{ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL),
                           ov::intel_gpu::ocl_context(static_cast<ov::intel_gpu::gpu_handle_param>(&multi_context))};
@@ -705,7 +719,7 @@ TEST_F(sycl_remote_shared_context, multi_device_context) {
         SCOPED_TRACE(index);
         auto shared = create_shared_context(params_with(static_cast<int>(index)));
         EXPECT_TRUE(engine_device(*shared) == context_devices[index]);
-        EXPECT_EQ(shared->get_device_name(), context_devices[index] == test_device ? "GPU.0" : "GPU");
+        EXPECT_EQ(shared->get_device_name(), "GPU." + std::to_string(index));
         std::vector<float> actual;
         OV_ASSERT_NO_THROW(actual = run_relu(shared->get_engine()));
         EXPECT_EQ(actual, expected_relu);
@@ -748,6 +762,7 @@ TEST_F(sycl_remote_shared_context, shares_context_of_partitionable_device) {
         GTEST_SKIP() << "No GPU that can be partitioned into NUMA tiles";
     }
 
+    set_known_devices({*root});
     ::sycl::context root_context(*root);
     ov::AnyMap params{ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL),
                       ov::intel_gpu::ocl_context(static_cast<ov::intel_gpu::gpu_handle_param>(&root_context))};
@@ -756,6 +771,107 @@ TEST_F(sycl_remote_shared_context, shares_context_of_partitionable_device) {
     const auto& engine = cldnn::downcast<const cldnn::sycl::sycl_engine>(shared->get_engine());
     EXPECT_TRUE(engine.get_sycl_device() == *root);
     EXPECT_TRUE(engine.get_sycl_context() == root_context);
+}
+
+TEST_F(sycl_remote_shared_context, rejects_unlisted_device) {
+    known_contexts.clear();
+
+    OV_EXPECT_THROW(create_shared_context(shared_context_params()), ov::Exception, testing::HasSubstr("not among the devices enumerated by the GPU plugin"));
+}
+
+TEST(sycl_remote_context, deduplicates_level_zero_and_opencl_before_sharing) {
+    const auto is_target_gpu = [](const ::sycl::device& device) {
+        const auto backend = device.get_backend();
+        return (backend == ::sycl::backend::ext_oneapi_level_zero || backend == ::sycl::backend::opencl) &&
+               device.get_info<::sycl::info::device::vendor_id>() == cldnn::INTEL_VENDOR_ID;
+    };
+    ov::Core core;
+    std::map<std::string, ::sycl::device> listed;
+    for (const auto& id : core.get_property("GPU", ov::available_devices)) {
+        const auto context = core.get_default_context("GPU." + id);
+        const auto params = context.get_params();
+        ASSERT_EQ(params.at(ov::intel_gpu::context_type.name()).as<ov::intel_gpu::ContextType>(), ov::intel_gpu::ContextType::SYCL);
+        auto* const handle = params.at(ov::intel_gpu::ocl_context.name()).as<ov::intel_gpu::gpu_handle_param>();
+        ASSERT_NE(handle, nullptr);
+        const auto devices = static_cast<const ::sycl::context*>(handle)->get_devices();
+        ASSERT_EQ(devices.size(), 1U);
+        if (is_target_gpu(devices.front())) {
+            listed.emplace("GPU." + id, devices.front());
+        }
+    }
+
+    struct identified_gpu {
+        ::sycl::device device;
+        ov::device::UUID uuid;
+        cldnn::pci_bus_info pci;
+    };
+    std::vector<identified_gpu> gpus;
+    for (const auto& device : ::sycl::device::get_devices(::sycl::info::device_type::gpu)) {
+        if (!is_target_gpu(device)) {
+            continue;
+        }
+        const auto uuid = cldnn::sycl::get_device_uuid(device);
+        const auto pci = cldnn::sycl::get_pci_bus_info(device);
+        if (uuid && pci) {
+            gpus.push_back({device, *uuid, *pci});
+        }
+    }
+
+    const auto try_context = [](const ::sycl::device& device) -> std::optional<::sycl::context> {
+        try {
+            ::sycl::context context(device);
+            cldnn::sycl::sycl_device probe(device, context, device.get_platform());
+            return context;
+        } catch (const std::exception& error) {
+            testing::Test::RecordProperty(device.get_backend() == ::sycl::backend::opencl ? "opencl_error" : "level_zero_error", error.what());
+            return std::nullopt;
+        }
+    };
+    const auto share = [&](::sycl::context& context) {
+        return core.create_context("GPU",
+                                   {ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL),
+                                    ov::intel_gpu::ocl_context(static_cast<ov::intel_gpu::gpu_handle_param>(&context))});
+    };
+    size_t checked = 0;
+    for (const auto& level_zero : gpus) {
+        if (level_zero.device.get_backend() != ::sycl::backend::ext_oneapi_level_zero) {
+            continue;
+        }
+        const auto matches = [&](const identified_gpu& gpu) {
+            return gpu.uuid.uuid == level_zero.uuid.uuid && gpu.pci == level_zero.pci;
+        };
+        const auto opencl = std::find_if(gpus.begin(), gpus.end(), [&](const identified_gpu& gpu) {
+            return gpu.device.get_backend() == ::sycl::backend::opencl && matches(gpu);
+        });
+        if (opencl == gpus.end() || std::count_if(gpus.begin(), gpus.end(), matches) != 2) {
+            continue;
+        }
+
+        SCOPED_TRACE(testing::Message() << "GPU UUID: " << level_zero.uuid);
+        auto level_zero_context = try_context(level_zero.device);
+        auto opencl_context = try_context(opencl->device);
+        if (!level_zero_context && !opencl_context) {
+            continue;
+        }
+        const auto& expected_device = level_zero_context ? level_zero.device : opencl->device;
+        std::vector<std::string> names;
+        for (const auto& [name, device] : listed) {
+            if (device == level_zero.device || device == opencl->device) {
+                EXPECT_TRUE(device == expected_device);
+                names.push_back(name);
+            }
+        }
+        ASSERT_EQ(names.size(), 1U);
+        auto& selected = level_zero_context ? *level_zero_context : *opencl_context;
+        EXPECT_EQ(share(selected).get_device_name(), names.front());
+        if (level_zero_context && opencl_context) {
+            OV_EXPECT_THROW(share(*opencl_context), ov::Exception, testing::HasSubstr("not among the devices enumerated by the GPU plugin"));
+        }
+        ++checked;
+    }
+    if (checked == 0) {
+        GTEST_SKIP() << "No usable Intel GPU with a unique matching UUID and PCI address on Level Zero and OpenCL";
+    }
 }
 
 #endif  // OV_GPU_WITH_SYCL_RT
