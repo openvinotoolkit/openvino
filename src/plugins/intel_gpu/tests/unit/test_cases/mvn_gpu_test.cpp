@@ -1838,6 +1838,7 @@ struct mvn_5d_forced_params {
     float last_outlier = 0.f;   // if non-zero: last voxel of each channel is this value
     float half_step = 0.f;      // if non-zero: no noise, second half of each channel is offset + half_step
     float epsilon = 1e-5f;
+    size_t alternating_run = 1;  // the sign of alternating inputs flips every alternating_run voxels
 };
 
 class mvn_5d_forced_kernel_test : public ::testing::TestWithParam<mvn_5d_forced_params> {};
@@ -1859,7 +1860,7 @@ TEST_P(mvn_5d_forced_kernel_test, run) {
         if (p.first_outlier != 0.f)
             src[i] = (i % S == 0) ? p.first_outlier : 0.f;
         if (p.alternating != 0.f)
-            src[i] = (i % 2 == 0) ? p.alternating : -p.alternating;
+            src[i] = ((i / p.alternating_run) % 2 == 0) ? p.alternating : -p.alternating;
         if (p.last_outlier != 0.f && i % S == S - 1)
             src[i] = p.last_outlier;
         if (p.half_step != 0.f)
@@ -1949,7 +1950,14 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 256}, true, true, 1e6f, 0.f, 0.f, 0.f, 0.125f},
         // +-1.5e-19 with epsilon 0: the variance 2.25e-38 is normal, but each contribution divided by the size is not
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 64, 32, 32}, true, true, 0.f, 0.f, 1.5e-19f, 0.f, 0.f, 0.f},
-        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 3, 32, 32, 20}, true, true, 0.f, 0.f, 1.5e-19f, 0.f, 0.f, 0.f}));
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 3, 32, 32, 20}, true, true, 0.f, 0.f, 1.5e-19f, 0.f, 0.f, 0.f},
+        // runs of eight +-1.5e-19: each subgroup merge contribution is subnormal unless M2 is kept up-scaled
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 256}, true, true, 0.f, 0.f, 1.5e-19f, 0.f, 0.f, 0.f, 8},
+        // +-2e38: the variance overflows f32 unless the fallback M2 is scaled down
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 256}, true, true, 0.f, 0.f, 2e38f},
+        // +-2e19: the variance 4e38 overflows, yet a huge epsilon must still be applied (outputs +-2/3 and ~+-0.756)
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 256}, true, false, 0.f, 0.f, 2e19f, 0.f, 0.f, 1e19f},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 256}, true, true, 0.f, 0.f, 2e19f, 0.f, 0.f, 3e38f}));
 
 // f16 and f32 channels-last MVNs in one network are compiled into one program; each must keep its own statistics helpers.
 TEST(mvn_gpu_test, bzyxf_mixed_precision_in_one_program) {

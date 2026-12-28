@@ -18,17 +18,19 @@
 
 // Means are kept as unevaluated sums hi + lo: each work-item runs Welford on x minus its first value and merges
 // renormalize with an exact two-sum, so rounding follows the spread of the data rather than the ulp of its magnitude.
-// f32 works on x / 2, so differences of opposite extremes cannot overflow, and keeps two M2 accumulators: a raw one,
-// exact for small variances, and one pre-divided by S_SIZE (each factor by rsqrt) that cannot overflow while the
-// variance is finite. The raw one is used unless it overflowed, in which case scaled-away contributions are negligible.
+// f32 works on x / 2, so differences of opposite extremes cannot overflow, and keeps two M2 accumulators: a raw one
+// scaled by 2^32, so contributions to a normal variance stay normal, and one scaled by 2^-128 / S_SIZE that cannot
+// overflow. The raw one is used unless it overflowed, in which case scaled-away contributions are negligible.
 #define SCALED_M2 (INPUT0_TYPE_SIZE == 4)
 #if SCALED_M2
 #   define TO_STAT(x)    ((x) * 0.5f)
 #   define FROM_STAT(m)  ((m) * 2.f)
-#   define M2_PROD(a, b) (((a) * rsqrt((float)S_SIZE)) * (((b) * rsqrt((float)S_SIZE)) * 4.f))
+#   define RAW_UNIT      0x1p34f
+#   define M2_PROD(a, b) (((a) * (rsqrt((float)S_SIZE) * 0x1p-63f)) * ((b) * (rsqrt((float)S_SIZE) * 0x1p-63f)))
 #else
 #   define TO_STAT(x)    (x)
 #   define FROM_STAT(m)  (m)
+#   define RAW_UNIT      1.f
 #endif
 
 // Renormalizes hi + lo so that hi is the rounded sum and lo its exact error.
@@ -60,9 +62,9 @@ inline void FUNC(merge_stats)(float* n, float* hi, float* lo, float* m2, float* 
     FUNC_CALL(two_sum)(hi, lo);
     // n * frac <= min(n, nb): scale before squaring so an outlier cannot overflow d * d * n.
     const float w = (*n) * frac;
-    *m2 += m2b + d * (d * w);
+    *m2 += m2b + (RAW_UNIT * d) * (d * w);
 #if SCALED_M2
-    *m2s += m2sb + M2_PROD(d, d * w);
+    *m2s += m2sb + M2_PROD(d, d) * w;
 #endif
     *n = total;
 }
@@ -106,7 +108,7 @@ KERNEL(mvn_bzyxf_stats)(const __global INPUT0_TYPE* input, __global float* parti
             const float y = TO_STAT((float)p[f]) - TO_STAT((float)first[f]);
             const float d = y - mean[f];
             mean[f] += d * rcp;
-            m2[f] = fma(d, y - mean[f], m2[f]);
+            m2[f] = fma(RAW_UNIT * d, y - mean[f], m2[f]);
 #if SCALED_M2
             m2s[f] += M2_PROD(d, y - mean[f]);
 #endif
@@ -169,19 +171,21 @@ KERNEL(mvn_bzyxf_finalize)(const __global INPUT0_TYPE* input, const __global flo
                                partial[idx + 4]);
     }
 #if SCALED_M2
-    // m2 is in (x / 2)^2 units; the scaled sum also covers a raw M2 that underflowed to zero
-    const float raw_var = m2 / ((float)S_SIZE * 0.25f);
-    const float var = fmax(isinf(m2) || raw_var == 0.f ? m2s : raw_var, 0.f);
+    // An overflowed raw M2 falls back to m2s, the variance scaled by 2^-128; epsilon is applied in that scale.
+    const bool scaled = isinf(m2);
+    const float var = fmax(scaled ? m2s : m2 / S_SIZE * 0x1p-32f, 0.f);
+    const float unit = scaled ? 0x1p-64f : 1.f;
 #else
     const float var = fmax(m2 / S_SIZE, 0.f);
+    const float unit = 1.f;
 #endif
 
     stats[(b * F_NUM + f) * 2] = FROM_STAT(h + l);
 #if NORMALIZE_VARIANCE
 #   if defined EPS_OUTSIDE_SQRT
-    stats[(b * F_NUM + f) * 2 + 1] = 1.f / (sqrt(var) + EPSILON);
+    stats[(b * F_NUM + f) * 2 + 1] = (1.f / (sqrt(var) + EPSILON * unit)) * unit;
 #   else
-    stats[(b * F_NUM + f) * 2 + 1] = rsqrt(var + EPSILON);
+    stats[(b * F_NUM + f) * 2 + 1] = rsqrt(var + (EPSILON * unit) * unit) * unit;
 #   endif
 #else
     stats[(b * F_NUM + f) * 2 + 1] = 1.f;
@@ -230,4 +234,5 @@ KERNEL(mvn_bzyxf_normalize)(
 #undef SCALED_M2
 #undef TO_STAT
 #undef FROM_STAT
+#undef RAW_UNIT
 #undef M2_PROD
