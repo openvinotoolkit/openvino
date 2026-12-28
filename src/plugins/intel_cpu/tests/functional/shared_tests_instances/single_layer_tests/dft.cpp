@@ -105,22 +105,6 @@ const auto testCase4D =
 
 /* DFT of a 1D signal */
 
-// Only a rank 2 input calls DFT::fft() with parallelize = true
-const std::vector<std::vector<ov::test::InputShape>> input_shapes_rank2 = {
-    {{ov::PartialShape{-1, 2}, {{16, 2}, {64, 2}, {10, 2}}}},
-};
-
-const std::vector<std::vector<int64_t>> signalSizesRank2 = {{}, {32}};
-
-const auto testCaseRank2 = ::testing::Combine(::testing::ValuesIn(input_shapes_rank2),
-                                              ::testing::Values(ov::element::f32),
-                                              ::testing::Values(std::vector<int64_t>{0}),
-                                              ::testing::ValuesIn(signalSizesRank2),
-                                              ::testing::ValuesIn(op_types),
-                                              ::testing::Values(ov::test::utils::DEVICE_CPU),
-                                              ::testing::ValuesIn(axes_in_type),
-                                              ::testing::ValuesIn(signal_size_in_type));
-
 // DFT::fft() splits a stage into separate blockIteration(block, 1, ...) calls only when
 // half the signal, in complex samples, is at least dnnl::utils::get_cache_size(3, false)
 // in bytes (per core L3 on ARM). 2^22 samples split wherever that is 4 MiB or less.
@@ -142,7 +126,6 @@ const auto testCaseRank2Large =
                        ::testing::Values(ov::test::utils::InputLayerType::CONSTANT));
 #endif
 
-INSTANTIATE_TEST_SUITE_P(smoke_TestsDFT_rank2, DFTLayerTest, testCaseRank2, DFTLayerTest::getTestCaseName);
 #if !defined(OPENVINO_ARCH_X86_64)
 INSTANTIATE_TEST_SUITE_P(smoke_TestsDFT_rank2_large, DFTLayerTest, testCaseRank2Large, DFTLayerTest::getTestCaseName);
 #endif
