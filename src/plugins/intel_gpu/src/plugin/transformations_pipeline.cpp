@@ -99,6 +99,7 @@
 #include "transformations/op_conversions/convert_linear_attention_to_gated_delta_net.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
 #include "plugin/transformations/convert_power_half_to_sqrt.hpp"
+#include "plugin/transformations/fuse_moe_expert_sort.hpp"
 #include "plugin/transformations/fuse_moe_scatter_reduce.hpp"
 #include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/batch_replicated_branches.hpp"
@@ -136,6 +137,7 @@
 #include "plugin/transformations/kv_cache_fusion.hpp"
 #include "plugin/transformations/lora_horizontal_fusion.hpp"
 #include "plugin/transformations/lora_subgraph_horizontal_fusion.hpp"
+#include "plugin/transformations/mark_uniform_scatter_indices.hpp"
 #include "plugin/transformations/stateless_kv_fusion.hpp"
 #include "plugin/transformations/swoosh_fusion.hpp"
 #include "intel_gpu/op/fully_connected.hpp"
@@ -202,6 +204,7 @@
 #include "transformations/fp16_compression/convert_compression_only_to_legacy.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
+#include "transformations/fp16_compression/mark_sum_div_count.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/normalize_l2_decomposition.hpp"
 #include "transformations/low_precision/mark_dequantization_subgraph.hpp"
@@ -260,6 +263,7 @@
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
 #include "transformations/smart_reshape/matmul_sr.hpp"
+#include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/moe.hpp"
@@ -778,6 +782,7 @@ void register_mixed_precision_marking(ov::pass::Manager& manager, const precisio
     const auto f32_to_f16 = fp_convert_precision_map.find(ov::element::f32);
     if (f32_to_f16 != fp_convert_precision_map.end() && f32_to_f16->second == ov::element::f16) {
         manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<ov::pass::MarkSumDivCount>();
         manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
     }
 }
@@ -1208,6 +1213,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
+            // MoE fusions that compare dynamic dimensions by symbol go into this manager: it propagates the symbols once
+            // and removes the skip-invalidation tags after the last of them
+            const auto moe_symbolic = manager.register_pass<ov::pass::SymbolicOptimizations>(false, manager.get_pass_config());
+            moe_symbolic->get_manager()->register_pass<ov::intel_gpu::FuseMoEExpertSort>(device_info.max_work_group_size);
             manager.register_pass<ov::intel_gpu::FuseMoEScatterReduce>();
         }
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
@@ -2173,6 +2182,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             auto dynamic_quantization_group_size = config.get_dynamic_quantization_group_size();
             auto dynamic_quantization_group_size_max = config.get_dynamic_quantization_group_size_max();
             const bool precomputed_reduction = config.get_dynamic_quantization_precomputed_reduction() != 0U;
+            const bool use_fp4_activations = config.get_dynamic_quantization_fp4_activations();
 
             // WA: hybrid linear-attention (Mamba2 / Gated DeltaNet) models are unstable
             // under per-token INT8 dyn-quant on `linear_attn.out_proj`. Force gs=128 for
@@ -2287,7 +2297,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                                                                                     asymmetric_dyn_quant,
                                                                                     precomputed_reduction,
                                                                                     use_gs128_for_int8_per_token,
-                                                                                    use_gs128_for_linear_attention);
+                                                                                    use_gs128_for_linear_attention,
+                                                                                    use_fp4_activations);
                 // Deduplicate identical DynamicQuantize nodes sharing same input
                 manager.register_pass<ov::pass::SharedOpOptimization>();
             }
@@ -2304,6 +2315,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::pass::MultiScaleDeformableAttnGridSampleFusion>();
 
         manager.register_pass<ov::intel_gpu::PreserveSingleSelectiveSSMOutput>();
+        manager.register_pass<ov::intel_gpu::MarkUniformScatterIndices>();
 
         // This is supposed to be the last pass to ensure that we don't have name collisions until
         // GPU plugin stops using friendly names for program creation

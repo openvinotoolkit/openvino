@@ -120,6 +120,7 @@
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/fp16_compression/mark_floatpoint_range.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
+#include "transformations/fp16_compression/mark_sum_div_count.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/op_conversions/convert_avgpool_downgrade.hpp"
 #include "transformations/op_conversions/convert_batch_to_space.hpp"
@@ -285,6 +286,7 @@
 #    include "transformations/cpu_opset/arm/pass/convert_group_conv1d.hpp"
 #    include "transformations/cpu_opset/arm/pass/convert_reduce_multi_axis.hpp"
 #    include "transformations/cpu_opset/arm/pass/convert_reduce_no_keep_dims.hpp"
+#    include "transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.hpp"
 #    include "transformations/cpu_opset/arm/pass/deconv_1d_decomposition.hpp"
 #    include "transformations/cpu_opset/arm/pass/fallback_unsupported_lp_conv.hpp"
 #    include "transformations/cpu_opset/arm/pass/grid_sample_decomposition.hpp"
@@ -298,8 +300,11 @@
 #endif
 
 #if defined(OPENVINO_ARCH_ARM64)
+#    include "nodes/executors/aarch64/reduce_f16.hpp"
 #    include "transformations/op_conversions/hard_sigmoid_decomposition.hpp"
 #    include "transformations/op_conversions/hsigmoid_decomposition.hpp"
+#    include "transformations/op_conversions/reduce_l1_decomposition.hpp"
+#    include "transformations/op_conversions/reduce_l2_decomposition.hpp"
 #endif
 
 #if defined(OPENVINO_ARCH_ARM)
@@ -616,6 +621,7 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         // ConvertPrecision doesn't mark precision sensitive subgraphs by itself. No passes that change the graph are
         // allowed between the marking and ConvertPrecision, as the marks are not copied to the new nodes.
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkSugraphsToKeepInMixedPrecision);
+        CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkSumDivCount);
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::AlignMixedFP32FP16Types);
         CPU_REGISTER_PASS_COMMON(manager,
                                  ov::pass::ConvertPrecision,
@@ -764,6 +770,9 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     CPU_REGISTER_PASS_X64(manager, ConvertInteractionInt8);
     CPU_REGISTER_PASS_X64(manager, ov::pass::StridedSliceReshapeConcatFusion);
     CPU_REGISTER_PASS_ARM(manager, ConvertReduceNoKeepDims);
+    // After both ConvertPrecision (final element types) and ReduceMerge (consecutive ReduceL2 merged into one), before
+    // ConvertReduceMultiAxis splits the f32 ReduceSum of the decomposition for ACL.
+    CPU_REGISTER_PASS_ARM64(manager, DecomposeReduceL2F16);
     CPU_REGISTER_PASS_ARM(manager, ConvertReduceMultiAxis);
     CPU_REGISTER_PASS_ARM32(manager, MishDecomposition);
     CPU_REGISTER_PASS_ARM(manager, ConvertConv1D);
@@ -956,6 +965,37 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
 
     CPU_DISABLE_PASS_X64(manager, ov::pass::ReduceL1Decomposition);
     CPU_DISABLE_PASS_X64(manager, ov::pass::ReduceL2Decomposition);
+#if defined(OPENVINO_ARCH_ARM64)
+    // ACL has no L2 reduction, so ReduceL2 is decomposed. When f16 stays f16 (the second ConvertPrecision maps no f16
+    // to f32), the f16 ReduceL2 is left to DecomposeReduceL2F16, after ConvertPrecision and ReduceMerge: in f16 the
+    // squares and their sum overflow although the square root does not.
+    const bool f16Kept = precisions.find(ov::element::f16) == precisions.end();
+    CPU_SET_CALLBACK_COMMON(
+        manager,
+        [f16Kept](const_node_ptr& node) -> bool {
+            return f16Kept && node->get_input_element_type(0) == ov::element::f16;
+        },
+        ov::pass::ReduceL2Decomposition);
+    // The f16 Reduce executor adds |x| in f32: an f16 ReduceL1 it takes in every layout stays whole instead of an Abs
+    // node and a ReduceSum. f16Kept: this runs before the second ConvertPrecision, which turns f16 into f32 otherwise.
+    CPU_SET_CALLBACK_COMMON(
+        manager,
+        [f16Kept](const_node_ptr& node) -> bool {
+            return f16Kept && isReduceF16SupportedOperation(node);
+        },
+        ov::pass::ReduceL1Decomposition);
+    // The f16 Reduce executor accumulates in f32 and rounds once to f16: a reduction it takes in every layout stays
+    // whole instead of being decomposed (ReduceL2) or split into single-axis reductions that each round to f16 (Sum,
+    // Prod).
+    CPU_SET_CALLBACK_COMMON(
+        manager,
+        [](const_node_ptr& node) -> bool {
+            return isReduceF16SupportedOperation(node);
+        },
+        DecomposeReduceL2F16,
+        ConvertReduceSum,
+        ConvertReduceProd);
+#endif
 
     CPU_ENABLE_PASS_COMMON(manager, ov::pass::NormalizeL2Decomposition);
     CPU_ENABLE_PASS_COMMON(manager, ov::pass::ConvertInterpolate1ToInterpolate4);
