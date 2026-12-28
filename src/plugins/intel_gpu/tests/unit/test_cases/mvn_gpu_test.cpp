@@ -1903,6 +1903,12 @@ TEST_P(mvn_5d_forced_kernel_test, run) {
     network net(engine, topo, config);
     net.set_input_data("input", input);
     ASSERT_EQ(net.get_primitive("mvn")->get_impl()->get_kernel_name().find(p.kernel), 0u);
+    if (p.kernel == "mvn_gpu_b_fs_yx_fsv16") {
+        // Below max_work_group_size * 16 items the kernel falls back to its unchanged single-kernel path.
+        const size_t max_wg = engine.get_device_info().max_work_group_size;
+        ASSERT_GE(S, max_wg / 16 * 16 * 16) << "spatial size is below the multi-stage threshold";
+        ASSERT_GT(net.get_primitive("mvn")->get_impl()->get_kernels().size(), 1u);
+    }
 
     auto output = net.execute().at("out").get_memory();
     mem_lock<float> out(output, get_test_stream());
@@ -1994,7 +2000,6 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 1000.f},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 1024, 1024}, true, true, 0.f, 1024.f},
         // constant channels with a large offset: the mean must be exact so the output is 0, not noise * 1/sqrt(eps)
-        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 64, 64}, true, true, 1000.1f, 0.f, 0.f, 0.f, 0.f, 1e-5f, 1, true},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 1000.1f, 0.f, 0.f, 0.f, 0.f, 1e-5f, 1, true},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 20, 32, 32}, true, true, 1000.1f, 0.f, 0.f, 0.f, 0.f, 1e-5f, 1, true},
         // +-1.5e-19 with epsilon 0: the variance 2.25e-38 is normal, but each contribution divided by the size is not
@@ -2187,7 +2192,7 @@ TEST(mvn_gpu_test, bzyxf_fused_ops_match_reference) {
     }
 }
 
-// Same for the fsv16 single-pass statistics: constant f32 channels must stay exact next to an f16 MVN.
+// Like bzyxf_mixed_precision_in_one_program for the fsv16 single-pass statistics: constant f32 channels must stay exact next to an f16 MVN.
 TEST(mvn_gpu_test, fsv16_stats_mixed_precision_in_one_program) {
     using namespace cldnn;
     auto& engine = get_test_engine();
