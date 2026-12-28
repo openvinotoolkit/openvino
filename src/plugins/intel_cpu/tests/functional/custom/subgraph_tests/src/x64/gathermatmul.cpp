@@ -114,12 +114,12 @@ INSTANTIATE_TEST_SUITE_P(smoke_MoESubgraph_3gemm_gelu,
                          MoESubgraphTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MoESubgraph_uneven_routing,
-                         MoESubgraphTest,
+                         MoESubgraphUnevenRoutingTest,
                          ::testing::Combine(::testing::ValuesIn(moe_params_uneven_routing),
                                             ::testing::ValuesIn(moe_types),
                                             ::testing::Values(MoEActivationType::SWISH),
                                             ::testing::ValuesIn(generate_additional_config())),
-                         MoESubgraphTest::getTestCaseName);
+                         MoESubgraphUnevenRoutingTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MoESubgraph_uneven_routing_gelu,
                          MoESubgraphTest,
