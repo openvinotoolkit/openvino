@@ -1464,7 +1464,11 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
                                                    ((ni * TILE_IFM_ELEMENTS_SIZE) / DECOMPRESSION_ZP_GROUP_SIZE) * DECOMPRESSION_ZP_FEATURE_PITCH;
                             const float corrected = fma(-(float)decompression_zp[zp_offset], (float)activation_sum[bi],
                                                         (float)((int *)(&acc_tmp[fi]))[bi]);
-                            ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += convert_half(corrected * ((float)ds * (float)de_quantize_scale[bi]));
+                            #if U4_ZP_FP16_EPILOGUE
+                                ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += convert_half(corrected) * (ds * de_quantize_scale[bi]);
+                            #else
+                                ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += convert_half(corrected * ((float)ds * (float)de_quantize_scale[bi]));
+                            #endif
                         #else
                             // Compose DQ and decompression scales before applying them to the accumulator.
                             // This reduces fp16 intermediate overflow risk on the f16 scale path, but it is not

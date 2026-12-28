@@ -2,16 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "intel_gpu/plugin/program_builder.hpp"
-#include "intel_gpu/plugin/common_utils.hpp"
-
 #include "intel_gpu/op/fully_connected.hpp"
-#include "intel_gpu/op/fully_connected_compressed.hpp"
-#include "openvino/op/constant.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+#include "intel_gpu/op/fully_connected_compressed.hpp"
+#include "intel_gpu/plugin/common_utils.hpp"
+#include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
-#include "intel_gpu/primitives/reshape.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
+#include "intel_gpu/primitives/reshape.hpp"
+#include "openvino/op/constant.hpp"
 #include "plugin/transformations/fuse_hadamard_fc.hpp"
 
 namespace ov {
@@ -42,15 +45,9 @@ static void CreateFullyConnectedCompressedOp(ProgramBuilder& p, const std::share
     auto activation_zero_point_input = op->get_input_size() > input_idx ? inputs[input_idx++] : cldnn::input_info();
     auto activation_precomputed_reduction = op->get_input_size() > input_idx ? inputs[input_idx++] : cldnn::input_info();
 
-    float zp_value = 0.0F;
-    bool has_scalar_zp = false;
-    if (!zp_name.empty()) {
-        auto zp_const = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(W_ZP_IDX));
-        if (zp_const && ov::shape_size(zp_const->get_output_shape(0)) == 1) {
-            has_scalar_zp = true;
-            zp_value = zp_const->cast_vector<float>()[0];
-        }
-    }
+    const auto zp_const = zp_name.empty() ? nullptr : ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(W_ZP_IDX));
+    const auto zp_size = zp_const ? ov::shape_size(zp_const->get_shape()) : 0;
+    const bool has_scalar_zp = zp_size == 1;
 
     auto fc = cldnn::fully_connected(primitive_name,
                                      cldnn::input_info(input_name),
@@ -70,7 +67,20 @@ static void CreateFullyConnectedCompressedOp(ProgramBuilder& p, const std::share
                                      op->get_weights_layout());
 
     if (has_scalar_zp) {
-        fc.decompression_zero_point_scalar = zp_value;
+        fc.decompression_zero_point_scalar = zp_const->cast_vector<float>()[0];
+    }
+    if (zp_size > 1 && op->get_input_element_type(1) == ov::element::u4 && zp_const->get_element_type() == ov::element::f16) {
+        // Constant folding can store integer zero points as FP16. Keep the existing INT8 path
+        // when every zero point is exactly representable there.
+        const auto* values = zp_const->get_data_ptr<ov::float16>();
+        fc.decompression_zero_point_is_integral = std::all_of(values, values + zp_size, [](ov::float16 zp) {
+            const auto value = static_cast<float>(zp);
+            return value >= std::numeric_limits<int8_t>::min() && value <= std::numeric_limits<int8_t>::max() && value == std::trunc(value);
+        });
+        fc.decompression_zero_point_in_u4_range = !fc.decompression_zero_point_is_integral && std::all_of(values, values + zp_size, [](ov::float16 zp) {
+            const auto value = static_cast<float>(zp);
+            return value >= 0.0f && value <= 15.0f;
+        });
     }
 
     // Input rotation absorbed by FuseHadamardIntoFC.
