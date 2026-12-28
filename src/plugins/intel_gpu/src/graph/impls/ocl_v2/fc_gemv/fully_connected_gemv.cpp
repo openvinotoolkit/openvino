@@ -25,6 +25,7 @@
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "primitive_inst.h"
 #include "quantize_inst.h"
+#include "registry/registry.hpp"
 #include "reorder_inst.h"
 
 #define FC_GEMV_REJECT(node, reason)                                                                    \
@@ -41,6 +42,36 @@ namespace {
 constexpr size_t fc_gemv_rows_limit = 16;
 // The impl's name (get_kernel_name()); primitive_inst::use_async_compilation compares the kernel name with the same string.
 constexpr std::string_view fc_gemv_impl_name = "fully_connected_gemv";
+
+// Intel discrete GPUs of Xe2 or later with DPAS, on the OpenCL or Level Zero runtime.
+bool fc_gemv_device(const cldnn::engine& engine) {
+    const auto& info = engine.get_device_info();
+    return info.vendor_id == INTEL_VENDOR_ID && info.dev_type == device_type::discrete_gpu && info.arch >= gpu_arch::xe2 && info.supports_immad &&
+           (engine.runtime_type() == runtime_types::ocl || engine.runtime_type() == runtime_types::ze);
+}
+
+// A forced impl type (unit tests) skips validate(): the node goes to the first OCL manager of its shape type (TernOCL, which
+// falls back to the next OCL FC manager, this one, for FCs it rejects). FCs the GEMV rejects, and FCs forced to another OCL
+// kernel by name, are handed on to the next OCL FC manager (the stock OCL FC).
+bool forced_to_other_kernel(const program_node& node) {
+    const auto& forcing = node.get_program().get_config().get_force_implementations();
+    const auto it = forcing.find(node.id());
+    return it != forcing.end() && !it->second.kernel_name.empty() && it->second.kernel_name != fc_gemv_impl_name;
+}
+
+const ImplementationManager& next_ocl_manager(const ImplementationManager& self, shape_types shape_type) {
+    const auto& impls = ov::intel_gpu::Registry<fully_connected>::get_implementations();
+    auto it = std::find_if(impls.begin(), impls.end(), [&self](const auto& m) {
+        return m->get_type_info() == self.get_type_info();
+    });
+    OPENVINO_ASSERT(it != impls.end(), "[GPU] fc gemv: the manager is not registered");
+    for (++it; it != impls.end(); ++it) {
+        if ((*it)->get_impl_type() == impl_types::ocl && ((*it)->get_shape_type() & shape_type) == shape_type) {
+            return **it;
+        }
+    }
+    OPENVINO_THROW("[GPU] fc gemv: no OCL FullyConnected implementation to fall back to");
+}
 
 // The zero point the kernels read (JIT ZP_MODE).
 enum class FcGemvZp : uint8_t {
@@ -528,15 +559,14 @@ bool FullyConnectedGemv::validate_impl(const program_node& node) const {
     if (program.get_config().get_fc_gemv_max_rows() == 0) {
         FC_GEMV_REJECT(node, "disabled");
     }
-    // The kernels need DPAS with SIMD16 sub-groups, which the architecture check guarantees; validated on the OpenCL and
-    // Level Zero runtimes.
+    // The kernels need DPAS with SIMD16 sub-groups (Xe2 and later) and are tuned for the memory bandwidth of discrete GPUs;
+    // validated on the OpenCL and Level Zero runtimes.
     const auto& engine = program.get_engine();
-    const auto& info = engine.get_device_info();
-    if (info.vendor_id != INTEL_VENDOR_ID || info.arch < gpu_arch::xe2 || !info.supports_immad ||
-        (engine.runtime_type() != runtime_types::ocl && engine.runtime_type() != runtime_types::ze)) {
+    if (!fc_gemv_device(engine)) {
         FC_GEMV_REJECT(node, "device");
     }
     // The largest work-group: 32 sub-groups of 16 lanes splitting K, reduced through a 32 x 16 x 16 float array in SLM.
+    const auto& info = engine.get_device_info();
     if (info.max_work_group_size < 512 || info.max_local_mem_size < 32 * 1024) {
         FC_GEMV_REJECT(node, "work-group or local memory size");
     }
@@ -610,6 +640,9 @@ bool FullyConnectedGemv::support_shapes(const RuntimeParams& params) const {
 
 std::unique_ptr<primitive_impl> FullyConnectedGemv::create_impl(const program_node& node, const RuntimeParams& params) const {
     assert(node.is_type<fully_connected>());
+    if (forced_to_other_kernel(node) || !validate_impl(node)) {
+        return next_ocl_manager(*this, get_shape_type(node)).create_impl(node, params);
+    }
     return std::make_unique<FullyConnectedGemvImpl>(node, params);
 }
 

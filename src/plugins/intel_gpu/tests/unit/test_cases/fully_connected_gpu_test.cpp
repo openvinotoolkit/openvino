@@ -10710,6 +10710,8 @@ size_t count_async_compilation_tasks(impl_types fc_impl_type) {
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc_prim", {format::bfyx, "", fc_impl_type}}}));
+    // Keep the OCL GEMV out: as the shape-agnostic impl it runs its rows itself, without async compilation.
+    config.set_property(ov::intel_gpu::fc_gemv_max_rows(0));
 
     auto context = std::make_shared<counting_compilation_context>(program::make_compilation_context(config));
     auto prog = program::build_program(engine, topology, config, program::make_task_executor(config), context);
@@ -10720,6 +10722,7 @@ size_t count_async_compilation_tasks(impl_types fc_impl_type) {
         net->set_input_data("input", input_mem);
         net->execute();
         EXPECT_EQ(net->get_primitive("fc_prim")->get_impl()->is_onednn(), fc_impl_type == impl_types::onednn);
+        EXPECT_NE(net->get_primitive("fc_prim")->get_impl()->get_kernel_name(), "fully_connected_gemv") << "batch " << batch;
     }
     context->wait_all();
     return context->pushed_tasks;

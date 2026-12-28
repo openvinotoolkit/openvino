@@ -177,10 +177,11 @@ std::vector<float> set_int_values(tests::random_generator& rg, const memory::ptr
 
 constexpr const char* gemv_impl = "fully_connected_gemv";
 
-// Devices validate_impl accepts: Intel GPUs with DPAS at the architecture level it checks.
+// Devices validate_impl accepts: Intel discrete GPUs of Xe2 or later with DPAS, on the OpenCL or Level Zero runtime.
 bool gemv_device(engine& engine) {
     const auto& info = engine.get_device_info();
-    return info.vendor_id == INTEL_VENDOR_ID && info.arch >= gpu_arch::xe2 && info.supports_immad;
+    return info.vendor_id == INTEL_VENDOR_ID && info.dev_type == device_type::discrete_gpu && info.arch >= gpu_arch::xe2 && info.supports_immad &&
+           (engine.runtime_type() == runtime_types::ocl || engine.runtime_type() == runtime_types::ze);
 }
 
 // Runs the case for each row count in `rows` through one network and returns the impl name per execution; checks the
