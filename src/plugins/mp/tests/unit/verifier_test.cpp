@@ -338,19 +338,34 @@ TEST(TPShardingVerifierTest, RejectsAPerHeadSdpaSink) {
                           HasSubstr("the attention sink does not broadcast along the head axis")));
 }
 
+namespace {
+
+/// A head size entry of the PagedAttention rt_info and the value it is given.
+using HeadSize = std::pair<std::string, int64_t>;
+
+class TPShardingVerifierHeadSizeTest : public ::testing::TestWithParam<HeadSize> {};
+
+}  // namespace
+
 // The head sizes come from the model file: a zero would divide by zero, a negative one wrap around.
-TEST(TPShardingVerifierTest, RejectsAHeadSizeThatIsNotPositive) {
-    for (const auto& [key, size] : {std::pair<std::string, int64_t>{"k_head_size", 0}, {"v_head_size", -32}}) {
-        auto model = make_paged_attention_block(BlockConfig{});
-        for (const auto& op : model->get_ordered_ops()) {
-            if (ov::is_type<ov::op::PagedAttentionExtension>(op))
-                op->get_rt_info()[key] = size;
-        }
-        OV_EXPECT_THROW(analyze(model, 2),
-                        ov::Exception,
-                        HasSubstr("the head size '" + key + "' must be positive, got " + std::to_string(size)));
+TEST_P(TPShardingVerifierHeadSizeTest, RejectsAHeadSizeThatIsNotPositive) {
+    const auto& [key, size] = GetParam();
+    auto model = make_paged_attention_block(BlockConfig{});
+    for (const auto& op : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::PagedAttentionExtension>(op))
+            op->get_rt_info()[key] = size;
     }
+    OV_EXPECT_THROW(analyze(model, 2),
+                    ov::Exception,
+                    HasSubstr("the head size '" + key + "' must be positive, got " + std::to_string(size)));
 }
+
+INSTANTIATE_TEST_SUITE_P(TPShardingVerifier,
+                         TPShardingVerifierHeadSizeTest,
+                         ::testing::Values(HeadSize{"k_head_size", 0}, HeadSize{"v_head_size", -32}),
+                         [](const ::testing::TestParamInfo<HeadSize>& info) {
+                             return info.param.first + (info.param.second == 0 ? "_zero" : "_negative");
+                         });
 
 // Slice-8 without an axes input cuts the first len(start) axes: unknown for a start of unknown length.
 TEST(TPShardingVerifierTest, RejectsASliceWhoseAxesAreUnknown) {
@@ -379,5 +394,221 @@ TEST(TPShardingVerifierTest, ProvesASliceOverNoAxes) {
     OV_ASSERT_NO_THROW(TPShardingVerifier(2, &dump).run_on_model(model));
     EXPECT_THAT(dump.str(), HasSubstr("Slice \"copy\" [3]: rank-dependent sizes at element 2 (r0:[0,16) r1:[16,32))"));
 }
+
+namespace {
+
+/// The node the verifier is expected to refuse.
+std::shared_ptr<ov::Node> refused(const std::shared_ptr<ov::Node>& node) {
+    node->set_friendly_name("refused");
+    return node;
+}
+
+std::shared_ptr<ov::op::v0::Constant> i64(const ov::Shape& shape, const std::vector<int64_t>& values) {
+    return ov::op::v0::Constant::create(ov::element::i64, shape, values);
+}
+
+/// Split along `axis` into two fused parts: the ranks hold other features than by_head gives them.
+std::shared_ptr<ov::op::v0::Constant> fused_weight(const ov::Shape& shape, int64_t axis) {
+    auto w = ov::op::v0::Constant::create(ov::element::f32, shape, std::vector<float>(ov::shape_size(shape), 0.1f));
+    const std::vector<Segment> parts{{features / 2, head_dim}, {features / 2, head_dim}};
+    set_shard(w, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, axis, parts, "test"));
+    return w;
+}
+
+/// A vector of ones split by_head.
+std::shared_ptr<ov::op::v0::Constant> split_vector() {
+    auto v = i64({features}, std::vector<int64_t>(features, 1));
+    set_shard(v, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, 0, by_head, "test"));
+    return v;
+}
+
+std::shared_ptr<ov::Node> partial(const ov::Output<ov::Node>& x) {
+    return row(column(x), /*role=*/false);
+}
+
+std::shared_ptr<ov::op::v0::Constant> whole_weight(ov::Shape shape) {
+    return weight(std::move(shape), -1);
+}
+
+std::shared_ptr<ov::Model> model_of(const std::shared_ptr<ov::Node>& node, const ov::ParameterVector& parameters) {
+    return std::make_shared<ov::Model>(ov::OutputVector{node}, parameters);
+}
+
+struct Refusal {
+    std::string name;
+    std::function<std::shared_ptr<ov::Model>()> build;
+    std::string failure;  ///< "(op type): rule"
+};
+
+void PrintTo(const Refusal& refusal, std::ostream* os) {
+    *os << refusal.name;
+}
+
+std::vector<Refusal> refusals() {
+    using ov::op::v0::MatMul;
+    return {
+        {"MatMulOverAVector",
+         [] {
+             auto x = input();
+             return model_of(refused(std::make_shared<MatMul>(column(x), whole_weight({features}), false, false)), {x});
+         },
+         "(MatMul): no sharding rule for a MatMul over a vector"},
+        {"MatMulOfAPartialSum",
+         [] {
+             auto x = input();
+             return model_of(refused(std::make_shared<MatMul>(partial(x), whole_weight({hidden, hidden}), false, true)),
+                             {x});
+         },
+         "(MatMul): a MatMul input is a Partial sum or rank-dependent sizes"},
+        {"MatMulOfTwoSplitAxes",
+         [] {
+             auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, hidden});
+             auto by_last = column(x);
+             auto by_middle = std::make_shared<ov::op::v1::Transpose>(by_last, i64({3}, {0, 2, 1}));
+             auto both = std::make_shared<ov::op::v1::Add>(by_last, by_middle);
+             return model_of(refused(std::make_shared<MatMul>(both, whole_weight({hidden, features}), false, true)),
+                             {x});
+         },
+         "(MatMul): a MatMul input is split along more than one axis"},
+        {"MatMulOverDifferentlySplitContractions",
+         [] {
+             auto x = input();
+             return model_of(
+                 refused(std::make_shared<MatMul>(column(x), fused_weight({hidden, features}, 1), false, true)),
+                 {x});
+         },
+         "(MatMul): the contraction axis is split differently in the two inputs"},
+        {"MatMulOverASplitAgainstAWholeContraction",
+         [] {
+             auto x = input();
+             return model_of(
+                 refused(std::make_shared<MatMul>(column(x), whole_weight({hidden, features}), false, true)),
+                 {x});
+         },
+         "(MatMul): no sharding rule for this combination of MatMul input states"},
+        {"ConcatOfSizesAndADynamicVector",
+         [] {
+             auto x = input();
+             auto lengths = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+             auto sizes = std::make_shared<ov::op::v3::ShapeOf>(column(x));
+             return model_of(refused(std::make_shared<ov::op::v0::Concat>(ov::OutputVector{sizes, lengths}, 0)),
+                             {x, lengths});
+         },
+         "(Concat): no sharding rule for concatenating rank-dependent sizes beyond static vectors"},
+        {"ConcatOfSizesAndASplitVector",
+         [] {
+             auto x = input();
+             auto sizes = std::make_shared<ov::op::v3::ShapeOf>(column(x));
+             return model_of(refused(std::make_shared<ov::op::v0::Concat>(ov::OutputVector{sizes, split_vector()}, 0)),
+                             {x});
+         },
+         "(Concat): a shape vector is concatenated with a split tensor"},
+        {"ConcatOfASplitAndAReplicatedTensor",
+         [] {
+             auto x = input();
+             auto whole = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, features});
+             return model_of(refused(std::make_shared<ov::op::v0::Concat>(ov::OutputVector{column(x), whole}, 1)),
+                             {x, whole});
+         },
+         "(Concat): input 1 is Replicated while another is Split"},
+        {"ConcatAlongTheSplitAxis",
+         [] {
+             auto x = input();
+             return model_of(refused(std::make_shared<ov::op::v0::Concat>(ov::OutputVector{column(x), column(x)}, 2)),
+                             {x});
+         },
+         "(Concat): concatenation along the split axis"},
+        {"ConcatOfDifferentlySplitInputs",
+         [] {
+             auto x = input();
+             auto fused = std::make_shared<MatMul>(x, fused_weight({features, hidden}, 0), false, true);
+             return model_of(refused(std::make_shared<ov::op::v0::Concat>(ov::OutputVector{column(x), fused}, 1)), {x});
+         },
+         "(Concat): the inputs are split differently"},
+        {"GatherBySplitIndices",
+         [] {
+             auto x = input();
+             auto indices = std::make_shared<ov::op::v0::Convert>(column(x), ov::element::i32);
+             auto table = whole_weight({64, hidden});
+             return model_of(refused(std::make_shared<ov::op::v8::Gather>(table, indices, i64({}, {0}))), {x});
+         },
+         "(Gather): the Gather indices or axis are not Replicated"},
+        {"GatherOfSizesByUnknownIndices",
+         [] {
+             auto x = input();
+             auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{1});
+             auto sizes = std::make_shared<ov::op::v3::ShapeOf>(column(x));
+             return model_of(refused(std::make_shared<ov::op::v8::Gather>(sizes, indices, i64({}, {0}))), {x, indices});
+         },
+         "(Gather): rank-dependent sizes gathered by indices unknown at compile time"},
+        {"GatherOfAPartialSum",
+         [] {
+             auto x = input();
+             return model_of(refused(std::make_shared<ov::op::v8::Gather>(partial(x), i64({1}, {0}), i64({}, {1}))),
+                             {x});
+         },
+         "(Gather): no sharding rule for gathering a Partial sum"},
+        {"GatherAlongTheSplitAxis",
+         [] {
+             auto x = input();
+             return model_of(refused(std::make_shared<ov::op::v8::Gather>(column(x), i64({2}, {0, 1}), i64({}, {2}))),
+                             {x});
+         },
+         "(Gather): a Gather along the split axis"},
+        {"GatherWithBatchDimensionsOverTheSplitAxis",
+         [] {
+             auto x = input();
+             auto features_first = std::make_shared<ov::op::v1::Transpose>(column(x), i64({3}, {2, 1, 0}));
+             auto indices = i64({features, 2}, std::vector<int64_t>(features * 2, 0));
+             return model_of(
+                 refused(std::make_shared<ov::op::v8::Gather>(features_first, indices, i64({}, {1}), /*batch_dims=*/1)),
+                 {x});
+         },
+         "(Gather): a Gather with batch dimensions over the split axis"},
+        {"BroadcastOfAnExplicitMode",
+         [] {
+             auto x = input();
+             return model_of(refused(std::make_shared<ov::op::v3::Broadcast>(column(x),
+                                                                             i64({3}, {1, 4, features}),
+                                                                             i64({3}, {0, 1, 2}),
+                                                                             ov::op::BroadcastType::EXPLICIT)),
+                             {x});
+         },
+         "(Broadcast): no sharding rule for this broadcast mode"},
+        {"BroadcastOfAPartialSum",
+         [] {
+             auto x = input();
+             return model_of(refused(std::make_shared<ov::op::v3::Broadcast>(partial(x), i64({3}, {1, 1, hidden}))),
+                             {x});
+         },
+         "(Broadcast): no sharding rule for broadcasting Partial"},
+        {"BroadcastToASplitShape",
+         [] {
+             auto x = input();
+             auto one = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f});
+             return model_of(refused(std::make_shared<ov::op::v3::Broadcast>(one, split_vector())), {x});
+         },
+         "(Broadcast): the target shape is neither Replicated nor a rank-dependent size vector"},
+    };
+}
+
+class TPShardingVerifierRefusalTest : public ::testing::TestWithParam<Refusal> {};
+
+}  // namespace
+
+// Refusals of the MatMul, Concat, Gather and Broadcast rules: each names the node it refuses and why.
+TEST_P(TPShardingVerifierRefusalTest, NamesTheRefusedNodeAndTheRule) {
+    const auto model = GetParam().build();
+    OV_EXPECT_THROW(TPShardingVerifier(2).run_on_model(model),
+                    ov::Exception,
+                    HasSubstr("at node \"refused\" " + GetParam().failure));
+}
+
+INSTANTIATE_TEST_SUITE_P(TPShardingVerifier,
+                         TPShardingVerifierRefusalTest,
+                         ::testing::ValuesIn(refusals()),
+                         [](const ::testing::TestParamInfo<Refusal>& info) {
+                             return info.param.name;
+                         });
 
 }  // namespace ov::mp::tp::tests

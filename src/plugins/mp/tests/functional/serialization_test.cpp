@@ -12,11 +12,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
+#include <ostream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -118,8 +121,10 @@ protected:
     std::string cache_dir() {
         if (m_cache_dir.empty()) {
             const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-            m_cache_dir =
-                (std::filesystem::temp_directory_path() / ("ov_mp_cache_" + std::string(info->name()))).string();
+            // A parametrized test is named "<test>/<case>".
+            auto name = std::string(info->name());
+            std::replace(name.begin(), name.end(), '/', '_');
+            m_cache_dir = (std::filesystem::temp_directory_path() / ("ov_mp_cache_" + name)).string();
             std::error_code ec;
             std::filesystem::remove_all(m_cache_dir, ec);
         }
@@ -313,30 +318,43 @@ TEST_F(MPSerializationTest, ACachePathForTheRankDevicesAddsNoEntry) {
 }
 
 // The cache entry is the MP container itself, with no Core header in front, so that Core can map it and the ranks
-// can import their sections without a copy. Without mmap, Core hands it over as a stream.
+// can import their sections without a copy.
 TEST_F(MPSerializationTest, CacheEntryIsAnHsmContainer) {
-    BlockConfig config;
-    auto model = make_transformer_block(config);
-    const auto input = make_block_input(config, sequence_length);
-
     core.set_property(ov::cache_dir(cache_dir()));
-    auto first = core.compile_model(model, mp_device(world_size), tp_config());
+    core.compile_model(make_transformer_block(BlockConfig{}), mp_device(world_size), tp_config());
     for (const auto& entry : std::filesystem::directory_iterator(cache_dir())) {
         std::ifstream file(entry.path(), std::ios::binary);
         auto reader = hsm::Reader::open(file);
         ASSERT_TRUE(reader) << entry.path();
         EXPECT_EQ(reader->count(hsm::mp_device_id, hsm::model_tag), 1u) << entry.path();
     }
-
-    const auto reference = infer_to_host(first, input);
-    for (const bool mmap : {true, false}) {
-        core.set_property(ov::enable_mmap(mmap));
-        auto loaded = core.compile_model(model, mp_device(world_size), tp_config());
-        EXPECT_TRUE(loaded.get_property(ov::loaded_from_cache)) << "mmap " << mmap;
-        expect_identical(reference, infer_to_host(loaded, input));
-    }
     core.set_property(ov::cache_dir(""));
 }
+
+// Core maps the cache entry, or without mmap hands it over as a stream; either way it loads the compiled model.
+class MPSerializationMmapTest : public MPSerializationTest, public ::testing::WithParamInterface<bool> {};
+
+TEST_P(MPSerializationMmapTest, CacheEntryLoadsTheCompiledModel) {
+    BlockConfig config;
+    auto model = make_transformer_block(config);
+    const auto input = make_block_input(config, sequence_length);
+
+    core.set_property(ov::cache_dir(cache_dir()));
+    auto first = core.compile_model(model, mp_device(world_size), tp_config());
+    const auto reference = infer_to_host(first, input);
+    core.set_property(ov::enable_mmap(GetParam()));
+    auto loaded = core.compile_model(model, mp_device(world_size), tp_config());
+    EXPECT_TRUE(loaded.get_property(ov::loaded_from_cache));
+    expect_identical(reference, infer_to_host(loaded, input));
+    core.set_property(ov::cache_dir(""));
+}
+
+INSTANTIATE_TEST_SUITE_P(MP,
+                         MPSerializationMmapTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                             return info.param ? "mmap" : "stream";
+                         });
 
 // A cache entry is keyed on the rank topology as well as on the model: the same
 // IR split two ways and three ways produces different blobs, and handing one to
@@ -515,16 +533,45 @@ TEST_F(MPSerializationTest, CompatibilityCheckFollowsTheRuntimeRequirements) {
     EXPECT_EQ(check({}), ov::CompatibilityCheck::NOT_APPLICABLE);
 }
 
+/// Where a blob is cut short: how many of its `full` bytes are kept.
+struct Truncation {
+    std::string name;
+    std::function<size_t(size_t full)> kept;
+};
+
+void PrintTo(const Truncation& truncation, std::ostream* os) {
+    *os << truncation.name;
+}
+
+class MPSerializationTruncationTest : public MPSerializationTest, public ::testing::WithParamInterface<Truncation> {};
+
 // A blob cut short anywhere -- in the header, in a rank payload, in the manifest -- is refused before any of it is
 // acted on.
-TEST_F(MPSerializationTest, ImportRejectsATruncatedBlob) {
+TEST_P(MPSerializationTruncationTest, ImportRejectsATruncatedBlob) {
     const auto full = export_blob(make_transformer_block(BlockConfig{}));
-    for (const auto size : {size_t{16}, full.size() / 2, full.size() - 1}) {
-        std::stringstream truncated(full.substr(0, size));
-        EXPECT_THROW(core.import_model(truncated, mp_device(world_size), tp_config()), ov::Exception)
-            << size << " of " << full.size() << " bytes";
-    }
+    const auto size = GetParam().kept(full.size());
+    std::stringstream truncated(full.substr(0, size));
+    EXPECT_THROW(core.import_model(truncated, mp_device(world_size), tp_config()), ov::Exception)
+        << size << " of " << full.size() << " bytes";
 }
+
+INSTANTIATE_TEST_SUITE_P(MP,
+                         MPSerializationTruncationTest,
+                         ::testing::Values(Truncation{"InTheHeader",
+                                                      [](size_t) {
+                                                          return size_t{16};
+                                                      }},
+                                           Truncation{"InARankPayload",
+                                                      [](size_t full) {
+                                                          return full / 2;
+                                                      }},
+                                           Truncation{"InTheManifest",
+                                                      [](size_t full) {
+                                                          return full - 1;
+                                                      }}),
+                         [](const ::testing::TestParamInfo<Truncation>& info) {
+                             return info.param.name;
+                         });
 
 // Sections this runtime does not know are skipped, so that a later release can add some; the ones it needs must
 // all be there.

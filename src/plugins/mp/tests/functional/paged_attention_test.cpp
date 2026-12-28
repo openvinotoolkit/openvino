@@ -472,6 +472,8 @@ TEST_F(TPPagedAttentionTest, CopiedBlocksHoldTheSameKeysAndValues) {
     EXPECT_THROW(cache.copy_blocks(kv_group, {{0, 2 * blocks + 1}}), ov::Exception);
 }
 
+// Blocks zeroed apart from each other, named out of order and twice, read like a zero-initialized cache, and the
+// blocks between them keep what they held.
 TEST_F(TPPagedAttentionTest, ZeroedBlocksMatchAZeroInitializedCache) {
     BlockConfig config;
     auto compiled = core.compile_model(make_paged_attention_block(config), mp_device(world_size), tp_config());
@@ -482,18 +484,31 @@ TEST_F(TPPagedAttentionTest, ZeroedBlocksMatchAZeroInitializedCache) {
     const auto used = block_range(0, blocks);
 
     // A decode over a zero-initialized cache, as if the prefill had written zeros.
-    cache.allocate(kv_group, blocks, true);
+    cache.allocate(kv_group, 3 * blocks, true);
     const auto over_zeros = decode(request, config, used);
 
     prefill(request, config, block_size);
     const auto over_prefill = decode(request, config, used);
-    // The cache matters, or the comparison below proves nothing.
+    // The cache matters, or the comparisons below prove nothing.
     EXPECT_GT(max_abs_diff(over_zeros, over_prefill), 1e-2f);
 
-    cache.zero_blocks(kv_group, {used.begin(), used.end()});
-    EXPECT_EQ(max_abs_diff(over_zeros, decode(request, config, used)), 0.0f);
+    // Two interleaved copies of the prefill: one is zeroed, a block at a time, and the other is kept.
+    std::vector<int32_t> zeroed, kept;
+    std::vector<std::pair<size_t, size_t>> copies;
+    for (size_t block = 0; block < blocks; ++block) {
+        zeroed.push_back(static_cast<int32_t>(blocks + 2 * block));
+        kept.push_back(static_cast<int32_t>(blocks + 2 * block + 1));
+        copies.emplace_back(block, zeroed.back());
+        copies.emplace_back(block, kept.back());
+    }
+    cache.copy_blocks(kv_group, copies);
+    std::vector<size_t> to_zero(zeroed.rbegin(), zeroed.rend());
+    to_zero.push_back(to_zero.front());
+    cache.zero_blocks(kv_group, to_zero);
+    EXPECT_EQ(max_abs_diff(over_zeros, decode(request, config, zeroed)), 0.0f);
+    EXPECT_EQ(max_abs_diff(over_prefill, decode(request, config, kept)), 0.0f);
 
-    EXPECT_THROW(cache.zero_blocks(kv_group, {blocks}), ov::Exception);
+    EXPECT_THROW(cache.zero_blocks(kv_group, {3 * blocks}), ov::Exception);
 }
 
 }  // namespace

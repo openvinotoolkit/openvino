@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstring>
 #include <future>
+#include <ostream>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -47,12 +48,21 @@ TEST(MPDeviceNameTest, RequiresAtLeastTwoDevices) {
 
 // Other virtual devices cannot host ranks: their names do not share one device type with the rest,
 // or their plugin has no collectives.
-TEST(MPDeviceNameTest, RejectsVirtualDevicesAsRanks) {
+class MPDeviceNameVirtualRankTest : public ::testing::TestWithParam<std::string> {};
+
+TEST_P(MPDeviceNameVirtualRankTest, RejectsVirtualDevicesAsRanks) {
     TestCore core;
     const auto model = make_transformer_block(BlockConfig{});
-    for (const auto& list : {"HETERO:" + named(0) + "," + named(1), "MP:" + named(0) + "," + named(1)})
-        OV_EXPECT_THROW(core.compile_model(model, "MP:" + list), ov::Exception, HasSubstr("one device type"));
+    const auto list = GetParam() + ":" + named(0) + "," + named(1);
+    OV_EXPECT_THROW(core.compile_model(model, "MP:" + list), ov::Exception, HasSubstr("one device type"));
 }
+
+INSTANTIATE_TEST_SUITE_P(MP,
+                         MPDeviceNameVirtualRankTest,
+                         ::testing::Values("HETERO", "MP"),
+                         [](const ::testing::TestParamInfo<std::string>& info) {
+                             return info.param;
+                         });
 
 // The core treats "MP:<devices>" as it treats the other virtual devices with their devices.
 TEST(MPDeviceNameTest, TheCoreTreatsItLikeTheOtherVirtualDevices) {
@@ -155,17 +165,22 @@ TEST(MPDeviceNameTest, ReportsNoParallelismUntilSet) {
     EXPECT_EQ(core.get_property("MP", ov::mp::parallelism), ov::mp::Parallelism::TENSOR);
 }
 
-TEST(MPDeviceNameTest, RejectsAParallelismItDoesNotRun) {
+class MPDeviceNameParallelismTest : public ::testing::TestWithParam<ov::mp::Parallelism> {};
+
+TEST_P(MPDeviceNameParallelismTest, RejectsAParallelismItDoesNotRun) {
     TestCore core;
     const auto model = make_transformer_block(BlockConfig{});
-    for (const auto parallelism : {ov::mp::Parallelism::PIPELINE, ov::mp::Parallelism::DATA}) {
-        std::ostringstream name;
-        name << parallelism;
-        OV_EXPECT_THROW(core.compile_model(model, "MP:" + named(0) + "," + named(1), ov::mp::parallelism(parallelism)),
-                        ov::Exception,
-                        HasSubstr("[MP] MP_PARALLELISM " + name.str() + " is not supported yet; supported: TENSOR"));
-    }
+    std::ostringstream name;
+    name << GetParam();
+    OV_EXPECT_THROW(core.compile_model(model, "MP:" + named(0) + "," + named(1), ov::mp::parallelism(GetParam())),
+                    ov::Exception,
+                    HasSubstr("[MP] MP_PARALLELISM " + name.str() + " is not supported yet; supported: TENSOR"));
 }
+
+INSTANTIATE_TEST_SUITE_P(MP,
+                         MPDeviceNameParallelismTest,
+                         ::testing::Values(ov::mp::Parallelism::PIPELINE, ov::mp::Parallelism::DATA),
+                         ::testing::PrintToStringParamName());
 
 // A device plugin with collectives that cannot serve the devices, e.g. GPU on the OpenCL runtime: refused with its
 // reason before anything is compiled.
@@ -290,18 +305,39 @@ TEST_F(MPDevicePropertiesTest, RejectsAGroupTheDevicePluginCannotServe) {
                     HasSubstr(aliased));
 }
 
+/// A device id the device plugin does not know.
+struct MissingDevice {
+    std::string name;
+    std::string id;
+};
+
+void PrintTo(const MissingDevice& missing, std::ostream* os) {
+    *os << missing.id;
+}
+
+class MPDevicePropertiesMissingDeviceTest : public MPDevicePropertiesTest,
+                                            public ::testing::WithParamInterface<MissingDevice> {};
+
 // Device names the device plugin does not know: refused with its reason before anything is compiled.
-TEST_F(MPDevicePropertiesTest, RejectsDevicesThatDoNotExist) {
+TEST_P(MPDevicePropertiesMissingDeviceTest, RejectsDevicesThatDoNotExist) {
     TestCore core;
     const auto model = make_transformer_block(BlockConfig{});
-    for (const auto& missing : {rank_device_type() + ".99", rank_device_type() + ".-1", rank_device_type() + ".x"}) {
-        const auto reason = support(core, {rank_device(0), missing}, ov::mp::auto_backend);
-        ASSERT_NE(reason, "") << missing;
-        OV_EXPECT_THROW(core.compile_model(model, "MP:" + rank_device(0) + "," + missing, tensor_parallel()),
-                        ov::Exception,
-                        HasSubstr(reason));
-    }
+    const auto missing = rank_device_type() + "." + GetParam().id;
+    const auto reason = support(core, {rank_device(0), missing}, ov::mp::auto_backend);
+    ASSERT_NE(reason, "");
+    OV_EXPECT_THROW(core.compile_model(model, "MP:" + rank_device(0) + "," + missing, tensor_parallel()),
+                    ov::Exception,
+                    HasSubstr(reason));
 }
+
+INSTANTIATE_TEST_SUITE_P(MP,
+                         MPDevicePropertiesMissingDeviceTest,
+                         ::testing::Values(MissingDevice{"OutOfRange", "99"},
+                                           MissingDevice{"Negative", "-1"},
+                                           MissingDevice{"NotANumber", "x"}),
+                         [](const ::testing::TestParamInfo<MissingDevice>& info) {
+                             return info.param.name;
+                         });
 
 // With too little device memory free the rank weights do not fit: the compilation stops before any rank is built
 // and says how many devices it would take.

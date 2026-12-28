@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <numeric>
+#include <ostream>
 #include <set>
 #include <string>
 #include <tuple>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/collective_all_reduce.hpp"
 #include "openvino/op/collective_gather.hpp"
 #include "openvino/op/ops.hpp"
@@ -244,6 +246,70 @@ INSTANTIATE_TEST_SUITE_P(TPRankPasses,
                          ::testing::Values(0, 1),
                          [](const ::testing::TestParamInfo<int64_t>& info) {
                              return "axis" + std::to_string(info.param);
+                         });
+
+namespace {
+
+/// A weight with the weightless-cache attribute, cut along `axis`, as read from the .bin in `read_as`.
+struct WeightlessCut {
+    std::string name;
+    int64_t axis;
+    ov::element::Type read_as;
+    bool kept;
+};
+
+void PrintTo(const WeightlessCut& cut, std::ostream* os) {
+    *os << cut.name;
+}
+
+class TPRankPassesWeightlessTest : public ::testing::TestWithParam<WeightlessCut> {};
+
+}  // namespace
+
+// The weightless cache reads a weight back from the model's .bin. A rank's view of a weight as the .bin holds it keeps
+// the attribute, moved to the rank's bytes; a copy, or a weight converted since it was read, drops it.
+TEST_P(TPRankPassesWeightlessTest, MovesTheCacheAttributeToTheBytesOfARanksView) {
+    const ov::Shape shape{4, 6};
+    constexpr size_t bin_offset = 1000;
+    const auto& cut = GetParam();
+    for (uint32_t rank = 0; rank < 2; ++rank) {
+        SCOPED_TRACE("rank " + std::to_string(rank));
+        const auto constant =
+            ov::op::v0::Constant::create(ov::element::f32, shape, std::vector<float>(ov::shape_size(shape), 1.0f));
+        constant->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+            ov::WeightlessCacheAttribute(constant->get_byte_size(), bin_offset, cut.read_as);
+        const std::vector<Segment> segments{{shape[cut.axis], 1}};
+        set_shard(constant, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, cut.axis, segments, "test"));
+        const auto model = std::make_shared<ov::Model>(ov::OutputVector{constant}, ov::ParameterVector{});
+        TPWeightShardingPass(rank, 2).run_on_model(model);
+
+        const auto sliced =
+            ov::as_type_ptr<ov::op::v0::Constant>(model->get_results()[0]->get_input_node_shared_ptr(0));
+        ASSERT_NE(sliced, nullptr);
+        const auto& rt_info = sliced->get_rt_info();
+        const auto attribute = rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static());
+        ASSERT_EQ(attribute != rt_info.end(), cut.kept);
+        if (!cut.kept)
+            continue;
+        const auto range = rank_ranges(segments, rank, 2).front();
+        const size_t row_bytes = shape[1] * sizeof(float);
+        EXPECT_EQ(
+            sliced->get_data_ptr(),
+            static_cast<const void*>(static_cast<const char*>(constant->get_data_ptr()) + range.offset * row_bytes));
+        const auto& moved = attribute->second.as<ov::WeightlessCacheAttribute>();
+        EXPECT_EQ(moved.bin_offset, bin_offset + range.offset * row_bytes);
+        EXPECT_EQ(moved.original_size, range.length * row_bytes);
+        EXPECT_EQ(moved.original_dtype, ov::element::f32);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(TPRankPasses,
+                         TPRankPassesWeightlessTest,
+                         ::testing::Values(WeightlessCut{"View", 0, ov::element::f32, true},
+                                           WeightlessCut{"Copy", 1, ov::element::f32, false},
+                                           WeightlessCut{"ConvertedView", 0, ov::element::f16, false}),
+                         [](const ::testing::TestParamInfo<WeightlessCut>& info) {
+                             return info.param.name;
                          });
 
 // Fewer KV heads than ranks: every rank keeps the one KV head its query heads use.

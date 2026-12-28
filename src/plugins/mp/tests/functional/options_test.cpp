@@ -2,13 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The MP plugin's options end to end: what it lists, what it forwards to the
-// rank contexts, and the state API on a split model.
+// rank contexts, the state API on a split model, and the request driven
+// asynchronously, from two threads and past its compiled model.
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -134,6 +138,14 @@ TEST_F(MPOptionsOnDevicesTest, ACommBufferSizeReachesTheRankContexts) {
     expect_same_bits(whole, infer(request, input));
 }
 
+TEST_F(MPOptionsOnDevicesTest, TheTimeoutReachesTheRankContexts) {
+    auto compiled = core.compile_model(make_transformer_block(BlockConfig{}),
+                                       mp_device(world_size),
+                                       {tensor_parallel(), {ov::mp::communication_timeout_ms.name(), int64_t{1234}}});
+    // A mock rank model answers what its MP context was created with.
+    EXPECT_EQ(compiled.get_property(ov::mp::internal::communication_timeout_ms.name()).as<int64_t>(), 1234);
+}
+
 // A staging no device can allocate is refused by name before any context exists.
 TEST_F(MPOptionsOnDevicesTest, RejectsAStagingLargerThanADeviceAllocates) {
     OV_EXPECT_THROW(
@@ -193,6 +205,61 @@ TEST_F(MPOptionsOnDevicesTest, AnOutputTensorThatNoLongerFitsFailsBeforeTheRanks
     output.set_shape(expected.get_shape());
     request.infer();
     expect_same_bits(expected, output);
+}
+
+TEST_F(MPOptionsOnDevicesTest, RunsAsynchronouslyAndCallsBack) {
+    const BlockConfig config;
+    const auto model = make_transformer_block(config);
+    const auto input = make_block_input(config, 16);
+    const auto expected = run(model, input);
+
+    auto request = core.compile_model(model, mp_device(world_size), tensor_parallel()).create_infer_request();
+    std::promise<std::exception_ptr> called;
+    auto callback = called.get_future();
+    request.set_callback([&](std::exception_ptr error) {
+        called.set_value(error);
+    });
+    request.set_input_tensor(input);
+    request.start_async();
+    ASSERT_EQ(callback.wait_for(std::chrono::minutes{1}), std::future_status::ready);
+    request.wait();
+    EXPECT_EQ(callback.get(), nullptr);
+    expect_same_bits(expected, to_host(request.get_output_tensor(0)));
+}
+
+// Two requests of one model take the devices in turn: neither waits for the other forever nor sees its data.
+TEST_F(MPOptionsOnDevicesTest, TwoRequestsOfOneModelRunFromTwoThreads) {
+    const BlockConfig config;
+    auto compiled = core.compile_model(make_transformer_block(config), mp_device(world_size), tensor_parallel());
+    auto first = compiled.create_infer_request();
+    auto second = compiled.create_infer_request();
+    const auto first_input = make_block_input(config, 16, 1);
+    const auto second_input = make_block_input(config, 7, 2);
+    const auto first_expected = infer(first, first_input);
+    const auto second_expected = infer(second, second_input);
+    for (int round = 0; round < 10; ++round) {
+        auto first_done = std::async(std::launch::async, [&] {
+            return infer(first, first_input);
+        });
+        auto second_done = std::async(std::launch::async, [&] {
+            return infer(second, second_input);
+        });
+        expect_same_bits(first_expected, first_done.get());
+        expect_same_bits(second_expected, second_done.get());
+    }
+}
+
+TEST_F(MPOptionsOnDevicesTest, ARequestOutlivesItsCompiledModelAndCore) {
+    const BlockConfig config;
+    const auto model = make_transformer_block(config);
+    const auto input = make_block_input(config, 16);
+    const auto expected = run(model, input);
+    ov::InferRequest request;
+    {
+        TestCore other;
+        request = other.compile_model(model, mp_device(world_size), tensor_parallel()).create_infer_request();
+    }
+    expect_same_bits(expected, infer(request, input));
 }
 
 // After a reset every rank's slice of the state starts over: a prompt gives what it gave first.

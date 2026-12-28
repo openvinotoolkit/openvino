@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
+#include <ostream>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -29,6 +31,8 @@ struct Fields {
     uint32_t inputs = 1;
     uint32_t input_names = 1;
     size_t size = std::string::npos;  ///< bytes kept of what the fields take
+    std::string input_type = "f32";
+    std::string input_shape = "[1,?,256]";
 };
 
 /// The metadata section as export_model() writes it.
@@ -45,8 +49,8 @@ std::string metadata(const Fields& fields) {
     hsm::write_string(out, "past_key_values.0.key");
     hsm::write_trivial(out, fields.inputs);
     hsm::write_string(out, "input");
-    hsm::write_string(out, "f32");
-    hsm::write_string(out, "[1,?,256]");
+    hsm::write_string(out, fields.input_type);
+    hsm::write_string(out, fields.input_shape);
     hsm::write_trivial(out, fields.input_names);
     hsm::write_string(out, "input_ids");
     hsm::write_trivial(out, uint32_t{0});  // outputs
@@ -81,46 +85,149 @@ TEST(HsmReaderHandlerTest, ReadsTheMetadataItsExportWrites) {
     EXPECT_TRUE(read.outputs.empty());
 }
 
-// A cache entry is untrusted input: every count and length is checked before it sizes anything.
-TEST(HsmReaderHandlerTest, RejectsCorruptedMetadata) {
-    const std::vector<std::pair<Fields, std::string>> corrupted{
-        {{1}, "implausible number of ranks"},
-        {{hsm::max_world_size + 1}, "implausible number of ranks"},
-        {{2, static_cast<uint32_t>(Parallelism::PIPELINE)}, "this runtime reads TENSOR blobs only"},
-        {{2, 0, hsm::max_sharded_states + 1}, "implausible number of sharded states"},
-        {{2, 0, 1, 0}, "implausible replication of the states"},
-        {{2, 0, 1, 3}, "implausible replication of the states"},
-        {{2, 0, 1, 1, hsm::max_device_name_length + 1}, "implausible string length"},
-        {{2, 0, 1, 1, 5, hsm::max_ports + 1}, "implausible number of ports"},
-        {{2, 0, 1, 1, 5, 1, hsm::max_port_names + 1}, "implausible number of port names"},
-        {{2, 0, 1, 1, 5, 1, 1, 6}, "truncated compiled blob"},
-    };
-    for (const auto& [fields, reason] : corrupted)
-        OV_EXPECT_THROW(read_metadata(fields), ov::Exception, HasSubstr(reason));
+struct CorruptedMetadata {
+    std::string name;
+    Fields fields;
+    std::string reason;
+};
+
+void PrintTo(const CorruptedMetadata& corrupted, std::ostream* os) {
+    *os << corrupted.name;
 }
 
-TEST(HsmReaderHandlerTest, RejectsABlobWithoutASectionForEveryRank) {
-    const auto meta = metadata(Fields{});
-    const std::vector<std::pair<std::string, std::string>> broken{
-        {container({{hsm::rank_blob, 0, "rank 0"}}), "missing metadata section"},
-        {container({{hsm::metadata, 0, meta}, {hsm::rank_blob, 1, "rank 1"}}),
-         "does not hold a section for every rank"},
-    };
-    for (const auto& [blob, reason] : broken) {
-        const auto reader = runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(blob.data()), blob.size());
+class HsmReaderHandlerMetadataTest : public ::testing::TestWithParam<CorruptedMetadata> {};
+
+// A cache entry is untrusted input: every count and length is checked before it sizes anything.
+TEST_P(HsmReaderHandlerMetadataTest, RejectsCorruptedMetadata) {
+    OV_EXPECT_THROW(read_metadata(GetParam().fields), ov::Exception, HasSubstr(GetParam().reason));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    HsmReaderHandler,
+    HsmReaderHandlerMetadataTest,
+    ::testing::Values(
+        CorruptedMetadata{"OneRank", {1}, "implausible number of ranks"},
+        CorruptedMetadata{"TooManyRanks", {hsm::max_world_size + 1}, "implausible number of ranks"},
+        CorruptedMetadata{"PipelineParallelism",
+                          {2, static_cast<uint32_t>(Parallelism::PIPELINE)},
+                          "this runtime reads TENSOR blobs only"},
+        CorruptedMetadata{"TooManyShardedStates",
+                          {2, 0, hsm::max_sharded_states + 1},
+                          "implausible number of sharded states"},
+        CorruptedMetadata{"NoStateReplicas", {2, 0, 1, 0}, "implausible replication of the states"},
+        CorruptedMetadata{"StateReplicasNotDividingTheRanks", {2, 0, 1, 3}, "implausible replication of the states"},
+        CorruptedMetadata{"TooLongADeviceName",
+                          {2, 0, 1, 1, hsm::max_device_name_length + 1},
+                          "implausible string length"},
+        CorruptedMetadata{"TooManyPorts", {2, 0, 1, 1, 5, hsm::max_ports + 1}, "implausible number of ports"},
+        CorruptedMetadata{"TooManyPortNames",
+                          {2, 0, 1, 1, 5, 1, hsm::max_port_names + 1},
+                          "implausible number of port names"},
+        CorruptedMetadata{"CutInsideANumber", {2, 0, 1, 1, 5, 1, 1, 6}, "truncated compiled blob"},
+        CorruptedMetadata{"CutInsideADeviceName", {2, 0, 1, 1, 5, 1, 1, 22}, "truncated compiled blob"},
+        CorruptedMetadata{"UnknownElementType", {.input_type = "f99"}, "f99"},
+        CorruptedMetadata{"UnparsableShape", {.input_shape = "[1,x,256]"}, "\"x\""}),
+    [](const ::testing::TestParamInfo<CorruptedMetadata>& info) {
+        return info.param.name;
+    });
+
+/// A blob an import refuses, and why.
+struct BrokenBlob {
+    std::string name;
+    std::function<std::string()> blob;
+    std::string reason;
+};
+
+void PrintTo(const BrokenBlob& broken, std::ostream* os) {
+    *os << broken.name;
+}
+
+std::string broken_blob_name(const ::testing::TestParamInfo<BrokenBlob>& info) {
+    return info.param.name;
+}
+
+class HsmReaderHandlerSectionsTest : public ::testing::TestWithParam<BrokenBlob> {};
+
+// The HSM reader passes every manifest entry on, so a section missing, given twice or inline is refused here.
+TEST_P(HsmReaderHandlerSectionsTest, RejectsABlobWhoseSectionsDoNotFit) {
+    const auto blob = GetParam().blob();
+    const auto reader = runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(blob.data()), blob.size());
+    const auto read = [&] {
         HsmReaderHandler sections;
         reader->read_sections({&sections});
-        OV_EXPECT_THROW(sections.check_structure(), ov::Exception, HasSubstr(reason));
-    }
+        sections.check_structure();
+    };
+    OV_EXPECT_THROW(read(), ov::Exception, HasSubstr(GetParam().reason));
 }
 
-TEST(HsmReaderHandlerTest, RejectsABlobWithoutRuntimeRequirements) {
-    const auto blob = container({{hsm::metadata, 0, metadata(Fields{})}});
-    const auto reader = runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(blob.data()), blob.size());
-    OV_EXPECT_THROW(check_hsm_runtime_requirements(*reader),
-                    ov::Exception,
-                    HasSubstr("expected one runtime requirements section"));
+hsm::SectionId inline_section(const hsm::SectionId& id) {
+    return {id.device, runtime::hsm::SectionTag::make(id.tag.id(), true)};
 }
+
+INSTANTIATE_TEST_SUITE_P(HsmReaderHandler,
+                         HsmReaderHandlerSectionsTest,
+                         ::testing::Values(BrokenBlob{"MissingMetadata",
+                                                      [] {
+                                                          return container({{hsm::rank_blob, 0, "rank 0"}});
+                                                      },
+                                                      "missing metadata section"},
+                                           BrokenBlob{"MissingRank",
+                                                      [] {
+                                                          return container({{hsm::metadata, 0, metadata(Fields{})},
+                                                                            {hsm::rank_blob, 1, "rank 1"}});
+                                                      },
+                                                      "does not hold a section for every rank"},
+                                           BrokenBlob{"DuplicatedMetadata",
+                                                      [] {
+                                                          const auto meta = metadata(Fields{});
+                                                          return container(
+                                                              {{hsm::metadata, 0, meta}, {hsm::metadata, 0, meta}});
+                                                      },
+                                                      "duplicated metadata section"},
+                                           BrokenBlob{"DuplicatedRank",
+                                                      [] {
+                                                          return container({{hsm::metadata, 0, metadata(Fields{})},
+                                                                            {hsm::rank_blob, 0, "rank 0"},
+                                                                            {hsm::rank_blob, 0, "rank 0"}});
+                                                      },
+                                                      "duplicated section of a rank"},
+                                           BrokenBlob{"InlineMetadata",
+                                                      [] {
+                                                          return container(
+                                                              {{inline_section(hsm::metadata), 0, "inline"}});
+                                                      },
+                                                      "unexpected inline section"}),
+                         broken_blob_name);
+
+class HsmReaderHandlerRequirementsTest : public ::testing::TestWithParam<BrokenBlob> {};
+
+TEST_P(HsmReaderHandlerRequirementsTest, NeedsExactlyOneRuntimeRequirementsSection) {
+    const auto blob = GetParam().blob();
+    const auto reader = runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(blob.data()), blob.size());
+    OV_EXPECT_THROW(check_hsm_runtime_requirements(*reader), ov::Exception, HasSubstr(GetParam().reason));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    HsmReaderHandler,
+    HsmReaderHandlerRequirementsTest,
+    ::testing::Values(BrokenBlob{"Missing",
+                                 [] {
+                                     return container({{hsm::metadata, 0, metadata(Fields{})}});
+                                 },
+                                 "expected one runtime requirements section"},
+                      BrokenBlob{"Twice",
+                                 [] {
+                                     const auto requirements = hsm::build_runtime_requirements();
+                                     return container({{hsm::runtime_requirements, 0, requirements},
+                                                       {hsm::runtime_requirements, 0, requirements}});
+                                 },
+                                 "expected one runtime requirements section"},
+                      BrokenBlob{"Inline",
+                                 [] {
+                                     return container({{inline_section(hsm::runtime_requirements), 0, "inline"}});
+                                 },
+                                 "unexpected inline section"}),
+    broken_blob_name);
 
 }  // namespace
 }  // namespace ov::mp

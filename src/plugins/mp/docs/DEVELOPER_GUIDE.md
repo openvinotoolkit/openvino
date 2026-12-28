@@ -312,13 +312,18 @@ is checked by that suite, so no device plugin's tests depend on MP.
 | Suite                                     | What it covers                                                                                                                          | Needs GPUs |
 |-------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|------------|
 | `TPAnnotationsTest`                       | `tp_shard` / `tp_role`: set twice, serialization, rank ranges (even, fused segments, refused when not whole or not even)              | no         |
-| `TPAnalyzerTest`                          | The analysis of the synthetic blocks: roles, geometry, bias, LM head, KV-cache variables, refusals, tied embeddings                     | no         |
-| `TPShardingVerifierTest`                  | The verifier's rules on hand-annotated graphs and its refusals, each with the error text                                               | no         |
+| `TPAnalyzerTest`, `TPAnalyzer/*`         | The analysis of the synthetic blocks: roles, geometry, bias, LM head (cut only as MatMul [-> Convert] -> Result), KV-cache variables, refusals, tied embeddings | no |
+| `TPBlockUtilsTest`, `TPBlockUtils/*`     | Weights that do not span their block's features or are not 2D, a lower-rank decompression scale cut along the weight's axis            | no         |
+| `TPShardingVerifierTest`, `TPShardingVerifier/TPShardingVerifierHeadSizeTest` | The verifier's rules on hand-annotated graphs and its refusals, each with the error text  | no         |
+| `TPShardingVerifier/TPShardingVerifierRefusalTest` | The refusals of the MatMul, Concat, Gather and Broadcast rules, one graph each, naming the refused node and the rule           | no         |
 | `TPRankPasses/*`                          | Rank models on 2/3/4 ranks: weights, collectives, KV-cache variables, PagedAttention head counts, fewer KV heads than ranks, fused projections | no |
 | `TPRankPassesNibbleTest`                  | A packed 4-bit weight cut where a rank's range starts or ends inside a byte                                                              | no         |
+| `TPRankPassesWeightlessTest`              | The weightless-cache attribute of a rank's weight: moved to the rank's bytes on a view, dropped on a copy or a converted weight          | no         |
 | `TPRankWeightsTest`                       | The rank weights read off the analyzed model against the built rank models, the fewest devices that fit                                 | no         |
-| `TPAnalyzerModels`                        | Real IRs listed in `OV_MP_TEST_MODELS` (paths separated by `:`): every rank model on 2 and 4 ranks; skipped without the variable      | no         |
+| `TPAnalyzerModels/*`                      | Real IRs listed in `OV_MP_TEST_MODELS` (paths separated by `:`): every rank model, one case per model on 2 and on 4 ranks; skipped without the variable | no |
 | `HsmOstreamSectionEncoderTest`, `HsmSectionStreamBufTest`, `HsmSectionTensorTest` | The HSM section streams and tensors of `src/hsm_section_io.{hpp,cpp}`: patching what was written, reads bounded by the section, views and copies | no |
+| `HsmReaderHandlerTest`, `HsmReaderHandler/*` | A blob read back as untrusted input: corrupted metadata, sections missing, duplicated or inline, not exactly one runtime requirements section | no |
+| `RankWorkersTest`                         | The rank threads: one per rank, every rank finishes a failed call, the lowest failing rank's error is rethrown, the pool runs again     | no         |
 
 ### `ov_mp_func_tests`
 
@@ -341,27 +346,33 @@ runs `MPCollectiveContractTest` on it (`MPMockDevice/*`).
 | `TPPagedAttentionTest`    | PagedAttention path at world size 2 through `ov::AttentionCache`: offered only for PA models, the model-level group,                      |
 |                           | allocate/reallocate/deallocate, available memory following the allocation, a failed reallocation keeping the cache, cache ports          |
 |                           | refused, no inference without a cache; prefill and two-step accuracy against a single device (requests created before and after the    |
-|                           | allocation, a reallocation in between), copy_blocks and zero_blocks checked through decode numerics                                    |
-| `MPSerializationTest`     | export/import round-trip, cache entries per topology and per rank property, foreign and truncated blobs, an import asking for another parallelism, weightless caching, a name too long for the blob refused on export |
-| `MPDeviceNameTest`        | The device name and the config, refused before any device is touched: too few devices, mixed types, empty entries, several streams, linear attention, the parallelism missing (and not reported until set), not supported or unknown |
-| `MPDevicePropertiesTest`  | Properties reaching the ranks, the device plugin's refusals with its reasons and the backends it has, weights that do not fit the devices' memory and counted in the rank precision, a device plugin without collectives, the named backend, host tensors of the MP context, two MP models over the same devices |
-| `MPOptionsTest`, `MPOptionsOnDevicesTest` | The listed options, the parallelism as a caching property and set on the plugin, the timeout validation, a fixed staging reaching the rank contexts, input staging end to end, an output tensor the caller sets, `reset_state`; with MP debug caps the unsharded LM head and the sharding-state dump |
-| `MPMockDevice/MPCollectiveContractTest` | The contract suite below on the mock, 2-4 ranks                                                                            |
+|                           | allocation, a reallocation in between), copy_blocks and zero_blocks (blocks apart, out of order, twice) checked through decode numerics |
+| `MPSerializationTest`, `MP/MPSerialization*` | export/import round-trip, cache entries per topology and per rank property, a cache entry loaded mapped and as a stream, foreign and truncated blobs, an import asking for another parallelism, weightless caching, a name too long for the blob refused on export |
+| `MPDeviceNameTest`, `MP/MPDeviceName*` | The device name and the config, refused before any device is touched: too few devices, virtual or mixed types, empty entries, several streams, linear attention, the parallelism missing (and not reported until set), not supported or unknown |
+| `MPDevicePropertiesTest`, `MP/MPDeviceProperties*` | Properties reaching the ranks, the device plugin's refusals with its reasons and the backends it has, devices it does not know, weights that do not fit the devices' memory and counted in the rank precision, a device plugin without collectives, the named backend, host tensors of the MP context, two MP models over the same devices |
+| `MPOptionsTest`, `MPOptionsOnDevicesTest` | The listed options, the parallelism as a caching property and set on the plugin, the timeout validation, a fixed staging and the timeout reaching the rank contexts, input staging end to end, an output tensor the caller sets, `reset_state`, the request asynchronously with a callback, from two threads and past its compiled model and Core; with MP debug caps the unsharded LM head and the sharding-state dump |
+| `MPMockDevice/*`          | The contract suites below on the mock, 2-4 ranks                                                                                         |
 
 ### The collective contract: `MPCollectiveContractTest` (shared)
 
 `src/tests/functional/plugin/shared/{include,src}/behavior/mp/collective_contract.*`:
 what a device plugin taking MP ranks guarantees and the op contract, driven through the
 `ov::mp::internal` properties only -- MP contexts from `create_context()`,
-hand-sharded rank models with `CollectiveAllReduce` / `CollectiveGather`, no MP plugin. A
-device plugin that wants to take MP ranks instantiates it with its device type
+hand-sharded rank models with `CollectiveAllReduce` / `CollectiveGather`, no MP plugin. Its
+suites share the fixture `MPCollectiveContractBase`: `MPCollectiveContractTest` takes the device
+type and the world size, `MPCollectiveContractPrecisionTest` the AllReduce's inference precision
+as well (one the device does not list in `ov::device::capabilities` is skipped), and
+`MPCollectiveContractShapeTest` the shape of the Gather's inputs. A
+device plugin that wants to take MP ranks instantiates them with its device type
 and world sizes; intel_gpu does in
 `tests/functional/shared_tests_instances/behavior/mp/collective_contract.cpp`
-(`ov_gpu_func_tests`, `smoke_MP/MPCollectiveContractTest.*`, 2-4 ranks), and so does
+(`ov_gpu_func_tests`, `smoke_MP/MPCollectiveContract*`, 2-4 ranks), and so does
 the mock rank device (`ov_mp_func_tests`, `MPMockDevice/*`), which registers itself in
-the suite's Core through `MPCollectiveContractTest::core_setup()`. What
+the suites' Core through `MPCollectiveContractBase::core_setup()`. What
 a device may or may not support (MAX / MIN, other groups, the Gather, several
-ranks on one device) is checked as "computed exactly or refused".
+ranks on one device) is checked as "computed exactly or refused". A refusal's message is the
+device's own, so each one is checked next to its twin that differs only in what is refused and is
+accepted.
 
 What a device plugin taking MP ranks guarantees, in the order of the test file:
 
@@ -370,7 +381,7 @@ What a device plugin taking MP ranks guarantees, in the order of the test file:
 | MP context creation  | creates an MP context from the contract parameters without waiting for the other ranks, and rejects a wrong device, an unknown backend (naming it and the valid ones), an unknown parameter or a missing group |
 | Compile and import   | compiles and imports rank models with the context, also with a Gather and from a view of a larger buffer (with `caching_with_mmap`); a collective needs an MP context and the context's rank and world size |
 | Binding              | binds collectives only through the context: the MP parameters are not a compile config                                 |
-| Collective ops       | runs the ops as their contract says: AllReduce within tolerance and bitwise equal on all ranks, other reduce ops and groups exact or refused, ids unique, ranks at different collectives fail the call, the Gather on the root or refused, graph order over many inferences |
+| Collective ops       | runs the ops as their contract says: AllReduce within tolerance and bitwise equal on all ranks, other reduce ops and groups exact or refused, ids unique, ranks at different collectives fail the call, the Gather on the root or refused, graph order over many inferences, a payload switching between small and large or growing to 16 MiB, inputs that are parts of a Split, a Slice or a Concat's input, two groups over the same devices taking turns |
 | Queries              | lists the MP queries in its internal supported properties; answers `MP_COMMUNICATION_BACKENDS` / `MP_COMMUNICATION_SUPPORT` without throwing, consistently with what the contexts accept; a refusal names the backend asked for; a device named without an id is its default device; `ov::device::uuid` is one for all the names of a device and differs between devices (MP locks devices by it) |
 | Channels             | refuses a model whose streams do not fit the context's channels                                                        |
 | Timeout              | times out the setup and a call the peers never join, fails the peers of a rank that fails before a collective at once, and keeps the group failed afterwards |
@@ -385,7 +396,7 @@ What a device plugin taking MP ranks guarantees, in the order of the test file:
 
 | Binary / suite                            | What it covers                                                                                                                          | Needs GPUs |
 |-------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|------------|
-| `ov_gpu_unit_tests` `TPCollectivesTest`   | AllReduce and Gather correctness on f16/bf16/f32 with the model's `tp_allreduce.cl`; one f32 rounding per step; all ranks bitwise equal; recording reuse across shifting pointers, sizes and dtypes; staging growth; chunking through a fixed staging; in-place operation; | yes, >=2   |
+| `ov_gpu_unit_tests` `TPCollectivesTest`, `TP/*` | AllReduce and Gather correctness on f16/bf16/f32 with the model's `tp_allreduce.cl`; one f32 rounding per step; all ranks bitwise equal; recording reuse across shifting pointers, sizes and dtypes; staging growth; chunking through a fixed staging; in-place operation; | yes, >=2   |
 |                                           | allocation churn; wider worlds; ring and halving agreeing on the same payload and the ceiling where one flips to the other;             |            |
 |                                           | the spliced path matching the blocking one; timeout, abort and watchdog behaviour                                                       |            |
 | `ov_gpu_func_tests` `GPUMPContextTest`    | What the GPU adds to the contract: the `L0_P2P` backend, `GPU_MP_*` options as context parameters, its limits (one channel, one model per channel, SUM only, group 0 only), ranks disagreeing on the staging size, `memory_statistics`, and its messages (a refused context lists the backends the devices have) | yes, >=2 |
@@ -413,9 +424,9 @@ cd bin/intel64/Release
 ./ov_mp_unit_tests --gtest_list_tests
 ./ov_mp_unit_tests --gtest_filter='TPRankPasses*:-*Fused*'
 OV_MP_TEST_MODELS=/path/a.xml:/path/b.xml ./ov_mp_unit_tests --gtest_filter='TPAnalyzerModels*'
-./ov_gpu_unit_tests --gtest_filter='TPCollectivesTest.*'
-./ov_gpu_unit_tests --gtest_filter='TPCollectivesTest.RingAndHalvingAgree'
-./ov_gpu_func_tests --gtest_filter='*MPCollectiveContractTest*:*GPUMPContextTest*'
+./ov_gpu_unit_tests --gtest_filter='TP*'
+./ov_gpu_unit_tests --gtest_filter='TP/TPCollectivesScheduleTest.RingAndHalvingAgree/*'
+./ov_gpu_func_tests --gtest_filter='*MPCollectiveContract*:*GPUMPContextTest*'
 
 # Parametrized suites carry the parameter in the name: world2/3/4, ranks=2/3/4.
 ./ov_mp_func_tests --gtest_filter='*world4*'
@@ -432,7 +443,7 @@ start at all:
   the plugin is a MODULE and exports nothing -- so it never loads
   `libopenvino_mp_plugin.so`.
 - `ov_gpu_unit_tests` links the intel_gpu runtime statically and talks to
-  Level Zero and OpenCL directly; `TPCollectivesTest` is in it only in a
+  Level Zero and OpenCL directly; `TPCollectivesTest` and the `TP/*` suites are in it only in a
   build on the Level Zero runtime.
 - `ov_mp_func_tests` goes through `ov::Core` and needs `openvino_mp_plugin`, `mock_engine`
   and the IR frontend; the mock rank devices are compiled into it.

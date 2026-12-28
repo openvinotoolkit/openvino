@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "openvino/core/shape.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "openvino/op/collective_all_reduce.hpp"
 #include "openvino/runtime/core.hpp"
 
@@ -24,14 +26,17 @@ namespace behavior {
 
 /// Device type (e.g. "GPU") and number of ranks.
 using MPCollectiveContractParams = std::tuple<std::string, uint32_t>;
+/// Device type, number of ranks and the inference precision of the rank models.
+using MPCollectivePrecisionParams = std::tuple<std::string, uint32_t, ov::element::Type>;
+/// Device type, number of ranks and the shape of each rank's input.
+using MPCollectiveShapeParams = std::tuple<std::string, uint32_t, ov::Shape>;
 
 /// Conformance tests of the collective contract: what a device plugin taking part in tensor parallelism
 /// guarantees, the op contract included, checked through the contract only -- MP contexts from the internal
-/// MP properties, hand-sharded rank models, no MP plugin. A device plugin instantiates them with its device type.
-class MPCollectiveContractTest : public ::testing::TestWithParam<MPCollectiveContractParams> {
+/// MP properties, hand-sharded rank models, no MP plugin. A device plugin instantiates the suites below with its
+/// device type.
+class MPCollectiveContractBase : public ::testing::Test {
 public:
-    static std::string get_test_case_name(const ::testing::TestParamInfo<MPCollectiveContractParams>& info);
-
     /// Prepares the Core of every test before the device is looked up, e.g. registers a test device; a test
     /// binary sets it before the tests run.
     static std::function<void(ov::Core&)>& core_setup();
@@ -42,6 +47,8 @@ protected:
     using Requests = std::vector<ov::InferRequest>;
 
     void SetUp() override;
+    /// The device type and the number of ranks of the running test.
+    virtual MPCollectiveContractParams device_and_ranks() const = 0;
 
     static constexpr int64_t default_timeout_ms = 5000;
 
@@ -67,6 +74,8 @@ protected:
     std::vector<std::string> export_ranks(const std::function<std::shared_ptr<ov::Model>(uint32_t)>& make_model);
     /// Runs every rank on its exact input and checks the exact sum on every rank.
     void expect_exact_sum(Requests& requests);
+    /// The same with inputs of `shape`.
+    void expect_exact_sum(Requests& requests, const ov::Shape& shape);
     /// Whether query_model reports every collective of `model` supported, which compilation then has to agree with.
     bool supports_collectives(const std::shared_ptr<ov::Model>& model);
     std::vector<ov::element::Type> supported_precisions();
@@ -78,6 +87,36 @@ protected:
     uint32_t m_world_size = 0;
     /// One device per rank, "<type>.<id>" in the order the device plugin lists them.
     std::vector<std::string> m_devices;
+};
+
+/// The contract on `world_size` ranks of the device.
+class MPCollectiveContractTest : public MPCollectiveContractBase,
+                                 public ::testing::WithParamInterface<MPCollectiveContractParams> {
+public:
+    static std::string get_test_case_name(const ::testing::TestParamInfo<MPCollectiveContractParams>& info);
+
+protected:
+    MPCollectiveContractParams device_and_ranks() const override;
+};
+
+/// The AllReduce in one precision; a precision the device does not list in its capabilities is skipped.
+class MPCollectiveContractPrecisionTest : public MPCollectiveContractBase,
+                                          public ::testing::WithParamInterface<MPCollectivePrecisionParams> {
+public:
+    static std::string get_test_case_name(const ::testing::TestParamInfo<MPCollectivePrecisionParams>& info);
+
+protected:
+    MPCollectiveContractParams device_and_ranks() const override;
+};
+
+/// The Gather of rank inputs of one shape.
+class MPCollectiveContractShapeTest : public MPCollectiveContractBase,
+                                      public ::testing::WithParamInterface<MPCollectiveShapeParams> {
+public:
+    static std::string get_test_case_name(const ::testing::TestParamInfo<MPCollectiveShapeParams>& info);
+
+protected:
+    MPCollectiveContractParams device_and_ranks() const override;
 };
 
 }  // namespace behavior

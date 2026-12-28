@@ -5,16 +5,24 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
+#include <filesystem>
+#include <functional>
+#include <ostream>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/collective_all_reduce.hpp"
 #include "openvino/op/collective_gather.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/runtime/core.hpp"
 #include "tp_test_models.hpp"
 #include "transformation_test_utils.hpp"
@@ -550,35 +558,135 @@ TEST(TPAnalyzerTest, LeavesTheVocabularyProjectionWholeOnRequest) {
     EXPECT_EQ(report->unclaimed, std::vector<std::string>{"lm_head"});
 }
 
-// Real models, listed in OV_MP_TEST_MODELS (IR paths separated by ':').
-TEST(TPAnalyzerModels, BuildEveryRankModel) {
-    const char* list = std::getenv("OV_MP_TEST_MODELS");
-    if (list == nullptr || *list == 0)
-        GTEST_SKIP() << "set OV_MP_TEST_MODELS to IR paths separated by ':'";
-    ov::Core core;
-    std::stringstream paths(list);
-    std::string path;
-    while (std::getline(paths, path, ':')) {
-        const auto model = core.read_model(path);
-        const auto tables = gather_tables(model);
-        for (const uint32_t world_size : {2u, 4u}) {
-            SCOPED_TRACE(path + " on " + std::to_string(world_size) + " ranks");
-            auto analyzed = model->clone();
-            const auto report = analyze(analyzed, world_size);
-            EXPECT_EQ(report->attention_blocks, report->mlp_blocks);
-            EXPECT_TRUE(report->unclaimed.empty()) << report->unclaimed.front();
-            for (uint32_t rank = 0; rank < world_size; ++rank) {
-                const auto model_of_rank = rank_model(analyzed, rank, world_size);
-                EXPECT_EQ(
-                    count_ops_of_type(model_of_rank, ov::op::internal::CollectiveAllReduce::get_type_info_static()),
-                    2 * report->attention_blocks);
-                EXPECT_EQ(count_ops_of_type(model_of_rank, ov::op::internal::CollectiveGather::get_type_info_static()),
-                          report->lm_head ? 1u : 0u);
-                EXPECT_EQ(gather_tables(model_of_rank), tables) << "an embedding table was cut";
-            }
+namespace {
+
+constexpr size_t lm_head_vocab = 1024;
+
+/// What the logits pass through on their way to the model output, and whether the projection is cut then.
+struct LmHeadTail {
+    std::string name;
+    std::function<void(ov::Model&, ov::Input<ov::Node>)> attach;
+    bool cut;
+};
+
+void PrintTo(const LmHeadTail& tail, std::ostream* os) {
+    *os << tail.name;
+}
+
+std::shared_ptr<ov::Node> convert_to_f16(ov::Input<ov::Node> result) {
+    auto converted = std::make_shared<ov::op::v0::Convert>(result.get_source_output(), ov::element::f16);
+    result.replace_source_output(converted);
+    return converted;
+}
+
+class TPAnalyzerLmHeadTest : public ::testing::TestWithParam<LmHeadTail> {};
+
+}  // namespace
+
+// Only MatMul [-> Convert] -> Result is cut: with a bias, or a second reader of the logits or of their Convert, the
+// vocabulary projection stays whole and the analysis goes on.
+TEST_P(TPAnalyzerLmHeadTest, CutsTheVocabularyProjectionInItsPlainFormOnly) {
+    auto model = make_block_with_lm_head(BlockConfig{}, lm_head_vocab);
+    GetParam().attach(*model, model->get_results().front()->input(0));
+    model->validate_nodes_and_infer_types();
+    const auto report = analyze(model, 2);
+    EXPECT_EQ(report->lm_head, GetParam().cut);
+    EXPECT_EQ(report->unclaimed, GetParam().cut ? std::vector<std::string>{} : std::vector<std::string>{"lm_head"});
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TPAnalyzer,
+    TPAnalyzerLmHeadTest,
+    ::testing::Values(LmHeadTail{"Convert",
+                                 [](ov::Model&, ov::Input<ov::Node> result) {
+                                     convert_to_f16(result);
+                                 },
+                                 true},
+                      LmHeadTail{"ConvertReadTwice",
+                                 [](ov::Model& model, ov::Input<ov::Node> result) {
+                                     model.add_results({std::make_shared<ov::op::v0::Result>(convert_to_f16(result))});
+                                 },
+                                 false},
+                      LmHeadTail{"LogitsReadTwice",
+                                 [](ov::Model& model, ov::Input<ov::Node> result) {
+                                     model.add_results(
+                                         {std::make_shared<ov::op::v0::Result>(result.get_source_output())});
+                                 },
+                                 false},
+                      LmHeadTail{"Bias",
+                                 [](ov::Model&, ov::Input<ov::Node> result) {
+                                     auto bias = ov::op::v0::Constant::create(ov::element::f32,
+                                                                              ov::Shape{lm_head_vocab},
+                                                                              std::vector<float>(lm_head_vocab, 0.5f));
+                                     result.replace_source_output(
+                                         std::make_shared<ov::op::v1::Add>(result.get_source_output(), bias));
+                                 },
+                                 false}),
+    [](const ::testing::TestParamInfo<LmHeadTail>& info) {
+        return info.param.name;
+    });
+
+namespace {
+
+/// The IRs listed in OV_MP_TEST_MODELS (paths separated by ':'), or an empty path to skip on.
+std::vector<std::string> listed_models() {
+    std::vector<std::string> paths;
+    if (const char* list = std::getenv("OV_MP_TEST_MODELS")) {
+        std::stringstream stream(list);
+        for (std::string path; std::getline(stream, path, ':');) {
+            if (!path.empty())
+                paths.push_back(path);
         }
     }
+    if (paths.empty())
+        paths.emplace_back();
+    return paths;
 }
+
+/// An IR and the world size to split it over.
+using ModelOnRanks = std::tuple<std::string, uint32_t>;
+
+class TPAnalyzerModelsTest : public ::testing::TestWithParam<ModelOnRanks> {};
+
+}  // namespace
+
+// Real models, listed in OV_MP_TEST_MODELS (IR paths separated by ':').
+TEST_P(TPAnalyzerModelsTest, BuildEveryRankModel) {
+    const auto& [path, world_size] = GetParam();
+    if (path.empty())
+        GTEST_SKIP() << "set OV_MP_TEST_MODELS to IR paths separated by ':'";
+    ov::Core core;
+    const auto model = core.read_model(path);
+    const auto tables = gather_tables(model);
+    auto analyzed = model->clone();
+    const auto report = analyze(analyzed, world_size);
+    EXPECT_EQ(report->attention_blocks, report->mlp_blocks);
+    EXPECT_TRUE(report->unclaimed.empty()) << report->unclaimed.front();
+    for (uint32_t rank = 0; rank < world_size; ++rank) {
+        const auto model_of_rank = rank_model(analyzed, rank, world_size);
+        EXPECT_EQ(count_ops_of_type(model_of_rank, ov::op::internal::CollectiveAllReduce::get_type_info_static()),
+                  2 * report->attention_blocks);
+        EXPECT_EQ(count_ops_of_type(model_of_rank, ov::op::internal::CollectiveGather::get_type_info_static()),
+                  report->lm_head ? 1u : 0u);
+        EXPECT_EQ(gather_tables(model_of_rank), tables) << "an embedding table was cut";
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(TPAnalyzerModels,
+                         TPAnalyzerModelsTest,
+                         ::testing::Combine(::testing::ValuesIn(listed_models()), ::testing::Values(2u, 4u)),
+                         [](const ::testing::TestParamInfo<ModelOnRanks>& info) {
+                             const auto& path = std::get<0>(info.param);
+                             auto stem =
+                                 path.empty() ? std::string("none") : std::filesystem::path(path).stem().string();
+                             for (auto& c : stem) {
+                                 if (!std::isalnum(static_cast<unsigned char>(c)))
+                                     c = '_';
+                             }
+                             // The index tells two models of one name apart.
+                             return std::to_string(info.index / 2) + "_" + stem + "_world" +
+                                    std::to_string(std::get<1>(info.param));
+                         });
 
 TEST(TPAnalyzerTest, GivesTheRanksDifferentSlices) {
     auto analyzed = make_transformer_block(BlockConfig{});
