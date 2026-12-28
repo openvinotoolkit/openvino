@@ -645,7 +645,8 @@ bool Pooling::canFuse(const NodePtr& node) const {
     // 1. Below AVX2 (no AVX2/AVX-512 JIT pooling available).
     // 2. On AVX2-only (without AVX-512) for i8/u8 AvgPool whose min(in, out) element count is smaller than
     //    one AVX2 vector (32 / dst_type_size), where jit_uni_i8i8_pooling<avx2> rejects safe_load_n_store.
-    //    Dynamic shapes may hit the same fallback at runtime, so keep FakeQuantize separate for them too.
+    //    For dynamic shapes, use dimension lower bounds (clamped to >= 1 for non-empty executed tensors) so
+    //    shapes guaranteed to stay >= one AVX2 vector keep fusing, while smaller ones stay unfused.
     // Remove this guard once oneDNN's ref_pooling no longer double-applies quantization post-ops.
     if (getAlgorithm() == Algorithm::PoolingAvg) {
         if (!hasAvx2Support()) {
@@ -655,22 +656,32 @@ bool Pooling::canFuse(const NodePtr& node) const {
             any_of(getOriginalInputPrecisionAtPort(0), ov::element::i8, ov::element::u8)) {
             const auto& inShapeForSel = getInputShapeAtPort(0);
             const auto& outShapeForSel = getOutputShapeAtPort(0);
-            if (inShapeForSel.isDynamic() || outShapeForSel.isDynamic()) {
-                return false;
-            }
-            const auto& inDims = inShapeForSel.getStaticDims();
-            const auto& outDims = outShapeForSel.getStaticDims();
-            if (inDims.size() == outDims.size() && inDims.size() >= 3) {
-                size_t minElems = inDims[0] * inDims[1];
-                for (size_t i = 2; i < inDims.size(); ++i) {
-                    minElems *= std::min(inDims[i], outDims[i]);
-                }
+            const auto& inMinDims = inShapeForSel.getMinDims();
+            const auto& outMinDims = outShapeForSel.getMinDims();
+            if (inMinDims.size() == outMinDims.size() && inMinDims.size() >= 3) {
                 const auto dstPrc = node->getOriginalOutputPrecisionAtPort(0);
                 // Match getSupportedDescriptors and oneDNN's init_conf: simd_w = vlen / sizeof(dst_dt).
                 const auto effectiveDstSize = getInt8PoolingOutputPrecision(dstPrc).size();
                 constexpr size_t avx2Vlen = 32;
-                if (effectiveDstSize > 0 && minElems < avx2Vlen / effectiveDstSize) {
-                    return false;
+                if (effectiveDstSize > 0) {
+                    const size_t simdW = avx2Vlen / effectiveDstSize;
+                    auto minNonEmpty = [](size_t dim) {
+                        return (dim == Shape::UNDEFINED_DIM || dim == 0) ? size_t{1} : dim;
+                    };
+                    size_t minElems = 1;
+                    auto accumulate = [&](size_t factor) {
+                        if (minElems < simdW) {
+                            minElems = (factor >= simdW) ? simdW : minElems * factor;
+                        }
+                    };
+                    accumulate(minNonEmpty(inMinDims[0]));
+                    accumulate(minNonEmpty(inMinDims[1]));
+                    for (size_t i = 2; i < inMinDims.size() && minElems < simdW; ++i) {
+                        accumulate(std::min(minNonEmpty(inMinDims[i]), minNonEmpty(outMinDims[i])));
+                    }
+                    if (minElems < simdW) {
+                        return false;
+                    }
                 }
             }
         }

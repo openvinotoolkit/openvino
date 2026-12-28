@@ -118,10 +118,12 @@ INSTANTIATE_TEST_SUITE_P(smoke_QuantizedAvgPoolFakeQuantize,
                                             ::testing::Values(false)),
                          QuantizedAvgPoolFakeQuantizeCPUTest::getTestCaseName);
 
-// Exactly one destination vector must still use JIT and keep FQ fused on AVX2.
+// Exactly one destination vector (static or dynamic lower bound) must still use JIT and keep FQ fused on AVX2.
 INSTANTIATE_TEST_SUITE_P(smoke_QuantizedAvgPoolFakeQuantize_VectorBoundary,
                          QuantizedAvgPoolFakeQuantizeCPUTest,
-                         ::testing::Combine(::testing::Values(InputShape{{1, 8, 4, 4}, {{1, 8, 4, 4}}}),
+                         ::testing::Combine(::testing::Values(InputShape{{1, 8, 4, 4}, {{1, 8, 4, 4}}},
+                                                              InputShape{{-1, 32, -1, -1},
+                                                                         {{1, 32, 2, 2}, {2, 32, 4, 4}}}),
                                             ::testing::Values(ov::element::i8, ov::element::u8),
                                             ::testing::Values(true)),
                          QuantizedAvgPoolFakeQuantizeCPUTest::getTestCaseName);
