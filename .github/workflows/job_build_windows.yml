@@ -242,6 +242,12 @@ jobs:
         if: ${{ inputs.target-arch != 'arm64' && inputs.build-variant == 'vs2026' }}
         with:
           toolset: "14.50" # v2026
+          
+      - name: Configure build parallelism
+        run: |
+          Write-Output "NUMBER_OF_PROCESSORS: $env:NUMBER_OF_PROCESSORS"
+          # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build
+          "CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV
 
       - name: Build LLVM and Graph Compiler
         if: ${{ inputs.build-graph-compiler }}
