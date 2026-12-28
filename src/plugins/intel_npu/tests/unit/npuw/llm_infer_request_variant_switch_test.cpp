@@ -127,6 +127,12 @@ struct LLMVariantSwitchTestAccess {
         return req.m_kvcache_request;
     }
 
+    static ov::SoPtr<ov::ITensor> largest_variant_tensor(const ov::npuw::LLMInferRequest& req,
+                                                         const std::string& name) {
+        const auto& largest = req.m_generate_requests.back();
+        return largest->get_tensor(req.m_generate_variant_in_ports.at(largest).at(name));
+    }
+
     static void generate(ov::npuw::LLMInferRequest& req,
                          ov::SoPtr<ov::ITensor> input_ids,
                          ov::SoPtr<ov::ITensor> attention_mask,
@@ -459,6 +465,34 @@ TEST_F(LLMInferRequestVariantSwitchTest, ContinuousKvSwitchMigratesStoredTokensT
 // migrate the quantized aux (scale/zero-point) past tensors to the larger variant.
 TEST_F(LLMInferRequestVariantSwitchTest, ContinuousKvSwitchMigratesQuantizedAuxTensors) {
     check_continuous_switch_migration({{ov::hint::kv_cache_precision.name(), ov::element::i8}}, /*expect_aux=*/true);
+}
+
+// Smaller continuous variants must alias every past input of the largest one, including the
+// i8 scale/zero-point inputs: the CPU zero-fill on request creation clears only the largest.
+TEST_F(LLMInferRequestVariantSwitchTest, ContinuousKvVariantsShareQuantizedAuxPastTensors) {
+    VariantSwitchFactory factory;
+    // Asymmetric K/V so both scale and zero-point past inputs exist.
+    auto compiled = create_compiled_model({{ov::hint::kv_cache_precision.name(), ov::element::i8},
+                                           {"NPUW_LLM_KV_CACHE_COMPRESSION", "KEY:ASYM:BY_TOKEN,VALUE:ASYM:BY_TOKEN"}},
+                                          factory);
+    ASSERT_EQ(LLMVariantSwitchTestAccess::generate_variant_count(compiled), 2u);
+
+    ov::npuw::LLMInferRequest req(compiled);
+    LLMVariantSwitchTestAccess::select_smallest_generate_variant(req);
+
+    bool saw_scale = false, saw_key_zp = false, saw_value_zp = false;
+    for (const auto& name : LLMVariantSwitchTestAccess::kvcache_past_names(req)) {
+        const bool is_zp = name.find("zp") != std::string::npos;
+        saw_scale = saw_scale || name.find("scale") != std::string::npos;
+        saw_key_zp = saw_key_zp || (is_zp && ov::npuw::util::isDQScaleOrZPKey(name));
+        saw_value_zp = saw_value_zp || (is_zp && ov::npuw::util::isDQScaleOrZPValue(name));
+        auto small = LLMVariantSwitchTestAccess::kvcache_request(req)->get_tensor(
+            LLMVariantSwitchTestAccess::kvcache_in_ports(req).at(name));
+        EXPECT_EQ(small->data(), LLMVariantSwitchTestAccess::largest_variant_tensor(req, name)->data()) << name;
+    }
+    ASSERT_TRUE(saw_scale) << "Quantized model must expose scale past inputs";
+    ASSERT_TRUE(saw_key_zp) << "Asymmetric key compression must expose a zero-point past input";
+    ASSERT_TRUE(saw_value_zp) << "Asymmetric value compression must expose a zero-point past input";
 }
 
 TEST_F(LLMInferRequestVariantSwitchTest, BlockKvVariantsExposeCompatibleBindingsAcrossSwitchBoundary) {

@@ -226,28 +226,63 @@ The depth axis is split into tiles:
 Each arch takes the settings of its tuned arch (`get_tuned_arch()`, `sdpa_ocl_utils.hpp`):
 
 - xe_hpc and Xe2 take Xe2's.
-- Xe3, xe3p and every later arch take Xe3's.
+- Xe3 takes Xe3's.
+- xe3p and every later arch take Xe3p's.
 - xe_hpg and older keep their own SG8 paths ("xe_hpg bring-up (DG2, SG8)").
 
 Where the tuned arch has no setting of its own for a request, the previous tuned arch's applies, down to Xe2. With none,
 the table tiling applies. Two dispatchers implement this with a fallthrough switch:
 
-- `solve_tuned_tiling()` (`sdpa_ocl`) runs `solve_xe3_tiling()`, then `solve_xe2_tiling()`. Each picks among its
-  `solve_<arch>_<stage>_tiling()` functions per stage: PA PREFILL, PA MIXED, plain PREFILL, plain decode. Those functions
-  do not check the arch. `tiling_request` carries the stage and what the stage's tilings read.
+- `solve_tuned_tiling()` (`sdpa_ocl`) runs `solve_xe3p_tiling()`, then `solve_xe3_tiling()`, then
+  `solve_xe2_tiling()`. Each picks among its `solve_<arch>_<stage>_tiling()` functions per stage: PA PREFILL, PA MIXED,
+  plain PREFILL, plain decode. Those functions do not check the arch. `tiling_request` carries the stage and what the
+  stage's tilings read.
 - `get_decode_tuning()` (`sdpa_ocl_decode`) applies the overrides of `xe3_decode_tuning()` (`sg_per_wg`,
-  `prefetch_dist`) to the Xe2 heuristic. A field that a tuned arch leaves unset keeps the older arch's value.
+  `prefetch_dist`) to the Xe2 heuristic. A field that a tuned arch leaves unset keeps the older arch's value. Xe3p has
+  no decode overrides of its own.
 
-| setting | Xe2 | Xe3 |
-|---|---|---|
-| PA PREFILL | `solve_xe2_pa_prefill_tiling()` | Xe2's |
-| PA MIXED | `solve_xe2_pa_mixed_tiling()` | Xe2's |
-| plain PREFILL, `d_max` 128, f16 | the mirror tile on large static shapes (`solve_xe2_plain_mirror_tiling()`), else the table tile with the loop changes | `solve_xe3_plain_d128_tiling()`; Xe2's mirror tile where it applies |
-| plain PREFILL, `d_max` 128, per-channel i8 | `solve_xe2_plain_prefill_i8_tiling()` | Xe2's |
-| plain PREFILL, `d_max` 64 / 512 | `solve_xe2_plain_prefill_d64_tiling()` / `solve_xe2_plain_prefill_d512_tiling()` | Xe2's |
-| plain decode | `solve_xe2_plain_decode_tiling()` | `solve_xe3_plain_d128_tiling()` at `d_max` 128 (f16, per-channel i8), else Xe2's |
-| plain, `d_max` 512, per-channel i8 / u4 | `solve_xe2_plain_per_channel_d512_tiling()` | Xe2's |
-| `sdpa_ocl_decode` | the heuristic | `xe3_decode_tuning()`: u4, head 128, kv group 3 / 4 take `SG_PER_WG` 4 and `PREFETCH_DIST` 0; else Xe2's |
+| setting | Xe2 | Xe3 | Xe3p |
+|---|---|---|---|
+| PA PREFILL | `solve_xe2_pa_prefill_tiling()` | Xe2's | `solve_xe3p_pa_prefill_tiling()` at `d_max` 128 / 256 / 512, else Xe2's |
+| PA MIXED | `solve_xe2_pa_mixed_tiling()` | Xe2's | `solve_xe3p_pa_mixed_tiling()` at `d_max` 256 / 512, and at 64 / 128 with many heads; else Xe2's |
+| plain PREFILL, `d_max` 128, f16 | the mirror tile on large static shapes (`solve_xe2_plain_mirror_tiling()`), else the table tile with the loop changes | `solve_xe3_plain_d128_tiling()`; Xe2's mirror tile where it applies | Xe3's |
+| plain PREFILL, `d_max` 128, per-channel i8 | `solve_xe2_plain_prefill_i8_tiling()` | Xe2's | Xe2's |
+| plain PREFILL, `d_max` 64 / 512 | `solve_xe2_plain_prefill_d64_tiling()` / `solve_xe2_plain_prefill_d512_tiling()` | Xe2's | Xe2's |
+| plain decode | `solve_xe2_plain_decode_tiling()` | `solve_xe3_plain_d128_tiling()` at `d_max` 128 (f16, per-channel i8), else Xe2's | Xe3's |
+| plain, `d_max` 512, per-channel i8 / u4 | `solve_xe2_plain_per_channel_d512_tiling()` | Xe2's | Xe2's |
+| `sdpa_ocl_decode` | the heuristic | `xe3_decode_tuning()`: u4, head 128, kv group 3 / 4 take `SG_PER_WG` 4 and `PREFETCH_DIST` 0; else Xe2's | Xe3's |
+
+Xe3p's PA PREFILL at `d_max` 128, 256 and 512 with `vd_max == d_max` (`solve_xe3p_pa_prefill_tiling()`): 32 x 32
+subgroup tiles with the loop changes and the wide K reads (`WIDE_READS` 1), compiled with 512 GRF (`grf512`,
+`-cl-intel-512-GRF-per-thread`; `SDPA_OCL_512GRF=0/1` overrides it).
+
+- `d_max` 128 / 256: 4 x 4 subgroups (128 x 128) with `PREFETCH_V` and `MICRO_MATH`.
+- `d_max` 512: 4 x 2 subgroups (128 x 64), no V prefetch and no `MICRO_MATH` (one S*V accumulator takes half of the 512
+  GRF). A 128-query workgroup would need the whole 128 KiB of local memory for its Q tile alone.
+
+512 GRF leaves 2 threads per EU on the Xe3p iGPU and 4 on the dGPU (IGC's VRT mode table), so `tiling_fits_device()`
+caps a `grf512` workgroup at 16 subgroups on every Xe3p part. Sweeps on an Xe3p dGPU chose these tilings: Xe2's
+32-subgroup workgroups at 256 GRF (16 x 64 tiles, 16 x 2 at `d_max` 128; 16 x 32, 8 x 4 at 256; 32 x 16, 8 x 4 at 512)
+were slower there, and both the smaller workgroup and 512 GRF contributed. The Xe3p iGPU takes the same tilings; they
+have not been measured there.
+
+Xe3p's PA MIXED with `vd_max == d_max` (`solve_xe3p_pa_mixed_tiling()`) compiles with 512 GRF and takes the widest
+workgroup query tile whose 256-token chunk gives more than `EUs * 2` threads. MIXED does not split the keys across
+workgroups, so the chunk's queries and the heads alone set how many workgroups run, and a wider query tile dequantizes
+each K / V cache tile for more queries. `EUs * 2` is where the sweeps on the dGPU found the wider tile to pay off: half a
+512 GRF wave there (4 threads per EU), one wave on the iGPU (2 per EU).
+
+- `d_max` 64 / 128 with many heads (`sdpa_ocl_pa_mixed_many_heads()`: `heads * (256 / 128) * 16 > EUs * 2`): 16 x 64
+  subgroup tiles, 8 x 2 subgroups (128 x 128). With fewer heads, Xe2's tiling.
+- `d_max` 256 / 512: 16 x 64, 16 x 1 (256 x 64). With few heads (`sdpa_ocl_pa_mixed_few_heads()`, the Xe2 rule: the same
+  `EUs * 2` test for a 64-query workgroup): Xe2's 16 x 32, 16 x 1 (256 x 32) at 512 GRF.
+- The u4 page prefetches follow the Xe2 rule: `PA_MIXED_PREFETCH_V` on every tiling, `PA_MIXED_PREFETCH_K` at 8 x 2.
+
+Chunked-prefill sweeps (256- and 2048-token chunks, u4 / i8 / f16 caches) on an Xe3p dGPU chose these. A 128-query
+workgroup at `d_max` 256, or a 128-query or 8-subgroup one at 512, is faster with long chunks but much slower once a
+256-token chunk gives too few workgroups. `d_max` 128 below the many-heads threshold was not measured, so it keeps
+Xe2's tiling. The rule scales with the EU count; the Xe3p iGPU has not been measured. No Xe3p tiling needs more local
+memory than `max_slm_bytes_for()` allows.
 
 To tune a new arch:
 
@@ -255,8 +290,9 @@ To tune a new arch:
 2. Add its `case` above the newest one in both switches.
 3. Write `solve_<arch>_tiling()` / `<arch>_decode_tuning()` with only the settings it changes.
 
-`SdpaOclTiling.LaterArchesTakeXe3Tilings`, `Xe3FallsBackToXe2Tilings` and `DecodeTuningByArch` pin the rule. They are
-host-only tests in `sdpa_ocl_tiling_test.cpp`.
+`SdpaOclTiling.Xe3pTakesXe3TilingsExceptPaPrefillAndMixed`, `Xe3FallsBackToXe2Tilings` and `DecodeTuningByArch` pin the
+rule. They are host-only tests in `sdpa_ocl_tiling_test.cpp`. On Xe3p hardware, the 64-head cases at the end of
+`smoke_paged_attention_mixed_tm` run the wide MIXED workgroups against the CPU reference; PR CI has no Xe3p runner.
 
 ### Stage tilings
 
@@ -275,6 +311,7 @@ Every stage and `d_max` not listed keeps the table tiling (`d_max` 32 among them
 | Plain-SDPA PREFILL tiling (`d_max` 512) | f16, 256 GRF, the PA `d_max` 512 loop changes, no causal skip. Without a mask: the table tile (128 x 32). With a mask: the PA `d_max` 512 workgroup (256 x 64). A transposed V without a mask: one row of 16 subgroups of 16 x 32 tiles (256 x 32) with the causal tile skip, so each V tile is read once per workgroup. |
 | Plain-SDPA causal tile skip | `CAUSAL_TILE_SKIP` for an `is_causal` f16 `d_max` 128 PREFILL (both tiles). A non-causal table-tile stage without a mask takes its KQ branch alone. |
 | Plain-SDPA decode tiling | One query (`ocl_single_token`), f16 or per-channel i8: 32 x 16 tiles in one row of subgroups, 16 subgroups (512 keys) at `d_max` 128 / 256 / 512 and 8 at 64, 256 GRF, the loop changes, `WIDE_READS` 1. |
+| Plain-SDPA GQA decode | `GQA_DECODE` on the decode tilings above, for 2-16 query heads per KV head: one workgroup per KV head and key partition, the query heads of the group as its rows, so the group reads its K / V once. A partition is whole key tiles; there are `ceil(Xe cores / (batch * KV heads))` of them, at most one per 256 keys and 128 in all (the `sdpa_opt` buffers), and only one up to 512 visible keys with an int8 cache or 1024 with f16. The `sdpa_opt` finalization stage (`ocl_finalization`) combines them. Not with a sink, an explicit mask, a 4-bit cache or a V head that is not a multiple of 16 (`decode_split_ok()`). |
 | Per-channel KV | `solve_xe2_plain_prefill_i8_tiling()` (`d_max` 128) and `solve_xe2_plain_per_channel_d512_tiling()` (`d_max` 512) |
 
 The per-stage overrides are `SDPA_OCL_PLAIN_MIRROR`, `_PLAIN_TABLE_FLAGS`, `_PLAIN_D64`, `_PLAIN_D512`,
@@ -696,6 +733,7 @@ called. Build with `-DSDPA_OCL_NO_GETENV=OFF` to use them.
 | `SDPA_OCL_KQ_TILE_KEYS`, `_TILE_QUERIES`, `_PER_WG_KEYS`, `_PER_WG_QUERIES` | Override the KQ tiling (`kq_sg_tile_keys` 16 or 32). On xe_hpg they also drop the PA PREFILL kernel |
 | `SDPA_OCL_TRACE_CONFIG`, `SDPA_OCL_TRACE_STAGE` | Print the chosen tiling / PA stage |
 | `SDPA_OCL_256GRF`, `SDPA_OCL_DECODE_256GRF` | Large-GRF compile (always on for `SDPAOclGenerator` on xe_hpg) |
+| `SDPA_OCL_512GRF` | 512 GRF compile on Xe3p and later (ignored before). Applied after the KQ overrides; a workgroup over 16 subgroups then fails `choose_config()` |
 | `SDPA_OCL_V_PREFETCH`, `_V_PREFETCH_L3`, `_SM_BRANCHLESS`, `_MAX_SPLIT`, `_MASK_LAST` | PREFILL loop changes; `0` / `1` forces each off / on |
 | `SDPA_OCL_V_I8_PREFETCH` | Plain per-channel i8 V tile prefetch |
 | `SDPA_OCL_PLAIN_MIRROR`, `_PLAIN_TABLE_FLAGS`, `_PLAIN_D64`, `_PLAIN_D512`, `_PLAIN_DECODE` | Plain-SDPA stage tilings; `0` restores the bare table tile ("Stage tilings") |
