@@ -43,11 +43,20 @@ bool check_shapes(const ov::PartialShape& pshape_input,
     }
 
     // x'= reshape(x, [N, group, C / group, H * W]) or reshape(x, [N, group, C / group, H, W])
-    if (pshape_reshape_before.rank().get_length() != 4 && pshape_reshape_before.rank().get_length() != 5) {
+    const auto reshape_before_rank = pshape_reshape_before.rank();
+    if (reshape_before_rank.is_dynamic() ||
+        (reshape_before_rank.get_length() != 4 && reshape_before_rank.get_length() != 5)) {
+        return false;
+    }
+
+    if (pshape_reshape_before[1].is_dynamic()) {
         return false;
     }
 
     const auto group = pshape_reshape_before[1].get_length();
+    if (group <= 0 || pshape_input[1].get_length() % group != 0) {
+        return false;
+    }
     ov::PartialShape expected_reshape_before;
     if (pshape_reshape_before.rank().get_length() == 4) {
         expected_reshape_before = {pshape_input[0],
