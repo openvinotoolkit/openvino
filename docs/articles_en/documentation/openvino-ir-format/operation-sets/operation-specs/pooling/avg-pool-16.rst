@@ -63,7 +63,7 @@ AvgPool
 
 * *rounding_type*
 
-  * **Description**: *rounding_type* is a type of rounding to be applied. *ceil_torch* does not allow the last pooling to start in the padding area.
+  * **Description**: *rounding_type* is a type of rounding to be applied. *ceil_torch* does not allow the last pooling to start in the padding area. With *ceil* and *ceil_torch* the last pooling window can extend past *pads_end*; with *ceil_torch* the positions beyond *pads_end* are not counted in the average, so when *exclude-pad* is "false" the divisor is the number of input and explicit padding positions inside the window, as in PyTorch and ONNX.
   * **Range of values**:
     * *floor*
     * *ceil*
