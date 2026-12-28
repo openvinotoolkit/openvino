@@ -8,7 +8,10 @@
 #include <string>
 #include <vector>
 
+#include "fake_npu_remote_context.hpp"
+#include "openvino/runtime/iremote_tensor.hpp"
 #include "v1/elements/accuracy_checked.hpp"
+#include "weight_sharing_tensor_view.hpp"
 #include "v1/elements/failsafe.hpp"
 #include "openvino/opsets/opset10.hpp"
 #include "openvino/runtime/make_tensor.hpp"
@@ -66,9 +69,34 @@ struct ModelState {
     int infer_count = 0;
     int glitch_at_call = 0;
     float glitch_bias = 0.f;
+    ov::SoPtr<ov::ITensor> bound_input;  // The last tensor set to the input
 };
 
 class TestCompiledModel;
+
+// Reads the first f32 element; a remote tensor is read as a device would do: through copy_to()
+float read_first_f32(const ov::SoPtr<ov::ITensor>& tensor) {
+    if (std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr)) {
+        ov::Tensor host(tensor->get_element_type(), tensor->get_shape());
+        tensor->copy_to(ov::get_tensor_impl(host)._ptr);
+        return host.data<const float>()[0];
+    }
+    return tensor->data<const float>()[0];
+}
+
+// A shared weight of the f32 [1] test input holding `value`: its view and the view's memory imported into the NPU
+struct SharedWeight {
+    ov::SoPtr<ov::ITensor> view;
+    ov::SoPtr<ov::ITensor> remote;
+};
+SharedWeight make_shared_weight(float value) {
+    auto host = ov::get_tensor_impl(ov::Tensor(ov::element::f32, ov::Shape{1}));
+    host->data<float>()[0] = value;
+    ov::SoPtr<ov::ITensor> remote{std::make_shared<ov::test::npuw::FakeNpuRemoteTensor>(host._ptr), {}};
+    ov::SoPtr<ov::ITensor> view{std::make_shared<ov::npuw::weights::WeightSharingTensorView>(host, ov::AnyMap{}, remote),
+                                {}};
+    return {view, remote};
+}
 
 class TestInferRequest final : public ov::ISyncInferRequest {
 public:
@@ -79,6 +107,9 @@ public:
         return ov::ISyncInferRequest::get_tensor(port);
     }
     void set_tensor(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) override {
+        if (find_port(port).is_input()) {
+            m_state->bound_input = tensor;
+        }
         ov::ISyncInferRequest::set_tensor(port, tensor);
     }
     void check_tensors() const override {}
@@ -147,7 +178,7 @@ void TestInferRequest::infer() {
     const auto& output_port = get_compiled_model()->outputs().front();
     const auto& in_tensor = ov::ISyncInferRequest::get_tensor(input_port);
     const auto& out_tensor = ov::ISyncInferRequest::get_tensor(output_port);
-    m_state->last_input_value = in_tensor->data<const float>()[0];
+    m_state->last_input_value = read_first_f32(in_tensor);
     m_state->last_output_value = m_state->last_input_value + bias;
     out_tensor->data<float>()[0] = m_state->last_output_value;
 }
@@ -502,4 +533,37 @@ TEST(AccuracyCheckedCompiledModelTest, RepeatingBlockAccuracyFailsAtThirdCall) {
     }
     // Last output via reference: 30+10=40.
     EXPECT_FLOAT_EQ(request->get_tensor(model->outputs().front())->data<const float>()[0], 40.f);
+}
+
+TEST(AccuracyCheckedCompiledModelTest, SharedWeightIsGivenAsRemoteTensorToMainNpuAndAsViewToCpuReference) {
+    auto model = make_test_model();
+    auto plugin = std::make_shared<NullPlugin>();
+    auto main_state = std::make_shared<ModelState>(ModelState{"NPU", nullptr, 10.f});
+    auto ref_state = std::make_shared<ModelState>(ModelState{"CPU", nullptr, 10.f});
+
+    // In NPUW the main model is always a failsafe one (a single device included)
+    auto main_cm = ov::npuw::failsafe::CompiledModel::create(model, plugin, {"NPU"}, [&](const std::string&) {
+        return make_test_compiled_model(model, plugin, main_state);
+    });
+    auto so = ov::npuw::accuracy_checked::CompiledModel::create(model,
+                                                                plugin,
+                                                                main_cm,
+                                                                make_test_compiled_model(model, plugin, ref_state),
+                                                                make_threshold_checker(0.1f));
+    auto compiled = std::dynamic_pointer_cast<ov::npuw::accuracy_checked::CompiledModel>(so._ptr);
+    ASSERT_NE(compiled, nullptr);
+    auto request = compiled->create_sync_infer_request();
+    const auto port = model->inputs().front();
+
+    const auto weight = make_shared_weight(5.f);
+    request->set_tensor(port, weight.view);
+    EXPECT_EQ(main_state->bound_input._ptr, weight.remote._ptr);
+    EXPECT_EQ(request->get_tensor(port)._ptr, weight.view._ptr);
+
+    // The CPU reference must get the view (the remote tensor's data() throws)
+    ASSERT_NO_THROW(request->infer());
+    EXPECT_EQ(ref_state->bound_input._ptr, weight.view._ptr);
+    EXPECT_FLOAT_EQ(main_state->last_input_value, 5.f);
+    EXPECT_FLOAT_EQ(ref_state->last_input_value, 5.f);
+    EXPECT_EQ(request->get_tensor(port)._ptr, weight.view._ptr);
 }

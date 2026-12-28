@@ -18,6 +18,7 @@
 #include "openvino/runtime/intel_npu/remote_properties.hpp"
 #include "serialization.hpp"
 #include "util.hpp"
+#include "weight_sharing_tensor_view.hpp"
 
 using ov::npuw::weights::Bank;
 using ov::npuw::weights::LazyTensor;
@@ -188,6 +189,8 @@ ov::Tensor Bank::get(int64_t uid, const std::string& device) {
 
 struct TensorToAllocate {
     LazyTensor::Meta meta;
+    // A shared weight (a constant registered in the bank context): imported into the device instead of allocated
+    std::optional<ov::npuw::weights::WeightSharingContextAccessor::SharedWeight> shared_weight;
     ov::Tensor allocated_tensor;
     int64_t uid;
     ov::AnyMap params;
@@ -235,8 +238,6 @@ void Bank::evaluate_cpu(Bank::DeviceBank& device_bank, const std::vector<LazyTen
         NPUW_ASSERT(iter_device_registered != device_bank.registered_tensors.end() &&
                     "Tensor should be registered first!");
         auto uid = iter_device_registered->second;
-        auto t = lt.eval();
-
         auto& stored_tensor = device_bank.storage.at(uid);
 
         // Each LazyTensor describes either a shared `constant` or a shared `transformation` of such constants.
@@ -254,15 +255,23 @@ void Bank::evaluate_cpu(Bank::DeviceBank& device_bank, const std::vector<LazyTen
         // `WeightSharingContextAccessor` only introduces step 2, while encapsulating step 1 internally.
         // `WeightSharingContextAccessor` owns and manages access to the shared weight memory.
         // It also provides access to `ov::weight_sharing::Context`.
+        // A shared weight (a constant registered in the bank context) is not allocated: the tensor views it.
+        const auto meta = lt.eval_meta();
+        bool views_shared_weight = false;
         {
-            // Serialize mapper and context updates among workers in this parallel_for.
+            // Serialize mapper and context reads and updates among workers in this parallel_for.
             std::lock_guard weight_sharing_guard(m_weight_sharing_mutex);
+            const auto shared_weight = this->find_shared_weight(lt.get_constant());
+            views_shared_weight = shared_weight.has_value();
             auto shared_source =
-                this->request_shared_weight_source_buffer(uid, t.get_element_type(), t.get_shape(), "CPU");
-            stored_tensor.tensor = tensor_factory(nullptr, t.get_element_type(), t.get_shape(), shared_source);
+                this->request_shared_weight_source_buffer(uid, meta.type, meta.shape, "CPU", shared_weight);
+            stored_tensor.tensor = tensor_factory(nullptr, meta.type, meta.shape, shared_source);
         }
-        // Get ownership of the weights, might be a mmaped object during import
-        t.copy_to(stored_tensor.tensor);
+        // A shared weight: the tensor views it, it already holds the data. Otherwise evaluate and copy: get ownership
+        // of the weights, might be a mmaped object during import
+        if (!views_shared_weight) {
+            lt.eval().copy_to(stored_tensor.tensor);
+        }
         const_cast<LazyTensor&>(lt).detach();
     });
 }
@@ -287,8 +296,14 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         NPUW_ASSERT(iter_device_registered != device_bank.registered_tensors.end() &&
                     "Tensor should be registered first!");
         auto uid = iter_device_registered->second;
-        uids_to_allocated.push_back(
-            {lt.eval_meta(), ov::Tensor(), uid, device_bank.storage.at(uid).params.value_or(ov::AnyMap{})});
+        // TODO: GPU: a shared weight is allocated and copied as any other tensor until the GPU can import it
+        auto shared_weight =
+            ov::npuw::util::starts_with(device, "NPU") ? this->find_shared_weight(lt.get_constant()) : std::nullopt;
+        uids_to_allocated.push_back({lt.eval_meta(),
+                                     std::move(shared_weight),
+                                     ov::Tensor(),
+                                     uid,
+                                     device_bank.storage.at(uid).params.value_or(ov::AnyMap{})});
     }
     // Sort by UIDs, lowest first
     std::sort(uids_to_allocated.begin(),
@@ -314,9 +329,26 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         //
         // Registration here is sequential under Bank::m_mutex. The CPU path uses a bank-scoped mutex because its
         // registration runs in parallel_for.
-        ov::Tensor tensor = tensor_factory(ctx._ptr, allocated.meta.type, allocated.meta.shape, nullptr);
-        this->register_tensor_as_shared_weight_source(allocated.uid, device, tensor);
-        allocated = {allocated.meta, std::move(tensor), allocated.uid, allocated.params};
+        // A shared weight is imported into the device (its buffer as the staging buffer), any other tensor is a new
+        // host tensor. A refused import falls back to a new host tensor as well.
+        std::shared_ptr<ov::AlignedBuffer> staging_buffer;
+        ov::AnyMap shared_view_params;
+        if (allocated.shared_weight) {
+            staging_buffer = allocated.shared_weight->buffer;
+            shared_view_params = {{shared_view_source_id_key, allocated.shared_weight->context_ids.first},
+                                  {shared_view_constant_id_key, allocated.shared_weight->context_ids.second}};
+        }
+        allocated.allocated_tensor = tensor_factory(ctx._ptr,
+                                                    allocated.meta.type,
+                                                    allocated.meta.shape,
+                                                    std::move(staging_buffer),
+                                                    shared_view_params);
+        // A tensor allocated by the bank (also after a refused import): its own source in the bank context.
+        // Imported (a WeightSharingTensorView with the device tensor): the shared weight itself.
+        this->register_tensor_as_shared_weight_source(allocated.uid,
+                                                      device,
+                                                      allocated.allocated_tensor,
+                                                      allocated.shared_weight);
         appendStat(m_statistics[device], allocated);
     }
 
@@ -328,8 +360,11 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         auto& allocated = uids_to_allocated[idx];
         auto& stored_tensor = device_bank.storage.at(allocated.uid);
 
-        auto transformed = stored_tensor.lt.eval();
-        transformed.copy_to(allocated.allocated_tensor);
+        // An imported shared weight holds the data (registered above): nothing to evaluate or copy.
+        // A host tensor allocated by the bank (also after a refused import): evaluate and copy.
+        if (!has_device_tensor(ov::get_tensor_impl(allocated.allocated_tensor))) {
+            stored_tensor.lt.eval().copy_to(allocated.allocated_tensor);
+        }
         stored_tensor.tensor = std::move(allocated.allocated_tensor);
 
         // Detach the evaluated LazyTensor from its memory here - when it is 100%

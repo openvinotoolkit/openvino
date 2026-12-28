@@ -13,7 +13,10 @@
 #include <utility>
 #include <vector>
 
+#include "fake_npu_remote_context.hpp"
+#include "openvino/runtime/iremote_tensor.hpp"
 #include "v1/elements/failsafe.hpp"
+#include "weight_sharing_tensor_view.hpp"
 #include "openvino/opsets/opset10.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/properties.hpp"
@@ -84,9 +87,34 @@ struct CandidateState {
     float last_input_value = 0.f;
     float last_output_value = 0.f;
     std::vector<const void*> bound_input_ptrs;
+    std::vector<ov::SoPtr<ov::ITensor>> bound_inputs;
 };
 
 class TestCompiledModel;
+
+// Reads the first f32 element; a remote tensor is read as a device would do: through copy_to()
+float read_first_f32(const ov::SoPtr<ov::ITensor>& tensor) {
+    if (std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr)) {
+        ov::Tensor host(tensor->get_element_type(), tensor->get_shape());
+        tensor->copy_to(ov::get_tensor_impl(host)._ptr);
+        return host.data<const float>()[0];
+    }
+    return tensor->data<const float>()[0];
+}
+
+// A shared weight of the f32 [1] test input holding `value`: its view and the view's memory imported into the NPU
+struct SharedWeight {
+    ov::SoPtr<ov::ITensor> view;
+    ov::SoPtr<ov::ITensor> remote;
+};
+SharedWeight make_shared_weight(float value) {
+    auto host = ov::get_tensor_impl(ov::Tensor(ov::element::f32, ov::Shape{1}));
+    host->data<float>()[0] = value;
+    ov::SoPtr<ov::ITensor> remote{std::make_shared<ov::test::npuw::FakeNpuRemoteTensor>(host._ptr), {}};
+    ov::SoPtr<ov::ITensor> view{std::make_shared<ov::npuw::weights::WeightSharingTensorView>(host, ov::AnyMap{}, remote),
+                                {}};
+    return {view, remote};
+}
 
 class TestInferRequest final : public ov::ISyncInferRequest {
 public:
@@ -185,7 +213,7 @@ void TestInferRequest::infer() {
     const auto& output_port = get_compiled_model()->outputs().front();
     const auto& input = ov::ISyncInferRequest::get_tensor(input_port);
     const auto& output = ov::ISyncInferRequest::get_tensor(output_port);
-    m_state->last_input_value = input->data<const float>()[0];
+    m_state->last_input_value = read_first_f32(input);
     m_state->last_output_value = m_state->last_input_value + m_state->output_bias;
     output->data<float>()[0] = m_state->last_output_value;
 }
@@ -196,7 +224,9 @@ ov::SoPtr<ov::ITensor> TestInferRequest::get_tensor(const ov::Output<const ov::N
 
 void TestInferRequest::set_tensor(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) {
     if (is_input_port(port)) {
-        m_state->bound_input_ptrs.push_back(tensor->data());
+        const bool is_remote = std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr) != nullptr;
+        m_state->bound_input_ptrs.push_back(is_remote ? nullptr : tensor->data());
+        m_state->bound_inputs.push_back(tensor);
     }
     ov::ISyncInferRequest::set_tensor(port, tensor);
 }
@@ -439,7 +469,7 @@ TEST(FailsafeCompiledModelTest, InferFailureWithoutFallbackPropagatesError) {
     }
 }
 
-TEST(FailsafeCompiledModelTest, SingleDeviceReturnsRawCompiledModel) {
+TEST(FailsafeCompiledModelTest, SingleDeviceIsWrapped) {
     auto model = make_test_model();
     auto plugin = std::make_shared<NullPlugin>();
     auto first = std::make_shared<CandidateState>(CandidateState{"CPU"});
@@ -448,7 +478,8 @@ TEST(FailsafeCompiledModelTest, SingleDeviceReturnsRawCompiledModel) {
         model, plugin, {"CPU"},
         make_factory(model, plugin, {{"CPU", first}}));
 
-    EXPECT_EQ(std::dynamic_pointer_cast<ov::npuw::failsafe::CompiledModel>(so._ptr), nullptr);
+    // Always a failsafe model: its requests select the tensor of the shared weights for their device
+    EXPECT_NE(std::dynamic_pointer_cast<ov::npuw::failsafe::CompiledModel>(so._ptr), nullptr);
     ASSERT_NE(so._ptr, nullptr);
     EXPECT_EQ(so->get_property(kCandidateProperty).as<std::string>(), "CPU");
     auto devices = so->get_property(ov::execution_devices.name()).as<std::vector<std::string>>();
@@ -488,4 +519,228 @@ TEST(FailsafeCompiledModelTest, ExecutionDevicesUpdatesAfterFailover) {
     EXPECT_EQ(compiled->active_device_name(), "CPU");
     auto devices = compiled->get_property(ov::execution_devices.name()).as<std::vector<std::string>>();
     EXPECT_EQ(devices, (std::vector<std::string>{"CPU"}));
+}
+
+TEST(FailsafeCompiledModelTest, SharedWeightIsGivenAsRemoteTensorToNpuAndAsViewToCpuAfterFallback) {
+    auto model = make_test_model();
+    auto plugin = std::make_shared<NullPlugin>();
+    auto npu = std::make_shared<CandidateState>(CandidateState{"NPU", nullptr, 0, 1});
+    auto cpu = std::make_shared<CandidateState>(CandidateState{"CPU", nullptr});
+
+    auto so = ov::npuw::failsafe::CompiledModel::create(model,
+                                                        plugin,
+                                                        {"NPU", "CPU"},
+                                                        make_factory(model, plugin, {{"NPU", npu}, {"CPU", cpu}}));
+    auto compiled = std::dynamic_pointer_cast<ov::npuw::failsafe::CompiledModel>(so._ptr);
+    ASSERT_NE(compiled, nullptr);
+    auto request = compiled->create_sync_infer_request();
+    const auto& port = compiled->inputs().front();
+
+    const auto weight = make_shared_weight(5.f);
+    request->set_tensor(port, weight.view);
+
+    // NPU gets the imported memory, the host readers keep getting the view
+    ASSERT_FALSE(npu->bound_inputs.empty());
+    EXPECT_EQ(npu->bound_inputs.back()._ptr, weight.remote._ptr);
+    EXPECT_EQ(request->get_tensor(port)._ptr, weight.view._ptr);
+
+    // NPU fails: CPU must get the view (the remote tensor's data() throws)
+    ASSERT_NO_THROW(request->infer());
+    EXPECT_EQ(compiled->active_device_name(), "CPU");
+    ASSERT_FALSE(cpu->bound_inputs.empty());
+    EXPECT_EQ(cpu->bound_inputs.back()._ptr, weight.view._ptr);
+    EXPECT_FLOAT_EQ(cpu->last_input_value, 5.f);
+    EXPECT_EQ(request->get_tensor(port)._ptr, weight.view._ptr);
+}
+
+TEST(FailsafeCompiledModelTest, SettingAPlainTensorForgetsTheSharedWeight) {
+    auto model = make_test_model();
+    auto plugin = std::make_shared<NullPlugin>();
+    auto npu = std::make_shared<CandidateState>(CandidateState{"NPU", nullptr});
+    auto cpu = std::make_shared<CandidateState>(CandidateState{"CPU", nullptr});
+
+    auto so = ov::npuw::failsafe::CompiledModel::create(model,
+                                                        plugin,
+                                                        {"NPU", "CPU"},
+                                                        make_factory(model, plugin, {{"NPU", npu}, {"CPU", cpu}}));
+    auto compiled = std::dynamic_pointer_cast<ov::npuw::failsafe::CompiledModel>(so._ptr);
+    ASSERT_NE(compiled, nullptr);
+    auto request = compiled->create_sync_infer_request();
+    const auto& port = compiled->inputs().front();
+
+    request->set_tensor(port, make_shared_weight(5.f).view);
+    auto plain = ov::get_tensor_impl(ov::Tensor(ov::element::f32, ov::Shape{1}));
+    request->set_tensor(port, plain);
+
+    EXPECT_EQ(npu->bound_inputs.back()._ptr, plain._ptr);
+    EXPECT_EQ(request->get_tensor(port)._ptr, plain._ptr);
+}
+
+TEST(FailsafeCompiledModelTest, SingleDeviceGivesSharedWeightAsRemoteTensorToNpuAndKeepsTheView) {
+    auto model = make_test_model();
+    auto plugin = std::make_shared<NullPlugin>();
+    auto npu = std::make_shared<CandidateState>(CandidateState{"NPU", nullptr});
+
+    auto so = ov::npuw::failsafe::CompiledModel::create(model, plugin, {"NPU"}, make_factory(model, plugin, {{"NPU", npu}}));
+    auto compiled = std::dynamic_pointer_cast<ov::npuw::failsafe::CompiledModel>(so._ptr);
+    ASSERT_NE(compiled, nullptr);
+    ov::SoPtr<ov::IAsyncInferRequest> request{compiled->create_infer_request(), {}};
+    const auto& port = compiled->inputs().front();
+
+    // NPUW sets the view as it is: the failsafe request gives the NPU the imported memory
+    const auto weight = make_shared_weight(5.f);
+    request->set_tensor(port, weight.view);
+    ASSERT_FALSE(npu->bound_inputs.empty());
+    EXPECT_EQ(npu->bound_inputs.back()._ptr, weight.remote._ptr);
+    EXPECT_EQ(request->get_tensor(port)._ptr, weight.view._ptr);
+
+    ASSERT_NO_THROW(request->infer());
+    EXPECT_FLOAT_EQ(npu->last_input_value, 5.f);
+}
+
+TEST(FailsafeCompiledModelTest, SelectTensorForDeviceGivesTheRemoteTensorOnlyToItsDevice) {
+    const auto weight = make_shared_weight(5.f);
+    EXPECT_EQ(ov::npuw::weights::select_tensor_for_device(weight.view, "NPU")._ptr, weight.remote._ptr);
+    EXPECT_EQ(ov::npuw::weights::select_tensor_for_device(weight.view, "NPU.1")._ptr, weight.remote._ptr);
+    EXPECT_EQ(ov::npuw::weights::select_tensor_for_device(weight.view, "CPU")._ptr, weight.view._ptr);
+    EXPECT_EQ(ov::npuw::weights::select_tensor_for_device(weight.view, "")._ptr, weight.view._ptr);
+
+    auto plain = ov::get_tensor_impl(ov::Tensor(ov::element::f32, ov::Shape{1}));
+    EXPECT_EQ(ov::npuw::weights::select_tensor_for_device(plain, "NPU")._ptr, plain._ptr);
+}
+
+namespace {
+
+// A device request that refuses infer() and runs only through start_async(), as an NPU request compiled with
+// NPU_RUN_INFERENCES_SEQUENTIALLY (see ZeroInferRequest::infer())
+class StartAsyncOnlyRequest final : public ov::ISyncInferRequest {
+public:
+    StartAsyncOnlyRequest(const std::shared_ptr<const ov::ICompiledModel>& compiled_model, std::shared_ptr<int> runs)
+        : ov::ISyncInferRequest(compiled_model),
+          m_runs(std::move(runs)) {
+        for (const auto& port : get_compiled_model()->inputs()) {
+            ov::ISyncInferRequest::set_tensor(port,
+                                              ov::get_tensor_impl(ov::Tensor(port.get_element_type(), port.get_shape())));
+        }
+        for (const auto& port : get_compiled_model()->outputs()) {
+            ov::ISyncInferRequest::set_tensor(port,
+                                              ov::get_tensor_impl(ov::Tensor(port.get_element_type(), port.get_shape())));
+        }
+    }
+    void infer() override {
+        OPENVINO_THROW("Only start async is supported when RUN_INFERENCES_SEQUENTIALLY is enabled!");
+    }
+    // The stage of the async pipeline (as ZeroInferRequest::infer_async())
+    void run_async_stage() {
+        ++*m_runs;
+    }
+    void check_tensors() const override {}
+    std::vector<ov::SoPtr<ov::IVariableState>> query_state() const override {
+        return {};
+    }
+    std::vector<ov::ProfilingInfo> get_profiling_info() const override {
+        return {};
+    }
+
+private:
+    std::shared_ptr<int> m_runs;
+};
+
+class StartAsyncOnlyAsyncRequest final : public ov::IAsyncInferRequest {
+public:
+    StartAsyncOnlyAsyncRequest(const std::shared_ptr<StartAsyncOnlyRequest>& request,
+                               const std::shared_ptr<ov::threading::ITaskExecutor>& executor,
+                               const std::shared_ptr<ov::threading::ITaskExecutor>& callback_executor)
+        : ov::IAsyncInferRequest(request, executor, callback_executor) {
+        m_pipeline = {{executor, [request] {
+                           request->run_async_stage();
+                       }}};
+    }
+    ~StartAsyncOnlyAsyncRequest() override {
+        stop_and_wait();
+    }
+};
+
+class StartAsyncOnlyCompiledModel final : public ov::ICompiledModel {
+public:
+    StartAsyncOnlyCompiledModel(const std::shared_ptr<ov::Model>& model,
+                                const std::shared_ptr<const ov::IPlugin>& plugin,
+                                std::shared_ptr<int> runs)
+        : ov::ICompiledModel(model, plugin),
+          m_model(model),
+          m_runs(std::move(runs)) {}
+    void export_model(std::ostream&) const override {}
+    std::shared_ptr<const ov::Model> get_runtime_model() const override {
+        return m_model;
+    }
+    void set_property(const ov::AnyMap&) override {}
+    ov::Any get_property(const std::string& name) const override {
+        if (name == ov::execution_devices.name()) {
+            return std::vector<std::string>{"NPU"};
+        }
+        OPENVINO_THROW("Unsupported property: ", name);
+    }
+    std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override {
+        return std::make_shared<StartAsyncOnlyRequest>(shared_from_this(), m_runs);
+    }
+    std::shared_ptr<ov::IAsyncInferRequest> create_infer_request() const override {
+        return std::make_shared<StartAsyncOnlyAsyncRequest>(
+            std::static_pointer_cast<StartAsyncOnlyRequest>(create_sync_infer_request()),
+            get_task_executor(),
+            get_callback_executor());
+    }
+
+private:
+    std::shared_ptr<ov::Model> m_model;
+    std::shared_ptr<int> m_runs;
+};
+
+}  // namespace
+
+TEST(FailsafeCompiledModelTest, RunsADeviceRequestThatAcceptsOnlyStartAsync) {
+    auto model = make_test_model();
+    auto plugin = std::make_shared<NullPlugin>();
+    auto runs = std::make_shared<int>(0);
+
+    // REQUIREMENT: a single device is wrapped too, and its request may accept only start_async() (an NPU model
+    // compiled with NPU_RUN_INFERENCES_SEQUENTIALLY): the failsafe request runs it with start_async() + wait()
+    auto compiled = ov::npuw::failsafe::CompiledModel::create(model, plugin, {"NPU"}, [&](const std::string&) {
+        return ov::SoPtr<ov::ICompiledModel>{std::make_shared<StartAsyncOnlyCompiledModel>(model, plugin, runs), {}};
+    });
+    auto async_request = compiled->create_infer_request();
+    EXPECT_NO_THROW({
+        async_request->start_async();
+        async_request->wait();
+    });
+    EXPECT_EQ(*runs, 1);
+    EXPECT_NO_THROW(async_request->infer());
+    EXPECT_EQ(*runs, 2);
+}
+
+TEST(FailsafeCompiledModelTest, DoesNotFallBackFromADeviceRequestThatAcceptsOnlyStartAsync) {
+    auto model = make_test_model();
+    auto plugin = std::make_shared<NullPlugin>();
+    auto npu_runs = std::make_shared<int>(0);
+    std::vector<std::string> events;
+    auto cpu = std::make_shared<CandidateState>(CandidateState{"CPU"});
+    cpu->events = &events;
+
+    // REQUIREMENT: such a request is not a failure: the failsafe request stays on it instead of falling back
+    auto so = ov::npuw::failsafe::CompiledModel::create(
+        model,
+        plugin,
+        {"NPU", "CPU"},
+        [&](const std::string& device) -> ov::SoPtr<ov::ICompiledModel> {
+            if (device == "NPU") {
+                return {std::make_shared<StartAsyncOnlyCompiledModel>(model, plugin, npu_runs), {}};
+            }
+            return make_factory(model, plugin, {{"CPU", cpu}})(device);
+        });
+    auto compiled = std::dynamic_pointer_cast<ov::npuw::failsafe::CompiledModel>(so._ptr);
+    ASSERT_NE(compiled, nullptr);
+    auto request = compiled->create_sync_infer_request();
+    EXPECT_NO_THROW(request->infer());
+    EXPECT_EQ(*npu_runs, 1);
+    EXPECT_EQ(compiled->active_device_name(), "NPU");
+    EXPECT_TRUE(events.empty());
 }

@@ -7,8 +7,12 @@
 #include <memory>
 #include <variant>
 
+#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/runtime/iremote_context.hpp"
+#include "openvino/runtime/itensor.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
+#include "openvino/runtime/so_ptr.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "openvino/util/mmap_object.hpp"
 #include "serialization.hpp"
@@ -70,6 +74,10 @@ public:
     std::vector<Transform> get_transformations() const;
     void detach();
 
+    // The constant of a LazyTensor which *is* a constant (not a transformation of constants) until detach(),
+    // nullptr otherwise
+    std::shared_ptr<ov::op::v0::Constant> get_constant() const;
+
     struct Meta {
         ov::Shape shape;
         ov::element::Type type;
@@ -96,6 +104,9 @@ public:
     static constexpr std::uint16_t kVersion = 0u;
 
     Const() = default;
+    // A constant viewing a region of its source buffer (a constant with a weight-sharing descriptor, e.g. a shared
+    // weight or a constant of a mapped weights file) evaluates to a view owning the source (no copy): the source lives
+    // as long as its last user.
     explicit Const(const std::shared_ptr<ov::op::v0::Constant>& n);
     std::size_t hash() const;
     bool operator==(const Const& other) const;
@@ -105,7 +116,12 @@ public:
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 
+    std::shared_ptr<ov::op::v0::Constant> get_constant() const;
+
 private:
+    // A view of the constant's memory owning `source`
+    ov::Tensor view_of(const ov::weight_sharing::WeightBuffer& source) const;
+
     // Checks the deserialized weight description (type/shape/offset/byte_size) against the
     // size of the weights storage it is about to be read from. Throws if it does not fit.
     void validate_weight_range(std::size_t weights_size) const;
@@ -124,6 +140,11 @@ private:
     // then made into LazyTensor during folding. We need to keep a copy of it,
     // so during weightless deserialization we can access it.
     mutable ov::Tensor m_copied_if_not_in_model;
+
+    // The source of a constant viewing its source buffer but not present in the weights file (no weightless cache
+    // attribute): kept for export (see serialize()) instead of a copy, like m_copied_if_not_in_model for the others.
+    ov::weight_sharing::WeightBuffer m_source_for_export = nullptr;
+    bool m_has_weightless_cache_attr = false;
 };
 
 class Concat {

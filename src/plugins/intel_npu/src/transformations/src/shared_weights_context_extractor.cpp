@@ -32,6 +32,24 @@ SharedWeightsContextExtractor::WeightSharingContextPtr SharedWeightsContextExtra
     }
     return context;
 }
+
+SharedWeightsContextExtractor::WeightSharingContextPtr SharedWeightsContextExtractor::extract_weight_sharing_context(
+    const SharedSourcesWithConstants& collected_sources_with_constants,
+    const AlreadySharedConstants& already_shared_constants) {
+    auto context = extract_weight_sharing_context(collected_sources_with_constants);
+    for (const auto& already_shared : already_shared_constants) {
+        OPENVINO_ASSERT(already_shared.constant && already_shared.source,
+                        "Already shared constant must have a constant and a source buffer");
+        // Each constant of a mapping has its own instance of the mapping's source buffer: register the first one.
+        if (context->m_cache_sources.count(already_shared.source_id) == 0) {
+            OPENVINO_ASSERT(ov::weight_sharing::set_weight_source(*context, already_shared.source),
+                            "Failed to register the mapping of an already shared constant");
+        }
+        OPENVINO_ASSERT(ov::weight_sharing::set_constant(*context, *already_shared.constant),
+                        "Failed to register an already shared constant");
+    }
+    return context;
+}
 }  // namespace transformations
 }  // namespace intel_npu
 }  // namespace ov

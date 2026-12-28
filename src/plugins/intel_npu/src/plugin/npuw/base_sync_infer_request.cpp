@@ -379,7 +379,8 @@ void ov::npuw::IBaseInferRequest::unpack_closure(std::size_t idx, RqPtr request)
                 // Remember where copy is requried
                 closure_copy_required.push_back(cidx);
             } else {
-                // Easy case, just set one to another
+                // Easy case, just set one to another. A shared weight is set as its WeightSharingTensorView:
+                // the failsafe request gives its device the remote tensor if it was imported into it
                 request->set_tensor(iport, ov::get_tensor_impl(closure));
             }
         }
@@ -578,25 +579,32 @@ void ov::npuw::IBaseInferRequest::handle_quant_host_gather(std::size_t idx, RqPt
     if (quant_unpack_gather.dst_idx != -1) {
         NPUW_ASSERT(quant_unpack_gather.idx_idx != -1 && quant_unpack_gather.src_w_idx != -1);
 
+        // The vocab tensors are closures: read them from the closure itself, as the host gather above does.
+        // A device request may hold the remote tensor of a shared weight (see select_tensor_for_device()),
+        // which can't be read on the host (IRemoteTensor::data() throws).
+        auto host_input = [&](int64_t input_idx) -> ov::SoPtr<ov::ITensor> {
+            const auto in_idx = static_cast<std::size_t>(input_idx);
+            const auto& desc_closure = comp_model_desc.closure.get().closure;
+            if (in_idx >= comp_model_desc.param_base && in_idx - comp_model_desc.param_base < desc_closure.size()) {
+                return ov::get_tensor_impl(desc_closure[in_idx - comp_model_desc.param_base]);
+            }
+            return request->get_tensor(comp_model_desc.compiled_model->inputs()[in_idx]);
+        };
+
         const auto& lport = comp_model_desc.compiled_model->inputs()[quant_unpack_gather.idx_idx];
         const auto& lookup = request->get_tensor(lport);
 
-        const auto src_w_idx = static_cast<std::size_t>(quant_unpack_gather.src_w_idx);
         const auto& gport = comp_model_desc.compiled_model->inputs()[quant_unpack_gather.dst_idx];
         const auto& gather = request->get_tensor(gport);
 
-        const auto& wport = comp_model_desc.compiled_model->inputs()[src_w_idx];
-        const auto& vocabw = request->get_tensor(wport);
+        const auto vocabw = host_input(quant_unpack_gather.src_w_idx);
 
         // Gather weight
         ov::npuw::util::gather(vocabw, lookup, ov::get_tensor_impl(m_quant_gather_tensors.w));
 
         if (quant_unpack_gather.src_z_idx != -1 && quant_unpack_gather.src_s_idx != -1) {
-            const auto& zport = comp_model_desc.compiled_model->inputs()[quant_unpack_gather.src_z_idx];
-            const auto& vocabz = request->get_tensor(zport);
-
-            const auto& sport = comp_model_desc.compiled_model->inputs()[quant_unpack_gather.src_s_idx];
-            const auto& vocabs = request->get_tensor(sport);
+            const auto vocabz = host_input(quant_unpack_gather.src_z_idx);
+            const auto vocabs = host_input(quant_unpack_gather.src_s_idx);
 
             // Gather first
             ov::npuw::util::gather(vocabz, lookup, ov::get_tensor_impl(m_quant_gather_tensors.z));
@@ -608,8 +616,7 @@ void ov::npuw::IBaseInferRequest::handle_quant_host_gather(std::size_t idx, RqPt
                                    ov::get_tensor_impl(m_quant_gather_tensors.s),
                                    gather);
         } else if (quant_unpack_gather.src_s_idx != -1) {
-            const auto& sport = comp_model_desc.compiled_model->inputs()[quant_unpack_gather.src_s_idx];
-            const auto& vocabs = request->get_tensor(sport);
+            const auto vocabs = host_input(quant_unpack_gather.src_s_idx);
 
             // Gather first
             ov::npuw::util::gather(vocabs, lookup, ov::get_tensor_impl(m_quant_gather_tensors.s));

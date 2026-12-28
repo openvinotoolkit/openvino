@@ -5,9 +5,12 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 
+#include "../../weight_sharing_tensor_view.hpp"
 #include "openvino/runtime/iasync_infer_request.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/isync_infer_request.hpp"
@@ -29,6 +32,9 @@ class InferRequest;
 // the full chain becomes:
 //
 //   AccuracyChecked( main = Failsafe(NPU -> CPU), ref = CPU )
+// A shared weight (WeightSharingTensorView) is given as it is to the main request (a failsafe request: it selects the
+// tensor for its device) and as the tensor for the reference device to the reference request: the remote tensor
+// imported into the main device must not reach the reference device (e.g. CPU).
 class CompiledModel final : public ov::ICompiledModel {
 public:
     // Checker: returns true when the output pair is considered accurate.
@@ -68,6 +74,7 @@ private:
 
     ov::SoPtr<ov::ICompiledModel> m_main_compiled;
     ov::SoPtr<ov::ICompiledModel> m_ref_compiled;
+    std::string m_ref_device;  // The device of m_ref_compiled, empty if unknown
     Checker m_checker;
     mutable std::mutex m_mutex;
     mutable bool m_switched_to_reference = false;
@@ -97,12 +104,16 @@ public:
 private:
     void ensure_main_request_locked() const;
     void ensure_ref_request_locked() const;
+    // Binds the tensor to the reference request: a shared weight is given as the tensor for the reference device
+    void set_ref_tensor_locked(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) const;
 
     std::shared_ptr<const CompiledModel> m_acc_compiled_model;
     mutable std::mutex m_mutex;
     mutable std::shared_ptr<ov::IAsyncInferRequest> m_main_request;
     mutable std::shared_ptr<ov::IAsyncInferRequest> m_ref_request;
     mutable bool m_using_reference = false;
+    // The shared weights set to this request by input index: the main request may hold their remote tensors instead
+    std::map<std::size_t, ov::SoPtr<ov::ITensor>> m_weight_sharing_views;
 };
 
 }  // namespace ov::npuw::accuracy_checked
