@@ -36,12 +36,22 @@ struct IpfApiOverrides {
     using CreateFn = int32_t (*)(const char* config, void** handle);
     using DestroyFn = void (*)(void* handle);
     using QueryFn = int32_t (*)(void* handle, const char* path, char* buffer, size_t* len);
+    // Matches the IPF EventCallback signature (ClientApiC.h).
+    using EventFn = void (*)(const char* event_name, const char* event_data, void* context);
+    using RegisterFn = int32_t (*)(void* handle, const char* path, EventFn cb, void* context);
+    using UnregisterFn = int32_t (*)(void* handle, const char* path, EventFn cb);
     CreateFn create = nullptr;
     DestroyFn destroy = nullptr;
     QueryFn query_node = nullptr;
     QueryFn query_value = nullptr;
+    RegisterFn register_event = nullptr;
+    UnregisterFn unregister_event = nullptr;
     // Background sampler interval override; 0 keeps the default.
     uint64_t sampling_interval_ms = 0;
+    // Override of the fetch-free interval after which the sampler quiesces; 0 keeps the default.
+    uint64_t quiescence_ms = 0;
+    // Override of how long a fetch waits for the read it requested; 0 keeps the default.
+    uint64_t snapshot_wait_ms = 0;
 };
 #endif
 

@@ -25,6 +25,7 @@
 
 #ifdef OV_AUTO_ENABLE_IPF
 #    include "ClientApiC.h"
+#    include "utils/log_util.hpp"
 #endif
 
 using namespace ov::auto_plugin;
@@ -185,6 +186,9 @@ struct FakeIpf {
     std::vector<std::string> create_configs;  // "<isolated>" marks IpfCreate(nullptr)
     std::vector<std::string> node_reads;
     std::map<std::string, int> read_counts;
+    ipf_err_t register_status = IpfError::IPF_ERR_OK;
+    std::vector<std::string> registered_paths;
+    std::vector<std::string> unregistered_paths;
     // Produces one read's outcome; *required includes the NUL the wrapper appends.
     std::function<ipf_err_t(const std::string& path, std::string* payload, size_t* required, int attempt)> responder;
 };
@@ -225,13 +229,31 @@ int32_t fake_ipf_query(void* /*handle*/, const char* path, char* buffer, size_t*
     return static_cast<int32_t>(IpfError::IPF_ERR_OK);
 }
 
-device_monitor::IpfApiOverrides MakeFakeOverrides(uint64_t sampling_interval_ms = 0) {
+int32_t fake_ipf_register_event(void* /*handle*/,
+                                const char* path,
+                                device_monitor::IpfApiOverrides::EventFn /*cb*/,
+                                void* /*context*/) {
+    g_fake_ipf->registered_paths.emplace_back(path);
+    return static_cast<int32_t>(g_fake_ipf->register_status);
+}
+
+int32_t fake_ipf_unregister_event(void* /*handle*/, const char* path, device_monitor::IpfApiOverrides::EventFn /*cb*/) {
+    g_fake_ipf->unregistered_paths.emplace_back(path);
+    return static_cast<int32_t>(IpfError::IPF_ERR_OK);
+}
+
+device_monitor::IpfApiOverrides MakeFakeOverrides(uint64_t sampling_interval_ms = 0, uint64_t quiescence_ms = 0) {
     device_monitor::IpfApiOverrides overrides;
     overrides.create = &fake_ipf_create;
     overrides.destroy = &fake_ipf_destroy;
     overrides.query_node = &fake_ipf_query;
     overrides.query_value = &fake_ipf_query;
+    overrides.register_event = &fake_ipf_register_event;
+    overrides.unregister_event = &fake_ipf_unregister_event;
     overrides.sampling_interval_ms = sampling_interval_ms;
+    overrides.quiescence_ms = quiescence_ms;
+    // Generous so that a loaded test machine cannot time out a read that does answer.
+    overrides.snapshot_wait_ms = 5000;
     return overrides;
 }
 
@@ -377,5 +399,133 @@ TEST_F(DeviceMonitorOverrideTest, sampler_starts_with_first_utilization_fetch) {
     EXPECT_TRUE(m_fake.node_reads.empty());
     ASSERT_FALSE(client.utilizations({{"CPU", ""}}).empty());
     EXPECT_FALSE(m_fake.node_reads.empty());
+}
+
+// The cached snapshot is parsed on every dispatch; a lasting parse problem must warn only once.
+TEST_F(DeviceMonitorOverrideTest, parse_failure_warns_only_on_transition) {
+    std::atomic_bool numeric{false};
+    m_fake.responder = [&numeric](const std::string&, std::string* payload, size_t* required, int) {
+        *payload = numeric ? MakeSnapshot(10.0f) : R"({"Performance": {"CPUUtilization": "N/A"}})";
+        *required = payload->size() + 1;
+        return IpfError::IPF_ERR_OK;
+    };
+    std::atomic_int warnings{0};
+    set_log_level("LOG_WARNING");
+    ON_CALL(*(HLogger), print(::testing::_)).WillByDefault([&warnings](std::stringstream& stream) {
+        if (stream.str().find("CPUUtilization is not a number") != std::string::npos) {
+            ++warnings;
+        }
+    });
+    EXPECT_CALL(*(HLogger), print(::testing::_)).Times(::testing::AnyNumber());
+    {
+        device_monitor::TelemetryClient client(MakeFakeOverrides(10));
+        const auto wait_for = [&client](bool available) {
+            for (int i = 0; i < 100 && client.utilizations({{"CPU", ""}}).empty() == available; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        };
+        for (int i = 0; i < 5; ++i) {
+            EXPECT_TRUE(client.utilizations({{"CPU", ""}}).empty());
+        }
+        EXPECT_EQ(warnings, 1);
+        // Recovery re-arms the warning.
+        numeric = true;
+        wait_for(true);
+        numeric = false;
+        wait_for(false);
+        EXPECT_TRUE(client.utilizations({{"CPU", ""}}).empty());
+        EXPECT_EQ(warnings, 2);
+    }
+    ov::mock_auto_plugin::MockLog::release();
+    set_log_level("LOG_NONE");
+}
+
+// The first fetch after idle must get a fresh read.
+TEST_F(DeviceMonitorOverrideTest, fetch_after_quiescence_waits_for_a_fresh_read) {
+    std::atomic<float> load{30.0f};
+    m_fake.responder = [&load](const std::string&, std::string* payload, size_t* required, int) {
+        *payload = MakeSnapshot(load.load());
+        *required = payload->size() + 1;
+        return IpfError::IPF_ERR_OK;
+    };
+    // The sampler parks after 100 ms; after 500 ms the 20 ms-interval cache is stale.
+    device_monitor::TelemetryClient client(MakeFakeOverrides(20, 100));
+    ASSERT_FALSE(client.utilizations({{"CPU", ""}}).empty());
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    load = 80.0f;
+    const auto utilizations = client.utilizations({{"CPU", ""}});
+    ASSERT_EQ(utilizations.count("CPU"), 1u);
+    EXPECT_FLOAT_EQ(utilizations.at("CPU"), 80.0f);
+}
+
+// Provider reads belong to the sampler thread, also while the provider never answers.
+TEST_F(DeviceMonitorOverrideTest, failing_provider_is_never_read_on_the_calling_thread) {
+    const auto caller = std::this_thread::get_id();
+    std::atomic_int caller_reads{0};
+    std::atomic_int reads{0};
+    m_fake.responder = [&](const std::string&, std::string*, size_t*, int) {
+        ++reads;
+        caller_reads += std::this_thread::get_id() == caller ? 1 : 0;
+        return IpfError::IPF_ERR_GETNODE;
+    };
+    // The 1 s sampling interval keeps periodic reads out of the counting window.
+    device_monitor::TelemetryClient client(MakeFakeOverrides(1000));
+    for (int i = 0; i < 20; ++i) {
+        EXPECT_TRUE(client.utilizations({{"CPU", ""}}).empty());
+    }
+    EXPECT_EQ(reads, 1);
+    EXPECT_EQ(caller_reads, 0);
+}
+
+// A provider call that does not return must not block device selection.
+TEST_F(DeviceMonitorOverrideTest, hung_provider_does_not_block_selection) {
+    std::atomic_bool release{false};
+    m_fake.responder = [&release](const std::string&, std::string* payload, size_t* required, int) {
+        while (!release) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        *payload = MakeSnapshot(10.0f);
+        *required = payload->size() + 1;
+        return IpfError::IPF_ERR_OK;
+    };
+    auto overrides = MakeFakeOverrides(10);
+    overrides.snapshot_wait_ms = 50;
+    {
+        device_monitor::TelemetryClient client(overrides);
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20; ++i) {
+            EXPECT_TRUE(client.utilizations({{"CPU", ""}}).empty());
+        }
+        // 20 full waits would take 1 s; only the first one may wait.
+        EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(800));
+        release = true;
+    }
+}
+
+// DTT reads and event (un)registration must not reach the real IPF library.
+TEST_F(DeviceMonitorOverrideTest, low_power_mode_stays_inside_the_seam) {
+    m_fake.responder = [](const std::string& path, std::string* payload, size_t* required, int) {
+        if (path.ends_with("Software.Status")) {
+            *payload = R"("Online")";
+        } else if (path.ends_with("Software.Version")) {
+            *payload = R"("1.7")";
+        } else if (path.ends_with("EPO.Status")) {
+            *payload = R"("Enabled")";
+        } else if (path.ends_with("EPO.CurrentGear")) {
+            *payload = R"("5")";
+        } else {
+            *payload = R"({"Status": "Online"})";
+        }
+        *required = payload->size() + 1;
+        return IpfError::IPF_ERR_OK;
+    };
+    {
+        device_monitor::TelemetryClient client(MakeFakeOverrides(1000));
+        ASSERT_EQ(client.is_low_power_mode(), std::optional<bool>(true));  // gear 5
+        ASSERT_EQ(m_fake.registered_paths.size(), 1u);
+        EXPECT_EQ(m_fake.registered_paths[0], "Platform.Features.DTT.Policy.EPO.OnEpoGearChanged");
+    }
+    ASSERT_EQ(m_fake.unregistered_paths.size(), 1u);
+    EXPECT_EQ(m_fake.unregistered_paths[0], "Platform.Features.DTT.Policy.EPO.OnEpoGearChanged");
 }
 #endif
