@@ -36,6 +36,8 @@ struct paged_gated_delta_net_test_params {
     // gate and beta are views of wider buffers, as crops of the horizontally fused projection are: padded on the heads axis, with
     // another pad and so another token pitch and first element for each
     bool padded_gate_beta = false;
+    // Precision of the state table, the data precision when dynamic. The GPU plugin keeps it in f32 for f16 inference.
+    ov::element::Type state_precision = ov::element::dynamic;
 };
 
 struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_gated_delta_net_test_params> {
@@ -56,13 +58,13 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         }
     }
 
-    template <typename T>
+    template <typename T, typename StateT>
     static void run_reference(const std::vector<T>& query,
                               const std::vector<T>& key,
                               const std::vector<T>& value,
                               const std::vector<T>& gate,
                               const std::vector<T>& beta,
-                              std::vector<T>& recurrent_state_table,
+                              std::vector<StateT>& recurrent_state_table,
                               const std::vector<int32_t>& subsequence_begins,
                               const std::vector<int32_t>& block_indices,
                               const std::vector<int32_t>& block_indices_begins,
@@ -158,7 +160,7 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
                             const int32_t block_id = block_indices[block_begin + slot];
                             for (int32_t k_idx = 0; k_idx < qk_head_size; k_idx++) {
                                 for (int32_t v_idx = 0; v_idx < v_head_size; v_idx++) {
-                                    recurrent_state_table[state_off(block_id, h, k_idx, v_idx)] = static_cast<T>(state[k_idx * v_head_size + v_idx]);
+                                    recurrent_state_table[state_off(block_id, h, k_idx, v_idx)] = static_cast<StateT>(state[k_idx * v_head_size + v_idx]);
                                 }
                             }
                         }
@@ -168,7 +170,7 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         }
     }
 
-    template <typename T>
+    template <typename T, typename StateT = T>
     void execute_t(const paged_gated_delta_net_test_params& p) {
         auto& engine = get_test_engine();
 
@@ -234,7 +236,7 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         layout q_layout({tokens, qk_heads, head_size}, p.precision, format::bfyx);
         layout k_layout({tokens, qk_heads, head_size}, p.precision, format::bfyx);
         layout v_layout({tokens, v_heads, head_size}, p.precision, format::bfyx);
-        layout state_layout({static_cast<int32_t>(block_indices.size()), v_heads, head_size, head_size}, p.precision, format::bfyx);
+        layout state_layout({static_cast<int32_t>(block_indices.size()), v_heads, head_size, head_size}, ov::element::from<StateT>(), format::bfyx);
         constexpr int32_t gate_pad_lower = 3, gate_pad_upper = 2, beta_pad_lower = 5, beta_pad_upper = 7;
         const auto heads_padding = [&](int32_t lower, int32_t upper) {
             return p.padded_gate_beta ? padding({0, lower, 0, 0}, {0, upper, 0, 0}) : padding();
@@ -279,7 +281,7 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
                 ref_beta[i] = static_cast<T>(1.0F / (1.0F + std::exp(-static_cast<float>(beta[i]))));
             }
         }
-        auto state = rg.generate_random_1d<T>(state_mem->count(), -1, 1, 256);
+        auto state = rg.generate_random_1d<StateT>(state_mem->count(), -1, 1, 256);
 
         set_values(q_mem, query);
         set_values(k_mem, key);
@@ -389,6 +391,11 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         // part alone: the tolerance allows two ulps there
         const float atol = std::is_same<T, ov::float16>::value ? 4e-2f : 1e-3f;
         const float rtol = std::is_same<T, ov::float16>::value ? 2e-3f : 1e-5f;
+        // An f32 state with f16 inputs must not be rounded to f16 on the way to the table: that error is up to 2.4e-4 for values in [0.5, 1).
+        // With the fused gate the reference takes gate and beta rounded to f16, which the kernel computes in f32, so it needs more room.
+        const bool wide_state = !std::is_same<T, StateT>::value;
+        const float state_atol = wide_state ? (p.fused_gate ? 1e-4f : 2e-5f) : atol;
+        const float state_rtol = wide_state ? 1e-5f : rtol;
 
         {
             cldnn::mem_lock<T, mem_lock_type::read> out_lock(out_mem, get_test_stream());
@@ -403,19 +410,25 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         }
 
         {
-            cldnn::mem_lock<T, mem_lock_type::read> state_lock(state_mem, get_test_stream());
+            cldnn::mem_lock<StateT, mem_lock_type::read> state_lock(state_mem, get_test_stream());
             ASSERT_EQ(state_mem->count(), ref_state.size());
             for (size_t i = 0; i < ref_state.size(); i++) {
                 const float actual = static_cast<float>(state_lock[i]);
                 const float expected = static_cast<float>(ref_state[i]);
                 ASSERT_TRUE(std::isfinite(expected)) << "reference overflows at state index=" << i;
-                const float tol = atol + rtol * std::abs(expected);
+                const float tol = state_atol + state_rtol * std::abs(expected);
                 ASSERT_LE(std::abs(actual - expected), tol) << " at state index=" << i;
             }
         }
     }
 
     void execute(const paged_gated_delta_net_test_params& p) {
+        if (p.precision == ov::element::f16 && p.state_precision == ov::element::f32) {
+            execute_t<ov::float16, float>(p);
+            return;
+        }
+
+        OPENVINO_ASSERT(p.state_precision.is_dynamic() || p.state_precision == p.precision, "Unsupported state precision for paged_gated_delta_net test");
         if (p.precision == ov::element::f16) {
             execute_t<ov::float16>(p);
             return;
@@ -461,6 +474,9 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         }
         if (info.param.padded_gate_beta) {
             result += "_padded_gate_beta";
+        }
+        if (info.param.state_precision.is_static()) {
+            result += "_state_" + info.param.state_precision.to_string();
         }
         return result;
     }
@@ -527,121 +543,40 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_gated_delta_net_gpu_test,
                              paged_gated_delta_net_test_params{{300, 5}, {0, 7}, {64, 4}, 2, 2, 64, ov::element::f16, false, true, true}),
                          paged_gated_delta_net_gpu_test::PrintToStringParamName);
 
-// The plugin keeps the state in f32 for f16 inputs, so a call with several tokens matches the same tokens run one at a time.
-TEST(paged_gated_delta_net_gpu_test, f32_state_with_f16_inputs_preserves_cache_precision) {
-    const std::vector<int> lengths{2, 3, 4, 8};
-    const auto state_type = ov::element::f32;
-    const auto max_tokens = *std::max_element(lengths.begin(), lengths.end());
-    using F = ov::float16;
-    constexpr size_t D = 128, S = D * D;
-    ov::Core core;
-    ov::ParameterVector params;
-    for (int i = 0; i < 11; ++i) {
-        ov::PartialShape shape;
-        if (i < 3)
-            shape = {ov::Dimension::dynamic(), 1, D};
-        else if (i == 3)
-            shape = {3, 1, D, D};
-        else if (i < 6)
-            shape = {ov::Dimension::dynamic(), 1};
-        else if (i == 7)
-            shape = {3};
-        else if (i == 6 || i == 8)
-            shape = {2};
-        else
-            shape = {1};
-        // The state table is left undefined, as PagedGatedDeltaNetFusion leaves it, so that ConvertPagedAttnInputs sets its
-        // precision. A static f32 table would get a Convert to the inference precision first, and the kernel would update
-        // that copy and not the table bound to the request.
-        const auto type = i == 3 ? ov::element::dynamic : (i < 6 ? ov::element::f16 : ov::element::i32);
-        params.push_back(std::make_shared<ov::op::v0::Parameter>(type, shape));
-    }
-    ov::OutputVector args;
-    for (const auto& p : params)
-        args.push_back(p);
-    auto op = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(args, true);
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{op}, params);
-    auto compiled = core.compile_model(model, "GPU");
-    ASSERT_EQ(compiled.input(3).get_element_type(), state_type);
-    auto context = compiled.get_context();
-    std::vector<F> q(max_tokens * D), k(q.size()), v(q.size()), g(max_tokens, F(-.03f)), beta(max_tokens, F(.4f));
-    std::vector<float> initial(S);
-    for (size_t i = 0; i < q.size(); ++i) {
-        q[i] = F(float(int(i % 31) - 15) * .01f);
-        k[i] = F(float(int(i % 29) - 14) * .01f);
-        v[i] = F(float(int(i % 23) - 11) * .02f);
-    }
-    for (size_t i = 0; i < S; ++i)
-        initial[i] = F(float(int(i % 19) - 9) * .003f);
-    // Leave one key coordinate unchanged. Its low bits must survive every cache write.
-    initial[0] = 1.000244140625f;
-    for (int t = 0; t < max_tokens; ++t) {
-        k[t * D] = F(0);
-        g[t] = F(0);
-    }
-    auto run = [&](int first, int count, int interval, const std::vector<float>& state) {
-        auto request = compiled.create_infer_request();
-        for (int i = 0; i < 6; ++i) {
-            ov::Shape shape = i < 3 ? ov::Shape{size_t(count), 1, D} : i == 3 ? ov::Shape{3, 1, D, D} : ov::Shape{size_t(count), 1};
-            ov::Tensor host(i == 3 ? state_type : ov::element::f16, shape);
-            if (i == 3) {
-                auto* dest = host.data<float>();
-                std::fill(dest, dest + host.get_size(), 0.0F);
-                std::copy(state.begin(), state.end(), dest);
-            } else {
-                const F* src = i == 0   ? q.data() + first * D
-                               : i == 1 ? k.data() + first * D
-                               : i == 2 ? v.data() + first * D
-                               : i == 4 ? g.data() + first
-                                        : beta.data() + first;
-                std::copy(src, src + host.get_size(), host.data<F>());
-            }
-            auto remote = context.create_tensor(host.get_element_type(), shape);
-            remote.copy_from(host);
-            request.set_input_tensor(i, remote);
-        }
-        int seq[] = {0, count}, blocks[] = {0, 1, 2}, begins[] = {0, 3}, past[] = {0}, intervals[] = {interval};
-        int* values[] = {seq, blocks, begins, past, intervals};
-        for (int i = 6; i < 11; ++i) {
-            ov::Shape shape{i == 7 ? size_t(3) : i == 6 || i == 8 ? size_t(2) : size_t(1)};
-            ov::Tensor tensor(ov::element::i32, shape);
-            std::copy(values[i - 6], values[i - 6] + shape[0], tensor.data<int32_t>());
-            request.set_input_tensor(i, tensor);
-        }
-        request.infer();
-        ov::Tensor output(ov::element::f16, request.get_output_tensor().get_shape());
-        request.get_output_tensor().copy_to(output);
-        ov::Tensor states(state_type, {3, 1, D, D});
-        request.get_input_tensor(3).copy_to(states);
-        return std::make_pair(std::vector<F>(output.data<F>(), output.data<F>() + output.get_size()),
-                              std::vector<float>(states.data<float>(), states.data<float>() + states.get_size()));
-    };
+// Several tokens per call, snapshots inside the call and a state that starts mid-interval, for the f32 state the plugin uses with f16 inference
+INSTANTIATE_TEST_SUITE_P(smoke_paged_gated_delta_net_f32_state_gpu_test,
+                         paged_gated_delta_net_gpu_test,
+                         ::testing::Values(
+                             paged_gated_delta_net_test_params{{1, 2}, {0, 0}, {0, 0}, 1, 1, 128, ov::element::f16, false, false, false, ov::element::f32},
+                             paged_gated_delta_net_test_params{{3, 4}, {0, 5}, {2, 2}, 2, 2, 64, ov::element::f16, false, false, false, ov::element::f32},
+                             paged_gated_delta_net_test_params{{8, 5}, {0, 7}, {4, 4}, 2, 4, 32, ov::element::f16, false, false, false, ov::element::f32},
+                             paged_gated_delta_net_test_params{{8, 5}, {0, 7}, {4, 4}, 2, 2, 64, ov::element::f16, true, false, false, ov::element::f32},
+                             paged_gated_delta_net_test_params{{8, 5}, {0, 7}, {4, 4}, 2, 2, 64, ov::element::f16, false, true, false, ov::element::f32},
+                             paged_gated_delta_net_test_params{{8, 5}, {0, 7}, {4, 4}, 2, 2, 64, ov::element::f16, false, true, true, ov::element::f32}),
+                         paged_gated_delta_net_gpu_test::PrintToStringParamName);
 
-    for (int n : lengths) {
-        SCOPED_TRACE(n);
-        const int interval = n == 8 ? 4 : 2;
-        auto multi = run(0, n, interval, initial);
-        auto state = initial;
-        std::vector<F> outputs;
-        for (int t = 0; t < n; ++t) {
-            auto single = run(t, 1, 0, state);
-            outputs.insert(outputs.end(), single.first.begin(), single.first.end());
-            state.assign(single.second.begin() + S, single.second.begin() + 2 * S);
-            if (t + 1 == interval || t + 1 == n) {
-                const size_t slot = t + 1 == interval ? 1 : 2;
-                const auto* snapshot = multi.second.data() + slot * S;
-                EXPECT_EQ(snapshot[0], initial[0]);
-                // The general stage can reduce in a different order at eight tokens.
-                for (size_t j = 0; j < S; ++j) {
-                    ASSERT_NEAR(snapshot[j], state[j], 1e-6f) << "token " << t + 1 << " state " << j;
-                }
-            }
-        }
-        ASSERT_EQ(outputs.size(), multi.first.size());
-        for (size_t j = 0; j < outputs.size(); ++j) {
-            ASSERT_NEAR(float(outputs[j]), float(multi.first[j]), 1e-5f) << "output " << j;
-        }
+TEST(paged_gated_delta_net_state_precision, plugin_keeps_f32_state_with_f16_inference) {
+    constexpr int64_t head_size = 64;
+    ov::ParameterVector params;
+    const auto add = [&](ov::element::Type type, const ov::PartialShape& shape) {
+        params.push_back(std::make_shared<ov::op::v0::Parameter>(type, shape));
+    };
+    for (int i = 0; i < 3; i++) {
+        add(ov::element::f16, {-1, 1, head_size});
     }
+    // PagedGatedDeltaNetFusion leaves the state type undefined for ConvertPagedAttnInputs to set
+    add(ov::element::dynamic, {-1, 1, head_size, head_size});
+    add(ov::element::f16, {-1, 1});
+    add(ov::element::f16, {-1, 1});
+    for (int i = 0; i < 5; i++) {
+        add(ov::element::i32, {-1});
+    }
+    const ov::OutputVector args(params.begin(), params.end());
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<ov::op::internal::PagedGatedDeltaNet>(args, true)}, params);
+
+    ov::Core core;
+    auto compiled = core.compile_model(model, get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f16));
+    EXPECT_EQ(compiled.input(3).get_element_type(), ov::element::f32);
 }
 
 }  // namespace
