@@ -10,6 +10,14 @@
 #include <map>
 
 #include "openvino/core/except.hpp"
+#include "openvino/core/rt_info.hpp"
+#include "openvino/core/type/bfloat16.hpp"
+#include "openvino/core/type/float16.hpp"
+#include "openvino/op/collective_all_reduce.hpp"
+#include "openvino/op/collective_gather.hpp"
+#include "openvino/reference/collective_all_reduce.hpp"
+#include "openvino/reference/concat.hpp"
+#include "openvino/util/math_util.hpp"
 
 namespace ov::test::mp_mock {
 namespace {
@@ -64,6 +72,14 @@ PayloadBody parse_payload(const ov::mp::Payload& payload, uint32_t rank) {
     return body;
 }
 
+template <class T>
+void sum(const ov::TensorVector& ranks, ov::Tensor& output) {
+    std::vector<const T*> inputs;
+    for (const auto& input : ranks)
+        inputs.push_back(input.data<const T>());
+    ov::reference::collective_all_reduce_sum(inputs, output.data<T>(), output.get_size());
+}
+
 }  // namespace
 
 Group::Group(uint32_t world_size, uint32_t channels, std::chrono::milliseconds timeout)
@@ -73,12 +89,14 @@ Group::Group(uint32_t world_size, uint32_t channels, std::chrono::milliseconds t
     for (auto& call : m_calls) {
         call.inputs.resize(world_size);
         call.ids.resize(world_size);
+        call.kinds.resize(world_size);
     }
 }
 
 void Group::meet(uint32_t rank,
                  uint32_t channel,
                  uint64_t collective_id,
+                 const char* kind,
                  const ov::Tensor& input,
                  const Compute& compute) {
     std::unique_lock<std::mutex> lock(m_mutex);
@@ -103,6 +121,7 @@ void Group::meet(uint32_t rank,
 
     call.inputs[rank] = input;
     call.ids[rank] = collective_id;
+    call.kinds[rank] = kind;
     if (++call.arrived == m_world_size)
         m_changed.notify_all();
     wait(
@@ -114,6 +133,11 @@ void Group::meet(uint32_t rank,
         if (call.ids[other] != collective_id) {
             fail("rank " + std::to_string(other) + " is at collective " + std::to_string(call.ids[other]) + ", rank " +
                  std::to_string(rank) + " at collective " + std::to_string(collective_id));
+            OPENVINO_THROW("[MOCK] the collective group failed: ", m_failure);
+        }
+        if (std::strcmp(call.kinds[other], kind) != 0) {
+            fail("rank " + std::to_string(other) + " calls a " + call.kinds[other] + " at collective " +
+                 std::to_string(collective_id) + ", rank " + std::to_string(rank) + " a " + kind);
             OPENVINO_THROW("[MOCK] the collective group failed: ", m_failure);
         }
     }
@@ -130,12 +154,11 @@ void Group::meet(uint32_t rank,
         std::fill(call.inputs.begin(), call.inputs.end(), ov::Tensor{});
         m_changed.notify_all();
     } else {
-        // The other ranks still read this rank's input.
-        wait(
-            [&] {
-                return call.generation != generation;
-            },
-            "for the other ranks to read its input");
+        // The other ranks still read this rank's input; each of them computes or fails the group, so no timeout.
+        m_changed.wait(lock, [&] {
+            return !m_failure.empty() || call.generation != generation;
+        });
+        OPENVINO_ASSERT(m_failure.empty(), "[MOCK] the collective group failed: ", m_failure);
     }
 }
 
@@ -172,8 +195,16 @@ Communicator::Communicator(std::shared_ptr<ov::mp::IExchange> exchange,
     OPENVINO_ASSERT(m_world_size >= 2 && m_rank < m_world_size, "[MOCK] invalid rank ", m_rank, " of ", m_world_size);
     OPENVINO_ASSERT(m_channels >= 1, "[MOCK] ", ov::mp::internal::channels.name(), " must be at least 1");
     // Like the staging of a device, taken with the context, before any model.
-    if (m_staging_bytes != 0)
-        m_staging = device.allocate(m_staging_bytes * m_channels, "the staging of the MP context");
+    if (m_staging_bytes != 0) {
+        uint64_t bytes = 0;
+        OPENVINO_ASSERT(!ov::util::mul_overflow(m_staging_bytes, uint64_t{m_channels}, bytes),
+                        "[MOCK] the staging of ",
+                        m_channels,
+                        " channels of ",
+                        m_staging_bytes,
+                        " bytes is too large");
+        m_staging = device.allocate(bytes, "the staging of the MP context");
+    }
 
     PayloadBody body;
     body.key = m_key;
@@ -217,12 +248,8 @@ std::shared_ptr<Group> Communicator::bind(const ov::Model& model, uint32_t chann
                         name,
                         " share the id ",
                         collective->get_collective_id());
-        OPENVINO_ASSERT(collective->has_evaluate(),
-                        "[MOCK] collective ",
-                        name,
-                        " of ",
-                        collective->get_input_element_type(0),
-                        " has no reference to run on");
+        const auto reason = unsupported(*collective);
+        OPENVINO_ASSERT(reason.empty(), "[MOCK] collective ", name, " ", reason);
     }
     if (names.empty())
         return nullptr;
@@ -290,6 +317,138 @@ void Communicator::connect() {
             std::make_shared<Group>(m_world_size, m_channels, std::chrono::milliseconds{bodies.front().timeout_ms});
         entry = m_group;
     }
+}
+
+std::string unsupported(const ov::op::util::MPCollectiveBase& collective) {
+    const auto& type = collective.get_input_element_type(0);
+    if (const auto all_reduce = ov::as_type<const ov::op::internal::CollectiveAllReduce>(&collective)) {
+        if (all_reduce->get_reduce_op() != ov::op::internal::ReduceOp::SUM)
+            return "reduces with another operation than SUM, which the mock does not implement";
+        if (type != ov::element::bf16 && type != ov::element::f16 && type != ov::element::f32 &&
+            type != ov::element::f64)
+            return "of " + type.to_string() + " has no reference to run on";
+        return {};
+    }
+    if (ov::is_type<const ov::op::internal::CollectiveGather>(&collective)) {
+        // Sub-byte slices of a rank may start inside a byte.
+        if (type.is_dynamic() || type == ov::element::string || type.bitwidth() < 8)
+            return "of " + type.to_string() + " has no reference to run on";
+        return {};
+    }
+    return std::string("is a ") + collective.get_type_name() + ", which the mock does not implement";
+}
+
+void bind_collectives(ov::Model& model, const std::shared_ptr<Group>& group, uint32_t channel) {
+    for (const auto& op : model.get_ordered_ops()) {
+        const auto collective = ov::as_type_ptr<ov::op::util::MPCollectiveBase>(op);
+        if (!collective)
+            continue;
+        Binding binding;
+        binding.rank = collective->get_group_rank();
+        binding.world_size = collective->get_group_size();
+        binding.collective_id = collective->get_collective_id();
+        binding.group = group;
+        binding.channel = channel;
+        if (const auto gather = ov::as_type_ptr<ov::op::internal::CollectiveGather>(collective)) {
+            binding.kind = Binding::Kind::GATHER;
+            binding.axis = gather->get_axis();
+        }
+        auto bound = std::make_shared<CollectiveOp>(collective->input_value(0), std::move(binding));
+        bound->set_friendly_name(collective->get_friendly_name());
+        ov::copy_runtime_info(collective, bound);
+        collective->output(0).replace(bound->output(0));
+    }
+}
+
+CollectiveOp::CollectiveOp(const ov::Output<ov::Node>& input, Binding binding)
+    : ov::op::Op({input}),
+      m_binding(std::move(binding)) {
+    constructor_validate_and_infer_types();
+}
+
+void CollectiveOp::validate_and_infer_types() {
+    auto shape = get_input_partial_shape(0);
+    if (m_binding.kind == Binding::Kind::GATHER && m_binding.rank == 0 && shape.rank().is_static()) {
+        const auto rank = static_cast<int64_t>(shape.size());
+        auto& dim = shape[m_binding.axis < 0 ? m_binding.axis + rank : m_binding.axis];
+        dim = dim * static_cast<int64_t>(m_binding.world_size);
+    }
+    set_output_type(0, get_input_element_type(0), shape);
+}
+
+std::shared_ptr<ov::Node> CollectiveOp::clone_with_new_inputs(const ov::OutputVector& inputs) const {
+    check_new_args_count(this, inputs);
+    return std::make_shared<CollectiveOp>(inputs.at(0), m_binding);
+}
+
+bool CollectiveOp::has_evaluate() const {
+    return true;
+}
+
+bool CollectiveOp::evaluate(ov::TensorVector& outputs, const ov::TensorVector& inputs) const {
+    const auto& input = inputs.at(0);
+    auto& output = outputs.at(0);
+    m_binding.group->meet(m_binding.rank,
+                          m_binding.channel,
+                          m_binding.collective_id,
+                          m_binding.kind == Binding::Kind::ALL_REDUCE ? "AllReduce" : "Gather",
+                          input,
+                          [&](const ov::TensorVector& ranks) {
+                              compute(ranks, input, output);
+                          });
+    return true;
+}
+
+void CollectiveOp::compute(const ov::TensorVector& ranks, const ov::Tensor& input, ov::Tensor& output) const {
+    for (size_t rank = 0; rank < ranks.size(); ++rank) {
+        const auto& other = ranks[rank];
+        OPENVINO_ASSERT(other.get_element_type() == input.get_element_type() && other.get_shape() == input.get_shape(),
+                        "[MOCK] rank ",
+                        rank,
+                        " has an input of ",
+                        other.get_element_type(),
+                        other.get_shape(),
+                        ", rank ",
+                        m_binding.rank,
+                        " one of ",
+                        input.get_element_type(),
+                        input.get_shape());
+    }
+    if (m_binding.kind == Binding::Kind::ALL_REDUCE) {
+        output.set_shape(input.get_shape());
+        switch (input.get_element_type()) {
+        case ov::element::bf16:
+            return sum<ov::bfloat16>(ranks, output);
+        case ov::element::f16:
+            return sum<ov::float16>(ranks, output);
+        case ov::element::f32:
+            return sum<float>(ranks, output);
+        case ov::element::f64:
+            return sum<double>(ranks, output);
+        default:
+            OPENVINO_THROW("[MOCK] no AllReduce of ", input.get_element_type());
+        }
+    }
+    if (m_binding.rank != 0) {
+        output.set_shape(input.get_shape());
+        input.copy_to(output);
+        return;
+    }
+    const auto& shape = input.get_shape();
+    const auto rank = static_cast<int64_t>(shape.size());
+    const auto axis = static_cast<size_t>(m_binding.axis < 0 ? m_binding.axis + rank : m_binding.axis);
+    auto gathered = shape;
+    gathered[axis] *= ranks.size();
+    output.set_shape(gathered);
+    std::vector<const char*> data;
+    for (const auto& other : ranks)
+        data.push_back(static_cast<const char*>(other.data()));
+    ov::reference::concat(data,
+                          static_cast<char*>(output.data()),
+                          std::vector<ov::Shape>(ranks.size(), shape),
+                          gathered,
+                          axis,
+                          input.get_element_type().bitwidth());
 }
 
 }  // namespace ov::test::mp_mock

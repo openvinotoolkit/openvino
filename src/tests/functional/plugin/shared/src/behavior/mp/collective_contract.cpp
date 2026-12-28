@@ -47,11 +47,11 @@ namespace test {
 namespace behavior {
 namespace {
 
+using ov::mp::CollectiveGroup;
+using ov::mp::InProcessExchange;
 using ov::op::internal::CollectiveAllReduce;
 using ov::op::internal::CollectiveGather;
 using ov::op::internal::ReduceOp;
-using ov::mp::CollectiveGroup;
-using ov::mp::InProcessExchange;
 
 constexpr size_t elements = 4096;
 
@@ -421,10 +421,10 @@ std::vector<std::string> MPCollectiveContractBase::backends(const std::vector<st
 
 std::string MPCollectiveContractBase::support(const std::vector<std::string>& devices, const std::string& backend) {
     return m_core
-        .get_property(
-            m_device_type,
-            ov::mp::internal::communication_support.name(),
-            {{ov::mp::internal::device_group.name(), devices}, {ov::mp::internal::communication_backend.name(), backend}})
+        .get_property(m_device_type,
+                      ov::mp::internal::communication_support.name(),
+                      {{ov::mp::internal::device_group.name(), devices},
+                       {ov::mp::internal::communication_backend.name(), backend}})
         .as<std::string>();
 }
 
@@ -448,8 +448,9 @@ TEST_P(MPCollectiveContractTest, ContextsAreCreatedOneAfterAnotherWithoutWaiting
 
 TEST_P(MPCollectiveContractRejectionTest, Rejects) {
     const auto& rejection = std::get<2>(GetParam());
-    OV_EXPECT_THROW_HAS_SUBSTRING(rejection.make(*this, false), ov::Exception, rejection.names);
+    // The twin first, so that a failure of the device's first use cannot pass for the refusal.
     EXPECT_NO_THROW(rejection.make(*this, true));
+    OV_EXPECT_THROW_HAS_SUBSTRING(rejection.make(*this, false), ov::Exception, rejection.names);
 }
 
 TEST_P(MPCollectiveContractTest, RejectsAnUnknownBackendListingTheValidOnes) {
@@ -1064,7 +1065,7 @@ TEST_P(MPCollectiveContractTest, TensorsOfTheContextAreCopiedInBlocks) {
         std::fill_n(static_cast<float*>(host->data()), host->get_size(), static_cast<float>(index + 1));
         remote.copy_from(host, 0, index * block_bytes, block);
     }
-    remote.copy_to(tensor._ptr, 0, 3 * block_bytes, block);
+    remote.copy_to(tensor._ptr, 2 * block_bytes, 3 * block_bytes, block);
     const auto grown = ov::get_tensor_impl(contexts[0].create_tensor(ov::element::f32, {6, 2, 16, 8}, {}));
     remote.copy_to(grown._ptr, 0, 0, cache);
 
@@ -1072,7 +1073,7 @@ TEST_P(MPCollectiveContractTest, TensorsOfTheContextAreCopiedInBlocks) {
         const auto host = ov::make_tensor(ov::element::f32, copy->get_shape());
         dynamic_cast<ov::IRemoteTensor&>(*copy._ptr).copy_to(host);
         const auto* data = static_cast<const float*>(host->data());
-        const std::vector<float> expected{1, 2, 3, 1};
+        const std::vector<float> expected{1, 2, 3, 3};
         for (size_t index = 0; index < expected.size(); ++index)
             for (size_t i = 0; i < ov::shape_size(block); ++i)
                 ASSERT_EQ(data[index * ov::shape_size(block) + i], expected[index]) << name << ", block " << index;
@@ -1220,9 +1221,9 @@ TEST_P(MPCollectiveContractTest, StatesOfARankModelAreReadWrittenAndReset) {
 // A row-parallel projection the way MP cuts one: each rank holds its input features of an int4 weight and
 // reduces its partial sum, a residual is added after, and the sequence length changes from call to call.
 TEST_P(MPCollectiveContractTest, ARowParallelInt4ProjectionFollowsTheSequenceLength) {
-    constexpr size_t in_features = 96;  // divides over 2, 3 and 4 ranks
+    const size_t shard = 24;  // even: a rank's int4 weight is whole bytes
+    const size_t in_features = shard * m_world_size;
     constexpr size_t out_features = 64;
-    const size_t shard = in_features / m_world_size;
     const auto weight = [](size_t o, size_t i) {
         return static_cast<uint8_t>((o * 7 + i * 3) % 16);
     };
@@ -1353,9 +1354,9 @@ TEST_P(MPCollectiveContractTest, PagedAttentionOfARankRunsOnTheCacheOfItsContext
         table.resize(needed);
         std::iota(table.begin(), table.end(), 2);
     };
-    allocate(whole, whole_request, m_core.get_default_context(m_devices[0]));
+    ASSERT_NO_FATAL_FAILURE(allocate(whole, whole_request, m_core.get_default_context(m_devices[0])));
     for (size_t rank = 0; rank < m_world_size; ++rank)
-        allocate(requests[rank].get_compiled_model(), requests[rank], contexts[rank]);
+        ASSERT_NO_FATAL_FAILURE(allocate(requests[rank].get_compiled_model(), requests[rank], contexts[rank]));
 
     int32_t past = 0;
     for (const size_t tokens : {size_t{5}, size_t{1}}) {

@@ -72,7 +72,10 @@ std::string container(const std::vector<std::tuple<hsm::SectionId, uint32_t, std
 hsm::Metadata read_metadata(const Fields& fields) {
     const auto blob = container({{hsm::metadata, 0, metadata(fields)}});
     const auto reader = runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(blob.data()), blob.size());
-    return read_hsm_metadata(*reader->section(hsm::metadata.device, hsm::metadata.tag));
+    OPENVINO_ASSERT(reader, "not an HSM container");
+    const auto section = reader->section(hsm::metadata.device, hsm::metadata.tag);
+    OPENVINO_ASSERT(section, "no metadata section");
+    return read_hsm_metadata(*section);
 }
 
 TEST(HsmReaderHandlerTest, ReadsTheMetadataItsExportWrites) {
@@ -125,8 +128,8 @@ INSTANTIATE_TEST_SUITE_P(
                           "implausible number of port names"},
         CorruptedMetadata{"CutInsideANumber", {2, 0, 1, 1, 5, 1, 1, 6}, "truncated compiled blob"},
         CorruptedMetadata{"CutInsideADeviceName", {2, 0, 1, 1, 5, 1, 1, 22}, "truncated compiled blob"},
-        CorruptedMetadata{"UnknownElementType", {.input_type = "f99"}, "f99"},
-        CorruptedMetadata{"UnparsableShape", {.input_shape = "[1,x,256]"}, "\"x\""}),
+        CorruptedMetadata{"UnknownElementType", {.input_type = "f99"}, "Unsupported element type: f99"},
+        CorruptedMetadata{"UnparsableShape", {.input_shape = "[1,x,256]"}, "Cannot parse dimension: \"x\""}),
     [](const ::testing::TestParamInfo<CorruptedMetadata>& info) {
         return info.param.name;
     });
@@ -152,6 +155,7 @@ class HsmReaderHandlerSectionsTest : public ::testing::TestWithParam<BrokenBlob>
 TEST_P(HsmReaderHandlerSectionsTest, RejectsABlobWhoseSectionsDoNotFit) {
     const auto blob = GetParam().blob();
     const auto reader = runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(blob.data()), blob.size());
+    ASSERT_TRUE(reader);
     const auto read = [&] {
         HsmReaderHandler sections;
         reader->read_sections({&sections});
@@ -204,6 +208,7 @@ class HsmReaderHandlerRequirementsTest : public ::testing::TestWithParam<BrokenB
 TEST_P(HsmReaderHandlerRequirementsTest, NeedsExactlyOneRuntimeRequirementsSection) {
     const auto blob = GetParam().blob();
     const auto reader = runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(blob.data()), blob.size());
+    ASSERT_TRUE(reader);
     OV_EXPECT_THROW(check_hsm_runtime_requirements(*reader), ov::Exception, HasSubstr(GetParam().reason));
 }
 

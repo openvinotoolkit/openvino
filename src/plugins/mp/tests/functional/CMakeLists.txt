@@ -34,6 +34,7 @@ ov_add_test_target(
         gtest_main
     DEPENDENCIES
         openvino_mp_plugin
+    ADD_CLANG_FORMAT
     LABELS
         MP
     CHECK_SOURCES_LISTED)

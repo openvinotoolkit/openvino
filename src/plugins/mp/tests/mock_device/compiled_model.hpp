@@ -52,13 +52,9 @@ public:
     ov::Any get_property(const std::string& name) const override;
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;
 
-    /// What the reference interpreter runs: the paged attention bound to the mock's caches.
+    /// What the reference interpreter runs: the paged attention and the collectives bound to the mock's.
     const std::shared_ptr<ov::Model>& executed_model() const {
         return m_executed;
-    }
-    /// Where the collectives of the model meet those of the other ranks; null for a model without collectives.
-    const std::shared_ptr<ov::op::util::CollectiveRendezvous>& rendezvous() const {
-        return m_rendezvous;
     }
     Device& device() const {
         return m_context->device();
@@ -72,7 +68,6 @@ private:
     std::shared_ptr<Context> m_context;
     Config m_config;
     std::shared_ptr<Group> m_group;
-    std::shared_ptr<ov::op::util::CollectiveRendezvous> m_rendezvous;
 };
 
 class InferRequest : public ov::ISyncInferRequest {

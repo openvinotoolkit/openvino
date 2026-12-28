@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -182,8 +183,8 @@ struct AnalyzerRefusal {
     std::function<std::shared_ptr<ov::Model>()> build;
     uint32_t world_size;
     ::testing::Matcher<std::string> failure;
-    /// A world size the same model is split over, or 0.
-    uint32_t accepted_on = 0;
+    /// A world size the same model is split over.
+    std::optional<uint32_t> accepted_on;
 };
 
 void PrintTo(const AnalyzerRefusal& refusal, std::ostream* os) {
@@ -532,9 +533,10 @@ class TPAnalyzerRefusalTest : public ::testing::TestWithParam<AnalyzerRefusal> {
 
 TEST_P(TPAnalyzerRefusalTest, SaysWhyItRefusesTheModel) {
     const auto& refusal = GetParam();
-    OV_EXPECT_THROW(analyze(refusal.build(), refusal.world_size), ov::Exception, refusal.failure);
-    if (refusal.accepted_on != 0) {
-        EXPECT_NO_THROW(analyze(refusal.build(), refusal.accepted_on));
+    const auto model = refusal.build();
+    OV_EXPECT_THROW(analyze(model, refusal.world_size), ov::Exception, refusal.failure);
+    if (refusal.accepted_on) {
+        EXPECT_NO_THROW(analyze(refusal.build(), *refusal.accepted_on));
     }
 }
 

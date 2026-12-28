@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "openvino/core/except.hpp"
+#include "openvino/util/math_util.hpp"
 
 namespace ov::test::mp_mock {
 namespace {
@@ -23,28 +24,31 @@ ov::Strides dense_strides(const ov::Shape& shape, const ov::element::Type& type)
 
 /// A device tensor is copied at a byte offset within its allocation, a host tensor from its origin.
 void check_region(const ov::ITensor& tensor, size_t offset, const ov::Shape& region) {
-    if (const auto* remote = dynamic_cast<const RemoteTensor*>(&tensor)) {
-        size_t end = offset + tensor.get_element_type().size();
-        for (size_t axis = 0; axis < region.size(); ++axis)
-            end += (region[axis] - 1) * tensor.get_strides()[axis];
-        OPENVINO_ASSERT(end <= remote->capacity(),
-                        "[MOCK] a copy of ",
-                        region,
-                        " at byte ",
-                        offset,
-                        " reaches past the ",
-                        remote->capacity(),
-                        " bytes of the device tensor");
-        return;
-    }
-    OPENVINO_ASSERT(!dynamic_cast<const ov::IRemoteTensor*>(&tensor), "[MOCK] a tensor of another device is copied");
-    OPENVINO_ASSERT(offset == 0, "[MOCK] a host tensor is copied from its origin, not from byte ", offset);
+    const auto* remote = dynamic_cast<const RemoteTensor*>(&tensor);
+    OPENVINO_ASSERT(remote || !dynamic_cast<const ov::IRemoteTensor*>(&tensor),
+                    "[MOCK] a tensor of another device is copied");
     for (size_t axis = 0; axis < region.size(); ++axis)
         OPENVINO_ASSERT(region[axis] <= tensor.get_shape()[axis],
                         "[MOCK] a copy of ",
                         region,
-                        " does not fit the host tensor of ",
+                        " does not fit the tensor of ",
                         tensor.get_shape());
+    if (!remote) {
+        OPENVINO_ASSERT(offset == 0, "[MOCK] a host tensor is copied from its origin, not from byte ", offset);
+        return;
+    }
+    size_t end = offset;
+    bool overflow = ov::util::add_overflow(end, tensor.get_element_type().size(), end);
+    for (size_t axis = 0; axis < region.size(); ++axis)
+        overflow = overflow || ov::util::add_overflow(end, (region[axis] - 1) * tensor.get_strides()[axis], end);
+    OPENVINO_ASSERT(!overflow && end <= remote->capacity(),
+                    "[MOCK] a copy of ",
+                    region,
+                    " at byte ",
+                    offset,
+                    " reaches past the ",
+                    remote->capacity(),
+                    " bytes of the device tensor");
 }
 
 void copy_region(const uint8_t* src,
@@ -55,11 +59,12 @@ void copy_region(const uint8_t* src,
                  size_t element_size,
                  size_t axis) {
     if (axis == region.size()) {
-        std::memcpy(dst, src, element_size);
+        std::memmove(dst, src, element_size);
         return;
     }
+    // memmove: a tensor may copy blocks onto itself.
     if (axis + 1 == region.size() && src_strides[axis] == element_size && dst_strides[axis] == element_size) {
-        std::memcpy(dst, src, region[axis] * element_size);
+        std::memmove(dst, src, region[axis] * element_size);
         return;
     }
     for (size_t i = 0; i < region[axis]; ++i)
@@ -131,7 +136,12 @@ RemoteTensor::RemoteTensor(std::string device_name,
 }
 
 void RemoteTensor::allocate(const ov::Shape& shape) {
-    const auto bytes = ov::shape_size(shape) * m_type.size();
+    size_t bytes = 0;
+    OPENVINO_ASSERT(!ov::util::mul_overflow(ov::shape_size(shape), m_type.size(), bytes),
+                    "[MOCK] a tensor of ",
+                    m_type,
+                    shape,
+                    " is too large");
     if (!m_data || bytes > m_capacity) {
         auto allocation = m_device.allocate(bytes, "a tensor of " + shape.to_string());
         m_data = std::make_unique<uint8_t[]>(bytes);

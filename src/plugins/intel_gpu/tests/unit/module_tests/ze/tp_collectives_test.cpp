@@ -492,14 +492,16 @@ void run_collective(Collectives& coord,
                     ov::element::Type dtype,
                     const std::vector<ze_command_list_handle_t>& queues = {}) {
     const auto ranks = static_cast<uint32_t>(ins.size());
+    // Built before the threads: a build under the kernel cache's lock would delay the later ranks' arrival.
+    std::vector<ze_kernel_handle_t> kernels;
+    for (uint32_t r = 0; r < ranks; ++r)
+        kernels.push_back(reduce_kernel(coord, r, dtype));
     std::vector<std::thread> threads;
     threads.reserve(ranks);
     for (uint32_t r = 0; r < ranks; ++r) {
         threads.emplace_back([&, r] {
             auto* queue = queues.empty() ? nullptr : queues[r];
-            EXPECT_NO_THROW(coord.allreduce(collective, r, ins[r], outs[r], n, dtype,
-                                            reduce_kernel(coord, r, dtype), queue))
-                << "rank " << r;
+            EXPECT_NO_THROW(coord.allreduce(collective, r, ins[r], outs[r], n, dtype, kernels[r], queue)) << "rank " << r;
         });
     }
     for (auto& t : threads)
@@ -843,8 +845,7 @@ TEST_F(TPCollectivesTest, SupportsInPlaceAllReduce) {
     EXPECT_EQ(count_mismatches(r1, 3.0f, f16_tolerance), 0u) << "rank 1";
 }
 
-// Every other case runs two ranks.  The reduction tree and the rendezvous both
-// depend on the world size, so exercise wider worlds as well.
+// The reduction tree and the rendezvous both depend on the world size.
 TEST_P(TPCollectivesWorldTest, AllReduceRepeatsOnOneSlot) {
     Watchdog watchdog(120);
     const uint32_t ranks = GetParam();
@@ -1048,7 +1049,11 @@ protected:
     std::shared_ptr<Collectives> make_collectives(const MPL0SharedContextPtr& shared, size_t calls, std::chrono::milliseconds timeout) const {
         CollectiveOptions options;
         options.enable_halving = GetParam().enable_halving;
-        return std::make_shared<Collectives>(shared, GetParam().world, calls, timeout, options);
+        auto coord = std::make_shared<Collectives>(shared, GetParam().world, calls, timeout, options);
+        // Built now, so that no rank builds its kernel within the short timeouts of these cases.
+        for (uint32_t r = 0; r < GetParam().world && !GetParam().gather; ++r)
+            reduce_kernel(*coord, r, ov::element::f16);
+        return coord;
     }
 
     /// One rank's input, and room for every rank's slice on the root.
@@ -1134,11 +1139,11 @@ TEST_P(TPCollectivesExchangeTest, WatchdogLeavesARunningGroupAlone) {
 // ---------------------------------------------------------------------------
 // Payload shapes.
 //
-// Every case above reduces 64K elements, which is a whole number of the
-// 128-element alignment unit the schedules split by.  The branches that handle
-// what is left over -- a chunk that comes out empty, a range shorter than one
-// unit -- are never reached by that size, and they are exactly the ones a
-// misplaced offset hides in.
+// Every case above reduces a whole number of the 128-element alignment unit
+// the schedules split by.  The branches that handle what is left over -- a
+// chunk that comes out empty, a range shorter than one unit -- are never
+// reached by such sizes, and they are exactly the ones a misplaced offset
+// hides in.
 // ---------------------------------------------------------------------------
 
 // A payload shorter than the alignment unit leaves every chunk but the first
@@ -1164,8 +1169,27 @@ INSTANTIATE_TEST_SUITE_P(TP,
                              return "n" + std::to_string(info.param);
                          });
 
+/// The number of ranks and whether halving is allowed.
+using WorldSchedule = std::tuple<uint32_t, bool>;
+
+/// The schedules the recorder picks: a pair on two ranks, the ring on three, the ring or halving on four.
+const std::vector<WorldSchedule> schedules{{2u, false}, {3u, false}, {4u, false}, {4u, true}};
+
+std::string schedule_name(uint32_t world, bool halving) {
+    return "world" + std::to_string(world) + (halving ? "_halving" : world == 2 ? "_pair" : "_ring");
+}
+
 /// The number of ranks, whether halving is allowed and the payload in elements.
 using WorldPayload = std::tuple<uint32_t, bool, size_t>;
+
+std::vector<WorldPayload> schedules_and_payloads() {
+    std::vector<WorldPayload> cases;
+    for (const auto& [world, halving] : schedules) {
+        for (const size_t n : {size_t{1021}, size_t{4099}})
+            cases.emplace_back(world, halving, n);
+    }
+    return cases;
+}
 
 class TPCollectivesWorldPayloadTest : public TPCollectivesTest, public ::testing::WithParamInterface<WorldPayload> {};
 
@@ -1188,10 +1212,9 @@ TEST_P(TPCollectivesWorldPayloadTest, AllReduceHandlesPayloadsThatDoNotDivide) {
 
 INSTANTIATE_TEST_SUITE_P(TP,
                          TPCollectivesWorldPayloadTest,
-                         ::testing::Combine(::testing::Values(2u, 3u, 4u), ::testing::Bool(), ::testing::Values(size_t{1021}, size_t{4099})),
+                         ::testing::ValuesIn(schedules_and_payloads()),
                          [](const ::testing::TestParamInfo<WorldPayload>& info) {
-                             return "world" + std::to_string(std::get<0>(info.param)) + (std::get<1>(info.param) ? "_halving_allowed" : "_ring_only") + "_n" +
-                                    std::to_string(std::get<2>(info.param));
+                             return schedule_name(std::get<0>(info.param), std::get<1>(info.param)) + "_n" + std::to_string(std::get<2>(info.param));
                          });
 
 // ---------------------------------------------------------------------------
@@ -1399,9 +1422,6 @@ void expect_ranks_agree(Collectives& coord, CollectiveBuffers& buffers, size_t n
     }
 }
 
-/// The number of ranks and whether halving is allowed.
-using WorldSchedule = std::tuple<uint32_t, bool>;
-
 class TPCollectivesWorldScheduleTest : public TPCollectivesTest, public ::testing::WithParamInterface<WorldSchedule> {};
 
 TEST_P(TPCollectivesWorldScheduleTest, RanksAgreeBitwise) {
@@ -1421,12 +1441,9 @@ TEST_P(TPCollectivesWorldScheduleTest, RanksAgreeBitwise) {
     EXPECT_FALSE(coord->is_aborted());
 }
 
-INSTANTIATE_TEST_SUITE_P(TP,
-                         TPCollectivesWorldScheduleTest,
-                         ::testing::Combine(::testing::Values(2u, 3u, 4u), ::testing::Bool()),
-                         [](const ::testing::TestParamInfo<WorldSchedule>& info) {
-                             return "world" + std::to_string(std::get<0>(info.param)) + (std::get<1>(info.param) ? "_halving_allowed" : "_ring_only");
-                         });
+INSTANTIATE_TEST_SUITE_P(TP, TPCollectivesWorldScheduleTest, ::testing::ValuesIn(schedules), [](const ::testing::TestParamInfo<WorldSchedule>& info) {
+    return schedule_name(std::get<0>(info.param), std::get<1>(info.param));
+});
 
 // ---------------------------------------------------------------------------
 // Stale recordings.
@@ -2040,20 +2057,15 @@ TEST_P(TPCollectivesFailureTest, TimedOutSynchronousCollectiveKeepsWhatItsQueueS
         for (uint32_t r = 0; r < ranks; ++r)
             channels.push_back(std::make_unique<Channel>(group, r));
         std::vector<TPAllReduceRecorder> recorders(ranks);
+        std::vector<ze_kernel_handle_t> kernels;
+        for (uint32_t r = 0; r < ranks; ++r)
+            kernels.push_back(ReduceKernels::get(shared, r, ov::element::f32));
         auto call = [&] {
             std::vector<std::thread> threads;
             for (uint32_t r = 0; r < ranks; ++r) {
                 threads.emplace_back([&, r] {
                     try {
-                        recorders[r].run(*channels[r],
-                                         7,
-                                         "collective",
-                                         buffers.ins[r],
-                                         buffers.outs[r],
-                                         n,
-                                         ov::element::f32,
-                                         ReduceKernels::get(shared, r, ov::element::f32),
-                                         nullptr);
+                        recorders[r].run(*channels[r], 7, "collective", buffers.ins[r], buffers.outs[r], n, ov::element::f32, kernels[r], nullptr);
                     } catch (const ov::Exception& e) {
                         errors[r] = e.what();
                     }
@@ -2281,15 +2293,21 @@ TEST_P(TPPrimitivesTest, ReadAnInputThatAConcatTakesAsWell) {
     auto config = tests::get_test_default_config(engine);
     config.set_property(ov::intel_gpu::optimize_data(true));
     const cldnn::layout layout{ov::PartialShape{1, 64}, cldnn::data_types::f16, cldnn::format::bfyx};
-    cldnn::topology topology(cldnn::input_layout("input", layout),
-                             cldnn::activation("relu", cldnn::input_info("input"), cldnn::activation_func::relu),
-                             cldnn::activation("abs", cldnn::input_info("input"), cldnn::activation_func::abs),
-                             cldnn::concatenation("concat", {cldnn::input_info("relu"), cldnn::input_info("abs")}, 1),
-                             cldnn::activation("output", cldnn::input_info("concat"), cldnn::activation_func::negative));
+    const auto build = [&](bool with_collective) {
+        cldnn::topology topology(cldnn::input_layout("input", layout),
+                                 cldnn::activation("relu", cldnn::input_info("input"), cldnn::activation_func::relu),
+                                 cldnn::activation("abs", cldnn::input_info("input"), cldnn::activation_func::abs),
+                                 cldnn::concatenation("concat", {cldnn::input_info("relu"), cldnn::input_info("abs")}, 1),
+                                 cldnn::activation("output", cldnn::input_info("concat"), cldnn::activation_func::negative));
+        if (with_collective)
+            topology.add_primitive(GetParam().make());
+        return cldnn::network::build_network(engine, topology, config);
+    };
+    // Without the collective the concat takes "relu" in place, padding its output: the case the collective must prevent.
+    ASSERT_TRUE(static_cast<bool>(build(false)->get_primitive("relu")->get_output_layout().data_padding));
 
-    topology.add_primitive(GetParam().make());
     cldnn::network::ptr network;
-    OV_ASSERT_NO_THROW(network = cldnn::network::build_network(engine, topology, config));
+    OV_ASSERT_NO_THROW(network = build(true));
     EXPECT_FALSE(static_cast<bool>(network->get_primitive("relu")->get_output_layout().data_padding));
 }
 

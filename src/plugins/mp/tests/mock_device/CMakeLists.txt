@@ -33,11 +33,8 @@ ov_add_target(
         PRIVATE
             openvino::runtime::dev
             openvino::interpreter_backend
+            openvino::reference
             common_test_utils
     DEPENDENCIES
-        mock_engine)
-
-# An import reads the rank model back from IR.
-if(ENABLE_OV_IR_FRONTEND)
-    add_dependencies(${TARGET_NAME} openvino_ir_frontend)
-endif()
+        mock_engine
+        openvino_ir_frontend)

@@ -3,7 +3,7 @@
 //
 // Synthetic transformer blocks shared by the unit and functional suites, so
 // that what the analysis is checked against structurally is the same thing the
-// accuracy tests run on hardware.
+// accuracy tests run.
 //
 // Every builder takes a RankView: by default the whole block, or what the rank
 // passes leave one rank of it, cut weights and collectives included -- the

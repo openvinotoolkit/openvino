@@ -99,12 +99,11 @@ TEST_F(MPDevicePropertiesTest, RejectsABackendTheDevicesDoNotHave) {
                               devices[1] + ": " + ov::util::join(backends(core, devices), ",")));
 }
 
-// One device named twice, also once under its default name, when the device plugin does not serve that.
+// One device named twice, also once under its default name: the mock serves neither.
 TEST_F(MPDevicePropertiesTest, RejectsADeviceRepeatedInTheGroup) {
     TestCore core;
     const auto repeated = support(core, {rank_device(0), rank_device(0)}, ov::mp::auto_backend);
-    if (repeated.empty())
-        GTEST_SKIP() << "the device plugin serves several ranks on one device";
+    ASSERT_NE(repeated, "");
     const auto model = make_transformer_block(BlockConfig{});
     OV_EXPECT_THROW(core.compile_model(model, "MP:" + rank_device(0) + "," + rank_device(0), tensor_parallel()),
                     ov::Exception,
@@ -151,11 +150,15 @@ INSTANTIATE_TEST_SUITE_P(MP,
                          });
 
 // With too little device memory free the rank weights do not fit: the compilation stops before any rank is built
-// and says how many devices it would take.
+// and says how many devices it would take. The memory taken by a tensor counts, not the total alone.
 TEST_F(MPDevicePropertiesTest, RejectsWeightsThatDoNotFitTheDevice) {
-    const ov::test::mp_mock::ScopedSettings small_devices({.total_memory = 64 * 1024});
+    constexpr uint64_t total = uint64_t{64} << 20;
+    const ov::test::mp_mock::ScopedSettings devices({.total_memory = total});
     TestCore core;
-    OV_EXPECT_THROW(core.compile_model(make_transformer_block(BlockConfig{}), mp_device(2), tensor_parallel()),
+    const auto model = make_transformer_block(BlockConfig{});
+    OV_ASSERT_NO_THROW(core.compile_model(model, mp_device(2), tensor_parallel()));
+    const auto taken = core.get_default_context(rank_device(0)).create_tensor(ov::element::u8, {total - 64 * 1024}, {});
+    OV_EXPECT_THROW(core.compile_model(model, mp_device(2), tensor_parallel()),
                     ov::Exception,
                     HasSubstr("The model does not fit even split over 2 devices: rank 0 needs at least"));
 }

@@ -321,7 +321,8 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
     const bool collectives = has_collectives();
     ov::SupportedOpsMap supported;
     for (const auto& op : model->get_ordered_ops()) {
-        if (collectives || !ov::is_type<ov::op::util::MPCollectiveBase>(op))
+        const auto collective = ov::as_type_ptr<ov::op::util::MPCollectiveBase>(op);
+        if (!collective || (collectives && unsupported(*collective).empty()))
             supported.emplace(op->get_friendly_name(), get_device_name());
     }
     return supported;

@@ -190,9 +190,10 @@ TEST_F(MPOptionsOnDevicesTest, RunsAsynchronouslyAndCallsBack) {
     const auto input = make_block_input(config, 16);
     const auto expected = run(model, input);
 
-    auto request = core.compile_model(model, mp_device(world_size), tensor_parallel()).create_infer_request();
     std::promise<std::exception_ptr> called;
     auto callback = called.get_future();
+    // Declared after the promise, so that a request still running when an assertion fails is gone first.
+    auto request = core.compile_model(model, mp_device(world_size), tensor_parallel()).create_infer_request();
     request.set_callback([&](std::exception_ptr error) {
         called.set_value(error);
     });

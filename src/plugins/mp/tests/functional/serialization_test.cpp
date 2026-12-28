@@ -25,6 +25,7 @@
 #include <tuple>
 #include <vector>
 
+#include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/graph_util.hpp"
@@ -118,16 +119,11 @@ protected:
         }
     }
 
-    /// A cache directory unique to the running test, removed in TearDown.
+    /// A cache directory unique to the running test and process, removed in TearDown.
     std::string cache_dir() {
         if (m_cache_dir.empty()) {
-            const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-            // A parametrized test is named "<test>/<case>".
-            auto name = std::string(info->name());
-            std::replace(name.begin(), name.end(), '/', '_');
-            m_cache_dir = (std::filesystem::temp_directory_path() / ("ov_mp_cache_" + name)).string();
-            std::error_code ec;
-            std::filesystem::remove_all(m_cache_dir, ec);
+            const auto name = "ov_mp_cache_" + ov::test::utils::generateTestFilePrefix();
+            m_cache_dir = (std::filesystem::temp_directory_path() / name).string();
         }
         return m_cache_dir;
     }
@@ -358,9 +354,13 @@ class MPSerializationCacheKeyTest : public MPSerializationTest, public ::testing
 TEST_P(MPSerializationCacheKeyTest, EachVariantGetsItsOwnCacheEntry) {
     const auto& compile = GetParam().compile;
     core.set_property(ov::cache_dir(cache_dir()));
-    EXPECT_FALSE(compile(core, 0).get_property(ov::loaded_from_cache));
-    EXPECT_FALSE(compile(core, 1).get_property(ov::loaded_from_cache));
-    EXPECT_TRUE(compile(core, 1).get_property(ov::loaded_from_cache));
+    const auto loaded = [&](size_t variant, const char* call) {
+        SCOPED_TRACE(call);
+        return compile(core, variant).get_property(ov::loaded_from_cache);
+    };
+    EXPECT_FALSE(loaded(0, "variant 0"));
+    EXPECT_FALSE(loaded(1, "variant 1"));
+    EXPECT_TRUE(loaded(1, "variant 1 again"));
 }
 
 const ov::element::Type precisions[] = {ov::element::f32, ov::element::f16};

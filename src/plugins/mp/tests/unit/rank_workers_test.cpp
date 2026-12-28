@@ -32,8 +32,8 @@ TEST(RankWorkersTest, RunsEveryRankOnAThreadOfItsOwn) {
     EXPECT_EQ(distinct.count(std::this_thread::get_id()), 0u);
 }
 
-// A failed call still waits for every rank, and of several failures it rethrows the lowest rank's, also when a
-// higher rank failed first: the failures of a rank's peers carry its reason.
+// A failed call still waits for every rank, and of several failures it rethrows the lowest rank's, whichever
+// failed first: the failures of a rank's peers carry its reason.
 TEST(RankWorkersTest, WaitsForEveryRankAndRethrowsTheLowestRanksFailure) {
     RankWorkers workers(3);
     std::promise<void> release_rank0;

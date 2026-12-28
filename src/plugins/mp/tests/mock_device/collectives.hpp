@@ -15,6 +15,7 @@
 
 #include "device.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/op/op.hpp"
 #include "openvino/op/util/mp_collective_base.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
 #include "openvino/runtime/tensor.hpp"
@@ -28,13 +29,18 @@ inline constexpr const char* host_backend = "MOCK_HOST";
 /// (a timeout, ranks at different collectives, a rank that failed) fails the group for good.
 class Group {
 public:
-    using Compute = ov::op::util::CollectiveRendezvous::Compute;
+    using Compute = std::function<void(const ov::TensorVector& inputs)>;
 
     Group(uint32_t world_size, uint32_t channels, std::chrono::milliseconds timeout);
 
-    /// Calls `compute` with the inputs of all ranks once every rank has reached `collective_id` on `channel`;
-    /// returns when every rank has computed.
-    void meet(uint32_t rank, uint32_t channel, uint64_t collective_id, const ov::Tensor& input, const Compute& compute);
+    /// Calls `compute` with the inputs of all ranks once every rank has reached `collective_id` of `kind` on
+    /// `channel`; returns when every rank has computed.
+    void meet(uint32_t rank,
+              uint32_t channel,
+              uint64_t collective_id,
+              const char* kind,
+              const ov::Tensor& input,
+              const Compute& compute);
     /// Fails the waiting and every later call.
     void abort(const std::string& reason);
     void throw_if_failed() const;
@@ -46,6 +52,7 @@ private:
         uint32_t departed = 0;
         ov::TensorVector inputs;
         std::vector<uint64_t> ids;
+        std::vector<const char*> kinds;
     };
 
     /// Requires m_mutex.
@@ -92,20 +99,43 @@ private:
     std::shared_ptr<Group> m_group;
 };
 
-/// Where the collectives of a compiled model meet, on `channel` of the rank's group: the core reference evaluates them.
-class Rendezvous : public ov::op::util::CollectiveRendezvous {
-public:
-    Rendezvous(std::shared_ptr<Group> group, uint32_t channel) : m_group(std::move(group)), m_channel(channel) {}
+/// What a collective of a rank model is bound to: its attributes, and the channel of the group it meets on.
+struct Binding {
+    enum class Kind { ALL_REDUCE, GATHER };
 
-    void meet(const ov::op::util::MPCollectiveBase& collective,
-              const ov::Tensor& input,
-              const Compute& compute) override {
-        m_group->meet(collective.get_group_rank(), m_channel, collective.get_collective_id(), input, compute);
-    }
+    Kind kind = Kind::ALL_REDUCE;
+    uint32_t rank = 0;
+    uint32_t world_size = 1;
+    uint64_t collective_id = 0;
+    int64_t axis = 0;  // of a Gather
+    std::shared_ptr<Group> group;
+    uint32_t channel = 0;
+};
+
+/// Why the mock cannot run `collective`; empty if it can.
+std::string unsupported(const ov::op::util::MPCollectiveBase& collective);
+
+/// Replaces the collectives of `model` with CollectiveOp on `channel` of `group`.
+void bind_collectives(ov::Model& model, const std::shared_ptr<Group>& group, uint32_t channel);
+
+/// A collective of a rank model bound to its group: an evaluation meets the other ranks and computes with the core
+/// reference.
+class CollectiveOp : public ov::op::Op {
+public:
+    OPENVINO_OP("CollectiveOp", "mp_mock");
+
+    CollectiveOp() = default;
+    CollectiveOp(const ov::Output<ov::Node>& input, Binding binding);
+
+    void validate_and_infer_types() override;
+    std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& inputs) const override;
+    bool evaluate(ov::TensorVector& outputs, const ov::TensorVector& inputs) const override;
+    bool has_evaluate() const override;
 
 private:
-    std::shared_ptr<Group> m_group;
-    uint32_t m_channel = 0;
+    void compute(const ov::TensorVector& ranks, const ov::Tensor& input, ov::Tensor& output) const;
+
+    Binding m_binding;
 };
 
 }  // namespace ov::test::mp_mock

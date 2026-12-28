@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -51,26 +52,39 @@ inline std::pair<std::string, ov::Any> tensor_parallel() {
     return ov::mp::parallelism(ov::mp::Parallelism::TENSOR);
 }
 
-/// Sets an environment variable for the lifetime of the object.
+/// Sets an environment variable for the lifetime of the object, then restores what it was.
 class ScopedEnv {
 public:
     ScopedEnv(const char* name, const std::string& value) : m_name(name) {
-#ifdef _WIN32
-        _putenv_s(name, value.c_str());
-#else
-        setenv(name, value.c_str(), 1);
-#endif
+        if (const char* previous = std::getenv(name))
+            m_previous = previous;
+        set(value.c_str());
     }
     ~ScopedEnv() {
+        if (m_previous) {
+            set(m_previous->c_str());
+        } else {
 #ifdef _WIN32
-        _putenv_s(m_name, "");
+            _putenv_s(m_name, "");
 #else
-        unsetenv(m_name);
+            unsetenv(m_name);
+#endif
+        }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    void set(const char* value) const {
+#ifdef _WIN32
+        _putenv_s(m_name, value);
+#else
+        setenv(m_name, value, 1);
 #endif
     }
 
-private:
     const char* m_name;
+    std::optional<std::string> m_previous;
 };
 
 }  // namespace ov::mp::tp::tests

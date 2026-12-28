@@ -31,17 +31,22 @@ constexpr size_t first_unsupported_input = 13;
 HeadLayout head_layout(const ov::op::PagedAttentionExtension& attention) {
     const auto& rt_info = attention.get_rt_info();
     const auto read = [&](const char* name, size_t input, size_t axis) -> size_t {
-        if (const auto it = rt_info.find(name); it != rt_info.end())
-            return it->second.as<size_t>();
-        // A settled cache input tells it too.
-        const auto& shape = attention.get_input_partial_shape(input);
-        OPENVINO_ASSERT(shape.rank().is_static() && shape.size() == 4 && shape[axis].is_static(),
-                        "[MOCK] paged attention ",
-                        attention.get_friendly_name(),
-                        " has no ",
-                        name,
-                        " in its runtime info");
-        return static_cast<size_t>(shape[axis].get_length());
+        size_t value = 0;
+        if (const auto it = rt_info.find(name); it != rt_info.end()) {
+            value = it->second.as<size_t>();
+        } else {
+            // A settled cache input tells it too.
+            const auto& shape = attention.get_input_partial_shape(input);
+            OPENVINO_ASSERT(shape.rank().is_static() && shape.size() == 4 && shape[axis].is_static(),
+                            "[MOCK] paged attention ",
+                            attention.get_friendly_name(),
+                            " has no ",
+                            name,
+                            " in its runtime info");
+            value = static_cast<size_t>(shape[axis].get_length());
+        }
+        OPENVINO_ASSERT(value > 0, "[MOCK] paged attention ", attention.get_friendly_name(), " has ", name, " 0");
+        return value;
     };
     return {read("num_k_heads", key_cache_input, 1),
             read("k_head_size", key_cache_input, 3),

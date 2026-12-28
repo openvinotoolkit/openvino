@@ -296,10 +296,10 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
     } else {
         OPENVINO_ASSERT(!has_collectives(*m_model), "[MOCK] a model with collectives needs an MP context");
     }
-    if (m_group)
-        m_rendezvous = std::make_shared<Rendezvous>(m_group, m_config.channel_base);
     m_executed = m_model->clone();
     bind_paged_attention(*m_executed);
+    if (m_group)
+        bind_collectives(*m_executed, m_group, m_config.channel_base);
 }
 
 void CompiledModel::export_model(std::ostream& stream) const {
@@ -415,8 +415,6 @@ InferRequest::InferRequest(const std::shared_ptr<const CompiledModel>& model)
     ov::op::util::VariableContext variables;
     collect_variables(m_executable->get_model(), variables, m_states);
     m_evaluation_context.emplace("VariableContext", variables);
-    if (model->rendezvous())
-        m_evaluation_context.emplace(ov::op::util::CollectiveRendezvous::context_key, model->rendezvous());
 }
 
 void InferRequest::infer() {

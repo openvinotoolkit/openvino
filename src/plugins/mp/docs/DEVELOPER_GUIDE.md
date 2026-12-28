@@ -315,7 +315,7 @@ is checked by that suite, so no device plugin's tests depend on MP.
 | `TPAnalyzerTest`, `TPAnalyzer/*`         | The analysis of the synthetic blocks: roles, geometry, bias, LM head (cut only as MatMul [-> Convert] -> Result), KV-cache variables, refusals, tied embeddings | no |
 | `TPBlockUtilsTest`, `TPBlockUtils/*`     | Weights that do not span their block's features or are not 2D, a lower-rank decompression scale cut along the weight's axis            | no         |
 | `TPShardingVerifierTest`, `TPShardingVerifier/TPShardingVerifierHeadSizeTest` | The verifier's rules on hand-annotated graphs and its refusals, each with the error text  | no         |
-| `TPShardingVerifier/TPShardingVerifierRefusalTest` | The refusals of the MatMul, Concat, Gather and Broadcast rules, one graph each, naming the refused node and the rule           | no         |
+| `TPShardingVerifier/TPShardingVerifierRefusalTest` | The verifier's refusals, one graph each, naming the refused node and the rule                                                          | no         |
 | `TPRankPasses/*`                          | Rank models on 2/3/4 ranks: weights, collectives, KV-cache variables, PagedAttention head counts, fewer KV heads than ranks, fused projections | no |
 | `TPRankPassesNibbleTest`                  | A packed 4-bit weight cut where a rank's range starts or ends inside a byte                                                              | no         |
 | `TPRankPassesWeightlessTest`              | The weightless-cache attribute of a rank's weight: moved to the rank's bytes on a view, dropped on a copy or a converted weight          | no         |
@@ -328,16 +328,16 @@ is checked by that suite, so no device plugin's tests depend on MP.
 ### `ov_mp_func_tests`
 
 The MP plugin end to end, its ranks on the mock rank devices `MOCK.0` .. `MOCK.3` of
-`tests/mock_device` (`ov_mp_mock_device`, built with `ENABLE_TEMPLATE`): a device plugin of
+`tests/mock_device` (`ov_mp_mock_device`, built with `ENABLE_TEMPLATE` and `ENABLE_OV_IR_FRONTEND`): a device plugin of
 the collective contract that runs the rank models on the reference interpreter of the TEMPLATE
-plugin, the ranks as threads of one process, and the collectives on their core reference through
-a `CollectiveRendezvous`. It is registered through `mock_engine`
+plugin, the ranks as threads of one process, and the collectives replaced with mock ops that meet the
+other ranks and compute with the core reference. It is registered through `mock_engine`
 (`tests/functional/rank_devices.hpp`), so the binary needs no device and loads no other device
 plugin. What a test needs from a device is set on the mock (`mock_device.hpp`): its memory, a
 reason to refuse every device group, a device type without collectives. Each device runs one
 inference at a time, like an in-order queue, so two MP models over the same devices deadlock
 without the MP plugin's device locks. The mock meets the contract itself: `ov_mp_func_tests`
-runs `MPCollectiveContractTest` on it (`MPMockDevice/*`).
+runs the contract suites on it (`MPMockDevice/*`).
 
 | Suite                     | What it covers                                                                                                                           |
 |---------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
@@ -361,8 +361,9 @@ what a device plugin taking MP ranks guarantees and the op contract, driven thro
 hand-sharded rank models with `CollectiveAllReduce` / `CollectiveGather`, no MP plugin. Its
 suites share the fixture `MPCollectiveContractBase`: `MPCollectiveContractTest` takes the device
 type and the world size, `MPCollectiveContractPrecisionTest` the AllReduce's inference precision
-as well (one the device does not list in `ov::device::capabilities` is skipped), and
-`MPCollectiveContractShapeTest` the shape of the Gather's inputs. A
+as well (one the device does not list in `ov::device::capabilities` is skipped),
+`MPCollectiveContractShapeTest` the shape of the Gather's inputs, and
+`MPCollectiveContractRejectionTest` one of the refusals of `MPCollectiveContractRejectionTest::cases()`. A
 device plugin that wants to take MP ranks instantiates them with its device type
 and world sizes; intel_gpu does in
 `tests/functional/shared_tests_instances/behavior/mp/collective_contract.cpp`
@@ -398,7 +399,7 @@ What a device plugin taking MP ranks guarantees, in the order of the test file:
 |-------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|------------|
 | `ov_gpu_unit_tests` `TPCollectivesTest`, `TP/*` | AllReduce and Gather correctness on f16/bf16/f32 with the model's `tp_allreduce.cl`; one f32 rounding per step; all ranks bitwise equal; recording reuse across shifting pointers, sizes and dtypes; staging growth; chunking through a fixed staging; in-place operation; | yes, >=2   |
 |                                           | allocation churn; wider worlds; ring and halving agreeing on the same payload and the ceiling where one flips to the other;             |            |
-|                                           | the spliced path matching the blocking one; timeout, abort and watchdog behaviour                                                       |            |
+|                                           | the spliced path matching the blocking one; timeout, abort and watchdog behaviour; `TP/TPPrimitivesTest` on one GPU: the primitives in a graph | |
 | `ov_gpu_func_tests` `GPUMPContextTest`    | What the GPU adds to the contract: the `L0_P2P` backend, `GPU_MP_*` options as context parameters, its limits (one channel, one model per channel, SUM only, group 0 only), ranks disagreeing on the staging size, `memory_statistics`, and its messages (a refused context lists the backends the devices have) | yes, >=2 |
 
 `ov_mp_unit_tests` and `ov_mp_func_tests` need no device at all; the intel_gpu suites skip
@@ -617,10 +618,10 @@ both are inserted by `TPInsertCollectives`. To add a third:
    `OV_OP_SCOPE`. The two existing ops are good templates. Test it in
    `src/core/tests/type_prop/` and `src/core/tests/visitors/op/`, listing the tests
    in `type_prop/sources.cmake` and `visitors/sources.cmake`.
-   Give it a reference: `has_evaluate` and `evaluate` with an `EvaluationContext`, which calls
-   `MPCollectiveBase::evaluate_collective` and computes with an `ov::reference` function, an existing
-   one where it fits (`CollectiveGather` uses `concat`); test it in
-   `src/core/tests/reference/collective.cpp`. The mock rank device runs collectives this way.
+   Give it a reference for the mock rank device: an `ov::reference` function, an existing one where it fits
+   (`CollectiveGather` uses `concat`), a new one tested in `src/core/tests/reference/collective.cpp`. Then teach
+   the mock's `CollectiveOp` (`src/plugins/mp/tests/mock_device/collectives.cpp`: `unsupported`,
+   `bind_collectives`, `CollectiveOp::compute`) and its import (`read_blob` in `compiled_model.cpp`) the op.
 4. In intel_gpu: a primitive descriptor in `include/intel_gpu/primitives/`, its instance in
    `src/graph/` (with `include/<name>_inst.h`), its impl in `src/graph/impls/ocl_v2/tp/`, and
    the op → primitive translation in `src/plugin/ops/` with its `REGISTER_FACTORY` in

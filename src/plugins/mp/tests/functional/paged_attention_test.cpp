@@ -52,6 +52,9 @@ std::vector<int32_t> block_range(size_t first, size_t count) {
     return indices;
 }
 
+// Both sides cache the same f16 values and compute in f32: they differ by the order of the AllReduce summation only.
+constexpr double tolerance = 1e-5;
+
 class TPPagedAttentionTest : public ::testing::Test {
 protected:
     /// The cache precision is pinned to f16 rather than left to the rank device,
@@ -330,8 +333,8 @@ TEST_F(TPPagedAttentionTest, FailedReallocationKeepsTheCache) {
     // The prefill's keys and values are still there.
     ov::test::utils::compare(decode(reference, config, block_range(0, blocks)),
                              decode(parallel, config, block_range(0, blocks)),
-                             1e-2,
-                             1e-2);
+                             tolerance,
+                             tolerance);
 }
 
 TEST_F(TPPagedAttentionTest, RejectsTensorsOnCachePorts) {
@@ -393,12 +396,10 @@ TEST_F(TPPagedAttentionTest, MatchesSingleDeviceOnAPrefill) {
     reference.infer();
     parallel.infer();
 
-    // Splitting a reduction across devices reorders the additions, so the two
-    // results differ in the last bits; the f16 cache sets the floor.
     ov::test::utils::compare(to_host(reference.get_output_tensor(0)),
                              to_host(parallel.get_output_tensor(0)),
-                             1e-2,
-                             1e-2);
+                             tolerance,
+                             tolerance);
 }
 
 TEST_P(TPPagedAttentionBlockTest, MatchesSingleDeviceAcrossTwoSteps) {
@@ -430,8 +431,8 @@ TEST_P(TPPagedAttentionBlockTest, MatchesSingleDeviceAcrossTwoSteps) {
 
     ov::test::utils::compare(decode(reference, config, block_range(0, blocks)),
                              decode(parallel, config, block_range(0, blocks)),
-                             1e-2,
-                             1e-2);
+                             tolerance,
+                             tolerance);
 }
 
 INSTANTIATE_TEST_SUITE_P(TP,
@@ -465,8 +466,8 @@ TEST_F(TPPagedAttentionTest, CopiedBlocksHoldTheSameKeysAndValues) {
 
     ov::test::utils::compare(decode(reference, config, block_range(0, blocks)),
                              decode(parallel, config, block_range(blocks + 1, blocks)),
-                             1e-2,
-                             1e-2);
+                             tolerance,
+                             tolerance);
 
     EXPECT_THROW(cache.copy_blocks(kv_group, {{2 * blocks + 1, 0}}), ov::Exception);
     EXPECT_THROW(cache.copy_blocks(kv_group, {{0, 2 * blocks + 1}}), ov::Exception);
