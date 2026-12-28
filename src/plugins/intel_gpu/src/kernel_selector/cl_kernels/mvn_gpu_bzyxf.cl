@@ -12,7 +12,7 @@
 
 #define F_NUM      INPUT0_FEATURE_NUM
 #define S_SIZE     (INPUT0_SIZE_X * INPUT0_SIZE_Y * INPUT0_SIZE_Z)
-#define IN_BATCH   (INPUT0_OFFSET + b * INPUT0_BATCH_PITCH)
+#define IN_BATCH   (INPUT0_OFFSET + (size_t)b * INPUT0_BATCH_PITCH)
 
 #if MVN_KERNEL_STATS || MVN_KERNEL_FINALIZE
 
@@ -97,9 +97,9 @@ KERNEL(mvn_bzyxf_stats)(const __global INPUT0_TYPE* input, __global float* parti
     }
 
     // Per-work-item Welford update on x minus the work-item's first value.
-    const __global INPUT0_TYPE* first = in_b + min((uint)get_global_id(0), (uint)S_SIZE - 1) * F_NUM;
+    const __global INPUT0_TYPE* first = in_b + (size_t)min((uint)get_global_id(0), (uint)S_SIZE - 1) * F_NUM;
     for (uint s = get_global_id(0); s < S_SIZE; s += GWS) {
-        const __global INPUT0_TYPE* p = in_b + s * F_NUM;
+        const __global INPUT0_TYPE* p = in_b + (size_t)s * F_NUM;
         cnt += 1.f;
         const float rcp = 1.f / cnt;
         unroll_for (uint f = 0; f < F_NUM; ++f) {
@@ -205,8 +205,8 @@ KERNEL(mvn_bzyxf_normalize)(
     const uint y = (s / INPUT0_SIZE_X) % INPUT0_SIZE_Y;
     const uint z = s / (INPUT0_SIZE_X * INPUT0_SIZE_Y);
 
-    const uint in_idx = IN_BATCH + s * F_NUM;
-    const uint out_idx = OUTPUT_OFFSET + b * OUTPUT_BATCH_PITCH + s * F_NUM;
+    const size_t in_idx = IN_BATCH + (size_t)s * F_NUM;
+    const size_t out_idx = OUTPUT_OFFSET + (size_t)b * OUTPUT_BATCH_PITCH + (size_t)s * F_NUM;
 
     unroll_for (uint f = 0; f < F_NUM; ++f) {
         const float mean = stats[(b * F_NUM + f) * 2];
