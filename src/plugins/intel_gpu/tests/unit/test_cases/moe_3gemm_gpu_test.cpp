@@ -1156,12 +1156,12 @@ static size_t effective_moe_batched_gemv_threshold(const cldnn::engine& engine,
                                                    size_t num_experts,
                                                    size_t lru_expert_num,
                                                    size_t configured_threshold,
-                                                   bool is_4bit = true) {
+                                                   bool is_4bit_or_8bit = true) {
     if (configured_threshold != 0) {
         return configured_threshold;
     }
     const auto& info = engine.get_device_info();
-    const bool multi_token_gpu_mask_gen = is_4bit && lru_expert_num == 0 && num_experts <= info.max_work_group_size && info.arch >= gpu_arch::xe2;
+    const bool multi_token_gpu_mask_gen = is_4bit_or_8bit && lru_expert_num == 0 && num_experts <= info.max_work_group_size && info.arch >= gpu_arch::xe2;
     return multi_token_gpu_mask_gen ? 5 : 32;
 }
 
@@ -1392,7 +1392,7 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     network->set_input_data("routing_weights", routing_weights_mem);
 
     const size_t eff_threshold =
-        effective_moe_batched_gemv_threshold(engine, config.num_experts, param.lru_expert_num, param.batched_gemv_threshold, config.is_u4);
+        effective_moe_batched_gemv_threshold(engine, config.num_experts, param.lru_expert_num, param.batched_gemv_threshold);
 
     // When all routed experts fit in the resident slots, the batched GEMV kernels (seq_len <= eff_threshold)
     // read remapped slot ids from a host buffer. They may still be running when
@@ -1751,7 +1751,7 @@ TEST_P(moe_3gemm_compressed_gpu_shared_random, moe_accuracy_test_shared_expert_r
     cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output_prim, get_test_stream());
 
     const size_t eff_threshold =
-        effective_moe_batched_gemv_threshold(engine, config.num_experts, param.lru_expert_num, param.batched_gemv_threshold, config.is_u4);
+        effective_moe_batched_gemv_threshold(engine, config.num_experts, param.lru_expert_num, param.batched_gemv_threshold);
     const auto moe_inst = network->get_primitive("moe_3gemm_fused_compressed");
     const auto executed_kernels = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
     const bool expect_gemv = config.seq_len <= eff_threshold;
@@ -2152,7 +2152,7 @@ TEST_P(moe_3gemm_compressed_gpu_symmetric_random, moe_accuracy_test_symmetric) {
 
     // Above the effective batched GEMV threshold runs the OneDNN grouped GEMM, on quantized activations above dq_threshold tokens
     const size_t eff_threshold =
-        effective_moe_batched_gemv_threshold(engine, config.num_experts, param.lru_expert_num, param.batched_gemv_threshold, config.is_u4);
+        effective_moe_batched_gemv_threshold(engine, config.num_experts, param.lru_expert_num, param.batched_gemv_threshold);
     const bool prefill = config.seq_len > eff_threshold;
     const bool dyn_quan = prefill && config.seq_len > param.dq_threshold && engine.get_device_info().arch >= gpu_arch::xe2 &&
                           expects_moe_dyn_quan(param.dq_group_size, param.dq_group_size_max, config.group_size);
