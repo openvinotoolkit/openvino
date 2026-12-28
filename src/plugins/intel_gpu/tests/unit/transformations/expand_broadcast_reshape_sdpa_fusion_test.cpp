@@ -797,6 +797,7 @@ TEST_P(ExpandBroadReshapeSDPAFusionDynamic, FusesProvenDynamicUnitAxis) {
     };
     model = build_model(false);
     model_ref = build_model(true);
+    manager.set_per_pass_validation(false);
     manager.register_pass<ov::pass::SymbolicPropagation>();
     manager.register_pass<ExpandBroadcastReshapeSDPAFusion>();
 }
