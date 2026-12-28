@@ -561,7 +561,9 @@ TEST_F(KleidiAIFCNanPropagationTest, PreservesNaNsForGemvAndGemm) {
                                              (nanSource == KleidiAIFCNanSource::Bias && col == nanBiasN);
                     float expected = biasData[col];
                     for (size_t reduction = 0; reduction < k; ++reduction) {
-                        expected += src[row * k + reduction] * weightData[reduction * n + col];
+                        // Keep multiply and add separate so FP_CONTRACT does not fuse overflow terms into FMA.
+                        const float product = src[row * k + reduction] * weightData[reduction * n + col];
+                        expected += product;
                     }
                     if (shouldBeNan || std::isnan(expected)) {
                         EXPECT_TRUE(std::isnan(actual[row * n + col]));
