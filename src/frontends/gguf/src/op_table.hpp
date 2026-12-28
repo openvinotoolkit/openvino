@@ -17,6 +17,7 @@ GGUF_OP_CONVERTER(translate_add);
 // Structural / memory ops.
 GGUF_OP_CONVERTER(translate_concat);
 GGUF_OP_CONVERTER(translate_cont);
+GGUF_OP_CONVERTER(translate_dup);
 GGUF_OP_CONVERTER(translate_cpy);
 GGUF_OP_CONVERTER(translate_get_rows);
 GGUF_OP_CONVERTER(translate_get_rel_pos);
@@ -38,6 +39,15 @@ GGUF_OP_CONVERTER(translate_l2_norm);
 // Matmul / attention.
 GGUF_OP_CONVERTER(translate_mulmat);
 GGUF_OP_CONVERTER(translate_flash_attn_ext);
+GGUF_OP_CONVERTER(translate_rope_cache);
+GGUF_OP_CONVERTER(translate_attention_key_length);
+GGUF_OP_CONVERTER(translate_qsa_indexer);
+GGUF_OP_CONVERTER(translate_sparse_attention);
+GGUF_OP_CONVERTER(translate_ngram_hash);
+GGUF_OP_CONVERTER(translate_lightning_indexer);
+GGUF_OP_CONVERTER(translate_top_k_mask);
+GGUF_OP_CONVERTER(translate_dsv4_hc_pre);
+GGUF_OP_CONVERTER(translate_dsv4_hc_post);
 GGUF_OP_CONVERTER(translate_soft_max);
 GGUF_OP_CONVERTER(translate_rope);
 GGUF_OP_CONVERTER(translate_scale);
@@ -56,6 +66,9 @@ GGUF_OP_CONVERTER(translate_argsort);
 GGUF_OP_CONVERTER(translate_top_k);
 GGUF_OP_CONVERTER(translate_mean);
 GGUF_OP_CONVERTER(translate_sum_rows);
+GGUF_OP_CONVERTER(translate_sum);
+GGUF_OP_CONVERTER(translate_argmax);
+GGUF_OP_CONVERTER(translate_arange);
 GGUF_OP_CONVERTER(translate_conv_transpose_1d);
 GGUF_OP_CONVERTER(translate_unary_step);
 
@@ -71,6 +84,9 @@ GGUF_OP_CONVERTER(translate_unary_relu);
 GGUF_OP_CONVERTER(translate_unary_tanh);
 GGUF_OP_CONVERTER(translate_unary_sigmoid);
 GGUF_OP_CONVERTER(translate_unary_elu);
+GGUF_OP_CONVERTER(translate_unary_expm1);
+GGUF_OP_CONVERTER(translate_unary_hardsigmoid);
+GGUF_OP_CONVERTER(translate_unary_round);
 
 // Unary element-wise math.
 GGUF_OP_CONVERTER(translate_sqr);
@@ -87,8 +103,10 @@ GGUF_OP_CONVERTER(translate_fill);
 
 // Convolution-family / sequence ops.
 GGUF_OP_CONVERTER(translate_im2col);
+GGUF_OP_CONVERTER(translate_pool_1d);
 GGUF_OP_CONVERTER(translate_pool_2d);
 GGUF_OP_CONVERTER(translate_conv_2d);
+GGUF_OP_CONVERTER(translate_conv_2d_dw);
 GGUF_OP_CONVERTER(translate_upscale);
 GGUF_OP_CONVERTER(translate_pad);
 GGUF_OP_CONVERTER(translate_roll);

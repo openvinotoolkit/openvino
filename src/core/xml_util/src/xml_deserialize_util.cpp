@@ -26,6 +26,7 @@
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/runtime/string_aligned_buffer.hpp"
 #include "openvino/util/common_util.hpp"
+#include "openvino/util/stack_util.hpp"
 #include "openvino/util/xml_parse_utils.hpp"
 #include "transformations/rt_info/attributes.hpp"
 
@@ -807,7 +808,7 @@ void XmlDeserializer::on_adapter(const std::string& name, ov::ValueAccessor<void
 
         if (getStrAttribute(dn, name, value)) {
             auto buffer = std::make_shared<ov::AlignedBuffer>(value.size());
-            auto data = static_cast<char*>(buffer->get_ptr());
+            auto data = buffer->data_as<char>();
             value.copy(data, value.size());
             a->set(buffer);
         } else if (name == "value" && type == "Const") {
@@ -831,7 +832,7 @@ void XmlDeserializer::on_adapter(const std::string& name, ov::ValueAccessor<void
 
             auto raw_buffer = m_weights_provider->make_region(offset, size);
             auto buffer = ov::AttributeAdapter<std::shared_ptr<ov::StringAlignedBuffer>>::unpack_string_tensor(
-                raw_buffer->get_ptr<char>(),
+                raw_buffer->data_as<char>(),
                 size);
             a->set(buffer);
         }
@@ -900,7 +901,7 @@ void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_p
     if (el_type == element::string) {
         auto raw_buffer = m_weights_provider->make_region(offset, size);
         auto buffer = ov::AttributeAdapter<std::shared_ptr<ov::StringAlignedBuffer>>::unpack_string_tensor(
-            raw_buffer->get_ptr<char>(),
+            raw_buffer->data_as<char>(),
             size);
         adapter.set(buffer);
     } else {
@@ -921,6 +922,10 @@ void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_p
 }
 
 std::shared_ptr<ov::Model> XmlDeserializer::parse_function(const pugi::xml_node& root) {
+    // Nested subgraph bodies are parsed recursively, before any of them is validated.
+    OPENVINO_ASSERT(ov::util::has_stack_headroom(),
+                    "Stack is too small for the nested subgraphs or the nesting level is too big.");
+
     // OV_ITT_SCOPE_CHAIN(FIRST_INFERENCE, taskChain, itt::domains::V10Reader_RT, "V10Parser", "Parse");
 
     struct FunctionNodes {

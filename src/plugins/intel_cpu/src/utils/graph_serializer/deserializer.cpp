@@ -108,8 +108,7 @@ std::shared_ptr<ov::Model> ModelDeserializerBase::create_ov_model(
 
     pugi::xml_document xml_doc;
     const auto root = [&] {
-        auto res =
-            xml_doc.load_buffer(model_buf->get_ptr(), model_buf->size(), pugi::parse_default, pugi::encoding_utf8);
+        auto res = xml_doc.load_buffer(model_buf->data(), model_buf->size(), pugi::parse_default, pugi::encoding_utf8);
         OPENVINO_ASSERT(res.status == pugi::status_ok, res.description(), " at offset ", res.offset);
         return xml_doc.document_element();
     }();
@@ -148,7 +147,7 @@ void ModelDeserializer::process_model(std::shared_ptr<ov::Model>& model,
     // Note: Don't use seekg with mmaped stream. This may affect the performance of some models.
     // Get file size before seek content.
     // Blob from cache may have other header, so need to skip this.
-    auto* buffer_base = reinterpret_cast<char*>(model_buffer->get_ptr());
+    auto* buffer_base = model_buffer->data_as<char>();
 
     const auto file_size = model_buffer->size();
     pass::StreamSerialize::DataHeader hdr = {};
@@ -278,7 +277,7 @@ void ModelDeserializer::process_model(std::shared_ptr<ov::Model>& model,
 void HsmModelDeserializer::operator>>(std::shared_ptr<ov::Model>& model) {
     auto xml = m_sections.xml;
     if (m_cache_decrypt) {
-        auto xml_string = std::make_shared<std::string>(xml->get_ptr<char>(), xml->size());
+        auto xml_string = std::make_shared<std::string>(xml->data_as<char>(), xml->size());
         if (m_decript_from_string) {
             *xml_string = m_cache_decrypt.m_decrypt_str(*xml_string);
         } else {
@@ -338,7 +337,7 @@ void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_p
     OPENVINO_ASSERT(w_size >= offset + actual_size, "Incorrect weights in bin file!");
 
     auto original_dtype = wlc_attribute.original_dtype;
-    char* data = m_origin_weights->get_ptr<char>() + offset;
+    char* data = m_origin_weights->data_as<char>() + offset;
 
     ov::Shape shape;
     OPENVINO_ASSERT(getParameters<size_t>(dn, "shape", shape),
@@ -348,7 +347,7 @@ void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_p
         const auto org_tensor = ov::Tensor(original_dtype, shape, data);
         auto converted_weights =
             std::make_shared<ov::AlignedBuffer>(ov::util::get_memory_size(target_dtype, ov::shape_size(shape)));
-        auto converted_output = ov::TensorVector{{target_dtype, shape, converted_weights->get_ptr()}};
+        auto converted_output = ov::TensorVector{{target_dtype, shape, converted_weights->data()}};
         auto convert = op::v0::Convert();
         OPENVINO_ASSERT(convert.evaluate(converted_output, {org_tensor}), "Conversion not supported");
         adapter.set(converted_weights);

@@ -50,9 +50,9 @@ OutputVector translate_unfold(const NodeContext& context) {
 
     // calculate number of "slices"
     auto sizedim = context.mark_node(std::make_shared<v8::Gather>(input_shape, dimension, const_0));
-    auto sizedim_minus_size = std::make_shared<v1::Subtract>(sizedim, size_list);
-    auto fraction = std::make_shared<v1::Divide>(sizedim_minus_size, step);
-    auto slices_count = std::make_shared<v1::Add>(fraction, const_1);
+    auto sizedim_minus_size = context.mark_node(std::make_shared<v1::Subtract>(sizedim, size_list));
+    auto fraction = context.mark_node(std::make_shared<v1::Divide>(sizedim_minus_size, step));
+    auto slices_count = context.mark_node(std::make_shared<v1::Add>(fraction, const_1));
     auto slices_count_scalar = context.mark_node(std::make_shared<v1::Reshape>(slices_count, scalar_shape, false));
 
     // generate indices for Gather, i.e.:
@@ -87,7 +87,7 @@ OutputVector translate_unfold(const NodeContext& context) {
     auto dimension_plus_1_scalar =
         context.mark_node(std::make_shared<v1::Reshape>(dimension_plus_1, scalar_shape, false));
 
-    auto dimension_plus_2_scalar = std::make_shared<v1::Add>(dimension_plus_1_scalar, const_1);
+    auto dimension_plus_2_scalar = context.mark_node(std::make_shared<v1::Add>(dimension_plus_1_scalar, const_1));
     auto perm_begin =
         context.mark_node(std::make_shared<v4::Range>(const_0, dimension_plus_1_scalar, const_1, element::i32));
     auto perm_end = context.mark_node(

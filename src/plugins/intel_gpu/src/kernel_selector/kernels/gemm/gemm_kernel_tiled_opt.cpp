@@ -316,8 +316,9 @@ JitConstants GemmKernelTiledOpt::GetJitConstants(const gemm_params& params) cons
         });
     }
 
-    // FP32 accumulator is only used for static shape.
-    // In shape‑agnostic, the use of an FP32 accumulator leads to a 2–3× performance slowdown.
+    // FP32 accumulator is only used for static shape: the products of each K tile are accumulated in FP16
+    // at the native FMA rate, and each tile partial sum is merged into the FP32 running sum (ACC_FLOATN).
+    // In shape-agnostic kernels, the FP16 accumulator is kept.
     bool is_fp16_acc = (params.inputs[0].GetDType() == Datatype::F16) || (params.inputs[1].GetDType() == Datatype::F16);
     if (is_fp16_acc && !params.is_shape_agnostic) {
         jit.AddConstants({MakeJitConstant("USE_FP16_ACC", is_fp16_acc)});
@@ -348,13 +349,8 @@ JitConstants GemmKernelTiledOpt::GetJitConstants(const gemm_params& params) cons
     // Define type conversion macros
     if (is_fp16_acc) {
         jit.AddConstant(MakeJitConstant("TO_ACCUMULATOR_TYPE_VEC(x)", b_vec_size > 1 ? "CAT(convert_, ACCUMULATOR_TYPE_VEC)(x)" : "(x)"));
-        jit.AddConstant(MakeJitConstant("ACC_CAST_A(x)", "convert_float(x)"));
-        jit.AddConstant(MakeJitConstant("ACC_CAST_B(x)", b_vec_size > 1 ? std::string("CAT(convert_float, B_VEC_SIZE)((CAT(INPUT1_TYPE, B_VEC_SIZE))(x))")
-                                                                        : "convert_float(x)"));
     } else {
         jit.AddConstant(MakeJitConstant("TO_ACCUMULATOR_TYPE_VEC(x)", "(x)"));
-        jit.AddConstant(MakeJitConstant("ACC_CAST_A(x)", "(INPUT0_TYPE)(x)"));
-        jit.AddConstant(MakeJitConstant("ACC_CAST_B(x)", "(x)"));
     }
 
     if (!params.fused_ops.empty()) {
@@ -377,7 +373,18 @@ JitConstants GemmKernelTiledOpt::GetJitConstants(const gemm_params& params) cons
                 }
             }
         }
-        FusedOpsConfiguration conf_vec = { "_VEC", {"b", "f", "(y + write_id)", "x"},
+        // Output dims above 4D (w, z) must reach the fused-op index, otherwise a fused eltwise input always reads w = z = 0.
+        const auto out_rank = DataTensor::ChannelsCount(params.outputs[0].GetLayout());
+        auto make_fused_idx_order = [out_rank](const std::string& x_idx) {
+            std::vector<std::string> order = {"b", "f", "(y + write_id)", x_idx};
+            if (out_rank == 5) {
+                order = {"b", "f", "z", "(y + write_id)", x_idx};
+            } else if (out_rank == 6) {
+                order = {"b", "f", "w", "z", "(y + write_id)", x_idx};
+            }
+            return order;
+        };
+        FusedOpsConfiguration conf_vec = { "_VEC", make_fused_idx_order("x"),
                                            "dequantized",
                                            input_dt,
                                            b_vec_size,
@@ -386,7 +393,7 @@ JitConstants GemmKernelTiledOpt::GetJitConstants(const gemm_params& params) cons
                                            IndexType::TENSOR_COORD,
                                            Tensor::DataChannelName::X };
 
-        FusedOpsConfiguration conf_scalar = { "_SCALAR", {"b", "f", "(y + write_id)", "xs"},
+        FusedOpsConfiguration conf_scalar = { "_SCALAR", make_fused_idx_order("xs"),
                                                "dequantized_scalar",
                                                input_dt,
                                                1,
