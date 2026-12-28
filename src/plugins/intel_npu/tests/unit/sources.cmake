@@ -74,6 +74,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npuw/pipeline_passes/rewrite_gqa_attention_mask_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/pipeline_passes/slice_out_embeds_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/pipeline_passes/strip_noop_gather_ids_reshape_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/pipeline_passes/unroll_shared_query_pooling_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/prefix_caching.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/prepare_whisper_model_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/qsa_state_utils_test.cpp
