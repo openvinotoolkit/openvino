@@ -972,6 +972,13 @@ bool keep_add_out_of_activations_scaling(const std::shared_ptr<const ov::Node>& 
     using ov::op::util::make_try_fold;
     const auto [zero_point, scale] = NetworkHelper::createEmptyValues(moved, ov::element::f32);
     const auto other_scale = std::get<1>(NetworkHelper::createEmptyValues(other, ov::element::f32));
+    // AddTransformation folds Z with NUMPY broadcasting too, so it cannot move an Add whose constants do not broadcast
+    // that way (a PDPD Add): keep it as it is.
+    auto folded_shape = zero_point->get_output_partial_shape(0);
+    if (!ov::PartialShape::broadcast_merge_into(folded_shape, scale->get_output_partial_shape(0), ov::op::AutoBroadcastType::NUMPY) ||
+        !ov::PartialShape::broadcast_merge_into(folded_shape, other_scale->get_output_partial_shape(0), ov::op::AutoBroadcastType::NUMPY)) {
+        return true;
+    }
     const auto folded_zero_point =
         ov::as_type_ptr<ov::op::v0::Constant>(make_try_fold<ov::op::v1::Divide>(make_try_fold<ov::op::v1::Multiply>(zero_point, scale), other_scale));
     OPENVINO_ASSERT(folded_zero_point != nullptr, "The zero point folded into ", add->get_friendly_name(), " is not a constant");

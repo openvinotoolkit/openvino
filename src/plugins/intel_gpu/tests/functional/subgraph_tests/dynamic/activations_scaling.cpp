@@ -489,4 +489,56 @@ INSTANTIATE_TEST_SUITE_P(smoke_ActivationsScalingIntegerAddInput,
                          ActivationsScalingIntegerAddInput,
                          ::testing::Values(size_t{0}, size_t{1}),
                          ActivationsScalingIntegerAddInput::getTestCaseName);
+
+// An Add with PDPD broadcasting adds y [2] along axis 1 of x [batch, 2, 3]. The activations scaling LPT run takes x * s
+// and (y - z) * t for the dequantizations of its inputs, and the Add callback folds the zero point of port 1, z * t / s,
+// with NUMPY broadcasting as AddTransformation does: z * t [2] and s [1, 1, 3] do not broadcast that way, so the callback
+// has to keep the Add as it is (as LPT does without the callback) instead of failing compile_model. CommonOptimizations
+// turns (y - z) * t into y * t - z * t, and AddTransformation turns it back before it visits the PDPD Add. The test
+// parameter feeds x from a MatMul that ActivationsScaling scales, whose scale-up LPT folds into s. The test only compiles
+// the model: the GPU eltwise aligns a lower-rank input to the last axes whatever the broadcast type, so it does not
+// compute this Add correctly, with or without activations scaling (a separate issue).
+//
+//   input or x      y
+//       |           |
+//   [MatMul]   Subtract(z)
+//       |           |
+//  Multiply(s) Multiply(t)
+//        \        /
+//    Add (PDPD, axis 1)
+class ActivationsScalingPDPDAdd : public testing::WithParamInterface<bool>, virtual public ov::test::SubgraphBaseTest {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<bool>& obj) {
+        return obj.param ? "matmul_input" : "parameter_input";
+    }
+
+protected:
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_GPU;
+        init_input_shapes({{{-1, -1, 3}, {{1, 2, 3}}}, {{-1}, {{2}}}});
+        configuration.insert(ov::hint::inference_precision(ov::element::f16));
+        configuration.insert(ov::hint::activations_scale_factor(8.f));
+
+        const auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
+        const auto y = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[1]);
+        std::shared_ptr<ov::Node> data = x;
+        if (GetParam()) {
+            const auto weights = ov::test::utils::create_and_fill_tensor_real_distribution(ov::element::f32, ov::Shape{3, 3}, -1.f, 1.f, 1);
+            data = std::make_shared<ov::op::v0::MatMul>(x, std::make_shared<ov::op::v0::Constant>(weights), false, true);
+        }
+        const auto scaled_x =
+            std::make_shared<ov::op::v1::Multiply>(data, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, 3}, {0.5f, 1.5f, 2.f}));
+        const auto shifted_y = std::make_shared<ov::op::v1::Subtract>(y, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{2}, {0.25f, -0.75f}));
+        const auto scaled_y = std::make_shared<ov::op::v1::Multiply>(shifted_y, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{2}, {3.f, 0.5f}));
+        const auto sum = std::make_shared<ov::op::v1::Add>(scaled_x, scaled_y, ov::op::AutoBroadcastSpec(ov::op::AutoBroadcastType::PDPD, 1));
+
+        function = std::make_shared<ov::Model>(ov::OutputVector{sum}, ov::ParameterVector{x, y}, "ActivationsScalingPDPDAdd");
+    }
+};
+
+TEST_P(ActivationsScalingPDPDAdd, CompileModel) {
+    compile_model();
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ActivationsScalingPDPDAdd, ActivationsScalingPDPDAdd, ::testing::Bool(), ActivationsScalingPDPDAdd::getTestCaseName);
 } // namespace
