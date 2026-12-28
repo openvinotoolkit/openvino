@@ -8,6 +8,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -21,6 +22,7 @@
 #include "moe/moe_subgraph.hpp"
 #include "npuw_transformations/strip_noop_gather_ids_reshape.hpp"
 #include "openvino/core/parallel.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
@@ -33,6 +35,7 @@
 #include "pa_compiled_model.hpp"
 #include "partitioning/patterns/opt.hpp"
 #include "pipelines/kokoro/kokoro_compiled_model.hpp"
+#include "pipelines/vision_merger/vision_merger_compiled_model.hpp"
 #include "plugin.hpp"
 #include "serialization.hpp"
 #include "unfold_sync_infer_request.hpp"
@@ -121,69 +124,79 @@ bool should_use_weightless_flow(const ov::AnyMap& non_npuw_props,
     return is_weightless;
 }
 
-ov::npuw::s11n::WeightsContext make_import_weights_ctx(const ov::AnyMap& properties,
-                                                       bool is_weightless,
-                                                       const ov::npuw::s11n::BF16Cache& bf16_consts) {
+ov::npuw::s11n::ImportWeightsContext make_weightless_import_weights_ctx(const ov::AnyMap& properties,
+                                                                        const ov::npuw::s11n::BF16Cache& bf16_consts) {
     using namespace ov::npuw::s11n;
 
     std::string weights_path;
-    WeightsContext::ConstsCache consts_cache;
+    ImportWeightsContext::ConstsCache consts_cache;
     ov::FileHandleProvider handle_provider = nullptr;
-    if (is_weightless) {
-        if (const auto handle_it = properties.find(ov::intel_npu::npuw::weights_handle_provider.name());
-            handle_it != properties.end()) {
-            if (handle_it->second.is<ov::FileHandleProvider>()) {
-                handle_provider = handle_it->second.as<ov::FileHandleProvider>();
-            } else {
-                LOG_WARN("WEIGHTS_HANDLE_PROVIDER property is present but is not a FileHandleProvider; falling back to "
-                         "other weightless import sources");
-            }
+    if (const auto handle_it = properties.find(ov::intel_npu::npuw::weights_handle_provider.name());
+        handle_it != properties.end()) {
+        if (handle_it->second.is<ov::FileHandleProvider>()) {
+            handle_provider = handle_it->second.as<ov::FileHandleProvider>();
+        } else {
+            LOG_WARN("WEIGHTS_HANDLE_PROVIDER property is present but is not a FileHandleProvider; falling back to "
+                     "other weightless import sources");
         }
-        if (!handle_provider && properties.find(ov::weights_path.name()) != properties.end()) {
-            weights_path = properties.at(ov::weights_path.name()).as<std::string>();
-            NPUW_ASSERT(!weights_path.empty() &&
-                        "Empty weights_path. Please provide WEIGHTS_PATH or MODEL_PTR in the configuration.");
-        } else if (!handle_provider && properties.find(ov::hint::model.name()) != properties.end()) {
-            auto model_ptr = std::const_pointer_cast<ov::Model>(
-                                 properties.at(ov::hint::model.name()).as<std::shared_ptr<const ov::Model>>())
-                                 ->clone();
-            NPUW_ASSERT(
-                model_ptr &&
-                "Empty model passed in MODEL_PTR. Please provide WEIGHTS_PATH or MODEL_PTR in the configuration.");
-            pre_load_transform(model_ptr, {});
-            for (const auto& node : model_ptr->get_ordered_ops()) {
-                if (!ov::op::util::is_constant(node)) {
-                    continue;
-                }
-                const auto& c = std::static_pointer_cast<ov::op::v0::Constant>(node);
-                auto rt_info = c->get_rt_info();
-                auto weightless_cache_attr = rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static());
-                if (weightless_cache_attr == rt_info.end()) {
-                    continue;
-                }
-                std::size_t offset = weightless_cache_attr->second.as<ov::WeightlessCacheAttribute>().bin_offset;
-                std::size_t size = c->get_byte_size();
-                consts_cache[{offset, size}] = node;
+    }
+    if (!handle_provider && properties.find(ov::weights_path.name()) != properties.end()) {
+        weights_path = properties.at(ov::weights_path.name()).as<std::string>();
+        NPUW_ASSERT(!weights_path.empty() &&
+                    "Empty weights_path. Please provide WEIGHTS_PATH or MODEL_PTR in the configuration.");
+    } else if (!handle_provider && properties.find(ov::hint::model.name()) != properties.end()) {
+        auto model_ptr = std::const_pointer_cast<ov::Model>(
+                             properties.at(ov::hint::model.name()).as<std::shared_ptr<const ov::Model>>())
+                             ->clone();
+        NPUW_ASSERT(model_ptr &&
+                    "Empty model passed in MODEL_PTR. Please provide WEIGHTS_PATH or MODEL_PTR in the configuration.");
+        pre_load_transform(model_ptr, {});
+        for (const auto& node : model_ptr->get_ordered_ops()) {
+            if (!ov::op::util::is_constant(node)) {
+                continue;
             }
-        } else if (!handle_provider) {
-            NPUW_ASSERT(false && "Blob is weightless but no WEIGHTS_PATH nor MODEL_PTR property is provided!");
+
+            const auto& c = std::static_pointer_cast<ov::op::v0::Constant>(node);
+            std::optional<ov::weight_sharing::WeightOriginMetaData> origin_metadata =
+                ov::weight_sharing::Extension::get_constant_origin(*c);
+            if (!origin_metadata) {
+                continue;
+            }
+            // Here `c->get_byte_size()` and `origin_metadata->m_size` are not always equal.
+            // Example: the ONNX frontend marks constants of a model without external data with original_size = 0
+            // (src/frontends/onnx/frontend/src/frontend.cpp:117-123).
+            // The constant is then cached as {idx, 0}, but serialization.cpp:407 and lazy_tensor.cpp:169 look up
+            //{idx, <byte size>}. A weightless import with MODEL_PTR fails with "Couldn't find Constant in cache!".
+            consts_cache[{origin_metadata->m_offset, c->get_byte_size()}] = node;
         }
+    } else if (!handle_provider) {
+        NPUW_ASSERT(false && "Blob is weightless but no WEIGHTS_PATH nor MODEL_PTR property is provided!");
     }
 
     WeightsPtr weights = nullptr;
-    if (is_weightless) {
-        std::shared_ptr<ov::MappedMemory> mapped_memory;
-        if (handle_provider) {
-            mapped_memory = mmap_weights(handle_provider);
-        } else if (!weights_path.empty()) {
-            mapped_memory = ov::load_mmap_object(ov::util::make_path(weights_path));
-        }
-        if (mapped_memory) {
-            weights = std::make_shared<Weights>(mapped_memory->data(), mapped_memory->size(), mapped_memory);
-        }
+    std::shared_ptr<ov::MappedMemory> mapped_memory;
+    if (handle_provider) {
+        mapped_memory = mmap_weights(handle_provider);
+    } else if (!weights_path.empty()) {
+        mapped_memory = ov::load_mmap_object(ov::util::make_path(weights_path));
+    }
+    if (mapped_memory) {
+        weights = std::make_shared<Weights>(mapped_memory->data(), mapped_memory->size(), mapped_memory);
     }
 
-    return WeightsContext(weights, weights_path, consts_cache, bf16_consts, handle_provider);
+    return {true, weights, weights_path, consts_cache, bf16_consts, handle_provider};
+}
+
+ov::npuw::s11n::ImportWeightsContext make_import_weights_ctx(const ov::AnyMap& properties,
+                                                             bool is_weightless,
+                                                             const ov::npuw::s11n::BF16Cache& bf16_consts) {
+    if (is_weightless) {
+        return make_weightless_import_weights_ctx(properties, bf16_consts);
+    }
+    ov::npuw::s11n::ImportWeightsContext ctx;
+    ctx.is_weightless = false;
+    ctx.bf16_consts = bf16_consts;
+    return ctx;
 }
 
 std::function<std::string(const std::string&)> get_encrypt_callback(const ov::AnyMap& properties) {
@@ -334,12 +347,14 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
     const ov::AnyMap& properties) {
     LOG_INFO("Choosing which NPUW CompiledModel to create");
     LOG_BLOCK();
+    ov::npuw::util::reset_gqa_present_kv_to_auto(model);
     std::shared_ptr<ov::npuw::ICompiledModel> compiled_model;
     auto use_flux2_key = ov::intel_npu::npuw::flux2::enabled.name();
     auto use_gqa_key = ov::intel_npu::npuw::gqa::enabled.name();
     auto use_llm_key = ov::intel_npu::npuw::llm::enabled.name();
     auto use_pa_key = ov::intel_npu::npuw::pa::enabled.name();
     auto use_kokoro_key = ov::intel_npu::npuw::kokoro::enabled.name();
+    auto use_vision_merger_key = ov::intel_npu::npuw::vision_merger::enabled.name();
 
     // Drop CACHE_DIR from the config
     // If it's present we will be utilizing .*CompiledModel's import
@@ -351,6 +366,13 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
     const bool llm_requested = properties.count(use_llm_key) && properties.at(use_llm_key).as<bool>() == true;
     const bool pa_requested = properties.count(use_pa_key) && properties.at(use_pa_key).as<bool>() == true;
     const bool kokoro_requested = properties.count(use_kokoro_key) && properties.at(use_kokoro_key).as<bool>() == true;
+    const bool vision_merger_requested =
+        properties.count(use_vision_merger_key) && properties.at(use_vision_merger_key).as<bool>() == true;
+    if (!vision_merger_requested) {
+        // Only the vision merger registers its options; the other front-ends reject them.
+        config.erase(use_vision_merger_key);
+        config.erase(ov::intel_npu::npuw::vision_merger::max_len.name());
+    }
 
     const bool gqa_explicitly_set = properties.count(use_gqa_key) > 0;
     const bool gqa_explicitly_disabled = gqa_explicitly_set && properties.at(use_gqa_key).as<bool>() == false;
@@ -362,6 +384,9 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
     if (flux2_requested) {
         LOG_INFO("ov::npuw::Flux2CompiledModel will be created.");
         compiled_model = std::make_shared<ov::npuw::Flux2CompiledModel>(model, plugin, config);
+    } else if (vision_merger_requested) {
+        LOG_INFO("ov::npuw::VisionMergerCompiledModel will be created.");
+        compiled_model = std::make_shared<ov::npuw::VisionMergerCompiledModel>(model, plugin, config);
     } else if (gqa_requested || gqa_detected) {
         LOG_INFO("ov::npuw::GQACompiledModel will be created.");
         compiled_model = std::make_shared<ov::npuw::GQACompiledModel>(model, plugin, config);
@@ -552,7 +577,9 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
     }
 
     // Store original constants' offset for serialization purposes
-    store_const_offsets(model);
+    // For full deserialization flow with weights (promoted to ICompiledModel_v0)
+    // For weightless serialization flow
+    m_const_to_offset = ov::npuw::s11n::collect_const_offsets(model);
 
     std::optional<ov::npuw::v1::subgraphs::PatternRegistry> combined_subgraph_patterns;
     std::vector<ov::npuw::v1::subgraphs::ScopedPatternRegistration> builtin_pattern_registrations;
@@ -1233,12 +1260,25 @@ bool ov::npuw::CompiledModel::CompiledModelDesc::is_host_read_quantized_gather_c
     return false;
 }
 
-void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Stream& stream,
-                                                           const ov::npuw::s11n::WeightsContext& ctx,
-                                                           std::optional<std::size_t> orc_device_index,
-                                                           const ov::npuw::s11n::SubmodelDeserializeCtx* submodel_ctx) {
+template <typename WeightsCtx>
+void ov::npuw::CompiledModel::CompiledModelDesc::serialize_impl(
+    ov::npuw::s11n::Stream& stream,
+    const WeightsCtx& ctx,
+    std::optional<std::size_t> orc_device_index,
+    const ov::npuw::s11n::SubmodelDeserializeCtx* submodel_ctx) {
     using namespace ov::npuw::s11n;
 
+    auto serialize_weightless_tensors = [&](std::vector<ov::Tensor>& tensors) {
+        if constexpr (std::is_same_v<WeightsCtx, ImportWeightsContext>) {
+            deserialize_weightless(stream, tensors, ctx);
+        } else {
+            serialize_weightless(stream, tensors, ctx);
+        }
+    };
+
+    OPENVINO_ASSERT((stream.output() == std::is_same_v<WeightsCtx, ExportWeightsContext>) ||
+                        (stream.input() == std::is_same_v<WeightsCtx, ImportWeightsContext>),
+                    "CompiledModelDesc stream direction does not match its import/export context");
     if (stream.output()) {
         LOG_DEBUG("Serializing CompiledModelDesc...");
     } else {
@@ -1344,8 +1384,8 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Strea
     };
 
     if (ctx.is_weightless) {
-        serialize_weightless(stream, scales, ctx);
-        serialize_weightless(stream, zerops, ctx);
+        serialize_weightless_tensors(scales);
+        serialize_weightless_tensors(zerops);
 
         std::size_t closure_size = closure_desc.closure.size();
         stream & closure_size;
@@ -1373,13 +1413,13 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Strea
                 }
             }
             stream & cpu_closure_ids;
-            serialize_weightless(stream, cpu_closures, ctx);
+            serialize_weightless_tensors(cpu_closures);
             stream & non_cpu_tensors_ids & non_cpu_tensors;
         } else {
             closure_desc.closure.resize(closure_size);
             lazy_closure.resize(closure_size);
             stream & cpu_closure_ids;
-            serialize_weightless(stream, cpu_closures, ctx);
+            serialize_weightless_tensors(cpu_closures);
             NPUW_ASSERT(cpu_closure_ids.size() == cpu_closures.size() &&
                         "Malformed ORC blob: CPU closure ids count does not match CPU closure tensor count");
             stream & non_cpu_tensors_ids & non_cpu_tensors;
@@ -1418,9 +1458,11 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Strea
             for (const auto& idx : non_cpu_tensors_ids) {
                 lazy_closure[idx] = std::move(non_cpu_tensors[ltidx++]);
             }
-            for (std::size_t cidx = 0; cidx < closure_desc.closure.size(); ++cidx) {
-                if (closure_desc.closure_uid[cidx] != -1 && lazy_closure[cidx]) {
-                    lazy_closure[cidx].read_weight(ctx);
+            if constexpr (std::is_same_v<WeightsCtx, ImportWeightsContext>) {
+                for (std::size_t cidx = 0; cidx < closure_desc.closure.size(); ++cidx) {
+                    if (closure_desc.closure_uid[cidx] != -1 && lazy_closure[cidx]) {
+                        lazy_closure[cidx].read_weight(ctx);
+                    }
                 }
             }
         }
@@ -1462,6 +1504,21 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Strea
     }
 
     LOG_DEBUG("DONE.");
+}
+
+void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Stream& stream,
+                                                           const ov::npuw::s11n::ExportWeightsContext& ctx,
+                                                           std::optional<std::size_t> orc_device_index) {
+    OPENVINO_ASSERT(stream.output(), "CompiledModelDesc serialization requires an output stream");
+    serialize_impl<ov::npuw::s11n::ExportWeightsContext>(stream, ctx, orc_device_index, nullptr);
+}
+
+void ov::npuw::CompiledModel::CompiledModelDesc::deserialize(
+    ov::npuw::s11n::Stream& stream,
+    const ov::npuw::s11n::ImportWeightsContext& ctx,
+    const ov::npuw::s11n::SubmodelDeserializeCtx* submodel_ctx) {
+    OPENVINO_ASSERT(stream.input(), "CompiledModelDesc deserialization requires an input stream");
+    serialize_impl<ov::npuw::s11n::ImportWeightsContext>(stream, ctx, std::nullopt, submodel_ctx);
 }
 
 ov::npuw::CompiledModel::~CompiledModel() {
@@ -1561,7 +1618,8 @@ void ov::npuw::CompiledModel::serialize_orc_container(std::ostream& stream,
 
     serializable_props.erase(ov::cache_encryption_callbacks.name());
     serializable_props.erase(ov::internal::model_sharing_context.name());
-    s11n::WeightsContext weights_ctx(is_weightless, m_const_to_offset);
+
+    s11n::ExportWeightsContext weights_ctx{is_weightless, m_const_to_offset};
 
     auto write_children = [&](std::ostream& body_stream) {
         for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
@@ -1654,9 +1712,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
     // Read the model-level metadata fields.  In v0 these were written as raw
     // s11n bytes directly into the container body; v1 wraps them in an
     // explicit META leaf child so the section tree is fully self-describing.
-    auto read_meta_fields = [&]() {
-        auto meta_stream = ov::npuw::s11n::Stream::reader(stream);
-
+    auto read_meta_fields = [&](ov::npuw::s11n::Stream meta_stream) {
         std::string model_name;
         ov::ParameterVector parameters;
         ov::NodeVector results;
@@ -1670,6 +1726,12 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         meta_stream & compiled->m_dev_list;
         meta_stream & compiled->m_cfg;
         compiled->m_cfg.parseEnvVars();
+        // NPUW_WEIGHTS_BANK_NONCOHERENT is UNCACHED: its value is not part of the blob, so a blob compiled with one
+        // value must honour the one requested for this import. An explicit property wins over the environment.
+        if (const auto it = properties.find(std::string(::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT::key()));
+            it != properties.end()) {
+            compiled->m_cfg.update(any_copy(ov::AnyMap{{it->first, it->second}}));
+        }
         meta_stream & compiled->m_non_npuw_props;
         // Model priority is a runtime-only property: the submodels are imported with the default one,
         // so drop the value saved at export time to report what they actually use
@@ -1683,15 +1745,15 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
 
     if (root.header().version == 0) {
         // v0: metadata written as raw s11n bytes at the start of the container body.
-        read_meta_fields();
+        read_meta_fields(root.reader());
     } else if (root.header().version == 1) {
         // v1: metadata wrapped in a META leaf child section.
-        ov::npuw::orc::ScopedReadSection meta(stream);
+        ov::npuw::orc::ScopedReadSection meta(stream, root.remaining());
         if (meta.header().type != ov::npuw::orc::META_SECTION_TYPE ||
             !ov::npuw::orc::has_flag(meta.header().flags, ov::npuw::orc::SectionFlag::LEAF)) {
             OPENVINO_THROW("Expected ORC NPUW metadata section, got type ", meta.header().type);
         }
-        read_meta_fields();
+        read_meta_fields(meta.reader());
         meta.expect_end();
     } else {
         OPENVINO_THROW("Unsupported ORC NPUW PartitionedModel version ", root.header().version);
@@ -1699,26 +1761,14 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
 
     compiled->m_import_weights_ctx = make_import_weights_ctx(properties, is_weightless, compiled->m_bf16_consts);
     bool have_weights = false;
-    auto peek_child_header = [](std::istream& child_source) {
-        const auto saved = child_source.tellg();
-        auto peek_stream = ov::npuw::s11n::Stream::reader(child_source);
-        ov::npuw::orc::SectionHeader header;
-        peek_stream & header;
-        child_source.seekg(saved);
-        return header;
-    };
-    auto consume_submodel = [&](std::istream& child_source) {
-        ov::npuw::orc::ScopedReadSection child(child_source);
-        if (child.header().type != CompiledModelDesc::kOrcType) {
-            OPENVINO_THROW("Unexpected ORC child type ID ", child.header().type, " in NPUW CompiledModel container");
-        }
+    auto consume_submodel = [&](ov::npuw::orc::ScopedReadSection& child) {
         if (child.header().version != CompiledModelDesc::kOrcVersion) {
             OPENVINO_THROW("Unsupported ORC NPUW subgraph version ", child.header().version);
         }
 
         compiled->m_compiled_submodels.emplace_back();
         auto& submodel = compiled->m_compiled_submodels.back();
-        auto child_stream = ov::npuw::s11n::Stream::bounded_reader(child_source, child.remaining());
+        auto child_stream = child.reader();
         ov::npuw::s11n::SubmodelDeserializeCtx submodel_ctx(
             plugin,
             submodel.compiled_model,
@@ -1728,12 +1778,11 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
             [&](const std::string& device) {
                 return make_submodel_import_config(device, compiled->m_cfg);
             });
-        submodel.serialize(child_stream, compiled->m_import_weights_ctx, std::nullopt, &submodel_ctx);
+        submodel.deserialize(child_stream, compiled->m_import_weights_ctx, &submodel_ctx);
         child.expect_end();
     };
 
-    auto consume_weights_bank = [&](std::istream& child_source) {
-        ov::npuw::orc::ScopedReadSection child(child_source);
+    auto consume_weights_bank = [&](ov::npuw::orc::ScopedReadSection& child) {
         if (child.header().type != weights::Bank::kOrcType) {
             OPENVINO_THROW("Unexpected ORC child type ID ", child.header().type, " in NPUW CompiledModel container");
         }
@@ -1741,7 +1790,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
             OPENVINO_THROW("Unsupported ORC NPUW weights version ", child.header().version);
         }
 
-        auto child_stream = ov::npuw::s11n::Stream::reader(child_source);
+        auto child_stream = child.reader();
         std::string bank_name;
         child_stream & bank_name;
         compiled->m_weights_bank = ov::npuw::weights::bank(bank_name, compiled->get_plugin()->get_core(), "");
@@ -1756,37 +1805,49 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         have_weights = true;
     };
 
+    // Reads each child header once and consumes submodels; returns the first non-submodel child.
+    auto consume_submodels = [&](std::istream& source, const auto& remaining_in_parent) {
+        while (const auto available = remaining_in_parent()) {
+            ov::npuw::orc::ScopedReadSection child(source, available);
+            if (child.header().type != CompiledModelDesc::kOrcType) {
+                return std::optional<ov::npuw::orc::ScopedReadSection>(child);
+            }
+            consume_submodel(child);
+        }
+        return std::optional<ov::npuw::orc::ScopedReadSection>();
+    };
+
     if (encrypted) {
         root.expect_end();
 
         const auto decrypt_fn = decrypt ? decrypt : get_decrypt_callback_or_throw(properties);
         std::istringstream decrypted_stream(decrypt_fn(encrypted_payload));
-        while (decrypted_stream.peek() != std::char_traits<char>::eof() &&
-               peek_child_header(decrypted_stream).type == CompiledModelDesc::kOrcType) {
-            consume_submodel(decrypted_stream);
-        }
+        auto decrypted_reader = ov::npuw::orc::Stream::reader(decrypted_stream);
+        auto bank_section = consume_submodels(decrypted_stream, [&] {
+            return decrypted_reader.remaining();
+        });
         // Validate before consuming the weights bank: closure reconstruction can dereference
         // replaced_by and routing indices.
         validate_import_routing_tables(compiled);
         if (require_weights_bank) {
-            if (decrypted_stream.peek() == std::char_traits<char>::eof()) {
+            if (!bank_section) {
                 OPENVINO_THROW("Missing ORC weights bank container");
             }
-            consume_weights_bank(decrypted_stream);
+            consume_weights_bank(*bank_section);
         }
     } else {
-        while (!root.done() && peek_child_header(stream).type == CompiledModelDesc::kOrcType) {
-            consume_submodel(stream);
-        }
+        auto bank_section = consume_submodels(stream, [&] {
+            return root.remaining();
+        });
         // Validate before consuming the weights bank: closure reconstruction can dereference
         // replaced_by and routing indices.
         validate_import_routing_tables(compiled);
         if (require_weights_bank) {
-            if (root.done()) {
+            if (!bank_section) {
                 OPENVINO_THROW("Missing ORC weights bank container");
             }
-            consume_weights_bank(stream);
-        } else if (!root.done()) {
+            consume_weights_bank(*bank_section);
+        } else if (bank_section) {
             OPENVINO_THROW("Unexpected ORC child after CompiledModelDesc containers");
         }
         root.expect_end();
@@ -2042,6 +2103,17 @@ void ov::npuw::CompiledModel::set_weights_bank(std::shared_ptr<ov::npuw::weights
 
 void ov::npuw::CompiledModel::finalize_weights_bank() {
     LOG_INFO("Finalizing weights bank...");
+    // A bank is shared by name between models and keeps the first allocation of every weight, so models with
+    // different NPUW_WEIGHTS_BANK_NONCOHERENT values get the first model's policy (a warning is logged here, before
+    // the async work starts)
+    for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
+        const auto& desc = m_compiled_submodels[idx];
+        if ((desc.compiled_model || desc.replaced_by) &&
+            ov::npuw::util::starts_with(submodel_device(desc.replaced_by.value_or(idx)), "NPU")) {
+            m_weights_bank->claim_noncoherent_policy(m_cfg.get<::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT>());
+            break;
+        }
+    }
     auto finalize_weights = [&, this]() {
         // Register lazy tensors
         for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
@@ -2062,12 +2134,17 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                                             comp_model_desc.zerops.size());
 
             std::string preferred_device = submodel_device(real_idx);
+            // NPUW_WEIGHTS_BANK_NONCOHERENT (default YES): allocate NPU-only weights as write-combined
+            // (non-snooped) memory.
+            // Set NPUW_WEIGHTS_BANK_NONCOHERENT=NO to keep them in regular cacheable memory.
+            const bool noncoherent_weights = m_cfg.get<::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT>();
             for (std::size_t tidx = 0; tidx < comp_model_desc.lazy_closure.size(); ++tidx) {
                 if (comp_model_desc.closure.unsafe_get().closure[tidx]) {
                     continue;  // host-side closure
                 }
                 ov::AnyMap params;
-                if (!this->is_read_by_host(idx, tidx) && ov::npuw::util::starts_with(preferred_device, "NPU")) {
+                if (noncoherent_weights && !this->is_read_by_host(idx, tidx) &&
+                    ov::npuw::util::starts_with(preferred_device, "NPU")) {
                     params.insert(ov::intel_npu::tensor_type(ov::intel_npu::TensorType::INPUT));
                 }
                 comp_model_desc.closure.unsafe_get().closure_uid[tidx] =
@@ -2121,10 +2198,6 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
     }
 
     LOG_INFO("Done.");
-}
-
-void ov::npuw::CompiledModel::store_const_offsets(const std::shared_ptr<ov::Model>& model) {
-    m_const_to_offset = ov::npuw::s11n::collect_const_offsets(model);
 }
 
 void ov::npuw::CompiledModel::detach_memory() {
@@ -3311,6 +3384,7 @@ void ov::npuw::CompiledModel::implement_properties() {
                           BIND(npuw::unfold_ireqs, NPUW_UNFOLD_IREQS),
                           BIND(npuw::weights_bank, NPUW_WEIGHTS_BANK),
                           BIND(npuw::weights_bank_alloc, NPUW_WEIGHTS_BANK_ALLOC),
+                          BIND(npuw::weights_bank_noncoherent, NPUW_WEIGHTS_BANK_NONCOHERENT),
                           BIND(npuw::cache_dir, NPUW_CACHE_DIR),
                           BIND(npuw::accuracy::check, NPUW_ACC_CHECK),
                           BIND(npuw::accuracy::threshold, NPUW_ACC_THRESH),

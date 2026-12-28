@@ -52,25 +52,9 @@ const util::MemoryProperties& AlignedBuffer::get_properties() const noexcept {
     return instance;
 }
 
-void AlignedBuffer::hint_evict() noexcept {}
+void AlignedBuffer::hint_evict(size_t, size_t) noexcept {}
 
-util::PrefetchToken AlignedBuffer::hint_prefetch() noexcept {
+util::PrefetchToken AlignedBuffer::hint_prefetch(size_t, size_t) noexcept {
     return {};
-}
-
-void AlignedBuffer::hint_evict(size_t offset, size_t size) noexcept {}
-
-void AlignedBuffer::invoke_evict(AlignedBuffer& buffer, size_t offset, size_t size) noexcept {
-    buffer.hint_evict(offset, size);
-}
-
-util::PrefetchToken AlignedBuffer::hint_prefetch_async(size_t, size_t) const noexcept {
-    return {};
-}
-
-util::PrefetchToken AlignedBuffer::invoke_hint_prefetch_async(const AlignedBuffer& buffer,
-                                                              size_t offset,
-                                                              size_t size) noexcept {
-    return buffer.hint_prefetch_async(offset, size);
 }
 }  // namespace ov

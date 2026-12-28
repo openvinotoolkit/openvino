@@ -44,7 +44,6 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/core/type/element_type.hpp"
-#include "openvino/util/pp.hpp"
 #include "partitioned_mem_blk.h"
 #include "selective_build.h"
 #include "shape_inference/shape_inference_cpu.hpp"
@@ -656,6 +655,11 @@ std::string Node::getPrimitiveDescriptorType() const {
 
 #undef SEARCH_TYPE
 
+    // an intrinsics kernel tagged with its ISA only (a jit kernel for this ISA is named after "jit")
+    if (type == impl_desc_type::asimd) {
+        add_type("asimd");
+    }
+
     if (type == impl_desc_type::unknown) {
         str_type = "unknown";
     } else if (str_type.empty()) {
@@ -755,6 +759,10 @@ static void fetchRawMemory(const MemoryPtr& mem) {
     if (mem->isDefined()) {
         block->resize(mem->getSize());
     }
+}
+
+void Node::invalidateDynamicPreparationCache() noexcept {
+    lastInputDims.clear();
 }
 
 void Node::updateShapes() {
@@ -2003,7 +2011,7 @@ void Node::fuseDQScales(const float* scaleData, const size_t scaleSize) {
             DQScales[i] *= scaleData[i];
         }
     }
-    if (std::all_of(DQScales.begin(), DQScales.end(), [OV_CAPTURE_CPY_AND_THIS](float val) {
+    if (std::all_of(DQScales.begin(), DQScales.end(), [=, this](float val) {
             return (val == DQScales[0]);
         })) {
         DQScales.resize(1);

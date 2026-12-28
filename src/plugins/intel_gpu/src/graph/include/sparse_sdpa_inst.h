@@ -21,6 +21,11 @@ public:
     program_node& input(size_t index = 0) const {
         return get_dependency(index);
     }
+
+    // Output shape is derived from layouts only, so no host readback.
+    std::vector<size_t> get_shape_infer_dependencies() const override {
+        return {};
+    }
 };
 using sparse_sdpa_node = typed_program_node<sparse_sdpa>;
 

@@ -7,17 +7,21 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "../../../src/plugin/transformations_pipeline.cpp"
+#include "common_test_utils/ov_test_utils.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/transformations_pipeline.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/node.hpp"
 #include "openvino/core/node_vector.hpp"
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/op/constant.hpp"
@@ -25,13 +29,12 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/pass/manager.hpp"
-#include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
+#include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
 #include "test_utils.h"
-
-#include "../../../src/plugin/transformations_pipeline.cpp"
+#include "transformations/init_node_info.hpp"
 
 using namespace tests;
 
@@ -125,6 +128,91 @@ std::shared_ptr<ov::Model> create_xattention_paged_attention_model() {
     return model;
 }
 
+// A plain (non-XAttention) PagedAttention model: 2 query heads over 2 KV heads, head size 64.
+// with_alibi / with_qq_bias add the inputs (the K cache layout does not depend on them).
+std::shared_ptr<ov::Model> create_paged_attention_model(bool with_alibi, bool with_qq_bias) {
+    constexpr int64_t num_heads = 2;
+    constexpr int64_t head_size = 64;
+
+    auto query = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, num_heads * head_size});
+    auto key = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, num_heads * head_size});
+    auto value = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, num_heads * head_size});
+    auto key_cache = std::make_shared<v0::Parameter>(element::dynamic, PartialShape::dynamic(4));
+    auto value_cache = std::make_shared<v0::Parameter>(element::dynamic, PartialShape::dynamic(4));
+    auto past_lens = std::make_shared<v0::Parameter>(element::i32, PartialShape{-1});
+    auto subsequence_begins = std::make_shared<v0::Parameter>(element::i32, PartialShape{-1});
+    auto block_indices = std::make_shared<v0::Parameter>(element::i32, PartialShape{-1});
+    auto block_indices_begins = std::make_shared<v0::Parameter>(element::i32, PartialShape{-1});
+    auto scale = v0::Constant::create(element::f32, Shape{}, {0.125f});
+    auto sliding_window = v0::Constant::create(element::i32, Shape{}, {0});
+    auto alibi_slopes = with_alibi ? v0::Constant::create(element::f32, Shape{num_heads}, {-0.5f, -0.25f})
+                                   : v0::Constant::create(element::f32, Shape{0}, {});
+    auto max_context_len = std::make_shared<v0::Parameter>(element::i32, PartialShape{});
+    auto score_aggregation_window = v0::Constant::create(element::i32, Shape{}, {0});
+    auto rotated_block_indices = v0::Constant::create(element::i32, Shape{0}, {});
+    auto rotation_deltas = v0::Constant::create(element::i32, Shape{0}, {});
+    auto rotation_trig_lut = v0::Constant::create(element::f32, Shape{0}, {});
+    auto xattention_threshold = v0::Constant::create(element::f32, Shape{0}, {});
+    auto xattention_block_size = v0::Constant::create(element::i32, Shape{}, {64});
+    auto xattention_stride = v0::Constant::create(element::i32, Shape{}, {8});
+    auto sinks = v0::Constant::create(element::f16, Shape{0}, {});
+    auto adaptive_rkv_start_size = v0::Constant::create(element::i32, Shape{}, {0});
+    auto adaptive_rkv_evictable_sizes = v0::Constant::create(element::i32, Shape{0}, {});
+    auto adaptive_rkv_diversity_block_set_indices = v0::Constant::create(element::i32, Shape{0}, {});
+    auto adaptive_rkv_diversity_block_set_indices_begins = v0::Constant::create(element::i32, Shape{0}, {});
+    auto token_type_ids = v0::Constant::create(element::i32, Shape{0}, {});
+    ParameterVector parameters{query, key, value, key_cache, value_cache, past_lens, subsequence_begins, block_indices, block_indices_begins, max_context_len};
+    // qq_bias is recognised the way ops/paged_attention.cpp does: a dynamically shaped Parameter.
+    Output<Node> qq_bias = v0::Constant::create(element::u8, Shape{0}, {});
+    Output<Node> qq_bias_begins = v0::Constant::create(element::i32, Shape{0}, {});
+    if (with_qq_bias) {
+        auto qq_bias_param = std::make_shared<v0::Parameter>(element::u8, PartialShape{-1});
+        auto qq_bias_begins_param = std::make_shared<v0::Parameter>(element::i32, PartialShape{-1});
+        parameters.push_back(qq_bias_param);
+        parameters.push_back(qq_bias_begins_param);
+        qq_bias = qq_bias_param;
+        qq_bias_begins = qq_bias_begins_param;
+    }
+
+    key_cache->set_friendly_name("key_cache");
+    value_cache->set_friendly_name("value_cache");
+
+    auto pa = std::make_shared<op::PagedAttentionExtension>(OutputVector{query,
+                                                                         key,
+                                                                         value,
+                                                                         key_cache,
+                                                                         value_cache,
+                                                                         past_lens,
+                                                                         subsequence_begins,
+                                                                         block_indices,
+                                                                         block_indices_begins,
+                                                                         scale,
+                                                                         sliding_window,
+                                                                         alibi_slopes,
+                                                                         max_context_len,
+                                                                         score_aggregation_window,
+                                                                         rotated_block_indices,
+                                                                         rotation_deltas,
+                                                                         rotation_trig_lut,
+                                                                         xattention_threshold,
+                                                                         xattention_block_size,
+                                                                         xattention_stride,
+                                                                         sinks,
+                                                                         adaptive_rkv_start_size,
+                                                                         adaptive_rkv_evictable_sizes,
+                                                                         adaptive_rkv_diversity_block_set_indices,
+                                                                         adaptive_rkv_diversity_block_set_indices_begins,
+                                                                         token_type_ids,
+                                                                         qq_bias,
+                                                                         qq_bias_begins});
+    pa->get_rt_info()["num_k_heads"] = num_heads;
+    pa->get_rt_info()["k_head_size"] = head_size;
+    pa->get_rt_info()["num_v_heads"] = num_heads;
+    pa->get_rt_info()["v_head_size"] = head_size;
+
+    return std::make_shared<Model>(OutputVector{pa->output(0)}, parameters);
+}
+
 std::shared_ptr<v0::Parameter> find_parameter_by_name(const std::shared_ptr<const ov::Model>& model,
                                                       const std::string& friendly_name) {
     for (const auto& parameter : model->get_parameters()) {
@@ -135,18 +223,27 @@ std::shared_ptr<v0::Parameter> find_parameter_by_name(const std::shared_ptr<cons
     return nullptr;
 }
 
-std::shared_ptr<ov::Model> create_compressed_fc_model(bool dynamic_data, bool transpose_b, size_t output_features, size_t group_size, bool transpose_scale) {
+std::shared_ptr<ov::Model> create_compressed_fc_model(bool dynamic_data,
+                                                      bool transpose_b,
+                                                      size_t output_features,
+                                                      size_t group_size,
+                                                      bool transpose_scale,
+                                                      ov::element::Type weights_type) {
     constexpr size_t input_features = 128;
     auto data_shape = dynamic_data ? PartialShape{-1, -1, input_features} : PartialShape{1, 4, input_features};
-    auto weight_shape = transpose_b ? Shape{output_features, input_features}
-                                    : Shape{input_features, output_features};
+    auto weight_shape = transpose_b ? Shape{output_features, input_features} : Shape{input_features, output_features};
     auto scale_shape = transpose_scale ? Shape{output_features, input_features / group_size} : Shape{input_features / group_size, output_features};
 
     auto data = std::make_shared<v0::Parameter>(element::f16, data_shape);
-    auto weights = std::make_shared<v0::Constant>(element::u4, weight_shape);
+    auto weights = std::make_shared<v0::Constant>(weights_type, weight_shape);
     auto scale = std::make_shared<v0::Constant>(element::f16, scale_shape);
     auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
     auto fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(data, weights, bias, scale, element::f16, transpose_b, transpose_scale);
+    data->set_friendly_name("data");
+    weights->set_friendly_name("weights");
+    scale->set_friendly_name("scale");
+    bias->set_friendly_name("bias");
+    fc->set_friendly_name("fc");
     return std::make_shared<ov::Model>(OutputVector{fc}, ParameterVector{data});
 }
 
@@ -175,7 +272,7 @@ TEST_P(DynamicQuantizeTransformPipelineTest, HandlesWeightLayout) {
     config.set_property(ov::intel_gpu::use_onednn(true));
     config.set_user_property(ov::hint::dynamic_quantization_group_size(64));
 
-    auto model = create_compressed_fc_model(dynamic_data, transpose_b, output_features, 64, transpose_b);
+    auto model = create_compressed_fc_model(dynamic_data, transpose_b, output_features, 64, transpose_b, element::u4);
     config.finalize(context.get(), model.get());
 
     ov::intel_gpu::TransformationsPipeline pipeline(config, context);
@@ -194,46 +291,97 @@ INSTANTIATE_TEST_SUITE_P(smoke_DynamicQuantization,
                                          DynamicQuantizeParams{true, true, 16, true},
                                          DynamicQuantizeParams{true, false, 16, true}));
 
-using DynamicQuantizeScaleGroupParams = std::tuple<size_t, bool>;
+struct DynamicQuantizeScaleGroupParams {
+    size_t group_size;
+    bool transpose_scale;
+    ov::element::Type weights_type;
+    ov::element::Type activation_type;
+};
 
-class DynamicQuantizeScaleGroupPipelineTest : public testing::TestWithParam<DynamicQuantizeScaleGroupParams> {};
+class DynamicQuantizeScaleGroupPipelineTest : public TransformationTestsF, public testing::WithParamInterface<DynamicQuantizeScaleGroupParams> {
+public:
+    static std::string get_test_case_name(const testing::TestParamInfo<DynamicQuantizeScaleGroupParams>& info) {
+        const auto& param = info.param;
+        std::ostringstream result;
+        result << "Group" << param.group_size << "_TransposeScale" << param.transpose_scale << "_Weights" << param.weights_type;
+        return result.str();
+    }
+
+    static std::shared_ptr<ov::Model> get_model(const DynamicQuantizeScaleGroupParams& param) {
+        return create_compressed_fc_model(true, true, 256, param.group_size, param.transpose_scale, param.weights_type);
+    }
+
+    static std::shared_ptr<ov::Model> get_model_ref(const DynamicQuantizeScaleGroupParams& param) {
+        auto source_model = get_model(param);
+        ov::pass::InitNodeInfo{}.run_on_model(source_model);
+        auto fc = ov::as_type_ptr<ov::intel_gpu::op::FullyConnectedCompressed>(source_model->get_results().front()->input_value(0).get_node_shared_ptr());
+        if (param.activation_type == element::f16) {
+            return source_model;
+        }
+
+        ov::op::internal::DynamicQuantize::Attributes attrs;
+        attrs.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+        attrs.quantization_dt = param.activation_type;
+        attrs.scale_dt = element::f16;
+        attrs.group_sizes = {1, 1, 64};
+        auto dq = std::make_shared<ov::op::internal::DynamicQuantize>(fc->input_value(0), attrs);
+        auto weight_zp = std::make_shared<ov::intel_gpu::op::Placeholder>();
+        auto activation_zp = std::make_shared<ov::intel_gpu::op::Placeholder>();
+        auto precomputed_reduction = std::make_shared<ov::intel_gpu::op::Placeholder>();
+        auto new_fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(dq->output(0),
+                                                                                    fc->input_value(1),
+                                                                                    fc->input_value(2),
+                                                                                    fc->input_value(3),
+                                                                                    weight_zp,
+                                                                                    dq->output(1),
+                                                                                    activation_zp,
+                                                                                    precomputed_reduction,
+                                                                                    fc->get_output_type(),
+                                                                                    fc->get_transpose_b(),
+                                                                                    fc->get_transpose_b_scale(),
+                                                                                    fc->get_transpose_b_zp(),
+                                                                                    fc->get_weights_layout());
+        ov::copy_runtime_info(fc, {dq, weight_zp, activation_zp, precomputed_reduction, new_fc});
+        return std::make_shared<ov::Model>(ov::OutputVector{new_fc}, source_model->get_parameters());
+    }
+};
 
 TEST_P(DynamicQuantizeScaleGroupPipelineTest, RespectsWeightScaleGroups) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
+        test_skipped = true;
         GTEST_SKIP() << "Dynamic quantization requires IMMAD support";
     }
 
-    const auto& [group_size, transpose_scale] = GetParam();
+    const auto& param = GetParam();
     auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
     auto config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::use_onednn(true));
     config.set_user_property(ov::hint::dynamic_quantization_group_size(64));
-    auto model = create_compressed_fc_model(true, true, 256, group_size, transpose_scale);
+    model = get_model(param);
+    model_ref = get_model_ref(param);
     config.finalize(context.get(), model.get());
     ASSERT_TRUE(config.get_use_onednn());
     ASSERT_EQ(config.get_dynamic_quantization_group_size(), 64);
 
     ov::intel_gpu::TransformationsPipeline pipeline(config, context);
     pipeline.apply(model);
-
-    const auto ops = model->get_ordered_ops();
-    const auto it = std::find_if(ops.begin(), ops.end(), [](const auto& node) {
-        return ov::is_type<ov::intel_gpu::op::FullyConnectedCompressed>(node);
-    });
-    ASSERT_NE(it, ops.end());
-    const auto fc = ov::as_type_ptr<ov::intel_gpu::op::FullyConnectedCompressed>(*it);
-    ASSERT_EQ(fc->get_transpose_b_scale(), transpose_scale);
-    const auto activation = fc->get_input_node_shared_ptr(0);
-    if (group_size == 16) {
-        EXPECT_EQ(fc->get_input_element_type(0), element::f16);
-        EXPECT_FALSE(ov::is_type<ov::op::internal::DynamicQuantize>(activation));
-    } else {
-        EXPECT_TRUE(ov::is_type<ov::op::internal::DynamicQuantize>(activation));
-    }
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke_DynamicQuantization, DynamicQuantizeScaleGroupPipelineTest, testing::Combine(testing::Values(16, 32, 64), testing::Bool()));
+INSTANTIATE_TEST_SUITE_P(smoke_DynamicQuantization,
+                         DynamicQuantizeScaleGroupPipelineTest,
+                         testing::Values(DynamicQuantizeScaleGroupParams{16, false, element::u8, element::f16},
+                                         DynamicQuantizeScaleGroupParams{16, true, element::u8, element::f16},
+                                         DynamicQuantizeScaleGroupParams{32, false, element::u8, element::i8},
+                                         DynamicQuantizeScaleGroupParams{32, true, element::u8, element::i8},
+                                         DynamicQuantizeScaleGroupParams{64, false, element::u8, element::i8},
+                                         DynamicQuantizeScaleGroupParams{64, true, element::u8, element::i8},
+                                         DynamicQuantizeScaleGroupParams{16, false, element::f4e2m1, element::f8e4m3},
+                                         DynamicQuantizeScaleGroupParams{16, true, element::f4e2m1, element::f8e4m3},
+                                         DynamicQuantizeScaleGroupParams{16, false, element::f8e4m3, element::f8e4m3},
+                                         DynamicQuantizeScaleGroupParams{16, true, element::f8e4m3, element::f8e4m3}),
+                         DynamicQuantizeScaleGroupPipelineTest::get_test_case_name);
 
 TEST(XAttentionTransformPipelineTest, NormalizesByTokenFp16RtInfoToCompressedCacheLayout) {
     auto& engine = get_test_engine();
@@ -466,5 +614,73 @@ TEST_P(NormalizeMoEOutputReshapeTargetTypeTest, SupportsIntegralTargetTypes) {
 INSTANTIATE_TEST_SUITE_P(smoke,
                          NormalizeMoEOutputReshapeTargetTypeTest,
                          testing::Values(ov::element::i8, ov::element::i16, ov::element::i32, ov::element::i64, ov::element::u8, ov::element::u32));
+
+// The K page is token-major on every device, for every kind of page and inference precision (paged_attention.hpp):
+// the key_cache shape ConvertPagedAttnInputs gives a synthetic PA model through the real pipeline on the test device.
+// Run with --device_suffix for each GPU.
+struct KCacheLayoutParams {
+    ov::element::Type kv_cache_precision;
+    ov::internal::CacheQuantMode key_cache_quant_mode;
+    bool with_alibi;
+    bool with_qq_bias;
+    ov::element::Type inference_precision = ov::element::f16;
+};
+
+class PagedAttentionKCacheLayoutPipelineTest : public testing::TestWithParam<KCacheLayoutParams> {};
+
+TEST_P(PagedAttentionKCacheLayoutPipelineTest, PageIsTokenMajor) {
+    const auto& p = GetParam();
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = create_paged_attention_model(p.with_alibi, p.with_qq_bias);
+
+    auto config = get_test_default_config(engine);
+    config.set_user_property(ov::hint::kv_cache_precision(p.kv_cache_precision));
+    config.set_user_property(ov::hint::inference_precision(p.inference_precision));
+    config.set_user_property(ov::internal::key_cache_quant_mode(p.key_cache_quant_mode));
+    config.finalize(context.get(), model.get());
+    ASSERT_EQ(config.get_key_cache_quant_mode(), p.key_cache_quant_mode);
+
+    ov::intel_gpu::TransformationsPipeline pipeline(config, context);
+    pipeline.apply(model);
+
+    auto key_cache = find_parameter_by_name(model, "key_cache");
+    ASSERT_NE(key_cache, nullptr);
+    const auto key_shape = key_cache->get_partial_shape();
+    ASSERT_TRUE(key_shape.rank().is_static());
+    ASSERT_EQ(key_shape.rank().get_length(), 4);
+
+    const bool by_channel = p.kv_cache_precision.is_integral() && p.key_cache_quant_mode == ov::internal::CacheQuantMode::BY_CHANNEL;
+
+    // The comp is in the inference precision: i8 BY_CHANNEL keeps a (scale, zp) pair per channel after 16 tokens, u4
+    // packs a channel's 16 tokens into 8 bytes, i8 BY_TOKEN appends per-token pairs along the head dim.
+    const int64_t comp = 2 * static_cast<int64_t>(p.inference_precision.size());
+    int64_t block = 16;
+    int64_t head = 64;
+    if (by_channel) {
+        block = (p.kv_cache_precision == ov::element::u4 ? 8 : 16) + comp;
+    } else if (p.kv_cache_precision == ov::element::i8) {
+        head = 64 + comp;
+    }
+    EXPECT_TRUE(key_shape[0].is_dynamic());
+    EXPECT_EQ(key_shape[1].get_length(), 2);
+    EXPECT_EQ(key_shape[2].get_length(), block) << "key_cache " << key_shape;
+    EXPECT_EQ(key_shape[3].get_length(), head) << "key_cache " << key_shape;
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_PagedAttentionKCacheLayout,
+                         PagedAttentionKCacheLayoutPipelineTest,
+                         testing::Values(KCacheLayoutParams{ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL, false, false},
+                                         KCacheLayoutParams{ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL, false, false},
+                                         KCacheLayoutParams{ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL, true, false},
+                                         KCacheLayoutParams{ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL, false, true},
+                                         KCacheLayoutParams{ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL, true, false},
+                                         KCacheLayoutParams{ov::element::f16, ov::internal::CacheQuantMode::BY_CHANNEL, false, false},
+                                         KCacheLayoutParams{ov::element::f16, ov::internal::CacheQuantMode::BY_CHANNEL, true, true},
+                                         KCacheLayoutParams{ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN, false, false},
+                                         KCacheLayoutParams{ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN, true, true},
+                                         KCacheLayoutParams{ov::element::f32, ov::internal::CacheQuantMode::BY_TOKEN, false, false, ov::element::f32},
+                                         KCacheLayoutParams{ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN, false, false, ov::element::f32},
+                                         KCacheLayoutParams{ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL, false, false, ov::element::f32}));
 
 }  // namespace ov::test::intel_gpu

@@ -263,7 +263,7 @@ NearestNeighborUpsamplingFusion::NearestNeighborUpsamplingFusion() {
     auto mul = pattern::wrap_type<v1::Multiply>({reshape_1, mul_const});
     auto reshape_2 = pattern::wrap_type<v1::Reshape>({mul, concat_2});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_to_output = m.get_pattern_value_map();
 
         const auto reshape_2_node = ov::as_type_ptr<v1::Reshape>(pattern_to_output.at(reshape_2).get_node_shared_ptr());
