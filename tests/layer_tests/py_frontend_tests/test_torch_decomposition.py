@@ -40,8 +40,9 @@ def _compare(model, function, inputs):
     expected = function(*(value.clone() for value in inputs))
     expected = expected if isinstance(expected, (tuple, list)) else (expected,)
     # Snippets give unstable results for the subgraph of the native aten::log1p translator, which some decompositions
-    # use. These tests validate the conversion, so they do not depend on this CPU optimization.
-    compiled = ov.compile_model(model, "CPU", {"SNIPPETS_MODE": "DISABLE"})
+    # use. These tests validate the conversion, so they do not depend on this CPU optimization or on
+    # the default inference precision, which is lower than f32 on some CPUs.
+    compiled = ov.compile_model(model, "CPU", {"SNIPPETS_MODE": "DISABLE", "INFERENCE_PRECISION_HINT": "f32"})
     actual = compiled([value.clone().numpy() for value in inputs])
     assert len(actual) == len(expected)
     for index, value in enumerate(expected):
