@@ -45,10 +45,11 @@ ze_usm_resource import_dx_buffer(ze_engine* engine, shared_mem_params params) {
 
 ze_image_resource import_media_buffer(ze_engine* engine, shared_mem_params params) {
     auto ctx = engine->get_context();
+    auto device = engine->get_device();
     auto* cl_ctx_handle = ctx.ocl_handle<ocl_resource_type::context>();
     cl::ImageVA image(cl_ctx_handle, CL_MEM_READ_WRITE, params.surface, params.plane);
     OPENVINO_ASSERT(clRetainMemObject(image()) == CL_SUCCESS, "[GPU] clRetainMemObject failed");
-    return ze_import_image(image.get(), false);
+    return ze_import_image(image.get(), device.handle(), false);
 }
 
 ze_usm_resource import_os_handle(ze_engine* engine, const layout& layout, ov::intel_gpu::os_handle_param external_handle) {

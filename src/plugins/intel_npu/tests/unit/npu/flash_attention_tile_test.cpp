@@ -713,3 +713,74 @@ TEST_F(FlashAttentionTileTest, TwoTiles_WithMask_MatchesSDPA) {
 
     compare_vectors(actual, expected, 1e-5f, "TwoTiles_WithMask_MatchesSDPA");
 }
+
+// ============================================================================
+// Fully masked tiles (a sparse attention mask can hide a whole KV tile of a query)
+// ============================================================================
+
+namespace {
+
+// [1, 1, L, S] additive mask: the keys of [hidden_begin, hidden_end) are masked out with -inf for every query,
+// the others are causal within the visible part: the key s - visible_begin <= l
+ov::Tensor make_tile_hiding_mask(size_t L, size_t S, size_t hidden_begin, size_t hidden_end) {
+    ov::Tensor mask(ov::element::f32, {1, 1, L, S});
+    auto* data = mask.data<float>();
+    const size_t visible_begin = hidden_begin == 0 ? hidden_end : 0;
+    for (size_t l = 0; l < L; ++l) {
+        for (size_t s = 0; s < S; ++s) {
+            const bool hidden = s >= hidden_begin && s < hidden_end;
+            data[l * S + s] = (!hidden && s - visible_begin <= l) ? 0.0f : -std::numeric_limits<float>::infinity();
+        }
+    }
+    return mask;
+}
+
+void expect_two_tiles_match_sdpa(const ov::Tensor& mask, uint32_t seed) {
+    constexpr size_t L = 3, S = 6, E = 4;
+    auto Q = make_random_tensor(ov::element::f32, {1, 1, L, E}, seed);
+    auto K = make_random_tensor(ov::element::f32, {1, 1, S, E}, seed + 1);
+    auto V = make_random_tensor(ov::element::f32, {1, 1, S, E}, seed + 2);
+
+    const auto mask1 = slice_mask_s_dim(mask, 0, S / 2);
+    const auto mask2 = slice_mask_s_dim(mask, S / 2, S);
+    auto r1 = run_flash_attention_tile(Q, slice_s_dim(K, 0, S / 2), slice_s_dim(V, 0, S / 2), &mask1, {true, false});
+    auto r2 = run_flash_attention_tile(Q,
+                                       slice_s_dim(K, S / 2, S),
+                                       slice_s_dim(V, S / 2, S),
+                                       r1.output,
+                                       r1.output_max,
+                                       r1.output_sum,
+                                       &mask2,
+                                       {false, false});
+
+    const auto actual = normalize_output(r2.output, r2.output_sum);
+    const auto expected = run_sdpa_reference(Q, K, V, mask.data<const float>(), mask.get_shape());
+    compare_vectors(actual, expected, 1e-5f, "fully masked tile");
+}
+
+}  // namespace
+
+TEST_F(FlashAttentionTileTest, FullyMaskedTileBeforeVisibleTile_MatchesSDPA) {
+    expect_two_tiles_match_sdpa(make_tile_hiding_mask(3, 6, 0, 3), 1200);
+}
+
+TEST_F(FlashAttentionTileTest, FullyMaskedTileAfterVisibleTile_MatchesSDPA) {
+    expect_two_tiles_match_sdpa(make_tile_hiding_mask(3, 6, 3, 6), 1210);
+}
+
+TEST_F(FlashAttentionTileTest, RowWithoutKeys_StaysZeroAndFinite) {
+    auto Q = make_random_tensor(ov::element::f32, {1, 1, 2, 4}, 1220);
+    auto K = make_random_tensor(ov::element::f32, {1, 1, 3, 4}, 1221);
+    auto V = make_random_tensor(ov::element::f32, {1, 1, 3, 4}, 1222);
+    auto mask = make_filled_tensor(ov::element::f32, {1, 1, 2, 3}, -std::numeric_limits<float>::infinity());
+    // the second query attends the first key, the first one has no keys at all
+    mask.data<float>()[3] = 0.0f;
+
+    auto result = run_flash_attention_tile(Q, K, V, &mask, {true, true});
+    const auto output = tensor_to_f32(result.output);
+    const auto* data = output.data<const float>();
+    for (size_t ev = 0; ev < 4; ++ev) {
+        EXPECT_EQ(data[ev], 0.0f);
+        EXPECT_NEAR(data[4 + ev], V.data<const float>()[ev], 1e-5f);
+    }
+}

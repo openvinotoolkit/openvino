@@ -719,3 +719,18 @@ TEST(rope_gpu_fused_rms, head128) {
 TEST(rope_gpu_fused_rms, head128_dynamic) {
     run_rope_fused_rms(ov::PartialShape{1, 16, 7, 128}, 128, true);
 }
+
+// 12 rows of 4 work items along gws[2]: 4 heads share a 16-lane sub-group (head128 and head128_dynamic pack
+// along gws[1] instead: 5 and 7 rows give no divisor that fits)
+TEST(rope_gpu_fused_rms, head128_packed) {
+    run_rope_fused_rms(ov::PartialShape{1, 2, 12, 128}, 128, false);
+}
+
+TEST(rope_gpu_fused_rms, head256_packed_dynamic) {
+    run_rope_fused_rms(ov::PartialShape{1, 2, 6, 256}, 256, true);
+}
+
+// 32 work items per head: one head per workgroup with the local-memory reduction
+TEST(rope_gpu_fused_rms, head1024_local_memory) {
+    run_rope_fused_rms(ov::PartialShape{1, 2, 3, 1024}, 1024, false);
+}
