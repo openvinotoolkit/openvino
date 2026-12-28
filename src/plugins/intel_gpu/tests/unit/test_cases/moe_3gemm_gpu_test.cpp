@@ -209,10 +209,10 @@ TEST_P(moe_3gemm_gemv_scheme, accuracy_and_selected_path) {
     // node/params, including after cache import, to catch a silent fallback from U4_GROUP_LOAD8.
     auto generated = inst->get_impl()->m_manager->create_impl(inst->get_node(), *inst->get_impl_params());
     size_t checked = 0;
-    // U4_GROUP_LOAD8 where one token's top_k * intermediate / 16 subgroups cover all the hardware threads
+    // U4_GROUP_LOAD8 where one token's top_k * intermediate / 16 subgroups cover all the hardware threads (known ones only)
     const auto& info = engine.get_device_info();
-    const size_t threads = static_cast<size_t>(info.execution_units_count) * std::max<uint32_t>(info.num_threads_per_eu, 1);
-    const bool load8 = param.gate_up_type == data_types::u4 && param.down_type == data_types::u4 && top_k * intermediate / 16 >= threads;
+    const size_t threads = static_cast<size_t>(info.execution_units_count) * info.num_threads_per_eu;
+    const bool load8 = param.gate_up_type == data_types::u4 && param.down_type == data_types::u4 && threads != 0 && top_k * intermediate / 16 >= threads;
     for (const auto& source : generated->get_kernels_source()) {
         if (source->entry_point.find("moe_3gemm_swiglu_mlp_gate_up") == std::string::npos &&
             source->entry_point.find("moe_3gemm_swiglu_mlp_down") == std::string::npos) {
@@ -332,6 +332,9 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            MoeGemvSchemeParams{32, data_types::u4, data_types::u4, data_types::u4, false, true},
                                            MoeGemvSchemeParams{2, data_types::dynamic, data_types::u4, data_types::u4, true, true},
                                            MoeGemvSchemeParams{1, data_types::u8, data_types::u4, data_types::u8, false, true},
+                                           // top_k 16: 512 subgroups per token, load8 up to 512 threads: GPUs with 513 to 1024 threads check that
+                                           // it stays off
+                                           MoeGemvSchemeParams{1, data_types::u4, data_types::u4, data_types::u4, false, false, 16},
                                            // top_k 32: 1024 subgroups per token, so dGPUs up to 1024 threads (e.g. CI B50) take load8 too
                                            MoeGemvSchemeParams{1, data_types::u4, data_types::u4, data_types::u4, false, false, 32},
                                            MoeGemvSchemeParams{2, data_types::u4, data_types::u4, data_types::u4, true, false, 32},
@@ -1407,11 +1410,11 @@ INSTANTIATE_TEST_SUITE_P(smoke_sub128_group_size,
                                                               Moe3GemmTestParams{1, false, 128, 256, 4, 2, 32},
                                                               Moe3GemmTestParams{48, true, 128, 256, 4, 2, 32},
                                                               // u4 groups of 64 and sizes of whole 8-group loads: U4_GROUP_LOAD8 where one token's
-                                                              // top_k * inter / 16 subgroups cover all the hardware threads (128 for up to 128
+                                                              // top_k * inter / 16 subgroups cover all the hardware threads (256 for up to 256
                                                               // threads, 1024 for up to 1024), with fewer experts and other top_k than
                                                               // moe_3gemm_gemv_scheme
-                                                              Moe3GemmTestParams{1, true, 512, 1024, 4, 2, 64},
-                                                              Moe3GemmTestParams{2, true, 512, 1024, 4, 2, 64},
+                                                              Moe3GemmTestParams{1, true, 512, 2048, 4, 2, 64},
+                                                              Moe3GemmTestParams{2, true, 512, 2048, 4, 2, 64},
                                                               Moe3GemmTestParams{1, true, 512, 2048, 8, 8, 64})));
 
 // Batched GEMV: MTP/speculative decoding scenarios where token_num is 2-8.
@@ -1447,7 +1450,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_hidden_not_multiple_of_1024,
 // always fit the resident slots, so the batched GEMV kernels run on remapped slot ids; eight tokens can exceed
 // them and fall back to the per-expert loop. The fourth case calls execute() twice with new inputs of the same size,
 // so the second call's kernels read the slot-id buffer the first call allocated. The last four take U4_GROUP_LOAD8 on GPUs with
-// up to 128 or 1024 hardware threads (u4 groups of 64, sizes of whole 8-group loads, 128 or 1024 subgroups per token).
+// up to 256 or 1024 hardware threads (u4 groups of 64, sizes of whole 8-group loads, 256 or 1024 subgroups per token).
 INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_offload,
                          moe_3gemm_compressed_gpu_random,
                          ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX),
@@ -1455,8 +1458,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_offload,
                                                               Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4},
                                                               Moe3GemmTestParams{8, false, 256, 256, 8, 2, 256, false, 4},
                                                               Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4, 2},
-                                                              Moe3GemmTestParams{1, true, 512, 1024, 8, 2, 64, false, 4},
-                                                              Moe3GemmTestParams{2, true, 512, 1024, 8, 2, 64, false, 4},
+                                                              Moe3GemmTestParams{1, true, 512, 2048, 8, 2, 64, false, 4},
+                                                              Moe3GemmTestParams{2, true, 512, 2048, 8, 2, 64, false, 4},
                                                               Moe3GemmTestParams{1, true, 512, 4096, 16, 4, 64, false, 8},
                                                               Moe3GemmTestParams{2, true, 512, 4096, 16, 4, 64, false, 8})));
 
@@ -2766,14 +2769,13 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              // Per-GEMM routed dtypes next to a shared expert of its own: SHARED_MIXED needs 4-bit routed experts with
                              // groups of whole GEMV iterations, here an 8-bit down and 32-value groups
                              MoeMixedDtypeParams{1, {true}, {false, true}, 32}.with_shared({false}, SIZE_MAX).on_own_gemv(),
-                             // u4 groups of 64, sizes of whole 8-group loads, 128 subgroups per token (U4_GROUP_LOAD8 on GPUs with up
-                             // to 128 hardware threads): the SHARED_MIXED slot, and the shared expert's own GEMV on load8 (its N_BLOCK 16
-                             // dispatch) with routed u8 experts. The 8192 / 16384 inter sizes give 1024 subgroups, up to 1024 threads.
-                             MoeMixedDtypeParams{1, {true}, {true}, 64}.with_shared({false}, SIZE_MAX).with_sizes(512, 1024).in_routed_slot(),
-                             MoeMixedDtypeParams{4, {true}, {true}, 64}.with_shared({false}, SIZE_MAX).with_sizes(512, 1024).in_routed_slot(),
-                             MoeMixedDtypeParams{4, {false}, {false}, 64}.with_shared({true}, 0).with_sizes(512, 2048).on_own_gemv(),
-                             MoeMixedDtypeParams{1, {true}, {true}, 64}.with_shared({false}, SIZE_MAX).with_sizes(512, 8192).in_routed_slot(),
-                             MoeMixedDtypeParams{4, {false}, {false}, 64}.with_shared({true}, 0).with_sizes(512, 16384).on_own_gemv()),
+                             // u4 groups of 64, sizes of whole 8-group loads, 256 subgroups per token (U4_GROUP_LOAD8 on GPUs with up
+                             // to 256 hardware threads): the SHARED_MIXED slot, and the shared expert's own GEMV on load8 (its N_BLOCK 16
+                             // dispatch) with routed u8 experts. The 8192 inter size gives the slot 1024 subgroups, up to 1024 threads.
+                             MoeMixedDtypeParams{1, {true}, {true}, 64}.with_shared({false}, SIZE_MAX).with_sizes(512, 2048).in_routed_slot(),
+                             MoeMixedDtypeParams{4, {true}, {true}, 64}.with_shared({false}, SIZE_MAX).with_sizes(512, 2048).in_routed_slot(),
+                             MoeMixedDtypeParams{4, {false}, {false}, 64}.with_shared({true}, 0).with_sizes(512, 4096).on_own_gemv(),
+                             MoeMixedDtypeParams{1, {true}, {true}, 64}.with_shared({false}, SIZE_MAX).with_sizes(512, 8192).in_routed_slot()),
                          moe_3gemm_compressed_gpu_mixed_dtype::GetTestCaseName);
 
 // u3 experts: decode on the moe_3gemm_int3 batched GEMV, prefill on the moe_3gemm_int3_gemm int8 GEMMs where dynamic
