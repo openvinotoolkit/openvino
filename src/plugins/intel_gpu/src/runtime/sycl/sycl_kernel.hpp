@@ -47,6 +47,7 @@ public:
     void launch(::sycl::handler& cgh, const kernel_arguments_desc& args_desc) override;
 
     static void create_kernels(const ::sycl::context& ctx,
+                               const ::sycl::device& device,
                                std::shared_ptr<const std::vector<std::byte>> spirv_binary,
                                std::shared_ptr<const std::string> build_log,
                                std::vector<kernel::ptr>& out);
