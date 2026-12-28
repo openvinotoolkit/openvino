@@ -47,7 +47,7 @@ public:
      * @param adapterDesc Adapter-specific settings, not forwarded to the compiler. See "AdapterDescriptor".
      * @return A "WeightlessGraph" type of object.
      */
-    virtual std::shared_ptr<IGraph> compileWS(std::shared_ptr<ov::Model>&& model,
+    virtual std::shared_ptr<IGraph> compileWS(const std::shared_ptr<ov::Model>& model,
                                               const Config& config,
                                               const AdapterDescriptor& adapterDesc) const = 0;
 

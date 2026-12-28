@@ -13,8 +13,9 @@
 #include "blob_format_importers.hpp"
 #include "compiled_model.hpp"
 #include "hsm_format/batch_size_section.hpp"
+#include "hsm_format/compiler_schedules_pack_info_section.hpp"
+#include "hsm_format/compiler_schedules_sections.hpp"
 #include "hsm_format/compiler_version_section.hpp"
-#include "hsm_format/schedule_variants.hpp"
 #include "intel_npu/common/compiler_adapter_factory.hpp"
 #include "intel_npu/common/device_helpers.hpp"
 #include "intel_npu/common/icompiler_adapter.hpp"
@@ -72,7 +73,11 @@ size_t get_tile_count(std::string_view descriptor) {
  * @details A schedule compiled for N tiles needs a device with at least N tiles. Since import picks the first
  * schedule variant the device supports, the device runs the schedule using the most tiles it has.
  */
-void order_schedule_variants_by_preference(std::vector<std::shared_ptr<IGraph>>& graphs) {
+void order_graphs_by_preference(std::vector<std::shared_ptr<IGraph>>& graphs) {
+    if (graphs.size() < 2) {
+        return;
+    }
+
     const auto tile_count = [](const std::shared_ptr<IGraph>& graph) {
         const std::optional<std::string_view> descriptor = graph->get_compatibility_descriptor();
         return descriptor.has_value() ? get_tile_count(descriptor.value()) : 0;
@@ -80,6 +85,38 @@ void order_schedule_variants_by_preference(std::vector<std::shared_ptr<IGraph>>&
     std::stable_sort(graphs.begin(), graphs.end(), [&tile_count](const auto& lhs, const auto& rhs) {
         return tile_count(lhs) > tile_count(rhs);
     });
+}
+
+void register_compiler_schedules(HSMSectionsRegistry& registry, std::vector<std::shared_ptr<IGraph>>& graphs) {
+    std::vector<SectionID> priorityQueue;
+    std::map<SectionID, std::set<SectionID>> mainToInits;
+
+    order_graphs_by_preference(graphs);
+
+    for (const auto& graph : graphs) {
+        OPENVINO_ASSERT(graph, "Cannot register the schedules of a null graph");
+        std::optional<SectionID> mainScheduleId, initSchedulesId;
+
+        switch (graph->get_kind()) {
+        case GraphKind::Weightful:
+            priorityQueue.push_back(registry.register_section(std::make_shared<ELFMainScheduleSection>(graph)));
+            break;
+        case GraphKind::Weightless:
+            mainScheduleId = registry.register_section(std::make_shared<ELFMainScheduleSection>(graph));
+            initSchedulesId = registry.register_section(std::make_shared<ELFInitSchedulesSection>(graph));
+
+            priorityQueue.push_back(mainScheduleId.value());
+            mainToInits[mainScheduleId.value()].emplace(initSchedulesId.value());
+            break;
+        case GraphKind::Dynamic:
+            priorityQueue.push_back(registry.register_section(std::make_shared<DynamicScheduleSection>(graph)));
+            break;
+        default:
+            OPENVINO_THROW("Unknown graph type");
+        }
+    }
+
+    registry.register_section(std::make_shared<CompilerSchedulesPackInfoSection>(priorityQueue, mainToInits));
 }
 
 /**
@@ -506,8 +543,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         }
 
         check_weightless_cache_attribute_occurrence(model);
-        // The weightless graph keeps a reference to the model, as the source of its weights
-        return compiler->compileWS(std::shared_ptr<ov::Model>(modelToCompile), config, adapterDesc);
+        return compiler->compileWS(modelToCompile, config, adapterDesc);
     };
 
     try {
@@ -614,21 +650,14 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     hsmSectionsRegistry.register_section(std::make_shared<CompilerVersionSection>(localConfig.get<COMPILER_VERSION>()));
 
-    if (graphs.size() > 1) {
-        // One schedule variant per device variant of the compilation target, linked by a schedule variants section.
-        // Import picks the first variant, in this order, that the device supports. Registering the schedules here
-        // prevents the compiled model from registering the ones of its own graph alone.
-        std::vector<std::shared_ptr<IGraph>> scheduleVariants = graphs;
-        order_schedule_variants_by_preference(scheduleVariants);
-        register_schedule_variants(hsmSectionsRegistry, scheduleVariants);
-    }
+    register_compiler_schedules(hsmSectionsRegistry, graphs);
 
     std::shared_ptr<ov::ICompiledModel> compiledModel;
     try {
         compiledModel = std::make_shared<CompiledModel>(model,
                                                         shared_from_this(),
                                                         device,
-                                                        graphs.front(),
+                                                        graphs.size() == 1 ? graphs.front() : nullptr,
                                                         std::move(hsmSectionsRegistry),
                                                         localConfig,
                                                         unknownProperties);

@@ -39,7 +39,7 @@ public:
                                     const Config& config,
                                     const AdapterDescriptor& adapterDesc) const override;
 
-    std::shared_ptr<IGraph> compileWS(std::shared_ptr<ov::Model>&& model,
+    std::shared_ptr<IGraph> compileWS(const std::shared_ptr<ov::Model>& model,
                                       const Config& config,
                                       const AdapterDescriptor& adapterDesc) const override;
 

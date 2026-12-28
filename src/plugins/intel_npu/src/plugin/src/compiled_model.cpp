@@ -11,7 +11,6 @@
 #include "async_infer_request.hpp"
 #include "compiled_model_property_manager.hpp"
 #include "executor.hpp"
-#include "hsm_format/compiler_schedules_sections.hpp"
 #include "hsm_format/io_layouts_section.hpp"
 #include "hsm_format/read_write.hpp"
 #include "intel_npu/common/device_helpers.hpp"
@@ -68,23 +67,6 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
 
         _hsmSectionsRegistry.register_section(
             std::make_shared<IOLayoutsSection>(std::move(inputLayouts), std::move(outputLayouts)));
-    }
-
-    if (_graph != nullptr && !_hsmSectionsRegistry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) &&
-        !_hsmSectionsRegistry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE)) {
-        switch (_graph->get_kind()) {
-        case GraphKind::Weightless:
-            _hsmSectionsRegistry.register_section(std::make_shared<ELFInitSchedulesSection>(graph));
-            [[fallthrough]];
-        case GraphKind::Weightful:
-            _hsmSectionsRegistry.register_section(std::make_shared<ELFMainScheduleSection>(graph));
-            break;
-        case GraphKind::Dynamic:
-            _hsmSectionsRegistry.register_section(std::make_shared<DynamicScheduleSection>(graph));
-            break;
-        default:
-            OPENVINO_THROW("Unknown GraphKind");
-        }
     }
 
     syncEncryptionCallbacks(_hsmSectionsRegistry, config);
