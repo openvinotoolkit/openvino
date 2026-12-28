@@ -46,40 +46,51 @@
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/avg_pool.hpp"
+#include "openvino/op/batch_to_space.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/depth_to_space.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/group_conv.hpp"
-#include "openvino/op/group_normalization.hpp"
 #include "openvino/op/gru_cell.hpp"
 #include "openvino/op/gru_sequence.hpp"
 #include "openvino/op/histc.hpp"
-#include "openvino/op/log_softmax.hpp"
+#include "openvino/op/interpolate.hpp"
 #include "openvino/op/lstm_cell.hpp"
 #include "openvino/op/lstm_sequence.hpp"
+#include "openvino/op/max_pool.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/normalize_l2.hpp"
+#include "openvino/op/pad.hpp"
+#include "openvino/op/prelu.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/abs.hpp"
 #include "openvino/op/ceiling.hpp"
 #include "openvino/op/clamp.hpp"
 #include "openvino/op/reduce_mean.hpp"
+#include "openvino/op/reduce_min.hpp"
 #include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/rnn_cell.hpp"
 #include "openvino/op/rnn_sequence.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "scaled_dot_product_attention_shape_inference.hpp"
-#include "openvino/op/softmax.hpp"
+#include "openvino/op/slice.hpp"
+#include "openvino/op/space_to_batch.hpp"
+#include "openvino/op/split.hpp"
+#include "openvino/op/strided_slice.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/squeeze.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/paged_gated_delta_net.hpp"
@@ -277,7 +288,6 @@
 #include "openvino/op/reverse_sequence.hpp"
 #include "ov_ops/moe_compressed.hpp"
 #include "ov_ops/grouped_matmul_compressed.hpp"
-#include "ov_ops/rms.hpp"
 #include "openvino/op/roll.hpp"
 #include "openvino/op/shuffle_channels.hpp"
 #include "openvino/op/transpose.hpp"
@@ -821,26 +831,71 @@ void register_mixed_precision_marking(ov::pass::Manager& manager, const precisio
 }
 
 // True when data depends on a layer that ScaleDownSingleLayer scales, so it carries an activations scaling scale-up.
-// Normalizations consume the scale-up (EliminateScalarMul), and LPT moves no dequantization through (Log)Softmax.
-bool depends_on_scaled_layer(const ov::Output<ov::Node>& data) {
+// Follows only ops that the activations scaling LPT run moves a dequantization through: any other op keeps the scale-up
+// in front of it (Sigmoid, Softmax) or consumes it (normalizations, FakeQuantize).
+bool depends_on_scaled_layer(const ov::Output<ov::Node>& data, ov::element::Type infer_precision) {
+    // As ScaleDownSingleLayer selects them: ActivationsScaling skips a layer whose data input is not in the inference
+    // precision (INT8, kept in f32), and of the MOE experts it scales only GEMM2_BIAS_SWIGLU_CLAMP.
+    const auto is_scaled_layer = [infer_precision](const ov::Node* node) {
+        if (const auto* moe = ov::as_type<const ov::op::internal::MOECompressed>(node)) {
+            if (moe->get_config().expert_type != ov::op::internal::MOE::Expert_type::GEMM2_BIAS_SWIGLU_CLAMP) {
+                return false;
+            }
+        } else if (!ov::is_type_any_of<ov::op::v0::MatMul, ov::op::v1::Convolution, ov::op::v1::GroupConvolution, ov::op::v1::ConvolutionBackpropData>(node)) {
+            return false;
+        }
+        return node->get_input_element_type(0) == infer_precision;
+    };
+    // Dequantization ops and the ops of the LowPrecision transformations that ActivationsScaling keeps enabled, as they
+    // match them, except FakeQuantize and NormalizeL2, which absorb the scale. Integer data carries no scale-up.
+    const auto moves_scale_up = [](const ov::Node* node) {
+        if (ov::is_type<ov::op::v0::Convert>(node)) {
+            return node->get_input_element_type(0).is_real() && node->get_output_element_type(0).is_real();
+        }
+        return ov::is_type_any_of<ov::op::v1::Add,
+                                  ov::op::v1::Subtract,
+                                  ov::op::v1::Multiply,
+                                  ov::op::v0::Concat,
+                                  ov::op::v1::Reshape,
+                                  ov::op::v0::Squeeze,
+                                  ov::op::v0::Unsqueeze,
+                                  ov::op::v1::Transpose,
+                                  ov::op::v1::Gather,
+                                  ov::op::v7::Gather,
+                                  ov::op::v8::Gather,
+                                  ov::op::v1::Split,
+                                  ov::op::v1::VariadicSplit,
+                                  ov::op::v1::StridedSlice,
+                                  ov::op::v8::Slice,
+                                  ov::op::v1::Broadcast,
+                                  ov::op::v3::Broadcast,
+                                  ov::op::util::PadBase,
+                                  ov::op::v0::DepthToSpace,
+                                  ov::op::v1::BatchToSpace,
+                                  ov::op::v1::SpaceToBatch,
+                                  ov::op::v0::ShuffleChannels,
+                                  ov::op::v0::Interpolate,
+                                  ov::op::v4::Interpolate,
+                                  ov::op::v1::AvgPool,
+                                  ov::op::v1::MaxPool,
+                                  ov::op::v1::ReduceMax,
+                                  ov::op::v1::ReduceMin,
+                                  ov::op::v1::ReduceMean,
+                                  ov::op::v1::ReduceSum,
+                                  ov::op::v0::Relu,
+                                  ov::op::v0::Clamp,
+                                  ov::op::v0::PRelu>(node);
+    };
     bool found = false;
     std::unordered_set<ov::Node*> visited;
     ov::op::util::visit_path(
         data.get_node(),
         visited,
-        [&found](ov::Node* node) {
-            found = found || ov::is_type_any_of<ov::op::v0::MatMul, ov::op::v1::Convolution, ov::op::internal::MOECompressed>(node);
+        [&](ov::Node* node) {
+            found = found || is_scaled_layer(node);
         },
-        [&found](ov::Node* node) {
-            return found ||
-                   ov::is_type_any_of<ov::op::util::ShapeOfBase,
-                                      ov::op::internal::RMS,
-                                      ov::op::v6::MVN,
-                                      ov::op::v12::GroupNormalization,
-                                      ov::op::v1::Softmax,
-                                      ov::op::v8::Softmax,
-                                      ov::op::v5::LogSoftmax>(node) ||
-                   (ov::is_type<ov::op::v0::Convert>(node) && !node->get_input_element_type(0).is_real());
+        [&](ov::Node* node) {
+            return found || !(is_scaled_layer(node) || moves_scale_up(node));
         });
     return found;
 }
@@ -874,10 +929,12 @@ bool keep_add_out_of_activations_scaling(const std::shared_ptr<const ov::Node>& 
     const auto& other = (moved_port == 0) ? dq1 : dq0;
 
     const auto convert = moved.convert != nullptr ? moved.convert : ov::as_type_ptr<ov::op::v0::Convert>(moved.data.get_node_shared_ptr());
+    // Integer data carries no activations scaling scale-up: it moves only as a pure rescale of another activation, never
+    // with a zero point or past a constant (T5 mask), also in front of a normalization.
     if (convert != nullptr && !convert->get_input_element_type(0).is_real()) {
-        return has_const || moved.subtract != nullptr;  // integer data moves only as a pure rescale of another activation
+        return has_const || moved.subtract != nullptr;
     }
-    if (moved.subtract == nullptr || depends_on_scaled_layer(moved.data)) {
+    if (moved.subtract == nullptr || depends_on_scaled_layer(moved.data, infer_precision)) {
         return false;
     }
 
