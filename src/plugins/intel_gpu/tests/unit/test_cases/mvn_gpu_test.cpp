@@ -2012,6 +2012,8 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         // +-1.5e-19 with epsilon 0: the variance 2.25e-38 is normal, but each contribution divided by the size is not
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 0.f, 0.f, 1.5e-19f, 0.f, 0.f, 0.f},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 1024, 1024}, true, true, 0.f, 0.f, 1.5e-19f, 0.f, 0.f, 0.f},
+        // runs of eight +-1.5e-19: only block merges contribute to M2, each must stay normal
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 0.f, 0.f, 1.5e-19f, 0.f, 0.f, 0.f, 8},
         // 1e6 with one or seven +0.125 rows per block in groups 0-19 / 20-39 (40 groups): partial means relative to
         // their shifts must not be rounded to the ulp of 1e6
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 1e6f, 0.f, 0.f, 0.f, 0.125f, 1e-5f, 1, false, 640}));

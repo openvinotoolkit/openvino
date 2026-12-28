@@ -21,19 +21,22 @@
 
 // Means are carried as unevaluated sums hi + lo (a work-item's shift plus its relative mean) and reductions work on
 // differences to a reference partial, so relative means are never rounded to the ulp of the shift.
-// f32 keeps a raw M2, exact for small variances, and one pre-divided by the spatial size and 2^128 (both factors by
-// rsqrt(size) * 2^-64) that stays finite even when the variance overflows; the raw one is used unless it overflowed.
-// f32 means are kept in halved input units so differences of opposite extremes stay finite; M2_UNIT restores the
-// input units of squared products.
+// f32 keeps a raw M2 scaled by 2^32, so contributions to a normal variance stay normal, and one pre-divided by the
+// spatial size and 2^128 (both factors by rsqrt(size) * 2^-64) that stays finite even when the variance overflows;
+// the raw one is used unless it overflowed.
+// f32 means are kept in halved input units so differences of opposite extremes stay finite; M2_UNIT turns their
+// squared products into raw M2 units.
 #if INPUT0_TYPE_SIZE == 4
 #   define TO_STAT(x) ((x) * 0.5f)
 #   define FROM_STAT(x) ((x) * 2.f)
-#   define M2_UNIT 4.f
+#   define M2_UNIT 0x1p34f
+#   define RAW_TO_VAR 0x1p-32f
 #   define SCALE_M2(x) ((x) * (rsqrt((float)ITEMS_NUM) * 0x1p-63f))
 #else
 #   define TO_STAT(x) (x)
 #   define FROM_STAT(x) (x)
 #   define M2_UNIT 1.f
+#   define RAW_TO_VAR 1.f
 #   define SCALE_M2(x) (x)
 #endif
 #define NSTATS 5
@@ -66,7 +69,7 @@ inline void FUNC(mvn_fsv16_merge_stats)(float* n, float* hi, float* lo, float* m
     // n * frac <= min(n, nb): scale before squaring so an outlier cannot overflow d * d * n.
     const float w = (*n) * frac;
     const float ds = SCALE_M2(d);
-    *m2 += m2b + M2_UNIT * (d * (d * w));
+    *m2 += m2b + (M2_UNIT * d) * (d * w);
     *m2s += m2sb + ds * (ds * w);
     *n = total;
 }
@@ -121,7 +124,7 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
             mean = fma(d, frac, mean);
             const float w = (float)cnt * frac;
             const float ds = SCALE_M2(d);
-            m2 += bm2 + M2_UNIT * (d * (d * w));
+            m2 += bm2 + (cnt ? (M2_UNIT * d) * (d * w) : 0.f);
             m2s += bm2s + ds * (ds * w);
             cnt += ROWS;
         } else {
@@ -213,7 +216,7 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
             const __local float* s = slm + (i * FSV + l) * NSTATS;
             const float d = ((s[1] - rh) + (s[2] - rl)) - rel;
             const float ds = SCALE_M2(d);
-            gm2 += s[3] + M2_UNIT * ((s[0] * d) * d);
+            gm2 += s[3] + (s[0] > 0.f ? (M2_UNIT * d) * (s[0] * d) : 0.f);
             gm2s += fma(s[0] * ds, ds, s[4]);
         }
         float gh = rh, gl = rl + rel;
@@ -264,7 +267,7 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
         const __global float* s = p + g * FSV * NSTATS;
         const float d = ((s[1] - rh) + (s[2] - rl)) - rel;
         const float ds = SCALE_M2(d);
-        m2 += s[3] + M2_UNIT * ((s[0] * d) * d);
+        m2 += s[3] + (s[0] > 0.f ? (M2_UNIT * d) * (s[0] * d) : 0.f);
         m2s += fma(s[0] * ds, ds, s[4]);
     }
     float hi = rh, lo = rl + rel;
@@ -299,7 +302,7 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
         return;
     }
 #endif
-    const float var = fmax(tm2 / ITEMS_NUM, 0.f);
+    const float var = fmax(tm2 / ITEMS_NUM * RAW_TO_VAR, 0.f);
 #if defined EPS_OUTSIDE_SQRT
     inv_variances[flat_set * FSV + lane] = 1.f / (sqrt(var) + EPSILON);
 #else
@@ -318,3 +321,4 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
 #undef TO_STAT
 #undef FROM_STAT
 #undef M2_UNIT
+#undef RAW_TO_VAR
