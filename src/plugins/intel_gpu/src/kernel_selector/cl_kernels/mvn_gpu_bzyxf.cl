@@ -216,7 +216,10 @@ KERNEL(mvn_bzyxf_normalize)(
     unroll_for (uint f = 0; f < F_NUM; ++f) {
         const float mean = stats[(b * F_NUM + f) * 2];
         const float inv_std = stats[(b * F_NUM + f) * 2 + 1];
-        ACTIVATION_TYPE result = TO_ACTIVATION_TYPE(((float)input[in_idx + f] - mean) * inv_std);
+        const float v = (float)input[in_idx + f];
+        const float d = v - mean;
+        // Opposite extremes overflow v - mean while the normalized value is finite.
+        ACTIVATION_TYPE result = TO_ACTIVATION_TYPE(isinf(d) ? ((v * 0.5f - mean * 0.5f) * inv_std) * 2.f : d * inv_std);
 #if HAS_FUSED_OPS
         FUSED_OPS;
         output[out_idx + f] = FUSED_OPS_RESULT;

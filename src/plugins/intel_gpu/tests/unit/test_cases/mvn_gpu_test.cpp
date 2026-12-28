@@ -1956,6 +1956,8 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 256}, true, true, 0.f, 0.f, 1.5e-19f, 0.f, 0.f, 0.f, 8},
         // +-2e38: the variance overflows f32 unless the fallback M2 is scaled down
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 256}, true, true, 0.f, 0.f, 2e38f},
+        // 255 x 3e38 and one -3e38: the outlier minus the mean overflows, although its output is ~-15.97
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 256}, true, true, 3e38f, 0.f, 0.f, -3e38f},
         // +-2e19: the variance 4e38 overflows, yet a huge epsilon must still be applied (outputs +-2/3 and ~+-0.756)
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 256}, true, false, 0.f, 0.f, 2e19f, 0.f, 0.f, 1e19f},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 1, 1, 256}, true, true, 0.f, 0.f, 2e19f, 0.f, 0.f, 3e38f}));
