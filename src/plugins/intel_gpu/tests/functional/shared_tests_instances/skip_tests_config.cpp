@@ -188,8 +188,6 @@ const std::vector<std::regex>& disabled_test_patterns() {
             std::regex(R"(.*smoke_Check/ConstantResultSubgraphTest.Inference/SubgraphType=SINGLE_COMPONENT_IS=\[1,3,10,10\]_IT=i16_Device=GPU.*)"),
             // Issue: 126388
             std::regex(R"(.*smoke_outputTensorShapesForDynamicInput.*)"),
-            // Temporary excluded until IGC is updated to >= 2.40.13
-            std::regex(R"(.*mlir_GroupedMatMul_Compressed_2d3d/GroupedMatMulCompressedMlirTest\.Inference/.*Sub=full.*GrpSz=64.*)"),
 #endif
         };
         if (!isGPU1Present()) {

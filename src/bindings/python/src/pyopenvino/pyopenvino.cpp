@@ -26,6 +26,7 @@
 #    include "pyopenvino/graph/onnx_import/onnx_import.hpp"
 #endif
 #include "pyopenvino/core/async_infer_queue.hpp"
+#include "pyopenvino/core/attention_cache.hpp"
 #include "pyopenvino/core/compiled_model.hpp"
 #include "pyopenvino/core/core.hpp"
 #include "pyopenvino/core/extension.hpp"
@@ -292,6 +293,7 @@ PYBIND11_MODULE(_pyopenvino, m) {
     regmodule_graph_layout_helpers(m);
 
     regclass_CompiledModel(m);
+    regclass_AttentionCache(m);
     regclass_Version(m);
     regclass_ProfilingInfo(m);
     regclass_VariableState(m);

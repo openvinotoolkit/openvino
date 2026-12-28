@@ -68,7 +68,7 @@ bool mayRunInTiles(const VectorDims& srcDims, const VectorDims& order) {
             axes.push_back(axis);
         }
     }
-    if (axes.size() < 2 || rank[axes.back()] == nonUnit - 1) {
+    if (axes.size() < 2 || rank[axes.back()] + 1 == nonUnit) {
         return false;
     }
     // Size of the merged dim that ends at destination position pos
@@ -80,7 +80,7 @@ bool mayRunInTiles(const VectorDims& srcDims, const VectorDims& order) {
         return size;
     };
     size_t srcInnerPos = 0;
-    while (rank[axes[srcInnerPos]] != nonUnit - 1) {
+    while (rank[axes[srcInnerPos]] + 1 != nonUnit) {
         srcInnerPos++;
     }
     return mergedSize(axes.size() - 1) % blockSize == 0 && mergedSize(srcInnerPos) % blockSize == 0;
