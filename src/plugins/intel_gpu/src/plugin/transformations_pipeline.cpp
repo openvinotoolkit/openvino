@@ -830,9 +830,12 @@ void register_mixed_precision_marking(ov::pass::Manager& manager, const precisio
     }
 }
 
-// True when data depends on a layer that ScaleDownSingleLayer scales, so it carries an activations scaling scale-up.
-// Follows only ops that the activations scaling LPT run moves a dequantization through: any other op keeps the scale-up
-// in front of it (Sigmoid, Softmax) or consumes it (normalizations, FakeQuantize).
+// True when data carries the scale-up of a layer that ScaleDownSingleLayer scales. The activations scaling LPT run visits
+// the ops in topological order, so it has moved that scale-up through every op above the Add, or left it in front of the
+// op. The search follows the inputs that carry an op's scale (not the slope of a PRelu, for example). It stops at an op
+// that LPT left a dequantization in front of (a Concat with an input without one, a linear or align_corners
+// Interpolate), and at any op that no enabled LPT transformation matches, which keeps the scale-up in front of it
+// (Sigmoid, Softmax) or consumes it (normalizations).
 bool depends_on_scaled_layer(const ov::Output<ov::Node>& data, ov::element::Type infer_precision) {
     // As ScaleDownSingleLayer selects them: ActivationsScaling skips a layer whose data input is not in the inference
     // precision (INT8, kept in f32), and of the MOE experts it scales only GEMM2_BIAS_SWIGLU_CLAMP.
@@ -886,18 +889,45 @@ bool depends_on_scaled_layer(const ov::Output<ov::Node>& data, ov::element::Type
                                   ov::op::v0::Clamp,
                                   ov::op::v0::PRelu>(node);
     };
-    bool found = false;
-    std::unordered_set<ov::Node*> visited;
-    ov::op::util::visit_path(
-        data.get_node(),
-        visited,
-        [&](ov::Node* node) {
-            found = found || is_scaled_layer(node);
-        },
-        [&](ov::Node* node) {
-            return found || !(is_scaled_layer(node) || moves_scale_up(node));
-        });
-    return found;
+    // Inputs that carry the scale of the output: all inputs of Add, Concat and the dequantization ops, else the data input
+    // (not the shape, index, axes, pads or slope input).
+    const auto scale_inputs = [](const ov::Node* node) -> size_t {
+        return ov::is_type_any_of<ov::op::v1::Add, ov::op::v1::Subtract, ov::op::v1::Multiply, ov::op::v0::Concat>(node) ? node->get_input_size() : 1;
+    };
+    // True when LPT left a dequantization in front of the op, so its output carries no scale-up. Not for Add and the
+    // dequantization ops, which the search passes as parts of dequantizations: a moved Add rescales one input by a
+    // constant Multiply in front of it.
+    const auto kept_dequantization = [&scale_inputs](const ov::Node* node) {
+        if (ov::is_type_any_of<ov::op::v0::Convert, ov::op::v1::Add, ov::op::v1::Subtract, ov::op::v1::Multiply>(node)) {
+            return false;
+        }
+        for (size_t i = 0; i < scale_inputs(node); ++i) {
+            const auto input = node->get_input_node_shared_ptr(i);
+            if (ov::is_type<ov::op::v1::Multiply>(input) && ov::pass::low_precision::NetworkHelper::getDQConstBranchIndex(input).has_value()) {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::unordered_set<const ov::Node*> visited{data.get_node()};
+    std::vector<const ov::Node*> nodes{data.get_node()};
+    while (!nodes.empty()) {
+        const auto* node = nodes.back();
+        nodes.pop_back();
+        if (is_scaled_layer(node)) {
+            return true;
+        }
+        if (!moves_scale_up(node) || kept_dequantization(node)) {
+            continue;
+        }
+        for (size_t i = 0; i < scale_inputs(node); ++i) {
+            const auto* input = node->get_input_node_ptr(i);
+            if (visited.insert(input).second) {
+                nodes.push_back(input);
+            }
+        }
+    }
+    return false;
 }
 
 // AddTransformation callback of the activations scaling LPT run; true keeps the Add as it is.

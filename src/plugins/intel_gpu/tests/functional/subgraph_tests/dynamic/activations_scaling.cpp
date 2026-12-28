@@ -20,8 +20,10 @@
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/group_conv.hpp"
+#include "openvino/op/interpolate.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/power.hpp"
+#include "openvino/op/prelu.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/reshape.hpp"
@@ -36,7 +38,7 @@
 
 namespace {
 // Subgraph that computes the floating-point attention mask from the mask input
-enum class MaskComputation { none, rms, softmax, sigmoid, f32_matmul, gather_by_index };
+enum class MaskComputation { none, rms, softmax, sigmoid, f32_matmul, gather_by_index, interpolate, concat, prelu };
 
 // (floating-point attention mask input, value of the masked keys, computation of the mask)
 using MaskWithPositionBiasParams = std::tuple<bool, float, MaskComputation>;
@@ -56,14 +58,22 @@ using MaskWithPositionBiasParams = std::tuple<bool, float, MaskComputation>;
 // either. As the attended keys get exactly 1, the masked value can be lowest here. A MatMul that gives the mask back
 // can also be kept in f32: ActivationsScaling scales only layers whose data input is f16, so the mask carries no
 // scale-up. Or a scaled MatMul gives the mask back as indices into a constant table {0, 1}: LPT moves no scale-up through
-// a Convert to an integer type, so the indices are exact and the values gathered from the table carry none.
+// a Convert to an integer type, so the indices are exact and the values gathered from the table carry none. Or a scaled
+// MatMul gives the mask back through an op of a type that LPT can move a scale-up through, but rejects here, so the
+// scale-up of the MatMul stays in front of the op and its output carries none: a nearest Interpolate with align_corners
+// (LPT moves a scale-up only through a nearest Interpolate without align_corners), a Concat with the mask column, which
+// has no dequantization (LPT moves the scale-ups through a Concat only when every input has one), or a PRelu of the mask
+// with the MatMul output as the slope, which gives the nonnegative mask back whatever the slope (LPT moves a scale-up
+// only from the data input of a PRelu with a constant slope).
 //
 //          input                       bucket        attention_mask
 //            |                           |                 |
 //     +------+------+          Gather(bias table)  [Convert or MatMul +
 //     |      |      |                    |         RMS / Softmax / Sigmoid,
-//     |      |      |                    |         MatMul in f32, or MatMul +
-//     |      |      |                    |         Convert + Gather({0, 1})]
+//     |      |      |                    |         MatMul in f32, MatMul +
+//     |      |      |                    |         Convert + Gather({0, 1}),
+//     |      |      |                    |         or MatMul + Interpolate /
+//     |      |      |                    |         Concat / PRelu]
 //     |      |      |                    |                 |
 //  MatMul  MatMul  MatMul            Transpose       Subtract(1, x)
 //     |      |      |                    |                 |
@@ -94,6 +104,12 @@ public:
             name += "_after_f32_matmul";
         } else if (computation == MaskComputation::gather_by_index) {
             name += "_gathered_by_index";
+        } else if (computation == MaskComputation::interpolate) {
+            name += "_after_interpolate";
+        } else if (computation == MaskComputation::concat) {
+            name += "_after_concat";
+        } else if (computation == MaskComputation::prelu) {
+            name += "_after_prelu";
         }
         return masked_value == std::numeric_limits<float>::lowest() ? name : name + "_" + std::to_string(static_cast<int>(-masked_value));
     }
@@ -175,6 +191,24 @@ protected:
                 computed = std::make_shared<ov::op::v0::MatMul>(pair, identity, false, false);
                 if (computation == MaskComputation::f32_matmul) {
                     ov::disable_conversion(computed, ov::element::f16);
+                } else if (computation == MaskComputation::interpolate) {
+                    // Nearest upsampling of the last axis from 2 to 4 with align_corners maps output 0 to input 0.
+                    const ov::op::v4::Interpolate::InterpolateAttrs attrs(ov::op::v4::Interpolate::InterpolateMode::NEAREST,
+                                                                          ov::op::v4::Interpolate::ShapeCalcMode::SIZES,
+                                                                          {0, 0, 0},
+                                                                          {0, 0, 0},
+                                                                          ov::op::v4::Interpolate::CoordinateTransformMode::ALIGN_CORNERS);
+                    computed = std::make_shared<ov::op::v4::Interpolate>(computed,
+                                                                         ov::op::v0::Constant::create(ov::element::i64, {1}, {4}),
+                                                                         ov::op::v0::Constant::create(ov::element::f32, {1}, {2.f}),
+                                                                         ov::op::v0::Constant::create(ov::element::i64, {1}, {2}),
+                                                                         attrs);
+                } else if (computation == MaskComputation::concat) {
+                    // [batch, seq_len, 3]: the mask twice and the mask column
+                    computed = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{computed, column}, 2);
+                } else if (computation == MaskComputation::prelu) {
+                    // The mask is never negative, so PRelu gives it back whatever the slope.
+                    computed = std::make_shared<ov::op::v0::PRelu>(pair, computed);
                 }
             }
             mask_values = std::make_shared<ov::op::v8::Gather>(computed,
@@ -248,7 +282,10 @@ INSTANTIATE_TEST_SUITE_P(smoke_ActivationsScalingSDPAMaskWithPositionBias,
                                            MaskWithPositionBiasParams{true, std::numeric_limits<float>::lowest(), MaskComputation::softmax},
                                            MaskWithPositionBiasParams{true, std::numeric_limits<float>::lowest(), MaskComputation::sigmoid},
                                            MaskWithPositionBiasParams{true, std::numeric_limits<float>::lowest(), MaskComputation::f32_matmul},
-                                           MaskWithPositionBiasParams{true, std::numeric_limits<float>::lowest(), MaskComputation::gather_by_index}),
+                                           MaskWithPositionBiasParams{true, std::numeric_limits<float>::lowest(), MaskComputation::gather_by_index},
+                                           MaskWithPositionBiasParams{true, std::numeric_limits<float>::lowest(), MaskComputation::interpolate},
+                                           MaskWithPositionBiasParams{true, std::numeric_limits<float>::lowest(), MaskComputation::concat},
+                                           MaskWithPositionBiasParams{true, std::numeric_limits<float>::lowest(), MaskComputation::prelu}),
                          ActivationsScalingSDPAMaskWithPositionBias::getTestCaseName);
 
 // gamma * data / sqrt(mean(data^2) + eps) over the last axis, which the GPU plugin fuses into RMS
