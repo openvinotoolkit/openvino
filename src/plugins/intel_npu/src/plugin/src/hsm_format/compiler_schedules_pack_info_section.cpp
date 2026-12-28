@@ -25,9 +25,8 @@ constexpr size_t MINIMUM_SECTION_SIZE = 2 * sizeof(uint16_t);
 
 namespace intel_npu {
 
-CompilerSchedulesPackInfoSection::CompilerSchedulesPackInfoSection(
-    std::vector<SectionID> priority_queue,
-    std::map<SectionID, std::set<SectionID>> main_to_inits)
+CompilerSchedulesPackInfoSection::CompilerSchedulesPackInfoSection(std::vector<SectionID> priority_queue,
+                                                                   std::map<SectionID, SectionID> main_to_inits)
     : ISection(SectionTypeCode::COMPILER_SCHEDULES_PACK_INFO),
       m_priority_queue(std::move(priority_queue)),
       m_main_to_inits(std::move(main_to_inits)),
@@ -52,15 +51,14 @@ std::vector<std::shared_ptr<CREToken>> CompilerSchedulesPackInfoSection::get_cre
                 break;
             }
 
-            for (const SectionID& init_schedule_section_id : m_main_to_inits.at(*priority_queue_it)) {
-                OPENVINO_ASSERT(all_registered_sections.contains(init_schedule_section_id));
-                OPENVINO_ASSERT(all_registered_sections.at(init_schedule_section_id)->get_type() ==
-                                *ELF_INIT_SCHEDULES_TYPE);
+            const SectionID& init_schedule_section_id = m_main_to_inits.at(*priority_queue_it);
+            OPENVINO_ASSERT(all_registered_sections.contains(init_schedule_section_id));
+            OPENVINO_ASSERT(all_registered_sections.at(init_schedule_section_id)->get_type() ==
+                            *ELF_INIT_SCHEDULES_TYPE);
 
-                subexpression.push_back(CRE::AND_PTR);
-                subexpression.push_back(ELF_INIT_SCHEDULES_TYPE);
-                subexpression.push_back(std::make_shared<SectionID>(init_schedule_section_id));
-            }
+            subexpression.push_back(CRE::AND_PTR);
+            subexpression.push_back(ELF_INIT_SCHEDULES_TYPE);
+            subexpression.push_back(std::make_shared<SectionID>(init_schedule_section_id));
             break;
         }
         case SectionTypeCode::DYNAMIC_SCHEDULE: {
@@ -104,19 +102,12 @@ void CompilerSchedulesPackInfoSection::encode(const ov::runtime::hsm::SectionSin
     const uint16_t main_to_inits_size = m_main_to_inits.size();
     sink(ov::util::as_memory_view(main_to_inits_size));
 
-    for (const auto& [main_section_id, inits_section_ids] : m_main_to_inits) {
+    for (const auto& [main_section_id, inits_section_id] : m_main_to_inits) {
         const uint16_t main_section_id_value = main_section_id.get_value();
         sink(ov::util::as_memory_view(main_section_id_value));
 
-        OPENVINO_ASSERT(inits_section_ids.size() <= std::numeric_limits<uint16_t>::max(),
-                        "Too many init schedules associated to a single main schedule");
-        const uint16_t inits_section_ids_size = inits_section_ids.size();
-        sink(ov::util::as_memory_view(inits_section_ids_size));
-
-        for (const auto& init_section_id : inits_section_ids) {
-            const uint16_t init_section_id_value = init_section_id.get_value();
-            sink(ov::util::as_memory_view(init_section_id_value));
-        }
+        const uint16_t inits_section_id_value = inits_section_id.get_value();
+        sink(ov::util::as_memory_view(inits_section_id_value));
     }
 }
 
@@ -178,11 +169,10 @@ std::optional<std::shared_ptr<ISection>> CompilerSchedulesPackInfoSection::decod
         return std::nullopt;
     }
 
-    std::map<SectionID, std::set<SectionID>> main_to_inits;
+    std::map<SectionID, SectionID> main_to_inits;
 
     while (main_to_inits_size--) {
-        uint16_t main_section_id_value, inits_section_ids_size;
-        std::set<SectionID> inits_section_ids;
+        uint16_t main_section_id_value, inits_section_id_value;
 
         if (!section.read(offset, sizeof(main_section_id_value), &main_section_id_value)) {
             return std::nullopt;
@@ -197,33 +187,17 @@ std::optional<std::shared_ptr<ISection>> CompilerSchedulesPackInfoSection::decod
         }
 
         offset += sizeof(main_section_id_value);
-        if (!section.read(offset, sizeof(inits_section_ids_size), &inits_section_ids_size)) {
+
+        if (!section.read(offset, sizeof(inits_section_id_value), &inits_section_id_value)) {
             return std::nullopt;
         }
-        offset += sizeof(inits_section_ids_size);
-        if (inits_section_ids_size * sizeof(section_id_value) > section_length - offset) {
-            logger.error("The number of init schedules IDs exceeds the remaining section size");
+        if (main_ids_in_queue.contains(inits_section_id_value)) {
+            logger.error("The ID %" PRIu16 "was used as both main and init schedule ID", section_id_value);
             return std::nullopt;
         }
 
-        while (inits_section_ids_size--) {
-            if (!section.read(offset, sizeof(section_id_value), &section_id_value)) {
-                return std::nullopt;
-            }
-            if (inits_section_ids.contains(section_id_value)) {
-                logger.error("The same init schedules section ID was used more than once for a single main schedule");
-                return std::nullopt;
-            }
-            if (main_ids_in_queue.contains(section_id_value)) {
-                logger.error("The ID %" PRIu16 "was used as both main and init schedule ID", section_id_value);
-                return std::nullopt;
-            }
-
-            offset += sizeof(section_id_value);
-            inits_section_ids.emplace(section_id_value);
-        }
-
-        main_to_inits.emplace(main_section_id_value, std::move(inits_section_ids));
+        offset += sizeof(inits_section_id_value);
+        main_to_inits.emplace(main_section_id_value, inits_section_id_value);
     }
 
     if (offset != section_length) {
