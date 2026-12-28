@@ -744,7 +744,9 @@ struct Moe3GemmReference {
         size_t num_experts = config.num_experts;
         size_t top_k = config.top_k;
 
-        std::vector<ov::float16> output(batch_size * seq_len * hidden_size, 0);
+        // mlp_reduce accumulates the per-expert f16 values in float and rounds once. Keep the reference's
+        // accumulation in float as well instead of introducing an extra f16 rounding after every expert.
+        std::vector<float> output(batch_size * seq_len * hidden_size, 0);
 
         for (size_t b = 0; b < batch_size; ++b) {
             for (size_t s = 0; s < seq_len; ++s) {
@@ -825,12 +827,15 @@ struct Moe3GemmReference {
                         for (size_t i = 0; i < inter_size; ++i) {
                             out_val += shared_act[i] * s_down_data[i * hidden_size + j];
                         }
-                        output[b * seq_len * hidden_size + s * hidden_size + j] += static_cast<ov::float16>(out_val * shared_scalar_gate);
+                        output[b * seq_len * hidden_size + s * hidden_size + j] += static_cast<float>(static_cast<ov::float16>(out_val * shared_scalar_gate));
                     }
                 }
             }
         }
-        return output;
+        std::vector<ov::float16> result(output.size());
+        for (size_t i = 0; i < output.size(); ++i)
+            result[i] = static_cast<ov::float16>(output[i]);
+        return result;
     }
 
     std::vector<ov::float16> run_reference_sigmoid(const std::vector<ov::float16>& hidden_states,
@@ -886,6 +891,7 @@ struct Moe3GemmReference {
     }
 
 private:
+    template <typename T>
     void apply_top_k_experts(size_t b,
                              size_t s,
                              const std::vector<ov::float16>& hidden_states,
@@ -893,7 +899,7 @@ private:
                              const std::vector<float>& w1_data,
                              const std::vector<float>& w2_data,
                              const std::vector<std::pair<float, size_t>>& top_k_normalized,
-                             std::vector<ov::float16>& output) {
+                             std::vector<T>& output) {
         const size_t hidden_size = config.hidden_size;
         const size_t inter_size = config.inter_size;
 
@@ -941,7 +947,7 @@ private:
                     float w2_val = w2_data[w2_r * w2_cols + j];
                     out_val += act[i] * w2_val;
                 }
-                output[b * config.seq_len * hidden_size + s * hidden_size + j] += static_cast<ov::float16>(out_val * weight);
+                output[b * config.seq_len * hidden_size + s * hidden_size + j] += static_cast<T>(static_cast<ov::float16>(out_val * weight));
             }
         }
     }
