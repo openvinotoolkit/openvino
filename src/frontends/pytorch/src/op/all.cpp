@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 #include "openvino/frontend/pytorch/node_context.hpp"
-#include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/reduce_logical_and.hpp"
 #include "utils.hpp"
@@ -14,6 +13,7 @@ using namespace ov::op;
 OutputVector translate_all(const NodeContext& context) {
     // aten::all(Tensor self) -> Tensor
     // aten::all.dim(Tensor self, int dim, bool keepdim=False) -> Tensor
+    // aten::all.dims(Tensor self, int[]? dim=None, bool keepdim=False) -> Tensor
     // aten::all.all_out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)
     // aten::all.out(Tensor self, int dim, bool keepdim=False, *, Tensor(a!) out) -> Tensor(a!)
     // aten::all.int(int[] self) -> bool
@@ -36,8 +36,14 @@ OutputVector translate_all(const NodeContext& context) {
         axes = get_axes_range(context, 0);
         out_id = 1;
     } else {
-        const auto dim = context.const_input<int64_t>(1);
-        axes = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {dim}));
+        if (context.input_is_none(1)) {
+            // aten::all.dims with dim=None reduces over all dimensions
+            axes = get_axes_range(context, 0);
+        } else {
+            // dim is a single int (aten::all.dim) or a list of ints (aten::all.dims);
+            // an empty list reduces nothing, which matches PyTorch
+            axes = context.get_input(1);
+        }
         if (!context.input_is_none(2)) {
             keep_dims = context.const_input<bool>(2);
         }
