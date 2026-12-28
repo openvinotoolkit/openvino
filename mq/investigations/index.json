@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 735,
+  "total": 736,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7960,6 +7960,17 @@
       "category": "Network",
       "signature_hash": "8d2e91f9bfbbf373",
       "pr_number": "41680"
+    },
+    {
+      "investigation_id": "2026-12-28-18-03-00-000-52340331176",
+      "run_id": "52340331176",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52340331176",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-28T18:03:00Z",
+      "title": "Bidirectional paged attention fails iGPU reference comparison",
+      "category": "Code Issue",
+      "signature_hash": "a28c280606e71e28",
+      "pr_number": "41146"
     }
   ]
 }

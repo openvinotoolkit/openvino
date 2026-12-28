@@ -4,10 +4,11 @@
   "signature_hash": "a28c280606e71e28",
   "title": "Bidirectional paged attention fails iGPU reference comparison",
   "category": "Code Issue",
-  "count": 7,
+  "count": 8,
   "first_seen": "2026-12-10T10:13:15Z",
-  "last_seen": "2026-12-28T08:42:40Z",
+  "last_seen": "2026-12-28T18:03:00Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52340331176",
     "https://github.com/openvinotoolkit/openvino/actions/runs/52247665288",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49804078899",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49467375690",
@@ -17,6 +18,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/48497220365"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41146",
     "https://github.com/openvinotoolkit/openvino/pull/41267",
     "https://github.com/openvinotoolkit/openvino/pull/41157",
     "https://github.com/openvinotoolkit/openvino/pull/40906",
@@ -26,6 +28,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/38866"
   ],
   "recent_timestamps": [
+    "2026-12-28T18:03:00Z",
     "2026-12-28T08:42:40Z"
   ],
   "rerun_search_string": null

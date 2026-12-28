@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-28-18-03-00-000-52340331176",
+  "timestamp": "2026-12-28T18:03:00Z",
+  "run_id": "52340331176",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52340331176",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41146",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41146",
+  "author": "byungilm",
+  "category": "Code Issue",
+  "title": "Bidirectional paged attention fails iGPU reference comparison",
+  "signature": "smoke_paged_attention_feature_bidir paged_attention_feature_test matches_reference exceeds tolerance at index|Code Issue",
+  "signature_hash": "a28c280606e71e28",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "OpenVINO GPU unit Tests: 1 failed of 25874 (smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6), exit code 255"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status gate failed because of the iGPU unit tests job"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_gpu/tests/unit/test_cases/paged_attention_gpu_test.h:2553: Failure",
+    "The difference between mem_ptr[i] and std::get<0>(ref_data)[i] is 0.00200653076171875, which exceeds tolerance ... tolerance evaluates to 0.0020000000949949026. at index=164352",
+    "[  FAILED  ] smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6"
+  ],
+  "root_cause": "Case /6 of the bidirectional paged-attention feature test exceeded the 0.002 FP16 tolerance by a hair (0.0020065 at index 164352). The same case and assertion failed in 7 earlier merge-queue runs on unrelated PRs (pattern a28c280606e71e28), with different indices and magnitudes. PR 41146 only changes MoE GEMV files (moe_3gemm_swiglu_opt.cpp, moe_3gemm_swiglu_mlp.cl, moe_3gemm_gpu_test.cpp), which do not touch the paged-attention kernels, so the failure is most likely pre-existing and marginal numerics in the paged-attention bidir kernel versus the reference. The exact kernel-level cause is not confirmed.",
+  "reproduction_steps": "On an Intel iGPU: ov_gpu_unit_tests --gtest_filter=smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6 --gtest_repeat=20",
+  "recommended_actions": [
+    "Treat as a known GPU paged-attention accuracy issue, not a PR 41146 regression; re-queue the PR.",
+    "Triage pattern a28c280606e71e28 with the GPU paged-attention owners (8 occurrences since 2026-12-10).",
+    "Do not widen the 0.002 tolerance without error analysis of failing indices."
+  ],
+  "prevention_strategies": "Fix or quarantine the marginal-tolerance bidir case; track it with a ticket so it stops blocking unrelated merge-queue entries.",
+  "historical_context": "Matches pattern a28c280606e71e28 (count 8 including this run); previous hit was run 52247665288 on PR 41267 about 9.3 hours earlier. 12-hour recurrence count is 2, below the escalation threshold of 3."
+}
