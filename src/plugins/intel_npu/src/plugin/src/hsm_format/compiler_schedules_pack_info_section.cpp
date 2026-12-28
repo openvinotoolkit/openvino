@@ -78,6 +78,13 @@ std::vector<std::shared_ptr<CREToken>> CompilerSchedulesPackInfoSection::get_cre
         }
     }
 
+    if (m_priority_queue.size() > 1) {
+        // Avoid adding the current section within the CRE unless necessary. This should facilitate compatibility
+        subexpression.push_back(CRE::AND_PTR);
+        OPENVINO_ASSERT(get_id().has_value());
+        return {std::make_shared<SectionType>(get_type()), std::make_shared<SectionID>(get_id().value())};
+    }
+
     return subexpression;
 }
 
