@@ -15,19 +15,25 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 #include "llm_pass_test_fixture.hpp"
 #include "npuw_transformations/kv_axes_position.hpp"
 #include "npuw_transformations/optimize_lincache_layout.hpp"
 #include "npuw_transformations/reshape_to_static.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/exp.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/negative.hpp"
+#include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/op/scatter_update.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
@@ -93,7 +99,8 @@ protected:
         std::map<std::string, ov::Tensor> outputs;
         for (const auto& output : compiled.outputs()) {
             const auto name = output.get_any_name();
-            if (name.find("cache_params.present") != std::string::npos || name == "logits") {
+            if (name.find("cache_params.present") != std::string::npos || name == "logits" ||
+                name.find("aux_") == 0) {
                 ov::Tensor copy(output.get_element_type(), output.get_shape());
                 request.get_tensor(output).copy_to(copy);
                 outputs[name] = copy;
@@ -294,6 +301,25 @@ protected:
         }
         throw std::runtime_error("no consumer of " + param->get_friendly_name());
     }
+
+    static void rename_conv_states_to_ple_conv(const std::shared_ptr<ov::Model>& model) {
+        auto rename = [](const std::unordered_set<std::string>& names) {
+            std::unordered_set<std::string> renamed;
+            for (const auto& name : names) {
+                const auto pos = name.find(".conv.");
+                renamed.insert(pos == std::string::npos
+                                   ? name
+                                   : name.substr(0, pos) + ".ple_conv." + name.substr(pos + 6));
+            }
+            return renamed;
+        };
+        for (const auto& param : model->get_parameters()) {
+            param->output(0).set_names(rename(param->output(0).get_names()));
+        }
+        for (const auto& result : model->get_results()) {
+            result->output(0).set_names(rename(result->output(0).get_names()));
+        }
+    }
 };
 
 TEST_F(MaskLinearAttentionPaddingTest, HybridModelIsRewrittenForAnyChunkLength) {
@@ -340,6 +366,36 @@ TEST_F(MaskLinearAttentionPaddingTest, ShortConvModelWithoutSsmIsRewritten) {
     const auto scatters_before = count_ops<ov::op::v3::ScatterUpdate>(model);
     ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model));
     EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(model) - scatters_before, n_conv);
+}
+
+TEST_F(MaskLinearAttentionPaddingTest, PleConvStatesAreRewritten) {
+    auto base = stateless(ov::test::npuw::build_hybrid_llm_test_model());
+    rename_conv_states_to_ple_conv(base);
+    auto model = make_static(base, 8u);
+    const auto n_ple = count_inputs(model, "cache_params.past.ple_conv");
+    ASSERT_GT(n_ple, 0u);
+    ASSERT_EQ(count_inputs(model, "cache_params.past.conv"), 0u);
+
+    const auto scatters_before = count_ops<ov::op::v3::ScatterUpdate>(model);
+    ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model));
+    EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(model) - scatters_before, n_ple);
+    EXPECT_EQ(count_masked_loop_inputs(model), 2u * count_inputs(model, "cache_params.past.ssm"));
+}
+
+// A model whose only linear-attention states are ple_conv ones: without recognizing ple_conv the
+// pass counts zero states and silently leaves the model unprotected.
+TEST_F(MaskLinearAttentionPaddingTest, PleConvOnlyModelIsRewritten) {
+    auto base = stateless(ov::test::npuw::build_lfm2_llm_test_model());
+    rename_conv_states_to_ple_conv(base);
+    auto model = make_static(base, 8u);
+    ASSERT_GT(count_inputs(model, "cache_params.past.ple_conv"), 0u);
+    ASSERT_EQ(count_inputs(model, "cache_params.past.conv"), 0u);
+    ASSERT_EQ(count_inputs(model, "cache_params.past.ssm"), 0u);
+
+    const auto scatters_before = count_ops<ov::op::v3::ScatterUpdate>(model);
+    ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model));
+    EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(model) - scatters_before,
+              count_inputs(model, "cache_params.past.ple_conv"));
 }
 
 TEST_F(MaskLinearAttentionPaddingTest, ModelWithoutLinearAttentionIsUntouched) {
@@ -519,6 +575,183 @@ INSTANTIATE_TEST_SUITE_P(PaddingLength,
                          MaskLinearAttentionPaddingNumericsTest,
                          ::testing::Combine(::testing::Values(1u, 3u, 7u), ::testing::Bool(), ::testing::Bool()));
 
+TEST_F(MaskLinearAttentionPaddingTest, PaddedChunkWithPleConvHistoryMatchesUnpadded) {
+    if (!cpu_available()) {
+        GTEST_SKIP() << "CPU plugin is required to execute the models";
+    }
+    const uint32_t chunk = 8u;
+    const uint32_t padding = 5u;
+    ASSERT_LT(padding, chunk);
+
+    auto base = stateless(ov::test::npuw::build_hybrid_llm_test_model());
+    rename_conv_states_to_ple_conv(base);
+    const auto past = make_lincache_past(make_static(base, chunk));
+
+    const auto reference_model = make_static(base, chunk - padding);
+    const auto reference = run(reference_model, chunk - padding, 0u, past);
+
+    auto padded_model = make_static(base, chunk);
+    const auto padded_without_pass = run(padded_model, chunk, padding, past);
+    ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(padded_model));
+    const auto padded = run(padded_model, chunk, padding, past);
+
+    ASSERT_FALSE(reference.empty());
+    float ple_conv_diff_without_pass = 0.f;
+    for (const auto& [name, expected] : reference) {
+        ASSERT_TRUE(padded.count(name)) << name;
+        if (name == "logits") {
+            // Compare the last position only: the earlier ones belong to different chunk layouts.
+            const auto vocab = expected.get_shape().back();
+            const auto last = [&](const ov::Tensor& t) {
+                return ov::Tensor(t,
+                                  ov::Coordinate{0, t.get_shape()[1] - 1, 0},
+                                  ov::Coordinate{1, t.get_shape()[1], vocab});
+            };
+            EXPECT_LT(max_abs_diff(last(expected), last(padded.at(name))), 1e-4f) << name;
+        } else {
+            EXPECT_LT(max_abs_diff(expected, padded.at(name)), 1e-4f) << name;
+            if (name.find("cache_params.present.ple_conv") != std::string::npos) {
+                ple_conv_diff_without_pass =
+                    std::max(ple_conv_diff_without_pass, max_abs_diff(expected, padded_without_pass.at(name)));
+            }
+        }
+    }
+    // The comparison is only meaningful if the unmasked model is actually wrong on the returned PLE history.
+    EXPECT_GT(ple_conv_diff_without_pass, 1e-3f) << "the returned PLE history must differ without the rewrite";
+}
+
+// Only the convolution and state write-back edges are shifted: an auxiliary Concat(history, zeros)
+// and an unrelated consumer attached directly to the conv Concat must keep their original values.
+TEST_F(MaskLinearAttentionPaddingTest, PleConvUnrelatedConsumersKeepOriginalValues) {
+    const uint32_t chunk = 8u;
+    const uint32_t padding = 2u;
+
+    auto base = stateless(ov::test::npuw::build_hybrid_llm_test_model());
+    rename_conv_states_to_ple_conv(base);
+    auto model = make_static(base, chunk);
+
+    const auto ple_past = find_param(model, "cache_params.past.ple_conv.0");
+    ASSERT_TRUE(ple_past);
+    const auto conv_concat_input = state_consumer<ov::op::v0::Concat>(ple_past);
+    const auto conv_concat = conv_concat_input.get_node()->shared_from_this();
+    const auto tokens_shape = conv_concat->get_input_shape(1);
+    const auto tokens_type = conv_concat->get_input_element_type(1);
+
+    // 1) A second Concat(history, zeros_like(tokens)) feeding an auxiliary ReduceSum.
+    const auto zeros = ov::op::v0::Constant::create(tokens_type,
+                                                    tokens_shape,
+                                                    std::vector<float>(ov::shape_size(tokens_shape), 0.f));
+    const auto aux_concat = std::make_shared<ov::op::v0::Concat>(
+        ov::OutputVector{conv_concat->input_value(0), zeros->output(0)},
+        2);
+    const auto reduce_axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 1, 2});
+    const auto aux_sum = std::make_shared<ov::op::v1::ReduceSum>(aux_concat, reduce_axes, false);
+    const auto aux_result = std::make_shared<ov::op::v0::Result>(aux_sum);
+    aux_result->output(0).set_names({"aux_concat_sum"});
+
+    // 2) An unrelated ReduceSum consuming the convolution Concat directly.
+    const auto direct_sum = std::make_shared<ov::op::v1::ReduceSum>(conv_concat, reduce_axes, false);
+    const auto direct_result = std::make_shared<ov::op::v0::Result>(direct_sum);
+    direct_result->output(0).set_names({"aux_direct_sum"});
+
+    model->add_results(ov::ResultVector{aux_result, direct_result});
+    ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+    const auto n_ple = count_inputs(model, "cache_params.past.ple_conv");
+    const auto scatters_before = count_ops<ov::op::v3::ScatterUpdate>(model);
+
+    const auto past = make_lincache_past(model);
+    std::map<std::string, ov::Tensor> before;
+    if (cpu_available()) {
+        before = run(model, chunk, padding, past);
+    }
+
+    ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model));
+    ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+    // The auxiliary Concat is not rewritten, and the direct unrelated consumer still reads conv_concat.
+    EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(model) - scatters_before, n_ple);
+    EXPECT_EQ(aux_sum->input_value(0).get_node(), aux_concat.get());
+    EXPECT_EQ(direct_sum->input_value(0).get_node(), conv_concat.get());
+
+    if (cpu_available()) {
+        const auto after = run(model, chunk, padding, past);
+        ASSERT_TRUE(before.count("aux_concat_sum") && after.count("aux_concat_sum"));
+        ASSERT_TRUE(before.count("aux_direct_sum") && after.count("aux_direct_sum"));
+        EXPECT_LT(max_abs_diff(before.at("aux_concat_sum"), after.at("aux_concat_sum")), 1e-5f);
+        EXPECT_LT(max_abs_diff(before.at("aux_direct_sum"), after.at("aux_direct_sum")), 1e-5f);
+
+        const auto reference = run(make_static(base, chunk - padding), chunk - padding, 0u, past);
+        ASSERT_TRUE(reference.count("cache_params.present.ple_conv.0"));
+        EXPECT_LT(max_abs_diff(reference.at("cache_params.present.ple_conv.0"),
+                               after.at("cache_params.present.ple_conv.0")),
+                  1e-4f);
+    }
+}
+
+// An equivalent tail write-back using Gather-8 with negative indices [-K, ..., -1] on axis 2
+// must keep conv and SSM padding protection active on partial chunks with carried history.
+TEST_F(MaskLinearAttentionPaddingTest, GatherTailWritebackWithCarriedHistoryMatchesUnpadded) {
+    const uint32_t chunk = 8u;
+    const uint32_t padding = 5u;
+
+    const auto replace_tail_slice_with_gather = [](const std::shared_ptr<ov::Model>& model) {
+        const auto param = find_param(model, "cache_params.past.conv.0");
+        ASSERT_TRUE(param);
+        const auto concat = state_consumer<ov::op::v0::Concat>(param).get_node()->shared_from_this();
+        const auto kernel = static_cast<int64_t>(concat->get_input_shape(0)[2]);
+
+        std::shared_ptr<ov::Node> slice;
+        for (const auto& target : concat->output(0).get_target_inputs()) {
+            if (ov::is_type<ov::op::v8::Slice>(target.get_node())) {
+                slice = target.get_node()->shared_from_this();
+                break;
+            }
+        }
+        ASSERT_TRUE(slice);
+
+        std::vector<int64_t> idx(static_cast<size_t>(kernel));
+        for (int64_t i = 0; i < kernel; ++i) {
+            idx[static_cast<size_t>(i)] = i - kernel;
+        }
+        const auto gather = std::make_shared<ov::op::v8::Gather>(
+            concat->output(0),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{idx.size()}, idx),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {2}));
+        gather->output(0).set_names(slice->output(0).get_names());
+        slice->output(0).replace(gather->output(0));
+        ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+    };
+
+    const auto base = stateless(ov::test::npuw::build_hybrid_llm_test_model());
+    auto reference_model = make_static(base, chunk - padding);
+    auto padded_model = make_static(base, chunk);
+    replace_tail_slice_with_gather(reference_model);
+    replace_tail_slice_with_gather(padded_model);
+
+    const auto scatters_before = count_ops<ov::op::v3::ScatterUpdate>(padded_model);
+    const auto past = make_lincache_past(padded_model);
+    const auto reference = cpu_available() ? run(reference_model, chunk - padding, 0u, past)
+                                           : std::map<std::string, ov::Tensor>{};
+    const auto unmasked =
+        cpu_available() ? run(padded_model, chunk, padding, past) : std::map<std::string, ov::Tensor>{};
+
+    ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(padded_model));
+    ASSERT_NO_THROW(padded_model->validate_nodes_and_infer_types());
+    EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(padded_model) - scatters_before,
+              count_inputs(base, "cache_params.past.conv"));
+    EXPECT_EQ(count_masked_loop_inputs(padded_model), 2u * count_inputs(base, "cache_params.past.ssm"));
+
+    if (cpu_available()) {
+        const auto padded = run(padded_model, chunk, padding, past);
+        const auto& exp_conv = reference.at("cache_params.present.conv.0");
+        EXPECT_LT(max_abs_diff(exp_conv, padded.at("cache_params.present.conv.0")), 1e-4f);
+        EXPECT_GT(max_abs_diff(exp_conv, unmasked.at("cache_params.present.conv.0")), 1e-3f);
+        EXPECT_LT(max_abs_diff(reference.at("cache_params.present.ssm.0"), padded.at("cache_params.present.ssm.0")),
+                  1e-4f);
+    }
+}
+
 TEST_F(MaskLinearAttentionPaddingTest, FullChunkIsUnchanged) {
     if (!cpu_available()) {
         GTEST_SKIP() << "CPU plugin is required to execute the models";
@@ -546,6 +779,37 @@ TEST_F(MaskLinearAttentionPaddingTest, ChunkedPrefillPipelineAppliesThePass) {
 
     const auto& prefill = require_sub_model(recorder, "_prefill");
     EXPECT_EQ(count_masked_loop_inputs(prefill.model), 2u * count_inputs(prefill.model, "cache_params.past.ssm"));
+}
+
+// The chunked-prefill pipeline applies the pass to the renamed PLE convolution states as well: one
+// history-repositioning ScatterUpdate (".../pad_aware") per ple_conv state in the prefill sub-model.
+TEST_F(MaskLinearAttentionPaddingTest, ChunkedPrefillPipelineAppliesThePassToPleConvStates) {
+    RecordingFactory recorder;
+    auto base = ov::test::npuw::build_hybrid_llm_test_model();
+    for (const auto& variable : base->get_variables()) {
+        auto info = variable->get_info();
+        std::string::size_type pos = 0;
+        while ((pos = info.variable_id.find(".conv.", pos)) != std::string::npos) {
+            info.variable_id.replace(pos, 6, ".ple_conv.");
+            pos += 10;
+        }
+        variable->update(info);
+    }
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+    ASSERT_NO_THROW(compiled = create_compiled_model(base, {{"NPUW_LLM_PREFILL_CHUNK_SIZE", "64"}}, recorder));
+
+    const auto& prefill = require_sub_model(recorder, "_prefill");
+    EXPECT_EQ(count_masked_loop_inputs(prefill.model), 2u * count_inputs(prefill.model, "cache_params.past.ssm"));
+    // Guard the count-based expectation below against a vacuous pass: it is only meaningful
+    // if the pipeline actually kept PLE convolution ports in the prefill sub-model.
+    const auto n_ple_conv = count_inputs(prefill.model, "cache_params.past.ple_conv");
+    ASSERT_GT(n_ple_conv, 0u);
+    const auto ops = prefill.model->get_ops();
+    const size_t n_pad_aware =
+        std::count_if(ops.begin(), ops.end(), [](const std::shared_ptr<ov::Node>& op) {
+            return op->get_friendly_name().find("/pad_aware") != std::string::npos;
+        });
+    EXPECT_EQ(n_pad_aware, n_ple_conv);
 }
 
 TEST_F(MaskLinearAttentionPaddingTest, WholePrefillDoesNotApplyThePass) {

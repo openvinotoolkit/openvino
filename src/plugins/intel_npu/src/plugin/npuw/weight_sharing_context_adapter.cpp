@@ -141,7 +141,15 @@ ov::npuw::weights::TransformationWeightContextIDMapper::get_or_create_ov_context
 
 TransformationWeightContextIDMapper::UID_Type
 ov::npuw::weights::TransformationWeightContextIDMapper::get_transformation_uid(const WSContextIDs& context_ids) const {
-    return m_transformation_uids.at(context_ids);
+    const auto range = m_transformation_uids.equal_range(context_ids);
+    auto iter = range.first;
+    for (; iter != range.second; ++iter) {
+        if (static_cast<SourceID_Type>(iter->second) + 1 == context_ids.first) {
+            break;
+        }
+    }
+    NPUW_ASSERT(iter != range.second && "Unknown transformation context IDs");
+    return iter->second;
 }
 
 TransformationWeightContextIDMapper::WSContextIDs
@@ -168,6 +176,60 @@ ov::npuw::weights::TransformationWeightContextIDMapper::set_transformation_uid(c
     return uid;
 }
 
+void TransformationWeightContextIDMapper::set_shared_source(UID_Type uid, UID_Type owner_uid) {
+    OPENVINO_ASSERT(uid >= 0 && owner_uid >= 0, "Transformation UIDs must be nonnegative");
+    OPENVINO_ASSERT(uid != owner_uid, "A shared source view cannot own itself");
+    const auto existing = m_ov_context_ids.find(uid);
+    if (existing != m_ov_context_ids.end()) {
+        const auto owner_ids = get_ov_context_ids(owner_uid);
+        OPENVINO_ASSERT(owner_ids && existing->second == *owner_ids,
+                        "Transformation UID already maps to a different source: ",
+                        uid);
+    }
+    const auto context_ids = std::get<1>(get_or_create_ov_context_ids(owner_uid));
+    const auto root_uid = get_transformation_uid(context_ids);
+    OPENVINO_ASSERT(uid != root_uid, "A shared source view cannot own itself");
+    const auto [it, inserted] = m_ov_context_ids.emplace(uid, context_ids);
+    OPENVINO_ASSERT(inserted || it->second == context_ids,
+                    "Transformation UID already maps to a different source: ",
+                    uid);
+}
+
+std::optional<TransformationWeightContextIDMapper::UID_Type>
+TransformationWeightContextIDMapper::get_shared_source_owner(UID_Type uid) const {
+    const auto context_ids = get_ov_context_ids(uid);
+    if (!context_ids) {
+        return std::nullopt;
+    }
+    const auto owner_uid = get_transformation_uid(*context_ids);
+    return owner_uid == uid ? std::nullopt : std::optional<UID_Type>{owner_uid};
+}
+
+void TransformationWeightContextIDMapper::mark_shared_view_registered(UID_Type uid) {
+    const auto mapping = m_ov_context_ids.find(uid);
+    OPENVINO_ASSERT(mapping != m_ov_context_ids.end() && get_shared_source_owner(uid),
+                    "UID is not a shared source view: ",
+                    uid);
+    const auto range = m_transformation_uids.equal_range(mapping->second);
+    for (auto iter = range.first; iter != range.second; ++iter) {
+        if (iter->second == uid) {
+            return;
+        }
+    }
+    m_transformation_uids.emplace(mapping->second, uid);
+}
+
+TransformationWeightContextIDMapper::RegisteredViews TransformationWeightContextIDMapper::get_registered_shared_views()
+    const {
+    RegisteredViews views;
+    for (const auto& [context_ids, uid] : m_transformation_uids) {
+        if (static_cast<SourceID_Type>(uid) + 1 != context_ids.first) {
+            views[context_ids].insert(uid);
+        }
+    }
+    return views;
+}
+
 void ov::npuw::weights::TransformationWeightContextIDMapper::insert_mapping(UID_Type uid,
                                                                             const WSContextIDs& context_ids) {
     const auto [forward_it, inserted] = m_ov_context_ids.emplace(uid, context_ids);
@@ -175,7 +237,9 @@ void ov::npuw::weights::TransformationWeightContextIDMapper::insert_mapping(UID_
                     "Transformation UID already maps to different context IDs: ",
                     uid);
     try {
-        m_transformation_uids.emplace(context_ids, uid);
+        if (inserted) {
+            m_transformation_uids.emplace(context_ids, uid);
+        }
     } catch (...) {
         if (inserted) {
             m_ov_context_ids.erase(forward_it);
@@ -264,12 +328,23 @@ ov::weight_sharing::WeightBuffer ov::npuw::weights::WeightSharingContextAccessor
                         device,
                         " actual: ",
                         shared_weight_source.m_device);
+        if (const auto owner_uid = ids_mapper.get_shared_source_owner(transformation_uid)) {
+            const auto& owner = get_transformed_constant(device, *owner_uid);
+            OPENVINO_ASSERT(owner.get_element_type() == type &&
+                                ov::shape_size(owner.get_shape()) == ov::shape_size(shape) &&
+                                shared_buffer->size() == *size,
+                            "Shared weight request does not match its owner for UID ",
+                            transformation_uid);
+        }
         LOG_VERB(
             "WeightSharingContextAccessor::request_shared_weight_source_buffer - reusing shared buffer for source id: "
             << source_id << ", device: " << device);
         return shared_buffer;
     }
 
+    OPENVINO_ASSERT(!ids_mapper.get_shared_source_owner(transformation_uid),
+                    "Shared weight owner is not allocated for UID ",
+                    transformation_uid);
     auto shared_buffer = WeightSharingContextAccessor::create_shared_buffer(source_id, *size);
     register_shared_weight_source_for_weight(shared_buffer, device);
     register_transformed_constant(shared_buffer, transformation_uid, device, type, shape);
@@ -293,6 +368,31 @@ ov::npuw::weights::WeightSharingContextAccessor::register_tensor_as_shared_weigh
               << source_id << ", device: " << device << ", size: " << tensor.get_size()
               << ", existed before: " << existing);
 
+    if (const auto owner_uid = ids_mapper.get_shared_source_owner(transformation_uid)) {
+        const auto owner_source = ov::weight_sharing::get_runtime_weight_source(*m_context, source_id);
+        const auto owner_buffer = owner_source.m_weights.lock();
+        OPENVINO_ASSERT(owner_buffer && owner_source.m_device == device,
+                        "Shared weight owner is not allocated on device ",
+                        device,
+                        " for UID ",
+                        transformation_uid);
+        const auto& owner_constant = get_transformed_constant(device, *owner_uid);
+        OPENVINO_ASSERT(
+            tensor && tensor.is_continuous() && tensor.get_element_type() == owner_constant.get_element_type() &&
+                tensor.get_size() == ov::shape_size(owner_constant.get_shape()) &&
+                tensor.get_byte_size() == owner_buffer->size() && tensor.data() == owner_buffer->data_as<char>(),
+            "Shared weight view does not match its owner for UID ",
+            transformation_uid);
+        register_transformed_constant(owner_buffer,
+                                      transformation_uid,
+                                      device,
+                                      tensor.get_element_type(),
+                                      tensor.get_shape(),
+                                      false);
+        ids_mapper.mark_shared_view_registered(transformation_uid);
+        return owner_buffer;
+    }
+
     auto shared_buffer = WeightSharingContextAccessor::create_shared_buffer(source_id, tensor);
     register_shared_weight_source_for_weight(shared_buffer, device);
     register_transformed_constant(shared_buffer,
@@ -308,7 +408,8 @@ void ov::npuw::weights::WeightSharingContextAccessor::register_transformed_const
     UID_Type transformation_uid,
     const std::string& device,
     const element::Type& type,
-    const ov::Shape& shape) {
+    const ov::Shape& shape,
+    bool register_metadata) {
     NPUW_ASSERT(transformation_buffer &&
                 "WeightSharingContextAccessor::register_transformed_constant - Transformation buffer must not be null");
 
@@ -327,7 +428,9 @@ void ov::npuw::weights::WeightSharingContextAccessor::register_transformed_const
     // can allocate the aligned staging buffer of this total size, assign `source_id` to it,
     // and use `constant_id` to map to the offset within that staging buffer.
     auto transformed_constant = ov::op::v0::Constant(type, shape, transformation_buffer);
-    ov::weight_sharing::set_constant(*m_context, transformed_constant);
+    if (register_metadata) {
+        ov::weight_sharing::set_constant(*m_context, transformed_constant);
+    }
 
     // CVS-198039 WeightMetaData has no m_shape
     // As weight sharing context doesn't include the shape of the constant in WeightMetaData,
@@ -358,10 +461,13 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
         auto weigt_reg_it = m_context->m_weight_registry.find(source_id);
         NPUW_ASSERT(weigt_reg_it != m_context->m_weight_registry.end() && "NPUW: Weight not found in registry");
         const WeightMetaMap& weight_meta_map = weigt_reg_it->second;
-        for (const auto [constant_id, weight_meta] : weight_meta_map) {
+        for (const auto& [constant_id, weight_meta] : weight_meta_map) {
             constant_ids_per_source_id_ordered[source_id].insert(constant_id);
         }
     }
+
+    auto registered_views = ids_mapper.get_registered_shared_views();
+
     // serialization
     std::size_t bank_size = weight_sources_per_device.size();
     LOG_DEBUG("WeightSharingContextAccessor::serialize_native_format - total devices: " << bank_size);
@@ -378,55 +484,79 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
                                       [&device_source_ids = source_ids](size_t sum, const auto& pair) {
                                           return device_source_ids.count(pair.first) ? sum + pair.second.size() : sum;
                                       });
+        // Views are serialized as full tensors to preserve the legacy format.
+        for (const auto& [context_ids, views] : registered_views) {
+            if (source_ids.count(context_ids.first)) {
+                num_weights += views.size();
+            }
+        }
         LOG_DEBUG("WeightSharingContextAccessor::serialize_native_format - total weights for device " << device << ": "
                                                                                                       << num_weights);
         stream & num_weights;
 
         // serialize weights in the incrementing order
+        std::map<UID_Type, TransformationWeightContextIDMapper::WSContextIDs> weights;
         for (const auto& [source_id, constant_ids] : constant_ids_per_source_id_ordered) {
-            if (!source_ids.count(source_id))
+            if (!source_ids.count(source_id)) {
                 continue;
+            }
 
             // for NPUW we must not serialize constant_ids, which number is always 1,
             // and the only element has constant_id equals to 0 for each weight transformation
             NPUW_ASSERT(constant_ids.size() == 1 &&
                         "NPUW: transformed constant ids for each source must have exactly one constant id");
-            for (auto constant_id : constant_ids) {
+            for (const auto constant_id : constant_ids) {
                 NPUW_ASSERT(constant_id == 0 && "NPUW: constant id must be 0 for each weight transformation");
-                auto uid = ids_mapper.get_transformation_uid({source_id, constant_id});
-                stream & uid;
-                const WeightMetaData& weight_meta_map =
-                    m_context->m_weight_registry.find(source_id)->second.find(constant_id)->second;
-                bool is_initialized =
-                    true;  // once the weight is found in m_weight_registry, it is considered initialized
-                stream & is_initialized;
-
-                // 4) serialize the weight metadata
-                auto type_str = weight_meta_map.m_type.to_string();
-                /*CVS-198039 WeightMetaData has no m_shape*/
-                const auto& transformed_constant = get_transformed_constant(device, uid);
-                auto shape = transformed_constant.get_shape();
-                auto byte_size = weight_meta_map.m_size;
-                stream & type_str & shape & byte_size;
-
-                // 5) finally serialize the actual weight data
-                const WeightSource& data_source = m_context->m_runtime_sources.find(source_id)->second;
-                auto source_staging_buffer = data_source.m_weights.lock();
-                OPENVINO_ASSERT(source_staging_buffer && "WeightSharingContextAccessor: staging buffer for source id: ",
-                                source_id,
-                                " must exist");
-                auto source_staging_buffer_descriptor = source_staging_buffer->get_descriptor();
-                OPENVINO_ASSERT(
-                    source_staging_buffer_descriptor && "WeightSharingContextAccessor: staging buffer for source id: ",
-                    source_id,
-                    " must have a valid descriptor");
-                LOG_VERB("WeightSharingContextAccessor::serialize_native_format - serializing weight data for uid: "
-                         << uid << ", source_id: " << source_staging_buffer_descriptor->get_id()
-                         << ", size: " << source_staging_buffer->size());
-                stream.bytes(source_staging_buffer->data_as<char>() + weight_meta_map.m_offset, weight_meta_map.m_size);
+                const TransformationWeightContextIDMapper::WSContextIDs context_ids{source_id, constant_id};
+                weights.emplace(ids_mapper.get_transformation_uid(context_ids), context_ids);
+                const auto views = registered_views.find(context_ids);
+                if (views != registered_views.end()) {
+                    for (const auto uid : views->second) {
+                        weights.emplace(uid, context_ids);
+                    }
+                    registered_views.erase(views);
+                }
             }
         }
+
+        NPUW_ASSERT(weights.size() == num_weights && "NPUW: shared weight UID count mismatch");
+        for (const auto& [uid, context_ids] : weights) {
+            const auto [source_id, constant_id] = context_ids;
+            stream & uid;
+            const WeightMetaData& weight_meta_map =
+                m_context->m_weight_registry.find(source_id)->second.find(constant_id)->second;
+            bool is_initialized = true;  // once the weight is found in m_weight_registry, it is considered initialized
+            stream & is_initialized;
+
+            // 4) serialize the weight metadata
+            auto type_str = weight_meta_map.m_type.to_string();
+            /*CVS-198039 WeightMetaData has no m_shape*/
+            const auto& transformed_constant = get_transformed_constant(device, uid);
+            auto shape = transformed_constant.get_shape();
+            auto byte_size = weight_meta_map.m_size;
+            stream & type_str & shape & byte_size;
+
+            // 5) finally serialize the actual weight data
+            const WeightSource& data_source = m_context->m_runtime_sources.find(source_id)->second;
+            auto source_staging_buffer = data_source.m_weights.lock();
+            OPENVINO_ASSERT(source_staging_buffer && weight_meta_map.m_offset <= source_staging_buffer->size() &&
+                                weight_meta_map.m_size <= source_staging_buffer->size() - weight_meta_map.m_offset &&
+                                transformed_constant.get_element_type() == weight_meta_map.m_type &&
+                                transformed_constant.get_byte_size() == weight_meta_map.m_size,
+                            "NPUW: Invalid shared weight source for UID ",
+                            uid);
+            auto source_staging_buffer_descriptor = source_staging_buffer->get_descriptor();
+            OPENVINO_ASSERT(
+                source_staging_buffer_descriptor && "WeightSharingContextAccessor: staging buffer for source id: ",
+                source_id,
+                " must have a valid descriptor");
+            LOG_VERB("WeightSharingContextAccessor::serialize_native_format - serializing weight data for uid: "
+                     << uid << ", source_id: " << source_staging_buffer_descriptor->get_id()
+                     << ", size: " << source_staging_buffer->size());
+            stream.bytes(source_staging_buffer->data_as<char>() + weight_meta_map.m_offset, weight_meta_map.m_size);
+        }
     }
+    NPUW_ASSERT(registered_views.empty() && "Shared view source is missing from weight context");
     return true;
 }
 

@@ -2103,9 +2103,7 @@ void ov::npuw::CompiledModel::set_weights_bank(std::shared_ptr<ov::npuw::weights
 
 void ov::npuw::CompiledModel::finalize_weights_bank() {
     LOG_INFO("Finalizing weights bank...");
-    // A bank is shared by name between models and keeps the first allocation of every weight, so models with
-    // different NPUW_WEIGHTS_BANK_NONCOHERENT values get the first model's policy (a warning is logged here, before
-    // the async work starts)
+    // Warn about different policies before async work starts; existing allocations retain their memory type.
     for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
         const auto& desc = m_compiled_submodels[idx];
         if ((desc.compiled_model || desc.replaced_by) &&
