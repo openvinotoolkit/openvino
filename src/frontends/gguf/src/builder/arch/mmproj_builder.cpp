@@ -992,8 +992,7 @@ private:
                            : convolution(pixels, second_slab ? add(weight, second_slab) : weight, c.patch);
         auto x = patch_embeddings(spatial, c.width, !second_slab);
         auto table = g.tensors().require("v.position_embd.weight");
-        // 1.0 resizes the table to the transposed patch grid and reads it in raster order.
-        table = resize_square_table(table, frame_pair ? spatial : transpose(spatial), c.width, 1, "Muse Glimmer");
+        table = resize_square_table(table, spatial, c.width, 1, "Muse Glimmer");
         x = add(x, reshape(transpose(table, {0, 2, 3, 1}), {1, 1, -1, c.width}));
         x = gather_rows(x, "patch_indices");
         auto pos_x = index_input("position_x"), pos_y = index_input("position_y");

@@ -126,8 +126,8 @@ random pixels/features and is not a media preprocessor.
 
 `muse-glimmer` (1.0) and `muse-glimmer-1.5` share the encoder: bilinearly resized learned
 positions, windowed and global ViT layers with two-axis RoPE, a 2x2 channel-outer pixel shuffle
-and a three-layer GELU projector. 1.0 resizes its position table to the transposed patch grid
-and reads it in raster order; 1.5 resizes it to the patch grid.
+and a three-layer GELU projector.
+Both resize the position table to the patch grid.
 
 1.5 keeps both temporal patch slabs (`v.patch_embd.weight`, `v.patch_embd.weight.1`), so its
 native `vision.pixel_values` is a frame pair `[2,3,H,W]`; a still image is passed twice.

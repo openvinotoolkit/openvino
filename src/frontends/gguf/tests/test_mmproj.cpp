@@ -1904,17 +1904,21 @@ TEST_F(GGUFMMProj, MuseGlimmerPatchSlabsAndActivationPrecision) {
         return model->input("vision.pixel_values").get_partial_shape()[0].get_length();
     };
 
-    const auto single = build("muse-glimmer", true);
-    EXPECT_EQ(frames(single), 1);
-    const auto pooled = build("muse-glimmer-1.5", true);
-    EXPECT_EQ(frames(pooled), 2);
-
-    // Only the 1.5 encoder exceeds the f16 range.
+    // Only the 1.5 encoder exceeds the f16 range. Each model is released before the file is rewritten:
+    // a live model keeps it mapped, which blocks the rewrite on Windows.
     const std::vector<std::string> scale_key{"runtime_options", "ACTIVATIONS_SCALE_FACTOR"};
-    EXPECT_FALSE(single->has_rt_info(scale_key));
-    for (const auto& [name, adapted] : ov::frontend::gguf::adapt_to_genai(pooled)) {
-        ASSERT_TRUE(adapted->has_rt_info(scale_key)) << name;
-        EXPECT_EQ(adapted->get_rt_info<std::string>(scale_key), "8") << name;
+    {
+        const auto single = build("muse-glimmer", true);
+        EXPECT_EQ(frames(single), 1);
+        EXPECT_FALSE(single->has_rt_info(scale_key));
+    }
+    {
+        const auto pooled = build("muse-glimmer-1.5", true);
+        EXPECT_EQ(frames(pooled), 2);
+        for (const auto& [name, adapted] : ov::frontend::gguf::adapt_to_genai(pooled)) {
+            ASSERT_TRUE(adapted->has_rt_info(scale_key)) << name;
+            EXPECT_EQ(adapted->get_rt_info<std::string>(scale_key), "8") << name;
+        }
     }
 
     OV_EXPECT_THROW(build("muse-glimmer-1.5", false), ov::Exception, testing::HasSubstr("v.patch_embd.weight.1"));
