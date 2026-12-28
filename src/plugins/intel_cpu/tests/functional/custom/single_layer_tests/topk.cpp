@@ -228,7 +228,14 @@ TEST_P(TopKLayerCPUTest, CompareWithRefs) {
     CheckPluginRelatedResults(compiledModel, "TopK");
 }
 
-class TopKLayerInvalidK : public TopKLayerCPUTest {};
+class TopKLayerInvalidK : public TopKLayerCPUTest {
+protected:
+    // There is no valid result to compare with, and the reference implementation reads out of bounds when K exceeds
+    // the axis dimension.
+    std::vector<ov::Tensor> calculate_refs() override {
+        return {};
+    }
+};
 
 TEST_P(TopKLayerInvalidK, CompareWithRefsNegative) {
     bool exception_caught = false;
@@ -436,7 +443,8 @@ INSTANTIATE_TEST_SUITE_P(
                                           ::testing::Values(ElementType::f32),
                                           ::testing::Values(ElementType::dynamic),
                                           ::testing::Values(ElementType::dynamic),
-                                          ::testing::Values(InputShape{{}, {{0, 21, 21, 21}}})),
+                                          ::testing::Values(InputShape{{}, {{0, 21, 21, 21}}},
+                                                            InputShape{{{0, 21}, 21, 21, 21}, {{0, 21, 21, 21}}})),
                        ::testing::Values(CPUSpecificParams({nchw, x}, {nchw, nchw}, {}, {})),
                        ::testing::Values(additionalConfig[0])),
     TopKLayerCPUTest::getTestCaseName);
