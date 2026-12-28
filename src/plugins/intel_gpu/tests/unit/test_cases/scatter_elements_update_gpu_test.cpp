@@ -28,6 +28,7 @@
 
 #include "openvino/reference/scatter_elements_update.hpp"
 #include "scatter_elements_update_inst.h"
+#include "scatter_update/scatter_elements_update_kernel_ref.h"
 #include "test_utils.h"
 
 using namespace cldnn;
@@ -3000,4 +3001,46 @@ TEST(scatter_elements_update_gpu_fp32, sum_f32_signed_zero_follows_reference) {
     // -0.0 + +0.0 is +0.0; a skipped net-zero slot would keep the seeded -0.0 and give -inf here.
     ASSERT_FALSE(std::signbit(output_ptr[0])) << "expected +0.0, got a negative zero";
     ASSERT_EQ(std::numeric_limits<float>::infinity(), 1.0f / output_ptr[0]);
+}
+
+// Selector-level check of the AXIS_VALUE JIT constant shared by the ScatterElementsUpdate kernels; needs no device.
+// An axis outside BATCH, FEATURE, W, Z, Y and X has no dimension index and must be rejected, not mapped to the
+// layout's internal X channel index (0 for bfyx, -1 for bf).
+TEST(scatter_elements_update_kernel_ref, channel_index_rejects_unsupported_axis) {
+    using kernel_selector::DataLayout;
+    using kernel_selector::ScatterUpdateAxis;
+    auto make_params = [](DataLayout layout, const std::vector<size_t>& dims, ScatterUpdateAxis axis) {
+        kernel_selector::scatter_elements_update_params params;
+        const kernel_selector::DataTensor tensor(dims, kernel_selector::Datatype::F32, layout);
+        params.inputs = {tensor};
+        params.outputs = {tensor};
+        params.axis = axis;
+        return params;
+    };
+    // dims run innermost first.
+    const std::vector<size_t> dims_4d{5, 4, 3, 2};
+    const std::vector<size_t> dims_6d{7, 6, 5, 4, 3, 2};
+
+    struct Case {
+        DataLayout layout;
+        std::vector<size_t> dims;
+        ScatterUpdateAxis axis;
+        size_t expected;  // outer-to-inner dimension index
+    };
+    const std::vector<Case> supported = {{DataLayout::bfyx, dims_4d, ScatterUpdateAxis::BATCH, 0},
+                                         {DataLayout::bfyx, dims_4d, ScatterUpdateAxis::FEATURE, 1},
+                                         {DataLayout::bfyx, dims_4d, ScatterUpdateAxis::Y, 2},
+                                         {DataLayout::bfyx, dims_4d, ScatterUpdateAxis::X, 3},
+                                         {DataLayout::bfwzyx, dims_6d, ScatterUpdateAxis::W, 2},
+                                         {DataLayout::bfwzyx, dims_6d, ScatterUpdateAxis::Z, 3}};
+    for (const auto& c : supported) {
+        SCOPED_TRACE("layout=" + std::to_string(static_cast<int>(c.layout)) + " axis=" + std::to_string(static_cast<int>(c.axis)));
+        EXPECT_EQ(kernel_selector::GetScatterElementsUpdateChannelIndex(make_params(c.layout, c.dims, c.axis)), c.expected);
+    }
+
+    for (const auto axis : {ScatterUpdateAxis::U, ScatterUpdateAxis::V}) {
+        SCOPED_TRACE("axis=" + std::to_string(static_cast<int>(axis)));
+        EXPECT_THROW(kernel_selector::GetScatterElementsUpdateChannelIndex(make_params(DataLayout::bfyx, dims_4d, axis)), ov::Exception);
+        EXPECT_THROW(kernel_selector::GetScatterElementsUpdateChannelIndex(make_params(DataLayout::bf, {3, 2}, axis)), ov::Exception);
+    }
 }

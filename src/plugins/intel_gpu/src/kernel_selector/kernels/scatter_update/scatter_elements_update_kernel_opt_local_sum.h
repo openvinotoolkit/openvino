@@ -5,7 +5,7 @@
 #pragma once
 
 #include "kernel_base_opencl.h"
-#include "scatter_elements_update_kernel_ref.h"  // reuse scatter_elements_update_params only
+#include "scatter_elements_update_kernel_ref.h"  // reuse scatter_elements_update_params and GetScatterElementsUpdateChannelIndex
 
 namespace kernel_selector {
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
