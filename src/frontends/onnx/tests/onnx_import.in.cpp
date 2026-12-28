@@ -3620,6 +3620,34 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_argmin_select_last_index) {
     test_case.run();
 }
 
+namespace {
+void run_hardmax_ties_test(const std::string& model_name, const std::string& device) {
+    auto model = convert_model(model_name);
+
+    auto test_case = ov::test::TestCase(model, device);
+    // clang-format off
+    test_case.add_input<float>(Shape{3, 20},
+        {-1.f, -1.f, -0.f, -0.f, -0.f, -0.f, -0.f, -0.f, -1.f, -1.f, -2.f, -0.f, -2.f, -1.f, -1.f, -1.f, -2.f, -2.f, -0.f, -1.f,
+         -0.f, -0.f, -0.f, -0.f, -1.f, -2.f, -0.f, -2.f, -1.f, -0.f, -0.f, -2.f, -1.f, -0.f, -0.f, -1.f, -0.f, -0.f, -0.f, -1.f,
+         -0.f, -1.f, -1.f, -0.f, -2.f, -1.f, -1.f, -1.f, -1.f, -3.f, -0.f, -1.f, -0.f, -1.f, -0.f, -1.f, -1.f, -0.f, -1.f, -1.f});
+    // clang-format on
+    std::vector<float> expected(60, 0.f);
+    expected[2] = 1.f;
+    expected[20] = 1.f;
+    expected[40] = 1.f;
+    test_case.add_expected_output<float>(Shape{3, 20}, expected);
+    test_case.run();
+}
+}  // namespace
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_hardmax_ties_opset11) {
+    run_hardmax_ties_test("hardmax_ties_opset11.onnx", s_device);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_hardmax_ties_opset13) {
+    run_hardmax_ties_test("hardmax_ties_opset13.onnx", s_device);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_top_k) {
     auto model = convert_model("top_k.onnx");
 
