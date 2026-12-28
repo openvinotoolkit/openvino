@@ -23,9 +23,17 @@
 // differences to a reference partial, so relative means are never rounded to the ulp of the shift.
 // f32 keeps a raw M2, exact for small variances, and one pre-divided by the spatial size and 2^128 (both factors by
 // rsqrt(size) * 2^-64) that stays finite even when the variance overflows; the raw one is used unless it overflowed.
+// f32 means are kept in halved input units so differences of opposite extremes stay finite; M2_UNIT restores the
+// input units of squared products.
 #if INPUT0_TYPE_SIZE == 4
-#   define SCALE_M2(x) ((x) * (rsqrt((float)ITEMS_NUM) * 0x1p-64f))
+#   define TO_STAT(x) ((x) * 0.5f)
+#   define FROM_STAT(x) ((x) * 2.f)
+#   define M2_UNIT 4.f
+#   define SCALE_M2(x) ((x) * (rsqrt((float)ITEMS_NUM) * 0x1p-63f))
 #else
+#   define TO_STAT(x) (x)
+#   define FROM_STAT(x) (x)
+#   define M2_UNIT 1.f
 #   define SCALE_M2(x) (x)
 #endif
 #define NSTATS 5
@@ -58,7 +66,7 @@ inline void FUNC(mvn_fsv16_merge_stats)(float* n, float* hi, float* lo, float* m
     // n * frac <= min(n, nb): scale before squaring so an outlier cannot overflow d * d * n.
     const float w = (*n) * frac;
     const float ds = SCALE_M2(d);
-    *m2 += m2b + d * (d * w);
+    *m2 += m2b + M2_UNIT * (d * (d * w));
     *m2s += m2sb + ds * (ds * w);
     *n = total;
 }
@@ -91,21 +99,21 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
         if (row + ROWS <= ITEMS_NUM) {
             MAKE_VECTOR_TYPE(INPUT0_TYPE, ROWS) v = BLOCK_READN(INPUT0_TYPE, ROWS, data + (size_t)row * FSV, 0);
             if (cnt == 0)
-                shift = (float)v[0];
+                shift = TO_STAT((float)v[0]);
             float bsum = 0.f;
             unroll_for (uint i = 0; i < ROWS; ++i)
-                bsum += (float)v[i] - shift;
+                bsum += TO_STAT((float)v[i]) - shift;
             float bmean = bsum * (1.f / ROWS);
             if (isinf(bsum)) {
                 bmean = 0.f;
                 unroll_for (uint i = 0; i < ROWS; ++i)
-                    bmean += ((float)v[i] - shift) * (1.f / ROWS);
+                    bmean += (TO_STAT((float)v[i]) - shift) * (1.f / ROWS);
             }
             float bm2 = 0.f;
             float bm2s = 0.f;
             unroll_for (uint i = 0; i < ROWS; ++i) {
-                const float d = ((float)v[i] - shift) - bmean;
-                bm2 = fma(d, d, bm2);
+                const float d = (TO_STAT((float)v[i]) - shift) - bmean;
+                bm2 = fma(M2_UNIT * d, d, bm2);
                 bm2s = fma(SCALE_M2(d), SCALE_M2(d), bm2s);
             }
             const float frac = (float)ROWS / (float)(cnt + ROWS);
@@ -113,18 +121,18 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
             mean = fma(d, frac, mean);
             const float w = (float)cnt * frac;
             const float ds = SCALE_M2(d);
-            m2 += bm2 + d * (d * w);
+            m2 += bm2 + M2_UNIT * (d * (d * w));
             m2s += bm2s + ds * (ds * w);
             cnt += ROWS;
         } else {
             if (cnt == 0)
-                shift = (float)data[(size_t)row * FSV + lid];
+                shift = TO_STAT((float)data[(size_t)row * FSV + lid]);
             for (uint r = row; r < ITEMS_NUM; ++r) {
-                const float x = (float)data[(size_t)r * FSV + lid] - shift;
+                const float x = TO_STAT((float)data[(size_t)r * FSV + lid]) - shift;
                 ++cnt;
                 const float d = x - mean;
                 mean += d / (float)cnt;
-                m2 = fma(d, x - mean, m2);
+                m2 = fma(M2_UNIT * d, x - mean, m2);
                 m2s = fma(SCALE_M2(d), SCALE_M2(x - mean), m2s);
             }
         }
@@ -205,7 +213,7 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
             const __local float* s = slm + (i * FSV + l) * NSTATS;
             const float d = ((s[1] - rh) + (s[2] - rl)) - rel;
             const float ds = SCALE_M2(d);
-            gm2 += fma(s[0] * d, d, s[3]);
+            gm2 += s[3] + M2_UNIT * ((s[0] * d) * d);
             gm2s += fma(s[0] * ds, ds, s[4]);
         }
         float gh = rh, gl = rl + rel;
@@ -256,7 +264,7 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
         const __global float* s = p + g * FSV * NSTATS;
         const float d = ((s[1] - rh) + (s[2] - rl)) - rel;
         const float ds = SCALE_M2(d);
-        m2 += fma(s[0] * d, d, s[3]);
+        m2 += s[3] + M2_UNIT * ((s[0] * d) * d);
         m2s += fma(s[0] * ds, ds, s[4]);
     }
     float hi = rh, lo = rl + rel;
@@ -278,20 +286,20 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
         const __local float* t = slm + (i * FSV + lane) * NSTATS;
         FUNC_CALL(mvn_fsv16_merge_stats)(&tn, &th, &tl, &tm2, &tm2s, t[0], t[1], t[2], t[3], t[4]);
     }
+    means[flat_set * FSV + lane] = FROM_STAT(th + tl);
 #if INPUT0_TYPE_SIZE == 4
-    const float var = fmax(isinf(tm2) ? tm2s * 0x1p64f * 0x1p64f : tm2 / ITEMS_NUM, 0.f);
-#else
-    const float var = fmax(tm2 / ITEMS_NUM, 0.f);
-#endif
-
-    means[flat_set * FSV + lane] = th + tl;
-#if INPUT0_TYPE_SIZE == 4
-    // epsilon is negligible against an overflowing variance; take its rsqrt from the scaled M2
-    if (isinf(var)) {
-        inv_variances[flat_set * FSV + lane] = rsqrt(tm2s) * 0x1p-64f;
+    // tm2s is the variance scaled by 2^-128; apply epsilon in that domain.
+    if (isinf(tm2)) {
+        const float vs = fmax(tm2s, 0.f);
+#   if defined EPS_OUTSIDE_SQRT
+        inv_variances[flat_set * FSV + lane] = (1.f / (sqrt(vs) + EPSILON * 0x1p-64f)) * 0x1p-64f;
+#   else
+        inv_variances[flat_set * FSV + lane] = rsqrt(vs + (EPSILON * 0x1p-64f) * 0x1p-64f) * 0x1p-64f;
+#   endif
         return;
     }
 #endif
+    const float var = fmax(tm2 / ITEMS_NUM, 0.f);
 #if defined EPS_OUTSIDE_SQRT
     inv_variances[flat_set * FSV + lane] = 1.f / (sqrt(var) + EPSILON);
 #else
@@ -307,3 +315,6 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
 #undef DATA_SET_OFFSET
 #undef NSTATS
 #undef SCALE_M2
+#undef TO_STAT
+#undef FROM_STAT
+#undef M2_UNIT
