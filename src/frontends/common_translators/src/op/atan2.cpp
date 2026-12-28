@@ -10,6 +10,7 @@
 #include "openvino/op/equal.hpp"
 #include "openvino/op/greater.hpp"
 #include "openvino/op/greater_eq.hpp"
+#include "openvino/op/is_inf.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/logical_and.hpp"
 #include "openvino/op/logical_not.hpp"
@@ -78,8 +79,9 @@ OutputVector translate_atan2_util(const NodeContext& context, const Output<Node>
     one = context.mark_node(make_shared<v1::ConvertLike>(one, rhs));
 
     // for safe division when non-zero, +inf for +0, -inf for -0 when zero
+    // (the sign of y is also used below for y = +-0 and x < 0)
     auto rhs_for_sign = context.mark_node(make_shared<v1::Select>(both_zero_condition, rhs, one));
-    auto lhs_for_sign = context.mark_node(make_shared<v1::Select>(both_zero_condition, lhs, one));
+    auto lhs_for_sign = context.mark_node(make_shared<v1::Select>(y_equal_zero, lhs, one));
     auto recip_x = context.mark_node(make_shared<v1::Divide>(one, rhs_for_sign));
     auto recip_y = context.mark_node(make_shared<v1::Divide>(one, lhs_for_sign));
 
@@ -113,6 +115,33 @@ OutputVector translate_atan2_util(const NodeContext& context, const Output<Node>
     auto adjusted_atan = context.mark_node(make_shared<v1::Select>(x_greater_than_zero, atan, adjusted_case));
     auto result = context.mark_node(make_shared<v1::Select>(special_case_condition, special_case, adjusted_atan));
     result = context.mark_node(make_shared<v1::Select>(both_zero_condition, signed_zero_result, result));
+
+    // y = +-0 and x < 0 (x = -inf included): IEEE 754 gives atan2(+-0, x) = +-pi.
+    // GreaterEqual(-0, 0) is true, so the quadrant adjustment above always picks +pi.
+    auto zero_y_neg_x_condition = context.mark_node(make_shared<v1::LogicalAnd>(y_equal_zero, x_less_than_zero));
+    auto zero_y_neg_x_result = context.mark_node(make_shared<v1::Select>(y_sign_negative, neg_pi, pi));
+    result = context.mark_node(make_shared<v1::Select>(zero_y_neg_x_condition, zero_y_neg_x_result, result));
+
+    // Both inputs infinite: inf / inf is NaN, while IEEE 754 gives
+    // atan2(+-inf, +inf) = +-pi/4 and atan2(+-inf, -inf) = +-3pi/4.
+    // Integer inputs cannot be infinite, and IsInf accepts only floating-point types.
+    const auto& y_type = lhs.get_element_type();
+    const auto& x_type = rhs.get_element_type();
+    if ((y_type.is_dynamic() || y_type.is_real()) && (x_type.is_dynamic() || x_type.is_real())) {
+        auto quarter_pi = context.mark_node(v0::Constant::create(ov::element::f64, Shape{}, {pi_val / 4}));
+        auto three_quarter_pi = context.mark_node(v0::Constant::create(ov::element::f64, Shape{}, {3 * pi_val / 4}));
+        quarter_pi = context.mark_node(make_shared<v1::ConvertLike>(quarter_pi, rhs));
+        three_quarter_pi = context.mark_node(make_shared<v1::ConvertLike>(three_quarter_pi, rhs));
+
+        auto y_is_inf = context.mark_node(make_shared<v10::IsInf>(lhs));
+        auto x_is_inf = context.mark_node(make_shared<v10::IsInf>(rhs));
+        auto both_inf_condition = context.mark_node(make_shared<v1::LogicalAnd>(y_is_inf, x_is_inf));
+        auto both_inf_abs =
+            context.mark_node(make_shared<v1::Select>(x_greater_than_zero, quarter_pi, three_quarter_pi));
+        auto both_inf_neg = context.mark_node(make_shared<v0::Negative>(both_inf_abs));
+        auto both_inf_result = context.mark_node(make_shared<v1::Select>(y_less_than_zero, both_inf_neg, both_inf_abs));
+        result = context.mark_node(make_shared<v1::Select>(both_inf_condition, both_inf_result, result));
+    }
 
     return {result};
 }
