@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 274,
+  "total": 275,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2829,6 +2829,17 @@
       "category": "Infrastructure",
       "signature_hash": "14c5d48b24e7f016",
       "commit_sha": "01bc676cf5492b10c15701f7511ed804acf1397a"
+    },
+    {
+      "investigation_id": "2026-12-28-17-38-28-000-52332631508",
+      "run_id": "52332631508",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52332631508",
+      "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-28T17:38:28Z",
+      "title": "PyTorch layer test test_tuple_unpack fails: TorchScript cannot script tuple unpack of module tuple attribute",
+      "category": "Code Issue",
+      "signature_hash": "24885b31e2a8ccce",
+      "commit_sha": "a699e188b6191e627990aaa6546c8344e2764eb1"
     }
   ]
 }

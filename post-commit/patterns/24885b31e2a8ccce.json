@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "TorchScript scripting fails: builtin cannot be used as a tuple (tuple unpack of module tuple attribute in forward)|Code Issue",
+  "signature_hash": "24885b31e2a8ccce",
+  "title": "PyTorch layer test test_tuple_unpack fails: TorchScript cannot script tuple unpack of module tuple attribute",
+  "category": "Code Issue",
+  "count": 1,
+  "first_seen": "2026-12-28T17:38:28Z",
+  "last_seen": "2026-12-28T17:38:28Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52332631508"
+  ],
+  "affected_commits": [
+    "a699e188b6191e627990aaa6546c8344e2764eb1"
+  ],
+  "recent_timestamps": [
+    "2026-12-28T17:38:28Z"
+  ]
+}

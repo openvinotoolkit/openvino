@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-28-17-38-28-000-52332631508",
+  "timestamp": "2026-12-28T17:38:28Z",
+  "run_id": "52332631508",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52332631508",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "commit_sha": "a699e188b6191e627990aaa6546c8344e2764eb1",
+  "pr_number": "41678",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41678",
+  "author": "davidsnam-intel",
+  "category": "Code Issue",
+  "title": "PyTorch layer test test_tuple_unpack fails: TorchScript cannot script tuple unpack of module tuple attribute",
+  "signature": "TorchScript scripting fails: builtin cannot be used as a tuple (tuple unpack of module tuple attribute in forward)|Code Issue",
+  "signature_hash": "24885b31e2a8ccce",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Pytorch Layer Tests / PyTorch Layer Tests",
+      "conclusion": "failure",
+      "symptom": "1 failed, 17346 passed: TestTupleUnpack::test_tuple_unpack raises RuntimeError from torch.jit.script (builtin cannot be used as a tuple)"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exits 1 only because the PyTorch Layer Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "E       RuntimeError: Couldn't get TorchScript module by scripting.\nE       Exception:\nE       builtin cannot be used as a tuple:\nE         File \"/home/runner/_work/openvino/openvino/install/tests/layer_tests/pytorch_tests/test_tuple_unpack.py\", line 24\nE                   N, _, H, W = self.dims\nE                                ~~~~~~~~~ <--- HERE",
+    "Retrying hit TorchScript method redefinition and can mask the original failure. First error: Couldn't get TorchScript module by scripting. ... Last error: Couldn't get TorchScript module by scripting. (pytorch_layer_test_class.py:298)"
+  ],
+  "root_cause": "The test model TupleArgument stores self.dims = (1, 2, 3, 4) as a plain Python tuple attribute and forward() unpacks it with N, _, H, W = self.dims. torch.jit.script cannot compile tuple unpacking of a module tuple attribute, so ts_decoder._get_scripted_model raises. This is deterministic: every harness retry fails the same way. The PyTorch layer-test harness (_test, pytorch_layer_test_class.py:275-300) retries up to 3 times, and its retry path re-raises a 'Can't redefine method: forward' error that masks the original scripting error. The test is pinned to trace_model=False, so it always takes the scripting path. The job installed torch==2.14.0, matching tests/requirements_pytorch. The triggering commit a699e188 only changes src/plugins/intel_gpu files, so it does not appear to be the cause. Not verified: when the test began failing. The local checkout is shallow (HEAD a0c82ab7, not a699e188), so git history for test_tuple_unpack.py could not be inspected.",
+  "reproduction_steps": "Not reproduced locally (torch is not installed in this environment). In an OpenVINO build with tests/requirements_pytorch installed (torch==2.14.0), run pytest on tests/layer_tests/pytorch_tests/test_tuple_unpack.py::TestTupleUnpack::test_tuple_unpack.",
+  "recommended_actions": [
+    "Rewrite TupleArgument in tests/layer_tests/pytorch_tests/test_tuple_unpack.py so forward() does not unpack a tuple attribute (for example, store dims as separate int attributes or use a constant tuple local to forward), then rerun the test",
+    "Make pytorch_layer_test_class.py _test report the first scripting error instead of retrying into the 'Can't redefine method: forward' path, so the root error is visible in future failures"
+  ],
+  "prevention_strategies": "Avoid unpacking tuple attributes of nn.Module inside forward() in layer tests; TorchScript compiles forward() strictly. Keep test models scriptable by using only tensors and Python scalars that TorchScript supports, and run the test under the pinned torch version before merging new tuple-based test models.",
+  "historical_context": "No prior investigation in post-commit/patterns matched the 'builtin cannot be used as a tuple' or TestTupleUnpack signature. The pattern is new. Recent pattern 114fc1f4eeeb0820 (torch 2.16 dynamo default) is a different, unrelated Dependencies issue."
+}
