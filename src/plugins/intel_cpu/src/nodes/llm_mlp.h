@@ -14,6 +14,7 @@
 #include "node.h"
 #include "openvino/core/node.hpp"
 #include "transformations/cpu_opset/x64/op/llm_mlp.hpp"
+#include "utils/cpu_capabilities.hpp"
 
 namespace ov::intel_cpu::node {
 
@@ -37,6 +38,7 @@ public:
     static bool isSupportedOperation(const std::shared_ptr<const ov::Node>& op,
                                      std::string& errorMessage,
                                      uint64_t fcDynamicQuantizationGroupSize = 0) noexcept;
+    static Capabilities requiredCapabilities(const std::shared_ptr<const ov::Node>& op);
 
 private:
     struct ExecutorBase {

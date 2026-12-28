@@ -31,11 +31,11 @@
 #include "openvino/runtime/system_conf.hpp"
 #include "shape_inference/shape_inference_internal_dyn.hpp"
 #include "transformations/utils/utils.hpp"
+#include "utils/cpu_capabilities.hpp"
 #include "utils/general_utils.h"
 
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "openvino/core/shape.hpp"
-#    include "utils/arm_isa_support.h"
 #endif
 
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
@@ -341,7 +341,7 @@ void PagedAttention::createPrimitive() {
 #    if defined(OPENVINO_ARCH_ARM64)
         // The ARM PagedAttention kernels exist only in the SVE clone; decline on a core
         // without SVE so make_pa_executor's SVE-autovectorized init is never reached.
-        if (!hasArmISASupport(ArmISA::SVE)) {
+        if (!missing_capabilities(requiredCapabilities()).empty()) {
             return nullptr;
         }
 #    endif
@@ -454,6 +454,14 @@ void PagedAttention::execute([[maybe_unused]] const dnnl::stream& strm) {
     }
 
     m_executor->execute(inputs, outputs, m_write_kv_cache);
+}
+
+Capabilities PagedAttention::requiredCapabilities() {
+#if defined(OPENVINO_ARCH_ARM64)
+    return {capability::ov_sve};
+#else
+    return {};
+#endif
 }
 
 bool PagedAttention::isSupportedOperation(const std::shared_ptr<const ov::Node>& op,

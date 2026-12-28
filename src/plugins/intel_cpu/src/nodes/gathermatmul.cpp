@@ -16,8 +16,6 @@
 #if defined(OPENVINO_ARCH_ARM64)
 #    include <cstdint>
 #    include <limits>
-
-#    include "utils/arm_isa_support.h"
 #endif
 #include "graph_context.h"
 #include "memory_desc/cpu_memory_desc.h"
@@ -41,6 +39,7 @@
 #include "ov_ops/gather_matmul_compressed.hpp"
 #include "shape_inference/custom/gathermatmul.hpp"
 #include "transformations/utils/utils.hpp"
+#include "utils/cpu_capabilities.hpp"
 
 namespace ov::intel_cpu::node {
 
@@ -90,6 +89,17 @@ bool GatherMatmul::isSupportedOperation(const std::shared_ptr<const ov::Node>& o
     return true;
 }
 
+Capabilities GatherMatmul::requiredCompressedCapabilities([[maybe_unused]] const std::shared_ptr<const ov::Node>& op,
+                                                          [[maybe_unused]] const Config& config) {
+#if defined(OPENVINO_ARCH_X86_64)
+    return {capability::dnnl_avx2};
+#elif defined(OPENVINO_ARCH_ARM64)
+    return {capability::ov_dotprod};
+#else
+    return {};
+#endif
+}
+
 bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::shared_ptr<ov::Node>& op,
                                                   [[maybe_unused]] size_t IC,
                                                   [[maybe_unused]] size_t OC,
@@ -99,6 +109,10 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
     try {
         std::string errorMessage;
         if (!isSupportedOperation(op, errorMessage)) {
+            return false;
+        }
+
+        if (!missing_capabilities(requiredCompressedCapabilities(op, config)).empty()) {
             return false;
         }
 
@@ -115,7 +129,7 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
         if (!isSupportedOperation(op, errorMessage)) {
             return false;
         }
-        if (!hasArmISASupport(ArmISA::DOTPROD) && !hasArmISASupport(ArmISA::I8MM)) {
+        if (!missing_capabilities(requiredCompressedCapabilities(op, config)).empty()) {
             return false;
         }
         if (config.fcDynamicQuantizationGroupSize != std::numeric_limits<uint64_t>::max()) {

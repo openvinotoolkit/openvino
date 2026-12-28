@@ -18,7 +18,7 @@ namespace ov::util {
  *
  * This structure parses and stores version information following the pattern:
  * MAJOR.MINOR.PATCH[.TWEAK]-BUILD-...
- * or a standalone build number.
+ * or MAJOR.MINOR.PATCH, or a standalone build number.
  *
  * The version components can be compared using standard comparison operators.
  */
@@ -34,6 +34,7 @@ struct Version {
     explicit Version(const char* version_str) {
         // Pattern: MAJOR.MINOR.PATCH[.TWEAK]-BUILD-...
         std::regex full_pattern(R"(^([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.([0-9]+))?\-([0-9]+)\-.*)");
+        std::regex version_only_pattern(R"(^([0-9]+)\.([0-9]+)\.([0-9]+)$)");
         std::regex build_only_pattern(R"(^[0-9]+$)");
         std::cmatch match;
 
@@ -49,6 +50,10 @@ struct Version {
             }
 
             build = std::stoi(match[5].str());
+        } else if (std::regex_match(version_str, match, version_only_pattern)) {
+            major = std::stoi(match[1].str());
+            minor = std::stoi(match[2].str());
+            patch = std::stoi(match[3].str());
         } else if (std::regex_match(version_str, build_only_pattern)) {
             // Parse as just a build number
             build = std::stoi(version_str);

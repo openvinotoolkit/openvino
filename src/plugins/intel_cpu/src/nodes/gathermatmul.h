@@ -18,6 +18,7 @@
 #include "nodes/executors/gathermatmul_config.hpp"
 #include "nodes/executors/memory_arguments.hpp"
 #include "openvino/core/node.hpp"
+#include "utils/cpu_capabilities.hpp"
 
 namespace ov::intel_cpu::node {
 
@@ -43,6 +44,7 @@ public:
                                                size_t OC,
                                                size_t group_size,
                                                const Config& config) noexcept;
+    static Capabilities requiredCompressedCapabilities(const std::shared_ptr<const ov::Node>& op, const Config& config);
     static ov::element::TypeVector getSupportedCompressedWeightsTypes();
     static ov::element::TypeVector getSupportedCompressedActivationsTypes();
 
