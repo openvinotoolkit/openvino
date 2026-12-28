@@ -81,10 +81,29 @@ bool EltwiseRefKey::operator==(const EltwiseRefKey& rhs) const {
     return result;
 }
 
+static bool isIntegerRefAlgorithm(const Algorithm algo, const ov::element::Type& outPrc) {
+    if (!outPrc.is_integral_number()) {
+        return false;
+    }
+    if (algo == Algorithm::EltwiseDivide) {
+        return true;
+    }
+    if (any_of(outPrc, ov::element::i64, ov::element::u64)) {
+        return any_of(algo,
+                      Algorithm::EltwiseAdd,
+                      Algorithm::EltwiseMaximum,
+                      Algorithm::EltwiseMinimum,
+                      Algorithm::EltwiseMultiply,
+                      Algorithm::EltwiseSubtract);
+    }
+    return false;
+}
+
 static EltwiseExecutorPtr createRefExecutorByPrecision(const EltwiseRefKey& key) {
-    if (key.eltwise_data.front().algo == Algorithm::EltwiseDivide) {
-        if (key.outPrc.is_integral_number() && (key.eltwise_data.size() != 1 || key.inpDims.size() != 2)) {
-            OPENVINO_THROW("Integer Divide reference executor does not support fused operations");
+    const auto algo = key.eltwise_data.front().algo;
+    if (isIntegerRefAlgorithm(algo, key.outPrc)) {
+        if (key.eltwise_data.size() != 1 || key.inpDims.size() != 2) {
+            OPENVINO_THROW("Integer Eltwise reference executor does not support fused operations");
         }
         switch (key.outPrc) {
         case ov::element::i8:
@@ -267,8 +286,11 @@ void EltwiseRefExecutor<T, Enable>::exec(const jit_eltwise_call_args_ptrs& args_
                                          const VectorDims& dims_out,
                                          const CpuParallelPtr& cpu_parallel) {
     if constexpr (std::is_integral_v<T>) {
-        if (this->m_opData.algo != Algorithm::EltwiseDivide || this->m_inputNum != 2) {
-            OPENVINO_THROW("Integer Eltwise reference executor only supports unfused Divide");
+        using UnsignedT = std::make_unsigned_t<T>;
+        const auto algo = this->m_opData.algo;
+        if (this->m_inputNum != 2) {
+            OPENVINO_THROW("Integer Eltwise reference executor received unexpected input count for ",
+                           algToString(algo));
         }
 
         parallel_nt(0, [&](const int ithr, const int nthr) {
@@ -281,8 +303,30 @@ void EltwiseRefExecutor<T, Enable>::exec(const jit_eltwise_call_args_ptrs& args_
                 std::vector<T> src_f(this->m_inputNum);
                 T* dst_ptr_f = nullptr;
                 this->init_ptr(args_ptrs, dims_out, counters, iwork, src_f, dst_ptr_f);
-                *dst_ptr_f = this->m_opData.pythondiv ? ov::reference::func::try_python_div(src_f[0], src_f[1])
-                                                      : ov::reference::func::try_div(src_f[0], src_f[1]);
+                switch (algo) {
+                case Algorithm::EltwiseDivide:
+                    *dst_ptr_f = this->m_opData.pythondiv ? ov::reference::func::try_python_div(src_f[0], src_f[1])
+                                                          : ov::reference::func::try_div(src_f[0], src_f[1]);
+                    break;
+                case Algorithm::EltwiseAdd:
+                    *dst_ptr_f = static_cast<T>(static_cast<UnsignedT>(src_f[0]) + static_cast<UnsignedT>(src_f[1]));
+                    break;
+                case Algorithm::EltwiseSubtract:
+                    *dst_ptr_f = static_cast<T>(static_cast<UnsignedT>(src_f[0]) - static_cast<UnsignedT>(src_f[1]));
+                    break;
+                case Algorithm::EltwiseMultiply:
+                    *dst_ptr_f = static_cast<T>(static_cast<UnsignedT>(src_f[0]) * static_cast<UnsignedT>(src_f[1]));
+                    break;
+                case Algorithm::EltwiseMaximum:
+                    *dst_ptr_f = std::max(src_f[0], src_f[1]);
+                    break;
+                case Algorithm::EltwiseMinimum:
+                    *dst_ptr_f = std::min(src_f[0], src_f[1]);
+                    break;
+                default:
+                    OPENVINO_THROW("Unsupported operation type for Integer Eltwise reference executor: ",
+                                   algToString(algo));
+                }
             }
         });
     } else {

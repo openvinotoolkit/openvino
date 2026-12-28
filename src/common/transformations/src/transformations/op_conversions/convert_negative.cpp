@@ -14,6 +14,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/negative.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 using ov::pass::pattern::Matcher;
 
@@ -28,10 +29,14 @@ ov::pass::ConvertNegative::ConvertNegative() {
             return false;
         }
 
-        auto mul = std::make_shared<ov::op::v1::Multiply>(neg->input(0).get_source_output(),
-                                                          v0::Constant::create(neg->get_element_type(), Shape{}, {-1}));
+        auto minus_one = v0::Constant::create(neg->get_element_type(), Shape{}, {-1});
+        auto mul = std::make_shared<ov::op::v1::Multiply>(neg->input(0).get_source_output(), minus_one);
         mul->set_friendly_name(neg->get_friendly_name());
         ov::copy_runtime_info(neg, mul);
+        if (neg->get_element_type() == element::i64 && ov::is_conversion_disabled(neg, element::i64, element::i32)) {
+            ov::disable_conversion(minus_one, element::i64, element::i32);
+            ov::disable_conversion(mul, element::i64, element::i32);
+        }
         ov::replace_node(neg, mul);
         return true;
     };

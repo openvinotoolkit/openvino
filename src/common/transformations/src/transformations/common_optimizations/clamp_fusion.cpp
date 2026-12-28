@@ -16,6 +16,7 @@
 #include "openvino/op/minimum.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace v0 = ov::op::v0;
@@ -48,13 +49,6 @@ ClampFusion::ClampFusion() {
         if (shape_size(max_const->get_shape()) != 1)
             return false;
 
-        double min_value = min_const->cast_vector<double>()[0];
-        double max_value = max_const->cast_vector<double>()[0];
-        if (min_value > max_value)
-            return false;
-
-        auto clamp = register_new_node<v0::Clamp>(data, min_value, max_value);
-
         std::shared_ptr<ov::Node> root_node;
         NodeVector nodes;
         auto min_pattern1_it = pattern_map.find(min_pattern1);
@@ -66,6 +60,23 @@ ClampFusion::ClampFusion() {
             nodes.push_back(pattern_map.at(min_pattern2).get_node_shared_ptr());
         }
         nodes.push_back(root_node);
+
+        // v0::Clamp stores bounds as double and copy_runtime_info does not copy DisablePrecisionConversion,
+        // so skip fusing 64-bit integer clamps that explicitly disable narrowing to i32.
+        const auto data_type = data.get_element_type();
+        if ((data_type == element::i64 || data_type == element::u64) &&
+            std::any_of(nodes.begin(), nodes.end(), [&](const std::shared_ptr<ov::Node>& n) {
+                return is_conversion_disabled(n, data_type, element::i32);
+            })) {
+            return false;
+        }
+
+        double min_value = min_const->cast_vector<double>()[0];
+        double max_value = max_const->cast_vector<double>()[0];
+        if (min_value > max_value)
+            return false;
+
+        auto clamp = register_new_node<v0::Clamp>(data, min_value, max_value);
 
         clamp->set_friendly_name(root_node->get_friendly_name());
 
