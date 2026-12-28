@@ -24,6 +24,7 @@
 #include "intel_gpu/op/kv_cache.hpp"
 
 #include "plugin/transformations/expand_broadcast_reshape_sdpa_fusion.hpp"
+#include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
 
 #include <memory>
 #include <openvino/op/variadic_split.hpp>
@@ -36,14 +37,19 @@ namespace ov {
 namespace test {
 namespace intel_gpu {
 
-TEST_F(TransformationTestsF, ExpandBroadReshapeSDPAFusion1) {
+class ExpandBroadReshapeSDPAFusionUnsqueeze : public TransformationTestsF, public WithParamInterface<bool> {};
+
+TEST_P(ExpandBroadReshapeSDPAFusionUnsqueeze, BypassesOnlyTheExpandedAxis) {
+    const bool expands_inserted_axis = GetParam();
     std::vector<int64_t> in0_order = {0, 2, 1, 3};
     std::vector<int64_t> in1_order = {0, 2, 1, 3};
     std::vector<int64_t> in2_order = {0, 2, 1, 3};
     std::vector<int64_t> out_order = {0, 1, 2, 3};
-    std::vector<int64_t> axes_val = {-2};
-    std::vector<int32_t> target_shape_kv = {1, 1, 1, 16, 1};
-    std::vector<int64_t> pattern_shape = {0, 0, 32, 32};
+    const std::vector<int64_t> axes_val = {expands_inserted_axis ? -2 : 0};
+    const std::vector<int32_t> target_shape_kv = expands_inserted_axis ? std::vector<int32_t>{1, 1, 1, 16, 1}
+                                                                     : std::vector<int32_t>{1, 16, 1, 1, 1};
+    const std::vector<int64_t> pattern_shape = expands_inserted_axis ? std::vector<int64_t>{0, 0, 32, 32}
+                                                                    : std::vector<int64_t>{0, -1, 2, 32};
     const bool is_causal = true;
     {
         auto input_q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape::dynamic(4));
@@ -74,6 +80,9 @@ TEST_F(TransformationTestsF, ExpandBroadReshapeSDPAFusion1) {
         model = std::make_shared<ov::Model>(ov::OutputVector{sdpa}, ov::ParameterVector{input_q, key_token_param, value_token_param, beam_idx});
         manager.register_pass<ExpandBroadcastReshapeSDPAFusion>();
     }
+    if (!expands_inserted_axis) {
+        return;
+    }
     {
         auto input_q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape::dynamic(4));
         auto key_variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{{-1, -1, 2, 32}, ov::element::f32, "v0"});
@@ -95,6 +104,8 @@ TEST_F(TransformationTestsF, ExpandBroadReshapeSDPAFusion1) {
         comparator.enable(FunctionsComparator::ATTRIBUTES);
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(smoke, ExpandBroadReshapeSDPAFusionUnsqueeze, Values(false, true));
 
 TEST_F(TransformationTestsF, ExpandBroadReshapeSDPAFusion2) {
     std::vector<int64_t> in0_order = {0, 2, 1, 3};
@@ -761,7 +772,6 @@ TEST_P(ExpandBroadReshapeSDPAFusionDynamic, FusesProvenDynamicUnitAxis) {
     const std::vector<int64_t> out_order = {0, 1, 2, 3};
     auto build_model = [&](bool reference) {
         ov::PartialShape kv_shape{1, -1, 8, 256};
-        kv_shape[1].set_symbol(std::make_shared<ov::Symbol>());
         auto input_q = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{1, -1, 16, 256});
         auto input_k = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, kv_shape);
         auto input_v = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, kv_shape);
@@ -787,10 +797,58 @@ TEST_P(ExpandBroadReshapeSDPAFusionDynamic, FusesProvenDynamicUnitAxis) {
     };
     model = build_model(false);
     model_ref = build_model(true);
+    manager.register_pass<ov::pass::SymbolicPropagation>();
     manager.register_pass<ExpandBroadcastReshapeSDPAFusion>();
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke, ExpandBroadReshapeSDPAFusionDynamic, Values(false, true));
+
+enum class ExpandKind { Broadcast, SharedBroadcast, Concat };
+
+class ExpandBroadReshapeSDPAFusionWrongAxis : public TransformationTestsF, public WithParamInterface<ExpandKind> {};
+
+TEST_P(ExpandBroadReshapeSDPAFusionWrongAxis, KeepsReshapeWhenAnotherUnitAxisWasInserted) {
+    const auto kind = GetParam();
+    const std::vector<int64_t> order = {0, 1, 2, 3};
+    auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 8, 8, 128});
+    auto key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{2, 1, 8, 128});
+    auto value = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{2, 1, 8, 128});
+    auto shape_5d = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, {1, 2, 1, 8, 128});
+    auto target = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, {1, 2, 4, 8, 128});
+    auto shape_4d = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {1, 8, 8, 128});
+    ov::OutputVector outputs;
+    auto expand = [&](const ov::Output<ov::Node>& input) {
+        auto reshape = std::make_shared<ov::op::v1::Reshape>(input, shape_5d, false);
+        ov::Output<ov::Node> expanded;
+        if (kind == ExpandKind::Concat) {
+            expanded = std::make_shared<ov::op::v0::Concat>(ov::OutputVector(4, reshape->output(0)), 2);
+        } else {
+            if (kind == ExpandKind::SharedBroadcast) {
+                outputs.push_back(reshape);
+            }
+            expanded = std::make_shared<ov::op::v3::Broadcast>(reshape, target, ov::op::BroadcastType::BIDIRECTIONAL);
+        }
+        return std::make_shared<ov::op::v1::Reshape>(expanded, shape_4d, false);
+    };
+    auto sdpa = std::make_shared<ov::intel_gpu::op::SDPA>(
+        ov::OutputVector{query, expand(key), expand(value)}, false, order, order, order, order);
+    outputs.insert(outputs.begin(), sdpa);
+    model = std::make_shared<ov::Model>(outputs, ov::ParameterVector{query, key, value});
+    manager.register_pass<ExpandBroadcastReshapeSDPAFusion>();
+    if (kind == ExpandKind::Broadcast) {
+        auto shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {1, 2, 8, 128});
+        auto key_4d = std::make_shared<ov::op::v1::Reshape>(key, shape, false);
+        auto value_4d = std::make_shared<ov::op::v1::Reshape>(value, shape, false);
+        auto fused = std::make_shared<ov::intel_gpu::op::SDPA>(
+            ov::OutputVector{query, key_4d, value_4d}, false, order, order, order, order);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{fused}, ov::ParameterVector{query, key, value})->clone();
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         ExpandBroadReshapeSDPAFusionWrongAxis,
+                         Values(ExpandKind::Broadcast, ExpandKind::SharedBroadcast, ExpandKind::Concat));
 
 }  // namespace intel_gpu
 }  // namespace test
