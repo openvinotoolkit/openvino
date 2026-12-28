@@ -195,12 +195,15 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_split(co
         slots.push_back(slot);
         ready.push_back(hit ? 1 : 0);
     }
-    before_load(slots, ready);
-    if (!misses.empty()) {
-        moe_otd::fill_split_weights(network, stream, _weight_reader, get_sliced_tensors(inputs, slot_buffers), misses);
-        for (const auto& miss : misses) {
-            _cache->set_filled(miss.second);
-        }
+    if (misses.empty()) {
+        before_load(slots, ready);
+        return slots;
+    }
+    moe_otd::fill_split_weights(network, stream, _weight_reader, get_sliced_tensors(inputs, slot_buffers), misses, [&] {
+        before_load(slots, ready);
+    });
+    for (const auto& miss : misses) {
+        _cache->set_filled(miss.second);
     }
     return slots;
 }

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -120,6 +121,7 @@ void fill_split_weights(cldnn::network* network,
                         cldnn::stream& exec_stream,
                         ParallelWeightReader& weight_reader,
                         const std::vector<SlicedTensor>& tensors,
-                        const std::vector<std::pair<size_t, size_t>>& misses);
+                        const std::vector<std::pair<size_t, size_t>>& misses,
+                        const std::function<void()>& enqueue_ready);
 
 }  // namespace ov::intel_gpu::ocl::moe_otd

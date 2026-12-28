@@ -492,7 +492,8 @@ void fill_split_weights(cldnn::network* network,
                         cldnn::stream& exec_stream,
                         ParallelWeightReader& weight_reader,
                         const std::vector<SlicedTensor>& tensors,
-                        const std::vector<std::pair<size_t, size_t>>& misses) {
+                        const std::vector<std::pair<size_t, size_t>>& misses,
+                        const std::function<void()>& enqueue_ready) {
     if (network &&
         std::any_of(tensors.begin(),
                     tensors.end(),
@@ -513,10 +514,18 @@ void fill_split_weights(cldnn::network* network,
                    (is_host_accessible(*tensor.source) || tensor.source->get_allocation_type() == cldnn::allocation_type::usm_device);
         })) {
         if (auto* loader = network->get_moe_split_weight_loader()) {
-            loader->submit(weight_reader, tensors, misses).get();
+            auto done = loader->submit(weight_reader, tensors, misses);
+            try {
+                enqueue_ready();
+            } catch (...) {
+                done.wait();
+                throw;
+            }
+            done.get();
             return;
         }
     }
+    enqueue_ready();
     fill_weights_memory_batch(exec_stream, weight_reader, tensors, misses);
 }
 
