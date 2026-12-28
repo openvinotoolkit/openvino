@@ -561,8 +561,7 @@ jobs:
     with:
       runner: 'aks-linux-4-cores-16gb'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_22_04_x64 }}
-      run-real-models: ${{ github.event_name == 'schedule' }}
-      genai-ref: e00c3042b93004e6f3ea3d477b4c3eab700fa8cf
+      genai-ref: 4fdf66a9ef8e26d947ace1ee19e3d1acb669d9ed
 
   GGUF_LlamaCpp_Validation:
     name: GGUF Frontend x llama.cpp validation
