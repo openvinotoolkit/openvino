@@ -55,6 +55,7 @@ Output<ov::Node> translate_quantized_convnd_base(const NodeContext& context) {
                                                       dilations,
                                                       pad_type);
     }
+    conv = context.mark_node(conv);
     auto bias_rank = bias.get_partial_shape().rank();
     if (bias_rank == 1) {
         bias = reshape_channelwise(context, bias, conv);

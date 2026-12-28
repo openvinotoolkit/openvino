@@ -30,12 +30,15 @@ public:
 
 protected:
     void validate() override;
-    ov::Tensor generate_eltwise_input(const ov::element::Type& type, const ov::Shape& shape, const bool adopt_intervals = false);
+    virtual ov::Tensor generate_eltwise_input(const ov::element::Type& type,
+                                              const ov::Shape& shape,
+                                              const bool adopt_intervals = false);
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
     void SetUp() override;
 
 private:
     utils::EltwiseTypes eltwiseType;
+    std::string eltwiseNodeName;
 
     std::string getPrimitiveType(const ov::element::Type_t& element_type,
                                  const std::vector<std::pair<ov::PartialShape, std::vector<ov::Shape>>>& input_shapes) const;

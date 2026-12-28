@@ -139,7 +139,7 @@ public:
 
     FilePosition write(const char* ptr, size_t size, size_t& new_size, bool, ov::element::Type, bool) override {
         auto weights = std::make_shared<ov::AlignedBuffer>(size);
-        std::memcpy(weights->get_ptr(), ptr, size);
+        std::memcpy(weights->data(), ptr, size);
 
         auto w_id = reinterpret_cast<size_t>(weights.get());
         m_weights_map.get().emplace(w_id, std::move(weights));
