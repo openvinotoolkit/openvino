@@ -21,6 +21,8 @@
 
 namespace ov::intel_cpu {
 
+struct PoolingExecutorAttrs;
+
 // @todo move to separate header file
 template <typename... T>
 struct always_false : std::false_type {};
@@ -70,5 +72,9 @@ const std::vector<ExecutorImplementation<PagedSelectiveSSMAttrs>>& getImplementa
 // MatMul
 template <>
 const std::vector<ExecutorImplementation<MatMulAttrs>>& getImplementations();
+
+// Pooling
+template <>
+const std::vector<ExecutorImplementation<PoolingExecutorAttrs>>& getImplementations();
 
 }  // namespace ov::intel_cpu
