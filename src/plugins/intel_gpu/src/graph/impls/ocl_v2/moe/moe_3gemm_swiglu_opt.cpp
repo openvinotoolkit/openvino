@@ -508,11 +508,11 @@ bool can_use_u4_group_load8(const RuntimeParams& params) {
     };
     const bool sg32 = get_gemv_subgroup_size(params) == 32;
     // Its N_BLOCK 16 gate_up dispatch runs slots * inter_size / 16 subgroups per token, 8 times fewer than the MOE_WIDE one:
-    // take it only where one token still keeps half of the hardware threads busy, as MoE3GemmInt3Gemv::get_nb() does. slots
-    // is top_k, or 1 for the shared expert on its own.
+    // take it only where one token has a subgroup for every hardware thread. Qwen3.6-35B-A3B (256 subgroups) gains on NVL-S
+    // (160 threads) and loses on LNL (512), PTL (960) and B70 (2048). slots is top_k, or 1 for the shared expert on its own.
     const auto& info = params.get_device_info();
     const size_t threads = static_cast<size_t>(info.execution_units_count) * std::max<uint32_t>(info.num_threads_per_eu, 1);
-    const bool fills_gpu = std::max<size_t>(config.top_k, 1) * config.inter_size / 16 >= threads / 2;
+    const bool fills_gpu = std::max<size_t>(config.top_k, 1) * config.inter_size / 16 >= threads;
     const bool f16_activations = params.get_input_layout(0).data_type == ov::element::f16;
     // The kernel decodes unsigned nibbles only
     const bool u4_weights = routed_weights_are_4bit(params) && is_unsigned(MOE3GemmInputIndex::WEIGHT_0) && is_unsigned(MOE3GemmInputIndex::WEIGHT_1) &&
