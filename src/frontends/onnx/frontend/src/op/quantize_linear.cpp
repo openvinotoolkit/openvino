@@ -300,7 +300,10 @@ ov::OutputVector quantize_linear(ov::Output<ov::Node> x,
             // [..., num_blocks, ...] -> [..., num_blocks, 1, ...] so scale and zero point broadcast over each block
             const auto block_axis = v0::Constant::create(ov::element::i64, Shape{1}, {axis + 1});
             y_scale = std::make_shared<v0::Unsqueeze>(y_scale, block_axis);
-            y_zero_point = std::make_shared<v0::Unsqueeze>(y_zero_point, block_axis);
+            if (y_zero_point.get_partial_shape().rank().is_dynamic() ||
+                y_zero_point.get_partial_shape().rank().get_length() > 0) {
+                y_zero_point = std::make_shared<v0::Unsqueeze>(y_zero_point, block_axis);
+            }
 
             auto fake_quantize = detail::make_fake_quantize(y_scale, y_zero_point, input_x);
             return {std::make_shared<v1::Reshape>(fake_quantize, x_dims, false)};
