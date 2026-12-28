@@ -5,6 +5,7 @@
 #include "mvn_kernel_bzyxf.hpp"
 
 #include <algorithm>
+#include <limits>
 
 #include "common_tools.h"
 #include "kernel_selector_utils.h"
@@ -53,6 +54,10 @@ bool MVNKernel_bzyxf::Validate(const Params& p) const {
     const auto& in = params.inputs[0];
     const auto& out = params.outputs[0];
     if (in.Feature().v > max_features || in.LogicalSize() == 0) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+    // The spatial size is a 32-bit JIT constant and the spatial loop counters are uint.
+    if (in.X().v * in.Y().v * in.Z().v > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
     // Kernel addresses data as a dense [b][zyx][f] array.
