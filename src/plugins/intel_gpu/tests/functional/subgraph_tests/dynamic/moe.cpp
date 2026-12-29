@@ -3,6 +3,10 @@
 //
 
 #include <algorithm>
+#include <cstring>
+
+#include "../page_aligned_allocator.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
 
 #include "common_test_utils/file_utils.hpp"
 #include "common_test_utils/node_builders/moe_builders.hpp"
@@ -881,6 +885,64 @@ const auto moe_zero_point_prefill_params = ::testing::Combine(::testing::ValuesI
                                                               ::testing::Values(false),  // use_per_expert_scale
                                                               ::testing::Values(false),  // use_layernorm_multiply
                                                               ::testing::Values(true));  // use_weight_decompression
+
+// With non-grouped prefill each oneDNN matmul must see its own slice of the expert weights.
+class MoEOwnedWeightsTest : public MoECompressedFusionTest {};
+
+TEST_P(MoEOwnedWeightsTest, DistinctExperts) {
+    if (core->get_property(targetDevice, ov::device::type) != ov::device::Type::INTEGRATED ||
+        core->get_property(targetDevice, ov::intel_gpu::runtime_type) != "OCL") {
+        GTEST_SKIP() << "host constant import requires an integrated OpenCL GPU";
+    }
+    configuration[ov::intel_gpu::moe_use_grouped_gemm_prefill.name()] = false;
+    size_t replaced = 0;
+    for (const auto& node : function->get_ordered_ops()) {
+        const auto c = ov::as_type_ptr<ov::op::v0::Constant>(node);
+        if (!c || c->get_element_type() != ov::element::u4 || c->get_byte_size() < (size_t{1} << 20)) {
+            continue;
+        }
+        const auto& shape = c->get_shape();
+        ASSERT_EQ(shape.front(), 8u);
+        ov::Tensor weights(ov::element::u4, shape, ov::Allocator(ov::test::gpu::PageAlignedAllocator{}));
+        const size_t stride = c->get_byte_size() / shape.front();
+        const auto* src = static_cast<const char*>(c->get_data_ptr());
+        ASSERT_NE(std::memcmp(src, src + stride, stride), 0);
+        std::memcpy(weights.data(), src, c->get_byte_size());
+        auto aligned = std::make_shared<ov::op::v0::Constant>(weights);
+        aligned->get_rt_info()["owned_host_memory"] = true;
+        ov::replace_node(c, aligned);
+        ++replaced;
+    }
+    ASSERT_GT(replaced, 0u);
+    run();
+}
+
+// Each u4 projection reaches the 1 MiB import threshold. Top-4 routing exercises multiple experts.
+const std::vector<MoeTestShapeParams> owned_prefill_shapes = {
+    {{{-1, -1, 256}, {{1, 64, 256}}}, 4, 8, 1024},
+};
+
+const auto owned_prefill_params = ::testing::Combine(::testing::ValuesIn(owned_prefill_shapes),
+    ::testing::Values(MoePatternType::GEMM3),
+    ::testing::Values(MoERoutingType::SOFTMAX),
+    ::testing::Values(ov::element::u4),   // weights_precision
+    ::testing::Values(ov::element::f16),  // decompression_precision
+    ::testing::Values(ov::element::f16),  // scale_precision
+    ::testing::Values(ov::test::utils::DecompressionType::full),
+    ::testing::Values(ov::test::utils::DecompressionType::full),
+    ::testing::Values(true),  // reshape_on_decompression
+    ::testing::Values(128),
+    ::testing::Values(size_t{0}),    // gate_idx unused for GEMM3
+    ::testing::Values(false),  // force_gather_matmul
+    ::testing::Values(MoEActivationType::SWISH),
+    ::testing::Values(false),  // use_per_expert_scale
+    ::testing::Values(false),  // use_layernorm_multiply
+    ::testing::Values(true));  // use_weight_decompression
+
+INSTANTIATE_TEST_SUITE_P(smoke_MoEOwnedWeights,
+                         MoEOwnedWeightsTest,
+                         owned_prefill_params,
+                         MoEOwnedWeightsTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MoECompressedU8ZeroPointPrefill,
                          MoECompressedU8ZeroPointTest,

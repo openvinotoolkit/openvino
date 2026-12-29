@@ -13,40 +13,35 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
-#include <new>
 #include <random>
 #include <vector>
 
+#include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 
+#include "page_aligned_allocator.hpp"
+
 namespace {
+using ov::test::gpu::kPage;
+using ov::test::gpu::PageAlignedAllocator;
 
 constexpr size_t K = 1024, N = 1024;  // f16 weights: 2 MiB
-constexpr size_t kPage = 1 << 16;     // a multiple of any system page size
 
-// usm_host bytes allocated by the plugin (copied constants live there on an integrated GPU; wrapped ones do not)
-uint64_t usm_host_bytes(ov::Core& core) {
+// Copies can migrate to device USM during compilation. Imported OpenCL buffers use neither pool.
+uint64_t usm_bytes(ov::Core& core) {
     const auto stats = core.get_property("GPU", ov::intel_gpu::memory_statistics);
-    const auto it = stats.find("usm_host");
-    return it == stats.end() ? 0 : it->second;
+    uint64_t bytes = 0;
+    for (const auto* pool : {"usm_host", "usm_device"}) {
+        if (const auto it = stats.find(pool); it != stats.end()) {
+            bytes += it->second;
+        }
+    }
+    return bytes;
 }
-
-// Page-aligned storage owned by the tensor that uses it (and so by the Constant built over that tensor).
-struct PageAlignedAllocator {
-    void* allocate(size_t bytes, size_t) {
-        return ::operator new(bytes, std::align_val_t{kPage});
-    }
-    void deallocate(void* p, size_t, size_t) noexcept {
-        ::operator delete(p, std::align_val_t{kPage});
-    }
-    bool is_equal(const PageAlignedAllocator&) const {
-        return true;
-    }
-};
 
 // A model computing x + W. The constant is used as stored (no weight reorder), so its own allocation shows in the
 // device memory statistics.
@@ -64,6 +59,11 @@ TEST(HostConstantZeroCopy, IntegratedGpuWrapsAlignedConstants) {
     if (core.get_property("GPU", ov::device::type) != ov::device::Type::INTEGRATED) {
         GTEST_SKIP() << "integrated GPUs only";
     }
+    if (core.get_property("GPU", ov::intel_gpu::runtime_type) != "OCL") {
+        GTEST_SKIP() << "host constant wrapping requires OpenCL";
+    }
+    const auto caps = core.get_property("GPU", ov::device::capabilities);
+    const bool has_usm = std::find(caps.begin(), caps.end(), ov::intel_gpu::capability::USM_MEMORY) != caps.end();
     const size_t bytes = K * N * sizeof(ov::float16);
     std::mt19937 rng(3);
     std::uniform_real_distribution<float> dist(-0.05f, 0.05f);
@@ -95,20 +95,22 @@ TEST(HostConstantZeroCopy, IntegratedGpuWrapsAlignedConstants) {
         x.data<ov::float16>()[i] = ov::float16(dist(rng) * 20.f);
     }
 
-    uint64_t before = usm_host_bytes(core);
+    uint64_t before = usm_bytes(core);
     auto unmarked = core.compile_model(make_model(ov::Tensor(ov::element::f16, ov::Shape{K, N}, caller), false), "GPU");
-    const uint64_t unmarked_bytes = usm_host_bytes(core) - before;
-    before = usm_host_bytes(core);
+    const uint64_t unmarked_bytes = usm_bytes(core) - before;
+    before = usm_bytes(core);
     auto copied = core.compile_model(make_model(ov::Tensor(ov::element::f16, ov::Shape{K, N}, unaligned), true), "GPU");
-    const uint64_t copied_bytes = usm_host_bytes(core) - before;
-    before = usm_host_bytes(core);
+    const uint64_t copied_bytes = usm_bytes(core) - before;
+    before = usm_bytes(core);
     auto wrapped = core.compile_model(owned_model, "GPU");
     owned_model.reset();  // the compiled model alone keeps the wrapped weights alive
-    const uint64_t wrapped_bytes = usm_host_bytes(core) - before;
+    const uint64_t wrapped_bytes = usm_bytes(core) - before;
     // an unmarked constant and an unaligned one are copied; the owned, marked one is not
-    EXPECT_GE(unmarked_bytes, bytes);
-    EXPECT_GE(copied_bytes, bytes);
-    EXPECT_LT(wrapped_bytes + bytes / 2, copied_bytes) << "wrapped " << wrapped_bytes << " vs copied " << copied_bytes;
+    if (has_usm) {
+        EXPECT_GE(unmarked_bytes, bytes);
+        EXPECT_GE(copied_bytes, bytes);
+        EXPECT_LT(wrapped_bytes + bytes / 2, copied_bytes) << "wrapped " << wrapped_bytes << " vs copied " << copied_bytes;
+    }
 
     auto run = [&](ov::CompiledModel& cm) {
         auto req = cm.create_infer_request();

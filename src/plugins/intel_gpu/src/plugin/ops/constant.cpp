@@ -17,7 +17,6 @@
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "moe_offload_constant.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
-#include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/common_util.hpp"
 #include "openvino/op/bucketize.hpp"
 #include "openvino/op/concat.hpp"
@@ -142,7 +141,8 @@ static bool can_wrap_host_constant(ProgramBuilder& p,
         return false;
     }
     const size_t bytes = layout.bytes_count();
-    if (bytes < (size_t{1} << 20) || bytes % 64 != 0 || bytes != op.get_byte_size() || layout.format.is_image_2d()) {
+    if (bytes < (size_t{1} << 20) || bytes % 64 != 0 || bytes != op.get_byte_size() ||
+        bytes > p.get_engine().get_device_info().max_alloc_mem_size || layout.format.is_image_2d()) {
         return false;
     }
     if (op.get_output_element_type(0) != ov::element::Type(out_dtype) ||
@@ -154,7 +154,9 @@ static bool can_wrap_host_constant(ProgramBuilder& p,
     }
     const auto targets = op.output(0).get_target_inputs();
     return std::ranges::none_of(targets, [](const ov::Input<ov::Node>& t) {
-        return ov::is_type<ov::op::v0::Convert>(t.get_node());
+        // The oneDNN MoE prefill path needs a different byte offset for each expert.
+        // gpu_buffer::get_onednn_memory cannot represent those offsets yet.
+        return ov::is_type<ov::op::v0::Convert>(t.get_node()) || ov::is_type<ov::op::internal::MOE>(t.get_node());
     });
 }
 
@@ -225,11 +227,9 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
             return;
         }
         if (can_wrap_host_constant(p, *op, constLayout, out_dtype, data)) {
-            // The compiled model keeps the constant (and so the wrapped memory) alive.
             const size_t bytes = constLayout.bytes_count();
-            auto holder = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::op::v0::Constant>>>(const_cast<char*>(data), bytes, op);
-            p.register_weight_sharing_source_buffer(holder);
-            mem = p.get_engine().create_hostbuffer(const_cast<char*>(data), bytes, cldnn::allocation_type::cl_mem, constLayout);
+            mem = p.get_engine().create_hostbuffer(data, bytes, cldnn::allocation_type::cl_mem, constLayout, true);
+            mem->retain_host_owner(op);
             p.add_primitive(*op, cldnn::data(initialconstPrimID, mem));
             p.blobMemCache[cache_key] = initialconstPrimID;
             GPU_DEBUG_LOG << "[" << initialconstPrimID << ": constant] wrapped host memory (zero copy), " << bytes << " bytes" << std::endl;
