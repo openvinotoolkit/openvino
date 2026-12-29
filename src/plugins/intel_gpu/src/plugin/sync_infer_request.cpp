@@ -360,12 +360,8 @@ ov::SoPtr<ov::ITensor> SyncInferRequest::get_tensor(const ov::Output<const ov::N
         OPENVINO_ASSERT(outputs->count(port_index) == 1,
                         "[GPU] Output tensor with index ", port_index, " is not found");
     }
-    if (const auto input_idx = get_passthrough_input(port_index)) {
-        const auto& input_port = m_input_ports_map.at(*input_idx);
-        // the input tensor is the output one unless the user set own; batched input has no single tensor
-        if (!is_batched_input(input_port) && m_user_outputs.read()->at(port_index).owner != TensorOwner::USER) {
-            return get_tensor(input_port);
-        }
+    if (is_passthrough_shared(port_index)) {
+        return get_tensor(m_input_ports_map.at(*get_passthrough_input(port_index)));
     }
     // Materialize the reserved slot on first access.
     ensure_output_allocated(port_index);
@@ -646,7 +642,7 @@ void SyncInferRequest::wait() {
         }
         auto output_tensor = output_tensor_wrapper.ptr;
         // the output is the input tensor, nothing to copy
-        if (get_passthrough_input(port_idx) && get_tensor(port)._ptr != output_tensor) {
+        if (is_passthrough_shared(port_idx)) {
             continue;
         }
         auto remote_tensor_impl_ptr = std::dynamic_pointer_cast<RemoteTensorImpl>(output_tensor);

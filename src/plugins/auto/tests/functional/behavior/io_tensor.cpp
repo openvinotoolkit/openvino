@@ -153,6 +153,29 @@ TEST_P(InferRequest_IOTensor_Test, can_infer_after_io_realloc) {
     OV_ASSERT_NO_THROW(req.wait());
     OV_ASSERT_NO_THROW(req.get_tensor(output));
 }
+
+TEST_P(InferRequest_IOTensor_Test, pass_through_output_not_bound_on_reused_worker) {
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{param}, ov::ParameterVector{param});
+    auto compiled_model = core.compile_model(model, target_device, property);
+    auto bound = compiled_model.create_infer_request();
+    auto unbound = compiled_model.create_infer_request();
+    bound.set_input_tensor(ov::Tensor(ov::element::f32, {2}));
+    bound.set_output_tensor(ov::Tensor(ov::element::f32, {2}));
+    // the workers get the output tensor of the request which binds it
+    for (uint32_t i = 0; i < compiled_model.get_property(ov::optimal_number_of_infer_requests); ++i) {
+        OV_ASSERT_NO_THROW(bound.infer());
+    }
+
+    const ov::Shape shape{5};
+    const auto input = ov::test::utils::create_and_fill_tensor(ov::element::f32, shape);
+    unbound.set_input_tensor(input);
+    OV_ASSERT_NO_THROW(unbound.infer());
+
+    EXPECT_EQ(input.get_shape(), shape);
+    EXPECT_EQ(unbound.get_output_tensor().data(), input.data());
+}
+
 namespace {
 auto props = []() {
     return std::vector<ov::AnyMap>{{ov::device::priorities("MOCK_GPU", "MOCK_CPU")},

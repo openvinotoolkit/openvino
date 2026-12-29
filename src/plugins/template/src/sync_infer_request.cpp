@@ -258,10 +258,8 @@ void ov::template_plugin::InferRequest::infer_postprocess() {
         const auto& result = get_template_model()->m_model->get_results()[i];
         const auto& host_tensor = m_backend_output_tensors[i];
         auto tensor = get_tensor(get_outputs()[i]);
-        const auto input_idx = get_passthrough_input(i);
         // an output which is the input tensor already holds the result
-        const bool has_own_tensor = !input_idx || tensor._ptr != get_tensor(get_inputs()[*input_idx])._ptr;
-        if (has_own_tensor) {
+        if (!is_passthrough_shared(i)) {
             // The outer tensor may have been allocated earlier from a still-dynamic shape, before this
             // plugin's post-transform model resolved it to static - so is_dynamic() alone can wrongly
             // skip the copy below. Also copy whenever the shapes don't already match.

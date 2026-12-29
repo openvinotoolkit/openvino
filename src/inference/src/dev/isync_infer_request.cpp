@@ -28,11 +28,12 @@ bool is_same_memory(const ov::SoPtr<ov::ITensor>& lhs, const ov::SoPtr<ov::ITens
     if (lhs._ptr == rhs._ptr) {
         return true;
     }
-    if (std::dynamic_pointer_cast<ov::IRemoteTensor>(lhs._ptr) ||
+    if (!lhs || !rhs || std::dynamic_pointer_cast<ov::IRemoteTensor>(lhs._ptr) ||
         std::dynamic_pointer_cast<ov::IRemoteTensor>(rhs._ptr)) {
         return false;
     }
-    return lhs->data() == rhs->data();
+    // empty tensors can have the same (null) data pointer
+    return lhs->get_byte_size() != 0 && lhs->data() == rhs->data();
 }
 void check_batched_tensors(const ov::Output<const ov::Node>& input,
                            const std::vector<ov::SoPtr<ov::ITensor>>& tensors) {
@@ -262,6 +263,16 @@ std::optional<size_t> ov::ISyncInferRequest::get_passthrough_input(size_t output
     return std::nullopt;
 }
 
+bool ov::ISyncInferRequest::is_passthrough_shared(size_t output_idx) const {
+    const auto it = m_passthrough_outputs.find(output_idx);
+    if (it == m_passthrough_outputs.end()) {
+        return false;
+    }
+    const auto& input = get_inputs()[it->second.input_idx].get_tensor_ptr();
+    return m_batched_tensors.count(input) == 0 &&
+           (!it->second.tensor || is_same_memory(it->second.tensor, m_tensors.at(input)));
+}
+
 ov::SoPtr<ov::ITensor> ov::ISyncInferRequest::get_tensor(const ov::Output<const ov::Node>& port) const {
     OV_ITT_SCOPED_TASK(ov::itt::domains::Plugin, "get_tensor");
     return get_tensor_ptr(port);
@@ -358,9 +369,7 @@ void ov::ISyncInferRequest::check_tensors() const {
         check_tensor(outputs[i], get_tensor_ptr(outputs[i]));
     }
     for (const auto& [out_idx, passthrough] : m_passthrough_outputs) {
-        const auto& input_tensor = m_tensors.at(inputs[passthrough.input_idx].get_tensor_ptr());
-        if (passthrough.tensor && input_tensor && !is_same_memory(passthrough.tensor, input_tensor) &&
-            !m_passthrough_copy_reported.exchange(true)) {
+        if (passthrough.tensor && !is_passthrough_shared(out_idx) && !m_passthrough_copy_reported.exchange(true)) {
             OPENVINO_WARN("Output ",
                           out_idx,
                           " is directly connected to input ",

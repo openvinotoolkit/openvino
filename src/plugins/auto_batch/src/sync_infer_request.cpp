@@ -5,10 +5,6 @@
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 #include "sync_infer_request.hpp"
 
-#include <algorithm>
-#include <iterator>
-#include <ranges>
-
 #include "openvino/core/type/element_type_traits.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "transformations/utils/utils.hpp"
@@ -55,9 +51,11 @@ size_t SyncInferRequest::get_batch_size() const {
 
 std::vector<size_t> SyncInferRequest::get_non_passthrough_output_ids() const {
     std::vector<size_t> ids;
-    std::ranges::copy_if(std::views::iota(size_t{0}, get_outputs().size()), std::back_inserter(ids), [this](size_t id) {
-        return !get_passthrough_input(id);
-    });
+    for (size_t id = 0; id < get_outputs().size(); ++id) {
+        if (!get_passthrough_input(id)) {
+            ids.push_back(id);
+        }
+    }
     return ids;
 }
 
@@ -149,12 +147,11 @@ void SyncInferRequest::copy_tensor_if_needed(const ov::SoPtr<ov::ITensor>& src,
 void SyncInferRequest::copy_outputs_if_needed() {
     const auto& outputs = get_outputs();
     for (size_t output_id = 0; output_id < outputs.size(); output_id++) {
-        // this request is already in BUSY state, so using the internal functions safely
-        const auto& output = outputs[output_id];
-        auto dst_tensor = get_tensor(output);
-        const auto input_id = get_passthrough_input(output_id);
         // an output which is the input tensor already holds the result, the input must not be written
-        if (!input_id || dst_tensor->data() != get_tensor(get_inputs()[*input_id])->data()) {
+        if (!is_passthrough_shared(output_id)) {
+            // this request is already in BUSY state, so using the internal functions safely
+            const auto& output = outputs[output_id];
+            auto dst_tensor = get_tensor(output);
             copy_tensor_if_needed(m_batched_request_wrapper->_infer_request_batched->get_tensor(output),
                                   dst_tensor,
                                   false);

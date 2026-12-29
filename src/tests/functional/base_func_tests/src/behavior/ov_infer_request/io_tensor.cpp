@@ -289,8 +289,8 @@ namespace {
 const ov::Shape pass_through_shape{1, 3, 2, 2};
 
 // outputs: 0 = x (Parameter -> Result), 1 = relu(x)
-std::shared_ptr<ov::Model> make_passthrough_model() {
-    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, pass_through_shape);
+std::shared_ptr<ov::Model> make_passthrough_model(ov::element::Type type = ov::element::f32) {
+    auto param = std::make_shared<ov::op::v0::Parameter>(type, pass_through_shape);
     auto relu = std::make_shared<ov::op::v0::Relu>(param);
     return std::make_shared<ov::Model>(ov::OutputVector{param->output(0), relu->output(0)}, ov::ParameterVector{param});
 }
@@ -382,6 +382,27 @@ TEST_P(OVInferRequestIOTensorTest, PassThroughOutputFollowsInputRebind) {
     const auto out0 = request.get_output_tensor(0);
     EXPECT_EQ(out0.data(), second.input.data());
     check_reference(second, out0, request.get_output_tensor(1));
+}
+
+TEST_P(OVInferRequestIOTensorTest, PassThroughOutputBoundToInputTensor) {
+    auto model = make_passthrough_model(ov::element::f64);
+    auto request =
+        utils::PluginCache::get().core()->compile_model(model, target_device, configuration).create_infer_request();
+    // values which change in a lower precision, so a copy to the input through it is detected
+    ov::Tensor tensor(ov::element::f64, pass_through_shape);
+    auto data = tensor.data<double>();
+    for (size_t i = 0; i < tensor.get_size(); ++i) {
+        data[i] = 1.0 + static_cast<double>(i + 1) * 1e-12;
+    }
+    ov::Tensor expected(tensor.get_element_type(), tensor.get_shape());
+    tensor.copy_to(expected);
+
+    request.set_input_tensor(0, tensor);
+    request.set_output_tensor(0, tensor);
+    OV_ASSERT_NO_THROW(request.infer());
+
+    EXPECT_EQ(request.get_output_tensor(0).data(), tensor.data());
+    utils::compare(expected, tensor, 0.0, 0.0);
 }
 
 std::string OVInferRequestIOTensorSetPrecisionTest::getTestCaseName(const testing::TestParamInfo<OVInferRequestSetPrecisionParams>& obj) {

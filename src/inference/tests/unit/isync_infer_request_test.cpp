@@ -55,6 +55,7 @@ public:
 
     using ov::ISyncInferRequest::check_tensors;
     using ov::ISyncInferRequest::get_passthrough_input;
+    using ov::ISyncInferRequest::is_passthrough_shared;
 };
 
 class TrackingRemoteContext : public ov::IRemoteContext {
@@ -234,12 +235,15 @@ TEST_F(ISyncInferRequestPassThroughTest, DetectsOnlyParameterToResultOutputs) {
     EXPECT_EQ(request->get_passthrough_input(0), std::optional<size_t>{0});
     EXPECT_EQ(request->get_passthrough_input(1), std::nullopt);
     EXPECT_EQ(request->get_passthrough_input(2), std::nullopt);
+    EXPECT_FALSE(request->is_passthrough_shared(1));
+    EXPECT_FALSE(request->is_passthrough_shared(2));
 }
 
 TEST_F(ISyncInferRequestPassThroughTest, UnsetOutputIsInputTensor) {
     const auto input = make_f32_tensor();
     request->set_tensor(model->input(0), input);
 
+    EXPECT_TRUE(request->is_passthrough_shared(0));
     EXPECT_EQ(request->get_tensor(model->output(0))._ptr, input._ptr);
     EXPECT_EQ(request->get_tensor(model->input(0))._ptr, input._ptr);
 }
@@ -258,8 +262,17 @@ TEST_F(ISyncInferRequestPassThroughTest, InputThenOutputKeepsBothTensors) {
     request->set_tensor(model->input(0), input);
     request->set_tensor(model->output(0), output);
 
+    EXPECT_FALSE(request->is_passthrough_shared(0));
     EXPECT_EQ(request->get_tensor(model->input(0))._ptr, input._ptr);
     EXPECT_EQ(request->get_tensor(model->output(0))._ptr, output._ptr);
+}
+
+TEST_F(ISyncInferRequestPassThroughTest, OutputSetToInputTensorIsShared) {
+    const auto input = make_f32_tensor();
+    request->set_tensor(model->input(0), input);
+    request->set_tensor(model->output(0), input);
+
+    EXPECT_TRUE(request->is_passthrough_shared(0));
 }
 
 TEST_F(ISyncInferRequestPassThroughTest, OutputThenInputKeepsBothTensors) {
@@ -281,6 +294,8 @@ TEST_F(ISyncInferRequestPassThroughTest, UnsetOutputIsConvertedBatchedInput) {
     const auto merged = request->get_tensor(model->input(0));
     ASSERT_TRUE(merged);
     EXPECT_EQ(request->get_tensor(model->output(0))._ptr, merged._ptr);
+    // batched tensors are not one input tensor to share
+    EXPECT_FALSE(request->is_passthrough_shared(0));
 }
 
 TEST_F(ISyncInferRequestPassThroughTest, CheckTensorsAcceptsAnyBindingOrder) {

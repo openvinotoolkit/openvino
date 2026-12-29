@@ -174,6 +174,14 @@ protected:
      */
     std::optional<size_t> get_passthrough_input(size_t output_idx) const;
 
+    /**
+     * @brief Checks if the output tensor is the tensor of the input connected to it directly (Parameter -> Result).
+     * @note It is not if the user sets another output tensor or batched tensors for the input.
+     * @param output_idx Index of the output.
+     * @return True if the output tensor is the input tensor.
+     */
+    bool is_passthrough_shared(size_t output_idx) const;
+
 private:
     struct PassThroughOutput {
         size_t input_idx;
