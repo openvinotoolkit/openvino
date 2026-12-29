@@ -253,6 +253,12 @@ ov::pass::MoveEltwiseUpThroughDataMovScalar::MoveEltwiseUpThroughDataMovScalar(
             }
         }
 
+        // The eltwise consumers are reconnected to its data input, so the eltwise must keep that input's shape.
+        // A single-element constant of a higher rank broadcasts the output to that rank.
+        if (eltwise->get_output_partial_shape(0).rank() != eltwise->get_input_partial_shape(0).rank()) {
+            return false;
+        }
+
         auto current = eltwise->get_input_node_shared_ptr(0);
         auto child = eltwise;
 
