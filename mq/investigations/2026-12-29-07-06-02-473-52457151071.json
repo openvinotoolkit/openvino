@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-29-07-06-02-473-52457151071",
+  "timestamp": "2026-12-29T07:06:02Z",
+  "run_id": "52457151071",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52457151071",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40890",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40890",
+  "author": "ceciliapeng2011",
+  "category": "Flaky Test",
+  "title": "smoke/benchmark_app_sub_ms_console_output_only fails when average latency exceeds 1.0ms threshold",
+  "signature": "test_benchmark_app_sub_ms_console_output_only avg latency exceeds 1 0 ms sub millisecond threshold assertionerror|Flaky Test",
+  "signature_hash": "888e75100389da06",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "test_benchmark_app_sub_ms_console_output_only[False-Python] failed the ' us' unit assertion because average latency was 1.71 ms (1 failed, 205 passed, 13 skipped)"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because the Samples job failed"
+    }
+  ],
+  "key_errors": [
+    "E       assert ' us' in \"[Step 1/11] Parsing and validating input arguments ... [ INFO ]    Average:       1.71 ms ... Throughput:   540.95 FPS\"",
+    "tests\\smoke_tests\\test_benchmark_app.py:527: AssertionError",
+    "FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[False-Python]",
+    "[ INFO ]    Average:       1.71 ms"
+  ],
+  "root_cause": "The test asserts that the Python benchmark_app prints latency in microseconds (' us'). In tools/benchmark_tool/openvino/tools/benchmark/main.py, format_console_latency prints microseconds only when use_console_microseconds(avg_latency_ms) is true, that is when the average latency is below 1.0 ms. In this run the trivial Relu model on CPU measured Median 0.34 ms, Min 0.03 ms, Max 10.32 ms and Average 1.71 ms, so the console printed ' ms' and the assertion failed. The average is pulled up by a few slow iterations on a shared Windows runner, so the outcome depends on wall-clock timing. The PR only changes src/plugins/intel_gpu files and does not touch benchmark_app or the CPU path, so it is not the cause. This is the same assertion and timing mechanism as the 8 earlier occurrences recorded under pattern 888e75100389da06.",
+  "reproduction_steps": "Not reliably reproducible: the test fails only when the 20-iteration sync average on CPU is at or above 1.0 ms. To verify the formatter branch deterministically, call format_console_latency(0.34, 1.71) (expects ms) and format_console_latency(0.34, 0.9) (expects us) from tools/benchmark_tool.",
+  "recommended_actions": [
+    "Remediation requested via remediate_transient_failure (re-runs failed jobs if PR 40890 is still queued, otherwise re-adds it when the removal was a failed-checks removal).",
+    "Replace the end-to-end timing-dependent assertion with a deterministic unit test of format_console_latency using fixed inputs.",
+    "Alternatively accept either unit in the smoke test (a regex matching a number followed by us or ms).",
+    "Track pattern 888e75100389da06 for a permanent fix; it now has 9 occurrences."
+  ],
+  "prevention_strategies": "Do not assert on wall-clock-dependent output formatting in end-to-end smoke tests. Drive threshold-based formatters with controlled inputs in unit tests and cover both branches.",
+  "historical_context": "Pattern 888e75100389da06 (smoke/benchmark_app_sub_ms_console_output_only, Flaky Test) first seen 2026-11-05; 9 occurrences including this run. Recent prior investigations: 2026-12-24 (run 51602389962), 2026-12-23 (run 51306701879), 2026-12-22 (run 51183234310), all with the same ' us' assertion and an average just above or near 1.0 ms. No permanent fix is recorded."
+}
