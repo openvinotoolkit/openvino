@@ -24,7 +24,7 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
-#include "ze_graph_ext_wrappers.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 
 using ::fake_vcl::FakeVcl;
 using ::intel_npu::Config;

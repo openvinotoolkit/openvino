@@ -10,6 +10,7 @@
 #include "simulation/layers_data.hpp"
 #include "simulation/layer_validator.hpp"
 #include "simulation/failed_iter.hpp"
+#include "simulation/mode_helpers.hpp"
 #include "utils/logger.hpp"
 #include "utils/utils.hpp"
 

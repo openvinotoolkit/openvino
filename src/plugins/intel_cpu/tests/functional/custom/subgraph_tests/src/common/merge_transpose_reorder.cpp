@@ -13,6 +13,7 @@
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "transformations/utils/utils.hpp"
 #include "utils/cpu_test_utils.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
@@ -140,7 +141,13 @@ protected:
     void validate_exec_graph() {
         CheckNumberOfNodesWithType(compiledModel, "Reshape", m_expected_result.expected_reshape_count);
         CheckNumberOfNodesWithType(compiledModel, "Transpose", m_expected_result.expected_transpose_count);
-        CheckNumberOfNodesWithType(compiledModel, "Reorder", m_expected_result.expected_reorder_count);
+        auto expected_reorders = m_expected_result.expected_reorder_count;
+    #if defined(OPENVINO_ARCH_X86_64)
+        if (!ov::with_cpu_x86_avx2()) {
+            expected_reorders = 3;
+        }
+    #endif
+        CheckNumberOfNodesWithType(compiledModel, "Reorder", expected_reorders);
     }
 
 private:

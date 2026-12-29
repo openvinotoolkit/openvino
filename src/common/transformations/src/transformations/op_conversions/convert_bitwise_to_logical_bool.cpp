@@ -28,7 +28,7 @@ ConvertBitwiseAndToLogicalAnd::ConvertBitwiseAndToLogicalAnd() {
     auto pattern = pattern::wrap_type<v13::BitwiseAnd>({pattern::any_input(pattern::type_matches(element::boolean)),
                                                         pattern::any_input(pattern::type_matches(element::boolean))});
 
-    const matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    const matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto bitwise = ov::as_type_ptr<v13::BitwiseAnd>(m.get_match_root());
         if (!bitwise || transformation_callback(bitwise)) {
             return false;
@@ -51,7 +51,7 @@ ConvertBitwiseNotToLogicalNot::ConvertBitwiseNotToLogicalNot() {
     MATCHER_SCOPE(ConvertBitwiseNotToLogicalNot);
     auto pattern = pattern::wrap_type<v13::BitwiseNot>({pattern::any_input(pattern::type_matches(element::boolean))});
 
-    const matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    const matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto bitwise = ov::as_type_ptr<v13::BitwiseNot>(m.get_match_root());
         if (!bitwise || transformation_callback(bitwise)) {
             return false;
@@ -74,7 +74,7 @@ ConvertBitwiseOrToLogicalOr::ConvertBitwiseOrToLogicalOr() {
     auto pattern = pattern::wrap_type<v13::BitwiseOr>({pattern::any_input(pattern::type_matches(element::boolean)),
                                                        pattern::any_input(pattern::type_matches(element::boolean))});
 
-    const matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    const matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto bitwise = ov::as_type_ptr<v13::BitwiseOr>(m.get_match_root());
         if (!bitwise || transformation_callback(bitwise)) {
             return false;
@@ -98,7 +98,7 @@ ConvertBitwiseXorToLogicalXor::ConvertBitwiseXorToLogicalXor() {
     auto pattern = pattern::wrap_type<v13::BitwiseXor>({pattern::any_input(pattern::type_matches(element::boolean)),
                                                         pattern::any_input(pattern::type_matches(element::boolean))});
 
-    const matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    const matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto bitwise = ov::as_type_ptr<v13::BitwiseXor>(m.get_match_root());
         if (!bitwise || transformation_callback(bitwise)) {
             return false;

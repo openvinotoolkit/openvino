@@ -278,8 +278,7 @@ bool is_rank_compatible_any_of(const Rank& r, std::initializer_list<Rank> others
 }
 
 bool evaluate_as_partial_shape(const ov::Output<ov::Node>& output, ov::PartialShape& pshape) {
-    Tensor lb, ub;
-    std::tie(lb, ub) = evaluate_both_bounds(output);
+    const auto [lb, ub] = evaluate_both_bounds(output);
     bool shape_defined = false;
     if (lb && ub) {
         auto lower_bound = std::make_shared<op::v0::Constant>(lb.get_element_type(), lb.get_shape(), lb.data())

@@ -136,6 +136,22 @@ TEST_F(TypePropNGramHashFunctionTest, rejects_overflowing_head_totals) {
     }
 }
 
+TEST_F(TypePropNGramHashFunctionTest, rejects_head_total_overflowing_on_last_element) {
+    const auto input = std::make_shared<Parameter>(element::i64, PartialShape{-1, 4});
+    const auto max = std::numeric_limits<int64_t>::max();
+    OV_EXPECT_THROW(make_hash(input, {{max - 1, 1, 1}, {1, 2, 3, 4}, {7}, {0}}),
+                    NodeValidationFailure,
+                    HasSubstr("sum(heads_per_order) exceeds the supported limit"));
+}
+
+TEST_F(TypePropNGramHashFunctionTest, head_total_at_int64_max_is_not_reported_as_overflow) {
+    const auto input = std::make_shared<Parameter>(element::i64, PartialShape{-1, 4});
+    const auto max = std::numeric_limits<int64_t>::max();
+    OV_EXPECT_THROW(make_hash(input, {{max - 1, 1, 0}, {1, 2, 3, 4}, {7}, {0}}),
+                    NodeValidationFailure,
+                    HasSubstr("head_vocab_sizes and head_offsets"));
+}
+
 TEST_F(TypePropNGramHashFunctionTest, rejects_negative_and_zero_head_totals) {
     const auto input = std::make_shared<Parameter>(element::i64, PartialShape{-1, 3});
     OV_EXPECT_THROW(make_hash(input, {{-1, 1}, {1, 2, 3}, {7}, {0}}), NodeValidationFailure, HasSubstr("non-negative"));
