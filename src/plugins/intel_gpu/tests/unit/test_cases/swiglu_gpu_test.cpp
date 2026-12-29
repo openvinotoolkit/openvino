@@ -459,6 +459,71 @@ TEST_P(swiglu_2dtype_test, opt_clamp_beta_up_add_val) {
                ov::op::internal::GLU::GluType::Swish, -0.7f, 7.0f, 1.2f, 1.0f);
 }
 
+// Dynamic [tokens, 2N] F16 SwiGLU/GeGLU covering both prefill (tokens >> 1) and decode (tokens == 1)
+// through the same compiled dynamic network (matching merged 2-FC gate+up -> OpenCL SwiGLU on XMX/oneDNN).
+TEST(swiglu_gpu_test, swiglu_test_bfyx_dyn_f16_prefill_and_decode) {
+    auto& engine = get_test_engine();
+    constexpr int32_t N = 128;
+    constexpr int32_t two_N = 2 * N;
+
+    for (const auto glu_type : {ov::op::internal::GLU::GluType::Swish,
+                                ov::op::internal::GLU::GluType::Gelu,
+                                ov::op::internal::GLU::GluType::Gelu_Tanh}) {
+        for (const int32_t gate_idx : {0, 1}) {
+            auto input_layout_dynamic = layout{ov::PartialShape{ov::Dimension::dynamic(), two_N}, data_types::f16, format::bfyx};
+
+            topology topology;
+            topology.add(input_layout("input", input_layout_dynamic));
+            topology.add(swiglu("swiglu", input_info("input"), -1, N, glu_type, gate_idx, tensor()));
+
+            ExecutionConfig config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+            network network(engine, topology, config);
+            auto inst = network.get_primitive("swiglu");
+            auto impl = inst->get_impl();
+            ASSERT_NE(impl, nullptr);
+            ASSERT_TRUE(impl->is_dynamic());
+
+            for (const int32_t tokens : {32, 1, 16, 1}) {
+                auto input_mem = engine.allocate_memory({ov::PartialShape{tokens, two_N}, data_types::f16, format::bfyx});
+                auto output_ref = engine.allocate_memory({ov::PartialShape{tokens, N}, data_types::f32, format::bfyx});
+                tests::set_random_values<ov::float16>(input_mem, true, 10, 100);
+
+                swiglu_ref_typed(data_types::f16,
+                                 input_mem,
+                                 output_ref,
+                                 tokens,
+                                 N,
+                                 N,
+                                 gate_idx,
+                                 glu_type,
+                                 std::numeric_limits<float>::lowest(),
+                                 std::numeric_limits<float>::max(),
+                                 1.0f,
+                                 0.0f);
+
+                network.set_input_data("input", input_mem);
+                auto outputs = network.execute();
+                ASSERT_EQ(outputs.size(), size_t(1));
+                auto output = outputs.at("swiglu").get_memory();
+                ASSERT_EQ(output->get_layout().get_shape(), (ov::Shape{static_cast<size_t>(tokens), static_cast<size_t>(N)}));
+
+                cldnn::mem_lock<ov::float16, mem_lock_type::read> gpu_ptr(output, get_test_stream());
+                cldnn::mem_lock<float, mem_lock_type::read> ref_ptr(output_ref, get_test_stream());
+                for (size_t i = 0; i < output_ref->count(); ++i) {
+                    const float gpu_val = static_cast<float>(gpu_ptr[i]);
+                    const float ref_val = ref_ptr[i];
+                    const float tolerance = std::max(0.05f, std::abs(ref_val) * 0.03f);
+                    ASSERT_LE(std::abs(gpu_val - ref_val), tolerance)
+                        << "Mismatch for glu_type=" << static_cast<int>(glu_type) << " gate_idx=" << gate_idx
+                        << " tokens=" << tokens << " i=" << i << " gpu=" << gpu_val << " ref=" << ref_val;
+                }
+            }
+        }
+    }
+}
+
 // SwiGLU on the ref kernel, split mode, Swish with clamp + swish_beta + up_add_val
 TEST_P(swiglu_2dtype_test, ref_clamp_beta_up_add_val) {
     run_swiglu(GetParam(), "swiglu_gpu_ref", /*C=*/4, /*W_out=*/512, /*glu_stride=*/512, /*gate_idx=*/1,
