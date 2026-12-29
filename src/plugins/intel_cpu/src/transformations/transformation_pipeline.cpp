@@ -1356,10 +1356,9 @@ void Transformations::PostLpt() {
                                  ov::pass::ActivationsScaling,
                                  config.activationsScaleFactor,
                                  config.inferencePrecision);
-        // ActivationsScaling's inner LPT would decompose FakeConvert, then FuseConvert leaves an Eltwise with an f8
-        // input (which the x64 JIT Eltwise can't load). Disabled on all platforms, so FakeConvert is handled as for
-        // bf16 / f32 (FakeConvertDecomposition in PostSnippets).
-        CPU_DISABLE_PASS_COMMON(postLPTPassManager, ov::pass::FakeConvertDecomposition);
+        // ActivationsScaling's inner LPT would leave an f8-input Eltwise, which the x64 JIT accepts but can't load.
+        // FakeConvert is then decomposed in PostSnippets, as for bf16 / f32.
+        CPU_DISABLE_PASS_X64(postLPTPassManager, ov::pass::FakeConvertDecomposition);
     }
     CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::intel_cpu::DecomposeRMSNorm);
     CPU_SET_CALLBACK_COMMON(

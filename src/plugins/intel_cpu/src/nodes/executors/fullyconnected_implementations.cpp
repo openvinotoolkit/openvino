@@ -46,6 +46,7 @@
 
 #if defined(OPENVINO_ARCH_X86_64)
 #    include "nodes/executors/dnnl/dnnl_fp8_matmul_executor.hpp"
+#    include "openvino/core/except.hpp"
 #endif
 
 #if defined(OV_CPU_WITH_KLEIDIAI)
@@ -445,12 +446,19 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
             OperationType::MatMul,
             // supports
             [](const FCConfig& config) -> bool {
-                VERIFY(useFp8NativeMatmul(config), UNSUPPORTED_SRC_WEI_PRECISIONS);
-                // the type mapping turns any other dst (e.g. u8 / i8 of a fused FakeQuantize) into a float one
-                VERIFY(none_of(dstType(config), f8e4m3, f8e5m2), UNSUPPORTED_DST_PRECISIONS);
-                VERIFY(weiRank(config) == 2U, UNSUPPORTED_WEI_RANK);
-                VERIFY(noSparseDecompression(config), UNSUPPORTED_SPARSE_WEIGHTS);
-                return true;
+                const bool supported = [&]() -> bool {
+                    VERIFY(useFp8NativeMatmul(config), UNSUPPORTED_SRC_WEI_PRECISIONS);
+                    // the type mapping turns any other dst (e.g. u8 / i8 of a fused FakeQuantize) into a float one
+                    VERIFY(none_of(dstType(config), f8e4m3, f8e5m2), UNSUPPORTED_DST_PRECISIONS);
+                    VERIFY(weiRank(config) == 2U, UNSUPPORTED_WEI_RANK);
+                    VERIFY(noSparseDecompression(config), UNSUPPORTED_SPARSE_WEIGHTS);
+                    return true;
+                }();
+                // with the static fp8 src quantization the FC src is the unquantized x:
+                // no other implementation can apply it
+                OPENVINO_ASSERT(supported || none_of(config.attrs.fp8StaticSrcQuant.type, f8e4m3, f8e5m2),
+                                "The static fp8 src quantization requires the native fp8 matmul");
+                return supported;
             },
             // createOptimalConfig
             [](const FCConfig& config) -> std::optional<executor::Config<FCAttrs>> {
@@ -487,8 +495,9 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                     quantization.scale = attrs.fp8StaticSrcQuant.scale;
                     matMulAttrs.fp8SrcScale = attrs.fp8StaticSrcQuant.dequantScale;
                 } else {
-                    // the weights memory is [OC, IC]
+                    // e4m3 also for e5m2 weights: more precision, the per-token scale covers the range
                     quantization.type = f8e4m3;
+                    // the weights memory is [OC, IC]
                     quantization.groupSize = memory.at(ARG_WEI)->getDescPtr()->getShape().getStaticDims().back();
                     matMulAttrs.dynamicQuantizationGroupSize = quantization.groupSize;
                 }
