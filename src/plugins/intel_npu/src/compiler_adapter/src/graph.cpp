@@ -162,25 +162,8 @@ std::tuple<uint64_t, uint64_t, std::optional<uint32_t>> Graph::write_blob(
         blobSize = blobTensor.get_byte_size();
     }
 
-    if (blobSize > static_cast<decltype(blobSize)>(std::numeric_limits<std::streamsize>::max())) {
-        OPENVINO_THROW("Blob size is too large to be represented on a std::streamsize!");
-    }
-    sink(ov::util::MemoryView(reinterpret_cast<const std::byte*>(blobRawPtr), blobSize));
-
-    std::optional<uint32_t> blobHash = std::nullopt;
-    if (computeHash) {
-        blobHash = 1171117u;
-        for (const uint8_t* it = blobRawPtr; it != blobRawPtr + blobSize; ++it) {
-            blobHash = ((blobHash.value() << 7) + blobHash.value()) + static_cast<uint32_t>(*it);
-        }
-    }
-
-    size_t sizeWithPadding = utils::align_size_to_standard_page_size(blobSize);
-    size_t paddingSize = sizeWithPadding - blobSize;
-    if (paddingSize > 0) {
-        const std::vector<uint8_t> padding(paddingSize, 0);
-        sink(ov::util::as_memory_view(padding));
-    }
+    const auto& [sizeWithPadding, blobHash] =
+        utils::write_blob(ov::Tensor(ov::element::Type_t::u8, ov::Shape{blobSize}, blobRawPtr), sink, true);
 
     return {blobSize, sizeWithPadding, blobHash};
 }

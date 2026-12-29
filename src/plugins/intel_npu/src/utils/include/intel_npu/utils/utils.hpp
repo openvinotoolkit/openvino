@@ -11,6 +11,7 @@
 #include <string_view>
 
 #include "openvino/runtime/allocator.hpp"
+#include "openvino/runtime/hsm_writer.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace intel_npu {
@@ -73,6 +74,33 @@ inline bool has_only_digits(const std::string_view sv) {
     return !sv.empty() && std::all_of(sv.begin(), sv.end(), [](unsigned char c) {
         return std::isdigit(c);
     });
+}
+
+inline std::pair<uint64_t, std::optional<uint32_t>> write_blob(const ov::Tensor& blob,
+                                                               const ov::runtime::hsm::SectionSink& sink,
+                                                               const bool computeHash = false) {
+    const size_t blobSize = blob.get_byte_size();
+    if (blobSize > static_cast<decltype(blobSize)>(std::numeric_limits<std::streamsize>::max())) {
+        OPENVINO_THROW("Blob size is too large to be represented on a std::streamsize!");
+    }
+    sink(ov::util::MemoryView(blob.data<const std::byte>(), blobSize));
+
+    std::optional<uint32_t> blobHash = std::nullopt;
+    if (computeHash) {
+        blobHash = 1171117u;
+        for (const uint8_t* it = blob.data<const uint8_t>(); it != blob.data<const uint8_t>() + blobSize; ++it) {
+            blobHash = ((blobHash.value() << 7) + blobHash.value()) + static_cast<uint32_t>(*it);
+        }
+    }
+
+    size_t sizeWithPadding = utils::align_size_to_standard_page_size(blobSize);
+    size_t paddingSize = sizeWithPadding - blobSize;
+    if (paddingSize > 0) {
+        const std::vector<uint8_t> padding(paddingSize, 0);
+        sink(ov::util::as_memory_view(padding));
+    }
+
+    return {sizeWithPadding, blobHash};
 }
 
 }  // namespace utils
