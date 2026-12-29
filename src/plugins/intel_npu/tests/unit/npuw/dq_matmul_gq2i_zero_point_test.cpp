@@ -146,6 +146,16 @@ TEST(DQMatMulGQ2iZeroPointTest, KeepsGraphForPrefillWithoutZeroPoint) {
     EXPECT_EQ(count_transposes(m.model), 0u);
 }
 
+TEST(DQMatMulGQ2iZeroPointTest, KeepsGraphForGenerateWithoutZeroPoint) {
+    const auto m = make_i4_model(1);
+    const auto ctx = run_pattern<ov::npuw::patterns::opt::DQMatMulGQ2i>(m, false);
+
+    EXPECT_TRUE(ctx.closures_to_permute.empty());
+    EXPECT_EQ(m.weight->get_shape(), (Shape{kOutFeatures, kGroups, kGroupSize}));
+    EXPECT_EQ(m.scale->get_shape(), (Shape{kOutFeatures, kGroups, 1}));
+    EXPECT_EQ(count_transposes(m.model), 0u);
+}
+
 TEST(DQMatMulGQ2iZeroPointTest, KeepsGraphWhenZeroPointTypeDiffersFromWeights) {
     const auto m = make_model(element::u8, 1);
     const auto ctx = run_pattern<ov::npuw::patterns::opt::DQMatMulGQ2i>(m, false);

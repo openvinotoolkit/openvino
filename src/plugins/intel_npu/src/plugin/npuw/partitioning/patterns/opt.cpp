@@ -624,12 +624,15 @@ DQMatMulGQ2i::DQMatMulGQ2i(Context::Ref ctx) {
             qcoeff_shape[1] == qweight_shape[1] && !matched_matmul->get_transpose_a() &&
             matched_matmul->get_transpose_b()) {
             if (!ctx.get().mm_dq_full) {
+                // Same as in DQMatMulGQ2iP: prefill and generate must keep one layout to share weights.
+                if (!matched_qzerop) {
+                    return false;
+                }
+
                 // Transpose weight and coeff
                 ctx.get().permute(matched_qweight, {1, 0, 2});
                 ctx.get().permute(matched_qcoeff, {1, 0, 2});
-                if (matched_qzerop) {
-                    ctx.get().permute(matched_qzerop, {1, 0, 2});
-                }
+                ctx.get().permute(matched_qzerop, {1, 0, 2});
 
                 // Add Transpose and insert it
                 std::vector<std::size_t> new_transpose_order = {1, 0, 2};
