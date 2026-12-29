@@ -66,9 +66,7 @@ ExecutionConfig make_cfg(engine& eng, const sw& s) {
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(s.q));
     // memory_optimization_mode is the only switch: the former main / dynamic sub-switch combinations all map to unified_pool
-    if (s.main || s.dyn) {
-        config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::unified_pool));
-    }
+    config.set_property(ov::intel_gpu::memory_optimization_mode((s.main || s.dyn) ? ov::intel_gpu::MemoryOptMode::unified_pool : ov::intel_gpu::MemoryOptMode::legacy));
     if (!s.forced.empty()) {
         config.set_property(ov::intel_gpu::force_implementations(s.forced));
     }

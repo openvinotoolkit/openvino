@@ -57,9 +57,7 @@ ExecutionConfig make_cfg(engine& eng, bool holder_pool, QueueTypes q = QueueType
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(q));
-    if (holder_pool) {
-        config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::unified_pool));
-    }
+    config.set_property(ov::intel_gpu::memory_optimization_mode(holder_pool ? ov::intel_gpu::MemoryOptMode::unified_pool : ov::intel_gpu::MemoryOptMode::legacy));
     if (q == QueueTypes::out_of_order) {
         // oneDNN forces in_order, so it has to be switched off by a user property
         config.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
@@ -1152,33 +1150,24 @@ TEST(concat_holder_pool, second_user_is_a_view) {
     EXPECT_EQ(r.on.total_bytes, r.off.total_bytes);
 }
 
-// The switch off (explicit false == default): no class flags anywhere, the route of every node/port equals the legacy inline predicate.
+// The explicit legacy mode (unified_pool is the default): no class flags anywhere, the route of every node/port equals the legacy inline predicate.
 TEST(concat_holder_pool, switch_off_is_bit_identical_to_the_legacy_predicate) {
     auto& eng = get_test_engine();
     for (auto mk : {std::function<topology()>([&]() { return topo_chain(eng); }), std::function<topology()>([]() { return topo_cascade(true); })}) {
-        auto t_default = mk();
-        auto net_default = get_network(eng, t_default, make_cfg(eng, false), get_test_stream_ptr(), false);  // the switch is never set: default
         auto t_off = mk();
         auto cfg_off = make_cfg(eng, false);
-        cfg_off.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));                            // explicit false
+        cfg_off.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));
         auto net_off = get_network(eng, t_off, cfg_off, get_test_stream_ptr(), false);
-        ASSERT_FALSE(net_default->get_program()->get_config().get_memory_optimization_mode() == ov::intel_gpu::MemoryOptMode::unified_pool) << "default is off";
+        ASSERT_EQ(net_off->get_program()->get_config().get_memory_optimization_mode(), ov::intel_gpu::MemoryOptMode::legacy);
         for (auto* n : net_off->get_program()->get_processing_order()) {
-            const auto& d = net_default->get_program()->get_node(n->id());
             EXPECT_FALSE(n->is_pool_class_root()) << n->id();
             EXPECT_FALSE(n->has_alias_pool_root()) << n->id();
-            EXPECT_EQ(n->get_memory_dependencies(), d.get_memory_dependencies()) << n->id();
             const auto route = primitive_inst::allocation_route(*n, 0, n->can_be_optimized());
             const bool legacy_direct = !n->can_share_buffer() || n->can_be_optimized() || n->is_output();
             EXPECT_EQ(route, legacy_direct ? primitive_inst::alloc_route::DIRECT : primitive_inst::alloc_route::LEGACY_POOL) << n->id();
             // non zero ports follow the legacy predicate as well
             EXPECT_EQ(primitive_inst::allocation_route(*n, 1, n->can_be_optimized()), legacy_direct ? primitive_inst::alloc_route::DIRECT : primitive_inst::alloc_route::LEGACY_POOL);
         }
-        // same allocation sequence (trace) and the same buffers sharing pattern
-        const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}, {"in3", {1, 16, 32, 32}, 3}};
-        const auto s_off = collect(*net_off, eng, ins.size() == 3 && net_off->get_program()->has_node("in3") ? ins : std::vector<run_input>{ins[0], ins[1]});
-        const auto s_def = collect(*net_default, eng, ins.size() == 3 && net_default->get_program()->has_node("in3") ? ins : std::vector<run_input>{ins[0], ins[1]});
-        EXPECT_EQ(s_off.out, s_def.out);
     }
 }
 

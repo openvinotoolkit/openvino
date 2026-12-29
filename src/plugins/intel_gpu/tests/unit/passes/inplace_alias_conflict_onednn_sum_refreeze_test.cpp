@@ -122,6 +122,7 @@ ExecutionConfig opt_config(engine& eng,
     config.set_property(ov::intel_gpu::allow_new_shape_infer(new_shape_infer));
     config.set_property(ov::intel_gpu::force_implementations(forced));
     config.set_property(ov::intel_gpu::queue_type(q));
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // tests that need unified_pool override it
     if (!custom_outputs.empty()) {
         config.set_property(ov::intel_gpu::custom_outputs(custom_outputs));
     }
@@ -174,9 +175,7 @@ using hook_t = std::function<void(program&)>;
 program::ptr build_staged(engine& eng, const refreeze_graph& g, const hook_t& hook, QueueTypes q = QueueTypes::in_order) {
     keep_data_alive(g);
     auto cfg = opt_config(eng, g.forced, g.custom_outputs, q, g.new_shape_infer);
-    if (g.unified) {
-        cfg.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::unified_pool));
-    }
+    cfg.set_property(ov::intel_gpu::memory_optimization_mode(g.unified ? ov::intel_gpu::MemoryOptMode::unified_pool : ov::intel_gpu::MemoryOptMode::legacy));
     auto prog = program::build_program(eng, g.t, cfg, /*is_internal=*/false, /*no_optimizations=*/true);
     program_wrapper::pre_optimize_graph(*prog, false);
     program_wrapper::run_graph_compilation(*prog);

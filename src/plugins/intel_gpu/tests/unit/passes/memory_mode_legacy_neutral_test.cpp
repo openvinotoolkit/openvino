@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// memory_optimization_mode=legacy (the default) must leave the in-place memory management exactly as it was before the mode existed: no alias
+// memory_optimization_mode=legacy (explicitly selected; unified_pool is the default) must leave the in-place memory management exactly as it was before the mode existed: no alias
 // engine, no class flags, no in-place conflict resolution, restrictions and allocation routes of the base.
 //
-// In-binary checks (memory_mode_legacy_neutral.*): the default configuration equals an explicit legacy configuration node by node, every route equals
+// In-binary checks (memory_mode_legacy_neutral.*): the default mode is unified_pool, the explicit legacy configuration builds no alias engine, every route equals
 // the pre-mode predicate (`!can_share_buffer || can_be_optimized || is_output` -> DIRECT, else LEGACY_POOL) and no class flag is set.
 
 #include <functional>
@@ -111,62 +111,14 @@ ExecutionConfig base_cfg(engine& eng, const ov::intel_gpu::ImplForcingMap& force
     return config;
 }
 
-// restrictions + the flags that decide pool admission, per node.
-std::string dump_common(const program& prog) {
-    std::ostringstream os;
-    for (auto* n : prog.get_processing_order()) {
-        os << n->id() << "(uid " << n->get_unique_id() << ") restricted:";
-        for (const auto uid : n->get_memory_dependencies()) {
-            os << " " << uid;
-        }
-        os << "\n";
-    }
-    for (auto* n : prog.get_processing_order()) {
-        os << n->id() << " share=" << n->can_share_buffer() << " cbo=" << n->can_be_optimized() << " rs=" << n->is_runtime_skippable()
-           << " out=" << n->is_output() << " dyn=" << n->is_dynamic() << "\n";
-    }
-    return os.str();
-}
-
-}  // namespace
-
-namespace {
-
-const char* route_name(primitive_inst::alloc_route r) {
-    switch (r) {
-    case primitive_inst::alloc_route::LEGACY_POOL: return "legacy_pool";
-    case primitive_inst::alloc_route::DIRECT: return "direct";
-    case primitive_inst::alloc_route::POOL_AS_ROOT: return "pool_as_root";
-    case primitive_inst::alloc_route::ZERO_ALLOC_MEMBER: return "zero_alloc_member";
-    }
-    return "?";
-}
-
-std::string dump_state(const program& prog) {
-    std::ostringstream os;
-    os << dump_common(prog);
-    for (auto* n : prog.get_processing_order()) {
-        os << n->id();
-        for (size_t port = 0; port < n->get_outputs_count(); ++port) {
-            os << " route" << port << "=" << route_name(primitive_inst::allocation_route(*n, port, n->can_be_optimized()));
-        }
-        os << "\n";
-    }
-    return os.str();
-}
-
 void check_neutral(const std::string& name, engine& eng, const std::function<topology()>& make_topology, const ov::intel_gpu::ImplForcingMap& forced = {}) {
-    auto t_default = make_topology();
     auto t_legacy = make_topology();
     auto cfg_legacy = base_cfg(eng, forced);
     cfg_legacy.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));
-    auto p_default = program::build_program(eng, t_default, base_cfg(eng, forced), false, false);
     auto p_legacy = program::build_program(eng, t_legacy, cfg_legacy, false, false);
-    ASSERT_EQ(p_default->get_config().get_memory_optimization_mode(), ov::intel_gpu::MemoryOptMode::legacy) << name << ": the default mode is legacy";
-    EXPECT_EQ(p_default->get_alias_analysis(), nullptr) << name << ": legacy does not build the alias engine";
-    EXPECT_EQ(p_legacy->get_alias_analysis(), nullptr) << name;
-    EXPECT_EQ(dump_state(*p_default), dump_state(*p_legacy)) << name << ": default and explicit legacy differ";
-    for (auto* n : p_default->get_processing_order()) {
+    ASSERT_EQ(p_legacy->get_config().get_memory_optimization_mode(), ov::intel_gpu::MemoryOptMode::legacy) << name;
+    EXPECT_EQ(p_legacy->get_alias_analysis(), nullptr) << name << ": legacy does not build the alias engine";
+    for (auto* n : p_legacy->get_processing_order()) {
         EXPECT_FALSE(n->is_pool_class_root()) << name << " " << n->id();
         EXPECT_FALSE(n->has_alias_pool_root()) << name << " " << n->id();
         const bool legacy_direct = !n->can_share_buffer() || n->can_be_optimized() || n->is_output();
@@ -210,4 +162,13 @@ TEST(memory_mode_legacy_neutral, unified_pool_builds_the_engine) {
         GTEST_SKIP() << "the concat is not in place in this pipeline (not covered)";
     }
     EXPECT_TRUE(prog->get_node("C").is_pool_class_root());
+}
+
+// The default mode is unified_pool: a configuration that does not set the option builds the alias engine.
+TEST(memory_mode_legacy_neutral, default_mode_is_unified_pool) {
+    auto& eng = get_test_engine();
+    auto t = static_concat_topology(eng);
+    auto prog = program::build_program(eng, t, base_cfg(eng), false, false);
+    EXPECT_EQ(prog->get_config().get_memory_optimization_mode(), ov::intel_gpu::MemoryOptMode::unified_pool);
+    EXPECT_NE(prog->get_alias_analysis(), nullptr);
 }
