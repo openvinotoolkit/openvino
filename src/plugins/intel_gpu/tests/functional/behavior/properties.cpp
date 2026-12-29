@@ -191,7 +191,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_ModelName,
 
 TEST_F(TestPropertiesGPU, LegacyBlobWithoutModelNameIsImported) {
     ov::Core core;
-    model->set_friendly_name("legacy_name");
+    // Removing exactly one page keeps the offset-dependent payload padding valid.
+    model->set_friendly_name(std::string(4096 - sizeof(uint64_t), 'x'));
     auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU, ov::intel_gpu::export_hsm_format(false));
     const auto requirements = compiled.get_property(ov::runtime_requirements);
     std::stringstream stream;
