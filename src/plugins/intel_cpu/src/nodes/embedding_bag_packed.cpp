@@ -125,11 +125,16 @@ void EmbeddingBagPacked::getIndices(size_t embIndex,
                                     size_t& size,
                                     size_t& weightsIdx,
                                     bool& withWeight) {
-    CPU_NODE_ASSERT(embIndex < _batch * _indicesPerBag, "Invalid embedding bag index.");
+    CPU_NODE_ASSERT(embIndex < _batch, "Invalid embedding bag index.");
 
     withWeight = true;
 
+    if (_indicesPerBag == 0) {
+    indices = nullptr;
+    } 
+    else {
     indices = _indices + embIndex * _indicesPerBag;
+    }
     size = _indicesPerBag;
 
     weightsIdx = embIndex * _indicesPerBag;

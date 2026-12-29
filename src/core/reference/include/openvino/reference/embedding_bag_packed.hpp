@@ -45,7 +45,8 @@ void embeddingBagPacked(const T* emb_table,
             }
         }
     }
-    if (reduction == Reduction::MEAN) {
+
+    if (reduction == Reduction::MEAN && indices_per_bag > 0) {
         for (size_t i = 0lu; i < shape_size(outShape); i++) {
             out[i] /= (T)indices_per_bag;
         }

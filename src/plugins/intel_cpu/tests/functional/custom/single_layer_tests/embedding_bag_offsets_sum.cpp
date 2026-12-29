@@ -106,7 +106,7 @@ const std::vector<InputShape> input_shapes = {
 };
 
 const std::vector<std::vector<size_t>> indices = {{0, 1, 2, 2, 3}, {4, 4, 3, 1, 0}, {1, 2, 1, 2, 1, 2, 1, 2, 1, 2}};
-const std::vector<std::vector<size_t>> offsets = {{0, 2}, {0, 0, 2, 2}, {2, 4}};
+const std::vector<std::vector<size_t>> offsets = {{0, 2}, {0, 0, 2, 2}, {2, 4}, {0, 5}, {0, 2, 5}};
 const std::vector<size_t> default_index = {0, 4};
 const std::vector<bool> with_weights = {false, true};
 const std::vector<bool> with_default_index = {false, true};

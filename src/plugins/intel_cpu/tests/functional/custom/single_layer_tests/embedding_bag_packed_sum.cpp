@@ -95,7 +95,8 @@ const std::vector<InputShape> input_shapes = {
 
 const std::vector<std::vector<std::vector<size_t>>> indices = {{{0, 1}, {2, 2}, {3, 4}},
                                                                {{4, 4, 3}, {1, 0, 2}},
-                                                               {{1, 2, 1, 2}, {1, 2, 1, 2}}};
+                                                               {{1, 2, 1, 2}, {1, 2, 1, 2}},
+                                                               {{}, {}}};
 const std::vector<bool> with_weights = {false, true};
 
 const auto embBagPackedSumArgSet = ::testing::Combine(::testing::ValuesIn(input_shapes),
