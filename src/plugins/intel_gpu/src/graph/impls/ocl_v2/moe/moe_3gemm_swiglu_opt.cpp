@@ -2936,47 +2936,46 @@ public:
 
         // Helper: create one grouped matmul prim-desc [total_tokens, K]*W[E,K,N]->[total_tokens,N]
         // Weights layout in memory is [E, N, K] (stored transposed), expressed as acb over dims {E,K,N}.
-        auto make_pd =
-            [&](int K, int N, int group_size, dnnl::memory::data_type w_dt, size_t gemm_idx, const dnnl::post_ops& post_ops) {
-                dnnl::primitive_attr attr;
-                attr.set_post_ops(post_ops);
-                auto src_dt = a_dt;
-                if (dyn_quan) {
-                    // per-row(0) x per-K-group(1)
-                    const auto proj = gemm_idx == 2 ? MoE3GemmDynQuan::Projection::DOWN : MoE3GemmDynQuan::Projection::GATE_UP;
-                    const auto act_group_size = static_cast<dnnl::memory::dim>(dyn_quan_group_sizes[static_cast<size_t>(proj)]);
-                    attr.set_scales(DNNL_ARG_SRC, (1 << 0) | (1 << 1), {1, act_group_size}, dnnl::memory::data_type::f16);
-                    src_dt = dnnl::memory::data_type::s8;
-                } else {
-                    attr.set_fpmath_mode(dnnl::fpmath_mode::f16, true);
-                }
+        auto make_pd = [&](int K, int N, int group_size, dnnl::memory::data_type w_dt, size_t gemm_idx, const dnnl::post_ops& post_ops) {
+            dnnl::primitive_attr attr;
+            attr.set_post_ops(post_ops);
+            auto src_dt = a_dt;
+            if (dyn_quan) {
+                // per-row(0) x per-K-group(1)
+                const auto proj = gemm_idx == 2 ? MoE3GemmDynQuan::Projection::DOWN : MoE3GemmDynQuan::Projection::GATE_UP;
+                const auto act_group_size = static_cast<dnnl::memory::dim>(dyn_quan_group_sizes[static_cast<size_t>(proj)]);
+                attr.set_scales(DNNL_ARG_SRC, (1 << 0) | (1 << 1), {1, act_group_size}, dnnl::memory::data_type::f16);
+                src_dt = dnnl::memory::data_type::s8;
+            } else {
+                attr.set_fpmath_mode(dnnl::fpmath_mode::f16, true);
+            }
 
-                bool has_k_groups = (group_size < K);
-                const bool zp_host_scalar = static_cast<bool>(_grouped_zp_host_scalars[gemm_idx]);
-                if (has_k_groups) {
-                    // per-expert(0) x per-K-group(1) x per-N-channel(2)
-                    attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1) | (1 << 2), {group_size, 1}, dnnl::memory::data_type::f16);
-                    if (has_zp[gemm_idx] && !zp_host_scalar) {
-                        attr.set_zero_points(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1) | (1 << 2), {group_size, 1}, zp_dts[gemm_idx]);
-                    }
-                } else {
-                    // per-expert(0) x per-N-channel(2), no K-grouping
-                    attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 2), {}, dnnl::memory::data_type::f16);
-                    if (has_zp[gemm_idx] && !zp_host_scalar) {
-                        attr.set_zero_points(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 2), {}, zp_dts[gemm_idx]);
-                    }
+            bool has_k_groups = (group_size < K);
+            const bool zp_host_scalar = static_cast<bool>(_grouped_zp_host_scalars[gemm_idx]);
+            if (has_k_groups) {
+                // per-expert(0) x per-K-group(1) x per-N-channel(2)
+                attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1) | (1 << 2), {group_size, 1}, dnnl::memory::data_type::f16);
+                if (has_zp[gemm_idx] && !zp_host_scalar) {
+                    attr.set_zero_points(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1) | (1 << 2), {group_size, 1}, zp_dts[gemm_idx]);
                 }
-                if (zp_host_scalar) {
-                    attr.set_host_zero_point(DNNL_ARG_WEIGHTS, zp_dts[gemm_idx]);
+            } else {
+                // per-expert(0) x per-N-channel(2), no K-grouping
+                attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 2), {}, dnnl::memory::data_type::f16);
+                if (has_zp[gemm_idx] && !zp_host_scalar) {
+                    attr.set_zero_points(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 2), {}, zp_dts[gemm_idx]);
                 }
+            }
+            if (zp_host_scalar) {
+                attr.set_host_zero_point(DNNL_ARG_WEIGHTS, zp_dts[gemm_idx]);
+            }
 
-                // Grouped src/dst: tokens are grouped by expert along axis-0
-                auto src_md = dnnl::memory::desc::grouped(dnnl::memory::dims{total_tokens, K}, src_dt, 0, num_experts, dnnl::memory::data_type::s32);
-                auto dst_md = dnnl::memory::desc::grouped(dnnl::memory::dims{total_tokens, N}, a_dt, 0, num_experts, dnnl::memory::data_type::s32);
-                // Weight: logical [E, K, N], physical layout acb -> stored as [E, N, K]
-                auto w_md = dnnl::memory::desc(dnnl::memory::dims{num_experts, K, N}, w_dt, dnnl::memory::format_tag::acb);
-                return dnnl::matmul::primitive_desc(onednn_engine, src_md, w_md, dst_md, attr);
-            };
+            // Grouped src/dst: tokens are grouped by expert along axis-0
+            auto src_md = dnnl::memory::desc::grouped(dnnl::memory::dims{total_tokens, K}, src_dt, 0, num_experts, dnnl::memory::data_type::s32);
+            auto dst_md = dnnl::memory::desc::grouped(dnnl::memory::dims{total_tokens, N}, a_dt, 0, num_experts, dnnl::memory::data_type::s32);
+            // Weight: logical [E, K, N], physical layout acb -> stored as [E, N, K]
+            auto w_md = dnnl::memory::desc(dnnl::memory::dims{num_experts, K, N}, w_dt, dnnl::memory::format_tag::acb);
+            return dnnl::matmul::primitive_desc(onednn_engine, src_md, w_md, dst_md, attr);
+        };
 
         // Helper: create scale/ZP memory descriptor for grouped weights
         auto make_quant_md = [&](int E, int K, int group_size, int N, dnnl::memory::data_type dt) {
