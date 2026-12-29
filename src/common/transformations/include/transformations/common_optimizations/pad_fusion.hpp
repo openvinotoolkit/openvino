@@ -53,7 +53,8 @@ public:
  * Pad -> ConvolutionBackpropData to ConvolutionBackpropData, under following conditions
  * - pad mode is op::PadMode::CONSTANT
  * - pad value is 0
- * - pads in ConvolutionBackpropData are greater than pads in Pad node
+ * - pads in ConvolutionBackpropData are not smaller than pads in Pad node multiplied by strides;
+ *   the products are subtracted from them
  */
 class ov::pass::PadFusionConvolutionBackpropData : public ov::pass::MatcherPass {
 public:
@@ -80,7 +81,8 @@ public:
  * Pad -> GroupConvolutionBackpropData to GroupConvolutionBackpropData, under following conditions
  * - pad mode is op::PadMode::CONSTANT
  * - pad value is 0
- * - pads in GroupConvolutionBackpropData are greater than pads in Pad node
+ * - pads in GroupConvolutionBackpropData are not smaller than pads in Pad node multiplied by strides;
+ *   the products are subtracted from them
  */
 class ov::pass::PadFusionGroupConvolutionBackpropData : public ov::pass::MatcherPass {
 public:

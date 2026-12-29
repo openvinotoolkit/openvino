@@ -17,6 +17,7 @@
 #include "openvino/op/group_conv.hpp"
 #include "openvino/op/util/pad_base.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "openvino/util/math_util.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace v0 = ov::op::v0;
@@ -67,6 +68,22 @@ bool can_be_fused(const std::shared_ptr<op_util::PadBase>& pad,
         return false;
     }
 
+    return true;
+}
+
+// Each element of padding on the input of a transposed convolution adds `stride` elements to its output, so removing
+// the Pad requires subtracting `pad * stride` from the convolution pads. `pad_values` is one side of the Pad, including
+// the batch and channel axes. Returns false if `pad * stride` overflows or is larger than the convolution pads.
+bool subtract_input_pads(CoordinateDiff& conv_pads,
+                         const std::vector<std::ptrdiff_t>& pad_values,
+                         const Strides& strides) {
+    for (size_t i = 0; i < conv_pads.size(); i++) {
+        const auto stride = static_cast<std::ptrdiff_t>(strides[i]);
+        std::ptrdiff_t output_pad = 0;
+        if (stride <= 0 || ov::util::mul_overflow(pad_values[i + 2], stride, output_pad) || conv_pads[i] < output_pad)
+            return false;
+        conv_pads[i] -= output_pad;
+    }
     return true;
 }
 
@@ -265,14 +282,9 @@ PadFusionConvolutionBackpropData::PadFusionConvolutionBackpropData() {
 
         auto conv_pads_begin = conv->get_pads_begin();
         auto conv_pads_end = conv->get_pads_end();
-        auto pads_begin_val = pads_begin->cast_vector<std::ptrdiff_t>();
-        auto pads_end_val = pads_end->cast_vector<std::ptrdiff_t>();
-        for (size_t i = 0; i < conv_pads_begin.size(); i++) {
-            if (conv_pads_begin[i] < pads_begin_val[i + 2] || conv_pads_end[i] < pads_end_val[i + 2])
-                return false;
-            conv_pads_begin[i] -= pads_begin_val[i + 2];
-            conv_pads_end[i] -= pads_end_val[i + 2];
-        }
+        if (!subtract_input_pads(conv_pads_begin, pads_begin->cast_vector<std::ptrdiff_t>(), conv->get_strides()) ||
+            !subtract_input_pads(conv_pads_end, pads_end->cast_vector<std::ptrdiff_t>(), conv->get_strides()))
+            return false;
 
         auto new_conv = std::make_shared<v1::ConvolutionBackpropData>(data,
                                                                       filter,
@@ -365,14 +377,9 @@ PadFusionGroupConvolutionBackpropData::PadFusionGroupConvolutionBackpropData() {
 
         auto conv_pads_begin = conv->get_pads_begin();
         auto conv_pads_end = conv->get_pads_end();
-        auto pads_begin_val = pads_begin->cast_vector<std::ptrdiff_t>();
-        auto pads_end_val = pads_end->cast_vector<std::ptrdiff_t>();
-        for (size_t i = 0; i < conv_pads_begin.size(); i++) {
-            if (conv_pads_begin[i] < pads_begin_val[i + 2] || conv_pads_end[i] < pads_end_val[i + 2])
-                return false;
-            conv_pads_begin[i] -= pads_begin_val[i + 2];
-            conv_pads_end[i] -= pads_end_val[i + 2];
-        }
+        if (!subtract_input_pads(conv_pads_begin, pads_begin->cast_vector<std::ptrdiff_t>(), conv->get_strides()) ||
+            !subtract_input_pads(conv_pads_end, pads_end->cast_vector<std::ptrdiff_t>(), conv->get_strides()))
+            return false;
 
         auto new_conv = std::make_shared<v1::GroupConvolutionBackpropData>(data,
                                                                            filter,
