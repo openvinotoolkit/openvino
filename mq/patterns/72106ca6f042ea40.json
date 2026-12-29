@@ -4,10 +4,11 @@
   "signature_hash": "72106ca6f042ea40",
   "title": "ONNX backend Attention local-window tests fail with XPASS(strict) on stale xfail markers",
   "category": "Code Issue",
-  "count": 6,
+  "count": 7,
   "first_seen": "2026-12-18T21:18:02Z",
-  "last_seen": "2026-12-29T20:19:32Z",
+  "last_seen": "2026-12-29T21:49:30Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52607333884",
     "https://github.com/openvinotoolkit/openvino/actions/runs/52588876225",
     "https://github.com/openvinotoolkit/openvino/actions/runs/52584343557",
     "https://github.com/openvinotoolkit/openvino/actions/runs/52574640756",
@@ -22,6 +23,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/41175"
   ],
   "recent_timestamps": [
+    "2026-12-29T21:49:30Z",
     "2026-12-29T20:19:32Z",
     "2026-12-29T19:55:34Z",
     "2026-12-29T18:56:26Z",

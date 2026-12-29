@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-29-21-49-30-255-52607333884",
+  "timestamp": "2026-12-29T21:49:30Z",
+  "run_id": "52607333884",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52607333884",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40125",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40125",
+  "author": "bumbosiepsak",
+  "category": "Code Issue",
+  "title": "ONNX backend Attention local-window tests fail with XPASS(strict) on stale xfail markers",
+  "signature": "onnx backend test attention local window variants xpass strict ov onnx fe attention accuracy mismatch|Code Issue",
+  "signature_hash": "72106ca6f042ea40",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Python unit tests / Python unit tests",
+      "conclusion": "failure",
+      "symptom": "Python ONNX operators tests: 9 Attention local-window backend tests fail with [XPASS(strict)] (9 failed, 1896 passed, 173 skipped, 440 xfailed, 3 xpassed)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because it aggregates the failed Python unit tests job (derivative failure)"
+    }
+  ],
+  "key_errors": [
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_attention_local_window_cpu - [XPASS(strict)] OV ONNX FE Attention accuracy mismatch for local/sliding-window variants and the bfloat16 causal padded-KV expanded variant exposed by ONNX 1.23",
+    "FAILED ...::test_attention_3d_local_window_cpu, test_attention_bidirectional_window_cpu, test_attention_local_window_ext_cache_rank2_mask_cpu, test_attention_local_window_ext_cache_rank3_head_mask_cpu, test_attention_local_window_ext_cache_rank4_batch_mask_cpu, test_attention_local_window_gqa_rank4_mask_cpu, test_attention_local_window_rank1_boolean_mask_cpu, test_attention_local_window_with_past_cpu",
+    "= 9 failed, 1896 passed, 173 skipped, 2033 deselected, 440 xfailed, 3 xpassed, 11 warnings in 88.34s (0:01:28) =",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "PR #40125 (CVS-199951) adds Attention-25 window attributes (left_window_size/right_window_size) to the ONNX FE, and master (3f88d933) has no window handling in src/frontends/onnx/frontend/src/op/attention.cpp or utils/attention.cpp. Nine Attention node tests listed in xfail_issue_onnx123_attention (src/frontends/onnx/tests/tests_python/test_backend.py, around line 726) were expected to fail on master; with the PR they now produce correct results. The list is built with xfail_test(), which defaults to strict=True (src/frontends/onnx/tests/__init__.py), so every XPASS is reported as a failure. The markers are stale, not the implementation. Three entries in the same list still XFAIL in this run (test_attention_4d_causal_nonpad_negative_offset_structural_empty_expanded_cpu, test_attention_4d_causal_padded_kv_bf16_expanded_cpu, test_attention_local_window_gqa_rank4_mask_expanded_cpu) and must stay. The ci/gha_overall_status failure is derivative.",
+  "reproduction_steps": "N/A (CI-only). Locally, with an ONNX-enabled Python build installed: run pytest on tests_python/test_backend.py with -k attention and compare XPASS(strict) results against the xfail list.",
+  "recommended_actions": [
+    "Remove these 9 entries from the xfail_issue_onnx123_attention tuple in src/frontends/onnx/tests/tests_python/test_backend.py: test_attention_3d_local_window_cpu, test_attention_bidirectional_window_cpu, test_attention_local_window_cpu, test_attention_local_window_ext_cache_rank2_mask_cpu, test_attention_local_window_ext_cache_rank3_head_mask_cpu, test_attention_local_window_ext_cache_rank4_batch_mask_cpu, test_attention_local_window_gqa_rank4_mask_cpu, test_attention_local_window_rank1_boolean_mask_cpu, test_attention_local_window_with_past_cpu",
+    "Keep test_attention_4d_causal_nonpad_negative_offset_structural_empty_expanded_cpu, test_attention_4d_causal_padded_kv_bf16_expanded_cpu and test_attention_local_window_gqa_rank4_mask_expanded_cpu in the list (they still XFAIL) and narrow the reason text to match them",
+    "Re-run the ONNX Python backend tests (-k attention) on PR #40125 and confirm no XPASS(strict) remain"
+  ],
+  "prevention_strategies": "When an ONNX FE operator change makes previously unsupported behaviour work, remove the matching strict xfail entries in the same PR. Strict xfail markers turn an XPASS into a hard failure, so stale entries block the merge queue. Grep both src/frontends/onnx/tests/tests_python/test_backend.py and src/frontends/onnx/tests/__init__.py for the changed op name before merging.",
+  "historical_context": "Same signature hit 6 times before this run: runs 50376674313 and 50377701076 (2026-12-18), 52574320876 (18:47 UTC, PR 40125), 52574640756 (18:56 UTC, PR 40703), 52584343557 (19:55 UTC, PR 40923), 52588876225 (20:19 UTC, PR 40125). All share the xfail_issue_onnx123_attention list. The separate pattern 6832b11d6729e982 (Dependencies, bfloat16/float16 XPASS on other ops, 2026-12-16) is a different signature and is not the same issue."
+}
