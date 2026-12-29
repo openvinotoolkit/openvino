@@ -287,6 +287,33 @@ struct QSAIndexerQueryRoPEPattern {
     std::shared_ptr<Node> indexer;
 };
 
+// The indexer requires all its floating-point inputs to share one element type. Returns `input` in that type.
+// ConvertPrecision leaves Converts to f32 around a query step it keeps in f32, so such a Convert is skipped here
+// instead of stacking a second one on top of it.
+ov::Output<ov::Node> qsa_indexer_input_in_type(const ov::Output<ov::Node>& input,
+                                               const element::Type& type,
+                                               NodeRegistry& rg) {
+    if (input.get_element_type() == type) {
+        return input;
+    }
+
+    ov::Output<ov::Node> source = input;
+
+    // Only a Convert to f32 is skipped: other Converts may change the values, so they are kept.
+    const auto convert = ov::as_type_ptr<v0::Convert>(input.get_node_shared_ptr());
+    if (convert && input.get_element_type() == element::f32) {
+        source = convert->input_value(0);
+    }
+
+    if (source.get_element_type() == type) {
+        return source;
+    }
+
+    // A constant input, like the RMS gamma, is converted right away.
+    const auto converted = ov::op::util::make_try_fold<v0::Convert>(source, type);
+    return rg.add(converted);
+}
+
 template <class Indexer>
 QSAIndexerQueryRoPEPattern make_qsa_indexer_query_rope_pattern(const ov::Output<ov::Node>& token_major,
                                                                const ov::Output<ov::Node>& rope_cos,
@@ -295,11 +322,14 @@ QSAIndexerQueryRoPEPattern make_qsa_indexer_query_rope_pattern(const ov::Output<
     using In = typename Indexer::InputIdx;
     const auto query_reshape = optional<v1::Reshape>({token_major, any_input()}, rank_equals(2));
     // FuseQSAIndexer broadcasts cos / sin rows with v3 Broadcast, which ConvertBroadcast3 can turn into a
-    // numpy v1 Broadcast before this pass.
+    // numpy v1 Broadcast before this pass. The indexer may read the tables in another precision than the RoPE, through
+    // a Convert before or after these adapters.
     const auto broadcast_rows = [](const ov::Output<ov::Node>& rows) {
-        const auto batch_rows = optional<v3::Broadcast>({rows, any_input()}) |
-                                wrap_type<v1::Broadcast>({rows, any_input(), any_input()}, {{"mode", "numpy"}});
-        return optional<v1::Reshape>({batch_rows, any_input()}, rank_equals(2));
+        const auto source = optional<v0::Convert>(rows);
+        const auto batch_rows = optional<v3::Broadcast>({source, any_input()}) |
+                                wrap_type<v1::Broadcast>({source, any_input(), any_input()}, {{"mode", "numpy"}});
+        const auto flat_rows = optional<v1::Reshape>({batch_rows, any_input()}, rank_equals(2));
+        return optional<v0::Convert>(flat_rows);
     };
     const auto cos_reshape = broadcast_rows(rope_cos);
     const auto sin_reshape = broadcast_rows(rope_sin);
@@ -324,11 +354,13 @@ std::shared_ptr<Indexer> fuse_qsa_indexer_query_rope(const std::shared_ptr<Index
     auto inputs = indexer->input_values();
     NodeRegistry rg;
     NodeVector runtime_info_sources = sources;
+    const auto typed_query = qsa_indexer_input_in_type(query, indexer->get_input_element_type(In::INDEX_QUERY), rg);
     if (query_reshape) {
-        inputs[In::INDEX_QUERY] = rg.add(query_reshape->clone_with_new_inputs({query, query_reshape->input_value(1)}));
+        inputs[In::INDEX_QUERY] =
+            rg.add(query_reshape->clone_with_new_inputs({typed_query, query_reshape->input_value(1)}));
         runtime_info_sources.push_back(query_reshape);
     } else {
-        inputs[In::INDEX_QUERY] = query;
+        inputs[In::INDEX_QUERY] = typed_query;
     }
     const auto fused = rg.make<Indexer>(inputs, config);
     fused->set_friendly_name(indexer->get_friendly_name());
@@ -354,11 +386,13 @@ FuseQSAIndexerQueryRoPE<Indexer>::FuseQSAIndexerQueryRoPE() {
     const auto p_rope_input = p_head_major | p_head_first;
     const auto p_rope =
         wrap_type<op_internal::RoPE>({p_rope_input,
-                                      qsa_indexer_rope_rows_with_head_axis(p_rope_cos),
-                                      qsa_indexer_rope_rows_with_head_axis(p_rope_sin)},
+                                      qsa_indexer_rope_rows_with_head_axis(optional<v0::Convert>(p_rope_cos)),
+                                      qsa_indexer_rope_rows_with_head_axis(optional<v0::Convert>(p_rope_sin))},
                                      matches_qsa_indexer_query_rope,
                                      {{"config.input_interleaved", false}, {"config.use_rope_cache", false}});
-    const auto p_token_major = optional<v1::Transpose>({p_rope, wrap_type<v0::Constant>(value_matches("0, 2, 1, 3"))});
+    const auto p_rope_convert = optional<v0::Convert>(p_rope);
+    const auto p_token_major =
+        optional<v1::Transpose>({p_rope_convert, wrap_type<v0::Constant>(value_matches("0, 2, 1, 3"))});
     const auto query_pattern = make_qsa_indexer_query_rope_pattern<Indexer>(p_token_major, p_rope_cos, p_rope_sin);
     const auto p_query_reshape = query_pattern.query_reshape;
     const auto p_indexer = query_pattern.indexer;
@@ -393,6 +427,9 @@ FuseQSAIndexerQueryRoPE<Indexer>::FuseQSAIndexerQueryRoPE() {
         }
         if (transposed) {
             sources.push_back(pattern_map.at(p_token_major).get_node_shared_ptr());
+        }
+        if (pattern_map.count(p_rope_convert)) {
+            sources.push_back(pattern_map.at(p_rope_convert).get_node_shared_ptr());
         }
         const auto query_reshape =
             pattern_map.count(p_query_reshape)
@@ -429,8 +466,8 @@ public:
         const auto p_rotary_slice = ov::op::util::NewGenSlice(p_input_transpose, 0, "ndims", 1, 3) | p_split->output(0);
         const auto p_rope = wrap_type<op_internal::RoPE>(
             {p_rotary_slice,
-             qsa_indexer_rope_rows_with_head_axis(p_rope_cos),
-             qsa_indexer_rope_rows_with_head_axis(p_rope_sin)},
+             qsa_indexer_rope_rows_with_head_axis(optional<v0::Convert>(p_rope_cos)),
+             qsa_indexer_rope_rows_with_head_axis(optional<v0::Convert>(p_rope_sin))},
             matches_qsa_indexer_query_rope,
             {{"config.input_trans0213", false}, {"config.input_interleaved", false}, {"config.use_rope_cache", false}});
         const auto p_tail =
@@ -443,8 +480,9 @@ public:
                 const auto axis = ov::as_type<v0::Concat>(output.get_node())->get_axis();
                 return axis == -1 || axis == 3;
             });
+        const auto p_concat_convert = optional<v0::Convert>(p_concat);
         const auto p_token_major =
-            optional<v1::Transpose>({p_concat, wrap_type<v0::Constant>(value_matches("0, 2, 1, 3"))});
+            optional<v1::Transpose>({p_concat_convert, wrap_type<v0::Constant>(value_matches("0, 2, 1, 3"))});
         const auto query_pattern = make_qsa_indexer_query_rope_pattern<Indexer>(p_token_major, p_rope_cos, p_rope_sin);
         const auto p_query_reshape = query_pattern.query_reshape;
         const auto p_indexer = query_pattern.indexer;
@@ -484,6 +522,9 @@ public:
             if (transposed) {
                 sources.push_back(pattern_map.at(p_token_major).get_node_shared_ptr());
             }
+            if (pattern_map.count(p_concat_convert)) {
+                sources.push_back(pattern_map.at(p_concat_convert).get_node_shared_ptr());
+            }
             const auto fused = fuse_qsa_indexer_query_rope(indexer, query, query_reshape, sources);
             register_new_node(fused);
             return true;
@@ -522,7 +563,8 @@ FuseQSAIndexerQueryNorm<Indexer>::FuseQSAIndexerQueryNorm() {
     const auto p_rms_non_affine =
         wrap_type<op_internal::RMS>({any_input()}, keeps_precision, {{"axis", -1}, {"elementwise_affine", false}});
     const auto p_rms = p_rms_affine | p_rms_non_affine;
-    const auto p_query_reshape = optional<v1::Reshape>({p_rms, any_input()}, rank_equals(2));
+    const auto p_rms_convert = optional<v0::Convert>(p_rms);
+    const auto p_query_reshape = optional<v1::Reshape>({p_rms_convert, any_input()}, rank_equals(2));
     OutputVector pattern_inputs(In::COUNT);
     for (auto& input : pattern_inputs) {
         input = any_input();
@@ -547,16 +589,21 @@ FuseQSAIndexerQueryNorm<Indexer>::FuseQSAIndexerQueryNorm() {
         auto inputs = indexer->input_values();
         NodeRegistry rg;
         NodeVector sources{rms, indexer};
+        if (pattern_map.count(p_rms_convert)) {
+            sources.push_back(pattern_map.at(p_rms_convert).get_node_shared_ptr());
+        }
+        const auto query_type = indexer->get_input_element_type(In::INDEX_QUERY);
+        const auto query = qsa_indexer_input_in_type(rms->input_value(0), query_type, rg);
         if (pattern_map.count(p_query_reshape)) {
             const auto query_reshape = pattern_map.at(p_query_reshape).get_node_shared_ptr();
             inputs[In::INDEX_QUERY] =
-                rg.add(query_reshape->clone_with_new_inputs({rms->input_value(0), query_reshape->input_value(1)}));
+                rg.add(query_reshape->clone_with_new_inputs({query, query_reshape->input_value(1)}));
             sources.push_back(query_reshape);
         } else {
-            inputs[In::INDEX_QUERY] = rms->input_value(0);
+            inputs[In::INDEX_QUERY] = query;
         }
         if (pattern_map.count(p_gamma)) {
-            auto gamma = pattern_map.at(p_gamma);
+            auto gamma = qsa_indexer_input_in_type(pattern_map.at(p_gamma), query_type, rg);
             if (gamma.get_partial_shape().size() > 1) {
                 const auto shape =
                     rg.make<v0::Constant>(element::i64,

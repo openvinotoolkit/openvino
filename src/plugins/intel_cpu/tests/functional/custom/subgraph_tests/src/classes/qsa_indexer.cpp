@@ -15,6 +15,7 @@
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/qsa_indexer.hpp"
 #include "openvino/op/qsa_prepare.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/sparse_attention_indexer.hpp"
@@ -386,8 +387,11 @@ void QSAIndexerSubgraphTest::SetUp() {
                  data_precision,
                  device] = GetParam();
     // Without hardware support the plugin runs a bf16 / f16 model in f32 and converts its parameters.
-    if (!ov::intel_cpu::hasHardwareSupport(data_precision)) {
-        GTEST_SKIP() << "CPU precision policy does not preserve " << data_precision << " data on this system.";
+    m_exported_query = query_fusion_type == QSAIndexerQueryFusionType::kExportedNormAndRope;
+    // The exported query runs in f16, so the plugin fuses it into the indexer in the precision of the indexer.
+    const auto inference_precision = m_exported_query ? ov::element::f16 : data_precision;
+    if (!ov::intel_cpu::hasHardwareSupport(inference_precision)) {
+        GTEST_SKIP() << "CPU does not support inference precision " << inference_precision << " on this system.";
     }
     targetDevice = device;
     m_data_precision = data_precision;
@@ -399,9 +403,9 @@ void QSAIndexerSubgraphTest::SetUp() {
     m_block_topk = block_topk;
     m_scenario = scenario;
     m_key_lengths = key_lengths;
-    m_query_norm = query_fusion_type == QSAIndexerQueryFusionType::kNormAndRope ||
+    m_query_norm = m_exported_query || query_fusion_type == QSAIndexerQueryFusionType::kNormAndRope ||
                    query_fusion_type == QSAIndexerQueryFusionType::kNormOnly;
-    m_query_rope = query_fusion_type == QSAIndexerQueryFusionType::kNormAndRope ||
+    m_query_rope = m_exported_query || query_fusion_type == QSAIndexerQueryFusionType::kNormAndRope ||
                    query_fusion_type == QSAIndexerQueryFusionType::kRopeOnly;
     m_mismatch_share =
         query_fusion_type != QSAIndexerQueryFusionType::kNormAndRope && data_precision != ov::element::f32 ? 0.1 : 0.0;
@@ -410,12 +414,12 @@ void QSAIndexerSubgraphTest::SetUp() {
     if (data_precision == ov::element::bf16) {
         rel_threshold = 5e-2F;
         abs_threshold = 5e-2F;
-    } else if (data_precision == ov::element::f16) {
+    } else if (inference_precision == ov::element::f16) {
         rel_threshold = 5e-3F;
         abs_threshold = 5e-3F;
     }
-    if (data_precision != ov::element::f32) {
-        configuration.insert(ov::hint::inference_precision(data_precision));
+    if (inference_precision != ov::element::f32) {
+        configuration.insert(ov::hint::inference_precision(inference_precision));
     }
 
     if (scenario == QSAIndexerScenario::kStateBatchMismatch) {
@@ -499,21 +503,25 @@ void QSAIndexerSubgraphTest::SetUp() {
             ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 2, 1, 3}));
     };
     ov::Output<ov::Node> query = params[kQuery];
-    if (m_query_norm) {
-        query = std::make_shared<ov::op::internal::RMS>(query, params[kQNormWeight], kEpsilon, data_precision, -1);
-    }
-    if (m_query_rope) {
-        ov::op::internal::RoPE::Config rope_config;
-        rope_config.rotary_ndims = rotary_dim;
-        rope_config.input_trans0213 = true;
-        const auto head_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
-        query = std::make_shared<ov::op::internal::RoPE>(
-            ov::OutputVector{query,
-                             std::make_shared<ov::op::v0::Unsqueeze>(params[kRopeCos], head_axis),
-                             std::make_shared<ov::op::v0::Unsqueeze>(params[kRopeSin], head_axis)},
-            rope_config);
+    if (m_exported_query) {
+        query = exported_qsa_query(query, params[kRopeCos], params[kRopeSin], rotary_dim, kEpsilon);
     } else {
-        query = head_transpose(query);
+        if (m_query_norm) {
+            query = std::make_shared<ov::op::internal::RMS>(query, params[kQNormWeight], kEpsilon, data_precision, -1);
+        }
+        if (m_query_rope) {
+            ov::op::internal::RoPE::Config rope_config;
+            rope_config.rotary_ndims = rotary_dim;
+            rope_config.input_trans0213 = true;
+            const auto head_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+            query = std::make_shared<ov::op::internal::RoPE>(
+                ov::OutputVector{query,
+                                 std::make_shared<ov::op::v0::Unsqueeze>(params[kRopeCos], head_axis),
+                                 std::make_shared<ov::op::v0::Unsqueeze>(params[kRopeSin], head_axis)},
+                rope_config);
+        } else {
+            query = head_transpose(query);
+        }
     }
 
     const auto prepare = std::make_shared<ov::op::v17::QSAPrepare>(params[kRawKeys],
@@ -615,6 +623,10 @@ void QSAIndexerSubgraphTest::generate_inputs(const std::vector<ov::Shape>& targe
         // Degenerate scores through the gain of the query RMSNorm: it scales the query, so the scores.
         const float gain = m_scenario == QSAIndexerScenario::kOverflowScores ? 3e38F : 1e-37F;
         write_f32_to_tensor(tensors[kQNormWeight], std::vector<float>(D, gain));
+    }
+    if (m_exported_query) {
+        // The exported query has a constant gamma: the reference reads it from the unused weight input.
+        write_f32_to_tensor(tensors[kQNormWeight], exported_qsa_query_gamma(D));
     }
 
     // The state of a call is the output of the previous one (the Assign ops of a model feed it back).
@@ -720,6 +732,17 @@ void QSAIndexerSubgraphTest::check_fusion() const {
     // The query norm and rope in front of the indexer are absorbed by it.
     EXPECT_EQ(count("RMS"), 0) << "the query RMSNorm is moved into the indexer";
     EXPECT_EQ(count("RoPE"), 0) << "the query RoPE is moved into the indexer";
+    if (m_exported_query) {
+        // The decomposed query norm is fused too, and the indexer reads the query in the inference precision.
+        EXPECT_EQ(count("Reduce"), 0) << "the query RMSNorm is moved into the indexer";
+        const auto runtime_model = compiledModel.get_runtime_model();
+        for (const auto& op : runtime_model->get_ops()) {
+            if (op->get_rt_info().at(ov::exec_model_info::LAYER_TYPE).as<std::string>() == "QSAIndexer") {
+                EXPECT_EQ(op->get_input_element_type(ov::op::internal::QSAIndexer::InputIdx::INDEX_QUERY),
+                          ov::element::f16);
+            }
+        }
+    }
 }
 
 TEST_P(QSAIndexerSubgraphTest, CompareWithRefs) {

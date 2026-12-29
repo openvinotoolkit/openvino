@@ -483,6 +483,10 @@ const std::vector<GraphOptions> fused_cases{
          [](GraphOptions& o) {
              o.affine_query = true;
          }),
+    with("converted_query",
+         [](GraphOptions& o) {
+             o.converted_query = true;
+         }),
     with("extra_state_consumers",
          [](GraphOptions& o) {
              o.extra_state_consumers = true;
@@ -592,11 +596,6 @@ const std::vector<GraphOptions> partially_fused_cases{
          [](GraphOptions& o) {
              o.query_fusion = QueryFusion::None;
              o.query_layout = QueryLayout::BLHDTransposeAfterRoPE;
-         }),
-    with("converted_query",
-         [](GraphOptions& o) {
-             o.query_fusion = QueryFusion::None;
-             o.converted_query = true;
          }),
     with("query_rope_wrong_unsqueeze_axis",
          [](GraphOptions& o) {

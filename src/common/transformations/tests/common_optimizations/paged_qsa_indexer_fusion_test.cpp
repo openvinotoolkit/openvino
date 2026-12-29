@@ -1500,31 +1500,39 @@ TEST_F(TransformationTestsF, FuseQSAIndexerQueryRoPEIgnoresEnabledQueryNorm) {
 TEST(FuseQSAIndexerQuery, UsesTypedRootsAndOptionalLayoutAdapters) {
     const auto verify = [](const std::shared_ptr<pass::MatcherPass>& matcher,
                            const DiscreteTypeInfo& expected_type,
-                           const std::vector<size_t>& adapter_inputs) {
+                           const std::vector<size_t>& adapter_inputs,
+                           const std::vector<size_t>& converted_inputs = {}) {
         const auto root = ov::as_type_ptr<pass::pattern::op::WrapType>(
             matcher->get_matcher()->get_pattern_value().get_node_shared_ptr());
         ASSERT_NE(root, nullptr);
         EXPECT_EQ(root->get_wrapped_types(), (std::vector<DiscreteTypeInfo>{expected_type}));
-        for (const auto input : adapter_inputs) {
+        const auto verify_optional = [&](size_t input, const DiscreteTypeInfo& type) {
             const auto adapter =
                 ov::as_type_ptr<pass::pattern::op::Optional>(root->input_value(input).get_node_shared_ptr());
             ASSERT_NE(adapter, nullptr);
-            EXPECT_EQ(adapter->get_optional_types(),
-                      (std::vector<DiscreteTypeInfo>{v1::Reshape::get_type_info_static()}));
+            EXPECT_EQ(adapter->get_optional_types(), (std::vector<DiscreteTypeInfo>{type}));
+        };
+        for (const auto input : adapter_inputs) {
+            verify_optional(input, v1::Reshape::get_type_info_static());
+        }
+        // The RoPE tables of the indexer can be converted after their layout adapters.
+        for (const auto input : converted_inputs) {
+            verify_optional(input, v0::Convert::get_type_info_static());
         }
     };
     const auto& dense_type = op_internal::QSAIndexer::get_type_info_static();
     const auto& paged_type = op_internal::PagedQSAIndexer::get_type_info_static();
     verify(std::make_shared<pass::FuseQSAIndexerQueryRoPE<op_internal::QSAIndexer>>(),
            dense_type,
-           {QSAIndexerInputIdx::INDEX_QUERY, QSAIndexerInputIdx::ROPE_COS, QSAIndexerInputIdx::ROPE_SIN});
+           {QSAIndexerInputIdx::INDEX_QUERY},
+           {QSAIndexerInputIdx::ROPE_COS, QSAIndexerInputIdx::ROPE_SIN});
     verify(std::make_shared<pass::FuseQSAIndexerQueryNorm<op_internal::QSAIndexer>>(),
            dense_type,
            {QSAIndexerInputIdx::INDEX_QUERY});
-    verify(
-        std::make_shared<pass::FuseQSAIndexerQueryRoPE<op_internal::PagedQSAIndexer>>(),
-        paged_type,
-        {PagedQSAIndexerInputIdx::INDEX_QUERY, PagedQSAIndexerInputIdx::ROPE_COS, PagedQSAIndexerInputIdx::ROPE_SIN});
+    verify(std::make_shared<pass::FuseQSAIndexerQueryRoPE<op_internal::PagedQSAIndexer>>(),
+           paged_type,
+           {PagedQSAIndexerInputIdx::INDEX_QUERY},
+           {PagedQSAIndexerInputIdx::ROPE_COS, PagedQSAIndexerInputIdx::ROPE_SIN});
     verify(std::make_shared<pass::FuseQSAIndexerQueryNorm<op_internal::PagedQSAIndexer>>(),
            paged_type,
            {PagedQSAIndexerInputIdx::INDEX_QUERY});
@@ -1584,6 +1592,142 @@ void broadcast_query_rope_rows(const std::shared_ptr<Model>& query_model, const 
     }
     query_model->validate_nodes_and_infer_types();
 }
+
+Output<Node> convert_to(const Output<Node>& input, element::Type type) {
+    if (input.get_element_type() == type) {
+        return input;
+    }
+    return std::make_shared<v0::Convert>(input, type);
+}
+
+// The parts of an f16 query indexer model shared by the models with and without the query steps in front of it.
+template <class Indexer>
+struct ConvertedQueryGraph {
+    std::shared_ptr<Model> model;
+    std::shared_ptr<Indexer> indexer;
+    OutputVector indexer_inputs;
+    // The tables the query RoPE reads.
+    Output<Node> cos;
+    Output<Node> sin;
+};
+
+template <class Indexer>
+ConvertedQueryGraph<Indexer> make_converted_query_graph(element::Type rope_type, bool query_fused) {
+    using In = typename Indexer::InputIdx;
+    constexpr bool paged = std::is_same_v<Indexer, op_internal::PagedQSAIndexer>;
+    GraphOptions options;
+    options.query_norm = query_fused;
+    options.query_rope = query_fused;
+
+    ConvertedQueryGraph<Indexer> graph;
+    graph.model = make_model(options, paged, element::f16);
+    for (const auto& node : graph.model->get_ops()) {
+        if (const auto found = ov::as_type_ptr<Indexer>(node)) {
+            graph.indexer = found;
+        }
+    }
+    OPENVINO_ASSERT(graph.indexer, "Expected a query indexer in the test model");
+    graph.indexer_inputs = graph.indexer->input_values();
+
+    // Returns the cos / sin table the RoPE reads.
+    const auto rope_table = [&](size_t idx) -> Output<Node> {
+        Output<Node> table = graph.indexer_inputs[idx];
+        if constexpr (paged) {
+            // The RoPE reads the table before the flattening for the paged indexer.
+            table = table.get_node()->input_value(0);
+        }
+        if (rope_type == element::f16) {
+            return table;
+        }
+
+        // The RoPE reads an f32 table, and the indexer reads it in f16 through a Convert.
+        const auto param = std::make_shared<v0::Parameter>(rope_type, table.get_partial_shape());
+        graph.model->add_parameters({param});
+        Output<Node> indexer_table = param;
+        if constexpr (paged) {
+            indexer_table = std::make_shared<v1::Reshape>(indexer_table, i64({-1, rotary_dim}), false);
+        }
+        graph.indexer_inputs[idx] = convert_to(indexer_table, element::f16);
+        return param;
+    };
+    graph.cos = rope_table(In::ROPE_COS);
+    graph.sin = rope_table(In::ROPE_SIN);
+    return graph;
+}
+
+// The query RMSNorm and RoPE as ConvertPrecision leaves them in front of an f16 indexer when one of them runs in f32:
+// x -> RMS -> [Convert] -> RoPE -> [Convert] -> Transpose -> indexer.
+template <class Indexer>
+std::shared_ptr<Model> getConvertedQueryModel(element::Type norm_type, element::Type rope_type) {
+    using In = typename Indexer::InputIdx;
+    constexpr bool paged = std::is_same_v<Indexer, op_internal::PagedQSAIndexer>;
+    auto graph = make_converted_query_graph<Indexer>(rope_type, false);
+    const Output<Node> query = graph.model->get_parameters()[0];
+
+    // An f32 gamma is a widened f16 weight.
+    const auto gamma = convert_to(v0::Constant::create(element::f16, Shape{head_size}, {0.5f}), norm_type);
+    const auto rms = std::make_shared<op_internal::RMS>(convert_to(query, norm_type), gamma, epsilon, norm_type, -1);
+    op_internal::RoPE::Config config;
+    config.rotary_ndims = rotary_dim;
+    config.input_trans0213 = true;
+    const auto rope =
+        std::make_shared<op_internal::RoPE>(OutputVector{convert_to(rms, rope_type),
+                                                         std::make_shared<v0::Unsqueeze>(graph.cos, i64({1})),
+                                                         std::make_shared<v0::Unsqueeze>(graph.sin, i64({1}))},
+                                            config);
+    Output<Node> indexer_query = std::make_shared<v1::Transpose>(convert_to(rope, element::f16), i64({0, 2, 1, 3}));
+    if constexpr (paged) {
+        const auto flatten = graph.indexer_inputs[In::INDEX_QUERY].get_node_shared_ptr();
+        indexer_query = std::make_shared<v1::Reshape>(indexer_query, flatten->input_value(1), false);
+    }
+    graph.indexer_inputs[In::INDEX_QUERY] = indexer_query;
+    ov::replace_node(graph.indexer, std::make_shared<Indexer>(graph.indexer_inputs, graph.indexer->get_config()));
+    return graph.model;
+}
+
+// The indexer reads the query as is and does the RMSNorm and the RoPE itself.
+template <class Indexer>
+std::shared_ptr<Model> getConvertedQueryModelRef(element::Type rope_type) {
+    using In = typename Indexer::InputIdx;
+    auto graph = make_converted_query_graph<Indexer>(rope_type, true);
+    graph.indexer_inputs[In::Q_NORM_WEIGHT] = v0::Constant::create(element::f16, Shape{head_size}, {0.5f});
+    ov::replace_node(graph.indexer, std::make_shared<Indexer>(graph.indexer_inputs, graph.indexer->get_config()));
+    return graph.model;
+}
+
+using ConvertedQueryParams = std::tuple<bool, element::Type, element::Type>;
+
+class FuseQSAIndexerQueryConvertsTest : public TransformationTestsF,
+                                        public testing::WithParamInterface<ConvertedQueryParams> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<ConvertedQueryParams>& info) {
+        const auto& [paged, norm_type, rope_type] = info.param;
+        return std::string(paged ? "paged" : "dense") + "_norm_" + norm_type.get_type_name() + "_rope_" +
+               rope_type.get_type_name();
+    }
+};
+
+TEST_P(FuseQSAIndexerQueryConvertsTest, AbsorbsQueryStepsAcrossConverts) {
+    const auto& [paged, norm_type, rope_type] = GetParam();
+    if (paged) {
+        model = getConvertedQueryModel<op_internal::PagedQSAIndexer>(norm_type, rope_type);
+        model_ref = getConvertedQueryModelRef<op_internal::PagedQSAIndexer>(rope_type);
+    } else {
+        model = getConvertedQueryModel<op_internal::QSAIndexer>(norm_type, rope_type);
+        model_ref = getConvertedQueryModelRef<op_internal::QSAIndexer>(rope_type);
+    }
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    manager.register_pass<pass::FuseQSAIndexerQuery>();
+}
+
+INSTANTIATE_TEST_SUITE_P(FuseQSAIndexerQuery,
+                         FuseQSAIndexerQueryConvertsTest,
+                         testing::Values(std::make_tuple(false, element::f32, element::f16),
+                                         std::make_tuple(true, element::f32, element::f16),
+                                         std::make_tuple(false, element::f16, element::f32),
+                                         std::make_tuple(true, element::f16, element::f32)),
+                         FuseQSAIndexerQueryConvertsTest::getTestCaseName);
 
 TEST_F(TransformationTestsF, FuseQSAIndexerQueryRoPEAcceptsBatchBroadcast) {
     model = getQueryModel(QueryOptions{});

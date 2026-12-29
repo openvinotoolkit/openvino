@@ -33,7 +33,8 @@ enum class PagedQSAIndexerScenario {
 };
 
 // new_tokens: one target shape {n} per call, n new tokens per sequence; the calls continue the same caches.
-// inference_precision: dynamic follows data_precision; another one adds a Convert behind the outputs (mid-graph node).
+// inference_precision: dynamic follows data_precision; another one adds a Convert behind the outputs (mid-graph node)
+// except when testing query fusion during compilation.
 using PagedQSAIndexerLayerTestParams = std::tuple<size_t,                // H_iq (index-query head count)
                                                   size_t,                // H_ik (index-key head count)
                                                   size_t,                // h_sel (selection-head count)
@@ -62,6 +63,7 @@ protected:
     std::vector<ov::Tensor> calculate_refs() override;
     void compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) override;
     void validate() override;
+    void check_query_fusion() const;
 
 private:
     // The past length of a sequence in the current call: the calls of a test continue the sequences.
@@ -91,6 +93,7 @@ private:
     size_t m_h_sel = 1;
     bool m_query_norm = true;
     bool m_query_rope = true;
+    bool m_exported_query = false;
     PagedQSAIndexerScenario m_scenario = PagedQSAIndexerScenario::kReference;
     size_t m_num_sequences = 1;
     // Share of output elements that may differ: near-tied selections flip with the rounding of a 16-bit cache, which

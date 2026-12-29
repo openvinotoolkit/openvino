@@ -83,6 +83,7 @@ private:
     size_t m_block_topk = 2;
     bool m_query_norm = true;
     bool m_query_rope = true;
+    bool m_exported_query = false;
     QSAIndexerScenario m_scenario = QSAIndexerScenario::kReference;
     // Share of output elements that may differ: 16-bit types can flip the score order of near-equal blocks.
     double m_mismatch_share = 0.0;

@@ -95,6 +95,19 @@ std::vector<PagedQSAIndexerLayerTestParams> combine(size_t h_iq,
 
 }  // namespace
 
+INSTANTIATE_TEST_SUITE_P(smoke_PagedQSAIndexer_FP16CompileFusion,
+                         PagedQSAIndexerLayerCPUTest,
+                         testing::Values(make_case(2,
+                                                   1,
+                                                   1,
+                                                   2,
+                                                   calls({13, 1}),
+                                                   QSAIndexerQueryFusionType::kExportedNormAndRope,
+                                                   reference,
+                                                   ov::element::f32,
+                                                   ov::element::f16)),
+                         PagedQSAIndexerLayerCPUTest::getTestCaseName);
+
 // H_iq == H_ik, h_sel == 1: every index-query head contributes to the single selection head.
 INSTANTIATE_TEST_SUITE_P(smoke_PagedQSAIndexer_CPU_Hsel1,
                          PagedQSAIndexerLayerCPUTest,
