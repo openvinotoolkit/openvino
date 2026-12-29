@@ -252,9 +252,8 @@ TEST(lora_gpu, alternating_sequence_lengths_restore_cached_dispatch) {
     topology topology(input_layout("main_input", layout{ov::PartialShape{1, -1, out}, data_types::f16, format::bfyx}),
                       input_layout("lora_input", layout{ov::PartialShape{1, -1, k}, data_types::f16, format::bfyx}));
     topology.add(data("state_a", a_mem), data("state_alpha", alpha_mem), data("state_b", b_mem));
-    topology.add(lora("lora",
-                      {input_info("main_input"), input_info("lora_input"), input_info("state_a"), input_info("state_alpha"), input_info("state_b")},
-                      true));
+    topology.add(
+        lora("lora", {input_info("main_input"), input_info("lora_input"), input_info("state_a"), input_info("state_alpha"), input_info("state_b")}, true));
 
     auto config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));

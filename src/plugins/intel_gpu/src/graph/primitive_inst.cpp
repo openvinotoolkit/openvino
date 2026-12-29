@@ -845,8 +845,7 @@ void primitive_inst::update_shape() {
         padding target_padding = raw_layout.data_padding;
         // calc_output_layouts() of reshape takes the current output padding over, which a cached layout does not follow.
         // Squeeze and unsqueeze of a dynamically padded input propagate the input padding instead: keep that one.
-        const bool propagates_input_padding = get_node().is_type<reshape>() &&
-                                              get_node().as<reshape>().get_primitive()->mode != reshape::reshape_mode::base &&
+        const bool propagates_input_padding = get_node().is_type<reshape>() && get_node().as<reshape>().get_primitive()->mode != reshape::reshape_mode::base &&
                                               _impl_params->input_layouts[0].data_padding.is_dynamic();
         if (get_node().is_type<reshape>() && !reshape_of_contiguous_crop && !propagates_input_padding &&
             get_node().get_primitive()->get_output_padding(idx) == padding()) {
