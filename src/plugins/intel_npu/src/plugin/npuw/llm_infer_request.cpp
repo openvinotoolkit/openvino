@@ -1906,6 +1906,7 @@ void ov::npuw::LLMInferRequest::prepare_for_continued_prefill(uint32_t keep,
 void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
                                                ov::SoPtr<ov::ITensor> attention_mask,
                                                ov::SoPtr<ov::ITensor> position_ids,
+                                               ov::SoPtr<ov::ITensor> token_type_ids,
                                                ov::SoPtr<ov::ITensor> per_layer_inputs) {
     LOG_DEBUG("Calling inference for generate model...");
     LOG_BLOCK();
@@ -2016,6 +2017,18 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
         if (m_position_ids_present) {
             auto kv_pos_ids = m_kvcache_request->get_tensor(m_kvcache_in_ports.at(layer_names::position_ids));
             ov::npuw::util::pad_position_ids(kv_pos_ids, position_ids);
+        }
+
+        // Kept by generate models that need it per token, e.g. to mark the block rows of a DFlash draft.
+        if (const auto type_ids_it = m_kvcache_in_ports.find(layer_names::token_type_ids);
+            type_ids_it != m_kvcache_in_ports.end()) {
+            auto kv_type_ids = m_kvcache_request->get_tensor(type_ids_it->second);
+            ov::npuw::util::fill_tensor<int64_t>(kv_type_ids, 0);
+            if (token_type_ids && token_type_ids->get_size() == input_tokens_len) {
+                std::copy_n(token_type_ids->data<int64_t>(),
+                            input_tokens_len,
+                            kv_type_ids->data<int64_t>() + kv_type_ids->get_size() - input_tokens_len);
+            }
         }
 
         if (m_eagle3_ext.is_eagle3_model()) {
@@ -2247,7 +2260,7 @@ void ov::npuw::LLMInferRequest::infer() {
         if (position_ids->get_shape().size() < 3) {
             trim_kvcache_for_speculative_decoding(position_ids);
         }
-        infer_generate(input_ids, attention_mask, position_ids, per_layer_inputs);
+        infer_generate(input_ids, attention_mask, position_ids, token_type_ids, per_layer_inputs);
         if (m_continuation.enabled()) {
             // Generate-produced KV never advances the prefill watermark.
             m_continuation.publish_generate(m_npuw_llm_compiled_model->m_kvcache_desc.num_stored_tokens);
