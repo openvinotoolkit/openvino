@@ -105,6 +105,7 @@ public:
     using IsRemoteWeight = bool;
     using BlobCacheKey = std::tuple<const char*, ov::Shape, ov::element::Type, IsRemoteWeight>;
     std::map<BlobCacheKey, cldnn::primitive_id> blobMemCache;
+    std::map<ov::element::Type, cldnn::kernel::ptr> ggufShuffleKernels;
 
     std::shared_ptr<cldnn::program> get_compiled_program() const;
     std::shared_ptr<cldnn::topology> get_topology() const { return m_topology; }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "openvino/core/type/element_type_info.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/plugin/common_utils.hpp"
 
@@ -10,9 +11,11 @@
 #include "openvino/op/constant.hpp"
 
 #include "intel_gpu/primitives/fully_connected.hpp"
+#include "intel_gpu/op/segmented_gguf_weight.hpp"
 #include "intel_gpu/primitives/reshape.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
 #include "plugin/transformations/fuse_hadamard_fc.hpp"
+#include "plugin/transformations/prepare_gguf_weights.hpp"
 
 namespace ov {
 namespace op {
@@ -42,6 +45,16 @@ static void CreateFullyConnectedCompressedOp(ProgramBuilder& p, const std::share
     auto activation_zero_point_input = op->get_input_size() > input_idx ? inputs[input_idx++] : cldnn::input_info();
     auto activation_precomputed_reduction = op->get_input_size() > input_idx ? inputs[input_idx++] : cldnn::input_info();
 
+    const auto weights = op->get_input_node_shared_ptr(1);
+    const bool segmented = ov::is_type<op::SegmentedGGUFWeight>(weights);
+    if (ov::element::is_gguf_block(op->get_input_element_type(1))) {
+        const auto scale = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(3));
+        OPENVINO_ASSERT((segmented || ov::is_type<ov::op::v0::Constant>(weights)) && bias_name.empty() &&
+                            zp_name.empty() && op->get_input_size() <= 5 && scale &&
+                            scale->cast_vector<float>() == std::vector<float>{1.f},
+                        "[GPU] GGUF FC requires constant weights, unit scale, and no bias or extra quantization inputs");
+    }
+
     float zp_value = 0.0F;
     bool has_scalar_zp = false;
     if (!zp_name.empty()) {
@@ -68,6 +81,7 @@ static void CreateFullyConnectedCompressedOp(ProgramBuilder& p, const std::share
                                      op->get_transpose_b_scale(),
                                      op->get_transpose_b_zp(),
                                      op->get_weights_layout());
+    fc.gguf_weights_shuffled = segmented || weights->get_rt_info().count(gguf_shuffle_pending) != 0;
 
     if (has_scalar_zp) {
         fc.decompression_zero_point_scalar = zp_value;

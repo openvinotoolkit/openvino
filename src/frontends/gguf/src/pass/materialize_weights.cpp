@@ -12,9 +12,11 @@
 #include <optional>
 
 #include "helper_ops/gguf_constant.hpp"
+#include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
@@ -25,7 +27,9 @@
 #include "openvino/op/slice.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/variadic_split.hpp"
+#include "openvino/runtime/shared_buffer.hpp"
 #include "quant/weights.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::frontend::gguf::pass {
@@ -202,8 +206,53 @@ GgufWeight source_rows(const GgufWeight& source, size_t first, size_t count) {
     return result;
 }
 
-std::shared_ptr<ov::Node> materialize_plan(const WeightPlan& plan) {
+bool can_preserve(const GgufWeight& source) {
+    return source.native && !source.shape.empty() && source.shape.size() <= 4 &&
+           std::none_of(source.shape.begin(),
+                        source.shape.end(),
+                        [](size_t extent) {
+                            return extent == 0;
+                        }) &&
+           source.data.get_element_type() == ov::element::u8 && source.data.get_shape().size() == 1 &&
+           ov::element::is_gguf_block(gguf_native_element_type(source.qtype)) &&
+           quant_layout(source.qtype, source.source_name);
+}
+
+std::shared_ptr<ov::op::v0::Constant> native_constant(const GgufWeight& source) {
+    OPENVINO_ASSERT(source.data.get_byte_size() == gguf_packed_byte_size(source.qtype, source.shape));
+    if (source.mapped) {
+        auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(
+            const_cast<std::byte*>(static_cast<const std::byte*>(source.data.data())),
+            source.data.get_byte_size(),
+            source.mapped);
+        return std::make_shared<ov::op::v0::Constant>(gguf_native_element_type(source.qtype), source.shape, buffer);
+    }
+    return std::make_shared<ov::op::v0::Constant>(gguf_native_element_type(source.qtype),
+                                                  source.shape,
+                                                  source.data.data(),
+                                                  std::make_shared<ov::Tensor>(source.data));
+}
+
+std::shared_ptr<ov::Node> materialize_plan(const WeightPlan& plan, bool preserve) {
     const auto& first_source = plan.runs.front().source();
+    if (preserve && std::all_of(plan.runs.begin(), plan.runs.end(), [&](const RowRun& run) {
+            const auto& source = run.source();
+            return can_preserve(source) && source.qtype == first_source.qtype &&
+                   source.shape.back() == first_source.shape.back();
+        })) {
+        ov::OutputVector fragments;
+        size_t rows = 0;
+        for (const auto& run : plan.runs) {
+            auto source = source_rows(run.source(), run.first, run.count);
+            fragments.push_back(native_constant(source));
+            rows += run.count;
+        }
+        return std::make_shared<ov::op::internal::GGUFFileWeight>(fragments,
+                                                                  ov::Shape{rows, first_source.shape.back()},
+                                                                  first_source.qtype,
+                                                                  first_source.source_name,
+                                                                  plan.columns);
+    }
     auto output = allocate_gguf_weight(first_source, plan.shape);
     const auto outputs = components(output);
     size_t begin = 0;
@@ -339,23 +388,13 @@ void separate_incompatible_projections(const std::shared_ptr<ov::Model>& model) 
 }
 
 // Weights are deferred while GET_ROWS translates, so its packed-row lookup is applied once they exist.
-void gather_packed_rows(const std::shared_ptr<ov::Model>& model) {
-    for (const auto& node : model->get_ordered_ops()) {
-        const auto gather = ov::as_type_ptr<ov::op::v8::Gather>(node);
-        if (!gather || gather->get_batch_dims() != 0 ||
-            constant_values(gather->get_input_node_shared_ptr(2)) != std::vector<int64_t>{0})
-            continue;
-        if (const auto packed = gather_packed_u2_rows(gather->input_value(0), gather->input_value(1)))
-            ov::replace_node_update_name(gather, packed);
-    }
-}
-
-}  // namespace
-
-bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& model) {
+bool prepare_weights(const std::shared_ptr<ov::Model>& model,
+                     ov::pass::ModelPass& pass,
+                     bool preserve,
+                     const MaterializeGGUFWeights::Materializer& materializer = {}) {
     bool changed = false;
     for (const auto& node : model->get_ordered_ops())
-        changed |= ov::op::util::process_subgraph(*this, node);
+        changed |= ov::op::util::process_subgraph(pass, node);
     separate_incompatible_projections(model);
     fuse_projections(model);
     Plans plans;
@@ -367,6 +406,16 @@ bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& mode
         const auto& plan = plan_weight(node, plans);
         if (!plan)
             continue;
+        if (preserve &&
+            std::any_of(plan->runs.begin(),
+                        plan->runs.end(),
+                        [](const RowRun& run) {
+                            return can_preserve(run.source());
+                        }) &&
+            !std::all_of(plan->runs.begin(), plan->runs.end(), [&](const RowRun& run) {
+                return run.source().qtype == plan->runs.front().source().qtype;
+            }))
+            continue;
         bool root = false;
         for (const auto& consumer : node->output(0).get_target_inputs())
             root |= !plan_weight(consumer.get_node()->shared_from_this(), plans).has_value();
@@ -375,13 +424,13 @@ bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& mode
     }
     for (const auto& [node, plan] : roots) {
         std::shared_ptr<ov::Node> materialized;
-        if (m_materializer) {
-            std::vector<SourceRows> sources;
+        if (materializer) {
+            std::vector<MaterializeGGUFWeights::SourceRows> sources;
             for (const auto& run : plan->runs)
                 sources.push_back({run.source(), run.first, run.count});
-            materialized = m_materializer(node, sources, plan->columns);
+            materialized = materializer(node, sources, plan->columns);
         } else {
-            materialized = materialize_plan(*plan);
+            materialized = materialize_plan(*plan, preserve);
         }
         OPENVINO_ASSERT(materialized, "GGUF weight materializer returned no node");
         OPENVINO_ASSERT(materialized->get_output_shape(0) == node->get_output_shape(0) &&
@@ -392,12 +441,18 @@ bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& mode
     }
     for (const auto& node : model->get_ordered_ops())
         if (const auto weight = ov::as_type_ptr<GGUFConstant>(node)) {
+            const auto& source = weight->source();
             std::shared_ptr<ov::Node> materialized;
-            if (m_materializer) {
-                const auto& source = weight->source();
-                const std::vector<SourceRows> rows{{source, 0, source.shape.empty() ? 1 : source.shape.front()}};
-                const std::vector<int64_t> columns;
-                materialized = m_materializer(weight, rows, columns);
+            if (materializer) {
+                const std::vector<MaterializeGGUFWeights::SourceRows> rows{
+                    {source, 0, source.shape.empty() ? 1 : source.shape.front()}};
+                materialized = materializer(weight, rows, {});
+            } else if (preserve && can_preserve(source)) {
+                auto bytes = native_constant(source);
+                materialized = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
+                                                                                  source.shape,
+                                                                                  source.qtype,
+                                                                                  source.source_name);
             } else {
                 materialized = weight->materialize();
             }
@@ -412,6 +467,17 @@ bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& mode
     if (changed)
         gather_packed_rows(model);
     return changed;
+}
+
+}  // namespace
+
+bool PreserveGGUFFileWeights::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(PreserveGGUFFileWeights);
+    return prepare_weights(model, *this, true);
+}
+
+bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    return prepare_weights(model, *this, false, m_materializer);
 }
 
 }  // namespace ov::frontend::gguf::pass

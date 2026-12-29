@@ -30,6 +30,7 @@
 #include "openvino/op/split.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/xml_util/xml_serialize_util.hpp"
 #include "pass/materialize_weights.hpp"
 #include "quant/gguf.hpp"
 #include "quant/weights.hpp"
@@ -49,6 +50,11 @@ constexpr float kTolFaithful = 3e-3f;
 constexpr float kTolRequant = 1.5e-2f;
 // Native Q4_K group-wise requantization improves on the former 5e-2 integer-zp tolerance.
 constexpr float kTolU4Requant = 4e-2f;
+constexpr char kHadamardBlockUserData[] = "gguf.hadamard_block";
+
+bool has_hadamard_block_marker(const std::shared_ptr<ov::Node>& node) {
+    return node->get_rt_info().count(ov::util::rt_info_get_user_name(kHadamardBlockUserData)) != 0;
+}
 
 struct WeightCase {
     const char* stem;        // test_data prefix
@@ -660,11 +666,7 @@ TEST(GGUFWeight, HadamardCodeThreeFallbackPreservesGroupedProjections) {
                 const auto reference = model->clone();
                 normalize_u2_zero_points(model);
                 const auto nodes = model->get_ops();
-                EXPECT_EQ(std::count_if(nodes.begin(),
-                                        nodes.end(),
-                                        [](const auto& node) {
-                                            return node->get_rt_info().count("gguf_hadamard_block") != 0;
-                                        }),
+                EXPECT_EQ(std::count_if(nodes.begin(), nodes.end(), has_hadamard_block_marker),
                           code3_branch == -1 ? 1 : 0);
                 for (const auto& subtract : subtracts)
                     EXPECT_EQ(subtract->get_input_shape(1).empty(), code3_branch == -1);
@@ -731,12 +733,7 @@ TEST(GGUFWeight, HadamardMixedWeightTypesKeepSeparateForms) {
                 const auto output = op::translate_mulmat(context)[0];
                 const auto branch = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{x});
                 const auto nodes = branch->get_ops();
-                EXPECT_EQ(std::count_if(nodes.begin(),
-                                        nodes.end(),
-                                        [](const auto& node) {
-                                            return node->get_rt_info().count("gguf_hadamard_block") != 0;
-                                        }),
-                          ternary ? 1 : 0);
+                EXPECT_EQ(std::count_if(nodes.begin(), nodes.end(), has_hadamard_block_marker), ternary ? 1 : 0);
                 EXPECT_EQ(op::translate_mulmat(context)[0].get_node()->input_value(0),
                           output.get_node()->input_value(0));
                 outputs.push_back(output);
