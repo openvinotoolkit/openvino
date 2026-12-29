@@ -12,6 +12,8 @@
 #include "pyopenvino/core/remote_tensor.hpp"
 #include "pyopenvino/utils/utils.hpp"
 
+#include <pybind11/gil_safe_call_once.h>
+
 #define C_CONTIGUOUS py::detail::npy_api::constants::NPY_ARRAY_C_CONTIGUOUS_
 
 namespace Common {
@@ -19,22 +21,27 @@ namespace Common {
 namespace type_helpers {
 
 const std::map<ov::element::Type, py::dtype>& ov_type_to_dtype() {
-    static const std::map<ov::element::Type, py::dtype> ov_type_to_dtype_mapping = {
-        {ov::element::f16, py::dtype("float16")},  {ov::element::bf16, py::dtype("float16")},
-        {ov::element::f32, py::dtype("float32")},  {ov::element::f64, py::dtype("float64")},
-        {ov::element::i8, py::dtype("int8")},      {ov::element::i16, py::dtype("int16")},
-        {ov::element::i32, py::dtype("int32")},    {ov::element::i64, py::dtype("int64")},
-        {ov::element::u8, py::dtype("uint8")},     {ov::element::u16, py::dtype("uint16")},
-        {ov::element::u32, py::dtype("uint32")},   {ov::element::u64, py::dtype("uint64")},
-        {ov::element::boolean, py::dtype("bool")}, {ov::element::u1, py::dtype("uint8")},
-        {ov::element::u2, py::dtype("uint8")},     {ov::element::u3, py::dtype("uint8")},
-        {ov::element::u4, py::dtype("uint8")},     {ov::element::u6, py::dtype("uint8")},
-        {ov::element::nf4, py::dtype("uint8")},    {ov::element::nf4, py::dtype("uint8")},
-        {ov::element::i4, py::dtype("int8")},      {ov::element::f8e4m3, py::dtype("uint8")},
-        {ov::element::f8e5m2, py::dtype("uint8")}, {ov::element::string, py::dtype("bytes_")},
-        {ov::element::f4e2m1, py::dtype("uint8")}, {ov::element::f8e8m0, py::dtype("uint8")},
-    };
-    return ov_type_to_dtype_mapping;
+    using Map = std::map<ov::element::Type, py::dtype>;
+
+    PYBIND11_CONSTINIT static py::gil_safe_call_once_and_store<Map> storage;
+
+    return storage.call_once_and_store_result([]() {
+        return Map{
+            {ov::element::f16, py::dtype("float16")},  {ov::element::bf16, py::dtype("float16")},
+            {ov::element::f32, py::dtype("float32")},  {ov::element::f64, py::dtype("float64")},
+            {ov::element::i8, py::dtype("int8")},      {ov::element::i16, py::dtype("int16")},
+            {ov::element::i32, py::dtype("int32")},    {ov::element::i64, py::dtype("int64")},
+            {ov::element::u8, py::dtype("uint8")},     {ov::element::u16, py::dtype("uint16")},
+            {ov::element::u32, py::dtype("uint32")},   {ov::element::u64, py::dtype("uint64")},
+            {ov::element::boolean, py::dtype("bool")}, {ov::element::u1, py::dtype("uint8")},
+            {ov::element::u2, py::dtype("uint8")},     {ov::element::u3, py::dtype("uint8")},
+            {ov::element::u4, py::dtype("uint8")},     {ov::element::u6, py::dtype("uint8")},
+            {ov::element::nf4, py::dtype("uint8")},    {ov::element::nf4, py::dtype("uint8")},
+            {ov::element::i4, py::dtype("int8")},      {ov::element::f8e4m3, py::dtype("uint8")},
+            {ov::element::f8e5m2, py::dtype("uint8")}, {ov::element::string, py::dtype("bytes_")},
+            {ov::element::f4e2m1, py::dtype("uint8")}, {ov::element::f8e8m0, py::dtype("uint8")},
+        };
+    }).get_stored();
 }
 
 py::dtype get_dtype(const ov::element::Type& ov_type) {
@@ -71,8 +78,13 @@ std::map<int, ov::element::Type> init_num_to_ov_type() {
 }
 
 const std::map<int, ov::element::Type>& dtype_num_to_ov_type() {
-    static const std::map<int, ov::element::Type> dtype_to_ov_type_mapping = init_num_to_ov_type();
-    return dtype_to_ov_type_mapping;
+    using Map = std::map<int, ov::element::Type>;
+
+    PYBIND11_CONSTINIT static py::gil_safe_call_once_and_store<Map> storage;
+
+    return storage.call_once_and_store_result([]() {
+        return init_num_to_ov_type();
+    }).get_stored();
 }
 
 ov::element::Type get_ov_type(const py::array& array) {

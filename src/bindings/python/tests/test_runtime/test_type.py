@@ -5,6 +5,10 @@
 import pytest
 import numpy as np
 
+import subprocess
+import sys
+import textwrap
+
 from openvino import Type
 
 
@@ -133,3 +137,74 @@ def test_ovtypes_compatibility(ovtype_one, ovtype_two, expected):
 ])
 def test_ovtypes_merge(ovtype_one, ovtype_two, expected):
     assert ovtype_one.merge(ovtype_two) == expected
+
+
+def test_concurrent_first_to_dtype():
+    script = textwrap.dedent("""
+        import builtins
+        import sys
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        import numpy as np
+        from openvino import Type
+
+        entered = threading.Event()
+        release = threading.Event()
+        original_import = builtins.__import__
+
+        def delayed_import(name, *args, **kwargs):
+            if (
+                threading.current_thread().name == "dtype_initializer"
+                and not entered.is_set()
+                and (name == "numpy" or name.startswith("numpy."))
+            ):
+                entered.set()
+                assert release.wait(timeout=10)
+
+            return original_import(name, *args, **kwargs)
+
+        def first_access():
+            threading.current_thread().name = "dtype_initializer"
+            return Type.f32.to_dtype()
+
+        def second_access():
+            assert entered.wait(timeout=10)
+            release.set()
+            return Type.f32.to_dtype()
+
+        sys.setswitchinterval(60.0)
+        builtins.__import__ = delayed_import
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(first_access)
+            second = executor.submit(second_access)
+
+            assert first.result() == np.dtype("float32")
+            assert second.result() == np.dtype("float32")
+    """)
+
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
+
+
+def test_concurrent_first_reverse_dtype_access():
+    script = textwrap.dedent("""
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        import numpy as np
+        from openvino import Type
+
+        barrier = threading.Barrier(8)
+
+        def worker(_):
+            barrier.wait(timeout=10)
+            return Type(np.dtype("float32"))
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            results = list(executor.map(worker, range(8)))
+
+        assert results == [Type.f32] * 8
+    """)
+
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
