@@ -102,45 +102,49 @@ void MOECompressed::validate_and_infer_types() {
         if (weight_idx >= get_input_size())
             return;
         const auto& s = get_input_partial_shape(weight_idx);
-        OPENVINO_ASSERT(
+        NODE_VALIDATION_CHECK(
+            this,
             s.is_static() && (s.size() == 3 || s.size() == 4),
             "MOECompressed ",
             name,
             " weight shape must be static rank-3 [E, ofm, K] or rank-4 [E, ofm, K_groups, group_size], got ",
             s);
-        OPENVINO_ASSERT(static_cast<size_t>(s[1].get_length()) == expected_ofm,
-                        "MOECompressed ",
-                        name,
-                        " weight at idx=",
-                        weight_idx,
-                        " has ofm=",
-                        s[1].get_length(),
-                        " (shape=",
-                        s,
-                        ") but config-derived ofm=",
-                        expected_ofm);
+        NODE_VALIDATION_CHECK(this,
+                              static_cast<size_t>(s[1].get_length()) == expected_ofm,
+                              "MOECompressed ",
+                              name,
+                              " weight at idx=",
+                              weight_idx,
+                              " has ofm=",
+                              s[1].get_length(),
+                              " (shape=",
+                              s,
+                              ") but config-derived ofm=",
+                              expected_ofm);
         const size_t actual_K = (s.size() == 4)
                                     ? static_cast<size_t>(s[2].get_length()) * static_cast<size_t>(s[3].get_length())
                                     : static_cast<size_t>(s[2].get_length());
-        OPENVINO_ASSERT(actual_K == expected_K,
-                        "MOECompressed ",
-                        name,
-                        " weight at idx=",
-                        weight_idx,
-                        " has K=",
-                        actual_K,
-                        " (shape=",
-                        s,
-                        ") but config-derived K=",
-                        expected_K);
+        NODE_VALIDATION_CHECK(this,
+                              actual_K == expected_K,
+                              "MOECompressed ",
+                              name,
+                              " weight at idx=",
+                              weight_idx,
+                              " has K=",
+                              actual_K,
+                              " (shape=",
+                              s,
+                              ") but config-derived K=",
+                              expected_K);
         if (m_config.num_expert > 0) {
-            OPENVINO_ASSERT(static_cast<size_t>(s[0].get_length()) == m_config.num_expert,
-                            "MOECompressed ",
-                            name,
-                            " weight num_experts=",
-                            s[0].get_length(),
-                            " disagrees with config.num_expert=",
-                            m_config.num_expert);
+            NODE_VALIDATION_CHECK(this,
+                                  static_cast<size_t>(s[0].get_length()) == m_config.num_expert,
+                                  "MOECompressed ",
+                                  name,
+                                  " weight num_experts=",
+                                  s[0].get_length(),
+                                  " disagrees with config.num_expert=",
+                                  m_config.num_expert);
         }
     };
 
@@ -149,11 +153,12 @@ void MOECompressed::validate_and_infer_types() {
         const auto& s = get_input_partial_shape(0);
         if (s.rank().is_dynamic() || s.size() == 0 || s[-1].is_dynamic())
             return;
-        OPENVINO_ASSERT(static_cast<size_t>(s[-1].get_length()) == m_config.hidden_size,
-                        "MOECompressed hidden_states shape ",
-                        s,
-                        " does not end in config.hidden_size=",
-                        m_config.hidden_size);
+        NODE_VALIDATION_CHECK(this,
+                              static_cast<size_t>(s[-1].get_length()) == m_config.hidden_size,
+                              "MOECompressed hidden_states shape ",
+                              s,
+                              " does not end in config.hidden_size=",
+                              m_config.hidden_size);
     };
 
     // Subclasses (e.g. MOE3GemmFusedCompressed) use different layouts — gate by canonical input count.

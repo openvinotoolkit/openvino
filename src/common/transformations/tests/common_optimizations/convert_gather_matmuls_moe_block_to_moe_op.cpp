@@ -1090,82 +1090,88 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_unaligned_group
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
 }
 
-// The MoE op takes num_expert, inter_size and hidden_size from the first expert weight [E, 4096, 2048] and gives its
-// output the shape of hidden_states: blocks with other dimensions keep GatherMatmul (model_ref is the unchanged model)
-TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_down_weight_wider_than_hidden_not_fused) {
-    using AT = ov::op::internal::MOE::Activation_type;
+// The MoE op takes num_expert, inter_size and hidden_size from the first expert weight and gives its output the shape
+// of hidden_states: blocks with other dimensions keep GatherMatmul (model_ref is the unchanged model)
+struct MoeGeometryMismatchCase {
+    std::string name;
+    bool has_batch_dim;
     MoeBlockDims dims;
-    dims.down_ofm = 4096;
-    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, std::nullopt, std::nullopt, std::nullopt, dims);
-    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
+    std::optional<MoeCompression> compression = std::nullopt;  // 3-GEMM only: applied to gate, up and down
+};
+
+inline void PrintTo(const MoeGeometryMismatchCase& test_case, std::ostream* os) {
+    *os << test_case.name;
 }
 
-TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_down_weight_narrower_than_hidden_not_fused) {
-    using AT = ov::op::internal::MOE::Activation_type;
-    MoeBlockDims dims;
-    dims.down_ofm = 64;
-    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, std::nullopt, std::nullopt, std::nullopt, dims);
-    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
+inline std::string geometry_mismatch_case_name(const testing::TestParamInfo<MoeGeometryMismatchCase>& info) {
+    return info.param.name;
 }
 
-// hidden_states [32, 64] are reshaped to [1, 2048] before the expert GEMMs: the element count matches, the last
-// dimension does not
-TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_hidden_states_reshape_mismatch_not_fused) {
-    using AT = ov::op::internal::MOE::Activation_type;
-    MoeBlockDims dims;
-    dims.input_shape = ov::PartialShape{32, 64};
-    model = build_3gemm_bgm_model(AT::SWIGLU, false, false, std::nullopt, std::nullopt, std::nullopt, dims);
-    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
-}
+const MoeCompression u4_compression{ov::element::u4, ov::test::utils::DecompressionType::full, ov::element::u8};
 
-// A dynamic last dimension of hidden_states before the Reshape does not prove that it is hidden_size
-TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_hidden_states_dynamic_last_dim_not_fused) {
-    using AT = ov::op::internal::MOE::Activation_type;
-    MoeBlockDims dims;
-    dims.input_shape = ov::PartialShape::dynamic(2);
-    model = build_3gemm_bgm_model(AT::SWIGLU, false, false, std::nullopt, std::nullopt, std::nullopt, dims);
-    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
-}
+// First expert weight [E, 4096, 2048]: inter_size 4096, hidden_size 2048
+class Convert3GatherMatmulMoeBlockToMoeOpGeometryMismatchTest
+    : public TransformationTestsF,
+      public testing::WithParamInterface<MoeGeometryMismatchCase> {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        const auto& test_case = GetParam();
+        model = build_3gemm_bgm_model(ov::op::internal::MOE::Activation_type::SWIGLU,
+                                      test_case.has_batch_dim,
+                                      false,
+                                      test_case.compression,
+                                      test_case.compression,
+                                      test_case.compression,
+                                      test_case.dims);
+        manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
+    }
+};
 
-// The Multiply after the gate activation broadcasts an up output with a single feature
-TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_up_weight_shape_mismatch_not_fused) {
-    using AT = ov::op::internal::MOE::Activation_type;
-    MoeBlockDims dims;
-    dims.up_ofm = 1;
-    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, std::nullopt, std::nullopt, std::nullopt, dims);
-    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
-}
+TEST_P(Convert3GatherMatmulMoeBlockToMoeOpGeometryMismatchTest, NotFused) {}
 
-TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_compressed_down_weight_hidden_mismatch_not_fused) {
-    using AT = ov::op::internal::MOE::Activation_type;
-    const MoeCompression compression{ov::element::u4, ov::test::utils::DecompressionType::full, ov::element::u8};
-    MoeBlockDims dims;
-    dims.down_ofm = 4096;
-    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, compression, compression, compression, dims);
-    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
-}
-
-TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_compressed_hidden_states_reshape_mismatch_not_fused) {
-    using AT = ov::op::internal::MOE::Activation_type;
-    const MoeCompression compression{ov::element::u4, ov::test::utils::DecompressionType::full, ov::element::u8};
-    MoeBlockDims dims;
-    dims.input_shape = ov::PartialShape{32, 64};
-    model = build_3gemm_bgm_model(AT::SWIGLU, false, false, compression, compression, compression, dims);
-    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
-}
+INSTANTIATE_TEST_SUITE_P(
+    BlockGeometry,
+    Convert3GatherMatmulMoeBlockToMoeOpGeometryMismatchTest,
+    testing::Values(
+        MoeGeometryMismatchCase{"down_weight_wider_than_hidden", true, {std::nullopt, std::nullopt, 4096}},
+        MoeGeometryMismatchCase{"down_weight_narrower_than_hidden", true, {std::nullopt, std::nullopt, 64}},
+        // hidden_states [32, 64] are reshaped to [1, 2048] before the expert GEMMs: the element count matches, the
+        // last dimension does not
+        MoeGeometryMismatchCase{"hidden_states_reshape_mismatch", false, {ov::PartialShape{32, 64}}},
+        // A dynamic last dimension of hidden_states before the Reshape does not prove that it is hidden_size
+        MoeGeometryMismatchCase{"hidden_states_dynamic_last_dim", false, {ov::PartialShape::dynamic(2)}},
+        // The Multiply after the gate activation broadcasts an up output with a single feature
+        MoeGeometryMismatchCase{"up_weight_shape_mismatch", true, {std::nullopt, 1}},
+        MoeGeometryMismatchCase{"compressed_down_weight_hidden_mismatch",
+                                true,
+                                {std::nullopt, std::nullopt, 4096},
+                                u4_compression},
+        MoeGeometryMismatchCase{"compressed_hidden_states_reshape_mismatch",
+                                false,
+                                {ov::PartialShape{32, 64}},
+                                u4_compression}),
+    geometry_mismatch_case_name);
 
 // The fused gate_up weight [E, 8192, 2048] gives inter_size 8192 and hidden_size 2048
-TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_down_weight_hidden_mismatch_not_fused) {
-    MoeBlockDims dims;
-    dims.down_ofm = 4096;
-    model = build_2gemm_bgm_model(true, false, dims);
-    manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
-}
+class Convert2GatherMatmulMoeBlockToMoeOpGeometryMismatchTest
+    : public TransformationTestsF,
+      public testing::WithParamInterface<MoeGeometryMismatchCase> {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        const auto& test_case = GetParam();
+        model = build_2gemm_bgm_model(test_case.has_batch_dim, false, test_case.dims);
+        manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
+    }
+};
 
-// hidden_states [?, 1024] are reshaped to [?, 2048] before the expert GEMMs
-TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_hidden_states_reshape_mismatch_not_fused) {
-    MoeBlockDims dims;
-    dims.input_shape = ov::PartialShape{-1, 1024};
-    model = build_2gemm_bgm_model(false, false, dims);
-    manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
-}
+TEST_P(Convert2GatherMatmulMoeBlockToMoeOpGeometryMismatchTest, NotFused) {}
+
+INSTANTIATE_TEST_SUITE_P(
+    BlockGeometry,
+    Convert2GatherMatmulMoeBlockToMoeOpGeometryMismatchTest,
+    testing::Values(MoeGeometryMismatchCase{"down_weight_hidden_mismatch", true, {std::nullopt, std::nullopt, 4096}},
+                    // hidden_states [?, 1024] are reshaped to [?, 2048] before the expert GEMMs
+                    MoeGeometryMismatchCase{"hidden_states_reshape_mismatch", false, {ov::PartialShape{-1, 1024}}}),
+    geometry_mismatch_case_name);

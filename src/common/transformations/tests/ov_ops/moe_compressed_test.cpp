@@ -13,8 +13,8 @@
 #include <utility>
 
 #include "common_test_utils/test_assertions.hpp"
-#include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/node.hpp"
 #include "openvino/core/op_extension.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
@@ -253,7 +253,7 @@ TEST(MOECompressedGeometryTest, Gemm3RejectsDownWeightOtherThanHiddenSize) {
     const ov::PartialShape hidden_states{kTokens, kGeometryHidden};
     for (const size_t down_ofm : {kGeometryHidden * 2, kGeometryHidden / 2}) {
         OV_EXPECT_THROW(make_gemm3_moe(hidden_states, kGeometryInter, kGeometryInter, down_ofm),
-                        ov::AssertFailure,
+                        ov::NodeValidationFailure,
                         testing::AllOf(testing::HasSubstr("GEMM3 down"), testing::HasSubstr("ofm=")));
     }
 }
@@ -261,17 +261,19 @@ TEST(MOECompressedGeometryTest, Gemm3RejectsDownWeightOtherThanHiddenSize) {
 TEST(MOECompressedGeometryTest, Gemm3RejectsGateOrUpWeightOtherThanInterSize) {
     const ov::PartialShape hidden_states{kTokens, kGeometryHidden};
     OV_EXPECT_THROW(make_gemm3_moe(hidden_states, kGeometryHidden, kGeometryInter, kGeometryHidden),
-                    ov::AssertFailure,
+                    ov::NodeValidationFailure,
                     testing::AllOf(testing::HasSubstr("GEMM3 gate"), testing::HasSubstr("ofm=")));
     OV_EXPECT_THROW(make_gemm3_moe(hidden_states, kGeometryInter, 1, kGeometryHidden),
-                    ov::AssertFailure,
+                    ov::NodeValidationFailure,
                     testing::AllOf(testing::HasSubstr("GEMM3 up"), testing::HasSubstr("ofm=")));
 }
 
 TEST(MOECompressedGeometryTest, Gemm3RejectsHiddenStatesOtherThanHiddenSize) {
     // Same element count as [kTokens, kGeometryHidden]
     const ov::PartialShape hidden_states{kTokens * 2, kGeometryHidden / 2};
-    OV_EXPECT_THROW(make_gemm3_moe(hidden_states), ov::AssertFailure, testing::HasSubstr("hidden_states shape"));
+    OV_EXPECT_THROW(make_gemm3_moe(hidden_states),
+                    ov::NodeValidationFailure,
+                    testing::HasSubstr("hidden_states shape"));
 }
 
 TEST(MOECompressedGeometryTest, Gemm2AcceptsMatchingShapes) {
@@ -287,12 +289,14 @@ TEST(MOECompressedGeometryTest, Gemm2RejectsDownWeightOtherThanHiddenSize) {
     const ov::PartialShape hidden_states{kTokens, kGeometryHidden};
     for (const size_t down_ofm : {kGeometryHidden * 2, kGeometryHidden / 2}) {
         OV_EXPECT_THROW(make_gemm2_moe(hidden_states, down_ofm),
-                        ov::AssertFailure,
+                        ov::NodeValidationFailure,
                         testing::AllOf(testing::HasSubstr("GEMM2 down"), testing::HasSubstr("ofm=")));
     }
 }
 
 TEST(MOECompressedGeometryTest, Gemm2RejectsHiddenStatesOtherThanHiddenSize) {
     const ov::PartialShape hidden_states{kTokens * 2, kGeometryHidden / 2};
-    OV_EXPECT_THROW(make_gemm2_moe(hidden_states), ov::AssertFailure, testing::HasSubstr("hidden_states shape"));
+    OV_EXPECT_THROW(make_gemm2_moe(hidden_states),
+                    ov::NodeValidationFailure,
+                    testing::HasSubstr("hidden_states shape"));
 }
