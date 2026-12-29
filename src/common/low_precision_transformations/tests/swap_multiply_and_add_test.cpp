@@ -261,4 +261,85 @@ INSTANTIATE_TEST_SUITE_P(smoke_LPT,
                                             ::testing::ValuesIn(alignedToTheRight)),
                          SwapMultiplyAndAddPdpdBroadcastAlignedToTheRightTest::getTestCaseName);
 }  // namespace pdpdBroadcast
+
+namespace emptyConstants {
+// a or b has no elements and the other one has a single value: b / a has their broadcasted shape, which has no
+// elements either, so the new Add adds an empty constant
+struct EmptyConstantTestValues {
+    ov::PartialShape inputShape;
+    ov::Shape scaleShape;
+    std::vector<float> scaleValues;
+    ov::Shape biasShape;
+    std::vector<float> biasValues;
+    ov::Shape biasDivScaleShape;
+};
+
+// x * a + b
+std::shared_ptr<ov::Model> getModel(const EmptyConstantTestValues& values) {
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, values.inputShape);
+    const auto scale = ov::op::v0::Constant::create(ov::element::f32, values.scaleShape, values.scaleValues);
+    const auto multiply = std::make_shared<ov::op::v1::Multiply>(input, scale);
+    const auto bias = ov::op::v0::Constant::create(ov::element::f32, values.biasShape, values.biasValues);
+    const auto add = std::make_shared<ov::op::v1::Add>(multiply, bias);
+    return std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{input});
+}
+
+// (x + b / a) * a with an empty b / a
+std::shared_ptr<ov::Model> getModelRef(const EmptyConstantTestValues& values) {
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, values.inputShape);
+    const auto biasDivScale =
+        ov::op::v0::Constant::create(ov::element::f32, values.biasDivScaleShape, std::vector<float>{});
+    const auto add = std::make_shared<ov::op::TypeRelaxed<ov::op::v1::Add>>(
+        std::vector<ov::element::Type>{ov::element::f32, ov::element::f32},
+        std::vector<ov::element::Type>{ov::element::f32},
+        ov::op::TemporaryReplaceOutputType(input, ov::element::f32).get(),
+        ov::op::TemporaryReplaceOutputType(biasDivScale, ov::element::f32).get());
+    const auto scale = ov::op::v0::Constant::create(ov::element::f32, values.scaleShape, values.scaleValues);
+    const auto multiply = std::make_shared<ov::op::TypeRelaxed<ov::op::v1::Multiply>>(
+        std::vector<ov::element::Type>{ov::element::f32, ov::element::f32},
+        std::vector<ov::element::Type>{ov::element::f32},
+        ov::op::TemporaryReplaceOutputType(add, ov::element::f32).get(),
+        ov::op::TemporaryReplaceOutputType(scale, ov::element::f32).get());
+    return std::make_shared<ov::Model>(ov::OutputVector{multiply}, ov::ParameterVector{input});
+}
+
+class SwapMultiplyAndAddEmptyConstantTest : public TransformationTestsF,
+                                            public testing::WithParamInterface<EmptyConstantTestValues> {
+public:
+    SwapMultiplyAndAddEmptyConstantTest() : TransformationTestsF() {
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+    }
+
+    static std::string getTestCaseName(const testing::TestParamInfo<EmptyConstantTestValues>& obj) {
+        std::ostringstream result;
+        result << "inputShape=" << obj.param.inputShape << "_scale=" << obj.param.scaleShape
+               << "_bias=" << obj.param.biasShape;
+        return result.str();
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        model = getModel(GetParam());
+        model_ref = getModelRef(GetParam());
+        manager.register_pass<SwapMultiplyAndAdd>();
+        // swapMultiplyAndAdd gives the new Multiply the name of the old Multiply, not of the replaced Add
+        disable_result_friendly_names_check();
+    }
+};
+
+TEST_P(SwapMultiplyAndAddEmptyConstantTest, EmptyScaleOrBiasGivesEmptyBiasDivScale) {}
+
+const std::vector<EmptyConstantTestValues> emptyConstantValues = {
+    // a [0] has no elements, b is a scalar
+    {{2, 1}, {0}, {}, {}, {1.f}, {0}},
+    // a is a scalar, b [0] has no elements
+    {{2, 1}, {}, {2.f}, {0}, {}, {0}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_LPT,
+                         SwapMultiplyAndAddEmptyConstantTest,
+                         ::testing::ValuesIn(emptyConstantValues),
+                         SwapMultiplyAndAddEmptyConstantTest::getTestCaseName);
+}  // namespace emptyConstants
 }  // namespace

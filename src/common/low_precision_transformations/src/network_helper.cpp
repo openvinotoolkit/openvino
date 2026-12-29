@@ -247,13 +247,17 @@ std::shared_ptr<Node> NetworkHelper::swapMultiplyAndAdd(std::shared_ptr<ov::opse
             bValues = broadcastValues(b);
             aValues = broadcastValues(a);
         }
-        const bool aBroadcasted = bValues.size() > aValues.size();
-        const bool bBroadcasted = bValues.size() < aValues.size();
-        std::vector<float> bDivAValues(aBroadcasted ? bValues.size() : aValues.size());
+        // a and b have either a value per element of b/a or a single value; an empty b/a reads no value
+        const size_t bDivASize = shape_size(bDivAShape);
+        OPENVINO_ASSERT((aValues.size() == bDivASize || aValues.size() == 1) &&
+                            (bValues.size() == bDivASize || bValues.size() == 1),
+                        "swapMultiplyAndAdd: a or b does not match b/a shape ",
+                        bDivAShape);
+        std::vector<float> bDivAValues(bDivASize);
 
-        for (size_t i = 0; i < bDivAValues.size(); ++i) {
-            const auto bi = bValues[bBroadcasted ? 0 : i];
-            const auto ai = aValues[aBroadcasted ? 0 : i];
+        for (size_t i = 0; i < bDivASize; ++i) {
+            const auto bi = bValues[bValues.size() == bDivASize ? i : 0];
+            const auto ai = aValues[aValues.size() == bDivASize ? i : 0];
             if (bi != 0.f || ai != 0.f) {
                 bDivAValues[i] = bi / ai;
             } else {
