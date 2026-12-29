@@ -3064,3 +3064,48 @@ TEST(TransformationTests, RoPEFusionInterleavedGatherTablesNotSharedAcrossModels
 }
 
 }  // namespace
+namespace {
+
+// Partial RoPE on a 4-D input: Concat(RoPE(data[..., :rotary_ndims]), data[..., rotary_ndims:tail_end])
+std::shared_ptr<ov::Model> make_rope_io_slicing_model(int64_t tail_end, bool fused) {
+    constexpr size_t batch = 2, seq_len = 16, num_heads = 4, head_size = 64, rotary_ndims = 24;
+    auto data = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{batch, seq_len, num_heads, head_size});
+    auto cos = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 1, seq_len, rotary_ndims});
+    auto sin = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 1, seq_len, rotary_ndims});
+
+    ov::op::internal::RoPE::Config config;
+    config.rotary_ndims = rotary_ndims;
+    config.head_size = fused ? head_size : rotary_ndims;
+    std::shared_ptr<ov::Node> output;
+    if (fused) {
+        output = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{data, cos, sin}, config);
+    } else {
+        auto head = makeOP<ov::op::v8::Slice>({data, {0}, {static_cast<int64_t>(rotary_ndims)}, {1}, {3}});
+        auto tail = makeOP<ov::op::v8::Slice>({data, {static_cast<int64_t>(rotary_ndims)}, {tail_end}, {1}, {3}});
+        auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{head, cos, sin}, config);
+        output = std::make_shared<v0::Concat>(ov::OutputVector{rope, tail}, -1);
+    }
+    return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{data, cos, sin});
+}
+
+}  // namespace
+
+TEST_F(TransformationTestsF, ConvertToROPE_IOSlicing_TailEndAtDimension) {
+    disable_rt_info_check();
+    model = make_rope_io_slicing_model(64, false);
+    manager.register_pass<ov::pass::RoPEFusionIOSlicing>();
+    model_ref = make_rope_io_slicing_model(64, true);
+}
+
+TEST_F(TransformationTestsF, ConvertToROPE_IOSlicing_TailEndInt64Max) {
+    disable_rt_info_check();
+    model = make_rope_io_slicing_model(std::numeric_limits<int64_t>::max(), false);
+    manager.register_pass<ov::pass::RoPEFusionIOSlicing>();
+    model_ref = make_rope_io_slicing_model(std::numeric_limits<int64_t>::max(), true);
+}
+
+TEST_F(TransformationTestsF, ConvertToROPE_IOSlicing_ShortTailRejected) {
+    disable_rt_info_check();
+    model = make_rope_io_slicing_model(48, false);
+    manager.register_pass<ov::pass::RoPEFusionIOSlicing>();
+}
