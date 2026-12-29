@@ -106,6 +106,20 @@ class unary_op_out_net(torch.nn.Module):
         return y1, z
 
 
+class unary_op_out_dtype_net(torch.nn.Module):
+    def __init__(self, op, dtype, out_dtype):
+        super().__init__()
+        self.dtype = dtype
+        self.out_dtype = out_dtype
+        self.op = op
+
+    def forward(self, x):
+        x1 = x.to(self.dtype)
+        z = torch.empty_like(x1, dtype=self.out_dtype)
+        y = self.op(x1, out=z)
+        return y, z
+
+
 class unary_func_op_inplace_net(torch.nn.Module):
     def __init__(self, op, dtype):
         super().__init__()
@@ -299,6 +313,17 @@ class TestUnaryOp(PytorchLayerTest):
         self._test(unary_op_out_net(OPS[op_type], dtype), op_type,
                    ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"unit_range": op_type in ("aten::atanh", "aten::erfinv")})
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int32])
+    @pytest.mark.parametrize("out_dtype", [torch.float16, torch.float32, torch.float64])
+    @pytest.mark.parametrize("op_type", ["aten::exp2"])
+    def test_unary_op_out_dtype(self, op_type, out_dtype, dtype, ie_device, precision, ir_version):
+        self.dtype = dtype
+        self._test(unary_op_out_dtype_net(OPS[op_type], dtype, out_dtype), op_type,
+                   ie_device, precision, ir_version)
 
     @pytest.mark.nightly
     @pytest.mark.precommit
