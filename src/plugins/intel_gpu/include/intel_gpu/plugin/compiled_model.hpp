@@ -64,7 +64,7 @@ public:
     // v2: added the compile-time runtime tag (rt=) to partition OCL/ZE blobs.
     // v3: custom primitives persist dispatch rules and their shape-inference operation.
     // v4: rope primitive persists config.cos_sin_ndims.
-    // v5: MoE 3GEMM persists the GEMM2 bias SwiGLU clamp flag and the SwiGLU kernel sub-group counts.
+    // v5: MoE 3GEMM SwiGLU persists the sub-group counts of its GEMV dispatches.
     static constexpr uint32_t runtime_requirements_version = 5;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
