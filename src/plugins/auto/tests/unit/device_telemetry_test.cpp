@@ -188,6 +188,7 @@ struct FakeIpf {
     ipf_err_t register_status = IpfError::IPF_ERR_OK;
     std::vector<std::string> registered_paths;
     std::vector<std::string> unregistered_paths;
+    size_t oversized_len = 0;  // non-zero: report success with this length
     // Produces one read's outcome; *required includes the NUL the wrapper appends.
     std::function<ipf_err_t(const std::string& path, std::string* payload, size_t* required, int attempt)> responder;
 };
@@ -211,6 +212,10 @@ int32_t fake_ipf_query(void* /*handle*/, const char* path, char* buffer, size_t*
     const std::string node_path = path;
     fake.node_reads.push_back(node_path);
     const int attempt = ++fake.read_counts[node_path];
+    if (fake.oversized_len != 0) {
+        *len = fake.oversized_len;
+        return static_cast<int32_t>(IpfError::IPF_ERR_OK);
+    }
     if (!fake.responder) {
         return static_cast<int32_t>(IpfError::IPF_ERR_OK);
     }
@@ -330,6 +335,13 @@ TEST_F(DeviceMonitorOverrideTest, buffer_too_small_is_retried_until_data_fits) {
     ASSERT_EQ(utilizations.count("CPU"), 1u);
     EXPECT_FLOAT_EQ(utilizations.at("CPU"), 25.0f);
     EXPECT_EQ(m_fake.read_counts[k_fake_aiselector_path], 2);
+}
+
+TEST_F(DeviceMonitorOverrideTest, success_length_beyond_the_buffer_is_rejected) {
+    m_fake.oversized_len = 1 << 16;
+    device_monitor::TelemetryClient client(MakeFakeOverrides(1000));
+    EXPECT_TRUE(client.utilizations({{"CPU", ""}}).empty());
+    EXPECT_EQ(m_fake.read_counts[k_fake_aiselector_path], 1);
 }
 
 // An opt-in in-process create whose probe reads fail must retreat to isolated hosting.

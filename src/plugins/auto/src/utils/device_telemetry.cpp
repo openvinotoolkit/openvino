@@ -511,6 +511,14 @@ private:
             size_t len = capacity;
             const ipf_err_t status = static_cast<ipf_err_t>(query_fn(m_handle, path, buf.data(), &len));
             if (status == IpfError::IPF_ERR_OK) {
+                if (len > capacity) {
+                    if (note_read_failure()) {
+                        LOG_WARNING_TAG("TelemetryClient: IPF query(%s) returned an implausible length (%s)",
+                                        path,
+                                        std::to_string(len).c_str());
+                    }
+                    return {};
+                }
                 if (note_read_success()) {
                     LOG_INFO_TAG("TelemetryClient: IPF query(%s) is answered again", path);
                 }
