@@ -1725,7 +1725,7 @@ format layout_optimizer::get_preferred_format(program_node& node) {
                 }
             }
         } else { // gemm
-            if (!use_onednn_impls && !allow_new_shape_infer) {
+            if (!allow_new_shape_infer && node.get_preferred_output_fmt() == format::any) {
                 // Plain input format is enforced because gemm opt kernels allow only plain formats.
                 expected = format::get_default_format(node.get_output_layout(false).get_rank());
                 node.set_preferred_input_fmt(0, expected);

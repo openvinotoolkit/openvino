@@ -100,45 +100,25 @@ void set_arguments_impl(ze_kernel_handle_t kernel,
         ze_result_t status = ZE_RESULT_NOT_READY;
         switch (args[i].t) {
             case args_t::INPUT:
-                if (args[i].index < data.inputs.size() && data.inputs[args[i].index]) {
-                    status = set_kernel_arg(kernel, i, data.inputs[args[i].index]);
-                }
-                break;
             case args_t::INPUT_OF_FUSED_PRIMITIVE:
-                if (args[i].index < data.fused_op_inputs.size() && data.fused_op_inputs[args[i].index]) {
-                    status = set_kernel_arg(kernel, i, data.fused_op_inputs[args[i].index]);
-                }
-                break;
             case args_t::INTERNAL_BUFFER:
-                if (args[i].index < data.intermediates.size() && data.intermediates[args[i].index]) {
-                    status = set_kernel_arg(kernel, i, data.intermediates[args[i].index]);
+            case args_t::OUTPUT: {
+                const auto* mem = get_arg_memory(args[i], data);
+                if (mem != nullptr && *mem != nullptr) {
+                    status = set_kernel_arg(kernel, i, *mem);
                 }
                 break;
-            case args_t::OUTPUT:
-                if (args[i].index < data.outputs.size() && data.outputs[args[i].index]) {
-                    status = set_kernel_arg(kernel, i, data.outputs[args[i].index]);
-                }
-                break;
+            }
             case args_t::WEIGHTS:
-                status = set_kernel_arg(kernel, i, data.weights);
-                break;
             case args_t::BIAS:
-                status = set_kernel_arg(kernel, i, data.bias);
-                break;
             case args_t::WEIGHTS_ZERO_POINTS:
-                status = set_kernel_arg(kernel, i, data.weights_zero_points);
-                break;
             case args_t::ACTIVATIONS_ZERO_POINTS:
-                status = set_kernel_arg(kernel, i, data.activations_zero_points);
-                break;
             case args_t::COMPENSATION:
-                status = set_kernel_arg(kernel, i, data.compensation);
-                break;
             case args_t::SCALE_TABLE:
-                status = set_kernel_arg(kernel, i, data.scale_table);
-                break;
             case args_t::SLOPE:
-                status = set_kernel_arg(kernel, i, data.slope);
+            case args_t::CELL:
+            case args_t::SHAPE_INFO:
+                status = set_kernel_arg(kernel, i, *get_arg_memory(args[i], data));
                 break;
             case args_t::SCALAR:
                 if (data.scalars && args[i].index < data.scalars->size()) {
@@ -178,12 +158,6 @@ void set_arguments_impl(ze_kernel_handle_t kernel,
                             break;
                     }
                 }
-                break;
-            case args_t::CELL:
-                status = set_kernel_arg(kernel, i, data.cell);
-                break;
-            case args_t::SHAPE_INFO:
-                status = set_kernel_arg(kernel, i, data.shape_info);
                 break;
             case args_t::LOCAL_MEMORY_SIZE:
                 OPENVINO_ASSERT(args[i].index < data.local_memory_args->size() && data.local_memory_args->at(args[i].index),
@@ -240,12 +214,6 @@ ze_stream::ze_stream(const ze_engine &engine, const ExecutionConfig& config)
     m_imm_cmd_list = ze_command_list_resource(cmd_list);
 
     bool use_counter_based_events = m_queue_type == QueueTypes::in_order && info.supports_counter_based_events;
-
-    // Disable counter based events on Xe3, Xe3p, and unknown architectures due to performance issues
-    // To be removed once GSD-13050 is fixed
-    if (info.arch == gpu_arch::xe3 || info.arch == gpu_arch::xe3p || info.arch == gpu_arch::unknown) {
-        use_counter_based_events = false;
-    }
 
     // Passing reference to not fully formed object is safe here because ze_command_recorder does not call virtual methods for stream
     m_recorder = std::make_shared<ze_command_recorder>(*this);
