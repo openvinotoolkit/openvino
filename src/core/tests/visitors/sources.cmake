@@ -34,6 +34,8 @@ set(OV_CORE_TESTS_VISITORS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op/ceiling.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/clamp.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/col2im.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/collective_all_reduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/collective_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/concat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/constant.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/convert.cpp
@@ -112,6 +114,7 @@ set(OV_CORE_TESTS_VISITORS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op/istft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/less.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/less_equal.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/log_softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/logical_and.cpp
@@ -130,6 +133,7 @@ set(OV_CORE_TESTS_VISITORS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op/mod.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/multiclass_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/multinomial.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/multi_head_latent_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/multiply.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/mvn.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/negative.cpp

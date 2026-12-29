@@ -34,7 +34,7 @@
 // - NPU_VM_LOG_FULL_PATH: Control whether log messages include the full file path or just the file name. If set to "0",
 // only the file name is included. By default, only the file name is shown.
 //
-// For non-developer builds, the log level is set to Info by default, colors are enabled, only the file name is printed
+// For non-developer builds, the log level is set to Error by default, colors are enabled, only the file name is printed
 // and all messages are included regardless of their source.
 
 namespace intel_npu::vm {

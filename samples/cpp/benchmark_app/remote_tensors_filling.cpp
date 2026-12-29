@@ -95,10 +95,12 @@ std::map<std::string, ov::TensorVector> get_remote_input_tensors(
         const auto context_type =
             context_params.at(ov::intel_gpu::context_type.name()).as<ov::intel_gpu::ContextType>();
         // when ZE runtime and interoperability is available, the context is set to OCL
-        // otherwise remote device memory is not enabled
-        OPENVINO_ASSERT(context_type != ov::intel_gpu::ContextType::ZE,
-                        "[GPU] OCL context is required for remote device memory. "
-                        "Driver needs to support LEO to enable OCL/ZE interoperability.");
+        // otherwise remote device memory is not enabled. The handle of any other context type
+        // is not a cl_context, so it must not be used as one.
+        OPENVINO_ASSERT(context_type == ov::intel_gpu::ContextType::OCL,
+                        "[GPU] OCL context is required for remote device memory, but the context type is ",
+                        context_type,
+                        ". With the ZE runtime, the driver needs to support LEO to enable OCL/ZE interoperability.");
     } else {
         OPENVINO_THROW("[GPU] OCL context is required for remote device memory. "
                        "No context type is set.");

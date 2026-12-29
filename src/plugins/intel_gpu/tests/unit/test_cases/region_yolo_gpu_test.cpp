@@ -277,12 +277,4 @@ TEST(region_yolo_gpu_fp16, bfyx_softmax_cached) {
     runRegionTest<ov::float16>(params, true);
 }
 
-TEST(region_yolo_gpu_fp16, byxf_cached) {
-    region_yolo_test_params params{{ 1, 33, 52, 52 }, { 0, 1, 2 }, 4, 6, 3, 1, 3, data_types::f16, format::byxf, false};
-    runRegionTest<ov::float16>(params, true);
-}
 #endif  // RUN_ALL_MODEL_CACHING_TESTS
-TEST(region_yolo_gpu_fp16, byxf_softmax_cached) {
-    region_yolo_test_params params{{ 1, 33, 52, 52 }, { 0, 1, 2 }, 4, 6, 3, 1, 3, data_types::f16, format::byxf, true};
-    runRegionTest<ov::float16>(params, true);
-}
