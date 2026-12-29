@@ -283,10 +283,11 @@ void serialize(const Graph& graph) {
     //   modelA (any stream) -> exec_0_A.xml
     //   modelB (any stream) -> exec_1_B.xml
     static std::unordered_map<std::string, size_t> numPerModel;
-    auto modelName = graph.GetName();
-    formatNodeName(modelName);  // a model name like 'org/model' must not create directories or escape the path
+    const auto modelName = graph.GetName();
     const auto idx = numPerModel.emplace(modelName, numPerModel.size()).first->second;
-    const auto fileName = p.stem().string() + "_" + std::to_string(idx) + "_" + modelName + ext.string();
+    auto fileModelName = modelName;
+    formatNodeName(fileModelName);  // a model name like 'org/model' must not create directories or escape the path
+    const auto fileName = p.stem().string() + "_" + std::to_string(idx) + "_" + fileModelName + ext.string();
     const auto filePath = p.parent_path() / fileName;
 
     if (ext == ".xml") {
