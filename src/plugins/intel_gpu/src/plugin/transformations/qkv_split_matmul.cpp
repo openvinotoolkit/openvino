@@ -158,7 +158,7 @@ QKVSplitMatMul::QKVSplitMatMul() {
     auto gather_m =
         wrap_type<ov::op::v1::Gather, ov::op::v7::Gather, ov::op::v8::Gather>({transpose_m, index_m, wrap_type<ov::op::v0::Constant>(value_matches("0"))});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto matmul = pattern_map.at(matmul_m).get_node_shared_ptr();
         const auto gather = m.get_match_root();
