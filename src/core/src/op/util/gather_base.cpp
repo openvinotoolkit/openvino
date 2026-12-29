@@ -64,13 +64,19 @@ bool cf_gather_with_subgraph(OutputVector& output_values,
     const auto positive_index = ov::util::normalize(raw_index, rank);
     OPENVINO_ASSERT(positive_index >= 0 && positive_index < rank);
     // gather takes exactly one element out of the Concat output
-    const auto gathered_concat_input = concat_inputs[positive_index].get_source_output().get_node_shared_ptr();
+    // keep the whole Output (node + output index): a multi-output producer must not fall back to its default output
+    const auto gathered_concat_input = concat_inputs[positive_index].get_source_output();
     // Concat inputs are 1D, resulting tensor shape depends on Gather indices
-    auto gathered = gathered_concat_input;
+    Output<Node> gathered = gathered_concat_input;
     if (indices_shape.empty()) {
         // gathering a scalar
         const auto axis_const = v0::Constant::create(element::i64, Shape{1}, {0});
-        gathered = std::make_shared<v0::Squeeze>(gathered_concat_input, axis_const);
+        gathered = std::make_shared<v0::Squeeze>(gathered_concat_input, axis_const)->output(0);
+    }
+    // The replacement must be interchangeable with the Gather output
+    if (gathered.get_element_type() != input_values[0].get_element_type() ||
+        !gathered.get_partial_shape().same_scheme(gather_ps)) {
+        return false;
     }
     output_values[0] = gathered;
     return true;
