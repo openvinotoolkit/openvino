@@ -468,7 +468,7 @@ bool ov::is_config_applicable(const std::string& user_device_name, const std::st
 
 bool ov::is_virtual_device(const std::string& device_name) {
     return (device_name.find("AUTO") == 0 || device_name.find("MULTI") == 0 || device_name.find("HETERO") == 0 ||
-            device_name.find("BATCH") == 0);
+            device_name.find("BATCH") == 0 || device_name.substr(0, device_name.find(':')) == "MP");
 };
 
 namespace {
@@ -1618,6 +1618,9 @@ void ov::CoreImpl::set_property(const std::string& device_name, const AnyMap& pr
     OPENVINO_ASSERT(device_name.find("BATCH:") != 0,
                     "set_property is supported only for BATCH itself (without devices). "
                     "You can configure the devices with set_property before creating the BATCH on top.");
+    OPENVINO_ASSERT(device_name.find("MP:") != 0,
+                    "set_property is supported only for MP itself (without devices). "
+                    "You can configure the devices with set_property before creating the MP on top.");
 
     // unsupport to set ov::device::properties to HW device through this function
     auto devices = get_registered_devices();
@@ -1663,6 +1666,9 @@ ov::Any ov::CoreImpl::get_property(const std::string& device_name,
     OPENVINO_ASSERT(device_name.find("BATCH:") != 0,
                     "You can only get_property of the BATCH itself (without devices). "
                     "get_property is also possible for the individual devices before creating the BATCH on top.");
+    OPENVINO_ASSERT(device_name.find("MP:") != 0,
+                    "You can only get_property of the MP itself (without devices). "
+                    "get_property is also possible for the individual devices before creating the MP on top.");
 
     auto parsed = parse_device_name_into_config(device_name, options);
 
@@ -2308,6 +2314,12 @@ std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string&
                 deviceNames = {ov::DeviceIDParser::get_batch_device(device_name.substr(pos + 1))};
             }
             deviceNames.push_back("BATCH");
+        } else if (device_name.substr(0, device_name.find(':')) == "MP") {
+            auto pos = device_name.find_first_of(":");
+            if (pos != std::string::npos) {
+                deviceNames = ov::DeviceIDParser::get_multi_devices(device_name.substr(pos + 1));
+            }
+            deviceNames.push_back("MP");
         } else {
             deviceNames.push_back(device_name);
         }
