@@ -129,8 +129,8 @@ protected:
     void infer_generate(ov::SoPtr<ov::ITensor> input_ids,
                         ov::SoPtr<ov::ITensor> attention_mask,
                         ov::SoPtr<ov::ITensor> position_ids,
-                        ov::SoPtr<ov::ITensor> token_type_ids,
-                        ov::SoPtr<ov::ITensor> per_layer_inputs);
+                        ov::SoPtr<ov::ITensor> per_layer_inputs,
+                        ov::SoPtr<ov::ITensor> token_type_ids = {});
 
     // Picks the LongRoPE mode for this call from position_ids, points the stage's
     // npuw_lr_cos/npuw_lr_sin inputs at that mode's coefficients, and - when the choice
