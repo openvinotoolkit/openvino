@@ -28,6 +28,7 @@ constexpr size_t kMergeBalance = 2;
 constexpr size_t kMinChunkSize = 1024;
 constexpr size_t kMinFewRowsSortSize = 4096;
 constexpr size_t kFewRowsFillDivisor = 2;
+constexpr size_t kMaxBf16TopK1RadixRows = 1024;
 
 struct ChunkConfig {
     size_t chunks = 1;
@@ -51,7 +52,8 @@ std::string GetOperationNumberString(const arg_max_min_params& params) {
     switch (params.argMaxMinAxis) {
         case ArgMaxMinAxis::BATCH: return toVectorMulString({dims.x(), dims.y(), dims.z(), dims.f()});
         case ArgMaxMinAxis::FEATURE: return toVectorMulString({dims.x(), dims.y(), dims.z(), dims.b()});
-        case ArgMaxMinAxis::Z: return toVectorMulString({dims.y(), dims.z(), dims.f(), dims.b()});
+        case ArgMaxMinAxis::Z:
+            return toVectorMulString({dims.x(), dims.y(), dims.f(), dims.b()});
         case ArgMaxMinAxis::Y: return toVectorMulString({dims.x(), dims.z(), dims.f(), dims.b()});
         case ArgMaxMinAxis::X: return toVectorMulString({dims.y(), dims.z(), dims.f(), dims.b()});
         default: throw std::invalid_argument("Unsupported axis");
@@ -147,6 +149,7 @@ void SetInternalBuffers(const arg_max_min_params& params, const ChunkConfig& con
 ParamsKey ArgMaxMinKernelTopKRadix::GetSupportedKey() const {
     ParamsKey k;
     k.EnableInputDataType(Datatype::F16);
+    k.EnableInputDataType(Datatype::BF16);
     k.EnableInputDataType(Datatype::F32);
     k.EnableAllOutputDataType();
     k.EnableInputLayout(DataLayout::bfyx);
@@ -176,13 +179,13 @@ bool ArgMaxMinKernelTopKRadix::Validate(const Params& p) const {
     const auto& params = static_cast<const arg_max_min_params&>(p);
 
     // Radix approach relies on bit manipulation of the IEEE-754 representation
-    if (params.inputs[0].GetDType() != Datatype::F16 && params.inputs[0].GetDType() != Datatype::F32) {
+    const auto input_type = params.inputs[0].GetDType();
+    if (input_type != Datatype::F16 && input_type != Datatype::BF16 && input_type != Datatype::F32) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
-    const size_t sort_size = GetSortSize(params);
-
-    if (sort_size < 2) {
+    // Static empty rows must not reach chunk sizing; dynamic shapes may still use zero placeholders.
+    if (GetSortSize(params) < 2 || (!params.has_dynamic_tensors() && GetOperationNumber(params) == 0)) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
@@ -249,7 +252,7 @@ JitConstants ArgMaxMinKernelTopKRadix::GetJitConstants(const arg_max_min_params&
     jit.AddConstant(MakeJitConstant("NUM_BUCKETS", kNumBuckets));
     jit.AddConstant(MakeJitConstant("BUCKET_GROUP_SIZE", kBucketGroupSize));
     jit.AddConstant(MakeJitConstant("TIE_GROUP_SIZE", kTieGroupSize));
-    jit.AddConstant(MakeJitConstant("SORTABLE_BITS", params.inputs[0].GetDType() == Datatype::F16 ? 16 : 32));
+    jit.AddConstant(MakeJitConstant("SORTABLE_BITS", params.inputs[0].GetDType() == Datatype::F32 ? 32 : 16));
 
     // PADDED_K: next power of 2 >= TOP_K (for bitonic sort)
     size_t padded_k = 1;
@@ -329,7 +332,11 @@ KernelsPriority ArgMaxMinKernelTopKRadix::GetKernelsPriority(const Params& p) co
     // For small sort sizes, and for k=1 (pure argmax/argmin) below 1024 values,
     // the axis kernel's simple reduction is more efficient — especially when there
     // are many independent operations that amplify per-WG overhead.
-    if (sort_size < 256 || (params.topK == 1 && sort_size < 1024)) {
+    // Radix can beat the BF16 axis scan from 128 values with few rows. Keep
+    // the default threshold if there are many rows or their count is unknown.
+    const bool prefer_short_bf16_rows = params.topK == 1 && sort_size >= 128 && sort_size < 1024 && params.inputs[0].GetDType() == Datatype::BF16 &&
+                                        !params.has_dynamic_tensors() && GetOperationNumber(params) <= kMaxBf16TopK1RadixRows;
+    if (!prefer_short_bf16_rows && (sort_size < 256 || (params.topK == 1 && sort_size < 1024))) {
         return FORCE_PRIORITY_5;
     }
 

@@ -231,7 +231,7 @@ bool layout_optimizer::can_fuse_reorder(program_node& prev, program_node& next, 
         for (auto& fused_op : next.get_fused_primitives()) {
             if (fused_op.is_type<eltwise>()) {
                 auto out_layout = next.get_output_layout();
-                auto add_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(next, fused_op);
+                auto add_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(next, fused_op, onednn_eltwise_fusing_helpers::add_fusing_query::guard_superset);
                 if (add_type == add_fusing_type::sum && prev.get_output_layout().format != out_layout.format) {
                     return false;
                 }
@@ -1725,7 +1725,7 @@ format layout_optimizer::get_preferred_format(program_node& node) {
                 }
             }
         } else { // gemm
-            if (!use_onednn_impls && !allow_new_shape_infer) {
+            if (!allow_new_shape_infer && node.get_preferred_output_fmt() == format::any) {
                 // Plain input format is enforced because gemm opt kernels allow only plain formats.
                 expected = format::get_default_format(node.get_output_layout(false).get_rank());
                 node.set_preferred_input_fmt(0, expected);

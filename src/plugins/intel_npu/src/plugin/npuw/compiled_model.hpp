@@ -6,6 +6,7 @@
 
 #include <mutex>
 #include <optional>
+#include <set>
 
 #include "attention.hpp"
 #include "base_sync_infer_request.hpp"
@@ -28,6 +29,7 @@
 #include "spatial.hpp"
 #include "v1/subgraph_pipeline.hpp"
 #include "weights_bank.hpp"
+#include "weights_context.hpp"
 
 namespace intel_npu {
 class Plugin;
@@ -49,6 +51,11 @@ public:
                                                                   const std::shared_ptr<const ov::IPlugin>& plugin,
                                                                   const ov::AnyMap& properties);
     ICompiledModel(const std::shared_ptr<ov::Model>& model, const std::shared_ptr<const ov::IPlugin>& plugin);
+    // For a model whose tensors the caller allocates in the context of another device
+    ICompiledModel(const std::shared_ptr<ov::Model>& model,
+                   const std::shared_ptr<const ov::IPlugin>& plugin,
+                   const ov::SoPtr<ov::IRemoteContext>& context)
+        : ov::ICompiledModel(model, plugin, context) {}
 };
 
 // Minimum interface consumed by LLMCompiledModel from its sub-compiled models
@@ -75,6 +82,9 @@ public:
 
     // Serialization
     virtual void serialize(std::ostream& stream, const s11n::CompiledContext& ctx) const = 0;
+    // A wrapper that writes the weights bank itself (LLMCompiledModel) calls this on its stages before a full-weight
+    // export, so a stage that wrote an unimportable bank reference can tell the user. Nothing to report by default.
+    virtual void warn_offline_weights_unimportable() const {}
 
     virtual ~ICompiledModel_v0() = default;
 };
@@ -117,6 +127,12 @@ public:
                   const bool serialized);
 
     void export_model(std::ostream& model) const override;
+    // Describes the first subgraph whose weights were banked off-device (compiled without a physical device), that
+    // references the bank and now runs on a non-NPU device (failover): the blob names an NPU bank the child cannot
+    // resolve. Empty when there is none. Export is not blocked, as for a model compiled on a device.
+    std::string offline_weights_failover_warning() const;
+    // Logs offline_weights_failover_warning() (if any) through the plugin logger
+    void warn_offline_weights_unimportable() const override;
     static std::shared_ptr<CompiledModel> import_model(std::istream& stream,
                                                        const std::shared_ptr<const ov::IPlugin>& plugin,
                                                        const ov::AnyMap& properties);
@@ -214,13 +230,28 @@ private:
 
     bool should_use_quantized_host_gather(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& properties) const;
 
-    // For full deserialization flow with weights (promoted to ICompiledModel_v0)
-    // For weightless serialization flow
-    void store_const_offsets(const std::shared_ptr<ov::Model>& model);
-
     // finalize_weights_bank() promoted to ICompiledModel_v0
     void detach_memory();
     std::string global_mem_device() const;
+    // Serialization-only device of a submodel (see the definition); submodel_device() stays the execution device
+    std::string target_device(const std::size_t idx) const;
+    // Index of a device in NPUW_DEVICES: exact name first (if asked for), then the un-indexed name
+    static std::size_t find_device_index(const DevList& devices,
+                                         const std::string& device_name,
+                                         bool exact_first = true);
+    // NPUW_DEVICES index written to the blob for a subgraph
+    std::size_t serialization_device_index(const std::size_t idx) const;
+    // NPU_PLATFORM of this compile: the per-call value, else the plugin's
+    std::string compile_platform() const;
+    // Offline compile: the compile target comes from NPU_PLATFORM, not from the "NPU.<id>" label of the candidate, so
+    // the first candidate "compiles" even when it names another architecture (NPU.4000 with NPU_PLATFORM=5010). Returns
+    // a warning text when `device` names an architecture that differs from `platform`, else an empty string.
+    // Only a diagnostic: it never changes which device is recorded.
+    static std::string offline_target_warning(const std::string& device, const std::string& platform);
+    // True the first time it is called for `device`: the offline-target warning is logged once per device, not once
+    // per subgraph (compile_for_success() runs for many subgraphs, possibly concurrently).
+    bool first_offline_warning_for(const std::string& device);
+    std::string weights_bank_device(const std::size_t idx) const;
     std::string funcall_mem_device(const std::size_t idx) const;
 
     std::shared_ptr<::intel_npu::OptionsDesc> m_options_desc;
@@ -273,6 +304,9 @@ private:
     using MS = ov::npuw::perf::metric<ov::npuw::perf::MSec>;
     ov::npuw::perf::Profile<MS> m_profile;
 
+    std::mutex m_offline_warning_mutex;
+    std::set<std::string> m_offline_warned_devices;
+
     void init_profiling();
 
     struct CompiledModelDesc {
@@ -287,6 +321,14 @@ private:
         ov::SoPtr<ov::ICompiledModel> compiled_model;
 
         std::optional<std::size_t> replaced_by;
+
+        // NPUW device this subgraph was compiled for (or imported on). Not serialized itself: the blob stores an
+        // index into NPUW_DEVICES. Used when the compiled model reports no execution device (off-device compile).
+        std::string compile_device;
+        // Weights of this subgraph were banked off-device (no execution device at finalize time). Runtime only.
+        bool off_device_weights = false;
+        // This subgraph was restored from a blob, so compile_device is the selector recorded in it. Runtime only.
+        bool device_from_blob = false;
 
         Subgraph::Gather host_gather;
         Subgraph::QuantUnpackGather quant_unpack_gather;
@@ -334,9 +376,18 @@ private:
         execution_stats stat;
 
         void serialize(ov::npuw::s11n::Stream& stream,
-                       const ov::npuw::s11n::WeightsContext& ctx,
-                       std::optional<std::size_t> orc_device_index = std::nullopt,
-                       const ov::npuw::s11n::SubmodelDeserializeCtx* submodel_ctx = nullptr);
+                       const ov::npuw::s11n::ExportWeightsContext& ctx,
+                       std::optional<std::size_t> orc_device_index = std::nullopt);
+        void deserialize(ov::npuw::s11n::Stream& stream,
+                         const ov::npuw::s11n::ImportWeightsContext& ctx,
+                         const ov::npuw::s11n::SubmodelDeserializeCtx* submodel_ctx = nullptr);
+
+    private:
+        template <typename WeightsCtx>
+        void serialize_impl(ov::npuw::s11n::Stream& stream,
+                            const WeightsCtx& ctx,
+                            std::optional<std::size_t> orc_device_index,
+                            const ov::npuw::s11n::SubmodelDeserializeCtx* submodel_ctx);
     };
     std::vector<CompiledModelDesc> m_compiled_submodels;
 
@@ -349,7 +400,7 @@ private:
 
     std::unordered_map<const void*, std::size_t> m_const_to_offset;
     ov::npuw::s11n::BF16Cache m_bf16_consts;
-    ov::npuw::s11n::WeightsContext m_import_weights_ctx;
+    ov::npuw::s11n::ImportWeightsContext m_import_weights_ctx;
 
     std::shared_future<void> m_eval_future;
 

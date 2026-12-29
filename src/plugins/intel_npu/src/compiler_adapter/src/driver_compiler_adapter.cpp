@@ -17,6 +17,7 @@
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 #include "mem_usage.hpp"
 #include "model_serializer.hpp"
 #include "openvino/core/model.hpp"
@@ -84,7 +85,7 @@ DriverCompilerAdapter::DriverCompilerAdapter(const std::shared_ptr<ZeroInitStruc
 
     _logger.debug("DriverCompilerAdapter creating adapter using graphExtVersion");
 
-    _zeGraphExt = std::make_shared<ZeGraphExtWrappers>(_zeroInitStruct);
+    _zeGraphExt = std::make_shared<ZeroGraphExtWrappers>(_zeroInitStruct);
 
     _logger.info("initialize DriverCompilerAdapter complete, using graphExtVersion: %d.%d",
                  ZE_MAJOR_VERSION(graphExtVersion),
@@ -131,10 +132,14 @@ std::shared_ptr<IGraph> DriverCompilerAdapter::compile(const std::shared_ptr<con
     _logger.debug("compileIR Build flags : %s", buildFlags.c_str());
 
     _logger.debug("compile start");
-    auto graphDesc = _zeGraphExt->getGraphDescriptor(std::move(serializedIR),
-                                                     buildFlags,
-                                                     adapterDesc.bypassCache,
-                                                     adapterDesc.secureCompile);
+    auto graphDesc = _zeGraphExt->compileGraph(serializedIR.buffer.get(),
+                                               serializedIR.size,
+                                               serializedIR.hash,
+                                               buildFlags,
+                                               adapterDesc.bypassCache,
+                                               adapterDesc.secureCompile);
+    // the serialized model is not needed anymore, release it before the graph is wrapped
+    serializedIR = SerializedIR();
     _logger.debug("compile end");
 
     OV_ITT_TASK_NEXT(COMPILE_BLOB, "getNetworkMeta");
@@ -195,8 +200,8 @@ std::shared_ptr<IGraph> DriverCompilerAdapter::compileWS(std::shared_ptr<ov::Mod
 
     const std::string serializedIOInfo = compiler_utils::serializeIOInfo(model, useIndices);
 
-    // WS v3 is based on a stateless compiler. We'll use a separate config entry for informing the compiler the index of
-    // the current call iteration.
+    // WS v3 is based on a stateless compiler. We'll use a separate config entry for informing the compiler the
+    // index of the current call iteration.
     std::vector<NetworkMetadata> initNetworkMetadata;
     NetworkMetadata mainNetworkMetadata;
     std::vector<GraphDescriptor> initGraphDescriptors;
@@ -228,10 +233,12 @@ std::shared_ptr<IGraph> DriverCompilerAdapter::compileWS(std::shared_ptr<ov::Mod
         buildFlags += compiler_utils::serializeConfig(updatedConfig, _compilerVersion, isOptionSupportedByCompiler);
 
         _logger.debug("compile start");
-        auto graphDesc = _zeGraphExt->getGraphDescriptor(serializedIR,
-                                                         buildFlags,
-                                                         adapterDesc.bypassCache,
-                                                         adapterDesc.secureCompile);
+        auto graphDesc = _zeGraphExt->compileGraph(serializedIR.buffer.get(),
+                                                   serializedIR.size,
+                                                   serializedIR.hash,
+                                                   buildFlags,
+                                                   adapterDesc.bypassCache,
+                                                   adapterDesc.secureCompile);
         _logger.debug("compile end");
 
         OV_ITT_TASK_NEXT(COMPILE_BLOB, "getNetworkMeta");
@@ -307,7 +314,7 @@ ov::SupportedOpsMap DriverCompilerAdapter::query(const std::shared_ptr<const ov:
     const std::string deviceName = "NPU";
 
     try {
-        const auto supportedLayers = _zeGraphExt->queryGraph(std::move(serializedIR), buildFlags);
+        const auto supportedLayers = _zeGraphExt->queryGraph(serializedIR.buffer.get(), serializedIR.size, buildFlags);
         for (auto&& layerName : supportedLayers) {
             result.emplace(layerName, deviceName);
         }
