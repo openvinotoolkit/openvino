@@ -60,7 +60,6 @@ jobs:
     uses: ./.github/workflows/job_build_windows.yml
     with:
       runner: 'windows-11-arm'
-      cmake-build-parallel-level: '4'
       timeout-minutes: 300
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       build-type: 'Release'
