@@ -18,6 +18,7 @@
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/rt_info/decompression.hpp"
+#include "transformations/rt_info/keep_const_precision.hpp"
 #include "transformations/utils/utils.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/op/subtract.hpp"
@@ -27,7 +28,7 @@
 
 namespace ov::intel_gpu {
 
-ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad) {
+ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad, bool keep_f16_weights) {
     using namespace ov::pass::pattern;
     auto static_rank_gt_1 = [](const ov::Output<ov::Node>& output) {
         const auto& r = output.get_partial_shape().rank();
@@ -49,8 +50,7 @@ ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad
     auto matmul_m =
         ov::pass::pattern::wrap_type<ov::op::v0::MatMul>({activations_m, matmul_weights_m}, ov::pass::pattern::has_static_rank());
 
-    auto shared_convert_cache =
-        std::make_shared<std::map<std::pair<std::shared_ptr<ov::Node>, bool>, ov::Output<ov::Node>>>();
+    auto shared_weights_cache = std::make_shared<std::map<std::pair<std::shared_ptr<ov::Node>, bool>, ov::Output<ov::Node>>>();
 
     ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
@@ -120,9 +120,16 @@ ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad
         // fc_input_a and fc_input_b - are the final inputs that will be set to FullyConnected.
         // So in case of adding new operations that takes matmul inputs we need keep update fc_input_a and fc_input_b.
         bool is_convert = false;
+        bool f16_weights = false;
         if (auto convert_node = ov::as_type_ptr<ov::op::v0::Convert>(fc_input_b.get_node_shared_ptr())) {
-            is_convert = true;
             fc_input_b = convert_node->input_value(0);
+            // FullyConnected reads f16 weights with f32 activations, so the f32 copy of the weights would only double their
+            // memory footprint and the memory traffic of weights-bound layers (e.g. LLM decoding).
+            const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(fc_input_b.get_node_shared_ptr());
+            f16_weights = keep_f16_weights && weights && weights->get_element_type() == ov::element::f16 &&
+                          convert_node->get_element_type() == ov::element::f32 && fc_input_a.get_element_type() == ov::element::f32 &&
+                          ov::is_keep_const_precision(weights) && ov::pass::constant_folding_is_disabled(convert_node);
+            is_convert = !f16_weights;
         }
 
         auto transpose_node = ov::as_type_ptr<ov::op::v1::Transpose>(fc_input_b.get_node_shared_ptr());
@@ -289,9 +296,14 @@ ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad
         };
 
         auto convert = is_convert ? pattern_map.at(matmul_weights_m).get_node_shared_ptr() : nullptr;
-        const auto cache_key = std::make_pair(convert, use_transposed_weights);
-        const auto cached = is_convert ? shared_convert_cache->find(cache_key) : shared_convert_cache->end();
-        if (is_convert && cached != shared_convert_cache->end()) {
+        auto cache_source = convert;
+        if (f16_weights && use_transposed_weights && !matmul->get_transpose_b()) {
+            // Share the normalized f16 weights even when different MatMuls have their own Convert.
+            cache_source = fc_input_b.get_node_shared_ptr();
+        }
+        const auto cache_key = std::make_pair(cache_source, use_transposed_weights);
+        const auto cached = cache_source ? shared_weights_cache->find(cache_key) : shared_weights_cache->end();
+        if (cached != shared_weights_cache->end()) {
             fc_input_b = cached->second;
         } else {
             if (use_transposed_weights) {
@@ -341,7 +353,9 @@ ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad
                 new_ops.push_back(new_convert);
                 new_convert->validate_and_infer_types();
                 fc_input_b = new_convert;
-                shared_convert_cache->emplace(cache_key, fc_input_b);
+            }
+            if (cache_source) {
+                shared_weights_cache->emplace(cache_key, fc_input_b);
             }
         }
 
