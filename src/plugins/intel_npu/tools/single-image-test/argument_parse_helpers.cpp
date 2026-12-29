@@ -4,6 +4,7 @@
 
 #include "argument_parse_helpers.hpp"
 #include <openvino/openvino.hpp>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -47,7 +48,8 @@ DEFINE_string(shape, "",
         "Optional. Set shape for model input. For example, \"input1[1,3,224,224],input2[1,4]\" or \"[1,3,224,224]\""
         " in case of one input size. This parameter affects model input shape and can be dynamic."
         " For dynamic dimensions use symbol `?` or '-1'. Ex. [?,3,?,?]."
-        " For bounded dimensions specify range 'min..max'. Ex. [1..10,3,?,?].");
+        " For bounded dimensions specify range 'min..max'. Ex. [1..10,3,?,?]."
+        " The shape is given in the user layout (--il), not in the model layout (--iml).");
 DEFINE_string(data_shape, "",
         "Required for models with dynamic shapes. Set shape for input blobs. Only one shape can be set per input."
         " In case of one input size: \"[1,3,224,224]\", applied to every dynamic input."
@@ -108,6 +110,19 @@ DEFINE_string(nrmse_prefill_seq_len_size, "",
         "e.g. 'present.0.key:7;present.0.value:7;Result_logits:7'. Used together with "
         "--nrmse_prefill_seq_len_axis. If either flag is missing for a given layer, the full tensor "
         "is compared.");
+DEFINE_string(align_outputs, "",
+        "Optional. Align the keypoints / matches / match-scores outputs of a LightGlue-style model before the "
+        "'nrmse' or 'cosim' metric is applied. Three output names separated by ';' in this order: "
+        "'<keypoints>;<matches>;<match_scores>', e.g. "
+        "'keypoints;matches;/matcher/Reshape_2_output_0'. Keypoints ([2,K,2], coordinates) are intersected between "
+        "output and reference; matches ([N,3] = batch,idx0,idx1) are kept when both endpoints are shared "
+        "keypoints and are keyed by their two coordinate pairs; the scores of the matches present on both sides "
+        "are then compared. The three outputs are replaced by the aligned tensors, so the chosen metric runs on "
+        "them.");
+DEFINE_double(align_min_overlap, 0.0,
+        "Optional. With --align_outputs: minimum fraction (0..1) of the reference keypoints (per image) that must "
+        "be shared with the output, and of the reference matches that must be found in the output. The test fails "
+        "when either fraction is below this value. 0 disables the check.");
 DEFINE_string(l2norm_threshold, std::to_string(metric_defaults::l2norm_threshold),
         "Threshold for 'l2norm' mode. Can be a single value or per-layer: 'layer1:1.0;layer2:2.0'");
 DEFINE_string(l2norm_dequant_scale, "",
@@ -154,6 +169,21 @@ DEFINE_string(dataset, "NONE",
         "The dataset used to train the model. Useful for instances such as semantic segmentation to visualize "
         "the accuracy per-class");
 
+// PixelLink post-processing in 'map' mode.
+DEFINE_string(pixellink_text_threshold,
+              std::to_string(metric_defaults::pixellink_text_threshold),
+              "Global text-pixel score cutoff in [0,1] for PixelLink decoding in 'map' mode.");
+DEFINE_string(pixellink_link_threshold,
+              std::to_string(metric_defaults::pixellink_link_threshold),
+              "Global link-score cutoff in [0,1] for PixelLink decoding in 'map' mode.");
+DEFINE_string(pixellink_nms_iou,
+              std::to_string(metric_defaults::pixellink_nms_iou),
+              "Global cross-scale polygon NMS IoU threshold in [0,1] for PixelLink decoding in 'map' mode.");
+DEFINE_string(pixellink_image_size, "768,1152",
+        "Image size 'H,W' the 'pixellink' decoder maps the FPN grid strides back to (default 768,1152).");
+DEFINE_bool(pixellink_morph_close, false,
+        "Apply 3x3 morphological closing before PixelLink components in 'map' mode. May merge adjacent text.");
+
 
 void utils::parseCommandLine(int argc, char* argv[]) {
     std::ostringstream usage;
@@ -165,6 +195,21 @@ void utils::parseCommandLine(int argc, char* argv[]) {
     gflags::SetVersionString(version.str());
 
     gflags::ParseCommandLineFlags(&argc, &argv, true);
+
+    if (!FLAGS_align_outputs.empty()) {
+        std::string error;
+        if (FLAGS_align_min_overlap < 0.0 || FLAGS_align_min_overlap > 1.0) {
+            error = "--align_min_overlap must be in the range [0, 1], got " + std::to_string(FLAGS_align_min_overlap);
+        } else if (FLAGS_run_test && !strEq(FLAGS_mode, "nrmse") && !strEq(FLAGS_mode, "cosim")) {
+            error = "--align_outputs is supported with '--mode nrmse' or '--mode cosim' only";
+        } else if (FLAGS_apply_soft_max) {
+            error = "--align_outputs cannot be combined with --apply_soft_max";
+        }
+        if (!error.empty()) {
+            std::cerr << error << std::endl;
+            std::exit(EXIT_FAILURE);
+        }
+    }
 
     std::cout << "Parameters:" << std::endl;
     std::cout << "    Network file:                             " << FLAGS_network << std::endl;
@@ -202,6 +247,10 @@ void utils::parseCommandLine(int argc, char* argv[]) {
             std::cout << "    Tolerance:        " << FLAGS_raw_tolerance << std::endl;
         } else if (strEq(FLAGS_mode, "cosim")) {
             std::cout << "    Threshold:        " << FLAGS_cosim_threshold << std::endl;
+            if (!FLAGS_align_outputs.empty()) {
+                std::cout << "    Align outputs:    " << FLAGS_align_outputs << std::endl;
+                std::cout << "    Min overlap:      " << FLAGS_align_min_overlap << std::endl;
+            }
         } else if (strEq(FLAGS_mode, "psnr")) {
             std::cout << "    Reference:        " << FLAGS_psnr_reference << std::endl;
             std::cout << "    Tolerance:        " << FLAGS_psnr_tolerance << std::endl;
@@ -214,6 +263,10 @@ void utils::parseCommandLine(int argc, char* argv[]) {
             std::cout << "    mAP Threshold:     " << FLAGS_map_threshold << std::endl;
         } else if (strEq(FLAGS_mode, "nrmse")) {
             std::cout << "    Threshold:        " << FLAGS_nrmse_loss_threshold << std::endl;
+            if (!FLAGS_align_outputs.empty()) {
+                std::cout << "    Align outputs:    " << FLAGS_align_outputs << std::endl;
+                std::cout << "    Min overlap:      " << FLAGS_align_min_overlap << std::endl;
+            }
             if (!FLAGS_nrmse_prefill_seq_len_axis.empty() || !FLAGS_nrmse_prefill_seq_len_size.empty()) {
                 std::cout << "    Prefill seq-len axis: " << FLAGS_nrmse_prefill_seq_len_axis << std::endl;
                 std::cout << "    Prefill seq-len size: " << FLAGS_nrmse_prefill_seq_len_size << std::endl;

@@ -20,7 +20,7 @@ ov::pass::ConvertScatterElementsUpdate12ToScatterElementsUpdate3::
 
     const auto seu_v12_pattern = ov::pass::pattern::wrap_type<v12::ScatterElementsUpdate>();
 
-    const matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    const matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto seu_v12 = ov::as_type_ptr<v12::ScatterElementsUpdate>(m.get_match_root());
         if (!seu_v12 || transformation_callback(seu_v12) ||
             seu_v12->get_reduction() != v12::ScatterElementsUpdate::Reduction::NONE) {

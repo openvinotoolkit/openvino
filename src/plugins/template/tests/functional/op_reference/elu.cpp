@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 #include "base_reference_test.hpp"
 
 using namespace reference_tests;
@@ -119,6 +121,16 @@ std::vector<EluParams> generateEluUintParams() {
                                                -1.f)};
     return eluParams;
 }
+
+// exp(x) rounds to 1 here, so only expm1 keeps alpha * (exp(x) - 1) from collapsing to 0.
+std::vector<EluParams> generateEluNearZeroParams() {
+    return {EluParams(ov::PartialShape{2},
+                      element::f32,
+                      std::vector<float>{-std::ldexp(1.0f, -30), 0.f},
+                      std::vector<float>{-1.f, 0.f},
+                      std::ldexp(1.0, 30))};
+}
+
 std::vector<EluParams> generateEluCombinedParams() {
     const std::vector<std::vector<EluParams>> eluTypeParams{generateEluFloatParams<element::Type_t::f32>(),
                                                             generateEluFloatParams<element::Type_t::f16>(),
@@ -130,7 +142,8 @@ std::vector<EluParams> generateEluCombinedParams() {
                                                             generateEluUintParams<element::Type_t::u8>(),
                                                             generateEluUintParams<element::Type_t::u16>(),
                                                             generateEluUintParams<element::Type_t::u32>(),
-                                                            generateEluUintParams<element::Type_t::u64>()};
+                                                            generateEluUintParams<element::Type_t::u64>(),
+                                                            generateEluNearZeroParams()};
     std::vector<EluParams> combinedParams;
 
     for (const auto& params : eluTypeParams) {

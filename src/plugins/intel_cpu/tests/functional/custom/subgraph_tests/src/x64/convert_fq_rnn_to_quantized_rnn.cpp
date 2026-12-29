@@ -2,23 +2,24 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "common_test_utils/common_utils.hpp"
-#include "common_test_utils/node_builders/constant.hpp"
-#include "common_test_utils/ov_tensor_utils.hpp"
-#include "common_test_utils/node_builders/fake_quantize.hpp"
-#include "openvino/core/node.hpp"
-#include "openvino/core/type/element_type.hpp"
-#include "openvino/runtime/tensor.hpp"
-#include "shared_test_classes/base/ov_subgraph.hpp"
-#include "utils/cpu_test_utils.hpp"
-#include "utils/fusing_test_utils.hpp"
-
 #include <algorithm>
 #include <cassert>
 #include <memory>
 #include <vector>
+
+#include "common_test_utils/common_utils.hpp"
+#include "common_test_utils/node_builders/constant.hpp"
+#include "common_test_utils/node_builders/fake_quantize.hpp"
+#include "common_test_utils/ov_tensor_utils.hpp"
+#include "openvino/core/node.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "openvino/op/gru_sequence.hpp"
 #include "openvino/op/lstm_sequence.hpp"
+#include "openvino/runtime/tensor.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
+#include "utils/cpu_test_utils.hpp"
+#include "utils/fusing_test_utils.hpp"
+#include "utils/precision_support.h"
 
 using namespace CPUTestUtils;
 
@@ -90,7 +91,7 @@ protected:
 
     void SetUp() override {
         targetDevice = ov::test::utils::DEVICE_CPU;
-        selectedType = "ref_any_I8";
+        selectedType = ov::intel_cpu::hasAvx2Support() ? "ref_any_I8" : "ref_any_f32";
         const auto& [rnnType, origInputShapes, quantizedHiddenState] = this->GetParam();
         auto inputShapes = origInputShapes;
         if (rnnType != "LSTMSequence") // remove cell input for non-cell rnn types

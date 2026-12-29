@@ -13,6 +13,9 @@
 #include "common/blocked_desc_creator.h"
 #include "config.h"
 #include "cpu_types.h"
+#if defined(OPENVINO_ARCH_X86_64)
+#    include "utils/precision_support.h"
+#endif
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 #    include "cpu/x64/cpu_isa_traits.hpp"
 #endif
@@ -27,6 +30,9 @@
 #include "memory_desc/cpu_memory_desc_utils.h"
 #include "node.h"
 #include "node_config.h"
+#ifdef OPENVINO_ARCH_X86_64
+#    include "nodes/executors/dnnl/dnnl_inner_product_gemm.hpp"
+#endif
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/executor_factory.hpp"
 #include "nodes/executors/gathermatmul_config.hpp"
@@ -102,7 +108,7 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
             return false;
         }
 
-        if (!dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx2)) {
+        if (!hasAvx2Support()) {
             return false;
         }
 
@@ -169,7 +175,7 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
 ov::element::TypeVector GatherMatmul::getSupportedCompressedWeightsTypes() {
     using ov::element::Type_t;
 #ifdef OPENVINO_ARCH_X86_64
-    return {Type_t::u8, Type_t::i8, Type_t::u4, Type_t::i4, Type_t::u3};
+    return utils::supported_compressed_weights_types();
 #elif defined(OPENVINO_ARCH_ARM64)
     return {Type_t::i8, Type_t::i4};
 #else
@@ -178,10 +184,11 @@ ov::element::TypeVector GatherMatmul::getSupportedCompressedWeightsTypes() {
 }
 
 ov::element::TypeVector GatherMatmul::getSupportedCompressedActivationsTypes() {
-    using ov::element::Type_t;
-    // @todo enable for bf16 as well
-    // after EnforceInferencePrecision is replaced with ConvertPrecision
-    return {Type_t::f32};
+#ifdef OPENVINO_ARCH_X86_64
+    return utils::supported_compressed_activations_types();
+#else
+    return {ov::element::f32};
+#endif
 }
 
 GatherMatmul::GatherMatmul(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context)
