@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "primitive_inst_test_helper.h"
 #include "test_utils.h"
 
 using namespace cldnn;
@@ -21,6 +22,14 @@ namespace {
 // One nonzero per row of A makes each rank contribute exactly +/-1/16 in f16.
 float test_value(size_t i, size_t salt) {
     return (i * 7 + salt * 3) % 13 < 7 ? 0.5f : -0.5f;
+}
+
+layout f16_layout(const ov::PartialShape& shape) {
+    return layout{shape, data_types::f16, format::bfyx};
+}
+
+std::vector<input_info> lora_inputs() {
+    return {input_info("main_input"), input_info("lora_input"), input_info("state_a"), input_info("state_alpha"), input_info("state_b")};
 }
 
 // Runs a lora primitive on one token of 16 inputs with one LoRA of rank `rank` per entry of `outs`, its output width
@@ -117,4 +126,103 @@ TEST(lora_gpu, rank_beyond_256) {
 // LoRA from running.
 TEST(lora_gpu, horizontally_fused_decode_with_rank_beyond_work_group_size) {
     run_lora_test(static_cast<size_t>(get_test_engine().get_device_info().max_work_group_size) / 2 + 1, {64, 32, 32});
+}
+
+// A dynamic LoRA runs with an adapter and then, on the same network, with empty states, as after the adapter is
+// removed. The empty run skips it: lora_inst::update_output_memory() hands the output buffer of the first run back to
+// the memory pool and makes the main input the output.
+TEST(lora_gpu, empty_adapters_after_non_empty_ones) {
+    auto& engine = get_test_engine();
+    const int64_t k = 16;
+    const int64_t n = 32;
+    const int64_t rank = 16;
+
+    topology topology(input_layout("main_input", f16_layout({1, -1, n})),
+                      input_layout("lora_input", f16_layout({1, -1, k})),
+                      input_layout("state_a", f16_layout({-1, k})),
+                      input_layout("state_alpha", f16_layout({1, -1})),
+                      input_layout("state_b", f16_layout({n, -1})),
+                      lora("lora", lora_inputs(), true),
+                      reorder("output", input_info("lora"), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network network(engine, topology, config);
+
+    auto main_input = engine.allocate_memory(f16_layout({1, 1, n}));
+    auto lora_input = engine.allocate_memory(f16_layout({1, 1, k}));
+    std::vector<ov::float16> main_values(static_cast<size_t>(n));
+    for (size_t i = 0; i < main_values.size(); ++i) {
+        main_values[i] = test_value(i, 2);
+    }
+    set_values(main_input, main_values);
+    set_values(lora_input, std::vector<ov::float16>(static_cast<size_t>(k), 0.5f));
+    network.set_input_data("main_input", main_input);
+    network.set_input_data("lora_input", lora_input);
+
+    // Each rank adds 16 * 0.5 * (1/16) to every output, exactly in f16.
+    auto set_states = [&](int64_t r) {
+        auto a = engine.allocate_memory(f16_layout({r, k}));
+        auto alpha = engine.allocate_memory(f16_layout({1, r}));
+        auto b = engine.allocate_memory(f16_layout({n, r}));
+        if (r > 0) {
+            set_values(a, std::vector<ov::float16>(static_cast<size_t>(r * k), 0.0625f));
+            set_values(alpha, std::vector<ov::float16>(static_cast<size_t>(r), 1.f));
+            set_values(b, std::vector<ov::float16>(static_cast<size_t>(n * r), 1.f));
+        }
+        network.set_input_data("state_a", a);
+        network.set_input_data("state_alpha", alpha);
+        network.set_input_data("state_b", b);
+    };
+    auto run_and_check = [&](float lora_term) {
+        auto outputs = network.execute();
+        cldnn::mem_lock<float, mem_lock_type::read> output_ptr(outputs.at("output").get_memory(), get_test_stream());
+        ASSERT_EQ(output_ptr.size(), main_values.size());
+        for (size_t i = 0; i < main_values.size(); ++i) {
+            ASSERT_EQ(output_ptr[i], static_cast<float>(main_values[i]) + lora_term) << "at " << i;
+        }
+    };
+    auto lora_inst = network.get_primitive("lora");
+
+    set_states(rank);
+    ASSERT_NO_FATAL_FAILURE(run_and_check(static_cast<float>(rank) * 0.5f));
+    ASSERT_FALSE(lora_inst->can_be_optimized());
+    ASSERT_FALSE(engine.is_the_same_buffer(lora_inst->dep_memory(0), lora_inst->output_memory(0)));
+    const size_t pool_size = network.get_memory_pool().get_non_padded_pool_size();
+
+    set_states(0);
+    ASSERT_NO_FATAL_FAILURE(run_and_check(0.f));
+    ASSERT_TRUE(lora_inst->can_be_optimized());
+    ASSERT_TRUE(engine.is_the_same_buffer(lora_inst->dep_memory(0), lora_inst->output_memory(0)));
+    ASSERT_EQ(network.get_memory_pool().get_non_padded_pool_size(), pool_size - 1);
+}
+
+// lora_inst::update_output_memory() reads the program node of the instance to hand the output of an empty LoRA back to
+// the memory pool. Every instance is built from one, but one without it must raise an error there instead of
+// dereferencing a null pointer.
+TEST(lora_gpu, empty_adapters_without_program_node) {
+    auto& engine = get_test_engine();
+    const int64_t k = 16;
+    const int64_t n = 32;
+
+    topology topology(input_layout("main_input", f16_layout({1, 1, n})),
+                      input_layout("lora_input", f16_layout({1, 1, k})),
+                      data("state_a", engine.allocate_memory(f16_layout({0, k}))),
+                      data("state_alpha", engine.allocate_memory(f16_layout({1, 0}))),
+                      data("state_b", engine.allocate_memory(f16_layout({n, 0}))),
+                      lora("lora", lora_inputs(), true),
+                      reorder("output", input_info("lora"), format::bfyx, data_types::f32));
+
+    network network(engine, topology, get_test_default_config(engine));
+    network.set_input_data("main_input", engine.allocate_memory(f16_layout({1, 1, n})));
+    network.set_input_data("lora_input", engine.allocate_memory(f16_layout({1, 1, k})));
+
+    // A static LoRA gets its output buffer with the network, so the empty one has a buffer to release.
+    auto lora_inst = network.get_primitive("lora");
+    ASSERT_FALSE(engine.is_the_same_buffer(lora_inst->dep_memory(0), lora_inst->output_memory(0)));
+
+    const auto* node = &lora_inst->get_node();
+    PrimitiveInstTestHelper::set_node(lora_inst, nullptr);
+    EXPECT_THROW(lora_inst->update_output_memory(), ov::AssertFailure);
+    PrimitiveInstTestHelper::set_node(lora_inst, node);
 }

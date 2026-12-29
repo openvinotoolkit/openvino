@@ -10,6 +10,8 @@ namespace ov::intel_cpu {
 
 bool hasHardwareSupport(const ov::element::Type& precision);
 ov::element::Type defaultFloatPrecision();
+bool hasAvx2Support();
+bool hasOneDnnAvx2Support();
 
 /**
  * @brief Whether fp8 (f8e4m3 / f8e5m2) weights may be kept compressed down to the
