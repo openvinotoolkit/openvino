@@ -4,6 +4,7 @@
 
 #include "transformations/common_optimizations/hswish_fusion.hpp"
 
+#include <initializer_list>
 #include <memory>
 
 #include "itt.hpp"
@@ -27,6 +28,36 @@ namespace v4 = ov::op::v4;
 namespace op_util = ov::op::util;
 
 namespace ov::pass {
+
+namespace {
+
+// HSwish(x) preserves x's shape, so skip fusion when any single-element constant
+// broadcasts the output to a different shape or rank (e.g. [4] + [1, 1] -> [1, 4]).
+bool preserves_input_shape(const ov::Output<ov::Node>& input,
+                           const ov::Output<ov::Node>& root,
+                           std::initializer_list<std::shared_ptr<v0::Constant>> constants) {
+    const auto& input_pshape = input.get_partial_shape();
+    const auto& root_pshape = root.get_partial_shape();
+    if (input_pshape.rank().is_dynamic()) {
+        if (!root_pshape.rank().is_dynamic()) {
+            return false;
+        }
+        for (const auto& c : constants) {
+            if (!c || !c->get_shape().empty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (root_pshape.rank().is_dynamic()) {
+        return false;
+    }
+
+    return input_pshape == root_pshape;
+}
+
+}  // namespace
 
 HSwishFusionWithReluDiv::HSwishFusionWithReluDiv() {
     MATCHER_SCOPE(HSwishFusionWithReluDiv);
@@ -53,7 +84,10 @@ HSwishFusionWithReluDiv::HSwishFusionWithReluDiv() {
                                      op_util::has_constant_value<float>(min_const_value, 6.0) &&
                                      op_util::has_constant_value<float>(div_const_value, 6.0);
 
-        if (!valid_constant_values) {
+        if (!valid_constant_values ||
+            !preserves_input_shape(x_output,
+                                   m.get_match_root()->output(0),
+                                   {add_const_value, min_const_value, div_const_value})) {
             return false;
         }
 
@@ -105,7 +139,10 @@ HSwishFusionWithReluMul::HSwishFusionWithReluMul() {
                                      op_util::has_constant_value<float>(min_const_value, 6.0f) &&
                                      op_util::has_constant_value<float>(mul_const_value, (1.0f / 6.0f), 0.0001f);
 
-        if (!valid_constant_values) {
+        if (!valid_constant_values ||
+            !preserves_input_shape(x_output,
+                                   m.get_match_root()->output(0),
+                                   {add_const_value, min_const_value, mul_const_value})) {
             return false;
         }
 
@@ -166,7 +203,8 @@ HSwishFusionWithClamp::HSwishFusionWithClamp() {
         const auto x_output = pattern_to_output.at(input);
         const auto add_const_value =
             ov::as_type_ptr<v0::Constant>(pattern_to_output.at(add_constant).get_node_shared_ptr());
-        if (!op_util::has_constant_value(add_const_value, 3.0)) {
+        if (!op_util::has_constant_value(add_const_value, 3.0) ||
+            !preserves_input_shape(x_output, m.get_match_root()->output(0), {add_const_value})) {
             return false;
         }
 
