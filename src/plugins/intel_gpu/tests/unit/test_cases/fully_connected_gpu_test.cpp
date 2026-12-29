@@ -12064,3 +12064,30 @@ TEST(fully_connected_gpu_gemv_woq_opt_e2e, vision_tower_static_3d_compressed_fc_
         }
     }
 }
+
+// Only an FC which gemm_gemv_woq_opt executes keeps M == 1 unpadded.
+TEST(fully_connected_gpu_gemv_woq_opt_dynamic, keeps_padding_for_shapes_which_the_kernel_rejects) {
+    auto& engine = get_test_engine();
+    if (!gemv_woq_test_supported(engine) || !is_discrete_xe3p(engine)) {
+        GTEST_SKIP() << "gemm_gemv_woq_opt is selected by default on discrete Xe3p only";
+    }
+
+    constexpr int64_t k = 512;
+    // u4 with N = 3072 and K = 512 is outside of the shapes which the kernel takes.
+    for (const auto& [n, accepted] : std::vector<std::pair<int64_t, bool>>{{128, true}, {3072, false}}) {
+        auto weights_mem = engine.allocate_memory({{n, k}, data_types::u4, format::bfyx});
+        set_values(weights_mem, std::vector<uint8_t>(n * k / 2, 0x11));
+        auto scale_mem = engine.allocate_memory({{n, 1}, data_types::f16, format::bfyx});
+        set_values(scale_mem, std::vector<ov::float16>(n, ov::float16(0.5f)));
+
+        topology topo(input_layout("input", layout{{1, k}, data_types::f16, format::bfyx}),
+                      data("weights", weights_mem),
+                      data("scale", scale_mem),
+                      fully_connected("fc", input_info("input"), "weights", "", "scale", "", data_types::f16, 2, 2));
+        network net(engine, topo, get_test_default_config(engine));
+
+        const auto params = fully_connected_inst::get_fake_aligned_params(*net.get_primitive("fc")->get_impl_params());
+        const ov::Shape expected{accepted ? size_t{1} : size_t{8}, static_cast<size_t>(k)};
+        ASSERT_EQ(params.input_layouts[0].get_shape(), expected) << "N=" << n;
+    }
+}

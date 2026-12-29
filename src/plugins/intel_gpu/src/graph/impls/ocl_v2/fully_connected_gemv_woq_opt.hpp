@@ -30,6 +30,8 @@ struct FullyConnectedGemvWoqOpt : public cldnn::ImplementationManager {
     static bool is_enabled(const cldnn::device_info& info, bool is_forced = false);
     static bool is_forced_node(const cldnn::ExecutionConfig& config, const cldnn::primitive_id& id, bool* forced_other_ocl = nullptr);
     static bool accepts_post_op_fusion(cldnn::program_node& node);
+    // True if the kernel can execute these shapes without input or output padding.
+    static bool accepts_params(const cldnn::kernel_impl_params& params);
 };
 
 }  // namespace ov::intel_gpu::ocl

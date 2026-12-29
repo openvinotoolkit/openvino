@@ -363,11 +363,9 @@ kernel_impl_params fully_connected_inst::get_fake_aligned_params(kernel_impl_par
             return std::move(orig_impl_param);
         }
 #if OV_GPU_WITH_OCL
-        // Keep M == 1 unpadded for compressed FCs when gemm_gemv_woq_opt is active so small-K M=1 shapes aren't padded to M=8.
-        const bool forced_gemv_woq = orig_impl_param.prog != nullptr && orig_impl_param.desc != nullptr &&
-                                     ov::intel_gpu::ocl::FullyConnectedGemvWoqOpt::is_forced_node(orig_impl_param.prog->get_config(), orig_impl_param.desc->id);
-        if (batch_size == 1 && prim != nullptr && prim->compressed_weights && !prim->decompression_zero_point_after_scale &&
-            ov::intel_gpu::ocl::FullyConnectedGemvWoqOpt::is_enabled(orig_impl_param.get_device_info(), forced_gemv_woq)) {
+        // Do not pad M == 1 for an FC which gemm_gemv_woq_opt executes: the kernel reads the plain layout.
+        // All other FCs keep the alignment.
+        if (batch_size == 1 && prim != nullptr && ov::intel_gpu::ocl::FullyConnectedGemvWoqOpt::accepts_params(orig_impl_param)) {
             return std::move(orig_impl_param);
         }
 #endif

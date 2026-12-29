@@ -982,6 +982,10 @@ bool FullyConnectedGemvWoqOpt::validate_impl(const program_node& node) const {
 }
 
 bool FullyConnectedGemvWoqOpt::support_shapes(const kernel_impl_params& params) const {
+    return accepts_params(params);
+}
+
+bool FullyConnectedGemvWoqOpt::accepts_params(const kernel_impl_params& params) {
     if (params.input_layouts.size() < 2 || params.output_layouts.empty()) {
         return false;
     }
