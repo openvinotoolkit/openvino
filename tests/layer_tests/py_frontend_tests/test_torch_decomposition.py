@@ -3,6 +3,7 @@
 
 """Conversion of exported operators which have no translator but have a PyTorch decomposition."""
 
+import operator
 from unittest.mock import patch
 
 import numpy as np
@@ -10,8 +11,9 @@ import openvino as ov
 import pytest
 import torch
 import torch.nn.functional as F
-from openvino.frontend import OpConversionFailure
+from openvino.frontend import FrontEndManager, OpConversionFailure
 from openvino.frontend.pytorch import ConversionExtension, fx_decoder, op_decomposition
+from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
 
 
 pytestmark = pytest.mark.precommit
@@ -236,6 +238,97 @@ def test_multiple_outputs():
     exported = _export(function, (_randn(4, 5),))
     assert any(target.startswith("aten.gradient") for target in _targets(exported))
     _compare(ov.convert_model(exported), function, (_randn(4, 5),))
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_index_of_tensor_result(index):
+    # Graph transformations may use operator.getitem to index a tensor, while torch.export uses aten.select.
+    module = _export(lambda x: F.threshold(x, 0.3, -5.0), (_randn(3, 6),)).module()
+    threshold = next(node for node in module.graph.nodes if str(node.target).startswith("aten.threshold"))
+    output = module.graph.output_node()
+    with module.graph.inserting_before(output):
+        item = module.graph.call_function(operator.getitem, (threshold, index))
+    item.meta["val"] = threshold.meta["val"][index]
+    output.replace_input_with(threshold, item)
+    module.recompile()
+
+    frontend = FrontEndManager().load_by_framework("pytorch")
+    decoder = TorchFXPythonDecoder(module)
+    model = frontend.convert(frontend.load(decoder))
+    _compare(model, lambda x: F.threshold(x, 0.3, -5.0)[index], (_randn(3, 6),))
+
+
+def test_repeated_conversion_of_input_model():
+    def function(x):
+        y = x + 1
+        F.threshold_(y, 0.9, -5.0)
+        y.mul_(2)
+        return y
+
+    frontend = FrontEndManager().load_by_framework("pytorch")
+    decoder = TorchFXPythonDecoder.from_exported_program(_export(function, (_randn(3, 6),)))
+    input_model = frontend.load(decoder)
+    operations = []
+    for _ in range(3):
+        model = frontend.convert(input_model)
+        operations.append([node.get_type_name() for node in model.get_ordered_ops()])
+        _compare(model, function, (_randn(3, 6),))
+    assert operations[1:] == operations[:1] * 2
+
+
+def _return_input(x):
+    return {"result": torch.atleast_2d(x)}
+
+
+def _return_intermediate(x):
+    return {"result": torch.atleast_2d(x + 1)}
+
+
+def _return_list_element(x):
+    return {"result": torch.atleast_2d([x, x + 1])[0]}
+
+
+def _return_input_twice(x):
+    return {"first": torch.atleast_2d(x), "second": torch.atleast_3d(x[None])[0], "third": x * 2}
+
+
+def _return_intermediate_twice(x):
+    y = x + 1
+    return {"first": y.detach(), "second": torch.atleast_2d(y)}
+
+
+def _return_inplace_result(x):
+    return {"result": F.threshold_(x + 1, 0.9, -5.0)}
+
+
+def _return_mutated_alias(x):
+    y = x + 1
+    result = torch.atleast_2d(y)
+    result.mul_(2)
+    return {"result": result, "base": y * 3}
+
+
+def _return_alias_of_mutated_base(x):
+    y = x + 1
+    result = torch.atleast_2d(y)
+    y.mul_(2)
+    return {"result": result, "base": y * 3}
+
+
+@pytest.mark.parametrize("function", [
+    _return_input, _return_intermediate, _return_list_element, _return_input_twice, _return_intermediate_twice,
+    _return_inplace_result, _return_mutated_alias, _return_alias_of_mutated_base,
+], ids=lambda function: function.__name__)
+def test_output_name_of_returned_operand(function):
+    inputs = (_randn(3, 6),)
+    exported = _export(function, inputs)
+    model = ov.convert_model(exported)
+    expected_names = list(function(*inputs))
+    assert len(model.outputs) == len(expected_names)
+    for output, name in zip(model.outputs, expected_names):
+        assert name in output.names
+    assert model.input(0).names == set(exported.graph_signature.user_inputs)
+    _compare(model, lambda *args: tuple(function(*args).values()), inputs)
 
 
 def test_out_argument():

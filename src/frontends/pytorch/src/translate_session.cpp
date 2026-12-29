@@ -12,6 +12,7 @@
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/identity.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
@@ -40,6 +41,42 @@ std::string get_legacy_op_type(const TorchDecoder& decoder) {
 bool has_decomposition(const TorchDecoder& decoder) {
     const auto value = decoder.get_attribute("__openvino_has_decomposition");
     return value.is<bool>() && value.as<bool>();
+}
+
+// Returns the name requested for the model output which is produced by this node, e.g. a key of the returned dict.
+std::string get_model_output_name(const TorchDecoder& decoder) {
+    const auto value = decoder.get_attribute("__openvino_model_output_name");
+    return value.is<std::string>() ? value.as<std::string>() : std::string{};
+}
+
+// Names a model output which is an already named tensor. Default names of this tensor are dropped, but its tensor id
+// and the names of other model outputs are preserved.
+Output<Node> name_model_output(const NodeContext& context,
+                               const Output<Node>& output,
+                               const std::string& name,
+                               const TorchDecoder& model) {
+    const auto node = output.get_node_shared_ptr();
+    // decode_tensor_name expects that the tensor id is the first name in the lexicographical order.
+    if (name.empty() || name.front() <= '9' || ov::as_type_ptr<ov::op::util::FrameworkNode>(node)) {
+        return output;
+    }
+    if (ov::is_type<v0::Parameter>(node)) {
+        // Model input keeps its own name.
+        return context.mark_node(std::make_shared<v16::Identity>(output));
+    }
+    std::unordered_set<std::string> model_output_names;
+    for (size_t i = 0; i < model.num_of_outputs(); ++i) {
+        model_output_names.insert(model.get_output_debug_name(i));
+    }
+    std::unordered_set<std::string> names{name};
+    for (const auto& existing : output.get_names()) {
+        const bool is_tensor_id = !existing.empty() && std::isdigit(static_cast<unsigned char>(existing.front()));
+        if (is_tensor_id || model_output_names.count(existing)) {
+            names.insert(existing);
+        }
+    }
+    output.get_tensor().set_names(names);
+    return output;
 }
 
 // Alias views and their base values belong to the graph where they were converted.
@@ -431,8 +468,14 @@ std::shared_ptr<Model> TranslateSession::convert_pytorch_model(
                     }
                 }
 #endif
-                (*tensor_map)[fw_tensor_id] = converted_outputs[i];
-                encode_tensor_name(converted_outputs[i], fw_tensor_id, {node->get_output_debug_name(i)});
+                auto output = converted_outputs[i];
+                if (m_is_fx && !output.get_names().empty()) {
+                    // The operation returned an existing tensor. If it is a named output of the model, the tensor gets
+                    // this name. The alias registered above refers to the original value.
+                    output = name_model_output(context, output, get_model_output_name(*node), *pytorch_model);
+                }
+                (*tensor_map)[fw_tensor_id] = output;
+                encode_tensor_name(output, fw_tensor_id, {node->get_output_debug_name(i)});
             }
         };
 

@@ -724,6 +724,8 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             return OVAny(_real_dtype_from_meta(self.pt_module))
         if name == "__openvino_has_decomposition":
             return OVAny(self._has_decomposition())
+        if name == "__openvino_model_output_name":
+            return OVAny(self._outputs[0][0])
         if name == "__openvino_legacy_op_type":
             return OVAny(self.get_legacy_op_type())
         if name in self.pt_module.kwargs:
@@ -756,8 +758,9 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         raise RuntimeError("This input is not a Node")
 
     def visit_subgraph(self, node_visitor):
-        # Decomposed operators append their nodes to the list during the visit.
-        self._visit_nodes(list(self._nodes), self._named_outputs(), node_visitor)
+        # Decomposed operators append their nodes to self._nodes. They are visited with their operator and must not be
+        # visited again when the same model is converted repeatedly.
+        self._visit_nodes(self.pt_module.graph.nodes, self._named_outputs(), node_visitor)
 
     def _visit_nodes(self, nodes, output_names, node_visitor):
         # make sure topological order is satisfied
@@ -918,8 +921,9 @@ class TorchFXPythonDecoder (BaseFXDecoder):
 
     def output_list_size(self):
         value = self.pt_module.meta.get("val")
-        if isinstance(value, (tuple, list)):
-            return len(value)
+        if value is not None:
+            # An index applied to a tensor selects its slice, not an element of a list.
+            return len(value) if isinstance(value, (tuple, list)) else 0
         max_out_id = -1
         for user in self.pt_module.users:
             if user.target is operator.getitem and max_out_id < user.args[1]:
