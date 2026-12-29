@@ -859,8 +859,8 @@ void ov::CoreImpl::register_plugins_in_registry(const std::filesystem::path& xml
             plugin_desc.m_candidates.push_back({locations[i], {}, nullptr});
         }
         plugin_desc.m_is_bundled_gpu_group = by_abs_path && locations.size() == 2 &&
-                             locations[0].parent_path() == xml_config_file.parent_path() &&
-                             is_bundled_gpu_pair(device_name, locations[0], locations[1]);
+                                             locations[0].parent_path() == xml_config_file.parent_path() &&
+                                             is_bundled_gpu_pair(device_name, locations[0], locations[1]);
 
         // check properties
         const auto properties_node = plugin_node.child("properties");
@@ -914,12 +914,11 @@ std::vector<ov::DispatchEntry>& ov::CoreImpl::get_or_build_dispatch_entries_unsa
     return m_dispatch_map.insert_or_assign(device_name, std::move(state)).first->second.entries;
 }
 
-std::optional<size_t> ov::CoreImpl::resolve_dispatch_winner_unsafe(
-    const std::string& device_name,
-    const PluginDescriptor& desc,
-    const std::string& device_id,
-    std::vector<std::shared_ptr<void>>* probe_libraries,
-    bool allow_early_exit) const {
+std::optional<size_t> ov::CoreImpl::resolve_dispatch_winner_unsafe(const std::string& device_name,
+                                                                   const PluginDescriptor& desc,
+                                                                   const std::string& device_id,
+                                                                   std::vector<std::shared_ptr<void>>* probe_libraries,
+                                                                   bool allow_early_exit) const {
     // No id given -> the default device ("0"), mirroring the plugin's m_default_device_id rule.
     const std::string target_id = device_id.empty() ? std::string("0") : device_id;
     const bool allow_partial = allow_early_exit && desc.m_is_bundled_gpu_group && target_id == "0";

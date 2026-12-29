@@ -294,12 +294,11 @@ private:
 
     // Candidate index serving device_id (empty = default): argmax(score), ties -> registry order.
     // Builds m_dispatch_map[device_name] on first use. nullopt if none serves it; caller holds mutex.
-    std::optional<size_t> resolve_dispatch_winner_unsafe(
-        const std::string& device_name,
-        const PluginDescriptor& desc,
-        const std::string& device_id,
-        std::vector<std::shared_ptr<void>>* probe_libraries = nullptr,
-        bool allow_early_exit = false) const;
+    std::optional<size_t> resolve_dispatch_winner_unsafe(const std::string& device_name,
+                                                         const PluginDescriptor& desc,
+                                                         const std::string& device_id,
+                                                         std::vector<std::shared_ptr<void>>* probe_libraries = nullptr,
+                                                         bool allow_early_exit = false) const;
 
     // Dispatch-aware get_plugin: resolves the winner for config's device id, or behaves like
     // get_plugin(plugin_name) for a single-candidate name.
