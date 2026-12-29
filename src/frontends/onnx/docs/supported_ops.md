@@ -23,7 +23,7 @@ OpenVINO provides support for operations of Default Opset (empty in table below)
 |                        |Attention                                               |24, 23                  |24, 23                          |                                |
 |                        |AveragePool                                             |1                       |22, 19, 11, 10, 7, 1            |                                |
 |                        |BatchNormalization                                      |14, 7, 1                |15, 14, 9, 7, 6, 1              |                                |
-|                        |Bernoulli                                               |                        |22, 15                          |                                |
+|                        |Bernoulli                                               |22, 15                  |22, 15                          |                                |
 |                        |BitShift                                                |11                      |11                              |                                |
 |                        |BitwiseAnd                                              |18                      |18                              |                                |
 |                        |BitwiseNot                                              |18                      |18                              |                                |
@@ -99,6 +99,7 @@ OpenVINO provides support for operations of Default Opset (empty in table below)
 |                        |LeakyRelu                                               |1                       |16, 6, 1                        |                                |
 |                        |Less                                                    |1                       |13, 9, 7, 1                     |                                |
 |                        |LessOrEqual                                             |16, 12                  |16, 12                          |                                |
+|                        |LinearAttention                                         |29                      |29                              |                                |
 |                        |Log                                                     |1                       |13, 6, 1                        |                                |
 |                        |LogSoftmax                                              |13, 1                   |13, 11, 1                       |                                |
 |                        |Loop                                                    |1                       |21, 19, 16, 13, 11, 1           |                                |
@@ -186,7 +187,7 @@ OpenVINO provides support for operations of Default Opset (empty in table below)
 |                        |SoftmaxCrossEntropyLoss                                 |13, 12                  |13, 12                          |                                |
 |                        |Softplus                                                |1                       |22, 1                           |                                |
 |                        |Softsign                                                |1                       |22, 1                           |                                |
-|                        |SpaceToDepth                                            |1                       |13, 1                           |                                |
+|                        |SpaceToDepth                                            |1                       |28, 13, 1                       |                                |
 |                        |Split                                                   |18, 13, 1               |18, 13, 11, 2, 1                |                                |
 |                        |SplitToSequence                                         |11                      |11                              |                                |
 |                        |Sqrt                                                    |1                       |13, 6, 1                        |                                |
@@ -258,6 +259,7 @@ OpenVINO provides support for operations of Default Opset (empty in table below)
 |com.microsoft           |GroupQueryAttention                                     |1                       |1                               |                                |
 |com.microsoft           |Inverse                                                 |                        |1                               |                                |
 |com.microsoft           |Irfft                                                   |                        |1                               |                                |
+|com.microsoft           |LinearAttention                                         |1                       |1                               |                                |
 |com.microsoft           |LongformerAttention                                     |                        |1                               |                                |
 |com.microsoft           |MatMulBnb4                                              |                        |1                               |                                |
 |com.microsoft           |MatMulFpQ4                                              |                        |1                               |                                |
@@ -268,6 +270,7 @@ OpenVINO provides support for operations of Default Opset (empty in table below)
 |com.microsoft           |MoE                                                     |                        |1                               |                                |
 |com.microsoft           |MulInteger                                              |                        |1                               |                                |
 |com.microsoft           |MultiHeadAttention                                      |1                       |1                               |                                |
+|com.microsoft           |MultiHeadLatentAttention                                |1                       |1                               |                                |
 |com.microsoft           |MurmurHash3                                             |                        |1                               |                                |
 |com.microsoft           |NGramRepeatBlock                                        |                        |1                               |                                |
 |com.microsoft           |NhwcConv                                                |                        |1                               |                                |

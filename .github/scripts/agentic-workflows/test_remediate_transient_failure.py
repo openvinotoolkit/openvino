@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
-import subprocess
+import subprocess  # nosec B404 - test only: used for mocks and exception types
 import tempfile
 import unittest
 from copy import deepcopy
