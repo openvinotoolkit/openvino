@@ -132,6 +132,17 @@ TEST_P(GenerateCpuBlockedMemoryDescSubByteTest, RoiTensorKeepsRowStrideOfParent)
     EXPECT_EQ(desc->getStrides(), VectorDims({cols, 1}));
 }
 
+TEST_P(GenerateCpuBlockedMemoryDescSubByteTest, RoiTensorGetsDenseStrideForSizeOneDimension) {
+    std::vector<uint8_t> buffer(4 * row_bytes());
+    ov::Tensor parent(GetParam(), ov::Shape{1, 4, cols}, buffer.data());
+    ov::Tensor roi(parent, ov::Coordinate{0, 1, 0}, ov::Coordinate{1, 3, cols});
+
+    const auto desc = MemoryDescUtils::generateCpuBlockedMemoryDesc(ov::get_tensor_impl(roi));
+
+    EXPECT_EQ(desc->getStrides(), VectorDims({2 * cols, cols, 1}));
+    EXPECT_TRUE(desc->isCompatible(CpuBlockedMemoryDesc(GetParam(), Shape{VectorDims{1, 2, cols}})));
+}
+
 TEST_P(GenerateCpuBlockedMemoryDescSubByteTest, OneDimensionalTensorHasUnitStride) {
     std::vector<uint8_t> buffer(row_bytes());
     ov::Tensor tensor(GetParam(), ov::Shape{cols}, buffer.data());

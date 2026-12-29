@@ -8,13 +8,16 @@
 #include <oneapi/dnnl/dnnl_types.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_common.hpp>
+#include <optional>
 #include <shape_inference/shape_inference_pass_through.hpp>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cache/multi_cache.h"
@@ -22,12 +25,8 @@
 #include "cpu_memory.h"
 #include "cpu_types.h"
 #include "graph_context.h"
-#if defined(OPENVINO_ARCH_ARM)
-#    include "memory_desc/cpu_blocked_memory_desc.h"
-#endif
-#if defined(OV_CPU_WITH_ACL)
-#    include "memory_desc/blocked_memory_desc.h"
-#endif
+#include "memory_desc/blocked_memory_desc.h"
+#include "memory_desc/cpu_blocked_memory_desc.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "memory_desc/dnnl_memory_desc.h"
 #include "node.h"
@@ -50,8 +49,13 @@
 #include "nodes/node_config.h"
 #include "onednn/iml_type_mapper.h"
 #include "openvino/core/except.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/core/node.hpp"
+#include "openvino/core/shape.hpp"
+#include "openvino/core/strides.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/runtime/itensor.hpp"
+#include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "thread_pool_imp.hpp"
 #include "utils/debug_capabilities.h"
@@ -543,6 +547,63 @@ std::string Reorder::getReorderArgs(const MemoryDesc& parentDesc, const MemoryDe
     return inArgs + "_" + outArgs;
 }
 
+namespace {
+// Views plain, non-padded sub-byte memory as a strided tensor; nullptr when its layout has no byte-stride form.
+std::shared_ptr<ov::ITensor> as_sub_byte_strided_tensor(const IMemory& mem) {
+    const auto& desc = mem.getDesc();
+    const auto& precision = desc.getPrecision();
+    if (!(desc.getType() & MemoryDescType::Blocked) || !desc.hasLayoutType(LayoutType::ncsp)) {
+        return nullptr;
+    }
+    const auto* blocked_desc = desc.as<BlockedMemoryDesc>();
+    const auto shape = ov::Shape{desc.getShape().getStaticDims()};
+    const auto& strides = blocked_desc->getStrides();
+    if (blocked_desc->getOffsetPadding() != 0 || strides.empty() || strides.back() != 1 ||
+        !ov::util::can_compute_byte_strides(precision, shape)) {
+        return nullptr;
+    }
+    ov::Strides byte_strides(strides.size(), precision.size());
+    for (size_t i = 0; i + 1 < strides.size(); ++i) {
+        if (strides[i] * precision.bitwidth() % CHAR_BIT != 0) {
+            return nullptr;
+        }
+        byte_strides[i] = ov::util::get_memory_size(precision, strides[i]);
+    }
+    return ov::make_tensor(precision, shape, mem.getData(), byte_strides);
+}
+
+// oneDNN has no plain-to-plain reorder within a sub-byte type, so such transfers are copied by core strided views.
+std::optional<std::pair<std::shared_ptr<ov::ITensor>, std::shared_ptr<ov::ITensor>>> make_sub_byte_strided_views(
+    const IMemory& input,
+    const IMemory& output) {
+    const auto& precision = input.getDesc().getPrecision();
+    if (precision.bitwidth() >= CHAR_BIT || precision != output.getDesc().getPrecision() ||
+        input.getShape() != output.getShape()) {
+        return std::nullopt;
+    }
+    auto src = as_sub_byte_strided_tensor(input);
+    auto dst = src ? as_sub_byte_strided_tensor(output) : nullptr;
+    if (!dst) {
+        return std::nullopt;
+    }
+    return std::pair{std::move(src), std::move(dst)};
+}
+
+// Source view and dense destination for a strided sub-byte memory; std::nullopt when no densification is needed.
+std::optional<std::pair<std::shared_ptr<ov::ITensor>, std::shared_ptr<ov::ITensor>>> make_sub_byte_dense_views(
+    const IMemory& input) {
+    if (input.getDesc().getPrecision().bitwidth() >= CHAR_BIT) {
+        return std::nullopt;
+    }
+    auto src = as_sub_byte_strided_tensor(input);
+    if (!src || src->is_continuous()) {
+        return std::nullopt;
+    }
+    auto dst = ov::make_tensor(src->get_element_type(), src->get_shape());
+    return std::pair{std::move(src), std::move(dst)};
+}
+}  // namespace
+
 void Reorder::reorderData(const IMemory& input,
                           const IMemory& output,
                           const MultiCachePtr& cache,
@@ -566,6 +627,9 @@ void Reorder::reorderData(const IMemory& input,
             auto copySize = output.getSize();
             cpu_memcpy(dstPtr, srcPtr, copySize);
         }
+    } else if (const auto sub_byte_views = make_sub_byte_strided_views(input, output)) {
+        const auto& [src, dst] = *sub_byte_views;
+        src->copy_to(dst);
     } else {
         dnnl::reorder reorder;
         std::vector<uint8_t> tmpBuff;
@@ -596,7 +660,14 @@ void Reorder::reorderData(const IMemory& input,
                 Convert::isSupportedDesc(output.getDesc())) {
                 // we probably could not make the reorder because there is no one supporting this precision conversion
                 // lets try to convert data first using cpu_convert
-                const auto* data = static_cast<const uint8_t*>(input.getData());
+                // cpu_convert reads linearly, so a strided sub-byte source has to be made dense first
+                const auto dense_views = make_sub_byte_dense_views(input);
+                if (dense_views) {
+                    const auto& [src, dst] = *dense_views;
+                    src->copy_to(dst);
+                }
+                const auto* data =
+                    static_cast<const uint8_t*>(dense_views ? dense_views->second->data() : input.getData());
                 tmpBuff.resize(output.getSize());
 
                 const auto outPrc = DnnlExtensionUtils::DataTypeToElementType(output.getDataType());
@@ -606,7 +677,8 @@ void Reorder::reorderData(const IMemory& input,
                                      outPrc,
                                      input.getDesc().getShape().getElementsCount());
 
-                auto tmpDesc = input.getDesc().cloneWithNewPrecision(outPrc);
+                auto tmpDesc = dense_views ? std::make_shared<CpuBlockedMemoryDesc>(outPrc, input.getDesc().getShape())
+                                           : input.getDesc().cloneWithNewPrecision(outPrc);
                 Memory tmpMem(engine, tmpDesc, tmpBuff.data());
 
                 srcMemory = tmpMem.getPrimitive();

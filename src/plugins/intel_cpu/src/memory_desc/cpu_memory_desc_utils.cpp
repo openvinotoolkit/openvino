@@ -113,6 +113,12 @@ CpuBlockedMemoryDescPtr MemoryDescUtils::generateCpuBlockedMemoryDesc(const ov::
                             byte_strides.back());
             blk_strides.back() = 1;
         }
+        // a size-1 dimension is never stepped over, so its stride is made dense to keep such views compatible
+        for (size_t i = shape.size() - 1; i-- > 0;) {
+            if (shape[i] == 1) {
+                blk_strides[i] = blk_strides[i + 1] * shape[i + 1];
+            }
+        }
     }
 
     return std::make_shared<CpuBlockedMemoryDesc>(element_type,
