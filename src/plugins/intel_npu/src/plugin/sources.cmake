@@ -161,6 +161,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/add_position_ids_param.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/broadcast_u2_zero_point.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/broadcast_u2_zero_point.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/canonicalize_kv_cache_layout.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/canonicalize_kv_cache_layout.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/collapse_unqdq.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/collapse_unqdq.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/convert_kvcache_to_precision.cpp
