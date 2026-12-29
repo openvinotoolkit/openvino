@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-29-17-42-34-413-52559731172",
+  "timestamp": "2026-12-29T17:42:34Z",
+  "run_id": "52559731172",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52559731172",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "1ccd129506d43654971c2097149cba06ba65286c",
+  "pr_number": "41443",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41443",
+  "author": "almilosz",
+  "category": "External Service",
+  "title": "Model download from Hugging Face Hub fails with HTTP 429 rate limit (tests fail with LocalEntryNotFoundError)",
+  "signature": "huggingface_hub.errors.HfHubHTTPError: 429 Too Many Requests: you have reached your api rate limit|External Service",
+  "signature_hash": "4dd69b5f0be10a15",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "RoPE Test step: 34 failed, 1 passed, 3 skipped in test_transformations_precommit; every failure is HTTP 429 from hf-proxy on api/models/<repo>/revision/main, surfacing as LocalEntryNotFoundError."
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate gate 'Check status of all jobs' exits 1 because the PyTorch Models tests job failed."
+    }
+  ],
+  "key_errors": [
+    "E   requests.exceptions.HTTPError: 429 Client Error: Too Many Requests for url: http://hf-proxy.hf-proxy.svc.cluster.local/api/models/hf-internal-testing/Mixtral-tiny/revision/main",
+    "E   huggingface_hub.errors.HfHubHTTPError: 429 Client Error: Too Many Requests for url: http://hf-proxy.hf-proxy.svc.cluster.local/api/models/hf-internal-testing/tiny-random-LlamaForCausalLM/revision/main (Request ID: Root=1-6b33eee9-50589fc25b01bd846d65cacf;...)",
+    "E   We had to rate limit you, you hit the quota of 1000 api requests per 5 minutes period. Upgrade to a PRO user or Team/Enterprise organization account (https://hf.co/pricing) to get higher limits.",
+    "E   huggingface_hub.errors.LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Please check your internet connection and try again.",
+    "============= 34 failed, 1 passed, 3 skipped, 9 warnings in 13.05s ============="
+  ],
+  "root_cause": "The PyTorch Models RoPE step runs pytest on model_hub_tests/transformation_tests/test_transformations.py (-m 'precommit and not transformations_legacy') with pytest-xdist workers gw0/gw1. Each test calls huggingface_hub.snapshot_download(model_id) (tests/model_hub_tests/transformation_tests/test_transformations.py, run_test at line ~93, run_flux_test at line ~102), which queries api/models/<repo>/revision/main through the internal hf-proxy (HF_ENDPOINT=http://hf-proxy.hf-proxy.svc.cluster.local). The proxy's quota (1000 API requests per 5 minutes) was exhausted by the concurrent burst, so the metadata call returned HTTP 429 for each model. Because the local cache had no snapshot for those revisions, huggingface_hub raised LocalEntryNotFoundError and the test failed. All 34 failed tests show the same exception chain (34 HfHubHTTPError, 34 LocalEntryNotFoundError, 34 requests HTTPError; 68 '429 Client Error' lines). No failure in the failing step has a different error class. The failing commit 1ccd129506d43654971c2097149cba06ba65286c (PR #41443, '[GPU] Enable evict_folded_weights in FCHorizontalFusion on Windows') changes only src/plugins/intel_gpu, so it cannot affect the HF download path. The failure is environmental (external rate limit), not a regression in the code under test.",
+  "reproduction_steps": "N/A: reproducible only against the rate-limited hf-proxy in CI. Locally, run 'pytest tests/model_hub_tests/transformation_tests/test_transformations.py -m \"precommit and not transformations_legacy\"' with a cold HF cache and an exhausted HF API quota; expect HTTP 429 and LocalEntryNotFoundError.",
+  "recommended_actions": [
+    "Rerun the failed PyTorch Models tests job once the 5-minute proxy quota window has reset; the 429 is not caused by the commit.",
+    "Add bounded retry with exponential backoff on HTTP 429 around snapshot_download in run_test and run_flux_test (tests/model_hub_tests/transformation_tests/test_transformations.py) so transient proxy throttling does not fail the test.",
+    "Pre-warm the Hugging Face cache for the precommit model list (or run with HF_HUB_OFFLINE=1 against a populated cache) so the transformation tests stop issuing per-model API calls.",
+    "Cap pytest-xdist concurrency for HF-dependent transformation tests to keep API request bursts under the proxy quota.",
+    "Check whether the shared token in HF_TOKEN_PATH is on a higher-quota account or the hf-proxy needs a larger limit."
+  ],
+  "prevention_strategies": "Treat HTTP 429 from hf-proxy as an external-service signature rather than a code regression; pre-warm the model cache in a setup step; add retry/backoff for snapshot_download; limit parallel HF API calls in precommit model tests.",
+  "historical_context": "Pattern 4dd69b5f0be10a15 (HF Hub HTTP 429, External Service) has recurred on earlier runs since 2026-10-12 (for example runs 50006582441, 49881623685, 49788651080, 49711488663, 48751132834, 48627053579, 42786614370, 38260834403). This run is occurrence 9. Related but distinct signatures: 2927ab6a0a2f360e (hf-proxy unreachable, Network, count 2) and 5eeaabef67b354b1 (hf-proxy read timeout, Network)."
+}
