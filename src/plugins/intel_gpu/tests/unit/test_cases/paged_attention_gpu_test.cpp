@@ -3590,6 +3590,10 @@ TEST_P(shared_kv_cache_test, reader_output_matches_reference) {
     auto writer_network = build_pa_network(true);
     set_network_inputs(writer_network, writer_query_mem);
     writer_network->execute();
+    // execute() is asynchronous on the test's out-of-order stream. The K/V inputs are host-visible USM, and locking
+    // them does not wait for queued kernels, so zeroing them before the writer completes lets the writer consume
+    // zeroed new-token K/V. Wait for the writer before reusing the inputs.
+    writer_network->get_stream().finish();
 
     // --- Step 2: Fill K,V with garbage to verify write_kv_cache=false skips cache write ---
     {
