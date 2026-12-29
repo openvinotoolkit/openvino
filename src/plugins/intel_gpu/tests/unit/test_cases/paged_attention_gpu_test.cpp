@@ -27,13 +27,59 @@ TEST_P(paged_attention_host_past_len_test, matches_reference) {
     execute(p);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    smoke_paged_attention,
-    paged_attention_host_past_len_test,
-    ::testing::Values(
-        paged_attention_test_params{{{1, 37}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false},  // f16 GENERATE
-        paged_attention_test_params{{{1, 37}}, 8, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false},  // i8 GQA GENERATE
-        paged_attention_test_params{{{5, 37}}, 2, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false}));  // i8 MIXED
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention,
+                         paged_attention_host_past_len_test,
+                         ::testing::Values(paged_attention_test_params{{{1, 37}},
+                                                                       2,
+                                                                       2,
+                                                                       64,
+                                                                       64,
+                                                                       16,
+                                                                       0,
+                                                                       DISABLE_CACHE_COMPRESSION,
+                                                                       ov::internal::CacheQuantMode::BY_TOKEN,
+                                                                       STATIC_INPUT_PAD,
+                                                                       DISABLE_SCORES,
+                                                                       DISABLE_ROTATION,
+                                                                       DISABLE_FA_V2,
+                                                                       false,
+                                                                       0,
+                                                                       {},
+                                                                       false},  // f16 GENERATE
+                                           paged_attention_test_params{{{1, 37}},
+                                                                       8,
+                                                                       2,
+                                                                       128,
+                                                                       128,
+                                                                       16,
+                                                                       0,
+                                                                       ENABLE_CACHE_COMPRESSION,
+                                                                       ov::internal::CacheQuantMode::BY_CHANNEL,
+                                                                       STATIC_INPUT_PAD,
+                                                                       DISABLE_SCORES,
+                                                                       DISABLE_ROTATION,
+                                                                       DISABLE_FA_V2,
+                                                                       false,
+                                                                       0,
+                                                                       {},
+                                                                       false},  // i8 GQA GENERATE
+                                           paged_attention_test_params{{{5, 37}},
+                                                                       2,
+                                                                       2,
+                                                                       64,
+                                                                       64,
+                                                                       16,
+                                                                       0,
+                                                                       ENABLE_CACHE_COMPRESSION,
+                                                                       ov::internal::CacheQuantMode::BY_CHANNEL,
+                                                                       STATIC_INPUT_PAD,
+                                                                       DISABLE_SCORES,
+                                                                       DISABLE_ROTATION,
+                                                                       DISABLE_FA_V2,
+                                                                       false,
+                                                                       0,
+                                                                       {},
+                                                                       false}));  // i8 MIXED
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 // The assertion below pins the DPAS MIXED kernel (sdpa_ocl, on its lane), so the test cannot silently run the
