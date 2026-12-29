@@ -62,8 +62,8 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
     static void run_reference(const std::vector<T>& query,
                               const std::vector<T>& key,
                               const std::vector<T>& value,
-                              const std::vector<T>& gate,
-                              const std::vector<T>& beta,
+                              const std::vector<float>& gate,
+                              const std::vector<float>& beta,
                               std::vector<StateT>& recurrent_state_table,
                               const std::vector<int32_t>& subsequence_begins,
                               const std::vector<int32_t>& block_indices,
@@ -270,15 +270,16 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         // fused_gate: the inputs hold a and b, the reference takes gate = scale * softplus(a + bias) and beta = sigmoid(b)
         auto gate_bias = rg.generate_random_1d<T>(v_heads, -1, 1, 256);
         auto gate_scale = rg.generate_random_1d<T>(v_heads, -1, 0, 256);
-        auto ref_gate = gate;
-        auto ref_beta = beta;
+        // The kernel computes the fused gate and beta in f32, so the reference must not round them to f16
+        std::vector<float> ref_gate(gate.begin(), gate.end());
+        std::vector<float> ref_beta(beta.begin(), beta.end());
         if (p.fused_gate) {
             beta = rg.generate_random_1d<T>(beta_mem->count(), -3, 3, 256);
             for (size_t i = 0; i < gate.size(); i++) {
                 const size_t h = i % static_cast<size_t>(v_heads);
                 const float x = static_cast<float>(gate[i]) + static_cast<float>(gate_bias[h]);
-                ref_gate[i] = static_cast<T>(static_cast<float>(gate_scale[h]) * std::log1p(std::exp(x)));
-                ref_beta[i] = static_cast<T>(1.0F / (1.0F + std::exp(-static_cast<float>(beta[i]))));
+                ref_gate[i] = static_cast<float>(gate_scale[h]) * std::log1p(std::exp(x));
+                ref_beta[i] = 1.0F / (1.0F + std::exp(-static_cast<float>(beta[i])));
             }
         }
         auto state = rg.generate_random_1d<StateT>(state_mem->count(), -1, 1, 256);
@@ -392,7 +393,7 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         const float atol = std::is_same<T, ov::float16>::value ? 4e-2f : 1e-3f;
         const float rtol = std::is_same<T, ov::float16>::value ? 2e-3f : 1e-5f;
         // An f32 state with f16 inputs must not be rounded to f16 on the way to the table: that error is up to 2.4e-4 for values in [0.5, 1).
-        // With the fused gate the reference takes gate and beta rounded to f16, which the kernel computes in f32, so it needs more room.
+        // The fused gate adds the device's own exp, softplus and sigmoid error, so it gets more room.
         const bool wide_state = !std::is_same<T, StateT>::value;
         const float state_atol = wide_state ? (p.fused_gate ? 1e-4f : 2e-5f) : atol;
         const float state_rtol = wide_state ? 1e-5f : rtol;
