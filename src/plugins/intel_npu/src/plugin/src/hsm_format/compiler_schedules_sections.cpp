@@ -54,11 +54,17 @@ ELFMainScheduleSection::ELFMainScheduleSection(
 void ELFMainScheduleSection::encode(const ov::runtime::hsm::SectionSink& sink) const {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "ELFMainScheduleSection::encode");
     const auto* graph = std::get_if<std::shared_ptr<IGraph>>(&m_graph_or_schedule);
-    OPENVINO_ASSERT(graph, INVALID_STATE_MESSAGE);
+    const auto* schedule_and_requirements =
+        std::get_if<std::pair<ov::Tensor, std::optional<std::string>>>(&m_graph_or_schedule);
+    OPENVINO_ASSERT(graph || schedule_and_requirements, INVALID_STATE_MESSAGE);
 
     if (!m_encryption_callback) {
         m_logger.debug("Writing the schedule without encrypting it");
-        (*graph)->export_main_blob(sink);
+        if (graph) {
+            (*graph)->export_main_blob(sink);
+            return;
+        }
+        utils::write_blob(schedule_and_requirements->first, sink);
         return;
     }
 
@@ -68,10 +74,16 @@ void ELFMainScheduleSection::encode(const ov::runtime::hsm::SectionSink& sink) c
         std::string tmp_plain_payload;
         {
             std::stringstream tmp_stream;
-            (*graph)->export_main_blob([&tmp_stream](ov::util::MemoryView data) {
+            const auto tmp_sink = [&tmp_stream](ov::util::MemoryView data) {
                 tmp_stream.write(reinterpret_cast<const char*>(data.data()), data.size());
                 OPENVINO_ASSERT(tmp_stream, "Stream invalidated during blob writing");
-            });                                    // +1x blob size
+            };
+
+            if (graph) {
+                (*graph)->export_main_blob(tmp_sink);  // +1x blob size
+            } else {
+                utils::write_blob(schedule_and_requirements->first, tmp_sink);  // +1x blob size
+            }
             tmp_plain_payload = tmp_stream.str();  // +2x blob size
         }  // -1x blob size when deallocating temporary stringstream
         encrypted_payload = m_encryption_callback(tmp_plain_payload);  // +2x blob size
