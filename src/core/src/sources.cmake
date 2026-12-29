@@ -79,6 +79,8 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/op/ceiling.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/clamp.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/col2im.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/collective_all_reduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/collective_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/concat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/constant.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/convert.cpp
@@ -155,6 +157,7 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/op/istft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/less.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/less_eq.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/log_softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/logical_and.cpp
@@ -191,7 +194,6 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/op/pa_kv_reorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/pad.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/paged_attention.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/op/paged_sparse_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/paged_causal_conv1d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/paged_gated_delta_net.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/paged_qsa_indexer.cpp
@@ -331,6 +333,7 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/op/util/sub_graph_base.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/util/symbolic_info.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/util/topk_base.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/util/mp_collective_base.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/util/unary_elementwise_arithmetic.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/util/variable.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/util/variable_extension.cpp

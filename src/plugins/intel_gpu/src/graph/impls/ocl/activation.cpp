@@ -10,9 +10,7 @@
 
 namespace {
 inline void convert_new_activation_func(const cldnn::activation& prim, std::vector<kernel_selector::base_activation_params>& params) {
-    params.insert(params.begin(), {get_kernel_selector_activation_param(prim.activation_function),
-                                   prim.additional_params.a,
-                                   prim.additional_params.b});
+    params.insert(params.begin(), get_kernel_selector_activation_params(prim.activation_function, prim.additional_params));
 }
 }  // namespace
 
