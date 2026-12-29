@@ -4,6 +4,8 @@
 
 #include "select_kernel_ref.h"
 #include "kernel_selector_utils.h"
+#include <string>
+#include <vector>
 
 namespace kernel_selector {
 
@@ -51,6 +53,25 @@ bool SelectKernelRef::Validate(const Params& p) const {
     }
 
     return true;
+}
+
+JitConstants SelectKernelRef::GetJitConstants(const select_params& params) const {
+    auto jit = SelectKernelBase::GetJitConstants(params);
+
+    if (!params.fused_ops.empty()) {
+        std::vector<std::string> idx_order;
+        if (params.outputs[0].Dimentions() == 5) {
+            idx_order = { "b", "f", "z", "y", "x" };
+        } else {
+            idx_order = { "b", "f", "y", "x" };
+        }
+        // The kernel computes the select result in the compute type of the then/else inputs.
+        const auto input_dt = GetComputeDatatype(params.inputs[1].GetDType());
+        FusedOpsConfiguration conf = { "", idx_order, "res", input_dt, 1 };
+        jit.Merge(MakeFusedOpsJitConstants(params, { conf }));
+    }
+
+    return jit;
 }
 
 KernelsData SelectKernelRef::GetKernelsData(const Params& params) const {

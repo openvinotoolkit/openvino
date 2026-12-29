@@ -58,6 +58,7 @@ struct RuntimeState {
     runtime::pyramid_attention::Selector::Ptr pyramid_selector;
     runtime::host_flash_attention::Selector::Ptr hfa_selector;
     ov::SoPtr<ov::ITensor> cached_attention_mask;
+    std::optional<bool> per_layer_mask;
     std::optional<runtime::host_flash_attention::HFARuntimeContext> hfa_runtime_ctx;
     PyramidRequestSet pyramid_requests;
     HFARequestSet hfa_requests;
@@ -111,6 +112,20 @@ RuntimeState& get_runtime_state(ov::npuw::v1::subgraphs::InferContext& ctx) {
         state = &ctx.runtime_state->emplace<RuntimeState>();
     }
     return *state;
+}
+
+// QSA selects other blocks in every layer, so its layers cannot share one copy of the attention mask.
+bool has_per_layer_mask(ov::npuw::v1::subgraphs::InferContext& ctx, RuntimeState& state) {
+    if (!state.per_layer_mask) {
+        bool qsa = false;
+        for (const auto& input : ctx.compiled_model.inputs()) {
+            for (const auto& name : input.get_names()) {
+                qsa = qsa || name.find("block_index_key") != std::string::npos;
+            }
+        }
+        state.per_layer_mask = qsa;
+    }
+    return *state.per_layer_mask;
 }
 
 BehaviorIO& get_behavior_io(RuntimeState& state,
@@ -836,7 +851,7 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                             return;
                         }
                         if (this_case == attention::Selector::Case::PREFILL) {
-                            if (state.cached_attention_mask) {
+                            if (state.cached_attention_mask && !has_per_layer_mask(ctx, state)) {
                                 ctx.target_request->set_tensor(mask_iport, state.cached_attention_mask);
                                 return;
                             }
@@ -906,7 +921,7 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         }
 
                         const auto past_len = state.pyramid_selector->past_length();
-                        if (state.cached_attention_mask) {
+                        if (state.cached_attention_mask && !has_per_layer_mask(ctx, state)) {
                             ctx.target_request->set_tensor(mask_iport, state.cached_attention_mask);
                             return;
                         }
@@ -1301,7 +1316,8 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                                                tile_length)) {
                                     request->set_tensor(model->inputs()[tile_in.mask], attention_mask_tensor);
                                 } else if (state.hfa_runtime_ctx.has_value()) {
-                                    const bool use_mask_cache = is_final_tile || uses_mask;
+                                    const bool use_mask_cache =
+                                        (is_final_tile || uses_mask) && !has_per_layer_mask(ctx, state);
                                     auto cached_tile = use_mask_cache ? state.hfa_runtime_ctx->find_cached_mask_tile(
                                                                             attention_mask_tensor,
                                                                             mask_offset,
