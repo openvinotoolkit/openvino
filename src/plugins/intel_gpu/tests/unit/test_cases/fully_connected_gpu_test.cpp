@@ -12073,8 +12073,9 @@ TEST(fully_connected_gpu_gemv_woq_opt_dynamic, keeps_padding_for_shapes_which_th
     }
 
     constexpr int64_t k = 512;
-    // u4 with N = 3072 and K = 512 is outside of the shapes which the kernel takes.
-    for (const auto& [n, accepted] : std::vector<std::pair<int64_t, bool>>{{128, true}, {3072, false}}) {
+    // u4 with N = 3080 and K = 512 is outside of the shapes which the kernel takes. N is not a multiple of 16, because
+    // a u4 FC with such N and one row is not padded in any case.
+    for (const auto& [n, accepted] : std::vector<std::pair<int64_t, bool>>{{136, true}, {3080, false}}) {
         auto weights_mem = engine.allocate_memory({{n, k}, data_types::u4, format::bfyx});
         set_values(weights_mem, std::vector<uint8_t>(n * k / 2, 0x11));
         auto scale_mem = engine.allocate_memory({{n, 1}, data_types::f16, format::bfyx});
