@@ -55,10 +55,14 @@ bool MoE3GemmDynQuan::is_supported(const RuntimeParams& params) {
         if (get_activation_group_size(params, proj) != 0) {
             return true;
         }
-        const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-        GPU_DEBUG_TAGGED(TRACE, "dynquan") << id << " turned off: no activation group of 128 or 64 values that is at most group_size " << dyn_quan_group_size
-                                           << " divides the " << (proj == Projection::DOWN ? "down" : "gate/up") << " weight group of "
-                                           << get_group_size(config, get_k(config, proj)) << std::endl;
+        if (proj == Projection::DOWN) {
+            GPU_DEBUG_TAGGED(TRACE, "dynquan") << id << " turned off: no activation group of 128 or 64 values that is at most group_size "
+                                               << dyn_quan_group_size << " divides the down weight group of " << get_proj_group_size(params, 2) << std::endl;
+        } else {
+            GPU_DEBUG_TAGGED(TRACE, "dynquan") << id << " turned off: no activation group of 128 or 64 values that is at most group_size "
+                                               << dyn_quan_group_size << " divides the gate/up weight groups of " << get_proj_group_size(params, 0) << "/"
+                                               << get_proj_group_size(params, 1) << std::endl;
+        }
         return false;
     };
     return has_activation_group(Projection::GATE_UP) && has_activation_group(Projection::DOWN);

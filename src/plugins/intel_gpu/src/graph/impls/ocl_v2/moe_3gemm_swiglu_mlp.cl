@@ -154,7 +154,7 @@ inline float FUNC(moe_zp8)(uchar v, bool zp_signed) {
         MOE_U4X4_UNPACK(w_.s1, lo, hi, 4) \
     }
 
-// Split iteration (see GATE_UP_SPLIT): the iteration holds FAKE_GROUP_SIZE / GS whole groups. E.g. SUBGROUP_SIZE 32, GS 32:
+// Split iteration (see GATE_SPLIT / UP_SPLIT / DOWN_SPLIT): the iteration holds FAKE_GROUP_SIZE / GS whole groups. E.g. SUBGROUP_SIZE 32, GS 32:
 //   K-elements:       0..31 | 32..63 | 64..95 | 96..127
 //   group:              g0  |   g1   |   g2   |   g3
 //   MOE_SPLIT_LOAD:   lane k loads the scales/zero points of rows n, n + 1 for g_k (lanes past the last group repeat it)

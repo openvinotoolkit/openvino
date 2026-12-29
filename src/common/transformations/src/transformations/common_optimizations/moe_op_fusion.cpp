@@ -195,9 +195,11 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
             std::array<size_t, 3> group_sizes{};
             for (size_t i = 0; i < weights.size(); ++i)
                 group_sizes[i] = weight_group_size(weights[i], scales[i]);
-            // A GEMM with a single group (per-channel) is compatible with grouped ones only when its K equals the group
-            // size (e.g. K=128 with group 128 next to K=256 with group 128). K < group_size is not supported by the
-            // kernel: fall back to GatherMatmul
+            // Collect the single grouped group_size (if any) across all three projections.
+            // By default (and always for u3), a per-channel GEMM is compatible with grouped ones only when its K equals
+            // the grouped size. When allow_mixed_group_size is enabled (non-u3), per-channel projections may also
+            // coexist with a grouped projection as long as their K >= group_size and is divisible by the GEMV iteration
+            // alignment (max(2 * alignment, min(group_size, 128))); otherwise fall back to GatherMatmul.
             size_t group_size = per_channel;
             for (const auto gs : group_sizes) {
                 if (gs != per_channel) {
@@ -215,10 +217,13 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
                         return false;
                 }
             } else {
+                const size_t min_iter_alignment = std::max(group_size_alignment * 2, std::min(group_size, size_t{128}));
                 for (size_t i = 0; i < weights.size(); ++i) {
-                    if (group_sizes[i] == per_channel && group_size != per_channel &&
-                        weight_logical_K(weights[i].get_shape()) % group_size_alignment != 0)
-                        return false;
+                    if (group_sizes[i] == per_channel && group_size != per_channel) {
+                        const size_t k = weight_logical_K(weights[i].get_shape());
+                        if (k != group_size && (k < group_size || k % min_iter_alignment != 0))
+                            return false;
+                    }
                 }
             }
             for (size_t i = 1; i < weights.size(); ++i) {

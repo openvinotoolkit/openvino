@@ -68,9 +68,10 @@ public:
  *  - the sigmoid gate, which the kernels always apply to the shared expert;
  *  - an Add that does not broadcast, as the fused node replaces it;
  *  - a routed and a shared expert compression the primitive takes (ocl::is_supported_expert_compression: the weight, scale
- *    and zero point types, one group size for the three GEMMs or per channel in all of them, of a multiple of 32 values for
- *    OneDNN, and a scalar zero point for u3 weights only), weights without a Transpose (it would change the
- *    [N, groups, group_size] layout), and u3 for all the shared GEMMs or none, next to u3 routed experts only.
+ *    and zero point types, at most one grouped group size optionally mixed with per-channel projections for non-u3 experts
+ *    (or one group size / all per-channel for u3), of a multiple of 32 values for OneDNN, and a scalar zero point for u3
+ *    weights only), weights without a Transpose (it would change the [N, groups, group_size] layout), and u3 for all the
+ *    shared GEMMs or none, next to u3 routed experts only.
  * u3 zero points of the shared expert become u8, as OneDNN takes no u3 zero points.
  */
 class FuseMOECompressedSharedExpert : public ov::pass::MatcherPass {

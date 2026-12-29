@@ -648,7 +648,9 @@ INSTANTIATE_TEST_SUITE_P(
                     SharedExpertCase{"RoutedGateUpWeightWidth",
                                      with_compression({GemmCompression{element::u4}, GemmCompression{element::u8}, GemmCompression{element::u4}}, {})},
                     SharedExpertCase{"RoutedMixedPerChannelU8AndGroupedU4",
-                                     with_compression({GemmCompression{element::u8, true, 0}, GemmCompression{element::u4, true, 32}, GemmCompression{element::u4, true, 32}},
+                                     with_compression({GemmCompression{element::u8, true, 0},
+                                                       GemmCompression{element::u4, true, 32},
+                                                       GemmCompression{element::u4, true, 32}},
                                                       all_gemms({element::u8, true, 0}))}),
     case_name);
 

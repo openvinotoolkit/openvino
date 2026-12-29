@@ -2564,12 +2564,14 @@ struct MoeMixedDtypeParams {
     size_t gate_group_size = 0;
     size_t up_group_size = 0;
     size_t down_group_size = 0;
+    size_t shared_down_group_size = 0;  // 0: use shared_group_size, SIZE_MAX: per-channel
     bool is_caching_test = false;
 
-    MoeMixedDtypeParams with_shared(MoeGemmDtype dtype, size_t group_size) const {
+    MoeMixedDtypeParams with_shared(MoeGemmDtype dtype, size_t group_size, size_t down_group_size = 0) const {
         auto p = *this;
         p.shared = dtype;
         p.shared_group_size = group_size;
+        p.shared_down_group_size = down_group_size;
         return p;
     }
     MoeMixedDtypeParams with_up(MoeGemmDtype dtype) const {
@@ -2634,6 +2636,9 @@ public:
         if (p.shared) {
             const size_t shared_group_size = p.shared_group_size == 0 ? p.group_size : p.shared_group_size;
             name += "_shared_" + type_name(*p.shared) + (shared_group_size == SIZE_MAX ? "_per_channel" : "_g" + std::to_string(shared_group_size));
+            if (p.shared_down_group_size != 0) {
+                name += "_sd" + gs_name(p.shared_down_group_size);
+            }
         }
         if (p.hidden_size != 0) {
             name += "_hidden" + std::to_string(p.hidden_size);
@@ -2742,12 +2747,12 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     std::array<std::vector<float>, 3> s_qdq;
     std::vector<float> gate_gate;
     if (param.shared) {
-        const auto shared_group_size = [&](size_t k) {
-            return resolve_group_size(param.shared_group_size, config.group_size, k);
+        const auto shared_group_size = [&](size_t gs_override, size_t k) {
+            return resolve_group_size(gs_override != 0 ? gs_override : param.shared_group_size, config.group_size, k);
         };
-        s_qdq[0] = add_gemm("s0", *param.shared, 1, hidden, inter, shared_group_size(hidden), 7.0F);
-        s_qdq[1] = add_gemm("s1", *param.shared, 1, hidden, inter, shared_group_size(hidden), 11.0F);
-        s_qdq[2] = add_gemm("s2", *param.shared, 1, inter, hidden, shared_group_size(inter), 7.0F);
+        s_qdq[0] = add_gemm("s0", *param.shared, 1, hidden, inter, shared_group_size(0, hidden), 7.0F);
+        s_qdq[1] = add_gemm("s1", *param.shared, 1, hidden, inter, shared_group_size(0, hidden), 11.0F);
+        s_qdq[2] = add_gemm("s2", *param.shared, 1, inter, hidden, shared_group_size(param.shared_down_group_size, inter), 7.0F);
         std::vector<ov::float16> gate_gate_f16(hidden);
         for (size_t i = 0; i < hidden; ++i) {
             gate_gate_f16[i] = ov::float16(-static_cast<float>(i % 7) / 64.0F);
@@ -2926,22 +2931,49 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              MoeMixedDtypeParams{1, {false}, {true}, 32}.with_proj_group_sizes(SIZE_MAX, SIZE_MAX, 32),
                              MoeMixedDtypeParams{4, {false}, {true}, 32}.with_proj_group_sizes(SIZE_MAX, SIZE_MAX, 32),
                              MoeMixedDtypeParams{33, {false}, {true}, 32}.with_proj_group_sizes(SIZE_MAX, SIZE_MAX, 32),
-                             MoeMixedDtypeParams{1, {false}, {true}, 32}.with_proj_group_sizes(SIZE_MAX, SIZE_MAX, 32).with_shared({false}, SIZE_MAX).on_own_gemv(),
-                             MoeMixedDtypeParams{33, {false}, {true}, 32}.with_proj_group_sizes(SIZE_MAX, SIZE_MAX, 32).with_shared({false}, SIZE_MAX).with_caching(),
+                             MoeMixedDtypeParams{1, {false}, {true}, 32}
+                                 .with_proj_group_sizes(SIZE_MAX, SIZE_MAX, 32)
+                                 .with_shared({false}, SIZE_MAX)
+                                 .on_own_gemv(),
+                             MoeMixedDtypeParams{33, {false}, {true}, 32}
+                                 .with_proj_group_sizes(SIZE_MAX, SIZE_MAX, 32)
+                                 .with_shared({false}, SIZE_MAX)
+                                 .with_caching(),
                              // Pattern B (MiniCPM5 r08 layer 19): gate=u8(pc), up=u4(gs32), down=u4(gs32)
                              MoeMixedDtypeParams{1, {false}, {true}, 32}.with_up({true}).with_proj_group_sizes(SIZE_MAX, 32, 32),
                              MoeMixedDtypeParams{4, {false}, {true}, 32}.with_up({true}).with_proj_group_sizes(SIZE_MAX, 32, 32),
                              MoeMixedDtypeParams{33, {false}, {true}, 32}.with_up({true}).with_proj_group_sizes(SIZE_MAX, 32, 32),
-                             MoeMixedDtypeParams{1, {false}, {true}, 32}.with_up({true}).with_proj_group_sizes(SIZE_MAX, 32, 32).with_shared({false}, SIZE_MAX).on_own_gemv(),
+                             MoeMixedDtypeParams{1, {false}, {true}, 32}
+                                 .with_up({true})
+                                 .with_proj_group_sizes(SIZE_MAX, 32, 32)
+                                 .with_shared({false}, SIZE_MAX)
+                                 .on_own_gemv(),
                              MoeMixedDtypeParams{1, {false}, {true}, 32}.with_up({true}).with_proj_group_sizes(SIZE_MAX, 32, 32).with_caching(),
-                             MoeMixedDtypeParams{33, {false}, {true}, 32}.with_up({true}).with_proj_group_sizes(SIZE_MAX, 32, 32).with_shared({false}, SIZE_MAX).with_caching(),
+                             MoeMixedDtypeParams{33, {false}, {true}, 32}
+                                 .with_up({true})
+                                 .with_proj_group_sizes(SIZE_MAX, 32, 32)
+                                 .with_shared({false}, SIZE_MAX)
+                                 .with_caching(),
                              // Pattern C (reversed gate/up): gate=u4(gs32), up=u8(pc), down=u4(gs32)
                              MoeMixedDtypeParams{1, {true}, {true}, 32}.with_up({false}).with_proj_group_sizes(32, SIZE_MAX, 32),
                              MoeMixedDtypeParams{4, {true}, {true}, 32}.with_up({false}).with_proj_group_sizes(32, SIZE_MAX, 32),
                              MoeMixedDtypeParams{33, {true}, {true}, 32}.with_up({false}).with_proj_group_sizes(32, SIZE_MAX, 32),
                              // Pattern D: gate=u4(gs32), up=u4(gs32), down=u8(pc)
                              MoeMixedDtypeParams{1, {true}, {false}, 32}.with_proj_group_sizes(32, 32, SIZE_MAX),
-                             MoeMixedDtypeParams{33, {true}, {false}, 32}.with_proj_group_sizes(32, 32, SIZE_MAX)),
+                             MoeMixedDtypeParams{33, {true}, {false}, 32}.with_proj_group_sizes(32, 32, SIZE_MAX),
+                             // Mixed per-channel + grouped 8-bit shared expert on SHARED_MIXED (wide and non-wide)
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, SIZE_MAX, 128).in_routed_slot(),
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, 128, SIZE_MAX).in_routed_slot(),
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, SIZE_MAX, 128).with_sizes(384).in_routed_slot(),
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, 128, SIZE_MAX).with_sizes(384).in_routed_slot(),
+                             // All-4-bit MOE_WIDE=1 with mixed per-channel + grouped group sizes
+                             MoeMixedDtypeParams{1, {true}, {true}, 32}.with_proj_group_sizes(SIZE_MAX, 32, 32).with_sizes(256, 512),
+                             // Mixed 4/8-bit routed experts in the 6..16 token GPU-mask-gen grouped GEMM regime (threshold=5)
+                             MoeMixedDtypeParams{8, {false}, {true}, 32}.with_up({true}).with_proj_group_sizes(SIZE_MAX, 32, 32),
+                             MoeMixedDtypeParams{16, {false}, {true}, 32}.with_proj_group_sizes(SIZE_MAX, SIZE_MAX, 32),
+                             // Signed mixed gate/up bitwidths (symmetric i8+i4 and signed-ZP i8+i4)
+                             MoeMixedDtypeParams{1, {false, true}, {true, true}, 128}.with_up({true, true}),
+                             MoeMixedDtypeParams{1, {false, false, true}, {true, false, true}, 128}.with_up({true, false, true})),
                          moe_3gemm_compressed_gpu_mixed_dtype::GetTestCaseName);
 
 // u3 experts: decode on the moe_3gemm_int3 batched GEMV, prefill on the moe_3gemm_int3_gemm int8 GEMMs where dynamic

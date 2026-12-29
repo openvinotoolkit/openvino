@@ -1100,6 +1100,7 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_mixed_per_chann
 TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_mixed_per_channel_u8_and_grouped_u4_fused) {
     using AT = ov::op::internal::MOE::Activation_type;
     using ov::test::utils::DecompressionType;
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
     MoeCompression gate_pc{ov::element::u8, DecompressionType::full, ov::element::u8};
     gate_pc.group_size = 2048;  // per-channel (hidden_size=2048)
     MoeCompression grouped{ov::element::u4, DecompressionType::full, ov::element::u4};

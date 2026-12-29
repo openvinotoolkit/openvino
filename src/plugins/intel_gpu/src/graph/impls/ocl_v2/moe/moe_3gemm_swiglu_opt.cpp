@@ -822,15 +822,16 @@ void add_shared_mixed_consts(const RuntimeParams& params, JitConstants& jit, boo
     jit.make("MOE_SHARED_SPLIT", get_shared_split(params, down));
     jit.make("MOE_SHARED_FIRST", get_gemv_scheme(params) == GemvScheme::wide ? 1 : 0);
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-    const auto shared_params = make_shared_params(params);
-    const auto& shared_config = shared_params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+    // Per-projection shared group sizes: is_shared_mixed_supported() already verified gate and up share the same group size,
+    // while down may differ (e.g. per-channel gate/up with grouped down, or vice versa).
+    const size_t shared_gate_up_gs = get_proj_group_size(params, 0, true);
+    const size_t shared_down_gs = get_proj_group_size(params, 2, true);
     const size_t gemm = down ? 2 : 0;
     jit.make("SHARED_MIXED", 1);
-    jit.make("SHARED_GATE_UP_GROUP_SIZE", get_group_size(shared_config, config.hidden_size));
-    jit.make("SHARED_DOWN_GROUP_SIZE", get_group_size(shared_config, config.inter_size));
+    jit.make("SHARED_GATE_UP_GROUP_SIZE", shared_gate_up_gs);
+    jit.make("SHARED_DOWN_GROUP_SIZE", shared_down_gs);
     // MOE_S_VEC: 2 dwords of an 8-bit shared row per lane and K step in down (gate_up was not faster with it). The kernel takes it
     // with the routed rows' MOE_W_VEC 2 only, whose K steps it follows.
-    const size_t shared_down_gs = get_group_size(shared_config, config.inter_size);
     const bool svec2 = down && use_moe_w_vec2(params, true) && (shared_down_gs >= config.inter_size || shared_down_gs % 8 == 0);
     jit.make("MOE_S_VEC", svec2 ? 2 : 1);
     jit.make("SHARED_WEIGHT_IS_SIGNED", params.get_input_layout(moe_weight_input(gemm, true)).data_type == ov::element::i8 ? 1 : 0);
@@ -1821,10 +1822,8 @@ public:
         if (!_has_shared_expert) {
             return;
         }
-        const auto shared_params = make_shared_params(params);
-        const auto& shared_config = shared_params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-        _shared_gate_up_group_size = static_cast<int>(get_group_size(shared_config, shared_config.hidden_size));
-        _shared_down_group_size = static_cast<int>(get_group_size(shared_config, shared_config.inter_size));
+        _shared_gate_up_group_size = static_cast<int>(get_proj_group_size(params, 0, true));
+        _shared_down_group_size = static_cast<int>(get_proj_group_size(params, 2, true));
         shared_gemv = select_shared_gemv(params, decode_impl);
     }
 
