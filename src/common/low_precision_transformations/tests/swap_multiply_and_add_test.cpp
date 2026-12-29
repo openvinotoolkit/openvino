@@ -4,19 +4,21 @@
 
 #include <gtest/gtest.h>
 
-#include <cmath>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
 
-#include "common_test_utils/graph_comparator.hpp"
+#include "common_test_utils/ov_test_utils.hpp"
 #include "low_precision/network_helper.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/pass/matcher_pass.hpp"
+#include "openvino/pass/pattern/op/label.hpp"
+#include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "ov_ops/type_relaxed.hpp"
 
 namespace {
@@ -31,7 +33,31 @@ const std::vector<float> biasValues{0.f, 0.f};
 const ov::Shape biasDivScaleShape{2, 2};
 const std::vector<float> biasDivScaleValues{0.f, 0.f, 0.f, 0.f};
 
-std::shared_ptr<ov::Model> getReference(const ov::PartialShape& inputShape) {
+// Applies NetworkHelper::swapMultiplyAndAdd to x * a + b, where a and b are constants.
+class SwapMultiplyAndAdd : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("SwapMultiplyAndAdd");
+    SwapMultiplyAndAdd() {
+        using namespace ov::pass::pattern;
+        const auto multiply = wrap_type<ov::op::v1::Multiply>({any_input(), wrap_type<ov::op::v0::Constant>()});
+        const auto add = wrap_type<ov::op::v1::Add>({multiply, wrap_type<ov::op::v0::Constant>()});
+        register_matcher(std::make_shared<Matcher>(add, "SwapMultiplyAndAdd"), [](Matcher& m) {
+            const auto add = ov::as_type_ptr<ov::op::v1::Add>(m.get_match_root());
+            return NetworkHelper::swapMultiplyAndAdd(add, 0) != add;
+        });
+    }
+};
+
+std::shared_ptr<ov::Model> getModel(const ov::PartialShape& inputShape) {
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputShape);
+    const auto scale = ov::op::v0::Constant::create(ov::element::f32, scaleShape, scaleValues);
+    const auto multiply = std::make_shared<ov::op::v1::Multiply>(input, scale);
+    const auto bias = ov::op::v0::Constant::create(ov::element::f32, biasShape, biasValues);
+    const auto add = std::make_shared<ov::op::v1::Add>(multiply, bias);
+    return std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{input});
+}
+
+std::shared_ptr<ov::Model> getModelRef(const ov::PartialShape& inputShape) {
     const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputShape);
     const auto biasDivScale = ov::op::v0::Constant::create(ov::element::f32, biasDivScaleShape, biasDivScaleValues);
     const auto add = std::make_shared<ov::op::TypeRelaxed<ov::op::v1::Add>>(
@@ -48,41 +74,30 @@ std::shared_ptr<ov::Model> getReference(const ov::PartialShape& inputShape) {
     return std::make_shared<ov::Model>(ov::OutputVector{multiply}, ov::ParameterVector{input});
 }
 
-class SwapMultiplyAndAddTest : public testing::TestWithParam<ov::PartialShape> {
+class SwapMultiplyAndAddTest : public TransformationTestsF, public testing::WithParamInterface<ov::PartialShape> {
 public:
+    SwapMultiplyAndAddTest() : TransformationTestsF() {
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+    }
+
     static std::string getTestCaseName(const testing::TestParamInfo<ov::PartialShape>& obj) {
         std::ostringstream result;
         result << "inputShape=" << obj.param;
         return result.str();
     }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        model = getModel(GetParam());
+        model_ref = getModelRef(GetParam());
+        manager.register_pass<SwapMultiplyAndAdd>();
+        // swapMultiplyAndAdd gives the new Multiply the name of the old Multiply, not of the replaced Add
+        disable_result_friendly_names_check();
+    }
 };
 
-TEST_P(SwapMultiplyAndAddTest, ZeroScaleWithZeroBiasKeepsZerosForBroadcastedConstants) {
-    const auto& inputShape = GetParam();
-    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputShape);
-    const auto scale = ov::op::v0::Constant::create(ov::element::f32, scaleShape, scaleValues);
-    const auto multiply = std::make_shared<ov::op::v1::Multiply>(input, scale);
-    const auto bias = ov::op::v0::Constant::create(ov::element::f32, biasShape, biasValues);
-    const auto add = std::make_shared<ov::op::v1::Add>(multiply, bias);
-    const auto model = std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{input});
-
-    const auto newMultiply = NetworkHelper::swapMultiplyAndAdd(add, 0);
-    model->validate_nodes_and_infer_types();
-
-    ASSERT_NE(newMultiply, add) << "Multiply and Add are not swapped";
-    const auto newAdd = ov::as_type_ptr<ov::op::v1::Add>(newMultiply->get_input_node_shared_ptr(0));
-    ASSERT_NE(newAdd, nullptr) << "Add is not the first input of the new Multiply";
-    const auto biasDivScale = ov::as_type_ptr<ov::op::v0::Constant>(newAdd->get_input_node_shared_ptr(1));
-    ASSERT_NE(biasDivScale, nullptr) << "The second input of the new Add is not a Constant";
-    ASSERT_EQ(biasDivScale->get_shape(), biasDivScaleShape);
-    const auto values = biasDivScale->cast_vector<float>();
-    for (size_t i = 0; i < values.size(); ++i) {
-        EXPECT_FALSE(std::isnan(values[i])) << "Element " << i << " of the new Add constant is NaN";
-    }
-
-    const auto res = compare_functions(model, getReference(inputShape), true);
-    ASSERT_TRUE(res.first) << res.second;
-}
+TEST_P(SwapMultiplyAndAddTest, ZeroScaleWithZeroBiasKeepsZerosForBroadcastedConstants) {}
 
 INSTANTIATE_TEST_SUITE_P(smoke_LPT,
                          SwapMultiplyAndAddTest,
