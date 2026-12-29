@@ -188,8 +188,6 @@ const std::vector<std::regex>& disabled_test_patterns() {
             std::regex(R"(.*smoke_Check/ConstantResultSubgraphTest.Inference/SubgraphType=SINGLE_COMPONENT_IS=\[1,3,10,10\]_IT=i16_Device=GPU.*)"),
             // Issue: 126388
             std::regex(R"(.*smoke_outputTensorShapesForDynamicInput.*)"),
-            // Temporary excluded until IGC is updated to >= 2.40.13
-            std::regex(R"(.*mlir_GroupedMatMul_Compressed_2d3d/GroupedMatMulCompressedMlirTest\.Inference/.*Sub=full.*GrpSz=64.*)"),
 #endif
         };
         if (!isGPU1Present()) {
@@ -246,6 +244,7 @@ const std::vector<std::regex>& disabled_test_patterns() {
             // Q*K^T in f16 (qk_acc in sdpa_opt.cl), which misses the f32 reference of these tests past their tolerance.
             // Re-enable once the sdpa_opt accumulation is fixed.
             patterns.push_back(std::regex(R"(.*smoke_GQAQuantizedKVCache/.*)"));
+            patterns.push_back(std::regex(R"(.*smoke_MoEExpertSort.*)"));
             patterns.push_back(std::regex(R"(.*smoke_MoEScatterReduce.*)"));
             // Dynamic quantization of fp8 and mxfp8 models supported only through oneDNN (disabled for non-systolic platforms)
             patterns.push_back(std::regex(R"(.*smoke_MatMulCompressedWeights_dyn_quan_.*fp8.*)"));

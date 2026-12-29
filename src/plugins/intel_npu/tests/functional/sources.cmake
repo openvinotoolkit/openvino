@@ -92,6 +92,7 @@ set(OV_NPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/internal/backend/zero_infer_request_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/backend/zero_tensor_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/backend/zero_variable_state_tests.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/internal/blob_format/compiler_schedules_sections.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/compiler_adapter/compile_log_level.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/compiler_adapter/parser_factory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/compiler_adapter/vcl_allocator_test.cpp
@@ -100,7 +101,9 @@ set(OV_NPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/internal/plugin/test_properties.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/utils/vcl_loader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_cmd_queue_pool_tests.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_allocation_name_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_mem_pool_tests.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_mem_types_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_wrappers_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/main.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/compiled_model/compiled_model_base.cpp

@@ -150,6 +150,20 @@ const std::vector<ActivationLayerCPUTestParamSet> mathRoundingCases = [] {
 
 INSTANTIATE_TEST_SUITE_P(smoke_Activation_MathRounding_CPU, ActivationLayerCPUTest,
                         ::testing::ValuesIn(mathRoundingCases), ActivationLayerCPUTest::getTestCaseName);
+/* ============= Exp boundary values near ln(FLT_MIN) and ln(FLT_MAX) ============= */
+INSTANTIATE_TEST_SUITE_P(
+    smoke_ExpBoundary_CPU,
+    ExpBoundaryLayerCPUTest,
+    ::testing::Combine(
+        ::testing::ValuesIn(static_shapes_to_test_representation(std::vector<std::vector<ov::Shape>>{{{1, 5, 5}}})),
+        ::testing::Values(activationShapes()),
+        ::testing::Values(std::make_pair(ov::test::utils::ActivationTypes::Exp, std::vector<float>{})),
+        ::testing::Values(ov::element::f32),
+        ::testing::Values(ov::element::f32),
+        ::testing::Values(ov::element::f32),
+        ::testing::ValuesIn(filterCPUSpecificParams(cpuParams3D())),
+        ::testing::Values(false, true)),
+    ExpBoundaryLayerCPUTest::getTestCaseName);
 
 } // namespace Activation
 }  // namespace test
