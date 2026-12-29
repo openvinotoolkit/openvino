@@ -67,6 +67,38 @@ OV_GPU_DUMP_SOURCES_PATH=/abs/dir/ OV_GPU_MAX_KERNELS_PER_BATCH=1 \
 
 > **Case (attention kernel, A770, MEASURED):** the reference kernel's geometry changed with the shape (head 16/32: Q tile 128 / 16 SGs; 48/64: Q128/SG32, head 64 spill 1,440 B, SLM 59,904; 80/96/128: Q32/SG16; >128 mostly Q32/SG32), so the baseline binary for every new shape must be re-dumped from the product.
 
+### Source and build-option injection into a model run (kernel A/B without a rebuild)
+
+CLIntercept can replace a program's source, and its build options, at `clCreateProgramWithSource` time. That gives a kernel
+A/B inside the real model run (llm_bench, a gtest) with every other kernel unchanged:
+
+```bash
+# 1. dump the programs once (any build; no debug caps needed)
+CLI_DumpProgramSource=1 CLI_DumpDir=/abs/dump OV_GPU_MAX_KERNELS_PER_BATCH=1 cliloader <cmd>
+#    -> /abs/dump/CLI_<n>_<program hash>_source.cl (+ _options.txt)
+# 2. per arm: edited copies named CLI_<program hash>_source.cl (optionally CLI_<program hash>_options.txt) in <dir>/Inject
+CLI_InjectProgramSource=1 CLI_DumpDir=<dir> OV_GPU_MAX_KERNELS_PER_BATCH=1 \
+  CLI_DevicePerformanceTiming=1 CLI_DevicePerformanceTimeKernelInfoTracking=1 cliloader -d -dv <cmd>
+```
+
+- The key is the hash of the whole program source as the plugin generated it. Keep `OV_GPU_MAX_KERNELS_PER_BATCH=1` in both
+  steps, so the batch composition and the hash are the same. Count the "Injecting source file" lines of each run: they must
+  equal the number of files written, otherwise the arm silently ran the built-in kernel.
+- Re-dump whenever the plugin changes (a rebuilt plugin embeds another kernel, so the hashes differ) and for each model:
+  dumps from another model, or from an older build, inject nothing.
+- To A/B two kernel files, splice each file into the dumped program in place of the embedded kernel and keep the dumped JIT
+  prelude. Splicing the unmodified repository file must reproduce the original shader (same ISA) as the control; then the
+  unmodified injected run is the baseline of every comparison.
+- An `options.txt` per hash injects build options as well (`-cl-intel-128-GRF-per-thread`, chapter 04 §4.4.2).
+- The same mechanism runs negative controls on a gtest without a rebuild (a deliberately wrong kernel must fail the expected
+  cases; chapter 10 §10.8).
+
+**Plugin-only e2e A/B.** Two copies of the install's runtime library directory that differ only in
+`libopenvino_intel_gpu_plugin.so`, each selected with `LD_LIBRARY_PATH`, give an e2e A/B with everything else identical
+(GenAI, tokenizer, CPU plugin). Take both plugins from the build tree (`bin/`) or both from an install: the install rewrites
+the RPATH, so a build-tree and an installed copy of the same source have different checksums. Run the arms interleaved and
+compare the outputs (greedy MD5) as well as the latencies.
+
 ## 7.2 Standalone harness: iterating on the kernel without a product build
 
 Rebuilding OpenVINO takes several minutes each time and mixes in host code. Kernel design exploration was done in a **standalone OpenCL harness** (not part of this repository).
@@ -238,6 +270,13 @@ Microbenchmarks worth having: a runner, DPAS peak, load bandwidth, SLM bandwidth
 | Occupancy | 256 GRF 4 threads/EU (occupancy ~50%), 128 GRF 8 threads/EU. No change at SLM 18–31 KB/WG, **halved at 47.7 KB** (SLM/WG is rounded up to 16/32/64 KB) |
 
 Do not convert microbench throughput into overall kernel speed. Microbenchmarks are for knowing the ceilings and message costs.
+
+- **Check that a DPAS microbenchmark runs the DPAS you think.** An integer accumulation chain (int8 DPAS) is reassociable, so the
+  compiler may fold or hoist part of it: confirm the exact `dpas` count of the loop body in the ISA and vary the data and the
+  order of the chains before trusting a rate.
+- **A rate ratio between DPAS types is not a kernel speedup.** On Xe3p the register-microbenchmark ratio of 8-bit to f16 DPAS
+  did not carry to attention kernels, which were limited by ALU issue (chapter 10 §10.7). Quote such a ratio only with
+  "microbenchmark" next to it.
 
 ## 7.7 Timing discipline summary (common to all tools)
 

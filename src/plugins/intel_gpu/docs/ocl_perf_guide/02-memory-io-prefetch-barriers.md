@@ -172,6 +172,9 @@ the outer axes fixes it. Options: re-declare a wider-pitch surface over the same
   not expose descriptor control, so this cannot be mimicked exactly.
 - Removing the over-read only matters if (a) a 16-row, VNNI-aligned, shuffle-free path exists and (b) it is measured to reduce device
   time. Neither was shown in the case below.
+- On Xe3p the discarded rows are not free when they fall **outside the surface**: such a message took longer than the same message
+  over real rows, and the cost grew with the share of rows outside (§11). For 16-row pages, write the operand in the DPAS layout
+  instead, so a 1D block read gives it (chapter 10 §10.2).
 
 > **Case (attention kernel, B580, MEASURED):** three attempts to reuse the discarded half of 32-row i8 reads (8 -> 4 reads per tile: a parity gate, an explicit 2-step unroll, a grouped schedule) were slower or flat (21,666 -> 22,812 ns for the first); the bottleneck was the dequant `mov` storm, later removed by the bias trick of chapter 03: cutting the read count is not a goal by itself.
 
@@ -360,6 +363,21 @@ registers and the DPAS order is unchanged. Whether it pays is regime-dependent:
 
 > **Case (attention kernel, B70, MEASURED):** for head size 512 (2 KiB of K + V per token, 24 MiB L3 = 12K tokens) time per key^2 had a knee at 16K-20K keys at a fixed 1800 MHz (VTune L3 miss 3.0% -> 18.2%); the 256 B L3 prefetch flattened it (-1.6% at 2K to -11.1% at 32K), but at head size <= 256, where the data fits L3, it was +1..+5% (one variant -1%); an earlier 2D prefetch with 64 B blocks on the same 1 KiB rows had cost +10% at 8K (2800 MHz pin) because of its 4 requests per line, not the tile's byte size.
 
+### 7.7 Read-ahead of staged operands by source order
+
+A software prefetch does not apply to an operand already staged in local memory, but the same latency shows there: with each
+local-memory read written just before its DPAS, IGC issued it there and the DPAS waited for the read in every window.
+
+- Write the reads of the operands for window `w + N` before the DPAS of window `w` (a small ring of registers). IGC then issued
+  most reads before the first DPAS and ran the DPAS in long bursts.
+- Deeper read-ahead raises the register pressure, and IGC then picks a slower order: the best depth was small (2 blocks), and
+  the response was not monotonic and depended on the source order of the reads (all reads of one operand before those of the
+  other, not interleaved per window).
+- It is a scheduling effect: confirm it in the `.asm` dump (the loads before the `dpas` bursts) and re-scan the depth after a
+  compiler upgrade.
+
+> **Case (attention prefill kernel, Xe3p, head 256, MEASURED, no numbers):** reading the staged Q and P operands two blocks ahead of their DPAS, together with a longest-first workgroup order, gave the head-256 gain; with the extra operands of a second Q part the best depths changed, so each variant needed its own scan.
+
 ## 8. Split barrier (`intel_work_group_barrier_arrive/wait`)
 
 `intel_work_group_barrier_arrive(flags)` / `intel_work_group_barrier_wait(flags)` (`cl_intel_split_work_group_barrier`) let a
@@ -474,6 +492,7 @@ into wide messages, and one element per lane needs `intel_sub_group_shuffle` plu
 | Risk | Fact | Mitigation |
 |---|---|---|
 | 2D block OOB | HW fills with 0 outside width / height. **A global scalar OOB read on Xe2 gives not 0 but CL_OUT_OF_RESOURCES or garbage** | clamp the 2D surface to the valid region; always guard scalar reads |
+| cost of OOB rows (Xe3p) | rows outside the surface are zero-filled but **not free**: a message took longer the more of its rows fell outside (height or y < 0); Xe2 not measured | match the message height to the data (e.g. the page height); prefer a layout that needs no partly-outside message (chapter 10 §10.2) |
 | unwritten memory (partially filled buffers or pages) | NaN survives masking (`-inf + NaN` and `0 * NaN` are NaN) | clamp the surface height to the valid rows; for a dequantized operand that is not overwritten later, force both scale and zp to 0 on invalid rows |
 | indirect lookup past the valid range | an out-of-range index-table entry can point anywhere | clamp to an entry that is always valid (always-allocated block 0); values read there must be finite if their weight is exactly 0 |
 | last tile | the tile base can exceed the valid count -> a read with height <= 0 is illegal | skip the read and zero-fill |

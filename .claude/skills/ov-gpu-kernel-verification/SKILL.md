@@ -16,7 +16,7 @@ description: >
 
 All proof levels, rules and pitfall catalogues are in the guide
 [src/plugins/intel_gpu/docs/ocl_perf_guide/](../../../src/plugins/intel_gpu/docs/ocl_perf_guide/README.md)
-(chapters 01-09, "ch05 §5.4" = chapter 05, section 5.4). This skill only routes to them: read the section
+(chapters 01-10, "ch05 §5.4" = chapter 05, section 5.4). This skill only routes to them: read the section
 before applying it, and treat its numbers as valid only for the device and conditions stated there.
 
 Chapter files:
@@ -30,6 +30,7 @@ Chapter files:
 - ch07 [07-profiling-tool-cookbook.md](../../../src/plugins/intel_gpu/docs/ocl_perf_guide/07-profiling-tool-cookbook.md)
 - ch08 [08-inline-visa-asm.md](../../../src/plugins/intel_gpu/docs/ocl_perf_guide/08-inline-visa-asm.md)
 - ch09 [09-general-lessons-for-new-kernels.md](../../../src/plugins/intel_gpu/docs/ocl_perf_guide/09-general-lessons-for-new-kernels.md)
+- ch10 [10-fp8-e4m3-kernels.md](../../../src/plugins/intel_gpu/docs/ocl_perf_guide/10-fp8-e4m3-kernels.md)
 
 1. Working rules (one change per A/B, approval before long runs, out-of-scope findings): ch05 §5.1.
 2. This is a routing table: pick the rows that match the claim and read only their sections; if no row
@@ -43,6 +44,9 @@ Chapter files:
    | Accuracy: test data that hides errors, layer-0 oracle, bit-preserving vs order-changing | ch03 §9, ch09 §9.4 |
    | Speedup claim: measurement method, clock, device-USM inputs | ch05 §5.5, ch07 §7.7-§7.8 |
    | Inline vISA change | ch08 §8.5 |
+   | fp8 (e4m3) kernel: exact emulation, producer bytes, tails, negative controls, model-level KL | ch10 §10.8 |
+   | Negative controls and kernel A/B by source injection; plugin-only e2e A/B | ch07 §7.1 |
+   | Kernel timing from gtests on a dGPU | ch05 §5.3 E34 |
    | Xe-HPG (SG8) port without a DG2, and on a DG2 | ch01 §11, ch04 §4.13 |
    | Experiment and result records | ch09 §9.5 |
 
