@@ -2366,3 +2366,35 @@ TEST(mvn_gpu_test, static_mvn_int8_dq_and_unfused_static_cache_preserved) {
         ASSERT_EQ(mvn_inst->get_impl()->get_kernel_name(), "mvn_gpu_bfyx_opt");
     }
 }
+
+TEST(mvn_gpu_test, dynamic_negative_axis_matches_positive_axis) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto& engine = get_test_engine();
+
+    constexpr int64_t hidden = 100;  // not a multiple of 64: the kernel has leftover elements
+
+    const layout in_dyn_layout{ov::PartialShape{-1, -1, hidden}, data_types::f16, format::bfyx};
+    topology topo;
+    topo.add(input_layout("input", in_dyn_layout));
+    topo.add(mvn("mvn_neg", input_info("input"), true, 1e-6f, true, {-1}));
+    topo.add(mvn("mvn_pos", input_info("input"), true, 1e-6f, true, {2}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto network = get_network(engine, topo, config, get_test_stream_ptr(), false);
+
+    for (const auto& [batch, seq] : std::vector<std::pair<int64_t, int64_t>>{{2, 7}, {1, 33}}) {
+        auto input = engine.allocate_memory({ov::PartialShape{batch, seq, hidden}, data_types::f16, format::bfyx});
+        set_values(input, rg.generate_random_1d<ov::float16>(input->count(), -1.0f, 1.0f, 128));
+        network->set_input_data("input", input);
+        const auto outputs = network->execute();
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> neg(outputs.at("mvn_neg").get_memory(), get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> pos(outputs.at("mvn_pos").get_memory(), get_test_stream());
+        ASSERT_EQ(neg.size(), static_cast<size_t>(batch * seq * hidden));
+        ASSERT_EQ(neg.size(), pos.size());
+        for (size_t i = 0; i < neg.size(); ++i) {
+            ASSERT_NEAR(static_cast<float>(neg[i]), static_cast<float>(pos[i]), 1e-3f) << "Mismatch at index " << i;
+        }
+    }
+}
