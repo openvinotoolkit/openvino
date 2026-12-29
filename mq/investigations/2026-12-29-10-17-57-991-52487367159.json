@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-29-10-17-57-991-52487367159",
+  "timestamp": "2026-12-29T10:17:57Z",
+  "run_id": "52487367159",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52487367159",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41445",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41445",
+  "author": "ahnyoung-paul",
+  "category": "Code Issue",
+  "title": "Bidirectional paged attention fails iGPU reference comparison",
+  "signature": "smoke_paged_attention_feature_bidir paged_attention_feature_test matches_reference exceeds tolerance at index|Code Issue",
+  "signature_hash": "a28c280606e71e28",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "OpenVINO GPU unit Tests: 1 failed (smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6), 25884 passed, 2606 skipped; exit code 255"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status gate failed because of the iGPU unit tests job"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_gpu/tests/unit/test_cases/paged_attention_gpu_test.h:2553: Failure",
+    "The difference between mem_ptr[i] and std::get<0>(ref_data)[i] is 0.004993438720703125, which exceeds tolerance, where mem_ptr[i] evaluates to -0.0013751983642578125, std::get<0>(ref_data)[i] evaluates to 0.0036182403564453125, and tolerance evaluates to 0.0020000000949949026. at index=164480",
+    "[  FAILED  ] smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "Case /6 of smoke_paged_attention_feature_bidir exceeded the 0.002 FP16 tolerance at index 164480: error 0.0050, with a sign flip (actual -0.00138 vs reference 0.00362). The same case has failed in 8 earlier merge-queue runs on 8 unrelated PRs (pattern a28c280606e71e28), each time at a different index. PR 41445 changes primitive_inst.cpp (output-pool release after a skipped execution) and adds a Gather test. It does not touch paged-attention files, and the failing test file is not in the PR. I found no evidence that the failing case uses the skip-then-rerun path. The failure recurs on unrelated PRs, so it is most likely pre-existing. The exact kernel-level cause is not confirmed. The error is about 2.5x the earlier ~0.0020 hits, so the marginal-tolerance explanation is weaker than previously recorded. Whether the failure is nondeterministic is untested.",
+  "reproduction_steps": "On an Intel iGPU: ov_gpu_unit_tests --gtest_filter=smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6 --gtest_repeat=20",
+  "recommended_actions": [
+    "Re-queue PR 41445; the failure appears unrelated to its changed files (Medium confidence).",
+    "Route pattern a28c280606e71e28 (9 occurrences since 2026-12-10) to the GPU paged-attention owners.",
+    "Run the single case with --gtest_repeat=20 and check whether the failing index and error vary between runs or stay fixed.",
+    "Do not widen the 0.002 tolerance without analyzing the failing indices; the error in this run is about 0.0050."
+  ],
+  "prevention_strategies": "Fix or quarantine the bidir case under a tracked ticket so it stops blocking unrelated merge-queue entries. Make its inputs deterministic so failures reproduce.",
+  "historical_context": "Pattern a28c280606e71e28: 9 occurrences including this run (first seen 2026-12-10). Prior hits: runs 52340331176 (PR 41146), 52247665288 (PR 41267), 49804078899 (PR 41157), 49467375690 (PR 40906), 49455256335 (PR 41015), 49270346478 (PR 39721), 48771403555 (PR 40597), 48497220365 (PR 38866). The previous hit was run 52340331176 about 16 hours earlier. The 12-hour recurrence count is 1, below the escalation threshold of 3."
+}
