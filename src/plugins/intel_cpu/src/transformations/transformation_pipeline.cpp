@@ -21,12 +21,17 @@
 #include "low_precision/qdq_stripping.hpp"
 #include "low_precision/quantization_details.hpp"
 #include "nodes/fullyconnected.h"
+#include "nodes/gather.h"
 #include "nodes/rms_norm.h"
 #include "openvino/core/descriptor/tensor.hpp"
+#if defined(SNIPPETS_LIBXSMM_TPP) || (!defined(OPENVINO_ARCH_ARM64) && !defined(OPENVINO_ARCH_RISCV64))
+#    include "openvino/core/except.hpp"
+#endif
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_input.hpp"
 #include "openvino/core/node_output.hpp"
+#include "openvino/core/node_vector.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/shape.hpp"
@@ -119,6 +124,7 @@
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/fp16_compression/mark_floatpoint_range.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
+#include "transformations/fp16_compression/mark_sum_div_count.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/op_conversions/convert_avgpool_downgrade.hpp"
 #include "transformations/op_conversions/convert_batch_to_space.hpp"
@@ -130,6 +136,7 @@
 #include "transformations/op_conversions/convert_gather_upgrade.hpp"
 #include "transformations/op_conversions/convert_gelu.hpp"
 #include "transformations/op_conversions/convert_interpolate1_to_interpolate4.hpp"
+#include "transformations/op_conversions/convert_linear_attention_to_gated_delta_net.hpp"
 #include "transformations/op_conversions/convert_maxpool_downgrade.hpp"
 #include "transformations/op_conversions/convert_mod.hpp"
 #include "transformations/op_conversions/convert_previous_nms_to_nms_9.hpp"
@@ -165,6 +172,7 @@
 #include "transformations/opset_conversions/convert_opset2_to_opset1.hpp"
 #include "transformations/paged_attention/convert_pagedattn_inputs.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
+#include "transformations/rt_info/original_precision_attribute.hpp"
 #include "transformations/smart_reshape/matmul_sr.hpp"
 #include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
 #include "transformations/utils/utils.hpp"
@@ -206,14 +214,11 @@
 
 // Misc
 #include "nodes/fake_quantize.h"
+#include "nodes/mathematics.h"
 #include "nodes/mvn.h"
 #include "nodes/normalize.h"
 #include "nodes/paged_attn.h"
 #include "nodes/rnn.h"
-
-#if defined(OPENVINO_ARCH_X86)
-#    include "transformations/cpu_opset/common/pass/decompose_integer_divide.hpp"
-#endif
 
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "cpu/aarch64/cpu_isa_traits.hpp"
@@ -227,12 +232,12 @@
 #    include "low_precision/convolution_backprop_data.hpp"
 #    include "low_precision/fold_convert.hpp"
 #    include "low_precision/fuse_convert.hpp"
+#    include "low_precision/group_convolution.hpp"
 #    include "low_precision/weightable_layer_transformation.hpp"
 #    include "nodes/gated_residual.h"
 #    include "nodes/llm_mlp.h"
 #    include "nodes/qkv_proj.h"
 #    include "onednn/dnnl.h"
-#    include "openvino/op/group_normalization.hpp"
 #    include "openvino/op/mish.hpp"
 #    include "openvino/op/multiply.hpp"
 #    include "openvino/op/subtract.hpp"
@@ -254,6 +259,21 @@
 #    include "transformations/snippets/x64/op/brgemm_utils.hpp"
 #    include "transformations/snippets/x64/pass/fuse_brgemm_cpu_postops.hpp"
 #    include "transformations/snippets/x64/pass/snippets_mark_skipped.hpp"
+#endif
+
+#if defined(OPENVINO_ARCH_X86)
+#    include "transformations/cpu_opset/common/pass/decompose_integer_divide.hpp"
+#endif
+
+#if defined(OPENVINO_ARCH_X86_64)
+#    include "low_precision/convolution.hpp"
+#    include "low_precision/recurrent_cell.hpp"
+#    include "openvino/op/group_normalization.hpp"
+#    include "openvino/op/squeeze.hpp"
+#    include "openvino/op/unsqueeze.hpp"
+#    include "snippets/op/subgraph.hpp"
+#    include "transformations/op_conversions/convert_divide.hpp"
+#    include "transformations/op_conversions/convert_subtract.hpp"
 #endif
 
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
@@ -281,6 +301,7 @@
 #    include "transformations/cpu_opset/arm/pass/convert_group_conv1d.hpp"
 #    include "transformations/cpu_opset/arm/pass/convert_reduce_multi_axis.hpp"
 #    include "transformations/cpu_opset/arm/pass/convert_reduce_no_keep_dims.hpp"
+#    include "transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.hpp"
 #    include "transformations/cpu_opset/arm/pass/deconv_1d_decomposition.hpp"
 #    include "transformations/cpu_opset/arm/pass/fallback_unsupported_lp_conv.hpp"
 #    include "transformations/cpu_opset/arm/pass/grid_sample_decomposition.hpp"
@@ -294,8 +315,11 @@
 #endif
 
 #if defined(OPENVINO_ARCH_ARM64)
+#    include "nodes/executors/aarch64/reduce_f16.hpp"
 #    include "transformations/op_conversions/hard_sigmoid_decomposition.hpp"
 #    include "transformations/op_conversions/hsigmoid_decomposition.hpp"
+#    include "transformations/op_conversions/reduce_l1_decomposition.hpp"
+#    include "transformations/op_conversions/reduce_l2_decomposition.hpp"
 #endif
 
 #if defined(OPENVINO_ARCH_ARM)
@@ -492,6 +516,49 @@ void Transformations::CpuSpecificOpSet() {
 }
 
 void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecisions) {
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!hasAvx2Support()) {
+        const auto unfoldSubgraphs = [](const auto& self, const std::shared_ptr<ov::Model>& graph) -> void {
+            for (const auto& node : graph->get_ordered_ops()) {
+                const auto subgraph = ov::as_type_ptr<ov::snippets::op::Subgraph>(node);
+                if (!subgraph) {
+                    continue;
+                }
+                const auto body = subgraph->body_ptr()->clone();
+                self(self, body);
+                const auto& parameters = body->get_parameters();
+                const auto& results = body->get_results();
+                OPENVINO_ASSERT(parameters.size() == subgraph->get_input_size());
+                OPENVINO_ASSERT(results.size() == subgraph->get_output_size());
+                for (size_t port = 0; port < parameters.size(); ++port) {
+                    parameters[port]->output(0).replace(subgraph->input_value(port));
+                }
+                ov::OutputVector outputs;
+                for (const auto& result : results) {
+                    outputs.push_back(result->input_value(0));
+                }
+                ov::replace_node(subgraph, outputs);
+            }
+        };
+        unfoldSubgraphs(unfoldSubgraphs, model);
+    }
+    if (!dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx2)) {
+        for (const auto& op : model->get_ops()) {
+            const auto groupNorm = ov::as_type_ptr<ov::op::v12::GroupNormalization>(op);
+            if (!groupNorm || groupNorm->get_input_partial_shape(0).rank() != 2) {
+                continue;
+            }
+            const auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+            const auto expanded = std::make_shared<ov::op::v0::Unsqueeze>(groupNorm->input_value(0), axes);
+            const auto normalized =
+                groupNorm->clone_with_new_inputs({expanded, groupNorm->input_value(1), groupNorm->input_value(2)});
+            const auto result = std::make_shared<ov::op::v0::Squeeze>(normalized, axes);
+            result->set_friendly_name(groupNorm->get_friendly_name());
+            ov::copy_runtime_info(groupNorm, {expanded, normalized, result});
+            ov::replace_node(groupNorm, result);
+        }
+    }
+#endif
     CPU_DEBUG_CAP_TRANSFORMATION_SCOPE(this, PreLpt);
 
     // Decompression handling related transformations must be run separately from common preLPT pipeline
@@ -501,7 +568,9 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     decompression_handling_manager.set_per_pass_validation(false);
     CPU_REGISTER_PASS_COMMON(decompression_handling_manager, ov::pass::InitNodeInfo);
     const bool useLpt = !defaultPrecisions.empty();
-    CPU_REGISTER_PASS_COMMON(decompression_handling_manager, ov::pass::CompressedGatherTransformation);
+    CPU_REGISTER_PASS_COMMON(decompression_handling_manager,
+                             ov::pass::CompressedGatherTransformation,
+                             ov::intel_cpu::node::Gather::getSupportedCompressedWeightsTypes());
     CPU_REGISTER_PASS_COMMON(decompression_handling_manager, ov::pass::MarkShapeOfSubgraphs);
     // We need to fuse Transpose to MatMul to have a simpler callback for the next transformation
     CPU_REGISTER_PASS_X64(decompression_handling_manager, ov::pass::TransposeMatMul);
@@ -555,6 +624,12 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     }
 
     ov::pass::Manager manager("Plugin:CPU");
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!hasAvx2Support()) {
+        CPU_DISABLE_PASS_X64(manager, ov::pass::ConvertSubtract);
+        CPU_DISABLE_PASS_X64(manager, ov::pass::ConvertDivide);
+    }
+#endif
     manager.set_per_pass_validation(false);
     if (useLpt) {
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkDequantization, defaultPrecisions);
@@ -583,6 +658,19 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     };
 
     type_to_fuse_map type_to_fuse = {{ov::op::v0::Convert::get_type_info_static(), fuse_type_to_convert}};
+    // Math must retain the model's original precision attribute when ConvertPrecision changes its output type.
+    auto preserve_math_original_precision = [](const std::shared_ptr<ov::Node>& node,
+                                               const precisions_map& precisions) -> bool {
+        const auto it = precisions.find(node->get_output_element_type(0));
+        if (it == precisions.end()) {
+            return false;
+        }
+        ov::set_original_precision_attribute(node, it->first);
+        return true;
+    };
+    for (const auto& type_info : node::Math::getSupportedTypeInfos()) {
+        type_to_fuse.emplace(type_info, preserve_math_original_precision);
+    }
 
     // It cannot be static data, because it may be difference for different inferencePrecision
     const auto precisions = get_convert_precisions();
@@ -597,6 +685,7 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         // ConvertPrecision doesn't mark precision sensitive subgraphs by itself. No passes that change the graph are
         // allowed between the marking and ConvertPrecision, as the marks are not copied to the new nodes.
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkSugraphsToKeepInMixedPrecision);
+        CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkSumDivCount);
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::AlignMixedFP32FP16Types);
         CPU_REGISTER_PASS_COMMON(manager,
                                  ov::pass::ConvertPrecision,
@@ -626,6 +715,19 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexer, false);
     CPU_REGISTER_PASS_X64(manager, SparseAttentionKVCacheFusion);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::GatedDeltaNetFusion);
+    CPU_REGISTER_PASS_COMMON(manager, ov::pass::ConvertLinearAttentionToGatedDeltaNet);
+    // The f16 -> f32 ConvertPrecision is registered later, so the node type is still f16 here even when f16 will be
+    // executed in f32. Keep the decomposition only when f16 is kept for native execution, or when
+    // Graph::EnforceInferencePrecision later narrows the node to bf16: the GatedDeltaNet JIT rounds the state per token
+    // in both cases, while the decomposition keeps f32 accumulation.
+    const auto keep_linear_attention = [f16_kept = precisions.count(ov::element::f16) == 0,
+                                        bf16_enforced = config.inferencePrecision ==
+                                                        ov::element::bf16](const_node_ptr& node) -> bool {
+        const auto type = node->get_output_element_type(0);
+        return (f16_kept && type == ov::element::f16) ||
+               (bf16_enforced && any_of(type, ov::element::f32, ov::element::f16));
+    };
+    CPU_SET_CALLBACK_COMMON(manager, keep_linear_attention, ov::pass::ConvertLinearAttentionToGatedDeltaNet);
     // Before CommonOptimizations, which folds the 1/C scalings of the READ pattern into the weights. The WRITE pattern
     // stays eltwise (its Add is moved next to the Multiply), so the CPU Eltwise fusion can take it.
     CPU_REGISTER_PASS_X64(manager, ov::pass::GatedResidualFusion, false /* fuse_write */);
@@ -728,10 +830,15 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     };
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::ConvertPagedAttnInputs, cacheConfig, update_paged_attention_shape_func);
     CPU_REGISTER_PASS_COMMON(manager, SwapConvertTranspose);
-    CPU_REGISTER_PASS_X64(manager, ConvertToInteraction);
-    CPU_REGISTER_PASS_X64(manager, ConvertInteractionInt8);
+    if (hasAvx2Support()) {
+        CPU_REGISTER_PASS_X64(manager, ConvertToInteraction);
+        CPU_REGISTER_PASS_X64(manager, ConvertInteractionInt8);
+    }
     CPU_REGISTER_PASS_X64(manager, ov::pass::StridedSliceReshapeConcatFusion);
     CPU_REGISTER_PASS_ARM(manager, ConvertReduceNoKeepDims);
+    // After both ConvertPrecision (final element types) and ReduceMerge (consecutive ReduceL2 merged into one), before
+    // ConvertReduceMultiAxis splits the f32 ReduceSum of the decomposition for ACL.
+    CPU_REGISTER_PASS_ARM64(manager, DecomposeReduceL2F16);
     CPU_REGISTER_PASS_ARM(manager, ConvertReduceMultiAxis);
     CPU_REGISTER_PASS_ARM32(manager, MishDecomposition);
     CPU_REGISTER_PASS_ARM(manager, ConvertConv1D);
@@ -853,7 +960,8 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
                 //    snippets pipeline as well, where MVN is decomposed to simple ops, these simple ops will not
                 //    tokenized into subgraph again.
                 // CVS-134277 to fully enable GN as snippets to disable this GroupNormalizationDecomposition entirly.
-                if (node->is_dynamic() || none_of(config.inferencePrecision, element::f32, element::dynamic) ||
+                if (!dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx2) || node->is_dynamic() ||
+                    none_of(config.inferencePrecision, element::f32, element::dynamic) ||
                     config.snippetsMode == Config::SnippetsMode::Disable)
                     return false;
                 if (config.snippetsMode != Config::SnippetsMode::IgnoreCallback) {
@@ -924,6 +1032,37 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
 
     CPU_DISABLE_PASS_X64(manager, ov::pass::ReduceL1Decomposition);
     CPU_DISABLE_PASS_X64(manager, ov::pass::ReduceL2Decomposition);
+#if defined(OPENVINO_ARCH_ARM64)
+    // ACL has no L2 reduction, so ReduceL2 is decomposed. When f16 stays f16 (the second ConvertPrecision maps no f16
+    // to f32), the f16 ReduceL2 is left to DecomposeReduceL2F16, after ConvertPrecision and ReduceMerge: in f16 the
+    // squares and their sum overflow although the square root does not.
+    const bool f16Kept = precisions.find(ov::element::f16) == precisions.end();
+    CPU_SET_CALLBACK_COMMON(
+        manager,
+        [f16Kept](const_node_ptr& node) -> bool {
+            return f16Kept && node->get_input_element_type(0) == ov::element::f16;
+        },
+        ov::pass::ReduceL2Decomposition);
+    // The f16 Reduce executor adds |x| in f32: an f16 ReduceL1 it takes in every layout stays whole instead of an Abs
+    // node and a ReduceSum. f16Kept: this runs before the second ConvertPrecision, which turns f16 into f32 otherwise.
+    CPU_SET_CALLBACK_COMMON(
+        manager,
+        [f16Kept](const_node_ptr& node) -> bool {
+            return f16Kept && isReduceF16SupportedOperation(node);
+        },
+        ov::pass::ReduceL1Decomposition);
+    // The f16 Reduce executor accumulates in f32 and rounds once to f16: a reduction it takes in every layout stays
+    // whole instead of being decomposed (ReduceL2) or split into single-axis reductions that each round to f16 (Sum,
+    // Prod).
+    CPU_SET_CALLBACK_COMMON(
+        manager,
+        [](const_node_ptr& node) -> bool {
+            return isReduceF16SupportedOperation(node);
+        },
+        DecomposeReduceL2F16,
+        ConvertReduceSum,
+        ConvertReduceProd);
+#endif
 
     CPU_ENABLE_PASS_COMMON(manager, ov::pass::NormalizeL2Decomposition);
     CPU_ENABLE_PASS_COMMON(manager, ov::pass::ConvertInterpolate1ToInterpolate4);
@@ -1074,6 +1213,13 @@ void Transformations::runLptPasses(const std::vector<ov::element::Type>& default
     CPU_DISABLE_PASS_ARM(lptManager, MVNTransformation);
     CPU_DISABLE_PASS_ARM(lptManager, NormalizeL2Transformation);
     CPU_DISABLE_PASS_ARM(lptManager, RecurrentCellTransformation);
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!hasAvx2Support()) {
+        CPU_DISABLE_PASS_X64(lptManager, ConvolutionTransformation);
+        CPU_DISABLE_PASS_X64(lptManager, GroupConvolutionTransformation);
+        CPU_DISABLE_PASS_X64(lptManager, RecurrentCellTransformation);
+    }
+#endif
     CPU_DISABLE_PASS_ARM(lptManager, ReduceMaxTransformation);
     CPU_DISABLE_PASS_ARM(lptManager, ReduceMeanTransformation);
     CPU_DISABLE_PASS_ARM(lptManager, ReduceMinTransformation);

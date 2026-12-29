@@ -72,7 +72,7 @@ jobs:
     uses: ./.github/workflows/job_build_windows.yml
     with:
       runner: 'aks-win-16-cores-32gb-build'
-      cmake-build-parallel-level: '15'
+      timeout-minutes: 210
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       build-type: 'Release'
       target-branch: ${{ needs.smart_ci.outputs.target_branch }}
@@ -688,7 +688,7 @@ jobs:
           if-no-files-found: 'error'
 
   GPU_Unit_Tests:
-    name: GPU unit tests
+    name: GPU unit tests PTL
     needs: [ Build, Smart_CI ]
     if: ${{ github.event_name != 'merge_group' && fromJSON(needs.smart_ci.outputs.affected_components).GPU }}
     # CM tests (*cm_*) run only in the scheduled job and are excluded everywhere else.
@@ -698,6 +698,16 @@ jobs:
       test-filter: ${{ format('{0}{1}', github.event_name == 'schedule' && '*cm_*-' || '-*cm_*:', '*scatter_nd_update_gpu.dynamic_padded_output*:*border_gpu.basic_zero_input*:*bicubic_zeros_no_align_data1x1*:*bicubic_border_align_batches*:*bilinear_zeros_no_align_data1x1*:*non_zero_gpu.empty_input*:*mark_shape_of_subgraphs.concat_with_empty_tensor_inputs*:*concat_cpu_impl.dynamic_4d_f*:*border_gpu.basic_zero_input_dynamic*:*network_test.model_with_empty_input_is_not_dynamic*:*bicubic_zeros_align_data1x1*:*sdpa_gpu_sink_test.matches_independent_reference*:*permute_f_y_axes_tile.combined/InputShape=(16.32.128.512)*:*fusings_gpu/conv_fp32_multi_eltwise_quantization.basic/1:*cpu_impls/activation_random_test.random/2:*smoke/moe_3gemm_compressed_gpu_random.moe_accuracy_test_random/10') }}
       cache-name: ${{ format('gpu-unit-ptl{0}', github.event_name == 'schedule' && '-cm' || '') }}
       results-artifact-name: 'test-results-unit-gpu'
+
+  GPU_Unit_Tests_Notification:
+    name: GPU unit tests Teams notification
+    needs: [ GPU_Unit_Tests ]
+    if: ${{ always() && github.event_name == 'schedule' && needs.GPU_Unit_Tests.result == 'failure' }}
+    uses: ./.github/workflows/send_teams_message.yml
+    with:
+      title: 'Windows nightly: GPU unit tests failed'
+    secrets:
+      TEAMS_GHA_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
 
   Overall_Status:
     name: ci/gha_overall_status_windows
@@ -712,3 +722,13 @@ jobs:
             contains(needs.*.result, 'cancelled')
           }}
         run: exit 1
+
+  Nightly_Notification:
+    name: Nightly Teams notification
+    needs: [ Overall_Status ]
+    if: ${{ always() && github.event_name == 'schedule' && needs.Overall_Status.result == 'failure' }}
+    uses: ./.github/workflows/send_teams_message.yml
+    with:
+      title: 'Windows nightly failed'
+    secrets:
+      TEAMS_GHA_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}

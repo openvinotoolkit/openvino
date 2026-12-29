@@ -66,10 +66,10 @@ size_t MoE3GemmInt3Gemv::get_nb(const RuntimeParams& params, Projection proj) {
     return nb;
 }
 
-// Most tokens per step for which the u3 batched GEMV beats the OneDNN grouped GEMM on a Qwen3.6-35B-A3B MoE layer. The
-// GEMV is bound by the memory bandwidth, the grouped GEMM by the compute: on the shared memory of an integrated GPU the
-// crossover drops with the EU count (6 tokens on LNL 258V with 64 EUs, about 2 on PTL 386H with 96 EUs), while a
-// discrete GPU stays on the GEMV much longer (about 16 tokens on BMG B570).
+// Most tokens per step for which the u3 batched GEMV beats the OneDNN grouped GEMM on a MoE layer. The GEMV is bound by
+// the memory bandwidth, the grouped GEMM by the compute: on the shared memory of an integrated GPU the crossover drops
+// with the EU count (6 tokens on an integrated GPU with 64 EUs, about 2 on one with 96 EUs), while a discrete GPU stays
+// on the GEMV much longer (about 16 tokens).
 size_t MoE3GemmInt3Gemv::get_default_threshold(const RuntimeParams& params) {
     const auto& info = params.get_device_info();
     if (info.dev_type == cldnn::device_type::discrete_gpu) {
