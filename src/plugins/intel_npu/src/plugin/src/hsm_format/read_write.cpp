@@ -149,7 +149,8 @@ void parse_section(
 
 namespace intel_npu::hsm {
 
-std::pair<HSMSectionsRegistry, std::optional<RuntimeRequirements>> read_from(
+std::tuple<HSMSectionsRegistry, std::optional<RuntimeRequirements>, std::optional<RuntimeRequirementsEvaluationResult>>
+read_from(
     ov::runtime::hsm::Reader& base_reader,
     const std::unordered_map<SectionType, ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>>>& section_readers,
     const std::unordered_map<SectionType, std::shared_ptr<ISectionTypeEvaluator>>& type_evaluators,
@@ -294,7 +295,7 @@ std::pair<HSMSectionsRegistry, std::optional<RuntimeRequirements>> read_from(
         }
     }
 
-    return std::make_pair(registry, runtime_requirements);
+    return std::make_tuple(registry, runtime_requirements, runtime_requirements_evaluation_result);
 }
 
 void write_to(std::ostream& stream, const HSMSectionsRegistry& hsm_sections_registry) {

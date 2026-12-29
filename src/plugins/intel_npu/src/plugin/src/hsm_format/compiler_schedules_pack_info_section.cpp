@@ -208,4 +208,12 @@ std::optional<std::shared_ptr<ISection>> CompilerSchedulesPackInfoSection::decod
     return std::make_shared<CompilerSchedulesPackInfoSection>(std::move(priority_queue), std::move(main_to_inits));
 }
 
+std::vector<SectionID> CompilerSchedulesPackInfoSection::get_priority_queue() const {
+    return m_priority_queue;
+}
+
+std::map<SectionID, SectionID> CompilerSchedulesPackInfoSection::get_main_to_inits() const {
+    return m_main_to_inits;
+}
+
 }  // namespace intel_npu

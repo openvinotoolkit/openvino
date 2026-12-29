@@ -97,12 +97,12 @@ private:
     /**
      * @brief Extracts the compiler main schedule as a tensor.
      */
-    virtual ov::Tensor extract_main_schedule() const = 0;
+    virtual ov::Tensor extract_main_schedule() = 0;
 
     /**
      * @brief If weights separation was used, the init schedules will be extracted as tensors.
      */
-    virtual std::optional<std::vector<ov::Tensor>> extract_init_schedules() const = 0;
+    virtual std::optional<std::vector<ov::Tensor>> extract_init_schedules() = 0;
 
     /**
      * @brief If a batch size was stored, this method will be used to extract it.

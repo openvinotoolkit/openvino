@@ -7,6 +7,7 @@
 #include "compiler_option_support_helper.hpp"
 #include "hsm_format/batch_size_section.hpp"
 #include "hsm_format/compiler_schedule_instance_evaluator.hpp"
+#include "hsm_format/compiler_schedules_pack_info_section.hpp"
 #include "hsm_format/compiler_schedules_sections.hpp"
 #include "hsm_format/compiler_version_section.hpp"
 #include "hsm_format/encrypted_schedules_flag_section.hpp"
@@ -221,11 +222,11 @@ private:
         OPENVINO_ASSERT(is_null_decryption, "A raw blob should not be encrypted or decrypted");
     }
 
-    ov::Tensor extract_main_schedule() const override {
+    ov::Tensor extract_main_schedule() override {
         return m_main_schedule;
     }
 
-    std::optional<std::vector<ov::Tensor>> extract_init_schedules() const override {
+    std::optional<std::vector<ov::Tensor>> extract_init_schedules() override {
         return std::nullopt;
     }
 
@@ -366,13 +367,13 @@ private:
         utils::decrypt_payload(m_compiler_payload, m_config.get<CACHE_ENCRYPTION_CALLBACKS>().decrypt, m_logger);
     }
 
-    ov::Tensor extract_main_schedule() const override {
+    ov::Tensor extract_main_schedule() override {
         const uint64_t main_size = m_metadata->get_main_schedule_size();
 
         return ov::Tensor(m_compiler_payload, ov::Coordinate{0}, ov::Coordinate{main_size});
     }
 
-    std::optional<std::vector<ov::Tensor>> extract_init_schedules() const override {
+    std::optional<std::vector<ov::Tensor>> extract_init_schedules() override {
         const std::optional<std::vector<uint64_t>> init_sizes = m_metadata->get_init_sizes();
         if (!init_sizes.has_value()) {
             return std::nullopt;
@@ -458,7 +459,7 @@ public:
                                const Config& config)
         : IBlobFormatImporter(original_model, backend, config, Logger("HSMFormatImporter", config.get<LOG_LEVEL>())),
           m_tensor_source(tensor_source) {
-        std::tie(m_hsm_sections_registry, m_runtime_requirements) =
+        std::tie(m_hsm_sections_registry, m_runtime_requirements, m_runtime_requirements_evaluation_result) =
             hsm::read_from(base_reader, get_section_readers(), {}, create_instance_evaluators(option_helper));
 
         if (!m_runtime_requirements.has_value()) {
@@ -472,6 +473,7 @@ public:
         verify_valid_sections();
         // TODO deleted comment
         set_tensor_source();
+        select_schedules_to_import();
     }
 
     /**
@@ -556,6 +558,32 @@ private:
         OPENVINO_ASSERT(m_hsm_sections_registry.count_sections_of_type(SectionTypeCode::RUNTIME_REQUIREMENTS) <= 1);
         OPENVINO_ASSERT(m_hsm_sections_registry.count_sections_of_type(SectionTypeCode::COMPILER_SCHEDULES_PACK_INFO) <=
                         1);
+
+        if (m_hsm_sections_registry.has_section_of_type(SectionTypeCode::COMPILER_SCHEDULES_PACK_INFO)) {
+            // Validate its content
+            auto section =
+                m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::COMPILER_SCHEDULES_PACK_INFO);
+            const auto pack_info_section = std::dynamic_pointer_cast<CompilerSchedulesPackInfoSection>(section);
+            OPENVINO_ASSERT(pack_info_section != nullptr);
+
+            const std::vector<SectionID> priority_queue = pack_info_section->get_priority_queue();
+            const std::map<SectionID, SectionID> main_to_inits = pack_info_section->get_main_to_inits();
+
+            // Note: no need to check for duplicates. The decoder of the section is already able to check for that. But
+            // the decoder cannot check the types corresponding to the IDs it parsed, so we're doing that here.
+            for (const SectionID& section_id : priority_queue) {
+                section = m_hsm_sections_registry.retrieve_section(section_id);
+                OPENVINO_ASSERT(section != nullptr && (section->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE ||
+                                                       section->get_type() == SectionTypeCode::DYNAMIC_SCHEDULE));
+            }
+
+            for (const auto& [main_id, inits_id] : main_to_inits) {
+                section = m_hsm_sections_registry.retrieve_section(main_id);
+                OPENVINO_ASSERT(section != nullptr && section->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE);
+                section = m_hsm_sections_registry.retrieve_section(inits_id);
+                OPENVINO_ASSERT(section != nullptr && section->get_type() == SectionTypeCode::ELF_INIT_SCHEDULES);
+            }
+        }
     }
 
     void set_tensor_source() {
@@ -571,6 +599,61 @@ private:
             m_logger.debug("Decrypting a dynamic compiler schedule");
             std::dynamic_pointer_cast<DynamicScheduleSection>(section)->set_tensor_source(m_tensor_source);
         }
+    }
+
+    void select_schedules_to_import() {
+        OPENVINO_ASSERT(m_selected_main_schedule == nullptr);
+        OPENVINO_ASSERT(m_selected_init_schedules == nullptr);
+
+        const auto schedules_pack_info_section = std::dynamic_pointer_cast<CompilerSchedulesPackInfoSection>(
+            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::COMPILER_SCHEDULES_PACK_INFO));
+        if (!schedules_pack_info_section) {
+            const auto main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(
+                m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
+            if (main_schedule_section) {
+                m_selected_main_schedule = main_schedule_section;
+                m_selected_init_schedules = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
+                    m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
+                return;
+            }
+
+            m_selected_main_schedule =
+                m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE);
+            return;
+        }
+
+        // Follow the priority queue and select the first supported main schedule
+        OPENVINO_ASSERT(m_runtime_requirements_evaluation_result.has_value());
+        const std::vector<SectionID> priority_queue = schedules_pack_info_section->get_priority_queue();
+
+        for (const SectionID& section_id : priority_queue) {
+            const std::shared_ptr<ISection> section = m_hsm_sections_registry.retrieve_section(section_id);
+            OPENVINO_ASSERT(section != nullptr && (section->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE ||
+                                                   section->get_type() == SectionTypeCode::DYNAMIC_SCHEDULE));
+
+            if (m_runtime_requirements_evaluation_result->instance_evaluations.contains(section_id) &&
+                m_runtime_requirements_evaluation_result->instance_evaluations.at(section_id) ==
+                    ov::CompatibilityCheck::SUPPORTED) {
+                m_selected_main_schedule = section;
+
+                if (m_selected_main_schedule->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE) {
+                    // Look for the associated init schedules section
+                    const std::map<SectionID, SectionID> main_to_inits =
+                        schedules_pack_info_section->get_main_to_inits();
+
+                    m_selected_init_schedules =
+                        main_to_inits.contains(section_id)
+                            ? std::dynamic_pointer_cast<ELFInitSchedulesSection>(
+                                  m_hsm_sections_registry.retrieve_section(main_to_inits.at(section_id)))
+                            : nullptr;
+                }
+                return;
+            }
+        }
+
+        OPENVINO_THROW(
+            "Did not find any compiler schedule whose runtime requirements have been evaluated to \"SUPPORTED\". This "
+            "may indicate a problem with the compatibility requriements expression or a code logic error.");
     }
 
     /**
@@ -612,24 +695,26 @@ private:
         }
     }
 
-    ov::Tensor extract_main_schedule() const override {
-        const auto main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(
-            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
-        if (main_schedule_section) {
-            return main_schedule_section->get_schedule();
+    ov::Tensor extract_main_schedule() override {
+        OPENVINO_ASSERT(m_selected_main_schedule != nullptr, MISSING_MAIN_SCHEDULE_MESSAGE);
+
+        const auto elf_main_schedule_section =
+            std::dynamic_pointer_cast<ELFMainScheduleSection>(m_selected_main_schedule);
+        if (elf_main_schedule_section) {
+            return elf_main_schedule_section->get_schedule();
         }
 
-        const auto dynamic_schedule_section = std::dynamic_pointer_cast<DynamicScheduleSection>(
-            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
-        OPENVINO_ASSERT(dynamic_schedule_section, MISSING_MAIN_SCHEDULE_MESSAGE);
+        const auto dynamic_schedule_section =
+            std::dynamic_pointer_cast<DynamicScheduleSection>(m_selected_main_schedule);
+        OPENVINO_ASSERT(
+            dynamic_schedule_section,
+            "Logic error: the schedule section selected for import is not an ELF main schedule nor a dynamic one.");
         return dynamic_schedule_section->get_schedule();
     }
 
-    std::optional<std::vector<ov::Tensor>> extract_init_schedules() const override {
-        const auto init_schedules_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
-            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
-
-        return init_schedules_section ? std::make_optional(init_schedules_section->get_schedules()) : std::nullopt;
+    std::optional<std::vector<ov::Tensor>> extract_init_schedules() override {
+        return m_selected_init_schedules != nullptr ? std::make_optional(m_selected_init_schedules->get_schedules())
+                                                    : std::nullopt;
     }
 
     std::optional<int64_t> extract_batch_size() const override {
@@ -661,41 +746,50 @@ private:
             return std::nullopt;
         }
 
-        // Look for the runtime requirements of the ELF main/dynamic schedule. The checks performed previously
-        // should already guarantee that only one instance of these section types exists
+        OPENVINO_ASSERT(m_selected_main_schedule != nullptr);
+        const SectionID main_schedule_section_id = m_selected_main_schedule->get_id().value();
+
         const std::map<SectionID, std::string> sections_requirements =
             m_runtime_requirements->get_sections_requirements();
-        const std::unordered_map<SectionID, SectionType> section_id_to_type_mapping =
-            m_runtime_requirements->get_section_id_to_type_mapping();
-
-        for (const auto& [section_id, section_requirements] : sections_requirements) {
-            if (section_id_to_type_mapping.at(section_id) == SectionType(SectionTypeCode::ELF_MAIN_SCHEDULE) ||
-                section_id_to_type_mapping.at(section_id) == SectionType(SectionTypeCode::DYNAMIC_SCHEDULE)) {
-                // Strip the "[]" if applicable
-                const size_t section_requirements_size = section_requirements.size();
-                if (section_requirements_size >= BRACKETS_SIZE && section_requirements.at(0) == OPEN_BRACKET &&
-                    section_requirements.at(section_requirements_size - 1) == CLOSE_BRACKET) {
-                    return section_requirements.substr(1, section_requirements_size - 2);
-                }
-                return section_requirements;
-            }
+        if (!sections_requirements.contains(main_schedule_section_id)) {
+            return std::nullopt;
         }
 
-        return std::nullopt;
+        // Make sure the type is correct
+        const std::unordered_map<SectionID, SectionType> section_id_to_type_mapping =
+            m_runtime_requirements->get_section_id_to_type_mapping();
+        OPENVINO_ASSERT(
+            section_id_to_type_mapping.contains(main_schedule_section_id) &&
+            (section_id_to_type_mapping.at(main_schedule_section_id) == SectionTypeCode::ELF_MAIN_SCHEDULE ||
+             section_id_to_type_mapping.at(main_schedule_section_id) == SectionTypeCode::DYNAMIC_SCHEDULE));
+
+        const std::string section_requirements = sections_requirements.at(main_schedule_section_id);
+
+        // Strip the "[]" if applicable
+        const size_t section_requirements_size = section_requirements.size();
+        if (section_requirements_size >= BRACKETS_SIZE && section_requirements.starts_with(OPEN_BRACKET) &&
+            section_requirements.ends_with(CLOSE_BRACKET)) {
+            return section_requirements.substr(1, section_requirements_size - 2);
+        }
+        return section_requirements;
     }
 
     std::optional<BlobType> extract_blob_type() const override {
-        if (m_hsm_sections_registry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE)) {
+        OPENVINO_ASSERT(m_selected_main_schedule != nullptr);
+        if (m_selected_main_schedule->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE) {
             return BlobType::ELF;
         }
 
-        OPENVINO_ASSERT(m_hsm_sections_registry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
+        OPENVINO_ASSERT(m_selected_main_schedule->get_type() == SectionTypeCode::DYNAMIC_SCHEDULE);
         return BlobType::BYTECODE;
     }
 
     HSMSectionsRegistry m_hsm_sections_registry;
     std::optional<RuntimeRequirements> m_runtime_requirements;
+    std::optional<RuntimeRequirementsEvaluationResult> m_runtime_requirements_evaluation_result;
     std::shared_ptr<ov::Tensor> m_tensor_source;
+    std::shared_ptr<ISection> m_selected_main_schedule;
+    std::shared_ptr<ELFInitSchedulesSection> m_selected_init_schedules;
 };
 
 }  // namespace
