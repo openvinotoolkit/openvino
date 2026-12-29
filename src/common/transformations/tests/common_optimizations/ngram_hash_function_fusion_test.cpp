@@ -79,7 +79,7 @@ ParameterVector make_tokens(const HashGraphConfig& c, element::Type type = eleme
     return tokens;
 }
 
-// The traced Qwen4ExpTextNGramEmbedding / Engram hash: per order an XOR chain, FloorMod by the head vocab sizes,
+// The traced ExpTextNGramEmbedding / Engram hash: per order an XOR chain, FloorMod by the head vocab sizes,
 // offsets, and a Concat of all orders on the last axis.
 std::shared_ptr<Model> make_hash_model(const HashGraphConfig& c,
                                        const HashTables& t,

@@ -56,6 +56,13 @@
 
 #if defined(OPENVINO_ARCH_ARM64)
 #    include <cpu/aarch64/cpu_isa_traits.hpp>
+
+#    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
+#endif
+
+#if defined(OV_CPU_WITH_ACL)
+#    include "fake_quantize.h"
+#    include "nodes/executors/common/common_utils.hpp"
 #endif
 
 using namespace dnnl;
@@ -282,6 +289,12 @@ bool Convolution::canBeExecutedInInt8() const {
 }
 
 const std::vector<impl_desc_type>& Convolution::getDefaultImplPriority() {
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::with_cpu_x86_avx2()) {
+        static const std::vector<impl_desc_type> referencePriorities = {impl_desc_type::ref_any, impl_desc_type::ref};
+        return referencePriorities;
+    }
+#endif
     static const std::vector<impl_desc_type> priorities = {
         impl_desc_type::unknown,
         impl_desc_type::dw_acl,
@@ -309,18 +322,10 @@ const std::vector<impl_desc_type>& Convolution::getDefaultImplPriority() {
         impl_desc_type::jit_avx2_dw,
         impl_desc_type::jit_avx2_1x1,
         impl_desc_type::jit_avx2,
-        impl_desc_type::jit_avx_dw,
-        impl_desc_type::jit_avx_1x1,
-        impl_desc_type::jit_avx,
-        impl_desc_type::jit_sse42_dw,
-        impl_desc_type::jit_sse42_1x1,
-        impl_desc_type::jit_sse42,
         impl_desc_type::gemm_any,
         impl_desc_type::gemm_blas,
         impl_desc_type::gemm_avx512,
         impl_desc_type::gemm_avx2,
-        impl_desc_type::gemm_avx,
-        impl_desc_type::gemm_sse42,
         impl_desc_type::jit_gemm,
         impl_desc_type::ref_any,
         impl_desc_type::ref,
@@ -592,7 +597,55 @@ static MemoryPtr memoryViewToVector(const std::vector<T>& vec, const dnnl::engin
 }
 
 bool Convolution::canFuse(const NodePtr& node) const {
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::with_cpu_x86_avx2()) {
+        return false;
+    }
+#endif
+#if defined(OPENVINO_ARCH_ARM64)
+    if (aarch64::Int8ConvolutionExecutor::hasU8PerTensorZeroPoint(getOriginalInputPrecisionAtPort(0),
+                                                                  m_attrs.inputZeroPointsType)) {
+        if (node->getType() == Type::FakeQuantize) {
+            if (node->getOriginalOutputPrecisionAtPort(0) != ov::element::u8) {
+                return false;
+            }
+        } else {
+            const auto child = node->getChildEdges().size() == 1 ? node->getChildEdgeAt(0)->getChild() : nullptr;
+            bool feedsU8FakeQuantize = child != nullptr && child->getType() == Type::FakeQuantize &&
+                                       child->getOriginalOutputPrecisionAtPort(0) == ov::element::u8;
+#    if defined(OV_CPU_WITH_ACL)
+            if (feedsU8FakeQuantize) {
+                const auto* fq = dynamic_cast<const FakeQuantize*>(child.get());
+                feedsU8FakeQuantize = fq != nullptr && canFoldFakeQuantize(fq->getInputScale(),
+                                                                           fq->getInputShift(),
+                                                                           fq->getOutputScale(),
+                                                                           fq->getOutputShift());
+            }
+#    endif
+            if (!feedsU8FakeQuantize) {
+                return false;
+            }
+        }
+    }
+#endif
 #if defined(OV_CPU_WITH_ACL)
+    // ACL int8 convolution (u8/i8 activations) applies a fused FakeQuantize only through the destination scale and
+    // zero point, so only a FakeQuantize whose input and output stages fold into them can be fused
+    // (see ACLConvolutionExecutor). Floating-point convolutions keep the generic FakeQuantize post-op, but only a
+    // per-tensor one: oneDNN gemm convolution on ARM crashes on a per-channel FakeQuantize post-op.
+    if (const auto* fq = dynamic_cast<const FakeQuantize*>(node.get())) {
+        if (any_of(getOriginalInputPrecisionAtPort(0), ov::element::u8, ov::element::i8)) {
+            if (!canFoldFakeQuantize(fq->getInputScale(),
+                                     fq->getInputShift(),
+                                     fq->getOutputScale(),
+                                     fq->getOutputShift())) {
+                return false;
+            }
+        } else if (fq->getBroadcastingPolicy() != FakeQuantize::BroadcastingPolicy::PerTensor) {
+            return false;
+        }
+    }
+
     // A Multiply by a constant is not fused: Eltwise::fuseInto() fills its scales only where
     // canBePerformedAsScaleShift() holds (x86 only), and a post-op with empty scales fails to compose.
     auto isSwish = [](const NodePtr& n) -> bool {
@@ -906,8 +959,8 @@ void Convolution::initializeInputZeroPoints(const uint8_t* inputZpData, const si
 }
 
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
-void Convolution::initializeInputZeroPointsACL(int32_t zeroPoint) {
-    CPU_NODE_ASSERT(inputZeroPoints.empty() && legacyInputZeroPoints.empty(), "input zero points are already set");
+void Convolution::initializeArmInputZeroPoint(uint8_t zeroPoint) {
+    CPU_NODE_ASSERT(m_attrs.inputZeroPointsType == ZeroPointsType::None, "input zero points are already set");
     m_attrs.inputZeroPoint = zeroPoint;
     m_attrs.inputZeroPointsType = ZeroPointsType::PerTensor;
 }

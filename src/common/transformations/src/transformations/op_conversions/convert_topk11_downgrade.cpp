@@ -19,7 +19,7 @@ ov::pass::ConvertTopK11ToTopK3::ConvertTopK11ToTopK3() {
 
     const auto topk_v11_pattern = ov::pass::pattern::wrap_type<v11::TopK>();
 
-    const matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    const matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto topk_v11 = ov::as_type_ptr<v11::TopK>(m.get_match_root());
         if (!topk_v11 || transformation_callback(topk_v11)) {
             return false;

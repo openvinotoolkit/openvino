@@ -478,6 +478,11 @@ void printFunctionBody(intel_npu::vm::Span<uint8_t> body, size_t indentLevel = 0
             printInstruction("buffer.copy", {dstRegNum, srcRegNum});
             break;
         }
+        case OpCode::GET_DEVICE_TILE_COUNT: {
+            const auto dstRegNum = getOperand(body.begin(), 0);
+            printInstruction("get_device_tile_count", {dstRegNum});
+            break;
+        }
         case OpCode::ADD_F64: {
             const auto dstRegNum = getOperand(body.begin(), 0);
             const auto srcReg1Num = getOperand(body.begin(), 1);
@@ -860,7 +865,7 @@ intel_npu::vm::Version intel_npu::vm::BytecodeReader::getMinSupportedVersion() {
 }
 
 intel_npu::vm::Version intel_npu::vm::BytecodeReader::getMaxSupportedVersion() {
-    return Version{1, 2, 0};
+    return Version{1, 3, 0};
 }
 
 intel_npu::vm::SectionHeaderTable& intel_npu::vm::BytecodeReader::getSectionHeaderTable() {
