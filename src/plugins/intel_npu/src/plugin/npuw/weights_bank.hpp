@@ -39,6 +39,22 @@ class LLMCompiledModel;
 class CompiledModel;
 namespace weights {
 
+// In-memory bank key for weights of a submodel that was compiled off-device (no physical device to allocate on, so
+// the weights stay in plain host memory). Deliberately distinct from "CPU": a real CPU submodel and an explicit
+// NPUW_WEIGHTS_BANK_ALLOC=CPU must not be mixed up with weights that only wait for an NPU on the importing host.
+inline constexpr const char* kOffDeviceBank = "OFF_DEVICE";
+
+// Single predicate for "plain host memory" banks
+inline bool is_host_bank(const std::string& bank_key) {
+    return bank_key == "CPU" || bank_key == kOffDeviceBank;
+}
+
+// Name of the bank in a blob. The blob format is unchanged: the off-device bank is written under the un-indexed
+// "NPU" key, which every reader already resolves for any "NPU.<n>" request (see Bank::get()).
+inline std::string wire_bank_name(const std::string& bank_key) {
+    return bank_key == kOffDeviceBank ? std::string("NPU") : bank_key;
+}
+
 class Bank : public WeightSharingContextAccessor {
 public:
     static constexpr ov::npuw::orc::TypeId kOrcType =
@@ -108,7 +124,12 @@ private:
                           const ov::AnyMap& params);
     void bind_views(DeviceBank& device_bank, const Views& views, const std::string& device);
 
-    void evaluate_cpu(DeviceBank& device_bank, const Pending& to_process, bool defer_detach);
+    void evaluate_cpu(DeviceBank& device_bank,
+                      const Pending& to_process,
+                      const std::string& bank_key,
+                      bool defer_detach);
+    // NPUW_WEIGHTS_BANK_ALLOC overrides the bank of every device except the off-device one
+    std::string bank_key_for(const std::string& device) const;
     void evaluate_and_allocate_on_device(DeviceBank& device_bank,
                                          Pending to_process,
                                          const std::string& device,

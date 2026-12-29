@@ -617,6 +617,34 @@ TEST_F(WeightsBankAliasTest, SharedSourceRemainsValidAcrossDeviceBanks) {
     EXPECT_EQ(static_cast<const uint8_t*>(m_bank->get(second, "NPU.1").data())[0], 1);
 }
 
+TEST_F(WeightsBankAliasTest, OffDeviceReshapedConstantsUseHostAllocations) {
+    const auto base = make_u8_const({4, 8});
+    const auto owner = m_bank->registerLT(LazyTensor(base), ov::npuw::weights::kOffDeviceBank);
+    const auto reshaped =
+        m_bank->registerLT(LazyTensor(reshape_const(base, {2, 16})), ov::npuw::weights::kOffDeviceBank);
+    ASSERT_NE(owner, reshaped);
+    ASSERT_NO_THROW(m_bank->evaluate_and_allocate());
+    EXPECT_EQ(m_context->host_allocations(), 0u);
+    const auto first = m_bank->get(owner, ov::npuw::weights::kOffDeviceBank);
+    const auto second = m_bank->get(reshaped, ov::npuw::weights::kOffDeviceBank);
+    EXPECT_EQ(first.get_shape(), (ov::Shape{4, 8}));
+    EXPECT_EQ(second.get_shape(), (ov::Shape{2, 16}));
+    EXPECT_EQ(std::memcmp(first.data(), second.data(), first.get_byte_size()), 0);
+    EXPECT_FALSE(m_bank->is_remote(owner));
+    EXPECT_FALSE(m_bank->is_remote(reshaped));
+}
+
+TEST_F(WeightsBankAliasTest, SharedSourceRemainsValidAcrossOffDeviceAndNpuBanks) {
+    const LazyTensor tensor(make_u8_const({4, 8}));
+    const auto offline = m_bank->registerLT(tensor, ov::npuw::weights::kOffDeviceBank);
+    const auto npu = m_bank->registerLT(tensor, "NPU");
+    ASSERT_NO_THROW(m_bank->evaluate_and_allocate());
+    EXPECT_EQ(m_context->host_allocations(), 1u);
+    const auto offline_tensor = m_bank->get(offline, ov::npuw::weights::kOffDeviceBank);
+    const auto npu_tensor = m_bank->get(npu, "NPU");
+    EXPECT_EQ(std::memcmp(offline_tensor.data(), npu_tensor.data(), offline_tensor.get_byte_size()), 0);
+}
+
 TEST_F(WeightsBankAliasTest, DetachedHandlesKeepTheirOwners) {
     const auto first_base = make_u8_const({4, 8});
     const auto second_base = make_u8_const({4, 8});
