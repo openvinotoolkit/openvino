@@ -1047,8 +1047,11 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
         // Dispatch group: resolve the winner for the requested (or default) id and make it primary
         // (design 3.5/3.7). Ids need no translation - the winner adopts the canonical ones below.
         if (desc.is_dispatch_group()) {
-            const auto winner =
-                resolve_dispatch_winner_unsafe(device_name, desc, device_id, &probe_libraries, /*allow_early_exit=*/true);
+            const auto winner = resolve_dispatch_winner_unsafe(device_name, 
+                                                               desc,
+                                                               device_id,
+                                                               &probe_libraries,
+                                                               /*allow_early_exit=*/true);
             OPENVINO_ASSERT(winner.has_value(),
                             "No registered candidate library can serve device \"",
                             device_name,
