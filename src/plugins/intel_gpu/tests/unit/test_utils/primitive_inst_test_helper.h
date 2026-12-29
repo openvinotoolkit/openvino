@@ -26,6 +26,9 @@ public:
     static void do_runtime_in_place_crop(const std::shared_ptr<primitive_inst>& inst) {
         inst->do_runtime_in_place_crop();
     }
+    static void set_node(const std::shared_ptr<primitive_inst>& inst, const program_node* node) {
+        inst->_node = node;
+    }
     static bool need_reset_output_memory(const std::shared_ptr<primitive_inst>& inst) {
         return inst->need_reset_output_memory();
     }
