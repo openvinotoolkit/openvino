@@ -150,7 +150,8 @@ TEST_P(SDPA3DBatchMaskTest, MatchesReference) {
     const auto& p = GetParam();
     auto core = ov::test::utils::PluginCache::get().core();
     // The shape that exposes the mask bug first, then equal lengths, a single-token step, batch 1 (the control), and an odd length.
-    const std::vector<Step> steps = {{10, 1024, 77}, {4, 64, 64}, {3, 1, 200}, {1, 128, 128}, {2, 33, 77}};
+    // The last step has a tight mask row pitch (144 B) and an off-64B batch slice: the 2D mask block read must stay off it.
+    const std::vector<Step> steps = {{10, 1024, 77}, {4, 64, 64}, {3, 1, 200}, {1, 128, 128}, {2, 33, 77}, {2, 17, 72}};
 
     ov::CompiledModel gpu_model;
     ov::InferRequest gpu;
@@ -231,7 +232,7 @@ TEST_P(SDPA3DBatchMaskTest, MatchesReference) {
 std::vector<SDPA3DMaskParams> make_params() {
     std::vector<SDPA3DMaskParams> params;
     for (const bool dynamic : {true, false}) {
-        for (const size_t head_size : {64, 128}) {
+        for (const size_t head_size : {64, 72, 128}) {
             for (const auto mask : {MaskKind::PER_BATCH, MaskKind::BATCH1, MaskKind::RANK2, MaskKind::NONE}) {
                 params.push_back({head_size, mask, dynamic});
             }
