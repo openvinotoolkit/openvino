@@ -56,6 +56,9 @@ std::shared_ptr<ov::Model> ov::mock_auto_plugin::tests::BaseTest::create_dynamic
 
 ov::mock_auto_plugin::tests::BaseTest::BaseTest(const MODELTYPE modelType) {
     set_log_level("LOG_NONE");
+    // Fresh priority-reservation state per fixture: Plugin::m_priority_map is static and leaks
+    // across tests in the single unit-test process, skewing select_device candidates.
+    ov::mock_auto_plugin::Plugin::reset_priority_map();
     if (modelType == MODELTYPE::DYNAMIC)
         model = create_dynamic_output_model();
     else
