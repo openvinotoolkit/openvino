@@ -1,0 +1,38 @@
+ir_version: 10
+producer_name: "OpenVINO ONNX Frontend"
+graph {
+  node {
+    input: "X"
+    output: "Y"
+    op_type: "Celu"
+    attribute {
+      name: "alpha"
+      f: 1073741824.0
+      type: FLOAT
+    }
+  }
+  name: "graph"
+  initializer {
+    dims: 2
+    data_type: 16
+    raw_data: "\200\277\000?"
+    name: "X"
+  }
+  output {
+    name: "Y"
+    type {
+      tensor_type {
+        elem_type: 16
+        shape {
+          dim {
+            dim_value: 2
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 28
+}

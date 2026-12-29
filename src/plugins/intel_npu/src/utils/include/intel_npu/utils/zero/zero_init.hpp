@@ -29,33 +29,36 @@ public:
 
     ~ZeroInitStructsHolder() = default;
 
-    inline const std::shared_ptr<ZeroDriver>& getZeroDriver() const {
+    inline std::shared_ptr<IDriver> getZeroDriver() const {
         return _driver;
     }
-    inline const std::shared_ptr<ZeroDevice>& getZeroDevice() const {
+    inline std::shared_ptr<IDevice> getZeroDevice() const {
         return _device;
     }
-    inline const std::shared_ptr<ZeroContext>& getZeroContext() const {
+    inline std::shared_ptr<IContext> getZeroContext() const {
         return _context;
     }
 
     inline ze_driver_handle_t getDriver() const {
-        return _driver->getDriver();
+        return static_cast<ze_driver_handle_t>(_driver->getHandle());
     }
     inline ze_device_handle_t getDevice() const {
-        return _device->getHandle();
+        return static_cast<ze_device_handle_t>(_device->getHandle());
     }
     inline ze_context_handle_t getContext() const {
-        return _context->getHandle();
+        return static_cast<ze_context_handle_t>(_context->getHandle());
+    }
+    inline std::shared_ptr<IExtTables> getExtTables() const {
+        return _driver->getExtTables();
     }
     inline ze_graph_dditable_ext_curr_t& getGraphDdiTable() const {
-        return _driver->getGraphDdiTable();
+        return *_driver->getExtTables()->getGraphExt();
     }
     inline ze_command_queue_npu_dditable_ext_curr_t& getCommandQueueDdiTable() const {
-        return _driver->getCommandQueueDdiTable();
+        return *_driver->getExtTables()->getCommandQueueExt();
     }
     inline ze_graph_profiling_dditable_ext_curr_t& getProfilingDdiTable() const {
-        return _driver->getProfilingDdiTable();
+        return *_driver->getExtTables()->getProfilingExt();
     }
     inline uint32_t getDriverVersion() const {
         return _driver->getDriverVersion();
@@ -64,7 +67,7 @@ public:
         return _driver->getMutableCommandListExtVersion();
     }
     inline ze_api_version_t getZeDrvApiVersion() const {
-        return _driver->getZeDrvApiVersion();
+        return static_cast<ze_api_version_t>(_driver->getApiVersion());
     }
     inline bool isCommandQueueExtSupported() const {
         return _driver->isCommandQueueExtSupported();
@@ -86,6 +89,9 @@ public:
     }
     inline bool isCommandQueueQosSupported() const {
         return _driver->isCommandQueueQosSupported();
+    }
+    inline bool isCommandQueueDeviceSyncSupported() const {
+        return _driver->isCommandQueueDeviceSyncSupported();
     }
     inline uint32_t getCommandQueueGroupOrdinal() const {
         return _device->getCommandQueueGroupOrdinal();
@@ -113,7 +119,7 @@ public:
         return _context->getZeroMemPool();
     }
 
-    inline ze_device_graph_properties_t getCompilerProperties() {
+    inline IDevice::CompilerProperties getCompilerProperties() {
         return _device->getCompilerProperties();
     }
 

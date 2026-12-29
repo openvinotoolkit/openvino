@@ -10,6 +10,7 @@
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "cpu_memory.h"
 #include "cpu_types.h"
@@ -36,6 +37,9 @@ struct InnerProductKey {
     VectorDims zp_shape;
     dnnl::memory::data_type zp_dt = dnnl::memory::data_type::f32;
     size_t src_dyn_quant_group_size = 0;
+    // For callers that run exec(arg_set, ...) from several threads at once: each argument set gets its own
+    // scratchpad.
+    bool concurrent = false;
 
     [[nodiscard]] size_t hash() const;
     bool operator==(const InnerProductKey& rhs) const;
@@ -60,7 +64,14 @@ public:
 
     InnerProduct& operator=(InnerProduct&&) = delete;
 
-    void exec(void* src, void* dst, void* weight, void* bias = nullptr, void* scale = nullptr, void* zp = nullptr);
+    void exec(void* src, void* dst, void* weight, void* bias = nullptr, void* scale = nullptr, void* zp = nullptr) {
+        exec(0, src, dst, weight, bias, scale, zp);
+    }
+
+    // Concurrent calls (InnerProductKey::concurrent) need an argument set each (memory handles and
+    // scratchpad): the caller of exec(arg_set, ...) owns that set for the duration of the call.
+    void reserve_arg_sets(size_t arg_sets);
+    void exec(size_t arg_set, void* src, void* dst, void* weight, void* bias, void* scale, void* zp);
 
     [[nodiscard]] dnnl::memory::desc get_weights_md() const {
         return m_wei_md;
@@ -79,22 +90,20 @@ private:
     void init_w_scales(const VectorDims& scale_shape);
     void init_w_zp(const VectorDims& zp_shape, dnnl::memory::data_type data_type);
 
-    static std::unordered_map<int, dnnl::memory> make_args(dnnl::memory& src,
-                                                           dnnl::memory& dst,
-                                                           dnnl::memory& weight,
-                                                           dnnl::memory& bias,
-                                                           dnnl::memory& scale,
-                                                           dnnl::memory& zp);
+    [[nodiscard]] std::unordered_map<int, dnnl::memory> make_args() const;
 
+    dnnl::engine m_eng;
     dnnl::stream m_stream;
     dnnl::primitive m_prim;
     dnnl::memory::desc m_input_md;
     dnnl::memory::desc m_output_md;
     dnnl::memory::desc m_wei_md;
+    dnnl::memory::desc m_bias_md;
     dnnl::memory::desc m_scale_md;
     dnnl::memory::desc m_zp_md;
+    dnnl::memory::desc m_scratchpad_md;
     dnnl::primitive_attr m_attr;
-    std::unordered_map<int, dnnl::memory> m_args;
+    std::vector<std::unordered_map<int, dnnl::memory>> m_args;
     impl_desc_type m_impl_type = impl_desc_type::unknown;
 };
 

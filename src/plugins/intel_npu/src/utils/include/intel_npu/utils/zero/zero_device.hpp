@@ -11,13 +11,14 @@
 #include <string>
 
 #include "intel_npu/utils/logger/logger.hpp"
+#include "intel_npu/utils/zero/iext_tables.hpp"
+#include "intel_npu/utils/zero/idevice.hpp"
+#include "intel_npu/utils/zero/idriver.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/runtime/properties.hpp"
 
 namespace intel_npu {
-
-class ZeroDriver;
 
 /**
  * @brief An NPU device found on the level zero driver.
@@ -25,56 +26,48 @@ class ZeroDriver;
  * It holds the device handle and what is known about the device: the properties, the queue group and the external
  * memory support.
  */
-class ZeroDevice final {
+class ZeroDevice final : public IDevice {
 public:
-    struct Properties {
-        uint32_t deviceId;
-        uint32_t subdeviceId;
-        uint32_t numSlices;
-    };
-
-    ZeroDevice(const std::shared_ptr<ZeroDriver>& driver, ze_device_handle_t deviceHandle);
+    ZeroDevice(const std::shared_ptr<IDriver>& driver, ze_device_handle_t deviceHandle);
 
     ZeroDevice(const ZeroDevice&) = delete;
     ZeroDevice& operator=(const ZeroDevice&) = delete;
 
     ~ZeroDevice() = default;
 
-    inline ze_device_handle_t getHandle() const {
+    void* getHandle() const override {
         return _device_handle;
     }
-    inline uint32_t getCommandQueueGroupOrdinal() const {
+    std::shared_ptr<IDriver> getDriver() const override;
+    inline uint32_t getCommandQueueGroupOrdinal() const override {
         return _command_queue_group_ordinal;
     }
-    inline bool isExternalMemoryStandardAllocationSupported() const {
+    inline bool isExternalMemoryStandardAllocationSupported() const override {
         return _external_memory_standard_allocation_supported;
     }
-    inline bool isExternalMemoryFdWin32Supported() const {
+    inline bool isExternalMemoryFdWin32Supported() const override {
         return _external_memory_fd_win32_supported;
     }
 
-    std::string getName() const;
-    std::string getFullDeviceName() const;
-    ov::device::UUID getUuid() const;
-    ov::device::LUID getLUID() const;
-    uint32_t getSubDevId() const;
-    uint32_t getMaxNumSlices() const;
-    ov::device::PCIInfo getPciInfo() const;
-    std::map<ov::element::Type, float> getGops() const;
-    ov::device::Type getDeviceType() const;
-    Properties getProperties() const;
+    std::string getName() const override;
+    std::string getFullDeviceName() const override;
+    ov::device::UUID getUuid() const override;
+    ov::device::LUID getLUID() const override;
+    uint32_t getSubDevId() const override;
+    uint32_t getMaxNumSlices() const override;
+    ov::device::PCIInfo getPciInfo() const override;
+    std::map<ov::element::Type, float> getGops() const override;
+    ov::device::Type getDeviceType() const override;
+    DeviceProperties getDeviceProperties() const override;
 
-    bool validateCompatibilityDescriptor(const std::string& compatibilityDescriptor) const;
+    bool validateCompatibilityDescriptor(const std::string& compatibilityDescriptor) const override;
 
-    /**
-     * @brief Tells if the driver reports the device as lost.
-     */
-    bool isLost() const;
+    bool isLost() const override;
 
-    ze_device_graph_properties_t getCompilerProperties();
+    CompilerProperties getCompilerProperties() const override;
 
 private:
-    std::shared_ptr<ZeroDriver> _driver;
+    std::shared_ptr<IDriver> _driver;
     ze_device_handle_t _device_handle = nullptr;
 
     ze_device_properties_t _device_properties = {};
@@ -90,8 +83,8 @@ private:
     bool _external_memory_fd_win32_supported = false;
     uint32_t _command_queue_group_ordinal = 0;
 
-    std::optional<ze_device_graph_properties_t> _compiler_properties = std::nullopt;
-    std::mutex _mutex;
+    mutable std::optional<CompilerProperties> _compiler_properties = std::nullopt;
+    mutable std::mutex _mutex;
 
     Logger _log;
 };

@@ -750,7 +750,9 @@ KERNEL(sdpa_opt)(
                 // Final maximum value of qk after reduction across all subgroups
                 qk_max[seq_idx] = sub_group_reduce_max(qk_max[seq_idx]);
             #ifdef HAS_SINK_INPUT
-                qk_max[seq_idx] = qk_max[seq_idx] > sink_ptr[b1_idx] ? qk_max[seq_idx] : sink_ptr[b1_idx];
+                // The finalization sums the partitions, so only the first one takes the sink into account.
+                if (partition_idx == 0)
+                    qk_max[seq_idx] = qk_max[seq_idx] > sink_ptr[b1_idx] ? qk_max[seq_idx] : sink_ptr[b1_idx];
             #endif
             }
 #else
@@ -783,7 +785,8 @@ KERNEL(sdpa_opt)(
             for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
                 qk_max[seq_idx] = qk_max_vals[seq_idx * SUBGROUPS_PER_WG];
             #ifdef HAS_SINK_INPUT
-                qk_max[seq_idx] = qk_max[seq_idx] > sink_ptr[b1_idx] ? qk_max[seq_idx] : sink_ptr[b1_idx];
+                if (partition_idx == 0)
+                    qk_max[seq_idx] = qk_max[seq_idx] > sink_ptr[b1_idx] ? qk_max[seq_idx] : sink_ptr[b1_idx];
             #endif
             }
 #endif
@@ -822,7 +825,8 @@ KERNEL(sdpa_opt)(
                 // Find the final sum of all exp_sum[seq_idx] values in workgroup
                 exp_sum[seq_idx] = sub_group_reduce_add(exp_sum[seq_idx]);
                 #ifdef HAS_SINK_INPUT
-                exp_sum[seq_idx] += (native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx] - qk_max[seq_idx])));
+                if (partition_idx == 0)
+                    exp_sum[seq_idx] += (native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx] - qk_max[seq_idx])));
                 #endif
             }
 #else
@@ -855,7 +859,8 @@ KERNEL(sdpa_opt)(
             unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
                 exp_sum[seq_idx] = qk_sum_vals[seq_idx * SUBGROUPS_PER_WG];
                 #ifdef HAS_SINK_INPUT
-                exp_sum[seq_idx] += (native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx] - qk_max[seq_idx])));
+                if (partition_idx == 0)
+                    exp_sum[seq_idx] += (native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx] - qk_max[seq_idx])));
                 #endif
             }
 #endif
@@ -3144,7 +3149,12 @@ KERNEL(sdpa_opt_finalization_stage)(
     __global OUTPUT_TYPE* output,
     const __global SOFTMAX_ACCUMULATOR_TYPE* exp_sums,
     const __global SOFTMAX_ACCUMULATOR_TYPE* max_logits,
+#if TMP_OUT_F32
+    // The f32 partition outputs of the sdpa_ocl GQA decode stage (GQA_DECODE).
+    const __global float* tmp_out,
+#else
     const __global OUTPUT_TYPE* tmp_out,
+#endif
     const uint num_of_partitions) {
     const uint batch_idx = get_global_id(0);
     const uint b0_idx = batch_idx / NUM_HEADS;
@@ -3216,12 +3226,16 @@ KERNEL(sdpa_opt_finalization_stage)(
                                         b1_idx * (TARGET_SEQ_LEN * num_of_partitions * V_HEAD_SIZE) +
                                         target_seq_idx * (num_of_partitions * V_HEAD_SIZE) +
                                         partition_idx * (V_HEAD_SIZE) + local_id;
+#if TMP_OUT_F32
+            const SOFTMAX_ACCUMULATOR_TYPE out_val_f = tmp_out[tmp_out_offset];
+#else
             OUTPUT_TYPE out_val = tmp_out[tmp_out_offset];
 #if defined(INPUT0_IS_FP) && INPUT0_IS_FP
             const SOFTMAX_ACCUMULATOR_TYPE out_val_f = TO_SOFTMAX_ACCUMULATOR_TYPE(out_val);
 #else
             // bf16 is stored as ushort; reinterpret bits rather than performing an integer cast.
             const SOFTMAX_ACCUMULATOR_TYPE out_val_f = _convert_as_bfloat16_float(out_val);
+#endif
 #endif
             acc += out_val_f * TO_SOFTMAX_ACCUMULATOR_TYPE(max_logits_u_exp_sum[partition_idx]);
     }
