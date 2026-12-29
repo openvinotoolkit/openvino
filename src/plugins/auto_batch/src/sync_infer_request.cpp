@@ -5,6 +5,10 @@
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 #include "sync_infer_request.hpp"
 
+#include <algorithm>
+#include <iterator>
+#include <ranges>
+
 #include "openvino/core/type/element_type_traits.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "transformations/utils/utils.hpp"
@@ -49,6 +53,14 @@ size_t SyncInferRequest::get_batch_size() const {
     return m_batch_size;
 }
 
+std::vector<size_t> SyncInferRequest::get_non_passthrough_output_ids() const {
+    std::vector<size_t> ids;
+    std::ranges::copy_if(std::views::iota(size_t{0}, get_outputs().size()), std::back_inserter(ids), [this](size_t id) {
+        return !get_passthrough_input(id);
+    });
+    return ids;
+}
+
 void SyncInferRequest::share_tensors_with_batched_req(const std::set<std::size_t>& batched_inputs,
                                                       const std::set<std::size_t>& batched_outputs) {
     const auto inputs = get_inputs();
@@ -64,17 +76,17 @@ void SyncInferRequest::share_tensors_with_batched_req(const std::set<std::size_t
     }
 
     const auto& outputs = get_outputs();
-    for (size_t output_id = 0; output_id < outputs.size(); output_id++) {
+    // an output connected to an input is the input tensor unless it is set by the user
+    for (const auto output_id : get_non_passthrough_output_ids()) {
         const auto& output = outputs[output_id];
-        ov::SoPtr<ov::ITensor> res;
         auto batched_tensor = m_batched_request_wrapper->_infer_request_batched->get_tensor(output);
         if (!batched_tensor._so)
             batched_tensor._so = m_batched_request_wrapper->_infer_request_batched._so;
-        res = create_shared_tensor_on_batched_tensor(batched_tensor,
-                                                     output_id,
-                                                     batched_outputs,
-                                                     m_batch_id,
-                                                     m_batch_size);
+        auto res = create_shared_tensor_on_batched_tensor(batched_tensor,
+                                                          output_id,
+                                                          batched_outputs,
+                                                          m_batch_id,
+                                                          m_batch_size);
         set_tensor(output, res);
     }
 }
@@ -135,10 +147,18 @@ void SyncInferRequest::copy_tensor_if_needed(const ov::SoPtr<ov::ITensor>& src,
 }
 
 void SyncInferRequest::copy_outputs_if_needed() {
-    for (const auto& it : get_outputs()) {
+    const auto& outputs = get_outputs();
+    for (size_t output_id = 0; output_id < outputs.size(); output_id++) {
         // this request is already in BUSY state, so using the internal functions safely
-        auto dst_tensor = get_tensor(it);
-        copy_tensor_if_needed(m_batched_request_wrapper->_infer_request_batched->get_tensor(it), dst_tensor, false);
+        const auto& output = outputs[output_id];
+        auto dst_tensor = get_tensor(output);
+        const auto input_id = get_passthrough_input(output_id);
+        // an output which is the input tensor already holds the result, the input must not be written
+        if (!input_id || dst_tensor->data() != get_tensor(get_inputs()[*input_id])->data()) {
+            copy_tensor_if_needed(m_batched_request_wrapper->_infer_request_batched->get_tensor(output),
+                                  dst_tensor,
+                                  false);
+        }
     }
 }
 

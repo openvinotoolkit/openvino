@@ -25,7 +25,8 @@ AsyncInferRequest::AsyncInferRequest(const std::shared_ptr<SyncInferRequest>& re
             }
             set_tensor(input, tensor);
         }
-        for (const auto& output : get_outputs()) {
+        for (const auto output_id : m_sync_request->get_non_passthrough_output_ids()) {
+            const auto& output = get_outputs()[output_id];
             auto tensor = m_request_without_batch->get_tensor(output);
             if (!tensor._so) {
                 tensor._so = m_request_without_batch._so;
