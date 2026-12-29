@@ -135,6 +135,25 @@ class TestLogAddExp(PytorchLayerTest):
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
+    def test_logaddexp_non_finite(self, ie_device, precision, ir_version):
+        # All pairs of the values below, including equal infinities, where x - y is NaN
+        # NaN inputs are not covered: NaN propagation through Maximum differs on ARM64 CPU
+        values = [-np.inf, np.inf, 0.0, 1.0, -1000.0]
+        # float32 only: the CPU plugin converts float64 inputs to float32 and saturates infinities
+        input1, input2 = np.meshgrid(values, values)
+
+        self._test(
+            *self.create_model(),
+            ie_device,
+            precision,
+            ir_version,
+            kwargs_to_prepare_input={"input1": input1, "input2": input2},
+            rtol=1e-5
+        )
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
     def test_logaddexp_broadcasting(self, ie_device, precision, ir_version):
         # Test broadcasting with different shapes
         input1 = np.array([[1.0, 2.0, 3.0]], dtype=np.float32)  # Shape (1, 3)
