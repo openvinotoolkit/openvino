@@ -207,19 +207,29 @@ std::shared_ptr<Node> NetworkHelper::swapMultiplyAndAdd(std::shared_ptr<ov::opse
     assert(bPShape.is_static());
     const auto bShape = bPShape.to_shape();
 
-    // b/a has the broadcasted shape of a and b. The element-wise division below is valid only if that shape
-    // has as many elements as the larger constant, i.e. keeps its element order. Otherwise (for example,
-    // a [1,C,1,1] and b [C,1,1,1]) the broadcasting fold is used.
+    // b/a has the broadcasted shape of a and b
     auto bDivAPShape = aPShape;
-    const bool divideElementWise =
-        ((shape_size(bShape) == 1) || (shape_size(aShape) == 1) || (shape_size(bShape) == shape_size(aShape))) &&
-        PartialShape::broadcast_merge_into(bDivAPShape, bPShape, op::AutoBroadcastType::NUMPY) &&
-        (shape_size(bDivAPShape.to_shape()) == std::max(shape_size(aShape), shape_size(bShape)));
+    const bool broadcastable = PartialShape::broadcast_merge_into(bDivAPShape, bPShape, op::AutoBroadcastType::NUMPY);
 
-    if (divideElementWise) {
+    if (broadcastable &&
+        ((shape_size(bShape) == 1) || (shape_size(aShape) == 1) || (shape_size(bShape) == shape_size(aShape)))) {
         // safely division to avoid NaN
-        const std::vector<float> bValues = b->cast_vector<float>();
-        const std::vector<float> aValues = a->cast_vector<float>();
+        std::vector<float> bValues = b->cast_vector<float>();
+        std::vector<float> aValues = a->cast_vector<float>();
+        const auto bDivAShape = bDivAPShape.to_shape();
+        if (shape_size(bDivAShape) > std::max(aValues.size(), bValues.size())) {
+            // a and b broadcast to more elements than either has (for example, a [1,C,1,1] and b [C,1,1,1]):
+            // expand both to that shape, so that the guarded division below pairs their values as b/a does
+            const auto targetShape = ov::opset1::Constant::create(element::i64, Shape{bDivAShape.size()}, bDivAShape);
+            const auto broadcastValues = [&](const std::shared_ptr<ov::opset1::Constant>& constant) {
+                const auto broadcasted =
+                    ov::as_type_ptr<ov::opset1::Constant>(fold<ov::opset1::Broadcast>(constant, targetShape));
+                OPENVINO_ASSERT(broadcasted, "swapMultiplyAndAdd: constant is not broadcast to ", bDivAShape);
+                return broadcasted->cast_vector<float>();
+            };
+            bValues = broadcastValues(b);
+            aValues = broadcastValues(a);
+        }
         const bool aBroadcasted = bValues.size() > aValues.size();
         const bool bBroadcasted = bValues.size() < aValues.size();
         std::vector<float> bDivAValues(aBroadcasted ? bValues.size() : aValues.size());
@@ -238,7 +248,7 @@ std::shared_ptr<Node> NetworkHelper::swapMultiplyAndAdd(std::shared_ptr<ov::opse
         auto aPrecision = a->get_output_element_type(0);
         bDivA = std::make_shared<ov::opset1::Constant>(
                 aPrecision,
-                bDivAPShape.to_shape(),
+                bDivAShape,
                 bDivAValues);
     } else {
         b = as_type_ptr<ov::opset1::Constant>(foldConvert(b->output(0), element::f32));

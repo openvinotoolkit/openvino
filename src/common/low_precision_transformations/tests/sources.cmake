@@ -99,6 +99,7 @@ set(LP_TRANSFORMATIONS_TESTS_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/strided_slice_transformation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/subgraph/src/fq_decomposition_with_shared_constants.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/subgraph/src/qdq_stripping.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/swap_multiply_and_add_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/transformations_after_split_transformation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/transformer_is_function_quantized.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/transpose_transformation.cpp
