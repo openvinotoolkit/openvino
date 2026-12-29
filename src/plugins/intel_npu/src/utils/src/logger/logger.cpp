@@ -79,7 +79,7 @@ Logger Logger::clone(const char* name) const {
 }
 
 bool Logger::isActive(ov::log::Level msgLevel) const {
-    return static_cast<int32_t>(msgLevel) <= static_cast<int32_t>(_logLevel);
+    return static_cast<int32_t>(msgLevel) <= static_cast<int32_t>(level());
 }
 
 namespace {

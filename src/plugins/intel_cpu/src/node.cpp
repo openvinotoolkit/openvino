@@ -44,7 +44,6 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/core/type/element_type.hpp"
-#include "openvino/util/pp.hpp"
 #include "partitioned_mem_blk.h"
 #include "selective_build.h"
 #include "shape_inference/shape_inference_cpu.hpp"
@@ -640,8 +639,6 @@ std::string Node::getPrimitiveDescriptorType() const {
     SEARCH_TYPE(avx512);
     SEARCH_TYPE(amx);
     SEARCH_TYPE(avx2);
-    SEARCH_TYPE(avx);
-    SEARCH_TYPE(sse42);
     SEARCH_TYPE(blas);
     SEARCH_TYPE(mlas);
     SEARCH_TYPE(any);
@@ -655,6 +652,11 @@ std::string Node::getPrimitiveDescriptorType() const {
     SEARCH_TYPE(_1x1);
 
 #undef SEARCH_TYPE
+
+    // an intrinsics kernel tagged with its ISA only (a jit kernel for this ISA is named after "jit")
+    if (type == impl_desc_type::asimd) {
+        add_type("asimd");
+    }
 
     if (type == impl_desc_type::unknown) {
         str_type = "unknown";
@@ -755,6 +757,10 @@ static void fetchRawMemory(const MemoryPtr& mem) {
     if (mem->isDefined()) {
         block->resize(mem->getSize());
     }
+}
+
+void Node::invalidateDynamicPreparationCache() noexcept {
+    lastInputDims.clear();
 }
 
 void Node::updateShapes() {
@@ -1134,8 +1140,9 @@ void Node::prepareMemory(const DnnlMemoryDescPtr& intDesc, size_t indx) {
     MemoryPtr ptr;
     auto weightCache = context->getWeightsCache();
     if (weightCache != nullptr && memory::format_kind::blocked == intDesc->getDnnlDesc().get_format_kind()) {
+        const auto srcDesc = MemoryDescUtils::convertToDnnlMemoryDesc(internalBlob->getDescPtr());
         const auto string_hash = name + "_" + std::to_string(indx) + "_" +
-                                 DnnlExtensionUtils::computeWeightsStringHash(internalBlob, intDesc);
+                                 DnnlExtensionUtils::computeWeightsStringHash(internalBlob, srcDesc, intDesc);
         ptr = static_cast<MemoryPtr>(*weightCache->findOrCreate(string_hash, create));
     } else {
         ptr = create();
@@ -1181,7 +1188,7 @@ MemoryPtr Node::prepareWeightMemory(DnnlMemoryDescPtr dstWeightDesc, DnnlMemoryD
 
     auto weightCache = context->getWeightsCache();
     if (weightCache != nullptr) {
-        const auto string_hash = DnnlExtensionUtils::computeWeightsStringHash(edgeMem, dstWeightDesc);
+        const auto string_hash = DnnlExtensionUtils::computeWeightsStringHash(edgeMem, srcWeightDesc, dstWeightDesc);
         ptr = static_cast<MemoryPtr>(*weightCache->findOrCreate(string_hash, create));
     } else {
         ptr = create();
@@ -1315,12 +1322,6 @@ const std::vector<impl_desc_type>& Node::getDefaultImplPriority() {
         impl_desc_type::jit_avx2_dw,
         impl_desc_type::jit_avx2_1x1,
         impl_desc_type::jit_avx2,
-        impl_desc_type::jit_avx_dw,
-        impl_desc_type::jit_avx_1x1,
-        impl_desc_type::jit_avx,
-        impl_desc_type::jit_sse42_dw,
-        impl_desc_type::jit_sse42_1x1,
-        impl_desc_type::jit_sse42,
 #if defined(OPENVINO_ARCH_ARM64)
         impl_desc_type::jit_asimd,
 #elif defined(OPENVINO_ARCH_RISCV64)
@@ -1330,8 +1331,6 @@ const std::vector<impl_desc_type>& Node::getDefaultImplPriority() {
         impl_desc_type::gemm_blas,
         impl_desc_type::gemm_avx512,
         impl_desc_type::gemm_avx2,
-        impl_desc_type::gemm_avx,
-        impl_desc_type::gemm_sse42,
         impl_desc_type::gemm_acl,
         impl_desc_type::acl,
         impl_desc_type::gemm_kleidiai,
@@ -2002,7 +2001,7 @@ void Node::fuseDQScales(const float* scaleData, const size_t scaleSize) {
             DQScales[i] *= scaleData[i];
         }
     }
-    if (std::all_of(DQScales.begin(), DQScales.end(), [OV_CAPTURE_CPY_AND_THIS](float val) {
+    if (std::all_of(DQScales.begin(), DQScales.end(), [=, this](float val) {
             return (val == DQScales[0]);
         })) {
         DQScales.resize(1);

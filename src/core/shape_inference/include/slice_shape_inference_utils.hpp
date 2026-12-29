@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <tuple>
+#include <utility>
+
 #include "dimension_util.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
@@ -124,7 +127,7 @@ constexpr bool is_lb_within_dim(const int64_t lb, const TDim& dim) {
 template <class TDim>
 constexpr bool is_ub_within_dim(const int64_t ub, const TDim& dim) {
     return (static_cast<int64_t>(dim.get_max_length()) == ov::util::dim::inf_bound) ||
-           cmp::lt(ub, dim.get_max_length());
+           std::cmp_less(ub, dim.get_max_length());
 }
 
 /**
@@ -226,7 +229,8 @@ inline void merge_symbol_if_size_preserved(ov::Dimension& sliced,
                                            const int64_t step) {
     if (sliced == dim && sliced != ov::Dimension::dynamic() &&
         (dim.is_static() || is_size_preserving_slice(dim, start, stop, step))) {
-        ov::Dimension::merge(sliced, sliced, dim);
+        // Equal, non-empty intervals always intersect, so the merge cannot fail.
+        std::ignore = ov::Dimension::merge(sliced, sliced, dim);
     }
 }
 

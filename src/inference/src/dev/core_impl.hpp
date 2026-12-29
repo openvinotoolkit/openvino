@@ -133,7 +133,7 @@ bool is_config_applicable(const std::string& device_name, const std::string& dev
  *
  * @param device_name Target device
  * @return true if target device is virtual device(e.g. AUTO, AUTO:XPU, AUTO:XPU.x, MULTI, MULTI:XPU, MULTI:XPU.x,
- * HETERO:XPU, HETERO:XPU.x, BATCH:XPU, BATCH:XPU.x)
+ * HETERO:XPU, HETERO:XPU.x, BATCH:XPU, BATCH:XPU.x, MP, MP:XPU.x,XPU.y)
  */
 bool is_virtual_device(const std::string& device_name);
 
@@ -272,7 +272,7 @@ private:
 
     ov::AnyMap create_compile_config(const ov::Plugin& plugin, const ov::AnyMap& orig_config) const;
     ov::AnyMap create_compile_config(const std::string& device_name, const ov::AnyMap& orig_config) const override {
-        return create_compile_config(get_plugin(device_name), orig_config);
+        return create_compile_config(get_plugin(device_name, orig_config), orig_config);
     }
 
     bool is_hidden_device(const std::string& device_name) const;

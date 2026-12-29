@@ -6,15 +6,20 @@
 
 #include <gtest/gtest.h>
 
+#include <sstream>
+
 #include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/node_vector.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/gather_elements.hpp"
 #include "openvino/op/gather_nd.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scatter_nd_update.hpp"
 #include "openvino/op/scatter_update.hpp"
@@ -224,7 +229,8 @@ static std::shared_ptr<ov::Model> buildROPE_GPTNEOX_4D(const int batch,
                                                        const int ndims,
                                                        const int num_heads,
                                                        const int rotary_ndims,
-                                                       bool sin_cos_preprocessing) {
+                                                       bool sin_cos_preprocessing,
+                                                       bool convert_minus_one = false) {
     auto batch_s = static_cast<size_t>(batch);
     auto seq_length_s = static_cast<size_t>(seq_length);
     auto ndims_s = static_cast<size_t>(ndims);
@@ -290,15 +296,12 @@ static std::shared_ptr<ov::Model> buildROPE_GPTNEOX_4D(const int batch,
          {"new_axis_mask", {}},
          {"shrink_axis_mask", {}},
          {"ellipsis_mask", {}}});
-    auto Constant_396096 = makeConst(ov::element::f32,
-                                     ov::Shape({
-                                         1,
-                                         1,
-                                         1,
-                                         1,
-                                     }),
-                                     {-1.000000f});
-    auto neg_Multiply = makeOP<ov::opset1::Multiply>({slice_Slice_420, Constant_396096}, {{"auto_broadcast", "numpy"}});
+    ov::Output<ov::Node> minus_one =
+        makeConst(convert_minus_one ? ov::element::i32 : ov::element::f32, ov::Shape({1, 1, 1, 1}), {-1});
+    if (convert_minus_one) {
+        minus_one = std::make_shared<v0::Convert>(minus_one, ov::element::f32);
+    }
+    auto neg_Multiply = makeOP<ov::opset1::Multiply>({slice_Slice_420, minus_one}, {{"auto_broadcast", "numpy"}});
     auto slice_Slice_414 =
         makeOP<ov::opset1::StridedSlice>({slice_Slice_351, {0, 0, 0, 0}, {0, 0, 0, rotary_ndims / 2}, {1, 1, 1, 1}},
                                          {{"begin_mask", {1, 1, 1, 0}},
@@ -415,6 +418,41 @@ TEST_F(TransformationTestsF, ConvertToROPE_GPTNEOX_no_gather) {
     }
 }
 
+TEST_F(TransformationTestsF, ConvertToROPE_GPTNEOX_with_converted_minus_one) {
+    disable_rt_info_check();
+    const int batch = 2;
+    const int seq_len = 16;
+    const int ndims = 80;
+    const int num_heads = 32;
+    const int rotary_ndims = 20;
+    const int max_position_embeddings = 2048;
+
+    model = buildROPE_GPTNEOX_4D(batch, seq_len, max_position_embeddings, ndims, num_heads, rotary_ndims, false, true);
+    manager.register_pass<ov::pass::RoPEFusion>();
+    auto input =
+        std::make_shared<ov::opset1::Parameter>(ov::element::f32, ov::Shape{batch, seq_len, num_heads, ndims * 3});
+    auto param_cos = std::make_shared<ov::opset1::Parameter>(ov::element::f32, ov::Shape{1, 1, seq_len, rotary_ndims});
+    auto param_sin = std::make_shared<ov::opset1::Parameter>(ov::element::f32, ov::Shape{1, 1, seq_len, rotary_ndims});
+    auto rope = makeOP<ov::op::internal::RoPE>({input, param_cos, param_sin},
+                                               {{"config.slice_start", 0},
+                                                {"config.slice_stop", ndims},
+                                                {"config.input_trans0213", true},
+                                                {"config.input_interleaved", false},
+                                                {"config.output_trans0213", false},
+                                                {"config.is_interleaved", false},
+                                                {"config.is_chatglm", false},
+                                                {"config.support_2d_rope", false},
+                                                {"config.support_3d_rope", false},
+                                                {"config.is_qwen", false},
+                                                {"config.use_rope_cache", false},
+                                                {"config.is_ltx_video", false},
+                                                {"config.head_cnt", 0},
+                                                {"config.head_size", 0},
+                                                {"config.rotary_ndims", rotary_ndims},
+                                                {"config.gather_position_arg_id", 0}});
+    model_ref = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
+}
+
 TEST_F(TransformationTestsF, ConvertToROPE_GPTNEOX_with_gather) {
     disable_rt_info_check();
     const int batch = 2;
@@ -454,6 +492,117 @@ TEST_F(TransformationTestsF, ConvertToROPE_GPTNEOX_with_gather) {
         model_ref =
             std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, gather_idx, batch_limit});
     }
+}
+
+static std::shared_ptr<ov::Model> make_rope_preprocess_model(int64_t slice_start,
+                                                             int64_t slice_stop,
+                                                             bool dynamic_ndims = false) {
+    const int batch = 2, seq_len = 16, num_heads = 32, ndims = 80, rotary_ndims = 20;
+
+    ov::Dimension ndims_dim = dynamic_ndims ? ov::Dimension::dynamic() : ov::Dimension(ndims);
+    auto input =
+        std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{batch, seq_len, num_heads, ndims_dim});
+    auto param_cos =
+        std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 1, (size_t)seq_len, (size_t)rotary_ndims});
+    auto param_sin =
+        std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 1, (size_t)seq_len, (size_t)rotary_ndims});
+    auto slice = makeOP<ov::op::v8::Slice>({input, {slice_start}, {slice_stop}, {1}, {3}});
+    auto transpose = makeOP<v1::Transpose>({slice, {0, 2, 1, 3}});
+
+    ov::op::internal::RoPE::Config config;
+    config.rotary_ndims = rotary_ndims;
+    auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{transpose, param_cos, param_sin}, config);
+    return std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
+}
+
+// Already-fused reference graph: input feeds RoPE directly, config carries the absolute offsets.
+static std::shared_ptr<ov::Model> make_rope_fused_model(size_t slice_start, size_t slice_stop) {
+    const int batch = 2, seq_len = 16, num_heads = 32, ndims = 80, rotary_ndims = 20;
+
+    auto input =
+        std::make_shared<v0::Parameter>(ov::element::f32,
+                                        ov::Shape{(size_t)batch, (size_t)seq_len, (size_t)num_heads, (size_t)ndims});
+    auto param_cos =
+        std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 1, (size_t)seq_len, (size_t)rotary_ndims});
+    auto param_sin =
+        std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 1, (size_t)seq_len, (size_t)rotary_ndims});
+
+    ov::op::internal::RoPE::Config config;
+    config.rotary_ndims = rotary_ndims;
+    config.slice_start = slice_start;
+    config.slice_stop = slice_stop;
+    config.input_trans0213 = true;
+    auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{input, param_cos, param_sin}, config);
+    return std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
+}
+
+// Dynamic sliced-axis reference graph: the real Slice can't be folded (its bounds can't be
+// resolved against an unknown extent), but Transpose still folds into RoPE's config.
+static std::shared_ptr<ov::Model> make_rope_transpose_folded_model(int64_t slice_start, int64_t slice_stop) {
+    const int batch = 2, seq_len = 16, num_heads = 32, rotary_ndims = 20;
+
+    auto input = std::make_shared<v0::Parameter>(ov::element::f32,
+                                                 ov::PartialShape{batch, seq_len, num_heads, ov::Dimension::dynamic()});
+    auto param_cos =
+        std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 1, (size_t)seq_len, (size_t)rotary_ndims});
+    auto param_sin =
+        std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 1, (size_t)seq_len, (size_t)rotary_ndims});
+    auto slice = makeOP<ov::op::v8::Slice>({input, {slice_start}, {slice_stop}, {1}, {3}});
+
+    ov::op::internal::RoPE::Config config;
+    config.rotary_ndims = rotary_ndims;
+    config.input_trans0213 = true;
+    auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{slice, param_cos, param_sin}, config);
+    return std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
+}
+
+TEST_F(TransformationTestsF, ConvertToROPE_Preprocess_PositiveSliceBoundsFused) {
+    disable_rt_info_check();
+    model = make_rope_preprocess_model(0, 20);
+    manager.register_pass<ov::pass::RoPEFusionPreprocess>();
+    model_ref = make_rope_fused_model(0, 20);
+}
+
+TEST_F(TransformationTestsF, ConvertToROPE_Preprocess_NegativeSliceBoundsNormalizedFused) {
+    disable_rt_info_check();
+    model = make_rope_preprocess_model(-28, -8);
+    manager.register_pass<ov::pass::RoPEFusionPreprocess>();
+    model_ref = make_rope_fused_model(52, 72);
+}
+
+TEST_F(TransformationTestsF, ConvertToROPE_Preprocess_NegativeSliceBoundsDynamicDimTransposeFolded) {
+    disable_rt_info_check();
+    model = make_rope_preprocess_model(-28, -8, /*dynamic_ndims=*/true);
+    manager.register_pass<ov::pass::RoPEFusionPreprocess>();
+    model_ref = make_rope_transpose_folded_model(-28, -8);
+}
+
+TEST_F(TransformationTestsF, ConvertToROPE_Preprocess_InvertedSliceBoundsRejected) {
+    disable_rt_info_check();
+    model = make_rope_preprocess_model(20, 10);
+    manager.register_pass<ov::pass::RoPEFusionPreprocess>();
+    model_ref = make_rope_preprocess_model(20, 10);
+}
+
+TEST_F(TransformationTestsF, ConvertToROPE_Preprocess_EmptySliceBoundsRejected) {
+    disable_rt_info_check();
+    model = make_rope_preprocess_model(10, 10);
+    manager.register_pass<ov::pass::RoPEFusionPreprocess>();
+    model_ref = make_rope_preprocess_model(10, 10);
+}
+
+TEST_F(TransformationTestsF, ConvertToROPE_Preprocess_SliceBoundsExceedExtentRejected) {
+    disable_rt_info_check();
+    model = make_rope_preprocess_model(0, 90);
+    manager.register_pass<ov::pass::RoPEFusionPreprocess>();
+    model_ref = make_rope_preprocess_model(0, 90);
+}
+
+TEST_F(TransformationTestsF, ConvertToROPE_Preprocess_NegativeSliceBoundsOutOfRangeRejected) {
+    disable_rt_info_check();
+    model = make_rope_preprocess_model(-1000, -8);
+    manager.register_pass<ov::pass::RoPEFusionPreprocess>();
+    model_ref = make_rope_preprocess_model(-1000, -8);
 }
 
 TEST_F(TransformationTestsF, ConvertToROPE_GPTJ) {
@@ -2603,3 +2752,315 @@ TEST_F(TransformationTestsF, ConvertToROPE_SliceAssign_I32Indices) {
     manager.register_pass<ov::pass::RoPEFusion>();
     model_ref = make_fused_rope_ref();
 }
+
+namespace {
+
+constexpr size_t interleaved_heads = 2, interleaved_seq = 4, interleaved_head_size = 8;
+
+enum class InterleavedEvenHalf { SubtractX0First, SubtractX1First, AddNegatedProduct };
+
+std::ostream& operator<<(std::ostream& os, InterleavedEvenHalf form) {
+    switch (form) {
+    case InterleavedEvenHalf::SubtractX0First:
+        return os << "SubtractX0First";
+    case InterleavedEvenHalf::SubtractX1First:
+        return os << "SubtractX1First";
+    default:
+        return os << "AddNegatedProduct";
+    }
+}
+
+std::vector<float> make_interleaved_table(float start, float sign = 1.f, float scale = 1.f) {
+    std::vector<float> values(interleaved_seq * interleaved_head_size / 2);
+    for (size_t i = 0; i < values.size(); ++i)
+        values[i] = sign * (start + 0.01f * static_cast<float>(i)) * scale;
+    return values;
+}
+
+std::shared_ptr<v0::Constant> make_interleaved_table_const(const std::vector<float>& values, size_t last_dim) {
+    return v0::Constant::create(ov::element::f32, ov::Shape{1, 1, interleaved_seq, last_dim}, values);
+}
+
+// t0..t3 = make_interleaved_table(0.1 .. 0.4)
+ov::NodeVector make_gather_interleaved_rope_inputs() {
+    ov::NodeVector tables;
+    for (size_t i = 0; i < 4; ++i)
+        tables.push_back(make_interleaved_table_const(make_interleaved_table(0.1f * static_cast<float>(i + 1)),
+                                                      interleaved_head_size / 2));
+    return tables;
+}
+
+// Interleaved RoPE with pairs read by Gather:
+//   y0 = x0 * t0 - x1 * t1 (written as `form`),   y1 = x0 * t2 + x1 * t3
+// output_scale != 1 multiplies the interleaved pairs by a scalar before the final Reshape
+ov::Output<ov::Node> make_gather_interleaved_rope(const ov::Output<ov::Node>& x,
+                                                  InterleavedEvenHalf form,
+                                                  int64_t odd_x1_index = 1,
+                                                  const ov::NodeVector& tables = make_gather_interleaved_rope_inputs(),
+                                                  float output_scale = 1.f,
+                                                  const ov::Shape& output_scale_shape = {}) {
+    constexpr size_t half = interleaved_head_size / 2;
+    auto table = [&](size_t i) {
+        return tables[i];
+    };
+    auto pairs = std::make_shared<v1::Reshape>(
+        x,
+        v0::Constant::create(ov::element::i64,
+                             ov::Shape{5},
+                             std::vector<int64_t>{0, interleaved_heads, interleaved_seq, half, 2}),
+        true);
+    auto element = [&](int64_t index) {
+        return std::make_shared<ov::op::v8::Gather>(pairs,
+                                                    v0::Constant::create(ov::element::i64, ov::Shape{}, {index}),
+                                                    v0::Constant::create(ov::element::i64, ov::Shape{}, {-1}));
+    };
+    auto x0_t0 = std::make_shared<v1::Multiply>(element(0), table(0));
+    auto x1_t1 = std::make_shared<v1::Multiply>(element(1), table(1));
+    std::shared_ptr<ov::Node> y0;
+    switch (form) {
+    case InterleavedEvenHalf::SubtractX0First:
+        y0 = std::make_shared<v1::Subtract>(x0_t0, x1_t1);
+        break;
+    case InterleavedEvenHalf::SubtractX1First:
+        // x1 * (-t1) - x0 * (-t0) == x0 * t0 - x1 * t1
+        y0 = std::make_shared<v1::Subtract>(
+            std::make_shared<v1::Multiply>(element(1),
+                                           make_interleaved_table_const(make_interleaved_table(0.2f, -1.f), half)),
+            std::make_shared<v1::Multiply>(element(0),
+                                           make_interleaved_table_const(make_interleaved_table(0.1f, -1.f), half)));
+        break;
+    default:
+        y0 = std::make_shared<v1::Add>(
+            x0_t0,
+            std::make_shared<v1::Multiply>(x1_t1, v0::Constant::create(ov::element::f32, ov::Shape{}, {-1.f})));
+    }
+    auto y1 = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(element(0), table(2)),
+                                        std::make_shared<v1::Multiply>(element(odd_x1_index), table(3)));
+    auto unsqueeze_last = [](const ov::Output<ov::Node>& value) {
+        return std::make_shared<v0::Unsqueeze>(value, v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}));
+    };
+    ov::Output<ov::Node> concat =
+        std::make_shared<v0::Concat>(ov::OutputVector{unsqueeze_last(y0), unsqueeze_last(y1)}, -1);
+    if (output_scale != 1.f) {
+        concat =
+            std::make_shared<v1::Multiply>(concat,
+                                           v0::Constant::create(ov::element::f32, output_scale_shape, {output_scale}));
+    }
+    return std::make_shared<v1::Reshape>(
+        concat,
+        v0::Constant::create(ov::element::i64,
+                             ov::Shape{4},
+                             std::vector<int64_t>{0, interleaved_heads, interleaved_seq, interleaved_head_size}),
+        true);
+}
+
+// cos = interleave(t0, t3) * scale, sin = interleave(t1, t2) * scale, shared by all RoPEs
+ov::OutputVector make_gather_interleaved_rope_tables(float scale = 1.f) {
+    auto interleave = [](const std::vector<float>& even, const std::vector<float>& odd) {
+        std::vector<float> out;
+        for (size_t i = 0; i < even.size(); ++i) {
+            out.push_back(even[i]);
+            out.push_back(odd[i]);
+        }
+        return make_interleaved_table_const(out, interleaved_head_size);
+    };
+    return {interleave(make_interleaved_table(0.1f, 1.f, scale), make_interleaved_table(0.4f, 1.f, scale)),
+            interleave(make_interleaved_table(0.2f, 1.f, scale), make_interleaved_table(0.3f, 1.f, scale))};
+}
+
+ov::Output<ov::Node> make_gather_interleaved_rope_ref(const ov::Output<ov::Node>& x, const ov::OutputVector& cos_sin) {
+    ov::op::internal::RoPE::Config config;
+    config.head_cnt = interleaved_heads;
+    config.head_size = interleaved_head_size;
+    config.rotary_ndims = interleaved_head_size;
+    config.cos_sin_ndims = interleaved_head_size;
+    config.is_interleaved = true;
+    return std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{x, cos_sin[0], cos_sin[1]}, config);
+}
+
+using RoPEFusionInterleavedGatherParams = std::tuple<InterleavedEvenHalf, ov::Dimension>;
+
+class RoPEFusionInterleavedGatherTest : public TransformationTestsF,
+                                        public WithParamInterface<RoPEFusionInterleavedGatherParams> {
+public:
+    RoPEFusionInterleavedGatherTest() {
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+    }
+
+    static std::string getTestCaseName(const testing::TestParamInfo<RoPEFusionInterleavedGatherParams>& info) {
+        const auto& [form, batch] = info.param;
+        std::ostringstream name;
+        name << form << "_batch=" << (batch.is_static() ? std::to_string(batch.get_length()) : "dynamic");
+        return name.str();
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::pass::RoPEFusion>();
+    }
+
+    static ov::PartialShape x_shape(const ov::Dimension& batch) {
+        return {batch, interleaved_heads, interleaved_seq, interleaved_head_size};
+    }
+};
+
+TEST_P(RoPEFusionInterleavedGatherTest, Fused) {
+    const auto& [form, batch] = GetParam();
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, x_shape(batch));
+        model = std::make_shared<ov::Model>(ov::OutputVector{make_gather_interleaved_rope(x, form)},
+                                            ov::ParameterVector{x});
+    }
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, x_shape(batch));
+        model_ref = std::make_shared<ov::Model>(
+            ov::OutputVector{make_gather_interleaved_rope_ref(x, make_gather_interleaved_rope_tables())},
+            ov::ParameterVector{x});
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_RoPEFusionInterleavedGather,
+                         RoPEFusionInterleavedGatherTest,
+                         Combine(Values(InterleavedEvenHalf::SubtractX0First,
+                                        InterleavedEvenHalf::SubtractX1First,
+                                        InterleavedEvenHalf::AddNegatedProduct),
+                                 Values(ov::Dimension(1), ov::Dimension::dynamic())),
+                         RoPEFusionInterleavedGatherTest::getTestCaseName);
+
+class RoPEFusionInterleavedGatherSingleTest : public TransformationTestsF {
+public:
+    RoPEFusionInterleavedGatherSingleTest() {
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::pass::RoPEFusion>();
+    }
+};
+
+// RoPEs that use the same tables (e.g. on query and key) share the new cos/sin tables as well
+TEST_F(RoPEFusionInterleavedGatherSingleTest, TablesSharedByRoPEs) {
+    const ov::PartialShape shape{1, interleaved_heads, interleaved_seq, interleaved_head_size};
+    {
+        auto q = std::make_shared<v0::Parameter>(ov::element::f32, shape);
+        auto k = std::make_shared<v0::Parameter>(ov::element::f32, shape);
+        const auto tables = make_gather_interleaved_rope_inputs();
+        auto rope_q = make_gather_interleaved_rope(q, InterleavedEvenHalf::SubtractX0First, 1, tables);
+        auto rope_k = make_gather_interleaved_rope(k, InterleavedEvenHalf::SubtractX0First, 1, tables);
+        model = std::make_shared<ov::Model>(ov::OutputVector{rope_q, rope_k}, ov::ParameterVector{q, k});
+    }
+    {
+        auto q = std::make_shared<v0::Parameter>(ov::element::f32, shape);
+        auto k = std::make_shared<v0::Parameter>(ov::element::f32, shape);
+        const auto cos_sin = make_gather_interleaved_rope_tables();
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{make_gather_interleaved_rope_ref(q, cos_sin),
+                                                                 make_gather_interleaved_rope_ref(k, cos_sin)},
+                                                ov::ParameterVector{q, k});
+    }
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+}
+
+// RoPE is linear in cos/sin, so a scalar applied before the final Reshape is folded into the tables
+TEST_F(RoPEFusionInterleavedGatherSingleTest, ScaledOutput) {
+    const ov::PartialShape shape{1, interleaved_heads, interleaved_seq, interleaved_head_size};
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, shape);
+        auto rope = make_gather_interleaved_rope(x,
+                                                 InterleavedEvenHalf::SubtractX0First,
+                                                 1,
+                                                 make_gather_interleaved_rope_inputs(),
+                                                 0.5f);
+        model = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{x});
+    }
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, shape);
+        model_ref = std::make_shared<ov::Model>(
+            ov::OutputVector{make_gather_interleaved_rope_ref(x, make_gather_interleaved_rope_tables(0.5f))},
+            ov::ParameterVector{x});
+    }
+}
+
+// A single-element output scale of rank 5 is folded the same way and keeps the tables 4D
+TEST_F(RoPEFusionInterleavedGatherSingleTest, ScaledOutputRank5) {
+    const ov::PartialShape shape{1, interleaved_heads, interleaved_seq, interleaved_head_size};
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, shape);
+        auto rope = make_gather_interleaved_rope(x,
+                                                 InterleavedEvenHalf::SubtractX0First,
+                                                 1,
+                                                 make_gather_interleaved_rope_inputs(),
+                                                 0.5f,
+                                                 ov::Shape{1, 1, 1, 1, 1});
+        model = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{x});
+    }
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, shape);
+        model_ref = std::make_shared<ov::Model>(
+            ov::OutputVector{make_gather_interleaved_rope_ref(x, make_gather_interleaved_rope_tables(0.5f))},
+            ov::ParameterVector{x});
+    }
+}
+
+// cos tables per position and sin tables broadcast along the sequence: RoPE indexes both with the cos offsets
+TEST_F(RoPEFusionInterleavedGatherSingleTest, MixedTableBroadcastNotFused) {
+    auto x =
+        std::make_shared<v0::Parameter>(ov::element::f32,
+                                        ov::PartialShape{1, interleaved_heads, interleaved_seq, interleaved_head_size});
+    auto tables = make_gather_interleaved_rope_inputs();
+    for (const size_t i : {size_t{1}, size_t{2}}) {
+        tables[i] = v0::Constant::create(ov::element::f32,
+                                         ov::Shape{1, 1, 1, interleaved_head_size / 2},
+                                         std::vector<float>(interleaved_head_size / 2, 0.5f));
+    }
+    model = std::make_shared<ov::Model>(
+        ov::OutputVector{make_gather_interleaved_rope(x, InterleavedEvenHalf::SubtractX0First, 1, tables)},
+        ov::ParameterVector{x});
+}
+
+// Both products of the odd half read the same element of each pair: not a rotation
+TEST_F(RoPEFusionInterleavedGatherSingleTest, SamePairElementNotFused) {
+    auto x =
+        std::make_shared<v0::Parameter>(ov::element::f32,
+                                        ov::PartialShape{1, interleaved_heads, interleaved_seq, interleaved_head_size});
+    model = std::make_shared<ov::Model>(
+        ov::OutputVector{make_gather_interleaved_rope(x, InterleavedEvenHalf::SubtractX0First, 0)},
+        ov::ParameterVector{x});
+}
+
+// Tables are shared within one run only: a pass object run on two models with the same source tables gives each
+// model its own cos/sin tables
+TEST(TransformationTests, RoPEFusionInterleavedGatherTablesNotSharedAcrossModels) {
+    const auto tables = make_gather_interleaved_rope_inputs();
+    auto make_model = [&]() {
+        auto x = std::make_shared<v0::Parameter>(
+            ov::element::f32,
+            ov::PartialShape{1, interleaved_heads, interleaved_seq, interleaved_head_size});
+        return std::make_shared<ov::Model>(
+            ov::OutputVector{make_gather_interleaved_rope(x, InterleavedEvenHalf::SubtractX0First, 1, tables)},
+            ov::ParameterVector{x});
+    };
+    auto rope_of = [](const std::shared_ptr<ov::Model>& model) {
+        return ov::as_type_ptr<ov::op::internal::RoPE>(model->get_results()[0]->get_input_node_shared_ptr(0));
+    };
+    auto first = make_model();
+    auto second = make_model();
+
+    ov::pass::RoPEFusionInterleavedGather pass;
+    ASSERT_TRUE(pass.run_on_model(first));
+    ASSERT_TRUE(pass.run_on_model(second));
+
+    const auto first_rope = rope_of(first);
+    const auto second_rope = rope_of(second);
+    ASSERT_NE(first_rope, nullptr);
+    ASSERT_NE(second_rope, nullptr);
+    for (const size_t i : {size_t{1}, size_t{2}}) {
+        EXPECT_NE(first_rope->get_input_node_ptr(i), second_rope->get_input_node_ptr(i));
+    }
+}
+
+}  // namespace

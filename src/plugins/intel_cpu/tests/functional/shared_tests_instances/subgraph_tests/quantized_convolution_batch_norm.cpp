@@ -2,11 +2,45 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "subgraph_tests/quantized_convolution_batch_norm.hpp"
+#include "shared_test_classes/subgraph/quantized_convolution_batch_norm.hpp"
+#include "functional_test_utils/skip_tests_config.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "utils/precision_support.h"
 
 using namespace ov::test;
 
 namespace {
+
+class QuantizedConvolutionBatchNorm : public ov::test::QuantizedConvolutionBatchNorm {
+protected:
+    void TearDown() override {
+#if defined(OPENVINO_ARCH_X86_64)
+        if (!ov::intel_cpu::hasAvx2Support() && std::get<0>(GetParam()) == ConvType::CONVOLUTION_BACKPROP) {
+            SKIP_IF_CURRENT_TEST_IS_DISABLED();
+            const auto runtimeModel = compiledModel.get_runtime_model();
+            size_t deconvolutions = 0;
+            for (const auto& node : runtimeModel->get_ordered_ops()) {
+                const auto& rtInfo = node->get_rt_info();
+                const auto layerType = rtInfo.find(ov::exec_model_info::LAYER_TYPE);
+                ASSERT_NE(layerType, rtInfo.end());
+                if (layerType->second.as<std::string>() == "Deconvolution") {
+                    ++deconvolutions;
+                    ASSERT_EQ(ov::element::f32, node->input_value(0).get_element_type());
+                    ASSERT_EQ(ov::element::i8, node->input_value(1).get_element_type());
+                }
+            }
+            ASSERT_GT(deconvolutions, 0);
+            return;
+        }
+#endif
+        ov::test::QuantizedConvolutionBatchNorm::TearDown();
+    }
+};
+
+TEST_P(QuantizedConvolutionBatchNorm, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    run();
+}
 
 INSTANTIATE_TEST_SUITE_P(smoke_QuantizedConvolutionBatchNorm, QuantizedConvolutionBatchNorm,
                          ::testing::Combine(

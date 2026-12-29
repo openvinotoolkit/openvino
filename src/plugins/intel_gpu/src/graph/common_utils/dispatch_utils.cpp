@@ -4,13 +4,44 @@
 
 #include "dispatch_utils.hpp"
 
+#include <algorithm>
 #include <type_traits>
 
 #include "intel_gpu/runtime/utils.hpp"
+#include "openvino/core/except.hpp"
 
 namespace ov::intel_gpu {
 
 using cldnn::format;
+
+void check_work_group_limits(const std::string& kernel_id, const std::vector<size_t>& lws, const cldnn::device_info& info) {
+    // Nothing to check against for a device that reports no work-group limit or for an empty local size, which leaves
+    // the work-group size to the runtime. A local size holding a 0 is not one the runtime chooses: no backend reads it
+    // so. It is invalid in a dimension that has work-items (OpenCL refuses it with CL_INVALID_WORK_GROUP_SIZE, and the
+    // Level Zero stream divides the global size by it), but this check leaves it to the backend.
+    if (info.max_work_group_size == 0 || lws.empty() || std::find(lws.begin(), lws.end(), size_t{0}) != lws.end()) {
+        return;
+    }
+    auto lws_to_string = [&lws]() {
+        std::string s = "(";
+        for (size_t dim = 0; dim < lws.size(); ++dim) {
+            s += (dim == 0 ? "" : ", ") + std::to_string(lws[dim]);
+        }
+        return s + ")";
+    };
+    // Each extent is checked before the product is formed, so the product of the at most three of them cannot overflow.
+    size_t total = 1;
+    for (size_t dim = 0; dim < lws.size(); ++dim) {
+        const size_t max_in_dim = info.get_max_work_item_size(dim);
+        OPENVINO_ASSERT(lws[dim] <= max_in_dim,
+                        "[GPU] Kernel '", kernel_id, "' has the local size ", lws_to_string(), ", whose dimension ", dim,
+                        " exceeds the device limit of ", max_in_dim, " work-items");
+        total *= lws[dim];
+    }
+    OPENVINO_ASSERT(total <= info.max_work_group_size,
+                    "[GPU] Kernel '", kernel_id, "' has the local size ", lws_to_string(), " of ", total,
+                    " work-items, more than the device limit of ", info.max_work_group_size);
+}
 
 std::vector<size_t> get_optimal_lws(const std::vector<size_t>& gws,
                                     const cldnn::device_info& info,
@@ -157,7 +188,12 @@ std::vector<size_t> get_optimal_lws(const std::vector<size_t>& gws,
         to_array<size_t>({1024, 960, 896, 832, 768, 704, 640, 576, 512, 480, 448, 416, 384, 352, 320, 288, 256, 227, 224, 192, 160,
                               128,  96,  64,  32,  16,  15,  14,  13,  12,  11,  10,  9,   8,   7,   6,   5,   4,   3,   2,   1});
 
-    size_t first_lws_idx = lws_max == 1024 ? 0 : lws_max == 512 ? 8 : 16;
+    size_t first_lws_idx = 16;
+    if (lws_max == 1024) {
+        first_lws_idx = 0;
+    } else if (lws_max == 512) {
+        first_lws_idx = 8;
+    }
     // Reduces max local wgs for some cases on Gen12+ devices
     if (lws_max >= 512) {
         auto two_dims_are_odd_and_equal =
@@ -211,6 +247,10 @@ std::vector<size_t> get_optimal_lws(const std::vector<size_t>& gws,
         while (rest_lws < lws_values[lws_idx]) {
             lws_idx++;
         }
+        // The lookup tables end with 1, so a value within the per-dimension limit is always found.
+        while (lws_values[lws_idx] > info.get_max_work_item_size(priority_order[i])) {
+            lws_idx++;
+        }
         if (i == 0) {
             while (lws_values[lws_idx] > max_optimal_lws0_value) {
                 lws_idx++;
@@ -244,6 +284,9 @@ std::vector<size_t> get_optimal_lws(const std::vector<size_t>& gws,
             const size_t* lws_values = suboptimal_lws_values.data();
 
             while (rest_lws < lws_values[lws_idx]) {
+                lws_idx++;
+            }
+            while (lws_values[lws_idx] > info.get_max_work_item_size(priority_order[i])) {
                 lws_idx++;
             }
             while ((gws[priority_order[i]] % lws_values[lws_idx]) != 0U) {

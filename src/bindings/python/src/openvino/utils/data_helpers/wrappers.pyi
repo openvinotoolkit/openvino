@@ -30,7 +30,7 @@ class OVDict(collections.abc.Mapping):
         It is prohibited to assign new items or edit them.
     
         To revert to the previous behavior use `to_dict` method which
-        return shallow copy of underlaying dictionary.
+        return shallow copy of underlying dictionary.
         Note: It removes addressing feature! New dictionary keeps
               only `ConstOutput` keys.
     
@@ -94,7 +94,7 @@ class OVDict(collections.abc.Mapping):
         """
     def to_dict(self) -> dict[openvino._pyopenvino.ConstOutput, numpy.ndarray]:
         """
-        Return underlaying native dictionary.
+        Return a shallow copy of the underlying native dictionary.
         
                 Function performs shallow copy, thus any modifications to
                 returned values may affect this class as well.

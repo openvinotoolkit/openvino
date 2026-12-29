@@ -6,6 +6,7 @@
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
+#include "utils/precision_support.h"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/fake_quantize.hpp"
@@ -156,7 +157,7 @@ protected:
     void SetUp() override {
         const auto& [inType, inputShape] = this->GetParam();
         bool with_bf16 = ov::with_cpu_x86_bfloat16() || with_cpu_x86_avx2_vnni_2();
-        if (with_bf16 && (inType == ov::element::bf16 || inType == ov::element::i32)) {
+        if (with_bf16 && inType == ov::element::bf16) {
             selectedType = makeSelectedTypeStr("ref_any", ov::element::bf16);
         } else {
             selectedType = makeSelectedTypeStr("ref_any", ov::element::f32);
@@ -174,7 +175,7 @@ protected:
 
 TEST_P(IntertactionCPUTest, CompareWithRefs) {
     run();
-    CheckNumberOfNodesWithType(compiledModel, "Interaction", 1);
+    CheckNumberOfNodesWithType(compiledModel, "Interaction", ov::intel_cpu::hasAvx2Support() ? 1 : 0);
 }
 
 using IntertactionCPUTest_FP16 = IntertactionCPUTest;
@@ -187,7 +188,7 @@ TEST_P(IntertactionCPUTest_FP16, CompareWithRefs) {
     abs_threshold = 0.0078125;
 
     run();
-    CheckNumberOfNodesWithType(compiledModel, "Interaction", 1);
+    CheckNumberOfNodesWithType(compiledModel, "Interaction", ov::intel_cpu::hasAvx2Support() ? 1 : 0);
 }
 
 namespace {
