@@ -162,6 +162,8 @@ TEST_P(GatherMatmulLowBit, MatchesDecompressedWeights) {
                     acc += static_cast<double>(qa[t * K + i]) * dense[(e * N + n) * K + i];
                 }
                 const float g = got.data<float>()[(k * p.tokens + t) * N + n];
+                ASSERT_TRUE(std::isfinite(static_cast<float>(acc)));
+                ASSERT_TRUE(std::isfinite(g));
                 max_q = std::max(max_q, std::fabs(static_cast<float>(acc)));
                 max_qdiff = std::max(max_qdiff, std::fabs(static_cast<float>(acc) - g));
             }
@@ -172,6 +174,8 @@ TEST_P(GatherMatmulLowBit, MatchesDecompressedWeights) {
     // And against the decompressed f16 model, within the int8 activation error.
     float max_ref = 0.f, max_diff = 0.f;
     for (size_t i = 0; i < ref.get_size(); ++i) {
+        ASSERT_TRUE(std::isfinite(ref.data<float>()[i]));
+        ASSERT_TRUE(std::isfinite(got.data<float>()[i]));
         max_ref = std::max(max_ref, std::fabs(ref.data<float>()[i]));
         max_diff = std::max(max_diff, std::fabs(ref.data<float>()[i] - got.data<float>()[i]));
     }
@@ -214,6 +218,8 @@ TEST_F(GatherMatmulLowBit, FractionalU2ZeroPointIsNotTernary) {
         ASSERT_EQ(got.get_shape(), ref.get_shape());
         float max_ref = 0.f, max_diff = 0.f;
         for (size_t i = 0; i < ref.get_size(); ++i) {
+            ASSERT_TRUE(std::isfinite(ref.data<float>()[i]));
+            ASSERT_TRUE(std::isfinite(got.data<float>()[i]));
             max_ref = std::max(max_ref, std::fabs(ref.data<float>()[i]));
             max_diff = std::max(max_diff, std::fabs(ref.data<float>()[i] - got.data<float>()[i]));
         }

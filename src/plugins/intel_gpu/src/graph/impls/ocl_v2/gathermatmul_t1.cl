@@ -131,8 +131,8 @@ KERNEL(gathermatmul_t1)(OPTIONAL_SHAPE_INFO_ARG
 #if defined(__opencl_c_integer_dot_product_input_4x8bit_packed)
 #    define DP4A_US(a, b, acc) dot_acc_sat_4x8packed_us_int((a), (b), (acc))
 #else
-#    define DP4A_US(a, b, acc) imad_us_packed((a), (b), (acc))
-inline int imad_us_packed(uint a, uint b, int acc) {
+#    define DP4A_US(a, b, acc) FUNC_CALL(imad_us_packed)((a), (b), (acc))
+inline int FUNC(imad_us_packed)(uint a, uint b, int acc) {
     const uchar4 ua = as_uchar4(a);
     const char4 sb = as_char4(b);
     return acc + ua.s0 * sb.s0 + ua.s1 * sb.s1 + ua.s2 * sb.s2 + ua.s3 * sb.s3;

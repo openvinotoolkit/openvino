@@ -98,7 +98,7 @@ JitConstants GatherMatmulT1Generator::get_jit_constants(const RuntimeParams& par
     }
     if (desc->weights_u1) {
         jit.make("WEIGHTS_U1", 1);
-        jit.make("U1_ZP", std::to_string(desc->u1_zp) + "f");
+        jit.make("U1_ZP", desc->u1_zp);
     }
     if (gathermatmul_t1_shared_quant(params)) {
         jit.make(m_quant_only ? "T1_QUANT_ONLY" : "SHARED_XQ", 1);

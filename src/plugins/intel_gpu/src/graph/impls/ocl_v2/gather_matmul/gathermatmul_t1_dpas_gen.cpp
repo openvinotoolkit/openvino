@@ -56,6 +56,10 @@ size_t max_expert_tiles(size_t rows, size_t n_experts, size_t tile_rows) {
 }  // namespace
 
 bool gathermatmul_t1_dpas_supported(const RuntimeParams& params) {
+    const auto& info = params.get_device_info();
+    if (info.arch < gpu_arch::xe2 || !info.supports_immad) {
+        return false;
+    }
     const auto desc = params.typed_desc<gather_matmul>();
     if (!desc->weights_t1 && !desc->weights_u1) {
         return false;
@@ -94,7 +98,7 @@ JitConstants GatherMatmulT1DpasGenerator::get_jit_constants(const RuntimeParams&
     }
     if (desc->weights_u1) {
         jit.make("WEIGHTS_U1", 1);
-        jit.make("U1_ZP", std::to_string(desc->u1_zp) + "f");
+        jit.make("U1_ZP", desc->u1_zp);
     }
     return jit;
 }
