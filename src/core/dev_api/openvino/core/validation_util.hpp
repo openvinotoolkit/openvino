@@ -123,7 +123,7 @@ OPENVINO_API void generate_transpose_default_order(std::vector<int64_t>& axes_or
 
 /// \brief Checks whether axes order has valid values.
 ///
-/// Axes order has to be a set of unique numbers in range [0, size).
+/// Axes order has to be a set of `size` unique numbers in range [0, size).
 ///
 /// \param axes_order  Vector with axes order to check.
 /// \param size        Input for transpose rank size.

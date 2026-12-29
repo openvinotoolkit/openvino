@@ -4388,4 +4388,15 @@ TEST(eval, interpolate_padding_overflow) {
 
     OV_EXPECT_THROW(std::ignore = op->evaluate(outputs, inputs), ov::Exception, _);
 }
+
+TEST(eval, transpose_order_size_not_equal_to_input_rank) {
+    const auto data = std::make_shared<Parameter>(element::f32, Shape{3, 4, 1});
+    const auto order = Constant::create(element::i64, Shape{3}, {1, 0, 2});
+    const auto op = std::make_shared<op::v1::Transpose>(data, order);
+
+    auto outputs = TensorVector{{element::f32, Shape{}}};
+    const auto inputs = TensorVector{{element::f32, Shape{1, 4, 3, 1}}, order->get_tensor_view()};
+
+    OV_EXPECT_THROW(std::ignore = op->evaluate(outputs, inputs), ov::Exception, _);
+}
 }  // namespace ov::test
