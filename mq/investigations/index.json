@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 743,
+  "total": 744,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -8048,6 +8048,17 @@
       "category": "Code Issue",
       "signature_hash": "72106ca6f042ea40",
       "pr_number": "40923"
+    },
+    {
+      "investigation_id": "2026-12-29-20-19-32-590-52588876225",
+      "run_id": "52588876225",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52588876225",
+      "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-29T20:19:32Z",
+      "title": "ONNX backend Attention local-window tests fail with XPASS(strict) on stale xfail markers",
+      "category": "Code Issue",
+      "signature_hash": "72106ca6f042ea40",
+      "pr_number": "40125"
     }
   ]
 }
