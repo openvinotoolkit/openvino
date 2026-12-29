@@ -213,6 +213,28 @@ TEST(ModelNameTest, CompileFromPathUsesModelNameAndCachedName) {
     ov::test::utils::removeDir(cache_dir);
 }
 
+TEST(ModelNameTest, CacheHitWithoutModelNameReportsNameStoredInBlob) {
+    const auto prefix = ov::test::utils::generateTestFilePrefix();
+    const auto xml_path = prefix + "_stored_name.xml";
+    const auto cache_dir = prefix + "_stored_name_cache";
+    ov::save_model(make_named_model("from_file"), xml_path);
+    {
+        auto core = ov::test::utils::create_core("TEMPLATE");
+        core.set_property(ov::cache_dir(cache_dir));
+        core.compile_model(xml_path, "TEMPLATE", model_name_config("first/id"));
+
+        auto unnamed = core.compile_model(xml_path, "TEMPLATE");
+        EXPECT_TRUE(unnamed.get_property(ov::loaded_from_cache));
+        EXPECT_EQ(unnamed.get_property(ov::model_name), "first/id");
+
+        auto renamed = core.compile_model(xml_path, "TEMPLATE", model_name_config("second/id"));
+        EXPECT_EQ(renamed.get_property(ov::model_name), "second/id");
+    }
+    ov::test::utils::removeIRFiles(xml_path, prefix + "_stored_name.bin");
+    ov::test::utils::removeFilesWithExt(cache_dir, "blob");
+    ov::test::utils::removeDir(cache_dir);
+}
+
 TEST(ModelNameTest, CompileFromMemoryUsesModelNameAndCachedName) {
     std::stringstream xml, bin;
     ov::pass::Serialize(xml, bin).run_on_model(make_named_model("from_memory"));
