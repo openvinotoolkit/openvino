@@ -571,7 +571,6 @@ struct Moe3GemmConfig {
     bool is_u4;
     bool is_signed = false;
     bool has_shared_expert = false;
-    ov::op::internal::MOE::Activation_type activation_type = ov::op::internal::MOE::Activation_type::SWIGLU;
 };
 
 struct Moe3GemmReference {
@@ -821,7 +820,8 @@ struct Moe3GemmReference {
 
                     std::vector<float> shared_act(inter_size);
                     for (size_t i = 0; i < inter_size; ++i) {
-                        shared_act[i] = eval_gate_act(shared_gate[i]) * shared_up[i];
+                        float silu = shared_gate[i] / (1.0f + std::exp(-shared_gate[i]));
+                        shared_act[i] = silu * shared_up[i];
                     }
 
                     // Compute out = act @ s_down * scalar_gate
@@ -894,13 +894,6 @@ struct Moe3GemmReference {
     }
 
 private:
-    float eval_gate_act(float x) const {
-        if (config.activation_type == ov::op::internal::MOE::Activation_type::GEGLU_TANH) {
-            return 0.5f * x * (1.0f + std::tanh(0.79788458347320556640625f * x * (1.0f + 0.044715f * x * x)));
-        }
-        return x / (1.0f + std::exp(-x));
-    }
-
     template <typename T>
     void apply_top_k_experts(size_t b,
                              size_t s,
@@ -940,10 +933,11 @@ private:
                 up[i] = up_val;
             }
 
-            // Gate activation * up
+            // SwiGLU
             std::vector<float> act(inter_size);
             for (size_t i = 0; i < inter_size; ++i) {
-                act[i] = eval_gate_act(gate[i]) * up[i];
+                float silu = gate[i] / (1.0f + std::exp(-gate[i]));
+                act[i] = silu * up[i];
             }
 
             // Compute out = act @ w2
