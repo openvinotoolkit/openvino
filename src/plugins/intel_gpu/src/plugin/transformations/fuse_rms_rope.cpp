@@ -652,7 +652,8 @@ FoldPrefixSliceBeforeGather::FoldPrefixSliceBeforeGather(bool require_const_tabl
     auto gather_pattern = wrap_type<ov::op::util::GatherBase>({any_input(), any_input(), any_input()});
     ov::matcher_pass_callback callback = [this, require_const_table](Matcher& matcher) {
         auto gather = ov::as_type_ptr<ov::op::util::GatherBase>(matcher.get_match_root());
-        if (!gather || gather->get_input_size() < 3 || transformation_callback(gather) || gather->get_batch_dims() != 0) {
+        OPENVINO_ASSERT(gather);
+        if (gather->get_input_size() < 3 || transformation_callback(gather) || gather->get_batch_dims() != 0) {
             return false;
         }
 
@@ -729,7 +730,8 @@ TransposeRoPEMatcher::TransposeRoPEMatcher() {
     auto rope_pattern = wrap_type<ov::op::internal::RoPE>();
     ov::matcher_pass_callback callback = [this](Matcher& matcher) {
         auto rope = ov::as_type_ptr<ov::op::internal::RoPE>(matcher.get_match_root());
-        if (!rope || (rope->get_input_size() != 3 && rope->get_input_size() != 4) || transformation_callback(rope)) {
+        OPENVINO_ASSERT(rope);
+        if ((rope->get_input_size() != 3 && rope->get_input_size() != 4) || transformation_callback(rope)) {
             return false;
         }
 
@@ -778,7 +780,8 @@ FuseRoPEGatherCosSin::FuseRoPEGatherCosSin() {
     auto rope_pattern = wrap_type<ov::op::internal::RoPE>();
     ov::matcher_pass_callback callback = [this](Matcher& matcher) {
         auto rope = ov::as_type_ptr<ov::op::internal::RoPE>(matcher.get_match_root());
-        if (!rope || rope->get_input_size() != 3 || transformation_callback(rope)) {
+        OPENVINO_ASSERT(rope);
+        if (rope->get_input_size() != 3 || transformation_callback(rope)) {
             return false;
         }
         const auto& config = rope->get_config();
@@ -892,7 +895,8 @@ CommuteReshapeBeforeUnaryActivation::CommuteReshapeBeforeUnaryActivation() {
     auto activation_pattern = wrap_type<ov::op::v4::Swish, ov::op::v0::Sigmoid, ov::op::v0::Relu, ov::op::v0::Tanh, ov::op::v0::Gelu, ov::op::v7::Gelu>();
     ov::matcher_pass_callback callback = [this](Matcher& matcher) {
         auto activation = matcher.get_match_root();
-        if (!activation || activation->get_input_size() < 1 || activation->get_output_size() != 1 || transformation_callback(activation)) {
+        OPENVINO_ASSERT(activation);
+        if (activation->get_input_size() < 1 || activation->get_output_size() != 1 || transformation_callback(activation)) {
             return false;
         }
 
@@ -965,7 +969,8 @@ CollapseConsecutiveReshapes::CollapseConsecutiveReshapes() {
 
     ov::matcher_pass_callback callback = [this](Matcher& matcher) {
         auto outer_reshape = ov::as_type_ptr<ov::op::v1::Reshape>(matcher.get_match_root());
-        if (!outer_reshape || outer_reshape->get_input_size() != 2 || outer_reshape->get_output_size() != 1 || transformation_callback(outer_reshape)) {
+        OPENVINO_ASSERT(outer_reshape);
+        if (outer_reshape->get_input_size() != 2 || outer_reshape->get_output_size() != 1 || transformation_callback(outer_reshape)) {
             return false;
         }
         auto inner_reshape = ov::as_type_ptr<ov::op::v1::Reshape>(outer_reshape->get_input_node_shared_ptr(0));

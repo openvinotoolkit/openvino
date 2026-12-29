@@ -64,7 +64,8 @@ GLUFusion::GLUFusion() {
 
         auto variadic_split =
             ov::as_type_ptr<v1::VariadicSplit>(pattern_map.at(variadic_split_m).get_node_shared_ptr());
-        if (!variadic_split || variadic_split->get_output_size() != 2)
+        OPENVINO_ASSERT(variadic_split);
+        if (variadic_split->get_output_size() != 2)
             return false;
 
         const bool isSwiGLU = pattern_map.count(swish_1_m) > 0 || pattern_map.count(swish_2_m) > 0;
@@ -76,7 +77,8 @@ GLUFusion::GLUFusion() {
             const auto& swish_out =
                 pattern_map.count(swish_1_m) ? pattern_map.at(swish_1_m) : pattern_map.at(swish_2_m);
             auto swish = ov::as_type_ptr<v4::Swish>(swish_out.get_node_shared_ptr());
-            if (!swish || swish->input_value(0).get_node() != variadic_split.get())
+            OPENVINO_ASSERT(swish);
+            if (swish->input_value(0).get_node() != variadic_split.get())
                 return false;
             if (swish->get_input_size() == 2 &&
                 !op_util::has_constant_value<float>(swish->get_input_node_shared_ptr(1), 1.0f)) {
@@ -91,7 +93,8 @@ GLUFusion::GLUFusion() {
                 return false;
         } else if (isGeGLU) {
             auto gelu = ov::as_type_ptr<v7::Gelu>(pattern_map.at(gelu_m).get_node_shared_ptr());
-            if (!gelu || gelu->input_value(0).get_node() != variadic_split.get())
+            OPENVINO_ASSERT(gelu);
+            if (gelu->input_value(0).get_node() != variadic_split.get())
                 return false;
             glu_type = (gelu->get_approximation_mode() == ov::op::GeluApproximationMode::ERF)
                            ? ov::op::internal::GLU::GluType::Gelu

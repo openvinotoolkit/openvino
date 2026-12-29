@@ -51,9 +51,7 @@ ConvertStridedSlicesToVariadicSplit::ConvertStridedSlicesToVariadicSplit() {
             return false;
         }
         auto fc = ov::as_type_ptr<op::FullyConnectedCompressed>(m.get_match_root());
-        if (!fc) {
-            return false;
-        }
+        OPENVINO_ASSERT(fc);
 
         const auto& fc_ps = fc->get_output_partial_shape(0);
         if (!fc_ps.rank().is_static() || fc_ps.rank().get_length() < 1 || !fc_ps[fc_ps.rank().get_length() - 1].is_static()) {
