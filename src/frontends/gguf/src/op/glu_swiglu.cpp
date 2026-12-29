@@ -36,17 +36,25 @@ OutputVector translate_glu_swiglu_oai(const NodeContext& context) {
     auto src0 = inputs.first;
     auto src1 = inputs.second;
 
+    const auto output_type = src0.get_element_type();
+    if (output_type != ov::element::f32) {
+        src0 = std::make_shared<ov::op::v0::Convert>(src0, ov::element::f32);
+        src1 = std::make_shared<ov::op::v0::Convert>(src1, ov::element::f32);
+    }
     const float alpha = context.get_attribute<float>("glu_alpha");
     const float limit = context.get_attribute<float>("glu_limit");
 
     auto gate = std::make_shared<ov::op::v0::Clamp>(src0, -std::numeric_limits<float>::infinity(), limit);
-    auto alpha_const = ov::op::v0::Constant::create(src0.get_element_type(), {}, {alpha});
+    auto alpha_const = ov::op::v0::Constant::create(ov::element::f32, {}, {alpha});
     auto out_glu = std::make_shared<ov::op::v4::Swish>(gate, alpha_const);
 
     auto up = std::make_shared<ov::op::v0::Clamp>(src1, -limit, limit);
-    auto one = ov::op::v0::Constant::create(src1.get_element_type(), {}, {1.0f});
+    auto one = ov::op::v0::Constant::create(ov::element::f32, {}, {1.0f});
     auto up_plus_one = std::make_shared<ov::op::v1::Add>(up, one);
-    auto res = std::make_shared<ov::op::v1::Multiply>(out_glu, up_plus_one);
+    Output<Node> res = std::make_shared<ov::op::v1::Multiply>(out_glu, up_plus_one);
+    if (output_type != ov::element::f32) {
+        res = std::make_shared<ov::op::v0::Convert>(res, output_type);
+    }
 
     return rename_outputs_with_suffix({std::move(res)}, context.get_name());
 }
