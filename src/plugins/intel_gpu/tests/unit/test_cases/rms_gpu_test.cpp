@@ -3423,3 +3423,58 @@ TEST(rms_gpu_test, shape_of_after_activation_keeps_post_op_fusion) {
         ASSERT_FLOAT_EQ(out[i], 2.0f) << "index " << i;
     }
 }
+
+// The first run quantizes to i8. The second run is small enough to skip the quantization, so rms writes f16.
+TEST(rms_gpu_test, fused_dynamic_quantize_buffers_follow_fc_alignment_and_data_type) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP();
+    }
+    constexpr size_t k = 128;
+
+    auto gamma = engine.allocate_memory({ov::PartialShape{1, k}, data_types::f16, format::bfyx});
+    set_values(gamma, std::vector<ov::float16>(k, ov::float16(1.0f)));
+    auto weights = engine.allocate_memory({ov::PartialShape{k, k}, data_types::i8, format::bfyx});
+    set_values(weights, std::vector<int8_t>(k * k, 1));
+    auto scale = engine.allocate_memory({ov::PartialShape{k, 1}, data_types::f16, format::bfyx});
+    set_values(scale, std::vector<ov::float16>(k, ov::float16(0.01f)));
+
+    dynamic_quantize::Attributes attrs;
+    attrs.group_sizes = {1, k};
+    attrs.quantization_dt = data_types::i8;
+    attrs.scale_dt = data_types::f16;
+    attrs.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+
+    topology topology(
+        input_layout("input", layout{ov::PartialShape{-1, k}, data_types::f16, format::bfyx}),
+        data("gamma", gamma),
+        data("weights", weights),
+        data("scale", scale),
+        rms("rms", input_info("input"), input_info("gamma"), 1e-6f),
+        dynamic_quantize("dq", input_info("rms"), attrs, 2, k),
+        fully_connected("fc", input_info("dq", 0), "weights", "", "scale", "", input_info("dq", 1), input_info(""), input_info(""), data_types::f16, 2, 2));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    ov::intel_gpu::ImplementationDesc fc_impl = {format::bfyx, "", impl_types::onednn};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", fc_impl}}));
+    network network(engine, topology, config);
+
+    for (const size_t rows : {size_t{97}, size_t{60}}) {
+        auto input = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(rows), k}, data_types::f16, format::bfyx});
+        set_values(input, std::vector<ov::float16>(rows * k, ov::float16(1.0f)));
+        network.set_input_data("input", input);
+        network.execute();
+
+        auto rms_inst = network.get_primitive("rms");
+        ASSERT_EQ(rms_inst->outputs_memory_count(), 2) << "dynamic_quantize is not fused";
+        const auto data_layout = rms_inst->get_impl_params()->get_output_layout(0);
+        const auto data_mem = rms_inst->output_memory_ptr(0);
+        EXPECT_GE(data_mem->get_mem_tracker()->size(), data_layout.bytes_count()) << "rows=" << rows;
+        if (data_layout.data_type == data_types::i8) {
+            auto fc_inst = network.get_primitive("fc");
+            const auto aligned = fc_inst->get_node().type()->get_fake_aligned_params(*fc_inst->get_impl_params()).input_layouts[0];
+            EXPECT_GE(rms_inst->output_memory_ptr(1)->size(), aligned.get_shape()[0] * sizeof(ov::float16)) << "rows=" << rows;
+        }
+    }
+}
