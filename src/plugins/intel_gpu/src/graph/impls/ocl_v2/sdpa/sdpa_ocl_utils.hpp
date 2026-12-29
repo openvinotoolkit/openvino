@@ -194,13 +194,13 @@ struct block2d_q_decision {
 };
 
 // Host decision for Q's 2D transpose block read (USE_2D_BLOCK_IO_Q and BLOCK2D_Q_BASE_FIXUP): SG16 and 2 B elements
-// only, admitted on either strict block2d_layout_ok or fixup block2d_layout_fixup_ok. BLOCK2D_Q_BASE_FIXUP is derived
-// after SDPA_OCL_Q_2D so a forced 2D path on an unaligned surface still repairs its base.
-inline block2d_q_decision decide_block2d_q(const cldnn::layout& q, size_t ldq_bytes, size_t subgroup_size) {
+// only, admitted on strict block2d_layout_ok, or on Xe3p and later also on fixup block2d_layout_fixup_ok.
+// BLOCK2D_Q_BASE_FIXUP is derived after SDPA_OCL_Q_2D so a forced 2D path on an unaligned surface still repairs its base.
+inline block2d_q_decision decide_block2d_q(const cldnn::layout& q, size_t ldq_bytes, size_t subgroup_size, cldnn::gpu_arch arch) {
     const bool allowed = subgroup_size == 16;
     const bool q_elem_ok = allowed && ov::element::Type(q.data_type).size() == 2;
     const bool q_2d = q_elem_ok && block2d_layout_ok(q, ldq_bytes);
-    const bool q_fixup_ok = q_elem_ok && block2d_layout_fixup_ok(q, ldq_bytes);
+    const bool q_fixup_ok = q_elem_ok && arch >= cldnn::gpu_arch::xe3p && block2d_layout_fixup_ok(q, ldq_bytes);
     const int use_q_2d = allowed ? env_int("SDPA_OCL_Q_2D", (q_2d || q_fixup_ok) ? 1 : 0) : 0;
     return {use_q_2d, (use_q_2d && !q_2d) ? 1 : 0};
 }

@@ -501,6 +501,7 @@ The 2D block builtins need a surface width >= 64 B and a multiple of 4, a pitch 
   - `block2d_layout_fixup_ok()` (`row_bytes % 16 == 0`) relies on `BLOCK2D_Q_BASE_FIXUP` / `BLOCK2D_KV_BASE_FIXUP` /
     `BLOCK2D_KV_CUR_BASE_FIXUP`. That repair rounds the base down to 64 B and shifts x / widens the surface by the same
     bytes, as `sdpa_micro`'s `block2d_load` did. It lets a crop view of a fused QKV tensor use block IO.
+  - Q takes the fixup tier on Xe3p and later only. Earlier archs use the 2D read for Q only under the strict tier.
 - A rank-4 tensor qualifies only while its innermost axis is unpadded.
 - A PA Q/K/V is a rank-2 token matrix `[tokens, heads * head_size]`, so feature padding moves both the base and the token
   stride:

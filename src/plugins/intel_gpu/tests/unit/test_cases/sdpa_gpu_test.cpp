@@ -9061,9 +9061,19 @@ TEST(sdpa_block2d_gate, q_base_fixup) {
     };
     for (const auto& r : rows) {
         SCOPED_TRACE(r.name);
-        const auto got = decide_block2d_q(r.l, r.row_bytes, r.sg);
+        const auto got = decide_block2d_q(r.l, r.row_bytes, r.sg, gpu_arch::xe3p);
         EXPECT_EQ(got.use_2d, r.use_2d) << "USE_2D_BLOCK_IO_Q";
         EXPECT_EQ(got.base_fixup, r.base_fixup) << "BLOCK2D_Q_BASE_FIXUP";
+    }
+
+    // Before Xe3p only the strict layouts use the 2D path.
+    for (const auto arch : {gpu_arch::xe_hpc, gpu_arch::xe2, gpu_arch::xe3}) {
+        const auto strict = decide_block2d_q(rank2_input(0, 0), 128, 16, arch);
+        EXPECT_EQ(strict.use_2d, 1);
+        EXPECT_EQ(strict.base_fixup, 0);
+        const auto unaligned = decide_block2d_q(rank2_input(8, 8, true), 128, 16, arch);
+        EXPECT_EQ(unaligned.use_2d, 0);
+        EXPECT_EQ(unaligned.base_fixup, 0);
     }
 
     // Kernel q_chunk / q_chunk_u4 runtime fixup geometry: round Q down to 64 B, widen QD_w by prem, shift 32b x by prem / 4,
@@ -9088,8 +9098,8 @@ TEST(sdpa_block2d_gate, q_base_fixup) {
     if (sdpa_ocl_env_switches_enabled()) {
         {
             scoped_test_env_var force_off("SDPA_OCL_Q_2D", "0");
-            const auto strict_off = decide_block2d_q(rank2_input(0, 0), 128, 16);
-            const auto fixup_off = decide_block2d_q(rank2_input(8, 8, true), 128, 16);
+            const auto strict_off = decide_block2d_q(rank2_input(0, 0), 128, 16, gpu_arch::xe3p);
+            const auto fixup_off = decide_block2d_q(rank2_input(8, 8, true), 128, 16, gpu_arch::xe3p);
             EXPECT_EQ(strict_off.use_2d, 0);
             EXPECT_EQ(strict_off.base_fixup, 0);
             EXPECT_EQ(fixup_off.use_2d, 0);
@@ -9097,10 +9107,10 @@ TEST(sdpa_block2d_gate, q_base_fixup) {
         }
         {
             scoped_test_env_var force_on("SDPA_OCL_Q_2D", "1");
-            const auto strict_on = decide_block2d_q(rank2_input(0, 0), 128, 16);
-            const auto fixup_on = decide_block2d_q(rank2_input(16, 16, true), 128, 16);
-            const auto forced_unaligned = decide_block2d_q(rank2_input(2, 6), 128, 16);
-            const auto sg8_on = decide_block2d_q(rank2_input(0, 0), 128, 8);
+            const auto strict_on = decide_block2d_q(rank2_input(0, 0), 128, 16, gpu_arch::xe3p);
+            const auto fixup_on = decide_block2d_q(rank2_input(16, 16, true), 128, 16, gpu_arch::xe3p);
+            const auto forced_unaligned = decide_block2d_q(rank2_input(2, 6), 128, 16, gpu_arch::xe3p);
+            const auto sg8_on = decide_block2d_q(rank2_input(0, 0), 128, 8, gpu_arch::xe3p);
             EXPECT_EQ(strict_on.use_2d, 1);
             EXPECT_EQ(strict_on.base_fixup, 0);
             EXPECT_EQ(fixup_on.use_2d, 1);

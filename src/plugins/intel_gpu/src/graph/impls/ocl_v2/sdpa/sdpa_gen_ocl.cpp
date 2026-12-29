@@ -1916,7 +1916,7 @@ void add_tensor_block_io_jit(JitConstants& jit, const jit_inputs& in) {
     const bool allowed = block2d_io_allowed(static_cast<size_t>(in.problem.tiling.subgroup_size));
     // The transpose read's 16-row geometry needs a subgroup of 16; the head tail and the runtime base and pitch are
     // guarded in the kernel.
-    const auto q_2d = decide_block2d_q(in.q, in.ldq, static_cast<size_t>(in.problem.tiling.subgroup_size));
+    const auto q_2d = decide_block2d_q(in.q, in.ldq, static_cast<size_t>(in.problem.tiling.subgroup_size), in.params.get_device_info().arch);
     jit.make("USE_2D_BLOCK_IO_Q", q_2d.use_2d);
     jit.make("BLOCK2D_Q_BASE_FIXUP", q_2d.base_fixup);
 
