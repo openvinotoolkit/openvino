@@ -839,6 +839,97 @@ TEST(TransformationTests, ConvertPrecision_TIBody) {
     }
 }
 
+// A Constant used both in a TensorIterator body and in the outer model is visited once per ov::Model. Here the body
+// visits it first: the Constant is converted, all its recorded consumers are rewired, and then the body's Equal is
+// replaced by TypeRelaxed<Equal>, which destroys the old Equal. The later visit from the outer model must not convert
+// the Constant again through the stale consumer handle of the destroyed Equal.
+TEST(TransformationTests, ConvertPrecision_ConstantSharedWithTIBody_ConvertedInBodyFirst) {
+    std::shared_ptr<Model> f, body;
+    std::shared_ptr<Node> outer_add;
+    // Only the models own the nodes, as for a model read from IR, so that a replaced node is destroyed.
+    {
+        auto X = std::make_shared<opset4::Parameter>(element::i64, Shape{2, 1});
+        auto shared_const = opset4::Constant::create(element::i64, Shape{1}, {1});
+
+        auto Xi = std::make_shared<opset4::Parameter>(element::i64, Shape{1, 1});
+        auto equal = std::make_shared<opset4::Equal>(Xi, shared_const);
+        auto body_res = std::make_shared<opset4::Result>(equal);
+        body = std::make_shared<Model>(OutputVector{body_res}, ParameterVector{Xi});
+
+        auto tensor_iterator = std::make_shared<opset4::TensorIterator>();
+        tensor_iterator->set_body(body);
+        tensor_iterator->set_sliced_input(Xi, X, 0, 1, 1, -1, 0);
+        auto ti_out = tensor_iterator->get_iter_value(body_res, -1);
+
+        // The Constant is input 1 of Add, so the outer model visits it after the TensorIterator.
+        auto convert = std::make_shared<opset4::Convert>(ti_out, element::i64);
+        outer_add = std::make_shared<opset4::Add>(convert, shared_const);
+        f = std::make_shared<Model>(OutputVector{outer_add}, ParameterVector{X});
+    }
+
+    pass::Manager manager;
+    static const precisions_map precisions = {{element::i64, element::i32}, {element::boolean, element::u8}};
+    manager.register_pass<pass::InitNodeInfo>();
+    manager.register_pass<pass::ConvertPrecision>(precisions);
+    OV_ASSERT_NO_THROW(manager.run_passes(f));
+
+    OV_ASSERT_NO_THROW(check_rt_info(f));
+    ASSERT_FALSE(has_type<element::Type_t::i64>(f));
+    ASSERT_FALSE(has_type<element::Type_t::boolean>(f));
+    ASSERT_FALSE(has_type<element::Type_t::i64>(body));
+    ASSERT_FALSE(has_type<element::Type_t::boolean>(body));
+    // The outer Add and the body's Equal still consume one and the same converted Constant.
+    const auto body_equal = body->get_results()[0]->get_input_node_shared_ptr(0);
+    ASSERT_NE(std::dynamic_pointer_cast<ov::op::TypeRelaxedBase>(body_equal), nullptr);
+    ASSERT_EQ(outer_add->get_input_node_ptr(1), body_equal->get_input_node_ptr(1))
+        << "The shared Constant was converted more than once";
+}
+
+// Same as above, but the outer model visits the shared Constant first: the Constant is converted for the outer
+// consumers, and then the outer Equal is replaced by TypeRelaxed<Equal>, which destroys the old Equal. The later visit
+// from the body must convert the Constant for the body's consumer only, without touching the destroyed Equal.
+TEST(TransformationTests, ConvertPrecision_ConstantSharedWithTIBody_ConvertedOutsideFirst) {
+    std::shared_ptr<Model> f, body;
+    std::shared_ptr<Node> outer_convert, outer_add;
+    // Only the models own the nodes, as for a model read from IR, so that a replaced node is destroyed.
+    {
+        auto P = std::make_shared<opset4::Parameter>(element::i64, Shape{2, 1});
+        auto shared_const = opset4::Constant::create(element::i64, Shape{1}, {1});
+        auto equal = std::make_shared<opset4::Equal>(P, shared_const);
+        outer_convert = std::make_shared<opset4::Convert>(equal, element::i64);
+        outer_add = std::make_shared<opset4::Add>(outer_convert, shared_const);
+
+        auto Xi = std::make_shared<opset4::Parameter>(element::i64, Shape{1, 1});
+        auto body_add = std::make_shared<opset4::Add>(Xi, shared_const);
+        auto body_res = std::make_shared<opset4::Result>(body_add);
+        body = std::make_shared<Model>(OutputVector{body_res}, ParameterVector{Xi});
+
+        // The TensorIterator consumes outer_add, so the outer model visits the Constant and Equal before it.
+        auto tensor_iterator = std::make_shared<opset4::TensorIterator>();
+        tensor_iterator->set_body(body);
+        tensor_iterator->set_sliced_input(Xi, outer_add, 0, 1, 1, -1, 0);
+        auto ti_out = tensor_iterator->get_iter_value(body_res, -1);
+        f = std::make_shared<Model>(OutputVector{ti_out}, ParameterVector{P});
+    }
+
+    pass::Manager manager;
+    static const precisions_map precisions = {{element::i64, element::i32}, {element::boolean, element::u8}};
+    manager.register_pass<pass::InitNodeInfo>();
+    manager.register_pass<pass::ConvertPrecision>(precisions);
+    OV_ASSERT_NO_THROW(manager.run_passes(f));
+
+    OV_ASSERT_NO_THROW(check_rt_info(f));
+    ASSERT_FALSE(has_type<element::Type_t::i64>(f));
+    ASSERT_FALSE(has_type<element::Type_t::boolean>(f));
+    ASSERT_FALSE(has_type<element::Type_t::i64>(body));
+    ASSERT_FALSE(has_type<element::Type_t::boolean>(body));
+    // The outer Equal and Add still consume one and the same converted Constant.
+    const auto outer_equal = outer_convert->get_input_node_shared_ptr(0);
+    ASSERT_NE(std::dynamic_pointer_cast<ov::op::TypeRelaxedBase>(outer_equal), nullptr);
+    ASSERT_EQ(outer_equal->get_input_node_ptr(1), outer_add->get_input_node_ptr(1))
+        << "The shared Constant was converted again for the outer consumers";
+}
+
 TEST(TransformationTests, ConvertPrecision_Equal) {
     std::shared_ptr<Model> f(nullptr);
     {
