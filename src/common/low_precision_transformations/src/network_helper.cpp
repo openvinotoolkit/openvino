@@ -207,7 +207,16 @@ std::shared_ptr<Node> NetworkHelper::swapMultiplyAndAdd(std::shared_ptr<ov::opse
     assert(bPShape.is_static());
     const auto bShape = bPShape.to_shape();
 
-    if ((shape_size(bShape) == 1) || (shape_size(aShape) == 1) || (shape_size(bShape) == shape_size(aShape))) {
+    // b/a has the broadcasted shape of a and b. The element-wise division below is valid only if that shape
+    // has as many elements as the larger constant, i.e. keeps its element order. Otherwise (for example,
+    // a [1,C,1,1] and b [C,1,1,1]) the broadcasting fold is used.
+    auto bDivAPShape = aPShape;
+    const bool divideElementWise =
+        ((shape_size(bShape) == 1) || (shape_size(aShape) == 1) || (shape_size(bShape) == shape_size(aShape))) &&
+        PartialShape::broadcast_merge_into(bDivAPShape, bPShape, op::AutoBroadcastType::NUMPY) &&
+        (shape_size(bDivAPShape.to_shape()) == std::max(shape_size(aShape), shape_size(bShape)));
+
+    if (divideElementWise) {
         // safely division to avoid NaN
         const std::vector<float> bValues = b->cast_vector<float>();
         const std::vector<float> aValues = a->cast_vector<float>();
@@ -229,7 +238,7 @@ std::shared_ptr<Node> NetworkHelper::swapMultiplyAndAdd(std::shared_ptr<ov::opse
         auto aPrecision = a->get_output_element_type(0);
         bDivA = std::make_shared<ov::opset1::Constant>(
                 aPrecision,
-                aBroadcasted ? bShape : aShape,
+                bDivAPShape.to_shape(),
                 bDivAValues);
     } else {
         b = as_type_ptr<ov::opset1::Constant>(foldConvert(b->output(0), element::f32));

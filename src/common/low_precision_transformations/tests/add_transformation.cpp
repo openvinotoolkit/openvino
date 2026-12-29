@@ -44,6 +44,8 @@ public:
         ov::builder::subgraph::DequantizationOperations dequantizationAfter;
         std::vector<float> constValues;
         std::string operationType;
+        // shape of the constant after the transformation; dynamic rank means the shape of the original constant
+        ov::PartialShape constShape = ov::PartialShape::dynamic();
 
         Expected() = default;
 
@@ -53,14 +55,16 @@ public:
                  ov::builder::subgraph::DequantizationOperations dequantization2,
                  ov::builder::subgraph::DequantizationOperations dequantizationAfter,
                  std::vector<float> constValues,
-                 std::string operationType = "Add")
+                 std::string operationType = "Add",
+                 ov::PartialShape constShape = ov::PartialShape::dynamic())
             : precision1(precision1),
               dequantization1(std::move(dequantization1)),
               precision2(precision2),
               dequantization2(std::move(dequantization2)),
               dequantizationAfter(std::move(dequantizationAfter)),
               constValues(std::move(constValues)),
-              operationType(std::move(operationType)) {}
+              operationType(std::move(operationType)),
+              constShape(std::move(constShape)) {}
     };
 
     bool broadcast;
@@ -105,6 +109,9 @@ public:
         auto inputShape2Ref = inputShapes.second;
         if (testValues.constInput == 0) {
             std::swap(inputShape1Ref, inputShape2Ref);
+        }
+        if (testValues.expected.constShape.rank().is_static()) {
+            inputShape2Ref = testValues.expected.constShape;
         }
 
         referenceFunction = AddFunction::getReference(precision,
@@ -672,6 +679,82 @@ INSTANTIATE_TEST_SUITE_P(smoke_LPT,
                                             ::testing::ValuesIn(specialTestValues)),
                          AddTransformation::getTestCaseName);
 }  // namespace spatialDimensions
+
+namespace broadcastedConstantShape {
+// The Add constant {4, 1, 1, 1} and the dequantization Multiply constant {1, 4, 1, 1} have the same number of
+// elements but broadcast to {4, 4, 1, 1}: the constant on Subtract has the broadcasted shape and the output
+// shape is kept.
+const std::vector<std::pair<ov::PartialShape, ov::PartialShape>> inputShapes = {
+    {{1, 4, 1, 1}, {4, 1, 1, 1}},
+    {{Dimension::dynamic(), 4, Dimension::dynamic(), Dimension::dynamic()}, {4, 1, 1, 1}},
+};
+
+const std::vector<AddTransformationTestValues> testValues = {
+    {false,
+     1,
+     LayerTransformation::createParamsU8I8(),
+     {ov::element::u8,
+      {{ov::element::f32}, {}, {{1.f, 2.f, 4.f, 8.f}}},
+      ov::element::u8,
+      {{}, {}, {}},
+      {2.f, 4.f, 6.f, 8.f}},
+     {ov::element::u8,
+      {{ov::element::f32}, {}, {}},
+      ov::element::f32,
+      {{}, {}, {}},
+      {{}, {}, {{1.f, 2.f, 4.f, 8.f}, ov::element::f32, {1, 4, 1, 1}}},
+      {-2.f, -1.f, -0.5f, -0.25f,
+       -4.f, -2.f, -1.f, -0.5f,
+       -6.f, -3.f, -1.5f, -0.75f,
+       -8.f, -4.f, -2.f, -1.f},
+      "Subtract",
+      {4, 4, 1, 1}},
+     ""},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_LPT,
+                         AddTransformation,
+                         ::testing::Combine(::testing::ValuesIn(netPrecision),
+                                            ::testing::ValuesIn(inputShapes),
+                                            ::testing::ValuesIn(testValues)),
+                         AddTransformation::getTestCaseName);
+}  // namespace broadcastedConstantShape
+
+namespace broadcastedConstantShapeHigherRank {
+// The Add constant has a higher rank than the data and the dequantization Multiply constant {1, 4, 1, 1}:
+// the constant on Subtract has the broadcasted shape {1, 1, 4, 1, 1} and the output keeps that rank.
+const std::vector<std::pair<ov::PartialShape, ov::PartialShape>> inputShapes = {
+    {{1, 4, 1, 1}, {1, 1, 1, 1, 1}},
+    {{1, 4, 1, 1}, {1, 1, 4, 1, 1}},
+};
+
+const std::vector<AddTransformationTestValues> testValues = {
+    {false,
+     1,
+     LayerTransformation::createParamsU8I8(),
+     {ov::element::u8,
+      {{ov::element::f32}, {}, {{1.f, 2.f, 4.f, 8.f}}},
+      ov::element::u8,
+      {{}, {}, {}},
+      {8.f}},
+     {ov::element::u8,
+      {{ov::element::f32}, {}, {}},
+      ov::element::f32,
+      {{}, {}, {}},
+      {{}, {}, {{1.f, 2.f, 4.f, 8.f}, ov::element::f32, {1, 4, 1, 1}}},
+      {-8.f, -4.f, -2.f, -1.f},
+      "Subtract",
+      {1, 1, 4, 1, 1}},
+     ""},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_LPT,
+                         AddTransformation,
+                         ::testing::Combine(::testing::ValuesIn(netPrecision),
+                                            ::testing::ValuesIn(inputShapes),
+                                            ::testing::ValuesIn(testValues)),
+                         AddTransformation::getTestCaseName);
+}  // namespace broadcastedConstantShapeHigherRank
 
 namespace tensor2D {
 const std::vector<std::pair<ov::PartialShape, ov::PartialShape>> inputShapes = {
