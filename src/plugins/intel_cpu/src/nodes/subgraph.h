@@ -6,7 +6,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <set>
@@ -99,8 +98,8 @@ private:
 
     std::shared_ptr<SubgraphAttrs> subgraph_attrs;
 
-    // Index of Parameter -> Index of broadcastable dimension from end
-    std::map<size_t, size_t> broadcastable_inputs;
+    // [Index of Parameter, index of broadcastable dimension from end]
+    std::set<std::pair<size_t, size_t>> broadcastable_inputs;
 
     size_t input_num = 0;
     size_t output_num = 0;

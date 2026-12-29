@@ -21,6 +21,7 @@ set(SNIPPETS_TESTS_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lowered/pass/set_buffer_reg_group.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lowered/pass/split_loops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lowering_utils.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/analyze_broadcastable_inputs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/canonicalization.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/collapse_subgraph.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/fake_quantize_decomposition_test.cpp

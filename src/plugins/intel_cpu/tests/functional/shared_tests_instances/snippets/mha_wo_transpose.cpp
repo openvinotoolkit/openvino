@@ -49,6 +49,12 @@ std::vector<std::vector<ov::test::InputShape>> originalShapes {
         {PartialShape{1, 4, -1, -1}, {{1, 4, 384, 64}, {1, 4, 197, 64}, {1, 4, 384, 560}}},
         {PartialShape{1, 4, -1, -1}, {{1, 4, 64, 128}, {1, 4, 64, 197}, {1, 4, 560, 384}}},
         {PartialShape{1, 4, -1, 64}, {{1, 4, 128, 64}, {1, 4, 197, 64}, {1, 4, 384, 64}}},
+    },
+    // The code is generated for the scalar last dimension of MatMul0 first
+    {
+        {PartialShape{-1, -1, -1, -1}, {{1, 4, 6, 64}, {1, 4, 6, 64}, {1, 4, 6, 64}}},
+        {PartialShape{-1, -1, -1, -1}, {{1, 4, 64, 1}, {1, 4, 64, 40}, {1, 4, 64, 1}}},
+        {PartialShape{-1, -1, -1, -1}, {{1, 4, 1, 64}, {1, 4, 40, 64}, {1, 4, 1, 64}}},
     }
 };
 
