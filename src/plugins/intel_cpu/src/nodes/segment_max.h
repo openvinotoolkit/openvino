@@ -27,6 +27,8 @@ public:
     [[nodiscard]] bool needPrepareParams() const override;
     void executeDynamicImpl(const dnnl::stream& strm) override;
     [[nodiscard]] bool needShapeInfer() const override;
+    [[nodiscard]] bool neverExecute() const override;
+    [[nodiscard]] bool isExecutable() const override;
 
 private:
     template <class OV_DATA_TYPE>

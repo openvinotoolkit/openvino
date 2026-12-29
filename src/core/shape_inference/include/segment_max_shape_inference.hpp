@@ -42,7 +42,13 @@ std::vector<TRShape> shape_infer(const SegmentMax* op,
                                    "The number of elements in segment_ids must match the first dimension of data.");
         }
     }
-    const auto segment_ids = ov::op::get_input_const_data_as<TRShape, int64_t>(op, 1, tensor_accessor);
+    const auto num_segments_available = op->inputs().size() == 3;
+    // Empty segment_ids may have no memory allocated (null data pointer). When num_segments is provided, the values
+    // are only checked for being sorted, so there is nothing to read.
+    const auto skip_segment_ids = num_segments_available && is_segment_ids_rank_static &&
+                                  segment_ids_shape[0].is_static() && segment_ids_shape[0].get_length() == 0;
+    const auto segment_ids =
+        skip_segment_ids ? std::nullopt : ov::op::get_input_const_data_as<TRShape, int64_t>(op, 1, tensor_accessor);
     if (segment_ids) {
         NODE_VALIDATION_CHECK(op,
                               std::is_sorted(segment_ids->begin(), segment_ids->end()),
@@ -50,7 +56,6 @@ std::vector<TRShape> shape_infer(const SegmentMax* op,
     }
 
     // validate num_segments input
-    const auto num_segments_available = op->inputs().size() == 3;
     std::optional<TRShape> num_segments;
     if (num_segments_available) {
         num_segments = get_input_const_data_as_shape<TRShape>(op, 2, tensor_accessor);
