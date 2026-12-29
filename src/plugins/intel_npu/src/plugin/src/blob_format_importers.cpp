@@ -588,15 +588,12 @@ private:
 
     void set_tensor_source() {
         for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::ELF_MAIN_SCHEDULE)) {
-            m_logger.debug("Decrypting a compiler main schedule");
             std::dynamic_pointer_cast<ELFMainScheduleSection>(section)->set_tensor_source(m_tensor_source);
         }
         for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::ELF_INIT_SCHEDULES)) {
-            m_logger.debug("Decrypting some compiler init schedules");
             std::dynamic_pointer_cast<ELFInitSchedulesSection>(section)->set_tensor_source(m_tensor_source);
         }
         for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::DYNAMIC_SCHEDULE)) {
-            m_logger.debug("Decrypting a dynamic compiler schedule");
             std::dynamic_pointer_cast<DynamicScheduleSection>(section)->set_tensor_source(m_tensor_source);
         }
     }

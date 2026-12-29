@@ -445,21 +445,14 @@ void syncEncryptionCallbacks(HSMSectionsRegistry& hsmSectionsRegistry, const Con
     }
 
     // Then update the encryption callback within the compiler schedule section(s)
-    auto elfMainScheduleSection = std::dynamic_pointer_cast<ELFMainScheduleSection>(
-        hsmSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
-
-    if (elfMainScheduleSection) {
-        auto initSchedulesSection = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
-            hsmSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
-
-        elfMainScheduleSection->set_encryption_callback(encryptionCallback);
-        if (initSchedulesSection) {
-            initSchedulesSection->set_encryption_callback(encryptionCallback);
-        }
-    } else {
-        auto dynamicScheduleSection = std::dynamic_pointer_cast<DynamicScheduleSection>(
-            hsmSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
-        dynamicScheduleSection->set_encryption_callback(encryptionCallback);
+    for (const auto& section : hsmSectionsRegistry.retrieve_sections(SectionTypeCode::ELF_MAIN_SCHEDULE)) {
+        std::dynamic_pointer_cast<ELFMainScheduleSection>(section)->set_encryption_callback(encryptionCallback);
+    }
+    for (const auto& section : hsmSectionsRegistry.retrieve_sections(SectionTypeCode::ELF_INIT_SCHEDULES)) {
+        std::dynamic_pointer_cast<ELFInitSchedulesSection>(section)->set_encryption_callback(encryptionCallback);
+    }
+    for (const auto& section : hsmSectionsRegistry.retrieve_sections(SectionTypeCode::DYNAMIC_SCHEDULE)) {
+        std::dynamic_pointer_cast<DynamicScheduleSection>(section)->set_encryption_callback(encryptionCallback);
     }
 }
 
