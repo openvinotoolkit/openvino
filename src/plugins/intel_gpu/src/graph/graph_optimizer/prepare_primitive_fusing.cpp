@@ -788,17 +788,59 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
 
     const size_t disable_post_ops_val = GPU_DEBUG_VALUE_OR(p.get_config().get_disable_post_ops_fusions(), 0);
     if (disable_post_ops_val == 0 || disable_post_ops_val == 14) {
+        auto is_shape_candidate = [](program_node& node) {
+            return !node.is_input() && !node.is_constant() && !node.in_shape_of_subgraph && node.get_outputs_count() == 1 &&
+                   (node.is_type<rms>() || node.is_type<mvn>() || node.is_type<activation>() ||
+                    (node.is_type<eltwise>() && node.as<eltwise>().get_primitive()->stride.empty() &&
+                     cldnn::one_of(node.as<eltwise>().get_primitive()->mode, {eltwise_mode::sum, eltwise_mode::prod, eltwise_mode::sub, eltwise_mode::div})) ||
+                    (node.is_type<reorder>() && node.as<reorder>().is_simple_reorder()));
+        };
+        // The dependency which has the same shape as the node, so a ShapeOf of the node can read it instead
+        auto find_same_shape_dependency = [](program_node& node) -> std::pair<program_node*, int32_t> {
+            const layout output_layout = node.get_output_layout(false, 0);
+            if (!output_layout.get_partial_shape().rank().is_static()) {
+                return {nullptr, 0};
+            }
+            const size_t dependency_limit = std::min<size_t>(node.is_type<eltwise>() ? 2 : 1, node.get_dependencies().size());
+            for (size_t dependency_index = 0; dependency_index < dependency_limit; ++dependency_index) {
+                auto [dependency, dependency_port] = node.get_dependency_with_port(dependency_index);
+                if (dependency->is_constant()) {
+                    continue;
+                }
+                const layout dependency_layout = dependency->get_output_layout(false, static_cast<size_t>(dependency_port));
+                if (dependency_layout.get_partial_shape() == output_layout.get_partial_shape() &&
+                    (!node.is_type<eltwise>() || defines_eltwise_output_shape(node.as<eltwise>(), dependency_index)) &&
+                    cldnn::one_of(dependency_layout.format, {format::bfyx, format::byxf, format::bfzyx, format::bfwzyx, format::bfuwzyx, format::bfvuwzyx}) &&
+                    cldnn::one_of(dependency_layout.data_type,
+                                  {data_types::f32,
+                                   data_types::f16,
+                                   data_types::bf16,
+                                   data_types::u8,
+                                   data_types::i8,
+                                   data_types::i32,
+                                   data_types::i64,
+                                   data_types::f8e4m3,
+                                   data_types::f8e5m2})) {
+                    return {dependency, dependency_port};
+                }
+            }
+            return {nullptr, 0};
+        };
+        // RMSNorm and MVN are not fused into their producers, the other candidates can be. A ShapeOf which stops above one of
+        // those would prevent that fusion, so it only moves when it ends above an RMSNorm or MVN.
+        auto ends_above_normalization = [&](program_node* node) {
+            while (node != nullptr && is_shape_candidate(*node)) {
+                if (node->is_type<rms>() || node->is_type<mvn>()) {
+                    return true;
+                }
+                node = find_same_shape_dependency(*node).first;
+            }
+            return false;
+        };
+
         for (auto reverse = p.get_processing_order().rbegin(); reverse != p.get_processing_order().rend(); ++reverse) {
             auto* current = *reverse;
-            if (current->is_input() || current->is_constant() || current->in_shape_of_subgraph || current->get_outputs_count() != 1) {
-                continue;
-            }
-            const bool is_shape_candidate =
-                current->is_type<rms>() || current->is_type<mvn>() || current->is_type<activation>() ||
-                (current->is_type<eltwise>() && current->as<eltwise>().get_primitive()->stride.empty() &&
-                 cldnn::one_of(current->as<eltwise>().get_primitive()->mode, {eltwise_mode::sum, eltwise_mode::prod, eltwise_mode::sub, eltwise_mode::div})) ||
-                (current->is_type<reorder>() && current->as<reorder>().is_simple_reorder());
-            if (!is_shape_candidate) {
+            if (!is_shape_candidate(*current)) {
                 continue;
             }
 
@@ -812,39 +854,11 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                     has_non_shape_user = true;
                 }
             }
-            if (shape_users.empty() || !has_non_shape_user) {
+            if (shape_users.empty() || !has_non_shape_user || !ends_above_normalization(current)) {
                 continue;
             }
 
-            const layout output_layout = current->get_output_layout(false, 0);
-            if (!output_layout.get_partial_shape().rank().is_static()) {
-                continue;
-            }
-            const size_t dependency_limit = std::min<size_t>(current->is_type<eltwise>() ? 2 : 1, current->get_dependencies().size());
-            std::pair<program_node*, int32_t> target_dependency{nullptr, 0};
-            for (size_t dependency_index = 0; dependency_index < dependency_limit; ++dependency_index) {
-                auto [dependency, dependency_port] = current->get_dependency_with_port(dependency_index);
-                if (dependency->is_constant()) {
-                    continue;
-                }
-                const layout dependency_layout = dependency->get_output_layout(false, static_cast<size_t>(dependency_port));
-                if (dependency_layout.get_partial_shape() == output_layout.get_partial_shape() &&
-                    (!current->is_type<eltwise>() || defines_eltwise_output_shape(current->as<eltwise>(), dependency_index)) &&
-                    cldnn::one_of(dependency_layout.format, {format::bfyx, format::byxf, format::bfzyx, format::bfwzyx, format::bfuwzyx, format::bfvuwzyx}) &&
-                    cldnn::one_of(dependency_layout.data_type,
-                                  {data_types::f32,
-                                   data_types::f16,
-                                   data_types::bf16,
-                                   data_types::u8,
-                                   data_types::i8,
-                                   data_types::i32,
-                                   data_types::i64,
-                                   data_types::f8e4m3,
-                                   data_types::f8e5m2})) {
-                    target_dependency = {dependency, dependency_port};
-                    break;
-                }
-            }
+            const auto target_dependency = find_same_shape_dependency(*current);
             if (target_dependency.first == nullptr) {
                 continue;
             }

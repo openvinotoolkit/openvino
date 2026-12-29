@@ -3,6 +3,7 @@
 //
 
 #include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/convolution.hpp>
 #include <intel_gpu/primitives/crop.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/dynamic_quantize.hpp>
@@ -3381,5 +3382,44 @@ TEST(rms_gpu_test, rms_test_bfyx_opt_residual_add_of_crop) {
             ASSERT_NEAR(static_cast<float>(output_ptr[row * data_size + c]), expected, std::max(0.01f, std::fabs(expected) * 0.01f))
                 << "row=" << row << " channel=" << c;
         }
+    }
+}
+
+// A ShapeOf of an activation must not move to the convolution: the activation then could not be fused into it.
+TEST(rms_gpu_test, shape_of_after_activation_keeps_post_op_fusion) {
+    auto& engine = get_test_engine();
+
+    auto weights = engine.allocate_memory({ov::PartialShape{16, 16, 1, 1}, data_types::f16, format::bfyx});
+    set_values(weights, std::vector<ov::float16>(weights->count(), ov::float16(0.125f)));
+
+    const layout input_layout_{ov::PartialShape{1, 16, 4, 4}, data_types::f16, format::bfyx};
+    topology topo;
+    topo.add(input_layout("x", input_layout_));
+    topo.add(data("weights", weights));
+    topo.add(convolution("conv", input_info("x"), "weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+    topo.add(activation("relu", input_info("conv"), activation_func::relu));
+    topo.add(shape_of("shape", input_info("relu"), data_types::i64));
+    topo.add(reorder("shape_out", input_info("shape"), layout{ov::PartialShape{4}, data_types::i64, format::bfyx}));
+    topo.add(reorder("out", input_info("relu"), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topo, config);
+
+    for (const auto* node : net.get_program()->get_processing_order()) {
+        EXPECT_FALSE(node->is_type<activation>()) << node->id() << " is not fused";
+    }
+
+    auto input = engine.allocate_memory(input_layout_);
+    set_values(input, std::vector<ov::float16>(input->count(), ov::float16(1.0f)));
+    net.set_input_data("x", input);
+    const auto outputs = net.execute();
+
+    cldnn::mem_lock<int64_t, mem_lock_type::read> shape(outputs.at("shape_out").get_memory(), get_test_stream());
+    ASSERT_EQ(shape.size(), 4u);
+    EXPECT_EQ(std::vector<int64_t>(shape.begin(), shape.end()), (std::vector<int64_t>{1, 16, 4, 4}));
+    cldnn::mem_lock<float, mem_lock_type::read> out(outputs.at("out").get_memory(), get_test_stream());
+    for (size_t i = 0; i < out.size(); ++i) {
+        ASSERT_FLOAT_EQ(out[i], 2.0f) << "index " << i;
     }
 }
