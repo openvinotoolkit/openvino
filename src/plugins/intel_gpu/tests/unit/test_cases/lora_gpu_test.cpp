@@ -226,3 +226,74 @@ TEST(lora_gpu, empty_adapters_without_program_node) {
     EXPECT_THROW(lora_inst->update_output_memory(), ov::AssertFailure);
     PrimitiveInstTestHelper::set_node(lora_inst, node);
 }
+
+// The sequence lengths alternate, so the dispatch data of an earlier length is restored from the cache.
+TEST(lora_gpu, alternating_sequence_lengths_restore_cached_dispatch) {
+    auto& engine = get_test_engine();
+    constexpr size_t k = 16, rank = 8, out = 64;
+
+    std::vector<ov::float16> a(k * rank), alpha(rank), b(rank * out);
+    for (size_t i = 0; i < a.size(); ++i) {
+        a[i] = i % 17 == 0 ? 0.5f : 0.f;
+    }
+    for (size_t r = 0; r < rank; ++r) {
+        alpha[r] = test_value(r, 3);
+    }
+    for (size_t i = 0; i < b.size(); ++i) {
+        b[i] = test_value(i, 6);
+    }
+    auto a_mem = engine.allocate_memory({ov::PartialShape{rank, k}, data_types::f16, format::bfyx});
+    auto alpha_mem = engine.allocate_memory({ov::PartialShape{1, rank}, data_types::f16, format::bfyx});
+    auto b_mem = engine.allocate_memory({ov::PartialShape{out, rank}, data_types::f16, format::bfyx});
+    set_values(a_mem, a);
+    set_values(alpha_mem, alpha);
+    set_values(b_mem, b);
+
+    topology topology(input_layout("main_input", layout{ov::PartialShape{1, -1, out}, data_types::f16, format::bfyx}),
+                      input_layout("lora_input", layout{ov::PartialShape{1, -1, k}, data_types::f16, format::bfyx}));
+    topology.add(data("state_a", a_mem), data("state_alpha", alpha_mem), data("state_b", b_mem));
+    topology.add(lora("lora",
+                      {input_info("main_input"), input_info("lora_input"), input_info("state_a"), input_info("state_alpha"), input_info("state_b")},
+                      true));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network network(engine, topology, config);
+
+    size_t step = 0;
+    for (const size_t tokens : {1, 5, 1, 1, 5, 1}) {
+        ++step;
+        std::vector<ov::float16> x(tokens * k), main_values(tokens * out);
+        for (size_t i = 0; i < x.size(); ++i) {
+            x[i] = test_value(i, step);
+        }
+        for (size_t i = 0; i < main_values.size(); ++i) {
+            main_values[i] = test_value(i, step + 2);
+        }
+        auto lora_input = engine.allocate_memory({ov::PartialShape{1, static_cast<int64_t>(tokens), k}, data_types::f16, format::bfyx});
+        auto main_input = engine.allocate_memory({ov::PartialShape{1, static_cast<int64_t>(tokens), out}, data_types::f16, format::bfyx});
+        set_values(lora_input, x);
+        set_values(main_input, main_values);
+        network.set_input_data("main_input", main_input);
+        network.set_input_data("lora_input", lora_input);
+        const auto outputs = network.execute();
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(outputs.at("lora").get_memory(), get_test_stream());
+        ASSERT_EQ(output_ptr.size(), tokens * out) << "step " << step;
+        for (size_t t = 0; t < tokens; ++t) {
+            std::vector<float> expected(main_values.begin() + t * out, main_values.begin() + (t + 1) * out);
+            for (size_t r = 0; r < rank; ++r) {
+                float projected = 0.f;
+                for (size_t kk = 0; kk < k; ++kk) {
+                    projected += static_cast<float>(x[t * k + kk]) * static_cast<float>(a[kk * rank + r]);
+                }
+                for (size_t n = 0; n < out; ++n) {
+                    expected[n] += projected * static_cast<float>(alpha[r]) * static_cast<float>(b[r * out + n]);
+                }
+            }
+            for (size_t n = 0; n < out; ++n) {
+                ASSERT_NEAR(static_cast<float>(output_ptr[t * out + n]), expected[n], 1e-3f) << "step " << step << " token " << t << " at " << n;
+            }
+        }
+    }
+}

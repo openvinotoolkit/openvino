@@ -1507,4 +1507,46 @@ TEST(update_shape_test, export_import_keeps_contiguous_split_aliasing) {
     }
 }
 
+// Two activations share one kernel. The shapes and the memories alternate, so cached dispatch data of an earlier shape
+// is restored and every run has to bind the arguments of its own buffers.
+TEST(dynamic_shape, alternating_shapes_restore_cached_dispatch_and_rebind_arguments) {
+    auto& engine = get_test_engine();
+
+    const layout dynamic_layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx};
+    topology topology;
+    topology.add(input_layout("a", dynamic_layout));
+    topology.add(input_layout("b", dynamic_layout));
+    topology.add(activation("relu_a", input_info("a"), activation_func::relu));
+    topology.add(activation("relu_b", input_info("b"), activation_func::relu));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network network(engine, topology, config);
+
+    const std::vector<ov::Shape> shapes = {{1, 16, 4, 4}, {2, 16, 8, 8}, {1, 16, 4, 4}, {1, 16, 4, 4}, {2, 16, 8, 8}, {1, 16, 4, 4}};
+    std::vector<memory::ptr> kept_alive;
+    for (size_t step = 0; step < shapes.size(); ++step) {
+        const layout input_layout_{ov::PartialShape(shapes[step]), data_types::f32, format::bfyx};
+        std::vector<std::vector<float>> values(2, std::vector<float>(ov::shape_size(shapes[step])));
+        for (size_t input = 0; input < values.size(); ++input) {
+            for (size_t i = 0; i < values[input].size(); ++i) {
+                values[input][i] = static_cast<float>(static_cast<int>((i + input * 3) % 7) - 3) * static_cast<float>(step + 1 + input * 10);
+            }
+            auto mem = engine.allocate_memory(input_layout_);
+            set_values(mem, values[input]);
+            network.set_input_data(input == 0 ? "a" : "b", mem);
+            kept_alive.push_back(mem);
+        }
+
+        const auto outputs = network.execute();
+        for (size_t input = 0; input < values.size(); ++input) {
+            cldnn::mem_lock<float, mem_lock_type::read> out(outputs.at(input == 0 ? "relu_a" : "relu_b").get_memory(), get_test_stream());
+            ASSERT_EQ(out.size(), values[input].size()) << "step " << step;
+            for (size_t i = 0; i < out.size(); ++i) {
+                ASSERT_EQ(out[i], std::max(values[input][i], 0.0f)) << "step " << step << " input " << input << " index " << i;
+            }
+        }
+    }
+}
+
 }  // update_shape_test
