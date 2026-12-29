@@ -3684,6 +3684,9 @@ std::vector<paged_attention_test_params> fp8_kv_cases() {
         with_token_type_ids(fp8_case({{200, 0}}, 8, 1, 512), fp8_types({{30, 100}, {70, 0}})),
         with_token_type_ids(fp8_case({{300, 0}}, 8, 2, 128), fp8_types({{300, 0}})),
         fp8_empty_types(fp8_case({{300, 0}}, 8, 2, 128)),
+        // GENERATE with last pages of 3, 7, 11 and 15 keys: every byte count of the decode V mask's last dword; head 64.
+        fp8_case({{1, 34}, {1, 6}, {1, 42}, {1, 270}}, 8, 2, 128),
+        fp8_case({{1, 34}, {1, 6}, {1, 42}, {1, 270}}, 8, 2, 64),
     };
 }
 }  // namespace

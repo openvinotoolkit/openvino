@@ -682,6 +682,28 @@ Masking and output:
     and the runtime-scale variant are still in the graph-coloring mode.
 - The output uses 2D block writes when `A_BLOCK2D` holds; rows past the workgroup's queries fall outside the surface.
 
+### sdpa_ocl_decode on e4m3 pages
+
+GENERATE keeps the f16 DPAS with an f16 Q and P. K and V are widened to f16 in registers, the per-token K scale multiplies
+the score (`lane == key`), and V has the static scale 1.
+
+- The widen (`e4m3_widen16()`) is inline vISA. One strided convert per byte position (e4m3 source at byte stride 4, f16
+  destination at stride 2) writes the f16 VNNI-2 B operand straight from the read's VNNI-4 dwords.
+  - From OpenCL C (`__builtin_spirv_ConvertE4M3ToFP16EXT`), IGC first splits the bytes of each dword into separate
+    registers, then interleaves the halves back into dwords: two extra moves per converted element.
+  - Both forms convert exactly, so the output is the same.
+  - The strided form also changes the register allocation: the head-128, M = 4 program moves from the graph-coloring mode
+    to `HYBRID_BC_RA`. Check the `//.RA type` line after a change.
+- The bytes of keys at/past `seq_len` are cleared before the S*V DPAS (an unwritten byte may be an e4m3 NaN, and 0 * NaN
+  is NaN) with a branch-free mask (clamp, shift, select). The nested-ternary form compiled to a uniform branch per page and
+  dword; the branch-free form removes those branches and their code.
+  - Unlike `fp8_key_mask()` in sdpa_ocl_fp8, these branches do not set the register allocation mode: the head-128, M = 4
+    program stays in the graph-coloring mode with the builtin widen and the branch-free mask, and is in `HYBRID_BC_RA`
+    with the strided widen and the branches.
+- e4m3 DPAS for GENERATE was tried (Q per head and P in e4m3, two pages per S*V DPAS). It was not faster than the f16 DPAS
+  on the widened operands, because GENERATE is not limited by the DPAS, and it would add the Q rounding error that PREFILL
+  has.
+
 Tests: `smoke_paged_attention_fp8_kv` checks the written rows against the writer formula. It compares PREFILL / MIXED with
 an exact emulation (Q `hi`, or `hi` + `lo` with the test's `q_lo`, 128-key tiles in key order, the e4m3 P, windows and
 image groups), and GENERATE with an f32 reference on the dequantized cache. The `shared_kv_cache` cases hand the kernel a

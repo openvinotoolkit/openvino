@@ -117,19 +117,46 @@
 #if IS_KV_FP8
 // e4m3 cache (docs/sdpa_ocl.md, "FP8 KV cache"): native e4m3 -> f16 converts, no bias, no zero point. K has a per-token
 // f32 dequant scale; V has the static scale 1 and is read through the block-read paths only (the host refuses the rest).
-half4 __attribute__((overloadable)) __builtin_spirv_ConvertE4M3ToFP16EXT(char4);
-half16 __attribute__((overloadable)) __builtin_spirv_ConvertE4M3ToFP16EXT(char16);
 #    if V_COMP_IN_SLM || V_PAGE_1D || V_TWIN_PAIR || !USE_2D_BLOCK_IO_V || IS_KEY_BY_CHANNEL
 #        error "sdpa_ocl_decode.cl: an e4m3 cache is BY_TOKEN and read by the block-read V path only"
 #    endif
+// 4 dwords of e4m3 bytes (b0..b3 of dword j) -> the f16 VNNI-2 operand: dword 2j = (b0, b1), 2j + 1 = (b2, b3). One strided
+// convert per byte position; from OpenCL C, IGC splits the bytes and re-interleaves the halves with two extra moves each
+// (docs/sdpa_ocl.md, "FP8 KV cache").
+__attribute__((always_inline)) inline int8 FUNC(e4m3_widen16)(const uint4 q) {
+    int8 o;
+    __asm__ volatile("{\n"
+                     ".decl SB v_type=G type=hf8 num_elts=256 alias=<%1,0>\n"
+                     ".decl DH v_type=G type=hf num_elts=256 alias=<%0,0>\n"
+                     "mov (M1_NM, 16) DH(0,0)<2> SB(0,0)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(0,1)<2> SB(0,1)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(1,0)<2> SB(0,2)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(1,1)<2> SB(0,3)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(2,0)<2> SB(1,0)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(2,1)<2> SB(1,1)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(3,0)<2> SB(1,2)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(3,1)<2> SB(1,3)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(4,0)<2> SB(2,0)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(4,1)<2> SB(2,1)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(5,0)<2> SB(2,2)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(5,1)<2> SB(2,3)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(6,0)<2> SB(3,0)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(6,1)<2> SB(3,1)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(7,0)<2> SB(3,2)<4;1,0>\n"
+                     "mov (M1_NM, 16) DH(7,1)<2> SB(3,3)<4;1,0>\n"
+                     "}\n"
+                     : "=rw"(o)
+                     : "rw"(q));
+    return o;
+}
 #    define K_WIDEN_BIAS 0.0f
 #    define K_WIDEN_DWORDS(dst, src, tiles)                                                          \
     unroll_for(uint u = 0; u < (tiles); ++u) {                                                       \
+        uint4 w4_;                                                                                   \
         unroll_for(uint j = 0; j < DPAS_K / 4; ++j) {                                                \
-            const half4 h_ = __builtin_spirv_ConvertE4M3ToFP16EXT(as_char4((uint)(src)));             \
-            (dst)[j * 2 + 0] = as_int(h_.lo);                                                        \
-            (dst)[j * 2 + 1] = as_int(h_.hi);                                                        \
+            w4_[j] = (src);                                                                          \
         }                                                                                            \
+        (dst) = FUNC_CALL(e4m3_widen16)(w4_);                                                        \
     }
 #elif IS_KV_U4
 #    define K_WIDEN_BIAS 1024.0f
@@ -1137,11 +1164,12 @@ KERNEL(sdpa_ocl_decode)(
             // VNNI-blocked e4m3 page (pa_kv_cache_update_ref.cl): column block V_TILE_COL(cd) / 16 is 256 contiguous bytes,
             // dword u of lane c = keys 4u .. 4u + 3 of that column; keep the bytes of real keys only.
             uint4 vq = intel_sub_group_block_read4((const __global uint*)(value_cache + v_page_off) + (V_TILE_COL(cd) / SUBGROUP_SIZE) * 64);
+            // Branch-free: the nested-ternary form compiled to a uniform branch per page and dword (docs/sdpa_ocl.md, "FP8 KV cache").
             unroll_for(uint u = 0; u < 4; ++u) {
-                const int real = v_keys - 4 * (int)u;
-                vq[u] &= real >= 4 ? 0xFFFFFFFFu : (real <= 0 ? 0u : (0xFFFFFFFFu >> (8 * (4 - real))));
+                const int real = clamp(v_keys - 4 * (int)u, 0, 4);
+                vq[u] &= select(0u, 0xFFFFFFFFu >> ((32 - 8 * real) & 31), (uint)(real > 0));
             }
-            vb = as_int8(__builtin_spirv_ConvertE4M3ToFP16EXT(as_char16(vq)));
+            vb = FUNC_CALL(e4m3_widen16)(vq);
 #elif USE_2D_BLOCK_IO_V
     #if IS_KV_COMPRESSED
             // 8-bit VNNI transform: lane == head dim, each uint packing 4 consecutive keys as bytes. The builtin exists
