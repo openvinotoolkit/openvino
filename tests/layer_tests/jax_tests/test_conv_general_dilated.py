@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 from jax import lax
 from jax import numpy as jnp
+from openvino.frontend import OpConversionFailure
 
 from jax_layer_test_class import JaxLayerTest
 
@@ -16,13 +17,14 @@ class TestConvGeneralDilated(JaxLayerTest):
 
     def create_model(self, lhs_shape, rhs_shape, window_strides, padding,
                      lhs_dilation, dimension_numbers,
-                     feature_group_count):
+                     feature_group_count, rhs_dilation=None):
         self.lhs_shape = lhs_shape
         kernel = jnp.array(np.random.rand(*rhs_shape), dtype=jnp.float32)
 
         def jax_conv_general_dilated(lhs):
             out = lax.conv_general_dilated(lhs=lhs, rhs=kernel, window_strides=window_strides, padding=padding,
-                                           lhs_dilation=lhs_dilation, dimension_numbers=dimension_numbers,
+                                           lhs_dilation=lhs_dilation, rhs_dilation=rhs_dilation,
+                                           dimension_numbers=dimension_numbers,
                                            feature_group_count=feature_group_count)
             return out
 
@@ -61,3 +63,37 @@ class TestConvGeneralDilated(JaxLayerTest):
                                       window_strides=window_strides, lhs_dilation=lhs_dilation),
                    ie_device, precision,
                    ir_version)
+
+    @pytest.mark.parametrize("padding", [
+        'SAME', 'VALID', [(1, 2), (0, 3)]
+    ])
+    @pytest.mark.parametrize("window_strides", [
+        [1, 1], [3, 2]
+    ])
+    @pytest.mark.parametrize("rhs_dilation", [
+        [2, 2], [1, 3]
+    ])
+    @pytest.mark.parametrize("params", test_data_basic)
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_jax_fe
+    def test_conv_general_dilated_rhs_dilation(self, ie_device, precision, ir_version, params, padding,
+                                               window_strides, rhs_dilation):
+        self._test(*self.create_model(**params, padding=padding, window_strides=window_strides,
+                                      lhs_dilation=None, rhs_dilation=rhs_dilation),
+                   ie_device, precision,
+                   ir_version)
+
+    @pytest.mark.parametrize("lhs_dilation", [
+        [2, 2], [1, 2]
+    ])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_jax_fe
+    def test_conv_general_dilated_lhs_dilation_not_supported(self, ie_device, precision, ir_version, lhs_dilation):
+        if not self.use_jaxpr_tracing():
+            pytest.skip("The check belongs to the JAX frontend, which is used only with JAXPR tracing")
+        model, _, _ = self.create_model(**self.test_data_basic[0], padding=[(0, 0), (0, 0)], window_strides=[1, 1],
+                                        lhs_dilation=lhs_dilation)
+        with pytest.raises(OpConversionFailure, match="lhs_dilation"):
+            self.convert_via_jaxpr(model, self._prepare_input())

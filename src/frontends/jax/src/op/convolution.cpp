@@ -4,6 +4,7 @@
 
 #include "openvino/op/convolution.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -44,8 +45,8 @@ OutputVector translate_convolution(const NodeContext& context) {
     auto dimension_numbers = context.const_named_param<std::vector<std::vector<int64_t>>>("dimension_numbers");
     auto strides = context.const_named_param<Strides>("window_strides");
     auto padding = context.const_named_param<std::vector<std::vector<int64_t>>>("padding");
-    auto dilations = context.const_named_param<Strides>("lhs_dilation");
-    auto kernel_dilation = context.const_named_param<std::vector<int64_t>>("rhs_dilation");
+    auto input_dilation = context.const_named_param<Strides>("lhs_dilation");
+    auto dilations = context.const_named_param<Strides>("rhs_dilation");
     auto feature_group_count = context.const_named_param<int64_t>("feature_group_count");
     auto batch_group_count = context.const_named_param<int64_t>("batch_group_count");
     size_t spatial_dim = strides.size();
@@ -72,12 +73,19 @@ OutputVector translate_convolution(const NodeContext& context) {
     JAX_OP_CONVERSION_CHECK(padding[0].size() == spatial_dim,
                             "Inconsistent model: padding vector must contain elements equal to "
                             "doubled spatial dimensions ");
-    JAX_OP_CONVERSION_CHECK(dilations.size() == spatial_dim,
+    JAX_OP_CONVERSION_CHECK(input_dilation.size() == spatial_dim,
                             "Inconsistent model: input_dilation vector must contain elements equal to "
                             "spatial dimensions ");
-    JAX_OP_CONVERSION_CHECK(kernel_dilation.size() == spatial_dim,
+    JAX_OP_CONVERSION_CHECK(dilations.size() == spatial_dim,
                             "Inconsistent model: kernel_dilation vector must contain elements equal to "
                             "spatial dimensions ");
+    JAX_OP_CONVERSION_CHECK(std::all_of(input_dilation.begin(),
+                                        input_dilation.end(),
+                                        [](size_t d) {
+                                            return d == 1;
+                                        }),
+                            "Convolution is supported only with lhs_dilation equal to one, but got lhs_dilation = ",
+                            input_dilation);
     JAX_OP_CONVERSION_CHECK(batch_group_count == 1,
                             "Convolution is supported only with batch_group_count equal to one yet.");
 
