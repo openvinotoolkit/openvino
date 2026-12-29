@@ -25,6 +25,12 @@ This document provides description and default values for CMake options that can
           `GPU_VENDOR=NVIDIA`) with oneDNN for GPU; any other configuration ignores the option and builds
           no cuDNN backend. When the backend is built, it needs cuDNN and the header-only [cudnn-frontend]
           library located through `CUDNN_FRONTEND_ROOT`, and configuration fails if either is missing.
+        * Neither dependency is part of the OpenVINO sources. [cudnn-frontend] is MIT-licensed, taken from
+          its GitHub repository, and compiled into the plugin only when this option is `ON`. [cuDNN] is an
+          NVIDIA binary under the [NVIDIA cuDNN Software License Agreement], linked dynamically. OpenVINO
+          packages are built without the backend, so neither dependency is shipped with them. The backend
+          was validated with cuDNN 9.27.0 and cudnn-frontend v1.23.0.
+        * OpenVINO CI does not build the backend. Its current maintainer is Fujitsu (contact: `@ujibashi`).
     * `ENABLE_INTEL_NPU` enables Intel NPU plugin compilation:
         * `ON` is default for Windows and Linux x86 platforms; not available, otherwise.
     * `ENABLE_HETERO` enables HETERO plugin build:
@@ -216,3 +222,5 @@ In this case OpenVINO CMake scripts take `TBBROOT` environment variable into acc
 [oneTBB]:https://github.com/oneapi-src/oneTBB
 [JAX]:https://github.com/google/jax
 [cudnn-frontend]:https://github.com/NVIDIA/cudnn-frontend
+[cuDNN]:https://developer.nvidia.com/cudnn
+[NVIDIA cuDNN Software License Agreement]:https://docs.nvidia.com/deeplearning/cudnn/latest/reference/eula.html
