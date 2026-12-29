@@ -14,8 +14,15 @@
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "layer_transformation.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/subtract.hpp"
 #include "ov_lpt_models/add.hpp"
 #include "ov_lpt_models/common/dequantization_operations.hpp"
+#include "ov_ops/type_relaxed.hpp"
 #include "simple_low_precision_transformer.hpp"
 
 namespace {
@@ -940,4 +947,176 @@ INSTANTIATE_TEST_SUITE_P(smoke_LPT,
                                             ::testing::ValuesIn(testValues)),
                          AddTransformation::getTestCaseName);
 }  // namespace oneBranchQuantizationFp32DontUpdatePrecision
+
+namespace pdpdBroadcast {
+// PDPD broadcasting aligns the second input of an eltwise at its axis, NUMPY broadcasting aligns it to the right.
+// AddTransformation rebuilds the Add, the Multiply that feeds it and the dequantization Subtract with NUMPY
+// broadcasting, so it transforms them only when their PDPD axis aligns the second input to the right: axis -1 or the
+// rank difference.
+struct PdpdBroadcastTestValues {
+    ov::op::AutoBroadcastSpec multiplyBroadcast;
+    ov::Shape scaleShape;
+    ov::op::AutoBroadcastSpec addBroadcast;
+    ov::Shape biasShape;
+    // the second Add input is an f32 Parameter instead of a constant
+    bool biasIsParameter;
+    // dequantization Subtract before the Multiply; no Subtract when the shape is empty
+    ov::op::AutoBroadcastSpec subtractBroadcast = ov::op::AutoBroadcastType::NUMPY;
+    ov::Shape subtractShape = {};
+};
+
+using PdpdBroadcastParams = std::tuple<ov::PartialShape, PdpdBroadcastTestValues>;
+
+// one value per channel
+const std::vector<float> scaleValues{1.f, 2.f};
+const std::vector<float> biasValues{2.f, 6.f};
+const std::vector<float> subtractValues{3.f, 5.f};
+// shift after the transformation, per channel: -bias / scale, or subtract - bias / scale with the Subtract
+const ov::Shape shiftShape{1, 2, 1, 1};
+const std::vector<float> shiftValues{-2.f, -3.f};
+const std::vector<float> shiftWithSubtractValues{1.f, 2.f};
+
+// u8 data -> Convert -> [Subtract(subtract)] -> Multiply(scale) -> Add(bias)
+std::shared_ptr<ov::Model> getModel(const ov::PartialShape& inputShape, const PdpdBroadcastTestValues& values) {
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, inputShape);
+    std::shared_ptr<ov::Node> parent = std::make_shared<ov::op::v0::Convert>(input, ov::element::f32);
+    if (!values.subtractShape.empty()) {
+        const auto subtractConst = ov::op::v0::Constant::create(ov::element::f32, values.subtractShape, subtractValues);
+        parent = std::make_shared<ov::op::v1::Subtract>(parent, subtractConst, values.subtractBroadcast);
+    }
+    const auto scale = ov::op::v0::Constant::create(ov::element::f32, values.scaleShape, scaleValues);
+    const auto multiply = std::make_shared<ov::op::v1::Multiply>(parent, scale, values.multiplyBroadcast);
+
+    ov::ParameterVector parameters{input};
+    std::shared_ptr<ov::Node> bias;
+    if (values.biasIsParameter) {
+        const auto biasInput = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, values.biasShape);
+        parameters.push_back(biasInput);
+        bias = biasInput;
+    } else {
+        bias = ov::op::v0::Constant::create(ov::element::f32, values.biasShape, biasValues);
+    }
+    const auto add = std::make_shared<ov::op::v1::Add>(multiply, bias, values.addBroadcast);
+    return std::make_shared<ov::Model>(ov::OutputVector{add}, parameters);
+}
+
+// (x - subtract) * scale + bias = (x - shift) * scale: u8 data -> Convert -> Subtract(shift) -> Multiply(scale)
+std::shared_ptr<ov::Model> getModelRef(const ov::PartialShape& inputShape, const PdpdBroadcastTestValues& values) {
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, inputShape);
+    const auto convert = std::make_shared<ov::op::v0::Convert>(input, ov::element::f32);
+    const auto& expectedShift = values.subtractShape.empty() ? shiftValues : shiftWithSubtractValues;
+    const auto shift = ov::op::v0::Constant::create(ov::element::f32, shiftShape, expectedShift);
+    const auto subtract = std::make_shared<ov::op::TypeRelaxed<ov::op::v1::Subtract>>(
+        std::vector<ov::element::Type>{ov::element::f32, ov::element::f32},
+        std::vector<ov::element::Type>{ov::element::f32},
+        ov::op::TemporaryReplaceOutputType(convert, ov::element::f32).get(),
+        ov::op::TemporaryReplaceOutputType(shift, ov::element::f32).get());
+    const auto scale = ov::op::v0::Constant::create(ov::element::f32, values.scaleShape, scaleValues);
+    const auto multiply = std::make_shared<ov::op::TypeRelaxed<ov::op::v1::Multiply>>(
+        std::vector<ov::element::Type>{ov::element::f32, ov::element::f32},
+        std::vector<ov::element::Type>{ov::element::f32},
+        ov::op::TemporaryReplaceOutputType(subtract, ov::element::f32).get(),
+        ov::op::TemporaryReplaceOutputType(scale, ov::element::f32).get());
+    return std::make_shared<ov::Model>(ov::OutputVector{multiply}, ov::ParameterVector{input});
+}
+
+class AddTransformationPdpdBroadcast : public TransformationTestsF, public WithParamInterface<PdpdBroadcastParams> {
+public:
+    AddTransformationPdpdBroadcast() : TransformationTestsF() {
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+    }
+
+    static std::string getTestCaseName(const testing::TestParamInfo<PdpdBroadcastParams>& obj) {
+        const auto& [inputShape, values] = obj.param;
+        const auto toString = [](const ov::op::AutoBroadcastSpec& broadcast) {
+            std::ostringstream result;
+            result << broadcast.m_type;
+            if (broadcast.m_type == ov::op::AutoBroadcastType::PDPD) {
+                result << "_axis" << broadcast.m_axis;
+            }
+            return result.str();
+        };
+        std::ostringstream result;
+        result << "inputShape=" << inputShape << "_multiply=" << toString(values.multiplyBroadcast)
+               << "_scale=" << values.scaleShape << "_add=" << toString(values.addBroadcast)
+               << (values.biasIsParameter ? "_biasParameter=" : "_biasConstant=") << values.biasShape;
+        if (!values.subtractShape.empty()) {
+            result << "_subtract=" << toString(values.subtractBroadcast) << "_shift=" << values.subtractShape;
+        }
+        return result.str();
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        const auto& [inputShape, values] = GetParam();
+        model = getModel(inputShape, values);
+        manager.register_pass<ov::pass::low_precision::AddTransformation>(
+            TestTransformationParams::toParams(LayerTransformation::createParamsU8I8()));
+    }
+};
+
+TEST_P(AddTransformationPdpdBroadcast, NotTransformedWhenAxisIsNotAlignedToTheRight) {
+    // the Add, the Multiply and the Subtract keep their PDPD broadcasting
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
+class AddTransformationPdpdBroadcastAlignedToTheRight : public AddTransformationPdpdBroadcast {
+protected:
+    void SetUp() override {
+        AddTransformationPdpdBroadcast::SetUp();
+        const auto& [inputShape, values] = GetParam();
+        model_ref = getModelRef(inputShape, values);
+    }
+};
+
+TEST_P(AddTransformationPdpdBroadcastAlignedToTheRight, TransformedAsNumpyBroadcast) {}
+
+const ov::op::AutoBroadcastSpec numpy(ov::op::AutoBroadcastType::NUMPY);
+const ov::op::AutoBroadcastSpec pdpdAxis0(ov::op::AutoBroadcastType::PDPD, 0);
+const ov::op::AutoBroadcastSpec pdpdAxis1(ov::op::AutoBroadcastType::PDPD, 1);
+const ov::op::AutoBroadcastSpec pdpdAxisMinus1(ov::op::AutoBroadcastType::PDPD, -1);
+
+const std::vector<ov::PartialShape> inputShapes = {
+    {1, 2, 3, 4},
+    {Dimension::dynamic(), 2, Dimension::dynamic(), Dimension::dynamic()},
+};
+
+const std::vector<PdpdBroadcastTestValues> notAlignedToTheRight = {
+    // the Add aligns the bias {2} with the channels, NUMPY would align it with the last axis
+    {numpy, {1, 2, 1, 1}, pdpdAxis1, {2}, false},
+    // the Multiply aligns the scale {2} with the channels, NUMPY would align it with the last axis
+    {pdpdAxis1, {2}, numpy, {1, 2, 1, 1}, false},
+    // the Add aligns the second branch {2, 3} at axis 1, NUMPY would align it with the last two axes
+    {numpy, {1, 2, 1, 1}, pdpdAxis1, {2, 3}, true},
+    // the Multiply aligns the scale {2} with the channels, the second branch has the shape of the first one
+    {pdpdAxis1, {2}, numpy, {1, 2, 3, 4}, true},
+    // the dequantization Subtract aligns the shift {2} with the channels, NUMPY would align it with the last axis
+    {numpy, {1, 2, 1, 1}, numpy, {1, 2, 1, 1}, false, pdpdAxis1, {2}},
+    {numpy, {1, 2, 1, 1}, numpy, {1, 2, 3, 4}, true, pdpdAxis1, {2}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_LPT,
+                         AddTransformationPdpdBroadcast,
+                         ::testing::Combine(::testing::ValuesIn(inputShapes),
+                                            ::testing::ValuesIn(notAlignedToTheRight)),
+                         AddTransformationPdpdBroadcast::getTestCaseName);
+
+const std::vector<PdpdBroadcastTestValues> alignedToTheRight = {
+    // the axis is -1
+    {numpy, {1, 2, 1, 1}, pdpdAxisMinus1, {1, 2, 1, 1}, false},
+    {pdpdAxisMinus1, {1, 2, 1, 1}, numpy, {1, 2, 1, 1}, false},
+    // the axis is the rank difference of the inputs
+    {numpy, {1, 2, 1, 1}, pdpdAxis1, {2, 1, 1}, false},
+    {pdpdAxis0, {1, 2, 1, 1}, numpy, {1, 2, 1, 1}, false},
+    // the dequantization Subtract is fused with the Add
+    {numpy, {1, 2, 1, 1}, numpy, {1, 2, 1, 1}, false, pdpdAxisMinus1, {1, 2, 1, 1}},
+    {numpy, {1, 2, 1, 1}, numpy, {1, 2, 1, 1}, false, pdpdAxis1, {2, 1, 1}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_LPT,
+                         AddTransformationPdpdBroadcastAlignedToTheRight,
+                         ::testing::Combine(::testing::ValuesIn(inputShapes), ::testing::ValuesIn(alignedToTheRight)),
+                         AddTransformationPdpdBroadcastAlignedToTheRight::getTestCaseName);
+}  // namespace pdpdBroadcast
 }  // namespace
