@@ -38,7 +38,6 @@ const std::vector<float> biasDivScaleValues{0.f, 0.f, 0.f, 0.f};
 // Applies NetworkHelper::swapMultiplyAndAdd to x * a + b, where a and b are constants.
 class SwapMultiplyAndAdd : public ov::pass::MatcherPass {
 public:
-    OPENVINO_MATCHER_PASS_RTTI("SwapMultiplyAndAdd");
     SwapMultiplyAndAdd() {
         using namespace ov::pass::pattern;
         const auto multiply = wrap_type<ov::op::v1::Multiply>({any_input(), wrap_type<ov::op::v0::Constant>()});
