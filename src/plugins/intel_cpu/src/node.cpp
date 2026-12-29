@@ -1653,6 +1653,11 @@ bool Node::canBePerformedAsScaleShift([[maybe_unused]] const Node* parentNode) c
         }
     }
 
+    // A scale-shift post-op can represent x / constant, not constant / x.
+    if (fusingPort != 0 && getAlgorithm() == Algorithm::EltwiseDivide) {
+        return false;
+    }
+
     const auto isBroadcastableToDataInput = [&]() {
         const auto& dataShape = getInputShapeAtPort(fusingPort).getDims();
         for (size_t i = 0; i < getParentEdges().size(); i++) {
