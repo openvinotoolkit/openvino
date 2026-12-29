@@ -85,11 +85,13 @@ public:
 
     void set_tensor_source(const std::shared_ptr<ov::Tensor>& tensor_source);
 
+    void set_individual_runtime_requirements(const std::string_view runtime_requirements);
+
 private:
     /**
      * @brief Where the compiler schedule is found. Either the graph or the current class handles ownership.
      */
-    std::variant<std::shared_ptr<IGraph>, ov::Tensor> m_graph_or_schedule;
+    std::variant<std::shared_ptr<IGraph>, std::pair<ov::Tensor, std::optional<std::string>>> m_graph_or_schedule;
     /**
      * @brief Used to encrypt the schedule before writing it if available.
      * @note Encryption will happen only if this attribute is not null.
@@ -262,6 +264,8 @@ public:
     std::optional<std::string> get_individual_runtime_requirements() const override;
 
     void set_tensor_source(const std::shared_ptr<ov::Tensor>& tensor_source);
+
+    void set_individual_runtime_requirements(const std::string_view runtime_requirements);
 
 private:
     /**

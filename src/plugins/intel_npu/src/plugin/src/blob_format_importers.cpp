@@ -472,7 +472,7 @@ public:
 
         verify_valid_sections();
         // TODO deleted comment
-        set_tensor_source();
+        set_tensor_source_and_requirements();
         select_schedules_to_import();
     }
 
@@ -586,15 +586,31 @@ private:
         }
     }
 
-    void set_tensor_source() {
+    void set_tensor_source_and_requirements() {
+        std::map<SectionID, std::string> sections_requirements =
+            m_runtime_requirements.has_value() ? m_runtime_requirements->get_sections_requirements()
+                                               : std::map<SectionID, std::string>{};
+
         for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::ELF_MAIN_SCHEDULE)) {
-            std::dynamic_pointer_cast<ELFMainScheduleSection>(section)->set_tensor_source(m_tensor_source);
+            const auto casted_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(section);
+            casted_section->set_tensor_source(m_tensor_source);
+
+            if (sections_requirements.contains(section->get_id().value())) {
+                casted_section->set_individual_runtime_requirements(
+                    sections_requirements.at(section->get_id().value()));
+            }
         }
         for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::ELF_INIT_SCHEDULES)) {
             std::dynamic_pointer_cast<ELFInitSchedulesSection>(section)->set_tensor_source(m_tensor_source);
         }
         for (const auto& section : m_hsm_sections_registry.retrieve_sections(SectionTypeCode::DYNAMIC_SCHEDULE)) {
-            std::dynamic_pointer_cast<DynamicScheduleSection>(section)->set_tensor_source(m_tensor_source);
+            const auto casted_section = std::dynamic_pointer_cast<DynamicScheduleSection>(section);
+            casted_section->set_tensor_source(m_tensor_source);
+
+            if (sections_requirements.contains(section->get_id().value())) {
+                casted_section->set_individual_runtime_requirements(
+                    sections_requirements.at(section->get_id().value()));
+            }
         }
     }
 

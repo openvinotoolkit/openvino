@@ -10,6 +10,7 @@
 #include "intel_npu/compat_string_parser.hpp"
 #include "intel_npu/utils/tensor_decryption.hpp"
 #include "intel_npu/utils/utils.hpp"
+#include "openvino/util/variant_visitor.hpp"
 
 namespace {
 
@@ -90,17 +91,19 @@ void ELFMainScheduleSection::set_encryption_callback(
 }
 
 ov::Tensor ELFMainScheduleSection::get_schedule() const {
-    const auto* schedule = std::get_if<ov::Tensor>(&m_graph_or_schedule);
-    OPENVINO_ASSERT(schedule, INVALID_STATE_MESSAGE);
-    return *schedule;
+    const auto* schedule_and_requirements =
+        std::get_if<std::pair<ov::Tensor, std::optional<std::string>>>(&m_graph_or_schedule);
+    OPENVINO_ASSERT(schedule_and_requirements, INVALID_STATE_MESSAGE);
+    return schedule_and_requirements->first;
 }
 
 void ELFMainScheduleSection::decrypt(const std::function<std::string(const std::string&)>& decryption_callback) {
-    auto* schedule = std::get_if<ov::Tensor>(&m_graph_or_schedule);
-    OPENVINO_ASSERT(schedule, INVALID_STATE_MESSAGE);
+    auto* schedule_and_requirements =
+        std::get_if<std::pair<ov::Tensor, std::optional<std::string>>>(&m_graph_or_schedule);
+    OPENVINO_ASSERT(schedule_and_requirements, INVALID_STATE_MESSAGE);
 
     m_logger.debug("Decrypting the schedule");
-    utils::decrypt_payload(*schedule, decryption_callback, m_logger);
+    utils::decrypt_payload(schedule_and_requirements->first, decryption_callback, m_logger);
 }
 
 std::optional<std::shared_ptr<ISection>> ELFMainScheduleSection::decode(const ov::runtime::hsm::Section& section) {
@@ -139,18 +142,35 @@ std::optional<std::shared_ptr<ISection>> ELFMainScheduleSection::decode(const ov
 }
 
 std::optional<std::string> ELFMainScheduleSection::get_individual_runtime_requirements() const {
-    const auto* graph = std::get_if<std::shared_ptr<IGraph>>(&m_graph_or_schedule);
-    OPENVINO_ASSERT(graph, INVALID_STATE_MESSAGE);
-    std::optional<std::string_view> requirements = (*graph)->get_compatibility_descriptor();
-    return requirements.has_value() ? std::make_optional(compat::LIST_START_DELIMITER +
-                                                         std::string(requirements.value()) + compat::LIST_END_DELIMITER)
-                                    : std::nullopt;
+    std::optional<std::string> requirements;
+    std::visit(ov::util::VariantVisitor{
+                   [&](std::shared_ptr<IGraph> graph) {
+                       requirements = graph->get_compatibility_descriptor();
+                       requirements = requirements.has_value() ? std::make_optional(compat::LIST_START_DELIMITER +
+                                                                                    std::string(requirements.value()) +
+                                                                                    compat::LIST_END_DELIMITER)
+                                                               : std::nullopt;
+                   },
+                   [&](std::pair<ov::Tensor, std::optional<std::string>> schedule_and_requirements) {
+                       requirements = schedule_and_requirements.second;
+                   }},
+               m_graph_or_schedule);
+
+    return requirements;
 }
 
 void ELFMainScheduleSection::set_tensor_source(const std::shared_ptr<ov::Tensor>& tensor_source) {
-    auto* schedule = std::get_if<ov::Tensor>(&m_graph_or_schedule);
-    OPENVINO_ASSERT(schedule, INVALID_STATE_MESSAGE);
-    *schedule = ov::Tensor(*schedule, tensor_source);
+    auto* schedule_and_requirements =
+        std::get_if<std::pair<ov::Tensor, std::optional<std::string>>>(&m_graph_or_schedule);
+    OPENVINO_ASSERT(schedule_and_requirements, INVALID_STATE_MESSAGE);
+    schedule_and_requirements->first = ov::Tensor(schedule_and_requirements->first, tensor_source);
+}
+
+void ELFMainScheduleSection::set_individual_runtime_requirements(const std::string_view runtime_requirements) {
+    auto* schedule_and_requirements =
+        std::get_if<std::pair<ov::Tensor, std::optional<std::string>>>(&m_graph_or_schedule);
+    OPENVINO_ASSERT(schedule_and_requirements, INVALID_STATE_MESSAGE);
+    schedule_and_requirements->second = runtime_requirements;
 }
 
 ELFInitSchedulesSection::ELFInitSchedulesSection(
@@ -415,6 +435,10 @@ std::optional<std::string> DynamicScheduleSection::get_individual_runtime_requir
 
 void DynamicScheduleSection::set_tensor_source(const std::shared_ptr<ov::Tensor>& tensor_source) {
     m_impl.set_tensor_source(tensor_source);
+}
+
+void DynamicScheduleSection::set_individual_runtime_requirements(const std::string_view runtime_requirements) {
+    m_impl.set_individual_runtime_requirements(runtime_requirements);
 }
 
 }  // namespace intel_npu
