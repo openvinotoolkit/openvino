@@ -256,7 +256,9 @@ public:
             if (m_visualize.is_bool()) {
                 _visualize();
             } else {
-                const auto& filter_tokens = ov::util::split_by_delimiter(m_visualize.get_str(), ',');
+                const auto filter_tokens = ov::util::split(m_visualize.get_str(), ",", [](std::string_view token) {
+                    return !token.empty();
+                });
                 for (const auto& token : filter_tokens) {
                     if (pass_name.find(token) != std::string::npos) {
                         _visualize();
@@ -279,7 +281,9 @@ public:
             if (m_serialize.is_bool()) {
                 _serialize();
             } else {
-                const auto& filter_tokens = ov::util::split_by_delimiter(m_serialize.get_str(), ',');
+                const auto filter_tokens = ov::util::split(m_serialize.get_str(), ",", [](std::string_view token) {
+                    return !token.empty();
+                });
                 for (const auto& token : filter_tokens) {
                     if (pass_name.find(token) != std::string::npos) {
                         _serialize();

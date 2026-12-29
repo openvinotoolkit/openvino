@@ -52,6 +52,11 @@ protected:
         init_input_shapes(shapes);
         std::tie(inFmts, outFmts, priority, selectedType) = emptyCPUSpec;
         selectedType = makeSelectedTypeStr(getPrimitiveType(), ov::element::i8);
+    #if defined(OPENVINO_ARCH_X86_64)
+        if (!ov::with_cpu_x86_avx2()) {
+            selectedType = makeSelectedTypeStr("ref", ov::element::f32);
+        }
+    #endif
 
         ov::element::TypeVector types{ov::element::boolean, precision, precision};
         ov::ParameterVector parameters;

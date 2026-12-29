@@ -118,6 +118,10 @@ Native builders also use these converter extensions:
 - A two-input `RESHAPE` without `shape_axes` takes the whole shape of the second input, as `ggml_reshape`.
 - `DIV` keeps itself in F32 unless `allow_f16` is set for a denominator bounded away from zero.
 - `L2_NORM` case 100 clips the last axis to the L2 norm `threshold` with an optional `eps`.
+- `L2_NORM` case 101 returns the last-axis L2 magnitude of values pre-scaled by `scale`.
+- `L2_NORM` case 102 multiplies its first input by the second input divided by the first
+  input's pre-scaled L2 magnitude.
+- Cases 101 and 102 compute in at least F32 to avoid FP16 underflow and overflow.
 - `GET_REL_POS` case 2 gathers a `[B, H, T, extent + 1]` table by query-key distance;
   distances outside `[0, relative_extent)` select the last column.
 - `MUL_MAT_ID` case 100 keeps experts expert-major: `[E, rows, cols]` weights, `[1 or K, T, cols]`

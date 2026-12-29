@@ -71,13 +71,23 @@ jobs:
           name: openvino_tests
           path: ${{ env.INSTALL_DIR }}
 
+      - name: Download OpenVINO artifacts (package)
+        uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
+        with:
+          name: openvino_package
+          path: ${{ env.INSTALL_DIR }}
+
       - name: Setup Variables
         run: |
           echo "HF_HUB_CACHE=${{ runner.os == 'Linux' && env.HF_HUB_CACHE_LIN || env.HF_HUB_CACHE_WIN }}" >> "$GITHUB_ENV"
           echo "HUGGINGFACE_HUB_CACHE=${{ runner.os == 'Linux' && env.HF_HUB_CACHE_LIN || env.HF_HUB_CACHE_WIN }}" >> "$GITHUB_ENV"
           echo "HF_TOKEN_PATH=${{ runner.os == 'Linux' && env.HF_TOKEN_PATH_LIN || env.HF_TOKEN_PATH_WIN }}" >> "$GITHUB_ENV"
 
-      - name: Extract OpenVINO packages and tests
+      - name: Extract OpenVINO package
+        run: pigz -dc openvino_package.tar.gz | tar -xf - -v
+        working-directory: ${{ env.INSTALL_DIR }}
+
+      - name: Extract OpenVINO tests
         run: pigz -dc openvino_tests.tar.gz | tar -xf - -v
         working-directory: ${{ env.INSTALL_DIR }}
 
@@ -88,6 +98,14 @@ jobs:
           set-pip-install-path: 'false'
           self-hosted-runner: ${{ contains(inputs.runner, 'aks') }}
           use-pip-proxy: ${{ contains(inputs.runner, 'aks') }}
+
+      # Advisory until the references are stable; contributors run the check locally
+      # (src/frontends/gguf/tests/graph_regressions/README.md).
+      - name: GGUF structural regression references
+        continue-on-error: true
+        run: |
+          source "${INSTALL_DIR}/setupvars.sh"
+          python3 "${INSTALL_TEST_DIR}/graph_fingerprint.py" --runner "${INSTALL_TEST_DIR}/ov_gguf_frontend_tests" --report "${INSTALL_TEST_DIR}/changed_cases.json"
 
       - name: Setup Hugging Face proxy
         uses: ./.github/actions/setup_hf_proxy
@@ -116,4 +134,5 @@ jobs:
           name: test-results-gguf-models-${{ inputs.model_scope }}
           path: |
             ${{ env.INSTALL_TEST_DIR }}/TEST*.html
+            ${{ env.INSTALL_TEST_DIR }}/changed_cases.json
           if-no-files-found: 'error'
