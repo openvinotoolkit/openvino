@@ -15,6 +15,26 @@ TEST_P(paged_attention_test, basic) {
     execute(p, p.run_reference);
 }
 
+// One sequence with past_lens in USM host memory: the kernels take the past length as a scalar argument.
+class paged_attention_host_past_len_test : public PagedAttentionTest<paged_attention_test_params> {};
+
+TEST_P(paged_attention_host_past_len_test, matches_reference) {
+    if (!tests::get_test_engine().supports_allocation(cldnn::allocation_type::usm_host)) {
+        GTEST_SKIP();
+    }
+    auto p = GetParam();
+    p.usm_host_runtime_inputs = true;
+    execute(p);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_paged_attention,
+    paged_attention_host_past_len_test,
+    ::testing::Values(
+        paged_attention_test_params{{{1, 37}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false},  // f16 GENERATE
+        paged_attention_test_params{{{1, 37}}, 8, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false},  // i8 GQA GENERATE
+        paged_attention_test_params{{{5, 37}}, 2, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false}));  // i8 MIXED
+
 #ifdef ENABLE_ONEDNN_FOR_GPU
 // The assertion below pins the DPAS MIXED kernel (sdpa_ocl, on its lane), so the test cannot silently run the
 // pa_multi_token fallback. The suite name is kept for existing repro filters.
