@@ -174,6 +174,18 @@ size_t NetworkHelper::getGroupsCount(std::shared_ptr<Node> layer) {
     }
 }
 
+// NUMPY broadcasting aligns inputs of different ranks to the right, PDPD aligns the second input at its axis
+bool NetworkHelper::broadcastsAsNumpy(const std::shared_ptr<Node>& eltwise) {
+    const auto& autob = eltwise->get_autob();
+    if ((autob.m_type != ov::op::AutoBroadcastType::PDPD) || (autob.m_axis == -1)) {
+        return true;
+    }
+
+    const auto rank0 = eltwise->get_input_partial_shape(0).rank();
+    const auto rank1 = eltwise->get_input_partial_shape(1).rank();
+    return rank0.is_static() && rank1.is_static() && (autob.m_axis == rank0.get_length() - rank1.get_length());
+}
+
 std::shared_ptr<Node> NetworkHelper::swapMultiplyAndAdd(std::shared_ptr<ov::opset1::Add> addAfterMultiply, const int multiplyBranch) {
     // Multiply --> Add(addAfterMultiply)  ==>  Add(new) --> Multiply(new)
     // That means x*a + b ==> (x + b/a)*a; tries to fold b/a
@@ -194,6 +206,11 @@ std::shared_ptr<Node> NetworkHelper::swapMultiplyAndAdd(std::shared_ptr<ov::opse
 
     if (multiplyConst == nullptr)
         return addAfterMultiply;
+
+    // the replacement Add and Multiply use NUMPY broadcasting
+    if (!broadcastsAsNumpy(multiply) || !broadcastsAsNumpy(addAfterMultiply)) {
+        return addAfterMultiply;
+    }
 
     auto a = as_type_ptr<ov::opset1::Constant>(multiply->get_input_node_shared_ptr(multiplyInputBranch == 0 ? 1 : 0));
     auto b = as_type_ptr<ov::opset1::Constant>(addAfterMultiply->get_input_node_shared_ptr(multiplyBranch == 0 ? 1 : 0));

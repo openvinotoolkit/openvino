@@ -87,18 +87,6 @@ std::shared_ptr<ov::opset1::Subtract> fuseWithSubtract(const std::shared_ptr<Nod
     return newSubtract;
 }
 
-// NUMPY broadcasting aligns inputs of different ranks to the right, PDPD aligns the second input at its axis
-bool broadcastsAsNumpy(const std::shared_ptr<Node>& eltwise) {
-    const auto& autob = eltwise->get_autob();
-    if ((autob.m_type != ov::op::AutoBroadcastType::PDPD) || (autob.m_axis == -1)) {
-        return true;
-    }
-
-    const auto rank0 = eltwise->get_input_partial_shape(0).rank();
-    const auto rank1 = eltwise->get_input_partial_shape(1).rank();
-    return rank0.is_static() && rank1.is_static() && (autob.m_axis == rank0.get_length() - rank1.get_length());
-}
-
 } // namespace
 
 AddTransformation::AddTransformation(const Params& params) : EltwiseBaseTransformation(params) {
@@ -273,7 +261,7 @@ bool AddTransformation::canBeTransformed(const std::shared_ptr<Node>& layer) con
         rebuiltOps.push_back(ov::as_type_ptr<ov::opset1::Multiply>(layer->get_input_node_shared_ptr(i)));
     }
     if (std::any_of(rebuiltOps.begin(), rebuiltOps.end(), [](const std::shared_ptr<Node>& op) {
-            return (op != nullptr) && !broadcastsAsNumpy(op);
+            return (op != nullptr) && !NetworkHelper::broadcastsAsNumpy(op);
         })) {
         return false;
     }
