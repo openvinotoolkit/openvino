@@ -38,7 +38,7 @@ TEST_F(CompatibilityStringGPU, RuntimeRequirementsIsSupportedAndNonEmpty) {
     std::string requirements;
     OV_ASSERT_NO_THROW(requirements = compiled_model.get_property(ov::runtime_requirements));
     ASSERT_FALSE(requirements.empty());
-    ASSERT_NE(requirements.find(";blob=4;"), std::string::npos);
+    ASSERT_NE(requirements.find(";blob=5;"), std::string::npos);
     std::cout << "[ INFO     ] GPU ov::runtime_requirements = " << requirements << std::endl;
 }
 
@@ -106,11 +106,11 @@ TEST_F(CompatibilityStringGPU, RequirementsBeforePartialUploadMetadataAreUnsuppo
     OV_ASSERT_NO_THROW(compiled_model = core.compile_model(model, ov::test::utils::DEVICE_GPU));
 
     const auto requirements = compiled_model.get_property(ov::runtime_requirements);
-    const std::string blob_field = ";blob=4";
+    const std::string blob_field = ";blob=5";
     const auto blob_offset = requirements.find(blob_field);
     ASSERT_NE(blob_offset, std::string::npos);
 
-    for (const std::string& old_blob_field : {std::string{}, std::string{";blob=2"}, std::string{";blob=3"}}) {
+    for (const auto* old_blob_field : {"", ";blob=2", ";blob=3", ";blob=4"}) {
         SCOPED_TRACE(old_blob_field);
         auto outdated = requirements;
         outdated.replace(blob_offset, blob_field.size(), old_blob_field);
