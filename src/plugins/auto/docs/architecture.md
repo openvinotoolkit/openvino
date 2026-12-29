@@ -39,7 +39,7 @@ The user can disable this feature by disabling `ov::intel_auto::enable_runtime_f
 
 ### IPF Provider Hosting
 
-AUTO collects device utilization telemetry through Intel Platform Framework (IPF) providers. By default the providers run in isolated processes, so a provider crash or hang does not affect the user application.
+AUTO collects device utilization telemetry through Intel Platform Framework (IPF) providers. By default the providers run in isolated processes, so a provider crash does not take down the user application. Isolation does not cover a hung provider: plugin unload and the first low power mode query can still block.
 
 The `OV_AUTO_IPF_IN_PROCESS_PROVIDERS=1` environment variable hosts the providers inside the application process instead, which removes the IPC hop from telemetry reads but moves the provider failure domain into the application. If in-process hosting is unavailable, AUTO falls back to isolated hosting.
 

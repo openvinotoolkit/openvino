@@ -44,22 +44,15 @@ constexpr const char* k_dtt_current_gear_path = "Platform.Features.DTT.Policy.EP
 constexpr const char* k_dtt_gear_changed_path = "Platform.Features.DTT.Policy.EPO.OnEpoGearChanged";
 constexpr const char* k_ipf_aiselector_path = "Platform.Features.AISelector";
 
-// The IPF C wrapper runs the full provider query before it reports the required buffer size, so
-// probing the length with a null buffer costs a complete round trip and throws the value away.
-// Start with a buffer that already covers every node
-// AUTO reads here (the AISelector snapshot is ~136 B, the DTT root node ~1 kB) to fetch the data in
-// one round trip, and keep the size-reported retry as the fallback path.
+// Large enough for every node AUTO reads, because a null-buffer size probe costs a full provider query.
 constexpr size_t k_ipf_initial_buffer_size = 4096;
-// A retried query re-samples the node, so the payload may come back slightly longer; grow with a
-// margin instead of the exact reported size to avoid one more round trip.
+// A retry re-samples the node and the payload may grow, hence the margin.
 constexpr size_t k_ipf_retry_buffer_margin = 256;
 // The reported size comes from an external service, so bound it instead of allocating it blindly.
 constexpr size_t k_ipf_max_buffer_size = 1024 * 1024;
 constexpr int k_ipf_max_query_attempts = 3;
 
-// In-process hosting (disable_provider_isolation) is opt-in via OV_AUTO_IPF_IN_PROCESS_PROVIDERS=1;
-// isolated hosting (the default) keeps a provider crash or hang out of the AUTO host process.
-// initial_framework_retries is capped at one attempt so the isolated fallback keeps the full framework budget.
+// In-process config (opt-in); one retry attempt leaves the isolated fallback its full framework budget.
 constexpr const char k_ipf_provider_config[] =
     R"({"schema_type": "provider_config", "schema_revision": 3, "body": {"disable_provider_isolation": true, )"
     R"("framework_load_options": {"initial_framework_retries": 1}}})";
@@ -78,12 +71,9 @@ static bool in_process_hosting_requested() {
     }
 }
 
-// Utilization snapshot sampling interval for the background thread. Device selection is served
-// from the cached snapshot, so this only bounds how stale the utilization input may get and how
-// often the AISelector provider is queried.
+// Background sampling interval of the utilization snapshot.
 constexpr uint64_t k_ipf_sampling_interval_ms = 100;
-// A cached snapshot older than this many sampling intervals counts as telemetry unavailable
-// instead of ranking devices on frozen values.
+// A snapshot older than this many intervals counts as telemetry unavailable.
 constexpr uint64_t k_snapshot_staleness_intervals = 10;
 // Stop polling while selection consumes no snapshot; the next fetch resumes the sampler.
 constexpr uint64_t k_sampler_quiescence_ms = 30000;
@@ -212,8 +202,7 @@ std::unordered_map<std::string, float> parse_utilizations(
 
 }  // namespace
 
-// Default IPF entry points; unit tests replace these via IpfApiOverrides (see Impl's constructors).
-// int32_t wrappers match the seam types; call sites cast back to ipf_err_t.
+// Default IPF entry points, replaceable by tests; int32_t wrappers match the seam types.
 static int32_t real_ipf_create(const char* config, void** handle) {
     return static_cast<int32_t>(IpfCreate(config, handle));
 }
@@ -320,8 +309,7 @@ public:
             LOG_INFO_TAG("TelemetryClient: initialized with providers hosted in isolated processes (default)");
             init_isolated_client();
         }
-        // The sampler starts lazily from fetch_utilization_snapshot(); availability-only clients
-        // pay no background polling.
+        // The sampler starts on the first utilization fetch.
     }
 
     ~Impl() {
@@ -350,16 +338,14 @@ public:
         return m_handle != nullptr;
     }
 
-    // Only the sampler reads the provider, so selection waits at most m_snapshot_wait_ms.
-    // A stale cache is reported as unavailable.
+    // Waits at most m_snapshot_wait_ms for the sampler; a stale cache is reported as unavailable.
     std::string fetch_utilization_snapshot() {
         if (m_handle == nullptr) {
             LOG_DEBUG_TAG("TelemetryClient::fetch_utilization_snapshot: client not initialized");
             return {};
         }
         std::unique_lock<std::mutex> lock(m_snapshot_mutex);
-        // Selection consumes the snapshot now; keep the sampler alive and resume it if it
-        // quiesced (see touch_sampler_activity for the lock-order note).
+        // Keeps the sampler alive, resuming it if it quiesced.
         const bool was_quiesced = touch_sampler_activity();
         if (has_fresh_snapshot()) {
             m_snapshot_stale_reported = false;
@@ -515,15 +501,9 @@ private:
         return recovered;
     }
 
-    // Query IPF node/value data. The first attempt already passes a buffer that is large enough in
-    // practice (k_ipf_initial_buffer_size), so the payload is returned by a single query. Probing
-    // with a null buffer is not a cheap length lookup: IpfGetNode()/IpfGetValue() execute the whole
-    // query and only afterwards report the required size in len (including the terminating NUL),
-    // discarding what they just fetched. Growing on demand therefore stays the fallback.
+    // Query IPF node/value data in one call, growing the buffer only on BUFFERTOOSMALL.
     std::string query_ipf_string(IpfQueryFn query_fn, const char* path) {
-        // The sampler thread and caller threads share this handle; the IPF client's behavior for
-        // concurrent calls on one instance is not documented, so serialize the queries. The
-        // critical section is a provider round trip in the sub-millisecond range in-process.
+        // Serialized: concurrent calls on one IPF client handle are not documented as safe.
         std::lock_guard<std::mutex> lock(m_ipf_api_mutex);
         size_t capacity = k_ipf_initial_buffer_size;
         for (int attempt = 1; attempt <= k_ipf_max_query_attempts; ++attempt) {
@@ -542,7 +522,6 @@ private:
                 return result;
             }
             if (status != IpfError::IPF_ERR_BUFFERTOOSMALL) {
-                // IpfGetLastErrorMessage() is only meaningful for a real failure; do not report it otherwise.
                 // Warn once per failure streak; repeats stay at DEBUG.
                 if (note_read_failure()) {
                     LOG_WARNING_TAG("TelemetryClient: IPF query(%s) failed: %s: %s",
@@ -633,9 +612,7 @@ private:
         return !m_sampler_start_failed;
     }
 
-    // Records that selection consumed a snapshot; resumes a quiesced sampler. Called with
-    // m_snapshot_mutex held; the sampler never takes it while holding m_sampler_mutex.
-    // Returns true when this touch resumed a parked sampler, which then reads immediately.
+    // Called with m_snapshot_mutex held; returns true if it resumed a parked sampler.
     bool touch_sampler_activity() {
         std::lock_guard<std::mutex> lock(m_sampler_mutex);
         m_last_fetch_time = std::chrono::steady_clock::now();
@@ -660,8 +637,7 @@ private:
         m_sampler_thread.join();
     }
 
-    // Refreshes on each interval or request and parks when idle.
-    // Exceptions must not escape the thread.
+    // Refreshes on interval or request, parks when idle; exceptions must not escape.
     void snapshot_sampler_loop() {
         while (true) {
             {
@@ -705,12 +681,9 @@ private:
         }
     }
 
-    // Probe the nodes AUTO actually reads: one successful read means the in-process plumbing
-    // works; none means the hosting mode itself is suspect and the caller retreats to isolation.
-    // Reads bypass fetch_utilization_snapshot() so the probe cannot start the sampler before
-    // the hosting mode is settled.
+    // Probes the nodes AUTO reads, without starting the sampler.
     bool in_process_reads_work() {
-        return !get_node(k_ipf_aiselector_path).empty() || !get_node(k_dtt_root_path).empty();
+        return !get_node(k_ipf_aiselector_path).empty() && !get_node(k_dtt_root_path).empty();
     }
 
     // DTT requires reading its root node once to refresh the subtree before individual value queries.
@@ -803,8 +776,7 @@ private:
     IpfApiOverrides::UnregisterFn m_unregister_event = &real_ipf_unregister_event;
     uint64_t m_sampling_interval_ms = k_ipf_sampling_interval_ms;
     uint64_t m_quiescence_ms = k_sampler_quiescence_ms;
-    // Serializes IPF node/value and event-registration calls across the sampler and callers;
-    // concurrent use of one client handle is not documented by the IPF C ABI.
+    // Serializes IPF query and event-registration calls on the shared handle.
     std::mutex m_ipf_api_mutex;
     bool m_ipf_reads_failing = false;  // last query_ipf_string failed (guarded by m_ipf_api_mutex)
     ParseHealth m_parse_health;

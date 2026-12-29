@@ -179,8 +179,7 @@ TEST(DeviceMonitorTest, parse_utilization_returns_nullopt_when_igpu_keys_missing
 #ifdef OV_AUTO_ENABLE_IPF
 namespace {
 
-// Scripted stand-in for the vendored IPF C API installed through IpfApiOverrides. Every fake
-// records calls so tests can assert hosting mode, read counts and retry behavior.
+// Scripted stand-in for the IPF C API that records calls.
 struct FakeIpf {
     ipf_err_t create_status = IpfError::IPF_ERR_OK;
     std::vector<std::string> create_configs;  // "<isolated>" marks IpfCreate(nullptr)
@@ -201,7 +200,8 @@ int32_t fake_ipf_create(const char* config, void** handle) {
     auto& fake = *g_fake_ipf;
     fake.create_configs.emplace_back(config != nullptr ? config : "<isolated>");
     *handle = reinterpret_cast<void*>(static_cast<intptr_t>(1));  // opaque token, never dereferenced
-    return static_cast<int32_t>(fake.create_status);
+    // Scripted failures apply to in-process creation only, so the isolated fallback can succeed.
+    return static_cast<int32_t>(config != nullptr ? fake.create_status : IpfError::IPF_ERR_OK);
 }
 
 void fake_ipf_destroy(void* /*handle*/) {}
@@ -347,6 +347,56 @@ TEST_F(DeviceMonitorOverrideTest, in_process_probe_failure_falls_back_to_isolati
     EXPECT_TRUE(client.is_available());
 }
 
+TEST_F(DeviceMonitorOverrideTest, in_process_aiselector_only_failure_falls_back_to_isolation) {
+    ScopedEnvVar env("OV_AUTO_IPF_IN_PROCESS_PROVIDERS", "true");
+    m_fake.responder = [](const std::string& path, std::string* payload, size_t* required, int) {
+        *payload = path == k_fake_aiselector_path ? "" : "{}";
+        *required = payload->size() + 1;
+        return IpfError::IPF_ERR_OK;
+    };
+    device_monitor::TelemetryClient client(MakeFakeOverrides(1000));
+    ASSERT_EQ(m_fake.create_configs.size(), 2u);
+    EXPECT_EQ(m_fake.create_configs[1], "<isolated>");
+}
+
+TEST_F(DeviceMonitorOverrideTest, in_process_hosting_is_kept_when_both_probe_reads_succeed) {
+    ScopedEnvVar env("OV_AUTO_IPF_IN_PROCESS_PROVIDERS", "true");
+    m_fake.responder = [](const std::string&, std::string* payload, size_t* required, int) {
+        *payload = MakeSnapshot(25.0f);
+        *required = payload->size() + 1;
+        return IpfError::IPF_ERR_OK;
+    };
+    device_monitor::TelemetryClient client(MakeFakeOverrides(1000));
+    ASSERT_EQ(m_fake.create_configs.size(), 1u);
+    EXPECT_NE(m_fake.create_configs[0], "<isolated>");
+    EXPECT_TRUE(client.is_available());
+}
+
+TEST_F(DeviceMonitorOverrideTest, in_process_create_failure_falls_back_to_isolation) {
+    ScopedEnvVar env("OV_AUTO_IPF_IN_PROCESS_PROVIDERS", "true");
+    m_fake.create_status = IpfError::IPF_ERR_BUFFERTOOSMALL;  // any non-OK status
+    device_monitor::TelemetryClient client(MakeFakeOverrides(1000));
+    ASSERT_EQ(m_fake.create_configs.size(), 2u);
+    EXPECT_NE(m_fake.create_configs[0], "<isolated>");
+    EXPECT_EQ(m_fake.create_configs[1], "<isolated>");
+    EXPECT_TRUE(client.is_available());
+}
+
+TEST_F(DeviceMonitorOverrideTest, failed_event_registration_is_not_unregistered) {
+    m_fake.register_status = IpfError::IPF_ERR_BUFFERTOOSMALL;  // any non-OK status
+    m_fake.responder = [](const std::string&, std::string* payload, size_t* required, int) {
+        *payload = R"("Enabled")";
+        *required = payload->size() + 1;
+        return IpfError::IPF_ERR_OK;
+    };
+    {
+        device_monitor::TelemetryClient client(MakeFakeOverrides(1000));
+        client.is_low_power_mode();
+        EXPECT_EQ(m_fake.registered_paths.size(), 1u);
+    }
+    EXPECT_TRUE(m_fake.unregistered_paths.empty());
+}
+
 // Only the documented boolean spellings enable in-process hosting; a garbage value must not.
 TEST_F(DeviceMonitorOverrideTest, invalid_env_value_keeps_isolated_hosting) {
     ScopedEnvVar env("OV_AUTO_IPF_IN_PROCESS_PROVIDERS", "maybe");
@@ -359,8 +409,7 @@ TEST_F(DeviceMonitorOverrideTest, invalid_env_value_keeps_isolated_hosting) {
     EXPECT_EQ(m_fake.create_configs[0], "<isolated>");
 }
 
-// When the provider stops answering, a cached snapshot must expire into "telemetry unavailable"
-// instead of serving frozen values; recovery must be picked up automatically.
+// A cached snapshot must expire when the provider stops answering, and recover afterwards.
 TEST_F(DeviceMonitorOverrideTest, stale_snapshot_reports_telemetry_unavailable) {
     std::atomic_bool provider_alive{true};
     m_fake.responder = [&provider_alive](const std::string&, std::string* payload, size_t* required, int) {
@@ -386,8 +435,7 @@ TEST_F(DeviceMonitorOverrideTest, stale_snapshot_reports_telemetry_unavailable) 
     EXPECT_FALSE(recovered.empty());
 }
 
-// The sampler must start with the first utilization fetch, not with client creation: an
-// availability-only client must never poll the provider.
+// The sampler must start on the first utilization fetch, not on client creation.
 TEST_F(DeviceMonitorOverrideTest, sampler_starts_with_first_utilization_fetch) {
     m_fake.responder = [](const std::string&, std::string* payload, size_t* required, int) {
         *payload = MakeSnapshot(10.0f);

@@ -29,9 +29,7 @@ namespace device_monitor {
 #ifdef OV_AUTO_ENABLE_IPF
 void gear_changed_callback(const char* path, const char* event, void* context);
 
-// Unit-test seam for the vendored IPF C entry points; a null callback keeps the real client
-// API. The create config argument selects the hosting mode: null = isolated, non-null = the
-// in-process provider_config JSON.
+// Test seam for the IPF C API; a null callback keeps the real one, a null create config means isolated.
 struct IpfApiOverrides {
     using CreateFn = int32_t (*)(const char* config, void** handle);
     using DestroyFn = void (*)(void* handle);
@@ -69,8 +67,7 @@ public:
 
     // Resolves utilization for multiple (device_name, device_type) devices, keyed by device_name.
     // Fetches and parses the underlying IPF snapshot only once regardless of device count.
-    // Served from a snapshot cached by a background sampler, so consecutive calls cost no
-    // IPF round trip.
+    // Served from the background sampler cache.
     std::unordered_map<std::string, float> utilizations(const std::vector<std::pair<std::string, std::string>>& devices);
 
     // Whether the platform is currently in low power mode, based on startup CurrentGear state and
