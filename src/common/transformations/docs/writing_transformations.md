@@ -9,6 +9,7 @@
 - [Pattern matching](#pattern-matching)
   - [Predicate reference](#predicate-reference)
   - [Optional nodes and alternatives](#optional-nodes-and-alternatives)
+  - [Pattern declarations](#pattern-declarations)
   - [Shape symbols](#shape-symbols)
   - [Pattern blocks](#pattern-blocks)
 - [Writing the callback](#writing-the-callback)
@@ -41,7 +42,7 @@ New files are not picked up automatically: list the `.cpp` in [src/sources.cmake
 5. Call `copy_runtime_info` for every created node and preserve friendly names
 6. Try to solve the general problem —  topology-specific proxies and hardcoded model-specific values are permissible with strong argumentation only
 7. Justify every restriction (consumer count, per-tensor only, const-only, static-shape-only)
-8. Describe what the pass does and why in the header, with a subgraph scheme
+8. Describe what the pass does and why in the header, with a before/after pseudo graph
 9. Add tests per [Writing transformation tests](./writing_tests.md)
 
 ## Choosing the pass type
@@ -78,7 +79,7 @@ class TRANSFORMATIONS_API MyFusion;
  * @ingroup ov_transformation_common_api
  * @brief One-line summary of what the pass does.
  *
- * Why it is needed, followed by a before/after scheme (see "Documenting the pass").
+ * Why it is needed, followed by a before/after pseudo graph (see "Documenting the pass").
  */
 class ov::pass::MyFusion : public ov::pass::MatcherPass {
 public:
@@ -228,6 +229,19 @@ auto weights_m = weights_5d_convert_m | weights_4d_convert_m;
 
 Presence of an optional node is checked in the callback with `pattern_map.count(sub_m)`.
 
+### Pattern declarations
+
+Declare each pattern node as a named variable before the pattern that consumes it, instead of building it directly inside another pattern node. Leaf inputs such as `any_input()` or a constant matcher may stay inline, and so may a single node passed to a pattern helper function, e.g. `rows_with_head_axis(optional<v0::Convert>(cos_m))`, while the line stays easy to read.
+
+```cpp
+// Avoid
+auto convert_m = optional<v0::Convert>(optional<v1::Reshape>({input_m, any_input()}));
+
+// Prefer
+auto reshape_m = optional<v1::Reshape>({input_m, any_input()});
+auto convert_m = optional<v0::Convert>(reshape_m);
+```
+
 ### Shape symbols
 
 `shape_matches` captures named dimensions that become available through `Matcher::get_symbols()`. Use them instead of index arithmetic on shapes, and give them domain names (`hidden_in`, `seq_len`, `OC`, `IC`) rather than `?`:
@@ -363,7 +377,16 @@ When a transformation creates a foldable subgraph, fold it immediately rather th
 
 ## Documenting the pass
 
-Each pass header states: what the pass does, why it is needed, a before/after scheme of the matched and produced subgraph with optional nodes marked, and the conditions under which the rewrite is applied. An excerpt from [broadcast_matmul_fusion.hpp](../include/transformations/common_optimizations/broadcast_matmul_fusion.hpp):
+Each pass header states: what the pass does, why it is needed, a pseudo graph of the rewrite, and the conditions under which the rewrite is applied.
+
+The pseudo graph is required: it, not prose, describes the matched and the produced subgraph.
+
+- When both graphs are small, they can stand side by side: before on the left, after on the right. Otherwise, prefer to draw the graph after the transformation below the graph before it, separated by `▼`.
+- Mark optional nodes as `[Node]`.
+- Show element types when the pass depends on them or changes them. For a parameterized precision use a symbol such as `T` and explain it below the graph.
+- Keep prose for what a graph cannot show: applicability conditions, ordering requirements and handling of other consumers.
+
+An excerpt from [broadcast_matmul_fusion.hpp](../include/transformations/common_optimizations/broadcast_matmul_fusion.hpp), where both graphs are small:
 
 ```cpp
 /**
@@ -448,6 +471,7 @@ If an existing utility is insufficient, extend it — do not fork it. Duplicated
 - Do **not** add a restriction (consumer count, per-tensor, const-only, static-shape-only) without reason
 - Do **not** duplicate a device-agnostic pass per plugin — parameterize one common pass
 - Do **not** grow a pass with variant branches — split into matchers under a `GraphRewrite`
+- Do **not** describe the matched and produced subgraphs in prose only — draw the before/after pseudo graph
 
 ## See also
 
