@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-29-05-18-56-681-52442572232",
+  "timestamp": "2026-12-29T05:18:56Z",
+  "run_id": "52442572232",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52442572232",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40890",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40890",
+  "author": "ceciliapeng2011",
+  "category": "Flaky Test",
+  "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows",
+  "signature": "Actual function call count doesnt match EXPECT_CALL import_model Expected called times Actual called times unsatisfied and active|Flaky Test",
+  "signature_hash": "43e136cf67333978",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "OpenVINO Inference Functional Tests step fails: CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache, 1 of 1 failed test"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because the C++ unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))... Expected: to be called 8 times. Actual: called 7 times - unsatisfied and active",
+    "caching_test.cpp(318): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get()) Actual: false Expected: true",
+    "Caching LoadMulti Test completed. Tried 110 times",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache, where GetParam() = ((4-byte object <00-00 00-00>, \"ByModel\", false), \"testCache\") (2045 ms)"
+  ],
+  "root_cause": "Timing-dependent race in CachingTest.LoadMultiWithConfig_race (src/inference/tests/functional/caching_test.cpp). The test runs a wall-clock-bounded loop (TEST_DURATION_MS = 2000) of MULTI loads over mock devices and arms gmock expectations import_model(istream, _) with Times(devCount - 1) per iteration. In the failing iteration only 7 of the 8 expected import_model calls were observed when the expectation was checked, so the unsatisfied expectation was reported at the EXPECT_CALL site (line 2673) and VerifyAndClearExpectations failed (line 318). Likely cause: MULTI issues per-device loads on background threads and the test does not synchronize with them before verifying and re-arming the mock; the outcome depends on Windows CI load. The PR changes only src/plugins/intel_gpu and does not touch this test or the mock plugin path. The same gmock message has 24 prior recorded occurrences on unrelated PRs (pattern 43e136cf67333978).",
+  "reproduction_steps": "Run the inference functional test filter *CachingTest.LoadMultiWithConfig_race* repeatedly on Windows under CPU load (for example with --gtest_repeat). The test comment advises increasing TEST_DURATION_MS 100x for better reproducibility.",
+  "recommended_actions": [
+    "Re-run the failed jobs (requested via remediate_transient_failure in this run).",
+    "Owner of src/inference/tests/functional/caching_test.cpp: synchronize with MULTI device-load threads before VerifyAndClearExpectations and before re-arming import_model expectations, or replace the wall-clock loop with a fixed iteration count.",
+    "No action is needed from the PR author: the PR changes only GPU plugin code and does not touch this test."
+  ],
+  "prevention_strategies": "Avoid wall-clock-bounded loops in gmock-based tests. Verify expectations only after all asynchronous plugin work for the iteration has completed.",
+  "historical_context": "Pattern 43e136cf67333978 (CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows) has 25 recorded occurrences including this run, first seen 2026-07-13T10:41:15Z. Related sibling patterns with the same gmock message: 0528d54ff68248cd (LoadMulti_race), 5f5789b1a8659a47 (LoadMulti_race), 18324e8563a426a9 (LoadMulti_race). No resolution is recorded; the failure is a known, recurring flake."
+}
