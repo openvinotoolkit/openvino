@@ -19,7 +19,7 @@
 #endif
 
 #if !defined(OV_GPU_WITH_CUDNN)
-    #define OV_GPU_WITH_CUDNN 0
+#    define OV_GPU_WITH_CUDNN 0
 #endif
 
 #define OV_GPU_WITH_OCL 1

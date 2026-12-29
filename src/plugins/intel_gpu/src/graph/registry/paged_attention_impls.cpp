@@ -15,7 +15,7 @@
 #endif
 
 #if OV_GPU_WITH_CUDNN
-    #include "impls/cudnn/paged_attention_cudnn.hpp"
+#    include "impls/cudnn/paged_attention_cudnn.hpp"
 #endif
 
 namespace ov {
@@ -28,9 +28,8 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<paged
     // only collects for nodes with runtime shapes; a static node is left to the other implementations.
     static const std::vector<std::shared_ptr<ImplementationManager>> impls = {
         OV_GPU_CREATE_INSTANCE_CUDNN(cudnn::PagedAttentionImplementationManager, shape_types::dynamic_shape)
-        OV_GPU_CREATE_INSTANCE_OCL(ocl::PagedAttentionOpt, shape_types::any)
-        OV_GPU_CREATE_INSTANCE_CM(cm::PagedAttentionImplementationManager, shape_types::any)
-    };
+            OV_GPU_CREATE_INSTANCE_OCL(ocl::PagedAttentionOpt, shape_types::any)
+                OV_GPU_CREATE_INSTANCE_CM(cm::PagedAttentionImplementationManager, shape_types::any)};
 
     return impls;
 }
