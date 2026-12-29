@@ -26,6 +26,15 @@ Install all the packages required to instantiate the model object, for example, 
 
    pip install nncf
 
+.. note::
+
+   Make sure the installed NNCF version is compatible with your OpenVINO and
+   framework versions. Running ``pip install nncf`` without a version pin
+   installs the latest release, which may not be compatible with older OpenVINO
+   releases. For supported version combinations, see the
+   `NNCF framework compatibility table <https://github.com/openvinotoolkit/nncf/blob/develop/docs/Installation.md#corresponding-versions>`__.
+
+
 Prepare a Calibration Dataset
 #############################
 
