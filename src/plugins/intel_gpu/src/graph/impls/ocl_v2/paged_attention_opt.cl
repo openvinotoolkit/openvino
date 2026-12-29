@@ -170,6 +170,10 @@ KERNEL(pa_sdpa_opt)(
     __global OUTPUT_TYPE* tmp_out
 #if MULTI_TOKENS_PROCESSING
     , __global const int* gws_subseq_mapping
+#else
+    , const int scalar_past_len
+    , const uint scalar_query_offset
+    , const uint scalar_query_stride
 #endif
 ) {
     // Input shapes:
@@ -261,7 +265,7 @@ KERNEL(pa_sdpa_opt)(
     #endif
 #else
     const uint subsequence_idx = seq_idx;
-    const uint seq_len = past_lens[seq_idx] + 1;
+    const uint seq_len = ((scalar_past_len >= 0) ? (uint)scalar_past_len : (uint)past_lens[seq_idx]) + 1;
 #endif
 
     const uint partition_idx = get_group_id(2);
@@ -311,10 +315,15 @@ KERNEL(pa_sdpa_opt)(
                 break;
 #endif
 
+#if MULTI_TOKENS_PROCESSING
             const uint query_idx = INPUT0_OFFSET +
                                    seq_idx * (K_HEAD_SIZE * HEADS_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM + INPUT0_PAD_AFTER_FEATURE_NUM) +
                                    (head_num_idx + head_idx) * K_HEAD_SIZE +
                                    query_idx_local;
+#else
+            const uint query_idx = scalar_query_offset + seq_idx * scalar_query_stride + (head_num_idx + head_idx) * K_HEAD_SIZE +
+                                   query_idx_local;
+#endif
 
             INPUT0_TYPE q_val = BLOCK_READN(INPUT0_TYPE, 1, query, query_idx);
 
@@ -333,10 +342,14 @@ KERNEL(pa_sdpa_opt)(
 
         INPUT0_TYPE q_val[K_HEAD_SIZE / SUBGROUP_SIZE];
         unroll_for (uint i = 0; i < K_HEAD_SIZE / SUBGROUP_SIZE; i++) {
+#if MULTI_TOKENS_PROCESSING
             const uint query_idx = INPUT0_OFFSET +
                                    seq_idx * (K_HEAD_SIZE * HEADS_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM + INPUT0_PAD_AFTER_FEATURE_NUM) +
                                    head_num_idx * K_HEAD_SIZE +
                                    i * SUBGROUP_SIZE;
+#else
+            const uint query_idx = scalar_query_offset + seq_idx * scalar_query_stride + head_num_idx * K_HEAD_SIZE + i * SUBGROUP_SIZE;
+#endif
             q_val[i] = BLOCK_READN(INPUT0_TYPE, 1, query, query_idx);
 
             // Apply scale value directly to the query input to improve accuracy in case of a high range of input data
@@ -1170,7 +1183,11 @@ KERNEL(pa_sdpa_finalization_stage)(
 #if MULTI_TOKENS_PROCESSING
     const __global int* gws_subseq_mapping,
 #endif
-    const uint total_partitions_num) {
+    const uint total_partitions_num
+#if !MULTI_TOKENS_PROCESSING
+    , const int scalar_past_len
+#endif
+) {
     const uint seq_idx = get_global_id(0);
     const uint head_num_idx = get_global_id(1);
     const uint head_size_idx = get_global_id(2);
@@ -1190,7 +1207,7 @@ KERNEL(pa_sdpa_finalization_stage)(
     const uint seq_len = past_lens[subsequence_idx] + 1 + (seq_idx - subsequence_begin);
 #endif
 #else
-    const uint seq_len = past_lens[seq_idx] + 1;
+    const uint seq_len = ((scalar_past_len >= 0) ? (uint)scalar_past_len : (uint)past_lens[seq_idx]) + 1;
 #endif
 
 #if SWA_BLOCK_SKIP_ENABLED
@@ -1241,15 +1258,47 @@ KERNEL(pa_sdpa_finalization_stage)(
         }
 
         SOFTMAX_ACCUMULATOR_TYPE global_sum = sub_group_reduce_add(local_exp_sum);
+        const SOFTMAX_ACCUMULATOR_TYPE inv_global_sum =
+            (global_sum > SOFTMAX_ACCUMULATOR_VAL_ZERO) ? (SOFTMAX_ACCUMULATOR_VAL_ONE / global_sum) : SOFTMAX_ACCUMULATOR_VAL_ZERO;
+        for (uint i = 0; i < iters_num; i++) {
+            exp_sum[i] *= inv_global_sum;
+        }
 
         SOFTMAX_ACCUMULATOR_TYPE acc = 0.0f;
-        for (uint partition_num = 0; partition_num < num_of_partitions; partition_num++) {
-            const uint tmp_out_offset = seq_idx * (HEADS_NUM * total_partitions_num * V_HEAD_SIZE) +
-                                        head_num_idx * (total_partitions_num * V_HEAD_SIZE) +
-                                        partition_num * V_HEAD_SIZE +
-                                        head_size_idx;
-            OUTPUT_TYPE out_val = tmp_out[tmp_out_offset];
-            acc += TO_SOFTMAX_ACCUMULATOR_TYPE(out_val) * TO_SOFTMAX_ACCUMULATOR_TYPE(sub_group_broadcast(exp_sum[partition_num / SUBGROUP_SIZE], partition_num % SUBGROUP_SIZE)) / TO_SOFTMAX_ACCUMULATOR_TYPE(global_sum);
+        const uint base_tmp_offset = seq_idx * (HEADS_NUM * total_partitions_num * V_HEAD_SIZE) +
+                                     head_num_idx * (total_partitions_num * V_HEAD_SIZE) +
+                                     head_size_idx;
+        const uint full_chunks = num_of_partitions / SUBGROUP_SIZE;
+        for (uint i = 0; i < full_chunks; i++) {
+            const SOFTMAX_ACCUMULATOR_TYPE weight = exp_sum[i];
+            const uint chunk_offset = base_tmp_offset + (i * SUBGROUP_SIZE) * V_HEAD_SIZE;
+            OUTPUT_TYPE values[SUBGROUP_SIZE];
+            unroll_for (uint k = 0; k < SUBGROUP_SIZE; k++) {
+                values[k] = tmp_out[chunk_offset + k * V_HEAD_SIZE];
+            }
+            unroll_for (uint k = 0; k < SUBGROUP_SIZE; k++) {
+                acc = mad(TO_SOFTMAX_ACCUMULATOR_TYPE(values[k]), TO_SOFTMAX_ACCUMULATOR_TYPE(sub_group_broadcast(weight, k)), acc);
+            }
+        }
+        const uint remaining = num_of_partitions % SUBGROUP_SIZE;
+        if (remaining > 0) {
+            const SOFTMAX_ACCUMULATOR_TYPE weight = exp_sum[full_chunks];
+            const uint tail_offset = base_tmp_offset + (full_chunks * SUBGROUP_SIZE) * V_HEAD_SIZE;
+            uint k = 0;
+            for (; k + 4 <= remaining; k += 4) {
+                const OUTPUT_TYPE value0 = tmp_out[tail_offset + (k + 0) * V_HEAD_SIZE];
+                const OUTPUT_TYPE value1 = tmp_out[tail_offset + (k + 1) * V_HEAD_SIZE];
+                const OUTPUT_TYPE value2 = tmp_out[tail_offset + (k + 2) * V_HEAD_SIZE];
+                const OUTPUT_TYPE value3 = tmp_out[tail_offset + (k + 3) * V_HEAD_SIZE];
+                acc = mad(TO_SOFTMAX_ACCUMULATOR_TYPE(value0), TO_SOFTMAX_ACCUMULATOR_TYPE(_sub_group_shuffle(weight, k + 0)), acc);
+                acc = mad(TO_SOFTMAX_ACCUMULATOR_TYPE(value1), TO_SOFTMAX_ACCUMULATOR_TYPE(_sub_group_shuffle(weight, k + 1)), acc);
+                acc = mad(TO_SOFTMAX_ACCUMULATOR_TYPE(value2), TO_SOFTMAX_ACCUMULATOR_TYPE(_sub_group_shuffle(weight, k + 2)), acc);
+                acc = mad(TO_SOFTMAX_ACCUMULATOR_TYPE(value3), TO_SOFTMAX_ACCUMULATOR_TYPE(_sub_group_shuffle(weight, k + 3)), acc);
+            }
+            for (; k < remaining; k++) {
+                const OUTPUT_TYPE value = tmp_out[tail_offset + k * V_HEAD_SIZE];
+                acc = mad(TO_SOFTMAX_ACCUMULATOR_TYPE(value), TO_SOFTMAX_ACCUMULATOR_TYPE(_sub_group_shuffle(weight, k)), acc);
+            }
         }
         const uint out_offset = seq_idx * (HEADS_NUM * V_HEAD_SIZE) +
                                 head_num_idx * V_HEAD_SIZE +
@@ -1287,6 +1336,8 @@ KERNEL(pa_sdpa_finalization_stage)(
         }
 
         SOFTMAX_ACCUMULATOR_TYPE global_sum = sub_group_reduce_add(local_exp_sum);
+        const SOFTMAX_ACCUMULATOR_TYPE inv_global_sum =
+            (global_sum > SOFTMAX_ACCUMULATOR_VAL_ZERO) ? (SOFTMAX_ACCUMULATOR_VAL_ONE / global_sum) : SOFTMAX_ACCUMULATOR_VAL_ZERO;
 
         SOFTMAX_ACCUMULATOR_TYPE acc = 0.0f;
         for (uint partition_num = 0; partition_num < num_of_partitions; partition_num++) {
@@ -1299,10 +1350,10 @@ KERNEL(pa_sdpa_finalization_stage)(
                                          head_num_idx * total_partitions_num + partition_num;
             const uint max_logit_offset = exp_sums_offset;
 
-            SOFTMAX_ACCUMULATOR_TYPE new_exp_sum = exp_sums[exp_sums_offset] * native_exp(max_logits[max_logit_offset] - global_max);
-
-            OUTPUT_TYPE out_val = tmp_out[tmp_out_offset];
-            acc += TO_SOFTMAX_ACCUMULATOR_TYPE(out_val) * new_exp_sum / TO_SOFTMAX_ACCUMULATOR_TYPE(global_sum);
+            const SOFTMAX_ACCUMULATOR_TYPE new_exp_sum =
+                exp_sums[exp_sums_offset] * native_exp(max_logits[max_logit_offset] - global_max) * inv_global_sum;
+            const OUTPUT_TYPE out_val = tmp_out[tmp_out_offset];
+            acc = mad(TO_SOFTMAX_ACCUMULATOR_TYPE(out_val), new_exp_sum, acc);
         }
         const uint out_offset = seq_idx * (HEADS_NUM * V_HEAD_SIZE) +
                                 head_num_idx * V_HEAD_SIZE +

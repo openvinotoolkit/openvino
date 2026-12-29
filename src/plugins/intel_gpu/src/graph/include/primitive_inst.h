@@ -30,6 +30,9 @@
 #include "program_node.h"
 
 // TODO: add generic interface for weights_reorder_params and get rid of this dependency
+#include <array>
+#include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -39,6 +42,15 @@
 #include "impls/ocl/kernel_selector_helper.h"
 
 namespace cldnn {
+
+static constexpr size_t kShapeInfoStagingSlots = 32;
+static constexpr size_t kShapeInfoDeviceSlots = 8;
+static constexpr int64_t kShapeInfoElementAlignment = 128;
+
+inline bool should_stage_shape_info_to_device(const engine& eng, const stream& strm) {
+    return eng.get_device_info().dev_type == device_type::discrete_gpu && eng.supports_allocation(allocation_type::usm_device) &&
+           eng.supports_allocation(allocation_type::usm_host) && strm.get_queue_type() == QueueTypes::in_order;
+}
 
 // checks if any user in a list is a cpu primitive
 bool is_any_user_cpu(const std::list<const program_node*>& users);
@@ -385,7 +397,8 @@ public:
     }
 
     memory::ptr shape_info_memory_ptr() const { return _shape_info_memory; }
-    void set_shape_info_memory(memory::ptr addr);
+    void set_shape_info_memory(memory::ptr addr, memory::ptr staging_addr = nullptr);
+    void set_shape_info_memory(const std::array<memory::ptr, kShapeInfoDeviceSlots>& dev_slots, memory::ptr staging_addr);
 
     void add_dep_events(const std::vector<event::ptr>& events);
     void add_dep_event(event::ptr ev);
@@ -552,7 +565,20 @@ protected:
     mutable LruCache<layout, memory::ptr, layout::Hasher> _reordered_weights_cache;
 
     // Buffer to store actual shapes of dynamic tensor which is automatically asigned as 1st argument to shape agnostic kernels
+    struct ShapeInfoSlot {
+        std::vector<int32_t> data;
+        uint64_t lru_tick = 0;
+        bool valid = false;
+    };
     memory::ptr _shape_info_memory = nullptr;
+    memory::ptr _shape_info_staging_memory = nullptr;
+    std::array<memory::ptr, kShapeInfoDeviceSlots> _shape_info_device_slots{};
+    std::array<ShapeInfoSlot, kShapeInfoDeviceSlots> _shape_info_slots{};
+    uint64_t _shape_info_lru_clock = 0;
+    size_t _active_shape_info_slot = 0;
+    size_t _shape_info_staging_slot = 0;
+    std::array<event::ptr, kShapeInfoStagingSlots> _shape_info_staging_events{};
+    std::vector<int32_t> _shape_info_scratch;
 
     bool _has_valid_input = true;  // by default all primitives has valid inputs, exception is input_layout (see input_layout_inst)
     bool _has_mutable_input = false;
@@ -584,6 +610,113 @@ protected:
                                               bool runtime_alloc = false);
     memory::ptr allocate_internal_buffer(const layout& layout, size_t idx, bool reset = true, bool lockable = false, bool shareable = true);
     void allocate_shape_info_memory();
+    void reset_shape_info_slots() {
+        for (auto& slot : _shape_info_slots) {
+            slot.data.clear();
+            slot.lru_tick = 0;
+            slot.valid = false;
+        }
+        _shape_info_lru_clock = 0;
+        _active_shape_info_slot = 0;
+        _shape_info_staging_slot = 0;
+        _shape_info_staging_events.fill(nullptr);
+    }
+
+    void commit_shape_info_words(const std::vector<int32_t>& words) {
+        if (!_shape_info_memory) {
+            allocate_shape_info_memory();
+        }
+        const size_t total_elems = _shape_info_memory->size() / sizeof(int32_t);
+        if (total_elems == 0 || words.empty()) {
+            return;
+        }
+        OPENVINO_ASSERT(words.size() == total_elems, "[GPU] shape_info words size mismatch");
+
+        if (_shape_info_staging_memory != nullptr) {
+            if (_active_shape_info_slot < kShapeInfoDeviceSlots && _shape_info_slots[_active_shape_info_slot].valid &&
+                _shape_info_slots[_active_shape_info_slot].data == words) {
+                _shape_info_slots[_active_shape_info_slot].lru_tick = ++_shape_info_lru_clock;
+                return;
+            }
+
+            auto& stream = get_network().get_stream();
+            for (size_t slot_idx = 0; slot_idx < kShapeInfoDeviceSlots; ++slot_idx) {
+                if (slot_idx == _active_shape_info_slot || !_shape_info_device_slots[slot_idx] || !_shape_info_slots[slot_idx].valid ||
+                    _shape_info_slots[slot_idx].data != words) {
+                    continue;
+                }
+                _shape_info_slots[slot_idx].lru_tick = ++_shape_info_lru_clock;
+                _active_shape_info_slot = slot_idx;
+                _shape_info_memory = _shape_info_device_slots[slot_idx];
+                set_flag(ExecutionFlags::MEMORY_CHANGED);
+                set_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);
+                if (auto recorder = stream.get_recorder()) {
+                    recorder->stop_recording();
+                }
+                return;
+            }
+
+            size_t target_slot = 0;
+            uint64_t min_tick = UINT64_MAX;
+            for (size_t slot_idx = 0; slot_idx < kShapeInfoDeviceSlots; ++slot_idx) {
+                if (!_shape_info_device_slots[slot_idx]) {
+                    continue;
+                }
+                if (!_shape_info_slots[slot_idx].valid) {
+                    target_slot = slot_idx;
+                    break;
+                }
+                if (_shape_info_slots[slot_idx].lru_tick < min_tick) {
+                    min_tick = _shape_info_slots[slot_idx].lru_tick;
+                    target_slot = slot_idx;
+                }
+            }
+
+            _shape_info_slots[target_slot].valid = true;
+            _shape_info_slots[target_slot].data = words;
+            _shape_info_slots[target_slot].lru_tick = ++_shape_info_lru_clock;
+            if (_active_shape_info_slot != target_slot) {
+                _active_shape_info_slot = target_slot;
+                _shape_info_memory = _shape_info_device_slots[target_slot];
+                set_flag(ExecutionFlags::MEMORY_CHANGED);
+                set_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);
+            }
+            if (auto recorder = stream.get_recorder()) {
+                recorder->stop_recording();
+            }
+
+            const size_t slot = (_shape_info_staging_slot++) % kShapeInfoStagingSlots;
+            const size_t byte_size = total_elems * sizeof(int32_t);
+            const size_t slot_byte_offset = slot * byte_size;
+            auto* staging_base = reinterpret_cast<char*>(_shape_info_staging_memory->buffer_ptr());
+            OPENVINO_ASSERT(staging_base != nullptr, "[GPU] Invalid staging buffer pointer for shape_info");
+            // the copy is not blocking: wait for the earlier one from this slot before writing it again
+            if (_shape_info_staging_events[slot]) {
+                _shape_info_staging_events[slot]->wait();
+            }
+            std::memcpy(staging_base + slot_byte_offset, words.data(), byte_size);
+            _shape_info_staging_events[slot] = _shape_info_memory->copy_from(stream, *_shape_info_staging_memory, slot_byte_offset, 0, byte_size, false);
+        } else {
+            mem_lock<int32_t, mem_lock_type::write> lock(_shape_info_memory, get_network().get_stream());
+            std::memcpy(lock.data(), words.data(), total_elems * sizeof(int32_t));
+        }
+    }
+
+    template <typename FillFn>
+    void write_shape_info_with(FillFn&& fill_fn) {
+        if (!_shape_info_memory) {
+            allocate_shape_info_memory();
+        }
+        const size_t total_elems = _shape_info_memory->size() / sizeof(int32_t);
+        if (total_elems == 0) {
+            _shape_info_scratch.clear();
+            return;
+        }
+        _shape_info_scratch.assign(total_elems, 0);
+        fill_fn(_shape_info_scratch.data());
+        commit_shape_info_words(_shape_info_scratch);
+    }
+
     static std::vector<primitive_inst*> build_exec_deps(
         std::vector<std::pair<primitive_inst*, int32_t>> const& mem_deps);
     int32_t get_index_in_deps(memory::cptr arg) const;

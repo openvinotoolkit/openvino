@@ -57,6 +57,10 @@ inline size_t get_lane_float_capacity(cldnn::gpu_arch arch) {
     return grf_regs * get_grf_bytes(arch) / (get_subgroup_size(arch) * sizeof(float));
 }
 
+inline size_t get_xe_core_count(const cldnn::device_info& info) {
+    return static_cast<size_t>(info.num_slices) * info.num_sub_slices_per_slice;
+}
+
 // d_v-on-lanes keeps k_head_dims floats of state per lane. It needs the large
 // register file and applies while those are at most half of the lane's floats
 // in it; above that the k axis goes on the lanes instead.
