@@ -4,20 +4,20 @@
   "signature_hash": "72106ca6f042ea40",
   "title": "ONNX backend Attention local_window tests fail with XPASS(strict) after window attribute support",
   "category": "Code Issue",
-  "count": 2,
+  "count": 3,
   "first_seen": "2026-12-18T21:18:02Z",
-  "last_seen": "2026-12-18T21:36:27Z",
+  "last_seen": "2026-12-29T18:47:00Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52574320876",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50377701076",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50376674313"
   ],
   "affected_prs": [
-    "https://github.com/openvinotoolkit/openvino/pull/41175",
-    "https://github.com/openvinotoolkit/openvino/pull/40125"
+    "https://github.com/openvinotoolkit/openvino/pull/40125",
+    "https://github.com/openvinotoolkit/openvino/pull/41175"
   ],
   "recent_timestamps": [
-    "2026-12-18T21:36:27Z",
-    "2026-12-18T21:18:02Z"
+    "2026-12-29T18:47:00Z"
   ],
   "rerun_search_string": null
 }

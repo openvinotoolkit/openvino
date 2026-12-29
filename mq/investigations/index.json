@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 740,
+  "total": 741,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -8014,6 +8014,17 @@
       "title": "CPU func tests crash with SIGSEGV (exit code -11) in smoke_MatrixNmsLayerTest_static on ARM64",
       "category": "Flaky Test",
       "signature_hash": "4a461bd1e9f8b8cf",
+      "pr_number": "40125"
+    },
+    {
+      "investigation_id": "2026-12-29-18-47-00-000-52574320876",
+      "run_id": "52574320876",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52574320876",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-29T18:47:00Z",
+      "title": "ONNX backend Attention local_window tests fail with XPASS(strict) after window attribute support",
+      "category": "Code Issue",
+      "signature_hash": "72106ca6f042ea40",
       "pr_number": "40125"
     }
   ]

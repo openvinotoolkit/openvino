@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-29-18-47-00-000-52574320876",
+  "timestamp": "2026-12-29T18:47:00Z",
+  "run_id": "52574320876",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52574320876",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40125",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40125",
+  "author": "bumbosiepsak",
+  "category": "Code Issue",
+  "title": "ONNX backend Attention local_window tests fail with XPASS(strict) after window attribute support",
+  "signature": "onnx backend test attention local window variants xpass strict ov onnx fe attention accuracy mismatch|Code Issue",
+  "signature_hash": "72106ca6f042ea40",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Python unit tests / Python unit tests",
+      "conclusion": "failure",
+      "symptom": "Python ONNX operators tests: 9 failed with [XPASS(strict)] for local/sliding-window Attention backend tests (9 failed, 1896 passed, 3 xpassed)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status gate failed because of the Python unit tests job"
+    }
+  ],
+  "key_errors": [
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_attention_local_window_cpu - [XPASS(strict)] OV ONNX FE Attention accuracy mismatch for local/sliding-window variants and the bfloat16 causal padded-KV expanded variant exposed by ONNX 1.23",
+    "FAILED ...::test_attention_3d_local_window_cpu, test_attention_bidirectional_window_cpu, test_attention_local_window_ext_cache_rank2/rank3/rank4_*_cpu, test_attention_local_window_gqa_rank4_mask_cpu, test_attention_local_window_rank1_boolean_mask_cpu, test_attention_local_window_with_past_cpu",
+    "= 9 failed, 1896 passed, 173 skipped, 2033 deselected, 440 xfailed, 3 xpassed, 11 warnings in 76.47s (0:01:16) ="
+  ],
+  "root_cause": "PR 40125 adds sliding-window (left/right window size) support to the ONNX FE Attention translator, so nine ONNX backend node tests for local/sliding-window Attention now pass. They are still listed in tests_expected_to_fail under xfail_issue_onnx123_attention (src/frontends/onnx/tests/tests_python/test_backend.py ~L726-740; marker in src/frontends/onnx/tests/__init__.py ~L210-212), and that marker is strict, so each unexpected pass is reported as a failure. The same signature was recorded on 2026-12-18 for the same PR; the xfail list was not narrowed. Still-XFAIL (expected) names: test_attention_4d_causal_nonpad_negative_offset_structural_empty_expanded_cpu, test_attention_4d_causal_padded_kv_bf16_expanded_cpu, test_attention_local_window_gqa_rank4_mask_expanded_cpu.",
+  "reproduction_steps": "Build with ONNX FE, install tests and run: pytest tests_python/test_backend.py -k 'test_attention_local_window or test_attention_3d_local_window or test_attention_bidirectional_window' with the PR changes applied.",
+  "recommended_actions": [
+    "Remove the 9 XPASS test names from the xfail_issue_onnx123_attention group in src/frontends/onnx/tests/tests_python/test_backend.py",
+    "Keep the 3 still-XFAIL names and narrow the reason text of xfail_issue_onnx123_attention in src/frontends/onnx/tests/__init__.py",
+    "Re-run the Python ONNX operators tests and confirm no XPASS(strict) remains before re-queuing"
+  ],
+  "prevention_strategies": "When a frontend change fixes ONNX backend-test mismatches, remove the corresponding entries from tests_expected_to_fail in the same PR, since xfail markers are strict.",
+  "historical_context": "Same signature seen twice on 2026-12-18 (runs 50376674313 and 50377701076, PRs 40125 and 41175). Related older XPASS(strict) patterns: 6832b11d6729e982 (bfloat16/float16) and dfef425ba2a21c05 (Cast/QLinearMatMul)."
+}
