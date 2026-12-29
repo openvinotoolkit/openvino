@@ -32,11 +32,41 @@ size_t GetDivisor(const size_t input_size) {
 }
 
 bool IsSimpleMemCopyOperation(const permute_params& params) {
-    return params.inputs[0].X().v > 1 && params.inputs[0].GetLayout() == DataLayout::bfyx;
+    const auto& in = params.inputs[0];
+    const auto& out = params.outputs[0];
+    return !in.X().is_dynamic && !out.X().is_dynamic && in.X().v > 1 && in.GetLayout() == DataLayout::bfyx && out.GetLayout() == DataLayout::bfyx;
+}
+
+size_t GetSimpleMemCopyVecSize(const permute_params& params) {
+    const size_t x = params.inputs[0].X().v;
+    if (x >= 128 && x % 8 == 0) {
+        return 8;
+    }
+    if (x % 4 == 0) {
+        return 4;
+    }
+    return 2;
+}
+
+bool CanUseVectorFusedOpsInSimpleMemCopy(const permute_params& params, size_t vec_size) {
+    if (params.has_dynamic_tensors()) {
+        return false;
+    }
+    for (const auto& fop : params.fused_ops) {
+        for (const auto& t : fop.tensors) {
+            if (t.is_dynamic() || t.has_dynamic_pad() || t.PitchesDifferFromLogicalDims() || t.GetFirstElementOffset() != 0 || t.GetViewOffset() != 0) {
+                return false;
+            }
+            if (t.X().v != 1 && (t.X().pitch != 1 || t.X().v % vec_size != 0)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 bool Is3DTranspose(const permute_params& params) {
-    return params.inputs[0].X().v > 1 && params.inputs[0].GetLayout() != DataLayout::bfyx;
+    return !params.inputs[0].X().is_dynamic && params.inputs[0].X().v > 1 && params.inputs[0].GetLayout() != DataLayout::bfyx;
 }
 
 size_t GetFeatureBlockSize(const permute_params& params) {
@@ -162,20 +192,18 @@ JitConstants PermuteKernel_f_y_axes::GetJitConstants(const permute_params& param
                                                      const CommonDispatchData& dispatchData) const {
     auto jit = Parent::GetJitConstants(params, dispatchData);
 
-    if (params.inputs[0].X().v != 1) {
-        if (IsSimpleMemCopyOperation(params)) {
-            jit.AddConstant(MakeJitConstant("PERMUTE_SIMPLE_MEM_COPY", ""));
-        }
-        if (Is3DTranspose(params)) {
-            jit.AddConstant(MakeJitConstant("THREE_DIM_TRANSPOSE", ""));
-        }
+    const bool is_simple_mem_copy = IsSimpleMemCopyOperation(params);
+    if (is_simple_mem_copy) {
+        jit.AddConstant(MakeJitConstant("PERMUTE_SIMPLE_MEM_COPY", ""));
+    } else if (Is3DTranspose(params)) {
+        jit.AddConstant(MakeJitConstant("THREE_DIM_TRANSPOSE", ""));
     }
 
-    const size_t tile_width = GetTileWidth(params);
-    const size_t tile_size = GetTileSize(params);
-    const size_t vector_size = IsSimpleMemCopyOperation(params) ? std::min(tile_width, static_cast<size_t>(4)): std::min(tile_size, static_cast<size_t>(4));
-    const size_t j_times = IsSimpleMemCopyOperation(params) ? tile_width / vector_size : tile_size / vector_size;
-    const size_t feature_block_size = GetFeatureBlockSize(params);
+    const size_t vector_size = is_simple_mem_copy ? GetSimpleMemCopyVecSize(params) : std::min(GetTileSize(params), static_cast<size_t>(4));
+    const size_t tile_width = is_simple_mem_copy ? vector_size : GetTileWidth(params);
+    const size_t tile_size = is_simple_mem_copy ? static_cast<size_t>(1) : GetTileSize(params);
+    const size_t j_times = is_simple_mem_copy ? static_cast<size_t>(1) : tile_size / vector_size;
+    const size_t feature_block_size = is_simple_mem_copy ? static_cast<size_t>(1) : GetFeatureBlockSize(params);
     jit.AddConstant(MakeJitConstant("BLOCK_SIZE", tile_width));
     jit.AddConstant(MakeJitConstant("VEC_SIZE", vector_size));
     jit.AddConstant(MakeJitConstant("J_TIMES", j_times));
@@ -193,13 +221,24 @@ JitConstants PermuteKernel_f_y_axes::GetJitConstants(const permute_params& param
     if (!params.fused_ops.empty()) {
         const std::vector<std::string> original_output_order = {"b_idx", "f_out_idx", "y_out_idx", "x_idx"};
         const FusedOpsConfiguration conf_scalar = {"", original_output_order, "res", params.inputs[0].GetDType(), 1};
-        Tensor::DataChannelName channel = (IsSimpleMemCopyOperation(params) || Is3DTranspose(params)) ? Tensor::DataChannelName::X \
-                                          : Tensor::DataChannelName::Y;
-        const FusedOpsConfiguration conf_vec = {"_VEC", original_output_order, "res", params.inputs[0].GetDType(), vector_size, LoadType::LT_UNALIGNED, \
-                                                BoundaryCheck::ENABLED, IndexType::TENSOR_COORD, channel};
-        jit.Merge(MakeFusedOpsJitConstants(params, {conf_scalar, conf_vec}));
-        if (params.is_shape_agnostic) {
-            jit.AddConstant(MakeJitConstant("CAN_LOAD_FUSED_VEC(b, f, y, x)", GetFusedVecLoadCondition(params, channel)));
+        if (is_simple_mem_copy && !CanUseVectorFusedOpsInSimpleMemCopy(params, vector_size)) {
+            jit.AddConstant(MakeJitConstant("PERMUTE_FUSED_OPS_SCALAR", 1));
+            jit.Merge(MakeFusedOpsJitConstants(params, {conf_scalar}));
+        } else {
+            const auto channel = (is_simple_mem_copy || Is3DTranspose(params)) ? Tensor::DataChannelName::X : Tensor::DataChannelName::Y;
+            const FusedOpsConfiguration conf_vec = {"_VEC",
+                                                    original_output_order,
+                                                    "res",
+                                                    params.inputs[0].GetDType(),
+                                                    vector_size,
+                                                    LoadType::LT_UNALIGNED,
+                                                    BoundaryCheck::ENABLED,
+                                                    IndexType::TENSOR_COORD,
+                                                    channel};
+            jit.Merge(MakeFusedOpsJitConstants(params, {conf_scalar, conf_vec}));
+            if (params.is_shape_agnostic) {
+                jit.AddConstant(MakeJitConstant("CAN_LOAD_FUSED_VEC(b, f, y, x)", GetFusedVecLoadCondition(params, channel)));
+            }
         }
     }
     return jit;
@@ -208,14 +247,18 @@ JitConstants PermuteKernel_f_y_axes::GetJitConstants(const permute_params& param
 static inline std::vector<size_t> GetGWS(const permute_params& params) {
     const auto& in = params.inputs[0];
     std::vector<size_t> gws;
-    auto block_size = IsSimpleMemCopyOperation(params) ? GetTileWidth(params) : GetTileSize(params);
-    if (params.inputs[0].X().v == 1) {
+    if (IsSimpleMemCopyOperation(params)) {
+        const auto block_size = GetSimpleMemCopyVecSize(params);
+        gws = {in.X().v / block_size, in.Y().v, in.Batch().v * in.Feature().v};
+    } else if (in.X().v == 1) {
+        const auto block_size = GetTileSize(params);
         if (params.is_shape_agnostic) {
             gws = {in.X().v, CeilDiv(in.Y().v, block_size), in.Batch().v * Align(in.Feature().v, block_size)};
         } else {
-            gws = {in.X().v, in.Y().v / block_size, (in.Batch().v * in.Feature().v)};
+            gws = {in.X().v, in.Y().v / block_size, in.Batch().v * in.Feature().v};
         }
     } else {
+        auto block_size = GetTileSize(params);
         if (Is3DTranspose(params)) {
             gws = {in.X().v / block_size, in.Y().v / GetFeatureBlockSize(params), (in.Batch().v * in.Feature().v)};
         } else {
@@ -227,24 +270,55 @@ static inline std::vector<size_t> GetGWS(const permute_params& params) {
 
 CommonDispatchData PermuteKernel_f_y_axes::SetDefault(const permute_params& params) const {
     CommonDispatchData dispatchData;
-    if (params.has_dynamic_tensors()) {
-        // The shape-agnostic kernel gets its dispatch data from the runtime shapes (update_dispatch_data_func).
+    if (!IsSimpleMemCopyOperation(params) && params.has_dynamic_tensors()) {
+        // Non-copy shape-agnostic kernels get dispatch data from the runtime shapes.
         return dispatchData;
     }
-    dispatchData.gws = GetGWS(params);
     if (IsSimpleMemCopyOperation(params)) {
-        auto in_layout = params.inputs[0].GetLayout();
-        auto out_layout = params.outputs[0].GetLayout();
-        const std::vector<std::vector<Tensor::DataChannelName>> dims_by_gws = {
-            {Tensor::DataChannelName::X},
-            {Tensor::DataChannelName::Y},
-            {Tensor::DataChannelName::FEATURE, Tensor::DataChannelName::BATCH}};
-        dispatchData.lws =
-            GetOptimalLocalWorkGroupSizes(dispatchData.gws, params.engineInfo, in_layout, out_layout, dims_by_gws);
-    } else if (Is3DTranspose(params)) {
-        dispatchData.lws = {1, 1, GetFeatureBlockSize(params)};
+        const auto& in = params.inputs[0];
+        const auto& out = params.outputs[0];
+        const size_t x_blocks = in.X().v / GetSimpleMemCopyVecSize(params);
+        if (in.is_dynamic() || out.is_dynamic() || in.Y().v == 0 || in.Feature().v == 0 || in.Batch().v == 0) {
+            dispatchData.gws = {x_blocks, 1, 1};
+            dispatchData.lws = {1, 1, 1};
+            return dispatchData;
+        }
+        dispatchData.gws = {x_blocks, in.Y().v, in.Batch().v * in.Feature().v};
+        if (dispatchData.gws[0] >= 16 && (dispatchData.gws[0] % 16 == 0) && params.engineInfo.maxWorkGroupSize >= 16) {
+            const size_t max_lws = std::min<size_t>(256, params.engineInfo.maxWorkGroupSize);
+            const size_t lws0 = (dispatchData.gws[0] % 32 == 0 && 32 <= max_lws) ? 32 : 16;
+            const size_t max_lws1 = std::min<size_t>(16, max_lws / lws0);
+            size_t lws1 = 1;
+            for (size_t d = max_lws1; d >= 2; --d) {
+                if (dispatchData.gws[1] % d == 0) {
+                    lws1 = d;
+                    break;
+                }
+            }
+            const size_t max_lws2 = std::min<size_t>(8, max_lws / (lws0 * lws1));
+            size_t lws2 = 1;
+            for (size_t d = max_lws2; d >= 2; --d) {
+                if (dispatchData.gws[2] % d == 0) {
+                    lws2 = d;
+                    break;
+                }
+            }
+            dispatchData.lws = {lws0, lws1, lws2};
+        } else {
+            auto in_layout = in.GetLayout();
+            auto out_layout = out.GetLayout();
+            const std::vector<std::vector<Tensor::DataChannelName>> dims_by_gws = {{Tensor::DataChannelName::X},
+                                                                                   {Tensor::DataChannelName::Y},
+                                                                                   {Tensor::DataChannelName::FEATURE, Tensor::DataChannelName::BATCH}};
+            dispatchData.lws = GetOptimalLocalWorkGroupSizes(dispatchData.gws, params.engineInfo, in_layout, out_layout, dims_by_gws);
+        }
     } else {
-        dispatchData.lws = {1, 1, GetTileSize(params)};
+        dispatchData.gws = GetGWS(params);
+        if (Is3DTranspose(params)) {
+            dispatchData.lws = {1, 1, GetFeatureBlockSize(params)};
+        } else {
+            dispatchData.lws = {1, 1, GetTileSize(params)};
+        }
     }
     return dispatchData;
 }
@@ -281,18 +355,12 @@ bool PermuteKernel_f_y_axes::Validate(const Params& p) const {
         if (!is_swapping_f_with_y(params.order)) {
             DO_NOT_USE_THIS_KERNEL(p.layerID);
         }
-        // With x == 1 the tile reads and writes VEC_SIZE contiguous Y elements, which X padding would break.
         const auto has_x_padding = [](const DataTensor& t) {
             return t.X().pad.is_dynamic || t.X().pad.Total() != 0;
         };
         if (in.X().v == 1 && (has_x_padding(in) || has_x_padding(out))) {
             DO_NOT_USE_THIS_KERNEL(p.layerID);
         }
-        // FUSED_OPS_VEC loads VEC_SIZE elements of every fused input along the vector axis (Y with x == 1, X
-        // otherwise). An input that is dynamic along it can have extent 1 at run time and has to broadcast, so
-        // another kernel must serve it. Padding of an input is not checked here: the kernel looks at the actual
-        // addresses at run time (CAN_LOAD_FUSED_VEC), because an input such as the output of an in-place crop has
-        // padding that is known only then.
         const bool vec_axis_is_y = in.X().v == 1;
         for (const auto& fused_op : params.fused_ops) {
             for (const auto& tensor : fused_op.tensors) {
@@ -304,19 +372,35 @@ bool PermuteKernel_f_y_axes::Validate(const Params& p) const {
         return true;
     }
 
+    if (!is_swapping_f_with_y(params.order)) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    if (in_layout != out_layout) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    if (IsSimpleMemCopyOperation(params)) {
+        if (in.X().v != out.X().v || GetDivisor(in.X().v) == 1) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+        if (in.X().pitch != 1 || out.X().pitch != 1 || in.X().pad.before != 0 || in.X().pad.after != 0 || in.X().pad.is_dynamic || out.X().pad.before != 0 ||
+            out.X().pad.after != 0 || out.X().pad.is_dynamic) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+        return true;
+    }
+
+    if (params.has_dynamic_tensors()) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
     const auto feature_div = GetDivisor(in.Feature().v);
     const auto y_div = GetDivisor(in.Y().v);
     if (feature_div == 1 || y_div == 1) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
     if (in.X().v > 1 && GetDivisor(in.X().v) == 1) {
-        DO_NOT_USE_THIS_KERNEL(p.layerID);
-    }
-    if (!is_swapping_f_with_y(params.order)) {
-        DO_NOT_USE_THIS_KERNEL(p.layerID);
-    }
-
-    if (in_layout != out_layout) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 

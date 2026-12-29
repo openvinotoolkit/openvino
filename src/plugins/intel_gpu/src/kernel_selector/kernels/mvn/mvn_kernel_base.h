@@ -19,6 +19,9 @@ struct mvn_params : public base_params {
     bool mvnNormalizeVariance = false;
     float epsilon = 0.0F;
     MVNEpsMode mvnEpsMode = MVNEpsMode::INSIDE_SQRT;
+    uint64_t dq_skip_threshold = 0;
+    bool dq_dynamic_node = false;
+    Datatype unfused_output_dt = Datatype::F16;
 
     ParamsKey GetParamsKey() const override {
         ParamsKey k = base_params::GetParamsKey();

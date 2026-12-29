@@ -9,6 +9,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 
 #ifdef OV_GPU_USE_OPENCL_HPP
 #    include <CL/opencl.hpp>
@@ -962,10 +964,14 @@ public:
         : _usmHelper(usmHelper),
           _ptr(ptr),
           _shared_memory(shared_memory),
+          _alloc_id(parent ? parent->alloc_id() : next_alloc_id()),
           _parent(std::move(parent)) {}
 
     void* ptr() {
         return _ptr;
+    }
+    uint32_t alloc_id() const {
+        return _alloc_id;
     }
     void memFree() {
         try {
@@ -982,9 +988,19 @@ public:
     }
 
 private:
+    static uint32_t next_alloc_id() {
+        static std::atomic<uint32_t> counter{1};
+        uint32_t id = counter.fetch_add(1, std::memory_order_relaxed);
+        if (id == 0) {
+            id = counter.fetch_add(1, std::memory_order_relaxed);
+        }
+        return id;
+    }
+
     const cl::UsmHelper& _usmHelper;
     void* _ptr;
     bool _shared_memory = false;
+    uint32_t _alloc_id = 0;
     // Keeps the parent allocation alive while this holder points into it (sub-buffer case)
     std::shared_ptr<UsmHolder> _parent;
 };
@@ -1013,6 +1029,10 @@ public:
     // Get methods returns original pointer allocated by openCL.
     void* get() const {
         return _usm_pointer->ptr();
+    }
+
+    uint32_t alloc_id() const {
+        return _usm_pointer ? _usm_pointer->alloc_id() : 0;
     }
 
     void allocateHost(size_t size, const cl_mem_properties_intel* properties = nullptr) {

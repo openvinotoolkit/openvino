@@ -16,8 +16,8 @@ namespace ov::intel_gpu::ocl {
 
 struct RopeOpt : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("ocl::rope::opt")
-    // Its kernels use sub-group built-ins only for the fused RMSNorm of small heads, and only on a device with
-    // sub-groups (use_rms_sub_group() in rope_opt.cpp), so it also runs on a device without sub-groups.
+    // Its kernels use sub-group built-ins only when rope_opt.cpp enables them (supports_sg16), which needs a device
+    // with sub-groups, so it also runs on a device without sub-groups.
     bool requires_sub_groups() const override {
         return false;
     }
