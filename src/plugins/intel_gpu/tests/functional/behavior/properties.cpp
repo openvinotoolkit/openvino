@@ -195,6 +195,28 @@ TEST_F(TestPropertiesGPU, RTInfoPropertiesWithUserValuesFromCore) {
     ASSERT_EQ(scale.as<float>(), 4.0f);
 }
 
+TEST_F(TestPropertiesGPU, AccuracyModeDynamicQuantizationGroupSize) {
+    ov::Core core;
+    ov::CompiledModel compiled_model;
+    const auto accuracy = ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY);
+
+    // ACCURACY with no group size: dynamic quantization is off on every GPU
+    OV_ASSERT_NO_THROW(compiled_model = core.compile_model(model, ov::test::utils::DEVICE_GPU, accuracy));
+    ASSERT_EQ(compiled_model.get_property(ov::hint::dynamic_quantization_group_size), 0);
+
+    // An explicit group size has higher priority than ACCURACY
+    OV_ASSERT_NO_THROW(compiled_model = core.compile_model(model,
+                                                           ov::test::utils::DEVICE_GPU,
+                                                           accuracy,
+                                                           ov::hint::dynamic_quantization_group_size(32)));
+    ASSERT_EQ(compiled_model.get_property(ov::hint::dynamic_quantization_group_size), 32);
+
+    // ACCURACY has higher priority than the model rt_info
+    model->set_rt_info("32", "runtime_options", ov::hint::dynamic_quantization_group_size.name());
+    OV_ASSERT_NO_THROW(compiled_model = core.compile_model(model, ov::test::utils::DEVICE_GPU, accuracy));
+    ASSERT_EQ(compiled_model.get_property(ov::hint::dynamic_quantization_group_size), 0);
+}
+
 TEST_F(TestPropertiesGPU, RTInfoPropertiesWithUserValuesFromCompileModel) {
     ov::Core core;
     ov::Any type;

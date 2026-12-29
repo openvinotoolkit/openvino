@@ -90,7 +90,7 @@ ov::pass::TransposeFQ::TransposeFQ() {
                                                  any_input(ov::pass::pattern::has_static_rank())},
                                                 consumers_count(1));
 
-    matcher_pass_callback matcher_pass_callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback matcher_pass_callback = [=, this](Matcher& m) {
         auto& pattern_to_output = m.get_pattern_value_map();
 
         auto transpose = pattern_to_output.at(transpose_label).get_node_shared_ptr();
@@ -166,7 +166,7 @@ ov::pass::TransposeEltwise::TransposeEltwise() {
         });
     auto transpose_p = wrap_type<v1::Transpose>({eltwise_p, wrap_type<v0::Constant>()}, consumers_count(1));
 
-    auto callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    auto callback = [=, this](Matcher& m) {
         const auto& pattern_to_output = m.get_pattern_value_map();
         auto eltwise = pattern_to_output.at(eltwise_p).get_node_shared_ptr();
         auto eltwise_const_input = pattern_to_output.at(eltwise_const_input_p);
@@ -207,7 +207,7 @@ ov::pass::TransposeConvert::TransposeConvert() {
     auto transpose_label = wrap_type<v1::Transpose>({any_input(), wrap_type<v0::Constant>()}, consumers_count(1));
     auto convert_label = wrap_type<v0::Convert>({transpose_label});
 
-    matcher_pass_callback matcher_pass_callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback matcher_pass_callback = [=, this](Matcher& m) {
         const auto& pattern_to_output = m.get_pattern_value_map();
         auto transpose = pattern_to_output.at(transpose_label).get_node_shared_ptr();
         auto convert = pattern_to_output.at(convert_label).get_node_shared_ptr();
@@ -234,7 +234,7 @@ ov::pass::TransposeReduction::TransposeReduction() {
         wrap_type<op_util::ArithmeticReductionKeepDims, op_util::LogicalReductionKeepDims, v0::Squeeze>(
             {transpose_label, wrap_type<v0::Constant>()});
 
-    ov::matcher_pass_callback matcher_pass_callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback matcher_pass_callback = [=, this](Matcher& m) {
         const auto& pattern_to_output = m.get_pattern_value_map();
 
         auto transpose = pattern_to_output.at(transpose_label).get_node_shared_ptr();
@@ -306,7 +306,7 @@ ov::pass::TransposeFQReduction::TransposeFQReduction() {
         wrap_type<op_util::ArithmeticReductionKeepDims, op_util::LogicalReductionKeepDims, v0::Squeeze>(
             {fq_label, wrap_type<v0::Constant>()});
 
-    ov::matcher_pass_callback matcher_pass_callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback matcher_pass_callback = [=, this](Matcher& m) {
         auto& pattern_to_output = m.get_pattern_value_map();
 
         auto transpose = pattern_to_output.at(transpose_label).get_node_shared_ptr();
@@ -366,7 +366,7 @@ ov::pass::TransposeFuse::TransposeFuse() {
     auto transpose_1 = wrap_type<v1::Transpose>({any_input(), wrap_type<v0::Constant>()}, consumers_count(1));
     auto transpose_2 = wrap_type<v1::Transpose>({transpose_1, wrap_type<v0::Constant>()});
 
-    ov::matcher_pass_callback matcher_pass_callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback matcher_pass_callback = [=, this](Matcher& m) {
         const auto& pattern_to_output = m.get_pattern_value_map();
 
         auto transpose1 = pattern_to_output.at(transpose_1).get_node_shared_ptr();
