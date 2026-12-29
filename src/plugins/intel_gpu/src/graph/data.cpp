@@ -19,8 +19,6 @@ namespace cldnn {
 GPU_DEFINE_PRIMITIVE_TYPE_ID(data)
 
 namespace {
-std::mutex placement_mutex;
-
 memory::ptr attach_or_copy_data(network& network, memory::ptr mem) {
     auto& engine = network.get_engine();
     if (mem->is_allocated_by(engine)) {
@@ -35,14 +33,16 @@ memory::ptr attach_or_copy_data(network& network, memory::ptr mem) {
 }
 }  // namespace
 
-data_node::typed_program_node(const std::shared_ptr<data> dprim, program& prog) : parent(dprim, prog), mem(dprim->mem) {
+// The node drops its primitive's memory once it is placed, while the caller may build another program from the topology
+// that holds dprim, so the node gets its own primitive.
+data_node::typed_program_node(const std::shared_ptr<data> dprim, program& prog) : parent(dprim->typed_clone(), prog), mem(dprim->mem) {
     constant = true;
     can_share_buffer(false);
     recalc_output_layout(false);
 }
 
 memory::ptr data_node::get_attached_memory_ptr() const {
-    std::lock_guard<std::mutex> lock(placement_mutex);
+    std::lock_guard<std::mutex> lock(get_program().get_constant_placement_mutex());
     if (!placed_locked()) {
         const auto source = get_primitive()->attached_constant;
         memory::ptr staging;
@@ -57,22 +57,23 @@ memory::ptr data_node::get_attached_memory_ptr() const {
 }
 
 layout data_node::get_attached_layout() const {
-    std::lock_guard<std::mutex> lock(placement_mutex);
+    std::lock_guard<std::mutex> lock(get_program().get_constant_placement_mutex());
+    OPENVINO_ASSERT(mem != nullptr, "[GPU] Constant ", id(), " has no memory");
     return mem->get_layout();
 }
 
 std::shared_ptr<ov::op::v0::Constant> data_node::get_attached_constant() const {
-    std::lock_guard<std::mutex> lock(placement_mutex);
+    std::lock_guard<std::mutex> lock(get_program().get_constant_placement_mutex());
     return get_primitive()->attached_constant;
 }
 
 bool data_node::is_memory_placed() const {
-    std::lock_guard<std::mutex> lock(placement_mutex);
+    std::lock_guard<std::mutex> lock(get_program().get_constant_placement_mutex());
     return placed_locked();
 }
 
 void data_node::place_memory(memory::ptr& staging) const {
-    std::lock_guard<std::mutex> lock(placement_mutex);
+    std::lock_guard<std::mutex> lock(get_program().get_constant_placement_mutex());
     place_memory_locked(staging);
 }
 
@@ -81,6 +82,9 @@ bool data_node::placed_locked() const {
 }
 
 void data_node::place_memory_locked(memory::ptr& staging) const {
+    if (placed_locked()) {
+        return;
+    }
     auto& engine = get_program().get_engine();
     auto& stream = get_program().get_stream();
     const auto& mem_layout = mem->get_layout();
@@ -97,16 +101,16 @@ void data_node::place_memory_locked(memory::ptr& staging) const {
             ov::intel_gpu::parallel_memcpy(dst.data(), src.data(), mem_layout.bytes_count());
         }
     }
-    mem = placed;
-    auto& prim = const_cast<data&>(*get_primitive());
+    mem = std::move(placed);
     // data::save() serializes the primitive's memory while it is set
-    prim.mem.reset();
-    prim.attached_constant.reset();
+    const auto prim = typed_desc();
+    prim->mem.reset();
+    prim->attached_constant.reset();
 }
 
 void data_node::attach_memory(memory::ptr new_mem, bool invalidate_users_if_changed) {
     {
-        std::lock_guard<std::mutex> lock(placement_mutex);
+        std::lock_guard<std::mutex> lock(get_program().get_constant_placement_mutex());
         mem = new_mem;
     }
     recalc_output_layout(invalidate_users_if_changed);

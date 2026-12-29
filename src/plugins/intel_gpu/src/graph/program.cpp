@@ -1930,7 +1930,8 @@ void program::save(cldnn::BinaryOutputBuffer& ob) const {
     for (const auto& node : nodes_map) {
         ob.setKernelImplParams(node.second->get_kernel_impl_params().get());
 
-        if (node.second->is_type<data>() && node.second->as<data>().get_primitive()->mem == nullptr) {
+        if (node.second->is_type<data>() &&
+            (node.second->as<data>().get_primitive()->mem == nullptr || !node.second->as<data>().is_memory_placed())) {
             auto& data_node = node.second->as<data>();
             if (data_node.get_attached_memory_ptr() == nullptr) {
                 ob << false;

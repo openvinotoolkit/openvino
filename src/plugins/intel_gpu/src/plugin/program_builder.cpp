@@ -4,6 +4,9 @@
 
 #include "intel_gpu/plugin/program_builder.hpp"
 
+#include <algorithm>
+#include <iterator>
+
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
 #include "intel_gpu/plugin/common_utils.hpp"
@@ -163,9 +166,15 @@ std::shared_ptr<cldnn::program> ProgramBuilder::build(const std::vector<std::sha
     prepare_build();
     {
         GPU_DEBUG_DEFINE_MEM_LOGGER("CreateSingleLayerPrimitives");
-        const std::vector<std::shared_ptr<ov::Node>> no_ops;
-        const bool use_prefetch = m_config.get_offload_ratio() == 0;
-        ov::util::OrderedPrefetchScheduler weights_prefetch(use_prefetch ? ops : no_ops);
+        // Attached constants are read, and prefetched, in program::transfer_memory_to_device()
+        std::vector<std::shared_ptr<ov::Node>> prefetched_ops;
+        if (m_config.get_offload_ratio() == 0) {
+            std::copy_if(ops.begin(), ops.end(), std::back_inserter(prefetched_ops), [this](const std::shared_ptr<ov::Node>& op) {
+                const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op);
+                return constant && !attaches_constant(*constant);
+            });
+        }
+        ov::util::OrderedPrefetchScheduler weights_prefetch(prefetched_ops);
         for (const auto& op : ops) {
             weights_prefetch.acquire(*op);
             CreateSingleLayerPrimitive(op);
@@ -372,6 +381,15 @@ int64_t ProgramBuilder::get_result_index(const ov::Output<const ov::Node>& value
 
 void ProgramBuilder::register_weight_sharing_source_buffer(std::shared_ptr<ov::AlignedBuffer> source) {
     m_weight_sharing_source_buffers.insert(source);
+}
+
+bool ProgramBuilder::uploads_constants_to_device() const {
+    return m_engine.keeps_constants_in_device_memory() && m_engine.get_device_info().dev_type == cldnn::device_type::discrete_gpu;
+}
+
+bool ProgramBuilder::attaches_constant(const ov::op::v0::Constant& op) const {
+    const auto& type = op.get_output_element_type(0);
+    return uploads_constants_to_device() && type == ov::element::Type(cldnn::element_type_to_data_type(type));
 }
 
 void validate_inputs_count(const std::shared_ptr<ov::Node>& op, std::vector<size_t> valid_inputs_count) {

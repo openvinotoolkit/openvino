@@ -184,11 +184,10 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
             // slower on DG2 with the Windows driver when the model nearly fills the device memory.
             auto& engine = p.get_engine();
             const bool is_image = constLayout.format.is_image_2d();
-            const bool is_dgpu = engine.get_device_info().dev_type == cldnn::device_type::discrete_gpu;
-            const auto alloc_type = engine.keeps_constants_in_device_memory() && is_dgpu && !is_image
+            const auto alloc_type = p.uploads_constants_to_device() && !is_image
                                         ? cldnn::allocation_type::usm_device
                                         : engine.get_lockable_preferred_memory_allocation_type(is_image);
-            if (alloc_type == cldnn::allocation_type::usm_device && op->get_output_element_type(0) == ov::element::Type(out_dtype)) {
+            if (!is_image && p.attaches_constant(*op)) {
                 mem = cldnn::engine::attach_memory(constLayout, const_cast<char*>(data));
             } else {
                 mem = engine.allocate_memory(constLayout, alloc_type, false);

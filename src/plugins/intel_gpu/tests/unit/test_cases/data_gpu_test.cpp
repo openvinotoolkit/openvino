@@ -16,6 +16,7 @@
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/permute.hpp>
 #include <intel_gpu/primitives/rnn.hpp>
+#include <intel_gpu/primitives/slice_scatter.hpp>
 
 #include <cstddef>
 
@@ -231,15 +232,16 @@ TEST(data_gpu, attached_constant_moves_to_device_memory_during_build) {
     std::vector<float> input = {0.5f, -1.f, 1.5f, -2.f, 2.5f, -3.f, 3.5f, -4.f};
     data const_prim("const", engine.attach_memory(const_layout, const_cast<void*>(constant->get_data_ptr())));
     const_prim.attached_constant = constant;
-    topology topology(input_layout("input", const_layout),
-                      const_prim,
-                      eltwise("sum", {input_info("input"), input_info("const")}, eltwise_mode::sum));
+    auto topo = std::make_shared<topology>(input_layout("input", const_layout),
+                                           const_prim,
+                                           eltwise("sum", {input_info("input"), input_info("const")}, eltwise_mode::sum));
     const_prim.attached_constant.reset();
 
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    network network(engine, topology, config);
+    // The program releases the topology, and with it the topology's reference to the constant
+    network network(program::build_program(engine, std::move(topo), config, nullptr, nullptr, false, false, false));
     const std::vector<float> expected = {1.5f, 1.f, 4.5f, 2.f, 7.5f, 3.f, 10.5f, 4.f};
     ASSERT_EQ(constant.use_count(), 1);
     std::fill_n(static_cast<float*>(const_cast<void*>(constant->get_data_ptr())), 8, 0.f);
@@ -253,6 +255,82 @@ TEST(data_gpu, attached_constant_moves_to_device_memory_during_build) {
     cldnn::mem_lock<float, mem_lock_type::read> output_ptr(outputs.at("sum").get_memory(), get_test_stream());
     for (size_t i = 0; i < expected.size(); i++) {
         ASSERT_EQ(expected[i], output_ptr[i]);
+    }
+}
+
+TEST(data_gpu, reuse_topology_with_attached_constant) {
+    auto& engine = get_test_engine();
+
+    // Placing the constant in engine memory for one program must leave the topology usable for the next one
+    auto const_layout = layout{ov::PartialShape{1, 4}, data_types::f32, format::bfyx};
+    std::vector<float> const_data = {1.f, 2.f, 3.f, 4.f};
+    topology topology(input_layout("input", const_layout),
+                      data("const", engine.attach_memory(const_layout, const_data.data())),
+                      eltwise("sum", {input_info("input"), input_info("const")}, eltwise_mode::sum));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto input_mem = engine.allocate_memory(const_layout);
+    set_values(input_mem, {10.f, 20.f, 30.f, 40.f});
+    const std::vector<float> expected = {11.f, 22.f, 33.f, 44.f};
+    for (size_t build = 0; build < 2; build++) {
+        network network(engine, topology, config);
+        network.set_input_data("input", input_mem);
+        auto outputs = network.execute();
+        cldnn::mem_lock<float, mem_lock_type::read> output_ptr(outputs.at("sum").get_memory(), get_test_stream());
+        for (size_t i = 0; i < expected.size(); i++) {
+            ASSERT_EQ(expected[i], output_ptr[i]) << "build " << build;
+        }
+    }
+}
+
+TEST(data_gpu, attached_constant_shared_by_parallel_impl_creation) {
+    auto& engine = get_test_engine();
+
+    // slice_scatter reads its constant start, step and axes when its implementation is created, which compile_graph does
+    // in parallel, so the nodes place the shared constants while the implementations of their users are selected
+    const size_t num_nodes = 64;
+    auto data_layout = layout{ov::PartialShape{8, 8}, data_types::f32, format::bfyx};
+    auto updates_layout = layout{ov::PartialShape{2, 8}, data_types::f32, format::bfyx};
+    auto index_layout = layout{ov::PartialShape{1}, data_types::i64, format::bfyx};
+    std::vector<int64_t> start = {3}, stop = {5}, step = {1}, axes = {0};
+
+    topology topology(input_layout("input", data_layout),
+                      input_layout("updates", updates_layout),
+                      data("start", engine.attach_memory(index_layout, start.data())),
+                      data("stop", engine.attach_memory(index_layout, stop.data())),
+                      data("step", engine.attach_memory(index_layout, step.data())),
+                      data("axes", engine.attach_memory(index_layout, axes.data())));
+    for (size_t n = 0; n < num_nodes; n++) {
+        topology.add(slice_scatter("scatter" + std::to_string(n),
+                                   {input_info("input"),
+                                    input_info("updates"),
+                                    input_info("start"),
+                                    input_info("stop"),
+                                    input_info("step"),
+                                    input_info("axes")}));
+    }
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network network(engine, topology, config);
+
+    auto input_mem = engine.allocate_memory(data_layout);
+    set_values(input_mem, std::vector<float>(data_layout.count(), 1.f));
+    auto updates_mem = engine.allocate_memory(updates_layout);
+    set_values(updates_mem, std::vector<float>(updates_layout.count(), 2.f));
+    network.set_input_data("input", input_mem);
+    network.set_input_data("updates", updates_mem);
+    auto outputs = network.execute();
+    ASSERT_EQ(outputs.size(), num_nodes);
+    for (const auto& [id, output] : outputs) {
+        cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output.get_memory(), get_test_stream());
+        for (size_t i = 0; i < output_ptr.size(); i++) {
+            const bool updated = i / 8 == 3 || i / 8 == 4;
+            ASSERT_EQ(output_ptr[i], updated ? 2.f : 1.f) << id << " i = " << i;
+        }
     }
 }
 
