@@ -73,8 +73,9 @@ Take the highest rating of all items. C++ binary-compatibility findings are hint
 by themselves (see the catalog). Passing CI does not lower the rating: tests exercise only in-repository consumers.
 
 C++ `dev_api` headers may change without a deprecation window or a compatibility path: do not request them. When the
-in-repository consumers are updated, rate a source or implementer break there Low and name the affected consumers. Keep
-the full rating for a silent behavior change, the installed CMake package contract, and data or format contracts.
+in-repository consumers are updated, rate a source break there Low and name the affected consumers. Preserve Medium for
+an implementer break, and keep the full rating for a silent behavior change, the installed CMake package contract, and
+data or format contracts.
 
 ## Output
 
