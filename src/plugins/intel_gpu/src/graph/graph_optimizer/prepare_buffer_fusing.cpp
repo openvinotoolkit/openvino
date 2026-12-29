@@ -481,15 +481,22 @@ static bool has_fused_dynamic_quantize(const program_node& node) {
     });
 }
 
-// A reshape hands the crop padding on to its users, so the unpadded input rule of the fused MVN/RMS + DynamicQuantize
-// kernels also applies behind any number of reshapes.
-static bool feeds_fused_dynamic_quantize_through_reshape(const program_node& node) {
+// The fused MVN/RMS + DynamicQuantize kernels and the residual-fused RMS kernel assume unpadded contiguous rows.
+static bool has_unpadded_input_kernel(const program_node& node) {
+    if (node.is_type<rms>() && node.as<rms>().get_primitive()->has_residual_input) {
+        return true;
+    }
+    return (node.is_type<rms>() || node.is_type<mvn>()) && has_fused_dynamic_quantize(node);
+}
+
+// A reshape hands the crop padding on to its users, so the unpadded input rule also applies behind any number of reshapes.
+static bool feeds_unpadded_input_kernel_through_reshape(const program_node& node) {
     if (!node.is_type<reshape>()) {
         return false;
     }
     const auto& users = node.get_users();
     return std::any_of(users.begin(), users.end(), [](const program_node* user) {
-        return ((user->is_type<rms>() || user->is_type<mvn>()) && has_fused_dynamic_quantize(*user)) || feeds_fused_dynamic_quantize_through_reshape(*user);
+        return has_unpadded_input_kernel(*user) || feeds_unpadded_input_kernel_through_reshape(*user);
     });
 }
 
@@ -500,8 +507,7 @@ static bool feeds_fused_dynamic_quantize_through_reshape(const program_node& nod
 // gemm is here for the same reason (ocl gemm_tiled_opt), reached when a non-f16 precision
 // decomposes sdpa. Unconditional: preferred impl type is not the impl that gets built.
 static bool requires_contiguous_input(const program_node& node) {
-    return node.is_type<scaled_dot_product_attention>() || node.is_type<gemm>() ||
-           ((node.is_type<rms>() || node.is_type<mvn>()) && has_fused_dynamic_quantize(node));
+    return node.is_type<scaled_dot_product_attention>() || node.is_type<gemm>() || has_unpadded_input_kernel(node);
 }
 
 bool crop_in_place_optimization::can_crop_be_optimized_along_feature(const layout& crop_layout,
@@ -688,8 +694,7 @@ bool crop_in_place_optimization::match(const program_node& node,
         if (user->is_type<tp_allreduce>() || user->is_type<tp_gather>()) {
             return false;
         }
-        // Fused MVN/RMS + DynamicQuantize kernels assume unpadded contiguous rows.
-        if ((user->is_type<rms>() || user->is_type<mvn>()) && has_fused_dynamic_quantize(*user)) {
+        if (has_unpadded_input_kernel(*user)) {
             return false;
         }
         // MVN canonicalizes the input shape and reads with contiguous pitches; a strided
@@ -700,7 +705,7 @@ bool crop_in_place_optimization::match(const program_node& node,
                 return false;
             }
         }
-        if (feeds_fused_dynamic_quantize_through_reshape(*user)) {
+        if (feeds_unpadded_input_kernel_through_reshape(*user)) {
             return false;
         }
     }

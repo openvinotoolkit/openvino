@@ -3321,3 +3321,65 @@ TEST(rms_gpu_test, rms_test_bfyx_opt_residual_add_pa_broadcast_dyn) {
         }
     }
 }
+
+// The kernel of a residual-fused RMSNorm reads unpadded rows: a crop that feeds it must not be done in place.
+TEST(rms_gpu_test, rms_test_bfyx_opt_residual_add_of_crop) {
+    auto& engine = get_test_engine();
+    constexpr int64_t rows = 8;
+    constexpr int64_t data_size = 256;
+    constexpr float epsilon = 1e-6f;
+    const size_t count = static_cast<size_t>(rows * data_size);
+
+    auto gamma = engine.allocate_memory({ov::PartialShape{1, 1, 1, data_size}, data_types::f16, format::bfyx});
+    set_values(gamma, std::vector<ov::float16>(data_size, ov::float16(1.0f)));
+    const layout x_layout{ov::PartialShape{1, rows, 1, 2 * data_size}, data_types::f16, format::bfyx};
+    const layout residual_layout{ov::PartialShape{1, rows, 1, data_size}, data_types::f16, format::bfyx};
+
+    topology topo;
+    topo.add(input_layout("x", x_layout));
+    topo.add(input_layout("residual", residual_layout));
+    topo.add(data("gamma", gamma));
+    // Rows of 256 out of a row pitch of 512
+    topo.add(crop("crop", input_info("x"), cldnn::tensor(batch(1), feature(rows), spatial(data_size, 1)), cldnn::tensor(0)));
+    topo.add(eltwise("residual_add", {input_info("crop"), input_info("residual")}, eltwise_mode::sum, data_types::f16));
+    topo.add(rms("rms", input_info("residual_add"), input_info("gamma"), epsilon));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topo, config);
+
+    const auto original_ids = net.get_all_primitive_org_ids();
+    ASSERT_EQ(std::find(original_ids.begin(), original_ids.end(), "residual_add"), original_ids.end());
+
+    std::vector<ov::float16> x_values(2 * count);
+    std::vector<ov::float16> residual_values(count);
+    for (size_t i = 0; i < x_values.size(); ++i) {
+        x_values[i] = ov::float16(static_cast<float>(static_cast<int>((i * 11) % 97) - 48) / 32.0f);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        residual_values[i] = ov::float16(static_cast<float>(static_cast<int>((i * 7 + 3) % 89) - 44) / 32.0f);
+    }
+    auto x = engine.allocate_memory(x_layout);
+    auto residual = engine.allocate_memory(residual_layout);
+    set_values(x, x_values);
+    set_values(residual, residual_values);
+    net.set_input_data("x", x);
+    net.set_input_data("residual", residual);
+
+    auto output = net.execute().at("rms").get_memory();
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+    for (int64_t row = 0; row < rows; ++row) {
+        std::vector<float> sum(data_size);
+        float sum_squares = 0.0f;
+        for (int64_t c = 0; c < data_size; ++c) {
+            sum[c] = static_cast<float>(x_values[row * 2 * data_size + c]) + static_cast<float>(residual_values[row * data_size + c]);
+            sum_squares += sum[c] * sum[c];
+        }
+        const float inv_rms = 1.0f / std::sqrt(sum_squares / static_cast<float>(data_size) + epsilon);
+        for (int64_t c = 0; c < data_size; ++c) {
+            const float expected = sum[c] * inv_rms;
+            ASSERT_NEAR(static_cast<float>(output_ptr[row * data_size + c]), expected, std::max(0.01f, std::fabs(expected) * 0.01f))
+                << "row=" << row << " channel=" << c;
+        }
+    }
+}
