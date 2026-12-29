@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-29-09-43-32-483-52479460999",
+  "timestamp": "2026-12-29T09:43:32Z",
+  "run_id": "52479460999",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52479460999",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "cdc745de6615f5a4d973bef4857500bd714c5c81",
+  "pr_number": null,
+  "pr_url": null,
+  "author": null,
+  "category": "Flaky Test",
+  "title": "CachingTest.LoadMultiWithConfig_race fails with mock import_model call count mismatch on Windows",
+  "signature": "caching_test.cpp mock import_model call count mismatch EXPECT_CALL unsatisfied LoadMultiWithConfig_race|Flaky Test",
+  "signature_hash": "9f9ea52f699d8da3",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "OpenVINO Inference Functional Tests failed: CachingTest.LoadMultiWithConfig_race/ByModelName_testCache mock import_model call count unmet (expected twice, called once); exit code 1."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate gate 'Check status of all jobs' exits 1 because the C++ unit tests job failed."
+    }
+  ],
+  "key_errors": [
+    "caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))... Expected: to be called twice / Actual: called once - unsatisfied and active",
+    "caching_test.cpp(318): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get()) Actual: false Expected: true",
+    "Caching LoadMulti Test completed. Tried 112 times",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModelName_testCache, where GetParam() = ((4-byte object <02-00 00-00>, \"ByModelName\", false), \"testCache\") (2057 ms)"
+  ],
+  "root_cause": "CachingTest.LoadMultiWithConfig_race (src/inference/tests/functional/caching_test.cpp, TEST_P starting at line 2644) is a wall-clock-bounded race test. Its do/while loop runs for TEST_DURATION_MS (2000 ms) and, on every iteration, loads a MULTI-device model through ov::Core with devCount = 1 + index % 9 devices. Per iteration it sets exact gmock expectations, including EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _)).Times(devCount - 1) at line 2673. The import_model calls likely originate from the per-device loads that MULTI issues on its own threads, so they may not have completed before the mock expectations are verified (not reproduced locally; this is the leading hypothesis). On this Windows runner an expectation with two expected import_model calls was still unsatisfied (one call observed) at verification, and the test failed. The loop also stops on elapsed wall-clock time rather than on completed iterations, so the timing of the deadline relative to in-flight asynchronous loads decides whether the count is met. The failing iteration is timing-dependent, which is why the failure is sporadic. The test's own comments ('In case of sporadic failures - increase TEST_DURATION_MS 100x times') acknowledge the flakiness. The triggering commit changes src/frontends/onnx, src/core/reference and src/plugins/template, none of which is on the caching or MULTI load path, so the commit is unlikely to be the cause. Pattern 9f9ea52f699d8da3 already has 6 prior occurrences on unrelated commits from 2026-11-09 to 2026-12-21, so this is a long-standing flake and not a regression. The commit metadata could not be read (integrity-filtered and not present in the local clone), so commit author and PR are unknown.",
+  "reproduction_steps": "Not reliably reproducible outside CI. Build the functional tests on Windows (Release, -DENABLE_TESTS=ON) and run: ov_inference_functional_tests --gtest_filter=*CachingTest.LoadMultiWithConfig_race* --gtest_repeat=200, optionally under CPU load to widen the race window.",
+  "recommended_actions": [
+    "Make the race test deterministic in src/inference/tests/functional/caching_test.cpp near line 2673: wait for all asynchronous import_model/compile calls from the MULTI load to finish before VerifyAndClearExpectations, or use a range expectation (Between/AtLeast) instead of Times(devCount - 1).",
+    "Stop the do/while loop on completed iterations only, not on the wall-clock deadline alone, so no iteration is still in flight at TearDown (same fix in LoadMulti_race at line 2600 and the third race test at line 2835).",
+    "Do not fix this by raising TEST_DURATION_MS as the test comment suggests. That only changes the odds and does not remove the race.",
+    "If no fix lands soon, have the test owner quarantine CachingTest.LoadMultiWithConfig_race on Windows (GTEST_SKIP or a DISABLED_ prefix) to unblock the post-commit gate. Quarantine is a stopgap and should be tracked as a follow-up."
+  ],
+  "prevention_strategies": "Do not combine wall-clock loop deadlines with asynchronous mock expectations in multi-threaded tests. Use deterministic iteration counts, explicit join points, or range-based expectations. Track recurring flaky signatures in the CI Doctor pattern database and quarantine tests that exceed a recurrence threshold.",
+  "historical_context": "Pattern 9f9ea52f699d8da3 (CachingTest.LoadMultiWithConfig_race mock import_model count mismatch) has now recurred 7 times: 2026-11-09 (run 42699508369), 2026-11-10 (run 42814866016), 2026-11-20 (run 44741038774), 2026-11-21 (run 44879126796), 2026-11-24 (run 45272584487), 2026-12-21 (run 50751359939) and this run 52479460999. It has occurred on unrelated commits each time, which confirms a long-standing flaky test rather than a regression introduced by any single commit."
+}
