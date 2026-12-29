@@ -46,10 +46,12 @@
 #include "openvino/core/validation_util.hpp"
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/core/shape.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/grouped_matmul.hpp"
@@ -709,12 +711,26 @@ bool is_hybrid_linear_attention_model(const ov::Model& model) {
 
 // LPT's Split/VariadicSplitTransformation moves the dequantization from above the split to
 // below it, once per split output. That only pays off if the moved dequantization can be
-// absorbed by one of the consumers (a layer with quantized weights). If it cannot, the plugin
+// absorbed by one of the consumers (a layer with quantized weights or a FakeQuantize). If it cannot, the plugin
 // is left with one standalone per-channel eltwise per split output and, on top of that, the
 // single original dequantization can no longer be fused into the producer.
 // Typical case: the QKV VariadicSplit of a transformer block, whose outputs feed
 // bias Add -> Reshape -> SDPA and whose producer is the quantized QKV MatMul.
-bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>& split) {
+bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>& split, const ov::element::TypeVector& default_precisions) {
+    // LPT moves the dequantization through an Add or Multiply only if it is per tensor or per channel, where the
+    // channel axis of a split output is 1: the per-output-channel dequantization of a MatMul, along the last axis,
+    // stays in front of them, e.g. of the bias Adds behind a QKV split (CVS-193540).
+    const auto dequantization = ov::pass::low_precision::NetworkHelper::getDequantization(split, default_precisions);
+    const ov::pass::low_precision::FakeQuantizeDequantization below_split(std::const_pointer_cast<ov::Node>(split)->output(0),
+                                                                          dequantization.convert,
+                                                                          dequantization.subtract,
+                                                                          dequantization.subtractConvert,
+                                                                          dequantization.subtractConstant,
+                                                                          dequantization.multiply,
+                                                                          dequantization.multiplyConstant);
+    const bool moves_through_eltwise = (dequantization.subtract == nullptr || below_split.checkElementwise(dequantization.subtract)) &&
+                                       (dequantization.multiply == nullptr || below_split.checkElementwise(dequantization.multiply));
+
     constexpr size_t max_visited = 32;
     std::deque<std::shared_ptr<ov::Node>> queue;
     for (const auto& user : split->get_users()) {
@@ -729,8 +745,19 @@ bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>
                            ov::op::v1::Convolution,
                            ov::op::v1::GroupConvolution,
                            ov::op::v1::ConvolutionBackpropData,
-                           ov::op::v1::GroupConvolutionBackpropData>(node)) {
+                           ov::op::v1::GroupConvolutionBackpropData,
+                           ov::op::v0::FakeQuantize>(node)) {
             return true;
+        }
+
+        // An Add or Multiply which LPT moves the dequantization through into the FakeQuantize behind it.
+        if (moves_through_eltwise && is_type_any_of<ov::op::v1::Add, ov::op::v1::Multiply>(node)) {
+            const auto users = node->get_users();
+            if (std::any_of(users.begin(), users.end(), [](const std::shared_ptr<ov::Node>& user) {
+                    return ov::is_type<ov::op::v0::FakeQuantize>(user);
+                })) {
+                return true;
+            }
         }
 
         // Data movement ops LPT propagates the dequantization further through, so a quantized
@@ -865,8 +892,8 @@ void TransformationsPipeline::apply_low_precision_transformations(const std::sha
     lptPassConfig->disable<ov::pass::low_precision::RecurrentCellTransformation>();
     // Ticket 168015: Low precision PRelu is not supported on GPU
     lptPassConfig->disable<ov::pass::low_precision::PReluTransformation>();
-    lptPassConfig->set_callback<SplitTransformation, VariadicSplitTransformation>([](const_node_ptr& node) -> bool {
-        return !has_dequantization_absorbing_consumer(node);
+    lptPassConfig->set_callback<SplitTransformation, VariadicSplitTransformation>([default_precisions](const_node_ptr& node) -> bool {
+        return !has_dequantization_absorbing_consumer(node, default_precisions);
     });
     auto isFp32LptAddWithFp16Scale = [default_precisions](const_node_ptr& node) -> bool {
         const auto dequantization = NetworkHelper::getDequantization(node, default_precisions);
@@ -1103,8 +1130,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         }
         return *cm_jit_probe;
     };
-    const bool cm_jit_supported = (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3) &&
-                                  probe_cm_jit();
 
     // Runtime extensions: plugin-side passes. They run only for a compilation that asks for them
     // (ov::internal::enable_runtime_extension_passes), so loading an extension does not change other compilations.
@@ -1126,6 +1151,19 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             is_model_quantized = ov::pass::low_precision::LowPrecision::isFunctionQuantized(func);
         }
     }
+    // check_cm_jit_support() JIT-builds a probe CM kernel, so query it only when the model has u2 tensors (CM u2 FC candidates).
+    const auto has_u2_tensor = [&func]() {
+        for (const auto& op : func->get_ops()) {
+            for (const auto& output : op->outputs()) {
+                if (output.get_element_type() == ov::element::u2) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    const bool cm_jit_supported = (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3) &&
+                                  has_u2_tensor() && probe_cm_jit();
     {
         using namespace ov::pass::low_precision;
         const auto enableQDQStripping = LowPrecision::isFunctionQuantized(func, std::set<levels>{levels::int16});
@@ -1212,8 +1250,18 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         if (device_info.supports_immad && config.get_use_onednn() && f16_activations_possible) {
             // The weight types the fused MoE primitive takes
             const auto& supported_compressed_weights_types = ocl::get_moe_compressed_weight_types();
-            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
-                supported_compressed_weights_types);
+
+            // oneDNN grouped matmul accepts a per-tensor zero point only for u3 weights. Keep the original decompression
+            // for other scalar zero points. The 3Dx3D form uses batched FullyConnected, which supports them.
+            // oneDNN has no u3 zero points, so the pass converts them to u8.
+            auto supports_grouped_compression = [](const std::shared_ptr<ov::op::internal::GroupedMatMulCompressed>& op, size_t, size_t, size_t) {
+                constexpr size_t zp_idx = 4;
+                return !op->has_offsets() || op->get_input_size() <= zp_idx || ov::shape_size(op->get_input_shape(zp_idx)) > 1 ||
+                       op->get_input_element_type(1) == ov::element::u3;
+            };
+            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(supported_compressed_weights_types,
+                                                                                           supports_grouped_compression,
+                                                                                           ov::element::TypeVector{ov::element::u3});
 
             // With f16 inference precision, f32 and bf16 activations are also supported: the MoE passes run before ConvertPrecision,
             // which converts them to f16. With dynamic inference precision, the model activation types are kept as is.

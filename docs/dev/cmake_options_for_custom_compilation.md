@@ -31,6 +31,8 @@ This document provides description and default values for CMake options that can
         * `ON` is default.
     * `ENABLE_AUTO_BATCH` enables Auto Batch plugin build:
         * `ON` is default.
+    * `ENABLE_MP` enables MP (Model Parallel) plugin build:
+        * `ON` is default.
     * `ENABLE_PROXY` enables Proxy plugin compilation:
         * `ON` is default.
 * Frontends to work with models from frameworks:
@@ -100,7 +102,11 @@ This document provides description and default values for CMake options that can
 
 * `ENABLE_SSE42` enables SSE4.2 optimizations:
     * `ON` is default for x86 platforms; not available for other platforms.
-    * Affects only OpenVINO Runtime common part and preprocessing plugin, **does not affect the oneDNN library**
+    * Controls SSE optimizations in the GPU plugin's CPU `DetectionOutput` implementation and compiler flags for GPU unit tests.
+    * Enables the SSE42 variant for sources that explicitly request it through `cross_compiled_file`.
+    * The CPU plugin no longer provides SSE/AVX JIT implementations; its x86 JIT implementations require AVX2 or newer.
+      This option does not re-enable SSE/AVX JIT in the CPU plugin.
+    * Does not control runtime CPU feature detection or the oneDNN library's ISA selection.
 * `ENABLE_AVX2` enables AVX2 optimizations:
     * `ON` is default for x86 platforms, not available for other platforms.
     * Affects only OpenVINO Runtime common part and preprocessing plugin, **does not affect the oneDNN library**

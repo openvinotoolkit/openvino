@@ -313,18 +313,19 @@ std::optional<ov::intel_npu::CompilerType> PluginPropertyManager::getCompilerTyp
     return compilerTypeIt->second.as<ov::intel_npu::CompilerType>();
 }
 
-std::string PluginPropertyManager::resolveCompilationPlatform(const ov::AnyMap& arguments) const {
+std::optional<IDevice::DeviceProperties> PluginPropertyManager::resolveOnlineDeviceProperties(
+    const ov::AnyMap& arguments) const {
     const auto deviceId = getDeviceIdOrDefault(arguments);
     const auto platformArg = getPlatformOrDefault(arguments);
 
-    if (_platformCache && std::get<0>(*_platformCache) == deviceId && std::get<1>(*_platformCache) == platformArg) {
-        return std::get<2>(*_platformCache);
+    if (_onlineDevicePropertiesCache && std::get<0>(*_onlineDevicePropertiesCache) == deviceId &&
+        std::get<1>(*_onlineDevicePropertiesCache) == platformArg) {
+        return std::get<2>(*_onlineDevicePropertiesCache);
     }
 
     auto device = utils::getDeviceById(_backend, deviceId);
-    auto result =
-        utils::getCompilationPlatform(_backend, platformArg, device == nullptr ? deviceId : device->getName());
-    _platformCache.emplace(deviceId, platformArg, result);
+    auto result = utils::getOnlineDeviceProperties(device, platformArg);
+    _onlineDevicePropertiesCache.emplace(deviceId, platformArg, result);
     return result;
 }
 
@@ -336,10 +337,12 @@ std::optional<ov::intel_npu::CompilerType> PluginPropertyManager::resolveCompile
     }
 
     try {
-        auto device = utils::getDeviceById(_backend, getDeviceIdOrDefault(arguments));
-        auto compilationPlatform = resolveCompilationPlatform(arguments);
-
-        _compilerAdapterFactory->decideCompilerType(compilerType.value(), device, compilationPlatform);
+        if (const auto deviceProperties = resolveOnlineDeviceProperties(arguments); deviceProperties.has_value()) {
+            _compilerAdapterFactory->decideCompilerType(compilerType.value(), deviceProperties.value());
+        } else {
+            // Only the compiler-in-plugin compiles without a device
+            compilerType = ov::intel_npu::CompilerType::PLUGIN;
+        }
         return compilerType;
     } catch (const std::exception& ex) {
         _logger.warning("Failed to resolve compiler type: %s. Compiler-dependent properties will be unsupported.",
@@ -885,8 +888,24 @@ void PluginPropertyManager::registerProperties() {
         return _backend->getName();
     }, readOnlySetter);
 
+    // An explicit compiler type reports the version of that compiler. PREFER_PLUGIN is resolved for the requested
+    // target.
+    const auto createCompiler = [this](ov::intel_npu::CompilerType& compilerType, const ov::AnyMap& arguments) {
+        if (compilerType != ov::intel_npu::CompilerType::PREFER_PLUGIN) {
+            return _compilerAdapterFactory->getCompiler(compilerType, std::nullopt);
+        }
+
+        if (const auto deviceProperties = resolveOnlineDeviceProperties(arguments); deviceProperties.has_value()) {
+            return _compilerAdapterFactory->getCompiler(compilerType, deviceProperties);
+        }
+
+        return _compilerAdapterFactory->getCompilerForPlatform(
+            compilerType,
+            utils::getOfflinePlatform(getPlatformOrDefault(arguments), getDeviceIdOrDefault(arguments)));
+    };
+
     register_property(ov::intel_npu::compiler_version.name(), true, ov::PropertyMutability::RO,
-         [this](const ov::AnyMap& arguments)  {  // support predicate
+         [this, createCompiler](const ov::AnyMap& arguments)  {  // support predicate
             std::optional<ov::intel_npu::CompilerType> compilerType;
             try {
                 compilerType = getCompilerTypeOrDefault(arguments);
@@ -896,26 +915,16 @@ void PluginPropertyManager::registerProperties() {
             if (!compilerType.has_value()) {
                 return false;
             }
-            std::string compilationPlatform;
-            if (compilerType.value() == ov::intel_npu::CompilerType::PREFER_PLUGIN) {
-                compilationPlatform = resolveCompilationPlatform(arguments);
-            }
-
             try {
-                return _compilerAdapterFactory->getCompiler(compilerType.value(), compilationPlatform) != nullptr;
+                return createCompiler(compilerType.value(), arguments) != nullptr;
             } catch (...) {
                 return false;
             }
         },
-        [this](const ov::AnyMap& arguments) {  // value getter
+        [this, createCompiler](const ov::AnyMap& arguments) {  // value getter
             auto compilerType = getCompilerTypeOrDefault(arguments);
             OPENVINO_ASSERT(compilerType.has_value(), "Compiler type is not specified in properties.");
-            std::string compilationPlatform;
-            if (compilerType.value() == ov::intel_npu::CompilerType::PREFER_PLUGIN) {
-                compilationPlatform = resolveCompilationPlatform(arguments);
-            }
-
-            return _compilerAdapterFactory->getCompiler(compilerType.value(), compilationPlatform)->get_version();
+            return createCompiler(compilerType.value(), arguments)->get_version();
         },
         [](const ov::Any&) {
             OPENVINO_THROW("READ-ONLY configuration key: ", ov::intel_npu::compiler_version.name());
