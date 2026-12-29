@@ -17,6 +17,7 @@
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/subtract.hpp"
 #include "ov_ops/moe_compressed.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 
 using namespace cldnn;
 using namespace ov::intel_gpu;
@@ -232,6 +233,37 @@ TEST(execution_config, kv_cache_u4_weights_auto_detect_u4) {
 
     // 4-bit weights detected → auto-enable u4 KV-cache compression
     ASSERT_EQ(config.get_kv_cache_precision(), ov::element::u4);
+}
+
+TEST(execution_config, kv_cache_gguf_weights_match_eager_materialization) {
+    namespace gguf = ov::frontend::gguf;
+    auto& engine = get_test_engine();
+    const auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    const ov::Shape weight_shape{1, 256};
+    for (const auto qtype : {gguf::GGUF_TYPE_Q4_0, gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0}) {
+        SCOPED_TRACE(qtype);
+        const auto deferred = make_pa_matmul_model(ov::element::f32);
+        const auto matmul = deferred->get_results().front()->get_input_node_shared_ptr(0);
+        deferred->get_parameters().front()->set_partial_shape({1, 256});
+        const std::vector<uint8_t> payload(gguf::gguf_packed_byte_size(qtype, weight_shape), 0);
+        const auto bytes = std::make_shared<ov::op::v0::Constant>(gguf::gguf_native_element_type(qtype),
+                                                                  weight_shape,
+                                                                  payload.data());
+        const auto weight =
+            std::make_shared<ov::op::internal::GGUFFileWeight>(bytes, weight_shape, qtype, "projection.weight");
+        matmul->input(1).replace_source_output(weight->output(0));
+        deferred->validate_nodes_and_infer_types();
+
+        const auto eager = deferred->clone();
+        ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(eager));
+        ExecutionConfig eager_config;
+        eager_config.finalize(ctx.get(), eager.get());
+        ExecutionConfig deferred_config;
+        deferred_config.finalize(ctx.get(), deferred.get());
+        EXPECT_EQ(eager_config.get_kv_cache_precision(),
+                  qtype == gguf::GGUF_TYPE_Q8_0 ? ov::element::i8 : ov::element::u4);
+        EXPECT_EQ(deferred_config.get_kv_cache_precision(), eager_config.get_kv_cache_precision());
+    }
 }
 
 TEST(execution_config, kv_cache_i4_weights_auto_detect_u4) {

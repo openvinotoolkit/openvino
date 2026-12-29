@@ -20,6 +20,9 @@
 #include "embedding_bag_inst.h"
 #include "extract_image_patches_inst.h"
 #include "fully_connected_inst.h"
+#if defined(OV_GPU_WITH_OCL_RT)
+#include "impls/ocl_v2/gguf/fc_gguf_opt.hpp"
+#endif
 #include "gather_elements_inst.h"
 #include "gather_inst.h"
 #include "gather_matmul_inst.h"
@@ -731,6 +734,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
         };
 
         auto fc_supports_fusings = [&](fully_connected_node& node) -> bool {
+            if (ov::element::is_gguf_block(node.get_input_layout(1).data_type)) {
+                return false;
+            }
             auto& fused_prims = node.get_fused_primitives();
             if (std::any_of(fused_prims.begin(), fused_prims.end(), [](const fused_primitive_desc& f_desc) {
                     return f_desc.is_type<swiglu>();
@@ -1110,7 +1116,8 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
 
             should_fuse |= input.is_type<lora>() && lora_supports_fusings(input.as<lora>());
 
-            bool legacy_fusion = activation_node.get_dependencies().size() == 1 &&
+            const bool gguf_fc = input.is_type<fully_connected>() && ov::element::is_gguf_block(input.get_input_layout(1).data_type);
+            bool legacy_fusion = !gguf_fc && activation_node.get_dependencies().size() == 1 &&
                                  !input.can_be_optimized() &&
                                  !activation_node.is_constant() &&
                                  !activation_node.has_fused_primitives() &&
@@ -1347,6 +1354,18 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 if (has_fused_dynamic_quantize(*parents[i].first)) {
                     continue;
                 }
+#if defined(OV_GPU_WITH_OCL_RT)
+                const auto& parent = *parents[i].first;
+                const auto& other = *parents[1 - i].first;
+                if (parent.is_type<fully_connected>() && parent.get_fused_primitives().empty() &&
+                    parent.get_output_layout() == other.get_output_layout() &&
+                    parent.get_output_layout() == node.get_output_layout() && prim->coefficients.empty() &&
+                    (prim->mode == eltwise_mode::sum || prim->mode == eltwise_mode::prod) &&
+                    ov::intel_gpu::ocl::FCGGUFOpt::supports_binary_epilogue(parent)) {
+                    can_fuse_parents[i] = true;
+                    continue;
+                }
+#endif
                 can_fuse_parents[i] = (parents[i].first->is_type<convolution>() &&
                                        conv_supports_fusings(parents[i].first->as<convolution>())) ||
                                       (parents[i].first->is_type<mvn>() &&

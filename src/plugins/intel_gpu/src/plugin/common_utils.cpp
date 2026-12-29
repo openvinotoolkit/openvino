@@ -239,14 +239,18 @@ bool is_supported(ov::element::Type_t et) {
 }
 
 bool data_types_are_supported(const ov::Node* node) {
+    const auto supported_type = [](ov::element::Type type) {
+        return is_supported(type) || type == ov::element::ggufq4k || type == ov::element::ggufq5k ||
+               type == ov::element::ggufq6k || type == ov::element::ggufq80;
+    };
     for (size_t i = 0; i < node->get_input_size(); i++) {
-        if (!is_supported(node->get_input_element_type(i))) {
+        if (!supported_type(node->get_input_element_type(i))) {
             return false;
         }
     }
 
     for (size_t i = 0; i < node->get_output_size(); i++) {
-        if (!is_supported(node->get_output_element_type(i))) {
+        if (!supported_type(node->get_output_element_type(i))) {
             return false;
         }
     }

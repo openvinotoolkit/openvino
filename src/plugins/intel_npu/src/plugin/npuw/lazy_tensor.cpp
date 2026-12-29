@@ -26,6 +26,7 @@
 #include "openvino/util/file_util.hpp"
 #include "openvino/util/mmap_object.hpp"
 #include "orc.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 #include "util.hpp"
 
 using ov::npuw::weights::LazyTensor;
@@ -44,11 +45,13 @@ Const::Const(const std::shared_ptr<ov::op::v0::Constant>& n) : m_node(n) {
         ov::weight_sharing::Extension::get_constant_origin(*m_node);
     if (origin_metadata) {
         m_offset = origin_metadata->m_offset;
+    } else if (m_node->get_rt_info().count(ov::frontend::gguf::DecodedGGUFConstant::get_type_info_static())) {
+        auto view = ov::get_tensor_impl(ov::npuw::util::tensor_from_const(n));
+        m_inline_export_weight = ov::make_tensor(ov::SoPtr<ov::ITensor>{view._ptr, n});
     } else {
-        // See the comment in serialize() for more details
         LOG_WARN("Some pattern introduced a new Constant node not present in the original weights file. We need to "
                  "keep it in case export occurs. This will increase memory consumption.");
-        m_copied_if_not_in_model = ov::npuw::util::copy_tensor_from_const(m_node);
+        m_inline_export_weight = ov::npuw::util::copy_tensor_from_const(m_node);
     }
 }
 
@@ -557,12 +560,12 @@ void Const::serialize(ov::npuw::orc::Stream& stream) {
         m_cached_type = ov::element::Type(type_str);
     }
 
-    bool contains_weight = static_cast<bool>(m_copied_if_not_in_model);
+    bool contains_weight = static_cast<bool>(m_inline_export_weight);
     stream & contains_weight;
     if (contains_weight) {
         if (stream.output()) {
-            stream & m_copied_if_not_in_model;
-            m_copied_if_not_in_model = ov::Tensor();
+            stream & m_inline_export_weight;
+            m_inline_export_weight = ov::Tensor();
         } else {
             stream & m_read_from_bin;
         }

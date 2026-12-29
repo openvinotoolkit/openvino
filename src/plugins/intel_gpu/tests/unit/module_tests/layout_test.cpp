@@ -10,6 +10,21 @@
 using namespace cldnn;
 using namespace ::tests;
 
+TEST(gguf_layout_test, uses_packed_block_sizes) {
+    const std::pair<data_types, size_t> cases[] = {{data_types::ggufq4k, 288},
+                                                  {data_types::ggufq5k, 352},
+                                                  {data_types::ggufq6k, 420},
+                                                  {data_types::ggufq80, 544}};
+    for (const auto& [type, bytes] : cases) {
+        SCOPED_TRACE(ov::element::Type(type).get_type_name());
+        const layout packed{ov::PartialShape{2, 256}, type, format::bfyx};
+        EXPECT_EQ(packed.count(), 512);
+        EXPECT_EQ(packed.bytes_count(), bytes);
+        EXPECT_FALSE(data_type_traits::is_i4_u4(type));
+        EXPECT_THROW(data_type_traits::size_of(type), ov::Exception);
+    }
+    EXPECT_TRUE(data_type_traits::is_i4_u4(data_types::u4));
+}
 
 struct layout_test_params {
     data_types dt;

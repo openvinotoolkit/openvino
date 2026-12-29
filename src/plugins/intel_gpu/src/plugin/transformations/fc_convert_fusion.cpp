@@ -12,6 +12,7 @@
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/utils/utils.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "prepare_gguf_weights.hpp"
 
 namespace ov::intel_gpu {
 
@@ -32,6 +33,9 @@ FullyConnectedConvertFusion::FullyConnectedConvertFusion() {
         const auto& pattern_map = m.get_pattern_value_map();
 
         const auto& m_weights = pattern_map.at(weights).get_node_shared_ptr();
+        if (m_weights->get_rt_info().count(gguf_shuffle_pending)) {
+            return false;
+        }
         const auto& m_bias = pattern_map.at(bias).get_node_shared_ptr();
         const auto& m_convert = pattern_map.at(convert).get_node_shared_ptr();
         auto output_type = m_convert->get_output_element_type(0);

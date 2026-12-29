@@ -120,10 +120,7 @@ private:
     std::string m_weights_path;
     ov::FileHandleProvider m_handle_provider = nullptr;
     mutable ov::npuw::s11n::WeightsPtr m_mmaped_weights = nullptr;
-    // FIXME: special case when a new Constant was added into the model,
-    // then made into LazyTensor during folding. We need to keep a copy of it,
-    // so during weightless deserialization we can access it.
-    mutable ov::Tensor m_copied_if_not_in_model;
+    ov::Tensor m_inline_export_weight;
 };
 
 class Concat {

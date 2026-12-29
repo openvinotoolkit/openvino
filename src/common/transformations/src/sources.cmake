@@ -345,6 +345,10 @@ set(TRANSPOSE_SINKING_SOURCES
 set(UTILS_SOURCES
     # ENABLE_DEBUG_CAPS is ON
     $<$<BOOL:${ENABLE_DEBUG_CAPS}>:${CMAKE_CURRENT_LIST_DIR}/transformations/utils/extract_subgraph.cpp>
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/gguf_quants.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/gguf_weight_graph.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/gguf_hadamard_sign_folding.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/gguf_u2_projections.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/utils.cpp
 )
 

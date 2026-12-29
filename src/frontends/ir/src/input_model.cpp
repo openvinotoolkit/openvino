@@ -17,6 +17,7 @@
 #include "openvino/util/common_util.hpp"
 #include "openvino/util/xml_parse_utils.hpp"
 #include "openvino/xml_util/xml_deserialize_util.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -237,6 +238,7 @@ private:
         for (const auto& it : ov::get_available_opsets()) {
             m_opsets[it.first] = it.second();
         }
+        m_opsets["gguf_file"].insert<ov::op::internal::GGUFFileWeight>();
     }
 };
 

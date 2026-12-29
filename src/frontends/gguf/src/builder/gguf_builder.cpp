@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <type_traits>
 
@@ -140,12 +141,35 @@ GraphBuilder make_gguf_builder(GGUFLoad loaded, const ArchRegistry& registry) {
     };
 }
 
+namespace {
+
+GraphBuilder make_file_builder(GGUFLoad loaded, const ArchRegistry& registry) {
+    std::set<int64_t> types;
+    for (const auto& entry : std::get<GgufWeightTable>(loaded)) {
+        const auto type = entry.second.qtype;
+        if (gguf_block_layout(type).items_per_block > 1)
+            types.insert(static_cast<int64_t>(type));
+    }
+    auto builder = make_gguf_builder(std::move(loaded), registry);
+    return [builder = std::move(builder), quantized_types = std::vector<int64_t>(types.begin(), types.end())](
+               const auto& translators,
+               const auto& component) {
+        auto graph = builder(translators, component);
+        graph->model_rt_info["quantized_types"] = quantized_types;
+        if (graph->mtp_draft)
+            graph->mtp_draft->model_rt_info["quantized_types"] = quantized_types;
+        return graph;
+    };
+}
+
+}  // namespace
+
 GraphBuilder load_gguf_builder(const std::filesystem::path& file, const ArchRegistry& registry) {
-    return make_gguf_builder(get_gguf_data(file), registry);
+    return make_file_builder(get_gguf_data(file), registry);
 }
 
 GraphBuilder load_gguf_builder(const std::vector<std::filesystem::path>& files, const ArchRegistry& registry) {
-    return make_gguf_builder(get_gguf_data(files), registry);
+    return make_file_builder(get_gguf_data(files), registry);
 }
 
 }  // namespace ov::frontend::gguf

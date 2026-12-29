@@ -13,6 +13,7 @@ ov_add_frontend(NAME gguf
                 LINK_LIBRARIES openvino::util openvino::core::dev)
 
 ov_build_target_faster(openvino_gguf_frontend PCH)
+ov_mark_target_as_cc(openvino_gguf_frontend)
 
 # Expose builder API headers to consumers of openvino::frontend::gguf in build and install trees.
 target_include_directories(openvino_gguf_frontend
