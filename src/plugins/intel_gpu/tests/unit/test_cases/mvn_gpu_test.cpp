@@ -2,25 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "test_utils.h"
-#include <set>
-#include "random_generator.hpp"
-
+#include <cmath>
+#include <intel_gpu/primitives/crop.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/mvn.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
-#include <intel_gpu/primitives/crop.hpp>
 #include <intel_gpu/runtime/debug_configuration.hpp>
-
 #include <iostream>
-#include <cmath>
 #include <memory>
-#include <vector>
+#include <set>
 #include <sstream>
 #include <type_traits>
+#include <vector>
 
 #include "mvn_inst.h"
+#include "random_generator.hpp"
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
