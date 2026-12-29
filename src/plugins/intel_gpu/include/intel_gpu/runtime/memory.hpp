@@ -49,7 +49,7 @@ struct memory {
     virtual ~memory() = default;
 
     // Keep imported storage alive until the native allocation and all its views are released.
-    virtual void retain_host_owner(std::shared_ptr<const void>) {
+    virtual void retain_host_owner(std::shared_ptr<const void> /*owner*/) {
         OPENVINO_THROW("Host storage retention is unsupported for this memory type");
     }
     virtual void* lock(const stream& stream, mem_lock_type type = mem_lock_type::read_write) = 0;

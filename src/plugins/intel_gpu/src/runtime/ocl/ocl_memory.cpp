@@ -51,7 +51,7 @@ static int get_cl_map_type(mem_lock_type type) {
     }
 }
 
-static void CL_CALLBACK release_host_owner(cl_mem, void* user_data) {
+static void CL_CALLBACK release_host_owner(cl_mem /*buffer*/, void* user_data) {
     delete static_cast<std::shared_ptr<const void>*>(user_data);
 }
 
