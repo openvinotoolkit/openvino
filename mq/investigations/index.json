@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 739,
+  "total": 740,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -8004,6 +8004,17 @@
       "category": "Code Issue",
       "signature_hash": "a28c280606e71e28",
       "pr_number": "41445"
+    },
+    {
+      "investigation_id": "2026-12-29-18-05-29-479-52574320680",
+      "run_id": "52574320680",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52574320680",
+      "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+      "timestamp": "2026-12-29T18:05:29Z",
+      "title": "CPU func tests crash with SIGSEGV (exit code -11) in smoke_MatrixNmsLayerTest_static on ARM64",
+      "category": "Flaky Test",
+      "signature_hash": "4a461bd1e9f8b8cf",
+      "pr_number": "40125"
     }
   ]
 }

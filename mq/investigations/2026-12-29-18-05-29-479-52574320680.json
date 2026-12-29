@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-29-18-05-29-479-52574320680",
+  "timestamp": "2026-12-29T18:05:29Z",
+  "run_id": "52574320680",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52574320680",
+  "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+  "pr_number": "40125",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40125",
+  "author": "bumbosiepsak",
+  "category": "Flaky Test",
+  "title": "CPU func tests crash with SIGSEGV (exit code -11) in smoke_MatrixNmsLayerTest_static on ARM64",
+  "signature": "cpu func tests parallel runner process exited with code -11 during smoke_MatrixNmsLayerTest_static inference|Flaky Test",
+  "signature_hash": "4a461bd1e9f8b8cf",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "ov_cpu_func_tests shard log_5 crashed with exit code -11 in smoke_MatrixNmsLayerTest_static; 2064 tests not run; exit code 255"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_22_arm64_cross_compilation",
+      "conclusion": "failure",
+      "symptom": "Overall status gate failed because of the CPU functional tests job"
+    }
+  ],
+  "key_errors": [
+    "ERROR:test_parallel_runner:Process of log_5.log exited with code -11 during test: smoke_MatrixNmsLayerTest_static/MatrixNmsLayerTest.Inference/IS=([]_[]_)_TS=((1.10.4)_(1.100.10)_)_model_type=f32_sortResultType=CLASSID_normalized=1_out_type=i64_nms_top_k=-1_keep_top_k=5_...TargetDevice=CPU",
+    "ERROR:test_parallel_runner:Number of tests started in /__w/openvino/openvino/install/tests/temp/log_5.log: 1985. Expected: 4049",
+    "ERROR:test_parallel_runner:Not run test test counter is: 2064",
+    "ERROR:test_parallel_runner:Run is not successful"
+  ],
+  "root_cause": "One parallel gtest shard (log_5) of ov_cpu_func_tests on the ARM64 runner died with SIGSEGV (-11) while running a MatrixNms inference test, so about half of that shard (2064 tests) never ran and the runner reported failure. PR 40125 only changes the ONNX frontend (Attention-25 window attributes, docs and ONNX tests), which does not affect the CPU plugin MatrixNms kernel or this test. 59849 other tests passed. This is the first time this signature is seen. The crash is most likely a pre-existing intermittent crash in the ARM CPU plugin MatrixNms test (or runner-level), unrelated to the PR. The log has no stack trace, so the exact cause is unknown.",
+  "reproduction_steps": "Run ov_cpu_func_tests --gtest_filter=smoke_MatrixNmsLayerTest_static* on an ARM64 build repeatedly, or via run_parallel.py with the same shard split.",
+  "recommended_actions": [
+    "Re-run the failed jobs; the PR does not touch the CPU plugin.",
+    "If the crash recurs on unrelated PRs, file an issue for the ARM CPU plugin MatrixNms test with the shard log (install/tests/temp/log_5.log).",
+    "Upload per-shard logs/core dumps as artifacts so the crash site can be seen."
+  ],
+  "prevention_strategies": "Collect crash backtraces (gdb/core dumps) for shards killed by signals in the parallel runner.",
+  "historical_context": "No prior pattern for MatrixNms. Other SIGSEGV patterns exist on different tests (iGPU ScaledAttn, node infer_request GC test)."
+}

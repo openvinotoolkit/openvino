@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "cpu func tests parallel runner process exited with code -11 during smoke_MatrixNmsLayerTest_static inference|Flaky Test",
+  "signature_hash": "4a461bd1e9f8b8cf",
+  "title": "CPU func tests crash with SIGSEGV (exit code -11) in smoke_MatrixNmsLayerTest_static on ARM64",
+  "category": "Flaky Test",
+  "count": 1,
+  "first_seen": "2026-12-29T18:05:29Z",
+  "last_seen": "2026-12-29T18:05:29Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52574320680"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40125"
+  ],
+  "recent_timestamps": [
+    "2026-12-29T18:05:29Z"
+  ],
+  "rerun_search_string": null
+}
