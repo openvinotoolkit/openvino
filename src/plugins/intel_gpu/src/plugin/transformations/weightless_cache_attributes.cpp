@@ -25,8 +25,9 @@ bool MarkWeightlessCacheAttributes::run_on_model(const std::shared_ptr<ov::Model
     const auto& weightless_attr = ov::WeightlessCacheAttribute::get_type_info_static();
     for (const auto& op : model->get_ops()) {
         auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op);
-        if (!constant || constant->get_rt_info().count(weightless_attr) != 0u)
+        if (!constant || constant->get_rt_info().count(weightless_attr) != 0U) {
             continue;
+        }
         auto source_buffer = ov::weight_sharing::Extension::get_constant_source_buffer(*constant);
         if (source_buffer) {
             const auto offset = ov::weight_sharing::Extension::get_constant_id(*constant);
@@ -37,12 +38,14 @@ bool MarkWeightlessCacheAttributes::run_on_model(const std::shared_ptr<ov::Model
 
     for (const auto& op : model->get_ops()) {
         auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op);
-        if (!constant)
+        if (!constant) {
             continue;
+        }
         auto& runtime_info = constant->get_rt_info();
         const auto attribute_it = runtime_info.find(weightless_attr);
-        if (attribute_it == runtime_info.end())
+        if (attribute_it == runtime_info.end()) {
             continue;
+        }
         const auto& attribute = attribute_it->second.as<ov::WeightlessCacheAttribute>();
         m_original_constants->emplace(attribute.bin_offset, std::make_pair(constant, attribute));
         const auto offset = static_cast<int64_t>(attribute.bin_offset);
@@ -67,15 +70,18 @@ bool RestoreWeightlessCacheAttributes::run_on_model(const std::shared_ptr<ov::Mo
     const auto& weightless_attr = ov::WeightlessCacheAttribute::get_type_info_static();
     for (const auto& op : model->get_ops()) {
         auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op);
-        if (!constant || constant->get_rt_info().count(weightless_attr) != 0u)
+        if (!constant || constant->get_rt_info().count(weightless_attr) != 0U) {
             continue;
+        }
         const auto offset_it = constant->get_rt_info().find("otd_bin_offset");
-        if (offset_it == constant->get_rt_info().end())
+        if (offset_it == constant->get_rt_info().end()) {
             continue;
+        }
         const auto offset = static_cast<size_t>(offset_it->second.as<int64_t>());
         const auto original_it = m_original_constants->find(offset);
-        if (original_it == m_original_constants->end())
+        if (original_it == m_original_constants->end()) {
             continue;
+        }
         const auto& original = original_it->second.first;
         const auto byte_size = constant->get_byte_size();
         if (constant->get_element_type() != original->get_element_type() || byte_size != original->get_byte_size() ||
