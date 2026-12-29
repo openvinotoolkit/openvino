@@ -1118,8 +1118,19 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     if (infer_precision != ov::element::dynamic && !fp_precision_supported(infer_precision)) {
         infer_precision = fallback_precision;
     }
+    // check_cm_jit_support() JIT-builds a probe CM kernel, so query it only when the model has u2 tensors (CM u2 FC candidates).
+    const auto has_u2_tensor = [&func]() {
+        for (const auto& op : func->get_ops()) {
+            for (const auto& output : op->outputs()) {
+                if (output.get_element_type() == ov::element::u2) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
     const bool cm_jit_supported = (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3) &&
-                                  check_cm_jit_support(m_context->get_engine(), config);
+                                  has_u2_tensor() && check_cm_jit_support(m_context->get_engine(), config);
     {
         using namespace ov::pass::low_precision;
         const auto enableQDQStripping = LowPrecision::isFunctionQuantized(func, std::set<levels>{levels::int16});
@@ -2117,12 +2128,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Not bound by the 128-EU floor: on the 64-EU integrated Xe2 the merged int2 projection is still faster.
         fuse_mlp_swiglu |= int2_merge_mlp;
         if (!disable_horizontal_fc_fusion) {
-#ifdef _WIN32
-            // CVS-200876
-            const bool evict_folded_weights = false;
-#else
             const bool evict_folded_weights = config.get_offload_ratio() == 0;
-#endif
             manager.register_pass<ov::intel_gpu::FullyConnectedHorizontalFusion>(fuse_mlp_swiglu, evict_folded_weights);
 
             if (config.get_enable_lora_operation()) {
