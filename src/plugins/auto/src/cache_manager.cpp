@@ -53,11 +53,9 @@ ov::AnyMap make_precompile_config(const ov::ICore& core,
     if (ov::util::contains(supported, ov::intel_gpu::hint::host_task_priority.name())) {
         config.emplace(ov::intel_gpu::hint::host_task_priority(ov::hint::Priority::LOW));
     }
-    // ov::inference_num_threads is deliberately not set: it may change the exported graph (e.g. fusion decisions
-    // depend on the thread count) without being part of the cache key.
+    // ov::inference_num_threads is not set: it may change the exported graph but is not part of the cache key.
     if (ov::util::contains(supported, ov::compilation_num_threads.name())) {
-        // A CPU inference keeps the warm-up to a quarter of the hardware threads; other cases may use all but two
-        // threads (one for inference, one for other workloads), never fewer than one.
+        // Warm-up gets a quarter of the hardware threads if CPU runs inference, else all but two.
         const int hw_threads = static_cast<int>(std::thread::hardware_concurrency());
         const bool cpu_infers = ov::DeviceIDParser(actual_device).get_device_name() == "CPU";
         const int warmup_threads = std::max(1, cpu_infers ? hw_threads / 4 : hw_threads - 2);

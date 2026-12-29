@@ -467,18 +467,17 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
                    return CacheManager::has_user_blob_id(device.config);
                });
     };
-    // resolve the compile_for_all property into a warm-up plan for the schedule
-    CompileForAllPlan compile_for_all_plan;
+    bool compile_for_all = false;
     if (load_config.get_property(ov::intel_auto::compile_for_all)) {
+        std::string disabled_reason;
         if (is_cumulative) {
-            compile_for_all_plan.disabled_reason = "not supported in cumulative mode";
+            disabled_reason = "not supported in cumulative mode";
         } else if (has_user_blob_id(support_devices)) {
             // a blob ID does not identify a device, so blobs would overwrite each other
-            compile_for_all_plan.disabled_reason = "not supported with ov::cache_blob_id";
+            disabled_reason = "not supported with ov::cache_blob_id";
         } else {
-            // every candidate must reload its model from the cache: a named device
-            // ("GPU" names GPU.0 and GPU.1) throws when not reloadable, an
-            // AUTO-discovered one ("AUTO:-NPU") is dropped instead
+            // a non-reloadable named device ("GPU" names GPU.0 and GPU.1) throws,
+            // an AUTO-discovered one ("AUTO:-NPU") is dropped
             const auto listed_devices = m_plugin_config.parse_priorities_devices(priorities);
             const auto is_named = [&listed_devices](const std::string& device_name) {
                 return std::any_of(listed_devices.begin(), listed_devices.end(), [&](const std::string& token) {
@@ -516,24 +515,20 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
                                    " requires ov::cache_dir or ov::cache_path to be set");
                 }
                 // no device supports model caching, there is nothing to pre-compile
-                compile_for_all_plan.disabled_reason =
-                        "no discovered device supports model caching (" + no_caching_devices + ")";
+                disabled_reason = "no discovered device supports model caching (" + no_caching_devices + ")";
             } else {
-                compile_for_all_plan.enabled = true;
-                compile_for_all_plan.warmup_candidates = reloadable_devices;
+                compile_for_all = true;
                 support_devices = std::move(reloadable_devices);
             }
         }
-        if (compile_for_all_plan.enabled) {
+        if (compile_for_all) {
             std::string candidates;
-            for (const auto& device : compile_for_all_plan.warmup_candidates) {
+            for (const auto& device : support_devices) {
                 candidates += (candidates.empty() ? "" : ",") + device.device_name;
             }
-            LOG_INFO_TAG("compile_for_all pre-compiles the cache for the candidate devices: %s",
-                         candidates.c_str());
+            LOG_INFO_TAG("compile_for_all candidate devices: %s", candidates.c_str());
         } else {
-            LOG_WARNING_TAG("compile_for_all is ignored: %s",
-                            compile_for_all_plan.disabled_reason.c_str());
+            LOG_WARNING_TAG("compile_for_all is ignored: %s", disabled_reason.c_str());
         }
     }
     if (!is_cumulative) {
@@ -701,7 +696,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
     OPENVINO_ASSERT(auto_s_context->m_ov_core);
     auto_s_context->m_log_tag = get_device_name();
     auto_s_context->m_model_precision = model_precision;
-    auto_s_context->m_compile_for_all_plan = std::move(compile_for_all_plan);
+    auto_s_context->m_compile_for_all = compile_for_all;
     auto_s_context->m_schedule_policy = load_config.get_property(ov::intel_auto::schedule_policy);
     auto_s_context->m_mtx = m_mtx;
     auto_s_context->m_priority_map = m_priority_map;

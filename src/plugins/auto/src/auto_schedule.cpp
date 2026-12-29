@@ -141,7 +141,7 @@ void AutoSchedule::init() {
         // nothing was reserved by select_device() in this mode
         m_compile_context[ACTUALDEVICE].request.m_priority_released = true;
     }
-    if (m_context->m_compile_for_all_plan.enabled) {
+    if (m_context->m_compile_for_all) {
         // the actual device is compiled for execution, so it is not a warm-up target
         const auto& actual_device = m_compile_context[ACTUALDEVICE].request.m_device_info.device_name;
         const auto& candidates = m_compile_context[ACTUALDEVICE].request.m_meta_devices;

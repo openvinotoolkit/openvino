@@ -224,17 +224,6 @@ struct CompiledModelMetadata {
     std::string model_name;
 };
 
-// Cache warm-up plan of ov::intel_auto::compile_for_all, built in
-// Plugin::compile_model_impl before the schedule starts.
-struct CompileForAllPlan {
-    // the property was set and every validation passed
-    bool enabled = false;
-    // why the plan is disabled; empty when enabled
-    std::string disabled_reason;
-    // candidates reloadable from the cache; not empty when enabled
-    std::vector<DeviceInformation> warmup_candidates;
-};
-
 class ScheduleContext : public std::enable_shared_from_this<ScheduleContext>  {
 public:
     using Ptr = std::shared_ptr<ScheduleContext>;
@@ -248,7 +237,7 @@ public:
     bool                                           m_startup_fallback = true;
     bool                                           m_runtime_fallback = true;
     bool                                           m_bind_buffer = false;
-    CompileForAllPlan                            m_compile_for_all_plan;
+    bool m_compile_for_all = false;
     // the warm-up started, so cache blobs exist for the inactive candidates
     bool                                         m_cache_blobs_expected = false;
     std::shared_ptr<ov::Model>                     m_model;
