@@ -84,15 +84,28 @@ void ZeroVariableState::set_state(const ov::SoPtr<ov::ITensor>& new_state) {
         _logger.debug("ZeroVariableState::set_state - create zero tensor");
         // Try to use the user tensor directly if its underlying data is already allocated in the same Level Zero
         // context.
-        _zero_state = std::make_shared<ZeroTensor>(_init_structs, m_state);
+        const AllocationInfo importInfo(memory_purpose::unknown,
+                                        make_allocation_name(name_origin::variable_state,
+                                                             get_name(),
+                                                             m_state->get_element_type(),
+                                                             m_state->get_shape()));
+        _zero_state = std::make_shared<ZeroTensor>(_init_structs, m_state, importInfo);
         _is_zero_state_update_needed = true;
     } catch (const ZeroMemException&) {
         // Check if the current Level Zero tensor was previously shared with the user. If so, it cannot be reused;
         // allocate a new tensor to back up the user tensor (which cannot be imported or used directly).
         if (_zero_state == nullptr || !_zero_state->can_be_reused()) {
             _logger.debug("ZeroVariableState::set_state - allocate locally L0 tensor");
-            _zero_state =
-                std::make_shared<ZeroTensor>(_init_structs, m_state->get_element_type(), m_state->get_shape(), false);
+            const auto& stateType = m_state->get_element_type();
+            const auto& stateShape = m_state->get_shape();
+            const AllocationInfo allocationInfo(
+                memory_purpose::input,
+                make_allocation_name(name_origin::variable_state, get_name(), stateType, stateShape));
+            _zero_state = std::make_shared<ZeroTensor>(_init_structs,
+                                                       m_state->get_element_type(),
+                                                       m_state->get_shape(),
+                                                       false,
+                                                       allocationInfo);
             _is_zero_state_update_needed = true;
         } else {
             _logger.debug("ZeroVariableState::set_state - reusing the level zero tensor since it is not shared "
