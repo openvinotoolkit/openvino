@@ -360,6 +360,13 @@ ov::SoPtr<ov::ITensor> SyncInferRequest::get_tensor(const ov::Output<const ov::N
         OPENVINO_ASSERT(outputs->count(port_index) == 1,
                         "[GPU] Output tensor with index ", port_index, " is not found");
     }
+    if (const auto input_idx = get_passthrough_input(port_index)) {
+        const auto& input_port = m_input_ports_map.at(*input_idx);
+        // the input tensor is the output one unless the user set own; batched input has no single tensor
+        if (!is_batched_input(input_port) && m_user_outputs.read()->at(port_index).owner != TensorOwner::USER) {
+            return get_tensor(input_port);
+        }
+    }
     // Materialize the reserved slot on first access.
     ensure_output_allocated(port_index);
     auto outputs = m_user_outputs.read();
@@ -387,7 +394,8 @@ void SyncInferRequest::check_tensors() const {
         for (size_t i = 0; i < outputs.size(); i++) {
             auto user_outputs = m_user_outputs.read();
             const auto it = user_outputs->find(i);
-            if (it != user_outputs->end() && !it->second.ptr) {
+            // the base class has no tensor for a pass-through output which is not set by the user
+            if (it != user_outputs->end() && (!it->second.ptr || (it->second.owner == TensorOwner::PLUGIN && get_passthrough_input(i)))) {
                 continue;
             }
 
@@ -637,6 +645,10 @@ void SyncInferRequest::wait() {
             output_tensor_wrapper = outputs->at(port_idx);
         }
         auto output_tensor = output_tensor_wrapper.ptr;
+        // the output is the input tensor, nothing to copy
+        if (get_passthrough_input(port_idx) && get_tensor(port)._ptr != output_tensor) {
+            continue;
+        }
         auto remote_tensor_impl_ptr = std::dynamic_pointer_cast<RemoteTensorImpl>(output_tensor);
         auto iremote_tensor_ptr = std::dynamic_pointer_cast<IRemoteTensor>(output_tensor);
         bool is_remote_tensor_impl = remote_tensor_impl_ptr != nullptr;
@@ -913,7 +925,10 @@ void SyncInferRequest::ensure_output_allocated(size_t output_idx) const {
     const auto& port = m_output_ports_map.at(output_idx);
     (*outputs)[output_idx] = {self.create_host_tensor(port.get_partial_shape(), port.get_element_type()),
                              TensorOwner::PLUGIN};
-    self.ov::ISyncInferRequest::set_tensor(port, outputs->at(output_idx).ptr);
+    // the base class treats a set tensor of a pass-through output as set by the user
+    if (!get_passthrough_input(output_idx)) {
+        self.ov::ISyncInferRequest::set_tensor(port, outputs->at(output_idx).ptr);
+    }
     GPU_DEBUG_LOG << "[lazy alloc] output " << output_idx << " materialized" << std::endl;
 }
 
@@ -944,7 +959,7 @@ void SyncInferRequest::allocate_output(const ov::Output<const ov::Node>& port,
     // EXPERIMENTAL (CVS-192347): defer static output host tensor. Reserve a null slot;
     // materialized lazily via ensure_output_allocated() or replaced by user set_tensor() (IOBinding).
     const bool can_defer = shape.is_static() && element_type != ov::element::string;
-    if (can_defer) {
+    if (can_defer || get_passthrough_input(output_idx)) {
         user_outputs[output_idx] = {nullptr, TensorOwner::PLUGIN};
         GPU_DEBUG_LOG << "[lazy alloc] reserved output slot " << output_idx << " shape: " << shape << std::endl;
         return;
@@ -1024,7 +1039,7 @@ void SyncInferRequest::allocate_outputs() {
         if (pshape.is_static()) {
             total_output_bytes += ov::util::get_memory_size(port.get_element_type(),
                                                             ov::shape_size(pshape.to_shape()));
-        } else {
+        } else if (!get_passthrough_input(output_idx)) {
             total_output_bytes += ov::ISyncInferRequest::get_tensor(port)->get_byte_size();
         }
     }
