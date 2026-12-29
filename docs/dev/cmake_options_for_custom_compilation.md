@@ -31,6 +31,8 @@ This document provides description and default values for CMake options that can
         * `ON` is default.
     * `ENABLE_AUTO_BATCH` enables Auto Batch plugin build:
         * `ON` is default.
+    * `ENABLE_MP` enables MP (Model Parallel) plugin build:
+        * `ON` is default.
     * `ENABLE_PROXY` enables Proxy plugin compilation:
         * `ON` is default.
 * Frontends to work with models from frameworks:
@@ -100,7 +102,11 @@ This document provides description and default values for CMake options that can
 
 * `ENABLE_SSE42` enables SSE4.2 optimizations:
     * `ON` is default for x86 platforms; not available for other platforms.
-    * Affects only OpenVINO Runtime common part and preprocessing plugin, **does not affect the oneDNN library**
+    * Controls SSE optimizations in the GPU plugin's CPU `DetectionOutput` implementation and compiler flags for GPU unit tests.
+    * Enables the SSE42 variant for sources that explicitly request it through `cross_compiled_file`.
+    * The CPU plugin no longer provides SSE/AVX JIT implementations; its x86 JIT implementations require AVX2 or newer.
+      This option does not re-enable SSE/AVX JIT in the CPU plugin.
+    * Does not control runtime CPU feature detection or the oneDNN library's ISA selection.
 * `ENABLE_AVX2` enables AVX2 optimizations:
     * `ON` is default for x86 platforms, not available for other platforms.
     * Affects only OpenVINO Runtime common part and preprocessing plugin, **does not affect the oneDNN library**
@@ -156,6 +162,18 @@ In this case OpenVINO CMake scripts take `TBBROOT` environment variable into acc
 * `ENABLE_INTEGRITYCHECK` builds DLLs with [/INTEGRITYCHECK] flag:
     * `OFF` is default.
     * Available on MSVC compiler only.
+* `ENABLE_STATIC_LIBS_PDB` keeps debug information of developer package static libraries in
+  separate PDB files (`/Zi`) when `-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded` (`/Z7`) is used:
+    * `OFF` is default.
+    * Available on MSVC compiler only.
+    * Embedded debug information (`/Z7`) is required by compiler caches such as ccache, which
+      cannot cache compilations writing to a shared PDB file (`/Zi`). With `/Z7`, every object
+      file carries its own copy of the debug information, so static libraries archiving these
+      objects grow considerably, while DLLs and executables are not affected because the linker
+      moves the debug information into their PDB files. With this option, the static libraries
+      installed to the developer package (and the object libraries archived into them) are built
+      with `/Zi` to keep their size, while all other targets, including DLLs, keep `/Z7` and stay
+      cacheable.
 * `ENABLE_QSPECTRE` builds with [/Qspectre] flag:
     * `OFF` is default.
     * Available on MSVC compiler only.

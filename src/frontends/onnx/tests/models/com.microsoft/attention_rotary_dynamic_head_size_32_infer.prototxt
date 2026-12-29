@@ -1,0 +1,78 @@
+ir_version: 10
+producer_name: "OpenVINO ONNX Frontend"
+graph {
+  node {
+    input: "input"
+    input: "weights"
+    input: "bias"
+    output: "output"
+    name: "Attention_rotary_dynamic_32"
+    op_type: "Attention"
+    attribute {
+      name: "num_heads"
+      i: 1
+      type: INT
+    }
+    attribute {
+      name: "do_rotary"
+      i: 1
+      type: INT
+    }
+    domain: "com.microsoft"
+  }
+  name: "attention-rotary-dynamic-32"
+  input {
+    name: "input"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim { dim_value: 1 }
+          dim { dim_value: 2 }
+          dim { dim_value: 3 }
+        }
+      }
+    }
+  }
+  input {
+    name: "weights"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim { dim_value: 3 }
+          dim { dim_param: "three_hidden_32" }
+        }
+      }
+    }
+  }
+  input {
+    name: "bias"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim { dim_param: "three_hidden_32" }
+        }
+      }
+    }
+  }
+  output {
+    name: "output"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim { dim_value: 1 }
+          dim { dim_value: 2 }
+          dim { dim_value: 32 }
+        }
+      }
+    }
+  }
+}
+opset_import { version: 11 }
+opset_import {
+  domain: "com.microsoft"
+  version: 1
+}

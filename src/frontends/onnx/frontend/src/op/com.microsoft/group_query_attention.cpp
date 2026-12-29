@@ -31,7 +31,8 @@ using ov::frontend::onnx::attention::get_dimensions;
 namespace opset_1 {
 ov::OutputVector group_query_attention(const ov::frontend::onnx::Node& node) {
     constexpr size_t inputs_count_min = 7;   // Taken from ONNX spec
-    constexpr size_t inputs_count_max = 16;  // Taken from ONNX spec
+    constexpr size_t inputs_count_max = 17;  // 16 from ONNX spec + query_seqlens (ORT contrib-op extension)
+    constexpr size_t query_seqlens_index = 16;
 
     // Minimum required inputs basing on the spec and ONNX Runtime code: 7
     // 0: packed QKV (mandatory)
@@ -261,13 +262,45 @@ ov::OutputVector group_query_attention(const ov::frontend::onnx::Node& node) {
     // Process optional inputs: use a zero-sized Constant placeholder for missing optional ONNX inputs.
     // Note: When the ONNX's input index changed, the corresponding index in the GroupQueryAttentionInputs enum must
     // also be updated and  may need mapping the index manually.
-    for (size_t i = ov_op_inputs.size(); i < inputs_count_max; ++i) {
+    for (size_t i = ov_op_inputs.size(); i < query_seqlens_index; ++i) {
         if (i < onnx_op_inputs.size() && !ov::op::util::is_null(onnx_op_inputs[i])) {
             ov_op_inputs.push_back(onnx_op_inputs[i]);
         } else {
             ov_op_inputs.push_back(make_empty_optional_input());
         }
     }
+    // query_seqlens (right-padded chunk) is appended only when wired, so models without it keep a 16-input op.
+    if (common::is_input_valid(onnx_op_inputs, query_seqlens_index)) {
+        ov_op_inputs.push_back(onnx_op_inputs[query_seqlens_index]);
+    }
+
+    // ORT sizes a preallocated past's present as max(past_rows, total_sequence_length): kept in place or grown by the
+    // new rows, a runtime choice. The declared present_key length tells which one the model expects; any other declared
+    // length gets ORT's runtime-sized present. The mode is set only where the op writes a static past in place (see
+    // GroupQueryAttentionPresentKV); an absent past is an empty rank-1 Constant by now, so it stays AUTO.
+    const auto present_kv = [&] {
+        using PresentKV = internal::GroupQueryAttentionPresentKV;
+        const auto declared = node.get_output_partial_shape(1);
+        const auto& past_ps = ov_op_inputs[3].get_partial_shape();
+        const auto& kv_ps = ov_op_inputs[1].get_partial_shape();
+        const auto& query_ps = ov_op_inputs[0].get_partial_shape();
+        const auto static_rows = [](const ov::PartialShape& ps) {
+            return ps.rank().is_static() && ps.size() == 4 && ps[2].is_static();
+        };
+        const bool shared_kv = static_rows(kv_ps) && kv_ps[2].get_length() == 0;
+        if (kv_cache_bit_width != 0 || sliding_window_cache != 0 ||
+            common::is_input_valid(onnx_op_inputs, query_seqlens_index) || shared_kv || declared.rank().is_dynamic() ||
+            declared.size() != 4 || !static_rows(past_ps) || !static_rows(kv_ps) || !static_rows(query_ps) ||
+            past_ps[2].get_length() == 0 || declared[2] == past_ps[2]) {
+            return PresentKV::AUTO;
+        }
+        // A declared past + new length does not prove the step grows: ORT still returns max(past_rows,
+        // total_sequence_length), so the length is only a hint and the runtime value decides.
+        if (common::is_input_valid(onnx_op_inputs, 6)) {
+            return PresentKV::RUNTIME;
+        }
+        return declared[2] == past_ps[2] + kv_ps[2] ? PresentKV::GROWING : PresentKV::AUTO;
+    }();
 
     // smooth_softmax's ONNX schema default is -1, not 0, yet ORT's own CPU/CUDA kernels enable it only when
     // the value is exactly 1. Comparing == 1 (not != 0) keeps a graph that never set the attribute from
@@ -288,7 +321,8 @@ ov::OutputVector group_query_attention(const ov::frontend::onnx::Node& node) {
                causal != 0,
                softcap,
                qk_norm_epsilon,
-               static_cast<internal::GroupQueryAttentionQKOutput>(qk_output))
+               static_cast<internal::GroupQueryAttentionQKOutput>(qk_output),
+               present_kv)
         ->outputs();
 }
 

@@ -18,6 +18,7 @@
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/vcl/vcl_allocator.hpp"
 #include "intel_npu/utils/vcl/vcl_api.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 #include "model_serializer.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/util/file_util.hpp"
@@ -25,7 +26,6 @@
 #include "vcl_error_utils.hpp"
 #include "vcl_version_utils.hpp"
 #include "weightless_utils.hpp"
-#include "ze_graph_ext_wrappers.hpp"
 
 namespace intel_npu {
 
@@ -114,7 +114,7 @@ VCLCompilerImpl::VCLCompilerImpl(const std::shared_ptr<const VCLFunctionTable>& 
     compilerDesc.version = _vclVersion;
     compilerDesc.debugLevel = static_cast<__vcl_log_level_t>(static_cast<int>(Logger::global().level()) + 1);
 
-    vcl_device_desc_t vclDeviceDesc = {};
+    std::optional<vcl_device_desc_t> vclDeviceDesc;
     if (deviceProperties.has_value()) {
         constexpr auto invalidRevision = std::numeric_limits<uint16_t>::max();
         const auto revision = deviceProperties->subdeviceId >= invalidRevision
@@ -131,18 +131,20 @@ VCLCompilerImpl::VCLCompilerImpl(const std::shared_ptr<const VCLFunctionTable>& 
                      deviceProperties->deviceId,
                      deviceProperties->subdeviceId,
                      deviceProperties->numSlices);
-        vclDeviceDesc = {sizeof(vcl_device_desc_t), deviceProperties->deviceId, revision, deviceProperties->numSlices};
+        vclDeviceDesc = vcl_device_desc_t{sizeof(vcl_device_desc_t),
+                                          deviceProperties->deviceId,
+                                          revision,
+                                          deviceProperties->numSlices};
     } else {
-        // This information cannot be determined during the initialization phase; set device desc default value, the
-        // related info will be processed in compile phase if passed by user.
-        _logger.info("Device description is not provided, using default values");
-        uint32_t defaultTileCount = std::numeric_limits<uint32_t>::max();
-        vclDeviceDesc = {sizeof(vcl_device_desc_t), 0x00, std::numeric_limits<uint16_t>::max(), defaultTileCount};
+        _logger.info("Device description is not provided, passing a null device descriptor");
     }
 
     THROW_ON_FAIL_FOR_VCL(*_functions,
                           "vclCompilerCreate",
-                          _functions->vclCompilerCreate(&compilerDesc, &vclDeviceDesc, &_compilerHandle, &_logHandle),
+                          _functions->vclCompilerCreate(&compilerDesc,
+                                                        vclDeviceDesc.has_value() ? &vclDeviceDesc.value() : nullptr,
+                                                        &_compilerHandle,
+                                                        &_logHandle),
                           nullptr);
     THROW_ON_FAIL_FOR_VCL(*_functions,
                           "vclCompilerGetProperties",

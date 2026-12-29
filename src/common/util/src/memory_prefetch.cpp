@@ -25,9 +25,7 @@ namespace ov::util {
 namespace {
 
 // FIFO job queue feeding the shared page-toucher pool: a small pool of long-lived worker threads
-// is reused across calls instead of spawning/joining threads per prefetch request. Shared by both
-// the Linux and Windows vm_prefetch_async() implementations (see submit_page_toucher_tasks()
-// below).
+// is reused across calls instead of spawning/joining threads per prefetch request.
 class TaskQueue {
 public:
     void push(std::list<std::function<void()>>&& batch) noexcept {
@@ -151,9 +149,9 @@ PrefetchToken submit_page_toucher_tasks(void* ptr, size_t size, size_t num_threa
 
         auto latch = std::make_shared<CompletionLatch>(chunk_count);
         std::list<std::function<void()>> jobs;
-        for (auto first = reinterpret_cast<const uint8_t*>(ptr), last = first + size; first < last;
-             first += chunk_size) {
-            jobs.emplace_back([latch, toucher = PageToucher{first, std::min(first + chunk_size, last), page_size}]() {
+        for (auto first = static_cast<const std::byte*>(ptr), last = first + size; first < last; first += chunk_size) {
+            const auto chunk = MemoryView{first, std::min(chunk_size, static_cast<size_t>(last - first))};
+            jobs.emplace_back([latch, toucher = PageToucher{chunk, page_size}]() {
                 toucher();
                 latch->count_down();
             });
