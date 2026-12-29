@@ -140,6 +140,7 @@
 #include "plugin/transformations/kv_cache_fusion.hpp"
 #include "plugin/transformations/lora_horizontal_fusion.hpp"
 #include "plugin/transformations/lora_subgraph_horizontal_fusion.hpp"
+#include "plugin/transformations/mark_low_bit_gather_matmul.hpp"
 #include "plugin/transformations/mark_uniform_scatter_indices.hpp"
 #include "plugin/transformations/stateless_kv_fusion.hpp"
 #include "plugin/transformations/swoosh_fusion.hpp"
@@ -475,72 +476,6 @@ bool has_shared_kv_cache_vars(const std::shared_ptr<ov::Model>& model) {
     return false;
 }
 
-// The kernel indexes every expert and output independently. Broadcast scales need the decompressed path.
-static bool low_bit_scales_supported(const ov::Output<ov::Node>& scales, const ov::Shape& weights, bool convert_to_f16) {
-    const auto type = scales.get_element_type();
-    const bool fp8 = type == ov::element::f8e4m3 && ov::is_type<ov::op::v0::Constant>(scales.get_node());
-    if (!fp8 && type != ov::element::f16 && !(convert_to_f16 && (type == ov::element::f32 || type == ov::element::bf16))) {
-        return false;
-    }
-    const auto shape = scales.get_shape();
-    return shape.size() == 3 && shape[0] == weights[0] && shape[1] == weights[1] &&
-           shape[2] > 0 && weights[2] % shape[2] == 0 && (weights[2] / shape[2]) % 64 == 0;
-}
-
-// u1 (binary) GatherMatmulCompressed for the u1 kernel: a scalar float zero point (e.g. 0.5 for {-1, +1} codes), no bias, K and the scale groups in whole 64-value blocks.
-bool gathermatmul_u1_supported(const std::shared_ptr<ov::Node>& node, bool convert_to_f16) {
-    if (node->get_input_size() < 6 || node->get_input_element_type(1) != ov::element::u1) {
-        return false;
-    }
-    const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(1));
-    const auto zp = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(5));
-    const auto scales = node->input_value(4);
-    if (!weights || !zp || !zp->get_element_type().is_real() || ov::shape_size(zp->get_shape()) != 1 ||
-        node->get_input_partial_shape(3).is_dynamic() || ov::shape_size(node->get_input_shape(3)) > 1 ||
-        scales.get_partial_shape().is_dynamic()) {
-        return false;
-    }
-    const auto& w_shape = weights->get_shape();
-    if (w_shape.size() != 3 || w_shape[2] % 64 != 0) {
-        return false;
-    }
-    return low_bit_scales_supported(scales, w_shape, convert_to_f16);
-}
-
-// u2 GatherMatmulCompressed that can run as base-3 ternary (t1): codes {0, 1, 2} only, scalar zero point 1,
-// no bias, K and the scale groups in whole 64-value blocks. u2 has no other GPU expert kernel (the oneDNN grouped
-// matmul has no u2 microkernel), so other u2 GatherMatmuls are left uncompressed.
-bool gathermatmul_u2_is_t1(const std::shared_ptr<ov::Node>& node, bool convert_to_f16) {
-    if (node->get_input_size() < 6 || node->get_input_element_type(1) != ov::element::u2) {
-        return false;
-    }
-    const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(1));
-    const auto zp = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(5));
-    const auto scales = node->input_value(4);
-    // The ternary kernels hard-code a zero point of 1: compare exactly in floating point, so a fractional value such
-    // as 1.5 (which an int64 cast truncates to 1) keeps the generic path.
-    if (!weights || !zp || ov::shape_size(zp->get_shape()) != 1 || zp->cast_vector<double>()[0] != 1.0 ||
-        node->get_input_partial_shape(3).is_dynamic() || ov::shape_size(node->get_input_shape(3)) > 1 ||
-        scales.get_partial_shape().is_dynamic()) {
-        return false;
-    }
-    const auto& w_shape = weights->get_shape();
-    if (w_shape.size() != 3 || w_shape[2] % 64 != 0) {
-        return false;
-    }
-    if (!low_bit_scales_supported(scales, w_shape, convert_to_f16)) {
-        return false;
-    }
-    const auto* raw = static_cast<const uint8_t*>(weights->get_data_ptr());
-    const size_t bytes = weights->get_byte_size();
-    for (size_t i = 0; i < bytes; ++i) {
-        if ((raw[i] & (raw[i] >> 1) & 0x55) != 0) {  // some 2-bit code equals 3
-            return false;
-        }
-    }
-    return true;
-}
-
 }  // namespace
 
 // Model passes carry RTTI with hidden visibility, which GCC rejects for types in an anonymous namespace.
@@ -593,26 +528,6 @@ public:
     }
 };
 
-class MarkLowBitGatherMatmul : public ov::pass::ModelPass {
-    bool m_convert_to_f16;
-public:
-    explicit MarkLowBitGatherMatmul(bool convert_to_f16) : m_convert_to_f16(convert_to_f16) {}
-    OPENVINO_MODEL_PASS_RTTI("MarkLowBitGatherMatmul");
-    bool run_on_model(const std::shared_ptr<ov::Model>& model) override {
-        RUN_ON_MODEL_SCOPE(MarkLowBitGatherMatmul);
-        for (const auto& node : model->get_ordered_ops()) {
-            if (!ov::is_type<ov::op::internal::GatherMatmulCompressed>(node)) {
-                continue;
-            }
-            if (gathermatmul_u1_supported(node, m_convert_to_f16)) {
-                node->get_rt_info()["gpu_gathermatmul_u1"] = true;
-            } else if (gathermatmul_u2_is_t1(node, m_convert_to_f16)) {
-                node->get_rt_info()["gpu_gathermatmul_t1"] = true;
-            }
-        }
-        return false;
-    }
-};
 }  // namespace ov::intel_gpu
 
 static bool should_decompose_sdpa_for_memory_size(size_t max_size,
@@ -1381,11 +1296,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             const bool convert_to_f16 = infer_precision == ov::element::f16;
             auto supports_gather_compression = [convert_to_f16](const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>& op, size_t, size_t, size_t) {
                 const auto wt = op->get_input_element_type(1);
-                if (wt == ov::element::u2) {
-                    return gathermatmul_u2_is_t1(op, convert_to_f16);
-                }
-                if (wt == ov::element::u1) {
-                    return gathermatmul_u1_supported(op, convert_to_f16);
+                if (wt == ov::element::u2 || wt == ov::element::u1) {
+                    return MarkLowBitGatherMatmul::supports(*op, convert_to_f16);
                 }
                 const auto zp = op->input_value(5);
                 return zp.get_element_type() == ov::element::dynamic || ov::shape_size(zp.get_shape()) != 1 || op->get_input_element_type(1) == ov::element::u3;
