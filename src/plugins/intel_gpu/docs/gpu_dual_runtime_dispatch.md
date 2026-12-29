@@ -60,6 +60,11 @@ enumeration probe (no engine is constructed), then picks the best-scoring librar
 Different physical GPUs in one system can therefore resolve to different runtimes (e.g.
 `GPU.0` → ZE, `GPU.1` → OCL); both plugin instances coexist in the process.
 
+For a single available Intel OpenCL GPU with PCI and architecture information and no
+subdevices, the probe can read device information without creating an OpenCL context.
+Other configurations use the standard detector. The winning plugin still initializes
+its devices normally when Core creates the plugin instance.
+
 ## Forcing a runtime for debugging
 
 Set `OV_GPU_RUNTIME=OCL` or `OV_GPU_RUNTIME=ZE` to force a runtime for Intel GPUs, bypassing
@@ -70,6 +75,35 @@ unrecognized value is ignored, and it can never attach Level Zero to a non-Intel
 An Intel GPU that the forced runtime cannot serve becomes **unavailable** while the variable is
 set: it is dropped from `available_devices` and addressing it reports that no library can serve
 it. Its `GPU.N` slot is still reserved, so the override never renumbers the other GPUs.
+
+## Opt-in OpenCL shortcut for Windows CI
+
+The [CI helper](../../../../.github/scripts/prepare_gpu_ocl_ci.py) checks the worker once,
+before launching test processes. It enables direct OpenCL registration only on a Windows
+worker with a single enabled, allowlisted Intel PCI adapter (currently UHD 770 `8086:4680`)
+and exactly one available, non-partitionable GPU with the same vendor and device ID in OpenCL.
+When OpenCL reports a graphics IP version, its major must be below `20` (pre-Xe2).
+
+Call the helper using the test executable from a flat COMBINED build where the runtime DLLs
+are beside the executable, and a new job-local staging directory. The helper prints the path
+to pass to the existing test runner. Keep the original working directory, test data and
+cache configuration. For example:
+
+```powershell
+$testExe = python .github/scripts/prepare_gpu_ocl_ci.py $originalTestExe $stagingDir
+if ($LASTEXITCODE -ne 0) { throw 'Failed to prepare GPU tests' }
+python gtest_parallel.py $testExe '--gtest_filter=*smoke*'
+```
+
+The staged copy registers only the OpenCL GPU plugin and leaves the source artifact untouched.
+If the inventory is ambiguous, the layout already has a plugin registry, or `OV_GPU_RUNTIME`
+is set, the helper returns the original executable. It also returns the original executable
+on non-Windows workers. `OV_GPU_RUNTIME=OCL` is not a substitute: it changes scores but still
+probes both candidates.
+
+For a CI rollout, compare the baseline and staged test runs on the same worker using the
+same test filters, cache state and parallelism. Check that device IDs and test outcomes agree.
+Keep normal COMBINED coverage for Xe2+, mixed-device and explicit Level Zero runs.
 
 ## On-disk cache
 
