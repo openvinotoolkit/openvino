@@ -65,8 +65,10 @@ public:
     // can detect and reject descriptors produced by a different build.
     // v2: added the compile-time runtime tag (rt=) to partition OCL/ZE blobs.
     // v3: custom primitives persist dispatch rules and their shape-inference operation.
-    // v4: the payload starts with the model name.
-    static constexpr uint32_t runtime_requirements_version = 4;
+    static constexpr uint32_t runtime_requirements_version = 3;
+
+    // Version of a legacy blob with the model name before the payload; HSM keeps the name in its own section.
+    static constexpr uint32_t legacy_model_name_version = runtime_requirements_version + 1;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
     // the importer reject blobs that lack it (e.g. produced by an OpenVINO build predating this

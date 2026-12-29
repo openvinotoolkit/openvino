@@ -189,17 +189,21 @@ TEST(ModelNameTest, EmptyModelNameFallsBackToFriendlyName) {
     EXPECT_EQ(compiled.get_property(ov::model_name), "org/model");
 }
 
-TEST(ModelNameTest, ModelNameIsKeptAsGivenThroughExportAndImport) {
+class ModelNameRoundTripTest : public ::testing::TestWithParam<std::string> {};
+
+TEST_P(ModelNameRoundTripTest, ModelNameIsKeptAsGivenThroughExportAndImport) {
+    const auto& model_name = GetParam();
     auto core = ov::test::utils::PluginCache::get().core("TEMPLATE");
-    for (const auto& model_name : {std::string("org/model"), std::string("../../etc/passwd"), std::string(4096, 'x')}) {
-        SCOPED_TRACE(model_name.substr(0, 32));
-        std::stringstream blob;
-        auto compiled = core->compile_model(make_named_model("model"), "TEMPLATE", model_name_config(model_name));
-        EXPECT_EQ(compiled.get_property(ov::model_name), model_name);
-        compiled.export_model(blob);
-        EXPECT_EQ(core->import_model(blob, "TEMPLATE").get_property(ov::model_name), model_name);
-    }
+    std::stringstream blob;
+    auto compiled = core->compile_model(make_named_model("model"), "TEMPLATE", model_name_config(model_name));
+    EXPECT_EQ(compiled.get_property(ov::model_name), model_name);
+    compiled.export_model(blob);
+    EXPECT_EQ(core->import_model(blob, "TEMPLATE").get_property(ov::model_name), model_name);
 }
+
+INSTANTIATE_TEST_SUITE_P(smoke_ModelName,
+                         ModelNameRoundTripTest,
+                         ::testing::Values("org/model", "../../etc/passwd", std::string(4096, 'x')));
 
 TEST(ModelNameTest, CompileFromPathUsesModelNameAndCachedName) {
     const auto prefix = ov::test::utils::generateTestFilePrefix();

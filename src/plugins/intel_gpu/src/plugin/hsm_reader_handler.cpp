@@ -96,6 +96,10 @@ bool ReaderHandler::handle_section(const runtime::hsm::ManifestEntry& entry, con
         OPENVINO_ASSERT(section.size() > 0 && section.size() <= CompiledModel::runtime_requirements_max_size, "[GPU] Invalid HSM runtime requirements size");
         auto& requirements = m_requirements.emplace(section.size(), '\0');
         OPENVINO_ASSERT(section.read(requirements.data()), "[GPU] Cannot read HSM runtime requirements");
+    } else if (is_section(entry, hsm::model_name)) {
+        check_section(m_model_name.has_value(), hsm::model_name, entry);
+        auto& name = m_model_name.emplace(section.size(), '\0');
+        OPENVINO_ASSERT(section.read(name.data()), "[GPU] Cannot read HSM model name");
     } else if (is_section(entry, compile_options)) {
         check_section(m_cache_mode.has_value(), compile_options, entry);
         const auto options = runtime::hsm::decode_compile_options(section);
@@ -119,6 +123,10 @@ bool ReaderHandler::handle_section(const runtime::hsm::ManifestEntry& entry, con
 
 ov::CacheMode ReaderHandler::cache_mode() const {
     return *m_cache_mode;
+}
+
+const std::optional<std::string>& ReaderHandler::stored_model_name() const {
+    return m_model_name;
 }
 
 bool ReaderHandler::open_encrypted_model(const ov::EncryptionCallbacks& callbacks) {

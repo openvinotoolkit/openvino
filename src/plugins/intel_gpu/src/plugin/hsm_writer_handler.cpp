@@ -139,12 +139,14 @@ private:
 
 WriterHandler::WriterHandler(ov::CacheMode cache_mode,
                              std::string requirements,
+                             const std::string& model_name,
                              std::function<void(cldnn::BinaryOutputBuffer&)> serialize,
                              const decltype(ov::EncryptionCallbacks::encrypt)& encrypt,
                              size_t plaintext_capacity)
     : m_requirements(std::move(requirements)),
+      m_model_name(model_name),
       m_compile_options{ov::cache_mode(cache_mode)},
-    m_encoder(std::make_shared<ModelEncoder>(std::move(serialize), encrypt, plaintext_capacity)) {
+      m_encoder(std::make_shared<ModelEncoder>(std::move(serialize), encrypt, plaintext_capacity)) {
     OPENVINO_ASSERT(cache_mode == ov::CacheMode::OPTIMIZE_SPEED || cache_mode == ov::CacheMode::OPTIMIZE_SIZE, "[GPU] Invalid stored HSM cache mode");
     OPENVINO_ASSERT(!m_requirements.empty() && m_requirements.size() <= CompiledModel::runtime_requirements_max_size,
                     "[GPU] Invalid HSM runtime requirements size");
@@ -159,16 +161,20 @@ void WriterHandler::handle_section(runtime::hsm::IWriter& writer) const {
     add(payload_info, ov::util::as_memory_view(m_info));
     add(runtime_requirements, ov::util::as_memory_view(m_requirements));
     add(compile_options, std::make_shared<runtime::hsm::CompileOptionsEncoder>(m_compile_options));
+    if (!m_model_name.empty()) {
+        add(model_name, ov::util::as_memory_view(m_model_name));
+    }
     add(model, m_encoder, runtime::hsm::SectionAlignment{ov::util::min_page_alignment, 0});
 }
 
 void write_model(std::ostream& destination,
                  ov::CacheMode cache_mode,
                  const std::string& requirements,
+                 const std::string& model_name,
                  std::function<void(cldnn::BinaryOutputBuffer&)> serialize,
                  const decltype(ov::EncryptionCallbacks::encrypt)& encrypt,
                  size_t plaintext_capacity) {
-    WriterHandler handler(cache_mode, requirements, std::move(serialize), encrypt, plaintext_capacity);
+    WriterHandler handler(cache_mode, requirements, model_name, std::move(serialize), encrypt, plaintext_capacity);
     auto writer = runtime::hsm::DeferredWriter::open(destination);
     OPENVINO_ASSERT(writer, "[GPU] HSM export requires a seekable output stream");
     writer->add_sections({&handler});

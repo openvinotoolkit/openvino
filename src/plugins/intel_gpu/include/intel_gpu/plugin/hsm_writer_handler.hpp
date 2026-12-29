@@ -22,6 +22,7 @@ class WriterHandler final : public runtime::hsm::ISectionWriterHandler {
 public:
     WriterHandler(ov::CacheMode cache_mode,
                   std::string requirements,
+                  const std::string& model_name,
                   std::function<void(cldnn::BinaryOutputBuffer&)> serialize,
                   const decltype(ov::EncryptionCallbacks::encrypt)& encrypt,
                   size_t plaintext_capacity);
@@ -31,6 +32,7 @@ public:
 private:
     PayloadInfo m_info;
     std::string m_requirements;
+    std::string m_model_name;
     ov::AnyMap m_compile_options;
     runtime::hsm::SectionEncoderPtr m_encoder;
 };
@@ -41,6 +43,7 @@ private:
 void write_model(std::ostream& destination,
                  ov::CacheMode cache_mode,
                  const std::string& requirements,
+                 const std::string& model_name,
                  std::function<void(cldnn::BinaryOutputBuffer&)> serialize,
                  const decltype(ov::EncryptionCallbacks::encrypt)& encrypt,
                  size_t plaintext_capacity);

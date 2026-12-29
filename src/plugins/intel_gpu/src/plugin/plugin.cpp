@@ -576,7 +576,7 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
 
     config_properties.erase(ov::hint::compiled_blob.name());
     auto weight_sharing_context = extract_weight_sharing_context(config_properties);
-    const auto model_name = ov::util::get_trace_model_name(config_properties);
+    auto model_name = ov::util::get_trace_model_name(config_properties);
     ExecutionConfig config = configs.at(device_id);
     set_gpu_user_properties(config, std::move(config_properties));
 
@@ -614,6 +614,9 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
         }
     }
     if (hsm_reader) {
+        if (!model_name) {
+            model_name = hsm_reader->stored_model_name();
+        }
         loaded_cache_mode = hsm_reader->cache_mode();
         if (config.get_user_properties().count(ov::cache_mode.name()) == 0) {
             config.set_user_property({ov::cache_mode(loaded_cache_mode)}, OptionVisibility::RELEASE);

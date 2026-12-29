@@ -168,7 +168,7 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
     // Unknown descriptor version => on-disk contract we can't parse safely.
     uint32_t requirements_version = 0;
     ib >> requirements_version;
-    if (requirements_version != runtime_requirements_version) {
+    if (requirements_version != runtime_requirements_version && requirements_version != legacy_model_name_version) {
         OPENVINO_THROW("[GPU] Unsupported compatibility descriptor version ", requirements_version,
                        " in compiled blob (expected ", runtime_requirements_version, ").");
     }
@@ -186,7 +186,9 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
 
     {
         std::string blob_model_name;
-        ib >> blob_model_name;
+        if (requirements_version == legacy_model_name_version) {
+            ib >> blob_model_name;
+        }
         set_model_name(model_name.value_or(blob_model_name));
     }
 
@@ -308,7 +310,7 @@ std::shared_ptr<ov::IAsyncInferRequest> CompiledModel::create_infer_request() co
 //     [ ov::CacheMode ]
 //     [ compatibility-descriptor block:
 //           [ uint64 magic ][ uint32 descriptor layout version ][ descriptor string ] ]
-//     [ model name ]
+//     [ model name: only with layout version legacy_model_name_version ]
 //     [ inputs:  count + per-input  records ]
 //     [ outputs: count + per-output records ]
 //     [ ov::intel_gpu::Graph ]
@@ -328,6 +330,7 @@ void CompiledModel::export_model(std::ostream& model) const {
             model,
             cache_mode,
             m_runtime_requirements,
+            std::string(get_model_name()),
             [&](cldnn::BinaryOutputBuffer& output) {
                 export_payload(output);
             },
@@ -346,17 +349,16 @@ void CompiledModel::export_model(std::ostream& model) const {
     // Compatibility-descriptor block (see blob format above).
     const uint64_t requirements_magic = runtime_requirements_magic;
     ob << requirements_magic;
-    const uint32_t requirements_version = runtime_requirements_version;
+    const uint32_t requirements_version = legacy_model_name_version;
     ob << requirements_version;
     ob << m_runtime_requirements;
+    ob << std::string(get_model_name());
 
     export_payload(ob);
     ob.flush();
 }
 
 void CompiledModel::export_payload(cldnn::BinaryOutputBuffer& ob) const {
-    ob << std::string(get_model_name());
-
     // Inputs
     {
         const auto& params = inputs();

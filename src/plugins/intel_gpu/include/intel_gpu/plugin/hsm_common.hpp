@@ -9,6 +9,7 @@
 //   [ HSM header           ]  32 bytes
 //   [ runtime_requirements ]  common tag, checked before the model payload is read
 //   [ compile_options      ]  common codec; stores the GPU cache mode
+//   [ model_name           ]  optional GPU section
 //   [ padding              ]
 //   [ model                ]  page-aligned GPU section: the legacy compiled-model payload (inputs, outputs, graph,
 //                             kernels, constants) without its cache-mode and requirements prefix; ciphertext
@@ -41,6 +42,8 @@ inline constexpr SectionId compile_options{runtime::hsm::gpu_device_id, runtime:
 /// Opaque compiled graph, including embedded constants when not using external weights.
 // CVS-196450: replace with the common Model Struct section once its payload is defined.
 inline constexpr SectionId model{runtime::hsm::gpu_device_id, runtime::hsm::model_tag};
+/// Optional model name, stored in plaintext even when the model section is encrypted.
+inline constexpr SectionId model_name{runtime::hsm::gpu_device_id, runtime::hsm::SectionTag::make_device_tag(1, false)};
 
 inline constexpr uint32_t encrypted_flag = 1;
 
