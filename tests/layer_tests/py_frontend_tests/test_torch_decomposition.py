@@ -359,12 +359,18 @@ def test_module_weights_and_repeated_operators():
 
 
 def test_operator_inside_conditional():
-    def function(x):
-        return torch.cond(x.sum() > 0, lambda v: F.threshold(v, 0.3, -5.0), lambda v: torch.nan_to_num(v), (x,))
+    def positive(x):
+        return F.threshold(x, 0.3, -5.0)
 
-    model = ov.convert_model(_export(function, (_randn(3, 6),)))
-    for value in (_rand(3, 6), -_rand(3, 6)):
-        _compare(model, function, (value,))
+    def function(x):
+        return torch.cond(x.sum() > 0, positive, torch.nan_to_num, (x,))
+
+    # A direct call and non-strict export of torch.cond use torch.compile, which is replaced in test_torch_frontend.py.
+    exported = torch.export.export(Op(function).eval(), (_randn(3, 6),), strict=True)
+    assert "cond" in _targets(exported)
+    model = ov.convert_model(exported)
+    _compare(model, positive, (_rand(3, 6),))
+    _compare(model, torch.nan_to_num, (-_rand(3, 6),))
 
 
 def test_operator_without_decomposition_is_reported():
