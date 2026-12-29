@@ -10,9 +10,9 @@
 // PA_V_ROW_ELEMS. A page whose first key is at/past k takes page 0, which is always allocated. Lane c loads page c
 // of each group of SUBGROUP_SIZE pages, so the S*V loop starts no dependent index load per cp block; a lane past the
 // tile reads an entry that exists (key < k) or none.
-SDPA_OCL_INLINE void FUNC(pa_v_pages)(__private uint *v_blk, const __global INPUT3_TYPE *block_indices,
-                                      const uint base_block_index, const int k0, const int k, const int lane_i) {
-#if SG8
+SDPA_OCL_INLINE void FUNC(pa_v_pages)(__private PA_PAGE_T *v_blk, const __global INPUT3_TYPE *block_indices,
+                                      const uint base_block_index, const int k0, const int k, const int lane_i PA_CHUNK_PARAMS) {
+#if SG8 || HAS_CHUNK_TABLE
     // SG8: one uniform load per cp page. The lane-load + sub_group_broadcast form below miscompiles on xe_hpg under some
     // code shapes (keys of a later page read another block), and which shapes fail moves with unrelated S*V loop edits.
     #pragma unroll
@@ -22,7 +22,7 @@ SDPA_OCL_INLINE void FUNC(pa_v_pages)(__private uint *v_blk, const __global INPU
 #else
         const int key = k0 + cp * DPAS_K;
 #endif
-        v_blk[cp] = (key < k) ? block_indices[base_block_index + key / PAGED_ATTENTION_BLOCK_SIZE] : 0u;
+        v_blk[cp] = (key < k) ? PA_V_PAGE_OF(block_indices[base_block_index + key / PAGED_ATTENTION_BLOCK_SIZE]) : (PA_PAGE_T)0;
     }
 #else
     #pragma unroll
@@ -391,7 +391,7 @@ SDPA_OCL_INLINE void FUNC(v_tile_gather_ch)(__private int8 *vb, const __global V
 // scales of both keys -- one dword of the comp array, the keys being even-aligned in their page -- and returns both zps as
 // a half2 for the V dequant (pa_v_tile_q_gather() broadcasts key pair kp from lane kp). Keys at/past k get scale and zp 0
 // by a select, so a NaN in a slot no key filled stays out.
-SDPA_OCL_INLINE half2 FUNC(pa_v_comp_fold)(__private int8 *pA, const __global VAL_DATA_T *V, const uint v_blk,
+SDPA_OCL_INLINE half2 FUNC(pa_v_comp_fold)(__private int8 *pA, const __global VAL_DATA_T *V, const PA_PAGE_T v_blk,
                                            const int k0, const int cp, const int k, const size_t b0_kv,
                                            const size_t lane) {
     const int key0 = k0 + cp * DPAS_K + 2 * (int)lane;
@@ -418,7 +418,7 @@ SDPA_OCL_INLINE half2 FUNC(pa_v_comp_fold)(__private int8 *pA, const __global VA
 // (PA_V_COMP_OFF: [token], [block_size + token]); a cp block is one page, so lane == token. The scale
 // folds into pA as in the plain-SDPA path (f16 only: every PA compressed path assumes f16) and the
 // zp is returned for the dequant. Keys at/past k get scale and zp 0.
-SDPA_OCL_INLINE half FUNC(pa_v_comp_fold)(__private short8 *pA, const __global VAL_DATA_T *V, const uint v_blk,
+SDPA_OCL_INLINE half FUNC(pa_v_comp_fold)(__private short8 *pA, const __global VAL_DATA_T *V, const PA_PAGE_T v_blk,
                                           const int k0, const int cp, const int k, const size_t b0_kv,
                                           const size_t lane) {
     const int vs_key_pa = k0 + cp * DPAS_K + lane;
@@ -514,7 +514,7 @@ SDPA_OCL_INLINE void FUNC(pa_v_tile_q_b2d)(__private int8 *vb, __private uint *v
 #if PA_MIXED_PREFETCH_V
 // This key tile's V cache rows, the block columns pa_v_tile_q_b2d() reads for this subgroup, prefetched when the
 // iteration starts so that they arrive during the KQ loop. Same surfaces and coordinates as the read.
-SDPA_OCL_INLINE void FUNC(pa_v_tile_prefetch)(const __global VAL_DATA_T *V, const __private uint *v_blk, const int k0,
+SDPA_OCL_INLINE void FUNC(pa_v_tile_prefetch)(const __global VAL_DATA_T *V, const __private PA_PAGE_T *v_blk, const int k0,
                                               const int k, const int dv, const size_t sg_j0_sv, const size_t b0_kv) {
     #if IS_PA_K_U4
     const int VP_w = PA_V_ROW_ELEMS;

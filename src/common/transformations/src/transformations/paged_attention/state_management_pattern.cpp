@@ -890,14 +890,23 @@ ov::pass::StateManagementPattern::StateManagementPattern(PaParams& pa_params,
             pa_arguments.insert(pa_arguments.begin() + 26, v0::Constant::create(element::u8, Shape{0}, {}));
             pa_arguments.insert(pa_arguments.begin() + 27, v0::Constant::create(element::i32, Shape{0}, {}));
         }
-        OPENVINO_ASSERT(pa_arguments.size() == 28);
 
-        auto paged_attention =
-            std::make_shared<ov::op::PagedAttentionExtension>(pa_arguments, kv_params.write_kv_cache);
-        paged_attention->get_rt_info()["num_k_heads"] = num_k_heads;
-        paged_attention->get_rt_info()["k_head_size"] = k_head_size;
-        paged_attention->get_rt_info()["num_v_heads"] = num_v_heads;
-        paged_attention->get_rt_info()["v_head_size"] = v_head_size;
+        // Optional 29th input: the model-level global chunk table shared by every layer. Unlike the other
+        // optional features it is emitted as a variable input count rather than an empty placeholder, to minimize the
+        // blast radius on the op's other consumers. The Parameter is shared via pa_params.add().
+        if (options.allow_kv_chunk_table) {
+            pa_arguments.push_back(pa_params.add("kv_chunk_table", element::i32, PartialShape{-1}));
+        }
+        OPENVINO_ASSERT(pa_arguments.size() == 28 || pa_arguments.size() == 29);
+
+        auto paged_attention = std::make_shared<ov::op::PagedAttentionExtension>(
+            pa_arguments,
+            kv_params.write_kv_cache,
+            options.allow_kv_chunk_table ? static_cast<int64_t>(m_layer_index) : int64_t{-1});
+        paged_attention->get_rt_info()[NUM_K_HEADS] = num_k_heads;
+        paged_attention->get_rt_info()[K_HEAD_SIZE] = k_head_size;
+        paged_attention->get_rt_info()[NUM_V_HEADS] = num_v_heads;
+        paged_attention->get_rt_info()[V_HEAD_SIZE] = v_head_size;
 
         // The output shape of PagedAttention will be converted to [batch, 1, head_num, head_size_v], the head_size_v
         // may be different from head_size_q/head_size_k. The head_size_v could be got from the shape of value input

@@ -176,16 +176,64 @@ SDPA_OCL_INLINE void FUNC(k_comp_per_key)(OPTIONAL_SHAPE_INFO_ARG __private half
 #endif
 
 #if IS_PA_MIXED
+#if HAS_CHUNK_TABLE
+// Global KV chunk table (see kv_chunk_table.hpp), viewed as u64 slots: [0] magic, [1] L, [2] C_max, [3] live chunks,
+// [4] granule_shift, [5] live granules, [6] D_max; the u32 granule directory starts at slot 16 and is followed by the
+// per-layer K/V chunk base pointers. The header constants are loaded once per kernel: (max_chunks, granule_shift, slot
+// of the per-layer chunk pointer arrays).
+SDPA_OCL_INLINE uint4 FUNC(pa_load_chunk_hdr)(const __global ulong *table) {
+    const uint max_chunks = (uint)table[2];
+    const uint granule_shift = (uint)table[4];
+    const uint max_granules = (uint)table[6];
+    const uint ptr_slot = 16u + ((max_granules + 1u) >> 1);
+    // .w: slot of the u32 chunk_end[] array, which follows every layer's K / V chunk pointers.
+    return (uint4)(max_chunks, granule_shift, ptr_slot, ptr_slot + (uint)table[1] * 2u * max_chunks);
+}
+
+// A chunk maps the dense global blocks [first_blk, first_blk + nblk) linearly onto its own storage, so each call site (K,
+// V) remembers the last chunk it touched: later blocks of that chunk resolve as `off0 + (gbid - first_blk) * stride` without
+// any dependent global load. Only a block outside the remembered range reads the directory, chunk_end[] and the chunk pointer.
+// One type per stage (FUNC() suffix): the PREFILL and MIXED stages are compiled into one program, and two anonymous
+// struct typedefs of the same name are different types.
+typedef struct {
+    uint first_blk;  // first global block of the remembered chunk
+    uint nblk;       // its block count (0: nothing remembered yet)
+    long off0;       // element offset of its first block from the chunk-0 pointer
+} FUNC(pa_chunk_memo_t);
+
+// The page (PA_PAGE_T, see sdpa_ocl_config.cl) of global block gbid: its element offset from the chunk-0 pointer `ref`.
+SDPA_OCL_INLINE long FUNC(pa_chunk_page)(const __global ulong *table, const uint4 hdr, const uint layer, const uint is_value,
+                                         const uint gbid, const ulong ref, const long esize, const long block_stride,
+                                         __private FUNC(pa_chunk_memo_t) *memo) {
+    const uint rel = gbid - memo->first_blk;
+    if (rel < memo->nblk) {
+        return memo->off0 + (long)rel * block_stride;
+    }
+    const __global uint *directory = (const __global uint *)(table + 16);
+    const uint granule = gbid >> hdr.y;
+    const uint entry = directory[granule];
+    const uint chunk = entry >> 20;
+    const uint granule_in_chunk = entry & 0xFFFFFu;
+    const uint chunk_end = ((const __global uint *)(table + hdr.w))[chunk];
+    const ulong base = table[hdr.z + (ulong)layer * 2u * hdr.x + (is_value ? hdr.x : 0u) + chunk];
+    memo->first_blk = (granule - granule_in_chunk) << hdr.y;
+    memo->nblk = (chunk_end - (granule - granule_in_chunk)) << hdr.y;
+    memo->off0 = ((long)(base - ref)) / esize;
+    const uint local_block = (granule_in_chunk << hdr.y) | (gbid & ((1u << hdr.y) - 1u));
+    return memo->off0 + (long)local_block * block_stride;
+}
+#endif
+
 // block_indices[] entry of each DPAS row-block (an 8-aligned row-block never straddles a 16-key
 // page). A row-block at/past k -- key_base can run past k on the last k0 tile -- takes page 0, so the
 // lookup stays inside this subsequence's blocks.
-SDPA_OCL_INLINE void FUNC(pa_k_pages)(__private uint *k_page, const __global INPUT3_TYPE *block_indices,
-                                      const uint base_block_index, const int key_base, const int k) {
+SDPA_OCL_INLINE void FUNC(pa_k_pages)(__private PA_PAGE_T *k_page, const __global INPUT3_TYPE *block_indices,
+                                      const uint base_block_index, const int key_base, const int k PA_CHUNK_PARAMS) {
     #pragma unroll
     for (int mb = 0; mb < kq_key_blocks; ++mb) {
         const int mb_key0 = key_base + mb * DPAS_ROWS;
-        k_page[mb] = (mb_key0 < k) ? block_indices[base_block_index + mb_key0 / PAGED_ATTENTION_BLOCK_SIZE]
-                                   : 0u;
+        k_page[mb] = (mb_key0 < k) ? PA_K_PAGE_OF(block_indices[base_block_index + mb_key0 / PAGED_ATTENTION_BLOCK_SIZE])
+                                   : (PA_PAGE_T)0;
     }
 }
 
@@ -200,7 +248,7 @@ SDPA_OCL_INLINE void FUNC(pa_k_pages)(__private uint *k_page, const __global INP
 //    keeps the dequant finite, and a NaN would survive the -INFINITY mask (NaN + -INFINITY is NaN).
 SDPA_OCL_INLINE void FUNC(pa_k_comp_by_channel)(__private half (*k_pa_sc_ch)[DKS_ACTIVE],
                                                 __private half (*k_pa_zp_ch)[DKS_ACTIVE],
-                                                const __global KEY_DATA_T *K, const __private uint *k_page,
+                                                const __global KEY_DATA_T *K, const __private PA_PAGE_T *k_page,
                                                 const size_t b0_kv, const int key_base, const int k,
                                                 const size_t lane, const int lane_i) {
     #pragma unroll
@@ -255,7 +303,7 @@ SDPA_OCL_INLINE void FUNC(pa_k_comp_by_channel)(__private half (*k_pa_sc_ch)[DKS
 // sc = zp = 0: their comp bytes were never written and could be NaN, and the block reads have no
 // per-key guard to discard them.
 SDPA_OCL_INLINE void FUNC(pa_k_comp_by_token)(__private half *k_pa_sc_lane, __private half *k_pa_zp_lane,
-                                              const __global KEY_DATA_T *K, const __private uint *k_page,
+                                              const __global KEY_DATA_T *K, const __private PA_PAGE_T *k_page,
                                               const size_t b0_kv, const int key_base, const int k,
                                               const size_t lane, const int lane_i) {
     #pragma unroll
@@ -289,7 +337,7 @@ SDPA_OCL_INLINE void FUNC(pa_k_comp_by_token)(__private half *k_pa_sc_lane, __pr
 // (u4 rows of 16 or 32 bytes), which keeps the live page small. A group at/past k reads page 0, which
 // is always allocated.
 SDPA_OCL_INLINE void FUNC(pa_k_page_read_1d)(__private uchar16 (*k_pg)[PA_PAGE_READS(PA_K_ROW_ELEMS)],
-                                             const __global KEY_DATA_T *K, const __private uint *k_page,
+                                             const __global KEY_DATA_T *K, const __private PA_PAGE_T *k_page,
                                              const size_t b0_kv) {
     #pragma unroll
     for (int kg = 0; kg < kq_sg_tile_keys / SUBGROUP_SIZE; ++kg) {
@@ -422,7 +470,7 @@ SDPA_OCL_INLINE void FUNC(k_tile_i8_b2d)(__private ushort8 *k_raw, __private uin
 // and a NaN from one would survive the masked-out score. A group entirely at/past k (height <= 0 is
 // not a legal read) is zero-filled; reachable because key_base can run past k on the last k0 tile.
 SDPA_OCL_INLINE void FUNC(pa_k_tile_b2d16)(__private ushort8 *k_raw, const __global KEY_DATA_T *K,
-                                           const __private uint *k_page, const size_t b0_kv, const int key_base,
+                                           const __private PA_PAGE_T *k_page, const size_t b0_kv, const int key_base,
                                            const int k, const int d, const int db) {
     #pragma unroll
     for (int kg = 0; kg < kq_sg_tile_keys / SUBGROUP_SIZE; ++kg) {
@@ -433,8 +481,7 @@ SDPA_OCL_INLINE void FUNC(pa_k_tile_b2d16)(__private ushort8 *k_raw, const __glo
             // PA_K_PAGE_STRIDE by value (the config #if proves the ADJUSTED_* collapse here), spelled out:
             // the compiler strength-reduces the two groupings differently at non-power-of-two heads.
             const global half *Kp =
-                (const global half *)(K + (((size_t)k_page[kg_mb] * KV_HEADS_NUM + b0_kv) *
-                                           PAGED_ATTENTION_BLOCK_SIZE * K_HEAD_SIZE));
+                (const global half *)(K + PA_K_PAGE_OFF_SPELLED(k_page[kg_mb], b0_kv));
             const int KP_w = d * (int)sizeof(half);
             const int KP_p = K_HEAD_SIZE * (int)sizeof(half);
             intel_sub_group_2d_block_read_16b_16r16x1c(
@@ -456,7 +503,7 @@ SDPA_OCL_INLINE void FUNC(pa_k_tile_b2d16)(__private ushort8 *k_raw, const __glo
 // rows from there ("Token-major f16 page" in the docs). Same height clamp and zero fill; columns past d come back zero
 // from the surface width, so a head size that ends inside a group needs no special case.
 SDPA_OCL_INLINE void FUNC(pa_k_tile_b2d16_pair)(__private ushort8 *k_raw, __private ushort8 *k_wide,
-                                                const __global KEY_DATA_T *K, const __private uint *k_page,
+                                                const __global KEY_DATA_T *K, const __private PA_PAGE_T *k_page,
                                                 const size_t b0_kv, const int key_base, const int k, const int d,
                                                 const int db) {
     // k_wide entries per key group: PA_K_WIDE_TILES depth tiles x two row-blocks.
@@ -470,8 +517,7 @@ SDPA_OCL_INLINE void FUNC(pa_k_tile_b2d16_pair)(__private ushort8 *k_raw, __priv
             if (kp_rows > 0) {
                 // Spelled as in pa_k_tile_b2d16.
                 const global half *Kp =
-                    (const global half *)(K + (((size_t)k_page[kg_mb] * KV_HEADS_NUM + b0_kv) *
-                                               PAGED_ATTENTION_BLOCK_SIZE * K_HEAD_SIZE));
+                    (const global half *)(K + PA_K_PAGE_OFF_SPELLED(k_page[kg_mb], b0_kv));
                 const int KP_w = d * (int)sizeof(half);
                 const int KP_p = K_HEAD_SIZE * (int)sizeof(half);
                 #pragma unroll
@@ -503,7 +549,7 @@ SDPA_OCL_INLINE void FUNC(pa_k_tile_b2d16_pair)(__private ushort8 *k_raw, __priv
 // zp) * scale in half, identical to the scalar gather, so SDPA_OCL_K_PA_I8_2D=0 is a clean bisection
 // toggle (and the bias trick would round the writer's non-integer zp).
 SDPA_OCL_INLINE void FUNC(pa_k_tile_q_b2d)(__private ushort8 *k_raw, __private uint *kt, const __global KEY_DATA_T *K,
-                                           const __private uint *k_page,
+                                           const __private PA_PAGE_T *k_page,
 #if IS_PA_K_BY_CHANNEL
                                            __private half (*k_pa_sc_ch)[DKS_ACTIVE],
                                            __private half (*k_pa_zp_ch)[DKS_ACTIVE],
@@ -577,7 +623,7 @@ SDPA_OCL_INLINE void FUNC(pa_k_tile_q_b2d)(__private ushort8 *k_raw, __private u
 #if PA_MIXED_PREFETCH_K
 // The subgroup's K cache pages, whole data rows, prefetched when the key tile starts (pa_k_tile_q_b2d() reads a page in
 // 16-byte windows, one per depth-tile pair).
-SDPA_OCL_INLINE void FUNC(pa_k_page_prefetch)(const __global KEY_DATA_T *K, const __private uint *k_page, const size_t b0_kv,
+SDPA_OCL_INLINE void FUNC(pa_k_page_prefetch)(const __global KEY_DATA_T *K, const __private PA_PAGE_T *k_page, const size_t b0_kv,
                                               const int key_base, const int k) {
     #pragma unroll
     for (int kg = 0; kg < kq_sg_tile_keys / SUBGROUP_SIZE; ++kg) {
@@ -907,7 +953,7 @@ SDPA_OCL_INLINE void FUNC(k_tile_gather)(__private ushort8 *k_raw, const __globa
 //    unroll, they would sit in private memory). A row block at/past k took page 0, whose comp is arbitrary (a NaN would
 //    survive k_mask), so it reads none and stays 0; keys of a valid row block at/past k read finite bytes of their page.
 SDPA_OCL_INLINE void FUNC(pa_k_tile_q_gather)(__private int8 *k_raw, const __global KEY_DATA_T *K,
-                                              const __private uint *k_page,
+                                              const __private PA_PAGE_T *k_page,
 #if !IS_PA_K_BY_CHANNEL
                                               const __private half *k_pa_sc_lane, const __private half *k_pa_zp_lane,
 #endif
@@ -985,7 +1031,7 @@ SDPA_OCL_INLINE void FUNC(pa_k_tile_q_gather)(__private int8 *k_raw, const __glo
 // i8/u4 token-major K page whose pitch misses the host's block2d rule, addressed through PA_K_TOKEN_STRIDE /
 // PA_K_HIDDEN_STRIDE. The dequant is (q - zp) * scale in half, matching the reference.
 SDPA_OCL_INLINE void FUNC(pa_k_tile_q_gather)(__private ushort8 *k_raw, const __global KEY_DATA_T *K,
-                                              const __private uint *k_page,
+                                              const __private PA_PAGE_T *k_page,
 #if IS_PA_K_BY_CHANNEL
                                               __private half (*k_pa_sc_ch)[DKS_ACTIVE],
                                               __private half (*k_pa_zp_ch)[DKS_ACTIVE],
@@ -1054,7 +1100,7 @@ SDPA_OCL_INLINE void FUNC(pa_k_tile_q_gather)(__private ushort8 *k_raw, const __
 // db). Dword loads only: two 16-bit loads packed into a dword miscompile under some jit constants on xe_hpg; the
 // token-major page holds the two channels side by side, one dword per key. A key at/past k reads as 0.
 SDPA_OCL_INLINE void FUNC(pa_k_tile_gather)(__private int8 *k_raw, const __global KEY_DATA_T *K,
-                                            const __private uint *k_page, const size_t b0_kv, const int key_base,
+                                            const __private PA_PAGE_T *k_page, const size_t b0_kv, const int key_base,
                                             const int k, const int d, const int db, const size_t lane) {
     const int head0 = db * DPAS_K + 2 * (int)lane;
     const bool head_ok = head0 < d;
@@ -1083,7 +1129,7 @@ SDPA_OCL_INLINE void FUNC(pa_k_tile_gather)(__private int8 *k_raw, const __globa
 }
 #else
 SDPA_OCL_INLINE void FUNC(pa_k_tile_gather)(__private ushort8 *k_raw, const __global KEY_DATA_T *K,
-                                            const __private uint *k_page, const size_t b0_kv, const int key_base,
+                                            const __private PA_PAGE_T *k_page, const size_t b0_kv, const int key_base,
                                             const int k, const int d, const int db, const size_t lane) {
     const int head = db * DPAS_K + lane;
     #pragma unroll

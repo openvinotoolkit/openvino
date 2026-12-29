@@ -375,10 +375,39 @@
 #endif
 
 #if IS_PAGED_ATTENTION
+#  if HAS_CHUNK_TABLE
+// Chunked KV cache (kv_chunk_table.hpp): the cache inputs are chunk 0 and the other chunks live in separate allocations.
+// A "page" (PA_PAGE_T) is then the signed element offset of the (block, kv_head 0) page from the chunk-0 K / V pointer,
+// so the consumers keep adding it to K / V: K + PA_K_PAGE_OFF(page, kvh). An out-of-range block takes page 0, which is
+// offset 0 here too (block 0 of chunk 0, always allocated). Pointer arithmetic by the wrapped size_t is modular, so a
+// negative offset (a chunk allocated below chunk 0) is exact.
+#    undef PA_PAGE_T  // a macro, not a typedef: the PREFILL and MIXED stages are compiled into one program
+#    define PA_PAGE_T long
+#    define PA_K_PAGE_OFF(page, kvh) ((size_t)(page) + (size_t)(kvh) * PA_K_PAGE_STRIDE)
+#    define PA_V_PAGE_OFF(page, kvh) ((size_t)(page) + (size_t)(kvh) * PAGED_ATTENTION_BLOCK_SIZE * ADJUSTED_V_HEAD_SIZE)
+#    define PA_K_PAGE_OFF_SPELLED(page, kvh) PA_K_PAGE_OFF(page, kvh)
+#    define PA_CHUNK_PARAMS , const __global ulong *kv_chunk_table, const uint4 pa_chunk_hdr, const uint kv_layer_idx, \
+                              const __global KEY_DATA_T *K, const __global VAL_DATA_T *V, \
+                              __private FUNC(pa_chunk_memo_t) *pa_k_memo, __private FUNC(pa_chunk_memo_t) *pa_v_memo
+#    define PA_CHUNK_ARGS , kv_chunk_table, pa_chunk_hdr, kv_layer_idx, K, V, &pa_k_memo, &pa_v_memo
+#    define PA_K_PAGE_OF(gbid) FUNC_CALL(pa_chunk_page)(kv_chunk_table, pa_chunk_hdr, kv_layer_idx, 0u, (uint)(gbid), (ulong)K, \
+                                                        (long)sizeof(KEY_DATA_T), (long)KV_HEADS_NUM * PA_K_PAGE_STRIDE, pa_k_memo)
+#    define PA_V_PAGE_OF(gbid) FUNC_CALL(pa_chunk_page)(kv_chunk_table, pa_chunk_hdr, kv_layer_idx, 1u, (uint)(gbid), (ulong)V, \
+                                                        (long)sizeof(VAL_DATA_T), \
+                                                        (long)KV_HEADS_NUM * PAGED_ATTENTION_BLOCK_SIZE * ADJUSTED_V_HEAD_SIZE, pa_v_memo)
+#  else
+#    undef PA_PAGE_T
+#    define PA_PAGE_T uint
 // Element offset of the (page, kv_head) K / V cache page. The V form keeps its call sites' distributed product.
-#  define PA_K_PAGE_OFF(page, kvh) (((size_t)(page) * KV_HEADS_NUM + (kvh)) * PA_K_PAGE_STRIDE)
-#  define PA_V_PAGE_OFF(page, kvh) ((size_t)(page) * KV_HEADS_NUM * PAGED_ATTENTION_BLOCK_SIZE * ADJUSTED_V_HEAD_SIZE + \
-                                    (size_t)(kvh) * PAGED_ATTENTION_BLOCK_SIZE * ADJUSTED_V_HEAD_SIZE)
+#    define PA_K_PAGE_OFF(page, kvh) (((size_t)(page) * KV_HEADS_NUM + (kvh)) * PA_K_PAGE_STRIDE)
+#    define PA_V_PAGE_OFF(page, kvh) ((size_t)(page) * KV_HEADS_NUM * PAGED_ATTENTION_BLOCK_SIZE * ADJUSTED_V_HEAD_SIZE + \
+                                      (size_t)(kvh) * PAGED_ATTENTION_BLOCK_SIZE * ADJUSTED_V_HEAD_SIZE)
+#    define PA_K_PAGE_OFF_SPELLED(page, kvh) (((size_t)(page) * KV_HEADS_NUM + (kvh)) * PAGED_ATTENTION_BLOCK_SIZE * K_HEAD_SIZE)
+#    define PA_CHUNK_PARAMS
+#    define PA_CHUNK_ARGS
+#    define PA_K_PAGE_OF(gbid) ((PA_PAGE_T)(gbid))
+#    define PA_V_PAGE_OF(gbid) ((PA_PAGE_T)(gbid))
+#  endif
 // Rows of the page starting at key0 that hold keys: slots at or past k were never written, and a NaN
 // read from one would survive the masked-out score. A block read clamps its surface height to this.
 #  define PA_PAGE_ROWS(k, key0) min((int)PAGED_ATTENTION_BLOCK_SIZE, (k) - (key0))

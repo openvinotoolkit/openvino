@@ -64,6 +64,10 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
         const __global INPUT3_TYPE* past_lens,
         const __global INPUT3_TYPE* block_indices,
         const __global INPUT3_TYPE* block_indices_begins,
+        #if HAS_CHUNK_TABLE
+        const __global ulong* kv_chunk_table,
+        const uint kv_layer_idx,
+        #endif
     #endif
 #endif
 #if WITH_ATTN_MASK || defined(HAS_SCALAR_ATTN_MASK)
@@ -277,6 +281,11 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
         V += (size_t)subsequence_begin * ldv + b0_kv * V_HEAD_SIZE + INPUT2_PAD_BEFORE_FEATURE_NUM;
     #else
         const uint base_block_index = block_indices_begins[gws_mapping];
+        #if HAS_CHUNK_TABLE
+        const uint4 pa_chunk_hdr = FUNC_CALL(pa_load_chunk_hdr)(kv_chunk_table);
+        FUNC(pa_chunk_memo_t) pa_k_memo = {0u, 0u, 0l};
+        FUNC(pa_chunk_memo_t) pa_v_memo = {0u, 0u, 0l};
+        #endif
         #if PA_CUR_KV_F16
             // Kc/Vc are this iteration's raw f16 K/V, so they take the same bump. They hold only the q NEW
             // tokens, hence the (key - past_len) row index below.
@@ -696,13 +705,13 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 #if IS_PA_MIXED
         // Everything in this block feeds only the CACHE read, hence `if (from_cache)`: on a
         // PA_CUR_KV_F16 tile it is all dead work, and the branch is uniform.
-        uint k_page[kq_key_blocks];
+        PA_PAGE_T k_page[kq_key_blocks];
         if (from_cache)
-            FUNC_CALL(pa_k_pages)(k_page, block_indices, base_block_index, key_base, k);
+            FUNC_CALL(pa_k_pages)(k_page, block_indices, base_block_index, key_base, k PA_CHUNK_ARGS);
         // The S*V loop's V pages, loaded here so the index loads overlap the KQ loop.
-        uint v_blk[sv_key_blocks];
+        PA_PAGE_T v_blk[sv_key_blocks];
         if (from_cache)
-            FUNC_CALL(pa_v_pages)(v_blk, block_indices, base_block_index, k0, k, (int)lane);
+            FUNC_CALL(pa_v_pages)(v_blk, block_indices, base_block_index, k0, k, (int)lane PA_CHUNK_ARGS);
     #if PA_MIXED_PREFETCH_V
         if (from_cache)
             FUNC_CALL(pa_v_tile_prefetch)(V, v_blk, k0, k, dv, sg_j0_sv, b0_kv);

@@ -16,6 +16,8 @@
 #include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/softmax.hpp>
 #include <intel_gpu/runtime/debug_configuration.hpp>
+#include <intel_gpu/runtime/kv_chunk_table.hpp>
+#include <numeric>
 #include <openvino/core/except.hpp>
 #include <openvino/reference/adaptive_rkv_diversity.hpp>
 #include <openvino/reference/xattention.hpp>
@@ -2012,6 +2014,18 @@ public:
         if (p.comp_stress)
             pam->apply_kv_comp_stress(p.comp_stress);
         pam->reference_past_from_cache = p.reference_past_from_cache;
+
+        if (p.qk_scale != 1.0f) {
+            // The default generated query/key data (N(0, 0.1), smoothed) yields near-uniform softmax, which hides
+            // key-addressing errors. Scaling both makes attention weights peaky; the reference uses the same data.
+            for (auto* data : {&pam->query_data, &pam->key_data}) {
+                for (auto& sequence_data : *data) {
+                    for (auto& v : sequence_data) {
+                        v = ov::float16(static_cast<float>(v) * p.qk_scale);
+                    }
+                }
+            }
+        }
     }
 
     std::vector<ov::float16> get_output_data() {
@@ -2036,6 +2050,9 @@ public:
         cldnn::memory::ptr key_cache_mem;
         cldnn::memory::ptr value_cache_mem;
         cldnn::network::ptr network;
+        // Kept alive here only when chunking_blocks_per_chunk > 0; unused
+        // (empty) for every other test.
+        std::vector<cldnn::memory::ptr> chunk_mems;
     };
 
     void validate_zero_key_cache_scales(const cldnn::memory::ptr& key_cache_mem, const T& p) {
@@ -2179,6 +2196,100 @@ public:
         result.value_cache_mem = pam.get_value_cache_memory();
         if (p.poison_cache_tail)
             pam.poison_unwritten_cache_slots(result.key_cache_mem, result.value_cache_mem);
+
+        // Split the already-populated legacy key_cache/value_cache buffers into chunks and describe them through the
+        // global kv_chunk_table input. The table describes 3 layers and the primitive reads layer 1: layers 0 and 2 point
+        // at decoy storage (the other cache's chunks), so a kernel indexing the wrong layer produces wrong results.
+        // "key_cache"/"value_cache" stay bound to the full buffers: they carry dtype and block shape (standing in for the
+        // chunk-0 tensors) but the chunked kernels never read them.
+        cldnn::memory::ptr kv_chunk_table_mem = nullptr;
+        if (p.chunking_blocks_per_chunk > 0) {
+            const size_t blocks_per_chunk = p.chunking_blocks_per_chunk;
+            const size_t num_blocks = static_cast<size_t>(pam.block_indices.back() + 1);
+            // Explicit per-chunk block counts or uniform chunks of blocks_per_chunk.
+            std::vector<size_t> chunk_blocks = p.chunking_chunk_blocks;
+            if (chunk_blocks.empty()) {
+                chunk_blocks.assign(cldnn::ceil_div(num_blocks, blocks_per_chunk), blocks_per_chunk);
+            }
+            EXPECT_GE(std::accumulate(chunk_blocks.begin(), chunk_blocks.end(), size_t{0}), num_blocks) << "chunks must cover every block";
+            const size_t num_chunks = chunk_blocks.size();
+
+            // Byte-wise so the same split serves f16 and quantized (i8/u8/packed u4) caches.
+            auto split_into_chunks = [&](cldnn::memory::ptr src_mem) {
+                std::vector<cldnn::memory::ptr> chunks;
+                const size_t bytes_per_block = src_mem->size() / num_blocks;
+                cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::read> src_lock(src_mem, tests::get_test_stream());
+                size_t src_start_block = 0;
+                for (size_t chunk_id = 0; chunk_id < num_chunks; chunk_id++) {
+                    const size_t chunk_size_blocks = chunk_blocks[chunk_id];
+                    auto chunk_layout = cldnn::layout{ov::PartialShape{static_cast<int64_t>(chunk_size_blocks * bytes_per_block)},
+                                                      cldnn::data_types::u8,
+                                                      cldnn::format::bfyx};
+                    auto chunk_mem = tests::get_test_engine().allocate_memory(chunk_layout);
+                    std::vector<uint8_t> chunk_data(chunk_size_blocks * bytes_per_block, 0);
+                    const size_t src_end_block = std::min(src_start_block + chunk_size_blocks, num_blocks);
+                    for (size_t block = src_start_block; block < src_end_block; block++) {
+                        const size_t src_offset = block * bytes_per_block;
+                        const size_t dst_offset = (block - src_start_block) * bytes_per_block;
+                        std::copy_n(src_lock.data() + src_offset, bytes_per_block, chunk_data.begin() + dst_offset);
+                    }
+                    tests::set_values<uint8_t>(chunk_mem, chunk_data);
+                    chunks.push_back(chunk_mem);
+                    src_start_block += chunk_size_blocks;
+                }
+                return chunks;
+            };
+
+            auto key_chunks = split_into_chunks(result.key_cache_mem);
+            auto value_chunks = split_into_chunks(result.value_cache_mem);
+
+            auto pointers_of = [&](const std::vector<cldnn::memory::ptr>& chunks, bool corrupt_pointers) {
+                std::vector<uint64_t> ptrs(chunks.size());
+                for (size_t i = 0; i < chunks.size(); i++) {
+                    ptrs[i] = reinterpret_cast<uint64_t>(chunks[i]->buffer_ptr());
+                    EXPECT_NE(ptrs[i], 0u) << "chunk buffer must provide a valid raw device pointer";
+                }
+                if (corrupt_pointers) {
+                    EXPECT_GE(ptrs.size(), 2u) << "corrupting a table needs at least two chunks";
+                    if (ptrs.size() >= 2) {
+                        std::swap(ptrs[0], ptrs[1]);
+                    }
+                }
+                return ptrs;
+            };
+
+            namespace kv_chunk_table = ov::intel_gpu::kv_chunk_table;
+            const auto decoy_key_ptrs = pointers_of(value_chunks, false);
+            const auto decoy_value_ptrs = pointers_of(key_chunks, false);
+            const size_t granule_blocks = size_t{1} << p.chunking_granule_shift;
+            const size_t total_granules = std::accumulate(chunk_blocks.begin(), chunk_blocks.end(), size_t{0}) / granule_blocks;
+            // Spare chunk/granule capacity, as in a real table that is sized once for the whole cache capacity.
+            const auto max_chunks = static_cast<uint32_t>(num_chunks + 2);
+            const auto max_granules = static_cast<uint32_t>(total_granules + 3);
+            auto slots = kv_chunk_table::build(p.chunking_granule_shift,
+                                               /*generation=*/1,
+                                               max_chunks,
+                                               max_granules,
+                                               chunk_blocks,
+                                               {decoy_key_ptrs, pointers_of(key_chunks, p.chunking_corrupt_key_table), decoy_key_ptrs},
+                                               {decoy_value_ptrs, pointers_of(value_chunks, false), decoy_value_ptrs});
+            if (p.chunking_corrupt_directory) {
+                // Swap the first and last directory entries so those granules resolve to each other's storage.
+                EXPECT_GE(total_granules, 2u) << "corrupting a directory needs at least two granules";
+                auto* directory = reinterpret_cast<uint32_t*>(slots.data() + kv_chunk_table::kHeaderSlots);
+                std::swap(directory[0], directory[total_granules - 1]);
+            }
+            // The model input is an i32 tensor: every u64 slot is two i32 elements, low half first.
+            std::vector<int32_t> words(slots.size() * 2);
+            std::memcpy(words.data(), slots.data(), slots.size() * sizeof(uint64_t));
+            auto table_layout = cldnn::layout{ov::PartialShape{static_cast<int64_t>(words.size())}, cldnn::data_types::i32, cldnn::format::bfyx};
+            kv_chunk_table_mem = tests::get_test_engine().allocate_memory(table_layout);
+            tests::set_values<int32_t>(kv_chunk_table_mem, words);
+
+            result.chunk_mems = key_chunks;
+            result.chunk_mems.insert(result.chunk_mems.end(), value_chunks.begin(), value_chunks.end());
+            result.chunk_mems.push_back(kv_chunk_table_mem);
+        }
 
         auto past_lens_mem = pam.get_past_lens_memory();
         auto subsequence_begins_mem = pam.get_subsequence_begins_memory();
@@ -2355,6 +2466,10 @@ public:
                                                     cldnn::input_info("qq_bias"),
                                                     cldnn::input_info("qq_bias_begins")};
 
+        if (kv_chunk_table_mem != nullptr) {
+            pa_inputs.push_back(cldnn::input_info("kv_chunk_table"));
+        }
+
         auto pa_prim = cldnn::paged_attention("paged_attention", pa_inputs);
 
         pa_prim.k_head_size = p.k_head_size;
@@ -2389,6 +2504,11 @@ public:
         }
 
         pa_prim.has_qq_bias = p.has_qq_bias;
+
+        if (kv_chunk_table_mem != nullptr) {
+            pa_prim.has_chunk_table = true;
+            pa_prim.kv_cache_layer_index = 1;
+        }
 
         cldnn::topology topology;
 
@@ -2440,6 +2560,10 @@ public:
             topology.add(cldnn::input_layout("qq_bias_begins", qq_bias_begins_layout));
         }
 
+        if (kv_chunk_table_mem != nullptr) {
+            topology.add(cldnn::input_layout("kv_chunk_table", kv_chunk_table_mem->get_layout()));
+        }
+
         ov::intel_gpu::ExecutionConfig config = tests::get_test_default_config(tests::get_test_engine());
         config.set_property(ov::intel_gpu::optimize_data(true));
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
@@ -2482,6 +2606,10 @@ public:
         network->set_input_data("token_type_ids", token_type_ids_mem);
         network->set_input_data("qq_bias", qq_bias);
         network->set_input_data("qq_bias_begins", qq_bias_begins);
+
+        if (kv_chunk_table_mem != nullptr) {
+            network->set_input_data("kv_chunk_table", kv_chunk_table_mem);
+        }
 
         last_key_cache_mem = result.key_cache_mem;
         last_block_indices = pam.block_indices;
@@ -3343,6 +3471,22 @@ struct paged_attention_test_params {
     // Fails on the SG16 arms for a documented reason ("Known issues" in docs/sdpa_ocl.md), so it is skipped there; xe_hpg
     // still runs it.
     bool sg16_known_issue = false;
+
+    // When > 0, key_cache/value_cache are split into chunks of this many physical blocks each, described by the global
+    // kv_chunk_table primitive input. 0 = disabled (default, exact legacy single-buffer path, matches every other
+    // existing test case).
+    size_t chunking_blocks_per_chunk = 0;
+    // Negative control: swaps the first two key-table entries so the kernel reads the wrong chunk. A run with this
+    // set is expected to FAIL the output comparison.
+    bool chunking_corrupt_key_table = false;
+    // Explicit per-chunk block counts (each a multiple of 2^chunking_granule_shift) instead of uniform chunks of
+    // chunking_blocks_per_chunk, and the granule exponent written into the table header.
+    std::vector<size_t> chunking_chunk_blocks;
+    uint32_t chunking_granule_shift = 0;
+    // Negative control: swaps two directory entries so those granules resolve to each other's storage.
+    bool chunking_corrupt_directory = false;
+    // Multiplier applied to generated query and key data (1.0 = unchanged).
+    float qk_scale = 1.0f;
 };
 
 const auto ENABLE_CACHE_COMPRESSION = true;

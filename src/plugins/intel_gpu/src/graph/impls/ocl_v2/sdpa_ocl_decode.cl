@@ -369,6 +369,37 @@ __attribute__((always_inline)) inline void FUNC(store_out)(__global OUTPUT_TYPE*
     }
 }
 
+// Element offset of (global block gbid, this workgroup's kv head) in the key / value cache. Chunked KV cache
+// (kv_chunk_table.hpp): the cache inputs are chunk 0, so the offset of a block in another chunk is relative to the chunk-0
+// pointer and may be negative (modular size_t arithmetic is exact).
+#if HAS_CHUNK_TABLE
+inline long pa_dec_chunk_page(const __global ulong* table, const uint3 hdr, const uint layer, const uint is_value, const uint gbid,
+                              const ulong ref, const long esize, const long block_stride) {
+    const __global uint* directory = (const __global uint*)(table + 16);
+    const uint entry = directory[gbid >> hdr.y];
+    const uint local_block = ((entry & 0xFFFFFu) << hdr.y) | (gbid & ((1u << hdr.y) - 1u));
+    const ulong base = table[hdr.z + (ulong)layer * 2u * hdr.x + (is_value ? hdr.x : 0u) + (entry >> 20)];
+    return ((long)(base - ref)) / esize + (long)local_block * block_stride;
+}
+inline uint3 pa_load_chunk_hdr(const __global ulong* table) {
+    const uint max_chunks = (uint)table[2];
+    const uint granule_shift = (uint)table[4];
+    const uint max_granules = (uint)table[6];
+    return (uint3)(max_chunks, granule_shift, 16u + ((max_granules + 1u) >> 1));
+}
+#    define DEC_K_OFF(gbid) ((size_t)pa_dec_chunk_page(kv_chunk_table, pa_chunk_hdr, kv_layer_idx, 0u, (gbid), (ulong)key_cache, \
+                                                      (long)sizeof(INPUT1_TYPE), \
+                                                      (long)KV_HEADS_NUM * ADJUSTED_K_HEAD_SIZE * ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE) + \
+                             (size_t)kv_head_idx * ADJUSTED_K_HEAD_SIZE * ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE)
+#    define DEC_V_OFF(gbid) ((size_t)pa_dec_chunk_page(kv_chunk_table, pa_chunk_hdr, kv_layer_idx, 1u, (gbid), (ulong)value_cache, \
+                                                      (long)sizeof(INPUT2_TYPE), \
+                                                      (long)KV_HEADS_NUM * ADJUSTED_V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE) + \
+                             (size_t)kv_head_idx * ADJUSTED_V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE)
+#else
+#    define DEC_K_OFF(gbid) (((size_t)(gbid) * KV_HEADS_NUM + kv_head_idx) * ADJUSTED_K_HEAD_SIZE * ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE)
+#    define DEC_V_OFF(gbid) (((size_t)(gbid) * KV_HEADS_NUM + kv_head_idx) * ADJUSTED_V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE)
+#endif
+
 __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE)))
 __attribute__((reqd_work_group_size(SUBGROUP_SIZE, SG_PER_WG, 1)))
 KERNEL(sdpa_ocl_decode)(
@@ -379,6 +410,10 @@ KERNEL(sdpa_ocl_decode)(
     const __global INPUT3_TYPE* past_lens,
     const __global INPUT4_TYPE* block_indices,
     const __global INPUT5_TYPE* block_indices_begins,
+#if HAS_CHUNK_TABLE
+    const __global ulong* kv_chunk_table,
+    const uint kv_layer_idx,
+#endif
 #if HAS_SCALE_INPUT
     const __global SCALE_INPUT_TYPE* scale,
 #endif
@@ -441,6 +476,9 @@ KERNEL(sdpa_ocl_decode)(
 #endif
 
     const uint base_block_index = block_indices_begins[seq_idx];
+#if HAS_CHUNK_TABLE
+    const uint3 pa_chunk_hdr = pa_load_chunk_hdr(kv_chunk_table);
+#endif
 
     // ---- Q: Q_PER_WG heads x K_HEAD_SIZE values in registers, lane == head dim, with the scale folded in (as
     // pa_sdpa_opt does).
@@ -538,9 +576,8 @@ KERNEL(sdpa_ocl_decode)(
     unroll_for(uint g = 0; g < KEY_GROUPS; ++g) {
         const uint chunk = sgid * KEY_GROUPS + g;  // == (sg_key0 + g*SUBGROUP_SIZE)/BLOCK_SIZE - partition*CHUNKS
         group_in_range[g] = (swa_start_block + partition_idx * CHUNKS + chunk) < total_blocks_num;
-        const size_t page = (size_t)sub_group_broadcast(my_page, chunk);
-        k_page_off[g] =
-            (page * KV_HEADS_NUM + kv_head_idx) * ADJUSTED_K_HEAD_SIZE * ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE;
+        const uint page = sub_group_broadcast(my_page, chunk);
+        k_page_off[g] = DEC_K_OFF(page);
     }
 
 #if V_COMP_IN_SLM
@@ -549,9 +586,9 @@ KERNEL(sdpa_ocl_decode)(
     INPUT0_TYPE v_sc_g[KEY_GROUPS];
     INPUT0_TYPE v_zp_g[KEY_GROUPS];
     unroll_for(uint g = 0; g < KEY_GROUPS; ++g) {
-        const size_t page = (size_t)sub_group_broadcast(my_page, sgid * KEY_GROUPS + g);
+        const uint page = sub_group_broadcast(my_page, sgid * KEY_GROUPS + g);
         const __global INPUT0_TYPE* v_comp = (const __global INPUT0_TYPE*)(value_cache +
-            (page * KV_HEADS_NUM + kv_head_idx) * ADJUSTED_V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE + V_COMP_OFF);
+            DEC_V_OFF(page) + V_COMP_OFF);
         const bool v_valid = sg_key0 + g * SUBGROUP_SIZE + lane < seq_len;
         v_sc_g[g] = v_valid ? v_comp[lane] : (INPUT0_TYPE)0;
         v_zp_g[g] = v_valid ? v_comp[PAGED_ATTENTION_BLOCK_SIZE + lane] : (INPUT0_TYPE)0;
@@ -869,8 +906,8 @@ KERNEL(sdpa_ocl_decode)(
 #if USE_PREFETCH_V && USE_2D_BLOCK_IO_V
     intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);
     unroll_for(uint i = 0; i < (PREFETCH_DIST < CHUNKS_PER_KEY_SG ? PREFETCH_DIST : CHUNKS_PER_KEY_SG); ++i) {
-        const size_t pf_page = (size_t)sub_group_broadcast(my_page, key_slot * CHUNKS_PER_KEY_SG + i);
-        PREFETCH_V_TILE((pf_page * KV_HEADS_NUM + kv_head_idx) * ADJUSTED_V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE, dim_slot);
+        const uint pf_page = sub_group_broadcast(my_page, key_slot * CHUNKS_PER_KEY_SG + i);
+        PREFETCH_V_TILE(DEC_V_OFF(pf_page), dim_slot);
     }
     intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE);
 #else
@@ -914,12 +951,12 @@ KERNEL(sdpa_ocl_decode)(
             const uint chunk = key_slot * CHUNKS_PER_KEY_SG + i;
 #    if USE_PREFETCH_V
             if (i + PREFETCH_DIST < CHUNKS_PER_KEY_SG) {
-                const size_t pf_page = (size_t)sub_group_broadcast(my_page, chunk + PREFETCH_DIST);
-                PREFETCH_V_TILE((pf_page * KV_HEADS_NUM + kv_head_idx) * ADJUSTED_V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE, cd);
+                const uint pf_page = sub_group_broadcast(my_page, chunk + PREFETCH_DIST);
+                PREFETCH_V_TILE(DEC_V_OFF(pf_page), cd);
             }
 #    endif
-            const size_t page = (size_t)sub_group_broadcast(my_page, chunk);
-            const size_t v_page_off = (page * KV_HEADS_NUM + kv_head_idx) * ADJUSTED_V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE;
+            const uint page = sub_group_broadcast(my_page, chunk);
+            const size_t v_page_off = DEC_V_OFF(page);
             H_VEC_TYPE pv = slm_p[chunk * SUBGROUP_SIZE + lane];
 #    if V_COMP_IN_SLM
             const MAKE_VECTOR_TYPE(INPUT0_TYPE, DPAS_K) vzp = vload16(0, slm_vzp + chunk * SUBGROUP_SIZE);
@@ -977,8 +1014,8 @@ KERNEL(sdpa_ocl_decode)(
     }
     unroll_for(uint i = 0; i < CHUNKS_PER_KEY_SG; ++i) {
         const uint chunk = key_slot * CHUNKS_PER_KEY_SG + i;
-        const size_t page = (size_t)sub_group_broadcast(my_page, chunk);
-        const size_t v_page_off = (page * KV_HEADS_NUM + kv_head_idx) * ADJUSTED_V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE;
+        const uint page = sub_group_broadcast(my_page, chunk);
+        const size_t v_page_off = DEC_V_OFF(page);
         H_VEC_TYPE pv = slm_p[chunk * SUBGROUP_SIZE + lane];
 #    if V_COMP_IN_SLM
         const MAKE_VECTOR_TYPE(INPUT0_TYPE, DPAS_K) vzp = vload16(0, slm_vzp + chunk * SUBGROUP_SIZE);
@@ -1043,14 +1080,14 @@ KERNEL(sdpa_ocl_decode)(
             const uint chunk = key_slot * CHUNKS_PER_KEY_SG + i;
 #if USE_PREFETCH_V && USE_2D_BLOCK_IO_V
             if (i + PREFETCH_DIST < CHUNKS_PER_KEY_SG) {
-                const size_t pf_page = (size_t)sub_group_broadcast(my_page, chunk + PREFETCH_DIST);
-                PREFETCH_V_TILE((pf_page * KV_HEADS_NUM + kv_head_idx) * ADJUSTED_V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE, cd);
+                const uint pf_page = sub_group_broadcast(my_page, chunk + PREFETCH_DIST);
+                PREFETCH_V_TILE(DEC_V_OFF(pf_page), cd);
             }
 #endif
             // One chunk is one page, clamped to page 0 when out of range; such a chunk's probabilities are zero (or stage 1
             // drops the whole partition), so nothing it reads reaches the output.
-            const size_t page = (size_t)sub_group_broadcast(my_page, chunk);
-            const size_t v_page_off = (page * KV_HEADS_NUM + kv_head_idx) * ADJUSTED_V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE;
+            const uint page = sub_group_broadcast(my_page, chunk);
+            const size_t v_page_off = DEC_V_OFF(page);
 
             // A operand: lane == key within the chunk, which is how slm_p was written.
             H_VEC_TYPE pv = slm_p[chunk * SUBGROUP_SIZE + lane];

@@ -521,6 +521,7 @@ JitConstants SDPAOclDecodeGenerator::get_jit_constants(const RuntimeParams& para
     jit.make("K_HEAD_SIZE", desc->k_head_size);
     jit.make("V_HEAD_SIZE", desc->v_head_size);
 
+    jit.make("HAS_CHUNK_TABLE", desc->has_chunk_table ? 1 : 0);
     jit.make("IS_KV_COMPRESSED", c.compressed ? 1 : 0);
     jit.make("IS_KV_U4", c.kv_u4 ? 1 : 0);
     jit.make("IS_KEY_BY_CHANNEL", c.by_channel ? 1 : 0);
@@ -581,6 +582,11 @@ Arguments SDPAOclDecodeGenerator::get_arguments_desc(const RuntimeParams& params
     args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::PAST_LENS});
     args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES});
     args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES_BEGINS});
+    if (desc->has_chunk_table) {
+        // The table input must be directly followed by the layer-index scalar (USM pointer registration).
+        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::KV_CHUNK_TABLE});
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 0});
+    }
     if (!desc->scale_val.has_value()) {
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::SCALE});
     }
@@ -604,6 +610,11 @@ DispatchDataFunc SDPAOclDecodeGenerator::get_dispatch_data_func() const {
         auto& wgs = kd.params.workGroups;
         const auto desc = params.typed_desc<paged_attention>();
         const auto* rtp = static_cast<const PagedAttentionRuntimeParams*>(rt_params);
+
+        auto& scalars = kd.params.scalars;
+        scalars.resize(1);
+        scalars[0].t = ScalarDescriptor::Types::UINT32;
+        scalars[0].v.u32 = static_cast<uint32_t>(desc->kv_cache_layer_index);
 
         // One query token per sequence in GENERATE, so dim 0 of the query is the sequence count.
         const size_t total_tokens = params.input_layouts[PagedAttentionInputIdx::QUERY].get_partial_shape()[0].get_length();
