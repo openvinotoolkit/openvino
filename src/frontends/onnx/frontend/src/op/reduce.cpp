@@ -8,8 +8,10 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/exp.hpp"
 #include "openvino/op/identity.hpp"
+#include "openvino/op/is_inf.hpp"
 #include "openvino/op/log.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/range.hpp"
@@ -20,6 +22,7 @@
 #include "openvino/op/reduce_min.hpp"
 #include "openvino/op/reduce_prod.hpp"
 #include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
@@ -170,6 +173,12 @@ ov::OutputVector onnx_reduce_log_sum_exp_stable(const ov::frontend::onnx::Node& 
     // original keepdims was false. This follows the pattern from the PyTorch frontend
     // (src/frontends/pytorch/src/op/log.cpp).
     std::shared_ptr<ov::Node> k = std::make_shared<ov::op::v1::ReduceMax>(input, reduction_axes, true);
+    if (!input.get_element_type().is_integral()) {
+        // An infinite k gives inf - inf = nan in (x - k), so use k = 0 for such slices.
+        // Integer inputs have no infinities and are not accepted by IsInf.
+        const auto zero = std::make_shared<v1::ConvertLike>(v0::Constant::create(ov::element::f32, {}, {0}), k);
+        k = std::make_shared<v1::Select>(std::make_shared<v10::IsInf>(k), zero, k);
+    }
     auto input_minus_k = std::make_shared<ov::op::v1::Subtract>(input, k);
     auto exp_node = std::make_shared<ov::op::v0::Exp>(input_minus_k);
     auto sum_node = std::make_shared<ov::op::v1::ReduceSum>(exp_node, reduction_axes, keepdims);
