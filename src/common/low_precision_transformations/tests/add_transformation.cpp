@@ -20,6 +20,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/util/binary_elementwise_arithmetic.hpp"
 #include "ov_lpt_models/add.hpp"
 #include "ov_lpt_models/common/dequantization_operations.hpp"
 #include "ov_ops/type_relaxed.hpp"
@@ -1067,6 +1068,17 @@ protected:
         AddTransformationPdpdBroadcast::SetUp();
         const auto& [inputShape, values] = GetParam();
         model_ref = getModelRef(inputShape, values);
+    }
+
+    void TearDown() override {
+        AddTransformationPdpdBroadcast::TearDown();
+        // FunctionsComparator::ATTRIBUTES cannot compare the type overrides of TypeRelaxed ops, so the broadcasting of
+        // the rebuilt ops is checked here
+        for (const auto& op : model->get_ordered_ops()) {
+            if (const auto eltwise = ov::as_type_ptr<ov::op::util::BinaryElementwiseArithmetic>(op)) {
+                EXPECT_EQ(eltwise->get_autob().m_type, ov::op::AutoBroadcastType::NUMPY) << *eltwise;
+            }
+        }
     }
 };
 
