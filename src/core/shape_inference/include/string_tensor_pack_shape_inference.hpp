@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cmath>
+#include <utility>
 
 #include "openvino/op/string_tensor_pack.hpp"
 #include "utils.hpp"
@@ -29,7 +30,7 @@ static void validate_indices(const size_t input_index,
                     NODE_SHAPE_INFER_CHECK(
                         op,
                         input_shapes,
-                        ov::cmp::le(data->back(), symbols_shape[0].get_length()),
+                        std::cmp_less_equal(data->back(), symbols_shape[0].get_length()),
                         "The biggest index cannot be higher than the amount or characters in symbols input.");
                 }
                 const auto are_indices_ascending = std::is_sorted(data->begin(), data->end());

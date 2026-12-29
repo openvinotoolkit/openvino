@@ -9,6 +9,7 @@ set(OV_UNIT_TEST_UTILS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/mocks/mock_engine/mock_plugin.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mocks/mock_engine/mock_plugin.hpp
     ${CMAKE_CURRENT_LIST_DIR}/mocks/openvino/runtime/mock_iasync_infer_request.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/mocks/openvino/runtime/mock_iattention_cache.hpp
     ${CMAKE_CURRENT_LIST_DIR}/mocks/openvino/runtime/mock_icompiled_model.hpp
     ${CMAKE_CURRENT_LIST_DIR}/mocks/openvino/runtime/mock_icore.hpp
     ${CMAKE_CURRENT_LIST_DIR}/mocks/openvino/runtime/mock_iplugin.hpp
