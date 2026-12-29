@@ -45,6 +45,8 @@
 #include "scaled_dot_product_attention_inst.h"
 #include "sparse_pa_inst.h"
 #include "sparse_sdpa_inst.h"
+#include "tp_allreduce_inst.h"
+#include "tp_gather_inst.h"
 
 using namespace cldnn;
 
@@ -251,7 +253,7 @@ bool concat_in_place_optimization::match(const program_node& concat_node,
             }
 
             for (const auto& fused_op : pred_params[idx].fused_desc) {
-                auto add_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(*pred.first, fused_op);
+                auto add_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(*pred.first, fused_op, onednn_eltwise_fusing_helpers::add_fusing_query::guard_superset);
                 if (add_type == add_fusing_type::sum) {
                     return false;
                 }
@@ -671,6 +673,9 @@ bool crop_in_place_optimization::match(const program_node& node,
             return false;
         }
 #endif
+        if (user->is_type<tp_allreduce>() || user->is_type<tp_gather>()) {
+            return false;
+        }
         // Fused MVN/RMS + DynamicQuantize kernels assume unpadded contiguous rows.
         if ((user->is_type<rms>() || user->is_type<mvn>()) && has_fused_dynamic_quantize(*user)) {
             return false;

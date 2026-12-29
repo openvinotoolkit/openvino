@@ -58,6 +58,7 @@
 #include "nodes/subgraph.h"
 #include "nodes/tensoriterator.h"
 #include "openvino/core/except.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_output.hpp"
@@ -596,6 +597,13 @@ void Graph::CreatePrimitivesAndExecConstants() const {
 static bool isReorderAvailable(const MemoryDescPtr& parentDesc,
                                const MemoryDescPtr& childDesc,
                                const dnnl::engine& eng) {
+    // oneDNN's f4_e2m1 reorder requires an even number of elements, which a dynamic shape cannot guarantee.
+    // Fall back to Convert (cpu_convert) so odd runtime sizes are handled safely.
+    if ((!parentDesc->isDefined() || !childDesc->isDefined()) &&
+        (parentDesc->getPrecision() == ov::element::f4e2m1 || childDesc->getPrecision() == ov::element::f4e2m1)) {
+        return false;
+    }
+
     auto definedParentDesc = parentDesc->isDefined() ? parentDesc : MemoryDescUtils::makeDummyDesc(*parentDesc);
     memory::desc srcMemDesc = MemoryDescUtils::convertToDnnlMemoryDesc(definedParentDesc)->getDnnlDesc();
 
@@ -1315,11 +1323,15 @@ void Graph::PullOutputData(std::unordered_map<std::size_t, ov::SoPtr<ITensor>>& 
 
         auto srcPrec = intr_blob.getPrecision();
         auto dstPrec = ext_blob->get_element_type();
-        OPENVINO_ASSERT(srcPrec != dstPrec || ext_blob->get_byte_size() == intr_blob.getSize(),
+        // u1 memory is allocated one byte per element, but its data is bit-packed
+        const auto intr_data_size = srcPrec == element::u1
+                                        ? ov::util::get_memory_size(srcPrec, intr_blob.getShape().getElementsCount())
+                                        : intr_blob.getSize();
+        OPENVINO_ASSERT(srcPrec != dstPrec || ext_blob->get_byte_size() == intr_data_size,
                         "Output tensor byte size is not equal model output byte size (",
                         ext_blob->get_byte_size(),
                         "!=",
-                        intr_blob.getSize(),
+                        intr_data_size,
                         ").");
 
         void* ext_blob_ptr = ext_blob->data();
@@ -1353,7 +1365,7 @@ void Graph::PullOutputData(std::unordered_map<std::size_t, ov::SoPtr<ITensor>>& 
                             "The precision of the CPU output tensor index",
                             output_index,
                             " is different from the external one");
-            size_t size_to_copy = intr_blob.getSize();
+            size_t size_to_copy = intr_data_size;
             cpu_parallel_memcpy(ext_blob_ptr, intr_blob_ptr, size_to_copy);
         }
     }
@@ -1569,10 +1581,9 @@ public:
         if (origin_nested_levels < 2) {
             parallel_set_max_nested_levels(2);
         }
-        // In OpenMP, an exception that is thrown in a parallel region must be caught and handled in the same region by
-        // the same thread. Therefore, need to pass the error message and throw a new exception outside the parallel
-        // region.
-        const char* what = nullptr;
+        // Capture exceptions separately in each OpenMP section and rethrow after both sections finish.
+        std::exception_ptr paramsError;
+        std::exception_ptr shapesError;
 
 #        pragma omp parallel
 #        pragma omp sections
@@ -1581,20 +1592,16 @@ public:
             {
                 try {
                     updateDynParams(startCounter, stopIndx);
-                } catch (std::exception& e) {
-                    what = e.what();
                 } catch (...) {
-                    what = "[ CPU ] Could not update dynamic parameters.";
+                    paramsError = std::current_exception();
                 }
             }
 #        pragma omp section
             {
                 try {
                     updateShapes(startCounter, stopIndx);
-                } catch (std::exception& e) {
-                    what = e.what();
                 } catch (...) {
-                    what = "[ CPU ] Could not update shapes.";
+                    shapesError = std::current_exception();
                 }
             }
         }
@@ -1603,7 +1610,13 @@ public:
             parallel_set_max_nested_levels(origin_nested_levels);
         }
 
-        OPENVINO_ASSERT(what == nullptr, what);
+        // If both sections fail, propagate only the shape error and discard the parameter error.
+        if (shapesError) {
+            std::rethrow_exception(shapesError);
+        }
+        if (paramsError) {
+            std::rethrow_exception(paramsError);
+        }
     }
 };
 #    endif
@@ -1644,12 +1657,22 @@ template <typename UpdateStrategy>
 void Graph::InferDynamic(SyncInferRequest* request, int numaId, UpdateStrategy&& update) {
     size_t inferCounter = 0;
     for (auto stopIndx : m_executableSyncNodesInds) {
-        std::forward<UpdateStrategy>(update)(stopIndx);
+        try {
+            std::forward<UpdateStrategy>(update)(stopIndx);
 
-        for (; inferCounter < stopIndx; ++inferCounter) {
-            auto& node = m_executableGraphNodes[inferCounter];
-
-            ExecuteNodeWithCatch(node, request, numaId);
+            for (; inferCounter < stopIndx; ++inferCounter) {
+                ExecuteNodeWithCatch(m_executableGraphNodes[inferCounter], request, numaId);
+            }
+        } catch (...) {
+            // Preparation may have changed node state, but cached input shapes are updated only after execution.
+            // Invalidate the remaining nodes so the next inference prepares them even for the same input shapes.
+            for (; inferCounter < stopIndx; ++inferCounter) {
+                const auto& node = m_executableGraphNodes[inferCounter];
+                if (node->isDynamicNode()) {
+                    node->invalidateDynamicPreparationCache();
+                }
+            }
+            throw;
         }
     }
 }

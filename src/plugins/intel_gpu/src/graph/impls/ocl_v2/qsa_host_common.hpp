@@ -29,17 +29,11 @@
 namespace ov::intel_gpu::ocl::qsa {
 
 /// Marks one stage's dispatch data and kernel arguments (incl. scalars) for recomputation.
+/// The QSA dispatch data depends on shapes only (the kernels read past_lens and key_length from GPU memory), so the
+/// execution flags decide when to refresh it, as for any PrimitiveImplOCL. Only the row chunks of one call need more.
 inline void force_stage_refresh(Stage& stage) {
     stage.kd.need_dispatch_data_update = true;
     stage.kd.need_args_update = true;
-}
-
-/// For impls whose work sizes/scalars depend on runtime input VALUES (e.g. past_lens), which change between
-/// same-shape calls without raising SHAPE_CHANGED.
-inline void force_stages_refresh(PrimitiveImplOCL& impl) {
-    for (auto* stage : impl._stages) {
-        force_stage_refresh(*stage);
-    }
 }
 
 /// The debug option QSA_OCL_DISABLE_XMX routes every stage to the scalar kernels (for testing them on XMX hardware).
@@ -135,7 +129,7 @@ inline size_t score_chunk_rows(size_t tokens, size_t capacity_rows, bool whole_t
 /// begin mid-tile: tiles <= sum_j ceil(m_j / T) + 1 <= ceil(n / T) + k + 1 <= ceil(n / T) + 2k for k >= 1 (T = dpas_query_tile).
 /// These tiles are consecutive from the one holding chunk_row_begin, where the scorer starts. Each of them holds at least one
 /// row of the chunk, so `rows` is a second bound.
-/// The stages are re-dispatched per chunk, hence the explicit refresh.
+/// With several chunks the stages are re-dispatched per chunk, hence the refresh; a single chunk keeps its rows.
 /// `execute_stage(events, stage)` runs one stage of the owning impl.
 template <class RuntimeParams, class SequencesInChunk, class ExecuteStage>
 cldnn::event::ptr run_score_chunks(RuntimeParams& rtp,
@@ -144,22 +138,35 @@ cldnn::event::ptr run_score_chunks(RuntimeParams& rtp,
                                    Stage& finalizer,
                                    SequencesInChunk&& sequences_in_chunk,
                                    ExecuteStage&& execute_stage) {
+    const bool chunked = rtp.num_tokens > rtp.chunk_rows;
     for (size_t begin = 0; begin < rtp.num_tokens; begin += rtp.chunk_rows) {
         rtp.chunk_row_begin = begin;
         rtp.chunk_row_end = std::min<size_t>(rtp.num_tokens, begin + rtp.chunk_rows);
         const size_t rows = rtp.chunk_row_end - rtp.chunk_row_begin;
         rtp.chunk_tile_count =
             std::min({rtp.score_tile_count, rows, (rows + dpas_query_tile - 1) / dpas_query_tile + 2 * static_cast<size_t>(sequences_in_chunk(rows))});
-        force_stage_refresh(scorer);
-        force_stage_refresh(finalizer);
+        if (chunked) {
+            force_stage_refresh(scorer);
+            force_stage_refresh(finalizer);
+        }
         auto scored = execute_stage({last}, scorer);
         last = execute_stage({scored}, finalizer);
     }
     return last;
 }
 
-/// Most subgroups of a top-k work-group (sizes its SLM) and the count used by the longest rows.
+/// Blocks per partition of qsa_indexer_score_partition.cl, the decode scorer and the scorer of the prefill without XMX: one
+/// QSA_U chunk (8 blocks) per subgroup, so that a decode row of a long context spreads over enough subgroups to stream the
+/// summaries.
+constexpr size_t score_partition_blocks = 8;
+
+/// Most subgroups of a prefill top-k work-group, whose size depends on the row length (topk_wg_subgroups()): the longest rows
+/// take this many, and it sizes that kernel's SLM. The decode work-group has topk_decode_subgroups.
 constexpr size_t topk_max_subgroups = 16;
+
+/// Subgroups of the decode top-k work-group (one latency-bound work-group per row): 32 hide more of the per-probe latency
+/// than 16 (8352 blocks: 18.3 vs 20.3 us on a discrete GPU), 64 are slower again.
+constexpr size_t topk_decode_subgroups = 32;
 
 /// Subgroups of the top-k work-group for rows of at most max_blocks blocks: ~16 keys per lane on the longest row (fewer
 /// barriers and idle lanes on short rows). With topk_reg_keys keys per lane, 16 subgroups keep 16K blocks in registers.
