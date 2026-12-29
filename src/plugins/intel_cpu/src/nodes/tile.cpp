@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/cpu_memcpy.h"
+#include "cpu_parallel.hpp"
 #include "cpu_types.h"
 #include "graph_context.h"
 #include "memory_desc/cpu_memory_desc.h"
@@ -179,56 +180,46 @@ void Tile::execute(const dnnl::stream& strm) {
 }
 
 void Tile::plainExecute([[maybe_unused]] const dnnl::stream& strm) {
-    if (noTiling) {
-        return;
-    }
-
     const auto& srcMemory = getParentEdgeAt(TILE_INPUT)->getMemory();
 
     const auto* src_ptr = srcMemory.getDataAs<const uint8_t>();
     auto* dst_ptr = getDstDataAtPortAs<uint8_t>(0);
+    const size_t dataSize = srcMemory.getDesc().getPrecision().size();
 
-    auto m_inner_dim = 1;
-    auto m_outer_dim = 1;
-    auto inDims = srcMemory.getStaticDims();
-    for (int i = 0; i < axis; i++) {
-        m_outer_dim *= static_cast<int>(inDims[i]);
-    }
-    for (int i = axis; i < static_cast<int>(inDims.size()); i++) {
-        m_inner_dim *= static_cast<int>(inDims[i]);
-    }
+    // dims in the order they are stored in memory, the same as in prepareParams()
+    auto inDims = getBlockedDims(getBaseMemDescAtInputPort(TILE_INPUT), srcMemory.getStaticDims());
+    const auto outDims = getBlockedDims(getBaseMemDescAtOutputPort(0), getChildEdgeAt(0)->getMemory().getStaticDims());
 
-    auto MB = static_cast<int>(srcMemory.getStaticDims()[0]);
-    if (axis > 0) {
-        m_outer_dim /= static_cast<int>(inDims[0]);
-        m_outer_dim *= MB;
-    } else {
-        m_inner_dim /= static_cast<int>(inDims[0]);
-        m_inner_dim *= MB;
+    while (inDims.size() < outDims.size()) {
+        inDims.insert(inDims.begin(), 1);
     }
 
-    if (m_inner_dim == 1 && m_outer_dim % 8 == 0 && srcMemory.getDesc().hasLayoutType(LayoutType::nCsp8c)) {
-        /*
-         * We may enable tile processing directly to appropriate output format (nChw8c)
-         */
-        m_inner_dim *= 8;
-        m_outer_dim /= 8;
-    } else if (m_inner_dim == 1 && m_outer_dim % 16 == 0 && srcMemory.getDesc().hasLayoutType(LayoutType::nCsp16c)) {
-        /*
-         * We may enable tile processing directly to appropriate output format (nChw16c)
-         */
-        m_inner_dim *= 16;
-        m_outer_dim /= 16;
+    const auto stride = calculateDenseStrides(inDims);
+
+    size_t outSize = 1;
+    for (const auto dim : outDims) {
+        outSize *= dim;
     }
 
-    m_inner_dim *= static_cast<int>(srcMemory.getDesc().getPrecision().size());
-    for (int i = 0; i < m_outer_dim; ++i) {
-        for (int t = 0; t < tiles; ++t) {
-            cpu_memcpy(dst_ptr, src_ptr, m_inner_dim);
-            dst_ptr += m_inner_dim;
+    if (outSize == 0) {
+        return;
+    }
+
+    // the last dim is contiguous in memory, so it is copied as a whole
+    const size_t rowSize = inDims.back();
+    context->getCpuParallel()->parallel_for(outSize / rowSize, [&](size_t row) {
+        const size_t o = row * rowSize;
+        size_t rest = o;
+        size_t i = 0;
+
+        for (int d = static_cast<int>(outDims.size()) - 1; d >= 0; d--) {
+            const size_t position = rest % outDims[d];
+            rest = rest / outDims[d];
+            i += (position % inDims[d]) * stride[d];
         }
-        src_ptr += m_inner_dim;
-    }
+
+        cpu_memcpy(dst_ptr + o * dataSize, src_ptr + i * dataSize, rowSize * dataSize);
+    });
 }
 
 bool Tile::created() const {
