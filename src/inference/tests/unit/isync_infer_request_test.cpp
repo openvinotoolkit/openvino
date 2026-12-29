@@ -273,6 +273,19 @@ TEST_F(ISyncInferRequestPassThroughTest, OutputSetToInputTensorIsShared) {
     request->set_tensor(model->output(0), input);
 
     EXPECT_TRUE(request->is_passthrough_shared(0));
+
+    // another tensor with the same view of the input memory
+    request->set_tensor(model->output(0), ov::make_tensor(ov::element::f32, ov::Shape{2}, input->data()));
+    EXPECT_TRUE(request->is_passthrough_shared(0));
+}
+
+TEST_F(ISyncInferRequestPassThroughTest, OutputWithOtherViewOfInputMemoryIsNotShared) {
+    std::vector<float> buffer(4);
+    request->set_tensor(model->input(0), ov::make_tensor(ov::element::f32, ov::Shape{2}, buffer.data()));
+    request->set_tensor(model->output(0),
+                        ov::make_tensor(ov::element::f32, ov::Shape{2}, buffer.data(), ov::Strides{2 * sizeof(float)}));
+
+    EXPECT_FALSE(request->is_passthrough_shared(0));
 }
 
 TEST_F(ISyncInferRequestPassThroughTest, OutputThenInputKeepsBothTensors) {

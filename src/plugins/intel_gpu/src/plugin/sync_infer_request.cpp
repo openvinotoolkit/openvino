@@ -641,8 +641,11 @@ void SyncInferRequest::wait() {
             output_tensor_wrapper = outputs->at(port_idx);
         }
         auto output_tensor = output_tensor_wrapper.ptr;
-        // the output is the input tensor, nothing to copy
-        if (is_passthrough_shared(port_idx)) {
+        if (const auto input_idx = get_passthrough_input(port_idx); input_idx && !is_batched_input(m_input_ports_map.at(*input_idx))) {
+            // the device output can have a lower precision than the input
+            if (!is_passthrough_shared(port_idx)) {
+                get_tensor(m_input_ports_map.at(*input_idx))->copy_to(output_tensor);
+            }
             continue;
         }
         auto remote_tensor_impl_ptr = std::dynamic_pointer_cast<RemoteTensorImpl>(output_tensor);

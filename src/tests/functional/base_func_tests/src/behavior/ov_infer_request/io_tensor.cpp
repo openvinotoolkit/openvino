@@ -384,7 +384,7 @@ TEST_P(OVInferRequestIOTensorTest, PassThroughOutputFollowsInputRebind) {
     check_reference(second, out0, request.get_output_tensor(1));
 }
 
-TEST_P(OVInferRequestIOTensorTest, PassThroughOutputBoundToInputTensor) {
+TEST_P(OVInferRequestIOTensorTest, PassThroughOutputKeepsInputPrecision) {
     auto model = make_passthrough_model(ov::element::f64);
     auto request =
         utils::PluginCache::get().core()->compile_model(model, target_device, configuration).create_infer_request();
@@ -403,6 +403,13 @@ TEST_P(OVInferRequestIOTensorTest, PassThroughOutputBoundToInputTensor) {
 
     EXPECT_EQ(request.get_output_tensor(0).data(), tensor.data());
     utils::compare(expected, tensor, 0.0, 0.0);
+
+    ov::Tensor output(tensor.get_element_type(), tensor.get_shape());
+    request.set_output_tensor(0, output);
+    OV_ASSERT_NO_THROW(request.infer());
+
+    utils::compare(expected, tensor, 0.0, 0.0);
+    utils::compare(expected, output, 0.0, 0.0);
 }
 
 std::string OVInferRequestIOTensorSetPrecisionTest::getTestCaseName(const testing::TestParamInfo<OVInferRequestSetPrecisionParams>& obj) {

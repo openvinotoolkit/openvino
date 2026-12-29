@@ -33,7 +33,10 @@ bool is_same_memory(const ov::SoPtr<ov::ITensor>& lhs, const ov::SoPtr<ov::ITens
         return false;
     }
     // empty tensors can have the same (null) data pointer
-    return lhs->get_byte_size() != 0 && lhs->data() == rhs->data();
+    return lhs->get_byte_size() != 0 && lhs->data() == rhs->data() &&
+           lhs->get_element_type() == rhs->get_element_type() && lhs->get_shape() == rhs->get_shape() &&
+           (lhs->is_continuous() ? rhs->is_continuous()
+                                 : !rhs->is_continuous() && lhs->get_strides() == rhs->get_strides());
 }
 void check_batched_tensors(const ov::Output<const ov::Node>& input,
                            const std::vector<ov::SoPtr<ov::ITensor>>& tensors) {

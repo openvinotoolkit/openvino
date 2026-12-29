@@ -480,7 +480,7 @@ Example:
         <filters>
             <filter>.*OVInferRequestIOTensorTest.PassThroughOutputNotBoundSharesInput.*</filter>
             <filter>.*OVInferRequestIOTensorTest.PassThroughOutputFollowsInputRebind.*</filter>
-            <filter>.*OVInferRequestIOTensorTest.PassThroughOutputBoundToInputTensor.*</filter>
+            <filter>.*OVInferRequestIOTensorTest.PassThroughOutputKeepsInputPrecision.*</filter>
         </filters>
     </skip_config>
 
