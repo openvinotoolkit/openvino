@@ -311,6 +311,70 @@ TEST_P(WeightsBankTest, WeightSharingAndLegacyFormatsMatchAndRoundtrip) {
     expect_banks_equal(weight_sharing, restored_original_from_ov_ws);
 }
 
+// Off-device (offline compile) weights stay in host memory under an in-memory key and reach the blob as the
+// un-indexed "NPU" bank, in both the legacy and the weight-sharing serializer. NPUW_WEIGHTS_BANK_ALLOC (the
+// parameter) must not capture them.
+TEST_P(WeightsBankTest, OffDeviceWeightsAreWrittenAsNpuInBothFormats) {
+    using ov::npuw::s11n::read;
+    using ov::npuw::s11n::write;
+    using ov::npuw::weights::Bank;
+    using ov::npuw::weights::kOffDeviceBank;
+    using ov::npuw::weights::LazyTensor;
+
+    const auto& alloc_device = GetParam();
+    auto first = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{2}, std::vector<float>{1.0f, 2.0f});
+    auto second =
+        std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{2}, std::vector<float>{3.0f, 4.0f});
+
+    auto context = std::make_shared<ov::weight_sharing::Context>();
+    TestBank legacy(m_core, alloc_device, "legacy-offline");
+    TestBank shared(m_core, alloc_device, "shared-offline", context);
+
+    EXPECT_CALL(*m_core, get_default_context(testing::_)).Times(0);  // no remote context for host memory
+    std::set<UID_Type> uids;
+    for (const auto& constant : {first, second}) {
+        const auto uid = legacy.registerLT(LazyTensor(constant), kOffDeviceBank);
+        ASSERT_EQ(uid, shared.registerLT(LazyTensor(constant), kOffDeviceBank));
+        uids.insert(uid);
+    }
+    legacy.evaluate_and_allocate();
+    shared.evaluate_and_allocate();
+    testing::Mock::VerifyAndClearExpectations(m_core.get());
+
+    for (const auto uid : uids) {
+        EXPECT_FALSE(legacy.is_remote(uid));
+        EXPECT_FALSE(shared.is_remote(uid));
+    }
+    // the shared weight sources carry the wire key ("NPU"), not "CPU" and not the alloc override
+    ASSERT_NO_FATAL_FAILURE(expect_runtime_weight_sources(shared, uids, context->m_runtime_sources, "NPU"));
+
+    std::stringstream legacy_stream;
+    std::stringstream shared_stream;
+    write(legacy_stream, legacy);
+    write(shared_stream, shared);
+    ASSERT_EQ(legacy_stream.str(), shared_stream.str());  // both serializers agree
+    EXPECT_EQ(std::string::npos, shared_stream.str().find("OFF_DEVICE"));
+    EXPECT_NE(std::string::npos, shared_stream.str().find("NPU"));
+
+    // Any reader resolves the un-indexed "NPU" bank for NPU.<n>, never for CPU
+    Bank restored(m_core, "", "restored");
+    auto restored_context = std::make_shared<ov::weight_sharing::Context>();
+    Bank restored_shared(m_core, "", "restored-shared", restored_context);
+    std::stringstream for_restored(shared_stream.str());
+    std::stringstream for_restored_shared(shared_stream.str());
+    read(for_restored, restored);
+    read(for_restored_shared, restored_shared);
+    for (const auto uid : uids) {
+        for (const std::string dev : {"NPU", "NPU.0", "NPU.5010"}) {
+            const auto expected = read_f32(legacy.get(uid, kOffDeviceBank));
+            EXPECT_EQ(expected, read_f32(restored.get(uid, dev)));
+            EXPECT_EQ(expected, read_f32(restored_shared.get(uid, dev)));
+        }
+        EXPECT_ANY_THROW(restored.get(uid, "CPU"));
+        EXPECT_ANY_THROW(restored_shared.get(uid, "CPU"));
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(Devices,
                          WeightsBankTest,
                          ::testing::Values("CPU", "NPU"),
