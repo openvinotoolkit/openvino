@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "primitive_base.hpp"
+#include <algorithm>
 
-#include "rms_inst.h"
-#include "rms/rms_kernel_selector.h"
+#include "dynamic_quantize_inst.h"
+#include "primitive_base.hpp"
 #include "rms/rms_kernel_ref.h"
+#include "rms/rms_kernel_selector.h"
+#include "rms_inst.h"
 
 namespace cldnn {
 namespace ocl {
@@ -39,10 +41,43 @@ struct rms_impl : typed_primitive_impl_ocl<rms> {
         if (primitive->elementwise_affine) {
             params.inputs.push_back(convert_data_tensor(impl_param.get_input_layout(1)));
         }
+        if (primitive->has_residual_input) {
+            const size_t residual_idx = primitive->elementwise_affine ? 2 : 1;
+            params.inputs.push_back(convert_data_tensor(impl_param.get_input_layout(residual_idx)));
+        }
+        for (size_t i = 1; i < impl_param.output_layouts.size(); ++i) {
+            params.outputs.push_back(convert_data_tensor(impl_param.get_output_layout(i)));
+        }
         params.epsilon = primitive->epsilon;
         params.ov_input_rank = static_cast<int32_t>(impl_param.get_input_layout().get_partial_shape().size());
         params.elementwise_affine = primitive->elementwise_affine;
+        params.has_residual_input = primitive->has_residual_input;
+        params.emit_residual_sum = primitive->emit_residual_sum;
         params.axis = primitive->axis;
+        params.unfused_output_dt = to_data_type(primitive->output_data_types[0].value_or(impl_param.get_input_layout(0).data_type));
+
+        if (impl_param.has_fused_primitives()) {
+            const auto dq_it = std::find_if(impl_param.fused_desc.begin(), impl_param.fused_desc.end(), [](const fused_primitive_desc& f) {
+                return f.is_type<dynamic_quantize>();
+            });
+            if (dq_it != impl_param.fused_desc.end()) {
+                params.unfused_output_dt = to_data_type(dq_it->input_layout.data_type);
+                if (impl_param.prog != nullptr && impl_param.prog->has_node(primitive->id)) {
+                    const auto& rms_node = impl_param.prog->get_node(primitive->id);
+                    params.dq_dynamic_node = rms_node.is_dynamic();
+                    if (rms_node.is_dynamic()) {
+                        const auto& input_shape = impl_param.get_input_layout(0).get_partial_shape();
+                        const size_t data_size = input_shape.rank().is_static() && input_shape.size() > 0 && input_shape.rbegin()->is_static()
+                                                     ? static_cast<size_t>(input_shape.rbegin()->get_length())
+                                                     : 0;
+                        // the same threshold as the output layouts, see rms_inst::calc_output_layouts
+                        if (const auto fc_users = get_rms_dynamic_quantize_fc_users(rms_node, data_size)) {
+                            params.dq_skip_threshold = fc_users->skip_threshold;
+                        }
+                    }
+                }
+            }
+        }
         return params;
     }
 
@@ -73,7 +108,6 @@ attach_rms_impl::attach_rms_impl() {
         data_types::f16,
         data_types::bf16,
         data_types::i32,
-        // Published by a fused symmetric int8 dynamic quantize.
         data_types::i8,
         data_types::f8e4m3,
         data_types::f8e5m2

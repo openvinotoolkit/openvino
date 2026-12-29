@@ -48,6 +48,7 @@
 #include "lora_inst.h"
 #include "mutable_data_inst.h"
 #include "non_max_suppression_inst.h"
+#include "ov_ops/dynamic_quantize.hpp"
 #include "paged_attention_inst.h"
 #include "permute_inst.h"
 #include "pooling_inst.h"
@@ -1495,6 +1496,16 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
                         updated_layouts[i] = dyn_quan_layouts[i];
                         updated_output_layouts[i] = dyn_quan_layouts[i];
                     }
+                } else if (dep_idx == 0 && updated_layouts.size() > 1 && get_node().has_fused_primitives() &&
+                           get_node().get_fused_primitives().back().is_type<dynamic_quantize>()) {
+                    // the outputs of a fused dynamic quantize follow the shape of the reallocated data output
+                    ov::op::internal::DynamicQuantize dq_op;
+                    dq_op.set_attrs(get_node().get_fused_primitives().back().typed_desc<dynamic_quantize>()->attrs);
+                    const auto dq_shapes = ov::op::internal::DynamicQuantize::shape_infer(&dq_op, {updated_layouts[0].get_partial_shape()});
+                    for (size_t i = 1; i < dq_shapes.size() && i < updated_layouts.size(); ++i) {
+                        updated_layouts[i].set_partial_shape(dq_shapes[i]);
+                        updated_output_layouts[i].set_partial_shape(dq_shapes[i]);
+                    }
                 }
             }
         }
@@ -1576,6 +1587,16 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
     }
 
     int32_t tmp_prealloc_count = get_prealloc_iter_num();
+    for (size_t i = 0; i < actual_layouts.size(); ++i) {
+        if (_outputs[i] && _outputs[i]->get_layout().data_type != actual_layouts[i].data_type) {
+            const size_t new_bw = ov::element::Type(actual_layouts[i].data_type).bitwidth();
+            if (_outputs[i]->get_mem_tracker() != nullptr && new_bw > 0) {
+                _max_output_layout_count[i] = (_outputs[i]->get_mem_tracker()->size() * 8) / new_bw;
+            } else if (new_bw > 0) {
+                _max_output_layout_count[i] = (_max_output_layout_count[i] * ov::element::Type(_outputs[i]->get_layout().data_type).bitwidth()) / new_bw;
+            }
+        }
+    }
     // Small buffers are kept: when the shape alternates (e.g. LLM prefill <-> decode), reallocating them on every switch
     // costs more host time than the memory it frees.
     const size_t reclaim_min_size = get_config().get_output_reclaim_min_size();
@@ -1996,35 +2017,66 @@ void primitive_inst::fill_shape_info_data(const layout& runtime_layout, const la
     }
 }
 
-void primitive_inst::set_shape_info_memory(memory::ptr addr) {
-    _shape_info_memory = addr;
+void primitive_inst::set_shape_info_memory(memory::ptr addr, memory::ptr staging_addr) {
+    _shape_info_device_slots.fill(nullptr);
+    _shape_info_device_slots[0] = addr;
+    _shape_info_memory = std::move(addr);
+    _shape_info_staging_memory = std::move(staging_addr);
+    reset_shape_info_slots();
+}
+
+void primitive_inst::set_shape_info_memory(const std::array<memory::ptr, kShapeInfoDeviceSlots>& dev_slots, memory::ptr staging_addr) {
+    _shape_info_device_slots = dev_slots;
+    _shape_info_memory = _shape_info_device_slots[0];
+    _shape_info_staging_memory = std::move(staging_addr);
+    reset_shape_info_slots();
 }
 
 void primitive_inst::allocate_shape_info_memory() {
-    int64_t shape_elements = get_node().get_total_shape_info_size();
-    _shape_info_memory = get_network().get_engine().allocate_memory(layout{{shape_elements}, data_types::i32, format::bfyx}, false);
+    const int64_t shape_elements = get_node().get_total_shape_info_size();
+    auto& engine = get_network().get_engine();
+    auto& stream = get_network().get_stream();
+    _shape_info_device_slots.fill(nullptr);
+    reset_shape_info_slots();
+
+    if (shape_elements > 0 && should_stage_shape_info_to_device(engine, stream)) {
+        const int64_t slot_elems = align_to(shape_elements, kShapeInfoElementAlignment);
+        const size_t slot_byte_stride = static_cast<size_t>(slot_elems) * sizeof(int32_t);
+        auto backing_dev = engine.allocate_memory(layout{{slot_elems * static_cast<int64_t>(kShapeInfoDeviceSlots)}, data_types::i32, format::bfyx},
+                                                  allocation_type::usm_device,
+                                                  false);
+        for (size_t slot_idx = 0; slot_idx < kShapeInfoDeviceSlots; ++slot_idx) {
+            _shape_info_device_slots[slot_idx] =
+                engine.create_subbuffer(*backing_dev, layout{{shape_elements}, data_types::i32, format::bfyx}, slot_idx * slot_byte_stride);
+        }
+        _shape_info_memory = _shape_info_device_slots[0];
+        _shape_info_staging_memory =
+            engine.allocate_memory(layout{{shape_elements * static_cast<int64_t>(kShapeInfoStagingSlots)}, data_types::i32, format::bfyx},
+                                   allocation_type::usm_host,
+                                   false);
+    } else {
+        _shape_info_memory = engine.allocate_memory(layout{{shape_elements}, data_types::i32, format::bfyx}, false);
+        _shape_info_device_slots[0] = _shape_info_memory;
+        _shape_info_staging_memory = nullptr;
+    }
 }
 
 void primitive_inst::update_shape_info_tensor(const kernel_impl_params& params) {
-    if (!_shape_info_memory) {
-        allocate_shape_info_memory();
-    }
-
-    mem_lock<int32_t> lock(_shape_info_memory, get_network().get_stream());
-    auto* shape_info_ptr = lock.data();
-    size_t offset = 0;
-    for (size_t i = 0; i < get_node().get_dependencies().size(); i++) {
-        GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for input[" << i << "]" << std::endl;
-        const auto& node_in_lay = get_node().get_input_layout(i);
-        const auto& runtime_in_lay = params.input_layouts[i];
-        fill_shape_info_data(runtime_in_lay, node_in_lay, shape_info_ptr, offset);
-    }
-    for (size_t i = 0; i < get_node().get_output_layouts().size(); i++) {
-        GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for output[" << i << "]" << std::endl;
-        const auto& node_out_lay = get_node().get_output_layout(i);
-        const auto& runtime_out_lay = params.output_layouts[i];
-        fill_shape_info_data(runtime_out_lay, node_out_lay, shape_info_ptr, offset);
-    }
+    write_shape_info_with([&](int32_t* shape_info_ptr) {
+        size_t offset = 0;
+        for (size_t i = 0; i < get_node().get_dependencies().size(); i++) {
+            GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for input[" << i << "]" << std::endl;
+            const auto& node_in_lay = get_node().get_input_layout(i);
+            const auto& runtime_in_lay = params.input_layouts[i];
+            fill_shape_info_data(runtime_in_lay, node_in_lay, shape_info_ptr, offset);
+        }
+        for (size_t i = 0; i < get_node().get_output_layouts().size(); i++) {
+            GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for output[" << i << "]" << std::endl;
+            const auto& node_out_lay = get_node().get_output_layout(i);
+            const auto& runtime_out_lay = params.output_layouts[i];
+            fill_shape_info_data(runtime_out_lay, node_out_lay, shape_info_ptr, offset);
+        }
+    });
 }
 
 void primitive_inst::update_impl(bool use_async_compilation) {
@@ -3374,15 +3426,18 @@ memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_
         return nullptr;
     }
 
+    auto is_device_alloc = [](allocation_type type) {
+        return type == allocation_type::usm_device || type == allocation_type::cl_mem;
+    };
+
     auto device_mem_acc = [&](size_t a, std::pair<primitive_inst*, int32_t> b) {
         if (!b.first->mem_allocated()) {
             return a;
         }
         auto res = a;
         for (size_t i = 0; i < b.first->outputs_memory_count(); ++i) {
-            if (b.first->output_memory(i).get_allocation_type() == allocation_type::usm_device ||
-                b.first->output_memory(i).get_allocation_type() == allocation_type::cl_mem) {
-                return a + b.first->output_memory().size();
+            if (is_device_alloc(b.first->output_memory(i).get_allocation_type())) {
+                res += b.first->output_memory(i).size();
             }
         }
         return res;
@@ -3397,19 +3452,29 @@ memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_
 
     auto total_device_mem_size = std::accumulate(inst_deps.begin(), inst_deps.end(), size_t(0), device_mem_acc);
     for (const auto& output : _outputs) {
-        if (output->get_allocation_type() == allocation_type::usm_device) {
+        if (is_device_alloc(output->get_allocation_type())) {
             total_device_mem_size += output->size();
         }
     }
 
     int64_t available_device_mem_size = engine.get_device_info().max_global_mem_size - total_device_mem_size;
     // TODO: check if this logic is needed
-    // check if there is any device mem input
+    // check if there is any device mem input or output
     if (engine.supports_allocation(allocation_type::usm_device)) {
         for (const auto& dep : inst_deps) {
-            if (dep.first->output_memory_ptr() && dep.first->output_memory_ptr()->get_allocation_type() == allocation_type::usm_device) {
+            const auto dep_port = static_cast<size_t>(std::max<int32_t>(0, dep.second));
+            if (dep.first->outputs_memory_count() > dep_port && dep.first->output_memory_ptr(dep_port) &&
+                is_device_alloc(dep.first->output_memory_ptr(dep_port)->get_allocation_type())) {
                 input_device_mem = true;
                 break;
+            }
+        }
+        if (!input_device_mem) {
+            for (const auto& output : _outputs) {
+                if (output && is_device_alloc(output->get_allocation_type())) {
+                    input_device_mem = true;
+                    break;
+                }
             }
         }
     }

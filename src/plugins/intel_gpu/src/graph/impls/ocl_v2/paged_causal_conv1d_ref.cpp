@@ -182,6 +182,8 @@ public:
     [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
         return make_deep_copy<PagedCausalConv1DRefImpl>(this);
     }
+
+    void update(cldnn::primitive_inst&, const RuntimeParams&) override {}
 };
 
 }  // namespace

@@ -89,6 +89,8 @@ std::string rope_inst::to_string(rope_node const& node) {
     rope_info.add("rotary_ndims", desc->config.rotary_ndims);
     rope_info.add("slice_start", desc->config.slice_start);
     rope_info.add("slice_stop", desc->config.slice_stop);
+    rope_info.add("fuse_rms_norm", desc->fuse_rms_norm);
+    rope_info.add("rms_has_gamma", desc->rms_has_gamma);
     node_info->add("rope info", rope_info);
     node_info->dump(primitive_description);
 

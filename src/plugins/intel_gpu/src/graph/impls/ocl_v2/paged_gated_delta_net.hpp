@@ -5,9 +5,12 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <utility>
 
+#include "intel_gpu/runtime/layout.hpp"
+#include "intel_gpu/runtime/memory.hpp"
 #include "paged_gated_delta_net_inst.h"
 #include "paged_gated_delta_net_jit_utils.hpp"
 #include "program_node.h"
@@ -16,6 +19,37 @@
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 
 namespace ov::intel_gpu::ocl {
+
+struct GdnSeq0ScalarMeta {
+    // Per-buffer usm_host scalar bypass bitmask (active only when sequences == 1):
+    //   bit 0 (1):  subsequence_begins   -> seq0_token_begin, seq0_token_end
+    //   bit 1 (2):  block_indices_begins -> seq0_block_begin
+    //   bit 2 (4):  block_indices_begins + block_indices -> seq0_init_block, seq0_next_block
+    //   bit 3 (8):  past_lens            -> seq0_past_len
+    //   bit 4 (16): cache_interval       -> seq0_interval
+    int32_t scalar_meta_mask = 0;
+    int32_t seq0_token_begin = 0;
+    int32_t seq0_token_end = 0;
+    int32_t seq0_block_begin = 0;
+    int32_t seq0_past_len = 0;
+    int32_t seq0_interval = 0;
+    int32_t seq0_init_block = -1;
+    int32_t seq0_next_block = -1;
+
+    bool operator==(const GdnSeq0ScalarMeta& rhs) const {
+        return scalar_meta_mask == rhs.scalar_meta_mask && seq0_token_begin == rhs.seq0_token_begin && seq0_token_end == rhs.seq0_token_end &&
+               seq0_block_begin == rhs.seq0_block_begin && seq0_past_len == rhs.seq0_past_len && seq0_interval == rhs.seq0_interval &&
+               seq0_init_block == rhs.seq0_init_block && seq0_next_block == rhs.seq0_next_block;
+    }
+
+    bool operator!=(const GdnSeq0ScalarMeta& rhs) const {
+        return !(*this == rhs);
+    }
+};
+
+// Pure per-buffer usm_host scalar metadata extractor (never dereferences usm_device/usm_shared/cl_mem).
+// Order of the 5 metadata slots: SUBSEQUENCE_BEGINS, BLOCK_INDICES, BLOCK_INDICES_BEGINS, PAST_LENS, CACHE_INTERVAL.
+GdnSeq0ScalarMeta extract_gdn_seq0_meta(const std::array<cldnn::memory::ptr, 5>& meta_mems, const std::array<cldnn::layout, 5>& meta_layouts);
 
 struct PagedGatedDeltaNetBase : public ImplementationManager {
     explicit PagedGatedDeltaNetBase(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, std::move(vf)) {}
