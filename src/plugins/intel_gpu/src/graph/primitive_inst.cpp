@@ -48,7 +48,6 @@
 #include "lora_inst.h"
 #include "mutable_data_inst.h"
 #include "non_max_suppression_inst.h"
-#include "ov_ops/dynamic_quantize.hpp"
 #include "paged_attention_inst.h"
 #include "permute_inst.h"
 #include "pooling_inst.h"
@@ -1499,16 +1498,6 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
                         updated_layouts[i] = dyn_quan_layouts[i];
                         updated_output_layouts[i] = dyn_quan_layouts[i];
                     }
-                } else if (dep_idx == 0 && updated_layouts.size() > 1 && get_node().has_fused_primitives() &&
-                           get_node().get_fused_primitives().back().is_type<dynamic_quantize>()) {
-                    // the outputs of a fused dynamic quantize follow the shape of the reallocated data output
-                    ov::op::internal::DynamicQuantize dq_op;
-                    dq_op.set_attrs(get_node().get_fused_primitives().back().typed_desc<dynamic_quantize>()->attrs);
-                    const auto dq_shapes = ov::op::internal::DynamicQuantize::shape_infer(&dq_op, {updated_layouts[0].get_partial_shape()});
-                    for (size_t i = 1; i < dq_shapes.size() && i < updated_layouts.size(); ++i) {
-                        updated_layouts[i].set_partial_shape(dq_shapes[i]);
-                        updated_output_layouts[i].set_partial_shape(dq_shapes[i]);
-                    }
                 }
             }
         }
@@ -1590,16 +1579,6 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
     }
 
     int32_t tmp_prealloc_count = get_prealloc_iter_num();
-    for (size_t i = 0; i < actual_layouts.size(); ++i) {
-        if (_outputs[i] && _outputs[i]->get_layout().data_type != actual_layouts[i].data_type) {
-            const size_t new_bw = ov::element::Type(actual_layouts[i].data_type).bitwidth();
-            if (_outputs[i]->get_mem_tracker() != nullptr && new_bw > 0) {
-                _max_output_layout_count[i] = (_outputs[i]->get_mem_tracker()->size() * 8) / new_bw;
-            } else if (new_bw > 0) {
-                _max_output_layout_count[i] = (_max_output_layout_count[i] * ov::element::Type(_outputs[i]->get_layout().data_type).bitwidth()) / new_bw;
-            }
-        }
-    }
     // Small buffers are kept: when the shape alternates (e.g. LLM prefill <-> decode), reallocating them on every switch
     // costs more host time than the memory it frees.
     const size_t reclaim_min_size = get_config().get_output_reclaim_min_size();
