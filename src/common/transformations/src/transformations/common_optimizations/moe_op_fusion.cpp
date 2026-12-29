@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <optional>
 
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
@@ -57,6 +58,41 @@ static size_t weight_group_size(const ov::Output<ov::Node>& weights, const ov::O
     const auto& scale_shape = scale.get_shape();
     const size_t groups = scale_shape.size() >= 3 ? scale_shape[2] : 1;
     return groups <= 1 ? std::numeric_limits<size_t>::max() : weight_logical_K(weights.get_shape()) / groups;
+}
+
+// [E, ofm, logical K] of a static rank-3 or rank-4 weight
+static std::optional<std::array<size_t, 3>> weight_geometry(const ov::Output<ov::Node>& weights) {
+    const auto& shape = weights.get_partial_shape();
+    if (shape.is_dynamic() || (shape.size() != 3 && shape.size() != 4)) {
+        return std::nullopt;
+    }
+    const auto static_shape = shape.to_shape();
+    return std::array<size_t, 3>{static_shape[0], static_shape[1], weight_logical_K(static_shape)};
+}
+
+// The MoE op takes num_expert, inter_size and hidden_size from the first weight [E, inter_size, hidden_size] and gives
+// its output the shape of hidden_states, so the matched block must have that geometry: hidden_states end in hidden_size
+// (a Reshape before the expert GEMMs may only flatten the tokens), the other gate/up weights match the first one, and
+// the down weight maps the activation (half of a fused gate_up) back to hidden_size for the same experts.
+static bool has_moe_geometry(const ov::Output<ov::Node>& hidden_states,
+                             const ov::OutputVector& gate_up_weights,
+                             const ov::Output<ov::Node>& down_weights,
+                             size_t gate_up_outputs_per_down_input) {
+    const auto gate_up = weight_geometry(gate_up_weights.front());
+    const auto down = weight_geometry(down_weights);
+    const auto& hidden_dim = hidden_states.get_partial_shape()[-1];
+    if (!gate_up || !down || hidden_dim.is_dynamic()) {
+        return false;
+    }
+    const auto same_geometry = [&](const ov::Output<ov::Node>& weights) {
+        return weight_geometry(weights) == gate_up;
+    };
+    const auto [num_expert, inter_size, hidden_size] = *gate_up;
+    const auto [down_num_expert, down_ofm, down_K] = *down;
+    return static_cast<size_t>(hidden_dim.get_length()) == hidden_size &&
+           std::all_of(gate_up_weights.begin(), gate_up_weights.end(), same_geometry) &&
+           down_num_expert == num_expert && down_ofm == hidden_size &&
+           down_K * gate_up_outputs_per_down_input == inter_size;
 }
 
 Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t group_size_alignment) {
@@ -128,6 +164,9 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
         auto gate_w = pm.at(gate_w_m);
         auto up_w = pm.at(up_w_m);
         auto down_w = pm.at(down_w_m);
+        if (!has_moe_geometry(hidden_states, {gate_w, up_w}, down_w, 1)) {
+            return false;
+        }
 
         // Extract expert_beta and detect activation type from the matched gate activation node.
         float expert_beta = 1.0f;
@@ -393,6 +432,10 @@ Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp() {
         auto gate_up_bias = pm.at(gate_up_bias_m);
         auto down_w = pm.at(down_w_m);
         auto down_bias = pm.at(down_bias_m);
+        // gate_up holds the gate and up outputs interleaved: the down projection takes half of them
+        if (!has_moe_geometry(hidden_states, {gate_up_w}, down_w, 2)) {
+            return false;
+        }
 
         // Extract expert_beta from Swish beta
         auto swish_beta_const = ov::as_type_ptr<v0::Constant>(pm.at(swish_beta_m).get_node_shared_ptr());
