@@ -66,8 +66,14 @@
 #endif
 // (token, grid slot, block) of the work-group: block = the group id of dim 2 of the unmapped grid
 inline void FUNC(moe_grid_map)(int* token, int* slot, int* block) {
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+    // {N / (SUBGROUP_NUM * N_BLOCK), SUBGROUP_SIZE, token_num * EXPERTS_PER_TOKEN * SUBGROUP_NUM}
+    const int g0 = get_group_id(2);
+    const int g2 = get_group_id(0);
+#else
     const int g0 = get_group_id(0);
     const int g2 = get_group_id(2);
+#endif
 #if MOE_SHARED_FIRST && MOE_WIDE && MOE_GRID_SLOTS > MAX_TOPK
     const int parts = MOE_GRID_SLOTS - MAX_TOPK;
     const int l = g0 % MOE_GRID_SLOTS + MOE_GRID_SLOTS * g2;  // the group's position among its token's groups
@@ -89,6 +95,23 @@ inline void FUNC(moe_grid_map)(int* token, int* slot, int* block) {
 
 #include "moe_gate_activation.cl"
 
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+inline float FUNC(moe_gemm2_swiglu_clamp)(float gate_val, float up_val) {
+#    ifdef GEMM2_SCALE_FACTOR
+    const float sf = (float)(GEMM2_SCALE_FACTOR);
+    gate_val *= sf;
+    up_val   *= sf;
+#    endif
+    gate_val = fmin(gate_val, (float)(GEMM2_CLAMP_MAX));
+    up_val   = clamp(up_val, (float)(GEMM2_CLAMP_MIN), (float)(GEMM2_CLAMP_MAX));
+    const float g_sw = gate_val / (1.0f + native_exp(-(float)(GEMM2_SWISH_BETA) * gate_val));
+    float res = (up_val + (float)(GEMM2_UP_ADD_VAL)) * g_sw;
+#    ifdef GEMM2_SCALE_FACTOR
+    res /= sf;
+#    endif
+    return res;
+}
+#endif
 
 // HAS_ZP: 1 = asymmetric quantization (subtract zero point), 0 = symmetric (no zero point)
 #if HAS_ZP
@@ -553,6 +576,9 @@ inline float FUNC(moe_load_zp_elem)(const __global uchar* zps, size_t idx, const
 inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
                                 __global half* scales,
                                 __global uchar* zps,
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+                                const __global half* bias,
+#endif
                                 __global half* y,
                                 int N,
                                 int K,
@@ -564,12 +590,23 @@ inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
     int num_sg = get_num_sub_groups();
     int id_local = get_sub_group_local_id();
 
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+    // n counts output rows: weight rows 2 * n and 2 * n + 1 are the gate and up rows of output n
+    int n_start = ((int)get_group_id(0) * SUBGROUP_NUM + (int)get_local_id(2)) * N_BLOCK;
+    const int n_step = 1;
+    const int scale_row_stride = 2 * N;
+#else
     int n_start = MOE_SG_UNIFORM_GID(2) * N_BLOCK;
     const int n_step = 2;
     const int scale_row_stride = N;
+#endif
     int n_end = n_start + N_BLOCK;
     unroll_for(int n_iter = n_start; n_iter < n_end; n_iter += n_step) {
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+        const int n = 2 * n_iter;
+#else
         const int n = n_iter;
+#endif
         const __global uchar* B = weight + (size_t)n * (size_t)(K / 2);
         float sum_all0 = 0;
         float sum_all1 = 0;
@@ -736,6 +773,13 @@ inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
         sum_all0 = sub_group_reduce_add(sum_all0);
         sum_all1 = sub_group_reduce_add(sum_all1);
         if (id_local == 0) {
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+            const float even_v = sum_all0 + (float)bias[n];
+            const float odd_v = sum_all1 + (float)bias[n + 1];
+            const float g_val = (GEMM2_GATE_IDX == 0) ? even_v : odd_v;
+            const float u_val = (GEMM2_GATE_IDX == 0) ? odd_v : even_v;
+            y[n_iter] = (half)FUNC_CALL(moe_gemm2_swiglu_clamp)(g_val, u_val);
+#else
             if (silu) {
                 y[n] *= MOE_GATE_ACT(sum_all0);
                 y[n + 1] *= MOE_GATE_ACT(sum_all1);
@@ -743,6 +787,7 @@ inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
                 y[n] = sum_all0;
                 y[n + 1] = sum_all1;
             }
+#endif
         }
     }
 }
@@ -750,6 +795,9 @@ inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
 inline void FUNC(gate_up_gemv_n2x_u8)(const __global uchar* weight,
                                 __global half* scales,
                                 __global uchar* zps,
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+                                const __global half* bias,
+#endif
                                 __global half* y,
                                 int N,
                                 int K,
@@ -760,12 +808,23 @@ inline void FUNC(gate_up_gemv_n2x_u8)(const __global uchar* weight,
     int num_sg = get_num_sub_groups();
     int id_local = get_sub_group_local_id();
 
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+    // n counts output rows: weight rows 2 * n and 2 * n + 1 are the gate and up rows of output n
+    int n_start = ((int)get_group_id(0) * SUBGROUP_NUM + (int)get_local_id(2)) * N_BLOCK;
+    const int n_step = 1;
+    const int scale_row_stride = 2 * N;
+#else
     int n_start = get_global_id(2) * N_BLOCK;
     const int n_step = 2;
     const int scale_row_stride = N;
+#endif
     int n_end = n_start + N_BLOCK;
     unroll_for(int n_iter = n_start; n_iter < n_end; n_iter += n_step) {
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+        const int n = 2 * n_iter;
+#else
         const int n = n_iter;
+#endif
         const __global uchar* B = weight + (size_t)n * (size_t)K;
         float sum_all0 = 0;
         float sum_all1 = 0;
@@ -886,6 +945,13 @@ inline void FUNC(gate_up_gemv_n2x_u8)(const __global uchar* weight,
         sum_all0 = sub_group_reduce_add(sum_all0);
         sum_all1 = sub_group_reduce_add(sum_all1);
         if (id_local == 0) {
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+            const float even_v = sum_all0 + (float)bias[n];
+            const float odd_v = sum_all1 + (float)bias[n + 1];
+            const float g_val = (GEMM2_GATE_IDX == 0) ? even_v : odd_v;
+            const float u_val = (GEMM2_GATE_IDX == 0) ? odd_v : even_v;
+            y[n_iter] = (half)FUNC_CALL(moe_gemm2_swiglu_clamp)(g_val, u_val);
+#else
             if (silu) {
                 y[n] *= MOE_GATE_ACT(sum_all0);
                 y[n + 1] *= MOE_GATE_ACT(sum_all1);
@@ -893,20 +959,34 @@ inline void FUNC(gate_up_gemv_n2x_u8)(const __global uchar* weight,
                 y[n] = sum_all0;
                 y[n + 1] = sum_all1;
             }
+#endif
         }
     }
 }
 
 inline void FUNC(gate_up_gemv_n2x_f16)(const __global half* weight,
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+                                 const __global half* bias,
+#endif
                                  __global half* y, int N, int K, half* x2, const bool silu) {
     int num_sg = get_num_sub_groups();
     int id_local = get_sub_group_local_id();
 
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+    // n counts output rows: weight rows 2 * n and 2 * n + 1 are the gate and up rows of output n
+    int n_start = ((int)get_group_id(0) * SUBGROUP_NUM + (int)get_local_id(2)) * N_BLOCK;
+    const int n_step = 1;
+#else
     int n_start = get_global_id(2) * N_BLOCK;
     const int n_step = 2;
+#endif
     int n_end = n_start + N_BLOCK;
     unroll_for(int n_iter = n_start; n_iter < n_end; n_iter += n_step) {
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+        const int n = 2 * n_iter;
+#else
         const int n = n_iter;
+#endif
         const __global half* B = weight + (size_t)n * (size_t)K;
         float sum_all0 = 0;
         float sum_all1 = 0;
@@ -981,6 +1061,13 @@ inline void FUNC(gate_up_gemv_n2x_f16)(const __global half* weight,
         sum_all0 = sub_group_reduce_add(sum_all0);
         sum_all1 = sub_group_reduce_add(sum_all1);
         if (id_local == 0) {
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+            const float even_v = sum_all0 + (float)bias[n];
+            const float odd_v = sum_all1 + (float)bias[n + 1];
+            const float g_val = (GEMM2_GATE_IDX == 0) ? even_v : odd_v;
+            const float u_val = (GEMM2_GATE_IDX == 0) ? odd_v : even_v;
+            y[n_iter] = (half)FUNC_CALL(moe_gemm2_swiglu_clamp)(g_val, u_val);
+#else
             if (silu) {
                 y[n] *= MOE_GATE_ACT(sum_all0);
                 y[n + 1] *= MOE_GATE_ACT(sum_all1);
@@ -988,6 +1075,7 @@ inline void FUNC(gate_up_gemv_n2x_f16)(const __global half* weight,
                 y[n] = sum_all0;
                 y[n + 1] = sum_all1;
             }
+#endif
         }
     }
 }
@@ -1000,9 +1088,13 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     const __global MOE_WEI_DT* gate_weight_addr,
     const __global MOE_SCALE_DT* gate_scale_addr,
     const __global MOE_ZP_DT* gate_zp_addr,
+#    if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+    const __global half* gate_up_bias_addr,  // [EXPERT_NUM, 2 * INTERMEDIATE_SIZE]
+#    else
     const __global MOE_WEI_DT* up_weight_addr,
     const __global MOE_SCALE_DT* up_scale_addr,
     const __global MOE_ZP_DT* up_zp_addr,
+#    endif
 #    if SHARED_EXPERT_ENABLE
     const __global MOE_WEI_DT* shared_gate_weight,
     const __global MOE_SCALE_DT* shared_gate_scale,
@@ -1033,6 +1125,17 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #    endif
     const int shared_part = grid_slot - expert_slot;  // 0 .. MOE_SHARED_SPLIT - 1 of the shared expert, else 0
 
+#    if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+    // Gate and up rows are interleaved in one [2 * INTERMEDIATE_SIZE, HIDDEN_SIZE] weight. There is no shared expert.
+    const size_t gate_expert_wei_size = (size_t)2 * MOE_EXPERT_WEI_ELEMS(GATE_WEIGHT_DT);
+    const size_t expert_scale_size = (size_t)(2 * INTERMEDIATE_SIZE) * (size_t)(HIDDEN_SIZE / GATE_UP_GROUP_SIZE);
+    const size_t gate_zp_stride = expert_scale_size / (GATE_ZP_INT4 ? 2ul : 1ul);
+    const int expert_id = expert_list[token_idx * MAX_TOPK + expert_slot];
+    __global MOE_WEI_DT* gate_weight = (__global MOE_WEI_DT*)(gate_weight_addr + (size_t)expert_id * gate_expert_wei_size);
+    __global MOE_SCALE_DT* gate_scale = (__global MOE_SCALE_DT*)(gate_scale_addr + (size_t)expert_id * expert_scale_size);
+    __global MOE_ZP_DT* gate_zp = (__global MOE_ZP_DT*)(gate_zp_addr + (size_t)expert_id * gate_zp_stride);
+    const __global half* gate_up_bias = gate_up_bias_addr + (size_t)expert_id * (size_t)(2 * INTERMEDIATE_SIZE);
+#    else
     const size_t gate_expert_wei_size = MOE_EXPERT_WEI_ELEMS(GATE_WEIGHT_DT);
     const size_t up_expert_wei_size = MOE_EXPERT_WEI_ELEMS(UP_WEIGHT_DT);
     const size_t expert_scale_size = MOE_WEI_PROD / GATE_UP_GROUP_SIZE;  // f16 scale, dtype-independent
@@ -1073,6 +1176,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
         up_zp = (__global MOE_ZP_DT*)shared_up_zp;
     }
 #    endif
+#    endif
 
 #    if FAST_SIMD32_GATE_UP_U4
     const uint lid = get_sub_group_local_id();
@@ -1093,11 +1197,20 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
         const uint g = idx / (uint)MOE_GU_WGN_ROWS;
         const uint r_wg = idx % (uint)MOE_GU_WGN_ROWS;
         const uint n_col = n_wg_base + r_wg;
+#            if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+        const size_t even_gs_idx = (size_t)g * (size_t)(2 * INTERMEDIATE_SIZE) + (size_t)(2u * n_col);
+        const size_t odd_gs_idx = even_gs_idx + 1ul;
+        const half g_s = gate_scale[even_gs_idx];
+        const half u_s = gate_scale[odd_gs_idx];
+        const float g_z = FUNC_CALL(moe_load_zp_elem)(gate_zp, even_gs_idx, GATE_ZP_INT4 != 0, GATE_ZP_SIGNED != 0);
+        const float u_z = FUNC_CALL(moe_load_zp_elem)(gate_zp, odd_gs_idx, GATE_ZP_INT4 != 0, GATE_ZP_SIGNED != 0);
+#            else
         const size_t gs_idx = (size_t)g * (size_t)INTERMEDIATE_SIZE + (size_t)n_col;
         const half g_s = gate_scale[gs_idx];
         const half u_s = up_scale[gs_idx];
         const float g_z = FUNC_CALL(moe_load_zp_elem)(gate_zp, gs_idx, GATE_ZP_INT4 != 0, GATE_ZP_SIGNED != 0);
         const float u_z = FUNC_CALL(moe_load_zp_elem)(up_zp, gs_idx, UP_ZP_INT4 != 0, UP_ZP_SIGNED != 0);
+#            endif
         const half g_bias_h = (half)((16.0f + MOE_SIGN_OFFSET + g_z) * 0.015625f);
         const half u_bias_h = (half)((16.0f + MOE_SIGN_OFFSET + u_z) * 0.015625f);
         const uint slm_idx = r_wg * (uint)MOE_GU_G_TOTAL + g;
@@ -1113,10 +1226,15 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
         const uint g = idx / (uint)MOE_GU_WGN_ROWS;
         const uint r_wg = idx % (uint)MOE_GU_WGN_ROWS;
         const uint n_col = n_wg_base + r_wg;
+#            if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+        const size_t even_gs_idx = (size_t)g * (size_t)(2 * INTERMEDIATE_SIZE) + (size_t)(2u * n_col);
+        slm_gu_s[r_wg * (uint)MOE_GU_G_TOTAL + g] = ((const __global uint*)gate_scale)[even_gs_idx >> 1];
+#            else
         const size_t gs_idx = (size_t)g * (size_t)INTERMEDIATE_SIZE + (size_t)n_col;
         const half g_s = gate_scale[gs_idx];
         const half u_s = up_scale[gs_idx];
         slm_gu_s[r_wg * (uint)MOE_GU_G_TOTAL + g] = as_uint((half2)(g_s, u_s));
+#            endif
     }
 #        endif
 
@@ -1152,9 +1270,15 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     float gate_acc[N_BLOCK];
     float up_acc[N_BLOCK];
     unroll_for (uint r = 0; r < (uint)N_BLOCK; ++r) {
+#        if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+        const size_t n_out = (size_t)(n_start + r);
+        gate_row[r] = gate_weight + (2ul * n_out) * row_bytes;
+        up_row[r]   = gate_weight + (2ul * n_out + 1ul) * row_bytes;
+#        else
         const size_t row_off = (size_t)(n_start + r) * row_bytes;
         gate_row[r] = gate_weight + row_off;
         up_row[r]   = up_weight + row_off;
+#        endif
         gate_acc[r] = 0.0f;
         up_acc[r]   = 0.0f;
     }
@@ -1376,9 +1500,15 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
                 }
 #        endif
 
+#        if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+#            define MOE_GU_LOAD_XH(xh_var, k_blk_val, k_lane_val)                                   \
+                (void)(k_lane_val);                                                                 \
+                const half4 xh_var = as_half4(((const __global ulong*)(x_tok + (k_blk_val)))[lid]);
+#        else
 #            define MOE_GU_LOAD_XH(xh_var, k_blk_val, k_lane_val)                                   \
                 (void)(k_blk_val);                                                                  \
                 const half4 xh_var = vload4(0, x_tok + (k_lane_val));
+#        endif
 
 #        define MOE_GU_U4_512_STEP(gwv_arr, uwv_arr, k_base)                                                        \
             {                                                                                                       \
@@ -1541,11 +1671,22 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #        undef MOE_GU_LOAD_SLM_SZ
 
     half out_vals[N_BLOCK];
+#        if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+    unroll_for (uint r = 0; r < (uint)N_BLOCK; ++r) {
+        const uint even_col = 2u * (n_start + r);
+        const float even_sum = sub_group_reduce_add(gate_acc[r]) * 64.0f + (float)gate_up_bias[even_col];
+        const float odd_sum  = sub_group_reduce_add(up_acc[r])   * 64.0f + (float)gate_up_bias[even_col + 1u];
+        const float g_val = (GEMM2_GATE_IDX == 0) ? even_sum : odd_sum;
+        const float u_val = (GEMM2_GATE_IDX == 0) ? odd_sum  : even_sum;
+        out_vals[r] = (half)FUNC_CALL(moe_gemm2_swiglu_clamp)(g_val, u_val);
+    }
+#        else
     unroll_for (uint r = 0; r < (uint)N_BLOCK; ++r) {
         const float g_val = sub_group_reduce_add(gate_acc[r]) * 64.0f;
         const float u_val = sub_group_reduce_add(up_acc[r])   * 64.0f;
         out_vals[r] = (half)(u_val * MOE_GATE_ACT(g_val));
     }
+#        endif
     if (lid == 0u) {
 #        if N_BLOCK == 2
         vstore2((half2)(out_vals[0], out_vals[1]), 0, y + n_start);
@@ -1727,6 +1868,15 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     }
 #    endif
 
+#    if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+#        if GATE_WEIGHT_DT == 0
+    FUNC_CALL(gate_up_gemv_n2x_u4)(gate_weight, gate_scale, gate_zp, gate_up_bias, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_INT4, GATE_ZP_SIGNED);
+#        elif GATE_WEIGHT_DT == 1
+    FUNC_CALL(gate_up_gemv_n2x_u8)(gate_weight, gate_scale, gate_zp, gate_up_bias, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_SIGNED);
+#        elif GATE_WEIGHT_DT == 2
+    FUNC_CALL(gate_up_gemv_n2x_f16)((const __global half*)gate_weight, gate_up_bias, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, true);
+#        endif
+#    else
 #    if UP_WEIGHT_DT == 0
     FUNC_CALL(gate_up_gemv_n2x_u4)(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false, UP_ZP_INT4, UP_ZP_SIGNED);
 #    elif UP_WEIGHT_DT == 1
@@ -1742,6 +1892,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     FUNC_CALL(gate_up_gemv_n2x_f16)((const __global half*)gate_weight, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, true);
 #    endif
 #    endif
+#    endif
 }
 
 #elif DOWN_ENABLE
@@ -1749,6 +1900,9 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
                              __global half* scales,
                              __global uchar* zps,
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+                             const __global half* down_bias,
+#endif
                              MOE_DTYPE routing_weight_val,
                              __global half* y,
                              int N,
@@ -1758,7 +1912,11 @@ inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
                              const bool zp_int4,
                              const bool zp_signed) {
     int id_local = get_sub_group_local_id();
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+    int n_start = ((int)get_group_id(0) * SUBGROUP_NUM + (int)get_local_id(2)) * N_BLOCK;
+#else
     int n_start = MOE_SG_UNIFORM_GID(2) * N_BLOCK;
+#endif
     int n_end = n_start + N_BLOCK;
 
     unroll_for(int n = n_start; n < n_end; n += 2) {
@@ -1926,8 +2084,13 @@ inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
         sum_all0 = sub_group_reduce_add(sum_all0);
         sum_all1 = sub_group_reduce_add(sum_all1);
         if (id_local == 0) {
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+            y[n] = (half)((sum_all0 + (float)down_bias[n]) * (float)routing_weight_val);
+            y[n + 1] = (half)((sum_all1 + (float)down_bias[n + 1]) * (float)routing_weight_val);
+#else
             y[n] = sum_all0 * routing_weight_val;
             y[n + 1] = sum_all1 * routing_weight_val;
+#endif
         }
     }
 }
@@ -1935,6 +2098,9 @@ inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
 inline void FUNC(down_gemv_n2x_u8)(const __global uchar* weight,
                              __global half* scales,
                              __global uchar* zps,
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+                             const __global half* down_bias,
+#endif
                              MOE_DTYPE routing_weight_val,
                              __global half* y,
                              int N,
@@ -1943,7 +2109,11 @@ inline void FUNC(down_gemv_n2x_u8)(const __global uchar* weight,
                              float* xg_sum,
                              const bool zp_signed) {
     int id_local = get_sub_group_local_id();
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+    int n_start = ((int)get_group_id(0) * SUBGROUP_NUM + (int)get_local_id(2)) * N_BLOCK;
+#else
     int n_start = get_global_id(2) * N_BLOCK;
+#endif
     int n_end = n_start + N_BLOCK;
 
     unroll_for(int n = n_start; n < n_end; n += 2) {
@@ -2067,16 +2237,28 @@ inline void FUNC(down_gemv_n2x_u8)(const __global uchar* weight,
         sum_all0 = sub_group_reduce_add(sum_all0);
         sum_all1 = sub_group_reduce_add(sum_all1);
         if (id_local == 0) {
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+            y[n] = (half)((sum_all0 + (float)down_bias[n]) * (float)routing_weight_val);
+            y[n + 1] = (half)((sum_all1 + (float)down_bias[n + 1]) * (float)routing_weight_val);
+#else
             y[n] = sum_all0 * routing_weight_val;
             y[n + 1] = sum_all1 * routing_weight_val;
+#endif
         }
     }
 }
 
 inline void FUNC(down_gemv_n2x_f16)(const __global half* weight,
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+                             const __global half* down_bias,
+#endif
                              MOE_DTYPE routing_weight_val, __global half* y, int N, int K, half* x2) {
     int id_local = get_sub_group_local_id();
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+    int n_start = ((int)get_group_id(0) * SUBGROUP_NUM + (int)get_local_id(2)) * N_BLOCK;
+#else
     int n_start = get_global_id(2) * N_BLOCK;
+#endif
     int n_end = n_start + N_BLOCK;
 
     unroll_for(int n = n_start; n < n_end; n += 2) {
@@ -2154,8 +2336,13 @@ inline void FUNC(down_gemv_n2x_f16)(const __global half* weight,
         sum_all0 = sub_group_reduce_add(sum_all0);
         sum_all1 = sub_group_reduce_add(sum_all1);
         if (id_local == 0) {
+#if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+            y[n] = (half)((sum_all0 + (float)down_bias[n]) * (float)routing_weight_val);
+            y[n + 1] = (half)((sum_all1 + (float)down_bias[n + 1]) * (float)routing_weight_val);
+#else
             y[n] = sum_all0 * routing_weight_val;
             y[n + 1] = sum_all1 * routing_weight_val;
+#endif
         }
     }
 }
@@ -2167,6 +2354,9 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
                                                                            const __global MOE_WEI_DT* down_weight_addr,
                                                                            const __global MOE_SCALE_DT* down_scale_addr,
                                                                            const __global MOE_ZP_DT* down_zp_addr,
+#    if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+                                                                           const __global half* down_bias_addr,  // [EXPERT_NUM, HIDDEN_SIZE]
+#    endif
 #    if SHARED_EXPERT_ENABLE
                                                                            const __global MOE_WEI_DT* shared_down_weight,
                                                                            const __global MOE_SCALE_DT* shared_down_scale,
@@ -2220,6 +2410,9 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
     }
 #    endif
 
+#    if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+    const __global half* down_bias = down_bias_addr + (size_t)expert_id * (size_t)HIDDEN_SIZE;
+#    endif
 
     // Compute the routing weight for this (token, expert) work item.
     // routing_weights is compact [token_num * MAX_TOPK]; shared expert gate is separate.
@@ -2254,6 +2447,17 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
 #        else
     // Symmetric quantization (HAS_ZP == 0): store f16 scale only (50% less SLM, 50% smaller vload4).
     __local half slm_s[MOE_DN_WGN_ROWS * MOE_DN_G_TOTAL] __attribute__((aligned(16)));
+#            if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP && (MOE_DN_WGN_ROWS % 2 == 0)
+    __attribute__((opencl_unroll_hint(4)))
+    for (uint idx = local_tid; idx < (uint)((MOE_DN_WGN_ROWS / 2) * MOE_DN_G_TOTAL); idx += lws_total) {
+        const uint g = idx / (uint)(MOE_DN_WGN_ROWS / 2);
+        const uint r_pair = idx % (uint)(MOE_DN_WGN_ROWS / 2);
+        const size_t gs_idx = (size_t)g * (size_t)HIDDEN_SIZE + (size_t)(n_wg_base + 2u * r_pair);
+        const half2 s01 = as_half2(((const __global uint*)scales)[gs_idx >> 1]);
+        slm_s[(2u * r_pair) * (uint)MOE_DN_G_TOTAL + g] = s01.s0;
+        slm_s[(2u * r_pair + 1u) * (uint)MOE_DN_G_TOTAL + g] = s01.s1;
+    }
+#            else
     __attribute__((opencl_unroll_hint(4)))
     for (uint idx = local_tid; idx < (uint)(MOE_DN_WGN_ROWS * MOE_DN_G_TOTAL); idx += lws_total) {
         const uint g = idx / (uint)MOE_DN_WGN_ROWS;
@@ -2262,6 +2466,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
         const size_t gs_idx = (size_t)g * (size_t)HIDDEN_SIZE + (size_t)n_col;
         slm_s[r_wg * (uint)MOE_DN_G_TOTAL + g] = scales[gs_idx];
     }
+#            endif
 #        endif
     barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -2457,9 +2662,15 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
                 }
 #        endif
 
+#        if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+#            define MOE_DN_LOAD_XH(xh_var, k_blk_val, k_lane_val)                                   \
+                (void)(k_lane_val);                                                                 \
+                const half4 xh_var = as_half4(((const __global ulong*)(x + (k_blk_val)))[lid]);
+#        else
 #            define MOE_DN_LOAD_XH(xh_var, k_blk_val, k_lane_val)                                   \
                 (void)(k_blk_val);                                                                  \
                 const half4 xh_var = vload4(0, x + (k_lane_val));
+#        endif
 
 #        define MOE_DN_U4_512_STEP(dwv_arr, k_base)                                                                 \
             {                                                                                                       \
@@ -2630,11 +2841,19 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
 #        undef MOE_DN_LOAD_SLM_SZ
 
     half out_vals[N_BLOCK];
+#        if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+    const float rw = (float)routing_weight_val;
+    unroll_for (uint r = 0; r < (uint)N_BLOCK; ++r) {
+        const float sum_r = sub_group_reduce_add(acc[r]) * 64.0f + (float)down_bias[n_start + r];
+        out_vals[r] = (half)(sum_r * rw);
+    }
+#        else
     const float routing_w64 = (float)routing_weight_val * 64.0f;
     unroll_for (uint r = 0; r < (uint)N_BLOCK; ++r) {
         const float sum_r = sub_group_reduce_add(acc[r]);
         out_vals[r] = (half)(sum_r * routing_w64);
     }
+#        endif
     if (lid == 0u) {
 #        if N_BLOCK == 4
         vstore4((half4)(out_vals[0], out_vals[1], out_vals[2], out_vals[3]), 0, y + n_start);
@@ -2771,12 +2990,22 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
     }
 #    endif
 
+#    if defined(IS_GEMM2_CLAMP) && IS_GEMM2_CLAMP
+#        if DOWN_WEIGHT_DT == 0
+    FUNC_CALL(down_gemv_n2x_u4)(weight, scales, zps, down_bias, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_INT4, DOWN_ZP_SIGNED);
+#        elif DOWN_WEIGHT_DT == 1
+    FUNC_CALL(down_gemv_n2x_u8)(weight, scales, zps, down_bias, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_SIGNED);
+#        elif DOWN_WEIGHT_DT == 2
+    FUNC_CALL(down_gemv_n2x_f16)((const __global half*)weight, down_bias, routing_weight_val, y, N, K, x2);
+#        endif
+#    else
 #    if DOWN_WEIGHT_DT == 0
     FUNC_CALL(down_gemv_n2x_u4)(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_INT4, DOWN_ZP_SIGNED);
 #    elif DOWN_WEIGHT_DT == 1
     FUNC_CALL(down_gemv_n2x_u8)(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_SIGNED);
 #    elif DOWN_WEIGHT_DT == 2
     FUNC_CALL(down_gemv_n2x_f16)((const __global half*)weight, routing_weight_val, y, N, K, x2);
+#    endif
 #    endif
 #    endif
 }
