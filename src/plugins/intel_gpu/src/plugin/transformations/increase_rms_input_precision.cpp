@@ -64,7 +64,7 @@ IncreasePrecisionForQwenVLMerger::IncreasePrecisionForQwenVLMerger() {
     auto merger_mlp1_gelu = wrap_type<v7::Gelu>({merger_mlp0_add}, type_matches(ov::element::f16) && consumers_count(1));
     auto merger_mlp2 = wrap_type<v0::MatMul>({merger_mlp1_gelu, any_input()}, type_matches(ov::element::f16) && consumers_count(1));
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto matmul = ov::as_type_ptr<v0::MatMul>(pattern_map.at(down_proj).get_node_shared_ptr());
         auto add_1 = ov::as_type_ptr<v1::Add>(pattern_map.at(down_proj_add).get_node_shared_ptr());
@@ -83,17 +83,21 @@ IncreasePrecisionForQwenVLMerger::IncreasePrecisionForQwenVLMerger() {
 
         size_t input_idx = 0;
         bool is_changed = insert_converts_before_if_needed(matmul, desired_et, input_idx);
-        if (!is_changed)
+        if (!is_changed) {
             return false;
+        }
         is_changed = insert_converts_before_if_needed(add_1, desired_et, input_idx);
-        if (!is_changed)
+        if (!is_changed) {
             return false;
+        }
         is_changed = insert_converts_before_if_needed(add_2, desired_et, input_idx, {1});
-        if (!is_changed)
+        if (!is_changed) {
             return false;
+        }
         is_changed = insert_converts_before_if_needed(rms, desired_et, input_idx, {0});
-        if (!is_changed)
+        if (!is_changed) {
             return false;
+        }
 
         size_t output_idx = 0;
         insert_converts_after_if_needed(rms, original_et, output_idx);

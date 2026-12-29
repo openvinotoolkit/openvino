@@ -9,6 +9,7 @@
 #include <intel_gpu/primitives/border.hpp>
 
 #include <border_inst.h>
+#include "intel_gpu/runtime/compilation_context.hpp"
 
 #include <cstddef>
 #include <array>
@@ -181,6 +182,28 @@ INSTANTIATE_TEST_SUITE_P(export_import,
                          border_test_f16,
                          testing::Combine(testing::Values(ov::op::PadMode::REFLECT),
                                           testing::Values(ov::float16(123)),
+                                          testing::Values(format::type::bs_fs_yx_bsv32_fsv16),
+                                          testing::Values(std::array<int, 4>{2, 3, 4, 5}),
+                                          testing::Values(std::array<int, 4>{1, 2, 3, 4}),
+                                          testing::Values(std::array<int, 4>{1, 1, 1, 1}),
+                                          testing::Values(false),
+                                          testing::Values(true)));
+using border_test_bf16 = border_test<ov::bfloat16, data_types::bf16>;
+TEST_P(border_test_bf16, border_test_bf16) {}
+INSTANTIATE_TEST_SUITE_P(border_test_bf16,
+                         border_test_bf16,
+                         testing::Combine(testing::Values(ov::op::PadMode::REFLECT),
+                                          testing::Values(ov::bfloat16(123)),
+                                          testing::Values(format::type::bs_fs_yx_bsv32_fsv16),
+                                          testing::Values(std::array<int, 4>{2, 3, 4, 5}),
+                                          testing::Values(std::array<int, 4>{1, 2, 3, 4}),
+                                          testing::Values(std::array<int, 4>{1, 1, 1, 1}),
+                                          testing::Values(false),
+                                          testing::Values(false)));
+INSTANTIATE_TEST_SUITE_P(export_import,
+                         border_test_bf16,
+                         testing::Combine(testing::Values(ov::op::PadMode::REFLECT),
+                                          testing::Values(ov::bfloat16(123)),
                                           testing::Values(format::type::bs_fs_yx_bsv32_fsv16),
                                           testing::Values(std::array<int, 4>{2, 3, 4, 5}),
                                           testing::Values(std::array<int, 4>{1, 2, 3, 4}),
@@ -1714,10 +1737,9 @@ public:
         topology.add(data("pads_end", pads_end));
         topology.add(border("output",
                             {input_info("input"), input_info("pads_begin"), input_info("pads_end")},
-                            cldnn::border::PAD_NON_CONST_INPUT::BEGIN |
-                            cldnn::border::PAD_NON_CONST_INPUT::END,
-                            std::vector<int64_t>{},
-                            std::vector<int64_t>{},
+                            cldnn::border::PAD_NON_CONST_INPUT::BEGIN | cldnn::border::PAD_NON_CONST_INPUT::END,
+                            ov::CoordinateDiff{},
+                            ov::CoordinateDiff{},
                             mode,
                             pad_value,
                             true));
@@ -1884,7 +1906,7 @@ TEST(border_gpu, basic_zero_input) {
     layout zero_input_layout = {{0, 1}, data_types::f32, format::bfyx};
     input = engine.reinterpret_buffer(*input, zero_input_layout);
 
-    std::vector<ov::Dimension::value_type> pads_begin = {4, 0};
+    std::vector<int32_t> pads_begin = {4, 0};
     ov::PartialShape pads_begin_shape = { ov::Dimension(pads_begin.size()) };
     auto pads_begin_input = engine.allocate_memory({pads_begin_shape, data_types::i32, format::bfyx});
     set_values(pads_begin_input, pads_begin);
@@ -1956,8 +1978,8 @@ TEST(border_gpu, 3d_input) {
                         border("border",
                                {input_info("border_input"), input_info("begin"), input_info("end")},
                                cldnn::border::PAD_NON_CONST_INPUT::BEGIN | cldnn::border::PAD_NON_CONST_INPUT::END,
-                               std::vector<int64_t>{},
-                               std::vector<int64_t>{},
+                               ov::CoordinateDiff{},
+                               ov::CoordinateDiff{},
                                pad_mode,
                                pad_value,
                                allow_negative_pads),
@@ -1976,8 +1998,8 @@ TEST(border_gpu, 3d_input) {
     base_topology.add(border("border",
                              {input_info("input"), input_info("begin"), input_info("end")},
                              cldnn::border::PAD_NON_CONST_INPUT::BEGIN | cldnn::border::PAD_NON_CONST_INPUT::END,
-                             std::vector<int64_t>{},
-                             std::vector<int64_t>{},
+                             ov::CoordinateDiff{},
+                             ov::CoordinateDiff{},
                              pad_mode,
                              pad_value,
                              allow_negative_pads));
@@ -2006,5 +2028,176 @@ TEST(border_gpu, 3d_input) {
             }
         }
     }
+}
+
+TEST(border_gpu, 3d_input_bf16) {
+    tests::random_generator rg;
+    rg.set_seed(GET_SUITE_NAME);
+
+    ov::op::PadMode pad_mode = ov::op::PadMode::CONSTANT;
+    ov::bfloat16 pad_value = 0;
+    format::type fmt = format::type::bfyx;
+    std::array<int, 3> sh_in = {2, 3, 4};
+    std::vector<int> cd_lt = {5, 6, 7};
+    std::vector<int> cd_rb = {1, 8, 9};
+    std::array<int, 3> sh_out = {sh_in[0] + cd_lt[0] + cd_rb[0],
+                                 sh_in[1] + cd_lt[1] + cd_rb[1],
+                                 sh_in[2] + cd_lt[2] + cd_rb[2]};
+    bool allow_negative_pads = false;
+    auto& engine = get_test_engine();
+
+    auto input_data = rg.generate_random_1d<ov::bfloat16>(mult(sh_in), -9, 9, 1);
+    auto input = engine.allocate_memory({{sh_in[0], sh_in[1], sh_in[2]}, data_types::bf16, format::bfyx});
+    set_values(input, input_data);
+
+    auto begin = engine.allocate_memory({{3}, data_types::i32, format::bfyx});
+    set_values(begin, cd_lt);
+
+    auto end = engine.allocate_memory({{3}, data_types::i32, format::bfyx});
+    set_values(end, cd_rb);
+
+    topology target_topology;
+    const auto input_layout_dynamic = layout{ov::PartialShape::dynamic(3), data_types::bf16, format::bfyx};
+
+    target_topology.add(input_layout("input", input_layout_dynamic));
+    target_topology.add(data("begin", begin));
+    target_topology.add(data("end", end));
+    target_topology.add(reorder("border_input", input_info("input"), fmt, data_types::bf16),
+                        border("border",
+                               {input_info("border_input"), input_info("begin"), input_info("end")},
+                               cldnn::border::PAD_NON_CONST_INPUT::BEGIN | cldnn::border::PAD_NON_CONST_INPUT::END,
+                               ov::CoordinateDiff{},
+                               ov::CoordinateDiff{},
+                               pad_mode,
+                               pad_value,
+                               allow_negative_pads),
+                        reorder("output", input_info("border"), cldnn::format::bfyx, data_types::bf16));
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network target_network(engine, target_topology, config);
+    target_network.set_input_data("input", input);
+    auto target_output = target_network.execute().at("output").get_memory();
+    cldnn::mem_lock<ov::bfloat16, mem_lock_type::read> target_output_ptr(target_output, get_test_stream());
+
+    topology base_topology;
+    base_topology.add(input_layout("input", input_layout_dynamic));
+    base_topology.add(data("begin", begin));
+    base_topology.add(data("end", end));
+    base_topology.add(border("border",
+                             {input_info("input"), input_info("begin"), input_info("end")},
+                             cldnn::border::PAD_NON_CONST_INPUT::BEGIN | cldnn::border::PAD_NON_CONST_INPUT::END,
+                             ov::CoordinateDiff{},
+                             ov::CoordinateDiff{},
+                             pad_mode,
+                             pad_value,
+                             allow_negative_pads));
+    network base_network(engine, base_topology, config);
+    base_network.set_input_data("input", input);
+    auto base_output = base_network.execute().at("border").get_memory();
+    cldnn::mem_lock<ov::bfloat16, mem_lock_type::read> base_output_ptr(base_output, get_test_stream());
+
+    ASSERT_TRUE(!memcmp(target_output_ptr.data(), base_output_ptr.data(), sizeof(ov::bfloat16) * mult(sh_out)));
+
+    for (auto b = 0; b < sh_out[0]; ++b) {
+        for (auto f = 0; f < sh_out[1]; ++f) {
+            for (auto y = 0; y < sh_out[2]; ++y) {
+                const auto output_off = ((b * sh_out[1] + f) * sh_out[2] + y);
+                ASSERT_GE(output_off, 0);
+
+                if (b < cd_lt[0] || b >= sh_out[0] - cd_rb[0] ||
+                    f < cd_lt[1] || f >= sh_out[1] - cd_rb[1] ||
+                    y < cd_lt[2] || y >= sh_out[2] - cd_rb[2]) {
+                    ASSERT_EQ(target_output_ptr[output_off], pad_value);
+                } else {
+                    const auto input_off  = (((b - cd_lt[0]) * sh_in[1] + f - cd_lt[1]) * sh_in[2] + y - cd_lt[2]);
+                    ASSERT_GE(input_off, 0);
+                    ASSERT_EQ(target_output_ptr[output_off], input_data[input_off]);
+                }
+            }
+        }
+    }
+}
+
+// One dynamic network runs every shape; each result must match a network compiled for that static shape.
+// A new shape runs the shape-agnostic impl and queues a static impl in the background, which the same shape
+// runs once it is compiled.
+void test_border_dynamic_vs_static(data_types dt,
+                                   format::type fmt,
+                                   ov::op::PadMode mode,
+                                   const ov::CoordinateDiff& lt,
+                                   const ov::CoordinateDiff& rb,
+                                   const std::vector<ov::Shape>& shapes) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    auto create_topology = [&](const ov::PartialShape& in_shape) {
+        const auto plain = format::get_default_format(in_shape.size());
+        topology topology;
+        topology.add(input_layout("input", layout{in_shape, data_types::f32, plain}));
+        topology.add(reorder("cast", input_info("input"), plain, dt));
+        topology.add(border("border", {input_info("cast")}, 0, lt, rb, mode, 0.0f));
+        topology.add(reorder("out", input_info("border"), plain, data_types::f32));
+        return topology;
+    };
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"border", {fmt, "", impl_types::any}}}));
+
+    ov::PartialShape dyn_shape(shapes.front());
+    for (size_t i = 2; i < dyn_shape.size(); ++i) {
+        dyn_shape[i] = ov::Dimension::dynamic();
+    }
+    network net_dyn(engine, create_topology(dyn_shape), config);
+    std::vector<ov::Shape> seen_shapes;
+    for (const auto& shape : shapes) {
+        auto input = engine.allocate_memory(layout{ov::PartialShape(shape), data_types::f32, format::get_default_format(shape.size())});
+        set_values(input, rg.generate_random_1d<float>(ov::shape_size(shape), -8, 8));
+
+        network net_static(engine, create_topology(ov::PartialShape(shape)), config);
+        net_static.set_input_data("input", input);
+        auto out_static = net_static.execute().at("out").get_memory();
+
+        auto run = [&](bool expect_shape_agnostic) {
+            net_dyn.set_input_data("input", input);
+            auto outputs_dyn = net_dyn.execute();
+            auto impl = net_dyn.get_primitive("border")->get_impl();
+            ASSERT_NE(impl, nullptr);
+            ASSERT_EQ(impl->is_dynamic(), expect_shape_agnostic) << "shape " << shape;
+
+            // The dynamic network may reuse a larger buffer, so take the shape from the output, not from its memory.
+            ASSERT_EQ(outputs_dyn.at("out").get_layout().get_partial_shape(), out_static->get_layout().get_partial_shape());
+            cldnn::mem_lock<float, mem_lock_type::read> dyn_ptr(outputs_dyn.at("out").get_memory(), get_test_stream());
+            cldnn::mem_lock<float, mem_lock_type::read> static_ptr(out_static, get_test_stream());
+            for (size_t i = 0; i < out_static->count(); ++i) {
+                ASSERT_EQ(dyn_ptr[i], static_ptr[i]) << "shape " << shape << ", i = " << i;
+            }
+        };
+
+        const bool new_shape = std::find(seen_shapes.begin(), seen_shapes.end(), shape) == seen_shapes.end();
+        seen_shapes.push_back(shape);
+        ASSERT_NO_FATAL_FAILURE(run(new_shape));
+        if (new_shape) {
+            net_dyn.get_program()->get_compilation_context().wait_all();
+            ASSERT_NO_FATAL_FAILURE(run(false));
+        }
+    }
+}
+
+// Kokoro reflection pad: one element before the time axis of a blocked 1D activation.
+TEST(border_gpu_dynamic, shape_agnostic_reflect_1d_fsv16_f32) {
+    test_border_dynamic_vs_static(data_types::f32, format::b_fs_yx_fsv16, ov::op::PadMode::REFLECT, {0, 0, 1}, {0, 0, 0},
+                                  {{1, 24, 5}, {1, 24, 9}, {1, 24, 3}, {1, 24, 5}});
+}
+
+TEST(border_gpu_dynamic, shape_agnostic_reflect_2d_fsv16_f16) {
+    test_border_dynamic_vs_static(data_types::f16, format::b_fs_yx_fsv16, ov::op::PadMode::REFLECT, {0, 0, 1, 2}, {0, 0, 2, 1},
+                                  {{1, 20, 4, 6}, {1, 20, 7, 5}, {1, 20, 5, 5}});
+}
+
+TEST(border_gpu_dynamic, shape_agnostic_constant_2d_fsv16_f32) {
+    test_border_dynamic_vs_static(data_types::f32, format::b_fs_yx_fsv16, ov::op::PadMode::CONSTANT, {0, 3, 1, 0}, {0, 2, 0, 2},
+                                  {{1, 20, 4, 6}, {1, 20, 7, 5}, {1, 20, 5, 5}});
 }
 };  // namespace

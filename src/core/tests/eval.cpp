@@ -31,6 +31,7 @@
 #include "openvino/op/cos.hpp"
 #include "openvino/op/cosh.hpp"
 #include "openvino/op/cum_sum.hpp"
+#include "openvino/op/elu.hpp"
 #include "openvino/op/erf.hpp"
 #include "openvino/op/exp.hpp"
 #include "openvino/op/fake_convert.hpp"
@@ -795,6 +796,48 @@ TEST(eval, evaluate_exp) {
     ASSERT_FLOAT_VECTORS_EQ(expec, result_val);
 }
 
+TEST(eval, evaluate_elu) {
+    auto p = make_shared<ov::op::v0::Parameter>(element::f32, Shape{2, 3});
+    auto elu = make_shared<op::v0::Elu>(p, 0.5);
+    ASSERT_TRUE(elu->has_evaluate());
+    auto model = make_shared<Model>(OutputVector{elu}, ParameterVector{p});
+    auto out_vector = ov::TensorVector{ov::Tensor()};
+    auto in_vector =
+        ov::TensorVector{make_tensor<element::Type_t::f32>(Shape{2, 3}, {-2.0f, -1.0f, -0.5f, 0.0f, 1.0f, 3.0f})};
+    ASSERT_TRUE(model->evaluate(out_vector, in_vector));
+    auto result = out_vector.at(0);
+    EXPECT_EQ(result.get_element_type(), element::f32);
+    vector<float> expec{0.5f * std::expm1(-2.0f), 0.5f * std::expm1(-1.0f), 0.5f * std::expm1(-0.5f), 0.0f, 1.0f, 3.0f};
+    ASSERT_FLOAT_VECTORS_EQ(expec, read_vector<float>(result));
+}
+
+TEST(eval, evaluate_elu_f16) {
+    auto p = make_shared<ov::op::v0::Parameter>(element::f16, Shape{4});
+    auto elu = make_shared<op::v0::Elu>(p, 1.0);
+    ASSERT_TRUE(elu->has_evaluate());
+    auto model = make_shared<Model>(OutputVector{elu}, ParameterVector{p});
+    auto out_vector = ov::TensorVector{ov::Tensor()};
+    auto in_vector = ov::TensorVector{make_tensor<element::Type_t::f16>(Shape{4}, {-1.5f, -0.25f, 0.0f, 2.0f})};
+    ASSERT_TRUE(model->evaluate(out_vector, in_vector));
+    auto result = out_vector.at(0);
+    EXPECT_EQ(result.get_element_type(), element::f16);
+    vector<float16> expec{-0.77685546875f, -0.22119140625f, 0.0f, 2.0f};
+    EXPECT_EQ(read_vector<float16>(result), expec);
+}
+
+TEST(eval, evaluate_elu_near_zero_large_alpha) {
+    auto p = make_shared<ov::op::v0::Parameter>(element::f32, Shape{2});
+    auto elu = make_shared<op::v0::Elu>(p, std::ldexp(1.0, 30));
+    auto model = make_shared<Model>(OutputVector{elu}, ParameterVector{p});
+    auto out_vector = ov::TensorVector{ov::Tensor()};
+    // exp(x) rounds to 1 for these x, so exp(x) - 1 would collapse to 0.
+    auto in_vector = ov::TensorVector{make_tensor<element::Type_t::f32>(Shape{2}, {-std::ldexp(1.0f, -30), -1e-9f})};
+    ASSERT_TRUE(model->evaluate(out_vector, in_vector));
+    vector<float> expec{static_cast<float>(std::ldexp(1.0, 30) * std::expm1(-std::ldexp(1.0, -30))),
+                        static_cast<float>(std::ldexp(1.0, 30) * std::expm1(static_cast<double>(-1e-9f)))};
+    ASSERT_FLOAT_VECTORS_EQ(expec, read_vector<float>(out_vector.at(0)));
+}
+
 TEST(eval, evaluate_floor) {
     auto p = make_shared<ov::op::v0::Parameter>(element::f32, Shape{2, 2});
     auto floor = make_shared<op::v0::Floor>(p);
@@ -1517,12 +1560,62 @@ TYPED_TEST_P(ScatterElementsUpdateEvalTest, evaluate_dynamic_scatter_elements_up
     ASSERT_EQ(cval, out);
 }
 
+TYPED_TEST_P(ScatterElementsUpdateEvalTest, evaluate_scatter_elements_update_out_of_bounds_positive_index) {
+    const Shape data_shape{3, 3};
+    const Shape indices_shape{2, 3};
+
+    auto arg1 = make_shared<ov::op::v0::Parameter>(element::f32, data_shape);
+    auto arg2 = make_shared<ov::op::v0::Parameter>(element::i32, indices_shape);
+    auto arg3 = make_shared<ov::op::v0::Parameter>(element::f32, indices_shape);
+    auto arg4 = make_shared<ov::op::v0::Parameter>(element::i64, Shape{});
+
+    auto scatter_elements_update = make_shared<TypeParam>(arg1, arg2, arg3, arg4);
+    auto model = make_shared<Model>(OutputVector{scatter_elements_update}, ParameterVector{arg1, arg2, arg3, arg4});
+    auto result_tensor = ov::Tensor();
+    auto out_vector = ov::TensorVector{result_tensor};
+    // Index value 3 is out of range for axis 0 whose dimension is 3 (valid range is [-3, 2]).
+    auto in_vector =
+        ov::TensorVector{make_tensor<element::Type_t::f32>(data_shape, {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}),
+                         make_tensor<element::Type_t::i32>(indices_shape, {1, 0, 3, 0, 2, 1}),
+                         make_tensor<element::Type_t::f32>(indices_shape, {1.0f, 1.1f, 1.2f, 2.0f, 2.1f, 2.2f}),
+                         make_tensor<element::Type_t::i64>({}, {0})};
+    OV_EXPECT_THROW(model->evaluate(out_vector, in_vector),
+                    ov::Exception,
+                    HasSubstr("Accessing out-of-range dimension"));
+}
+
+TYPED_TEST_P(ScatterElementsUpdateEvalTest, evaluate_scatter_elements_update_out_of_bounds_negative_index) {
+    const Shape data_shape{3, 3};
+    const Shape indices_shape{2, 3};
+
+    auto arg1 = make_shared<ov::op::v0::Parameter>(element::f32, data_shape);
+    auto arg2 = make_shared<ov::op::v0::Parameter>(element::i32, indices_shape);
+    auto arg3 = make_shared<ov::op::v0::Parameter>(element::f32, indices_shape);
+    auto arg4 = make_shared<ov::op::v0::Parameter>(element::i64, Shape{});
+
+    auto scatter_elements_update = make_shared<TypeParam>(arg1, arg2, arg3, arg4);
+    auto model = make_shared<Model>(OutputVector{scatter_elements_update}, ParameterVector{arg1, arg2, arg3, arg4});
+    auto result_tensor = ov::Tensor();
+    auto out_vector = ov::TensorVector{result_tensor};
+    // Index value -4 is out of range for axis 0 whose dimension is 3 (valid range is [-3, 2]).
+    auto in_vector =
+        ov::TensorVector{make_tensor<element::Type_t::f32>(data_shape, {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}),
+                         make_tensor<element::Type_t::i32>(indices_shape, {1, 0, -4, 0, 2, 1}),
+                         make_tensor<element::Type_t::f32>(indices_shape, {1.0f, 1.1f, 1.2f, 2.0f, 2.1f, 2.2f}),
+                         make_tensor<element::Type_t::i64>({}, {0})};
+    OV_EXPECT_THROW(model->evaluate(out_vector, in_vector),
+                    ov::Exception,
+                    HasSubstr("Accessing out-of-range dimension"));
+}
+
 REGISTER_TYPED_TEST_SUITE_P(ScatterElementsUpdateEvalTest,
                             evaluate_dynamic_scatter_elements_update_one_elem_i32,
                             evaluate_dynamic_scatter_elements_update_1d_axis,
                             evaluate_dynamic_scatter_elements_update_negative_axis,
                             evaluate_dynamic_scatter_elements_update_basic,
-                            evaluate_static_scatter_elements_update_basic);
+                            evaluate_static_scatter_elements_update_basic,
+                            evaluate_scatter_elements_update_out_of_bounds_positive_index,
+                            evaluate_scatter_elements_update_out_of_bounds_negative_index);
 
 using OpVersions = ::testing::Types<ov::op::v3::ScatterElementsUpdate, ov::op::v12::ScatterElementsUpdate>;
 INSTANTIATE_TYPED_TEST_SUITE_P(eval, ScatterElementsUpdateEvalTest, OpVersions);

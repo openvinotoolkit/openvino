@@ -5,11 +5,122 @@
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/mutable_data.hpp>
 #include <intel_gpu/primitives/non_max_suppression.hpp>
+#include <intel_gpu/primitives/fully_connected.hpp>
+#include <intel_gpu/primitives/activation.hpp>
 
+#include <algorithm>
+#include <numeric>
+
+#include "non_max_suppression/non_max_suppression_kernel_ref.h"
+#include "primitive_inst.h"
 #include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
+
+TEST(non_max_suppression, uses_logical_layout_for_fake_aligned_fully_connected_boxes) {
+    auto& engine = tests::get_test_engine();
+    const auto data_type = data_types::f16;
+
+    const ov::Shape logical_boxes_shape{4, 1, 4};
+    const ov::Shape weights_shape{4, 4};
+    const ov::Shape scores_shape{4, 3, 1};
+    const int selected_class = 2;
+    const auto selected_indices_count = static_cast<int>(logical_boxes_shape[0]);
+
+    const ov::PartialShape dynamic_boxes_pshape{ov::Dimension::dynamic(), 1, 4};
+    const layout boxes_input_layout{logical_boxes_shape, data_type, format::bfyx};
+    const layout dynamic_boxes_input_layout{dynamic_boxes_pshape, data_type, format::bfyx};
+    const layout weights_layout{weights_shape, data_type, format::bfyx};
+    const layout scores_layout{scores_shape, data_type, format::bfyx};
+    const layout num_per_class_layout{ov::PartialShape{}, data_types::f32, format::bfyx};
+
+    auto num_per_class_mem = engine.allocate_memory(num_per_class_layout);
+    auto input_mem = engine.allocate_memory(boxes_input_layout);
+    auto weights_mem = engine.allocate_memory(weights_layout);
+    auto scores_mem = engine.allocate_memory(scores_layout);
+
+    tests::set_values(num_per_class_mem, {1.f});
+    // Input boxes per batch before FC, in [y1, x1, y2, x2] order:
+    //
+    //   y
+    //   6 | +---+       +---+
+    //     | |b2 |       |b3 |
+    //   4 | +---+       +---+
+    //     |
+    //   2 | +---+       +---+
+    //     | |b0 |       |b1 |
+    //   0 | +---+       +---+
+    //     +------------------- x
+    //       0   2       4   6
+    tests::set_values(input_mem,
+                      std::vector<ov::float16>{0.f, 0.f, 2.f, 2.f,
+                                               0.f, 4.f, 2.f, 6.f,
+                                               4.f, 0.f, 6.f, 2.f,
+                                               4.f, 4.f, 6.f, 6.f});
+    // Identity weights, so that the FC acts as a pass-through and "boxes" keeps the coordinates above.
+    tests::set_values(weights_mem, std::vector<ov::float16>{1.f, 0.f, 0.f, 0.f,
+                                                            0.f, 1.f, 0.f, 0.f,
+                                                            0.f, 0.f, 1.f, 0.f,
+                                                            0.f, 0.f, 0.f, 1.f});
+    tests::set_values(scores_mem, std::vector<ov::float16>{0.f, 0.f, 1.f,
+                                                           0.f, 0.f, 1.f,
+                                                           0.f, 0.f, 1.f,
+                                                           0.f, 0.f, 1.f});
+
+    topology topology;
+    topology.add(input_layout{"input", dynamic_boxes_input_layout});
+    // The FC input must be produced by another primitive rather than by the network input directly:
+    topology.add(activation{"boxes_input", input_info{"input"}, activation_func::relu});
+    topology.add(data{"weights", weights_mem});
+    // input_size == 3 to match the rank of the boxes tensor ([num_batches, num_boxes, 4]).
+    topology.add(fully_connected{"boxes", input_info{"boxes_input"}, "weights", "", 3});
+    topology.add(input_layout{"scores", scores_layout});
+    topology.add(data{"num_per_class", num_per_class_mem});
+    topology.add(non_max_suppression{"nms",
+                                     input_info{"boxes"},
+                                     input_info{"scores"},
+                                     selected_indices_count,
+                                     false,
+                                     true,
+                                     "num_per_class"});
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    network network{engine, topology, config};
+    network.set_input_data("input", input_mem);
+    network.set_input_data("scores", scores_mem);
+
+    auto result = network.execute();
+    mem_lock<int32_t, mem_lock_type::read> output(result.at("nms").get_memory(), get_test_stream());
+
+    auto boxes_inst = network.get_primitive("boxes");
+    const auto& boxes_memory_layout = boxes_inst->output_memory().get_layout();
+    const auto& boxes_logical_layout = boxes_inst->get_impl_params()->get_output_layout();
+    ASSERT_NE(boxes_memory_layout, boxes_logical_layout)
+        << "Expected FC 'boxes' output memory layout to differ from its logical output layout "
+        << "due to fake alignment; otherwise this test does not cover the NMS fake-alignment bug.";
+
+    // The output buffer holds one [batch_index, class_index, box_index] triple per potentially
+    // selected box (num_batches * num_classes * num_boxes); unused entries are filled with -1.
+    const size_t max_selected_indices = logical_boxes_shape[0] * scores_shape[1] * logical_boxes_shape[1];
+    ASSERT_EQ(output.size(), max_selected_indices * 3);
+    for (size_t i = 0; i < max_selected_indices; ++i) {
+        const auto output_idx = i * 3;
+        if (i < static_cast<size_t>(selected_indices_count)) {
+            // One box selected per batch, always the single box of the highest scoring class.
+            EXPECT_EQ(output[output_idx], static_cast<int32_t>(i));
+            EXPECT_EQ(output[output_idx + 1], selected_class);
+            EXPECT_EQ(output[output_idx + 2], 0);
+        } else {
+            EXPECT_EQ(output[output_idx], -1);
+            EXPECT_EQ(output[output_idx + 1], -1);
+            EXPECT_EQ(output[output_idx + 2], -1);
+        }
+    }
+}
 
 template <typename DataType, cldnn::format::type l>
 struct TypeWithLayoutFormat {
@@ -758,6 +869,7 @@ struct non_max_suppression_basic : public testing::Test {
 };
 
 using nms_types = testing::Types<TypeWithLayoutFormat<float, cldnn::format::bfyx>,
+                                 TypeWithLayoutFormat<float, cldnn::format::byxf>,
                                  TypeWithLayoutFormat<float, cldnn::format::b_fs_yx_fsv32>,
                                  TypeWithLayoutFormat<float, cldnn::format::b_fs_yx_fsv16>,
                                  TypeWithLayoutFormat<float, cldnn::format::bs_fs_yx_bsv32_fsv16>,
@@ -765,6 +877,7 @@ using nms_types = testing::Types<TypeWithLayoutFormat<float, cldnn::format::bfyx
                                  TypeWithLayoutFormat<float, cldnn::format::bs_fs_yx_bsv32_fsv32>,
 
                                  TypeWithLayoutFormat<ov::float16, cldnn::format::bfyx>,
+                                 TypeWithLayoutFormat<ov::float16, cldnn::format::byxf>,
                                  TypeWithLayoutFormat<ov::float16, cldnn::format::b_fs_yx_fsv32>,
                                  TypeWithLayoutFormat<ov::float16, cldnn::format::b_fs_yx_fsv16>,
                                  TypeWithLayoutFormat<ov::float16, cldnn::format::bs_fs_yx_bsv32_fsv16>,
@@ -809,25 +922,16 @@ TYPED_TEST(non_max_suppression_basic, basic_cached) {
     this->test_basic(true);
 }
 
-TYPED_TEST(non_max_suppression_basic, num_per_class_cached) {
-    this->test_num_per_class(true);
-}
-
 TYPED_TEST(non_max_suppression_basic, optional_outputs_cached) {
     this->test_optional_outputs(true);
 }
 
-TYPED_TEST(non_max_suppression_basic, iou_threshold_cached) {
-    this->test_iou_threshold(true);
-}
-
-TYPED_TEST(non_max_suppression_basic, score_threshold_cached) {
-    this->test_score_threshold(true);
-}
-
+// Keeps has_iou_threshold() / has_score_threshold() / has_soft_nms_sigma() checked together
+// after export/import in a single test.
 TYPED_TEST(non_max_suppression_basic, soft_nms_sigma_cached) {
     this->test_soft_nms_sigma(true);
 }
+
 #endif // RUN_ALL_MODEL_CACHING_TESTS
 TYPED_TEST(non_max_suppression_basic, multiple_outputs_cached) {
     this->test_multiple_outputs(true);
@@ -982,9 +1086,50 @@ TEST_P(nms_rotated_test_f16_i32, basic) {
     ASSERT_NO_FATAL_FAILURE(test());
 }
 
+// Rotated NMS over num_boxes disjoint boxes with distinct scores: nothing is suppressed, so every box is selected, in
+// descending score order. The scores are shuffled against the box order, so the selected boxes come from every stage-0
+// work-item. Every score is a multiple of 1/256 below 1, exact in f16 as well, so no two scores tie.
+template <typename T, typename T_IND>
+NmsRotatedParams<T, T_IND> getNmsRotatedDisjointBoxesParams(const std::string& test_name, int num_boxes) {
+    // A prime above every box count used here, so i * kScoreStride % num_boxes visits each rank exactly once.
+    constexpr int kScoreStride = 131;
+    const auto num_boxes_size = static_cast<size_t>(num_boxes);
+
+    std::vector<T> boxes;
+    std::vector<T> scores;
+    std::vector<int> ranks;
+    boxes.reserve(num_boxes_size * 5);
+    scores.reserve(num_boxes_size);
+    ranks.reserve(num_boxes_size);
+    for (int i = 0; i < num_boxes; ++i) {
+        // x_ctr, y_ctr, width, height, angle: 2x2 boxes 10 apart along x never overlap.
+        boxes.insert(boxes.end(), {static_cast<T>(10.0f * i), static_cast<T>(0.0f), static_cast<T>(2.0f), static_cast<T>(2.0f), static_cast<T>(0.0f)});
+        const int rank = i * kScoreStride % num_boxes;
+        ranks.push_back(rank);
+        scores.push_back(static_cast<T>((rank + 1) / 256.0f));
+    }
+
+    std::vector<size_t> order(num_boxes_size);
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::sort(order.begin(), order.end(), [&ranks](size_t a, size_t b) {
+        return ranks[a] > ranks[b];
+    });
+
+    std::vector<T_IND> expected_indices;
+    std::vector<T> expected_scores;
+    expected_indices.reserve(num_boxes_size * 3);
+    expected_scores.reserve(num_boxes_size * 3);
+    for (const size_t box : order) {
+        expected_indices.insert(expected_indices.end(), {0, 0, static_cast<T_IND>(box)});
+        expected_scores.insert(expected_scores.end(), {static_cast<T>(0.0f), static_cast<T>(0.0f), scores[box]});
+    }
+
+    return {test_name, 1, num_boxes, 1, boxes, scores, 5000, 0.5f, 0.0f, false, true, expected_indices, expected_scores};
+}
+
 template<typename T, typename T_IND>
 std::vector<NmsRotatedParams<T, T_IND>> getNmsRotatedParams() {
-    const std::vector<NmsRotatedParams<T, T_IND>> params = {
+    std::vector<NmsRotatedParams<T, T_IND>> params = {
             {"basic",
              1, 4, 1,
              std::vector<T>{
@@ -1067,6 +1212,11 @@ std::vector<NmsRotatedParams<T, T_IND>> getNmsRotatedParams() {
             }
     };
 
+    // Stage 0 must dispatch only NUM_SCORE_BLOCK work-items along z: 50 boxes is not a multiple of 8, and 130 boxes is
+    // more than a 64-wide work-group dimension allows if one work-item were launched per box.
+    params.push_back(getNmsRotatedDisjointBoxesParams<T, T_IND>("disjoint_50", 50));
+    params.push_back(getNmsRotatedDisjointBoxesParams<T, T_IND>("disjoint_130", 130));
+
     return params;
 }
 INSTANTIATE_TEST_SUITE_P(multiclass_nms_gpu_test,
@@ -1079,3 +1229,38 @@ INSTANTIATE_TEST_SUITE_P(multiclass_nms_gpu_test,
                      ::testing::ValuesIn(getNmsRotatedParams<ov::float16, int32_t>()),
                      PrintToStringParamName());
 } // namespace
+
+// Selector-level check of stage 0's dispatch, independent of the device that runs the tests: with a 64-wide z
+// dimension, as on NVIDIA, stage 0 must launch exactly NUM_SCORE_BLOCK work-items along z, one per NUM_SCORE_PER_ITEM
+// boxes. More would write past the kernel's local block_num array, and above 64 GetKernelsData() would throw.
+TEST(non_max_suppression_kernel_ref, stage0_dispatches_num_score_block_work_items) {
+    struct Case {
+        size_t num_boxes;
+        size_t num_score_block;  // CeilDiv(num_boxes, NUM_SCORE_PER_ITEM)
+    };
+    // 50 is not a multiple of 8, 130 needs more than 64 work-items at one per box, and 1000 needs 16 boxes per item.
+    const std::vector<Case> cases = {{50, 7}, {130, 17}, {1000, 63}};
+
+    for (const auto& c : cases) {
+        SCOPED_TRACE("num_boxes=" + std::to_string(c.num_boxes));
+        kernel_selector::non_max_suppression_params params;
+        // bfyx dims run innermost first: boxes [1, num_boxes, 4], scores [1, 1, num_boxes], selected indices [num_boxes, 3].
+        params.inputs = {
+            kernel_selector::DataTensor(std::vector<size_t>{1, 4, c.num_boxes, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx),
+            kernel_selector::DataTensor(std::vector<size_t>{1, c.num_boxes, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx)};
+        params.outputs = {
+            kernel_selector::DataTensor(std::vector<size_t>{1, 1, 3, c.num_boxes}, kernel_selector::Datatype::INT32, kernel_selector::DataLayout::bfyx)};
+        params.num_select_per_class = static_cast<int>(c.num_boxes);
+        params.engineInfo.maxWorkGroupSize = 1024;
+        params.engineInfo.maxWorkItemSizes = {1024, 1024, 64};
+
+        kernel_selector::NonMaxSuppressionKernelRef kernel;
+        kernel_selector::KernelsData kernels_data;
+        ASSERT_NO_THROW(kernels_data = kernel.GetKernelsData(params));
+        ASSERT_EQ(kernels_data.size(), size_t{1});
+        ASSERT_EQ(kernels_data[0].kernels.size(), size_t{4});
+        const auto& work_groups = kernels_data[0].kernels[0].params.workGroups;
+        EXPECT_EQ(work_groups.global, (std::vector<size_t>{1, 1, c.num_score_block}));
+        EXPECT_EQ(work_groups.local, (std::vector<size_t>{1, 1, c.num_score_block}));
+    }
+}

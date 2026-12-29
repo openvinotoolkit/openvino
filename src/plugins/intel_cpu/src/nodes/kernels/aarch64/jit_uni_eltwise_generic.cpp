@@ -4,10 +4,10 @@
 
 #include "jit_uni_eltwise_generic.hpp"
 
-#include <xbyak_aarch64/xbyak_aarch64/xbyak_aarch64_adr.h>
-#include <xbyak_aarch64/xbyak_aarch64/xbyak_aarch64_gen.h>
-#include <xbyak_aarch64/xbyak_aarch64/xbyak_aarch64_label.h>
-#include <xbyak_aarch64/xbyak_aarch64/xbyak_aarch64_reg.h>
+#include <xbyak_aarch64/xbyak_aarch64_adr.h>
+#include <xbyak_aarch64/xbyak_aarch64_gen.h>
+#include <xbyak_aarch64/xbyak_aarch64_label.h>
+#include <xbyak_aarch64/xbyak_aarch64_reg.h>
 
 #include <cpu/aarch64/cpu_isa_traits.hpp>
 #include <cpu/aarch64/jit_generator.hpp>
@@ -51,7 +51,15 @@ template <dnnl::impl::cpu::aarch64::cpu_isa_t isa>
 void jit_uni_eltwise_generic<isa>::generate() {
     preamble();
 
-    static const std::vector<element::Type> exec_precisions_priority = {element::f16, element::f32};
+    // The list is shared by all ARM64 eltwise algorithms
+    // Operation specific restrictions are being checked by the executor
+    static const std::vector<element::Type> exec_precisions_priority = {
+        element::i8,
+        element::u8,
+        element::i32,
+        element::f16,
+        element::f32,
+    };
     const auto exec_prc = eltwise_precision_helper::get_precision(jep_.inputs_number,
                                                                   jep_.src_prc,
                                                                   eltwise_data_,
@@ -381,6 +389,11 @@ void jit_uni_eltwise_generic<isa>::load_vector(const TReg& data,
     }
     case ov::element::i8:
     case ov::element::u8: {
+        if (src_prc == dst_prc) {
+            utils::load_vector(data.b, data.b16, ptr_reg, ptr_offset, broadcast, this);
+            break;
+        }
+
         // Stability-first: always lane-wise for i8/u8 to avoid crossing boundaries in tails.
         const size_t lane_count = cpu_isa_traits<isa>::vlen / dst_prc.size();
         utils::load_vector(data.b, data.s, ptr_reg, ptr_offset, broadcast, this, lane_count);
@@ -401,6 +414,21 @@ void jit_uni_eltwise_generic<isa>::load_vector(const TReg& data,
 
     if (dst_prc != src_prc) {
         switch (dst_prc) {
+        case ov::element::i32:
+            switch (src_prc) {
+            case ov::element::f16:
+                fcvtl(data.s4, data.h4);
+                fcvtzs(data.s, data.s);
+                break;
+            case ov::element::i8:
+            case ov::element::u8:
+                // Byte inputs have already been widened to i32 above.
+                break;
+            default:
+                OPENVINO_THROW("src_prc " + src_prc.to_string() + " is not supported, dst_prc is " +
+                               dst_prc.to_string());
+            }
+            break;
         case ov::element::f32:
             switch (src_prc) {
             case ov::element::f16: {
@@ -446,6 +474,10 @@ void jit_uni_eltwise_generic<isa>::load_scalar(const SReg& data,
     case ov::element::i8: {
         ldr(Xbyak_aarch64::BReg(data.getIdx()), Xbyak_aarch64::ptr(ptr, ptr_offset));
 
+        if (src_prc == dst_prc) {
+            break;
+        }
+
         // scalar is loaded, operates with vector
         TReg vec(data.getIdx());
         sshll(vec.h8, vec.b8, 0);
@@ -454,6 +486,10 @@ void jit_uni_eltwise_generic<isa>::load_scalar(const SReg& data,
     }
     case ov::element::u8: {
         ldr(Xbyak_aarch64::BReg(data.getIdx()), Xbyak_aarch64::ptr(ptr, ptr_offset));
+
+        if (src_prc == dst_prc) {
+            break;
+        }
 
         // scalar is loaded, operates with vector
         TReg vec(data.getIdx());
@@ -468,6 +504,21 @@ void jit_uni_eltwise_generic<isa>::load_scalar(const SReg& data,
 
     if (dst_prc != src_prc) {
         switch (dst_prc) {
+        case ov::element::i32:
+            switch (src_prc) {
+            case ov::element::f16:
+                fcvt(Xbyak_aarch64::SReg(data.getIdx()), Xbyak_aarch64::HReg(data.getIdx()));
+                fcvtzs(data, data);
+                break;
+            case ov::element::i8:
+            case ov::element::u8:
+                // Byte inputs have already been widened to i32 above.
+                break;
+            default:
+                OPENVINO_THROW("src_prc " + src_prc.to_string() + " is not supported, dst_prc is " +
+                               dst_prc.to_string());
+            }
+            break;
         case ov::element::f32:
             switch (src_prc) {
             case ov::element::f16: {
@@ -501,8 +552,7 @@ void jit_uni_eltwise_generic<isa>::store_vector(const XReg& ptr,
                                                 const ov::element::Type& dst_prc,
                                                 const int32_t ptr_offset) {
     if (src_prc != dst_prc) {
-        switch (src_prc) {
-        case ov::element::f32: {
+        auto convert_from_f32_to_dst = [&]() {
             switch (dst_prc) {
             case ov::element::f16: {
                 fcvtn(data.h4, data.s4);
@@ -529,6 +579,18 @@ void jit_uni_eltwise_generic<isa>::store_vector(const XReg& ptr,
                                src_prc.to_string());
             }
             }
+        };
+
+        switch (src_prc) {
+        case ov::element::i32: {
+            scvtf(data.s, data.s);
+            if (dst_prc != ov::element::f32) {
+                convert_from_f32_to_dst();
+            }
+            break;
+        }
+        case ov::element::f32: {
+            convert_from_f32_to_dst();
             break;
         }
         default: {
@@ -576,8 +638,7 @@ void jit_uni_eltwise_generic<isa>::store_scalar(const XReg& ptr,
                                                 const ov::element::Type& dst_prc,
                                                 const int32_t ptr_offset) {
     if (src_prc != dst_prc) {
-        switch (src_prc) {
-        case ov::element::f32: {
+        auto convert_from_f32_to_dst = [&]() {
             switch (dst_prc) {
             case ov::element::f16: {
                 fcvt(Xbyak_aarch64::HReg(data.getIdx()), data);
@@ -606,6 +667,18 @@ void jit_uni_eltwise_generic<isa>::store_scalar(const XReg& ptr,
                                src_prc.to_string());
             }
             }
+        };
+
+        switch (src_prc) {
+        case ov::element::i32: {
+            scvtf(data, data);
+            if (dst_prc != ov::element::f32) {
+                convert_from_f32_to_dst();
+            }
+            break;
+        }
+        case ov::element::f32: {
+            convert_from_f32_to_dst();
             break;
         }
         default: {
@@ -737,6 +810,10 @@ std::shared_ptr<jit_emitter> jit_uni_eltwise_generic<isa>::create_eltwise_emitte
         OV_CASE(Algorithm::EltwiseLogicalOr, ov::intel_cpu::aarch64::jit_logical_or_emitter),
         OV_CASE(Algorithm::EltwiseLogicalNot, ov::intel_cpu::aarch64::jit_logical_not_emitter),
         OV_CASE(Algorithm::EltwiseLogicalXor, ov::intel_cpu::aarch64::jit_logical_xor_emitter),
+        OV_CASE(Algorithm::EltwiseBitwiseAnd, ov::intel_cpu::aarch64::jit_bitwise_and_emitter),
+        OV_CASE(Algorithm::EltwiseBitwiseNot, ov::intel_cpu::aarch64::jit_bitwise_not_emitter),
+        OV_CASE(Algorithm::EltwiseBitwiseOr, ov::intel_cpu::aarch64::jit_bitwise_or_emitter),
+        OV_CASE(Algorithm::EltwiseBitwiseXor, ov::intel_cpu::aarch64::jit_bitwise_xor_emitter),
         OV_CASE(Algorithm::EltwiseIsNaN, ov::intel_cpu::aarch64::jit_is_nan_emitter),
         OV_CASE(Algorithm::EltwiseMaximum, ov::intel_cpu::aarch64::jit_maximum_emitter),
         OV_CASE(Algorithm::EltwiseMinimum, ov::intel_cpu::aarch64::jit_minimum_emitter),
@@ -879,6 +956,10 @@ std::set<std::vector<element::Type>> eltwise_precision_helper::get_supported_pre
               OV_CASE(Algorithm::EltwiseLogicalOr, jit_logical_or_emitter),
               OV_CASE(Algorithm::EltwiseLogicalNot, jit_logical_not_emitter),
               OV_CASE(Algorithm::EltwiseLogicalXor, jit_logical_xor_emitter),
+              OV_CASE(Algorithm::EltwiseBitwiseAnd, jit_bitwise_and_emitter),
+              OV_CASE(Algorithm::EltwiseBitwiseNot, jit_bitwise_not_emitter),
+              OV_CASE(Algorithm::EltwiseBitwiseOr, jit_bitwise_or_emitter),
+              OV_CASE(Algorithm::EltwiseBitwiseXor, jit_bitwise_xor_emitter),
               OV_CASE(Algorithm::EltwiseMaximum, jit_maximum_emitter),
               OV_CASE(Algorithm::EltwiseMinimum, jit_minimum_emitter),
               OV_CASE(Algorithm::EltwiseMish, jit_mish_emitter),

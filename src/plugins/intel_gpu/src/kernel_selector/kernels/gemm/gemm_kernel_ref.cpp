@@ -97,7 +97,15 @@ JitConstants GemmKernelRef::GetJitConstants(const gemm_params& params) const {
 
     if (!params.fused_ops.empty()) {
         auto input_dt = GetActivationType(params);
-        FusedOpsConfiguration conf = { "", {"b", "f", "y", "x"}, "dequantized", input_dt, 1 };
+        // Output dims above 4D (w, z) must reach the fused-op index, otherwise a fused eltwise input always reads w = z = 0.
+        const auto out_rank = DataTensor::ChannelsCount(params.outputs[0].GetLayout());
+        std::vector<std::string> idx_order = {"b", "f", "y", "x"};
+        if (out_rank == 5) {
+            idx_order = {"b", "f", "z", "y", "x"};
+        } else if (out_rank == 6) {
+            idx_order = {"b", "f", "w", "z", "y", "x"};
+        }
+        FusedOpsConfiguration conf = { "", idx_order, "dequantized", input_dt, 1 };
         jit.Merge(MakeFusedOpsJitConstants(params, { conf }));
     }
 
@@ -113,8 +121,9 @@ KernelsPriority GemmKernelRef::GetKernelsPriority(const Params& /*params*/) cons
 }
 
 bool GemmKernelRef::Validate(const Params& params) const {
-    if (!Parent::Validate(params))
+    if (!Parent::Validate(params)) {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
+    }
 
     // int8 validation
     const auto& gmm_params = static_cast<const gemm_params&>(params);
@@ -126,8 +135,9 @@ bool GemmKernelRef::Validate(const Params& params) const {
     // require some additional checks.
     if ((input_type != Datatype::UINT8 && input_type != Datatype::INT8) &&
         (input2_type != Datatype::UINT8 && input2_type != Datatype::INT8) &&
-        (output_type != Datatype::UINT8 && output_type != Datatype::INT8))
+        (output_type != Datatype::UINT8 && output_type != Datatype::INT8)) {
         return true;
+    }
 
     bool is_quantization = (input_type == Datatype::INT8 || input_type == Datatype::UINT8) &&
         (input2_type == Datatype::INT8 || input2_type == Datatype::UINT8) &&
@@ -139,8 +149,9 @@ bool GemmKernelRef::Validate(const Params& params) const {
         !gmm_params.fused_ops.empty() &&
         (output_type == Datatype::INT8 || output_type == Datatype::UINT8);
 
-    if (!is_quantization && !has_fused_op)
+    if (!is_quantization && !has_fused_op) {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
+    }
 
     return true;
 }

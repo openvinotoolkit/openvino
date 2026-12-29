@@ -86,10 +86,12 @@ inline std::vector<int32_t> convert_pads(const std::vector<size_t>& pad, size_t 
         for (auto p : pad) {
             new_pad.push_back(static_cast<int32_t>(p));
         }
-        if (new_pad.size() > 2)
+        if (new_pad.size() > 2) {
             std::reverse(new_pad.begin() + 2, new_pad.end());
-        for (size_t i = new_pad.size(); i < rank || i < 4; ++i)
+        }
+        for (size_t i = new_pad.size(); i < rank || i < 4; ++i) {
             new_pad.push_back(0);
+        }
     }
 
     return new_pad;
@@ -102,24 +104,27 @@ inline kernel_selector::interpolate_axis convert_axis(int64_t axis, size_t rank)
         case 1:
             return kernel_selector::interpolate_axis::FEATURE;
         case 2:
-            if (rank == 6)
+            if (rank == 6) {
                 return kernel_selector::interpolate_axis::W;
-            else if (rank == 5)
+            } else if (rank == 5) {
                 return kernel_selector::interpolate_axis::Z;
-            else
+            } else {
                 return kernel_selector::interpolate_axis::Y;
+            }
         case 3:
-            if (rank == 6)
+            if (rank == 6) {
                 return kernel_selector::interpolate_axis::Z;
-            else if (rank == 5)
+            } else if (rank == 5) {
                 return kernel_selector::interpolate_axis::Y;
-            else
+            } else {
                 return kernel_selector::interpolate_axis::X;
+            }
         case 4:
-            if (rank == 6)
+            if (rank == 6) {
                 return kernel_selector::interpolate_axis::Y;
-            else
+            } else {
                 return kernel_selector::interpolate_axis::X;
+            }
         case 5:
             return kernel_selector::interpolate_axis::X;
         default:
@@ -140,9 +145,9 @@ struct resample_impl : typed_primitive_impl_ocl<resample> {
         return make_deep_copy<resample_impl, kernel_params_t>(*this);
     }
 
-    static kernel_params_t get_kernel_params(const kernel_impl_params& impl_param) {
+    static kernel_params_t get_kernel_params(const kernel_impl_params& impl_param, bool is_shape_agnostic = false) {
         const auto& primitive = impl_param.typed_desc<resample>();
-        auto params = get_default_params<kernel_selector::resample_params>(impl_param);
+        auto params = get_default_params<kernel_selector::resample_params>(impl_param, is_shape_agnostic);
 
         size_t dimsNum = impl_param.get_output_layout().get_rank();
         params.resampleType = convert_to_sample_type(primitive->operation_type);
@@ -158,7 +163,8 @@ struct resample_impl : typed_primitive_impl_ocl<resample> {
         auto scales = primitive->scales;
         auto scales_port = primitive->scales_port;
         bool scales_calc_mod = primitive->shape_calc_mode == resample::InterpolateOp::ShapeCalcMode::SCALES;
-        if (scales_calc_mod && impl_param.input_layouts.size() > 1 && scales.empty()) {
+        // Shape-agnostic kernels are built without memory deps; non-constant scales then make the kernel unusable.
+        if (scales_calc_mod && impl_param.input_layouts.size() > 1 && scales.empty() && (!is_shape_agnostic || impl_param.memory_deps.count(scales_port) > 0)) {
             auto mem = impl_param.memory_deps.at(scales_port);
             scales = read_vector<float>(std::move(mem), impl_param.get_stream());
         }
@@ -172,6 +178,25 @@ struct resample_impl : typed_primitive_impl_ocl<resample> {
 
         return params;
     }
+
+    void update_dispatch_data(const kernel_impl_params& impl_param) override {
+        // If model loaded from cache, params are not initialized, so we create a new object and reuse it in the future
+        if (_kernel_data.params == nullptr) {
+            _kernel_data.params = std::make_shared<kernel_params_t>(get_kernel_params(impl_param, true));
+        }
+
+        update_shapes(*_kernel_data.params, impl_param);
+        (_kernel_data.update_dispatch_data_func)(*_kernel_data.params, _kernel_data);
+    }
+
+    void load(BinaryInputBuffer& ib) override {
+        parent::load(ib);
+        if (is_dynamic() && !_kernel_data.kernelName.empty()) {
+            auto& kernel_selector = kernel_selector_t::Instance();
+            auto kernel_impl = kernel_selector.GetImplementation(_kernel_data.kernelName);
+            kernel_impl->GetUpdateDispatchDataFunc(_kernel_data);
+        }
+    }
 };
 
 namespace detail {
@@ -179,7 +204,7 @@ namespace detail {
 attach_resample_impl::attach_resample_impl() {
     std::set<implementation_map<resample>::key_type> keys;
 
-    const auto types = {data_types::f16, data_types::f32, data_types::i8, data_types::u8, data_types::i32};
+    const auto types = {data_types::f16, data_types::bf16, data_types::f32, data_types::i8, data_types::u8, data_types::i32};
     const auto formats = {
         format::bfyx,
         format::b_fs_yx_fsv16,
@@ -206,8 +231,27 @@ attach_resample_impl::attach_resample_impl() {
     keys.emplace(data_types::f32, format::yxfb);
     keys.emplace(data_types::f16, format::yxfb);
     keys.emplace(data_types::f16, format::fs_b_yx_fsv32);
+    keys.emplace(data_types::bf16, format::yxfb);
+    keys.emplace(data_types::bf16, format::fs_b_yx_fsv32);
 
     implementation_map<resample>::add(impl_types::ocl, typed_primitive_impl_ocl<resample>::create<resample_impl>, keys);
+
+    std::set<implementation_map<resample>::key_type> dyn_keys;
+    for (const auto type : types) {
+        for (const auto format : {format::bfyx, format::bfzyx, format::b_fs_yx_fsv16}) {
+            dyn_keys.emplace(type, format);
+        }
+    }
+    // The runtime passes static params here only when the node has no shape-agnostic impl, e.g. a case the node validator rejects
+    // (validators are skipped when an impl type is forced). A kernel built for them would be cached as the dynamic impl and reused
+    // for other shapes, so these shapes keep static impls.
+    auto create_shape_agnostic = [](const resample_node& arg, const kernel_impl_params& impl_param) -> std::unique_ptr<primitive_impl> {
+        if (!impl_param.is_dynamic()) {
+            return nullptr;
+        }
+        return typed_primitive_impl_ocl<resample>::create<resample_impl>(arg, impl_param);
+    };
+    implementation_map<resample>::add(impl_types::ocl, shape_types::dynamic_shape, create_shape_agnostic, dyn_keys);
 }
 
 }  // namespace detail

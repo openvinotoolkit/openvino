@@ -4,6 +4,7 @@
 
 #include "select_kernel_base.h"
 #include "kernel_selector_utils.h"
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,12 @@ bool SelectKernelBase::Validate(const Params& p) const {
     }
 
     if (params.inputs.size() != 3) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    if (std::any_of(params.fused_ops.begin(), params.fused_ops.end(), [this](const auto& fused_op) {
+            return !IsFusedPrimitiveSupported(fused_op);
+        })) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
@@ -53,7 +60,8 @@ JitConstants SelectKernelBase::GetJitConstantsCommon(const select_params& params
     } else {
         // x, x, f32
         // x, x, f16
-        if (params.inputs[0].GetDType() == Datatype::F32 || params.inputs[0].GetDType() == Datatype::F16) {
+        // x, x, bf16
+        if (params.inputs[0].GetDType() == Datatype::F32 || params.inputs[0].GetDType() == Datatype::F16 || params.inputs[0].GetDType() == Datatype::BF16) {
             absType = "fabs";
         // f32, f32, i8
         // f32, f32, u8
@@ -69,7 +77,9 @@ JitConstants SelectKernelBase::GetJitConstantsCommon(const select_params& params
 
         // f32, f32, x
         // i32, i32, x
-        if (params.inputs[1].GetDType() == Datatype::F32 || params.inputs[1].GetDType() == Datatype::INT32) {
+        // bf16 will use compute type - f32
+        // bf16, bf16, x
+        if (params.inputs[1].GetDType() == Datatype::F32 || params.inputs[1].GetDType() == Datatype::BF16 || params.inputs[1].GetDType() == Datatype::INT32) {
             destType = "int";
         // f16, f16, x
         // i16, i16, x
@@ -154,7 +164,7 @@ KernelsData SelectKernelBase::GetCommonKernelsData(const Params& params) const {
     FillCLKernelData(kernel, dispatchData, params.engineInfo, kernelName, jit, entry_point,
                      "", false, false,
                      (uint32_t)newParams.inputs.size(),
-                     0,
+                     GetFusedPrimitiveInputsCount(params),
                      1,
                      newParams.is_shape_agnostic);
 

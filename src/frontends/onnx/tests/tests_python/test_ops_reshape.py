@@ -5,7 +5,15 @@
 import numpy as np
 import onnx
 import pytest
-from onnx.helper import make_graph, make_model, make_node, make_tensor_value_info
+from onnx.helper import (
+    make_graph,
+    make_model,
+    make_node,
+    make_opsetid,
+    make_tensor_value_info,
+    np_dtype_to_tensor_dtype,
+)
+from onnx.reference import ReferenceEvaluator
 
 from tests.runtime import get_runtime
 from tests.tests_python.utils import (
@@ -409,6 +417,31 @@ def test_split_1d():
     assert all_arrays_equal(graph_results, expected_outputs)
 
 
+def test_split_opset18_coherent_num_outputs_zero_raises():
+    node = onnx.helper.make_node(
+        "Split", inputs=["input"], outputs=[], num_outputs=0,
+    )
+    input_tensor = make_tensor_value_info("input", onnx.TensorProto.FLOAT, [6])
+    graph = make_graph([node], "compute_graph", [input_tensor], [])
+    model = make_model(graph, producer_name="OpenVINO ONNX Frontend")
+    model.opset_import[0].version = 18
+    with pytest.raises(onnx.onnx_cpp2py_export.checker.ValidationError, match="has output size 0 not in range"):
+        import_onnx_model(model)
+
+
+def test_split_opset18_malicious_num_outputs_zero_raises():
+    node = onnx.helper.make_node(
+        "Split", inputs=["input"], outputs=["out"], num_outputs=0,
+    )
+    input_tensor = make_tensor_value_info("input", onnx.TensorProto.FLOAT, [6])
+    output_tensor = make_tensor_value_info("out", onnx.TensorProto.FLOAT, [6])
+    graph = make_graph([node], "compute_graph", [input_tensor], [output_tensor])
+    model = make_model(graph, producer_name="OpenVINO ONNX Frontend")
+    model.opset_import[0].version = 18
+    with pytest.raises(RuntimeError, match="'num_outputs' must be greater than zero"):
+        import_onnx_model(model)
+
+
 def test_depth_to_space():
     b, c, h, w = shape = (2, 8, 3, 3)  # noqa: VNE001
     blocksize = 2
@@ -450,3 +483,73 @@ def test_depth_to_space():
 
     graph_results = run_node(node, [data])
     assert np.array_equal(graph_results, [expected_output])
+
+
+skip_no_spacetodepth_mode = pytest.mark.skipif(
+    "mode" not in onnx.defs.get_schema("SpaceToDepth").attributes,
+    reason="SpaceToDepth 'mode' attribute requires ONNX >= 1.23 (opset 28)",
+)
+
+
+def make_space_to_depth_model(shape, dtype, blocksize, opset, mode=None):
+    attributes = {"blocksize": blocksize}
+    if mode is not None:
+        attributes["mode"] = mode
+    node = make_node("SpaceToDepth", inputs=["x"], outputs=["y"], **attributes)
+    batch, channels, height, width = shape
+    output_shape = [batch, channels * blocksize * blocksize, height // blocksize, width // blocksize]
+    tensor_type = np_dtype_to_tensor_dtype(np.dtype(dtype))
+    graph = make_graph(
+        [node],
+        "compute_graph",
+        [make_tensor_value_info("x", tensor_type, shape)],
+        [make_tensor_value_info("y", tensor_type, output_shape)],
+    )
+    return make_model(graph, producer_name="OpenVINO ONNX Frontend", opset_imports=[make_opsetid("", opset)])
+
+
+def run_space_to_depth_and_reference(shape, dtype, blocksize, opset, mode=None):
+    data = np.arange(np.prod(shape)).reshape(shape).astype(dtype)
+    model = make_space_to_depth_model(shape, dtype, blocksize, opset, mode)
+    expected_output = ReferenceEvaluator(model).run(None, {"x": data})[0]
+    return run_model(model, [data])[0], expected_output
+
+
+@pytest.mark.parametrize("opset", [1, 13])
+@pytest.mark.parametrize(
+    ("shape", "blocksize"),
+    [
+        ((1, 1, 4, 6), 2),
+        ((2, 3, 6, 6), 3),
+    ],
+)
+def test_space_to_depth_before_opset_28(opset, shape, blocksize):
+    result, expected_output = run_space_to_depth_and_reference(shape, np.float32, blocksize, opset)
+    assert result.dtype == expected_output.dtype
+    assert np.array_equal(result, expected_output)
+
+
+@skip_no_spacetodepth_mode
+@pytest.mark.parametrize("mode", [None, "DCR", "CRD"])
+@pytest.mark.parametrize(
+    ("shape", "blocksize"),
+    [
+        ((1, 1, 2, 2), 2),
+        ((1, 2, 4, 6), 2),
+        ((2, 3, 6, 6), 3),
+        ((3, 4, 8, 4), 4),
+        ((2, 5, 3, 3), 1),
+    ],
+)
+@pytest.mark.parametrize("dtype", [np.float32, np.int32, np.uint8])
+def test_space_to_depth_opset_28(mode, shape, blocksize, dtype):
+    result, expected_output = run_space_to_depth_and_reference(shape, dtype, blocksize, 28, mode)
+    assert result.dtype == expected_output.dtype
+    assert np.array_equal(result, expected_output)
+
+
+@skip_no_spacetodepth_mode
+def test_space_to_depth_opset_28_invalid_mode():
+    model = make_space_to_depth_model((1, 2, 4, 4), np.float32, 2, 28, "DRC")
+    with pytest.raises(RuntimeError, match="only 'DCR' and 'CRD' modes are supported"):
+        import_onnx_model(model)

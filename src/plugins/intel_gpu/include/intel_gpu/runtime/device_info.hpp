@@ -6,6 +6,8 @@
 
 #include "openvino/runtime/properties.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -93,6 +95,10 @@ struct device_info {
     uint32_t gpu_frequency;                     ///< Clock frequency in MHz.
 
     uint64_t max_work_group_size;               ///< Maximum number of work-items in a work-group executing a kernel using the data parallel execution model.
+    /// Maximum number of work-items in each dimension of a work-group, in OpenCL dimension order (dim 0 is the
+    /// fastest-varying one), as the device reports it. 0 means the per-dimension limit is unknown. Use
+    /// get_max_work_item_size(), which combines it with max_work_group_size, rather than reading it directly.
+    std::array<uint64_t, 3> max_work_item_sizes = {0, 0, 0};
     uint64_t max_local_mem_size;                ///< Maximum size of local memory arena in bytes.
     uint64_t max_global_mem_size;               ///< Maximum size of global device memory in bytes.
     uint64_t max_alloc_mem_size;                ///< Maximum size of memory object allocation in bytes.
@@ -113,10 +119,10 @@ struct device_info {
     bool supports_image;                        ///< Does engine support images (CL_DEVICE_IMAGE_SUPPORT cap).
     bool supports_intel_planar_yuv;             ///< Does engine support cl_intel_planar_yuv extension.
     bool supports_work_group_collective_functions; ///< Does engine support CL_DEVICE_WORK_GROUP_COLLECTIVE_FUNCTIONS_SUPPORT.
-    bool supports_non_uniform_work_group;       ///< Does engine support non-uniform work-group sizes.
 
     bool supports_imad;                         ///< Does engine support int8 mad.
     bool supports_immad;                        ///< Does engine support int8 multi mad.
+    bool supports_bf16;                         ///< Does engine support bf16 inference
 
     bool supports_mutable_command_list;         ///< [ZE] Does the target runtime/device support mutable command list feature
 
@@ -126,6 +132,7 @@ struct device_info {
     bool supports_cp_offload;                   ///< [L0] Does the command queue support copy offload
     bool supports_counter_based_events;         ///< [L0] Does the target runtime support counter based events
     bool supports_leo;                          ///< [L0] Does the device support Level Zero - OpenCL interoperability (LEO)
+    bool supports_external_memmap_sysmem;       ///< [L0] Does the driver support mapping an existing host pointer directly via zeMemAllocHost
 
     std::vector<size_t> supported_simd_sizes;   ///< List of SIMD sizes supported by current device and compiler
 
@@ -157,33 +164,54 @@ struct device_info {
     ov::device::UUID uuid;                      ///< UUID of the gpu device
     ov::device::LUID luid;                      ///< LUID of the gpu device
 
-    inline bool is_same_device(const device_info &other) const {
+    bool is_same_device(const device_info& other) const {
         // Relying solely on the UUID is not reliable in all the cases (particularly on legacy platforms),
         // where the UUID may be missing or incorrectly generated
         // Therefore, we also validate other attributes
-        if (uuid.uuid != other.uuid.uuid)
+        if (uuid.uuid != other.uuid.uuid) {
             return false;
+        }
 
-        if (pci_info != other.pci_info)
+        if (pci_info != other.pci_info) {
             return false;
+        }
 
-        if (sub_device_idx != other.sub_device_idx)
+        if (sub_device_idx != other.sub_device_idx) {
             return false;
+        }
 
         if (vendor_id != other.vendor_id ||
             dev_name != other.dev_name ||
-            driver_version != other.driver_version)
+            driver_version != other.driver_version) {
             return false;
+        }
 
         if (dev_type != other.dev_type ||
             gfx_ver != other.gfx_ver ||
-            arch != other.arch)
+            arch != other.arch) {
             return false;
+        }
 
-        if (ip_version != other.ip_version || device_id != other.device_id)
+        if (ip_version != other.ip_version || device_id != other.device_id) {
             return false;
+        }
 
         return execution_units_count == other.execution_units_count && max_global_mem_size == other.max_global_mem_size;
+    }
+
+    /// Whether kernels using sub-group built-ins can run: the device supports cl_intel_subgroups or cl_khr_subgroups.
+    /// The single place that decides it, so that the layout choice, the implementation managers and the kernels agree.
+    [[nodiscard]] bool supports_sub_groups() const {
+        return supports_intel_subgroups || supports_khr_subgroups;
+    }
+
+    /// Maximum number of work-items along dimension `dim` (0, 1 or 2) of a work-group. Some devices limit each
+    /// dimension separately (CUDA allows at most 64 along z), so a local size within max_work_group_size can still be
+    /// unlaunchable. The per-dimension limit capped by max_work_group_size, or max_work_group_size alone when the
+    /// per-dimension limit is unknown, and never below 1. The single place that combines the two limits.
+    [[nodiscard]] uint64_t get_max_work_item_size(size_t dim) const {
+        const uint64_t limit = dim < max_work_item_sizes.size() ? max_work_item_sizes[dim] : 0;
+        return std::max<uint64_t>(1, limit == 0 ? max_work_group_size : std::min(limit, max_work_group_size));
     }
 };
 

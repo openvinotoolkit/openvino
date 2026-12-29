@@ -19,12 +19,12 @@
 
 namespace ov::test {
 
-TEST(CoreTests, Throw_on_register_plugin_twice) {
+TEST(CoreTests, register_plugin_twice_appends_dispatch_group_candidate) {
+    // register_plugin under an already-registered name appends a candidate (forming a group)
+    // rather than throwing. Registration is lazy; group resolution is covered by functional tests.
     ov::Core core;
     core.register_plugin("test_plugin", "TEST_DEVICE");
-    OV_EXPECT_THROW(core.register_plugin("test_plugin", "TEST_DEVICE"),
-                    ov::Exception,
-                    ::testing::HasSubstr("Device with \"TEST_DEVICE\"  is already registered in the OpenVINO Runtime"));
+    OV_ASSERT_NO_THROW(core.register_plugin("test_plugin_2", "TEST_DEVICE"));
 }
 
 TEST(CoreTests, Throw_on_register_plugins_twice) {
@@ -48,6 +48,95 @@ TEST(CoreTests, Throw_on_register_plugins_twice) {
     if (ov::util::file_exists(plugins_xml_path)) {
         std::ignore = std::filesystem::remove(plugins_xml_path);
     }
+}
+
+namespace {
+// Writes `content` to a uniquely-named plugins.xml and returns its path.
+std::filesystem::path write_plugins_xml(const std::string& file_name, const std::string& content) {
+    std::filesystem::path plugins_xml = ov::test::utils::generateTestFilePrefix() + "_" + file_name;
+    std::ofstream file(plugins_xml);
+    file << content;
+    file.flush();
+    file.close();
+    return plugins_xml;
+}
+}  // namespace
+
+// Legacy single "location" attribute -> exactly one candidate (byte-for-byte the old path).
+TEST(CoreTests_dispatch_group, Legacy_location_attribute_is_single_candidate) {
+    ov::CoreImpl core;
+    const auto xml = write_plugins_xml(
+        "test_single_candidate.xml",
+        "<ie><plugins><plugin location=\"libtest_plugin.so\" name=\"TEST_DEVICE\"></plugin></plugins></ie>");
+
+    core.register_plugins_in_registry(xml, false);
+    EXPECT_EQ(core.get_registered_candidate_count("TEST_DEVICE"), 1u);
+
+    if (ov::util::file_exists(xml)) {
+        std::ignore = std::filesystem::remove(xml);
+    }
+}
+
+// Two ordered <location> children -> a 2-candidate dispatch group (order preserved).
+TEST(CoreTests_dispatch_group, Two_location_children_is_dispatch_group) {
+    ov::CoreImpl core;
+    const auto xml = write_plugins_xml("test_dispatch_group.xml",
+                                       "<ie><plugins>"
+                                       "<plugin name=\"TEST_DEVICE\">"
+                                       "<location>libtest_plugin_a.so</location>"
+                                       "<location>libtest_plugin_b.so</location>"
+                                       "</plugin>"
+                                       "</plugins></ie>");
+
+    core.register_plugins_in_registry(xml, false);
+    EXPECT_EQ(core.get_registered_candidate_count("TEST_DEVICE"), 2u);
+
+    if (ov::util::file_exists(xml)) {
+        std::ignore = std::filesystem::remove(xml);
+    }
+}
+
+// A single <location> child is equivalent to the legacy attribute: one candidate.
+TEST(CoreTests_dispatch_group, Single_location_child_is_single_candidate) {
+    ov::CoreImpl core;
+    const auto xml = write_plugins_xml("test_single_location_child.xml",
+                                       "<ie><plugins>"
+                                       "<plugin name=\"TEST_DEVICE\">"
+                                       "<location>libtest_plugin.so</location>"
+                                       "</plugin>"
+                                       "</plugins></ie>");
+
+    core.register_plugins_in_registry(xml, false);
+    EXPECT_EQ(core.get_registered_candidate_count("TEST_DEVICE"), 1u);
+
+    if (ov::util::file_exists(xml)) {
+        std::ignore = std::filesystem::remove(xml);
+    }
+}
+
+// Mixing the "location" attribute and <location> children is rejected.
+TEST(CoreTests_dispatch_group, Mixed_location_forms_throw) {
+    ov::CoreImpl core;
+    const auto xml = write_plugins_xml("test_mixed_location.xml",
+                                       "<ie><plugins>"
+                                       "<plugin location=\"libtest_plugin.so\" name=\"TEST_DEVICE\">"
+                                       "<location>libtest_plugin_b.so</location>"
+                                       "</plugin>"
+                                       "</plugins></ie>");
+
+    OV_EXPECT_THROW(core.register_plugins_in_registry(xml, false),
+                    ov::Exception,
+                    ::testing::HasSubstr("both a \"location\" attribute and <location> child elements"));
+
+    if (ov::util::file_exists(xml)) {
+        std::ignore = std::filesystem::remove(xml);
+    }
+}
+
+// An unregistered device name reports zero candidates.
+TEST(CoreTests_dispatch_group, Unregistered_device_has_zero_candidates) {
+    ov::CoreImpl core;
+    EXPECT_EQ(core.get_registered_candidate_count("NOT_REGISTERED"), 0u);
 }
 
 TEST(CoreTests_get_plugin_path_from_xml, Use_abs_path_as_is) {
@@ -248,6 +337,26 @@ TEST(CoreTests, check_if_virtual_device) {
     ASSERT_EQ(ov::is_virtual_device("BATCH:DEVICE.MULTI_DETECT"), true);
     ASSERT_EQ(ov::is_virtual_device("BATCH:DEVICE.HETERO_DETECT"), true);
     ASSERT_EQ(ov::is_virtual_device("BATCH:DEVICE.BATCH_DETECT"), true);
+
+    // MP: the exact name or an MP: prefix only
+    ASSERT_EQ(ov::is_virtual_device("MP"), true);
+    ASSERT_EQ(ov::is_virtual_device("MP:DEVICE.x"), true);
+    ASSERT_EQ(ov::is_virtual_device("MP:DEVICE.x,DEVICE.y"), true);
+    ASSERT_EQ(ov::is_virtual_device("MPU"), false);
+    ASSERT_EQ(ov::is_virtual_device("MPU.0"), false);
+    ASSERT_EQ(ov::is_virtual_device("MP.0"), false);
+    ASSERT_EQ(ov::is_virtual_device("DEVICE:MP"), false);
+}
+
+// As with HETERO:, MULTI:, AUTO: and BATCH:, properties belong to MP itself, not to "MP:<devices>".
+TEST(CoreTests, rejects_properties_of_mp_with_its_devices) {
+    ov::CoreImpl core;
+    OV_EXPECT_THROW(core.set_property("MP:DEVICE.0,DEVICE.1", ov::AnyMap{}),
+                    ov::Exception,
+                    ::testing::HasSubstr("set_property is supported only for MP itself (without devices)"));
+    OV_EXPECT_THROW(std::ignore = core.get_property("MP:DEVICE.0,DEVICE.1", ov::supported_properties.name(), {}),
+                    ov::Exception,
+                    ::testing::HasSubstr("You can only get_property of the MP itself (without devices)"));
 }
 
 TEST(CoreTests_parse_device_config, get_device_config) {
@@ -434,6 +543,21 @@ TEST(CoreTests_parse_device_config, get_device_config) {
         "HETERO",
         ov::AnyMap{ov::device::priorities("MULTI,DEVICE"),
                    ov::device::properties(ov::AnyMap{{"MULTI", ov::AnyMap{ov::device::priorities("DEVICE")}}})});
+
+    // MP: the device list becomes the priorities, device properties are kept for the ranks, core properties stay
+    check_parsed_config("MP:DEVICE.0,DEVICE.1",
+                        ov::AnyMap{},
+                        "MP",
+                        ov::AnyMap{ov::device::priorities("DEVICE.0,DEVICE.1")});
+    check_parsed_config(
+        "MP:DEVICE.0,DEVICE.1",
+        ov::AnyMap{ov::cache_dir("cache"), ov::device::properties("DEVICE", ov::log::level(ov::log::Level::ERR))},
+        "MP",
+        ov::AnyMap{ov::cache_dir("cache"),
+                   ov::device::priorities("DEVICE.0,DEVICE.1"),
+                   ov::device::properties(ov::AnyMap{{"DEVICE", ov::AnyMap{ov::log::level(ov::log::Level::ERR)}}})});
+    // MPU is a hardware device: no priorities, core properties removed
+    check_parsed_config("MPU.0", ov::AnyMap{ov::cache_dir("cache")}, "MPU", ov::AnyMap{ov::device::id("0")});
 
     // invalid device name with characters after parenthesis except comma
     EXPECT_THROW(ov::parse_device_name_into_config("DEVICE(0)ov", ov::AnyMap{}), ov::Exception);

@@ -6,6 +6,7 @@
 
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,7 @@ namespace metric_defaults {
     constexpr double rrmse_loss_threshold = std::numeric_limits<double>::max();
     constexpr double nrmse_loss_threshold = 0.02;
     constexpr double l2norm_threshold     = 1.0;
+    constexpr double l2norm_dequant_zp    = 0.0;
     constexpr double overlap_threshold    = 0.50;
     constexpr double map_threshold        = 0.50;
     constexpr double confidence_threshold = 1e-4;
@@ -26,6 +28,9 @@ namespace metric_defaults {
     constexpr double psnr_reference       = 30.0;
     constexpr double psnr_tolerance       = 1e-4;
     constexpr double sem_seg_threshold    = 0.98;
+    constexpr double pixellink_text_threshold = 0.55;
+    constexpr double pixellink_link_threshold = 0.60;
+    constexpr double pixellink_nms_iou        = 0.50;
 } // namespace metric_defaults
 
 /**
@@ -55,6 +60,7 @@ extern std::vector<std::string> camVid12;
 DECLARE_string(network);
 DECLARE_string(input);
 DECLARE_string(compiled_blob);
+DECLARE_string(blob_name_prefix);
 DECLARE_uint32(override_model_batch_size);
 DECLARE_string(device);
 DECLARE_string(config);
@@ -86,7 +92,11 @@ DECLARE_string(rrmse_loss_threshold);
 DECLARE_string(nrmse_loss_threshold);
 DECLARE_string(nrmse_prefill_seq_len_axis);
 DECLARE_string(nrmse_prefill_seq_len_size);
+DECLARE_string(align_outputs);
+DECLARE_double(align_min_overlap);
 DECLARE_string(l2norm_threshold);
+DECLARE_string(l2norm_dequant_scale);
+DECLARE_string(l2norm_dequant_zp);
 DECLARE_string(overlap_threshold);
 DECLARE_string(map_threshold);
 DECLARE_string(confidence_threshold);
@@ -107,6 +117,11 @@ DECLARE_uint32(sem_seg_classes);
 DECLARE_string(sem_seg_threshold);
 DECLARE_uint32(sem_seg_ignore_label);
 DECLARE_string(dataset);
+DECLARE_string(pixellink_text_threshold);
+DECLARE_string(pixellink_link_threshold);
+DECLARE_string(pixellink_nms_iou);
+DECLARE_string(pixellink_image_size);
+DECLARE_bool(pixellink_morph_close);
 
 namespace utils {
 
@@ -116,5 +131,21 @@ using PerLayerValueMap = std::map<std::string, double>;
 
 PerLayerValueMap parsePerLayerValues(const std::string& str, double defaultValue);
 double getValueForLayer(const PerLayerValueMap& valueMap, const std::string& layerName);
+
+/**
+ * @brief Checks whether a per-layer value map represents a single global value that applies to every
+ *        layer (as opposed to an explicit per-layer specification with a wildcard fallback default).
+ * @param valueMap Map produced by parsePerLayerValues
+ * @return true if the map only contains the wildcard entry
+ */
+bool isGlobalValue(const PerLayerValueMap& valueMap);
+
+/**
+ * @brief Get the explicit value set for a specific layer, ignoring the wildcard fallback.
+ * @param valueMap Map of layer name to value (as produced by parsePerLayerValues)
+ * @param layerName Name of the layer
+ * @return The explicitly configured value for the layer, or std::nullopt if the layer has no explicit entry
+ */
+std::optional<double> getExplicitValueForLayer(const PerLayerValueMap& valueMap, const std::string& layerName);
 
 }  // namespace utils

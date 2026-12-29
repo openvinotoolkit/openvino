@@ -3,6 +3,7 @@
 //
 #include "slice_scatter.hpp"
 
+#include <algorithm>
 #include <numeric>
 
 #include "common_utils/jitter.hpp"
@@ -18,17 +19,17 @@ namespace ov::intel_gpu::ocl {
 
 namespace {
 
-static constexpr size_t MAX_SUPPORTED_DIM = 5;
-static constexpr size_t VEC_SIZE = 8;
-static constexpr size_t SIMD_SIZE = 16;
+constexpr size_t MAX_SUPPORTED_DIM = 5;
+constexpr size_t VEC_SIZE = 8;
+constexpr size_t SIMD_SIZE = 16;
 
 // SliceScatter input port indices
-static constexpr size_t kData = 0;
-static constexpr size_t kUpdates = 1;
-static constexpr size_t kStart = 2;
+constexpr size_t kData = 0;
+constexpr size_t kUpdates = 1;
+constexpr size_t kStart = 2;
 // kStop = 3 (not used by kernel)
-static constexpr size_t kStep = 4;
-static constexpr size_t kAxes = 5;
+constexpr size_t kStep = 4;
+constexpr size_t kAxes = 5;
 
 enum KernelsTypes {
     UPDATE_REF = 0,
@@ -76,11 +77,15 @@ struct ParamConfig {
     ov::element::Type step_data_type = ov::element::i64;
     ov::element::Type axes_data_type = ov::element::i64;
     size_t input_rank = 4;
+    // Whether the device can run the opt kernel, which uses sub-group built-ins. The ref kernel uses no sub-groups, so it
+    // serves devices without them (NVIDIA) as it serves a step other than 1.
+    bool opt_kernel_supported = false;
 };
 
 ParamConfig getParamConfig(const program_node& node, const RuntimeParams& params) {
     ParamConfig config;
     config.input_rank = params.get_input_layout(kData).get_partial_shape().size();
+    config.opt_kernel_supported = params.get_device_info().supports_sub_groups();
     const auto& deps = node.get_dependencies();
     const auto& strm = node.get_program().get_stream();
 
@@ -106,8 +111,9 @@ ParamConfig getParamConfig(const program_node& node, const RuntimeParams& params
     if (deps.size() > kAxes && deps[kAxes].first->is_constant()) {
         config.compile_time_axes = extractIntegerData(deps[kAxes].first->as<data>(), strm);
         for (auto& axis : config.compile_time_axes) {
-            if (axis < 0)
+            if (axis < 0) {
                 axis += static_cast<int64_t>(config.input_rank);
+            }
         }
     } else if (deps.size() <= kAxes) {
         config.compile_time_axes.resize(config.input_rank);
@@ -333,14 +339,13 @@ public:
 
 private:
     bool canCompileOpt() const {
-        // Opt kernel requires all steps to be compile-time 1
-        if (m_config.compile_time_step.empty())
+        // Opt kernel requires a device with sub-groups, and all steps to be compile-time 1
+        if (!m_config.opt_kernel_supported || m_config.compile_time_step.empty()) {
             return false;
-        for (auto s : m_config.compile_time_step) {
-            if (s != 1)
-                return false;
         }
-        return true;
+        return std::all_of(m_config.compile_time_step.begin(), m_config.compile_time_step.end(), [](auto s) {
+            return s == 1;
+        });
     }
 };
 

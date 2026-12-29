@@ -39,6 +39,10 @@
 
 // Headers for INT8 KAI kernels
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod.h"
+#if !defined(_MSC_VER)
+#    include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod.h"
+#    include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod.h"
+#endif
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp_qsi8cxp_interface.h"
 #include "kai/ukernels/matmul/pack/kai_lhs_quant_pack_qai8dxp_f32.h"
@@ -57,11 +61,16 @@
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_kxn_qsi4c32p_qsu4c32s1s0.h"
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0.h"
 
-namespace ov::intel_cpu::kai_common {
+// Headers for INT4 group asymmetric KAI kernels
+#include "kai/ukernels/matmul/matmul_clamp_f32_qsi8d32p_qai4c32p/kai_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod.h"
+#include "kai/ukernels/matmul/matmul_clamp_f32_qsi8d32p_qai4c32p/kai_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm.h"
+#include "kai/ukernels/matmul/matmul_clamp_f32_qsi8d32p_qai4c32p/kai_matmul_clamp_f32_qsi8d32p_qai4c32p_interface.h"
+#include "kai/ukernels/matmul/pack/kai_lhs_quant_pack_qsi8d32pscalef32_f32_neon.h"
+#include "kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qai4c32p_qau4c32s0s1_f32_f32_f32_neon.h"
 
+namespace ov::intel_cpu::kai_common {
 inline constexpr float FLOAT_MAX = std::numeric_limits<float>::max();
 inline constexpr float FLOAT_MIN = (-std::numeric_limits<float>::max());
-
 enum class KAIKernelTag : std::uint8_t {
     F32_NEON_MLA,
     I8_NEON_DOTPROD,
@@ -69,13 +78,16 @@ enum class KAIKernelTag : std::uint8_t {
     I4_NEON_DOTPROD,
     I4_NEON_IMM,
     I4_NEON_IMM_GROUP,
-    I4_NEON_DOTPROD_GROUP
+    I4_NEON_DOTPROD_GROUP,
+    I4_NEON_IMM_GROUP_ASYM,
+    I4_NEON_DOTPROD_GROUP_ASYM
 };
 
 using KernelInterface = std::variant<kai_matmul_clamp_f32_f32_f32p_ukernel,
                                      kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel,
                                      kai_matmul_clamp_f32_qai8dxp_qsi4cxp_ukernel,
-                                     kai_matmul_clamp_f32_qai8dxp_qsi4c32p_ukernel>;
+                                     kai_matmul_clamp_f32_qai8dxp_qsi4c32p_ukernel,
+                                     kai_matmul_clamp_f32_qsi8d32p_qai4c32p_ukernel>;
 
 class uKernelBase {
 protected:
@@ -241,10 +253,15 @@ public:
     }  // end of execute()...
 };
 
+// Kernel interfaces for the INT8 per-channel symmetric path (qai8dxp LHS, qsi8cxp RHS).
+// gemv runs single-row calls when the CPU allows it, gemm everything else (see selectKernel()).
+// Both kernels must read the same packed RHS. Under MSVC each pair falls back to a single kernel.
+template <KAIKernelTag tag>
+struct Qai8dxpQsi8cxpKernels;
+
 template <>
-class uKernel<KAIKernelTag::I8_NEON_DOTPROD> : public uKernelBase {
-private:
-    static constexpr kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel uKernelInterface{
+struct Qai8dxpQsi8cxpKernels<KAIKernelTag::I8_NEON_DOTPROD> {
+    static constexpr kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel gemv{
         kai_get_m_step_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
         kai_get_n_step_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
         kai_get_mr_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
@@ -256,19 +273,93 @@ private:
         kai_get_dst_offset_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
         kai_get_dst_size_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
         kai_run_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod};
+#if !defined(_MSC_VER)
+    static constexpr kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel gemm{
+        kai_get_m_step_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_n_step_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_mr_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_nr_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_kr_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_sr_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_lhs_packed_offset_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_dst_offset_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_dst_size_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_run_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod};
+#else
+    // MSVC builds only the KleidiAI assembly kernels, which do not include the 16x4 dotprod GEMM
+    static constexpr kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel gemm = gemv;
+#endif
+};
+
+template <>
+struct Qai8dxpQsi8cxpKernels<KAIKernelTag::I8_NEON_IMM> {
+    static constexpr kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel gemm{
+        kai_get_m_step_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
+        kai_get_n_step_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
+        kai_get_mr_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
+        kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
+        kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
+        kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
+        kai_get_lhs_packed_offset_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
+        kai_get_dst_offset_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
+        kai_get_dst_size_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
+        kai_run_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm};
+#if !defined(_MSC_VER)
+    // dotprod GEMV sharing the qsi8cxp4x8 packed RHS of the i8mm GEMM
+    static constexpr kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel gemv{
+        kai_get_m_step_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
+        kai_get_n_step_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
+        kai_get_mr_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
+        kai_get_nr_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
+        kai_get_kr_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
+        kai_get_sr_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
+        kai_get_lhs_packed_offset_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
+        kai_get_dst_offset_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
+        kai_get_dst_size_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
+        kai_run_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod};
+#else
+    // MSVC builds only the KleidiAI assembly kernels, which do not include the 1x8 dotprod GEMV
+    static constexpr kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel gemv = gemm;
+#endif
+};
+
+// Common implementation of the INT8 per-channel symmetric uKernels
+template <KAIKernelTag tag>
+class uKernelQai8dxpQsi8cxp : public uKernelBase {
+private:
+    using Kernels = Qai8dxpQsi8cxpKernels<tag>;
     MemoryPtr rhsPackedMem;
     MemoryPtr& lhsPackedMem;
+    // Whether single-row calls may run Kernels::gemv
+    bool useGemv;
 
 public:
-    uKernel(size_t N, size_t K, MemoryPtr& lhsPackedMem) : lhsPackedMem(lhsPackedMem) {
+    uKernelQai8dxpQsi8cxp(size_t N, size_t K, MemoryPtr& lhsPackedMem, bool useGemv)
+        : lhsPackedMem(lhsPackedMem),
+          useGemv(useGemv) {
         this->N = N;
         this->K = K;
         this->BLOCK_SIZE = 16;
-        this->mr = uKernelInterface.get_mr();
-        this->nr = uKernelInterface.get_nr();
-        this->kr = uKernelInterface.get_kr();
-        this->sr = uKernelInterface.get_sr();
-    }  // end of uKernel()...
+        this->nr = Kernels::gemm.get_nr();
+        this->kr = Kernels::gemm.get_kr();
+        this->sr = Kernels::gemm.get_sr();
+        OPENVINO_ASSERT(Kernels::gemv.get_nr() == nr && Kernels::gemv.get_kr() == kr && Kernels::gemv.get_sr() == sr,
+                        "INT8 GEMV and GEMM kernels must share the packed RHS layout");
+        OPENVINO_ASSERT(BLOCK_SIZE % Kernels::gemm.get_m_step() == 0 && BLOCK_SIZE % Kernels::gemm.get_mr() == 0 &&
+                            BLOCK_SIZE % Kernels::gemv.get_mr() == 0,
+                        "INT8 LHS block size must be a multiple of the GEMM m_step and of the GEMV and GEMM mr");
+    }  // end of uKernelQai8dxpQsi8cxp()...
+
+    /// @brief Kernel used by execute() for a call with M rows
+    /// @param M number of LHS rows of the call
+    /// @param gemvAllowed whether the GEMV kernel may run on this CPU
+    /// @return GEMV for single-row calls when allowed, GEMM otherwise
+    static const kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel& selectKernel(size_t M, bool gemvAllowed) noexcept {
+        return (gemvAllowed && M == 1) ? Kernels::gemv : Kernels::gemm;
+    }
 
     size_t get_rhsPackedSize() override {
         return kai_get_rhs_packed_size_rhs_pack_kxn_qsi8cxp_qsi8cx_neon(N, K, nr, kr, sr);
@@ -300,18 +391,29 @@ public:
                                                  &params);
     }
 
+    // The GEMM; execute() picks the kernel per call with selectKernel()
     KernelInterface getuKernelInterface() override {
-        return uKernelInterface;
+        return Kernels::gemm;
     }
 
     KAIKernelTag getKernelTag() override {
-        return KAIKernelTag::I8_NEON_DOTPROD;
+        return tag;
     }
 
+    // Fits the packed LHS layout of either kernel, so one scratchpad serves both
     size_t getLHSPackedSize(size_t m) override {
         const size_t _m_blocks = (m + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        packedlhs_block_in_bytes = kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(BLOCK_SIZE, K, mr, kr, sr);
-        const size_t lhsPackedSize = packedlhs_block_in_bytes * _m_blocks;
+        const size_t gemv_block_in_bytes = kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(BLOCK_SIZE,
+                                                                                              K,
+                                                                                              Kernels::gemv.get_mr(),
+                                                                                              Kernels::gemv.get_kr(),
+                                                                                              Kernels::gemv.get_sr());
+        const size_t gemm_block_in_bytes = kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(BLOCK_SIZE,
+                                                                                              K,
+                                                                                              Kernels::gemm.get_mr(),
+                                                                                              Kernels::gemm.get_kr(),
+                                                                                              Kernels::gemm.get_sr());
+        const size_t lhsPackedSize = std::max(gemv_block_in_bytes, gemm_block_in_bytes) * _m_blocks;
         return lhsPackedSize;
     }
 
@@ -320,11 +422,16 @@ public:
                  ov::intel_cpu::Dim K,
                  ov::intel_cpu::MemoryPtr dstMem,
                  ov::intel_cpu::MemoryPtr srcMem) override {
-        auto _ukernel = std::get<kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel>(getuKernelInterface());
-        size_t m_step = BLOCK_SIZE;
-        constexpr size_t n_step = 4;
+        const auto& _ukernel = selectKernel(M, useGemv);
+        const size_t m_step = BLOCK_SIZE;
+        const size_t n_step = _ukernel.get_n_step();
         const size_t M_BLOCKS = (M + m_step - 1) / m_step;
         const size_t N_BLOCKS = (N + n_step - 1) / n_step;
+        const size_t lhs_packed_block_in_bytes = kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(m_step,
+                                                                                                    K,
+                                                                                                    _ukernel.get_mr(),
+                                                                                                    _ukernel.get_kr(),
+                                                                                                    _ukernel.get_sr());
         const size_t lhs_packed_offset = _ukernel.get_lhs_packed_offset(0, K);
         const size_t lhs_stride = K * sizeof(float);
 
@@ -340,13 +447,13 @@ public:
         ParallelNestingContext nested_context;
         cpu_parallel->parallel_for(M_BLOCKS, [&](size_t m_blk) {
             const size_t M_iter = std::min(M - m_blk * m_step, m_step);
-            auto* lhs_packed_block = lhs_packed_lowp + m_blk * packedlhs_block_in_bytes;
+            auto* lhs_packed_block = lhs_packed_lowp + m_blk * lhs_packed_block_in_bytes;
 
             kai_run_lhs_quant_pack_qai8dxp_f32(M_iter,
                                                K,
-                                               mr,
-                                               kr,
-                                               sr,
+                                               _ukernel.get_mr(),
+                                               _ukernel.get_kr(),
+                                               _ukernel.get_sr(),
                                                0,
                                                lhs + m_blk * m_step * K,  // LHS (F32)
                                                lhs_stride,
@@ -376,137 +483,16 @@ public:
 };
 
 template <>
-class uKernel<KAIKernelTag::I8_NEON_IMM> : public uKernelBase {
-private:
-    static constexpr kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel uKernelInterface{
-        kai_get_m_step_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
-        kai_get_n_step_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
-        kai_get_mr_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
-        kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
-        kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
-        kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
-        kai_get_lhs_packed_offset_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
-        kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
-        kai_get_dst_offset_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
-        kai_get_dst_size_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
-        kai_run_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm};
-    MemoryPtr rhsPackedMem;
-    MemoryPtr& lhsPackedMem;
-
+class uKernel<KAIKernelTag::I8_NEON_DOTPROD> : public uKernelQai8dxpQsi8cxp<KAIKernelTag::I8_NEON_DOTPROD> {
 public:
-    uKernel(size_t N, size_t K, MemoryPtr& lhsPackedMem) : lhsPackedMem(lhsPackedMem) {
-        this->N = N;
-        this->K = K;
-        this->BLOCK_SIZE = 16;
-        this->mr = uKernelInterface.get_mr();
-        this->nr = uKernelInterface.get_nr();
-        this->kr = uKernelInterface.get_kr();
-        this->sr = uKernelInterface.get_sr();
-    }  // end of uKernel()...
+    uKernel(size_t N, size_t K, MemoryPtr& lhsPackedMem) : uKernelQai8dxpQsi8cxp(N, K, lhsPackedMem, true) {}
+};
 
-    size_t get_rhsPackedSize() override {
-        return kai_get_rhs_packed_size_rhs_pack_kxn_qsi8cxp_qsi8cx_neon(N, K, nr, kr, sr);
-    }
-
-    void packData([[maybe_unused]] bool isTransposed,
-                  MemoryCPtr weightsMemory,
-                  MemoryPtr biasMem,
-                  [[maybe_unused]] bool hasBias,
-                  float* rhs_scales,
-                  MemoryPtr rhsPackedMemory) override {
-        rhsPackedMem = rhsPackedMemory;
-        auto* rhs_native_qs8cx = weightsMemory->getDataAs<int8_t>();
-        auto* bias = biasMem->getDataAs<float>();
-        auto* rhs_packed_qs8cx = static_cast<int8_t*>(rhsPackedMem->getData());
-        kai_rhs_pack_qsi8cx_params params{};
-        params.lhs_zero_point = 1;
-        kai_run_rhs_pack_kxn_qsi8cxp_qsi8cx_neon(1,
-                                                 N,
-                                                 K,
-                                                 nr,
-                                                 kr,
-                                                 sr,
-                                                 rhs_native_qs8cx,
-                                                 bias,
-                                                 rhs_scales,
-                                                 rhs_packed_qs8cx,
-                                                 0,
-                                                 &params);
-    }
-
-    KernelInterface getuKernelInterface() override {
-        return uKernelInterface;
-    }
-
-    KAIKernelTag getKernelTag() override {
-        return KAIKernelTag::I8_NEON_IMM;
-    }
-
-    size_t getLHSPackedSize(size_t m) override {
-        const size_t _m_blocks = (m + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        packedlhs_block_in_bytes = kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(BLOCK_SIZE, K, mr, kr, sr);
-        const size_t lhsPackedSize = packedlhs_block_in_bytes * _m_blocks;
-        return lhsPackedSize;
-    }
-
-    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
-                 ov::intel_cpu::Dim M,
-                 ov::intel_cpu::Dim K,
-                 ov::intel_cpu::MemoryPtr dstMem,
-                 ov::intel_cpu::MemoryPtr srcMem) override {
-        auto _ukernel = std::get<kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel>(getuKernelInterface());
-        size_t m_step = BLOCK_SIZE;
-        constexpr size_t n_step = 4;
-        const size_t M_BLOCKS = (M + m_step - 1) / m_step;
-        const size_t N_BLOCKS = (N + n_step - 1) / n_step;
-        const size_t lhs_packed_offset = _ukernel.get_lhs_packed_offset(0, K);
-        const size_t lhs_stride = K * sizeof(float);
-
-        auto* lhs = srcMem->getDataAs<float>();
-        auto* dst = dstMem->getDataAs<float>();
-
-        auto* lhs_packed_lowp = lhsPackedMem->getDataAs<int8_t>();
-        auto* rhs_packed_lowp = rhsPackedMem->getDataAs<int8_t>();
-
-        const size_t dst_stride_row = N * sizeof(float);
-        const size_t dst_stride_col = sizeof(float);
-
-        ParallelNestingContext nested_context;
-        cpu_parallel->parallel_for(M_BLOCKS, [&](size_t m_blk) {
-            const size_t M_iter = std::min(M - m_blk * m_step, m_step);
-            auto* lhs_packed_block = lhs_packed_lowp + m_blk * packedlhs_block_in_bytes;
-
-            kai_run_lhs_quant_pack_qai8dxp_f32(M_iter,
-                                               K,
-                                               mr,
-                                               kr,
-                                               sr,
-                                               0,
-                                               lhs + m_blk * m_step * K,  // LHS (F32)
-                                               lhs_stride,
-                                               lhs_packed_block  // lhs packed output
-            );
-            cpu_parallel->parallel_for(N_BLOCKS, [&](size_t n_blk) {
-                //  matmul exec
-                const size_t rhs_packed_offset = _ukernel.get_rhs_packed_offset(n_blk * n_step, K);
-                const size_t dst_offset = _ukernel.get_dst_offset(m_blk * m_step, n_blk * n_step, dst_stride_row);
-                const auto* rhs_ptr = static_cast<const void*>(rhs_packed_lowp + rhs_packed_offset);
-                const auto* lhs_ptr = static_cast<const void*>(lhs_packed_block + lhs_packed_offset);
-                float* dst_ptr = (dst + dst_offset / sizeof(float));
-                const size_t N_iter = std::min(N - n_blk * n_step, n_step);
-                _ukernel.run_matmul(M_iter,
-                                    N_iter,
-                                    K,
-                                    lhs_ptr,
-                                    rhs_ptr,
-                                    dst_ptr,
-                                    dst_stride_row,
-                                    dst_stride_col,
-                                    FLOAT_MIN,
-                                    FLOAT_MAX);
-            });
-        });
-    }  // end of execute()...
+template <>
+class uKernel<KAIKernelTag::I8_NEON_IMM> : public uKernelQai8dxpQsi8cxp<KAIKernelTag::I8_NEON_IMM> {
+public:
+    uKernel(size_t N, size_t K, MemoryPtr& lhsPackedMem, bool hasDotprod)
+        : uKernelQai8dxpQsi8cxp(N, K, lhsPackedMem, hasDotprod) {}
 };
 
 template <>
@@ -1180,5 +1166,426 @@ public:
             });
         });
     }  // end of execute()...
+};
+template <>
+class uKernel<KAIKernelTag::I4_NEON_DOTPROD_GROUP_ASYM> : public uKernelBase {
+private:
+    static constexpr kai_matmul_clamp_f32_qsi8d32p_qai4c32p_ukernel uKernelInterface{
+        kai_get_m_step_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_n_step_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_mr_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_nr_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_kr_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_sr_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_lhs_packed_offset_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_dst_offset_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_dst_size_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_run_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod};
+
+    MemoryPtr rhsPackedMem;
+    MemoryPtr& lhsPackedMem;
+    MemoryCPtr rhsZeroPointsMem;
+    size_t group_size = 0;
+
+public:
+    uKernel(size_t N, size_t K, MemoryPtr& lhsPackedMem, const MemoryArgs& memory) : lhsPackedMem(lhsPackedMem) {
+        this->N = N;
+        this->K = K;
+        const auto scalesDims = memory.at(ARG_WEI | ARG_ATTR_SCALES)->getDesc().getShape().getDims();
+        OPENVINO_ASSERT(scalesDims.size() > 1,
+                        "Group quantization requires scales with at least two dimensions. Got ",
+                        scalesDims.size(),
+                        ".");
+        OPENVINO_ASSERT(scalesDims[1] != 0 && K % scalesDims[1] == 0, "Invalid scales shape for group quantization.");
+        group_size = K / scalesDims[1];
+        OPENVINO_ASSERT(group_size % 32 == 0, "Group size must be a multiple of 32. Got ", group_size);
+        rhsZeroPointsMem = memory.at(ARG_WEI | ARG_ATTR_ZERO_POINTS);
+        OPENVINO_ASSERT(rhsZeroPointsMem, "INT4 asymmetric group quantization requires weight zero-points.");
+
+        const auto zeroPointDims = rhsZeroPointsMem->getDesc().getShape().getDims();
+
+        OPENVINO_ASSERT(zeroPointDims == scalesDims, "Zero-point and scale tensors must have the same shape.");
+        const auto zpPrec = rhsZeroPointsMem->getDescPtr()->getPrecision();
+        OPENVINO_ASSERT(zpPrec == ov::element::u4 || zpPrec == ov::element::f32,
+                        "INT4 asymmetric group KleidiAI kernel expects u4 or f32 "
+                        "zero-points. Got ",
+                        zpPrec,
+                        ".");
+        this->BLOCK_SIZE = uKernelInterface.get_m_step();
+        this->mr = uKernelInterface.get_mr();
+        this->nr = uKernelInterface.get_nr();
+        this->kr = uKernelInterface.get_kr();
+        this->sr = uKernelInterface.get_sr();
+    }
+
+    size_t get_rhsPackedSize() override {
+        return kai_get_rhs_packed_size_rhs_pack_nxk_qai4c32p_qau4c32s0s1_f32_f32_f32_neon(N, K, nr, kr, group_size);
+    }
+
+    void packData(bool isTransposed,
+                  MemoryCPtr weightsMemory,
+                  MemoryPtr biasMem,
+                  bool hasBias,
+                  float* rhs_scales,
+                  MemoryPtr rhsPackedMemory) override {
+        OPENVINO_ASSERT(rhs_scales != nullptr, "INT4 asymmetric group quantization requires scales.");
+
+        OPENVINO_ASSERT(!isTransposed, "ASYM qai4c32p path currently supports non-transposed NxK weights.");
+
+        OPENVINO_ASSERT(rhsZeroPointsMem, "INT4 asymmetric group quantization requires zero-points.");
+
+        rhsPackedMem = rhsPackedMemory;
+
+        const auto* bias_ptr = hasBias ? biasMem->getDataAs<float>() : nullptr;
+
+        const size_t groups_per_row = K / group_size;
+        const size_t num_zero_points = N * groups_per_row;
+        const size_t weight_bytes = N * K / 2;
+
+        const auto* rhs_qau4_s1s0 = weightsMemory->getDataAs<uint8_t>();
+
+        std::vector<uint8_t> rhs_qau4_s0s1(weight_bytes);
+        for (size_t i = 0; i < weight_bytes; ++i) {
+            const uint8_t b = rhs_qau4_s1s0[i];
+
+            rhs_qau4_s0s1[i] = static_cast<uint8_t>(((b & 0x0FU) << 4) | ((b & 0xF0U) >> 4));
+        }
+
+        // Read a logical U4 value from OpenVINO's packed s1s0 storage.
+        auto read_u4_s1s0 = [](const uint8_t* data, size_t index) -> uint8_t {
+            const uint8_t b = data[index / 2];
+
+            return (index & 1U) ? ((b >> 4) & 0x0FU) : (b & 0x0FU);
+        };
+
+        const auto* zp_qau4_s1s0 = rhsZeroPointsMem->getDataAs<uint8_t>();
+
+        std::vector<float> zero_points_f32(num_zero_points);
+
+        for (size_t i = 0; i < num_zero_points; ++i) {
+            const int32_t zp_signed = static_cast<int32_t>(read_u4_s1s0(zp_qau4_s1s0, i)) - 8;
+
+            zero_points_f32[i] = -static_cast<float>(zp_signed) * rhs_scales[i];
+        }
+
+        kai_rhs_pack_nxk_qai4c32p_params params{};
+        params.lhs_zero_point = 1;
+        params.rhs_zero_point = 8;
+
+        kai_run_rhs_pack_nxk_qai4c32p_qau4c32s0s1_f32_f32_f32_neon(1,
+                                                                   N,
+                                                                   K,
+                                                                   nr,
+                                                                   kr,
+                                                                   sr,
+                                                                   group_size,
+                                                                   rhs_qau4_s0s1.data(),
+                                                                   zero_points_f32.data(),
+                                                                   bias_ptr,
+                                                                   rhs_scales,
+                                                                   rhsPackedMem->getData(),
+                                                                   0,
+                                                                   &params);
+    }
+    KernelInterface getuKernelInterface() override {
+        return uKernelInterface;
+    }
+
+    KAIKernelTag getKernelTag() override {
+        return KAIKernelTag::I4_NEON_DOTPROD_GROUP_ASYM;
+    }
+
+    size_t getLHSPackedSize(size_t m) override {
+        const size_t m_blocks = (m + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+        packedlhs_block_in_bytes =
+            kai_get_lhs_packed_size_lhs_quant_pack_qsi8d32pscalef32_f32_neon(BLOCK_SIZE, K, group_size, mr, kr, sr);
+
+        return m_blocks * packedlhs_block_in_bytes;
+    }
+
+    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
+                 ov::intel_cpu::Dim M,
+                 ov::intel_cpu::Dim K,
+                 ov::intel_cpu::MemoryPtr dstMem,
+                 ov::intel_cpu::MemoryPtr srcMem) override {
+        const auto ukernel = std::get<kai_matmul_clamp_f32_qsi8d32p_qai4c32p_ukernel>(getuKernelInterface());
+
+        auto* lhs = srcMem->getDataAs<float>();
+        auto* dst = dstMem->getDataAs<float>();
+
+        auto* lhs_packed = lhsPackedMem->getDataAs<int8_t>();
+        auto* rhs_packed = rhsPackedMem->getDataAs<int8_t>();
+
+        const size_t m_step = ukernel.get_m_step();
+        const size_t n_step = ukernel.get_n_step();
+
+        const size_t m_blocks = (M + m_step - 1) / m_step;
+        const size_t n_blocks = (N + n_step - 1) / n_step;
+
+        const size_t lhs_packed_offset = ukernel.get_lhs_packed_offset(0, K, group_size);
+
+        const size_t lhs_stride = K * sizeof(float);
+        const size_t dst_stride_row = N * sizeof(float);
+        const size_t dst_stride_col = sizeof(float);
+
+        ParallelNestingContext nested_context;
+
+        cpu_parallel->parallel_for(m_blocks, [&](size_t m_blk) {
+            const size_t m_iter = std::min(M - m_blk * m_step, m_step);
+
+            auto* lhs_packed_block = lhs_packed + m_blk * packedlhs_block_in_bytes;
+
+            kai_run_lhs_quant_pack_qsi8d32pscalef32_f32_neon(m_iter,
+                                                             K,
+                                                             group_size,
+                                                             mr,
+                                                             kr,
+                                                             sr,
+                                                             0,
+                                                             lhs + m_blk * m_step * K,
+                                                             lhs_stride,
+                                                             lhs_packed_block);
+
+            cpu_parallel->parallel_for(n_blocks, [&](size_t n_blk) {
+                const size_t n_start = n_blk * n_step;
+                const size_t n_iter = std::min(N - n_start, n_step);
+
+                const size_t rhs_packed_offset = ukernel.get_rhs_packed_offset(n_start, K, group_size);
+
+                const size_t dst_offset = ukernel.get_dst_offset(m_blk * m_step, n_start, dst_stride_row);
+
+                const auto* lhs_ptr = static_cast<const void*>(lhs_packed_block + lhs_packed_offset);
+
+                const auto* rhs_ptr = static_cast<const void*>(rhs_packed + rhs_packed_offset);
+
+                auto* dst_ptr = dst + dst_offset / sizeof(float);
+
+                ukernel.run_matmul(m_iter,
+                                   n_iter,
+                                   K,
+                                   group_size,
+                                   lhs_ptr,
+                                   rhs_ptr,
+                                   dst_ptr,
+                                   dst_stride_row,
+                                   dst_stride_col,
+                                   FLOAT_MIN,
+                                   FLOAT_MAX);
+            });
+        });
+    }
+};
+
+template <>
+class uKernel<KAIKernelTag::I4_NEON_IMM_GROUP_ASYM> : public uKernelBase {
+private:
+    static constexpr kai_matmul_clamp_f32_qsi8d32p_qai4c32p_ukernel uKernelInterface{
+        kai_get_m_step_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+        kai_get_n_step_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+        kai_get_mr_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+        kai_get_nr_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+        kai_get_kr_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+        kai_get_sr_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+        kai_get_lhs_packed_offset_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+        kai_get_dst_offset_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+        kai_get_dst_size_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+        kai_run_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm};
+
+    MemoryPtr rhsPackedMem;
+    MemoryPtr& lhsPackedMem;
+    MemoryCPtr rhsZeroPointsMem;
+    size_t group_size = 0;
+
+public:
+    uKernel(size_t N, size_t K, MemoryPtr& lhsPackedMem, const MemoryArgs& memory) : lhsPackedMem(lhsPackedMem) {
+        this->N = N;
+        this->K = K;
+        const auto scalesDims = memory.at(ARG_WEI | ARG_ATTR_SCALES)->getDesc().getShape().getDims();
+        OPENVINO_ASSERT(scalesDims.size() > 1,
+                        "Group quantization requires scales with at least two dimensions. Got ",
+                        scalesDims.size(),
+                        ".");
+        OPENVINO_ASSERT(scalesDims[1] != 0 && K % scalesDims[1] == 0, "Invalid scales shape for group quantization.");
+        group_size = K / scalesDims[1];
+        OPENVINO_ASSERT(group_size % 32 == 0, "Group size must be a multiple of 32. Got ", group_size);
+        rhsZeroPointsMem = memory.at(ARG_WEI | ARG_ATTR_ZERO_POINTS);
+        OPENVINO_ASSERT(rhsZeroPointsMem, "INT4 asymmetric group quantization requires weight zero-points.");
+
+        const auto zeroPointDims = rhsZeroPointsMem->getDesc().getShape().getDims();
+
+        OPENVINO_ASSERT(zeroPointDims == scalesDims, "Zero-point and scale tensors must have the same shape.");
+        const auto zpPrec = rhsZeroPointsMem->getDescPtr()->getPrecision();
+        OPENVINO_ASSERT(zpPrec == ov::element::u4 || zpPrec == ov::element::f32,
+                        "INT4 asymmetric group KleidiAI kernel expects u4 or f32 "
+                        "zero-points. Got ",
+                        zpPrec,
+                        ".");
+        this->BLOCK_SIZE = uKernelInterface.get_m_step();
+        this->mr = uKernelInterface.get_mr();
+        this->nr = uKernelInterface.get_nr();
+        this->kr = uKernelInterface.get_kr();
+        this->sr = uKernelInterface.get_sr();
+    }
+
+    size_t get_rhsPackedSize() override {
+        return kai_get_rhs_packed_size_rhs_pack_nxk_qai4c32p_qau4c32s0s1_f32_f32_f32_neon(N, K, nr, kr, group_size);
+    }
+
+    void packData(bool isTransposed,
+                  MemoryCPtr weightsMemory,
+                  MemoryPtr biasMem,
+                  bool hasBias,
+                  float* rhs_scales,
+                  MemoryPtr rhsPackedMemory) override {
+        OPENVINO_ASSERT(rhs_scales != nullptr, "INT4 asymmetric group quantization requires scales.");
+
+        OPENVINO_ASSERT(!isTransposed, "ASYM qai4c32p path currently supports non-transposed NxK weights.");
+
+        OPENVINO_ASSERT(rhsZeroPointsMem, "INT4 asymmetric group quantization requires zero-points.");
+
+        rhsPackedMem = rhsPackedMemory;
+
+        const auto* bias_ptr = hasBias ? biasMem->getDataAs<float>() : nullptr;
+
+        const size_t groups_per_row = K / group_size;
+        const size_t num_zero_points = N * groups_per_row;
+        const size_t weight_bytes = N * K / 2;
+
+        const auto* rhs_qau4_s1s0 = weightsMemory->getDataAs<uint8_t>();
+
+        std::vector<uint8_t> rhs_qau4_s0s1(weight_bytes);
+        for (size_t i = 0; i < weight_bytes; ++i) {
+            const uint8_t b = rhs_qau4_s1s0[i];
+
+            rhs_qau4_s0s1[i] = static_cast<uint8_t>(((b & 0x0FU) << 4) | ((b & 0xF0U) >> 4));
+        }
+
+        // Read a logical U4 value from OpenVINO's packed s1s0 storage.
+        auto read_u4_s1s0 = [](const uint8_t* data, size_t index) -> uint8_t {
+            const uint8_t b = data[index / 2];
+
+            return (index & 1U) ? ((b >> 4) & 0x0FU) : (b & 0x0FU);
+        };
+
+        const auto* zp_qau4_s1s0 = rhsZeroPointsMem->getDataAs<uint8_t>();
+
+        std::vector<float> zero_points_f32(num_zero_points);
+
+        for (size_t i = 0; i < num_zero_points; ++i) {
+            const int32_t zp_signed = static_cast<int32_t>(read_u4_s1s0(zp_qau4_s1s0, i)) - 8;
+
+            zero_points_f32[i] = -static_cast<float>(zp_signed) * rhs_scales[i];
+        }
+
+        kai_rhs_pack_nxk_qai4c32p_params params{};
+        params.lhs_zero_point = 1;
+        params.rhs_zero_point = 8;
+
+        kai_run_rhs_pack_nxk_qai4c32p_qau4c32s0s1_f32_f32_f32_neon(1,
+                                                                   N,
+                                                                   K,
+                                                                   nr,
+                                                                   kr,
+                                                                   sr,
+                                                                   group_size,
+                                                                   rhs_qau4_s0s1.data(),
+                                                                   zero_points_f32.data(),
+                                                                   bias_ptr,
+                                                                   rhs_scales,
+                                                                   rhsPackedMem->getData(),
+                                                                   0,
+                                                                   &params);
+    }
+    KernelInterface getuKernelInterface() override {
+        return uKernelInterface;
+    }
+
+    KAIKernelTag getKernelTag() override {
+        return KAIKernelTag::I4_NEON_IMM_GROUP_ASYM;
+    }
+
+    size_t getLHSPackedSize(size_t m) override {
+        const size_t m_blocks = (m + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+        packedlhs_block_in_bytes =
+            kai_get_lhs_packed_size_lhs_quant_pack_qsi8d32pscalef32_f32_neon(BLOCK_SIZE, K, group_size, mr, kr, sr);
+
+        return m_blocks * packedlhs_block_in_bytes;
+    }
+
+    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
+                 ov::intel_cpu::Dim M,
+                 ov::intel_cpu::Dim K,
+                 ov::intel_cpu::MemoryPtr dstMem,
+                 ov::intel_cpu::MemoryPtr srcMem) override {
+        const auto ukernel = std::get<kai_matmul_clamp_f32_qsi8d32p_qai4c32p_ukernel>(getuKernelInterface());
+
+        auto* lhs = srcMem->getDataAs<float>();
+        auto* dst = dstMem->getDataAs<float>();
+
+        auto* lhs_packed = lhsPackedMem->getDataAs<int8_t>();
+        auto* rhs_packed = rhsPackedMem->getDataAs<int8_t>();
+
+        const size_t m_step = ukernel.get_m_step();
+        const size_t n_step = ukernel.get_n_step();
+
+        const size_t m_blocks = (M + m_step - 1) / m_step;
+        const size_t n_blocks = (N + n_step - 1) / n_step;
+
+        const size_t lhs_packed_offset = ukernel.get_lhs_packed_offset(0, K, group_size);
+
+        const size_t lhs_stride = K * sizeof(float);
+        const size_t dst_stride_row = N * sizeof(float);
+        const size_t dst_stride_col = sizeof(float);
+
+        ParallelNestingContext nested_context;
+
+        cpu_parallel->parallel_for(m_blocks, [&](size_t m_blk) {
+            const size_t m_iter = std::min(M - m_blk * m_step, m_step);
+
+            auto* lhs_packed_block = lhs_packed + m_blk * packedlhs_block_in_bytes;
+
+            kai_run_lhs_quant_pack_qsi8d32pscalef32_f32_neon(m_iter,
+                                                             K,
+                                                             group_size,
+                                                             mr,
+                                                             kr,
+                                                             sr,
+                                                             0,
+                                                             lhs + m_blk * m_step * K,
+                                                             lhs_stride,
+                                                             lhs_packed_block);
+
+            cpu_parallel->parallel_for(n_blocks, [&](size_t n_blk) {
+                const size_t n_start = n_blk * n_step;
+                const size_t n_iter = std::min(N - n_start, n_step);
+
+                const size_t rhs_packed_offset = ukernel.get_rhs_packed_offset(n_start, K, group_size);
+
+                const size_t dst_offset = ukernel.get_dst_offset(m_blk * m_step, n_start, dst_stride_row);
+
+                const auto* lhs_ptr = static_cast<const void*>(lhs_packed_block + lhs_packed_offset);
+
+                const auto* rhs_ptr = static_cast<const void*>(rhs_packed + rhs_packed_offset);
+
+                auto* dst_ptr = dst + dst_offset / sizeof(float);
+
+                ukernel.run_matmul(m_iter,
+                                   n_iter,
+                                   K,
+                                   group_size,
+                                   lhs_ptr,
+                                   rhs_ptr,
+                                   dst_ptr,
+                                   dst_stride_row,
+                                   dst_stride_col,
+                                   FLOAT_MIN,
+                                   FLOAT_MAX);
+            });
+        });
+    }
 };
 }  // namespace ov::intel_cpu::kai_common

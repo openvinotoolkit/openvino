@@ -159,7 +159,7 @@ struct gpu_buffer : public lockable_gpu_mem, public memory {
     void unlock(const stream& stream) override;
     event::ptr fill(stream& stream, unsigned char pattern, const std::vector<event::ptr>& dep_events = {}, bool blocking = true) override;
     event::ptr fill(stream& stream, const std::vector<event::ptr>& dep_events = {}, bool blocking = true) override;
-    shared_mem_params get_internal_params() const override;
+    shared_mem_params get_internal_params(runtime_types rt_type) const override;
     ::sycl::buffer<std::byte, 1>& get_buffer() {
         assert(0 == _lock_count);
         return _buffer;
@@ -182,6 +182,18 @@ struct gpu_buffer : public lockable_gpu_mem, public memory {
 #ifdef ENABLE_ONEDNN_FOR_GPU
     dnnl::memory get_onednn_memory(dnnl::memory::desc /* desc */, int64_t offset = 0) const override;
 #endif
+
+    // PTX/CUDA interop helpers
+    size_t get_byte_offset() const { return _byte_offset; }
+
+    // Create a read-write accessor on the root buffer (must be called inside sycl::handler scope)
+    ::sycl::accessor<std::byte, 1, ::sycl::access::mode::read_write>
+    create_rw_accessor(::sycl::handler& cgh) const {
+        // sycl::buffer is a handle with reference semantics: the copy is the same buffer, and get_access() needs a
+        // non-const one.
+        auto root_buffer = _root_buffer;
+        return root_buffer.get_access<::sycl::access::mode::read_write>(cgh);
+    }
 
 protected:
     size_t _byte_offset;
@@ -211,7 +223,7 @@ struct gpu_usm : public lockable_gpu_mem, public memory {
 
     event::ptr fill(stream& stream, unsigned char pattern, const std::vector<event::ptr>& dep_events = {}, bool blocking = true) override;
     event::ptr fill(stream& stream, const std::vector<event::ptr>& dep_events = {}, bool blocking = true) override;
-    shared_mem_params get_internal_params() const override;
+    shared_mem_params get_internal_params(runtime_types rt_type) const override;
 
     event::ptr copy_from(stream& stream, const void* data_ptr, size_t src_offset, size_t dst_offset, size_t size, bool blocking) override;
     event::ptr copy_from(stream& stream, const memory& src_mem, size_t src_offset, size_t dst_offset, size_t size, bool blocking) override;

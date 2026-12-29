@@ -7,6 +7,7 @@
 #include <memory_desc/cpu_memory_desc_utils.h>
 #include <oneapi/dnnl/dnnl_types.h>
 
+#include <common/primitive_hashing.hpp>
 #include <common/utils.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -17,7 +18,6 @@
 #include <string>
 #include <vector>
 
-#include "common/primitive_hashing_utils.hpp"
 #include "cpu_types.h"
 #include "dnnl_extension_utils.h"
 #include "graph_context.h"
@@ -45,7 +45,7 @@ struct LrnKey {
     impl_desc_type implType;
     dnnl::algorithm alg;
     size_t size;
-    int k;
+    float k;
     float alpha;
     float beta;
     dnnl::primitive_attr attr;
@@ -140,7 +140,7 @@ Lrn::Lrn(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context)
         alg = isAcrossMaps ? dnnl::algorithm::lrn_across_channels : dnnl::algorithm::lrn_within_channel;
         alpha = static_cast<float>(lrn->get_alpha());
         beta = static_cast<float>(lrn->get_beta());
-        k = static_cast<int>(lrn->get_bias());
+        k = static_cast<float>(lrn->get_bias());
         size = lrn->get_nsize();
     } else {
         OPENVINO_THROW_NOT_IMPLEMENTED(errorMessage);
@@ -206,7 +206,7 @@ void Lrn::prepareParams() {
                                                            key.size,
                                                            key.alpha,
                                                            key.beta,
-                                                           static_cast<float>(key.k),
+                                                           key.k,
                                                            key.attr);
 
         const bool found = DnnlExtensionUtils::find_implementation(prim_desc, key.implType);
@@ -252,7 +252,7 @@ void Lrn::createDescriptor(const std::vector<MemoryDescPtr>& inputDesc,
                                                   size,
                                                   alpha,
                                                   beta,
-                                                  static_cast<float>(k));
+                                                  k);
 
     descs.push_back(desc);
 }

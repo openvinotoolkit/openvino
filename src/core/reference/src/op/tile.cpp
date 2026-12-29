@@ -4,7 +4,6 @@
 
 #include "openvino/reference/tile.hpp"
 
-#include <algorithm>
 #include <cstdio>
 
 namespace ov {
@@ -26,9 +25,8 @@ void tile(const char* arg,
           const Shape& out_shape,
           const size_t elem_size,
           const std::vector<int64_t>& repeats) {
-    if (std::any_of(repeats.begin(), repeats.end(), [](int64_t repeat) {
-            return repeat == 0;
-        })) {
+    // Nothing to copy when the inferred output is empty.
+    if (shape_size(out_shape) == 0) {
         return;
     }
 

@@ -139,7 +139,7 @@ static std::shared_ptr<Node> fuse_const_to_weights(const std::shared_ptr<Node>& 
         // Scalars were fused before, it suffices to check for 1D shape here
         if (const_rank == 1) {
             const_shape.insert(const_shape.begin(), 1);
-            new_const = std::make_shared<v1::Reshape>(
+            new_const = ov::op::util::make_try_fold<v1::Reshape>(
                 mul_const,
                 v0::Constant::create(element::u64, Shape{const_shape.size()}, const_shape),
                 false);
@@ -171,7 +171,7 @@ pass::MatMulMultiplyFusion::MatMulMultiplyFusion() {
         wrap_type<v0::MatMul>({input_pattern, weights_pattern}, ov::pass::pattern::consumers_count(1));
     auto mul_pattern = wrap_type<v1::Multiply>({matmul_pattern, mul_const_pattern});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto& weights = pattern_map.at(weights_pattern);
         auto mul = pattern_map.at(mul_pattern).get_node_shared_ptr();

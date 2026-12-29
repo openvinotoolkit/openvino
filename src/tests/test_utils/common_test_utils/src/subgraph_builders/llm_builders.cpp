@@ -12,6 +12,7 @@
 #include "openvino/core/model.hpp"
 #include "openvino/core/node_vector.hpp"
 #include "openvino/core/partial_shape.hpp"
+#include "openvino/core/type/bfloat16.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
@@ -21,6 +22,7 @@
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater_eq.hpp"
+#include "openvino/op/logical_not.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/range.hpp"
@@ -71,13 +73,17 @@ std::shared_ptr<ov::Node> make_state_initializer(ov::Output<ov::Node> input,
 std::shared_ptr<ov::Node> make_attention_mask(ov::Output<ov::Node> q,
                                               ov::Output<ov::Node> k,
                                               ov::element::Type_t element_type,
-                                              std::vector<int64_t> qkv_order) {
+                                              std::vector<int64_t> qkv_order,
+                                              bool boolean_mask) {
     std::shared_ptr<ov::Node> minus_inf = nullptr;
     if (element_type == ov::element::f32)
         minus_inf = ov::op::v0::Constant::create(element_type, ov::Shape{}, {-std::numeric_limits<float>::infinity()});
     else if (element_type == ov::element::f16)
         minus_inf =
             ov::op::v0::Constant::create(element_type, ov::Shape{}, {std::numeric_limits<ov::float16>::lowest()});
+    else if (element_type == ov::element::bf16)
+        minus_inf =
+            ov::op::v0::Constant::create(element_type, ov::Shape{}, {std::numeric_limits<ov::bfloat16>::lowest()});
     auto q_shape = std::make_shared<ov::op::v3::ShapeOf>(q, ov::element::i32);
     auto k_shape = std::make_shared<ov::op::v3::ShapeOf>(k, ov::element::i32);
 
@@ -91,7 +97,10 @@ std::shared_ptr<ov::Node> make_attention_mask(ov::Output<ov::Node> q,
     auto ssl = std::make_shared<ov::op::v0::Unsqueeze>(source_s_len, zero_i);
     auto tsl = std::make_shared<ov::op::v0::Unsqueeze>(target_s_len, zero_i);
     auto mask_shape = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{tsl, ssl}, 0);
-    auto m = std::make_shared<ov::op::v1::Broadcast>(minus_inf, mask_shape);
+    std::shared_ptr<ov::Node> m = nullptr;
+    if (!boolean_mask) {
+        m = std::make_shared<ov::op::v1::Broadcast>(minus_inf, mask_shape);
+    }
     auto horizontal_range =
         std::make_shared<ov::op::v4::Range>(zero_i, source_s_len, one_i, ov::element::i32)->output(0);
     horizontal_range = std::make_shared<ov::op::v0::Unsqueeze>(horizontal_range, zero_i);
@@ -99,8 +108,13 @@ std::shared_ptr<ov::Node> make_attention_mask(ov::Output<ov::Node> q,
     auto vertical_range = std::make_shared<ov::op::v4::Range>(one_i, stop, one_i, ov::element::i32)->output(0);
     vertical_range = std::make_shared<ov::op::v0::Unsqueeze>(vertical_range, one_i);
     auto triu = std::make_shared<ov::op::v1::GreaterEqual>(horizontal_range, vertical_range);
-    auto select = std::make_shared<ov::op::v1::Select>(triu, m, zero_f);
     auto unsqueeze_axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, {0, 1});
+    if (boolean_mask) {
+        // True = attend.
+        auto attend = std::make_shared<ov::op::v1::LogicalNot>(triu);
+        return std::make_shared<ov::op::v0::Unsqueeze>(attend, unsqueeze_axis);
+    }
+    auto select = std::make_shared<ov::op::v1::Select>(triu, m, zero_f);
     return std::make_shared<ov::op::v0::Unsqueeze>(select, unsqueeze_axis);
 }
 
@@ -333,7 +347,8 @@ std::shared_ptr<ov::Model> make_llm_kv_cache_sdpa_pattern(ov::Dimension batch,
                                                           bool with_scale,
                                                           bool stateful,
                                                           bool fuse_cache_reorder,
-                                                          size_t num_groups) {
+                                                          size_t num_groups,
+                                                          bool boolean_mask) {
     auto params =
         form_sdpa_params(batch, n_heads, k_features, v_features, element_type, element_type, qkv_order, num_groups);
     auto in_q = params[0];
@@ -374,7 +389,7 @@ std::shared_ptr<ov::Model> make_llm_kv_cache_sdpa_pattern(ov::Dimension batch,
     std::shared_ptr<ov::Node> scale = nullptr;
 
     if (with_mask) {
-        mask = make_attention_mask(q, k, element_type, qkv_order);
+        mask = make_attention_mask(q, k, element_type, qkv_order, boolean_mask);
     }
 
     if (with_mask && with_scale) {

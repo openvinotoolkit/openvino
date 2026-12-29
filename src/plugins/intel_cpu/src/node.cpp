@@ -44,7 +44,6 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/core/type/element_type.hpp"
-#include "openvino/util/pp.hpp"
 #include "partitioned_mem_blk.h"
 #include "selective_build.h"
 #include "shape_inference/shape_inference_cpu.hpp"
@@ -79,7 +78,8 @@ Node::Node(const std::shared_ptr<ov::Node>& op, GraphContext::CPtr ctx, const Sh
       engine(context->getEngine()),
       name(op->get_friendly_name()),
       typeStr(op->get_type_name()),
-      type(TypeFromName(op->get_type_name())) {
+      type(TypeFromName(op->get_type_name())),
+      executeTaskId(openvino::itt::handle(this->name)) {
     for (size_t i = 0; i < op->get_input_size(); i++) {
         const auto& shape = op->get_input_partial_shape(i);
         OPENVINO_ASSERT(!shape.rank().is_dynamic(),
@@ -190,6 +190,7 @@ Node::Node(const std::shared_ptr<ov::Node>& op, GraphContext::CPtr ctx, const Sh
     if (is_conversion_disabled(op, element::f16)) {
         keepOriginalPrecision = true;
     }
+    disableBF16Conversion = is_conversion_disabled(op, element::f32, element::bf16);
 }
 
 Node::Node(const std::string& type,
@@ -209,7 +210,8 @@ Node::Node(const std::string& type,
       engine(ctx->getEngine()),
       name(std::move(name)),
       typeStr(type),
-      type(TypeFromName(type)) {
+      type(TypeFromName(type)),
+      executeTaskId(openvino::itt::handle(this->name)) {
     parentEdges.reserve(inputShapes.size());
     childEdges.reserve(outputShapes.size());
 }
@@ -637,8 +639,6 @@ std::string Node::getPrimitiveDescriptorType() const {
     SEARCH_TYPE(avx512);
     SEARCH_TYPE(amx);
     SEARCH_TYPE(avx2);
-    SEARCH_TYPE(avx);
-    SEARCH_TYPE(sse42);
     SEARCH_TYPE(blas);
     SEARCH_TYPE(mlas);
     SEARCH_TYPE(any);
@@ -652,6 +652,11 @@ std::string Node::getPrimitiveDescriptorType() const {
     SEARCH_TYPE(_1x1);
 
 #undef SEARCH_TYPE
+
+    // an intrinsics kernel tagged with its ISA only (a jit kernel for this ISA is named after "jit")
+    if (type == impl_desc_type::asimd) {
+        add_type("asimd");
+    }
 
     if (type == impl_desc_type::unknown) {
         str_type = "unknown";
@@ -754,6 +759,10 @@ static void fetchRawMemory(const MemoryPtr& mem) {
     }
 }
 
+void Node::invalidateDynamicPreparationCache() noexcept {
+    lastInputDims.clear();
+}
+
 void Node::updateShapes() {
     OPENVINO_ASSERT(isDynamicNode(),
                     "Node::updateShapes() is called to a static shape node of type: ",
@@ -823,7 +832,7 @@ void Node::updateDynamicParams() {
 }
 
 void Node::execute(const dnnl::stream& strm, int numaId) {
-    OV_ITT_SCOPED_TASK_BASE(itt::domains::ov_op_cpu_details, openvino::itt::handle(getName()));
+    OV_ITT_SCOPED_TASK_BASE(itt::domains::ov_op_cpu_details, executeTaskId);
 
     if (isDynamicNode()) {
         executeDynamic(strm, numaId);
@@ -1131,8 +1140,9 @@ void Node::prepareMemory(const DnnlMemoryDescPtr& intDesc, size_t indx) {
     MemoryPtr ptr;
     auto weightCache = context->getWeightsCache();
     if (weightCache != nullptr && memory::format_kind::blocked == intDesc->getDnnlDesc().get_format_kind()) {
+        const auto srcDesc = MemoryDescUtils::convertToDnnlMemoryDesc(internalBlob->getDescPtr());
         const auto string_hash = name + "_" + std::to_string(indx) + "_" +
-                                 DnnlExtensionUtils::computeWeightsStringHash(internalBlob, intDesc);
+                                 DnnlExtensionUtils::computeWeightsStringHash(internalBlob, srcDesc, intDesc);
         ptr = static_cast<MemoryPtr>(*weightCache->findOrCreate(string_hash, create));
     } else {
         ptr = create();
@@ -1178,7 +1188,7 @@ MemoryPtr Node::prepareWeightMemory(DnnlMemoryDescPtr dstWeightDesc, DnnlMemoryD
 
     auto weightCache = context->getWeightsCache();
     if (weightCache != nullptr) {
-        const auto string_hash = DnnlExtensionUtils::computeWeightsStringHash(edgeMem, dstWeightDesc);
+        const auto string_hash = DnnlExtensionUtils::computeWeightsStringHash(edgeMem, srcWeightDesc, dstWeightDesc);
         ptr = static_cast<MemoryPtr>(*weightCache->findOrCreate(string_hash, create));
     } else {
         ptr = create();
@@ -1312,12 +1322,6 @@ const std::vector<impl_desc_type>& Node::getDefaultImplPriority() {
         impl_desc_type::jit_avx2_dw,
         impl_desc_type::jit_avx2_1x1,
         impl_desc_type::jit_avx2,
-        impl_desc_type::jit_avx_dw,
-        impl_desc_type::jit_avx_1x1,
-        impl_desc_type::jit_avx,
-        impl_desc_type::jit_sse42_dw,
-        impl_desc_type::jit_sse42_1x1,
-        impl_desc_type::jit_sse42,
 #if defined(OPENVINO_ARCH_ARM64)
         impl_desc_type::jit_asimd,
 #elif defined(OPENVINO_ARCH_RISCV64)
@@ -1327,8 +1331,6 @@ const std::vector<impl_desc_type>& Node::getDefaultImplPriority() {
         impl_desc_type::gemm_blas,
         impl_desc_type::gemm_avx512,
         impl_desc_type::gemm_avx2,
-        impl_desc_type::gemm_avx,
-        impl_desc_type::gemm_sse42,
         impl_desc_type::gemm_acl,
         impl_desc_type::acl,
         impl_desc_type::gemm_kleidiai,
@@ -1723,8 +1725,8 @@ std::pair<std::vector<float>, std::vector<float>> Node::getScalesAndShifts(const
     } else if (any_of(getAlgorithm(), Algorithm::EltwisePowerStatic)) {
         const auto* const power = dynamic_cast<const Eltwise*>(this);
         OPENVINO_ASSERT(power, "Cannot cast ", getName(), " to Eltwise");
-        scales.push_back(power->getBeta());
-        shifts.push_back(power->getGamma());
+        scales.push_back(static_cast<float>(power->getBeta()));
+        shifts.push_back(static_cast<float>(power->getGamma()));
     } else {
         OPENVINO_THROW("Can't fill scale and shifts for node: ", getName(), " with type: ", NameFromType(getType()));
     }
@@ -1999,7 +2001,7 @@ void Node::fuseDQScales(const float* scaleData, const size_t scaleSize) {
             DQScales[i] *= scaleData[i];
         }
     }
-    if (std::all_of(DQScales.begin(), DQScales.end(), [OV_CAPTURE_CPY_AND_THIS](float val) {
+    if (std::all_of(DQScales.begin(), DQScales.end(), [=, this](float val) {
             return (val == DQScales[0]);
         })) {
         DQScales.resize(1);

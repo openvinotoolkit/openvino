@@ -1,4 +1,3 @@
-//
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -41,8 +40,8 @@ std::vector<cv::Mat> uploadLayerData(const std::filesystem::path& path, const st
         }
     }
     std::vector<cv::Mat> out_mats;
-    for (int i = 0; i < iter_files_map.size(); ++i) {
-        if (auto it = iter_files_map.find(i); it != iter_files_map.end()) {
+    for (size_t i = 0; i < iter_files_map.size(); ++i) {
+        if (auto it = iter_files_map.find(static_cast<int>(i)); it != iter_files_map.end()) {
             cv::Mat mat;
             utils::createNDMat(mat, layer.dims, layer.prec);
             utils::readFromBinFile(it->second.string(), mat);
@@ -132,6 +131,27 @@ std::vector<IDataProvider::Ptr> createRandomProviders(const LayersInfo& layers,
         providers.push_back(std::move(provider));
     }
     return providers;
+}
+
+static IRandomGenerator::Ptr defaultInitializer(int prec) {
+    // NB: Booleans are physically stored as U8, but only 0/1 are valid values.
+    if (prec == utils::kBooleanDepth) {
+        return std::make_shared<UniformGenerator>(0.0, 2.0);
+    }
+    return std::make_shared<UniformGenerator>(0.0, 255.0);
+}
+
+std::map<std::string, IRandomGenerator::Ptr> resolveInitializers(
+        const LayersInfo& layers, const LayerVariantAttr<IRandomGenerator::Ptr>& initializers,
+        const IRandomGenerator::Ptr& global_initializer) {
+    auto per_layer = unpackWithDefault(initializers, extractLayerNames(layers), IRandomGenerator::Ptr{});
+    for (const auto& layer : layers) {
+        auto& generator = per_layer.at(layer.name);
+        if (!generator) {
+            generator = global_initializer ? global_initializer : defaultInitializer(layer.prec);
+        }
+    }
+    return per_layer;
 }
 
 std::vector<std::filesystem::path> createDirectoryLayout(const std::filesystem::path& path,

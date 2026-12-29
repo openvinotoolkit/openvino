@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "acl_common_executor.hpp"
 #include "nodes/executors/convolution_config.hpp"
 
@@ -18,11 +20,6 @@ public:
     arm_compute::Status validateTensorsInfo(const ACLInfos& aclMemoryInfos) override;
     ACLFunction configureFunction(const ACLTensors& aclMemoryTensors) override;
 
-protected:
-    std::shared_ptr<arm_compute::TensorInfo> initTensorInfo(const arm_compute::TensorShape& tensorShape,
-                                                            const arm_compute::DataType& dataType,
-                                                            const arm_compute::DataLayout& dataLayout) override;
-
 private:
     ConvAttrs convAttrs;
     arm_compute::PadStrideInfo padStrideInfo;
@@ -34,6 +31,7 @@ private:
     std::vector<float> fqOutputScale;
     std::vector<float> fqInputShift;
     std::vector<float> fqOutputShift;
+    int32_t srcZeroPoint = 0;
     std::vector<float> weightScale;
 };
 

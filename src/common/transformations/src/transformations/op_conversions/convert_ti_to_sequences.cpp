@@ -40,6 +40,7 @@
 #include "openvino/op/tensor_iterator.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/util/rnn_cell_base.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
@@ -845,7 +846,7 @@ ov::pass::ConvertLoopWithScatterUpdateToLSTMSequence::ConvertLoopWithScatterUpda
                                          rank_equals(3));
     auto loop_output_label = wrap_type<op::v0::Result>({scatter_body_label});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto match_root = m.get_match_root();
 
@@ -1151,7 +1152,7 @@ ov::pass::ConvertLoopWithSlicedInputConcatOutputToLSTMSequence::ConvertLoopWithS
 
     auto loop_label = wrap_type<v5::Loop>();
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         auto loop = ov::as_type_ptr<v5::Loop>(m.get_match_root());
         if (!loop) {
             return false;
@@ -1560,7 +1561,7 @@ ov::pass::FuseLSTMSequencesToBidirectionalLSTMSequence::FuseLSTMSequencesToBidir
 
     auto concat_label = wrap_type<op::v0::Concat>({squeeze_forward_label, squeeze_reverse_label});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_map();
         auto lstm_forward = ov::as_type_ptr<op::v5::LSTMSequence>(pattern_map.at(lstm_sequence_forward_label));
         auto lstm_reverse = ov::as_type_ptr<op::v5::LSTMSequence>(pattern_map.at(lstm_sequence_reverse_label));
@@ -1579,8 +1580,9 @@ ov::pass::FuseLSTMSequencesToBidirectionalLSTMSequence::FuseLSTMSequencesToBidir
             return false;
         if (lstm_forward->get_activations() != lstm_reverse->get_activations())
             return false;
-        if (lstm_forward->get_clip() != lstm_reverse->get_clip())
+        if (!op_util::are_clips_equal(lstm_forward->get_clip(), lstm_reverse->get_clip())) {
             return false;
+        }
 
         auto squeeze_forward = pattern_map.at(squeeze_forward_label);
         if (squeeze_forward->input_value(0) != lstm_forward->output(0))

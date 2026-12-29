@@ -6,10 +6,12 @@
 
 #include <ze_graph_ext.h>
 
+#include <atomic>
 #include <mutex>
 
+#include "intel_npu/common/command_queue_params.hpp"
 #include "intel_npu/common/igraph.hpp"
-#include "intel_npu/common/network_metadata.hpp"
+#include "intel_npu/utils/network_metadata.hpp"
 #include "intel_npu/utils/vm/npu_vm_runtime_api.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
@@ -20,15 +22,26 @@ class DynamicGraph final : public IGraph {
 public:
     DynamicGraph(const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct,
                  ov::Tensor blob,
-                 const FilteredConfig& config,
-                 BlobType blobType = BlobType::LLVM);
+                 BlobType blobType = BlobType::BYTECODE);
 
-    std::pair<uint64_t, std::optional<std::vector<uint64_t>>> export_blob(std::ostream& stream) const override;
+    /**
+     * @brief Writes the dynamic schedule to the provided sink, along with some padding for page alignment. The
+     * format is "raw": no additional metadata are written.
+     *
+     * @param sink Where the content is placed
+     * @return The total size written into the stream
+     */
+    uint64_t export_main_blob(const ov::runtime::hsm::SectionSink& sink) const override;
 
     void* get_handle() const override;
 
-    bool is_dynamic() const override {
-        return true;
+    GraphKind get_kind() const override {
+        return GraphKind::Dynamic;
+    }
+
+    // HostCompile has no fixed plugin-side batch size; return nullopt for the shared import path.
+    const std::optional<std::size_t> get_batch_size() const override {
+        return std::nullopt;
     }
 
     ~DynamicGraph() override;
@@ -41,10 +54,6 @@ public:
     void set_workload_type(const ov::WorkloadType workloadType) override;
     void set_model_priority(const ov::hint::Priority modelPriority) override;
 
-    void set_batch_size(std::size_t batch) override;
-
-    const std::optional<std::size_t> get_batch_size() const override;
-
     uint32_t get_unique_id() override;
     void set_last_submitted_id(uint32_t id_index) override;
     uint32_t get_last_submitted_id() const override;
@@ -56,16 +65,18 @@ public:
     BlobType get_blob_type() const override;
 
 private:
-    void initialize_impl(const FilteredConfig& config) override;
+    void initialize_impl(const Config& runtimeConfig) override;
 
-    bool release_blob(const FilteredConfig& config);
-    std::optional<size_t> determine_batch_size();
-
-    void initialize_engine();
-    void create_execution_engine();
+    CommandQueueDesc create_command_queue_desc(const CommandQueueParams& commandQueueParams) const;
+    bool release_blob();
+    void initialize_engine(const Config& config);
+    void create_execution_engine(const Config& config);
     void prepare_metadata();
 
     std::shared_ptr<ZeroInitStructsHolder> _zeroInitStruct;
+    // Kept next to the holder, they are what the command queues are created on
+    std::shared_ptr<IContext> _context;
+    std::shared_ptr<IDevice> _device;
 
     NetworkMetadata _metadata;
 
@@ -76,29 +87,23 @@ private:
 
     mutable std::mutex _commandQueueDescMutex;
     CommandQueueDesc _commandQueueDesc;
-    std::vector<std::shared_ptr<Event>> _lastSubmittedEvent;
 
     std::optional<ov::Tensor> _blob;
-    BlobType _blobType = BlobType::LLVM;
+    BlobType _blobType = BlobType::BYTECODE;
 
     // In the case of the import path, the blob is released after graph initialization so it can not be any longer
     // exported
     bool _blobIsReleased = false;
 
     uint32_t _uniqueId = 0;
-    uint32_t _lastSubmittedId = 0;
-
-    /**
-     * @brief The batch size used by the corresponding model.
-     * @details The attribute contains a value only if the plugin performs the batches splitting operation.
-     */
-    std::optional<std::size_t> _batchSize = std::nullopt;
 
     Logger _logger;
 
     npu_vm_runtime_handle_t _engine = nullptr;
     npu_vm_runtime_properties_t _engineProperties{};
-    bool _engineInitialized = false;
+    npu_vm_runtime_version_t _apiVersion = NPU_VM_RUNTIME_VERSION_2_0;
+    // Set once the VM engine is created and _metadata is populated from it; get_metadata() throws before that
+    std::atomic<bool> _metadataInitialized{false};
 };
 
 }  // namespace intel_npu

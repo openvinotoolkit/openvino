@@ -15,6 +15,7 @@
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/util/node_util.hpp"
+#include "openvino/op/util/sdpa_util.hpp"
 #include "openvino/pass/manager.hpp"
 #include "ov_ops/vl_sdpa.hpp"
 #include "transformations/utils/utils.hpp"
@@ -69,6 +70,12 @@ bool SDPAToVLSDPA::run_on_model(const std::shared_ptr<ov::Model>& model) {
                         consumers_are_sdpa = false;
                         break;
                     }
+                    // VLSDPA takes its key and value in the query's type, while the SDPA op
+                    // also admits an integer key or value.
+                    if (ov::op::util::sdpa_has_integer_kv(*sdpa)) {
+                        consumers_are_sdpa = false;
+                        break;
+                    }
                 } else {
                     consumers_are_sdpa = false;
                     break;
@@ -80,7 +87,7 @@ bool SDPAToVLSDPA::run_on_model(const std::shared_ptr<ov::Model>& model) {
 
             auto cu_seqlens_param = std::make_shared<v0::Parameter>(element::i32, PartialShape{-1});
             // Optionally copy all names from old input except replaced name
-            op::util::set_name(*cu_seqlens_param, std::string(new_name));
+            op::util::set_name(*cu_seqlens_param, new_name);
             model->replace_parameter(model->get_parameter_index(attn_param), cu_seqlens_param);
 
             for (auto target : cu_seqlens_param->get_output_target_inputs(0)) {

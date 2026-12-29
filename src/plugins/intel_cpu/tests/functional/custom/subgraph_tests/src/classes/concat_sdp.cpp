@@ -80,13 +80,17 @@ void ConcatSDPTest::SetUp() {
     if (inType == ElementType::bf16 && !ov::with_cpu_x86_bfloat16()) {
         GTEST_SKIP() << "Host has no native bf16 support.";
     }
-    if (inType == ElementType::f16 && !ov::with_cpu_x86_avx512_core_fp16()) {
+    if (inType == ElementType::f16 && !ov::with_cpu_x86_avx512_core_fp16() && !ov::with_cpu_neon_fp16()) {
         GTEST_SKIP() << "Host has no native f16 support.";
     }
 
     targetDevice = ov::test::utils::DEVICE_CPU;
     configuration["INFERENCE_PRECISION_HINT"] = ov::element::Type(inType).get_type_name();
     for (const auto& kv : m_cacheCfg) {
+        if (kv.first == TEMPLATE_SDPA_REFERENCE) {
+            m_templateReference = kv.second.as<bool>();
+            continue;
+        }
         configuration[kv.first] = kv.second;
     }
 
@@ -230,7 +234,8 @@ void ConcatSDPTest::generate_inputs(const std::vector<ov::Shape>& targetInputSta
     kv_shape[1] = static_cast<size_t>(m_headNumKV);
     auto past_shape = targetInputStaticShapes[1];
     past_shape[1] = static_cast<size_t>(m_headNumKV);
-    past_shape[2] = (idx == 0) ? 0 : m_accum_L_q;
+    const bool starts_conversation = idx == 0 || m_resetBefore.count(static_cast<size_t>(idx)) != 0;
+    past_shape[2] = starts_conversation ? 0 : m_accum_L_q;
     m_accum_L_q = past_shape[2] + q_shape[2];
 
     inputs.insert({params[0], fill_gaussian(params[0], q_shape, idx + 1)});
@@ -245,14 +250,21 @@ void ConcatSDPTest::generate_inputs(const std::vector<ov::Shape>& targetInputSta
 // outputs. Updates `compiledModel` so TEST_P post-checks inspect the last run.
 // Inputs keyed by original Parameter pointers; match compiled ports by friendly
 // name. Deep-copy outputs.
-std::vector<std::vector<ov::Tensor>>
-ConcatSDPTest::run_test(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& cfg) {
-    compiledModel = core->compile_model(model, targetDevice, cfg);
+std::vector<std::vector<ov::Tensor>> ConcatSDPTest::run_test(const std::shared_ptr<ov::Model>& model,
+                                                             const ov::AnyMap& cfg,
+                                                             const std::string& device) {
+    compiledModel = core->compile_model(model, device, cfg);
     auto req = compiledModel.create_infer_request();
     m_iter = 0;
     m_accum_L_q = 0;
     std::vector<std::vector<ov::Tensor>> all;
     for (const auto& shapes : targetStaticShapes) {
+        const auto iter = static_cast<size_t>(m_iter);
+        if (iter != 0 && m_resetBefore.count(iter) != 0) {
+            for (auto&& state : req.query_state()) {
+                state.reset();
+            }
+        }
         generate_inputs(shapes);
         for (const auto& port : compiledModel.inputs()) {
             const auto& name = port.get_node()->get_friendly_name();
@@ -278,14 +290,22 @@ ConcatSDPTest::run_test(const std::shared_ptr<ov::Model>& model, const ov::AnyMa
 
 void ConcatSDPTest::run() {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    // Reference: SDPA decomposed into matmul/softmax (no cache codec). Strip cache
-    // config keys so reference runs full-precision; keeps quant noise on actual side only.
-    auto ref_config = configuration;
-    for (const auto& key : {"KEY_CACHE_PRECISION", "VALUE_CACHE_PRECISION",
-                            "KEY_CACHE_QUANT_ALG", "VALUE_CACHE_QUANT_ALG"}) {
-        ref_config.erase(key);
+    std::vector<std::vector<ov::Tensor>> expected;
+    if (m_templateReference) {
+        // Reference: direct SDPA on the template plugin, with the beam history replayed by its own ReadValue,
+        // Gather and Concat. Its transformations would decompose SDPA, so they are disabled
+        // (ov::template_plugin::disable_transformations, whose header the CPU tests don't include).
+        expected = run_test(function, {{"DISABLE_TRANSFORMATIONS", true}}, ov::test::utils::DEVICE_TEMPLATE);
+    } else {
+        // Reference: SDPA decomposed into matmul/softmax (no cache codec). Strip cache
+        // config keys so reference runs full-precision; keeps quant noise on actual side only.
+        auto ref_config = configuration;
+        for (const auto& key :
+             {"KEY_CACHE_PRECISION", "VALUE_CACHE_PRECISION", "KEY_CACHE_QUANT_ALG", "VALUE_CACHE_QUANT_ALG"}) {
+            ref_config.erase(key);
+        }
+        expected = run_test(functionRefs, ref_config);
     }
-    auto expected = run_test(functionRefs, ref_config);
     auto actual = run_test(function, configuration);
     for (size_t i = 0; i < actual.size(); ++i) {
         compare(expected[i], actual[i]);
@@ -308,6 +328,29 @@ TEST_P(ConcatSDPTest, CompareWithRefs) {
             }
         }
     }
+}
+
+std::string ConcatSDPResetStateTest::getTestCaseName(const testing::TestParamInfo<ConcatSDPTestParams>& obj) {
+    return "Reset_" + ConcatSDPTest::getTestCaseName(obj);
+}
+
+void ConcatSDPResetStateTest::SetUp() {
+    ConcatSDPTest::SetUp();
+    // A declared past length of 0 marks the first prompt of a new conversation, so the
+    // states are reset right before that iteration.
+    const auto& inputShapes = std::get<1>(this->GetParam());
+    const auto& pastShapes = inputShapes[1].second;
+    for (size_t i = 1; i < pastShapes.size(); ++i) {
+        if (pastShapes[i][2] == 0) {
+            m_resetBefore.insert(i);
+        }
+    }
+}
+
+TEST_P(ConcatSDPResetStateTest, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    ASSERT_FALSE(m_resetBefore.empty()) << "test shapes must contain at least one reset point";
+    run();
 }
 
 }  // namespace test

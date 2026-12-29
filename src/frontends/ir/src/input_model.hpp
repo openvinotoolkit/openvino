@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <filesystem>
 #include <istream>
 #include <memory>
 #include <unordered_map>
@@ -13,9 +12,11 @@
 #include "openvino/frontend/visibility.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
 
-namespace ov {
-namespace frontend {
-namespace ir {
+namespace ov::util {
+class WeightsProvider;
+}
+
+namespace ov::frontend::ir {
 
 class InputModel : public ov::frontend::InputModel {
     class InputModelIRImpl;
@@ -23,18 +24,14 @@ class InputModel : public ov::frontend::InputModel {
 
 public:
     InputModel(std::istream& stream,
-               const std::shared_ptr<ov::AlignedBuffer>& weights,
-               const std::unordered_map<ov::DiscreteTypeInfo, ov::BaseOpExtension::Ptr>& extensions,
-               std::filesystem::path weights_path = {});
+               std::shared_ptr<ov::util::WeightsProvider> weights_provider,
+               const std::unordered_map<ov::DiscreteTypeInfo, ov::BaseOpExtension::Ptr>& extensions);
 
     InputModel(const std::shared_ptr<ov::AlignedBuffer>& model_buf,
-               const std::shared_ptr<ov::AlignedBuffer>& weights,
-               const std::unordered_map<ov::DiscreteTypeInfo, ov::BaseOpExtension::Ptr>& extensions,
-               std::filesystem::path weights_path = {});
+               std::shared_ptr<ov::util::WeightsProvider> weights_provider,
+               const std::unordered_map<ov::DiscreteTypeInfo, ov::BaseOpExtension::Ptr>& extensions);
 
     std::shared_ptr<Model> convert();
 };
 
-}  // namespace ir
-}  // namespace frontend
-}  // namespace ov
+}  // namespace ov::frontend::ir

@@ -8,14 +8,28 @@ endif()
 
 set (TARGET_NAME "openvino_auto_plugin")
 
-file(GLOB SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/*.cpp)
+set(SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/async_infer_request.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/auto_compiled_model.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/auto_schedule.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cache_manager.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/compile_service.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/compiled_model.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cumulative_compiled_model.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cumulative_schedule.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/device_execution_context.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/infer_request.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/instance_registry.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/plugin.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/plugin_config.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/schedule.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/schedule_policies.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/device_telemetry.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/log.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/time_utils.cpp)
 
 # Build the optional IPF telemetry client used by the device utilization monitor.
 add_subdirectory(thirdparty)
-# WA for issue 141313
-if(CMAKE_COMPILER_IS_GNUCXX AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 11)
-    ov_add_compiler_flags(-Wno-stringop-overflow)
-endif()
 
 if(ENABLE_AUTO AND ENABLE_MULTI)
     ov_add_plugin(NAME ${TARGET_NAME}
@@ -45,13 +59,10 @@ endif()
 find_package(Threads REQUIRED)
 target_link_libraries(${TARGET_NAME} PRIVATE Threads::Threads)
 
-# Enable the IPF-backed device utilization monitor when IPF was built.
-# ClientApi is linked as an ordinary DLL import library and called only through its
-# plain-C ABI (ClientApiC.h). No IPF-compiled objects are embedded into this plugin,
-# so ${TARGET_NAME} keeps following OpenVINO's normal /MD (Release) or /MDd (Debug)
-# convention regardless of IPF's own (fixed /MD) runtime library choice.
+# Enable IPF support with the statically linked C API.
+# ClientApi_IMPORTS must remain undefined for static linking.
 if(TARGET openvino::ipf_client_api)
-    target_compile_definitions(${TARGET_NAME} PRIVATE OV_AUTO_ENABLE_IPF ClientApi_IMPORTS)
+    target_compile_definitions(${TARGET_NAME} PRIVATE OV_AUTO_ENABLE_IPF)
     target_link_libraries(${TARGET_NAME} PRIVATE openvino::ipf_client_api)
     target_include_directories(${TARGET_NAME} SYSTEM PRIVATE
         $<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>)

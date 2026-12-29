@@ -7,10 +7,9 @@
 #include "openvino/frontend/exception.hpp"
 #include "openvino/frontend/node_context.hpp"
 #include "openvino/frontend/pytorch/decoder.hpp"
+#include "openvino/op/parameter.hpp"
 
-namespace ov {
-namespace frontend {
-namespace pytorch {
+namespace ov::frontend::pytorch {
 
 class TranslateSession;
 
@@ -52,6 +51,10 @@ public:
     // Search for input in tensor map and return an output port for already converted op
     // TODO: int due to base class uses it, but naturally it should be size_t for PT
     Output<Node> get_input(int index) const override;
+
+    Output<Node> resolve_tensor(size_t index) const;
+
+    void mutate_input(const std::string& name, Output<Node> ov_output) const;
 
     Output<Node> get_input(const std::string& name) const override;
 
@@ -114,6 +117,11 @@ public:
         return m_translate_session;
     }
 
+    // Registers a side-channel Parameter that isn't part of the decoded graph.
+    void add_external_parameter(const std::shared_ptr<ov::op::v0::Parameter>& param) const {
+        m_external_parameters->push_back(param);
+    }
+
     void add_tensor_to_context(size_t index, const Output<Node>& ov_output) const;
 
     Output<Node> get_tensor_from_model(size_t index) const {
@@ -126,9 +134,13 @@ public:
 
     Output<Node> get_tensor_from_model_or_create_input(size_t index) const;
     Output<Node> get_input_from_visible_context(size_t index) const;
+
+    Output<Node> get_input_from_visible_context(size_t index, bool resolve_sequence_constants) const;
     std::shared_ptr<ov::Model> convert_subgraph(size_t index) const;
 
 private:
+    void mutate_tensor(size_t input_id, Output<Node> ov_output, const std::string& name) const;
+
     ov::Any apply_additional_conversion_rules(const ov::Any& data, const std::type_info& type_info) const override;
 
     std::shared_ptr<TorchDecoder> m_decoder;
@@ -144,6 +156,4 @@ private:
 
 using CreatorFunction = std::function<ov::OutputVector(const ov::frontend::pytorch::NodeContext&)>;
 
-}  // namespace pytorch
-}  // namespace frontend
-}  // namespace ov
+}  // namespace ov::frontend::pytorch

@@ -8,50 +8,65 @@
 
 set(OV_ONNX_NAMESPACE openvino_onnx)
 
-# Apply local patches to the pinned ONNX submodule.
-#
-# not_equal_to_ctad.patch: ONNX 1.22 uses 'std::not_equal_to()' (relying on
-# CTAD with no deduction guide), which GCC 8 (e.g. RHEL 8.10's system compiler)
-# rejects with "cannot deduce template arguments for 'not_equal_to' from ()".
-# The patch rewrites it to the portable 'std::not_equal_to<>()'. Newer compilers
-# accept the upstream source as-is, so the patch is only needed for GCC < 9.
-#
-# TODO: remove this patch (and the patches directory) once GCC 8 support is
-# dropped, or once the fix is upstreamed into the pinned ONNX version. Patches
-# should be avoided in general and kept as narrow and short-lived as possible.
-#
-# Patches are listed explicitly (not globbed) so it is clear which patch applies
-# under which condition. They are applied idempotently so re-configuration and
-# incremental builds are safe.
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
-    set(_onnx_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/not_equal_to_ctad.patch")
+include("${CMAKE_CURRENT_LIST_DIR}/../patches.cmake")
 
-    find_package(Git QUIET)
-    if(GIT_FOUND)
-        foreach(_onnx_patch IN LISTS _onnx_patches)
-            # Skip patches that are already applied (e.g. on re-configure).
-            execute_process(
-                COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_onnx_patch}"
-                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/onnx"
-                RESULT_VARIABLE _onnx_patch_already_applied
-                OUTPUT_QUIET ERROR_QUIET)
-            if(_onnx_patch_already_applied EQUAL 0)
-                message(STATUS "ONNX patch already applied: ${_onnx_patch}")
-                continue()
-            endif()
-            execute_process(
-                COMMAND "${GIT_EXECUTABLE}" apply --verbose "${_onnx_patch}"
-                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/onnx"
-                RESULT_VARIABLE _onnx_patch_rv
-                ERROR_VARIABLE _onnx_patch_err)
-            if(NOT _onnx_patch_rv EQUAL 0)
-                message(FATAL_ERROR "Failed to apply ONNX patch ${_onnx_patch}:\n${_onnx_patch_err}")
-            endif()
-            message(STATUS "Applied ONNX patch: ${_onnx_patch}")
-        endforeach()
+# printer.cc formats floats with 'std::to_chars'. When either floating-point
+# overload is missing, add a classic-locale stream round-trip fallback (guarded
+# so the integer path never instantiates the missing overload). Probe both
+# overloads with the active compiler and standard library; keep the conservative
+# fallback for Apple Clang, where libc++'s availability also depends on the
+# macOS deployment target.
+set(_onnx_need_to_chars_fallback OFF)
+if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(_onnx_need_to_chars_fallback ON)
+else()
+    include(CheckCXXSourceCompiles)
+    if(DEFINED CMAKE_CXX_STANDARD)
+        set(_onnx_had_cxx_standard ON)
+        set(_onnx_saved_cxx_standard "${CMAKE_CXX_STANDARD}")
     else()
-        message(WARNING "Git not found; ONNX source patches were not applied and the build may fail on GCC < 9")
+        set(_onnx_had_cxx_standard OFF)
     endif()
+    if(DEFINED CMAKE_CXX_STANDARD_REQUIRED)
+        set(_onnx_had_cxx_standard_required ON)
+        set(_onnx_saved_cxx_standard_required "${CMAKE_CXX_STANDARD_REQUIRED}")
+    else()
+        set(_onnx_had_cxx_standard_required OFF)
+    endif()
+    set(CMAKE_CXX_STANDARD 17)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+    unset(OV_ONNX_HAS_FLOAT_TO_CHARS)
+    unset(OV_ONNX_HAS_FLOAT_TO_CHARS CACHE)
+    check_cxx_source_compiles("#include <charconv>
+int main() {
+    char buffer[64];
+    using FloatToChars = std::to_chars_result (*)(char*, char*, float);
+    using DoubleToChars = std::to_chars_result (*)(char*, char*, double);
+    const FloatToChars float_to_chars = &std::to_chars;
+    const DoubleToChars double_to_chars = &std::to_chars;
+    (void)float_to_chars(buffer, buffer + sizeof(buffer), 1.0f);
+    (void)double_to_chars(buffer, buffer + sizeof(buffer), 1.0);
+    return 0;
+}"
+        OV_ONNX_HAS_FLOAT_TO_CHARS)
+    if(NOT OV_ONNX_HAS_FLOAT_TO_CHARS)
+        set(_onnx_need_to_chars_fallback ON)
+    endif()
+    if(_onnx_had_cxx_standard)
+        set(CMAKE_CXX_STANDARD "${_onnx_saved_cxx_standard}")
+    else()
+        unset(CMAKE_CXX_STANDARD)
+    endif()
+    if(_onnx_had_cxx_standard_required)
+        set(CMAKE_CXX_STANDARD_REQUIRED "${_onnx_saved_cxx_standard_required}")
+    else()
+        unset(CMAKE_CXX_STANDARD_REQUIRED)
+    endif()
+endif()
+if(_onnx_need_to_chars_fallback)
+    ov_apply_patch(
+        PATCH "${CMAKE_CURRENT_SOURCE_DIR}/patches/printer_to_chars_fallback.patch"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/onnx")
 endif()
 
 if(NOT DEFINED ONNX_USE_MSVC_STATIC_RUNTIME)
@@ -69,6 +84,7 @@ set(ONNX_USE_PROTOBUF_SHARED_LIBS OFF CACHE BOOL "Use dynamic protobuf by ONNX l
 set(ONNX_NAMESPACE ${OV_ONNX_NAMESPACE})
 set(ONNX_USE_LITE_PROTO ${ONNX_USE_LITE_PROTO_DEFAULT} CACHE BOOL "Use protobuf lite for ONNX library" FORCE)
 set(ONNX_ML ON CACHE BOOL "Use ONNX ML" FORCE)
+set(ONNX_INSTALL OFF CACHE BOOL "Install ONNX targets, headers and CMake config files" FORCE)
 set(ONNX_CUSTOM_PROTOC_EXECUTABLE "${PROTOC_EXECUTABLE}")
 
 # build targets
@@ -99,28 +115,3 @@ ov_disable_all_warnings(onnx onnx_proto)
 
 ov_install_static_lib(onnx ${OV_CPACK_COMP_CORE})
 ov_install_static_lib(onnx_proto ${OV_CPACK_COMP_CORE})
-
-# WA for ONNX: protobuf must be findable via an export set when CMake validates
-# install(EXPORT ONNXTargets ...) at configure time.
-if(NOT ENABLE_SYSTEM_PROTOBUF)
-    if(ONNX_USE_LITE_PROTO)
-        set(_onnx_protobuf_root libprotobuf-lite)
-    else()
-        set(_onnx_protobuf_root libprotobuf)
-    endif()
-
-    if(BUILD_SHARED_LIBS)
-        # Shared build: register libprotobuf and ALL transitive deps in ONNXTargets.
-        set(_onnx_pb_roots "${_onnx_protobuf_root}")
-        ov_register_static_deps_in_export(_onnx_pb_roots ONNXTargets)
-        unset(_onnx_pb_roots)
-    else()
-        # Static build: add just libprotobuf to ONNXTargets (original WA).
-        install(TARGETS "${_onnx_protobuf_root}" EXPORT ONNXTargets
-                ARCHIVE DESTINATION ${OV_CPACK_ARCHIVEDIR}
-                COMPONENT ${OV_CPACK_COMP_CORE}
-                ${OV_CPACK_COMP_CORE_EXCLUDE_ALL})
-    endif()
-
-    unset(_onnx_protobuf_root)
-endif()

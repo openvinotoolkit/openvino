@@ -13,6 +13,7 @@
 #include <arm_compute/runtime/NEON/functions/NEPooling3dLayer.h>
 #include <arm_compute/runtime/NEON/functions/NEPoolingLayer.h>
 
+#include <algorithm>
 #include <any>
 #include <cstddef>
 #include <functional>
@@ -27,6 +28,7 @@
 #include "cpu_memory.h"
 #include "cpu_types.h"
 #include "memory_desc/cpu_memory_desc.h"
+#include "nodes/executors/common/common_utils.hpp"
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/pooling.hpp"
 #include "openvino/core/except.hpp"
@@ -79,6 +81,14 @@ bool AclPoolingExecutor::isSupported(const TensorInfo& srcTensorInfo,
     const auto pool_type = poolTypeOpt.value();
     const bool exclude_padding =
         (pool_type == PoolingType::MAX) ? (poolingAttrs.pad_type != op::PadType::EXPLICIT) : poolingAttrs.exclude_pad;
+
+    // ACL pooling has no dilation parameter, so a dilated pooling would silently be computed without dilation.
+    if (std::any_of(poolingAttrs.dilation.begin(), poolingAttrs.dilation.end(), [](const ptrdiff_t d) {
+            return d != 1;
+        })) {
+        DEBUG_LOG("ACL pooling does not support dilation. ACL executor will not be created.");
+        return false;
+    }
 
     // The combination of parameters: NCHW + CEIL gives an accuracy problem in AvgPool.
     // One workaround is to disable the ACL executor for these parameters.
@@ -198,6 +208,10 @@ bool AclPoolingExecutor::init(const PoolingAttrs& poolingAttrs,
             if (const auto* const fq = std::any_cast<FakeQuantizePostOp>(poolingAttrs.postOps.data())) {
                 fqInputScale = fq->inputScale();
                 fqInputShift = fq->inputShift();
+                // Pooling::canFuse fuses only such FakeQuantize: the destination has a single scale and zero point.
+                OPENVINO_ASSERT(canFoldFakeQuantizeOutputShift(fq->outputScale(), fq->outputShift()),
+                                "AclPoolingExecutor: FakeQuantize output scale/shift cannot be folded");
+                foldFakeQuantizeOutputShift(fqInputShift, fq->outputScale(), fq->outputShift());
             } else {
                 OPENVINO_THROW("AclPoolingExecutor: the executor supports FakeQuantize post op only");
             }

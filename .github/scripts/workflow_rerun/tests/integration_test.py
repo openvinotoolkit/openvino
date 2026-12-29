@@ -117,7 +117,6 @@ class IntegrationTest(unittest.TestCase):
                 run_id=run_id,
                 rerunner_run_id=rerunner_run_id,
                 errors_file=self.errors_to_look_for_file,
-                patterns_dir=None,
                 is_dry_run=False,
                 session=mock_session
             )
@@ -131,6 +130,7 @@ class IntegrationTest(unittest.TestCase):
             self.assertEqual(args[0], repository_name)
             self.assertEqual(args[1], run_id)
             self.assertEqual(args[3], rerunner_run_id)
+            self.assertTrue(args[5], 'category argument should be recorded')
 
     @classmethod
     def tearDownClass(cls) -> None:

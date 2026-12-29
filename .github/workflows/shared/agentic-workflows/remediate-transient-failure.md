@@ -21,6 +21,10 @@ safe-outputs:
           description: "Numeric ID of the analysed GitHub Actions workflow run (github.event.workflow_run.id for merge-queue triggers, or the run_id input for workflow_dispatch). Report as a numeric string."
           required: true
           type: string
+        head_sha:
+          description: "Full PR head SHA from the pre-analysis pr-info.json head_sha field, copied verbatim. Re-add is refused if the live PR head differs or the latest queue event is not a failed-check removal of the analysed merge group."
+          required: true
+          type: string
         repository:
           description: "The owner/repo of the repository that owns the analysed run (e.g. 'openvinotoolkit/openvino'). Defaults to the current repository when omitted."
           required: false
@@ -32,12 +36,12 @@ safe-outputs:
           type: string
       steps:
         - name: Checkout agentic-workflow scripts
-          uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+          uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
           with:
             sparse-checkout: .github/scripts/agentic-workflows
             persist-credentials: false
         - name: Set up Python
-          uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+          uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
           with:
             python-version: '3.13'
         - name: Install PyGithub
@@ -88,6 +92,14 @@ When invoked, the job:
      merge-queue branch) and posts an outcome comment carrying the re-add marker.
      Idempotent and loop-safe: it skips the PR when it is already merged, closed,
      a draft, or when a previous CI Doctor re-add marker comment is present.
+     It also requires the live PR head to match the supplied pre-investigation
+     `head_sha`, and the latest queue add/remove event to be a removal with
+     reason `failed_checks`, a `beforeCommit` SHA matching the analysed run's
+     synthetic merge-group `head_sha` (not the PR head), and a timestamp no
+     earlier than the analysed run's creation. Manual removals, new commits,
+     newer queue additions, and missing evidence all skip re-add. API errors
+     fail the job. The enqueue uses `--match-head-commit` with the investigated
+     SHA so a concurrent push cannot enqueue a different commit.
    - **`merged`** / **`unknown`** — takes no action (fail safe).
 
 It uses two tokens: the default `GITHUB_TOKEN` (with `actions: write`) re-runs the

@@ -596,21 +596,23 @@ ov::Input<const ov::Node> ov::Node::input(size_t input_index) const {
     return {this, input_index};
 }
 
-ov::Output<ov::Node> ov::Node::output(size_t output_index) {
+void ov::Node::on_output_access(size_t output_index) {}
+
+void ov::Node::validate_output_index(size_t output_index) const {
     // All nodes will have at least 1 output
     if (output_index > 0 && output_index >= m_outputs.size()) {
         OPENVINO_THROW(node_idx_out_of_range_txt);
     }
+}
 
+ov::Output<ov::Node> ov::Node::output(size_t output_index) {
+    on_output_access(output_index);
+    validate_output_index(output_index);
     return {this, output_index};
 }
 
 ov::Output<const ov::Node> ov::Node::output(size_t output_index) const {
-    // All nodes will have at least 1 output
-    if (output_index > 0 && output_index >= m_outputs.size()) {
-        OPENVINO_THROW(node_idx_out_of_range_txt);
-    }
-
+    validate_output_index(output_index);
     return Output<const Node>(this, output_index);
 }
 
@@ -706,7 +708,9 @@ bool ov::Node::can_constant_fold(const OutputVector& input_values) const {
         return false;
     }
 
-    // If all the inputs are constants, try to evaluate the outputs
+    // If all the inputs are constants, try to evaluate the outputs.
+    // Node without inputs is foldable by design (std::all_of is true for empty range): custom ops without inputs
+    // rely on it to be folded (e.g. `postponed_constant` nodes). Source ops like Parameter override it.
     bool all_constants = std::all_of(input_values.begin(), input_values.end(), [](const Output<Node>& input) {
         return ov::as_type_ptr<ov::op::v0::Constant>(input.get_node_shared_ptr());
     });

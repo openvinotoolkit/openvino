@@ -52,8 +52,9 @@ struct mvn : public primitive_base<mvn> {
     }
 
     bool operator==(const primitive& rhs) const override {
-        if (!compare_common_params(rhs))
+        if (!compare_common_params(rhs)) {
             return false;
+        }
 
         auto rhs_casted = downcast<const mvn>(rhs);
 
@@ -84,6 +85,30 @@ struct mvn : public primitive_base<mvn> {
         return std::find(reduction_axes.begin(), reduction_axes.end(), channel_axis) != reduction_axes.end();
     }
 
+    // Returns 0 unless the primitive reduces exactly the innermost axis.
+    size_t reduction_row_size(const ov::PartialShape& shape) const {
+        if (!shape.is_static() || shape.size() == 0 || shape.size() > 4) {
+            return 0;
+        }
+
+        const auto rank = static_cast<int64_t>(shape.size());
+        auto axes = reduction_axes;
+        std::for_each(axes.begin(), axes.end(), [rank](int64_t& v) { v = (v < 0) ? v + rank : v; });
+        if (axes.size() != 1 || axes[0] != rank - 1) {
+            return 0;
+        }
+
+        if (requires_alignment(shape)) {
+            return static_cast<size_t>(shape[rank - 1].get_length());
+        }
+
+        // No alignment: the trailing pshape dims map onto (y, x) of the bfyx layout.
+        const int64_t x = rank >= 4 ? shape[3].get_length() : 1;
+        const int64_t y = rank >= 3 ? shape[2].get_length() : 1;
+        const int64_t f = rank >= 2 ? shape[1].get_length() : 1;
+        return across_channels() ? static_cast<size_t>(x * y * f) : static_cast<size_t>(x * y);
+    }
+
     bool requires_alignment(const ov::PartialShape& shape) const {
         auto rank = static_cast<int64_t>(shape.size());
         auto axes = reduction_axes;
@@ -92,16 +117,12 @@ struct mvn : public primitive_base<mvn> {
         // If all axes from 2 to rank-1 is a part of reduction scope,
         // then it's mapped to the old MVN case and don't require alignment
         for (int64_t i = 2; i < rank; i++) {
-            if (std::find_if(axes.begin(), axes.end(), [i, &shape](const int64_t& v){ return v == i || shape[i].get_max_length() == 1; }) == axes.end())
+            if (std::find_if(axes.begin(), axes.end(), [i, &shape](const int64_t& v){ return v == i || shape[i].get_max_length() == 1; }) == axes.end()) {
                 return true;
+            }
         }
 
         return false;
     }
-
-    // Returns false when the given layout needs a reorder to planar before an aligned MVN (see requires_alignment):
-    // the normalized-axes flattening in mvn_impl::static_canonicalize_shapes is only valid for planar / single-fsv
-    // layouts.
-    bool is_aligned_layout_supported(const layout& input_layout) const;
 };
 }  // namespace cldnn

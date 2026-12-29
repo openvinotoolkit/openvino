@@ -7,13 +7,29 @@
 #if defined(OPENVINO_ARCH_X86_64)
 #    include "cpu/x64/cpu_isa_traits.hpp"
 #endif
-#if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
 #    include "openvino/runtime/system_conf.hpp"
 #endif
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/visibility.hpp"
 
 namespace ov::intel_cpu {
+
+bool hasOneDnnAvx2Support() {
+#if defined(OPENVINO_ARCH_X86_64)
+    return dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx2);
+#else
+    return false;
+#endif
+}
+
+bool hasAvx2Support() {
+#if defined(OPENVINO_ARCH_X86_64)
+    return ov::with_cpu_x86_avx2() && hasOneDnnAvx2Support();
+#else
+    return false;
+#endif
+}
 
 static bool hasFP16HardwareSupport() {
 #if defined(OPENVINO_ARCH_X86_64)
@@ -44,6 +60,24 @@ bool hasHardwareSupport(const ov::element::Type& precision) {
     default:
         return true;
     }
+}
+
+bool hasFp8WeightsDecompressionSupport([[maybe_unused]] ov::element::Type activationPrecision) {
+#if defined(OPENVINO_ARCH_X86_64)
+    using namespace dnnl::impl::cpu::x64;
+    switch (activationPrecision) {
+    case ov::element::f16:
+        // no native f16 compute on Sapphire Rapids, so it is excluded
+        return mayiuse(avx512_core_amx_fp16) || mayiuse(avx10_2);
+    case ov::element::bf16:
+        return mayiuse(avx512_core_amx) || mayiuse(avx10_2);
+    default:
+        // oneDNN has no f32 x fp8 configuration (including ACCURACY mode's dynamic)
+        return false;
+    }
+#else
+    return false;
+#endif
 }
 
 ov::element::Type defaultFloatPrecision() {

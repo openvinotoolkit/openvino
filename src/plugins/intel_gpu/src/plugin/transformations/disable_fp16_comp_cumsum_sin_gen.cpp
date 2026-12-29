@@ -28,19 +28,21 @@ DisableFP16CompCumSumSinGen::DisableFP16CompCumSumSinGen() {
     auto transpose3_m = wrap_type<ov::op::v1::Transpose>({interpolate_m, any_input()});
     auto sin_m = wrap_type<ov::op::v0::Sin>({transpose3_m});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         auto sin_node = pattern_map.at(sin_m).get_node_shared_ptr();
-        if (transformation_callback(sin_node))
+        if (transformation_callback(sin_node)) {
             return false;
+        }
 
         auto cumsum_node = pattern_map.at(cumsum_m).get_node_shared_ptr();
 
         // Also tag the producer feeding CumSum's first input.
         auto cumsum_input = cumsum_node->input_value(0).get_node_shared_ptr();
-        if (cumsum_input)
+        if (cumsum_input) {
             ov::disable_conversion(cumsum_input, element::f16);
+        }
 
         for (const auto& key : {cumsum_m, mul1_m, transpose2_m, mul2_m, interpolate_m, transpose3_m, sin_m}) {
             ov::disable_conversion(pattern_map.at(key).get_node_shared_ptr(), element::f16);

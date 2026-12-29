@@ -1,40 +1,27 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
+
 #include "include/batch_headers/fetch_data.cl"
+#include "include/batch_headers/bf16_utils.cl"
 
-// MVN optimization vs `mvn_gpu_bfyx_opt_twopass.cl`:
-// - The twopass kernel always rereads input in variance/output loops. This kernel adds a
-//   register-cache fast path (`MVN_REREAD_INPUT=0`) so each element is fetched from global
-//   memory once, then reused for centered-variance and output passes.
-// - For large shapes, the selector can set `MVN_REREAD_INPUT=1` to match twopass-like
-//   reread behavior and reduce register pressure.
-// - The host selector chooses LWS as the largest power of two that keeps at least 8
-//   normalized elements per work-item. On PTL this selects measured roofline values for
-//   Qwen3-Omni C6 (`D=1152 -> LWS=128`, `D=4608 -> LWS=512`) without hardcoding shapes.
-// - Variance is computed from centered values `(x - mean)^2` (stable under cancellation),
-//   while preserving the same fused-ops/output flow as the twopass kernel.
-// - `MVN_STACK_SIZE` is shape-dependent and provided by JIT so the selector can balance
-//   cache reuse (bandwidth) against register pressure.
-#ifndef MVN_STACK_SIZE
-#define MVN_STACK_SIZE 16
-#endif
-
-#ifndef MVN_REREAD_INPUT
-#define MVN_REREAD_INPUT 0
-#endif
-
-#ifndef LWS_IS_STATIC
-#define LWS_IS_STATIC 0
-#endif
-
-#if LWS_IS_STATIC
+#if !IS_DYNAMIC
 __attribute__((reqd_work_group_size(LWS, 1, 1)))
+#endif
+#if defined(HAS_DYNAMIC_QUANTIZE)
+// A quantize block may not straddle sub groups: the block max is a sub group reduction.
+REQD_SUB_GROUP_SIZE(SUB_GROUP_SIZE)
 #endif
 KERNEL (mvn_gpu_bfyx_opt)(
     OPTIONAL_SHAPE_INFO_ARG
     const __global INPUT0_TYPE* input,
     __global OUTPUT_TYPE* restrict output
+#if defined(HAS_DYNAMIC_QUANTIZE)
+    , __global OUTPUT1_TYPE* output_scale
+#  if defined(GENERATE_PRECOMPUTED_REDUCTION)
+    , __global OUTPUT2_TYPE* output_precomputed_reduction
+#  endif
+#endif
 #if HAS_FUSED_OPS_DECLS
     , FUSED_OPS_DECLS
 #endif
@@ -43,7 +30,7 @@ KERNEL (mvn_gpu_bfyx_opt)(
     const uint workers_per_data_set = LWS;          // how many WI participates in processing of one data set
     const uint in_data_set_idx = get_global_id(0);  // this WI's id in group of items processing single data set
     const uint data_set_size = DATA_SET_SIZE;       // how many elements are in one data set
-    // DATA_SETS_COUNT is still emitted by the host selector for the shared MVN JIT ABI.
+    const uint data_sets_count = DATA_SETS_COUNT;   // how many data sets are in the processing payload
     const uint items_num = data_set_size / workers_per_data_set;
     const uint leftovers = data_set_size % workers_per_data_set;
 
@@ -53,30 +40,63 @@ KERNEL (mvn_gpu_bfyx_opt)(
     if (in_data_set_idx < leftovers)
         ++iters_num;
 
-#if !MVN_REREAD_INPUT
-    float data[MVN_STACK_SIZE];
-#endif
-    float my_sum = 0.f;
-    for (uint i = 0; i < iters_num; ++i) {
-        float v = (float)input[my_data_offset + i * workers_per_data_set];
-#if !MVN_REREAD_INPUT
-        data[i] = v;
-#endif
-        my_sum += v;
-    }
+    float my_sum = 0;
+    float tmp;
 
-    float red_sum = work_group_reduce_add(my_sum);
-    float my_sum_mean = red_sum / data_set_size;
+#if defined(HAS_DYNAMIC_QUANTIZE)
+    // SetDefault gives each sub group whole blocks, so the register cache covers whole blocks.
+    const uint sg_offset = get_sub_group_id() * BLOCKS_PER_SUB_GROUP * QUANTIZE_GROUP_SIZE;
+    const uint lane = get_sub_group_local_id();
+    ACTIVATION_TYPE dq_values[ITEMS_NUM];
+    for (uint i = 0; i < ITEMS_NUM; ++i)
+    {
+        dq_values[i] = TO_ACTIVATION_TYPE(DECODE_INPUT0_COMPUTE_TYPE(input[data_set_offset + sg_offset + lane + i * SUB_GROUP_SIZE]));
+        my_sum += DECODE_ACTIVATION_COMPUTE_TYPE(dq_values[i]);
+    }
+#elif defined(MVN_CACHE_ITERS)
+    // This work item's whole slice of the data set fits in registers, so the mean, variance
+    // and normalize loops share a single pass over global memory. What is cached is the decoded
+    // value, and every supported input type (f16, bf16, f32, i8, u8) is exactly representable in
+    // float, so the cached values are bit-exact.
+    float cached[MVN_CACHE_ITERS];
+#   define MVN_LOAD(i) cached[i]
+#   pragma unroll
+    for (uint i = 0; i < MVN_CACHE_ITERS; ++i) {
+        if (i >= iters_num)
+            continue;
+        cached[i] = DECODE_INPUT0_COMPUTE_TYPE(input[my_data_offset + i * workers_per_data_set]);
+    }
+#   pragma unroll
+    for (uint i = 0; i < MVN_CACHE_ITERS; ++i) {
+        if (i >= iters_num)
+            continue;
+        my_sum += cached[i];
+    }
+#else
+#   define MVN_LOAD(i) DECODE_INPUT0_COMPUTE_TYPE(input[my_data_offset + i * workers_per_data_set])
+    //each WI reads items_num consecutive items from batch*feature
+    for (uint i=0; i<iters_num; ++i)
+    {
+        my_sum += DECODE_INPUT0_COMPUTE_TYPE(input[my_data_offset + i * workers_per_data_set]);
+    }
+#endif
+
+    my_sum = work_group_reduce_add(my_sum) / data_set_size;
 
 #if NORMALIZE_VARIANCE == 0
-    for (uint i = 0; i < iters_num; ++i) {
-        uint iteration_in_data_set_offset = i * workers_per_data_set;
-#if MVN_REREAD_INPUT
-        float v = (float)input[my_data_offset + iteration_in_data_set_offset];
+#   if defined(HAS_DYNAMIC_QUANTIZE)
+#       error "A fused dynamic quantize requires a normalization with variance"
+#   endif
+#ifdef MVN_CACHE_ITERS
+#   pragma unroll
+    for (uint i = 0; i < MVN_CACHE_ITERS; ++i) {
+        if (i >= iters_num)
+            continue;
 #else
-        float v = data[i];
+    for (uint i=0; i<iters_num; ++i) {
 #endif
-        ACTIVATION_TYPE result = TO_ACTIVATION_TYPE(v) - TO_ACTIVATION_TYPE(my_sum_mean);
+        uint iteration_in_data_set_offset = i * workers_per_data_set;
+        ACTIVATION_TYPE result = TO_ACTIVATION_TYPE(MVN_LOAD(i)) - TO_ACTIVATION_TYPE(my_sum);
 #   if HAS_FUSED_OPS
         FUSED_OPS;
         output[my_data_offset + iteration_in_data_set_offset] = FUSED_OPS_RESULT;
@@ -85,39 +105,114 @@ KERNEL (mvn_gpu_bfyx_opt)(
 #   endif
     }
 #else
-    // Numerically stable variance: accumulate squared centered values after mean reduction.
-    // With MVN_REREAD_INPUT=0 this remains single-read from global memory (uses cached data[]).
-    // With MVN_REREAD_INPUT=1 it falls back to rereading input for the centered pass.
-    float my_var_acc = 0.f;
-    for (uint i = 0; i < iters_num; ++i) {
-        uint iteration_in_data_set_offset = i * workers_per_data_set;
-#if MVN_REREAD_INPUT
-        float v = (float)input[my_data_offset + iteration_in_data_set_offset];
-#else
-        float v = data[i];
-#endif
-        float d = v - my_sum_mean;
-        my_var_acc = fma(d, d, my_var_acc);
-    }
 
-    float red_var_acc = work_group_reduce_add(my_var_acc);
-    float my_variance = fmax(red_var_acc / data_set_size, 0.f);
+    float my_variance = 0.f;
+#if defined(HAS_DYNAMIC_QUANTIZE)
+    for (uint i = 0; i < ITEMS_NUM; ++i)
+    {
+        tmp = DECODE_ACTIVATION_COMPUTE_TYPE(dq_values[i]);
+        tmp -= my_sum;
+        my_variance = fma(tmp, tmp, my_variance);
+    }
+#elif defined(MVN_CACHE_ITERS)
+#   pragma unroll
+    for (uint i = 0; i < MVN_CACHE_ITERS; ++i) {
+        if (i >= iters_num)
+            continue;
+        tmp = cached[i] - my_sum;
+        my_variance = fma(tmp, tmp, my_variance);
+    }
+#else
+    //each WI reads items_num consecutive items from batch*feature
+    for (uint i=0; i<iters_num; ++i)
+    {
+        tmp = DECODE_INPUT0_COMPUTE_TYPE(input[my_data_offset + i * workers_per_data_set]);
+        tmp -= my_sum;
+        my_variance = fma(tmp, tmp, my_variance);
+    }
+#endif
+
+    my_variance = work_group_reduce_add(my_variance);
+
+    if (in_data_set_idx == 0)
+    {
+        my_variance /= data_set_size;
+
 #   if defined EPS_OUTSIDE_SQRT
-    float my_inv = native_powr(native_sqrt(my_variance) + (float)EPSILON, -1.f);
+        my_variance = native_powr(native_sqrt(my_variance) + (float)EPSILON, -1.f);
 #   elif defined EPS_INSIDE_SQRT
-    float my_inv = native_rsqrt(my_variance + (float)EPSILON);
-#   else
-    float my_inv = native_rsqrt(my_variance);
+        my_variance = native_powr(my_variance + (float)EPSILON, -0.5f);
 #   endif
+    }
 
-    for (uint i = 0; i < iters_num; ++i) {
-        uint iteration_in_data_set_offset = i * workers_per_data_set;
-#if MVN_REREAD_INPUT
-        float v = (float)input[my_data_offset + iteration_in_data_set_offset];
-#else
-        float v = data[i];
+    my_variance = work_group_broadcast(my_variance, 0);
+
+#if defined(HAS_DYNAMIC_QUANTIZE)
+    for (uint i = 0; i < ITEMS_NUM; ++i)
+    {
+        ACTIVATION_TYPE result = (dq_values[i] - TO_ACTIVATION_TYPE(my_sum)) * TO_ACTIVATION_TYPE(my_variance);
+#   if HAS_FUSED_OPS
+        // The fused ops index the row through the position of the staged copy.
+        const uint dq_idx = sg_offset + lane + i * SUB_GROUP_SIZE;
+        FUSED_OPS;
+        dq_values[i] = TO_ACTIVATION_TYPE(DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(FUSED_OPS_RESULT));
+#   else
+        dq_values[i] = TO_ACTIVATION_TYPE(ACTIVATION(result, ACTIVATION_PARAMS));
+#   endif
+#if defined(DQ_ROUND_TO_BF16)
+        // The standalone quantize would have read the row back as bf16.
+        dq_values[i] = _convert_as_bfloat16_float(_convert_bfloat16_as_ushort(dq_values[i]));
 #endif
-        ACTIVATION_TYPE result = (TO_ACTIVATION_TYPE(v) - TO_ACTIVATION_TYPE(my_sum_mean)) * TO_ACTIVATION_TYPE(my_inv);
+    }
+
+    for (uint b = 0; b < BLOCKS_PER_SUB_GROUP; ++b) {
+        float my_max = 0.0f;
+        for (uint j = 0; j < ITEMS_PER_BLOCK; ++j)
+            my_max = fmax(my_max, fabs(convert_float(DECODE_ACTIVATION_COMPUTE_TYPE(dq_values[b * ITEMS_PER_BLOCK + j]))));
+
+        // Same limit and comparison type as the standalone dynamic_quantize kernel.
+        ACTIVATION_COMPUTE_TYPE max_value = fmax((ACTIVATION_COMPUTE_TYPE)QUANT_INPUT_MIN_ABS, (ACTIVATION_COMPUTE_TYPE)sub_group_reduce_max(my_max));
+        ACTIVATION_COMPUTE_TYPE dq_scale = (ACTIVATION_COMPUTE_TYPE)QUANT_OUTPUT_MAX / max_value;
+
+        // Third output of a dynamic_quantize node: the sum of the quantized values of the block.
+#if defined(GENERATE_PRECOMPUTED_REDUCTION)
+        int precomputed_reduction = 0;
+#endif
+
+        for (uint j = 0; j < ITEMS_PER_BLOCK; ++j) {
+            const uint dq_idx = sg_offset + b * QUANTIZE_GROUP_SIZE + lane + j * SUB_GROUP_SIZE;
+            ACTIVATION_COMPUTE_TYPE scaled = convert_float(DECODE_ACTIVATION_COMPUTE_TYPE(dq_values[b * ITEMS_PER_BLOCK + j])) * dq_scale;
+            const OUTPUT_TYPE quantized = CAT(CAT(convert_, OUTPUT_TYPE), _rte)(scaled);
+            output[data_set_offset + dq_idx] = quantized;
+#if defined(GENERATE_PRECOMPUTED_REDUCTION)
+            precomputed_reduction += (int)quantized;
+#endif
+        }
+
+#if defined(GENERATE_PRECOMPUTED_REDUCTION)
+        precomputed_reduction = sub_group_reduce_add(precomputed_reduction);
+#endif
+
+        if (lane == 0) {
+            // Blocks are numbered in sub group order; each sub group owns consecutive ones.
+            const uint scale_idx = data_set_idx * NUM_QUANT_GROUPS + get_sub_group_id() * BLOCKS_PER_SUB_GROUP + b;
+            output_scale[scale_idx] = TO_OUTPUT1_TYPE((ACTIVATION_COMPUTE_TYPE)1.0f / dq_scale);
+#if defined(GENERATE_PRECOMPUTED_REDUCTION)
+            output_precomputed_reduction[scale_idx] = TO_OUTPUT2_TYPE(precomputed_reduction);
+#endif
+        }
+    }
+#else
+#   ifdef MVN_CACHE_ITERS
+#       pragma unroll
+    for (uint i = 0; i < MVN_CACHE_ITERS; ++i) {
+        if (i >= iters_num)
+            continue;
+#   else
+    for (uint i=0; i<iters_num; ++i) {
+#   endif
+        uint iteration_in_data_set_offset = i * workers_per_data_set;
+        ACTIVATION_TYPE result = (TO_ACTIVATION_TYPE(MVN_LOAD(i)) - TO_ACTIVATION_TYPE(my_sum)) * TO_ACTIVATION_TYPE(my_variance);
 #   if HAS_FUSED_OPS
         FUSED_OPS;
         output[my_data_offset + iteration_in_data_set_offset] = FUSED_OPS_RESULT;
@@ -126,4 +221,7 @@ KERNEL (mvn_gpu_bfyx_opt)(
 #   endif
     }
 #endif
+#endif
+
+#undef MVN_LOAD
 }

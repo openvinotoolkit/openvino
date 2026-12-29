@@ -143,7 +143,8 @@ event::ptr gpu_buffer::fill(stream& stream, unsigned char pattern, const std::ve
             if (!sycl_dep_events.empty()) {
                 cgh.depends_on(sycl_dep_events);
             }
-            auto acc = _buffer.get_access<::sycl::access::mode::write>(cgh);
+            // _buffer can be larger than the memory when it is a buffer shared by the user, so only fill the memory
+            ::sycl::accessor<std::byte, 1, ::sycl::access::mode::write> acc(_buffer, cgh, ::sycl::range<1>(_bytes_count));
             cgh.fill(acc, static_cast<std::byte>(pattern));
         });
 
@@ -158,7 +159,8 @@ event::ptr gpu_buffer::fill(stream& stream, unsigned char pattern, const std::ve
     }
 }
 
-shared_mem_params gpu_buffer::get_internal_params() const {
+shared_mem_params gpu_buffer::get_internal_params(runtime_types rt_type) const {
+    OPENVINO_ASSERT(rt_type == runtime_types::sycl, "[GPU] gpu_buffer can not provide internal params for non-SYCL runtime");
     auto sycl_engine = downcast<const sycl::sycl_engine>(_engine);
     return {shared_mem_type::shared_mem_buffer, const_cast<shared_handle>(static_cast<const void*>(&(sycl_engine->get_sycl_context()))), nullptr,
             const_cast<shared_handle>(static_cast<const void*>(&_buffer)),
@@ -303,6 +305,16 @@ std::shared_ptr<gpu_buffer> gpu_buffer::create_subbuffer(const layout& new_layou
         return std::make_shared<gpu_buffer>(sycl_engine, new_layout, _root_buffer, mem_tracker);
     }
 
+    // SYCL can't create a sub-buffer of a sub-buffer, so a view of a shared user sub-buffer keeps referring to the whole
+    // root buffer. Its size is bounded by the layout, which is checked above.
+    if (_root_buffer.is_sub_buffer()) {
+        OPENVINO_ASSERT(_byte_offset + byte_offset == 0,
+                        "A part of a SYCL sub-buffer at a non-zero offset (",
+                        _byte_offset + byte_offset,
+                        ") can't be used, because SYCL does not allow a sub-buffer of a sub-buffer");
+        return std::make_shared<gpu_buffer>(sycl_engine, new_layout, _root_buffer, mem_tracker);
+    }
+
     return std::make_shared<gpu_buffer>(sycl_engine, new_layout, _byte_offset + byte_offset, _root_buffer, mem_tracker);
 }
 
@@ -321,6 +333,16 @@ std::shared_ptr<gpu_buffer> gpu_buffer::reinterpret(const layout& new_layout) co
 
     // if new buffer is the same as root buffer, just copy root buffer
     if (new_layout_bytes_count == _root_buffer.byte_size() && _byte_offset == 0) {
+        return std::make_shared<gpu_buffer>(sycl_engine, new_layout, _root_buffer, mem_tracker);
+    }
+
+    // SYCL can't create a sub-buffer of a sub-buffer, so a view of a shared user sub-buffer keeps referring to the whole
+    // root buffer. Its size is bounded by the layout, which is checked above.
+    if (_root_buffer.is_sub_buffer()) {
+        OPENVINO_ASSERT(_byte_offset == 0,
+                        "A part of a SYCL sub-buffer at a non-zero offset (",
+                        _byte_offset,
+                        ") can't be used, because SYCL does not allow a sub-buffer of a sub-buffer");
         return std::make_shared<gpu_buffer>(sycl_engine, new_layout, _root_buffer, mem_tracker);
     }
 
@@ -584,7 +606,8 @@ dnnl::memory gpu_usm::get_onednn_memory(dnnl::memory::desc desc, int64_t offset)
 }
 #endif
 
-shared_mem_params gpu_usm::get_internal_params() const {
+shared_mem_params gpu_usm::get_internal_params(runtime_types rt_type) const {
+    OPENVINO_ASSERT(rt_type == runtime_types::sycl, "[GPU] gpu_usm can not provide internal params for non-SYCL runtime");
     auto sycl_engine = downcast<const sycl::sycl_engine>(_engine);
     return {
         shared_mem_type::shared_mem_usm,  // shared_mem_type

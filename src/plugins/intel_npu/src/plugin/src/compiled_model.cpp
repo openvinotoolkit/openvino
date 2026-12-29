@@ -11,6 +11,9 @@
 #include "async_infer_request.hpp"
 #include "compiled_model_property_manager.hpp"
 #include "executor.hpp"
+#include "hsm_format/compiler_schedules_sections.hpp"
+#include "hsm_format/io_layouts_section.hpp"
+#include "hsm_format/read_write.hpp"
 #include "intel_npu/common/device_helpers.hpp"
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/config/config.hpp"
@@ -18,56 +21,105 @@
 #include "intel_npu/utils/utils.hpp"
 #include "metadata.hpp"
 #include "openvino/pass/constant_folding.hpp"
-#include "openvino/runtime/properties.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace intel_npu {
 
 CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
                              const std::shared_ptr<const ov::IPlugin>& plugin,
-                             const std::shared_ptr<IDevice>& device,
+                             const std::shared_ptr<IEngineDevice>& device,
                              const std::shared_ptr<IGraph>& graph,
-                             const FilteredConfig& config,
-                             const std::optional<int64_t>& batchSize)
+                             HSMSectionsRegistry hsmSectionsRegistry,
+                             const Config& config,
+                             const ov::AnyMap& properties)
     : ICompiledModel(model, plugin, nullptr, nullptr),
       _logger("CompiledModel", config.get<LOG_LEVEL>()),
       _device(device),
       _graph(graph),
-      _batchSize(batchSize) {
+      _hsmSectionsRegistry(std::move(hsmSectionsRegistry)),
+      _propertiesManager(std::make_unique<CompiledModelPropertyManager>(config,
+                                                                        properties,
+                                                                        _device,
+                                                                        _graph,
+                                                                        _hsmSectionsRegistry,
+                                                                        _hsmSectionsRegistryMutex,
+                                                                        _logger)) {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "CompiledModel::CompiledModel");
 
-    // Support for specific properties might depend on the characteristics of the compiled model.
-    // Adjust lower level config availability to influence the supported properties list if needed
-    FilteredConfig localConfig = config;
+    OPENVINO_ASSERT(_graph != nullptr, "Invalid graph handle! Failed to initialize compiled model!");
+    _logger.info("The current compiled model is a %s one", to_string(_graph->get_kind()));
 
-    OV_ITT_TASK_CHAIN(COMPILED_MODEL, itt::domains::NPUPlugin, "CompiledModel::CompiledModel", "initialize_properties");
-    _propertiesManager = std::make_unique<CompiledModelPropertyManager>(localConfig, _graph, _batchSize, _logger);
+    // Register the compiler schedules and IO layouts sections if not already present
+    if (!_hsmSectionsRegistry.has_section_of_type(SectionTypeCode::IO_LAYOUTS)) {
+        std::vector<ov::Layout> inputLayouts;
+        std::vector<ov::Layout> outputLayouts;
 
-    OV_ITT_TASK_SKIP(COMPILED_MODEL);
+        for (const ov::Output<const ov::Node>& nodeOutput : inputs()) {
+            inputLayouts.push_back(
+                std::dynamic_pointer_cast<const ov::op::v0::Parameter>(nodeOutput.get_node_shared_ptr())->get_layout());
+        }
+        for (const ov::Output<const ov::Node>& nodeOutput : outputs()) {
+            outputLayouts.push_back(
+                std::dynamic_pointer_cast<const ov::op::v0::Result>(nodeOutput.get_node_shared_ptr())->get_layout());
+        }
+
+        _hsmSectionsRegistry.register_section(
+            std::make_shared<IOLayoutsSection>(std::move(inputLayouts), std::move(outputLayouts)));
+    }
+
+    if (!_hsmSectionsRegistry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) &&
+        !_hsmSectionsRegistry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE)) {
+        switch (graph->get_kind()) {
+        case GraphKind::Weightless:
+            _hsmSectionsRegistry.register_section(std::make_shared<ELFInitSchedulesSection>(graph));
+            [[fallthrough]];
+        case GraphKind::Weightful:
+            _hsmSectionsRegistry.register_section(std::make_shared<ELFMainScheduleSection>(graph));
+            break;
+        case GraphKind::Dynamic:
+            _hsmSectionsRegistry.register_section(std::make_shared<DynamicScheduleSection>(graph));
+            break;
+        default:
+            OPENVINO_THROW("Unknown GraphKind");
+        }
+    }
+
+    syncEncryptionCallbacks(_hsmSectionsRegistry, config);
+
+    // Immediate-init path: when weights load is not deferred, initialize the graph now.
+    // The deferred path (CREATE_EXECUTOR off or DEFER_WEIGHTS_LOAD on) is handled in create_infer_request().
+    if (config.get<CREATE_EXECUTOR>() && !config.get<DEFER_WEIGHTS_LOAD>()) {
+        _graph->initialize(config);
+    } else {
+        _logger.info("Graph initialize is deferred; weights will be loaded on the first infer request creation.");
+    }
 }
 
 std::shared_ptr<ov::IAsyncInferRequest> CompiledModel::create_infer_request() const {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "CompiledModel::create_infer_request");
 
-    std::call_once(_streamExecutorsInitFlag, [this] {
-        const_cast<CompiledModel*>(this)->configure_stream_executors();
-    });
-
     // sanity check
     OPENVINO_ASSERT(_device != nullptr, "No available devices. Failed to create infer request!");
 
-    if (!_propertiesManager->getConfig().get<CREATE_EXECUTOR>() ||
-        _propertiesManager->getConfig().get<DEFER_WEIGHTS_LOAD>()) {
+    const auto localConfig = _propertiesManager->getConfig();
+    if (!localConfig.get<CREATE_EXECUTOR>() || localConfig.get<DEFER_WEIGHTS_LOAD>()) {
         OPENVINO_ASSERT(_graph != nullptr, "Invalid graph handle! Failed to create infer request!");
-        _graph->initialize(_propertiesManager->getConfig());
+        _graph->initialize(localConfig);
     }
 
     OPENVINO_ASSERT(_graph != nullptr && _graph->init_completed(),
                     "Graph is unavailable or failed to initialize. The driver may be missing or too old to run "
                     "inference for this blob.");
 
-    const std::shared_ptr<InferRequest>& inferRequest =
-        _device->createInferRequest(shared_from_this(), _propertiesManager->getConfig());
+    const std::shared_ptr<InferRequest>& inferRequest = _device->createInferRequest(shared_from_this(), localConfig);
+
+    std::call_once(_streamExecutorsInitFlag, [this, &localConfig] {
+        const_cast<CompiledModel*>(this)->configure_stream_executors(
+            localConfig.get<NUM_STREAMS>(),
+            localConfig.get<RUN_INFERENCES_SEQUENTIALLY>(),
+            localConfig.get<SHARED_COMMON_QUEUE>(),
+            localConfig.get<SHARED_COMMON_QUEUE>() ? _graph->get_command_queue_desc().key() : 0);
+    });
 
     return std::make_shared<AsyncInferRequest>(inferRequest,
                                                get_task_executor(),
@@ -82,64 +134,27 @@ std::shared_ptr<ov::ISyncInferRequest> CompiledModel::create_sync_infer_request(
 }
 
 void CompiledModel::export_model(std::ostream& stream) const {
-    _logger.debug("CompiledModel::export_model");
+    const Config config = _propertiesManager->getConfigForExport();
+    if (!config.get<EXPORT_RAW_BLOB>()) {
+        _logger.debug("Exporting the compiled model as an HSM container");
 
-    uint64_t blobSizesBeforeVersioning;
-    std::optional<uint64_t> blobSizeAfterEncryption = std::nullopt;
-    std::optional<std::vector<uint64_t>> initBlobSizes;
-
-    if (_propertiesManager->getConfig().has(CACHE_ENCRYPTION_CALLBACKS::key().data()) &&
-        _propertiesManager->getConfig().get<CACHE_ENCRYPTION_CALLBACKS>().encrypt != nullptr) {
-        std::string encryptedBlobStr;
-        {
-            std::string tmpBlobStr;
-            {
-                std::stringstream tmpStringStream;
-                std::tie(blobSizesBeforeVersioning, initBlobSizes) =
-                    _graph->export_blob(tmpStringStream);  // +1x blob size
-                tmpBlobStr = tmpStringStream.str();        // +2x blob size
-            }  // -1x blob size when deallocating temporary stringstream
-            encryptedBlobStr =
-                _propertiesManager->getConfig().get<CACHE_ENCRYPTION_CALLBACKS>().encrypt(tmpBlobStr);  // +2x blob size
-            blobSizeAfterEncryption = encryptedBlobStr.size();
-        }  // -1x blob size when deallocating temporary blob string
-        stream.write(encryptedBlobStr.c_str(), encryptedBlobStr.size());
-    }  // -1x blob size when deallocating encrypted blob string
-    else {
-        //  Write blob directly to user's output stream
-        std::tie(blobSizesBeforeVersioning, initBlobSizes) = _graph->export_blob(stream);
+        // set_property(ov::cache_encryption_callbacks) and export_model() called on multiple simultaneous threads leads
+        // to a data race. Thus the need to use a mutex.
+        std::lock_guard<std::mutex> lock(_hsmSectionsRegistryMutex);
+        hsm::write_to(stream, _hsmSectionsRegistry);
+        return;
     }
 
-    if (!_propertiesManager->getConfig().get<EXPORT_RAW_BLOB>()) {
-        std::optional<std::vector<ov::Layout>> inputLayouts = std::vector<ov::Layout>();
-        std::optional<std::vector<ov::Layout>> outputLayouts = std::vector<ov::Layout>();
+    _logger.debug("Exporting the compiled model as a raw blob");
 
-        for (const ov::Output<const ov::Node>& nodeOutput : inputs()) {
-            inputLayouts->push_back(
-                std::dynamic_pointer_cast<const ov::op::v0::Parameter>(nodeOutput.get_node_shared_ptr())->get_layout());
-        }
-        for (const ov::Output<const ov::Node>& nodeOutput : outputs()) {
-            outputLayouts->push_back(
-                std::dynamic_pointer_cast<const ov::op::v0::Result>(nodeOutput.get_node_shared_ptr())->get_layout());
-        }
+    const bool isNullEncryption = !(config.has(CACHE_ENCRYPTION_CALLBACKS::key().data()) &&
+                                    config.get<CACHE_ENCRYPTION_CALLBACKS>().encrypt != nullptr);
+    OPENVINO_ASSERT(isNullEncryption, "A raw blob should not be encrypted or decrypted");
 
-        std::optional<uint32_t> compilerVersion = std::nullopt;
-        if (_propertiesManager->getConfig().has(ov::intel_npu::compiler_version.name())) {
-            compilerVersion = _propertiesManager->getConfig().get<COMPILER_VERSION>();
-        }
-
-        Metadata<CURRENT_METADATA_VERSION>(blobSizesBeforeVersioning,
-                                           CURRENT_OPENVINO_VERSION,
-                                           initBlobSizes,
-                                           _batchSize,
-                                           inputLayouts,
-                                           outputLayouts,
-                                           compilerVersion,
-                                           blobSizeAfterEncryption,
-                                           _graph->get_compatibility_descriptor(),
-                                           _graph->get_blob_type())
-            .write(stream);
-    }
+    _graph->export_main_blob([&stream](ov::util::MemoryView data) {
+        stream.write(reinterpret_cast<const char*>(data.data()), data.size());
+        OPENVINO_ASSERT(stream, "Stream invalidated during blob writing");
+    });
 }
 
 std::shared_ptr<const ov::Model> CompiledModel::get_runtime_model() const {
@@ -160,10 +175,18 @@ std::shared_ptr<const ov::Model> CompiledModel::get_runtime_model() const {
                 std::dynamic_pointer_cast<const ov::op::v0::Result>(nodeOutput.get_node_shared_ptr());
 
             // A dummy node is required for constructing and populating the Result node. A Constant one is perhaps the
-            // most fitting choice here.
+            // most fitting choice here. A dimension without an upper bound has no size to allocate, so it is left
+            // empty.
+            ov::Shape constantShape;
+            const auto& partialShape = nodeOutput.get_partial_shape();
+            if (partialShape.rank().is_static()) {
+                for (const ov::Dimension& dimension : partialShape) {
+                    constantShape.push_back(dimension.get_interval().has_upper_bound() ? dimension.get_max_length()
+                                                                                       : 0);
+                }
+            }
             std::shared_ptr<ov::Node> constantDummy =
-                std::make_shared<ov::op::v0::Constant>(nodeOutput.get_element_type(),
-                                                       nodeOutput.get_partial_shape().get_max_shape());
+                std::make_shared<ov::op::v0::Constant>(nodeOutput.get_element_type(), constantShape);
             // Attached to the Result node as output tensor in order to provide the correct tensor names. Additionally,
             // the dummy Constant node could use only static shapes. If the shape is dynamic, this construct can provide
             // the correct shape to the Result node.
@@ -188,23 +211,7 @@ std::shared_ptr<const ov::Model> CompiledModel::get_runtime_model() const {
 }
 
 void CompiledModel::set_property(const ov::AnyMap& properties) {
-    // 1. Set the property via Properties interface
     _propertiesManager->setProperty(properties);
-
-    // 2. Extra hooks
-    if (properties.count(std::string(WORKLOAD_TYPE::key())) != 0) {
-        if (_graph != nullptr) {
-            const auto workloadType = properties.at(ov::workload_type.name()).as<ov::WorkloadType>();
-            _graph->set_workload_type(workloadType);
-        }
-    }
-
-    if (properties.count(std::string(MODEL_PRIORITY::key())) != 0) {
-        if (_graph != nullptr) {
-            const auto modelPriority = properties.at(ov::hint::model_priority.name()).as<ov::hint::Priority>();
-            _graph->set_model_priority(modelPriority);
-        }
-    }
 }
 
 ov::Any CompiledModel::get_property(const std::string& name) const {
@@ -215,29 +222,37 @@ const std::shared_ptr<IGraph>& CompiledModel::get_graph() const {
     return _graph;
 }
 
-const FilteredConfig& CompiledModel::get_config() const {
-    return _propertiesManager->getConfig();
-}
-
 void CompiledModel::release_memory() {
     if (_graph != nullptr) {
         _graph->evict_memory();
     }
 }
 
-void CompiledModel::configure_stream_executors() {
-    const FilteredConfig& config = get_config();
-
+void CompiledModel::configure_stream_executors(ov::streams::Num numStreams,
+                                               bool runInferencesSequentially,
+                                               bool useSharedExecutors,
+                                               uint64_t sharedExecutorsId) {
     // In case of sequential execution of async requests for the same compiled model, the compiled model must use
     // dedicated executors with a single thread to ensure sequential execution of its async requests.
-    if (config.get<RUN_INFERENCES_SEQUENTIALLY>()) {
+    if (runInferencesSequentially) {
+        if (useSharedExecutors) {
+            // In case of sequential execution with shared executors, use the global single-threaded executors
+            // provided by the executor manager, so that async requests of all compiled models belonging to the same
+            // shared group are also executed sequentially relative to each other.
+            set_task_executor(ov::threading::executor_manager()->get_executor(
+                std::string("Intel NPU plugin start inferences executor") + " " + std::to_string(sharedExecutorsId)));
+            _resultExecutor = ov::threading::executor_manager()->get_executor(
+                std::string("Intel NPU plugin wait inferences executor") + " " + std::to_string(sharedExecutorsId));
+
+            return;
+        }
+
         set_task_executor(make_executor("Intel NPU plugin start inferences executor", 1));
         _resultExecutor = make_executor("Intel NPU plugin wait inferences executor", 1);
 
         return;
     }
 
-    const auto numStreams = config.get<NUM_STREAMS>();
     if (numStreams > 0) {
         // Use a single thread for start executors to reduce contention on the shared task queue, while scaling wait
         // executor workers with num_streams to improve result fetch throughput. Callbacks intentionally run on wait
@@ -257,7 +272,7 @@ void CompiledModel::configure_stream_executors() {
         // idle periods (30 s timeout) is derived from the optimal number of parallel infer requests recommended for
         // the current platform in THROUGHPUT mode. The pool can then grow dynamically to match runtime workload.
         const size_t keepWorkers = static_cast<size_t>(
-            utils::getOptimalNumberOfInferRequestsInParallel(config.get<PLATFORM>(),
+            utils::getOptimalNumberOfInferRequestsInParallel(_device->getName(),
                                                              ov::hint::PerformanceMode::THROUGHPUT));
 
         set_task_executor(make_executor("Intel NPU plugin run inferences executor", keepWorkers, true));

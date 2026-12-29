@@ -12,6 +12,8 @@ namespace ocl {
 
 struct ConvolutionImplementationManager : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("ocl::conv")
+    // kernel_selector filters each kernel by the device features it requires.
+    bool requires_sub_groups() const override { return false; }
     ConvolutionImplementationManager(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, vf) {}
 
     std::unique_ptr<primitive_impl> create_impl(const program_node& node, const kernel_impl_params& params) const override;
@@ -48,8 +50,9 @@ struct ConvolutionImplementationManager : public ImplementationManager {
 
         if (!one_of(in_dt, supported_activation_types) ||
             !one_of(wei_dt, supported_weights_types) ||
-            !one_of(out_dt, supported_activation_types))
+            !one_of(out_dt, supported_activation_types)) {
             return false;
+        }
 
         if (m_shape_type == shape_types::dynamic_shape) {
             static const std::vector<format::type> supported_dyn_formats = {
@@ -59,8 +62,9 @@ struct ConvolutionImplementationManager : public ImplementationManager {
                 format::b_fs_zyx_fsv16
             };
 
-            if (!one_of(input_fmt.value, supported_dyn_formats) || !one_of(output_fmt.value, supported_dyn_formats))
+            if (!one_of(input_fmt.value, supported_dyn_formats) || !one_of(output_fmt.value, supported_dyn_formats)) {
                 return false;
+            }
         } else {
             static const std::vector<format::type> supported_fp_only_formats = {
                 format::yxfb,
@@ -92,8 +96,9 @@ struct ConvolutionImplementationManager : public ImplementationManager {
             bool i8u8_case = data_type_traits::is_i8_u8(in_dt) &&
                              (one_of(input_fmt.value, supported_int_only_formats) || one_of(input_fmt.value, supported_common_formats));
 
-            if (!fp_common_case && !fp16_case && !i8u8_case)
+            if (!fp_common_case && !fp16_case && !i8u8_case) {
                 return false;
+            }
         }
 
         return true;

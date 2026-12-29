@@ -23,6 +23,27 @@ enum StreamCreateType {
 };
 
 /**
+ * @brief Map processor kinds to the supplied TBB core type IDs.
+ * Uses frequency-group counts when available, otherwise assigns one ID to present E-/LP-E-core kinds and the
+ * remaining higher IDs to P-cores; hyper-threading shares main-core IDs.
+ * If all three processor kinds are present but only two IDs are available and the counts do not resolve the
+ * mapping, only P-core and hyper-threading requests fall back to the highest-performance ID.
+ * @param[in] sys_core_types TBB core type IDs ordered from lowest to highest performance
+ * @param[in] proc_kinds processor kinds used by a stream
+ * @param[in] frequency_group_counts distinct frequency counts for P-, E-, and LP-E-core types
+ * @param[in] core_type_presence P-, E-, and LP-E-core presence flags
+ * @return Unique non-negative IDs in processor-kind order; empty for empty sys_core_types.
+ */
+std::vector<int> map_proc_kinds_to_tbb_core_types(const std::vector<int>& sys_core_types,
+                                                  const std::vector<int>& proc_kinds,
+                                                  const std::vector<int>& frequency_group_counts,
+                                                  const std::vector<int>& core_type_presence);
+
+StreamCreateType select_tbb_core_type_constraint(const std::vector<int>& proc_kinds,
+                                                 bool supports_multiple_core_types,
+                                                 std::vector<int>& mapped_core_types);
+
+/**
  * @brief      Get current stream information
  * @param[in]  stream_id stream id
  * @param[in]  cpu_pinning whether to bind threads to cpus
@@ -73,6 +94,28 @@ void reserve_cpu_by_streams_info(const std::vector<std::vector<int>> _streams_in
 void update_proc_type_table(const std::vector<std::vector<int>> _cpu_mapping_table,
                             const int _numa_nodes,
                             std::vector<std::vector<int>>& _proc_type_table);
+
+/**
+ * @brief      Select the processor group a stream's worker thread is soft-bound to when spreading
+ *             work across Windows processor groups (machines with more than 64 logical processors).
+ *
+ * Distribution is per worker thread, not per stream: a single stream whose concurrency exceeds one
+ * group's core count is spread across several groups so all cores are used. Streams are offset by
+ * stream_id so that many single-thread streams still fan out across groups.
+ *
+ * @param[in]  stream_id the stream index, used as the per-stream group offset
+ * @param[in]  thread_index the worker thread's slot index within the stream's arena
+ * @param[in]  group_count the number of active processor groups
+ * @return     the target processor group id in [0, group_count), or -1 when group_count <= 1
+ *             (single group / no distribution needed)
+ */
+int get_thread_processor_group(int stream_id, int thread_index, int group_count);
+
+/**
+ * @brief      Get the number of active processor groups on the system.
+ * @return     the number of Windows processor groups, or 1 on platforms without processor groups
+ */
+int get_num_processor_groups();
 
 }  // namespace threading
 }  // namespace ov

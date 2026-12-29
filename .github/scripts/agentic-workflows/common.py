@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -29,6 +30,9 @@ if TYPE_CHECKING:
 
 _NUMERIC_RE = re.compile(r"[0-9]+")
 _REPOSITORY_RE = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+
+# Overall_Status job display names: ci/gha_overall_status[_<suffix>].
+OVERALL_STATUS_RE = re.compile(r"ci/gha_overall_status(?:_[A-Za-z0-9_.-]+)?")
 
 # Merge-queue branches look like: gh-readonly-queue/<base_branch>/pr-<number>-<sha>
 MERGE_QUEUE_PR_RE = re.compile(r"/pr-(\d+)-[0-9a-f]+$")
@@ -194,6 +198,8 @@ def post_adaptive_card(webhook_url: str, body: list[dict[str, Any]]) -> None:
             }
         ],
     }
+    if urllib.parse.urlsplit(webhook_url).scheme != "https":
+        sys.exit(f"Teams webhook URL must use https, got: '{webhook_url}'")
     request = urllib.request.Request(
         webhook_url,
         data=json.dumps(payload).encode("utf-8"),
@@ -201,7 +207,7 @@ def post_adaptive_card(webhook_url: str, body: list[dict[str, Any]]) -> None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request) as response:  # nosec B310 - scheme restricted to https above
             print(f"Teams webhook responded with HTTP {response.status}: {response.read().decode('utf-8', 'replace')}")
     except urllib.error.HTTPError as error:
         sys.exit(f"Teams webhook failed with HTTP {error.code}: {error.read().decode('utf-8', 'replace')}")

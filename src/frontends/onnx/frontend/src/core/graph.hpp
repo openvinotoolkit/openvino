@@ -19,9 +19,7 @@
 #include "ops_bridge.hpp"
 #include "utils/tensor_external_data.hpp"
 
-namespace ov {
-namespace frontend {
-namespace onnx {
+namespace ov::frontend::onnx {
 class Graph : public std::enable_shared_from_this<Graph> {
 public:
     Graph(const std::filesystem::path& model_dir,
@@ -56,6 +54,8 @@ public:
     ov::OutputVector make_ov_nodes(const ov::frontend::onnx::Node& onnx_node);
 
     const OpsetImports& get_opset_imports() const;
+    /// \brief Declared shape of a graph output or value_info tensor; dynamic when the model doesn't declare it.
+    ov::PartialShape get_declared_shape(const std::string& name) const;
 
     int64_t get_opset_version(const std::string& domain) const {
         return m_model->get_opset_version(domain);
@@ -139,6 +139,4 @@ inline std::ostream& operator<<(std::ostream& outs, const Graph& graph) {
 
 static const char* const ONNX_GRAPH_RT_ATTRIBUTE = "onnx_graph";
 
-}  // namespace onnx
-}  // namespace frontend
-}  // namespace ov
+}  // namespace ov::frontend::onnx

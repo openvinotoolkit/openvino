@@ -166,7 +166,7 @@ std::shared_ptr<Constant> get_constant_from_source(const ov::Output<ov::Node>& s
 
 bool is_empty_constant_tensor(const Output<Node>& source) {
     const auto constant = ov::as_type_ptr<Constant>(source.get_node_shared_ptr());
-    return constant != nullptr && constant->get_shape() == Shape{0};
+    return constant != nullptr && ov::shape_size(constant->get_shape()) == 0;
 }
 
 template <class T>
@@ -278,8 +278,7 @@ bool is_rank_compatible_any_of(const Rank& r, std::initializer_list<Rank> others
 }
 
 bool evaluate_as_partial_shape(const ov::Output<ov::Node>& output, ov::PartialShape& pshape) {
-    Tensor lb, ub;
-    std::tie(lb, ub) = evaluate_both_bounds(output);
+    const auto [lb, ub] = evaluate_both_bounds(output);
     bool shape_defined = false;
     if (lb && ub) {
         auto lower_bound = std::make_shared<op::v0::Constant>(lb.get_element_type(), lb.get_shape(), lb.data())

@@ -7,9 +7,9 @@
 #include <vector>
 
 #include "intel_npu/common/igraph.hpp"
+#include "intel_npu/utils/zero/zero_profiling.hpp"
 #include "intel_npu/utils/zero/zero_tensor.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
-#include "zero_profiling.hpp"
 
 namespace intel_npu {
 
@@ -38,25 +38,21 @@ public:
                                         size_t batch_index,
                                         const std::shared_ptr<ov::ITensor>& userTensor = nullptr) = 0;
 
-    std::vector<ov::ProfilingInfo> get_profiling_info() const;
+    virtual std::vector<ov::ProfilingInfo> get_profiling_info() const = 0;
 
     virtual ~IPipeline() = default;
 
 protected:
-    void enable_profiling();
-
     // Helper function handling strides for Zero Pipeline and ZeroDynamicPipeline. Stateless regarding pipeline
     // instances, hence static
-    static std::vector<size_t> get_strides(const std::vector<size_t>& strides_in_bytes,
-                                           size_t element_size,
-                                           bool reverse_order = false);
+    static std::vector<size_t> get_strides(const ov::ITensor& tensor, bool reverse_order = false);
 
     std::shared_ptr<ZeroInitStructsHolder> _init_structs;
+    // Kept next to the holder, they are what the command queue, the command lists and the event pool are created on
+    std::shared_ptr<IContext> _context;
+    std::shared_ptr<IDevice> _device;
     std::shared_ptr<IGraph> _graph;
     const Config _config;
-
-    std::unique_ptr<zeroProfiling::ProfilingQuery> _profiling_query;
-    std::shared_ptr<zeroProfiling::NpuInferProfiling> _npu_profiling;
 
     /**
      * @brief Indicates how many command lists will be used inside the pipeline.
@@ -73,7 +69,6 @@ protected:
     std::shared_ptr<EventPool> _event_pool;
     std::vector<std::shared_ptr<Event>> _events;
     bool _sync_output_with_fences = true;
-    uint32_t _extension_version;
     bool _run_inferences_sequentially = false;
     const uint32_t _pipeline_unique_id_per_graph;
 
@@ -105,7 +100,13 @@ public:
                                 size_t batch_index,
                                 const std::shared_ptr<ov::ITensor>& userTensor = nullptr) override;
 
+    std::vector<ov::ProfilingInfo> get_profiling_info() const override;
+
 private:
+    void configure_profiling();
+
+    std::unique_ptr<zeroProfiling::ProfilingQuery> _profiling_query;
+    std::shared_ptr<zeroProfiling::NpuInferProfiling> _npu_profiling;
     std::vector<std::unique_ptr<CommandList>> _command_lists;
 };
 

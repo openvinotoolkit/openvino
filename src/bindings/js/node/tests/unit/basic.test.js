@@ -119,6 +119,10 @@ describe("ov basic tests.", () => {
     it("getVersions() throws with non string coercable arg.", () => {
       assert.throws(() => core.getVersions({ deviceName: "CPU" }));
     });
+
+    it("getVersions() throws for an invalid device list", () => {
+      assert.throws(() => core.getVersions("BATCH:CPU,GPU"), /BATCH accepts only one device/);
+    });
   });
 
   describe("ov.getOpenvinoVersion()", () => {
@@ -288,6 +292,10 @@ describe("ov basic tests.", () => {
       assert.ok(compiledModel.output() instanceof ov.ConstOutput);
     });
 
+    it("does not expose setNames() on compiled model outputs", () => {
+      assert.strictEqual(compiledModel.output().setNames, undefined);
+    });
+
     it("output() methods/properties", () => {
       modelLike.forEach((obj) => {
         assert.strictEqual(obj.outputs.length, 1);
@@ -301,6 +309,26 @@ describe("ov basic tests.", () => {
         assert.strictEqual(obj.output().anyName, "fc_out");
       });
     });
+
+    it("output() throws for unknown tensor name or out of range index", () => {
+      modelLike.forEach((obj) => {
+        assert.throws(() => obj.output("nonexistent_output"), /nonexistent_output/);
+        assert.throws(() => obj.output(1e9), Error);
+        assert.throws(() => obj.output(-1), Error);
+        assert.throws(() => obj.output(2 ** 32), Error);
+        assert.throws(() => obj.output(0.7), Error);
+        assert.throws(() => obj.output(NaN), Error);
+      });
+    });
+
+    it("output() throws for invalid arguments", () => {
+      modelLike.forEach((obj) => {
+        assert.throws(() => obj.output({}), Error);
+        assert.throws(() => obj.output(0, 1), Error);
+      });
+      assert.throws(() => model.output({}), /method called with incorrect parameters/);
+      assert.throws(() => model.output(0, 1), /Invalid number of arguments -> 2/);
+    });
   });
 
   describe("ov.Model/ov.CompiledModel input()", () => {
@@ -310,6 +338,28 @@ describe("ov basic tests.", () => {
 
     it("ov.CompiledModel.input() type", () => {
       assert.ok(compiledModel.input() instanceof ov.ConstOutput);
+    });
+
+    it("sets model input names", () => {
+      const input = model.input();
+      input.setNames(["renamed_input"]);
+
+      assert.strictEqual(input.anyName, "renamed_input");
+      assert.strictEqual(model.input("renamed_input").anyName, "renamed_input");
+
+      input.setNames(["replacement_input"]);
+      assert.strictEqual(input.anyName, "replacement_input");
+      assert.throws(() => model.input("renamed_input"), /renamed_input/);
+
+      input.setNames([]);
+      assert.throws(() => input.anyName);
+    });
+
+    it("validates model input names", () => {
+      assert.throws(() => model.input().setNames("renamed_input"), /must be of type Array/);
+      assert.throws(() => model.input().setNames(["valid", 1]), /must contain only strings/);
+      assert.throws(() => model.input().setNames(["a"], 1), /expects exactly one array argument/);
+      assert.throws(() => new ov.Output().setNames(["a"]));
     });
 
     it("input() methods/properties", () => {
@@ -324,6 +374,35 @@ describe("ov basic tests.", () => {
 
         assert.deepStrictEqual(obj.input(0).shape, testModelFP32.inputShape);
         assert.deepStrictEqual(obj.input(0).getShape(), testModelFP32.inputShape);
+      });
+    });
+
+    it("input() throws for unknown tensor name or out of range index", () => {
+      modelLike.forEach((obj) => {
+        assert.throws(() => obj.input("nonexistent_input"), /nonexistent_input/);
+        assert.throws(() => obj.input(1e9), Error);
+        assert.throws(() => obj.input(-1), Error);
+        assert.throws(() => obj.input(2 ** 32), Error);
+        assert.throws(() => obj.input(0.7), Error);
+        assert.throws(() => obj.input(NaN), Error);
+      });
+    });
+
+    it("input() throws for invalid arguments", () => {
+      modelLike.forEach((obj) => {
+        assert.throws(() => obj.input({}), Error);
+        assert.throws(() => obj.input(0, 1), Error);
+      });
+      assert.throws(() => model.input({}), /method called with incorrect parameters/);
+      assert.throws(() => model.input(0, 1), /Invalid number of arguments -> 2/);
+    });
+
+    it("input().shape throws for a dynamic shape", () => {
+      model.reshape("[?,3,32,32]");
+      const dynamicCompiledModel = core.compileModelSync(model, "CPU");
+      [model, dynamicCompiledModel].forEach((obj) => {
+        assert.throws(() => obj.input().shape, /dynamic shape/);
+        assert.throws(() => obj.input().getShape(), /dynamic shape/);
       });
     });
   });
@@ -343,7 +422,7 @@ describe("ov basic tests.", () => {
       res1 = inferRequest.infer([tensor]);
     });
 
-    it("Test importModelSync(stream, device)", () => {
+    it("Test importModelSync(Buffer, device)", () => {
       const newCompiled = core.importModelSync(userStream, "CPU");
       assert.ok(newCompiled instanceof ov.CompiledModel);
       const newInferRequest = newCompiled.createInferRequest();
@@ -352,7 +431,7 @@ describe("ov basic tests.", () => {
       assert.deepStrictEqual(res1["fc_out"].data[0], res2["fc_out"].data[0]);
     });
 
-    it("Test importModelSync(stream, device, config)", () => {
+    it("Test importModelSync(Buffer, device, config)", () => {
       const newCompiled = core.importModelSync(userStream, "CPU", {
         NUM_STREAMS: 1,
       });
@@ -362,34 +441,34 @@ describe("ov basic tests.", () => {
       assert.deepStrictEqual(res1["fc_out"].data[0], res2["fc_out"].data[0]);
     });
 
-    it("Test importModelSync(stream, device) throws", () => {
+    it("Test importModelSync with invalid model argument throws", () => {
       assert.throws(
         () => core.importModelSync(model, "CPU"),
         /'importModelSync' method called with incorrect parameters./,
       );
     });
 
-    it("importModelSync(stream, device) - C++ API error", () => {
+    it("importModelSync(Buffer, device) - C++ API error", () => {
       assert.throws(
         () => core.importModelSync(userStream, "DEVICE"),
         /Device .* is not registered/,
       );
     });
 
-    it("Test importModelSync(stream, device) throws", () => {
+    it("Test importModelSync with invalid device argument throws", () => {
       assert.throws(
         () => core.importModelSync(userStream, tensor),
         /'importModelSync' method called with incorrect parameters./,
       );
     });
-    it("Test importModelSync(stream, device, config: tensor) throws", () => {
+    it("Test importModelSync(Buffer, device, config: tensor) throws", () => {
       assert.throws(
         () => core.importModelSync(userStream, "CPU", tensor),
         /NotFound: Unsupported property 0 by CPU plugin./,
       );
     });
 
-    it("Test importModelSync(stream, device, config: string) throws", () => {
+    it("Test importModelSync(Buffer, device, config: string) throws", () => {
       const testString = "test";
       assert.throws(
         () => core.importModelSync(userStream, "CPU", testString),
@@ -397,7 +476,7 @@ describe("ov basic tests.", () => {
       );
     });
 
-    it("Test importModelSync(stream, device, config: unsupported property) \
+    it("Test importModelSync(Buffer, device, config: unsupported property) \
     throws", () => {
       assert.throws(
         () => core.importModelSync(userStream, "CPU", { NPU_DEVICE_TOTAL_MEM_SIZE: 1024 }),
@@ -412,14 +491,14 @@ describe("ov basic tests.", () => {
       assert.ok(cm instanceof ov.CompiledModel);
     });
 
-    it("Test importModel(stream, device)", async () => {
+    it("Test importModel(Buffer, device)", async () => {
       const newCompiled = await core.importModel(userStream, "CPU");
       const newInferRequest = newCompiled.createInferRequest();
       const res2 = newInferRequest.infer([tensor]);
       assert.deepStrictEqual(res1["fc_out"].data[0], res2["fc_out"].data[0]);
     });
 
-    it("Test importModel(stream, device, config)", async () => {
+    it("Test importModel(Buffer, device, config)", async () => {
       const newCompiled = await core.importModel(userStream, "CPU", { NUM_STREAMS: 1 });
       const newInferRequest = newCompiled.createInferRequest();
       const res2 = newInferRequest.infer([tensor]);
@@ -427,28 +506,28 @@ describe("ov basic tests.", () => {
       assert.deepStrictEqual(res1["fc_out"].data[0], res2["fc_out"].data[0]);
     });
 
-    it("Test importModel(stream, device) throws", async () => {
+    it("Test importModel(Buffer, device) throws", async () => {
       await assert.rejects(
         async () => await core.importModel(model, "CPU"),
         /'importModel' method called with incorrect parameters./,
       );
     });
 
-    it("importModel(stream, device) - C++ API error", async () => {
+    it("importModel(Buffer, device) - C++ API error", async () => {
       await assert.rejects(
         async () => await core.importModel(userStream, "DEVICE"),
         /Device .* is not registered/,
       );
     });
 
-    it("Test importModel(stream, device) throws", async () => {
+    it("Test importModel(Buffer, device) throws", async () => {
       await assert.rejects(
         async () => await core.importModel(userStream, tensor),
         /'importModel' method called with incorrect parameters./,
       );
     });
 
-    it("Test importModel(stream, device, config: string) throws", async () => {
+    it("Test importModel(Buffer, device, config: string) throws", async () => {
       const testString = "test";
       await assert.rejects(
         async () => await core.importModel(userStream, "CPU", testString),

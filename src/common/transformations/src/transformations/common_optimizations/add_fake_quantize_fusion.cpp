@@ -36,7 +36,7 @@ AddFakeQuantizeFusion::AddFakeQuantizeFusion() {
     auto add_pattern = pattern::wrap_type<v1::Add>({input_pattern, const_pattern}, pattern::consumers_count(1));
     auto fq_pattern = pattern::wrap_type<v0::FakeQuantize>(
         {add_pattern, pattern::any_input(), pattern::any_input(), pattern::any_input(), pattern::any_input()});
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_value_map = m.get_pattern_value_map();
         const auto& input = pattern_value_map.at(input_pattern);
         const auto& type = input.get_element_type();
@@ -79,7 +79,7 @@ AddFakeQuantizeFusion::AddFakeQuantizeFusion() {
             if (diff > 0) {
                 // Reshape constants like (C, 1, 1) to (1, C, 1, 1)
                 const_shape.insert(const_shape.begin(), diff, 1);
-                new_const = std::make_shared<v1::Reshape>(
+                new_const = ov::op::util::make_try_fold<v1::Reshape>(
                     new_const,
                     v0::Constant::create(element::u64, Shape{const_shape.size()}, const_shape),
                     false);

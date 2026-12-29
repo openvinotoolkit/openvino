@@ -36,6 +36,7 @@ CPU:
     - TF_FE
     - ONNX_FE
     - JAX_FE
+    - GGUF_FE
     - snippets
   build:
     - AUTO
@@ -70,6 +71,10 @@ HETERO:
   build:
     - TEMPLATE
     - IR_FE
+
+MP:
+  revalidate: []
+  build: []
 
 AUTO_BATCH:
   revalidate:
@@ -106,6 +111,12 @@ PROXY:
     - inference
     - GPU
   build: []
+
+GGUF_FE:
+  revalidate:
+    - CPU # the per-op tests compile and infer their converted graphs on the CPU plugin
+  build:
+    - CPU
 
 IR_FE:
   revalidate:
@@ -209,6 +220,7 @@ IE_Tests:
     - CPU
     - GPU
     - HETERO
+    - MP
     - AUTO_BATCH
     - TEMPLATE
     - AUTO
@@ -236,7 +248,7 @@ tools:
 docs:
   revalidate: []
   build: []
-  
+
 docs_snippets:
   revalidate:
     - docs_snippets

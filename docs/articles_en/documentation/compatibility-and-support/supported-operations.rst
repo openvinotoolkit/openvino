@@ -163,6 +163,7 @@ Data as of OpenVINO 2025.4.1 (December 18, 2025).
        LogSoftmax
        Loop
        LpNormalization
+       LpPool
        LRN
        LSTM
        MatMul
@@ -170,6 +171,7 @@ Data as of OpenVINO 2025.4.1 (December 18, 2025).
        Max
        MaxPool
        MaxRoiPool
+       MaxUnpool
        Mean
        MeanVarianceNormalization
        Min
@@ -240,6 +242,8 @@ Data as of OpenVINO 2025.4.1 (December 18, 2025).
        STFT
        Sub
        Sum
+       SwiGLU
+       Swish
        Tan
        Tanh
        ThresholdedRelu
@@ -298,6 +302,7 @@ Data as of OpenVINO 2025.4.1 (December 18, 2025).
        GroupQueryAttention
        MatMulIntegerToFloat
        MatMulNBits
+       MultiHeadLatentAttention
        Pad
        QLinearActivation
        QLinearAdd

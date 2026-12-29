@@ -27,6 +27,7 @@ class Unpack;
 class Permute;
 class Convert;
 class Gather;
+class Subtract128;
 }  // namespace op
 
 class LazyTensor {
@@ -41,7 +42,8 @@ public:
                                    ov::npuw::weights::op::Unpack,
                                    ov::npuw::weights::op::Permute,
                                    ov::npuw::weights::op::Convert,
-                                   ov::npuw::weights::op::Gather>;
+                                   ov::npuw::weights::op::Gather,
+                                   ov::npuw::weights::op::Subtract128>;
 
     LazyTensor() = default;
     LazyTensor(const std::shared_ptr<ov::op::v0::Constant>& const_ptr);
@@ -58,6 +60,7 @@ public:
 
     LazyTensor permute(const std::vector<std::size_t>& axes);
     LazyTensor convert(const ov::element::Type& type);
+    LazyTensor subtract_128();
 
     bool operator==(const LazyTensor& other) const;
     bool operator!=(const LazyTensor& other) const;
@@ -73,7 +76,7 @@ public:
     };
     Meta eval_meta() const;
 
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     operator bool() const;
 
 private:
@@ -98,11 +101,15 @@ public:
     bool operator==(const Const& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 
 private:
+    // Checks the deserialized weight description (type/shape/offset/byte_size) against the
+    // size of the weights storage it is about to be read from. Throws if it does not fit.
+    void validate_weight_range(std::size_t weights_size) const;
+
     std::shared_ptr<ov::op::v0::Constant> m_node = nullptr;
     ov::element::Type m_cached_type;
     ov::Shape m_cached_shape;
@@ -132,7 +139,7 @@ public:
     bool operator==(const Concat& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 
@@ -159,7 +166,7 @@ public:
     bool operator==(const Unpack& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 
@@ -182,7 +189,7 @@ public:
     bool operator==(const Permute& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 
@@ -204,13 +211,34 @@ public:
     bool operator==(const Convert& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 
 private:
     LazyTensor tensor;
     ov::element::Type type;
+};
+
+class Subtract128 {
+    friend struct ov::npuw::weights::LazyTensorImpl;
+
+public:
+    static constexpr std::uint16_t kVersion = 0u;
+
+    Subtract128() = default;
+    explicit Subtract128(const LazyTensor& source) : tensor(source) {}
+
+    std::size_t hash() const;
+    bool operator==(const Subtract128& other) const;
+    ov::Tensor eval() const;
+    LazyTensor::Meta eval_meta() const;
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
+    void detach();
+    void serialize(ov::npuw::orc::Stream& stream);
+
+private:
+    LazyTensor tensor;
 };
 
 class Gather {
@@ -230,7 +258,7 @@ public:
     bool operator==(const Gather& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 

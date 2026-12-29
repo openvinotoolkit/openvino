@@ -12,6 +12,7 @@ namespace kernel_selector {
 ParamsKey ConcatenationKernelRef::GetSupportedKey() const {
     ParamsKey k;
     k.EnableInputDataType(Datatype::F16);
+    k.EnableInputDataType(Datatype::BF16);
     k.EnableInputDataType(Datatype::F32);
     k.EnableInputDataType(Datatype::INT8);
     k.EnableInputDataType(Datatype::UINT8);
@@ -19,6 +20,7 @@ ParamsKey ConcatenationKernelRef::GetSupportedKey() const {
     k.EnableInputDataType(Datatype::INT64);
     k.EnableInputDataType(Datatype::F8E4M3);
     k.EnableOutputDataType(Datatype::F16);
+    k.EnableOutputDataType(Datatype::BF16);
     k.EnableOutputDataType(Datatype::F32);
     k.EnableOutputDataType(Datatype::INT8);
     k.EnableOutputDataType(Datatype::UINT8);
@@ -67,10 +69,6 @@ ParamsKey ConcatenationKernelRef::GetSupportedKey() const {
 JitConstants ConcatenationKernelRef::GetJitConstants(const concatenation_params& params) const {
     auto cldnnJit = ConcatenationKernelBase::GetJitConstants(params);
     auto input_format = params.inputs[0].GetLayout();
-
-    // Flag fp8 input so the kernel copies the byte instead of running ACTIVATION on the fp8 struct
-    // (see concatenation_gpu_ref.cl).
-    cldnnJit.AddConstant(MakeJitConstant("INPUT0_IS_F8E4M3", params.inputs[0].GetDType() == Datatype::F8E4M3));
 
     if (params.inputs[0].Feature().v != 1) {
         cldnnJit.AddConstant(MakeJitConstant("CHECK_FEATURES", 1));

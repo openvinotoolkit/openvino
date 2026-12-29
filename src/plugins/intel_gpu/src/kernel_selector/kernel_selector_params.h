@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <map>
 #include <string>
 #include <memory>
@@ -247,6 +249,7 @@ public:
         union DataTypesKey {
             struct val_t {
                 uint32_t uint2 : 1;
+                uint32_t uint3 : 1;
                 uint32_t int4 : 1;
                 uint32_t uint4 : 1;
                 uint32_t int8 : 1;
@@ -398,7 +401,6 @@ struct EngineInfo {
     bool bOptHintsSupport = false;
     bool supports_microkernels = false;
     bool supports_work_group_collective_functions = false;
-    bool supports_non_uniform_work_group = false;
     bool supports_register_file_size_option = false;
     uint32_t vendor_id = 0x0;
     dev_type deviceType = dev_type::integrated_gpu;
@@ -407,8 +409,21 @@ struct EngineInfo {
     gpu_arch arch = gpu_arch::unknown;
     uint32_t maxThreadsPerExecutionUnit = 0;
     uint32_t maxThreadsPerDevice = 0;
-    uint64_t maxWorkGroupSize = 0;
-    uint64_t maxLocalMemSize = 0;
+    size_t maxWorkGroupSize = 0;
+    // Per-dimension work-group limits in OpenCL dimension order, as cldnn::device_info::get_max_work_item_size() gives
+    // them: already combined with maxWorkGroupSize. 0 only in an EngineInfo filled by hand (see GetMaxWorkItemSize).
+    std::array<size_t, 3> maxWorkItemSizes = {0, 0, 0};
+    // Largest local size allowed along dimension dim. maxWorkItemSizes holds the final values for a device; an
+    // EngineInfo filled by hand may set only maxWorkGroupSize, so a 0 falls back to it. Never below 1.
+    size_t GetMaxWorkItemSize(size_t dim) const {
+        const size_t limit = dim < maxWorkItemSizes.size() ? maxWorkItemSizes[dim] : 0;
+        return limit != 0 ? limit : std::max<size_t>(1, maxWorkGroupSize);
+    }
+    // Whether kernels using sub-group built-ins can run; the same rule as cldnn::device_info::supports_sub_groups().
+    bool SupportsSubGroups() const {
+        return supports_intel_subgroups || supports_khr_subgroups;
+    }
+    size_t maxLocalMemSize = 0;
     uint64_t maxImage2dWidth = 0;
     uint64_t maxImage2dHeight = 0;
     std::string deviceId;
@@ -456,8 +471,8 @@ public:
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 struct base_activation_params {
     ActivationFunction function = ActivationFunction::NONE;
-    float m = 1.f;
-    float n = 0.f;
+    float m = 1.F;
+    float n = 0.F;
 
     base_activation_params() = default;
     base_activation_params(const float m, const float n) : m(m), n(n) {}
@@ -635,7 +650,7 @@ struct fused_operation_desc {
     int32_t dep_idx_start;
     size_t dep_size;
     MultiDataTensor tensors;
-    DataTensor output_tensor;
+    MultiDataTensor output_tensors;
     size_t op_id;
     std::vector<dep_info> dep_data;
 
@@ -644,12 +659,13 @@ struct fused_operation_desc {
     template<typename T>
     std::shared_ptr<T> GetOpParams() const {
         auto p = std::dynamic_pointer_cast<T>(op_params);
-        if (!p)
+        if (!p) {
             throw std::runtime_error("Invalid dynamic cast of fused operation parameters");
+        }
 
         return p;
     }
-    bool has_outer_dep() {
+    bool has_outer_dep() const {
         return dep_idx_start != -1;
     }
 };
@@ -693,8 +709,9 @@ struct base_params : public Params {
             if (tensor.is_dynamic()) {
                 offset += DataTensor::max_rank();
                 for (auto dim : tensor.GetDims()) {
-                    if (dim.pad.is_dynamic)
+                    if (dim.pad.is_dynamic) {
                         offset += Tensor::Pad::NumPadOffsetsPerDim();
+                    }
                 }
             }
         };
@@ -702,8 +719,9 @@ struct base_params : public Params {
             update_offset(in);
         }
         for (auto& fd : fused_ops) {
-            if (!fd.has_outer_dep())
+            if (!fd.has_outer_dep()) {
                 continue;
+            }
             auto& fused_op_inputs = fd.tensors;
             for (auto& fused_input : fused_op_inputs) {
                 update_offset(fused_input);

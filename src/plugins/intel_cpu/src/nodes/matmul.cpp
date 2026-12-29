@@ -233,21 +233,16 @@ ov::element::Type MatMul::getRuntimePrecision() const {
 
 const std::vector<impl_desc_type>& MatMul::getDefaultImplPriority() {
     static const std::vector<impl_desc_type> priorities = {
-        impl_desc_type::unknown,       impl_desc_type::brgemm_avx512_amx,
-        impl_desc_type::brgemm_avx512, impl_desc_type::brgemm_avx2,
-        impl_desc_type::gemm_acl,      impl_desc_type::gemm_blas,
-        impl_desc_type::gemm_avx512,   impl_desc_type::gemm_avx2,
-        impl_desc_type::gemm_avx,      impl_desc_type::gemm_sse42,
-        impl_desc_type::gemm_any,      impl_desc_type::gemm,
-        impl_desc_type::jit_gemm,      impl_desc_type::jit_uni_dw,
-        impl_desc_type::jit_uni_1x1,   impl_desc_type::jit_uni,
-        impl_desc_type::jit_avx512_dw, impl_desc_type::jit_avx512_1x1,
-        impl_desc_type::jit_avx512,    impl_desc_type::jit_avx2_dw,
-        impl_desc_type::jit_avx2_1x1,  impl_desc_type::jit_avx2,
-        impl_desc_type::jit_avx_dw,    impl_desc_type::jit_avx_1x1,
-        impl_desc_type::jit_avx,       impl_desc_type::jit_sse42_dw,
-        impl_desc_type::jit_sse42_1x1, impl_desc_type::jit_sse42,
-        impl_desc_type::ref,
+        impl_desc_type::unknown,        impl_desc_type::brgemm_avx512_amx, impl_desc_type::brgemm_avx512,
+        impl_desc_type::brgemm_avx2,    impl_desc_type::gemm_acl,          impl_desc_type::gemm_blas,
+        impl_desc_type::gemm_avx512,    impl_desc_type::gemm_avx2,         impl_desc_type::gemm_any,
+        impl_desc_type::gemm,           impl_desc_type::jit_gemm,          impl_desc_type::jit_uni_dw,
+        impl_desc_type::jit_uni_1x1,    impl_desc_type::jit_uni,           impl_desc_type::jit_avx512_dw,
+        impl_desc_type::jit_avx512_1x1, impl_desc_type::jit_avx512,        impl_desc_type::jit_avx2_dw,
+        impl_desc_type::jit_avx2_1x1,   impl_desc_type::jit_avx2,          impl_desc_type::ref,
+#if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+        impl_desc_type::ref_any,
+#endif
     };
 
     return priorities;
@@ -266,7 +261,12 @@ void MatMul::createPrimitive() {
 
     m_memory[ARG_DST] = getDstMemoryAtPort(0);
 
-    m_executor = m_factory->make(m_memory, false);
+    // If any input tensor is known to be empty at compile time, the executor is never used:
+    // the output is either empty (the node is not executable) or a null matrix (see prepareParams() and execute()).
+    // So there is no need to create it, moreover, the primitive can't be created for an empty problem.
+    if (!getInputShapeAtPort(0).hasZeroDims() && !getInputShapeAtPort(1).hasZeroDims()) {
+        m_executor = m_factory->make(m_memory, false);
+    }
 
     Node::createPrimitive();
 }

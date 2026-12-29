@@ -330,6 +330,27 @@ TEST(constant_folding, constant_broadcast_v1_numpy) {
     ASSERT_EQ(values_expected, values_out);
 }
 
+TEST(constant_folding, constant_broadcast_empty_output_with_zero_input_axis) {
+    auto constant_in = make_shared<ov::op::v0::Constant>(element::f32, Shape{0, 3}, vector<float>{});
+    constant_in->set_friendly_name("constant_in");
+    auto target_shape = ov::op::v0::Constant::create(element::i64, Shape{2}, {0, 3});
+    target_shape->set_friendly_name("target_shape");
+    auto broadcast_v3 = make_shared<op::v3::Broadcast>(constant_in, target_shape, "BIDIRECTIONAL");
+    broadcast_v3->set_friendly_name("test");
+    auto f = make_shared<Model>(broadcast_v3, ParameterVector{});
+
+    run_constant_folding(f);
+
+    ASSERT_EQ(count_ops_of_type<op::v3::Broadcast>(f), 0);
+    ASSERT_EQ(count_ops_of_type<ov::op::v0::Constant>(f), 1);
+
+    auto new_const = get_result_constant(f);
+    ASSERT_TRUE(new_const);
+    check_names(new_const, {"constant_in", "target_shape", "test"}, "test", false);
+    ASSERT_EQ(new_const->get_shape(), (Shape{0, 3}));
+    ASSERT_TRUE(new_const->get_vector<float>().empty());
+}
+
 TEST(constant_folding, constant_unary_binary) {
     vector<int> values_a{1, 2, 3, 4};
     vector<int> values_b{1, 2, 3, 4};
@@ -4004,6 +4025,27 @@ TEST(constant_folding, parameter_with_unspecified_type_from_host_tensor) {
     auto res = std::make_shared<ov::op::v0::Result>(param);
     auto model = std::make_shared<ov::Model>(ov::ResultVector{res}, ov::ParameterVector{param});
     EXPECT_NO_THROW(run_constant_folding(model));
+}
+
+class ParameterCountingFolds : public ov::op::v0::Parameter {
+public:
+    using ov::op::v0::Parameter::Parameter;
+    bool constant_fold(OutputVector& output_values, const OutputVector& input_values) override {
+        ++fold_calls;
+        return false;
+    }
+    size_t fold_calls = 0;
+};
+
+TEST(constant_folding, parameter_is_not_folded) {
+    auto param = std::make_shared<ParameterCountingFolds>(element::f32, Shape{2, 3});
+    auto res = std::make_shared<ov::op::v0::Result>(param);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{res}, ov::ParameterVector{param});
+
+    run_constant_folding(model);
+
+    EXPECT_EQ(param->fold_calls, 0);
+    EXPECT_EQ(res->get_input_node_shared_ptr(0), param);
 }
 
 TEST(constant_folding, sq_diff) {

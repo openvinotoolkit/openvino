@@ -10,6 +10,8 @@
  */
 #pragma once
 
+#include <filesystem>
+
 #include "openvino/runtime/properties.hpp"
 
 namespace ov {
@@ -31,6 +33,7 @@ enum class ContextType {
     OCL = 0,        //!< Pure OpenCL context
     VA_SHARED = 1,  //!< Context shared with a video decoding device
     ZE = 2,         //!< Pure Level Zero context
+    SYCL = 3,       //!< Pure SYCL context. See ocl_context for the type of its context handle
 };
 
 /** @cond INTERNAL */
@@ -42,6 +45,8 @@ inline std::ostream& operator<<(std::ostream& os, const ContextType& context_typ
         return os << "VA_SHARED";
     case ContextType::ZE:
         return os << "ZE";
+    case ContextType::SYCL:
+        return os << "SYCL";
     default:
         OPENVINO_THROW("Unsupported context type");
     }
@@ -56,6 +61,8 @@ inline std::istream& operator>>(std::istream& is, ContextType& context_type) {
         context_type = ContextType::VA_SHARED;
     } else if (str == "ZE") {
         context_type = ContextType::ZE;
+    } else if (str == "SYCL") {
+        context_type = ContextType::SYCL;
     } else {
         OPENVINO_THROW("Unsupported context type: ", str);
     }
@@ -64,15 +71,21 @@ inline std::istream& operator>>(std::istream& is, ContextType& context_type) {
 /** @endcond */
 
 /**
- * @brief Shared device context type: can be either pure OpenCL (OCL)
- * or shared video decoder (VA_SHARED) context
+ * @brief Shared device context type: pure OpenCL (OCL), shared video decoder (VA_SHARED),
+ * pure Level Zero (ZE) or pure SYCL (SYCL) context. It defines the type of the ocl_context handle.
  * @ingroup ov_runtime_ocl_gpu_cpp_api
  */
 static constexpr Property<ContextType> context_type{"CONTEXT_TYPE"};
 
 /**
- * @brief This key identifies OpenCL context handle
- * in a shared context or shared memory blob parameter map
+ * @brief This key identifies the context handle in a shared context or shared memory blob parameter map.
+ * Despite its name, the type of the handle depends on context_type:
+ * - OCL, VA_SHARED: cl_context
+ * - ZE: ze_context_handle_t
+ * - SYCL: pointer to a sycl::context object (sycl::context*). A pointer reported by the plugin refers to a
+ *   plugin-owned object that is valid only while the remote context exists. Copy the object to keep it (copies
+ *   refer to the same SYCL context) and compare contexts with operator== rather than by address. The application
+ *   must use the same SYCL implementation as the plugin.
  * @ingroup ov_runtime_ocl_gpu_cpp_api
  */
 static constexpr Property<gpu_handle_param> ocl_context{"OCL_CONTEXT"};
@@ -80,6 +93,10 @@ static constexpr Property<gpu_handle_param> ocl_context{"OCL_CONTEXT"};
 /**
  * @brief This key identifies ID of device in OpenCL context
  * if multiple devices are present in the context
+ *
+ * This is a zero-based index into the list of devices of the user context (the devices of the cl_context for OpenCL,
+ * sycl::context::get_devices() for SYCL). Devices that are not GPUs are counted as well. The default is 0.
+ * An index that is out of range, or that refers to a device which is not a supported GPU, is rejected.
  * @ingroup ov_runtime_ocl_gpu_cpp_api
  */
 static constexpr Property<int> ocl_context_device_id{"OCL_CONTEXT_DEVICE_ID"};
@@ -92,7 +109,11 @@ static constexpr Property<int> ocl_context_device_id{"OCL_CONTEXT_DEVICE_ID"};
 static constexpr Property<int> tile_id{"TILE_ID"};
 
 /**
- * @brief This key identifies OpenCL queue handle in a shared context
+ * @brief This key identifies the queue handle in a shared context. Despite its name, the type of the handle
+ * depends on context_type:
+ * - OCL: cl_command_queue
+ * - SYCL: pointer to a sycl::queue object (sycl::queue*). The queue must belong to the shared sycl::context and to
+ *   the device selected from it, and the object must stay alive while the remote context is used.
  * @ingroup ov_runtime_ocl_gpu_cpp_api
  */
 static constexpr Property<gpu_handle_param> ocl_queue{"OCL_QUEUE"};
@@ -119,6 +140,11 @@ enum class SharedMemType {
     BUFFER_FROM_HANDLE = 7,  //!< OS-level external memory handle (e.g. DX12 NT handle on Windows,
                              //!< DMA-BUF fd on Linux) imported by the plugin into a cl_mem
     CPU_VA = 8,              //!< Shared mmap-backed/aligned allocated host pointer mapped by plugin
+    MMAPED_FILE = 9,         //!< Memory-mapped file buffer read and wrapped by the plugin
+    SYCL_BUFFER = 10,        //!< Shared sycl::buffer<std::byte, 1>*; pass other types through
+                             //!< reinterpret<std::byte, 1>(). Keep the host memory given to the buffer constructor
+                             //!< valid until the tensor and the compiled model are destroyed, and read results through
+                             //!< a sycl::host_accessor. Use a reported handle only while the tensor exists
 };
 
 /**
@@ -151,6 +177,10 @@ inline std::ostream& operator<<(std::ostream& os, const SharedMemType& share_mem
         return os << "DX_BUFFER";
     case SharedMemType::BUFFER_FROM_HANDLE:
         return os << "BUFFER_FROM_HANDLE";
+    case SharedMemType::MMAPED_FILE:
+        return os << "MMAPED_FILE";
+    case SharedMemType::SYCL_BUFFER:
+        return os << "SYCL_BUFFER";
     default:
         OPENVINO_THROW("Unsupported memory type");
     }
@@ -177,6 +207,10 @@ inline std::istream& operator>>(std::istream& is, SharedMemType& share_mem_type)
         share_mem_type = SharedMemType::DX_BUFFER;
     } else if (str == "BUFFER_FROM_HANDLE") {
         share_mem_type = SharedMemType::BUFFER_FROM_HANDLE;
+    } else if (str == "MMAPED_FILE") {
+        share_mem_type = SharedMemType::MMAPED_FILE;
+    } else if (str == "SYCL_BUFFER") {
+        share_mem_type = SharedMemType::SYCL_BUFFER;
     } else {
         OPENVINO_THROW("Unsupported memory type: ", str);
     }
@@ -205,6 +239,42 @@ static constexpr Property<gpu_handle_param> mem_handle{"MEM_HANDLE"};
 static constexpr Property<os_handle_param> os_handle{"OS_HANDLE"};
 
 /**
+ * @brief Enum to define access mode of memory shared with the plugin (host virtual-address buffers,
+ * memory-mapped files, etc.)
+ * @ingroup ov_runtime_ocl_gpu_cpp_api
+ */
+enum class AccessMode {
+    READ = 0,       //!< Tensor data is only read
+    READ_WRITE = 1  //!< Tensor data is also written back; requires writable memory (or a writable file)
+};
+
+/** @cond INTERNAL */
+inline std::ostream& operator<<(std::ostream& os, const AccessMode& access_mode) {
+    switch (access_mode) {
+    case AccessMode::READ:
+        return os << "READ";
+    case AccessMode::READ_WRITE:
+        return os << "READ_WRITE";
+    default:
+        OPENVINO_THROW("Unsupported access mode");
+    }
+}
+
+inline std::istream& operator>>(std::istream& is, AccessMode& access_mode) {
+    std::string str;
+    is >> str;
+    if (str == "READ") {
+        access_mode = AccessMode::READ;
+    } else if (str == "READ_WRITE") {
+        access_mode = AccessMode::READ_WRITE;
+    } else {
+        OPENVINO_THROW("Unsupported access mode: ", str);
+    }
+    return is;
+}
+/** @endcond */
+
+/**
  * @brief This key identifies cpu pointer
  * @ingroup ov_runtime_ocl_gpu_cpp_api
  */
@@ -215,6 +285,12 @@ static constexpr Property<void*> cpu_va{"CPU_VA"};
  * @ingroup ov_runtime_ocl_gpu_cpp_api
  */
 static constexpr Property<int64_t> cpu_va_size{"CPU_VA_SIZE"};
+
+/**
+ * @brief This key identifies access mode (read or read-write) of the memory pointed to by cpu_va
+ * @ingroup ov_runtime_ocl_gpu_cpp_api
+ */
+static constexpr Property<AccessMode> cpu_va_access{"CPU_VA_ACCESS"};
 
 /**
  * @brief This key identifies video decoder surface handle
@@ -255,10 +331,42 @@ struct SharedBufferHandle {
  * @ingroup ov_runtime_ocl_gpu_cpp_api
  */
 struct VirtualAddressMemory {
-    explicit VirtualAddressMemory(void* ptr_, int64_t size_ = -1) : ptr(ptr_), size(size_) {}
+    explicit VirtualAddressMemory(void* ptr_, int64_t size_ = -1, AccessMode access_ = AccessMode::READ_WRITE)
+        : ptr(ptr_),
+          size(size_),
+          access(access_) {}
 
     void* ptr = nullptr;
-    int64_t size = -1;  ///< Buffer size in bytes; -1 means "derive from tensor shape"
+    int64_t size = -1;                           ///< Buffer size in bytes; -1 means "derive from tensor shape"
+    AccessMode access = AccessMode::READ_WRITE;  ///< Whether the plugin may only read this memory or also write to it
 };
+
+/**
+ * @brief File descriptor for wrapping tensor data memory-mapped from a file as a GPU plugin tensor.
+ * The plugin memory-maps the file and keeps the mapping alive for the whole tensor lifetime,
+ * so the file must not be modified until the returned tensor is destroyed.
+ * @ingroup ov_runtime_ocl_gpu_cpp_api
+ */
+struct FileDescriptor {  // need to be merged with ov::intel_npu::FileDescriptor in future
+    explicit FileDescriptor(const std::filesystem::path& file_path,
+                            std::size_t offset_in_bytes = 0,
+                            AccessMode file_access = AccessMode::READ)
+        : path(file_path),
+          offset(offset_in_bytes),
+          access(file_access) {
+        OPENVINO_ASSERT(!file_path.empty(), "[GPU] Provided file path is empty.");
+    }
+
+    std::filesystem::path path;            ///< File path
+    std::size_t offset = 0;                ///< Offset in bytes to read from the file
+    AccessMode access = AccessMode::READ;  ///< Access mode of the mapping
+};
+
+/**
+ * @brief This key identifies the file descriptor
+ * in a memory-mapped tensor parameter map.
+ * @ingroup ov_runtime_ocl_gpu_cpp_api
+ */
+static constexpr Property<FileDescriptor> file_descriptor{"FILE_DESCRIPTOR"};
 }  // namespace intel_gpu
 }  // namespace ov

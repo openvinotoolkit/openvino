@@ -17,10 +17,7 @@
 using namespace ov::op;
 using ov::Shape;
 
-namespace ov {
-namespace frontend {
-namespace onnx {
-namespace ai_onnx {
+namespace ov::frontend::onnx::ai_onnx {
 namespace opset_1 {
 ov::OutputVector hardmax(const ov::frontend::onnx::Node& node) {
     const auto input = node.get_ov_inputs().at(0);
@@ -46,7 +43,9 @@ ov::OutputVector hardmax(const ov::frontend::onnx::Node& node) {
                                                   ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1}),
                                                   indices_axis,
                                                   ov::op::v11::TopK::Mode::MAX,
-                                                  ov::op::v11::TopK::SortType::NONE);
+                                                  ov::op::v11::TopK::SortType::SORT_VALUES,
+                                                  ov::element::i64,
+                                                  true);
 
     const auto on_value = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
     const auto off_value = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
@@ -81,7 +80,9 @@ ov::OutputVector hardmax(const ov::frontend::onnx::Node& node) {
                                                   ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1}),
                                                   axis,
                                                   ov::op::v11::TopK::Mode::MAX,
-                                                  ov::op::v11::TopK::SortType::NONE);
+                                                  ov::op::v11::TopK::SortType::SORT_VALUES,
+                                                  ov::element::i64,
+                                                  true);
 
     const auto on_value = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
     const auto off_value = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
@@ -95,7 +96,4 @@ ov::OutputVector hardmax(const ov::frontend::onnx::Node& node) {
 
 ONNX_OP("Hardmax", OPSET_SINCE(13), ai_onnx::opset_13::hardmax);
 }  // namespace opset_13
-}  // namespace ai_onnx
-}  // namespace onnx
-}  // namespace frontend
-}  // namespace ov
+}  // namespace ov::frontend::onnx::ai_onnx

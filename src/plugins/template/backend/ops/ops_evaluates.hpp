@@ -5,12 +5,18 @@
 #pragma once
 #include "evaluate_node.hpp"
 #include "openvino/op/gated_delta_net.hpp"
+#include "openvino/op/multi_head_latent_attention.hpp"
+#include "openvino/op/ngram_hash_function.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/rms_norm.hpp"
 #include "ov_ops/augru_cell.hpp"
 #include "ov_ops/augru_sequence.hpp"
 #include "ov_ops/rms.hpp"
+
+extern template bool evaluate_node<ov::op::internal::NGramHashFunction>(std::shared_ptr<ov::Node> node,
+                                                                        ov::TensorVector& outputs,
+                                                                        const ov::TensorVector& inputs);
 
 extern template bool evaluate_node<ov::op::v0::Abs>(std::shared_ptr<ov::Node> node,
                                                     ov::TensorVector& outputs,
@@ -542,6 +548,14 @@ extern template bool evaluate_node<ov::op::v16::ISTFT>(std::shared_ptr<ov::Node>
                                                        ov::TensorVector& outputs,
                                                        const ov::TensorVector& inputs);
 
+extern template bool evaluate_node<ov::op::v17::RGBtoNV12>(std::shared_ptr<ov::Node> node,
+                                                           ov::TensorVector& outputs,
+                                                           const ov::TensorVector& inputs);
+
+extern template bool evaluate_node<ov::op::v17::BGRtoNV12>(std::shared_ptr<ov::Node> node,
+                                                           ov::TensorVector& outputs,
+                                                           const ov::TensorVector& inputs);
+
 extern template bool evaluate_node<ov::op::internal::AUGRUCell>(std::shared_ptr<ov::Node> node,
                                                                 ov::TensorVector& outputs,
                                                                 const ov::TensorVector& inputs);
@@ -553,6 +567,10 @@ extern template bool evaluate_node<ov::op::internal::AUGRUSequence>(std::shared_
 extern template bool evaluate_node<ov::op::internal::GatedDeltaNet>(std::shared_ptr<ov::Node> node,
                                                                     ov::TensorVector& outputs,
                                                                     const ov::TensorVector& inputs);
+
+extern template bool evaluate_node<ov::op::internal::MultiHeadLatentAttention>(std::shared_ptr<ov::Node> node,
+                                                                               ov::TensorVector& outputs,
+                                                                               const ov::TensorVector& inputs);
 
 extern template bool evaluate_node<ov::op::internal::RMS>(std::shared_ptr<ov::Node> node,
                                                           ov::TensorVector& outputs,
@@ -578,6 +596,14 @@ extern template bool evaluate_node<ov::op::v17::GroupedMatMul>(std::shared_ptr<o
                                                                ov::TensorVector& outputs,
                                                                const ov::TensorVector& inputs);
 
+extern template bool evaluate_node<ov::op::v17::Histc>(std::shared_ptr<ov::Node> node,
+                                                       ov::TensorVector& outputs,
+                                                       const ov::TensorVector& inputs);
+
+extern template bool evaluate_node<ov::op::v17::LinearAttention>(std::shared_ptr<ov::Node> node,
+                                                                 ov::TensorVector& outputs,
+                                                                 const ov::TensorVector& inputs);
+
 extern template bool evaluate_node<ov::op::v16::Identity>(std::shared_ptr<ov::Node> node,
                                                           ov::TensorVector& outputs,
                                                           const ov::TensorVector& inputs);
@@ -601,3 +627,11 @@ extern template bool evaluate_node<ov::op::v13::ScaledDotProductAttention>(std::
 extern template bool evaluate_node<ov::op::v1::Subtract>(std::shared_ptr<ov::Node> node,
                                                          ov::TensorVector& outputs,
                                                          const ov::TensorVector& inputs);
+
+extern template bool evaluate_node<ov::op::v17::SparseAttention>(std::shared_ptr<ov::Node> node,
+                                                                 ov::TensorVector& outputs,
+                                                                 const ov::TensorVector& inputs);
+
+extern template bool evaluate_node<ov::op::v17::SparseAttentionIndexer>(std::shared_ptr<ov::Node> node,
+                                                                        ov::TensorVector& outputs,
+                                                                        const ov::TensorVector& inputs);

@@ -1,4 +1,3 @@
-//
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -12,9 +11,13 @@
 
 namespace utils {
 
+int toPhysicalDepth(int depth) {
+    return depth == kBooleanDepth ? CV_8U : depth;
+}
+
 void createNDMat(cv::Mat& mat, const std::vector<int>& dims, int depth) {
     GAPI_Assert(!dims.empty());
-    mat.create(dims, depth);
+    mat.create(dims, toPhysicalDepth(depth));
     if (dims.size() == 1) {
         // FIXME: Well-known 1D mat WA
         mat.dims = 1;
@@ -62,7 +65,7 @@ void readFromBinFile(const std::string& filepath, cv::Mat& mat) {
         throw std::logic_error("Failed to open: " + filepath);
     }
 
-    const auto file_byte_size = ifs.tellg();
+    const auto file_byte_size = static_cast<size_t>(ifs.tellg());
     ifs.seekg(0, std::ios::beg);
 
     const auto mat_byte_size = mat.total() * mat.elemSize();
@@ -71,7 +74,7 @@ void readFromBinFile(const std::string& filepath, cv::Mat& mat) {
 
         std::vector<int64_t> buffer64;
         buffer64.resize(file_byte_size / 8);
-        ifs.read(reinterpret_cast<char*>(buffer64.data()), file_byte_size);
+        ifs.read(reinterpret_cast<char*>(buffer64.data()), static_cast<std::streamsize>(file_byte_size));
         std::transform(buffer64.begin(), buffer64.end(), mat.ptr<int32_t>(),
                        [](int64_t val) {return static_cast<int32_t>(val); });
     }
@@ -80,7 +83,7 @@ void readFromBinFile(const std::string& filepath, cv::Mat& mat) {
             throw std::logic_error("Failed to read cv::Mat from binary file: " + filepath + ". Mat size: " +
                                 std::to_string(mat_byte_size) + ", File size: " + std::to_string(file_byte_size));
         }
-        ifs.read(mat.ptr<char>(), mat_byte_size);
+        ifs.read(mat.ptr<char>(), static_cast<std::streamsize>(mat_byte_size));
     }
     ifs.close();
 }

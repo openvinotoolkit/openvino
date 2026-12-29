@@ -61,7 +61,7 @@ ov::pass::FakeQuantizeMulFusion::FakeQuantizeMulFusion() {
     const auto mul_constant_p = wrap_type<v0::Constant>();
     const auto mul_node_p = wrap_type<v1::Multiply>({fq_node_p, mul_constant_p}, consumers_count(1));
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         const auto& data = pattern_map.at(data_p);
@@ -104,7 +104,7 @@ ov::pass::FakeQuantizeMulFusion::FakeQuantizeMulFusion() {
             auto diff = rank - mul_constant_shape.size();
             if (diff > 0) {
                 mul_constant_shape.insert(mul_constant_shape.begin(), diff, 1);
-                mul_constant = std::make_shared<v1::Reshape>(
+                mul_constant = ov::op::util::make_try_fold<v1::Reshape>(
                     mul_constant,
                     v0::Constant::create(element::i64, Shape{mul_constant_shape.size()}, mul_constant_shape),
                     false);

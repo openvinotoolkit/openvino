@@ -4,6 +4,7 @@
 
 #include "test_utils.h"
 #include "random_generator.hpp"
+#include "dpas_backend_test_helper.h"
 
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/data.hpp>
@@ -13,6 +14,11 @@
 #include <intel_gpu/primitives/non_zero.hpp>
 #include <intel_gpu/primitives/paged_attention.hpp>
 #include <intel_gpu/primitives/gather.hpp>
+#include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/eltwise.hpp>
+#include <intel_gpu/primitives/fully_connected.hpp>
+#include <intel_gpu/primitives/reorder.hpp>
+#include <intel_gpu/primitives/reshape.hpp>
 
 #include "program_wrapper.h"
 
@@ -80,7 +86,7 @@ TEST(update_shape_test, max_context_len_shapeof_subgraph) {
     auto qkv_rnd = rg.generate_random_1d<ov::float16>(qkv_mem_layout.count(), 0, 10);
     set_values(qkv_mem, qkv_rnd);
 
-    auto key_cache_mem_layout = layout{ov::PartialShape{1, 2, 64, 16}, data_types::f16, format::bfyx};
+    auto key_cache_mem_layout = layout{ov::PartialShape{1, 2, 16, 64}, data_types::f16, format::bfyx};
     auto value_cache_mem_layout = layout{ov::PartialShape{1, 2, 16, 64}, data_types::f16, format::bfyx};
     auto key_cache_mem = engine.allocate_memory(key_cache_mem_layout);
     auto value_cache_mem = engine.allocate_memory(value_cache_mem_layout);
@@ -127,7 +133,7 @@ TEST(update_shape_test, max_context_len_shapeof_subgraph) {
     auto query_layout = layout{ov::PartialShape{-1, 128}, data_types::f16, format::bfyx};
     auto key_layout = query_layout;
     auto value_layout = query_layout;
-    auto key_cache_layout = layout{ov::PartialShape{-1, 2, 64, 16}, data_types::f16, format::bfyx};
+    auto key_cache_layout = layout{ov::PartialShape{-1, 2, 16, 64}, data_types::f16, format::bfyx};
     auto dynamic_i32_layout = layout{ov::PartialShape::dynamic(1), data_types::i32, format::bfyx};
     auto value_cache_layout = key_cache_layout;
     auto past_lens_layout = dynamic_i32_layout;
@@ -353,7 +359,7 @@ TEST(update_shape_test, max_context_len_shapeof_subgraph) {
     ASSERT_EQ(broadcast_shape, ov::Shape{8});
 }
 
-TEST(update_shape_test, paged_attention_mixed_stage_token_type_ids_disables_micro_layout) {
+TEST(update_shape_test, paged_attention_mixed_stage_token_type_ids_buffer_layout) {
     tests::random_generator rg(GET_SUITE_NAME);
     auto& engine = get_test_engine();
 
@@ -362,7 +368,11 @@ TEST(update_shape_test, paged_attention_mixed_stage_token_type_ids_disables_micr
     auto qkv_rnd = rg.generate_random_1d<ov::float16>(qkv_mem_layout.count(), 0, 10);
     set_values(qkv_mem, qkv_rnd);
 
-    auto key_cache_mem_layout = layout{ov::PartialShape{2, 2, 64, 16}, data_types::f16, format::bfyx};
+    // MIXED with token_type_ids stays on the DPAS kernel of the lane, which reads token_type_ids itself. The K page is
+    // token-major everywhere (paged_attention.hpp).
+    const auto backend = tests::expected_dpas_backend(engine);
+    const bool dpas_mixed = backend == tests::dpas_backend::ocl;
+    auto key_cache_mem_layout = layout{ov::PartialShape{2, 2, 16, 64}, data_types::f16, format::bfyx};
     auto value_cache_mem_layout = layout{ov::PartialShape{2, 2, 16, 64}, data_types::f16, format::bfyx};
     auto key_cache_mem = engine.allocate_memory(key_cache_mem_layout);
     auto value_cache_mem = engine.allocate_memory(value_cache_mem_layout);
@@ -437,9 +447,9 @@ TEST(update_shape_test, paged_attention_mixed_stage_token_type_ids_disables_micr
     auto adaptive_rkv_diversity_block_set_indices_begins_layout = layout{ov::PartialShape{1}, data_types::i32, format::bfyx};
     auto adaptive_rkv_diversity_block_set_indices_begins_mem = engine.allocate_memory(adaptive_rkv_diversity_block_set_indices_begins_layout);
 
-    auto token_type_ids_layout = layout{ov::PartialShape{1}, data_types::i32, format::bfyx};
+    auto token_type_ids_layout = layout{ov::PartialShape{9}, data_types::i32, format::bfyx};
     auto token_type_ids_mem = engine.allocate_memory(token_type_ids_layout);
-    set_values(token_type_ids_mem, {1});
+    set_values(token_type_ids_mem, {0, 0, 0, 0, 0, 0, 0, 0, 0});
 
     auto qq_bias_layout = layout{ov::PartialShape{16}, data_types::u8, format::bfyx};
     auto qq_bias_mem = engine.allocate_memory(qq_bias_layout);
@@ -449,7 +459,7 @@ TEST(update_shape_test, paged_attention_mixed_stage_token_type_ids_disables_micr
     auto query_layout = layout{ov::PartialShape{-1, 128}, data_types::f16, format::bfyx};
     auto key_layout = query_layout;
     auto value_layout = query_layout;
-    auto key_cache_layout = layout{ov::PartialShape{-1, 2, 64, 16}, data_types::f16, format::bfyx};
+    auto key_cache_layout = layout{ov::PartialShape{-1, 2, 16, 64}, data_types::f16, format::bfyx};
     auto value_cache_layout = layout{ov::PartialShape{-1, 2, 16, 64}, data_types::f16, format::bfyx};
     auto dynamic_i32_layout = layout{ov::PartialShape::dynamic(1), data_types::i32, format::bfyx};
     auto past_lens_layout = dynamic_i32_layout;
@@ -570,6 +580,75 @@ TEST(update_shape_test, paged_attention_mixed_stage_token_type_ids_disables_micr
 
     auto pa_inst = network.get_primitive("paged_attention");
     const auto& intermediate_mems = pa_inst->get_intermediates_memories();
-    ASSERT_EQ(intermediate_mems.size(), 7u);
+
+    // Allocation-time and execution-time DPAS / non-DPAS decisions must agree; a mismatch shows up
+    // as the wrong buffer count.
+    ASSERT_EQ(intermediate_mems.size(), dpas_mixed ? 4u : 7u);
 }
+TEST(update_shape_test, fc_fused_eltwise_input_from_optimized_reshape) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        return;
+
+    const int64_t K = 16;
+    const int64_t N = 8;
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto gate_w_data = rg.generate_random_1d<ov::float16>(N * K, -1, 1);
+    auto side_w_data = rg.generate_random_1d<ov::float16>(N * K, -1, 1);
+    auto gate_w = engine.allocate_memory(layout{ov::PartialShape{N, K}, data_types::f16, format::bfyx});
+    auto side_w = engine.allocate_memory(layout{ov::PartialShape{N, K}, data_types::f16, format::bfyx});
+    set_values(gate_w, gate_w_data);
+    set_values(side_w, side_w_data);
+
+    topology topology(input_layout("input", layout{ov::PartialShape{-1, 1, K}, data_types::f16, format::bfyx}),
+                      data("gate_w", gate_w),
+                      data("side_w", side_w),
+                      activation("act", input_info("input"), activation_func::relu),
+                      fully_connected("gate", input_info("act"), "gate_w", "", 3),
+                      reshape("act_2d", input_info("act"), true, std::vector<int64_t>{-1, K}, ov::PartialShape{-1, K}),
+                      fully_connected("side", input_info("act_2d"), "side_w", "", 2),
+                      reshape("side_3d", input_info("side"), true, std::vector<int64_t>{-1, 1, N}, ov::PartialShape{-1, 1, N}),
+                      eltwise("prod", {input_info("gate"), input_info("side_3d")}, eltwise_mode::prod),
+                      reorder("output", input_info("prod"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network network(engine, topology, config);
+
+    const auto& fc_node = network.get_primitive("output")->get_node();
+    ASSERT_TRUE(fc_node.is_type<fully_connected>());
+    ASSERT_TRUE(std::any_of(fc_node.get_fused_primitives().begin(), fc_node.get_fused_primitives().end(), [](const fused_primitive_desc& fd) {
+        return fd.is_type<eltwise>();
+    })) << "eltwise prod is expected to be fused into gate";
+    ASSERT_TRUE(network.get_primitive("side_3d")->get_node().can_be_optimized());
+
+    for (const int64_t batch : {7, 1, 9}) {
+        auto input_data = rg.generate_random_1d<ov::float16>(batch * K, -1, 1);
+        auto input_mem = engine.allocate_memory(layout{ov::PartialShape{batch, 1, K}, data_types::f16, format::bfyx});
+        set_values(input_mem, input_data);
+        network.set_input_data("input", input_mem);
+
+        std::map<primitive_id, network_output> outputs;
+        OV_ASSERT_NO_THROW(outputs = network.execute());
+        ASSERT_TRUE(network.get_primitive("output")->get_impl()->is_onednn());
+
+        ASSERT_EQ(outputs.at("output").get_layout().get_partial_shape(), (ov::PartialShape{batch, 1, N}));
+        auto output_mem = outputs.at("output").get_memory();
+        cldnn::mem_lock<float> output_ptr(output_mem, get_test_stream());
+        for (int64_t b = 0; b < batch; ++b) {
+            for (int64_t n = 0; n < N; ++n) {
+                float gate = 0.f;
+                float side = 0.f;
+                for (int64_t k = 0; k < K; ++k) {
+                    const float act = std::max(0.f, static_cast<float>(input_data[b * K + k]));
+                    gate += act * static_cast<float>(gate_w_data[n * K + k]);
+                    side += act * static_cast<float>(side_w_data[n * K + k]);
+                }
+                ASSERT_NEAR(output_ptr[b * N + n], gate * side, 5e-2f) << "batch " << batch << ", b " << b << ", n " << n;
+            }
+        }
+    }
+}
+
 }  // update_shape_test

@@ -117,6 +117,15 @@ describe("ov.InferRequest tests", () => {
       );
     });
 
+    it("Test inferAsync rejects on incompatible tensor shape", async () => {
+      const incompatibleTensor = new ov.Tensor(ov.element.f32, [1, 3, 32, 31]);
+
+      await assert.rejects(
+        async () => await inferRequest.inferAsync([incompatibleTensor]),
+        /are incompatible/,
+      );
+    });
+
     it("Test inferAsync([data]) throws", async () => {
       await assert.rejects(
         async () => await inferRequest.inferAsync(["string"]),
@@ -130,6 +139,36 @@ describe("ov.InferRequest tests", () => {
         /Cannot create a tensor from the passed Napi::Value./,
       );
     });
+  });
+
+  it("inferAsync() assigns object inputs by name", async () => {
+    const { addModel } = testModels;
+    const core = new ov.Core();
+    const modelXml = (await fs.readFile(addModel.xml, "utf8")).replace(
+      'type="Add"',
+      'type="Subtract"',
+    );
+    const model = core.readModelSync(Buffer.from(modelXml));
+    const compiled = core.compileModelSync(model, "CPU");
+    const inputNames = compiled.inputs.map((input) => input.anyName);
+    const tensors = new Map(
+      inputNames.map((name, index) => [
+        name,
+        new ov.Tensor(ov.element.f32, [2, 1], new Float32Array(2).fill(index === 0 ? 11 : 3)),
+      ]),
+    );
+    const infer = async (inputs) => {
+      const result = await compiled.createInferRequest().inferAsync(inputs);
+      return Object.values(result)[0].data[0];
+    };
+    const namedInputs = (names) =>
+      Object.fromEntries(names.map((name) => [name, tensors.get(name)]));
+    const positionalInputs = (names) => names.map((name) => tensors.get(name));
+
+    assert.strictEqual(await infer(namedInputs(inputNames)), 8);
+    assert.strictEqual(await infer(namedInputs(inputNames.toReversed())), 8);
+    assert.strictEqual(await infer(positionalInputs(inputNames)), 8);
+    assert.strictEqual(await infer(positionalInputs(inputNames.toReversed())), -8);
   });
 
   describe("BigInt InferRequest support", () => {
@@ -229,6 +268,9 @@ describe("ov.InferRequest tests", () => {
       assert.throws(() => inferRequest.setInputTensor(testIdx, tensor), {
         message: /Input port for index [0-9]+ was not found!/,
       });
+      for (const idx of [-1, 2 ** 32]) {
+        assert.throws(() => inferRequest.setInputTensor(idx, tensor), Error);
+      }
     });
 
     it("setInputTensor(idx, object) throws if object is not a Tensor.", () => {
@@ -260,6 +302,9 @@ describe("ov.InferRequest tests", () => {
       assert.throws(() => inferRequest.setOutputTensor(testIdx, tensor), {
         message: /Output port for index [0-9]+ was not found!/,
       });
+      for (const idx of [-1, 2 ** 32]) {
+        assert.throws(() => inferRequest.setOutputTensor(idx, resTensor), Error);
+      }
     });
 
     it("setOutputTensor(idx, tensor)", () => {
@@ -358,6 +403,13 @@ describe("ov.InferRequest tests", () => {
       assert.ok(res1 instanceof ov.Tensor);
       assert.ok(res2 instanceof ov.Tensor);
       assert.deepStrictEqual(res1.data[0], res2.data[0]);
+    });
+
+    it("Test get{Input,Output}Tensor(idx) throws for invalid index", () => {
+      for (const idx of [-1, 2 ** 32]) {
+        assert.throws(() => inferRequest.getInputTensor(idx), Error);
+        assert.throws(() => inferRequest.getOutputTensor(idx), Error);
+      }
     });
 
     it("Test getCompiledModel()", () => {

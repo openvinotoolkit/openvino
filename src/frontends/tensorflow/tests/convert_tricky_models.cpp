@@ -4,6 +4,7 @@
 
 #include <functional>
 
+#include "common_test_utils/test_assertions.hpp"
 #include "common_test_utils/test_common.hpp"
 #include "conversion_with_reference.hpp"
 #include "gtest/gtest.h"
@@ -334,6 +335,22 @@ TEST_F(FrontEndConversionWithReferenceTestsF, ModelWithConstResultSubgraphs) {
     }
 }
 
+TEST_F(FrontEndConversionWithReferenceTestsF, ModelWithBF16ConstantsInHalfVal) {
+    // bfloat16 Const values stored in half_val as raw 16-bit patterns: a scalar (0x4000 = 2.0)
+    // and a splat with a single value for a [2, 3] shape (0x3FC0 = 1.5)
+    { model = convert_model("model_bf16_const_half_val/model_bf16_const_half_val.pbtxt"); }
+    {
+        // create a reference graph
+        auto x = make_shared<v0::Parameter>(element::bf16, Shape{2, 3});
+        auto scalar_const = make_shared<v0::Constant>(element::bf16, Shape{}, vector<bfloat16>{bfloat16(2.0f)});
+        auto mul = make_shared<v1::Multiply>(x, scalar_const);
+        auto splat_const = make_shared<v0::Constant>(element::bf16, Shape{2, 3}, vector<bfloat16>(6, bfloat16(1.5f)));
+        auto add = make_shared<v1::Add>(mul, splat_const);
+
+        model_ref = make_shared<Model>(OutputVector{add}, ParameterVector{x});
+    }
+}
+
 TEST_F(FrontEndConversionWithReferenceTestsF, ModelWithIteratorGetNext) {
     { model = convert_model("model_with_iterator_get_next/model_with_iterator_get_next.pbtxt"); }
     {
@@ -580,6 +597,20 @@ TEST_F(FrontEndConversionWithReferenceTestsF, MetaGraphCutIdentity) {
 TEST_F(FrontEndConversionWithReferenceTestsF, MetaGraphMMAPCompare) {
     { model = convert_model("metagraph_variables/graph.meta"); }
     { model_ref = convert_model("metagraph_variables/graph.meta", nullptr, {}, {}, {}, {}, {}, true); }
+}
+
+TEST(TensorFlowMetaGraphTest, MetaGraphWithoutVariablesIndex) {
+    // Regression test: loading a MetaGraph (*.meta) that contains RestoreV2 -> AssignVariableOp
+    // nodes but has no variables index (*.index) file next to it must not crash (previously the
+    // variables index was dereferenced while null during load).
+    FrontEndManager fem;
+    auto front_end = fem.load_by_framework(TF_FE);
+    ASSERT_NE(front_end, nullptr);
+    auto model_filename = FrontEndTestUtils::make_model_path(std::string(TEST_TENSORFLOW_MODELS_DIRNAME) +
+                                                             "metagraph_no_index/graph.meta");
+    ov::frontend::InputModel::Ptr input_model;
+    OV_ASSERT_NO_THROW(input_model = front_end->load(model_filename));
+    ASSERT_NE(input_model, nullptr);
 }
 
 TEST_F(FrontEndConversionWithReferenceTestsF, SplitInFunction) {

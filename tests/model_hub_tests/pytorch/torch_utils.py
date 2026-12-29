@@ -6,7 +6,7 @@ import pytest
 import torch
 from models_hub_common.test_convert_model import TestConvertModel
 from models_hub_common.utils import get_models_list
-from openvino import convert_model, PartialShape
+from openvino import convert_model
 
 
 def flattenize_tuples(list_input):
@@ -44,23 +44,6 @@ def extract_unsupported_ops_from_exception(e: str) -> list:
     return []
 
 
-def skip_npu_precommit(model_name, ie_device, skip_map):
-    """Skip a precommit model that is out of the NPU scope on the current NPU_PLATFORM.
-
-    `skip_map` maps a model name to the platforms where it must be skipped: either
-    the string "*" (all platforms) or an iterable of platform ids (e.g. {"3720"}).
-    The active platform is read from the NPU_PLATFORM environment variable.
-    """
-    if "NPU" not in (ie_device or ""):
-        return
-    platforms = skip_map.get(model_name)
-    if not platforms:
-        return
-    current = os.environ.get("NPU_PLATFORM", "")
-    if platforms == "*" or current in platforms:
-        pytest.skip(f"{model_name}: out of NPU scope on platform {current or 'unknown'}")
-
-
 class TestTorchConvertModel(TestConvertModel):
     cached_model = None
 
@@ -80,19 +63,11 @@ class TestTorchConvertModel(TestConvertModel):
         else:
             return flattenize_structure(inputs)
 
-    def npu_static_input(self):
-        # NPU requires static shapes: use example input dims
-        example = self.example
-        tensors = list(example.values()) if isinstance(example, dict) else flattenize_tuples(example)
-        return [PartialShape(list(t.shape)) for t in tensors]
-
     def convert_model_impl(self, model_obj):
-        is_npu = 'NPU' in (getattr(self, "ie_device", "") or '')
-        if hasattr(self, "mode") and self.mode == "export":
+        mode = getattr(self, "mode", "trace")
+        if mode == "export":
             export_kwargs = {}
-            if is_npu:
-                export_kwargs["input"] = self.npu_static_input()
-            elif getattr(self, "dynamo_input", None):
+            if getattr(self, "dynamo_input", None):
                 export_kwargs["input"] = self.dynamo_input
             ov_model = convert_model(model_obj,
                                      example_input=self.example,
@@ -100,15 +75,14 @@ class TestTorchConvertModel(TestConvertModel):
                                      dynamo=True,
                                      **export_kwargs,
                                      )
-        else:
-            convert_kwargs = {}
-            if is_npu:
-                convert_kwargs["input"] = self.npu_static_input()
+        elif mode == "trace":
             ov_model = convert_model(model_obj,
                                      example_input=self.example,
                                      verbose=True,
-                                     **convert_kwargs,
+                                     dynamo=False,
                                      )
+        else:
+            raise ValueError(f"Unknown PyTorch conversion mode: {mode}")
         return ov_model
 
     def convert_model(self, model_obj):
@@ -133,3 +107,11 @@ class TestTorchConvertModel(TestConvertModel):
         else:
             fw_outputs = model_obj(*[torch.from_numpy(i) for i in inputs])
         return flattenize_structure(fw_outputs)
+
+
+class TorchFP32ConvertModel(TestTorchConvertModel):
+    def get_compile_config(self, ie_device):
+        config = super().get_compile_config(ie_device)
+        if ie_device == "CPU" or (ie_device and ie_device.startswith("CPU.")):
+            config["INFERENCE_PRECISION_HINT"] = "f32"
+        return config

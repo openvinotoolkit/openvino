@@ -3,10 +3,11 @@
 //
 
 #include "broadcast_kernel_opt.h"
-#include "kernel_selector_utils.h"
 
 #include <numeric>
 #include <vector>
+
+#include "kernel_selector_utils.h"
 
 namespace kernel_selector {
 
@@ -14,6 +15,9 @@ static constexpr size_t kOptVecSize = 8;
 static constexpr size_t kMinXForOpt = 32;
 static constexpr size_t kBatchRepeatInputBytesThreshold = 16 * 1024;
 static constexpr size_t kWIsPerRow = 32;
+static constexpr size_t kMinRowLenForYXSwap = 256;
+// cl_intel_subgroups block writes to global memory require a 16-byte-aligned pointer.
+static constexpr size_t kBlockWriteAlignBytes = 16;
 
 ParamsKey BroadcastKernelOpt::GetSupportedKey() const {
     ParamsKey k;
@@ -52,6 +56,10 @@ struct OptChoices {
     size_t out_x = 0;
 };
 
+bool IsRowBlockWriteAligned(size_t row_len, Datatype dt) {
+    return (row_len * BytesPerElement(dt)) % kBlockWriteAlignBytes == 0;
+}
+
 OptChoices PickStaticChoices(const broadcast_params& p) {
     const auto& input = p.inputs[0];
     const auto& output = p.outputs[0];
@@ -73,29 +81,63 @@ OptChoices PickStaticChoices(const broadcast_params& p) {
     // Gate requires X >= 128 to make the block-write loop meaningful; smaller X
     // takes the vstore8 splat path which is fine for tiny rows.
     //
-    // intel_sub_group_block_write requires a 4-byte-aligned base address; the HW
-    // silently rounds a misaligned base down, corrupting output. Two conditions:
+    // intel_sub_group_block_write to global memory requires a 16-byte-aligned base address;
+    // the HW silently rounds a misaligned base down, corrupting output. Two conditions:
     //  - output must be contiguous & offset-0 (no padding/buffer offset), and
-    //  - every row base (row * out_x elements) must be 4-byte aligned. Since row can be
-    //    any value, this holds for all rows iff one row's byte-width is a multiple of 4:
-    //    (out_x * BytesPerElement) % 4 == 0. f32/i32/i64 always pass; f16 needs even X;
-    //    i8/u8 need X % 4 == 0. Otherwise fall back to the vstore8 splat path.
+    //  - every row base (row * out_x elements) must be 16-byte aligned. Since row can be
+    //    any value, this holds for all rows iff one row's byte-width is a multiple of 16:
+    //    (out_x * BytesPerElement) % 16 == 0. i64 needs even X; f32/i32 need X % 4 == 0;
+    //    f16 needs X % 8 == 0; i8/u8 need X % 16 == 0. Otherwise fall back to the vstore8 splat path.
     const bool output_contiguous = !output.PitchesDifferFromLogicalDims() && output.GetFirstElementOffset() == 0;
-    const bool row_4byte_aligned = (c.out_x * BytesPerElement(output.GetDType())) % 4 == 0;
-    c.x_broadcast_block_write = c.is_x_broadcast && (c.out_x >= 128) && output_contiguous && row_4byte_aligned;
+    const bool row_aligned = IsRowBlockWriteAligned(c.out_x, output.GetDType());
+    c.x_broadcast_block_write = c.is_x_broadcast && (c.out_x >= 128) && output_contiguous && row_aligned;
     return c;
+}
+
+// A last-axis expand such as rank-3 [M, N, 1] -> [M, N, K] maps to bfyx with X == 1 on both sides and a
+// Y-broadcast, which the ref kernel writes element by element. With no padding this is memory-equivalent
+// to the X-broadcast splat once Y and X are swapped, so it can take the vectorized splat path.
+// The splat path runs one work-group per row, while the ref kernel spreads the long Y axis over many
+// work-items, so the swap is only taken when there are enough rows to occupy every compute unit, and
+// when each row is long and aligned enough to stay on the block-write path; otherwise ref is faster.
+bool IsSwappableYSplat(const broadcast_params& p) {
+    if (p.has_dynamic_tensors() || p.is_explicit_mode) {
+        return false;
+    }
+    const auto& input = p.inputs[0];
+    const auto& output = p.outputs[0];
+    const auto is_unpadded_bfyx = [](const DataTensor& t) {
+        return t.GetLayout() == DataLayout::bfyx && !t.PitchesDifferFromLogicalDims() && t.GetFirstElementOffset() == 0;
+    };
+    if (!is_unpadded_bfyx(input) || !is_unpadded_bfyx(output)) {
+        return false;
+    }
+    if (input.X().v != 1 || output.X().v != 1 || input.Y().v != 1) {
+        return false;
+    }
+    const size_t num_rows = output.Batch().v * output.Feature().v;
+    const size_t row_len = output.Y().v;
+    return num_rows >= p.engineInfo.computeUnitsCount && row_len >= kMinRowLenForYXSwap && IsRowBlockWriteAligned(row_len, output.GetDType());
+}
+
+// The swapped params have output Y == 1, so they never match IsSwappableYSplat again.
+broadcast_params SwapYXForSplat(const broadcast_params& p) {
+    broadcast_params swapped = p;
+    swapped.inputs[0].SwapXY();
+    swapped.outputs[0].SwapXY();
+    return swapped;
 }
 
 CommonDispatchData ComputeDispatch(const OptChoices& c) {
     CommonDispatchData dispatchData;
     if (c.x_broadcast_block_write) {
-        dispatchData.gws = { 16, c.num_rows, 1 };
-        dispatchData.lws = { 16, 1, 1 };
+        dispatchData.gws = {16, c.num_rows, 1};
+        dispatchData.lws = {16, 1, 1};
     } else {
         const size_t work_items_per_row = (c.out_x + kOptVecSize - 1) / kOptVecSize;
         const size_t gws_x = std::min(work_items_per_row, kWIsPerRow);
-        dispatchData.gws = { gws_x, c.num_rows, 1 };
-        dispatchData.lws = { gws_x, 1, 1 };
+        dispatchData.gws = {gws_x, c.num_rows, 1};
+        dispatchData.lws = {gws_x, 1, 1};
     }
     return dispatchData;
 }
@@ -115,21 +157,27 @@ DeviceFeaturesKey BroadcastKernelOpt::get_required_device_features_key(const Par
 
 bool BroadcastKernelOpt::Validate(const Params& params) const {
     const auto& p = static_cast<const broadcast_params&>(params);
+    if (IsSwappableYSplat(p)) {
+        return Validate(SwapYXForSplat(p));
+    }
     const auto& input = p.inputs[0];
     const auto& output = p.outputs[0];
 
-    if (input.GetLayout() != output.GetLayout())
+    if (input.GetLayout() != output.GetLayout()) {
         return false;
+    }
 
-    if (!p.fused_ops.empty())
+    if (!p.fused_ops.empty()) {
         return false;
+    }
 
     // This kernel does pure value-broadcast with no type cast. Broadcast-with-convert
     // (input dtype != output dtype) is handled by the ref kernel via TO_OUTPUT_TYPE.
     // The params-key already routes mismatches to ref (this kernel does not enable
     // different_types); this guard makes that invariant explicit.
-    if (input.GetDType() != output.GetDType())
+    if (input.GetDType() != output.GetDType()) {
         return false;
+    }
 
     // The kernel maps output axis i directly to input axis i (no permutation). Two distinct
     // cases can violate that, so both guards are required:
@@ -138,13 +186,15 @@ bool BroadcastKernelOpt::Validate(const Params& params) const {
     //  2. Explicit mode (axes_mapping set) leaves broadcast_axes empty, so input_order looks
     //     like identity [0,1,2,...], but canonicalize_shapes places the input dim elsewhere —
     //     caught by the is_explicit_mode flag.
-    if (p.is_explicit_mode)
+    if (p.is_explicit_mode) {
         return false;
+    }
 
     std::vector<uint16_t> identity_order(p.input_order.size());
     std::iota(identity_order.begin(), identity_order.end(), 0);
-    if (p.input_order != identity_order)
+    if (p.input_order != identity_order) {
         return false;
+    }
 
     if (input.is_dynamic() || output.is_dynamic()) {
         // Dynamic numpy-mode: the kernel processes one output row (X) per work-group and
@@ -158,37 +208,39 @@ bool BroadcastKernelOpt::Validate(const Params& params) const {
         //    broadcast — the only numpy-valid options. Any other statically known X is a
         //    non-row-coherent pattern -> reject.
         const bool y_known = !input.Y().is_dynamic && !output.Y().is_dynamic;
-        if (!y_known || input.Y().v != output.Y().v)
+        if (!y_known || input.Y().v != output.Y().v) {
             return false;
+        }
 
         const bool x_known = !input.X().is_dynamic && !output.X().is_dynamic;
         return !x_known || input.X().v == output.X().v || input.X().v == 1;
     }
 
-    if (output.X().v < kMinXForOpt)
+    if (output.X().v < kMinXForOpt) {
         return false;
+    }
 
     // X-broadcast splat: input.X==1, output.X>=32.
     bool is_x_broadcast = (input.X().v == 1) && (output.X().v > 1);
-    if (is_x_broadcast)
+    if (is_x_broadcast) {
         return true;
+    }
 
     // Standard vectorized path requires X dimensions to match.
-    if (input.X().v != output.X().v)
+    if (input.X().v != output.X().v) {
         return false;
+    }
 
     // Don't use opt kernel for Y-only broadcast — ref kernel's Y-blocking is faster
-    bool is_y_only_broadcast = (input.Batch().v == output.Batch().v)
-        && (input.Feature().v == output.Feature().v)
-        && (input.Y().v != output.Y().v);
-    if (is_y_only_broadcast)
+    bool is_y_only_broadcast = (input.Batch().v == output.Batch().v) && (input.Feature().v == output.Feature().v) && (input.Y().v != output.Y().v);
+    if (is_y_only_broadcast) {
         return false;
+    }
 
     // Only use opt kernel when batch-repeat gives benefit (large input, batch broadcast)
     // Otherwise ref kernel is faster due to lower per-element overhead
     const size_t input_bytes = input.LogicalSize() * BytesPerElement(input.GetDType());
-    const bool has_batch_repeat = (input.Batch().v == 1) && (output.Batch().v > 1)
-                                && (input_bytes > kBatchRepeatInputBytesThreshold);
+    const bool has_batch_repeat = (input.Batch().v == 1) && (output.Batch().v > 1) && (input_bytes > kBatchRepeatInputBytesThreshold);
     return has_batch_repeat;
 }
 
@@ -205,8 +257,7 @@ void BroadcastKernelOpt::GetUpdateDispatchDataFunc(KernelData& kd) const {
         OptChoices c;
         const auto& output = prim_params.outputs[0];
         c.out_x = output.X().v;
-        c.num_rows = output.Y().v * output.Z().v * output.W().v
-                   * output.Feature().v * output.Batch().v;
+        c.num_rows = output.Y().v * output.Z().v * output.W().v * output.Feature().v * output.Batch().v;
         const auto dispatchData = ComputeDispatch(c);
         OPENVINO_ASSERT(kd.kernels.size() == 1, "[GPU] Invalid kernels size for update dispatch data func");
         kd.kernels[0].params.workGroups.global = dispatchData.gws;
@@ -220,8 +271,13 @@ KernelsData BroadcastKernelOpt::GetKernelsData(const Params& params) const {
 
     const auto& prim_params = static_cast<const broadcast_params&>(params);
 
-    if (!Validate(params))
+    if (!Validate(params)) {
         return {};
+    }
+
+    if (IsSwappableYSplat(prim_params)) {
+        return GetKernelsData(SwapYXForSplat(prim_params));
+    }
 
     OptChoices choices;
     if (!prim_params.has_dynamic_tensors()) {
@@ -249,7 +305,12 @@ KernelsData BroadcastKernelOpt::GetKernelsData(const Params& params) const {
     auto jit = CreateJit(kernelName, cldnn_jit, entry_point);
 
     auto& kernel = k_data.kernels[0];
-    FillCLKernelData(kernel, dispatchData, params.engineInfo, kernelName, jit, entry_point,
+    FillCLKernelData(kernel,
+                     dispatchData,
+                     params.engineInfo,
+                     kernelName,
+                     jit,
+                     entry_point,
                      EXE_MODE_DEFAULT,
                      false,
                      false,

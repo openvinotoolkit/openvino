@@ -5,12 +5,13 @@
 #pragma once
 
 #include <mutex>
-#include <optional>
 
 #include "compiled_model_property_manager.hpp"
+#include "hsm_format/hsm_sections_registry.hpp"
 #include "intel_npu/common/icompiled_model.hpp"
 #include "intel_npu/common/npu.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/so_ptr.hpp"
 
 namespace intel_npu {
@@ -26,15 +27,17 @@ public:
      * @param plugin Pointer towards the NPU plugin instance
      * @param device Backend specific object through which inference requests can be created
      * @param graph Object holding the graph handle along with distinct fields for metadata
+     * @param hsmSectionsRegistry Contains the information required to export the compiled model and provides the API
+     * to do so
      * @param config Custom configuration object
-     * @param batchSize Optional batch size value.
      */
     CompiledModel(const std::shared_ptr<const ov::Model>& model,
                   const std::shared_ptr<const ov::IPlugin>& plugin,
-                  const std::shared_ptr<IDevice>& device,
+                  const std::shared_ptr<IEngineDevice>& device,
                   const std::shared_ptr<IGraph>& graph,
-                  const FilteredConfig& config,
-                  const std::optional<int64_t>& batchSize);
+                  HSMSectionsRegistry hsmSectionsRegistry,
+                  const Config& config,
+                  const ov::AnyMap& properties);
 
     CompiledModel(const CompiledModel&) = delete;
 
@@ -56,26 +59,33 @@ public:
 
     const std::shared_ptr<IGraph>& get_graph() const override;
 
-    const FilteredConfig& get_config() const override;
-
     void release_memory() override;
 
 private:
     // For special config, stream executors must be set accordingly to ensure correct behavior.
-    void configure_stream_executors();
+    void configure_stream_executors(ov::streams::Num numStreams,
+                                    bool runInferencesSequentially,
+                                    bool useSharedExecutors,
+                                    uint64_t sharedExecutorsId);
 
     Logger _logger;
 
-    const std::shared_ptr<IDevice> _device;
+    const std::shared_ptr<IEngineDevice> _device;
+    std::shared_ptr<IGraph> _graph;
+    /**
+     * @brief Contains the information required to export the compiled model and provides the API to do so
+     */
+    HSMSectionsRegistry _hsmSectionsRegistry;
+    /**
+     * @brief Safeguards concurrent operations on @ref _hsmSectionsRegistry . The @ref CompiledModelPropertyManager
+     * holds a reference towards this object and may operate on it.
+     */
+    mutable std::mutex _hsmSectionsRegistryMutex;
 
     std::unique_ptr<CompiledModelPropertyManager> _propertiesManager;
 
-    std::shared_ptr<IGraph> _graph;
-
     std::shared_ptr<ov::threading::ITaskExecutor> _resultExecutor = nullptr;
     mutable std::once_flag _streamExecutorsInitFlag;
-
-    std::optional<int64_t> _batchSize;
 };
 
 }  //  namespace intel_npu
