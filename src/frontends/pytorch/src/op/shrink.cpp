@@ -6,6 +6,7 @@
 #include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/greater.hpp"
 #include "openvino/op/is_nan.hpp"
@@ -31,15 +32,24 @@ OutputVector translate_hardshrink(const NodeContext& context) {
     } else {
         lambd = context.get_input(1);
     }
-    lambd = context.mark_node(std::make_shared<v1::ConvertLike>(lambd, x));
+
+    auto x_type = x.get_element_type();
+    Output<Node> x_cmp = x;
+    Output<Node> lambd_cmp;
+    if (x_type == element::f16 || x_type == element::bf16) {
+        x_cmp = context.mark_node(std::make_shared<v0::Convert>(x, element::f32));
+        lambd_cmp = context.mark_node(std::make_shared<v0::Convert>(lambd, element::f32));
+    } else {
+        lambd_cmp = context.mark_node(std::make_shared<v1::ConvertLike>(lambd, x));
+    }
 
     auto zero = context.mark_node(v0::Constant::create(element::f32, Shape{}, {0.0f}));
     zero = context.mark_node(std::make_shared<v1::ConvertLike>(zero, x));
 
-    auto abs_x = context.mark_node(std::make_shared<v0::Abs>(x));
-    auto gt = context.mark_node(std::make_shared<v1::Greater>(abs_x, lambd));
-    auto is_nan_x = context.mark_node(std::make_shared<v10::IsNaN>(x));
-    auto is_nan_lambd = context.mark_node(std::make_shared<v10::IsNaN>(lambd));
+    auto abs_x = context.mark_node(std::make_shared<v0::Abs>(x_cmp));
+    auto gt = context.mark_node(std::make_shared<v1::Greater>(abs_x, lambd_cmp));
+    auto is_nan_x = context.mark_node(std::make_shared<v10::IsNaN>(x_cmp));
+    auto is_nan_lambd = context.mark_node(std::make_shared<v10::IsNaN>(lambd_cmp));
     auto is_nan = context.mark_node(std::make_shared<v1::LogicalOr>(is_nan_x, is_nan_lambd));
     auto mask = context.mark_node(std::make_shared<v1::LogicalOr>(gt, is_nan));
     auto res = context.mark_node(std::make_shared<v1::Select>(mask, x, zero));
@@ -64,23 +74,31 @@ OutputVector translate_softshrink(const NodeContext& context) {
             }
         }
     }
-    lambd = context.mark_node(std::make_shared<v1::ConvertLike>(lambd, x));
+
+    auto x_type = x.get_element_type();
+    bool upcast = (x_type == element::f16 || x_type == element::bf16);
+    Output<Node> x_cmp = upcast ? context.mark_node(std::make_shared<v0::Convert>(x, element::f32)) : x;
+    Output<Node> lambd_cmp = upcast ? context.mark_node(std::make_shared<v0::Convert>(lambd, element::f32))
+                                    : context.mark_node(std::make_shared<v1::ConvertLike>(lambd, x));
 
     auto zero = context.mark_node(v0::Constant::create(element::f32, Shape{}, {0.0f}));
-    zero = context.mark_node(std::make_shared<v1::ConvertLike>(zero, x));
+    zero = context.mark_node(std::make_shared<v1::ConvertLike>(zero, x_cmp));
 
-    auto neg_lambd = context.mark_node(std::make_shared<v0::Negative>(lambd));
-    auto sub = context.mark_node(std::make_shared<v1::Subtract>(x, lambd));
-    auto add = context.mark_node(std::make_shared<v1::Add>(x, lambd));
+    auto neg_lambd = context.mark_node(std::make_shared<v0::Negative>(lambd_cmp));
+    auto sub = context.mark_node(std::make_shared<v1::Subtract>(x_cmp, lambd_cmp));
+    auto add = context.mark_node(std::make_shared<v1::Add>(x_cmp, lambd_cmp));
 
-    auto gt = context.mark_node(std::make_shared<v1::Greater>(x, lambd));
-    auto lt = context.mark_node(std::make_shared<v1::Less>(x, neg_lambd));
+    auto gt = context.mark_node(std::make_shared<v1::Greater>(x_cmp, lambd_cmp));
+    auto lt = context.mark_node(std::make_shared<v1::Less>(x_cmp, neg_lambd));
 
     auto select_pos = context.mark_node(std::make_shared<v1::Select>(gt, sub, zero));
     auto select_neg = context.mark_node(std::make_shared<v1::Select>(lt, add, select_pos));
 
-    auto is_nan = context.mark_node(std::make_shared<v10::IsNaN>(x));
-    auto res = context.mark_node(std::make_shared<v1::Select>(is_nan, x, select_neg));
+    auto is_nan = context.mark_node(std::make_shared<v10::IsNaN>(x_cmp));
+    auto res = context.mark_node(std::make_shared<v1::Select>(is_nan, x_cmp, select_neg));
+    if (upcast) {
+        res = context.mark_node(std::make_shared<v1::ConvertLike>(res, x));
+    }
 
     return {res};
 }
