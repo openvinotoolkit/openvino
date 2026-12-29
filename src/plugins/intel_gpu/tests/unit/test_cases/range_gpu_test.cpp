@@ -171,7 +171,7 @@ struct range_test_param_generator : std::vector<range_test_params> {
 };
 
 std::vector<data_types> signed_types  = {data_types::i8};
-std::vector<data_types> general_types = {data_types::u8, data_types::i32, data_types::i32, data_types::f16, data_types::f32};
+std::vector<data_types> general_types = {data_types::u8, data_types::i32, data_types::f16, data_types::f32};
 std::vector<data_types> float_types   = {data_types::f16, data_types::f32};
 
 INSTANTIATE_TEST_SUITE_P(range_gpu_test,

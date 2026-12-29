@@ -32,6 +32,8 @@ set(OV_CORE_TESTS_TYPE_PROP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/ceiling.cpp
     ${CMAKE_CURRENT_LIST_DIR}/clamp.cpp
     ${CMAKE_CURRENT_LIST_DIR}/col2im.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/collective_all_reduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/collective_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/concat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/constant.cpp
     ${CMAKE_CURRENT_LIST_DIR}/convert.cpp
@@ -111,6 +113,7 @@ set(OV_CORE_TESTS_TYPE_PROP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/is_inf.cpp
     ${CMAKE_CURRENT_LIST_DIR}/is_nan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/istft.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/log_softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/logical_and.cpp
     ${CMAKE_CURRENT_LIST_DIR}/logical_not.cpp

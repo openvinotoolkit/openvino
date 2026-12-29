@@ -146,6 +146,7 @@ set(FP16_COMPRESSION_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_decompression_convert_constant_folding.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_floatpoint_range.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_sum_div_count.cpp
 )
 
 set(LOW_PRECISION_SOURCES
@@ -182,6 +183,7 @@ set(OP_CONVERSIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_grouped_matmul_to_matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_interpolate11_downgrade.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_interpolate1_to_interpolate4.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_linear_attention_to_gated_delta_net.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_matrix_nms_to_matrix_nms_ie.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_maxpool_downgrade.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_maxpool_upgrade.cpp
@@ -236,6 +238,7 @@ set(OP_CONVERSIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hard_sigmoid_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hsigmoid_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hswish_decomposition.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/linear_attention_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/log_softmax_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/lstm_cell_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/mvn6_decomposition.cpp
@@ -346,6 +349,7 @@ set(UTILS_SOURCES
 )
 
 set(DECOMPOSITIONS_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/decompositions/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/decompositions/low_precision_dequantize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/decompositions/rms_norm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/decompositions/rope.cpp
