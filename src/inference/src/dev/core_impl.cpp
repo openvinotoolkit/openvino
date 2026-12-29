@@ -68,14 +68,15 @@ void* get_plugin_symbol(const std::shared_ptr<void>& so, const char* symbol_name
     }
 }
 
-// Probe each present candidate library and merge the devices they report into one canonical
-// device list, deduped by opaque fingerprint. Probe only (no plugin engine constructed).
-std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::filesystem::path>& candidate_libs,
-                                                      std::vector<std::shared_ptr<void>>* probe_libraries) {
-    std::vector<ov::DispatchEntry> entries;
+// Probe each present candidate, merging by opaque fingerprint. Return false for an OCL-only prefix.
+bool build_dispatch_entries(const std::vector<std::filesystem::path>& candidate_libs,
+                            std::vector<ov::DispatchEntry>& entries,
+                            size_t first_candidate,
+                            std::vector<std::shared_ptr<void>>* probe_libraries,
+                            bool allow_early_exit) {
     if (probe_libraries)
         probe_libraries->resize(candidate_libs.size());
-    for (size_t idx = 0; idx < candidate_libs.size(); ++idx) {
+    for (size_t idx = first_candidate; idx < candidate_libs.size(); ++idx) {
         const auto& lib = candidate_libs[idx];
         // Skip a candidate whose library is absent (missing-plugin fallback).
         if (lib.empty() || !ov::util::file_exists(lib)) {
@@ -146,12 +147,28 @@ std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::fil
                 it->per_lib[idx] = ov::DispatchEntry::CandidateDevice{dev.internal_id, dev.score};
             }
         }
+
+        if (allow_early_exit && idx == 0 && entries.size() == 1) {
+            const auto& device = entries.front().per_lib.front();
+            if (device && device->internal_id == "0" && device->score == ov::PROBE_SCORE_ULTIMATE) {
+                entries.front().canonical_id = "0";
+                return false;
+            }
+        }
     }
 
     // Assign canonical ".N" ids (as in "<device>.N") in stable enumeration order.
     for (size_t n = 0; n < entries.size(); ++n)
         entries[n].canonical_id = std::to_string(n);
-    return entries;
+    return true;
+}
+
+bool is_bundled_gpu_pair(const std::string& device_name,
+                         const std::filesystem::path& ocl,
+                         const std::filesystem::path& ze) {
+    return device_name == "GPU" && ocl.parent_path() == ze.parent_path() &&
+           ocl.filename() == ov::util::make_plugin_library_name("openvino_intel_gpu_plugin_ocl") &&
+           ze.filename() == ov::util::make_plugin_library_name("openvino_intel_gpu_plugin");
 }
 
 // Whether two plugin path spellings denote one and the same library: plugins.xml stores a
@@ -784,6 +801,8 @@ void ov::CoreImpl::register_compile_time_plugins() {
                 PluginDescriptor desc{present.front(), config};
                 for (size_t i = 1; i < present.size(); ++i)
                     desc.m_candidates.push_back({present[i], config, nullptr});
+                desc.m_is_bundled_gpu_group = plugin.second.m_plugin_paths.size() == 2 && present.size() == 2 &&
+                                              is_bundled_gpu_pair(device_name, present[0], present[1]);
                 register_plugin_in_registry_unsafe(device_name, desc);
             }
         }
@@ -839,6 +858,9 @@ void ov::CoreImpl::register_plugins_in_registry(const std::filesystem::path& xml
         for (size_t i = 1; i < locations.size(); ++i) {
             plugin_desc.m_candidates.push_back({locations[i], {}, nullptr});
         }
+        plugin_desc.m_is_bundled_gpu_group = by_abs_path && locations.size() == 2 &&
+                             locations[0].parent_path() == xml_config_file.parent_path() &&
+                             is_bundled_gpu_pair(device_name, locations[0], locations[1]);
 
         // check properties
         const auto properties_node = plugin_node.child("properties");
@@ -870,28 +892,38 @@ void ov::CoreImpl::register_plugins_in_registry(const std::filesystem::path& xml
 std::vector<ov::DispatchEntry>& ov::CoreImpl::get_or_build_dispatch_entries_unsafe(
     const std::string& device_name,
     const PluginDescriptor& desc,
-    std::vector<std::shared_ptr<void>>* probe_libraries) const {
+    std::vector<std::shared_ptr<void>>* probe_libraries,
+    bool allow_early_exit) const {
     auto map_it = m_dispatch_map.find(device_name);
-    if (map_it == m_dispatch_map.end()) {
-        std::vector<std::filesystem::path> candidate_libs;
-        candidate_libs.reserve(desc.candidate_count());
-        for (size_t idx = 0; idx < desc.candidate_count(); ++idx) {
-            candidate_libs.push_back(desc.candidate_location(idx));
-        }
-        map_it = m_dispatch_map.emplace(device_name, build_dispatch_entries(candidate_libs, probe_libraries)).first;
+    if (map_it != m_dispatch_map.end() && (map_it->second.complete || allow_early_exit)) {
+        return map_it->second.entries;
     }
-    return map_it->second;
+
+    std::vector<std::filesystem::path> candidate_libs;
+    candidate_libs.reserve(desc.candidate_count());
+    for (size_t idx = 0; idx < desc.candidate_count(); ++idx) {
+        candidate_libs.push_back(desc.candidate_location(idx));
+    }
+    const bool resume = map_it != m_dispatch_map.end();
+    DispatchState state;
+    if (resume) {
+        state.entries = map_it->second.entries;
+    }
+    state.complete =
+        build_dispatch_entries(candidate_libs, state.entries, resume ? 1 : 0, probe_libraries, allow_early_exit);
+    return m_dispatch_map.insert_or_assign(device_name, std::move(state)).first->second.entries;
 }
 
 std::optional<size_t> ov::CoreImpl::resolve_dispatch_winner_unsafe(
     const std::string& device_name,
     const PluginDescriptor& desc,
     const std::string& device_id,
-    std::vector<std::shared_ptr<void>>* probe_libraries) const {
-    auto& entries = get_or_build_dispatch_entries_unsafe(device_name, desc, probe_libraries);
-
+    std::vector<std::shared_ptr<void>>* probe_libraries,
+    bool allow_early_exit) const {
     // No id given -> the default device ("0"), mirroring the plugin's m_default_device_id rule.
     const std::string target_id = device_id.empty() ? std::string("0") : device_id;
+    const bool allow_partial = allow_early_exit && desc.m_is_bundled_gpu_group && target_id == "0";
+    auto& entries = get_or_build_dispatch_entries_unsafe(device_name, desc, probe_libraries, allow_partial);
     const auto entry = std::find_if(entries.begin(), entries.end(), [&](const ov::DispatchEntry& e) {
         return e.canonical_id == target_id;
     });
@@ -925,7 +957,7 @@ std::map<std::string, std::string> ov::CoreImpl::dispatch_device_id_map_unsafe(c
     }
     // Every device this candidate enumerated, not just the ones it won: it keeps addressing all of
     // them by the canonical ids, so its id set stays as dense as its own enumeration was.
-    for (const auto& e : map_it->second) {
+    for (const auto& e : map_it->second.entries) {
         if (candidate_idx < e.per_lib.size()) {
             if (const auto& view = e.per_lib[candidate_idx]; view) {
                 id_map[view->internal_id] = e.canonical_id;
@@ -1016,7 +1048,8 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
         // Dispatch group: resolve the winner for the requested (or default) id and make it primary
         // (design 3.5/3.7). Ids need no translation - the winner adopts the canonical ones below.
         if (desc.is_dispatch_group()) {
-            const auto winner = resolve_dispatch_winner_unsafe(device_name, desc, device_id, &probe_libraries);
+            const auto winner =
+                resolve_dispatch_winner_unsafe(device_name, desc, device_id, &probe_libraries, /*allow_early_exit=*/true);
             OPENVINO_ASSERT(winner.has_value(),
                             "No registered candidate library can serve device \"",
                             device_name,
@@ -1774,6 +1807,7 @@ void ov::CoreImpl::register_plugin(const std::filesystem::path& plugin,
                                "\". Sharing a device name requires registering a different library under it.");
         }
         it->second.m_candidates.push_back({lib_path, properties, nullptr});
+        it->second.m_is_bundled_gpu_group = false;
         // Adding a candidate changes resolution: drop the cached merged device list and any
         // instance already created for this name (the bare single-candidate instance, or a
         // stale "<device>#N" winner) so the next request re-probes and re-selects.

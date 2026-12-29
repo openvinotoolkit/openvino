@@ -200,6 +200,7 @@ private:
             CreatePluginEngineFunc* m_plugin_create_func = nullptr;
         };
         std::vector<Candidate> m_candidates{Candidate{}};  // always non-empty
+        bool m_is_bundled_gpu_group = false;
 
         // Per-descriptor (per device name), shared across candidates.
         std::vector<std::filesystem::path> m_list_of_extensions{};
@@ -246,7 +247,11 @@ private:
     };
 
     // Canonical dispatch table per dispatch-group device name, lazily built on first use.
-    mutable std::map<std::string, std::vector<DispatchEntry>> m_dispatch_map;
+    struct DispatchState {
+        std::vector<DispatchEntry> entries;
+        bool complete = false;
+    };
+    mutable std::map<std::string, DispatchState> m_dispatch_map;
 
     std::shared_ptr<ov::threading::ExecutorManager> m_executor_manager;
     mutable std::unordered_set<std::string> m_opset_names;
@@ -284,7 +289,8 @@ private:
     std::vector<DispatchEntry>& get_or_build_dispatch_entries_unsafe(
         const std::string& device_name,
         const PluginDescriptor& desc,
-        std::vector<std::shared_ptr<void>>* probe_libraries = nullptr) const;
+        std::vector<std::shared_ptr<void>>* probe_libraries = nullptr,
+        bool allow_early_exit = false) const;
 
     // Candidate index serving device_id (empty = default): argmax(score), ties -> registry order.
     // Builds m_dispatch_map[device_name] on first use. nullopt if none serves it; caller holds mutex.
@@ -292,7 +298,8 @@ private:
         const std::string& device_name,
         const PluginDescriptor& desc,
         const std::string& device_id,
-        std::vector<std::shared_ptr<void>>* probe_libraries = nullptr) const;
+        std::vector<std::shared_ptr<void>>* probe_libraries = nullptr,
+        bool allow_early_exit = false) const;
 
     // Dispatch-aware get_plugin: resolves the winner for config's device id, or behaves like
     // get_plugin(plugin_name) for a single-candidate name.

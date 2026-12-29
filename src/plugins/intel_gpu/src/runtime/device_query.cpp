@@ -77,7 +77,7 @@ std::vector<lightweight_device> lightweight_enumerate() noexcept {
 #ifdef OV_GPU_WITH_OCL_RT
         if (get_default_runtime_type() == runtime_types::ocl) {
             if (auto info = ocl::ocl_device_detector::try_get_single_probe_device()) {
-                result.push_back({"0", std::move(*info)});
+                result.push_back({"0", std::move(*info), true});
                 return result;
             }
         }
