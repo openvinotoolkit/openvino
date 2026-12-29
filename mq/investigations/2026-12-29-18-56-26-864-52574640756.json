@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-29-18-56-26-864-52574640756",
+  "timestamp": "2026-12-29T18:56:26Z",
+  "run_id": "52574640756",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52574640756",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "40703",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40703",
+  "author": "olpipi",
+  "category": "Code Issue",
+  "title": "ONNX backend Attention local-window tests fail with XPASS(strict) on stale xfail markers",
+  "signature": "onnx backend test attention local window variants xpass strict ov onnx fe attention accuracy mismatch|Code Issue",
+  "signature_hash": "72106ca6f042ea40",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Python unit tests / Python unit tests",
+      "conclusion": "failure",
+      "symptom": "Python ONNX operators tests: 9 Attention backend tests fail with XPASS(strict) (9 failed, 1896 passed, 440 xfailed, 3 xpassed)"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Overall status job exits 1 because the Python unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_attention_local_window_cpu - [XPASS(strict)] OV ONNX FE Attention accuracy mismatch for local/sliding-window variants and the bfloat16 causal padded-KV expanded variant exposed by ONNX 1.23",
+    "= 9 failed, 1896 passed, 173 skipped, 2033 deselected, 440 xfailed, 3 xpassed, 11 warnings in 78.07s (0:01:18) =",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Nine ONNX Attention node tests are listed in xfail_issue_onnx123_attention (src/frontends/onnx/tests/tests_python/test_backend.py, tests_expected_to_fail). That marker is built by xfail_test() in src/frontends/onnx/tests/__init__.py, which defaults to strict=True. The tests now pass, so pytest reports XPASS(strict) and fails the job. The queued PR #40703 only changes src/frontends/tensorflow files, so it cannot have caused the failure. The xfail list is stale. The exact master commit that made the variants pass could not be identified: the queue-base commits were hidden by the integrity filter. PR #40125 (Attention-25 window attributes, open) is linked to this signature in memory and is a likely candidate.",
+  "reproduction_steps": "N/A outside CI as-is. Locally: build OpenVINO with the Python API and ONNX frontend tests, then run pytest on src/frontends/onnx/tests/tests_python/test_backend.py with -k attention and -rxX. Expect XPASS(strict) for the nine listed variants.",
+  "recommended_actions": [
+    "Remove the nine now-passing entries from xfail_issue_onnx123_attention in src/frontends/onnx/tests/tests_python/test_backend.py (around lines 727-740): test_attention_3d_local_window_cpu, test_attention_bidirectional_window_cpu, test_attention_local_window_cpu, test_attention_local_window_ext_cache_rank2_mask_cpu, test_attention_local_window_ext_cache_rank3_head_mask_cpu, test_attention_local_window_ext_cache_rank4_batch_mask_cpu, test_attention_local_window_gqa_rank4_mask_cpu, test_attention_local_window_rank1_boolean_mask_cpu, test_attention_local_window_with_past_cpu.",
+    "Keep the three still-failing entries xfailed (test_attention_4d_causal_nonpad_negative_offset_structural_empty_expanded_cpu, test_attention_4d_causal_padded_kv_bf16_expanded_cpu, test_attention_local_window_gqa_rank4_mask_expanded_cpu). They were XFAIL in this run.",
+    "Land the marker cleanup together with the change that makes these tests pass (ONNX FE owners, for example PR #40125 reviewers), or on master before the queue run is retried.",
+    "Do not re-run the failed jobs or re-queue PR #40703 before the stale markers are removed. The failure is deterministic and will repeat."
+  ],
+  "prevention_strategies": "When a change makes ONNX backend tests pass, remove their entries from the xfail lists in the same PR. Strict xfail turns a fix into a CI failure. Consider strict=False for xfail groups whose behaviour is still changing, as the Cast infinity group already does.",
+  "historical_context": "Signature 72106ca6f042ea40 was recorded earlier: first_seen 2026-12-18T21:18:02Z, then runs 50376674313 and 50377701076, then run 52574320876 at 2026-12-29T18:47:00Z (PR #40125 and PR #41175). This run is the fourth occurrence. Related pattern 6832b11d6729e982 (strict XPASS on bfloat16 and float16 backend tests, count 9) and pattern dfef425ba2a21c05 (strict XPASS on Cast, CastLike and QLinearMatMul) are different signatures."
+}
