@@ -16,6 +16,23 @@ namespace ov::util {
 constexpr const char* trace_model_name_key = "model_name";
 
 /**
+ * @brief Converts a value of ov::trace_model_info to its property type.
+ *
+ * @param value Property value. Python dictionaries arrive as ov::AnyMap.
+ * @return Trace model information.
+ */
+inline std::map<std::string, std::string> to_trace_model_info(const ov::Any& value) {
+    if (!value.is<ov::AnyMap>()) {
+        return value.as<std::map<std::string, std::string>>();
+    }
+    auto info = std::map<std::string, std::string>{};
+    for (const auto& [key, item] : value.as<ov::AnyMap>()) {
+        info.emplace(key, item.as<std::string>());
+    }
+    return info;
+}
+
+/**
  * @brief Gets the model name from ov::trace_model_info in the configuration.
  *
  * @param config Input configuration to examine.
@@ -26,7 +43,7 @@ inline std::optional<std::string> get_trace_model_name(const ov::AnyMap& config)
     if (info_it == config.end()) {
         return std::nullopt;
     }
-    const auto info = info_it->second.as<std::map<std::string, std::string>>();
+    const auto info = to_trace_model_info(info_it->second);
     const auto name_it = info.find(trace_model_name_key);
     return name_it == info.end() || name_it->second.empty() ? std::nullopt : std::make_optional(name_it->second);
 }
@@ -40,7 +57,7 @@ inline std::optional<std::string> get_trace_model_name(const ov::AnyMap& config)
 inline void set_trace_model_name(ov::AnyMap& config, const std::string& model_name) {
     auto info = std::map<std::string, std::string>{};
     if (const auto info_it = config.find(ov::trace_model_info.name()); info_it != config.end()) {
-        info = info_it->second.as<std::map<std::string, std::string>>();
+        info = to_trace_model_info(info_it->second);
     }
     info[trace_model_name_key] = model_name;
     config[ov::trace_model_info.name()] = std::move(info);

@@ -127,6 +127,17 @@ TEST(ModelNameTest, ModelNameInConfigOverridesFriendlyName) {
     EXPECT_EQ(model->get_friendly_name(), "org/model");
 }
 
+TEST(ModelNameTest, ModelNameCanBeGivenAsAnyMap) {
+    auto core = ov::test::utils::PluginCache::get().core("TEMPLATE");
+    const ov::AnyMap config{{ov::trace_model_info.name(), ov::AnyMap{{"model_name", "any/id"}}}};
+    auto compiled = core->compile_model(make_named_model("org/model"), "TEMPLATE", config);
+    EXPECT_EQ(compiled.get_property(ov::model_name), "any/id");
+
+    std::stringstream blob;
+    compiled.export_model(blob);
+    EXPECT_EQ(core->import_model(blob, "TEMPLATE", config).get_property(ov::model_name), "any/id");
+}
+
 TEST(ModelNameTest, ExportedBlobKeepsNameAndImportCanOverrideIt) {
     auto core = ov::test::utils::PluginCache::get().core("TEMPLATE");
     std::stringstream blob;
