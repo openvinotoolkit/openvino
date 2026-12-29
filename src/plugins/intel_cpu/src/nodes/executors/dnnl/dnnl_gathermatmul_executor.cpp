@@ -114,9 +114,8 @@ bool GatherMatmulDnnlExecutor::update(const MemoryArgs& memory) {
     if (m_expertParallelOk) {
         // Only one of the two paths runs in an execute() call, so they share one scratchpad region.
         totalSize = std::max(totalSize, m_epSlots * m_epSlotBytes);
-        // Reserve the largest task list, so that execute() does not allocate: a gather index that receives r rows
-        // makes ceil(r / kExpertRowsPerTask) tasks, so there are at most one task per gather index plus one per
-        // kExpertRowsPerTask rows over all gather indices.
+        // Reserve the largest task list, so that execute() does not allocate: at most one task per used gather
+        // index plus one per kExpertRowsPerTask routed rows.
         const auto& indexShape = memory.at(ARG_SRC_1)->getStaticDims();
         const size_t routed_rows = indexShape[0] * indexShape[1];
         const size_t gather_axis_size = m_weightsMemory->getStaticDims()[0];
@@ -125,8 +124,7 @@ bool GatherMatmulDnnlExecutor::update(const MemoryArgs& memory) {
     auto scratchPadDesc = creatorsMap.at(LayoutType::ncsp)->createSharedDesc(ov::element::u8, Shape({totalSize}));
     m_tmpInpBuffer = m_context->getScratchPad()->createScratchPadMem(scratchPadDesc);
 
-    // The expert-parallel path runs only its one-core GEMMs, created once for all task heights: report the
-    // implementation of the first one, so that the execution graph shows which path the node took. The
+    // Report the implementation of the expert-parallel GEMMs, so that the execution graph shows the path. The
     // per-gather-index loop creates its GEMMs in execute(), each sized to the rows its gather index receives, so the
     // oneDNN primitive that will run is not known here. DNNL_VERBOSE reports the implementation.
     m_implType = m_expertParallelOk ? m_epGemms.front()->get_impl_type() : impl_desc_type::unknown;
@@ -167,18 +165,14 @@ bool GatherMatmulDnnlExecutor::initExpertParallel(size_t K,
     for (const auto& gemm : m_epGemms) {
         max_scratchpad = std::max(max_scratchpad, gemm->scratchpad_size());
     }
-    // One region per slot: the gathered input rows, the output rows, and the GEMM's scratchpad. The size does not
-    // depend on the input length, because a task never has more than kExpertRowsPerTask rows. The output follows
-    // the destination precision, which may differ from the source (e.g. bf16 -> f32).
+    // A task never has more than kExpertRowsPerTask rows, so the size does not depend on the input length. The
+    // output follows the destination precision, which can differ from the source (bf16 to f32, for example).
     m_epInBytes = rnd_up(kExpertRowsPerTask * K * src_precision.size(), 64);
     m_epOutBytes = rnd_up(kExpertRowsPerTask * N * dst_precision.size(), 64);
     m_epSlotBytes = m_epInBytes + m_epOutBytes + rnd_up(max_scratchpad, 64);
     // execute() runs exactly this many slots, so a slot index always names a valid region, whatever number of
     // threads the parallel region gets.
     const auto slots = static_cast<size_t>(parallel_get_max_threads());
-    // The one-core GEMMs come from the runtime cache, so nodes with the same key share them. Each GEMM keeps the
-    // arguments and the stream of every slot, and reserve_single_thread_slots() creates only the missing ones, so
-    // execute() creates none.
     for (const auto& gemm : m_epGemms) {
         gemm->reserve_single_thread_slots(slots);
     }
@@ -241,14 +235,12 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
                                 " for m ",
                                 m);
                 auto& index = elements_per_gather_indx[gather_axis_index];
-                gather_idx_map[gather_axis_index * M + index] = {m, i};
+                gather_idx_map[gather_axis_index * M + index] = {static_cast<int32_t>(m), static_cast<int32_t>(i)};
                 index++;
             }
         }
 
-        // No row threshold: on a 128-expert top-8 int4 MoE the expert-parallel path gave a shorter time to first
-        // token at every input length from 2 to 128 rows, on 32 and on 96 cores (1.5 times at 2 rows). A single
-        // row (M == 1) runs the GEMV below.
+        // No row threshold: the path was faster at every measured row count above one.
         if (m_expertParallelOk) {
             executeExpertParallel(memory, gather_idx_map, elements_per_gather_indx, M);
             return;
@@ -398,12 +390,10 @@ void GatherMatmulDnnlExecutor::executeExpertParallel(const MemoryArgs& memory,
     const auto zp_offset = OffsetHelper::createOffsetHelper(m_zpMemory);
 
     const size_t element_size = srcMem->getDesc().getPrecision().size();
-    // The GEMM output follows the ARG_DST precision, which may differ from the source (e.g. bf16 -> f32)
     const size_t dst_element_size = dstMem->getDesc().getPrecision().size();
     const size_t K_size = srcMem->getStaticDims().back();
     const size_t N_size = dstMem->getStaticDims().back();
 
-    // update() reserved the largest task list, so clear() and push_back() do not allocate.
     m_epTasks.clear();
     for (size_t gather_index = 0; gather_index < rows_per_gather_index.size(); gather_index++) {
         const auto rows = static_cast<size_t>(rows_per_gather_index[gather_index]);
@@ -411,9 +401,7 @@ void GatherMatmulDnnlExecutor::executeExpertParallel(const MemoryArgs& memory,
             m_epTasks.push_back({gather_index, start, std::min(kExpertRowsPerTask, rows - start)});
         }
     }
-    // Largest tasks first, so the tasks that start last are short and the threads finish close together. The
-    // (gather_index, start) tie-breaker gives the same order as a stable sort of the list above, and std::sort needs
-    // no scratch allocation (std::stable_sort does).
+    // Largest tasks first, so the threads finish close together.
     std::sort(m_epTasks.begin(), m_epTasks.end(), [](const ExpertTask& a, const ExpertTask& b) {
         return std::tie(b.rows, a.gather_index, a.start) < std::tie(a.rows, b.gather_index, b.start);
     });

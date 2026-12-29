@@ -77,9 +77,8 @@ protected:
     void SetUp() override;
 };
 
-// The fixtures above with inputs that have a different scale and pattern in every row. A row that receives
-// the result of another row then misses the reference by far more than the bf16 tolerance. With the
-// small-range inputs every row has about the same mean, so such a mix-up can stay inside the tolerance.
+// The fixtures above with inputs that have their own scale and column pattern in every row, so a row placed in the
+// wrong task changes the result.
 class MoESubgraphRowPatternTest : public MoESubgraphTest {
 protected:
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
@@ -89,9 +88,8 @@ protected:
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
 };
 
-// Several infer requests of one compiled model running at the same time. The fixtures are the two above. The
-// tests run with more than one stream, so the requests execute on different graphs concurrently, each graph
-// with its own GatherMatmul executors, over the same weights.
+// Several infer requests of one compiled model that run at the same time on different streams, each with its own
+// GatherMatmul executors over the same weights.
 class MoEParallelRequestsTest : public MoESubgraphSmallInputsTest {};
 class MoECompressedWeightsParallelRequestsTest : public MoECompressedWeightsSubgraphTest {};
 } // namespace ov::test

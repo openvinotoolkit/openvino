@@ -15,6 +15,7 @@
 #include "u3_symmetric_zero_point.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/fusing_test_utils.hpp"
+#include "utils/precision_support.h"
 
 using namespace CPUTestUtils;
 
@@ -273,9 +274,8 @@ void generate_small_range_inputs(std::map<std::shared_ptr<ov::Node>, ov::Tensor>
 }  // namespace
 
 namespace {
-// One input whose element (row r, column k) is (0.125 + ((29 * k + 7 * r) % 17) / 8) * (0.25 + ((5 * r) % 13) / 8):
-// positive like the small-range inputs, but every row has its own scale (0.25 to 1.75) and column pattern. Rows 64
-// apart differ in scale by at least 1.55 times and rows 128 apart by at least 1.27 times.
+// Positive inputs like the small-range ones, but every row has its own scale and column pattern, so a row placed in
+// the wrong task changes the result.
 void generate_row_pattern_inputs(std::map<std::shared_ptr<ov::Node>, ov::Tensor>& inputs,
                                  const std::shared_ptr<ov::Model>& function,
                                  const std::vector<ov::Shape>& targetInputStaticShapes) {
@@ -329,7 +329,10 @@ void MoECompressedWeightsSubgraphTest::check_results() {
     EXPECT_EQ(gather_mm_nodes.size(), expected_gather_mm_count);
 
     const ov::element::Type compressed_weights_precision = std::get<3>(test_param);
-    const bool use_matmul_decompression_impl = std::get<11>(test_param);
+    bool use_matmul_decompression_impl = std::get<11>(test_param);
+#if defined(OPENVINO_ARCH_X86_64)
+    use_matmul_decompression_impl = use_matmul_decompression_impl && ov::intel_cpu::hasAvx2Support();
+#endif
     for (const auto& gather_mm_node : gather_mm_nodes) {
         const auto& expected_weights_precision = use_matmul_decompression_impl
                                                         ? compressed_weights_precision

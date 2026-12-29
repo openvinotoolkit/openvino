@@ -42,8 +42,8 @@ struct InnerProductKey {
     // For callers that run exec(arg_set, ...) from several threads at once: each argument set gets its own
     // scratchpad.
     bool concurrent = false;
-    // One-core mode: the primitive is built for a single thread and takes its scratchpad from the caller, so
-    // several threads can run it at the same time, each with its own slot (see exec_single_thread()).
+    // One-core mode: the primitive runs on the calling thread and takes its scratchpad from the caller, so several
+    // threads can run it at the same time, each with its own slot (see exec_single_thread()).
     bool single_thread = false;
 
     [[nodiscard]] size_t hash() const;
@@ -78,9 +78,8 @@ public:
     void reserve_arg_sets(size_t arg_sets);
     void exec(size_t arg_set, void* src, void* dst, void* weight, void* bias, void* scale, void* zp);
 
-    // One-core inner product (InnerProductKey::single_thread): makes sure that `slots` threads can run it at the same
-    // time. Each slot has its own arguments and its own single-thread stream. The object comes from the runtime cache,
-    // so all the nodes with the same key share the slots, and the call creates only the missing ones. Not
+    // Makes sure that `slots` threads can run a one-core inner product at the same time. The object comes from the
+    // runtime cache, so the nodes with the same key share the slots, and the call creates only the missing ones. Not
     // thread-safe: call it before the parallel region.
     void reserve_single_thread_slots(size_t slots);
 
@@ -88,14 +87,13 @@ public:
         return m_slots.size();
     }
 
-    // Size of the scratchpad that the caller gives exec_single_thread(). Zero for a full-machine inner product.
+    // Bytes of the scratchpad that exec_single_thread() takes. Zero for a full-machine inner product.
     [[nodiscard]] size_t scratchpad_size() const {
         return m_single_thread ? m_scratchpad_md.get_size() : 0;
     }
 
-    // Runs a one-core inner product on the calling thread with the arguments and the stream of `slot`. Several
-    // threads may run the same object at the same time when each one uses its own slot (below
-    // single_thread_slots()) and its own scratchpad of scratchpad_size() bytes.
+    // Runs on the calling thread with the arguments and the stream of `slot`. Threads that run at the same time
+    // need different slots and different scratchpads.
     void exec_single_thread(size_t slot,
                             void* src,
                             void* dst,
@@ -137,10 +135,8 @@ private:
     dnnl::primitive_attr m_attr;
     std::vector<std::unordered_map<int, dnnl::memory>> m_args;
 
-    // The arguments and the stream of one exec_single_thread() slot. `memory` owns the oneDNN memory objects, with
-    // empty data handles. `c_args` holds the same objects in the form that dnnl_primitive_execute() takes, so
-    // exec_single_thread() only sets the data handles and allocates nothing (the C++ primitive::execute() builds
-    // a new argument vector on every call).
+    // One exec_single_thread() slot. `c_args` holds the `memory` objects in the form that dnnl_primitive_execute()
+    // takes, so a call only sets the data handles: primitive::execute() would build the arguments again every time.
     struct SingleThreadSlot {
         std::unordered_map<int, dnnl::memory> memory;
         std::vector<dnnl_exec_arg_t> c_args;

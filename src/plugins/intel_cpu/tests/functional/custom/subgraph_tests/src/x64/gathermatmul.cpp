@@ -96,10 +96,8 @@ const std::vector<MoeTestShapeParams> moe_params_all_experts = {
     },
 };
 
-// Row counts on both sides of the 64-row task size that splits an expert's rows into tasks for the AMX bf16
-// expert-parallel path. Top-k equals the number of experts, so every expert receives every row: 63 and 64 rows
-// make one task, 65 rows make a 64-row task and a 1-row task, 128 rows make two full tasks, and 129 rows make two
-// full tasks and a 1-row task. Run with row-pattern inputs (see MoESubgraphRowPatternTest).
+// Row counts on both sides of the 64-row task size of the expert-parallel path. Top-k equals the number of experts,
+// so every expert receives every row.
 const std::vector<MoeTestShapeParams> moe_params_expert_task_edges = {
     {
         {{-1, -1, 64}, {{1, 63, 64}, {1, 64, 64}, {1, 65, 64}, {1, 128, 64}, {1, 129, 64}}},  // data_shape
@@ -109,8 +107,7 @@ const std::vector<MoeTestShapeParams> moe_params_expert_task_edges = {
     },
 };
 
-// A 128-expert top-8 model whose input length changes from long to short to medium, so the work areas of the
-// expert-parallel path, sized for one length, must be resized for the next. Run with small-range inputs.
+// The input length changes from long to short to medium, so the expert-parallel work areas must follow it.
 const std::vector<MoeTestShapeParams> moe_params_expert_parallel_reshape = {
     {
         {{-1, -1, 64}, {{1, 2048, 64}, {1, 70, 64}, {1, 700, 64}}},  // long, then short, then medium
@@ -120,10 +117,8 @@ const std::vector<MoeTestShapeParams> moe_params_expert_parallel_reshape = {
     },
 };
 
-// Requests of one compiled model running at the same time (see MoEParallelRequestsTest). One request per input
-// below, more requests than streams. The first case uses the task-edge row counts, the second a 128-expert
-// top-8 model with long and short inputs and a single row, so requests that overlap run different task
-// layouts, different GEMM heights and the single-row GEMV path.
+// One request per input, more requests than streams, so requests that overlap run different task layouts, GEMM
+// heights and the single-row GEMV path.
 const std::vector<MoeTestShapeParams> moe_params_parallel_requests = {
     {
         {{-1, -1, 64}, {{1, 63, 64}, {1, 64, 64}, {1, 65, 64}, {1, 128, 64}, {1, 129, 64}}},  // data_shape
@@ -139,11 +134,8 @@ const std::vector<MoeTestShapeParams> moe_params_parallel_requests = {
     },
 };
 
-// Decode with several users on one model: each user gives one row (shape [users, 1, hidden]), so a 128-expert
-// top-8 model gives most experts no row or one to three rows. The AMX bf16 expert-parallel path then runs many
-// small tasks of different heights in one step, which the long-sequence cases above do not produce. The user
-// count changes between inferences and includes one user (the single-row GEMV path) between two batched steps.
-// Run with small-range inputs.
+// Decode with several users: one row per user, so most experts get zero to three rows and one step runs many small
+// tasks. One user (the single-row GEMV path) comes between two batched steps.
 const std::vector<MoeTestShapeParams> moe_params_multi_user_decode = {
     {
         {{-1, -1, 64}, {{2, 1, 64}, {8, 1, 64}, {17, 1, 64}, {1, 1, 64}, {32, 1, 64}, {64, 1, 64}}},  // data_shape
@@ -462,8 +454,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MoeCompressedWeights_expert_parallel_reshape,
                          MoECompressedWeightsSubgraphTest::getTestCaseName);
 
 namespace {
-// The expert-parallel path runs only with bf16 inference, and the suites above already cover u3 with f32 inference
-// and activation quantization. Without bf16 hardware, f32 without activation quantization.
+// The expert-parallel path needs bf16 inference. On hardware without bf16, the suite runs f32 without activation
+// quantization, which the suites above do not cover for u3.
 std::vector<ov::AnyMap> generate_expert_parallel_u3_config() {
     if (ov::with_cpu_x86_bfloat16()) {
         return {{{ov::hint::inference_precision.name(), ov::element::bf16}}};
@@ -522,9 +514,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MoeCompressedWeights_parallel_requests,
                          MoECompressedWeightsParallelRequestsTest::getTestCaseName);
 
 namespace {
-// True when the GatherMatmul nodes must take the AMX bf16 expert-parallel path: bf16 inference, the threadpool
-// runtime, which the one-core GEMMs need, and AMX allowed by oneDNN. The executor asks oneDNN through the same helper,
-// so ONEDNN_MAX_CPU_ISA limits the expectation as it limits the executor.
+// True when the GatherMatmul nodes must take the expert-parallel path: bf16 inference, the threadpool runtime, and
+// AMX allowed by oneDNN (the same helper as the executor, so ONEDNN_MAX_CPU_ISA applies to both).
 bool expert_parallel_expected(const ov::AnyMap& configuration) {
 #if OV_THREAD == OV_THREAD_TBB_ADAPTIVE
     const auto precision = configuration.find(ov::hint::inference_precision.name());
@@ -536,9 +527,8 @@ bool expert_parallel_expected(const ov::AnyMap& configuration) {
 #endif
 }
 
-// The expert-parallel path and the per-gather-index loop give the same values, so a comparison with the reference
-// passes on either one. Each GatherMatmul node of the last inference must report the implementation of the
-// expert-parallel GEMMs, an AMX one. The per-gather-index loop reports an "unknown" one.
+// Both paths give the same values, so the reference comparison cannot tell them apart. The per-gather-index loop
+// reports an "unknown" implementation.
 void expect_expert_parallel_path(const ov::CompiledModel& compiled_model) {
     size_t gather_matmuls = 0;
     for (const auto& node : compiled_model.get_runtime_model()->get_ops()) {
