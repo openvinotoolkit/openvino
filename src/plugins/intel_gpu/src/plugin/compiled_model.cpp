@@ -7,6 +7,7 @@
 #include <sys/types.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <pugixml.hpp>
 #include <sstream>
@@ -187,7 +188,16 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
     {
         std::string blob_model_name;
         if (requirements_version == legacy_model_name_version) {
-            ib >> blob_model_name;
+            // Read in chunks so a forged length cannot allocate much more than the blob holds.
+            size_t size = 0;
+            ib >> size;
+            std::array<char, 4096> chunk;
+            while (size > 0) {
+                const auto count = std::min(size, chunk.size());
+                ib >> cldnn::make_data(chunk.data(), count);
+                blob_model_name.append(chunk.data(), count);
+                size -= count;
+            }
         }
         set_model_name(model_name.value_or(blob_model_name));
     }

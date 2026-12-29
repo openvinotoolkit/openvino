@@ -216,6 +216,23 @@ TEST_F(TestPropertiesGPU, LegacyBlobWithoutModelNameIsImported) {
     OV_ASSERT_NO_THROW(imported.create_infer_request().infer());
 }
 
+TEST_F(TestPropertiesGPU, LegacyBlobWithForgedModelNameLengthIsRejected) {
+    ov::Core core;
+    auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU, ov::intel_gpu::export_hsm_format(false));
+    const auto requirements = compiled.get_property(ov::runtime_requirements);
+    std::stringstream stream;
+    compiled.export_model(stream);
+    auto blob = stream.str();
+
+    const auto requirements_pos = blob.find(requirements);
+    ASSERT_NE(requirements_pos, std::string::npos);
+    const uint64_t forged_size = uint64_t{1} << 40;
+    std::memcpy(&blob[requirements_pos + requirements.size()], &forged_size, sizeof(forged_size));
+
+    std::stringstream forged{blob};
+    OV_EXPECT_THROW_HAS_SUBSTRING(core.import_model(forged, ov::test::utils::DEVICE_GPU), ov::Exception, "Failed to read");
+}
+
 TEST_F(TestPropertiesGPU, HsmBlobWithoutModelNameSectionIsImported) {
     ov::Core core;
     auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU, ov::intel_gpu::export_hsm_format(true));
