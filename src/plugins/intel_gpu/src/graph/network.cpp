@@ -370,36 +370,69 @@ void network::validate_primitives() {
 
 void network::preallocate_shape_info_buffers() {
     GPU_DEBUG_DEFINE_MEM_LOGGER("preallocate_shape_info_buffers");
-    int64_t sum = 0;
+    auto& engine = get_engine();
+    const bool stage_to_device = should_stage_shape_info_to_device(engine, get_stream());
 
-    /* Use 512 byte alignment for performance */
-    const int alignment = 512;
+    const int64_t legacy_alignment = 512;
+    int64_t device_sum = 0;
+    int64_t staging_sum = 0;
 
     for (const auto& prim : _exec_order) {
-        const auto& node = prim->get_node();
-        int64_t shape_elements = align_to(node.get_total_shape_info_size(), alignment);
-        sum += shape_elements;
+        const int64_t raw_elements = prim->get_node().get_total_shape_info_size();
+        if (raw_elements == 0) {
+            continue;
+        }
+        if (stage_to_device) {
+            const int64_t slot_elems = align_to(raw_elements, kShapeInfoElementAlignment);
+            device_sum += slot_elems * static_cast<int64_t>(kShapeInfoDeviceSlots);
+            staging_sum += slot_elems * static_cast<int64_t>(kShapeInfoStagingSlots);
+        } else {
+            device_sum += align_to(raw_elements, legacy_alignment);
+        }
     }
 
-    if (sum == 0) {
+    if (device_sum == 0) {
         return;
     }
 
-    auto& engine = get_engine();
-    _shape_info_ptr = engine.allocate_memory(layout{{sum}, data_types::i32, format::bfyx}, false);
-    size_t offset = 0;
-    for (const auto& prim : _exec_order) {
-        const auto& node = prim->get_node();
-        const int64_t shape_elements = node.get_total_shape_info_size();
+    if (stage_to_device) {
+        _shape_info_ptr = engine.allocate_memory(layout{{device_sum}, data_types::i32, format::bfyx}, allocation_type::usm_device, false);
+        _shape_info_staging_ptr = engine.allocate_memory(layout{{staging_sum}, data_types::i32, format::bfyx}, allocation_type::usm_host, false);
+    } else {
+        _shape_info_ptr = engine.allocate_memory(layout{{device_sum}, data_types::i32, format::bfyx}, false);
+        _shape_info_staging_ptr = nullptr;
+    }
 
+    size_t device_byte_offset = 0;
+    size_t staging_byte_offset = 0;
+    for (const auto& prim : _exec_order) {
+        const int64_t shape_elements = prim->get_node().get_total_shape_info_size();
         if (shape_elements == 0) {
             continue;
         }
 
-        auto new_mem = engine.create_subbuffer(*_shape_info_ptr, layout{{shape_elements}, data_types::i32, format::bfyx}, offset);
-        prim->set_shape_info_memory(new_mem);
+        if (stage_to_device) {
+            const int64_t slot_elems = align_to(shape_elements, kShapeInfoElementAlignment);
+            const size_t slot_byte_stride = static_cast<size_t>(slot_elems) * sizeof(int32_t);
+            std::array<memory::ptr, kShapeInfoDeviceSlots> dev_slots{};
+            for (size_t slot_idx = 0; slot_idx < kShapeInfoDeviceSlots; ++slot_idx) {
+                dev_slots[slot_idx] = engine.create_subbuffer(*_shape_info_ptr,
+                                                              layout{{shape_elements}, data_types::i32, format::bfyx},
+                                                              device_byte_offset + slot_idx * slot_byte_stride);
+            }
+            auto new_staging_mem =
+                engine.create_subbuffer(*_shape_info_staging_ptr,
+                                        layout{{shape_elements * static_cast<int64_t>(kShapeInfoStagingSlots)}, data_types::i32, format::bfyx},
+                                        staging_byte_offset);
+            prim->set_shape_info_memory(dev_slots, std::move(new_staging_mem));
 
-        offset += align_to(shape_elements, alignment) * sizeof(int32_t);
+            device_byte_offset += slot_byte_stride * kShapeInfoDeviceSlots;
+            staging_byte_offset += slot_byte_stride * kShapeInfoStagingSlots;
+        } else {
+            auto new_mem = engine.create_subbuffer(*_shape_info_ptr, layout{{shape_elements}, data_types::i32, format::bfyx}, device_byte_offset);
+            prim->set_shape_info_memory(std::move(new_mem), nullptr);
+            device_byte_offset += static_cast<size_t>(align_to(shape_elements, legacy_alignment)) * sizeof(int32_t);
+        }
     }
 }
 

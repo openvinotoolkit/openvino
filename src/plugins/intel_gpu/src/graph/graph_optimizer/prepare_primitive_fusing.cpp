@@ -31,6 +31,7 @@
 #include "lrn_inst.h"
 #include "mvn_inst.h"
 #include "normalize_inst.h"
+#include "paged_causal_conv1d_inst.h"
 #include "pass_manager.h"
 #include "permute_inst.h"
 #include "pooling_inst.h"
@@ -38,6 +39,7 @@
 #include "proposal_inst.h"
 #include "quantize_inst.h"
 #include "reduce_inst.h"
+#include "registry/registry.hpp"
 #include "resample_inst.h"
 #include "reshape_inst.h"
 #include "reverse_sequence_inst.h"
@@ -53,7 +55,6 @@
 #include "space_to_depth_inst.h"
 #include "strided_slice_inst.h"
 #include "swiglu_inst.h"
-#include "registry/registry.hpp"
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #include <impls/onednn/utils.hpp>
 #endif
@@ -1109,6 +1110,14 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             should_fuse |= input.is_type<strided_slice>();
 
             should_fuse |= input.is_type<lora>() && lora_supports_fusings(input.as<lora>());
+
+            should_fuse |= input.is_type<swiglu>();
+
+            should_fuse |= input.is_type<paged_causal_conv1d>() && input.as<paged_causal_conv1d>().get_primitive()->dilation == 1 &&
+                           !input.has_fused_primitives() && activation_node.get_dependencies().size() == 1 && !activation_node.has_fused_primitives() &&
+                           !activation_node.get_primitive()->additional_params_input.is_valid() && input.get_output_layout(0).format == format::bfyx &&
+                           one_of(input.get_output_layout(0).data_type, {data_types::f16, data_types::f32}) &&
+                           activation_node.get_output_layout(0).data_type == input.get_output_layout(0).data_type;
 
             bool legacy_fusion = activation_node.get_dependencies().size() == 1 &&
                                  !input.can_be_optimized() &&
