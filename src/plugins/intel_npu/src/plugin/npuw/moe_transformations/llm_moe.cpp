@@ -6,10 +6,12 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "../lazy_tensor.hpp"
 #include "../logging.hpp"
 #include "../partitioning/patterns/fold_const.hpp"
 #include "../partitioning/patterns/moe.hpp"
@@ -44,45 +46,55 @@
 
 namespace {
 
-// The fusion re-creates weight Constants as buffer-sharing reshapes without their weightless cache
-// attribute, which makes NPUW deep-copy every one of them. Same buffer means same file offset, so
-// put the attribute back on Constants which share a buffer with an original one.
-struct OriginalWeightAttr {
-    ov::WeightlessCacheAttribute attr;
+// The fusion re-creates weight Constants as buffer-sharing reshapes. It drops their weightless cache
+// attribute, which makes NPUW deep-copy every one of them: same buffer means same file offset, so put
+// the attribute back on Constants which share a buffer with an original one. It also changes their
+// shape: tag the original one, so the weights bank shares the allocation with the stages which keep
+// the original Constant (see kOriginalShapeRtInfo).
+struct OriginalWeight {
+    std::optional<ov::WeightlessCacheAttribute> attr;
+    ov::element::Type type;
+    ov::Shape shape;
     std::size_t byte_size;
 };
 
-std::unordered_map<const void*, OriginalWeightAttr> collect_weightless_attrs(const std::shared_ptr<ov::Model>& model) {
-    std::unordered_map<const void*, OriginalWeightAttr> attrs;
+std::unordered_map<const void*, OriginalWeight> collect_original_weights(const std::shared_ptr<ov::Model>& model) {
+    std::unordered_map<const void*, OriginalWeight> weights;
     for (const auto& op : model->get_ops()) {
         auto c = ov::as_type_ptr<ov::op::v0::Constant>(op);
-        if (!c) {
+        if (!c || c->get_data_ptr() == nullptr) {
             continue;
         }
         const auto& rt_info = c->get_rt_info();
         auto it = rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static());
+        std::optional<ov::WeightlessCacheAttribute> attr;
         if (it != rt_info.end()) {
-            attrs.emplace(c->get_data_ptr(),
-                          OriginalWeightAttr{it->second.as<ov::WeightlessCacheAttribute>(), c->get_byte_size()});
+            attr = it->second.as<ov::WeightlessCacheAttribute>();
         }
+        weights.emplace(c->get_data_ptr(),
+                        OriginalWeight{attr, c->get_element_type(), c->get_shape(), c->get_byte_size()});
     }
-    return attrs;
+    return weights;
 }
 
-void restore_weightless_attrs(const std::shared_ptr<ov::Model>& model,
-                              const std::unordered_map<const void*, OriginalWeightAttr>& attrs) {
+void restore_original_weights(const std::shared_ptr<ov::Model>& model,
+                              const std::unordered_map<const void*, OriginalWeight>& weights) {
     for (const auto& op : model->get_ops()) {
         auto c = ov::as_type_ptr<ov::op::v0::Constant>(op);
         if (!c) {
             continue;
         }
-        auto& rt_info = c->get_rt_info();
-        if (rt_info.count(ov::WeightlessCacheAttribute::get_type_info_static())) {
+        auto it = weights.find(c->get_data_ptr());
+        if (it == weights.end() || it->second.byte_size != c->get_byte_size()) {
             continue;
         }
-        auto it = attrs.find(c->get_data_ptr());
-        if (it != attrs.end() && it->second.byte_size == c->get_byte_size()) {
-            rt_info[ov::WeightlessCacheAttribute::get_type_info_static()] = it->second.attr;
+        const auto& original = it->second;
+        auto& rt_info = c->get_rt_info();
+        if (original.attr && !rt_info.count(ov::WeightlessCacheAttribute::get_type_info_static())) {
+            rt_info[ov::WeightlessCacheAttribute::get_type_info_static()] = *original.attr;
+        }
+        if (original.type == c->get_element_type() && original.shape != c->get_shape()) {
+            rt_info[ov::npuw::weights::kOriginalShapeRtInfo] = original.shape;
         }
     }
 }
@@ -323,7 +335,7 @@ void apply_moe_fusion(const std::shared_ptr<ov::Model>& model) {
                                                                  ov::element::i8};
     const std::vector<ov::element::Type> supported_activation_types{ov::element::f32, ov::element::f16};
 
-    const auto original_attrs = collect_weightless_attrs(model);
+    const auto original_weights = collect_original_weights(model);
 
     ov::pass::Manager manager("NPUW:MoEFusion");
     manager.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(supported_weights_types);
@@ -340,7 +352,7 @@ void apply_moe_fusion(const std::shared_ptr<ov::Model>& model) {
     fusion_manager.register_pass<ov::pass::Validate>();
     fusion_manager.run_passes(model);
     validate_moe_fused(model);
-    restore_weightless_attrs(model, original_attrs);
+    restore_original_weights(model, original_weights);
 }
 
 void fuse_requested_stages(const ::intel_npu::Config& cfg,

@@ -3059,6 +3059,43 @@ TEST(SerializationTest, OVTypes_LazyTensor_weightless_mmap_u4_odd_element_count_
     expect_lazy_weightless_mmap_roundtrip(ov::element::u4, ov::Shape{5}, 3, 4, "u4_odd");
 }
 
+// A Reshape is recorded in weightless blobs: after import, it evaluates to the source's weights under its own shape.
+TEST(SerializationTest, OVTypes_LazyTensor_reshape_weightless_mmap_roundtrip) {
+    using namespace ov::npuw::s11n;
+
+    const std::size_t offset = 8;
+    std::vector<uint8_t> payload(8);  // u4 {2, 8}: 16 nibbles -> 8 bytes
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<uint8_t>(0x5Au + i);
+    }
+    auto constant = make_weightless_constant_from_bytes(ov::element::u4, ov::Shape{2, 8}, payload, offset);
+    std::vector<uint8_t> file_bytes(offset, 0xCCu);
+    file_bytes.insert(file_bytes.end(), payload.begin(), payload.end());
+    const ScopedFile weights_file = write_binary_file("reshape", file_bytes);
+
+    auto var = ov::npuw::weights::LazyTensor(constant).reshape(ov::Shape{4, 4});
+    ov::npuw::weights::LazyTensor res;
+    std::stringstream ss;
+    write(ss, var);
+    read(ss, res);
+    ASSERT_TRUE(res.get_source_of_reshape());
+    EXPECT_EQ(res.eval_meta().shape, (ov::Shape{4, 4}));
+    EXPECT_EQ(res.eval_meta().type, ov::element::u4);
+
+    {
+        auto mapped = ov::load_mmap_object(weights_file.path);
+        ASSERT_NE(mapped, nullptr);
+        auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
+        ImportWeightsContext import_ctx{true, weights, weights_file.path.string(), {}, {}};
+        ASSERT_NO_THROW(res.read_weight(import_ctx));
+    }
+
+    const auto evaluated = res.eval();
+    EXPECT_EQ(evaluated.get_shape(), (ov::Shape{4, 4}));
+    ASSERT_EQ(evaluated.get_byte_size(), payload.size());
+    EXPECT_EQ(std::memcmp(evaluated.data(), payload.data(), payload.size()), 0);
+}
+
 TEST(SerializationTest, OVTypes_LazyTensor_weightless_mmap_i4_roundtrip) {
     // 9 nibbles -> 5 bytes
     expect_lazy_weightless_mmap_roundtrip(ov::element::i4, ov::Shape{3, 3}, 0, 8, "i4");

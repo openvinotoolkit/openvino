@@ -28,7 +28,13 @@ class Permute;
 class Convert;
 class Gather;
 class Subtract128;
+class Reshape;
 }  // namespace op
+
+// Set by a transformation which re-creates a weight Constant over the same buffer with another shape.
+// Holds the original ov::Shape: LazyTensor then records the Constant as a Reshape of the original one,
+// so it shares the allocation with the models which kept the original Constant.
+inline constexpr const char* kOriginalShapeRtInfo = "npuw_original_shape";
 
 class LazyTensor {
 public:
@@ -43,7 +49,8 @@ public:
                                    ov::npuw::weights::op::Permute,
                                    ov::npuw::weights::op::Convert,
                                    ov::npuw::weights::op::Gather,
-                                   ov::npuw::weights::op::Subtract128>;
+                                   ov::npuw::weights::op::Subtract128,
+                                   ov::npuw::weights::op::Reshape>;
 
     LazyTensor() = default;
     LazyTensor(const std::shared_ptr<ov::op::v0::Constant>& const_ptr);
@@ -61,9 +68,18 @@ public:
     LazyTensor permute(const std::vector<std::size_t>& axes);
     LazyTensor convert(const ov::element::Type& type);
     LazyTensor subtract_128();
+    // Same data under another shape. The weights bank never allocates a Reshape: it registers the source
+    // on its own and exposes the source's allocation under the new shape.
+    LazyTensor reshape(const ov::Shape& shape) const;
+    // The source of a Reshape, or an empty LazyTensor for any other transformation
+    LazyTensor get_source_of_reshape() const;
+    // A view of the evaluated source of a Reshape under the Reshape's shape
+    ov::Tensor get_reshaped_view_tensor(const ov::Tensor& owner) const;
 
     bool operator==(const LazyTensor& other) const;
     bool operator!=(const LazyTensor& other) const;
+    // True if both refer to the same object, not just to equal transformations
+    bool is_same_object(const LazyTensor& other) const;
 
     ov::Tensor eval() const;
     std::size_t get_hash() const;
@@ -239,6 +255,34 @@ public:
 
 private:
     LazyTensor tensor;
+};
+
+class Reshape {
+    friend struct ov::npuw::weights::LazyTensorImpl;
+
+public:
+    static constexpr std::uint16_t kVersion = 0u;
+
+    Reshape() = default;
+    Reshape(const LazyTensor& source, const ov::Shape& shape);
+
+    const LazyTensor& source() const {
+        return tensor;
+    }
+    std::size_t hash() const;
+    bool operator==(const Reshape& other) const;
+    ov::Tensor eval() const;
+    ov::Tensor view(const ov::Tensor& owner) const;
+    LazyTensor::Meta eval_meta() const;
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
+    void detach();
+    void serialize(ov::npuw::orc::Stream& stream);
+
+private:
+    LazyTensor tensor;
+    ov::Shape shape;
+    // Kept here so the meta is available after the source is detached
+    ov::element::Type type;
 };
 
 class Gather {

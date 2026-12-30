@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -43,6 +44,13 @@ std::vector<float> read_f32(const ov::Tensor& tensor) {
     ov::Tensor host(tensor.get_element_type(), tensor.get_shape());
     tensor.copy_to(host);
     return {host.data<float>(), host.data<float>() + host.get_size()};
+}
+
+// Holds 1, 2, 3, ...
+std::shared_ptr<ov::op::v0::Constant> make_f32_constant(const ov::Shape& shape) {
+    std::vector<float> values(ov::shape_size(shape));
+    std::iota(values.begin(), values.end(), 1.0f);
+    return std::make_shared<ov::op::v0::Constant>(ov::element::f32, shape, values);
 }
 
 void expect_runtime_weight_sources(const TestBank& bank_instance,
@@ -375,6 +383,153 @@ TEST_P(WeightsBankTest, OffDeviceWeightsAreWrittenAsNpuInBothFormats) {
     }
 }
 
+// A Reshape is never allocated: it views the allocation of its source, which the bank registers on its own
+// (here, before the source is registered explicitly).
+TEST_P(WeightsBankTest, ReshapeViewsItsSourceAllocation) {
+    using ov::npuw::weights::LazyTensor;
+
+    const auto& device = GetParam();
+    auto context = std::make_shared<ov::weight_sharing::Context>();
+    TestBank bank(m_core, device, "reshape-bank", context);
+    auto constant = make_f32_constant({2, 4});
+
+    const auto before = m_remote_context->get_statistics_snapshot();
+    const auto view_uid = bank.registerLT(LazyTensor(constant).reshape({4, 2}), device);
+    const auto source_uid = bank.registerLT(LazyTensor(constant), device);
+    ASSERT_NE(view_uid, source_uid);
+    bank.evaluate_and_allocate();
+
+    const auto source = bank.get(source_uid, device);
+    const auto view = bank.get(view_uid, device);
+    EXPECT_EQ(view.get_shape(), (ov::Shape{4, 2}));
+    EXPECT_EQ(tensor_data_ptr(view), tensor_data_ptr(source));
+    EXPECT_EQ(read_f32(view), read_f32(source));
+    EXPECT_EQ(bank.is_remote(view_uid), bank.is_remote(source_uid));
+    EXPECT_EQ(context->m_runtime_sources.size(), 1u);
+    if (device != "CPU") {
+        EXPECT_EQ(m_remote_context->get_statistics_snapshot().created_host_tensors - before.created_host_tensors, 1u);
+    }
+}
+
+// Sharing does not depend on the registration order, nor on evaluating the two in different passes.
+TEST_P(WeightsBankTest, ReshapeSharesWithSourceAcrossEvaluationPasses) {
+    using ov::npuw::weights::Bank;
+    using ov::npuw::weights::LazyTensor;
+
+    const auto& device = GetParam();
+    for (const bool view_first : {false, true}) {
+        SCOPED_TRACE(view_first ? "view first" : "source first");
+        Bank bank(m_core, device, "two-pass-bank");
+        auto constant = make_f32_constant({2, 4});
+        const auto register_source = [&] {
+            return bank.registerLT(LazyTensor(constant), device);
+        };
+        const auto register_view = [&] {
+            return bank.registerLT(LazyTensor(constant).reshape({8}), device);
+        };
+
+        const auto before = m_remote_context->get_statistics_snapshot();
+        const auto first = view_first ? register_view() : register_source();
+        bank.evaluate_and_allocate();
+        const auto second = view_first ? register_source() : register_view();
+        bank.evaluate_and_allocate();
+
+        EXPECT_EQ(tensor_data_ptr(bank.get(first, device)), tensor_data_ptr(bank.get(second, device)));
+        if (device != "CPU") {
+            EXPECT_EQ(m_remote_context->get_statistics_snapshot().created_host_tensors - before.created_host_tensors,
+                      1u);
+        }
+    }
+}
+
+// The same LazyTensor object may be registered both on its own and as the source of a Reshape: the bank must
+// not detach it before it is evaluated.
+TEST_P(WeightsBankTest, ReshapeOfARegisteredObjectKeepsItAttached) {
+    using ov::npuw::weights::Bank;
+    using ov::npuw::weights::LazyTensor;
+
+    const auto& device = GetParam();
+    for (const bool view_first : {false, true}) {
+        SCOPED_TRACE(view_first ? "view first" : "source first");
+        Bank bank(m_core, device, "same-object-bank");
+        const LazyTensor source(make_f32_constant({2, 4}));
+        const auto view = source.reshape({4, 2});
+
+        const auto first = bank.registerLT(view_first ? view : source, device);
+        const auto second = bank.registerLT(view_first ? source : view, device);
+        ASSERT_NO_THROW(bank.evaluate_and_allocate());
+
+        EXPECT_EQ(read_f32(bank.get(first, device)), (std::vector<float>{1, 2, 3, 4, 5, 6, 7, 8}));
+        EXPECT_EQ(tensor_data_ptr(bank.get(first, device)), tensor_data_ptr(bank.get(second, device)));
+    }
+}
+
+// What the MoE fusion produces: a Constant re-created over the original buffer with another shape, tagged with the
+// original shape. It shares the allocation with the original Constant.
+TEST_P(WeightsBankTest, TaggedReshapedConstantSharesWithOriginal) {
+    using ov::npuw::weights::Bank;
+    using ov::npuw::weights::LazyTensor;
+
+    const auto& device = GetParam();
+    auto original = make_f32_constant({2, 4});
+    auto reshaped = std::make_shared<ov::op::v0::Constant>(*original, ov::Shape{8});
+    reshaped->get_rt_info()[ov::npuw::weights::kOriginalShapeRtInfo] = original->get_shape();
+
+    Bank bank(m_core, device, "tagged-bank");
+    const auto before = m_remote_context->get_statistics_snapshot();
+    const auto original_uid = bank.registerLT(LazyTensor(original), device);
+    const auto reshaped_uid = bank.registerLT(LazyTensor(reshaped), device);
+    bank.evaluate_and_allocate();
+
+    EXPECT_EQ(bank.get(reshaped_uid, device).get_shape(), (ov::Shape{8}));
+    EXPECT_EQ(tensor_data_ptr(bank.get(original_uid, device)), tensor_data_ptr(bank.get(reshaped_uid, device)));
+    if (device != "CPU") {
+        EXPECT_EQ(m_remote_context->get_statistics_snapshot().created_host_tensors - before.created_host_tensors, 1u);
+    }
+}
+
+// Views are not written as tensors: both serializers write the same table, and every reader restores the views
+// over the restored source.
+TEST_P(WeightsBankTest, ViewsSurviveBankRoundtripInBothFormats) {
+    using ov::npuw::s11n::read;
+    using ov::npuw::s11n::write;
+    using ov::npuw::weights::Bank;
+    using ov::npuw::weights::LazyTensor;
+
+    const auto& device = GetParam();
+    auto constant = make_f32_constant({2, 4});
+    Bank legacy(m_core, device, "legacy-views");
+    Bank shared(m_core, device, "shared-views", std::make_shared<ov::weight_sharing::Context>());
+    UID_Type source_uid = -1;
+    UID_Type view_uid = -1;
+    for (Bank* bank : {&legacy, &shared}) {
+        source_uid = bank->registerLT(LazyTensor(constant), device);
+        view_uid = bank->registerLT(LazyTensor(constant).reshape({4, 2}), device);
+        bank->evaluate_and_allocate();
+    }
+
+    std::stringstream legacy_stream;
+    std::stringstream shared_stream;
+    write(legacy_stream, legacy);
+    write(shared_stream, shared);
+    ASSERT_EQ(legacy_stream.str(), shared_stream.str());
+
+    for (const bool with_context : {false, true}) {
+        SCOPED_TRACE(with_context ? "weight sharing reader" : "legacy reader");
+        Bank restored(m_core,
+                      device,
+                      "restored-views",
+                      with_context ? std::make_shared<ov::weight_sharing::Context>() : nullptr);
+        std::stringstream input(shared_stream.str());
+        read(input, restored);
+
+        const auto view = restored.get(view_uid, device);
+        EXPECT_EQ(view.get_shape(), (ov::Shape{4, 2}));
+        EXPECT_EQ(tensor_data_ptr(view), tensor_data_ptr(restored.get(source_uid, device)));
+        EXPECT_EQ(read_f32(view), read_f32(legacy.get(view_uid, device)));
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(Devices,
                          WeightsBankTest,
                          ::testing::Values("CPU", "NPU"),
@@ -393,4 +548,20 @@ TEST(WeightsBankNoncoherentPolicyTest, ConflictingPolicyWarnsAndKeepsFirst) {
         EXPECT_NO_THROW(bank.claim_noncoherent_policy(!first));  // only a warning
         EXPECT_NO_THROW(bank.claim_noncoherent_policy(first));   // the original policy is kept
     }
+}
+
+// The view table comes from an untrusted blob: a view of a uid the bank does not hold is rejected.
+TEST(WeightsBankViewsTest, RejectsViewOfMissingSource) {
+    std::stringstream blob;
+    {
+        auto stream = ov::npuw::s11n::Stream::writer(blob);
+        std::size_t bank_size = 0;  // no tensors
+        std::size_t num_views = 1;
+        int64_t view_uid = 1;
+        int64_t source_uid = 0;
+        ov::Shape shape{8};
+        stream & bank_size & num_views & view_uid & source_uid & shape;
+    }
+    ov::npuw::weights::Bank bank(nullptr, "", "malformed-views");
+    EXPECT_ANY_THROW(ov::npuw::s11n::read(blob, bank));
 }

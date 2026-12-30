@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,7 @@
 #include "common_test_utils/test_assertions.hpp"
 #include "infer_request_utils.hpp"
 #include "intel_npu/config/npuw.hpp"
+#include "lazy_tensor.hpp"
 #include "llm_compiled_model_utils.hpp"
 #include "llm_test_helpers.hpp"
 #include "model_builder_moe.hpp"
@@ -1560,6 +1562,62 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintCollapsesExpertsIntoMoeCo
         // FUSED carries no per-expert partitioning hints: the block is already a single opaque op.
         expect_missing_prop(call->props, "NPUW_ONLINE_ISOLATE");
     }
+}
+
+// FUSED re-creates expert weights over their original buffers with another shape. They are tagged with the original
+// shape, so their LazyTensor is a Reshape of a Constant equal to the one an unfused stage keeps, and the two share
+// the weights bank allocation.
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedTagsReshapedWeightsWithOriginalShape) {
+    using namespace ov::test::npuw;
+    // Group-wise weights: the fusion collapses their group dimension
+    auto cfg = make_test_model_config();
+    cfg.num_experts = 8;
+    cfg.num_experts_per_tok = 2;
+    cfg.moe_factory = [](size_t hidden_size,
+                         size_t intermediate_size,
+                         size_t num_experts,
+                         size_t top_k,
+                         ov::element::Type precision) {
+        return Qwen3MoEFFN(hidden_size,
+                           intermediate_size,
+                           num_experts,
+                           top_k,
+                           precision,
+                           CompressedWeight(ov::element::i4, 64));
+    };
+    ModelBuilder builder;
+    auto model = builder.build_llm(cfg);
+    std::unordered_map<const void*, std::shared_ptr<ov::op::v0::Constant>> originals;
+    for (const auto& op : model->get_ops()) {
+        if (const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op)) {
+            originals.emplace(constant->get_data_ptr(), constant);
+        }
+    }
+    ASSERT_NO_THROW(ov::npuw::moe::apply_moe_fusion(model));
+
+    std::size_t tagged = 0;
+    for (const auto& op : model->get_ops()) {
+        const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op);
+        if (!constant) {
+            continue;
+        }
+        const auto original = originals.find(constant->get_data_ptr());
+        const bool reshaped = original != originals.end() && original->second->get_shape() != constant->get_shape() &&
+                              original->second->get_element_type() == constant->get_element_type() &&
+                              original->second->get_byte_size() == constant->get_byte_size();
+        const auto& rt_info = constant->get_rt_info();
+        const auto tag = rt_info.find(ov::npuw::weights::kOriginalShapeRtInfo);
+        ASSERT_EQ(reshaped, tag != rt_info.end()) << constant->get_friendly_name();
+        if (!reshaped) {
+            continue;
+        }
+        ++tagged;
+        EXPECT_EQ(tag->second.as<ov::Shape>(), original->second->get_shape());
+        const ov::npuw::weights::LazyTensor lazy(constant);
+        EXPECT_EQ(lazy.get_source_of_reshape(), ov::npuw::weights::LazyTensor(original->second));
+        EXPECT_EQ(lazy.eval_meta().shape, constant->get_shape());
+    }
+    EXPECT_GT(tagged, 0u);
 }
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedPreservesRoutingSlices) {
