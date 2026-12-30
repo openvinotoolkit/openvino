@@ -205,20 +205,24 @@ void Tile::plainExecute([[maybe_unused]] const dnnl::stream& strm) {
         return;
     }
 
-    // the last dim is contiguous in memory, so it is copied as a whole
-    const size_t rowSize = inDims.back();
-    context->getCpuParallel()->parallel_for(outSize / rowSize, [&](size_t row) {
-        const size_t o = row * rowSize;
-        size_t rest = o;
+    // the last dim is contiguous in memory, so the input position is found once per output row and the copy is repeated
+    const size_t inRowSize = inDims.back() * dataSize;
+    const size_t outRowSize = outDims.back() * dataSize;
+    context->getCpuParallel()->parallel_for(outSize / outDims.back(), [&](size_t row) {
+        size_t rest = row;
         size_t i = 0;
 
-        for (int d = static_cast<int>(outDims.size()) - 1; d >= 0; d--) {
+        for (int d = static_cast<int>(outDims.size()) - 2; d >= 0; d--) {
             const size_t position = rest % outDims[d];
             rest = rest / outDims[d];
             i += (position % inDims[d]) * stride[d];
         }
 
-        cpu_memcpy(dst_ptr + o * dataSize, src_ptr + i * dataSize, rowSize * dataSize);
+        const auto* src_row = src_ptr + i * dataSize;
+        auto* dst_row = dst_ptr + row * outRowSize;
+        for (size_t offset = 0; offset < outRowSize; offset += inRowSize) {
+            cpu_memcpy(dst_row + offset, src_row, inRowSize);
+        }
     });
 }
 
