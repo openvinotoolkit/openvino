@@ -38,6 +38,10 @@ std::shared_ptr<Node> op::v0::Parameter::clone_with_new_inputs(const OutputVecto
     return std::make_shared<Parameter>(m_element_type, m_partial_shape);
 }
 
+bool op::v0::Parameter::can_constant_fold(const OutputVector& input_values) const {
+    return false;
+}
+
 bool op::v0::Parameter::is_relevant_to_shapes() const {
     return m_is_relevant_to_shapes;
 }

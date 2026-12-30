@@ -107,6 +107,16 @@ std::optional<std::vector<std::filesystem::path>> model_paths(const std::vector<
 FrontEnd::FrontEnd() : m_impl(std::make_shared<Impl>()) {}
 FrontEnd::~FrontEnd() = default;
 
+ov::Extension::Ptr make_gated_delta_net_decomposition() {
+    return std::make_shared<ov::frontend::ConversionExtension>(
+        "GGML_OP_GATED_DELTA_NET",
+        [](const ov::frontend::NodeContext& context) {
+            const auto* gguf_context = dynamic_cast<const NodeContext*>(&context);
+            FRONT_END_GENERAL_CHECK(gguf_context, "GatedDeltaNet decomposition requires a GGUF node context");
+            return op::translate_gated_delta_net_loop(*gguf_context);
+        });
+}
+
 std::shared_ptr<Model> FrontEnd::convert(const InputModel::Ptr& model) const {
     auto gguf_model = std::dynamic_pointer_cast<gguf::InputModel>(model);
     FRONT_END_GENERAL_CHECK(gguf_model, "Invalid input model");
