@@ -22,9 +22,8 @@
 #endif
 
 namespace {
-static const char create_device_error_msg[] =
-    "[GPU] No supported OCL devices found or unexpected error happened during devices query.\n"
-    "[GPU] Please check OpenVINO documentation for GPU drivers setup guide.\n";
+const char create_device_error_msg[] = "[GPU] No supported OCL devices found or unexpected error happened during devices query.\n"
+                                       "[GPU] Please check OpenVINO documentation for GPU drivers setup guide.\n";
 
 std::vector<std::string> split(const std::string& s, char delim) {
     std::vector<std::string> result;
@@ -126,7 +125,7 @@ std::map<std::string, device::ptr> ocl_device_detector::get_available_devices(vo
                                                                               void* user_device,
                                                                               int ctx_device_id,
                                                                               int target_tile_id,
-                                                                              bool initialize_devices) const {
+                                                                              bool initialize_devices) {
     std::vector<device::ptr> devices_list;
     if (user_context != nullptr) {
         devices_list = create_device_list_from_user_context(user_context, ctx_device_id);
@@ -177,7 +176,7 @@ std::map<std::string, device::ptr> ocl_device_detector::get_available_devices(vo
     return ret;
 }
 
-std::vector<device::ptr> ocl_device_detector::create_device_list() const {
+static std::vector<cl_platform_id> get_platform_ids() {
     cl_uint num_platforms = 0;
     // Get number of platforms available
     cl_int error_code = clGetPlatformIDs(0, nullptr, &num_platforms);
@@ -198,9 +197,49 @@ std::vector<device::ptr> ocl_device_detector::create_device_list() const {
     if (intel_platform != platform_ids.end()) {
         std::rotate(platform_ids.begin(), intel_platform, std::next(intel_platform));
     }
+    return platform_ids;
+}
 
+std::optional<device_info> ocl_device_detector::try_get_single_probe_device() {
+    try {
+        cl::Device candidate;
+        cl::Platform candidate_platform;
+        for (auto* const id : get_platform_ids()) {
+            cl::Platform platform(id);
+            std::vector<cl::Device> devices;
+            platform.getDevices(CL_DEVICE_TYPE_ALL, &devices);
+            for (const auto& device : devices) {
+                if (!does_device_match_config(device)) {
+                    continue;
+                }
+                if (candidate.get() != nullptr || device.getInfo<CL_DEVICE_VENDOR_ID>() != INTEL_VENDOR_ID) {
+                    return std::nullopt;
+                }
+                candidate = device;
+                candidate_platform = platform;
+            }
+        }
+
+        if (candidate.get() == nullptr || candidate.getInfo<CL_DEVICE_AVAILABLE>() == CL_FALSE ||
+            !getSubDevices(candidate).empty()) {
+            return std::nullopt;
+        }
+
+        const ocl_device probe_device(candidate, cl::Context(), candidate_platform, false);
+        const auto& info = probe_device.get_info();
+        if (info.pci_info == pci_bus_info{} || info.gfx_ver.major == 0) {
+            return std::nullopt;
+        }
+        return info;
+    } catch (const std::exception& ex) {
+        GPU_DEBUG_LOG << "Context-free device query failed: " << ex.what() << std::endl;
+        return std::nullopt;
+    }
+}
+
+std::vector<device::ptr> ocl_device_detector::create_device_list() {
     std::vector<device::ptr> supported_devices;
-    for (auto& id : platform_ids) {
+    for (auto* const id : get_platform_ids()) {
         cl::Platform platform = cl::Platform(id);
 
         try {
@@ -226,7 +265,7 @@ std::vector<device::ptr> ocl_device_detector::create_device_list() const {
     return supported_devices;
 }
 
-std::vector<device::ptr> ocl_device_detector::create_device_list_from_user_context(void* user_context, int ctx_device_id) const {
+std::vector<device::ptr> ocl_device_detector::create_device_list_from_user_context(void* user_context, int ctx_device_id) {
     cl::Context ctx = cl::Context(static_cast<cl_context>(user_context), true);
     auto all_devices = ctx.getInfo<CL_CONTEXT_DEVICES>();
 
@@ -243,7 +282,7 @@ std::vector<device::ptr> ocl_device_detector::create_device_list_from_user_conte
     return supported_devices;
 }
 
-std::vector<device::ptr> ocl_device_detector::create_device_list_from_user_device(void* user_device) const {
+std::vector<device::ptr> ocl_device_detector::create_device_list_from_user_device(void* user_device) {
     cl_uint num_platforms = 0;
     // Get number of platforms availible
     cl_int error_code = clGetPlatformIDs(0, nullptr, &num_platforms);

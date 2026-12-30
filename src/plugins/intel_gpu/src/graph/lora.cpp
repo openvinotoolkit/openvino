@@ -21,7 +21,7 @@ std::string lora_inst::to_string(const lora_node& node) {
     lora_info.add("state_a", node.input(2).id());
     lora_info.add("state_alpha", node.input(3).id());
     lora_info.add("state_b", node.input(4).id());
-    lora_info.add("lora_count", (node.get_inputs_count() - 2ul) / 3ul);
+    lora_info.add("lora_count", (node.get_inputs_count() - 2UL) / 3UL);
 
     node_info->add("lora_info", lora_info);
     node_info->dump(primitive_description);
@@ -57,8 +57,8 @@ void lora_inst::update_output_memory() {
     // Can_be_optimized nodes are allocating from memory_pool too. In this case,
     // we need release the legacy output memory from memory pool explicitly.
     if (static_cast<bool>(_outputs[0]) &&
-        _node->get_program().get_config().get_enable_memory_pool()) {
-        _network.get_memory_pool().release_memory(_outputs[0].get(), _node->get_unique_id(), _node->id(), _network.get_id());
+        get_node().get_program().get_config().get_enable_memory_pool()) {
+        _network.get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), get_node().id(), _network.get_id());
     }
 
     _outputs[0] = input_memory_ptr();

@@ -38,6 +38,10 @@ ov::Tensor tensor_from_const(const std::shared_ptr<ov::Node>& node);
 // we need to explicitly create a tensor which owns the memory during the execution.
 ov::Tensor copy_tensor_from_const(const std::shared_ptr<ov::Node>& node);
 
+// True if the constant is f16 and one of its values is subnormal: non-zero and below 2^-14 in magnitude.
+// False for a null or non-f16 constant.
+bool has_f16_subnormal(const std::shared_ptr<ov::op::v0::Constant>& constant);
+
 bool starts_with(const std::string& str, const std::string& prefix);
 
 // Case-insensitive substring search.
@@ -73,6 +77,11 @@ std::optional<size_t> find_single_dynamic_axis(const ov::PartialShape& shape);
 // True if `axis` is a plausible GQA KV-cache capacity axis for a rank-4 past_key/
 // past_value parameter: axis 2 ([N,H,S,E]) or axis 3 (--transpose_v's [N,H,E,S]).
 bool is_supported_kv_cache_capacity_axis(size_t axis, size_t rank);
+
+// Resets every GroupQueryAttention present_kv mode to AUTO and re-infers the model.
+// NPUW compiles static subgraphs that update the KV cache in place, so present keeps the past shape.
+// Returns true if any op changed.
+bool reset_gqa_present_kv_to_auto(const std::shared_ptr<ov::Model>& model);
 
 // Names of all RW entries of an ov::supported_properties list (of a compiled model or a plugin)
 std::unordered_set<std::string> mutable_properties(const std::vector<ov::PropertyName>& supported_properties);
@@ -275,9 +284,24 @@ bool matchLoRAMatMulBString(const std::string& input);
 
 bool matchLoRAMatMulAlphaString(const std::string& input);
 
+// State kinds of the sparse attention (QSA) layers. ConvertSparseAttentionToDense renames their
+// states to cache_params.{past|present}.<kind>.<layer>. They are not linear-attention states; they
+// only share the carrying contract of the conv/ssm ones: static shapes and a full-tensor
+// present -> past copy. The single kind list here is shared by the pass and by the QSA matchers below.
+const std::vector<std::string>& get_qsa_state_kinds();
+
+// get_qsa_state_kinds() as a regex alternation: "block_index_key|incomplete_index_key|incomplete_index_rope".
+const std::string& qsa_state_kinds_alternation();
+
+// The linear-attention states of hybrid models (conv/ssm).
 bool matchLinCacheString(const std::string& input, const std::string& past_or_present = "past");
 
 bool starts_with_past_lincache(const std::string& input_name);
+
+// The QSA states renamed by ConvertSparseAttentionToDense (see get_qsa_state_kinds above).
+bool matchQSAStateString(const std::string& input, const std::string& past_or_present = "past");
+
+bool starts_with_past_qsa_state(const std::string& input_name);
 
 // Matches past_key_values.N.key/value Parameter (and present.N.key/value output) names of
 // layers managed by sliding window attention.
@@ -287,6 +311,23 @@ bool is_swa_kv_cache_name(const std::string& input_name);
 // the GenAI continuous-batching pipeline (key_cache.N / value_cache.N, named
 // by the SDPAToPagedAttention transformation).
 bool is_pa_kv_cache_name(const std::string& input_name);
+
+// The inputs of a PagedAttentionExtension op, as openvino/op/paged_attention.hpp
+// lists them. The token rows come first, the settings of the op start at Scale.
+namespace PAInput {
+enum : std::size_t {
+    Query,
+    Key,
+    Value,
+    KeyCache,
+    ValueCache,
+    PastLens,
+    SubsequenceBegins,
+    BlockIndices,
+    BlockIndicesBegins,
+    Scale,
+};
+}  // namespace PAInput
 
 // One-line tensor digest for log traces: LOG_VERB("x: " << TensorBrief{t}).
 // Tensors past kMaxStats elements, such as KV cache pools, print their shape only.

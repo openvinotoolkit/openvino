@@ -15,7 +15,9 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
@@ -314,9 +316,12 @@ TEST_F(PreventF32DequantizeReshapeNonMVN, smoke_GPU_PreventF32DequantizeReshapeN
 
 class PreventF32DequantizeVariadicSplitBase : public PreventF32DequantizeTestBase {
 protected:
-    void set_up_model(bool with_absorber, size_t concat_count, ov::element::Type expected_split_type) {
+    // Consumer of the first split output, behind concat_count Concats.
+    enum class Consumer { Add, MatMul, AddFakeQuantize };
+
+    void set_up_model(Consumer consumer_type, size_t concat_count, ov::element::Type expected_split_type) {
         PreventF32DequantizeTestBase::SetUp();
-        has_absorber = with_absorber;
+        consumer = consumer_type;
         split_type = expected_split_type;
         const auto type = ov::element::f16;
         ov::ParameterVector parameters;
@@ -340,17 +345,23 @@ protected:
             ++current_shape[concat_axis];
         }
 
-        if (has_absorber) {
+        if (consumer == Consumer::MatMul) {
             auto weights = ov::op::v0::Constant::create(type, ov::Shape{current_shape[1], 16}, {0.5f});
             auto weights_fq = ov::test::utils::make_fake_quantize(weights, type, 256ul, {}, {-1.0f}, {127.0f / 128}, {-1.0f}, {127.0f / 128});
             auto matmul = std::make_shared<ov::op::v0::MatMul>(branch0, weights_fq);
             matmul->set_friendly_name("matmul");
             branch0 = matmul->output(0);
-        } else {
+        } else if (consumer == Consumer::Add) {
             auto bias = ov::op::v0::Constant::create(type, ov::Shape{}, {1.0f});
             auto add = std::make_shared<ov::op::v1::Add>(branch0, bias);
             add->set_friendly_name("branch0_add");
             branch0 = add->output(0);
+        } else {
+            // Add(residual) -> FakeQuantize, as in DPN: LPT moves the dequantization through the Add into the FakeQuantize.
+            auto residual = make_quantized_input(current_shape, "residual", parameters);
+            auto add = std::make_shared<ov::op::v1::Add>(branch0, residual);
+            add->set_friendly_name("branch0_add");
+            branch0 = ov::test::utils::make_fake_quantize(add, type, 256ul, {}, {0.0f}, {255.0f / 128}, {0.0f}, {255.0f / 128})->output(0);
         }
 
         // This non-absorbing branch consumes one visit in the split callback's BFS budget.
@@ -386,7 +397,7 @@ protected:
             EXPECT_EQ(crop->get_output_element_type(0), split_type);
         }
 
-        if (has_absorber) {
+        if (consumer == Consumer::MatMul) {
             const auto matmul = find_runtime_node(runtime_model, "FullyConnected", "matmul");
             ASSERT_NE(matmul, nullptr);
             ASSERT_GE(matmul->get_input_size(), 1u);
@@ -395,14 +406,14 @@ protected:
     }
 
 private:
-    bool has_absorber = false;
+    Consumer consumer = Consumer::Add;
     ov::element::Type split_type = ov::element::dynamic;
 };
 
 class PreventF32DequantizeVariadicSplitNoAbsorbingConsumer : public PreventF32DequantizeVariadicSplitBase {
 protected:
     void SetUp() override {
-        set_up_model(false, 0, ov::element::f16);
+        set_up_model(Consumer::Add, 0, ov::element::f16);
     }
 };
 
@@ -413,7 +424,7 @@ TEST_F(PreventF32DequantizeVariadicSplitNoAbsorbingConsumer, smoke_GPU_VariadicS
 class PreventF32DequantizeVariadicSplitWithAbsorbingConsumer : public PreventF32DequantizeVariadicSplitBase {
 protected:
     void SetUp() override {
-        set_up_model(true, 0, ov::element::u8);
+        set_up_model(Consumer::MatMul, 0, ov::element::u8);
     }
 };
 
@@ -421,11 +432,22 @@ TEST_F(PreventF32DequantizeVariadicSplitWithAbsorbingConsumer, smoke_GPU_Variadi
     run();
 }
 
+class PreventF32DequantizeVariadicSplitWithAddFakeQuantizeConsumer : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        set_up_model(Consumer::AddFakeQuantize, 0, ov::element::u8);
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitWithAddFakeQuantizeConsumer, smoke_GPU_VariadicSplitWithAddFakeQuantize) {
+    run();
+}
+
 class PreventF32DequantizeVariadicSplitWithinBudget : public PreventF32DequantizeVariadicSplitBase {
 protected:
     void SetUp() override {
         // 30 Concats + the other branch's Add + MatMul fit exactly in the 32-visit budget.
-        set_up_model(true, 30, ov::element::u8);
+        set_up_model(Consumer::MatMul, 30, ov::element::u8);
     }
 };
 
@@ -437,7 +459,7 @@ class PreventF32DequantizeVariadicSplitBudgetExhaustion : public PreventF32Dequa
 protected:
     void SetUp() override {
         // 31 Concats + the other branch's Add exhaust the budget before MatMul is visited.
-        set_up_model(true, 31, ov::element::f16);
+        set_up_model(Consumer::MatMul, 31, ov::element::f16);
         // When the budget is exhausted, MatMul executes in FP16 without quantization.
         // Summing 47 FP16 products accumulates minor ULP differences (~0.26% / 4 ULPs)
         // between CPU reference (accumulated in FP32) and discrete GPU (accumulated in FP16).
@@ -446,6 +468,119 @@ protected:
 };
 
 TEST_F(PreventF32DequantizeVariadicSplitBudgetExhaustion, smoke_GPU_VariadicSplitBudgetExhaustion) {
+    run();
+}
+
+// A split of the accumulator of a MatMul with per-output-channel weight scales: the dequantization above the split is
+// per channel along the last axis. Output channel n of the MatMul selects input channel n % hidden, so each output is one
+// input element times the scale of its channel, exact in any precision. The scales alternate between 1 and 2: the
+// dequantization is per channel, and the products stay on the 1/128 grid of the FakeQuantize or are clamped by it.
+class PreventF32DequantizeMatMulSplitBase : public PreventF32DequantizeTestBase {
+protected:
+    static constexpr size_t hidden = 32;
+
+    std::shared_ptr<ov::op::v1::VariadicSplit> make_matmul_split(size_t output_count, ov::ParameterVector& parameters) {
+        const auto type = ov::element::f16;
+        auto input = make_quantized_input({2, 8, hidden}, "matmul_input", parameters);
+        const size_t channels = output_count * hidden;
+        std::vector<int8_t> weight_values(channels * hidden, 0);
+        std::vector<float> scale_values(channels);
+        for (size_t n = 0; n < channels; ++n) {
+            weight_values[n * hidden + n % hidden] = 1;
+            scale_values[n] = n % 2 == 0 ? 1.0f : 2.0f;
+        }
+        auto weights = ov::op::v0::Constant::create(ov::element::i8, ov::Shape{channels, hidden}, weight_values);
+        auto weights_convert = std::make_shared<ov::op::v0::Convert>(weights, type);
+        auto scales = ov::op::v0::Constant::create(type, ov::Shape{channels, 1}, scale_values);
+        auto scaled_weights = std::make_shared<ov::op::v1::Multiply>(weights_convert, scales);
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(input, scaled_weights, false, true);
+        matmul->set_friendly_name("matmul");
+
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {-1});
+        auto split_lengths = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{output_count}, std::vector<int64_t>(output_count, hidden));
+        auto split = std::make_shared<ov::op::v1::VariadicSplit>(matmul, axis, split_lengths);
+        split->set_friendly_name("split");
+        return split;
+    }
+
+    static std::shared_ptr<ov::Node> make_requantization(const ov::Output<ov::Node>& data) {
+        return ov::test::utils::make_fake_quantize(data, ov::element::f16, 256ul, {}, {0.0f}, {255.0f / 128}, {0.0f}, {255.0f / 128});
+    }
+
+    // With the dequantization above the split, it is fused into the MatMul, which writes f16, and the Crop nodes of the
+    // split read f16. Below the split, the MatMul writes its f32 accumulator.
+    void validate() override {
+        ov::test::SubgraphBaseStaticTest::validate();
+        const auto runtime_model = compiledModel.get_runtime_model();
+        ASSERT_NE(runtime_model, nullptr);
+        SCOPED_TRACE(describe_runtime_model(runtime_model));
+
+        const auto matmul = find_runtime_node(runtime_model, "FullyConnected", "matmul");
+        ASSERT_NE(matmul, nullptr);
+        const auto split_type = dequantization_above_split ? ov::element::f16 : ov::element::f32;
+        EXPECT_EQ(matmul->get_output_element_type(0), split_type);
+
+        const auto crops = find_runtime_nodes(runtime_model, "Crop", "split");
+        ASSERT_EQ(crops.size(), function->get_output_size());
+        for (const auto& crop : crops) {
+            SCOPED_TRACE(crop->get_friendly_name());
+            EXPECT_EQ(crop->get_input_element_type(0), split_type);
+            EXPECT_EQ(crop->get_output_element_type(0), split_type);
+        }
+    }
+
+    bool dequantization_above_split = true;
+};
+
+// The QKV split of a transformer block with a fused, quantized QKV projection (CVS-193540): each split output feeds a
+// bias Add, and the bias Add of K feeds a FakeQuantize. Below the split, LPT can't move the dequantization through the
+// bias Add into the FakeQuantize, so moving it there only costs its fusion into the QKV MatMul.
+class PreventF32DequantizeQKVSplit : public PreventF32DequantizeMatMulSplitBase {
+protected:
+    void SetUp() override {
+        PreventF32DequantizeTestBase::SetUp();
+        ov::ParameterVector parameters;
+        auto split = make_matmul_split(3, parameters);
+        std::vector<float> bias_values(hidden);
+        for (size_t c = 0; c < hidden; ++c) {
+            bias_values[c] = static_cast<float>(c % 4) / 128;
+        }
+        ov::ResultVector results;
+        for (size_t i = 0; i < 3; ++i) {
+            auto bias = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1, hidden}, bias_values);
+            std::shared_ptr<ov::Node> branch = std::make_shared<ov::op::v1::Add>(split->output(i), bias);
+            if (i == 1) {
+                branch = make_requantization(branch);
+            }
+            results.push_back(std::make_shared<ov::op::v0::Result>(branch));
+        }
+        function = std::make_shared<ov::Model>(results, parameters, "PreventF32DequantizeQKVSplit");
+    }
+};
+
+TEST_F(PreventF32DequantizeQKVSplit, smoke_GPU_VariadicSplitQKVBiasAddFakeQuantize) {
+    run();
+}
+
+// The GLU of gMixer (CVS-195466): one split output feeds a FakeQuantize directly, the other an activation. The plugin
+// runs the moved dequantization and the FakeQuantize as one eltwise, so the dequantization goes below the split also
+// when it is per channel along the last axis.
+class PreventF32DequantizeGLUSplit : public PreventF32DequantizeMatMulSplitBase {
+protected:
+    void SetUp() override {
+        PreventF32DequantizeTestBase::SetUp();
+        dequantization_above_split = false;
+        ov::ParameterVector parameters;
+        auto split = make_matmul_split(2, parameters);
+        auto value = make_requantization(split->output(0));
+        // Relu, unlike the Swish of gMixer, is exact on the grid.
+        auto gate = std::make_shared<ov::op::v0::Relu>(split->output(1));
+        ov::ResultVector results{std::make_shared<ov::op::v0::Result>(value), std::make_shared<ov::op::v0::Result>(gate)};
+        function = std::make_shared<ov::Model>(results, parameters, "PreventF32DequantizeGLUSplit");
+    }
+};
+
+TEST_F(PreventF32DequantizeGLUSplit, smoke_GPU_VariadicSplitGLUFakeQuantize) {
     run();
 }
 

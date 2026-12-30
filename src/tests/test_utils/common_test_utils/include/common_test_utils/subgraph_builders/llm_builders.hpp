@@ -33,12 +33,14 @@ std::shared_ptr<ov::Node> make_state_initializer(ov::Output<ov::Node> input,
  * @param k Key tensor
  * @param element_type Target element type
  * @param qkv_order Order of QKV dimensions
+ * @param boolean_mask Emit the mask as booleans (True = attend) instead of additive values
  * @return Shared pointer to the created attention mask node
  */
 std::shared_ptr<ov::Node> make_attention_mask(ov::Output<ov::Node> q,
                                               ov::Output<ov::Node> k,
                                               ov::element::Type_t element_type,
-                                              std::vector<int64_t> qkv_order);
+                                              std::vector<int64_t> qkv_order,
+                                              bool boolean_mask = false);
 
 /**
  * @brief Creates a Grouped Query Attention (GQA)
@@ -156,6 +158,7 @@ std::shared_ptr<ov::Model> make_llm_kv_cache_pattern(ov::Dimension batch = ov::D
  * @param stateful Whether to make the model stateful
  * @param fuse_cache_reorder Whether to fuse cache reorder
  * @param num_groups Number of groups for GQA
+ * @param boolean_mask Emit the attention mask as booleans instead of additive values
  * @return Shared pointer to the created model
  */
 std::shared_ptr<ov::Model> make_llm_kv_cache_sdpa_pattern(ov::Dimension batch = ov::Dimension::dynamic(),
@@ -169,5 +172,6 @@ std::shared_ptr<ov::Model> make_llm_kv_cache_sdpa_pattern(ov::Dimension batch = 
                                                           bool with_scale = false,
                                                           bool stateful = false,
                                                           bool fuse_cache_reorder = false,
-                                                          size_t num_groups = 1);
+                                                          size_t num_groups = 1,
+                                                          bool boolean_mask = false);
 }  // namespace ov::test::utils
