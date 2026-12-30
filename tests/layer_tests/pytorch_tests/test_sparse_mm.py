@@ -25,6 +25,11 @@ class aten_to_sparse_returned_with_sparse_mm(torch.nn.Module):
         return torch.ops.aten._sparse_mm.default(sparse, rhs), sparse
 
 
+class aten_sparse_sparse_mm(torch.nn.Module):
+    def forward(self, lhs, rhs):
+        return torch.sparse.mm(lhs.to_sparse(), rhs.to_sparse())
+
+
 class TestSparseMM(PytorchLayerTest):
     def _prepare_input(self, lhs, rhs):
         return (np.array(lhs, dtype=np.float32), np.array(rhs, dtype=np.float32))
@@ -99,3 +104,34 @@ class TestSparseMM(PytorchLayerTest):
         program = torch.export.export(aten_to_sparse_returned_with_sparse_mm(), example)
         with pytest.raises(ov.frontend.OpConversionFailure):
             ov.convert_model(program, dynamo=True)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    def test_sparse_sparse_mm_fails_at_conversion(self, ie_device, precision, ir_version):
+        # Both operands to_sparse(); sparse-sparse mm is outside the dense-RHS
+        # dense-output pattern and must not become MatMul.
+        self._skip_unless_torch_export()
+        example = (
+            torch.ones(2, 3, dtype=torch.float32),
+            torch.ones(3, 2, dtype=torch.float32),
+        )
+        try:
+            program = torch.export.export(aten_sparse_sparse_mm(), example)
+        except Exception as exc:
+            pytest.skip(f"torch.export rejected sparse-sparse mm: {exc}")
+        with pytest.raises(ov.frontend.OpConversionFailure):
+            ov.convert_model(program, dynamo=True)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    def test_sparse_mm_skips_zeros_with_infinite_rhs(self, ie_device, precision, ir_version):
+        # Sparse mm skips implicit zeros, so 0 * inf is not evaluated. Dense
+        # MatMul would produce NaNs for this input.
+        self._skip_unless_torch_export()
+        lhs = torch.tensor([[0.0, 0.0], [1.0, 0.0]], dtype=torch.float32)
+        rhs = torch.tensor([[2.0], [float("inf")]], dtype=torch.float32)
+        program = torch.export.export(aten_sparse_mm(), (lhs, rhs))
+        converted = ov.convert_model(program, dynamo=True)
+        result = ov.Core().compile_model(converted, ie_device)([lhs.numpy(), rhs.numpy()])[0]
+        expected = torch.sparse.mm(lhs.to_sparse(), rhs).detach().numpy()
+        np.testing.assert_array_equal(result, expected)
