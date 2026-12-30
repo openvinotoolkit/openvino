@@ -10,6 +10,7 @@
 #include <fstream>
 #include <stack>
 
+#include "core/graph_iterator_proto.hpp"
 #include "detail/subgraph_extraction.hpp"
 #include "edge_mapper.hpp"
 #include "onnx_common/parser.hpp"
@@ -300,6 +301,13 @@ private:
     std::shared_ptr<ModelProto> m_model_proto;
     bool m_infer_shapes_was_run;
 };
+
+std::shared_ptr<ModelProto> parse_and_validate_from_file(const std::filesystem::path& model_path) {
+    auto model_proto = std::make_shared<ModelProto>(parse_from_file(model_path));
+    // A model read from a file cannot point to ONNX Runtime in-process memory
+    ov::frontend::onnx::validate_no_ort_mem_addr(*model_proto);
+    return model_proto;
+}
 }  // namespace
 
 /// \brief A helper class used to hold the ModelProto object as its field
@@ -314,7 +322,7 @@ struct ONNXModelEditor::Impl {
         graph_topological_sort(m_model_proto->mutable_graph());
     }
 
-    Impl(const std::filesystem::path& model_path) : Impl(std::make_shared<ModelProto>(parse_from_file(model_path))) {}
+    Impl(const std::filesystem::path& model_path) : Impl(parse_and_validate_from_file(model_path)) {}
 
     Impl(std::istream& model_stream) : Impl(std::make_shared<ModelProto>(parse_from_istream(model_stream))) {}
 };
