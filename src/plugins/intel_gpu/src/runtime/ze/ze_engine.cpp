@@ -31,7 +31,7 @@ ze_engine::ze_engine(const device::ptr dev, runtime_types runtime_type)
     : engine(dev) {
     OPENVINO_ASSERT(runtime_type == runtime_types::ze, "[GPU] Invalid runtime type specified for ZE engine. Only ZE runtime is supported");
 
-    auto casted = dynamic_cast<ze_device*>(dev.get());
+    auto* casted = dynamic_cast<ze_device*>(dev.get());
     OPENVINO_ASSERT(casted, "[GPU] Invalid device type passed to ze engine");
 
     _service_stream.reset(new ze_stream(*this, ExecutionConfig()));
@@ -143,22 +143,26 @@ memory::ptr ze_engine::reinterpret_handle(const layout& new_layout, shared_mem_p
         const bool is_borrowed = true;
         ze_usm_resource usm_res(usm_handle, is_borrowed);
         return std::make_shared<ze::gpu_usm>(this, new_layout, usm_res, nullptr);
-    }  else if (params.mem_type == shared_mem_type::shared_mem_buffer) {
+    }
+    if (params.mem_type == shared_mem_type::shared_mem_buffer) {
         auto ctx = get_context();
-        auto ocl_buffer = static_cast<cl_mem>(params.mem);
+        auto* ocl_buffer = static_cast<cl_mem>(params.mem);
         auto imported_buffer = ze_import_usm(ocl_buffer, ctx);
         return std::make_shared<ze::gpu_usm>(this, new_layout, imported_buffer, allocation_type::cl_mem, nullptr);
-    } else if (params.mem_type == shared_mem_type::shared_mem_image) {
-        auto ocl_image = static_cast<cl_mem>(params.mem);
-        auto imported_image = ze_import_image(ocl_image);
-        return std::make_shared<ze::gpu_image2d>(this, new_layout, imported_image, nullptr);
-    } else if (params.mem_type == shared_mem_type::shared_mem_vasurface) {
-        return std::make_shared<ze::gpu_media_buffer>(this, new_layout, params);
-    } else if (params.mem_type == shared_mem_type::shared_mem_dxbuffer) {
-        return std::make_shared<ze::gpu_dx_buffer>(this, new_layout, params);
-    } else {
-        OPENVINO_THROW("[GPU] Unsupported shared memory type: ", params.mem_type);
     }
+    if (params.mem_type == shared_mem_type::shared_mem_image) {
+        auto* ocl_image = static_cast<cl_mem>(params.mem);
+        auto device = get_device();
+        auto imported_image = ze_import_image(ocl_image, device.handle());
+        return std::make_shared<ze::gpu_image2d>(this, new_layout, imported_image, nullptr);
+    }
+    if (params.mem_type == shared_mem_type::shared_mem_vasurface) {
+        return std::make_shared<ze::gpu_media_buffer>(this, new_layout, params);
+    }
+    if (params.mem_type == shared_mem_type::shared_mem_dxbuffer) {
+        return std::make_shared<ze::gpu_dx_buffer>(this, new_layout, params);
+    }
+    OPENVINO_THROW("[GPU] Unsupported shared memory type: ", params.mem_type);
 }
 
 memory_ptr ze_engine::create_subbuffer(const memory& memory, const layout& new_layout, size_t byte_offset) {
@@ -167,8 +171,16 @@ memory_ptr ze_engine::create_subbuffer(const memory& memory, const layout& new_l
         OPENVINO_NOT_IMPLEMENTED;
     }
     OPENVINO_ASSERT(memory_capabilities::is_usm_type(memory.get_allocation_type()), "[GPU] Trying to create subbuffer for non usm memory");
-    auto& new_buf = reinterpret_cast<const ze::gpu_usm&>(memory);
-    auto ptr = new_buf.buffer_ptr();
+    OPENVINO_ASSERT(byte_offset <= memory.size() && new_layout.bytes_count() <= memory.size() - byte_offset,
+                    "[GPU] Sub-buffer size (",
+                    new_layout.bytes_count(),
+                    ") + offset (",
+                    byte_offset,
+                    ") exceeds parent buffer size (",
+                    memory.size(),
+                    ")");
+    const auto& new_buf = reinterpret_cast<const ze::gpu_usm&>(memory);
+    auto* ptr = new_buf.buffer_ptr();
     auto ctx = get_context();
     ov_ze_usm_handle usm_handle{ctx.handle(), reinterpret_cast<uint8_t*>(ptr) + byte_offset};
     const bool is_borrowed = true;
@@ -203,52 +215,46 @@ memory_ptr ze_engine::create_hostbuffer_impl(void* cpu_address,
                     "[GPU] shared buffer pointer must be ",
                     minimal_alignment,
                     "-byte aligned");
-    OPENVINO_ASSERT((data_size % minimal_alignment) == 0,
+        OPENVINO_ASSERT((data_size % minimal_alignment) == 0,
                     "[GPU] shared buffer size must be a multiple of ",
                     minimal_alignment,
                     " bytes");
-    const auto page_size = static_cast<size_t>(ov::util::get_system_page_size());
-    OPENVINO_ASSERT(page_size > 0, "[GPU] system page size must be > 0 for host pointer import");
-    OPENVINO_ASSERT((reinterpret_cast<std::uintptr_t>(cpu_address) % page_size) == 0,
-                    "[GPU] shared buffer pointer must be ",
-                    page_size,
-                    "-byte page aligned");
-    OPENVINO_ASSERT((data_size % page_size) == 0,
-                    "[GPU] shared buffer size must be a multiple of ",
-                    page_size,
-                    " bytes");
-
     auto ctx = get_context();
+    const auto& device_info = get_device_info();
 
-    // Prefer mapping the host pointer directly via the native ZE_extension_external_memmap_sysmem
-    // extension: it avoids the OpenCL interop round-trip (ze_export_ocl_context + clCreateBuffer +
-    // ze_import_usm) entirely. The extension requires the pointer and size to be page-aligned.
-    if (get_device_info().supports_external_memmap_sysmem) {
-        ze_external_memmap_sysmem_ext_desc_t sysmem_desc = {};
-        sysmem_desc.stype = ZE_STRUCTURE_TYPE_EXTERNAL_MEMMAP_SYSMEM_EXT_DESC;
-        sysmem_desc.pSystemMemory = cpu_address;
-        sysmem_desc.size = data_size;
+    // The native system-memory mapping requires page-aligned input. Keep the OpenCL fallback for
+    // host pointers that satisfy the cacheline requirements but not the native mapping requirements.
+    if (device_info.supports_external_memmap_sysmem) {
+        const auto page_size = static_cast<size_t>(ov::util::get_system_page_size());
+        const auto address = reinterpret_cast<std::uintptr_t>(cpu_address);
+        const bool page_aligned = page_size > 0 && address % page_size == 0 && data_size % page_size == 0;
+        if (page_aligned) {
+            ze_external_memmap_sysmem_ext_desc_t sysmem_desc = {};
+            sysmem_desc.stype = ZE_STRUCTURE_TYPE_EXTERNAL_MEMMAP_SYSMEM_EXT_DESC;
+            sysmem_desc.pSystemMemory = cpu_address;
+            sysmem_desc.size = data_size;
 
-        ze_host_mem_alloc_desc_t host_desc = {};
-        host_desc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
-        host_desc.pNext = &sysmem_desc;
-        host_desc.flags = (access_flags & CL_MEM_READ_ONLY) ? ZE_HOST_MEM_ALLOC_FLAG_MEM_READ_ONLY : 0;
+            ze_host_mem_alloc_desc_t host_desc = {};
+            host_desc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
+            host_desc.pNext = &sysmem_desc;
+            host_desc.flags = (access_flags & CL_MEM_READ_ONLY) ? ZE_HOST_MEM_ALLOC_FLAG_MEM_READ_ONLY : 0;
 
-        ov_ze_usm_handle usm_handle{ctx.handle(), nullptr};
-        OV_ZE_EXPECT(ze::zeMemAllocHost(usm_handle.context, &host_desc, data_size, 0, &usm_handle.ptr));
-        ze_usm_resource usm_resource(usm_handle);
-        OPENVINO_ASSERT(usm_handle.ptr == cpu_address,
-                        "[GPU] zeMemAllocHost with external system memory mapping returned a different pointer than requested");
-        auto mem_tracker = std::make_shared<MemoryTracker>(nullptr, usm_handle.ptr, data_size, allocation);
-        auto memory = std::make_shared<ze::gpu_usm>(
-            this, output_layout, std::move(usm_resource), allocation, mem_tracker);
-        return memory;
+            ov_ze_usm_handle usm_handle{ctx.handle(), nullptr};
+            OV_ZE_EXPECT(ze::zeMemAllocHost(usm_handle.context, &host_desc, data_size, 0, &usm_handle.ptr));
+            ze_usm_resource usm_resource(usm_handle);
+            OPENVINO_ASSERT(usm_handle.ptr == cpu_address,
+                            "[GPU] zeMemAllocHost with external system memory mapping returned a different pointer than requested");
+            auto mem_tracker = std::make_shared<MemoryTracker>(nullptr, usm_handle.ptr, data_size, allocation);
+            auto memory = std::make_shared<ze::gpu_usm>(
+                this, output_layout, std::move(usm_resource), allocation, mem_tracker);
+            return memory;
+        }
     }
 
-    OPENVINO_ASSERT(get_device_info().supports_leo,
-                    "[GPU] Cannot import a host pointer: the device supports neither the native "
-                    "ZE_extension_external_memory_mapping extension nor Level Zero - OpenCL interoperability (LEO), "
-                    "which the OpenCL fallback path requires");
+    OPENVINO_ASSERT(device_info.supports_leo,
+                    "[GPU] Cannot import this host pointer: the native ZE system-memory mapping requires a page-aligned "
+                    "pointer and size, and the OpenCL fallback requires Level Zero - OpenCL interoperability (LEO)");
+
 
     ze_export_ocl_context(ctx, get_device());
     cl_int err = CL_SUCCESS;
@@ -278,23 +284,25 @@ memory_ptr ze_engine::create_hostbuffer_impl(void* cpu_address,
 }
 
 bool ze_engine::is_the_same_buffer(const memory& mem1, const memory& mem2) const {
-    if (mem1.get_engine() != this || mem2.get_engine() != this)
+    if (mem1.get_engine() != this || mem2.get_engine() != this) {
         return false;
-    if (mem1.get_allocation_type() != mem2.get_allocation_type())
+    }
+    if (mem1.get_allocation_type() != mem2.get_allocation_type()) {
         return false;
-    if (&mem1 == &mem2)
+    }
+    if (&mem1 == &mem2) {
         return true;
-    
+    }
+
     auto alloc_type = mem1.get_allocation_type();
     if (memory_capabilities::is_usm_type(mem1.get_allocation_type()) || alloc_type == allocation_type::cl_mem) {
         const auto &usm1 = downcast<const ze::gpu_usm>(mem1);
         const auto &usm2 = downcast<const ze::gpu_usm>(mem2);
         return usm1.buffer_ptr() == usm2.buffer_ptr();
-    } else {
-        const auto &img1 = downcast<const ze::gpu_image2d>(mem1);
-        const auto &img2 = downcast<const ze::gpu_image2d>(mem2);
-        return img1.get_resource().handle() == img2.get_resource().handle();
     }
+    const auto& img1 = downcast<const ze::gpu_image2d>(mem1);
+    const auto& img2 = downcast<const ze::gpu_image2d>(mem2);
+    return img1.get_resource().handle() == img2.get_resource().handle();
 }
 
 std::shared_ptr<kernel_builder> ze_engine::create_kernel_builder() const {
@@ -307,12 +315,12 @@ void* ze_engine::get_user_context(runtime_types rt_type) const {
     auto ctx = get_context();
     if (rt_type == runtime_types::ze) {
         return ctx.handle();
-    } else if (rt_type == runtime_types::ocl) {
+    }
+    if (rt_type == runtime_types::ocl) {
         ze_export_ocl_context(ctx, get_device());
         return ctx.ocl_handle<ocl_resource_type::context>();
-    } else {
-        OPENVINO_THROW("[GPU] ZE engine cannot provide context for ", rt_type);
     }
+    OPENVINO_THROW("[GPU] ZE engine cannot provide context for ", rt_type);
 }
 
 stream::ptr ze_engine::create_stream(const ExecutionConfig& config) const {

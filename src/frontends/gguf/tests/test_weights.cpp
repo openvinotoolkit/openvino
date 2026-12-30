@@ -12,11 +12,13 @@
 // test_dequant_vs_ggml.cpp.
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <vector>
 
 #include "common_test_utils/file_utils.hpp"
+#include "gguf_writer.hpp"
+#include "helper_ops/gguf_constant.hpp"
 #include "node_context.hpp"
 #include "op_test_utils.hpp"
 #include "openvino/op/constant.hpp"
@@ -28,6 +30,7 @@
 #include "openvino/op/split.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "pass/materialize_weights.hpp"
 #include "quant/gguf.hpp"
 #include "quant/weights.hpp"
 #include "utils.hpp"
@@ -159,6 +162,95 @@ TEST(GGUFWeight, Q8_1KeepsCodesAndScaleBitsForAllWeightNames) {
     }
 }
 
+namespace {
+
+struct WeightLayout {
+    size_t i8_weights = 0;
+    size_t f16_constants = 0;
+    size_t scale_groups = 0;
+};
+
+WeightLayout weight_layout(const std::shared_ptr<ov::Model>& model) {
+    WeightLayout layout;
+    for (const auto& op : model->get_ordered_ops()) {
+        const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op);
+        if (!constant)
+            continue;
+        if (constant->get_element_type() == ov::element::i8) {
+            ++layout.i8_weights;
+        } else if (constant->get_element_type() == ov::element::f16) {
+            ++layout.f16_constants;
+            layout.scale_groups = ov::shape_size(constant->get_shape());
+        }
+    }
+    return layout;
+}
+
+}  // namespace
+
+// GPU GatherMatmul needs scale groups that are multiples of 32 and no fractional zero point, so
+// MoE expert weights in Q6_K (group 16) or Q5_1 (f16 zero point) are re-quantized to Q8_0.
+TEST(GGUFWeight, MoeExpertWeightsRequantizeToQ8_0Groups) {
+    using namespace ov::frontend::gguf;
+    const std::string name = "blk.0.ffn_down_exps.weight";
+    const auto check = [&](const std::shared_ptr<ov::Node>& node, const std::vector<float>& ref) {
+        const auto model = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{});
+        const auto layout = weight_layout(model);
+        EXPECT_EQ(layout.i8_weights, 1);
+        EXPECT_EQ(layout.f16_constants, 1) << "expected scales only, no zero point";
+        EXPECT_EQ(layout.scale_groups, kRows * kCols / 32);
+
+        const auto out = run_on_cpu(model, {});
+        ASSERT_EQ(out.get_size(), ref.size());
+        float max_diff = 0.f;
+        for (size_t i = 0; i < ref.size(); ++i)
+            max_diff = std::max(max_diff, std::fabs(out.data<float>()[i] - ref[i]));
+        EXPECT_LE(max_diff, kTolRequant);
+    };
+    {
+        SCOPED_TRACE("Q6_K");
+        const auto bytes = load_npy<uint8_t>("q6_k_qbytes");
+        check(make_weight_node(bytes_to_u8_tensor(bytes), "Q6_K", {kRows, kCols}, name), load_npy<float>("q6_k_deq"));
+    }
+    {
+        SCOPED_TRACE("Q5_1");
+        const auto bytes = load_npy<uint8_t>("q5_1_qbytes");
+        GgufTensor tensor;
+        tensor.type = GGUF_TYPE_Q5_1;
+        tensor.bsize = bytes.size();
+        tensor.num_weights = kRows * kCols;
+        tensor.weights_data = bytes.data();
+        WeightTensors extracted{ov::Tensor(ov::element::u8, {kRows, kCols}),
+                                ov::Tensor(ov::element::f16, {kRows, kCols / 32}),
+                                ov::Tensor(gguf_zero_point_type(name, GGUF_TYPE_Q5_1), {kRows, kCols / 32})};
+        ASSERT_EQ(extracted.zero_point.get_element_type(), ov::element::f16);
+        gguf_fill_asym(tensor, extracted.weight, extracted.scales, extracted.zero_point);
+        check(make_weight_node(extracted, GGUF_TYPE_Q5_1, name), load_npy<float>("q5_1_deq"));
+    }
+}
+
+TEST(GGUFWeight, MoeExpertRequantKeepsF32ArithmeticOutsideF16Range) {
+    // One Q6_K block: d = 32, sub-scales 127, codes -32, so every weight is -130048.
+    std::vector<uint8_t> block(210, 0);
+    std::fill(block.begin() + 192, block.begin() + 208, static_cast<uint8_t>(127));
+    const uint16_t d = ov::float16(32.f).to_bits();
+    std::memcpy(block.data() + 208, &d, sizeof(d));
+    const auto node = make_weight_node(bytes_to_u8_tensor(block), "Q6_K", {1, 256}, "blk.0.ffn_down_exps.weight");
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{});
+    EXPECT_EQ(weight_layout(model).scale_groups, 256 / 32);
+    const auto out = run_on_cpu(model, {});
+    ASSERT_EQ(out.get_size(), 256);
+    for (size_t i = 0; i < out.get_size(); ++i)
+        ASSERT_EQ(out.data<float>()[i], -130048.f) << i;
+}
+
+TEST(GGUFWeight, DenseQ6KKeepsGroup16Scales) {
+    const auto bytes = load_npy<uint8_t>("q6_k_qbytes");
+    const auto node = make_weight_node(bytes_to_u8_tensor(bytes), "Q6_K", {kRows, kCols}, "blk.0.ffn_down.weight");
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{});
+    EXPECT_EQ(weight_layout(model).scale_groups, kRows * kCols / 16);
+}
+
 TEST(GGUFWeight, Q8_1SuppliedDecoderPreservesHigherRankShape) {
     const auto bytes = load_npy<uint8_t>("q8_1_qbytes");
     const auto reference = load_npy<float>("q8_1_deq");
@@ -222,17 +314,21 @@ TEST(GGUFWeight, Q8_1CpuMatmulAndGatherMatchRepresentedWeights) {
     }
 }
 
-TEST(GGUFWeight, TernaryRowsKeepCompressedDictionaryAndTiedProjection) {
+TEST(GGUFWeight, DeferredTernaryRowsKeepCompressedDictionaryAndTiedProjection) {
     for (const auto& format :
          std::vector<std::pair<const char*, const char*>>{{"q2_0", "Q2_0"}, {"pq2_0", "PQ2_0"}, {"ptq1_0", "PTQ1_0"}}) {
         SCOPED_TRACE(format.second);
         const auto bytes = load_npy<uint8_t>(std::string(format.first) + "_qbytes");
-        const auto weight = make_weight_node(bytes_to_u8_tensor(bytes), format.second, {kRows, kCols});
+        GgufWeight source;
+        source.data = bytes_to_u8_tensor(bytes);
+        source.shape = {kRows, kCols};
+        source.qtype = gguf_type_from_name(format.second);
+        const auto leaf = std::make_shared<GGUFConstant>(source);
         auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{1, 1, 1, -1});
         indices->set_friendly_name("indices");
         indices->output(0).set_names({"indices"});
         auto activation = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, kCols});
-        auto projection = std::make_shared<ov::op::v0::MatMul>(activation, weight, false, true);
+        auto projection = std::make_shared<ov::op::v0::MatMul>(activation, leaf, false, true);
         auto decoder = SingleOpBuilder()
                            .op("GGML_OP_GET_ROWS")
                            .input("weight", ov::element::f32, {kRows, kCols})
@@ -240,11 +336,15 @@ TEST(GGUFWeight, TernaryRowsKeepCompressedDictionaryAndTiedProjection) {
                            .output("rows", ov::element::f32, {1, 1, -1, kCols})
                            .decoder();
         auto tensors = std::make_shared<TensorMap>();
-        (*tensors)["weight"] = weight;
+        (*tensors)["weight"] = leaf;
         (*tensors)["indices"] = indices;
         NodeContext context(decoder, tensors);
         auto rows = op::translate_get_rows(context)[0];
-        auto model = std::make_shared<ov::Model>(ov::OutputVector{rows}, ov::ParameterVector{indices});
+        auto tied =
+            std::make_shared<ov::Model>(ov::OutputVector{rows, projection}, ov::ParameterVector{indices, activation});
+        ASSERT_TRUE(pass::MaterializeGGUFWeights().run_on_model(tied));
+        const auto weight = projection->get_input_node_shared_ptr(1);
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{tied->output(0)}, ov::ParameterVector{indices});
         size_t dictionaries = 0;
         const void* dictionary_data = nullptr;
         for (const auto& node : model->get_ops()) {
@@ -256,7 +356,6 @@ TEST(GGUFWeight, TernaryRowsKeepCompressedDictionaryAndTiedProjection) {
             EXPECT_EQ(constant->get_byte_size(), kRows * kCols / 4);
         }
         EXPECT_EQ(dictionaries, 1);
-        EXPECT_EQ(projection->get_input_node_shared_ptr(1), weight);
         auto original = std::make_shared<ov::Model>(ov::OutputVector{weight}, ov::ParameterVector{});
         size_t subtracts = 0;
         for (const auto& op : original->get_ordered_ops()) {
@@ -768,6 +867,53 @@ TEST(GGUFWeight, Q1_0PreservesFiniteScaleRange) {
     }
 }
 
+TEST(GGUFWeight, Q3_KKeepsFaithfulCodesForAllWeightNames) {
+    const auto bytes = load_npy<uint8_t>("q3_k_qbytes");
+    const auto reference = load_npy<float>("q3_k_deq");
+    for (const std::string name : {"blk.0.attn_q.weight", "token_embd.weight", "output.weight"}) {
+        SCOPED_TRACE(name);
+        const bool embedding = name == "token_embd.weight";
+        const auto node = make_weight_node(bytes_to_u8_tensor(bytes), "Q3_K", {kRows, kCols}, name);
+        const auto model = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{});
+        size_t packed_bytes = 0;
+        for (const auto& op : model->get_ordered_ops()) {
+            if (const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op)) {
+                EXPECT_NE(constant->get_element_type(), embedding ? ov::element::u3 : ov::element::i4);
+                EXPECT_NE(constant->get_element_type(), ov::element::i8);
+                if (constant->get_element_type() == (embedding ? ov::element::i4 : ov::element::u3))
+                    packed_bytes += constant->get_byte_size();
+            }
+        }
+        EXPECT_EQ(packed_bytes, embedding ? kRows * kCols / 2 : kRows * kCols * 3 / 8);
+        const auto output = run_on_cpu(model, {});
+        ASSERT_EQ(output.get_size(), reference.size());
+        for (size_t i = 0; i < reference.size(); ++i)
+            EXPECT_NEAR(output.data<const float>()[i], reference[i], kTolFaithful);
+    }
+}
+
+TEST(GGUFWeight, Q3_KMatMulMatchesGgmlWeights) {
+    const auto bytes = load_npy<uint8_t>("q3_k_qbytes");
+    const auto reference = load_npy<float>("q3_k_deq");
+    const auto weights = make_weight_node(bytes_to_u8_tensor(bytes), "Q3_K", {kRows, kCols});
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, kCols});
+    input->output(0).set_names({"input"});
+    const auto matmul = std::make_shared<ov::op::v0::MatMul>(input, weights, false, true);
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
+    ov::Tensor values(ov::element::f32, {2, kCols});
+    for (size_t i = 0; i < values.get_size(); ++i)
+        values.data<float>()[i] = static_cast<float>(static_cast<int>(i % 17) - 8) / 16;
+    const auto output = run_on_cpu(model, {{"input", values}});
+    for (size_t row = 0; row < 2; ++row) {
+        for (size_t col = 0; col < kRows; ++col) {
+            float expected = 0;
+            for (size_t k = 0; k < kCols; ++k)
+                expected += values.data<float>()[row * kCols + k] * reference[col * kCols + k];
+            EXPECT_NEAR(output.data<const float>()[row * kRows + col], expected, kTolFaithful);
+        }
+    }
+}
+
 // token_embd / output are requantized to channel-wise Q8_0_C, and that path reads the zero-point
 // as f16 -- Q2_0 used to hard-code u8 here, which threw for every ternary model.
 TEST(GGUFWeightRequant, Q2_0AsTokenEmbdAndOutput) {
@@ -905,68 +1051,6 @@ TEST(GGUFWeight, Mxfp4TwoDim) {
         EXPECT_FLOAT_EQ(a[j], kF4E2M1[j % 16]) << "element " << j;
 }
 
-// Regression for a fused-QKV bias (e.g. phi-3's blk.N.attn_qkv.bias) being silently dropped:
-// register_fused_qkv split the fused weight into q/k/v parts but never touched a fused bias, so
-// attention()'s add_bias calls (gated on !has_fused_qkv) never ran for these archs, and the
-// bias never made it into the graph. split_fused_qkv_bias must slice the fused bias into
-// exactly the q/k/v parts the weight split uses (n_q, n_k, n_v rows in that order).
-TEST(GGUFFusedQkvBias, SplitsIntoExpectedRanges) {
-    constexpr size_t n_q = 4, n_k = 2, n_v = 2;
-    ov::Tensor bias(ov::element::f32, ov::Shape{n_q + n_k + n_v});
-    auto* data = bias.data<float>();
-    for (size_t i = 0; i < n_q + n_k + n_v; ++i) {
-        data[i] = static_cast<float>(i);
-    }
-    std::unordered_map<std::string, ov::Tensor> weights{{"blk.0.attn_qkv.bias", bias}};
-
-    auto parts = ov::frontend::gguf::split_fused_qkv_bias("blk.0.attn_qkv", weights, n_q, n_k, n_v);
-
-    ASSERT_EQ(parts[0].get_shape(), ov::Shape{n_q});
-    ASSERT_EQ(parts[1].get_shape(), ov::Shape{n_k});
-    ASSERT_EQ(parts[2].get_shape(), ov::Shape{n_v});
-    for (size_t i = 0; i < n_q; ++i) {
-        EXPECT_FLOAT_EQ(parts[0].data<float>()[i], static_cast<float>(i));
-    }
-    for (size_t i = 0; i < n_k; ++i) {
-        EXPECT_FLOAT_EQ(parts[1].data<float>()[i], static_cast<float>(n_q + i));
-    }
-    for (size_t i = 0; i < n_v; ++i) {
-        EXPECT_FLOAT_EQ(parts[2].data<float>()[i], static_cast<float>(n_q + n_k + i));
-    }
-}
-
-TEST(GGUFFusedQkvWeight, PreservesScalesForGroupedFormats) {
-    const auto check = [](ov::frontend::gguf::GgufTensorType qtype,
-                          const ov::element::Type& weight_type,
-                          const ov::element::Type& scale_type,
-                          size_t groups) {
-        constexpr size_t rows = 6;
-        constexpr size_t cols = 256;
-        std::unordered_map<std::string, ov::Tensor> weights{
-            {"fused.weight", ov::Tensor(weight_type, {rows, cols})},
-            {"fused.scales", ov::Tensor(scale_type, {rows, groups})},
-        };
-        std::unordered_map<std::string, ov::frontend::gguf::GgufTensorType> qtypes{{"fused.qtype", qtype}};
-
-        auto qkv = ov::frontend::gguf::split_fused_qkv_extracted("fused", weights, qtypes, 2, 2, 2);
-        for (const auto& part : qkv) {
-            ASSERT_TRUE(part.tensors.scales);
-            EXPECT_EQ(part.tensors.scales.get_shape(), (ov::Shape{2, groups}));
-        }
-
-        auto q_gate = ov::frontend::gguf::split_interleaved_q_gate("fused", weights, qtypes, 1);
-        for (const auto& part : q_gate) {
-            ASSERT_TRUE(part.tensors.scales);
-            EXPECT_EQ(part.tensors.scales.get_shape(), (ov::Shape{3, groups}));
-        }
-    };
-
-    check(ov::frontend::gguf::GGUF_TYPE_MXFP4, ov::element::f4e2m1, ov::element::f8e8m0, 8);
-    check(ov::frontend::gguf::GGUF_TYPE_Q1_0, ov::element::u1, ov::element::f16, 2);
-    check(ov::frontend::gguf::GGUF_TYPE_Q8_1, ov::element::i8, ov::element::f16, 8);
-    check(ov::frontend::gguf::GGUF_TYPE_Q8_K, ov::element::i8, ov::element::f32, 1);
-}
-
 TEST(GGUFWeight, RejectsMissingAuxiliaryTensors) {
     using namespace ov::frontend::gguf;
 
@@ -990,6 +1074,78 @@ TEST(GGUFWeight, UsesIntegerZeroPointForRequantizedMatmulWeights) {
     EXPECT_EQ(gguf_zero_point_type("blk.0.attn_q.weight", GGUF_TYPE_PTQ1_0), ov::element::f16);
 }
 
+TEST(GGUFWeight, SelectsFractionalZeroPointsForStrictMatmulWeights) {
+    using namespace ov::frontend::gguf;
+
+    for (const auto qtype : {GGUF_TYPE_Q4_K, GGUF_TYPE_Q4_1, GGUF_TYPE_Q5_K}) {
+        SCOPED_TRACE(qtype);
+        EXPECT_EQ(gguf_zero_point_type("blk.2.ffn_down_exps.weight", qtype, false), ov::element::u8);
+        EXPECT_EQ(gguf_zero_point_type("blk.2.ffn_down_exps.weight", qtype, true), ov::element::f16);
+        EXPECT_EQ(gguf_zero_point_type("token_embd.weight", qtype, false), ov::element::f16);
+        EXPECT_EQ(gguf_zero_point_type("output.weight", qtype, true), ov::element::f16);
+    }
+    EXPECT_EQ(gguf_zero_point_type("blk.2.ffn_down.weight", GGUF_TYPE_Q2_0, true), ov::element::u8);
+    for (const auto qtype : {GGUF_TYPE_PQ2_0, GGUF_TYPE_PTQ1_0}) {
+        EXPECT_EQ(gguf_zero_point_type("blk.2.ffn_down.weight", qtype, true), ov::element::f16);
+    }
+}
+
+TEST(GGUFWeight, FractionalQ5KPreservesSourceCodesAndMatchesGgmlToFloat) {
+    using namespace ov::frontend::gguf;
+
+    const auto bytes = load_npy<uint8_t>("q5_k_qbytes");
+    const auto reference = load_npy<float>("q5_k_deq");
+    GgufTensor tensor;
+    tensor.type = GGUF_TYPE_Q5_K;
+    tensor.bsize = bytes.size();
+    tensor.num_weights = kRows * kCols;
+    tensor.weights_data = bytes.data();
+    WeightTensors extracted{
+        ov::Tensor(ov::element::u8, {kRows, kCols}),
+        ov::Tensor(ov::element::f16, {kRows, kCols / 32}),
+        ov::Tensor(gguf_zero_point_type("blk.2.ffn_down_exps.weight", GGUF_TYPE_Q5_K, true), {kRows, kCols / 32})};
+    gguf_fill_asym(tensor, extracted.weight, extracted.scales, extracted.zero_point);
+    for (size_t i = 0; i < extracted.weight.get_size(); ++i) {
+        EXPECT_LE(extracted.weight.data<uint8_t>()[i], 31);
+    }
+    const auto node = make_weight_node(extracted, GGUF_TYPE_Q5_K, "blk.2.ffn_down_exps.weight");
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{});
+    const auto output = run_on_cpu(model, {});
+    ASSERT_EQ(output.get_size(), reference.size());
+    for (size_t i = 0; i < reference.size(); ++i) {
+        EXPECT_NEAR(output.data<float>()[i], reference[i], kTolFaithful);
+    }
+}
+
+TEST(GGUFWeight, FractionalQ5KPreservesNonzeroOffsetWhenScaleIsZero) {
+    using namespace ov::frontend::gguf;
+    constexpr size_t block_size = 176;
+    std::vector<uint8_t> bytes(block_size);
+    const uint16_t one = ov::float16(1.f).to_bits();
+    std::memcpy(bytes.data(), &one, sizeof(one));
+    std::memcpy(bytes.data() + 2, &one, sizeof(one));
+    bytes[8] = 1;
+
+    GgufTensor tensor;
+    tensor.type = GGUF_TYPE_Q5_K;
+    tensor.bsize = bytes.size();
+    tensor.num_weights = kCols;
+    tensor.weights_data = bytes.data();
+    WeightTensors extracted{ov::Tensor(ov::element::u8, {1, kCols}),
+                            ov::Tensor(ov::element::f16, {1, kCols / 32}),
+                            ov::Tensor(ov::element::f16, {1, kCols / 32})};
+    gguf_fill_asym(tensor, extracted.weight, extracted.scales, extracted.zero_point);
+
+    const auto node = make_weight_node(extracted, GGUF_TYPE_Q5_K, "blk.0.attn_q.weight");
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{});
+    const auto output = run_on_cpu(model, {});
+    ASSERT_EQ(output.get_size(), kCols);
+    for (size_t i = 0; i < 32; ++i)
+        EXPECT_FLOAT_EQ(output.data<const float>()[i], -1.f);
+    for (size_t i = 32; i < kCols; ++i)
+        EXPECT_FLOAT_EQ(output.data<const float>()[i], 0.f);
+}
+
 class GGUFQ5KNative : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -999,91 +1155,46 @@ protected:
         ov::test::utils::removeFile(path);
     }
     void write_tensor(const std::string& name, const std::vector<uint8_t>& bytes) {
-        std::ofstream out(path, std::ios::binary);
-        ASSERT_TRUE(out);
-        const auto put = [&out](auto value) {
-            out.write(reinterpret_cast<const char*>(&value), sizeof(value));
-        };
-        put(uint32_t{0x46554747});
-        put(uint32_t{3});
-        put(uint64_t{1});
-        put(uint64_t{0});
-        put(uint64_t{name.size()});
-        out.write(name.data(), name.size());
-        put(uint32_t{3});
-        put(uint64_t{kCols});
-        put(uint64_t{2});
-        put(uint64_t{2});
-        put(uint32_t{ov::frontend::gguf::GGUF_TYPE_Q5_K});
-        put(uint64_t{0});
-        while (static_cast<size_t>(out.tellp()) % 32 != 0)
-            out.put('\0');
-        out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        ASSERT_TRUE(out);
+        GgufWriter writer;
+        writer.raw_tensor(name, {kCols, 2, 2}, ov::frontend::gguf::GGUF_TYPE_Q5_K, bytes);
+        ASSERT_TRUE(writer.write(path));
     }
     std::string path;
 };
 
-TEST_F(GGUFQ5KNative, KeepsDiskTypeAndUsesSymmetricStorageForMatrices) {
+TEST_F(GGUFQ5KNative, KeepsDiskTypeAndUnpacksByTensorRole) {
     using namespace ov::frontend::gguf;
+    const auto* mode = std::getenv("OV_GGUF_Q4_K_ZP_F16");
+    const bool fractional = mode && *mode && std::strcmp(mode, "0") != 0;
     const auto bytes = load_npy<uint8_t>("q5_k_qbytes");
     for (const std::string name : {"blk.0.ffn_up", "token_embd", "output", "blk.0.attn_q.bias"}) {
         SCOPED_TRACE(name);
         const auto full_name = name == "blk.0.attn_q.bias" ? name : name + ".weight";
-        const bool symmetric = name == "blk.0.ffn_up";
+        const bool symmetric = name == "blk.0.ffn_up" && !fractional;
         ASSERT_NO_FATAL_FAILURE(write_tensor(full_name, bytes));
         const auto loaded = get_gguf_data(path);
-        const auto& arrays = std::get<1>(loaded);
-        const auto& prefix = name;
-        EXPECT_EQ(std::get<2>(loaded).at(prefix + ".qtype"), GGUF_TYPE_Q5_K);
-        WeightTensors tensors{arrays.at(full_name), arrays.at(prefix + ".scales"), {}};
-        if (auto zp = arrays.find(prefix + ".zp"); zp != arrays.end())
-            tensors.zero_point = zp->second;
+        const auto& source = std::get<1>(loaded).at(full_name);
+        EXPECT_EQ(source.qtype, GGUF_TYPE_Q5_K);
+        const auto tensors = unpack_gguf_weight(source);
         EXPECT_EQ(tensors.weight.get_element_type(), symmetric ? ov::element::i8 : ov::element::u8);
         EXPECT_EQ(tensors.scales.get_shape(), (ov::Shape{2, 2, kCols / 32}));
         EXPECT_EQ(static_cast<bool>(tensors.zero_point), !symmetric);
         EXPECT_NO_THROW(make_weight_node(tensors, GGUF_TYPE_Q5_K, full_name));
         if (!symmetric) {
-            EXPECT_EQ(tensors.zero_point.get_element_type(),
-                      name == "blk.0.attn_q.bias" ? ov::element::u8 : ov::element::f16);
+            const auto zp_type = name == "blk.0.attn_q.bias" && !fractional ? ov::element::u8 : ov::element::f16;
+            EXPECT_EQ(tensors.zero_point.get_element_type(), zp_type);
         }
-    }
-}
-
-TEST(GGUFQ5KRequant, FusedSplitsKeepSymmetricStorage) {
-    using namespace ov::frontend::gguf;
-    const auto bytes = load_npy<uint8_t>("q5_k_qbytes");
-    GgufTensor source{};
-    source.type = GGUF_TYPE_Q5_K;
-    source.num_weights = kRows * kCols;
-    source.bsize = bytes.size();
-    source.weights_data = bytes.data();
-    WeightTensors tensors{ov::Tensor(ov::element::i8, {kRows, kCols}),
-                          ov::Tensor(ov::element::f16, {kRows, kCols / 32}),
-                          {}};
-    gguf_fill_q5_k_i8(source, tensors.weight, tensors.scales);
-    const std::unordered_map<std::string, ov::Tensor> weights{{"fused.weight", tensors.weight},
-                                                              {"fused.scales", tensors.scales}};
-    const std::unordered_map<std::string, GgufTensorType> qtypes{{"fused.qtype", GGUF_TYPE_Q5_K}};
-    const auto qkv = split_fused_qkv_extracted("fused", weights, qtypes, 2, 1, 1);
-    const auto q_gate = split_interleaved_q_gate("fused", weights, qtypes, 1);
-    for (const auto& part : qkv) {
-        EXPECT_FALSE(part.tensors.zero_point);
-        EXPECT_NO_THROW(make_weight_node(part.tensors, part.qtype));
-    }
-    for (size_t part = 0; part < q_gate.size(); ++part) {
-        EXPECT_FALSE(q_gate[part].tensors.zero_point);
-        EXPECT_NO_THROW(make_weight_node(q_gate[part].tensors, q_gate[part].qtype));
-        for (size_t row = 0; row < 2; ++row) {
-            const size_t source_row = row * 2 + part;
-            EXPECT_EQ(std::memcmp(q_gate[part].tensors.weight.data<int8_t>() + row * kCols,
-                                  tensors.weight.data<int8_t>() + source_row * kCols,
-                                  kCols),
-                      0);
-            EXPECT_EQ(std::memcmp(q_gate[part].tensors.scales.data<ov::float16>() + row * (kCols / 32),
-                                  tensors.scales.data<ov::float16>() + source_row * (kCols / 32),
-                                  (kCols / 32) * sizeof(ov::float16)),
-                      0);
+        if (fractional && name == "blk.0.ffn_up") {
+            const auto reference = load_npy<float>("q5_k_deq");
+            const auto model =
+                std::make_shared<ov::Model>(ov::OutputVector{make_weight_node(tensors, GGUF_TYPE_Q5_K, full_name)},
+                                            ov::ParameterVector{});
+            const auto output = run_on_cpu(model, {});
+            ASSERT_EQ(output.get_size(), reference.size());
+            for (size_t i = 0; i < reference.size(); ++i) {
+                EXPECT_LE(tensors.weight.data<const uint8_t>()[i], 31);
+                EXPECT_NEAR(output.data<const float>()[i], reference[i], kTolFaithful);
+            }
         }
     }
 }
@@ -1104,7 +1215,6 @@ TEST(GGUFQ5KRequant, RejectsMalformedSymmetricGraphTensors) {
 
 TEST(GGUFQ5KRequant, RejectsUnsupportedStorageLayouts) {
     using namespace ov::frontend::gguf;
-    const std::unordered_map<std::string, GgufTensorType> qtypes{{"fused.qtype", GGUF_TYPE_Q5_K}};
     for (const auto& type : {ov::element::i8, ov::element::u8, ov::element::f16}) {
         for (const auto& zp_type : {ov::element::dynamic, ov::element::u8, ov::element::f16}) {
             if ((type == ov::element::i8 && zp_type == ov::element::dynamic) ||
@@ -1113,15 +1223,9 @@ TEST(GGUFQ5KRequant, RejectsUnsupportedStorageLayouts) {
             SCOPED_TRACE(type.get_type_name());
             SCOPED_TRACE(zp_type.get_type_name());
             WeightTensors tensors{ov::Tensor(type, {4, 256}), ov::Tensor(ov::element::f16, {4, 8}), {}};
-            std::unordered_map<std::string, ov::Tensor> weights{{"fused.weight", tensors.weight},
-                                                                {"fused.scales", tensors.scales}};
-            if (zp_type != ov::element::dynamic) {
+            if (zp_type != ov::element::dynamic)
                 tensors.zero_point = ov::Tensor(zp_type, {4, 8});
-                weights.emplace("fused.zp", tensors.zero_point);
-            }
             EXPECT_THROW(make_weight_node(tensors, GGUF_TYPE_Q5_K), ov::Exception);
-            EXPECT_THROW(split_fused_qkv_extracted("fused", weights, qtypes, 2, 1, 1), ov::Exception);
-            EXPECT_THROW(split_interleaved_q_gate("fused", weights, qtypes, 1), ov::Exception);
         }
     }
 }

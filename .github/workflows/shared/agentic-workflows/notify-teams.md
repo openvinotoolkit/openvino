@@ -69,7 +69,7 @@ safe-outputs:
             sparse-checkout: .github/scripts/agentic-workflows
             persist-credentials: false
         - name: Set up Python
-          uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+          uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
           with:
             python-version: '3.13'
         - name: Send Teams notification
@@ -83,7 +83,7 @@ safe-outputs:
 
         - name: Upload statistics artifact
           if: always()
-          uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+          uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
           with:
             name: ${{ steps.notify.outputs.artifact_name || 'ci-doctor-mq-statistics' }}
             path: ${{ steps.notify.outputs.stats_dir || format('{0}/ci-doctor-mq-statistics', runner.temp) }}

@@ -11,12 +11,4 @@ const util::MemoryProperties& MappedMemory::get_properties() const noexcept {
     return instance;
 }
 
-void MappedMemory::hint_evict() noexcept {
-    hint_evict(0, auto_size);
-}
-
-void MappedMemory::hint_prefetch() noexcept {
-    hint_prefetch(0, auto_size);
-}
-
 }  // namespace ov

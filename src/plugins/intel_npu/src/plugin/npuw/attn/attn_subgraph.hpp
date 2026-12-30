@@ -45,7 +45,9 @@ ov::npuw::compiled::HostFlashAttention* get_compiled_hfa(v1::subgraphs::Context&
 const ov::npuw::compiled::HostFlashAttention* get_compiled_hfa(const v1::subgraphs::Context& context);
 
 bool has_compiled_state(const v1::subgraphs::CompiledPipeline& pipeline);
-bool has_block_kv_hfa(const v1::subgraphs::CompiledPipeline& pipeline);
+// True when HFA binds the function params itself and has more of them than its tile model's inputs:
+// one param per KV block (block-KV) or extra KV scale / zero point params (quantized KV).
+bool hfa_owns_function_params(const v1::subgraphs::CompiledPipeline& pipeline);
 
 void serialize_compiled_state(v1::subgraphs::Context& context,
                               ov::npuw::s11n::Stream& stream,

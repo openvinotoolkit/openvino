@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 
@@ -16,6 +17,10 @@ namespace ov::intel_gpu::ocl {
 
 struct CTCLoss : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("ocl::ctc_loss")
+    // Its kernels use no sub-group built-ins, so it also runs on a device without sub-groups.
+    bool requires_sub_groups() const override {
+        return false;
+    }
     explicit CTCLoss(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, std::move(vf)) {}
 
     [[nodiscard]] std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;
@@ -43,13 +48,10 @@ struct CTCLoss : public ImplementationManager {
             return false;
         }
 
-        for (const auto& out_l : node.get_output_layouts()) {
-            if (!one_of(out_l.format, supported_fmts) || !one_of(out_l.data_type, supported_types)) {
-                return false;
-            }
-        }
-
-        return true;
+        const auto& output_layouts = node.get_output_layouts();
+        return std::all_of(output_layouts.begin(), output_layouts.end(), [](const auto& out_l) {
+            return one_of(out_l.format, supported_fmts) && one_of(out_l.data_type, supported_types);
+        });
     }
 };
 
