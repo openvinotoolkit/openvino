@@ -34,6 +34,8 @@ set(OV_CORE_TESTS_VISITORS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op/ceiling.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/clamp.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/col2im.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/collective_all_reduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/collective_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/concat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/constant.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/convert.cpp
@@ -78,6 +80,7 @@ set(OV_CORE_TESTS_VISITORS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op/floor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/floor_mod.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/framework_node.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/gated_residual.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/gather_elements.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/gather_nd.cpp
@@ -91,10 +94,12 @@ set(OV_CORE_TESTS_VISITORS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op/grn.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/group_conv.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/group_normalization.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/group_query_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/grouped_matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/gru_cell.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/gru_sequence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/hard_sigmoid.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/histc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/hsigmoid.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/hswish.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/identity.cpp
@@ -109,6 +114,7 @@ set(OV_CORE_TESTS_VISITORS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op/istft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/less.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/less_equal.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/log_softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/logical_and.cpp
@@ -127,9 +133,11 @@ set(OV_CORE_TESTS_VISITORS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op/mod.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/multiclass_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/multinomial.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/multi_head_latent_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/multiply.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/mvn.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/negative.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/ngram_hash_function.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/nms_rotated.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/non_max_suppression.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/non_zero.cpp
@@ -139,7 +147,9 @@ set(OV_CORE_TESTS_VISITORS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op/pad.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/paged_causal_conv1d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/paged_gated_delta_net.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/paged_qsa_indexer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/paged_selective_ssm.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/paged_sparse_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/parameter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/power.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/prelu.cpp
@@ -147,6 +157,7 @@ set(OV_CORE_TESTS_VISITORS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op/prior_box_clustered.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/proposal.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/psroi_pooling.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/qsa_prepare.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/random_uniform.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/range.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/rdft.cpp
@@ -195,6 +206,8 @@ set(OV_CORE_TESTS_VISITORS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op/sorted_search.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/space_to_batch.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/space_to_depth.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/sparse_attention.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/sparse_attention_indexer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/sparse_fill_empty_rows.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/split.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/sqrt.cpp

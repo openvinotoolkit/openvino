@@ -6,21 +6,29 @@ if(NOT OV_GPU_WITH_SYCL)
     return()
 endif()
 
-set(TARGET_NAME "openvino_intel_gpu_sycl_obj${OV_GPU_SUFFIX}")
+set(TARGET_NAME "openvino_intel_gpu_sycl_backend${OV_GPU_SUFFIX}")
 
-set(SOURCES_OCL_RT "${CMAKE_CURRENT_SOURCE_DIR}/impl_example.cpp")
+include(${CMAKE_CURRENT_LIST_DIR}/sources.cmake)
 
+set(SYCL_BACKEND_SOURCES ${GPU_SYCL_HEADERS})
 if(OV_GPU_RT STREQUAL "SYCL")
-    set(EXCLUDED_SOURCE_PATHS ${SOURCES_OCL_RT})
+    # No SYCL implementation is built for the SYCL runtime: OpenCL C kernels run on every SYCL device through the
+    # vendor kernel builders, and eltwise.{hpp,cpp} stay as the example but are not built (see sources.cmake).
+    # Append the sources of the SYCL implementations added for it here.
 else()
-    file(GLOB EXCLUDED_SOURCE_PATHS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
-    list(REMOVE_ITEM EXCLUDED_SOURCE_PATHS ${SOURCES_OCL_RT})
+    list(APPEND SYCL_BACKEND_SOURCES ${GPU_SYCL_IMPL_EXAMPLE_SOURCES})
+endif()
+
+# A backend with nothing to compile is not created: the graph links only the backends whose targets exist.
+set(SYCL_BACKEND_COMPILED_SOURCES ${SYCL_BACKEND_SOURCES})
+list(FILTER SYCL_BACKEND_COMPILED_SOURCES INCLUDE REGEX "\\.cpp$")
+if(NOT SYCL_BACKEND_COMPILED_SOURCES)
+    return()
 endif()
 
 ov_gpu_add_backend_target(
     NAME ${TARGET_NAME}
-    BYPASS
-        EXCLUDED_SOURCE_PATHS ${EXCLUDED_SOURCE_PATHS}
+    SOURCES ${SYCL_BACKEND_SOURCES}
 )
 
 add_sycl_to_target(TARGET ${TARGET_NAME})

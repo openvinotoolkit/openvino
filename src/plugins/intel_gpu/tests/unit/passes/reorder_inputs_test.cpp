@@ -21,6 +21,7 @@
 #include "permute_inst.h"
 #include "concatenation_inst.h"
 #include "fully_connected_inst.h"
+#include "gemm_inst.h"
 #include "mvn_inst.h"
 #include "reduce_inst.h"
 #include "resample_inst.h"
@@ -588,6 +589,17 @@ TEST(reorder_inputs, mvn_across_channels_rejects_blocked_layout) {
     auto last_axis_unaligned = build({3}, ov::PartialShape{1, 8, 64, 64});
     EXPECT_FALSE(supports(last_axis_unaligned, format::b_fs_yx_fsv16));
     EXPECT_TRUE(supports(last_axis_unaligned, format::bfyx));
+
+    // Aligned MVN with a dynamic batch is always reordered to planar by reorder_inputs, so blocked layouts
+    // must not be offered; otherwise format propagation wraps the MVN in a reorder pair.
+    auto last_axis_dyn = build({3}, ov::PartialShape{-1, 24, 24, 256});
+    EXPECT_FALSE(supports(last_axis_dyn, format::b_fs_yx_fsv16));
+    EXPECT_FALSE(supports(last_axis_dyn, format::b_fs_yx_fsv32));
+    EXPECT_TRUE(supports(last_axis_dyn, format::bfyx));
+
+    // A non-reduced spatial axis with max length 1 does not require alignment: blocked stays supported.
+    auto unit_y_dyn = build({3}, ov::PartialShape{-1, 32, 1, 256});
+    EXPECT_TRUE(supports(unit_y_dyn, format::b_fs_yx_fsv16));
 }
 // TODO Not yet implemented
 //TEST(reorder_inputs, impl_forcing_conv_format_kernel) {
@@ -673,14 +685,22 @@ TEST(reorder_inputs, dynamic_conv_chain_no_throw) {
     ASSERT_NE(prog, nullptr);
 }
 
-TEST(reorder_inputs, static_resample_with_rank_changing_reshape_no_recursion) {
+// There are other rank-changing ops, such as eltwise and broadcast,
+// but we test these two as representative cases.
+enum class rank_changing_op { reshape, gather };
+
+class static_resample_with_rank_changing_user : public ::testing::TestWithParam<rank_changing_op> {};
+
+TEST_P(static_resample_with_rank_changing_user, no_recursion) {
     // Topology:
     //
-    // input -> Resample -> Reshape (Unsqueeze) --+
-    //                                            +-> Concat -> Reduce -> Convolution
-    // skip -------------> Reshape (Unsqueeze) ---+
-    // The downstream format lookup must treat the rank-changing Reshape as an intrinsic plain-format
-    // boundary instead of querying its Resample dependency's preferred format and re-entering the same lookup.
+    // input -> Resample -> RankChange (4D -> 5D) --+
+    //                                              +-> Concat -> Reduce -> Convolution
+    // skip -------------> Reshape (Unsqueeze) -----+
+    //
+    // Resample checks its users via all_users_simple_format_until_output(), which queries the user(RankChange)'s
+    // preferred format. RankChange (Reshape, Gather, ..) changes the rank, so it queries its Resample dependency's
+    // preferred format, which must not restart the user check and recurse endlessly.
     auto& engine = get_test_engine();
     auto weights = engine.allocate_memory({data_types::f16, format::bfyx, {512, 384, 1, 1}});
 
@@ -701,19 +721,25 @@ TEST(reorder_inputs, static_resample_with_rank_changing_reshape_no_recursion) {
                           resample::InterpolateOp::ShapeCalcMode::SCALES,
                           resample::InterpolateOp::CoordinateTransformMode::ASYMMETRIC,
                           resample::InterpolateOp::NearestMode::SIMPLE));
-    topology.add(reshape("reshape",
-                         input_info("resample"),
-                         false,
-                         {1},
-                         {1, 1, 384, 40, 40},
-                         reshape::reshape_mode::unsqueeze));
+    switch (GetParam()) {
+    case rank_changing_op::reshape:
+        topology.add(reshape("rank_change", input_info("resample"), false, {1}, {1, 1, 384, 40, 40}, reshape::reshape_mode::unsqueeze));
+        break;
+    case rank_changing_op::gather: {
+        auto indices = engine.allocate_memory(layout{ov::PartialShape{1, 1}, data_types::i32, format::bfyx});
+        set_values<int32_t>(indices, {0});
+        topology.add(data("indices", indices));
+        topology.add(gather("rank_change", input_info("resample"), input_info("indices"), 0, 4, ov::Shape{1, 1, 384, 40, 40}));
+        break;
+    }
+    }
     topology.add(reshape("skip_reshape",
                          input_info("skip"),
                          false,
                          {1},
                          {1, 1, 384, 40, 40},
                          reshape::reshape_mode::unsqueeze));
-    topology.add(concatenation("concat", {input_info("reshape"), input_info("skip_reshape")}, 0));
+    topology.add(concatenation("concat", {input_info("rank_change"), input_info("skip_reshape")}, 0));
     topology.add(reduce("reduce", input_info("concat"), reduce_mode::sum, {0}, false));
     topology.add(convolution("output", input_info("reduce"), "weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
     topology.add(reorder("sink", input_info("output"), format::bfyx, data_types::f16));
@@ -729,17 +755,17 @@ TEST(reorder_inputs, static_resample_with_rank_changing_reshape_no_recursion) {
     program_wrapper::apply_opt_pass<mark_nodes>(*prog);
     ASSERT_TRUE(prog->is_new_shape_infer());
     ASSERT_FALSE(prog->get_node("resample").is_dynamic());
-    ASSERT_TRUE(prog->get_node("reshape").is_in_data_flow());
-    ASSERT_NE(prog->get_node("reshape").get_input_layout(0).get_rank(),
-              prog->get_node("reshape").get_output_layout().get_rank());
+    ASSERT_TRUE(prog->get_node("rank_change").is_in_data_flow());
+    ASSERT_NE(prog->get_node("rank_change").get_input_layout(0).get_rank(), prog->get_node("rank_change").get_output_layout().get_rank());
     OV_ASSERT_NO_THROW(prog->get_layout_optimizer().get_preferred_format(prog->get_node("resample")));
+    OV_ASSERT_NO_THROW(prog->get_layout_optimizer().get_preferred_format(prog->get_node("rank_change")));
 
     reorder_factory rf;
     OV_ASSERT_NO_THROW(program_wrapper::apply_opt_pass<reorder_inputs>(*prog, rf));
 
     ASSERT_EQ(prog->get_node("resample").get_output_layout().format, format::bfyx);
-    ASSERT_EQ(prog->get_node("reshape").get_input_layout(0).format, format::bfyx);
-    ASSERT_EQ(prog->get_node("reshape").get_output_layout().format, format::bfzyx);
+    ASSERT_EQ(prog->get_node("rank_change").get_input_layout(0).format, format::bfyx);
+    ASSERT_EQ(prog->get_node("rank_change").get_output_layout().format, format::bfzyx);
     ASSERT_EQ(prog->get_node("reduce").get_output_layout().format, format::bfyx);
 
     auto blocked_prog = program::build_program(engine, topology, config, false, true);
@@ -748,11 +774,21 @@ TEST(reorder_inputs, static_resample_with_rank_changing_reshape_no_recursion) {
     blocked_prog->get_layout_optimizer().set_implementation_forcing(
         ov::intel_gpu::ImplForcingMap{{"output", {format::b_fs_yx_fsv16, ""}}});
 
-    // Reshape is a non-recursive plain-format boundary, not a traversal stop. The blocked consumer
+    // The rank-changing user is a traversal pass-through, not a traversal stop. The blocked consumer
     // after it must still prevent the Resample from being forced to a plain format.
     ASSERT_EQ(blocked_prog->get_layout_optimizer().get_preferred_format(blocked_prog->get_node("resample")),
               format::any);
+
+    OV_ASSERT_NO_THROW(prog = program::build_program(engine, topology, config));
+    ASSERT_NE(prog, nullptr);
 }
+
+INSTANTIATE_TEST_SUITE_P(reorder_inputs,
+                         static_resample_with_rank_changing_user,
+                         ::testing::Values(rank_changing_op::reshape, rank_changing_op::gather),
+                         [](const ::testing::TestParamInfo<rank_changing_op>& info) {
+                             return info.param == rank_changing_op::reshape ? "reshape" : "gather";
+                         });
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 TEST(reorder_inputs, has_reshape_user) {
@@ -862,5 +898,62 @@ TEST(reorder_inputs, two_connections_with_different_format) {
     ASSERT_NE(node.get_selected_impl(), nullptr);
     auto kernel_name = node.get_selected_impl()->get_kernel_name();
     ASSERT_EQ(kernel_name, "deformable_convolution_gpu_bfyx_opt");
+}
+
+TEST(reorder_inputs, f32_onednn_conv_to_ocl_gemm_plain_input) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        return;
+
+    const int64_t b = 32, ic = 16, oc = 32, y = 8, m = 4;
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    auto input = engine.allocate_memory({ ov::PartialShape{ b, ic, y, 1 }, data_types::f32, format::bfyx });
+    auto weights = engine.allocate_memory({ ov::PartialShape{ oc, ic, 1, 1 }, data_types::f32, format::bfyx });
+    auto in0 = engine.allocate_memory({ ov::PartialShape{ 1, m, oc }, data_types::f32, format::bfyx });
+
+    auto input_data = rg.generate_random_1d<float>(b * ic * y, -1, 1);
+    auto weights_data = rg.generate_random_1d<float>(oc * ic, -1, 1);
+    auto in0_data = rg.generate_random_1d<float>(m * oc, -1, 1);
+    set_values(input, input_data);
+    set_values(weights, weights_data);
+    set_values(in0, in0_data);
+
+    topology topology;
+    topology.add(input_layout("input", input->get_layout()));
+    topology.add(data("weights", weights));
+    topology.add(data("in0", in0));
+    topology.add(convolution("conv", input_info("input"), "weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+    topology.add(gemm("gemm", { input_info("in0"), input_info("conv") }, data_types::f32, false, false, 1.0f, 0.0f, 3, 3));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+
+    auto gemm_in1_fmt = network.get_primitive("gemm")->get_input_layout(1).format;
+    ASSERT_TRUE(format::is_simple_data_format(gemm_in1_fmt)) << gemm_in1_fmt.to_string();
+
+    auto outputs = network.execute();
+    auto out_mem = outputs.at("gemm").get_memory();
+    cldnn::mem_lock<float> out_ptr(out_mem, get_test_stream());
+    ASSERT_EQ(out_mem->count(), static_cast<size_t>(b * m * y));
+
+    for (int64_t bi = 0; bi < b; ++bi) {
+        for (int64_t mi = 0; mi < m; ++mi) {
+            for (int64_t yi = 0; yi < y; ++yi) {
+                float ref = 0.0f;
+                for (int64_t o = 0; o < oc; ++o) {
+                    float conv = 0.0f;
+                    for (int64_t i = 0; i < ic; ++i) {
+                        conv += input_data[(bi * ic + i) * y + yi] * weights_data[o * ic + i];
+                    }
+                    ref += in0_data[mi * oc + o] * conv;
+                }
+                ASSERT_NEAR(ref, out_ptr[(bi * m + mi) * y + yi], 1e-3f);
+            }
+        }
+    }
 }
 #endif

@@ -20,13 +20,16 @@
 #include "common/utils.hpp"
 #include "compiler_option_support_helper.hpp"
 #include "functional_test_utils/ov_plugin_cache.hpp"
+#include "intel_npu/common/command_queue_params.hpp"
 #include "intel_npu/common/compiler_adapter_factory.hpp"
+#include "intel_npu/common/igraph.hpp"
 #include "intel_npu/common/npu.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "intel_npu/npuw_private_properties.hpp"
+#include "intel_npu/utils/vcl/vcl_api.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/log.hpp"
 #include "openvino/runtime/core.hpp"
@@ -45,11 +48,13 @@ using ConfigParams = std::tuple<std::string,   // Device name
 namespace ov {
 namespace test {
 namespace behavior {
+
 class PropertiesManagerTests : public ov::test::behavior::OVPluginTestBase,
                                public testing::WithParamInterface<ConfigParams> {
 protected:
     std::shared_ptr<::intel_npu::OptionsDesc> options = std::make_shared<::intel_npu::OptionsDesc>();
     ov::SoPtr<::intel_npu::IEngineBackend> backend;
+    ::intel_npu::VCLFunctionTableProvider vclFunctionsProvider;
     std::unique_ptr<::intel_npu::PluginPropertyManager> propertiesManager;
 
     std::string configuration;
@@ -80,6 +85,10 @@ public:
         OVPluginTestBase::SetUp();
 
         backend = ov::SoPtr<IEngineBackend>(std::make_shared<ZeroEngineBackend>());
+        const auto vclLoader = std::make_shared<VCLLoader>();
+        vclFunctionsProvider = [vclLoader] {
+            return vclLoader->sharedFunctions();
+        };
         options->reset();
 #define REGISTER_OPTION(OPT_TYPE) \
     do {                          \
@@ -132,7 +141,6 @@ public:
         REGISTER_OPTION(ENABLE_STRIDES_FOR);
         REGISTER_OPTION(SHARED_COMMON_QUEUE);
         REGISTER_OPTION(CACHE_ENCRYPTION_CALLBACKS);
-        REGISTER_OPTION(MAX_TILES);
         REGISTER_OPTION(MODEL_PTR);
         REGISTER_OPTION(DISABLE_IDLE_MEMORY_PRUNING);
 
@@ -142,11 +150,11 @@ public:
             if (backend->isCommandQueueExtSupported()) {
                 REGISTER_OPTION(WORKLOAD_TYPE);
             }
-        }
 
-        OPENVINO_SUPPRESS_DEPRECATED_START
-        REGISTER_OPTION(ENABLE_CPU_PINNING);
-        OPENVINO_SUPPRESS_DEPRECATED_END
+            if (backend->isCommandQueueQosExtSupported()) {
+                REGISTER_OPTION(QOS);
+            }
+        }
 
         // NPUW properties are requested by OV Core during caching and
         // have no effect on the NPU plugin. But we still need to enable
@@ -157,10 +165,15 @@ public:
             REGISTER_OPTION(Opt);
         });
 
+        const auto optionSupportCache = std::make_shared<::intel_npu::OptionSupportCache>();
+        const auto adapterFactory = std::make_shared<const ::intel_npu::CompilerAdapterFactory>(backend,
+                                                                                                vclFunctionsProvider,
+                                                                                                optionSupportCache);
         propertiesManager = std::make_unique<PluginPropertyManager>(
             options,
             backend,
-            std::make_shared<::intel_npu::CompilerOptionSupportHelper>(backend, CompilerAdapterFactory()),
+            std::make_shared<::intel_npu::CompilerOptionSupportHelper>(adapterFactory),
+            adapterFactory,
             ::intel_npu::Logger::global());
     }
 
@@ -215,6 +228,62 @@ TEST_P(CompileLogLevelPropertyTests, IsIndependentFromLogLevel) {
     ov::Any pluginLevel;
     OV_ASSERT_NO_THROW(pluginLevel = propertiesManager->getProperty(ov::log::level.name()));
     ASSERT_EQ(pluginLevel.as<ov::log::Level>(), ov::log::Level::DEBUG);
+}
+
+using ResolveOnlineDevicePropertiesCacheTests = PropertiesManagerTests;
+
+// NPU_COMPILER_TYPE=PREFER_PLUGIN resolution looks up the device to compile for, if any, for the (deviceId, platform)
+// argument pair on every compiler-gated property access. PluginPropertyManager caches the last resolved
+// (deviceId, platform) -> device properties result in resolveOnlineDeviceProperties() so repeated resolutions for the
+// same pair skip the costly device lookup. Observe this through the "device not found" warning logged by
+// utils::getDeviceById(), which resolveOnlineDeviceProperties() calls only when its cache misses.
+TEST_P(ResolveOnlineDevicePropertiesCacheTests, CachesDeviceLookupForIdenticalArguments) {
+    const auto countOccurrences = [](const std::string& haystack, const std::string& needle) {
+        size_t count = 0;
+        for (size_t pos = haystack.find(needle); pos != std::string::npos;
+             pos = haystack.find(needle, pos + needle.size())) {
+            ++count;
+        }
+        return count;
+    };
+    const auto notFoundMessage = [](const std::string& deviceId) {
+        return "The specified device (\"" + deviceId + "\") was not found.";
+    };
+
+    std::string logs;
+    std::mutex logs_mutex;
+    std::function<void(std::string_view)> log_cb = [&](std::string_view msg) {
+        std::lock_guard<std::mutex> lock(logs_mutex);
+        logs.append(msg);
+        logs.push_back('\n');
+    };
+
+    utils::LogCallbackGuard log_callback_guard(log_cb);
+    utils::LoggerLevelGuard logger_level_guard(ov::log::Level::INFO);
+
+    const std::string unknownDeviceId = "RESOLVE_COMPILATION_PLATFORM_UNKNOWN_DEVICE";
+    const ov::AnyMap arguments = {{ov::device::id(unknownDeviceId)},
+                                  {ov::intel_npu::compiler_type(ov::intel_npu::CompilerType::PREFER_PLUGIN)}};
+
+    // First resolution for this (deviceId, platform) pair: the device is looked up once.
+    propertiesManager->isPropertySupported(ov::cache_mode.name(), arguments);
+    ASSERT_EQ(countOccurrences(logs, notFoundMessage(unknownDeviceId)), 1u);
+
+    // Second resolution with the exact same arguments: resolveOnlineDeviceProperties() must reuse the cached result.
+    propertiesManager->isPropertySupported(ov::cache_mode.name(), arguments);
+    ASSERT_EQ(countOccurrences(logs, notFoundMessage(unknownDeviceId)), 1u);
+
+    // A different device id invalidates the cache: the lookup runs again for the new id.
+    const std::string anotherUnknownDeviceId = unknownDeviceId + "_2";
+    const ov::AnyMap otherDeviceArguments = {{ov::device::id(anotherUnknownDeviceId)},
+                                             {ov::intel_npu::compiler_type(ov::intel_npu::CompilerType::PREFER_PLUGIN)}};
+    propertiesManager->isPropertySupported(ov::cache_mode.name(), otherDeviceArguments);
+    ASSERT_EQ(countOccurrences(logs, notFoundMessage(anotherUnknownDeviceId)), 1u);
+
+    // Going back to the first device id misses the cache again, since the single-entry cache only remembers the
+    // most recently resolved (deviceId, platform) pair.
+    propertiesManager->isPropertySupported(ov::cache_mode.name(), arguments);
+    ASSERT_EQ(countOccurrences(logs, notFoundMessage(unknownDeviceId)), 2u);
 }
 
 using CompatibilityCheckTests = PropertiesManagerTests;
@@ -683,10 +752,14 @@ TEST_P(CompatibilityCheckTests, CheckUnsupportedConfigWithGetMergedConfigAndUnkn
 
     std::shared_ptr<::intel_npu::OptionsDesc> localOptions = std::make_shared<::intel_npu::OptionsDesc>();
     localOptions->add<::intel_npu::COMPILER_TYPE>();
+    const auto optionSupportCache = std::make_shared<::intel_npu::OptionSupportCache>();
+    const auto adapterFactory =
+        std::make_shared<const ::intel_npu::CompilerAdapterFactory>(backend, vclFunctionsProvider, optionSupportCache);
     auto localPropertiesManager = std::make_unique<::intel_npu::PluginPropertyManager>(
         localOptions,
         backend,
-        std::make_shared<::intel_npu::CompilerOptionSupportHelper>(backend, ::intel_npu::CompilerAdapterFactory()),
+        std::make_shared<::intel_npu::CompilerOptionSupportHelper>(adapterFactory),
+        adapterFactory,
         ::intel_npu::Logger::global());
 
     {
@@ -796,6 +869,42 @@ TEST_P(WSCompileCallNumberPropertyTests, RemainsAvailableAsInternalCompilerOptio
 
     OV_ASSERT_NO_THROW(filteredConfig.update(ov::intel_npu::ws_compile_call_number.name(), "3"));
     ASSERT_EQ(filteredConfig.get<::intel_npu::WS_COMPILE_CALL_NUMBER>(), 3);
+}
+
+using WriteOnlyPropertyTests = PropertiesManagerTests;
+
+// Write-only properties cannot be handed back to the user (e.g. the Python bindings have no Any -> object conversion
+// for ov::EncryptionCallbacks or std::shared_ptr<const ov::Model>), so reading them must succeed and return an empty
+// ov::Any.
+TEST_P(WriteOnlyPropertyTests, AllSupportedWriteOnlyPropertiesReturnEmptyAny) {
+    std::vector<ov::PropertyName> supportedProperties;
+    OV_ASSERT_NO_THROW(
+        supportedProperties =
+            propertiesManager->getProperty(ov::supported_properties.name()).as<std::vector<ov::PropertyName>>());
+
+    size_t writeOnlyCount = 0;
+    for (const auto& property : supportedProperties) {
+        if (property.get_mutability() != ov::PropertyMutability::WO) {
+            continue;
+        }
+        ++writeOnlyCount;
+
+        ov::Any value;
+        OV_ASSERT_NO_THROW(value = propertiesManager->getProperty(property));
+        EXPECT_TRUE(value.empty()) << "Write-only property " << property << " must return an empty ov::Any";
+    }
+
+    ASSERT_GT(writeOnlyCount, 0u);
+}
+
+// Private (non-public) write-only properties are not part of supported_properties, so they are queried by name. The
+// property name is the test parameter.
+using PrivateWriteOnlyPropertyTests = PropertiesManagerTests;
+
+TEST_P(PrivateWriteOnlyPropertyTests, ReturnsEmptyAny) {
+    ov::Any value;
+    OV_ASSERT_NO_THROW(value = propertiesManager->getProperty(configuration));
+    EXPECT_TRUE(value.empty()) << configuration;
 }
 
 using ExpectLoadingCompilerPropertySupported = PropertiesManagerTests;
@@ -996,6 +1105,207 @@ TEST_P(DisableIdleMemoryPruningPropertyTests, MergedConfigurationDoesNotChangeTh
     ASSERT_FALSE(propertiesManager->getProperty(ov::intel_npu::disable_idle_memory_prunning.name()).as<bool>());
 }
 
+// QOS is registered only when the driver exposes the command queue QoS extension. It is a write-only runtime option.
+class QosPropertyTests : public PropertiesManagerTests {
+protected:
+    bool isSupportedByDriver() const {
+        return backend && backend->isCommandQueueQosExtSupported();
+    }
+};
+
+TEST_P(QosPropertyTests, SupportMatchesQosExtensionAvailability) {
+    ASSERT_EQ(propertiesManager->isPropertySupported(ov::qos.name()), isSupportedByDriver());
+}
+
+TEST_P(QosPropertyTests, IsWriteOnly) {
+    if (!isSupportedByDriver()) {
+        OV_EXPECT_THROW(propertiesManager->getProperty(ov::qos.name()),
+                        ov::Exception,
+                        HasSubstr("Unsupported configuration key"));
+        return;
+    }
+
+    ov::Any value;
+    OV_ASSERT_NO_THROW(value = propertiesManager->getProperty(ov::qos.name()));
+    EXPECT_TRUE(value.empty());
+}
+
+TEST_P(QosPropertyTests, AcceptsEveryLevel) {
+    if (!isSupportedByDriver()) {
+        OV_EXPECT_THROW(propertiesManager->setProperty({{ov::qos(ov::QoS::LOW)}}),
+                        ov::Exception,
+                        HasSubstr("Unsupported configuration key"));
+        return;
+    }
+
+    for (const auto level :
+         {ov::QoS::DEFAULT, ov::QoS::HIGH, ov::QoS::MEDIUM, ov::QoS::LOW, ov::QoS::UTILITY, ov::QoS::ECO}) {
+        OV_ASSERT_NO_THROW(propertiesManager->setProperty({{ov::qos(level)}}));
+    }
+}
+
+TEST_P(QosPropertyTests, AcceptsStringValuesAndRejectsUnknownOnes) {
+    if (!isSupportedByDriver()) {
+        GTEST_SKIP() << "The driver does not expose the command queue QoS extension.";
+    }
+
+    OV_ASSERT_NO_THROW(propertiesManager->setProperty({{ov::qos.name(), "ECO"}}));
+    OV_ASSERT_NO_THROW(propertiesManager->setProperty({{ov::qos.name(), "high"}}));
+    OV_EXPECT_THROW(propertiesManager->setProperty({{ov::qos.name(), "NOT_A_QOS_LEVEL"}}), ov::Exception, testing::_);
+}
+
+TEST_P(QosPropertyTests, IsARunTimeOption) {
+    if (!isSupportedByDriver()) {
+        GTEST_SKIP() << "The driver does not expose the command queue QoS extension.";
+    }
+
+    auto [config, unknownProperties] =
+        propertiesManager->getMergedConfigAndUnknownProperties({}, ::intel_npu::ConfigMergeMode::Compile);
+
+    ASSERT_TRUE(config.hasOpt(ov::qos.name()));
+    ASSERT_EQ(config.getOpt(ov::qos.name()).mode(), ::intel_npu::OptionMode::RunTime);
+    ASSERT_TRUE(unknownProperties.empty());
+}
+
+// The requested level must reach the configuration used to create the command queue on every path.
+TEST_P(QosPropertyTests, IsKeptByTheMergedConfigurationOnEveryPath) {
+    for (const auto mergeMode : {::intel_npu::ConfigMergeMode::Compile,
+                                 ::intel_npu::ConfigMergeMode::Import,
+                                 ::intel_npu::ConfigMergeMode::Query}) {
+        if (!isSupportedByDriver()) {
+            OV_EXPECT_THROW(
+                propertiesManager->getMergedConfigAndUnknownProperties({{ov::qos(ov::QoS::LOW)}}, mergeMode),
+                ov::Exception,
+                HasSubstr("is not supported for current configuration"));
+            continue;
+        }
+
+        for (const auto level : {ov::QoS::DEFAULT, ov::QoS::HIGH, ov::QoS::ECO}) {
+            auto [config, unknownProperties] =
+                propertiesManager->getMergedConfigAndUnknownProperties({{ov::qos(level)}}, mergeMode);
+
+            ASSERT_TRUE(config.has<::intel_npu::QOS>());
+            ASSERT_EQ(config.get<::intel_npu::QOS>(), level);
+            ASSERT_TRUE(unknownProperties.empty());
+
+            const auto commandQueueParams = ::intel_npu::CommandQueueParams::from_config(config);
+            ASSERT_TRUE(commandQueueParams.qos.has_value());
+            ASSERT_EQ(commandQueueParams.qos.value(), level);
+        }
+    }
+}
+
+// Without an explicit request the command queue must be created without any QoS descriptor.
+TEST_P(QosPropertyTests, IsNotForwardedToTheCommandQueueWhenNotRequested) {
+    auto [config, unknownProperties] =
+        propertiesManager->getMergedConfigAndUnknownProperties({}, ::intel_npu::ConfigMergeMode::Compile);
+
+    ASSERT_FALSE(config.has<::intel_npu::QOS>());
+    ASSERT_FALSE(::intel_npu::CommandQueueParams::from_config(config).qos.has_value());
+}
+
+// OV Core queries EMIT_HSM_FORMAT with the per-compilation configuration to decide whether to write its own cache
+// header. A NPU_EXPORT_RAW_BLOB value passed as argument must take precedence over the plugin configuration.
+class EmitHsmFormatPropertyTests : public PropertiesManagerTests {
+protected:
+    bool emitsHsm(const ov::AnyMap& arguments = {}) const {
+        return propertiesManager->getProperty(ov::internal::emit_hsm_format.name(), arguments).as<bool>();
+    }
+};
+
+TEST_P(EmitHsmFormatPropertyTests, FollowsPluginConfigurationWithoutArguments) {
+    ASSERT_TRUE(emitsHsm());
+
+    propertiesManager->setProperty({ov::intel_npu::export_raw_blob(true)});
+    ASSERT_FALSE(emitsHsm());
+
+    propertiesManager->setProperty({ov::intel_npu::export_raw_blob(false)});
+    ASSERT_TRUE(emitsHsm());
+}
+
+TEST_P(EmitHsmFormatPropertyTests, RawBlobRequestOverridesDefaultPluginConfiguration) {
+    ASSERT_FALSE(emitsHsm({ov::intel_npu::export_raw_blob(true)}));
+    ASSERT_FALSE(emitsHsm({{ov::intel_npu::export_raw_blob.name(), "YES"}}));
+    // The plugin configuration must not be altered by the query.
+    ASSERT_TRUE(emitsHsm());
+}
+
+TEST_P(EmitHsmFormatPropertyTests, HsmRequestOverridesRawBlobPluginConfiguration) {
+    propertiesManager->setProperty({ov::intel_npu::export_raw_blob(true)});
+
+    ASSERT_TRUE(emitsHsm({ov::intel_npu::export_raw_blob(false)}));
+    ASSERT_TRUE(emitsHsm({{ov::intel_npu::export_raw_blob.name(), "NO"}}));
+    // The plugin configuration must not be altered by the query.
+    ASSERT_FALSE(emitsHsm());
+}
+
+TEST_P(EmitHsmFormatPropertyTests, UnrelatedArgumentsFallBackToPluginConfiguration) {
+    const ov::AnyMap unrelatedArguments = {ov::cache_dir("unused")};
+    ASSERT_TRUE(emitsHsm(unrelatedArguments));
+
+    propertiesManager->setProperty({ov::intel_npu::export_raw_blob(true)});
+    ASSERT_FALSE(emitsHsm(unrelatedArguments));
+}
+
+// DEVICE_ARCHITECTURE must always report the name of the resolved device, no matter how DEVICE_ID identifies it.
+class DeviceArchitecturePropertyTests : public PropertiesManagerTests {
+protected:
+    std::string expectedArchitecture;
+
+    void SetUp() override {
+        PropertiesManagerTests::SetUp();
+
+        const auto device = backend ? backend->getDevice() : nullptr;
+        if (device == nullptr) {
+            GTEST_SKIP() << "No NPU device available.";
+        }
+        expectedArchitecture = device->getName();
+    }
+
+    std::string getArchitecture(const ov::AnyMap& arguments = {}) const {
+        return propertiesManager->getProperty(ov::device::architecture.name(), arguments).as<std::string>();
+    }
+};
+
+TEST_P(DeviceArchitecturePropertyTests, IsSupported) {
+    ASSERT_TRUE(propertiesManager->isPropertySupported(ov::device::architecture.name()));
+}
+
+TEST_P(DeviceArchitecturePropertyTests, DefaultDeviceReturnsDeviceName) {
+    std::string architecture;
+    OV_ASSERT_NO_THROW(architecture = getArchitecture());
+    ASSERT_FALSE(architecture.empty());
+    ASSERT_EQ(architecture, expectedArchitecture);
+}
+
+TEST_P(DeviceArchitecturePropertyTests, DeviceIdAsIndexArgumentReturnsDeviceName) {
+    std::string architecture;
+    OV_ASSERT_NO_THROW(architecture = getArchitecture({ov::device::id("0")}));
+    ASSERT_NE(architecture, "0");
+    ASSERT_EQ(architecture, expectedArchitecture);
+}
+
+TEST_P(DeviceArchitecturePropertyTests, DeviceIdAsNameArgumentReturnsDeviceName) {
+    std::string architecture;
+    OV_ASSERT_NO_THROW(architecture = getArchitecture({ov::device::id(expectedArchitecture)}));
+    ASSERT_EQ(architecture, expectedArchitecture);
+}
+
+TEST_P(DeviceArchitecturePropertyTests, DeviceIdAsIndexInConfigReturnsDeviceName) {
+    OV_ASSERT_NO_THROW(propertiesManager->setProperty({ov::device::id("0")}));
+
+    std::string architecture;
+    OV_ASSERT_NO_THROW(architecture = getArchitecture());
+    ASSERT_NE(architecture, "0");
+    ASSERT_EQ(architecture, expectedArchitecture);
+}
+
+TEST_P(DeviceArchitecturePropertyTests, UnknownDeviceIdIsNotSupported) {
+    OV_EXPECT_THROW(getArchitecture({ov::device::id("UNKNOWN_DEVICE")}),
+                    ov::Exception,
+                    HasSubstr("Unsupported configuration key: DEVICE_ARCHITECTURE"));
+}
+
 }  // namespace behavior
 }  // namespace test
 }  // namespace ov
@@ -1020,9 +1330,29 @@ INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
                          PropertiesManagerTests::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
+                         ResolveOnlineDevicePropertiesCacheTests,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::Values(std::string{})),
+                         PropertiesManagerTests::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
                          WSCompileCallNumberPropertyTests,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::Values(std::string{})),
+                         PropertiesManagerTests::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
+                         WriteOnlyPropertyTests,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::Values(std::string{})),
+                         PropertiesManagerTests::getTestCaseName);
+
+const std::vector<std::string> private_write_only_properties = {{ov::loaded_from_cache.name()}};
+
+INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
+                         PrivateWriteOnlyPropertyTests,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::ValuesIn(private_write_only_properties)),
                          PropertiesManagerTests::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
@@ -1045,6 +1375,24 @@ INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
 
 INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
                          DisableIdleMemoryPruningPropertyTests,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::Values(std::string{})),
+                         PropertiesManagerTests::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
+                         QosPropertyTests,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::Values(std::string{})),
+                         PropertiesManagerTests::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
+                         EmitHsmFormatPropertyTests,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::Values(std::string{})),
+                         PropertiesManagerTests::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
+                         DeviceArchitecturePropertyTests,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::Values(std::string{})),
                          PropertiesManagerTests::getTestCaseName);

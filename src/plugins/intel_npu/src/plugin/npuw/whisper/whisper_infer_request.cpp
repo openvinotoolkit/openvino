@@ -4,6 +4,7 @@
 
 #include "whisper_infer_request.hpp"
 
+#include <algorithm>
 #include <regex>
 
 #include "../../../utils/include/intel_npu/utils/zero/zero_remote_tensor.hpp"
@@ -31,16 +32,31 @@ void ov::npuw::WhisperInferRequest::infer_prefill(ov::SoPtr<ov::ITensor> input_i
     LOG_DEBUG("Calling inference for Whisper prefill model...");
     LOG_BLOCK();
 
-    prepare_for_new_conversation();
-
     // NB: input_ids for whisper: [token, token, pad, pad]
     auto padded_input = m_prefill_request->get_tensor(m_prefill_in_ports.at(m_input_ids_name));
-    std::copy_n(input_ids->data<int64_t>(), input_ids->get_size(), padded_input->data<int64_t>());
-
     auto padded_attention_mask = m_prefill_request->get_tensor(m_prefill_in_ports.at("attention_mask"));
+    auto encoder_hidden_states = m_prefill_request->get_tensor(m_prefill_in_ports.at("encoder_hidden_states"));
+
+    // input_ids is dynamic, so compare the element count (not only the sequence length) with both buffers.
+    OPENVINO_ASSERT(
+        input_ids->get_size() <= padded_input->get_size() && input_ids->get_size() <= padded_attention_mask->get_size(),
+        "Whisper input_ids size (",
+        input_ids->get_size(),
+        ") is longer than the compiled prefill input (",
+        std::min(padded_input->get_size(), padded_attention_mask->get_size()),
+        "). Please shorten the prompt.");
+    OPENVINO_ASSERT(enc_hidden_states->get_byte_size() == encoder_hidden_states->get_byte_size(),
+                    "Whisper encoder_hidden_states size (",
+                    enc_hidden_states->get_byte_size(),
+                    " bytes) does not match the compiled prefill input (",
+                    encoder_hidden_states->get_byte_size(),
+                    " bytes).");
+
+    prepare_for_new_conversation();
+
+    std::copy_n(input_ids->data<int64_t>(), input_ids->get_size(), padded_input->data<int64_t>());
     std::fill_n(padded_attention_mask->data<int64_t>(), input_ids->get_size(), 1u);
 
-    auto encoder_hidden_states = m_prefill_request->get_tensor(m_prefill_in_ports.at("encoder_hidden_states"));
     auto remote_tensor = std::dynamic_pointer_cast<::intel_npu::ZeroRemoteTensor>(enc_hidden_states._ptr);
     void* enc_hidden_states_data = !remote_tensor ? enc_hidden_states->data() : remote_tensor->get_original_memory();
     std::copy_n(reinterpret_cast<uint8_t*>(enc_hidden_states_data),
@@ -58,11 +74,17 @@ void ov::npuw::WhisperInferRequest::infer_prefill(ov::SoPtr<ov::ITensor> input_i
                                                  0u,
                                                  m_npuw_llm_compiled_model->m_kvcache_desc.num_stored_tokens);
 
-    // for word-level timestamps
-    auto decomposed_sdpa_size = m_npuw_llm_compiled_model->m_decomposed_sdpa_size;
-    for (size_t idx = 0; idx < decomposed_sdpa_size; idx++) {
-        auto name = whisper_layer_names::qk_scores_ + std::to_string(idx);
-        m_alignment_tensors.insert({name, m_prefill_request->get_tensor(m_prefill_out_ports.at(name))});
+    // For word-level timestamps. These real prefill outputs only carry their own indexed
+    // qk_scores_N name (see add_cross_attention_qk_scaled_scores_outputs_for_whisper), never
+    // the generic qk_scores marker - that marker only gets added to the fake outer-compiled-model
+    // ports in llm_compiled_model.cpp. So key on the indexed name directly, not the marker.
+    for (const auto& [_, port] : m_prefill_out_ports) {
+        for (const auto& port_name : port.get_names()) {
+            if (port_name.find(WhisperInferRequest::whisper_layer_names::qk_scores_) != std::string::npos) {
+                m_alignment_tensors.insert({port_name, m_prefill_request->get_tensor(port)});
+                break;
+            }
+        }
     }
 
     LOG_DEBUG("Done");
@@ -150,6 +172,12 @@ void ov::npuw::WhisperInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_
     }
 
     auto kv_input_ids = m_kvcache_request->get_tensor(m_kvcache_in_ports.at(m_input_ids_name));
+    OPENVINO_ASSERT(input_ids->get_size() <= kv_input_ids->get_size(),
+                    "Whisper generate input_ids size (",
+                    input_ids->get_size(),
+                    ") exceeds the compiled kv-cache input (",
+                    kv_input_ids->get_size(),
+                    ").");
     std::copy_n(input_ids->data<int64_t>(), input_ids->get_size(), kv_input_ids->data<int64_t>());
 
     auto kv_attn_mask = m_kvcache_request->get_tensor(m_kvcache_in_ports.at("attention_mask"));
@@ -207,17 +235,23 @@ void ov::npuw::WhisperInferRequest::infer() {
     auto encoder_hidden_states = get_tensor(ov::npuw::util::find_port_by_name(inputs, "encoder_hidden_states").value());
     OPENVINO_ASSERT(ov::element::f32 == encoder_hidden_states->get_element_type());
 
+    const auto prompt_length = input_ids->get_shape()[INPUT_IDS_SEQ_LEN_DIM];
+    // Sync num_stored_tokens before infer with external updates
+    auto& kvcache_desc = m_npuw_llm_compiled_model->m_kvcache_desc;
+    kvcache_desc.num_stored_tokens = static_cast<uint32_t>(get_external_stored_tokens());
+
     // NB: Check the sequence length provided for input_ids
     // in order to distinguish prefill / generate stages.
     // It's possible that for language detection, the first prefill
     // will be for a single token. So we also run prefill if
     // m_kvcache_desc.num_stored_tokens is 0.
-    if (input_ids->get_shape()[INPUT_IDS_SEQ_LEN_DIM] != 1 ||
-        m_npuw_llm_compiled_model->m_kvcache_desc.num_stored_tokens == 0) {
+    if (prompt_length != 1 || kvcache_desc.num_stored_tokens == 0) {
         infer_prefill(input_ids, encoder_hidden_states);
     } else {
         infer_generate(input_ids);
     }
+
+    publish_stored_tokens(static_cast<int64_t>(kvcache_desc.num_stored_tokens));
 }
 
 // FIXME: Whisper Decompose SDPA

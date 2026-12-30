@@ -604,6 +604,7 @@ class TestLLMModel(TestTorchConvertModel):
         # initialize model after patching
         self.model(**self.example)
         with _patch_for_jit_trace(), torch.no_grad():
+            self.mode = "trace"
             ovm = super().convert_model_impl(self.model)
         if is_patched:
             unpatch(self.model, "_openvino_module_extension_patch_orig_forward")
@@ -656,7 +657,7 @@ class TestLLMModel(TestTorchConvertModel):
                          torch.cuda.is_bf16_supported,
                          torch.cuda.get_device_capability,
                          torch.cuda.device_count) = self.cuda_available
-                    ovm = convert_model(exported, verbose=True)
+                    ovm = convert_model(exported, verbose=True, dynamo=True)
         finally:
             if is_quant_patched:
                 unpatch_quantized_for_export(self.model)
@@ -725,8 +726,12 @@ class TestLLMModel(TestTorchConvertModel):
         ("cohere_gptq", "shuyuej/aya-23-8B-GPTQ"),
         ("mbart_gptq", "Shivam098/opt-translation"),
         ("llama_awq", "TheBloke/open-llama-3b-v2-wizard-evol-instuct-v2-196k-AWQ"),
-        ("qwen3_compressed_tensors",
-         "cyankiwi/Qwen3.5-4B-AWQ-4bit"),  # repo name is misleading; config has quant_method=compressed-tensors
+        # repo name is misleading; config has quant_method=compressed-tensors
+        pytest.param("qwen3_compressed_tensors", "cyankiwi/Qwen3.5-4B-AWQ-4bit",
+                     marks=pytest.mark.xfail(
+                         reason="Multimodal checkpoint: transformers<5.8 drops its quantization_config in "
+                                "AutoModelForCausalLM (huggingface/transformers#45494); newer versions load it, "
+                                "but ignore-list names don't match, so linear_attn.in_proj_a/b are initialized randomly")),
     ])
     @pytest.mark.nightly
     def test_convert_model_nightly(self, name, type, ie_device):
