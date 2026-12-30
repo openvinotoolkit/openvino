@@ -434,6 +434,27 @@ inline float get_utilization(size_t size, size_t total_size) {
 }
 #endif
 
+size_t memory_pool::count_records_with_user(size_t uid, uint32_t net_id) const {
+    size_t cnt = 0;
+    auto has_user = [&](const memory_record& rec) {
+        if (rec._network_id != net_id) {
+            return false;
+        }
+        return std::ranges::any_of(rec._users, [&](const auto& u) {
+            return u._unique_id == uid && u._network_id == net_id;
+        });
+    };
+    for (const auto& kv : _non_padded_pool) {
+        cnt += has_user(kv.second) ? 1 : 0;
+    }
+    for (const auto& kv : _padded_pool) {
+        for (const auto& rec : kv.second) {
+            cnt += has_user(rec) ? 1 : 0;
+        }
+    }
+    return cnt;
+}
+
 size_t memory_pool::get_total_mem_pool_size(allocation_type type) const {
 #ifdef GPU_DEBUG_CONFIG
     const auto host_mem_size = mem_size_no_reusable_host + mem_size_non_padded_pool_host + mem_size_padded_pool_host;

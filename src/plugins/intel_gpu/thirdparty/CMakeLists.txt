@@ -68,6 +68,19 @@ if(ENABLE_ONEDNN_FOR_GPU)
             ov_add_compiler_flags(/WX-)
         endif()
 
+        # oneDNN enables ASM_MASM itself for Intel producer tracing on Windows/X64.
+        # Resolve ml64 here and forward the full path below: without it, the child
+        # configure falls back to the bare "ml64" name whenever the Visual Studio bin
+        # directory is not on PATH at build time, and the generated rules then fail
+        # to launch the assembler. A user-provided CMAKE_ASM_MASM_COMPILER is kept.
+        # VCToolsInstallDir is the versioned toolchain root (<VS>/VC/Tools/MSVC/<ver>/),
+        # which is where ml64.exe actually lives; VCINSTALLDIR points one level up
+        # (<VS>/VC/) and does not contain the assembler.
+        if(WIN32)
+            find_program(CMAKE_ASM_MASM_COMPILER NAMES ml64 ml64.exe
+                         HINTS "$ENV{VCToolsInstallDir}/bin/Hostx64/x64")
+        endif()
+
         # pass common variables
         # CMAKE_TOOLCHAIN_FILE is always passed: a toolchain such as conan_toolchain.cmake carries
         # Conan's prefix paths and CMakeDeps lookups (e.g. OpenCL) that the oneDNN build needs
@@ -75,6 +88,9 @@ if(ENABLE_ONEDNN_FOR_GPU)
                                CMAKE_VERBOSE_MAKEFILE CMAKE_GENERATOR
                                CMAKE_CXX_COMPILER CMAKE_C_COMPILER
                                CMAKE_CXX_COMPILER_LAUNCHER CMAKE_C_COMPILER_LAUNCHER)
+        if(WIN32 AND CMAKE_ASM_MASM_COMPILER)
+            list(APPEND cmake_vars_to_pass CMAKE_ASM_MASM_COMPILER)
+        endif()
         # pass the target system variables only when cross-compiling:
         # passing CMAKE_SYSTEM_NAME forces CMAKE_CROSSCOMPILING=TRUE in the oneDNN build
         if(CMAKE_CROSSCOMPILING)
@@ -172,10 +188,11 @@ if(ENABLE_ONEDNN_FOR_GPU)
         set(ONEDNN_GPU_DIR ${CMAKE_CURRENT_SOURCE_DIR}/onednn_gpu)
         if(GPU_RUNTIME STREQUAL "ZE")
             set(ONEDNN_GPU_RT "ZE")
-            # OneDNN is using different version of L0 headers
-            # Disable LTO to avoid build issues
-            # Enable once headers are unified MFDNN-14973
-            set(ONEDNN_ENABLE_LTO OFF)
+            set(ONEDNN_ENABLE_LTO ${ENABLE_LTO})
+            set(ov_ze_headers "${OpenVINO_BINARY_DIR}/thirdparty/level_zero/include")
+            list(APPEND cmake_extra_args
+                "-DONEDNN_ZE_INCLUDE_DIR=${ov_ze_headers}"
+                "-DDNNL_ZE_INCLUDE_DIR=${ov_ze_headers}")
         elseif(GPU_RUNTIME STREQUAL "OCL")
             set(ONEDNN_GPU_RT "OCL")
             set(ONEDNN_ENABLE_LTO ${ENABLE_LTO})
@@ -228,6 +245,10 @@ if(ENABLE_ONEDNN_FOR_GPU)
             # Target Options:
             EXCLUDE_FROM_ALL ON
         )
+
+        if(GPU_RUNTIME STREQUAL "ZE")
+            add_dependencies(onednn_gpu_build${SUFFIX} prepare_ze_headers)
+        endif()
 
         if(WIN32 AND NOT BUILD_SHARED_LIBS)
             ExternalProject_Add_Step(onednn_gpu_build${SUFFIX} post-build

@@ -15,6 +15,82 @@ namespace {
 
 #ifdef __linux__
 
+TEST(LinuxTbbCoreKindTopology, CountsPcoreWhenOnlySmtSiblingIsAllowed) {
+    const std::vector<std::vector<int>> cpu_mapping_table = {
+        {0, 0, 0, 0, MAIN_CORE_PROC, 0, NOT_USED},
+        {1, 0, 0, 0, HYPER_THREADING_PROC, 0, NOT_USED},
+        {2, 0, 0, 1, EFFICIENT_CORE_PROC, 1, NOT_USED},
+        {3, 0, 0, 2, LP_EFFICIENT_CORE_PROC, 2, CPU_BLOCKED},
+    };
+    constexpr int cpu_count = 4;
+    const auto mask_size = CPU_ALLOC_SIZE(cpu_count);
+    ov::threading::CpuSet process_mask{CPU_ALLOC(cpu_count)};
+    ASSERT_NE(process_mask.get(), nullptr);
+    CPU_ZERO_S(mask_size, process_mask.get());
+    CPU_SET_S(1, mask_size, process_mask.get());
+    CPU_SET_S(2, mask_size, process_mask.get());
+    CPU_SET_S(3, mask_size, process_mask.get());
+
+    const auto topology = collect_tbb_core_kind_topology(cpu_mapping_table, process_mask, cpu_count, true, [](int id) {
+        EXPECT_NE(id, 0);
+        return 5000000 - id * 1000000;
+    });
+    EXPECT_EQ(topology.presence, (std::vector<int>{1, 1, 1}));
+    EXPECT_EQ(topology.frequency_group_counts, (std::vector<int>{1, 1, 1}));
+}
+
+TEST(LinuxTbbCoreKindTopology, CountsFrequenciesWhenOnlySmtSiblingReadingFails) {
+    const std::vector<std::vector<int>> cpu_mapping_table = {
+        {0, 0, 0, 0, HYPER_THREADING_PROC, 0, NOT_USED},
+        {1, 0, 0, 0, MAIN_CORE_PROC, 0, NOT_USED},
+        {2, 0, 0, 1, EFFICIENT_CORE_PROC, 1, NOT_USED},
+    };
+    constexpr int cpu_count = 3;
+    const auto mask_size = CPU_ALLOC_SIZE(cpu_count);
+    ov::threading::CpuSet process_mask{CPU_ALLOC(cpu_count)};
+    ASSERT_NE(process_mask.get(), nullptr);
+    CPU_ZERO_S(mask_size, process_mask.get());
+    for (int cpu_id = 0; cpu_id < cpu_count; ++cpu_id) {
+        CPU_SET_S(cpu_id, mask_size, process_mask.get());
+    }
+
+    const auto complete = collect_tbb_core_kind_topology(cpu_mapping_table, process_mask, cpu_count, true, [](int id) {
+        return id == 0 ? 0 : 5000000 - id * 1000000;
+    });
+    EXPECT_EQ(complete.presence, (std::vector<int>{1, 1, 0}));
+    EXPECT_EQ(complete.frequency_group_counts, (std::vector<int>{1, 1, 0}));
+
+    const auto incomplete =
+        collect_tbb_core_kind_topology(cpu_mapping_table, process_mask, cpu_count, true, [](int id) {
+            return id == 2 ? 3000000 : 0;
+        });
+    EXPECT_EQ(incomplete.presence, complete.presence);
+    EXPECT_TRUE(incomplete.frequency_group_counts.empty());
+}
+
+TEST(LinuxTbbCoreKindTopology, CountsDistinctBlockedLpCoreFrequenciesWithSharedCoreId) {
+    const std::vector<std::vector<int>> cpu_mapping_table = {
+        {0, 0, 0, 0, MAIN_CORE_PROC, 0, NOT_USED},
+        {1, 0, 0, 1, EFFICIENT_CORE_PROC, 1, NOT_USED},
+        {2, 0, 0, 2, LP_EFFICIENT_CORE_PROC, CPU_BLOCKED, CPU_BLOCKED},
+        {3, 0, 0, 2, LP_EFFICIENT_CORE_PROC, CPU_BLOCKED, CPU_BLOCKED},
+    };
+    constexpr int cpu_count = 4;
+    const auto mask_size = CPU_ALLOC_SIZE(cpu_count);
+    ov::threading::CpuSet process_mask{CPU_ALLOC(cpu_count)};
+    ASSERT_NE(process_mask.get(), nullptr);
+    CPU_ZERO_S(mask_size, process_mask.get());
+    for (int cpu_id = 0; cpu_id < cpu_count; ++cpu_id) {
+        CPU_SET_S(cpu_id, mask_size, process_mask.get());
+    }
+
+    const auto topology = collect_tbb_core_kind_topology(cpu_mapping_table, process_mask, cpu_count, true, [](int id) {
+        return 5000000 - id * 1000000;
+    });
+    EXPECT_EQ(topology.presence, (std::vector<int>{1, 1, 1}));
+    EXPECT_EQ(topology.frequency_group_counts, (std::vector<int>{1, 1, 2}));
+}
+
 struct LinuxNumactlTestCase {
     std::vector<int> phy_core_list;
     std::vector<std::vector<int>> input_proc_type_table;

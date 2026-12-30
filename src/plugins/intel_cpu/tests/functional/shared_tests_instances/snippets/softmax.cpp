@@ -4,13 +4,62 @@
 
 #include "snippets/softmax.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/system_conf.hpp"
 
 namespace ov {
 namespace test {
 namespace snippets {
 
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(SoftmaxSum);
 
 namespace {
+
+size_t expectedSubgraphs() {
+#if defined(OPENVINO_ARCH_X86_64)
+    return ov::with_cpu_x86_avx2() ? 1 : 0;
+#else
+    return 1;
+#endif
+}
+
+class SoftmaxSumCPU : public SoftmaxSum {
+protected:
+    void validate() override {
+        if (expectedSubgraphs() != 0) {
+            SnippetsTestsCommon::validate();
+            return;
+        }
+
+        ov::test::SubgraphBaseTest::validate();
+        size_t softmaxCount = 0;
+        size_t eltwiseCount = 0;
+        size_t reorderCount = 0;
+        for (const auto& node : compiledModel.get_runtime_model()->get_ops()) {
+            const auto& info = node->get_rt_info();
+            const auto type = info.at(ov::exec_model_info::LAYER_TYPE).as<std::string>();
+            if (type == "Softmax") {
+                ++softmaxCount;
+                ASSERT_EQ(info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>(), "ref_any_f32");
+            } else if (type == "Eltwise") {
+                ++eltwiseCount;
+                ASSERT_EQ(info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>(), "ref_f32");
+            } else if (type == "Reorder") {
+                ++reorderCount;
+            }
+        }
+        ASSERT_EQ(softmaxCount, 2);
+        ASSERT_EQ(eltwiseCount, 1);
+        ASSERT_LE(reorderCount, 1);
+        ref_num_nodes = 3 + reorderCount;
+        ref_num_subgraphs = 0;
+        validateNumSubgraphs();
+    }
+};
+
+TEST_P(SoftmaxSumCPU, CompareWithRefImpl) {
+    run();
+}
 
 const std::vector<std::vector<InputShape>> inputShape = {
     {{{}, {{1, 16}}}},
@@ -50,7 +99,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Softmax, Softmax,
                              ::testing::ValuesIn(inputShape),
                              ::testing::Values(-1),
                              ::testing::Values(1),
-                             ::testing::Values(1),
+                             ::testing::Values(expectedSubgraphs()),
                              ::testing::Values(ov::test::utils::DEVICE_CPU)),
                      Softmax::getTestCaseName);
 
@@ -80,12 +129,12 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_AddSoftmax, AddSoftmax,
                      ::testing::Combine(
                              ::testing::ValuesIn(inputShapesPair),
                              ::testing::Values(-1),
-                             ::testing::Values(1),
-                             ::testing::Values(1),
+                             ::testing::Values(expectedSubgraphs() ? 1 : 2),
+                             ::testing::Values(expectedSubgraphs()),
                              ::testing::Values(ov::test::utils::DEVICE_CPU)),
                      AddSoftmax::getTestCaseName);
 
-INSTANTIATE_TEST_SUITE_P(smoke_Snippets_SoftmaxSum, SoftmaxSum,
+INSTANTIATE_TEST_SUITE_P(smoke_Snippets_SoftmaxSum, SoftmaxSumCPU,
                      ::testing::Combine(
                              ::testing::ValuesIn(inputShapesPair),
                              ::testing::Values(-1),

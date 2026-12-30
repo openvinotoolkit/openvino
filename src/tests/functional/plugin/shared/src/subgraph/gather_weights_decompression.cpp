@@ -18,14 +18,19 @@ void GatherWeightsDecompressionBase::generate_inputs(const std::vector<ov::Shape
     for (size_t i = 0; i < model_inputs.size(); ++i) {
         const auto& model_input = model_inputs[i];
         ov::test::utils::InputGenerateData in_data;
-        in_data.start_from = -1;
-        in_data.range = 2;
-        in_data.resolution = 10000;
+        in_data.start_from = -static_cast<double>(gather_axis_dim);
+        in_data.range = static_cast<uint32_t>(2 * gather_axis_dim);
+        in_data.resolution = 1;
         ov::Tensor tensor = ov::test::utils::create_and_fill_tensor(model_input.get_element_type(),
                                                                     target_input_static_shapes[i],
                                                                     in_data);
         inputs.insert({model_input.get_node_shared_ptr(), tensor});
     }
+}
+
+void GatherWeightsDecompressionBase::set_indices_range(const ov::Shape& data_shape, int axis) {
+    const auto rank = static_cast<int>(data_shape.size());
+    gather_axis_dim = data_shape[axis < 0 ? axis + rank : axis];
 }
 
 void GatherWeightsDecompressionBase::check_results(const ov::element::Type& weights_precision, const size_t& num_ops_expect) {
@@ -121,8 +126,10 @@ void GatherWeightsDecompression::SetUp() {
                              decompression_subtract_type,
                              reshape_on_decompression);
 
+    set_indices_range(shape_params.data_shape, shape_params.axis);
+
     if (output_precision == ov::element::f16) {
-        abs_threshold = 1.0f;
+        abs_threshold = 1e-2f;
     } else {
         abs_threshold = 1e-4f;
     }
@@ -178,6 +185,8 @@ void GatherWeightsDecompressionWithoutScale::SetUp() {
                              shape_params.batch_dims,
                              data_precision,
                              output_precision);
+
+    set_indices_range(shape_params.data_shape, shape_params.axis);
 }
 
 void GatherWeightsDecompressionWithoutScale::check_results() {
