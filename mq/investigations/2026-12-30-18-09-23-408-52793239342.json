@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-30-18-09-23-408-52793239342",
+  "timestamp": "2026-12-30T18:09:23Z",
+  "run_id": "52793239342",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52793239342",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "39981",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39981",
+  "author": "osabnis",
+  "category": "Code Issue",
+  "title": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams gets 2 streams instead of 4 on Windows CPU func tests",
+  "signature": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams Expected equality numThreads num_streams|Code Issue",
+  "signature_hash": "df2a595ac3748d88",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "1 failed test (of 181294 discovered): CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams expected 4 streams, got 2"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregator job exits with code 1 because CPU functional tests failed"
+    }
+  ],
+  "key_errors": [
+    "core_threading_tests.cpp(71): error: Expected equality of these values: static_cast<int32_t>(numThreads) Which is: 4 vs compiledModel.get_property(ov::num_streams) Which is: 2",
+    "[  FAILED  ] CPU/CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams/targetDevice=CPU_config=PERF_COUNT=YES_ (108 ms)",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The test hardcodes numThreads = 4 and expects the compiled model to report ov::num_streams == 4 with multi_app_thread_sync_execution enabled and CPU pinning disabled. On the aks-win-8-cores-16gb-test runner the CPU plugin reports 2. The stream count is derived from the host processor-type table in src/plugins/intel_cpu/src/cpu_streams_calculation.cpp (generate_stream_info and force_single_thread_per_stream), so the test assumes a host topology this runner does not provide. The same assertion failed on runs 52719320844, 52734922918, 52755923225 and 52733591684 earlier today on PRs 41509, 37083 and 39486, so it is deterministic and not transient. PR 39981 changes only intel_gpu sources and tests (sources.cmake, qkv_split_matmul, transformations_pipeline.cpp, transpose_fusion.cpp and unit tests), so it cannot account for a CPU plugin stream count. The exact clamping branch was not reproduced locally.",
+  "reproduction_steps": "Not verified locally. Expected to reproduce on a Windows Release build of the CPU functional tests on a host with the same processor topology as aks-win-8-cores-16gb-test: ov_cpu_func_tests.exe --gtest_filter=*CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams*",
+  "recommended_actions": [
+    "Make the test host-aware: derive the expected stream count from the plugin or host topology instead of hardcoding 4, or skip when the host cannot provide 4 streams (core_threading_tests.cpp, line 71 area).",
+    "Investigate why generate_stream_info in src/plugins/intel_cpu/src/cpu_streams_calculation.cpp yields 2 streams for a 4-stream request with pinning disabled on the 8-core Windows runner, and confirm whether that is the intended behaviour.",
+    "If the merge queue must be unblocked sooner, exclude this test on Windows with a tracked ticket rather than weakening the assertion silently.",
+    "Do not rely on a rerun: the failure is deterministic and has repeated across five runs."
+  ],
+  "prevention_strategies": "Tests that depend on host core topology should query or skip based on the actual processor-type table or the plugin-reported stream count, not hardcoded stream counts. Run topology-sensitive CPU stream tests on a matched runner before merging changes to intel_cpu stream planning.",
+  "historical_context": "Same signature df2a595ac3748d88 recorded 4 times earlier today: runs 52719320844 (PR 41509), 52734922918 (PR 41509), 52755923225 (PR 37083) and 52733591684 (PR 39486). This run (PR 39981) is the 5th occurrence within 12 hours, which meets the recurring escalation threshold. No resolution is recorded yet. Related but distinct: CoreThreadingTestsWithIter crash patterns 099f84cf324f62da and 9ccdd0e30ddfa489 (different assertion, Flaky Test)."
+}
