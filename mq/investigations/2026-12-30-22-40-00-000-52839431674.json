@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-30-22-40-00-000-52839431674",
+  "timestamp": "2026-12-30T22:40:00Z",
+  "run_id": "52839431674",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52839431674",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41163",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41163",
+  "author": "aychun",
+  "category": "Code Issue",
+  "title": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams gets 2 streams instead of 4 on Windows CPU func tests",
+  "signature": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams Expected equality numThreads num_streams|Code Issue",
+  "signature_hash": "df2a595ac3748d88",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "1 failed test of 165k: CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams expected 4 streams, got 2"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregator job exits with code 1 because CPU functional tests failed"
+    }
+  ],
+  "key_errors": [
+    "core_threading_tests.cpp(71): error: Expected equality of these values: static_cast<int32_t>(numThreads) Which is: 4 compiledModel.get_property(ov::num_streams) Which is: 2",
+    "[  FAILED  ] CPU/CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams/targetDevice=CPU_config=PERF_COUNT=YES_, where GetParam() = (\"CPU\", { (\"PERF_COUNT\", YES) }) (119 ms)",
+    "ERROR:test_parallel_runner:Run is not successful"
+  ],
+  "root_cause": "The test hardcodes numThreads = 4 / ov::num_streams = 4 (multi_app_thread_sync_execution on, CPU pinning off) and asserts the compiled model reports 4 streams (core_threading_tests.cpp:71). On the aks-win-8-cores-16gb-test runner the CPU plugin reports 2, so the result depends on host topology. PR 41163 only changes src/plugins/intel_gpu (program_node.cpp and a GPU unit test), so it cannot affect CPU stream counts. Same signature already seen on six earlier runs today across PRs 41509, 37083, 39486 and 39981: a master-level deterministic failure on this runner type, not caused by this PR.",
+  "reproduction_steps": "On a Windows Release build on a host with the aks-win-8-cores-16gb-test topology: ov_cpu_func_tests.exe --gtest_filter=*CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams*",
+  "recommended_actions": [
+    "Do not rerun: the failure is deterministic and unrelated to the PR (GPU-only change).",
+    "Fix or bisect on master: src/plugins/intel_cpu/src/cpu_streams_calculation.cpp history and the test in src/plugins/intel_cpu/tests/functional/shared_tests_instances/behavior/ov_plugin/core_threading_tests.cpp (lines 60-71).",
+    "Make the test host-aware (derive expected streams from plugin-reported value or skip when 4 streams are unavailable), or exclude it on Windows CPU func tests under a tracked ticket."
+  ],
+  "prevention_strategies": "Tests depending on host core topology should query the plugin-reported stream count or skip on hosts that cannot provide it, instead of hardcoding stream counts.",
+  "historical_context": "Signature df2a595ac3748d88 recorded 6 times earlier today (runs 52719320844, 52734922918, 52755923225, 52733591684, 52793239342, 52808939924). This is the 7th occurrence within 12 hours. No resolution recorded yet."
+}
