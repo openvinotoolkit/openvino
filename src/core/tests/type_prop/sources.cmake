@@ -32,6 +32,8 @@ set(OV_CORE_TESTS_TYPE_PROP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/ceiling.cpp
     ${CMAKE_CURRENT_LIST_DIR}/clamp.cpp
     ${CMAKE_CURRENT_LIST_DIR}/col2im.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/collective_all_reduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/collective_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/concat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/constant.cpp
     ${CMAKE_CURRENT_LIST_DIR}/convert.cpp
