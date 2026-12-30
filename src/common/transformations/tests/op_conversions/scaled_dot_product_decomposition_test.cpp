@@ -4,6 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <limits>
+
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/add.hpp"
@@ -12,9 +15,9 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater_eq.hpp"
-#include "openvino/op/is_inf.hpp"
 #include "openvino/op/logical_not.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
@@ -33,6 +36,7 @@
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/visualize_tree.hpp"
 #include "transformations/op_conversions/scaled_dot_product_attention_decomposition.hpp"
+#include "transformations/utils/utils.hpp"
 
 using namespace ov;
 using namespace testing;
@@ -42,7 +46,6 @@ namespace v1 = ov::op::v1;
 namespace v3 = ov::op::v3;
 namespace v4 = ov::op::v4;
 namespace v8 = ov::op::v8;
-namespace v10 = ov::op::v10;
 namespace v13 = ov::op::v13;
 const std::shared_ptr<ov::Node> scaled_dot_product_attention_decomposition(std::shared_ptr<ov::Node> query,
                                                                            std::shared_ptr<ov::Node> key,
@@ -53,6 +56,9 @@ const std::shared_ptr<ov::Node> scaled_dot_product_attention_decomposition(std::
                                                                            std::shared_ptr<ov::Node> sinks = nullptr);
 
 TEST_F(TransformationTestsF, ScaledDotProductAttentionDecompositionStaticBasic) {
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+
     const PartialShape query_shape{1, 32, 32};
     const PartialShape key_shape{1, 32, 32};
     const PartialShape value_shape{1, 32, 32};
@@ -304,16 +310,23 @@ const std::shared_ptr<ov::Node> scaled_dot_product_attention_decomposition(std::
 
     const auto atten = std::make_shared<v0::MatMul>(query, k_transposed)->output(0);
     Output<Node> scaled_atten = std::make_shared<v1::Multiply>(atten, scale);
-    minus_inf = std::make_shared<v1::ConvertLike>(minus_inf, scaled_atten);
+    minus_inf = ov::op::util::make_try_fold<v1::ConvertLike>(minus_inf, scaled_atten);
 
     Output<Node> mask;
     Output<Node> atten_mask;
+    Output<Node> fully_masked_row;
     if (!casual) {
         mask = attention_mask;
+        Output<Node> is_masked;
         if (mask.get_element_type() == element::boolean) {
             atten_mask = std::make_shared<v1::Select>(mask, zero_f, minus_inf);
+            is_masked = std::make_shared<v1::LogicalNot>(mask);
         } else {
             atten_mask = mask;
+            is_masked = std::make_shared<v1::Equal>(mask, minus_inf);
+        }
+        if (!sinks && mask.get_partial_shape().rank() != 0) {
+            fully_masked_row = std::make_shared<v1::ReduceLogicalAnd>(is_masked, minus_one, true);
         }
     } else {
         const auto target_s_len = extract_dim(q_shape, -2);
@@ -332,9 +345,6 @@ const std::shared_ptr<ov::Node> scaled_dot_product_attention_decomposition(std::
     }
     scaled_atten = std::make_shared<v1::Add>(scaled_atten, atten_mask);
 
-    // Same nodes as ScaledDotProductAttentionDecomposition: IsInf reads the scores from before the sink concat, and
-    // Softmax reads the concatenated tensor.
-    Output<Node> softmax_input = scaled_atten;
     if (sinks) {
         auto minus_two = v0::Constant::create(element::i32, Shape{1}, {-2});
         auto minus_one = v0::Constant::create(element::i32, Shape{1}, {-1});
@@ -353,14 +363,13 @@ const std::shared_ptr<ov::Node> scaled_dot_product_attention_decomposition(std::
         auto prev_seq_len = std::make_shared<v8::Gather>(k_shape, minus_two, zero_i);
         scaled_atten = std::make_shared<v8::Slice>(scaled_atten, zero_i, prev_seq_len, one_i, minus_one);
     } else {
-        scaled_atten = std::make_shared<v8::Softmax>(softmax_input, -1);
+        scaled_atten = std::make_shared<v8::Softmax>(scaled_atten, -1);
     }
 
-    auto neg_inf = std::make_shared<v10::IsInf>(softmax_input, v10::IsInf::Attributes{true, false});
-    auto last_axis = v0::Constant::create(element::i32, Shape{1}, {-1});
-    auto fully_masked_row = std::make_shared<v1::ReduceLogicalAnd>(neg_inf, last_axis, true);
-    auto zero = std::make_shared<v1::ConvertLike>(zero_i, scaled_atten);
-    scaled_atten = std::make_shared<v1::Select>(fully_masked_row, zero, scaled_atten);
+    if (fully_masked_row.get_node()) {
+        const auto zero = ov::op::util::make_try_fold<v1::ConvertLike>(zero_i, scaled_atten);
+        scaled_atten = std::make_shared<v1::Select>(fully_masked_row, zero, scaled_atten);
+    }
 
     const std::shared_ptr<ov::Node> result = std::make_shared<v0::MatMul>(scaled_atten, value);
     return result;
@@ -406,6 +415,82 @@ TEST_F(TransformationTestsF, ScaledDotProductAttentionDecomposition_PreScaledQue
             scaled_dot_product_attention_decomposition(query_prescaled, key, value, attention_mask, sdpa_scale, casual);
         model_ref =
             std::make_shared<ov::Model>(OutputVector{ref}, ParameterVector{raw_query, key, value, attention_mask});
+    }
+}
+
+TEST_F(TransformationTestsF, ScaledDotProductAttentionDecomposition_BooleanMask) {
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+
+    const auto query = std::make_shared<v0::Parameter>(element::f32, PartialShape{-1, 2, -1, 8});
+    const auto key = std::make_shared<v0::Parameter>(element::f32, PartialShape{-1, 2, -1, 8});
+    const auto value = std::make_shared<v0::Parameter>(element::f32, PartialShape{-1, 2, -1, 8});
+    const auto attention_mask = std::make_shared<v0::Parameter>(element::boolean, PartialShape{-1, 1, -1, -1});
+    const ParameterVector parameters{query, key, value, attention_mask};
+    {
+        const auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(query, key, value, attention_mask, false);
+        model = std::make_shared<ov::Model>(OutputVector{sdpa}, parameters);
+        manager.register_pass<ov::pass::ScaledDotProductAttentionDecomposition>();
+    }
+    {
+        const auto ref = scaled_dot_product_attention_decomposition(query, key, value, attention_mask, nullptr, false);
+        model_ref = std::make_shared<ov::Model>(OutputVector{ref}, parameters);
+    }
+}
+
+// One query over two keys with equal scores and the values 2 and 4.
+float attend(const std::vector<float>& mask, const std::vector<float>& sink = {}) {
+    const auto constant = [](const Shape& shape, const std::vector<float>& data) {
+        return v0::Constant::create(element::f32, shape, data);
+    };
+    OutputVector inputs{constant({1, 1, 1}, {1}),
+                        constant({1, 2, 1}, {1, 1}),
+                        constant({1, 2, 1}, {2, 4}),
+                        constant({1, 1, 2}, mask),
+                        constant({}, {1})};
+    if (!sink.empty()) {
+        inputs.push_back(constant({1, 1, 1}, sink));
+    }
+    const auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(inputs, false);
+    const auto model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{});
+    ov::pass::Manager manager;
+    manager.register_pass<ov::pass::ScaledDotProductAttentionDecomposition>();
+    manager.run_passes(model);
+    TensorVector outputs(1);
+    OPENVINO_ASSERT(model->evaluate(outputs, {}));
+    return outputs[0].data<float>()[0];
+}
+
+TEST(TransformationTests, ScaledDotProductAttentionDecomposition_FullyMaskedRow) {
+    const float inf = std::numeric_limits<float>::infinity();
+    EXPECT_FLOAT_EQ(attend({-inf, 0}), 4.0f);
+    EXPECT_EQ(attend({-inf, -inf}), 0.0f);
+    // A finite sink takes all the attention. A non-finite one gives a genuine NaN, which must be kept.
+    EXPECT_EQ(attend({-inf, -inf}, {0.5f}), 0.0f);
+    EXPECT_TRUE(std::isnan(attend({-inf, -inf}, {std::numeric_limits<float>::quiet_NaN()})));
+    EXPECT_TRUE(std::isnan(attend({-inf, -inf}, {inf})));
+}
+
+// A scalar zero mask means "no mask". It has no key axis to reduce over.
+TEST_F(TransformationTestsF, ScaledDotProductAttentionDecomposition_ScalarMask) {
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+
+    const auto query = std::make_shared<v0::Parameter>(element::f32, PartialShape{1, 2, 4, 8});
+    const auto key = std::make_shared<v0::Parameter>(element::f32, PartialShape{1, 2, 4, 8});
+    const auto value = std::make_shared<v0::Parameter>(element::f32, PartialShape{1, 2, 4, 8});
+    const auto attention_mask = v0::Constant::create(element::f32, Shape{}, {0.0f});
+    const auto scale = v0::Constant::create(element::f32, Shape{}, {0.125f});
+    const ParameterVector parameters{query, key, value};
+    {
+        const auto sdpa =
+            std::make_shared<v13::ScaledDotProductAttention>(query, key, value, attention_mask, scale, false);
+        model = std::make_shared<ov::Model>(OutputVector{sdpa}, parameters);
+        manager.register_pass<ov::pass::ScaledDotProductAttentionDecomposition>();
+    }
+    {
+        const auto ref = scaled_dot_product_attention_decomposition(query, key, value, attention_mask, scale, false);
+        model_ref = std::make_shared<ov::Model>(OutputVector{ref}, parameters);
     }
 }
 
@@ -500,8 +585,8 @@ ParameterVector make_sdpa_parameters(const std::vector<element::Type>& types) {
     return parameters;
 }
 
-// Decomposes an SDPA with the `before` types, then refines them to `after`. The reference is the decomposition of
-// an SDPA with the `after` types whose key and value both go through a ConvertLike to the query.
+// Decomposes an SDPA with the `before` types, then refines them to `after`. The reference is refined the same way, and
+// its key and value both go through a ConvertLike to the query.
 void decompose_then_refine(std::shared_ptr<ov::Model>& model,
                            std::shared_ptr<ov::Model>& model_ref,
                            ov::pass::Manager& manager,
@@ -513,7 +598,7 @@ void decompose_then_refine(std::shared_ptr<ov::Model>& model,
     manager.register_pass<ov::pass::ScaledDotProductAttentionDecomposition>();
     manager.register_pass<sdpa_decomposition_test::RefineParameterTypes>(after);
 
-    const auto r = make_sdpa_parameters(after);
+    const auto r = make_sdpa_parameters(before);
     const auto ref = scaled_dot_product_attention_decomposition(r[0],
                                                                 std::make_shared<v1::ConvertLike>(r[1], r[0]),
                                                                 std::make_shared<v1::ConvertLike>(r[2], r[0]),
@@ -521,6 +606,7 @@ void decompose_then_refine(std::shared_ptr<ov::Model>& model,
                                                                 r[4],
                                                                 false);
     model_ref = std::make_shared<ov::Model>(OutputVector{ref}, r);
+    sdpa_decomposition_test::RefineParameterTypes(after).run_on_model(model_ref);
 }
 }  // namespace
 
