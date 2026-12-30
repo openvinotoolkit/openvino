@@ -5,6 +5,7 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -33,6 +34,31 @@ struct Context {
     using NPtr = std::shared_ptr<ov::Node>;
     using CPtr = std::shared_ptr<ov::op::v0::Constant>;
 
+    // Orders nodes by their creation order (instance id) instead of by the heap address.
+    // Containers below are iterated to build function parameters, so their iteration
+    // order must not depend on where the allocator places the nodes (ASLR, heap state);
+    // otherwise the produced model (and the compiled blob) differs from run to run.
+    struct CreationOrder {
+        template <class T>
+        bool operator()(const std::shared_ptr<T>& a, const std::shared_ptr<T>& b) const {
+            return a->get_instance_id() < b->get_instance_id();
+        }
+    };
+    struct OutputCreationOrder {
+        using O = ov::Output<ov::Node>;
+        bool operator()(const std::pair<O, std::size_t>& a, const std::pair<O, std::size_t>& b) const {
+            const auto ida = a.first.get_node()->get_instance_id();
+            const auto idb = b.first.get_node()->get_instance_id();
+            if (ida != idb) {
+                return ida < idb;
+            }
+            if (a.first.get_index() != b.first.get_index()) {
+                return a.first.get_index() < b.first.get_index();
+            }
+            return a.second < b.second;
+        }
+    };
+
     // Parameters [0, param_base_idx) of model are function inputs, not closures.
     // Passes must not change them.
     const std::shared_ptr<const ov::Model> model;
@@ -41,13 +67,13 @@ struct Context {
     bool is_closure(const PPtr& param) const;
 
     using Axes = std::vector<std::size_t>;
-    std::map<PPtr, Axes> closures_to_permute;
+    std::map<PPtr, Axes, CreationOrder> closures_to_permute;
     void permute(const PPtr& orig_param, const Axes& order);
 
-    std::set<PPtr> closures_to_f16;
+    std::set<PPtr, CreationOrder> closures_to_f16;
     void to_f16(const PPtr& orig_param);
 
-    std::map<PPtr, PPtr> closures_to_subtract_128;
+    std::map<PPtr, PPtr, CreationOrder> closures_to_subtract_128;
     PPtr subtract_128(const PPtr& orig_param);
 
     using O = ov::Output<ov::Node>;
@@ -56,16 +82,16 @@ struct Context {
         NPtr mm;
     };
     using DQParMMs = std::vector<DQParMM>;
-    std::map<std::pair<O, std::size_t>, DQParMMs> par_dq_mms;
+    std::map<std::pair<O, std::size_t>, DQParMMs, OutputCreationOrder> par_dq_mms;
     void register_parallel_matmul(const O& multiply, std::size_t axis, DQParMM&& mm);
 
-    std::map<PPtr, std::pair<ov::ParameterVector, std::size_t>> params_to_concat;
+    std::map<PPtr, std::pair<ov::ParameterVector, std::size_t>, CreationOrder> params_to_concat;
     PPtr concat(ov::ParameterVector&& v, std::size_t dim);
 
     struct DQUnpack {
         PPtr w, z, s;
     };
-    std::map<PPtr, DQUnpack> params_to_unpack;
+    std::map<PPtr, DQUnpack, CreationOrder> params_to_unpack;
     PPtr unpack(const PPtr& w, const PPtr& z, const PPtr& s, ov::element::Type type);
     PPtr unpack(const PPtr& w, const PPtr& s, ov::element::Type type);
 
@@ -73,7 +99,7 @@ struct Context {
         PPtr w;
         ov::Tensor t;
     };
-    std::map<PPtr, DQNF4Gather> params_to_nf4_gather;
+    std::map<PPtr, DQNF4Gather, CreationOrder> params_to_nf4_gather;
     PPtr gather_cb4(const PPtr& w, const ov::Tensor& t, ov::element::Type type);
 
     struct Gather {
@@ -84,7 +110,7 @@ struct Context {
 
     struct QuantizedGather {
         // New param -> orig params
-        std::map<PPtr, DQUnpack> params_to_runtime_unpack_gather;
+        std::map<PPtr, DQUnpack, CreationOrder> params_to_runtime_unpack_gather;
         PPtr pids;
     };
     std::optional<QuantizedGather> params_to_quant_gather_unpack;
