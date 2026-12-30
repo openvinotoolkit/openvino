@@ -508,7 +508,7 @@ TEST(FrontEndManagerTest, Exception_Safety_FrontEnd_Supported_By_Path) {
 
 TEST(FrontEndManagerTest, testFindPluginsDoesNotCrashOnUnicodeFilename) {
     const auto fe_dir = ov::test::utils::to_fs_path(ov::test::utils::getExecutableDirectory());
-    auto unicode_file = fe_dir / std::filesystem::path(reinterpret_cast<const char8_t*>("\xE8\xBF\x99\xE6\x98\xAF_"));
+    auto unicode_file = fe_dir / std::filesystem::path(u8"\u8FD9\u662F_");
     unicode_file += ov::test::utils::generateTestFilePrefix();
     { std::ofstream{unicode_file}; }
 
