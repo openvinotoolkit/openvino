@@ -15,6 +15,7 @@
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/stream.hpp"
+#include "mp/communicator.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
@@ -236,7 +237,11 @@ void ExecutionConfig::apply_rt_info(const IRemoteContext* context, const ov::RTM
         apply_rt_info_property(ov::hint::activations_scale_factor, rt_info);
     }
 
-    apply_rt_info_property(ov::hint::dynamic_quantization_group_size, rt_info);
+    // ACCURACY mode keeps dynamic quantization off, so the model's runtime_options must not turn it back on.
+    // An explicit user value still wins (apply_rt_info_property skips properties set by the user).
+    if (get_execution_mode() != ov::hint::ExecutionMode::ACCURACY) {
+        apply_rt_info_property(ov::hint::dynamic_quantization_group_size, rt_info);
+    }
     apply_rt_info_property(ov::intel_gpu::hint::dynamic_quantization_group_size_max, rt_info);
 
     // WEIGHTS_PATH is used for the weightless cache mechanism which is used only as defined by
@@ -279,12 +284,14 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
             m_max_kernels_per_batch = 4;
         }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
         // Allow using onednn for models with LSTMSequence op as it's much more performant than existing ocl impl
         // Onednn only support on Gen12 (XeLP) and later architectures
         if ((ov::is_type<ov::op::v5::LSTMSequence>(op) || ov::is_type<ov::op::v5::GRUSequence>(op)) &&
             info.arch >= cldnn::gpu_arch::xe_lp) {
             m_use_onednn = true;
         }
+#endif
 
         if (auto multi_subgraph_op = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(op)) {
             for (const auto& sub_graph : multi_subgraph_op->get_functions()) {
@@ -431,9 +438,18 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
         m_enable_profiling = true;
     }
 #endif
+    const auto& communicator = dynamic_cast<const RemoteContextImpl*>(context)->get_mp_communicator();
+    if (communicator && communicator->requires_in_order_queue()) {
+        OPENVINO_ASSERT(!is_set_by_user(ov::intel_gpu::queue_type) || get_queue_type() == QueueTypes::in_order,
+                        "[GPU][MP] communication backend ", communicator->backend(), " needs an in-order queue, ",
+                        ov::intel_gpu::queue_type.name(), "=", get_queue_type(), " was requested");
+        m_queue_type = QueueTypes::in_order;
+    }
 
-    // Enable dynamic quantization by default for non-systolic platforms
-    if (!is_set_by_user(ov::hint::dynamic_quantization_group_size) && get_dynamic_quantization_group_size() == 0) {
+    // Enable dynamic quantization by default, unless accuracy is prioritized.
+    // The group size is the single switch for all DQ consumers (FC graph pass, bf_tiled FC kernel, MoE GEMMs).
+    if (!is_set_by_user(ov::hint::dynamic_quantization_group_size) && get_dynamic_quantization_group_size() == 0 &&
+        get_execution_mode() != ov::hint::ExecutionMode::ACCURACY) {
          if (info.supports_immad) {
             m_dynamic_quantization_group_size = std::numeric_limits<uint64_t>::max();
          } else {
@@ -463,7 +479,15 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
     // Without this, OCL/ZE streams are created without CL_QUEUE_PROFILING_ENABLE and
     // event::get_profiling_info() yields no data, leaving average_counters with zero times.
     // Mirrors CPU plugin's Config::applyDebugCapsProperties().
-    if (!get_dump_profiling_data_path().empty() || !get_average_counters().empty()) {
+    // PluginConfig::finalize() applies environment variables only after finalize_impl(), so check them as well.
+    // Otherwise OV_GPU_DUMP_PROFILING_DATA_PATH / OV_GPU_AVERAGE_COUNTERS leave the queue without profiling,
+    // and oneDNN primitives fail with "could not reset profiling".
+    const auto env_options = read_env();
+    const auto is_requested = [&env_options](const std::string& value, const std::string& name) {
+        return !value.empty() || env_options.count(name) != 0;
+    };
+    if (is_requested(get_dump_profiling_data_path(), ov::intel_gpu::dump_profiling_data_path.name()) ||
+        is_requested(get_average_counters(), ov::intel_gpu::average_counters.name())) {
         m_enable_profiling = true;
     }
 #endif // ENABLE_DEBUG_CAPS

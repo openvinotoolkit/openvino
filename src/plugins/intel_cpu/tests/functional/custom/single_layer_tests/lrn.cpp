@@ -109,5 +109,16 @@ const auto testCases = ::testing::Combine(
 
 INSTANTIATE_TEST_SUITE_P(smoke_CompareWithRefs, LRNLayerCPUTest, testCases, LRNLayerCPUTest::getTestCaseName);
 
+const auto fractionalBiasCases = ::testing::Combine(
+    ::testing::Values(ov::element::f32),
+    ::testing::Values(InputShape{{}, {{1, 3, 1, 1}}}),
+    ::testing::Values(0.01),
+    ::testing::Values(0.5),
+    ::testing::Values(0.25, 0.75),
+    ::testing::Values(size_t{3}),
+    ::testing::Values(std::vector<int64_t>{1}));
+
+INSTANTIATE_TEST_SUITE_P(smoke_FractionalBias, LRNLayerCPUTest, fractionalBiasCases, LRNLayerCPUTest::getTestCaseName);
+
 }  // namespace test
 }  // namespace ov
