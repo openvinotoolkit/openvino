@@ -175,6 +175,40 @@ INSTANTIATE_TEST_SUITE_P(smoke_EmbeddingBagOffsets_Negative,
                                             ::testing::ValuesIn(indPrecisions),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          EmbeddingBagOffsetsLayerCPUTest::getTestCaseName);
+
+const auto embBagOffsetTrailingEmptyBag = ::testing::Combine(
+    ::testing::Values(InputShape{{5, 6}, {{5, 6}}}),
+    ::testing::Values(std::vector<size_t>{0, 2, 3, 4}),
+    ::testing::Values(std::vector<size_t>{0, 2, 4}),
+    ::testing::Values(0),
+    ::testing::Values(false),
+    ::testing::ValuesIn(with_default_index),
+    ::testing::ValuesIn(reduction));
+
+INSTANTIATE_TEST_SUITE_P(smoke_EmbeddingBagOffsets_TrailingEmptyBag,
+                         EmbeddingBagOffsetsLayerCPUTest,
+                         ::testing::Combine(embBagOffsetTrailingEmptyBag,
+                                            ::testing::ValuesIn(netPrecisions),
+                                            ::testing::ValuesIn(indPrecisions),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                         EmbeddingBagOffsetsLayerCPUTest::getTestCaseName);
+
+const auto embBagOffsetEmptyIndices = ::testing::Combine(
+    ::testing::Values(InputShape{{5, 6}, {{5, 6}}}),
+    ::testing::Values(std::vector<size_t>{}),
+    ::testing::Values(std::vector<size_t>{0, 0}),
+    ::testing::Values(0),
+    ::testing::Values(false),
+    ::testing::ValuesIn(with_default_index),
+    ::testing::ValuesIn(reduction));
+
+INSTANTIATE_TEST_SUITE_P(smoke_EmbeddingBagOffsets_EmptyIndices,
+                         EmbeddingBagOffsetsLayerCPUTest,
+                         ::testing::Combine(embBagOffsetEmptyIndices,
+                                            ::testing::ValuesIn(netPrecisions),
+                                            ::testing::ValuesIn(indPrecisions),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                         EmbeddingBagOffsetsLayerCPUTest::getTestCaseName);
 }  // namespace
 }  // namespace test
 }  // namespace ov

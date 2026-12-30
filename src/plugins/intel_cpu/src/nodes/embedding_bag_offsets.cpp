@@ -137,7 +137,7 @@ void EmbeddingBagOffset::getIndices(size_t embIndex,
                                     size_t& weightsIdx,
                                     bool& withWeight) {
     CPU_NODE_ASSERT(embIndex < _offsetsLen, "Invalid embedding bag index.");
-    CPU_NODE_ASSERT(static_cast<size_t>(offsetsData_[embIndex]) < _indicesLen, "Offset value exceeds indices size.");
+    CPU_NODE_ASSERT(static_cast<size_t>(offsetsData_[embIndex]) <= _indicesLen, "Offset value exceeds indices size.");
 
     indices = nullptr;
     size = 0LU;
