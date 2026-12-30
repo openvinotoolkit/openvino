@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-30-16-41-00-000-52734922918",
+  "timestamp": "2026-12-30T16:41:00Z",
+  "run_id": "52734922918",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52734922918",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41509",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41509",
+  "author": "mryzhov",
+  "category": "Code Issue",
+  "title": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams gets 2 streams instead of 4 on Windows CPU func tests",
+  "signature": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams Expected equality numThreads num_streams|Code Issue",
+  "signature_hash": "df2a595ac3748d88",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams (PERF_COUNT=YES): numThreads=4 but compiled model ov::num_streams=2"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "aggregate status job failed because CPU functional tests failed"
+    }
+  ],
+  "key_errors": [
+    "core_threading_tests.cpp(71): error: Expected equality of these values:\n  static_cast<int32_t>(numThreads)\n    Which is: 4\n  compiledModel.get_property(ov::num_streams)\n    Which is: 2",
+    "[  FAILED  ] CPU/CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams/targetDevice=CPU_config=PERF_COUNT=YES_ (93 ms)"
+  ],
+  "root_cause": "The test requests 4 streams (with CPU pinning disabled) and asserts the compiled model reports 4, but the CPU plugin returns 2 on the 8-core aks-win runner; the stream count is clamped by host processor topology, so the test assumes a topology the runner lacks. Same failure, same job and same PR as an earlier merge-queue run (deterministic across runs, not flaky); the PR changes only CI workflows/Dockerfile/docs/samples and does not touch the CPU plugin or the test. Exact clamping path not reproduced.",
+  "reproduction_steps": "Run ov_cpu_func_tests --gtest_filter=*CoreThreadingCpuMultiAppThreadSyncTest* on an 8-logical-core Windows host.",
+  "recommended_actions": [
+    "Check whether the test fails on master/other PRs on the same Windows 8-core runner type",
+    "Make the test derive expected streams from available cores or skip when fewer than 4 are available",
+    "Verify PR changes do not alter Windows test runner/CPU affinity settings"
+  ],
+  "prevention_strategies": "Avoid hard-coded stream/thread counts in tests that depend on host topology.",
+  "historical_context": "Second occurrence of this signature on the same PR (previous run 52719320844)."
+}
