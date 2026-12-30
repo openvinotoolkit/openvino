@@ -185,6 +185,7 @@ set(FP16_COMPRESSION_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_floatpoint_range.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_sum_div_count.hpp
 )
 
 set(LOW_PRECISION_HEADERS

@@ -29,6 +29,8 @@ public:
     virtual bool isContextExtSupported() const = 0;
     virtual bool isCommandQueueSetPrioritySupported() const = 0;
     virtual bool isCommandQueueQosSupported() const = 0;
+    // The command queue can be created with the device sync option, so the inferences of a queue run one after another
+    virtual bool isCommandQueueDeviceSyncSupported() const = 0;
     virtual bool isExternalMemoryMappingSupported() const = 0;
 
     /**

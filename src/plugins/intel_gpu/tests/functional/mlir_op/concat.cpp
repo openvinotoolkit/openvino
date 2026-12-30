@@ -11,7 +11,7 @@
 
 namespace {
 
-// Params: precision
+// Param: precision
 using ConcatParams = ov::element::Type;
 
 class ConcatTest : public testing::WithParamInterface<ConcatParams>, virtual public ov::test::MlirSubgraphStaticTest {
@@ -42,7 +42,7 @@ TEST_P(ConcatTest, Inference) {
 
 INSTANTIATE_TEST_SUITE_P(mlir_Concat, ConcatTest, ::testing::Values(ov::element::f16), ConcatTest::getTestCaseName);
 
-// Params: precision
+// Param: precision
 using TransposeConcatParams = ov::element::Type;
 
 class TransposeConcatTest : public testing::WithParamInterface<TransposeConcatParams>, virtual public ov::test::MlirSubgraphStaticTest {

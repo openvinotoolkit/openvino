@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cmath>
 #include <common/c_types_map.hpp>
+#include <common/memory_desc_wrapper.hpp>
 #include <common/primitive_attr.hpp>
 #include <common/utils.hpp>
 #include <cstddef>
@@ -30,8 +31,8 @@
 #include "eltwise.h"
 #include "fake_quantize.h"
 #include "graph_context.h"
-#include "memory_desc/blocked_memory_desc.h"
 #include "memory_desc/cpu_memory_desc.h"
+#include "memory_desc/cpu_memory_desc_utils.h"
 #include "node.h"
 #include "nodes/common/blocked_desc_creator.h"
 #include "nodes/node_config.h"
@@ -2099,7 +2100,7 @@ void Reduce::initSupportedPrimitiveDescriptors() {
                         ov::element::Type inPrecision,
                         ov::element::Type outPrecision,
                         impl_desc_type impl_type,
-                        bool useAclExecutor = false) {
+                        bool useAclExecutor = false) -> bool {
         config.inConfs[REDUCE_DATA].setMemDesc(
             creatorsMap.at(inFormat)->createSharedDesc(inPrecision, getInputShapeAtPort(REDUCE_DATA)));
         config.inConfs[REDUCE_INDEXES].setMemDesc(
@@ -2127,11 +2128,13 @@ void Reduce::initSupportedPrimitiveDescriptors() {
                                                         std::make_shared<ExecutorContext>(context, getImplPriority()));
             if (!factory->isEmpty()) {
                 supportedPrimitiveDescriptors.emplace_back(config, impl_type, factory);
+                return true;
             }
 #endif
-        } else {
-            supportedPrimitiveDescriptors.emplace_back(config, impl_type);
+            return false;
         }
+        supportedPrimitiveDescriptors.emplace_back(config, impl_type);
+        return true;
     };
 
 #if defined(OV_CPU_WITH_ACL)
@@ -2147,8 +2150,17 @@ void Reduce::initSupportedPrimitiveDescriptors() {
                 axis += static_cast<int>(getInputShapeAtPort(REDUCE_DATA).getRank());
             }
         }
-        pushDesc(LayoutType::nspc, LayoutType::nspc, input_prec, output_prec, impl_desc_type::acl, true);
-        pushDesc(LayoutType::ncsp, LayoutType::ncsp, input_prec, output_prec, impl_desc_type::acl, true);
+        for (const auto layout : {LayoutType::nspc, LayoutType::ncsp}) {
+            if (pushDesc(layout, layout, input_prec, output_prec, impl_desc_type::acl, true)) {
+                continue;
+            }
+            // No executor reduces this f16 layout with f32 accumulation (the reduced axes are not adjacent in memory,
+            // or the target has no such executor), and the ACL f16 kernels accumulate in f16: the layout runs on f32
+            // tensors, behind a Reorder that converts the precision.
+            if (input_prec == ov::element::f16 && is_precision_sensitive_reduce(algorithm)) {
+                pushDesc(layout, layout, ov::element::f32, ov::element::f32, impl_desc_type::acl, true);
+            }
+        }
         canUseAclExecutor = !supportedPrimitiveDescriptors.empty();
     }
 
@@ -2185,9 +2197,61 @@ void Reduce::initSupportedPrimitiveDescriptors() {
             }
         }
     } else {
+        // The reference implementation is registered in f32 only: the precisions and data sizes follow, so that the
+        // initial values written by init_dst_data() (e.g. the lowest value for ReduceMax, 1 for ReduceProd) are f32,
+        // not the original precision (an empty i32 or f16 input would otherwise get i32 or f16 bit patterns in its f32
+        // output).
+        input_prec = ov::element::f32;
+        output_prec = ov::element::f32;
+        src_data_size = input_prec.size();
+        dst_data_size = output_prec.size();
         pushDesc(LayoutType::ncsp, LayoutType::ncsp, ov::element::f32, ov::element::f32, impl_desc_type::ref);
+        if (fusedWith.empty() &&
+            (getInputShapeAtPort(REDUCE_DATA).getRank() == 4 || getInputShapeAtPort(REDUCE_DATA).getRank() == 5)) {
+            // Reference reduction maps logical elements to physical offsets on both sides.
+            for (const auto format : {LayoutType::nspc, LayoutType::nCsp8c, LayoutType::nCsp16c}) {
+                pushDesc(format,
+                         keep_dims ? format : LayoutType::ncsp,
+                         ov::element::f32,
+                         ov::element::f32,
+                         impl_desc_type::ref);
+            }
+        }
     }
 }
+
+#if defined(OV_CPU_WITH_ACL)
+void Reduce::selectOptimalPrimitiveDescriptor() {
+    // When no executor descriptor matches the parent layout and precision, e.g. f16 Sum/Mean/Prod that run on f32
+    // descriptors when their axes are not adjacent in memory (see initSupportedPrimitiveDescriptors), all descriptors
+    // tie in the generic selection and the first (nspc) one wins. Keep the planar or channels-last layout of the parent
+    // instead, so that the inserted Reorder only converts the precision.
+    const auto& parentEdge = getParentEdgeAt(REDUCE_DATA);
+    const auto* parentPD = parentEdge->getParent()->getSelectedPrimitiveDescriptor();
+    if (canUseAclExecutor && parentPD != nullptr && !parentPD->getConfig().outConfs.empty()) {
+        auto inNum = parentEdge->getInputNum();
+        if (inNum < 0 || inNum >= static_cast<int>(parentPD->getConfig().outConfs.size())) {
+            inNum = 0;
+        }
+        const auto& parentDesc = parentPD->getConfig().outConfs[inNum].getMemDesc();
+        const auto& descs = getSupportedPrimitiveDescriptors();
+        if (std::none_of(descs.begin(), descs.end(), [&](const NodeDesc& desc) {
+                return desc.getConfig().inConfs[REDUCE_DATA].getMemDesc()->isCompatible(*parentDesc);
+            })) {
+            for (size_t i = 0; i < descs.size(); i++) {
+                const auto& desc = descs[i].getConfig().inConfs[REDUCE_DATA].getMemDesc();
+                for (const auto layout : {LayoutType::nspc, LayoutType::ncsp}) {
+                    if (parentDesc->hasLayoutType(layout) && desc->hasLayoutType(layout)) {
+                        selectPrimitiveDescriptorByIndex(static_cast<int>(i));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    Node::selectOptimalPrimitiveDescriptor();
+}
+#endif
 
 bool Reduce::neverExecute() const {
     return getSelectedPrimitiveDescriptor()->hasZeroOutputDimsAtPort(0);
@@ -2259,7 +2323,7 @@ void Reduce::prepareParams() {
         return post_kernel;
     };
 
-    if (compile_post_kernel) {
+    if (jit_mode && ov::with_cpu_x86_avx2() && compile_post_kernel) {
         setPostOps(attr, dst_dims, true);
 
         auto reduce_post_jcp = jcp;
@@ -2290,6 +2354,18 @@ void Reduce::createPrimitive() {
     CPU_NODE_ASSERT(srcMemPtr, "has null input memory.");
     CPU_NODE_ASSERT(getSelectedPrimitiveDescriptor() != nullptr, "has nullable preferable primitive descriptor");
 
+#if defined(OV_CPU_WITH_ACL)
+    if (canUseAclExecutor) {
+        // The executor descriptors are f16 or f32 depending on the layout (see initSupportedPrimitiveDescriptors):
+        // follow the selected one, so that init_dst_data() writes an empty input's output in the right precision.
+        const auto& selectedConfig = getSelectedPrimitiveDescriptor()->getConfig();
+        input_prec = selectedConfig.inConfs[REDUCE_DATA].getMemDesc()->getPrecision();
+        output_prec = selectedConfig.outConfs[0].getMemDesc()->getPrecision();
+        src_data_size = input_prec.size();
+        dst_data_size = output_prec.size();
+    }
+#endif
+
     if (srcMemPtr->getDesc().hasLayoutType(LayoutType::ncsp)) {
         layout = ReduceLayoutType::reduce_ncsp;
     } else if (srcMemPtr->getDesc().hasLayoutType(LayoutType::nspc)) {
@@ -2318,7 +2394,8 @@ void Reduce::createPrimitive() {
     jcp.round_to_zero = round_to_zero;
 
 #if defined(OPENVINO_ARCH_X86_64)
-    compile_post_kernel = jit_mode;
+    // The reference path performs its own post-processing and must not require an AVX2/AVX-512 kernel.
+    compile_post_kernel = jit_mode && ov::with_cpu_x86_avx2();
 #else
     compile_post_kernel = false;
 #endif  // OPENVINO_ARCH_X86_64
@@ -2364,6 +2441,11 @@ void Reduce::createPrimitive() {
 
 void Reduce::create_reduce_kernel(std::shared_ptr<jit_uni_reduce_kernel>& kernel,
                                   [[maybe_unused]] const jit_reduce_config_params& jcp) {
+    if (!jit_mode || !ov::with_cpu_x86_avx2()) {
+        kernel.reset();
+        jit_mode = false;
+        return;
+    }
 #if defined(OPENVINO_ARCH_X86_64)
     if (ov::with_cpu_x86_avx512_core()) {
         kernel = std::make_shared<jit_uni_reduce_kernel_f32<cpu::x64::avx512_core>>(jcp);
@@ -2402,7 +2484,7 @@ void Reduce::execute([[maybe_unused]] const dnnl::stream& strm) {
         return;
     }
 
-    if (jit_mode) {
+    if (jit_mode && ov::with_cpu_x86_avx2()) {
         if (is_hybrid_layout) {
             dst_data = reinterpret_cast<uint8_t*>(prc_mem.get_data_handle());
         }
@@ -2419,13 +2501,11 @@ void Reduce::execute([[maybe_unused]] const dnnl::stream& strm) {
         aclExecPtr->exec(srcMemory, dstMemory, reinterpret_cast<const void*>(postOpsDataPtrs.data()));
 #endif
     } else {
-        if (layout == ReduceLayoutType::reduce_ncsp) {
-            const auto* in_ptr = reinterpret_cast<const float*>(src_data);
-            auto* out_ptr = reinterpret_cast<float*>(dst_data);
-            reduce_ref(in_ptr, out_ptr);
-        } else {
-            CPU_NODE_THROW("supports only plain layout without JIT support.");
-        }
+        // REF descriptors use f32 on both sides. reduce_ref maps logical indices through the
+        // actual descriptors, including channel padding and plain outputs with removed axes.
+        const auto* in_ptr = reinterpret_cast<const float*>(src_data);
+        auto* out_ptr = reinterpret_cast<float*>(dst_data);
+        reduce_ref(in_ptr, out_ptr);
     }
 }
 
@@ -3570,8 +3650,15 @@ void Reduce::reduce_ref_process(const float* in_ptr,
     }
     reduced_dims_work_amount /= work_amount_dst;
 
-    VectorDims src_strides =
-        getParentEdgeAt(REDUCE_DATA)->getMemory().getDescWithType<BlockedMemoryDesc>()->getStrides();
+    VectorDims src_strides(src_dims.size(), 1);
+    const auto src_desc = MemoryDescUtils::convertToDnnlMemoryDesc(getSrcMemoryAtPort(REDUCE_DATA)->getDescPtr());
+    const dnnl::impl::memory_desc_wrapper src_wrapper(src_desc->getDnnlDesc().get());
+    const auto dst_desc = MemoryDescUtils::convertToDnnlMemoryDesc(getDstMemoryAtPort(0)->getDescPtr());
+    const dnnl::impl::memory_desc_wrapper dst_wrapper(dst_desc->getDnnlDesc().get());
+    // Iterate logical dimensions, excluding channel padding for blocked layouts.
+    for (size_t axis = src_dims.size() - 1; axis > 0; --axis) {
+        src_strides[axis - 1] = src_strides[axis] * src_dims[axis];
+    }
     parallel_nt(0, [&](const int ithr, const int nthr) {
         int j = 0;
         size_t i = 0;
@@ -3595,7 +3682,8 @@ void Reduce::reduce_ref_process(const float* in_ptr,
                     }
                     update_idx = false;
                 }
-                reduce_prod = func(reduce_prod, in_ptr[src_idx]);
+                const size_t offset = src_wrapper.off_l(src_idx);
+                reduce_prod = func(reduce_prod, in_ptr[offset]);
                 for (j = axes_for_reduction.size() - 1; j >= 0; j--) {
                     src_counters[axes_for_reduction[j]]++;
                     if (src_counters[axes_for_reduction[j]] < src_dims[axes_for_reduction[j]]) {
@@ -3606,7 +3694,7 @@ void Reduce::reduce_ref_process(const float* in_ptr,
                     update_idx = true;
                 }
             }
-            out_ptr[dst_idx] = reduce_prod;
+            out_ptr[dst_wrapper.off_l(dst_idx)] = reduce_prod;
             for (j = process_dst_dims.size() - 1; j >= 0; j--) {
                 dst_counters[j]++;
                 if (dst_counters[j] < process_dst_dims[j]) {
@@ -3622,6 +3710,8 @@ void Reduce::reduce_ref_process(const float* in_ptr,
 
 inline void Reduce::reduce_ref_map(float* out_ptr, size_t work_amount_dst, size_t reduced_dims_work_amount) {
     const auto& cpu_parallel = context->getCpuParallel();
+    const auto dst_desc = MemoryDescUtils::convertToDnnlMemoryDesc(getDstMemoryAtPort(0)->getDescPtr());
+    const dnnl::impl::memory_desc_wrapper dst_wrapper(dst_desc->getDnnlDesc().get());
     switch (algorithm) {
     case Algorithm::ReduceAnd:
     case Algorithm::ReduceL1:
@@ -3634,18 +3724,20 @@ inline void Reduce::reduce_ref_map(float* out_ptr, size_t work_amount_dst, size_
         break;
     case Algorithm::ReduceL2:
         cpu_parallel->parallel_for(work_amount_dst, [&](size_t i) {
-            out_ptr[i] = std::sqrt(out_ptr[i]);
+            const auto offset = dst_wrapper.off_l(i);
+            out_ptr[offset] = std::sqrt(out_ptr[offset]);
         });
         break;
     case Algorithm::ReduceLogSum:
     case Algorithm::ReduceLogSumExp:
         cpu_parallel->parallel_for(work_amount_dst, [&](size_t i) {
-            out_ptr[i] = logf(out_ptr[i]);
+            const auto offset = dst_wrapper.off_l(i);
+            out_ptr[offset] = logf(out_ptr[offset]);
         });
         break;
     case Algorithm::ReduceMean:
         cpu_parallel->parallel_for(work_amount_dst, [&](size_t i) {
-            out_ptr[i] /= reduced_dims_work_amount;
+            out_ptr[dst_wrapper.off_l(i)] /= reduced_dims_work_amount;
         });
         break;
     default:
