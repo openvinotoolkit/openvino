@@ -295,3 +295,35 @@ class TestSoftshrinkSpecialFloats(PytorchLayerTest):
             precision,
             ir_version,
         )
+class TestHardshrinkFloat16Rounding(PytorchLayerTest):
+    def _prepare_input(self):
+        return (np.array([1.2001953125, -1.2001953125], dtype=np.float16),)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_hardshrink_fp16_rounding(self, ie_device, precision, ir_version):
+        self._test(
+            aten_hardshrink(1.2, torch.float16),
+            "aten::hardshrink",
+            ie_device,
+            precision,
+            ir_version,
+        )
+
+
+class TestSoftshrinkFloat16Rounding(PytorchLayerTest):
+    def _prepare_input(self):
+        return (np.array([1000.5, -1000.5], dtype=np.float16),)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_softshrink_fp16_rounding(self, ie_device, precision, ir_version):
+        self._test(
+            aten_softshrink(1000.25, torch.float16),
+            "aten::softshrink",
+            ie_device,
+            precision,
+            ir_version,
+        )
