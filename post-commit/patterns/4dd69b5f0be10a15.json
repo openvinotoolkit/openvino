@@ -4,10 +4,11 @@
   "signature_hash": "4dd69b5f0be10a15",
   "title": "Model download from Hugging Face Hub fails with HTTP 429 rate limit (tests fail with LocalEntryNotFoundError)",
   "category": "External Service",
-  "count": 9,
+  "count": 10,
   "first_seen": "2026-10-12T15:14:04Z",
-  "last_seen": "2026-12-29T17:42:34Z",
+  "last_seen": "2026-12-30T11:40:46Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52726124671",
     "https://github.com/openvinotoolkit/openvino/actions/runs/52559731172",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50006582441",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49881623685",
@@ -19,6 +20,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/38260834403"
   ],
   "affected_commits": [
+    "7ade8a28cba2f85f5a69a6c16e75848a32e40b97",
     "1ccd129506d43654971c2097149cba06ba65286c",
     "6393c9d9e7c10e141bd5eb56aa4fc84fb4475b91",
     "55eb24dc411783edfe771ce56540c7a566405af9",
@@ -30,6 +32,7 @@
     "64242771c11615bb7edf8a7557b47c8c89119b2f"
   ],
   "recent_timestamps": [
+    "2026-12-30T11:40:46Z",
     "2026-12-29T17:42:34Z"
   ]
 }

@@ -4,16 +4,19 @@
   "signature_hash": "ce75a4a74b49cac6",
   "title": "TF Hub convert test: snapshot_download of Hub model fails with LocalEntryNotFoundError after hf-proxy read timeouts (NPU Models Tests)",
   "category": "Network",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-26T20:40:14Z",
-  "last_seen": "2026-12-26T20:40:14Z",
+  "last_seen": "2026-12-30T11:40:46Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52726124671",
     "https://github.com/openvinotoolkit/openvino/actions/runs/51992789260"
   ],
   "affected_commits": [
+    "7ade8a28cba2f85f5a69a6c16e75848a32e40b97",
     "47074d4bca0ea4a0603b2568faed7c94a42a3d45"
   ],
   "recent_timestamps": [
+    "2026-12-30T11:40:46Z",
     "2026-12-26T20:40:14Z"
   ]
 }

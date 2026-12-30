@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 278,
+  "total": 279,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2873,6 +2873,17 @@
       "category": "Flaky Test",
       "signature_hash": "da5b0923c1cd0777",
       "commit_sha": "ffebe4e70a697a17a61913ed2bbe51e0d4553a77"
+    },
+    {
+      "investigation_id": "2026-12-30-11-40-46-357-52726124671",
+      "run_id": "52726124671",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52726124671",
+      "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-30T11:40:46Z",
+      "title": "PyTorch and TF model-hub tests fail with Hugging Face Hub HTTP 429 rate limit (LocalEntryNotFoundError)",
+      "category": "External Service",
+      "signature_hash": "4dd69b5f0be10a15",
+      "commit_sha": "7ade8a28cba2f85f5a69a6c16e75848a32e40b97"
     }
   ]
 }

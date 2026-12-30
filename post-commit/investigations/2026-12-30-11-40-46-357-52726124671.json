@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-30-11-40-46-357-52726124671",
+  "timestamp": "2026-12-30T11:40:46Z",
+  "run_id": "52726124671",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52726124671",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "7ade8a28cba2f85f5a69a6c16e75848a32e40b97",
+  "pr_number": "41124",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41124",
+  "author": "wronglebowsk",
+  "category": "External Service",
+  "title": "PyTorch and TF model-hub tests fail with Hugging Face Hub HTTP 429 rate limit (LocalEntryNotFoundError)",
+  "signature": "huggingface_hub.errors.HfHubHTTPError: 429 Too Many Requests: you have reached your api rate limit|External Service",
+  "signature_hash": "4dd69b5f0be10a15",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "PyTorch LLM Model Tests: test_convert_model_precommit[CPU-gpt2-openai-community/gpt2] fails with LocalEntryNotFoundError caused by HF Hub HTTP 429 (1000 API requests per 5 minutes quota at hf-proxy)"
+    },
+    {
+      "name": "TensorFlow Models tests / TensorFlow Models tests",
+      "conclusion": "failure",
+      "symptom": "TF FE: test_convert_model_precommit[CPU-distilbert/distilgpt2-hf_transformers-None-None] fails with LocalEntryNotFoundError from snapshot_download (no HTTP status logged)"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate gate 'Check status of all jobs' exits 1 because the two model-hub jobs failed"
+    }
+  ],
+  "key_errors": [
+    "E           LocalEntryNotFoundError: Got: HfHubHTTPError: (Request ID: Root=1-6b34e9b2-5c4fc89607840a1d44696cce;9f8d2687-1b9d-4f3c-8d9c-e7e6a645dc4b)\nE           429 Too Many Requests: you have reached your 'api' rate limit.\nE           Retry after 96 seconds (0/1000 requests remaining in current 300s window).\nE           Url: http://hf-proxy.hf-proxy.svc.cluster.local/api/models/openai-community/gpt2/revision/main.\nE           We had to rate limit you, you hit the quota of 1000 api requests per 5 minutes period.",
+    "E           LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Please check your internet connection and try again.\n(from install/tests/model_hub_tests/tensorflow/test_tf_convert_model.py line 48: model_cached = snapshot_download(model_name))\nRequest a9746992-6c0e-48d3-84ea-736e76037b87: GET http://hf-proxy.hf-proxy.svc.cluster.local/api/models/distilbert/distilgpt2/revision/main (authenticated: True)"
+  ],
+  "root_cause": "Both model-hub jobs call huggingface_hub.snapshot_download (tests/model_hub_tests/pytorch/test_llm.py:453 and tests/model_hub_tests/tensorflow/test_tf_convert_model.py:48) to pre-cache models. All requests go through the shared in-cluster hf-proxy, which enforces a quota of 1000 API requests per 5-minute window. The PyTorch job logged an explicit 429 Too Many Requests for the model revision lookup, retried 3 times, then raised LocalEntryNotFoundError, so the test failed without any code defect. The TF job shows the same LocalEntryNotFoundError on the same snapshot_download path, but its log does not include the HTTP status, so attributing it to the same quota exhaustion is an inference. The commit (PR #41124, intel_gpu only, 6 files) does not touch any model-hub or HF code, so it is not the cause. The 'Refusing to clear Hugging Face cache' hint is script text from the step definition, not an executed error.",
+  "reproduction_steps": "N/A: reproduction needs the CI hf-proxy and its shared API quota. Locally, a warmed HF_HUB_CACHE plus a valid HF token may avoid the lookup: python3 -m pytest install/tests/model_hub_tests/pytorch/test_llm.py -m precommit -k \"test_convert_model_precommit and gpt2\"",
+  "recommended_actions": [
+    "Re-run the failed model-hub jobs once the hf-proxy quota window resets; no code change is needed for this failure.",
+    "Ask the infrastructure owners whether the hf-proxy quota (1000 API requests per 5 minutes) can be raised or whether the model-hub jobs can share a warmed HF_HUB_CACHE to reduce revision lookups.",
+    "Consider retrying snapshot_download with backoff, or honouring the 'Retry after' hint, in tests/model_hub_tests/pytorch/test_llm.py and tests/model_hub_tests/tensorflow/test_tf_convert_model.py, so transient 429s do not fail the job.",
+    "Check whether the TF job's LocalEntryNotFoundError also corresponds to the 429 quota by logging the HTTP status from the hf-proxy on that path."
+  ],
+  "prevention_strategies": "Reduce per-run Hub API calls (cache revisions, pin revisions to avoid the revision lookup) and add retry/backoff around snapshot_download so one quota spike does not fail the whole model-hub job set.",
+  "historical_context": "Pattern 4dd69b5f0be10a15 (HF Hub HTTP 429 rate limit, External Service) had count 9 before this run (most recent prior runs 52559731172 on 2026-12-29, 50006582441 and 49881623685); this run makes it count 10. The TF failure in this run has the exact normalized signature of pattern ce75a4a74b49cac6 (LocalEntryNotFoundError, Network), which is now count 2 (previous run 51992789260). Related but separate signature: 2927ab6a0a2f360e (HF hub proxy unreachable, Network, count 2)."
+}
