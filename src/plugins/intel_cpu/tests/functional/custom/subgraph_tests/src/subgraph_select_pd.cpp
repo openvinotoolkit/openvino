@@ -4,9 +4,6 @@
 
 #include "common_test_utils/node_builders/constant.hpp"
 #include "functional_test_utils/skip_tests_config.hpp"
-#include "openvino/opsets/opset8_decl.hpp"
-#include "shared_test_classes/base/ov_subgraph.hpp"
-#include "utils/cpu_test_utils.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/multiply.hpp"
@@ -16,6 +13,10 @@
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/variadic_split.hpp"
+#include "openvino/opsets/opset8_decl.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
+#include "utils/cpu_test_utils.hpp"
+#include "utils/precision_support.h"
 
 namespace ov {
 namespace test {
@@ -109,6 +110,24 @@ protected:
 
     void TearDown() override {
         auto runtime_function = compiledModel.get_runtime_model();
+#if defined(OPENVINO_ARCH_X86_64)
+        if (!ov::intel_cpu::hasAvx2Support()) {
+            size_t eltwiseCount = 0;
+            for (const auto& node : runtime_function->get_ordered_ops()) {
+                const auto& info = node->get_rt_info();
+                const auto type = info.at(ov::exec_model_info::LAYER_TYPE).as<std::string>();
+                ASSERT_NE(type, "Subgraph");
+                if (type == "Eltwise") {
+                    ++eltwiseCount;
+                    const auto expectedLayout = node->get_output_shape(0) == Shape{1, 16, 1, 1} ? "abcd" : "acdb";
+                    ASSERT_EQ(info.at(ov::exec_model_info::OUTPUT_LAYOUTS).as<std::string>(), expectedLayout);
+                    ASSERT_EQ(info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>(), "ref_f32");
+                }
+            }
+            ASSERT_EQ(eltwiseCount, 5);
+            return;
+        }
+#endif
         int nodes_found = 0;
         for (const auto& n : runtime_function->get_ordered_ops()) {
             auto layer_type = n->get_rt_info().at(ov::exec_model_info::LAYER_TYPE).as<std::string>();

@@ -60,6 +60,8 @@ struct Config {
     float fcSparseWeiDecompressionRate = 1.0F;
     uint64_t fcDynamicQuantizationGroupSize = 32;
     bool fcDynamicQuantizationGroupSizeSetExplicitly = false;
+    float activationsScaleFactor = -1.0F;
+    bool activationsScaleFactorSetExplicitly = false;
     bool kvCachePrecisionSetExplicitly = false;
     bool keyCachePrecisionSetExplicitly = false;
     bool valueCachePrecisionSetExplicitly = false;
@@ -110,6 +112,7 @@ struct Config {
     ov::intel_cpu::TbbPartitioner tbbPartitioner = ov::intel_cpu::TbbPartitioner::NONE;
     std::set<ov::hint::ModelDistributionPolicy> modelDistributionPolicy;
     bool enableTensorParallel = false;
+    bool multiAppThreadSyncExecution = false;
     int streamsRankLevel = 1;
     int numSubStreams = 0;
     bool enableNodeSplit = false;

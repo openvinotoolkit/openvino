@@ -23,7 +23,7 @@ public:
     ze_stream(const ze_engine& engine, const ExecutionConfig& config);
     ze_stream(const ze_engine& engine, const ExecutionConfig& config, ze_command_list_resource cmd_list);
     ze_stream(const ze_stream& other) = delete;
-    ~ze_stream();
+    ~ze_stream() override;
 
     void flush() const override;
     void finish() const override;
@@ -68,6 +68,13 @@ private:
 #endif
     std::shared_ptr<command_recorder> m_recorder;
 };
+
+
+inline bool is_command_list_immediate(ze_command_list_resource cmd_list) {
+    ze_bool_t is_immediate;
+    OV_ZE_EXPECT(ze::zeCommandListIsImmediate(cmd_list.handle(), &is_immediate));
+    return is_immediate != 0;
+}
 
 }  // namespace ze
 }  // namespace cldnn

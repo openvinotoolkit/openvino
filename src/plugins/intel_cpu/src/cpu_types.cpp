@@ -149,6 +149,8 @@ static const TypeToNameMap& get_type_to_name_tbl() {
         {"NV12toBGR", Type::ColorConvert},
         {"I420toRGB", Type::ColorConvert},
         {"I420toBGR", Type::ColorConvert},
+        {"RGBtoNV12", Type::ColorConvert},
+        {"BGRtoNV12", Type::ColorConvert},
         {"Col2Im", Type::Col2Im},
         {"MVN", Type::MVN},
         {"NormalizeL2", Type::NormalizeL2},
@@ -249,6 +251,7 @@ static const TypeToNameMap& get_type_to_name_tbl() {
         {"Interaction", Type::Interaction},
         {"Unique", Type::Unique},
         {"Ngram", Type::Ngram},
+        {"NGramHashFunction", Type::NgramHash},
         {"ScaledDotProductAttention", Type::ScaledDotProductAttention},
         {"ScaledDotProductAttentionWithKVCache", Type::ScaledDotProductAttention},
         {"SDPAWithTransposeReshape", Type::ScaledDotProductAttention},
@@ -266,11 +269,14 @@ static const TypeToNameMap& get_type_to_name_tbl() {
         {"LoraSubgraph", Type::LoRA},
         {"GatherMatmul", Type::GatherMatmul},
         {"GatherMatmulCompressed", Type::GatherMatmul},
+        {"GroupedMatMul", Type::GroupedMatMul},
+        {"GroupedMatMulCompressed", Type::GroupedMatMul},
         {"GatedDeltaNet", Type::GatedDeltaNet},
         {"PagedGatedDeltaNet", Type::PagedGatedDeltaNet},
         {"SelectiveSSM", Type::SelectiveSSM},
         {"PagedSelectiveSSM", Type::PagedSelectiveSSM},
         {"PagedCausalConv1D", Type::PagedCausalConv1D},
+        {"GatedResidual", Type::GatedResidual},
         {"QSAIndexer", Type::QSAIndexer},
         {"SparseAttention", Type::SparseSDPA},
         {"SparseAttentionWithKVCache", Type::SparseSDPA},
@@ -400,6 +406,7 @@ std::string NameFromType(const Type type) {
         CASE(RandomUniform);
         CASE(Unique);
         CASE(Ngram);
+        CASE(NgramHash);
         CASE(ScaledDotProductAttention);
         CASE(PagedAttention);
         CASE(PaKVReorder);
@@ -413,11 +420,13 @@ std::string NameFromType(const Type type) {
         CASE(Histc);
         CASE(LoRA);
         CASE(GatherMatmul);
+        CASE(GroupedMatMul);
         CASE(GatedDeltaNet);
         CASE(PagedGatedDeltaNet);
         CASE(SelectiveSSM);
         CASE(PagedSelectiveSSM);
         CASE(PagedCausalConv1D);
+        CASE(GatedResidual);
         CASE(QSAIndexer);
         CASE(SparseSDPA);
         CASE(PagedQSAIndexer);
@@ -508,6 +517,8 @@ std::string algToString(const Algorithm alg) {
         CASE(FullyConnectedQuantizedLegacy);
         CASE(GatherMatmulDefault);
         CASE(GatherMatmulCompressed);
+        CASE(GroupedMatMulDefault);
+        CASE(GroupedMatMulCompressed);
         CASE(ROIPoolingMax);
         CASE(ROIPoolingBilinear);
         CASE(ROIAlignMax);
@@ -555,6 +566,8 @@ std::string algToString(const Algorithm alg) {
         CASE(ColorConvertNV12toBGR);
         CASE(ColorConvertI420toRGB);
         CASE(ColorConvertI420toBGR);
+        CASE(ColorConvertRGBtoNV12);
+        CASE(ColorConvertBGRtoNV12);
     }
 #undef CASE
     return "Undefined";

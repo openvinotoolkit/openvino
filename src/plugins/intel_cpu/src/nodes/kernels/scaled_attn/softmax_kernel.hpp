@@ -634,7 +634,8 @@ inline void scale_add2_reduce_max(ov::float16* a,
                                   float alibi_slope,
                                   ov::float16& max) {
     size_t i = 0;
-    constexpr float16_t min_f16 = std::numeric_limits<float16_t>::lowest();
+    // std::numeric_limits is not specialized for float16_t (__fp16), so its lowest() would return 0
+    const auto min_f16 = static_cast<float16_t>(std::numeric_limits<ov::float16>::lowest());
 #    if defined(HAVE_SVE)
     svfloat16_t v_max = svdup_n_f16(min_f16);
     svfloat16_t v_scale = svdup_n_f16(static_cast<float16_t>(scale));
@@ -991,8 +992,7 @@ inline void exp_reduce_sum_f32(ov::float16* a, const ov::float16 max, const size
     // Process 4 FP32 elements at a time
     for (; i + vec_len_f32_neon <= size; i += vec_len_f32_neon) {
         // Load FP16 and convert to FP32
-        float16x4_t v_a_f16 = vld1_f16(reinterpret_cast<const float16_t*>(a + i));
-        v_a = vcvt_f32_f16(v_a_f16);
+        v_a = loadq_f32(a + i);
 
         // Compute in FP32
         v_a = vsubq_f32(v_a, v_max);
@@ -1000,8 +1000,7 @@ inline void exp_reduce_sum_f32(ov::float16* a, const ov::float16 max, const size
         v_sum = vaddq_f32(v_sum, v_a);
 
         // Convert back to FP16 and store
-        float16x4_t v_result_f16 = vcvt_f16_f32(v_a);
-        vst1_f16(reinterpret_cast<float16_t*>(a + i), v_result_f16);
+        storeq_f32(a + i, v_a);
     }
 
     // Reduce sum

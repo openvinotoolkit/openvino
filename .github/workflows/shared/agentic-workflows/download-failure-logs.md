@@ -14,9 +14,22 @@ description: |
     - /tmp/gh-aw/agent/ci-doctor/summary.txt
   Run mode additionally writes logs/failed-jobs.json; PR mode additionally writes
   logs/failed-runs.json and logs/run-<run-id>-failed-jobs.json.
+import-schema:
+  repository:
+    type: string
+    required: true
+    description: Repository containing the run, or the current repository for PR mode.
+  run_id:
+    type: string
+    required: true
+    description: Run ID resolved by the gate, or the triggering run/input when no gate exists.
+  run_attempt:
+    type: string
+    required: true
+    description: Run attempt resolved by the gate, or the triggering attempt when no gate exists.
 steps:
   - name: Set up Python
-    uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+    uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
     with:
       python-version: '3.13'
   - name: Install PyGithub
@@ -24,9 +37,10 @@ steps:
   - name: Download CI failure logs
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      REPO: ${{ github.repository }}
+      REPO: ${{ github.aw.import-inputs.repository }}
       PR_NUMBER: ${{ github.event.issue.number }}
-      RUN_ID: ${{ github.event.workflow_run.id || github.event.inputs.run_id }}
+      RUN_ID: ${{ github.aw.import-inputs.run_id }}
+      RUN_ATTEMPT: ${{ github.aw.import-inputs.run_attempt }}
     run: |
       export PYTHONPATH=.github/scripts/agentic-workflows/:${PYTHONPATH}
       python .github/scripts/agentic-workflows/download_failure_logs.py
