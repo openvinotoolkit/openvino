@@ -17,13 +17,16 @@
 #include "openvino/op/ceiling.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/convert_promote_types.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/floor.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/gather_nd.hpp"
 #include "openvino/op/greater_eq.hpp"
 #include "openvino/op/less.hpp"
+#include "openvino/op/log.hpp"
 #include "openvino/op/logical_and.hpp"
 #include "openvino/op/logical_not.hpp"
 #include "openvino/op/loop.hpp"
@@ -795,6 +798,20 @@ Output<Node> get_input_as_i32(const NodeContext& context, size_t idx) {
         x = context.mark_node(std::make_shared<v0::Convert>(x, element::i32));
     }
     return x;
+}
+
+Output<Node> compensated_log1p(const NodeContext& context, const Output<Node>& x) {
+    auto one = context.mark_node(v0::Constant::create(element::f32, Shape{}, {1}))->output(0);
+    one = context.mark_node(std::make_shared<v1::ConvertLike>(one, x));
+    auto x_plus_one = context.mark_node(std::make_shared<v1::Add>(x, one));
+    auto log = context.mark_node(std::make_shared<v0::Log>(x_plus_one));
+    // log(1 + x) loses all precision for small x, because 1 + x rounds to 1. Compensate the rounding error of
+    // u = 1 + x as log(u) * (x / (u - 1)), and return x itself where u rounds to exactly 1.
+    auto u_minus_one = context.mark_node(std::make_shared<v1::Subtract>(x_plus_one, one));
+    auto scale = context.mark_node(std::make_shared<v1::Divide>(x, u_minus_one));
+    auto log1p = context.mark_node(std::make_shared<v1::Multiply>(log, scale));
+    auto u_is_one = context.mark_node(std::make_shared<v1::Equal>(x_plus_one, one));
+    return context.mark_node(std::make_shared<v1::Select>(u_is_one, x, log1p));
 }
 
 Output<Node> get_input_concat_if_list(const NodeContext& context, size_t idx) {
