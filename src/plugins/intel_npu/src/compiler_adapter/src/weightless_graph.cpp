@@ -13,6 +13,7 @@
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/zero/zero_cmd_queue_pool.hpp"
+#include "intel_npu/utils/zero/zero_mem_types.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 #include "openvino/core/memory_util.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
@@ -252,7 +253,7 @@ void merge_two_maps(std::unordered_map<std::string, std::shared_ptr<ov::ITensor>
 }  // namespace
 
 WeightlessGraph::WeightlessGraph(
-    const std::shared_ptr<ZeGraphExtWrappers>& zeGraphExt,
+    const std::shared_ptr<ZeroGraphExtWrappers>& zeGraphExt,
     const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct,
     const GraphDescriptor& mainGraphDesc,
     NetworkMetadata mainMetadata,
@@ -279,94 +280,47 @@ WeightlessGraph::WeightlessGraph(
       _constants(extract_constants_map(std::move(weightsSource), _initsMetadata)),
       _wgLogger("WeightlessGraph", Logger::global().level()) {}
 
-std::pair<uint64_t, std::optional<std::vector<uint64_t>>> WeightlessGraph::export_blob(std::ostream& stream) const {
+std::vector<uint64_t> WeightlessGraph::export_init_blobs(const ov::runtime::hsm::SectionSink& sink) const {
     if (_blobIsReleased) {
         OPENVINO_THROW("Model was optimized away. Try importing it using `ov::hint::compiled_blob` property to extend "
                        "its lifetime.");
     }
 
-    size_t blobIndex = 0;
-    std::uint32_t totalResult = 1171117u;
-    totalResult = ((totalResult << 7) + totalResult);
+    std::optional<uint32_t> hashAllInits = std::nullopt;
+    uint64_t totalBlobSize = 0;
 
-    const auto writeToStream = [&](GraphDescriptor _graphDesc,
-                                   const std::optional<ov::Tensor>& blobTensor) -> uint64_t {
-        uint64_t blobSize;
-        const uint8_t* blobRawPtr = nullptr;
-        std::vector<uint8_t> blob;
-
-        if (blobTensor == std::nullopt) {
-            OPENVINO_ASSERT(_zeGraphExt != nullptr, "Zero compiler adapter wasn't initialized");
-            // when compiling the model using Compiler in Driver, the blob is handled by the driver
-            _zeGraphExt->getGraphBinary(_graphDesc, blob, blobRawPtr, blobSize);
-        } else {
-            // in all other cases, the blob is handled by the plugin
-            blobRawPtr = static_cast<const uint8_t*>(blobTensor->data());
-            blobSize = blobTensor->get_byte_size();
-        }
-
-        if (blobSize > static_cast<decltype(blobSize)>(std::numeric_limits<std::streamsize>::max())) {
-            OPENVINO_THROW("Blob size is too large to be represented on a std::streamsize!");
-        }
-        stream.write(reinterpret_cast<const char*>(blobRawPtr), static_cast<std::streamsize>(blobSize));
-
-        if (!stream) {
-            _wgLogger.error("Write blob to stream failed. Blob is broken!");
-            return 0;
-        }
-
-        if (_wgLogger.level() >= ov::log::Level::INFO) {
-            std::uint32_t result = 1171117u;
-            for (const uint8_t* it = blobRawPtr; it != blobRawPtr + blobSize; ++it) {
-                result = ((result << 7) + result) + static_cast<uint32_t>(*it);
-            }
-
-            totalResult += result;
-
-            if (blobIndex == MAIN_SCHEDULE_INDEX) {
-                _wgLogger.info("Main blob size: %" PRIu64 ", hash: %x", blobSize, result);
-            } else {
-                _wgLogger.info("Init part %zu blob size %" PRIu64 ", hash: %x", blobIndex, blobSize, result);
-            }
-        }
-
-        size_t size = utils::align_size_to_standard_page_size(blobSize);
-        size_t paddingSize = size - blobSize;
-        if (paddingSize > 0) {
-            std::fill_n(std::ostream_iterator<char>(stream), paddingSize, 0);
-
-            if (!stream) {
-                _wgLogger.error("Write padding to stream failed. Blob is broken!");
-                return 0;
-            }
-
-            _wgLogger.info("Blob size with padding: %zu", size);
-        }
-
-        return size;
-    };
-
-    // By convention, first write the main part
-    uint64_t mainBlobSize = writeToStream(_graphDesc, _blob);
-    uint64_t totalBlobSize = mainBlobSize;
-    ++blobIndex;
-
-    // Then the init schedules
     std::vector<uint64_t> initSizes;
     for (size_t initIndex = 0; initIndex < _initsGraphDesc.size(); ++initIndex) {
-        uint64_t initBlobSize = writeToStream(_initsGraphDesc.at(initIndex)._handle,
-                                              _initBlobs.has_value() && _initBlobs->at(initIndex)
-                                                  ? std::make_optional(_initBlobs->at(initIndex))
-                                                  : std::nullopt);
-        totalBlobSize += initBlobSize;
-        initSizes.push_back(initBlobSize);
-        ++blobIndex;
+        const auto [size, sizeWithPadding, hash] =
+            _initBlobs.has_value() && _initBlobs->at(initIndex)
+                ? write_blob(_initBlobs->at(initIndex), sink, _wgLogger.level() >= ov::log::Level::INFO)
+                : write_blob(_initsGraphDesc.at(initIndex), sink, _wgLogger.level() >= ov::log::Level::INFO);
+        totalBlobSize += sizeWithPadding;
+        initSizes.push_back(sizeWithPadding);
+
+        if (hash.has_value()) {
+            _wgLogger.info("Init part %zu blob size: %zu, hash: %x", initIndex, size, hash.value());
+
+            if (!hashAllInits.has_value()) {
+                hashAllInits = 0;
+            }
+            hashAllInits = hashAllInits.value() + hash.value();
+        }
+        _wgLogger.info("Init part %zu blob size with padding: %zu", initIndex, sizeWithPadding);
     }
 
-    _wgLogger.info("Blob size: %" PRIu64 ", hash: %x", totalBlobSize, totalResult);
+    if (hashAllInits.has_value()) {
+        std::stringstream str;
+        str << "All inits total size with padding: " << totalBlobSize << ", hash: " << std::hex << hashAllInits.value();
+        _wgLogger.info(str.str().c_str());
+    }
 
     _wgLogger.info("Write blob to stream successfully.");
-    return std::make_pair(totalBlobSize, initSizes);
+    return initSizes;
+}
+
+size_t WeightlessGraph::get_number_of_inits() const {
+    return _initsGraphDesc.size();
 }
 
 void WeightlessGraph::initialize_impl(const Config& config) {
@@ -392,20 +346,12 @@ void WeightlessGraph::initialize_impl(const Config& config) {
     }
 
     // Create a single command queue for all weights initialization schedules
-    uint32_t commandQueueOptions = 0;
-    if (config.has<TURBO>() && config.get<TURBO>()) {
-        if (_zeroInitStruct->getCommandQueueDdiTable().version() >= ZE_MAKE_VERSION(1, 0)) {
-            _wgLogger.debug("Set ZE_NPU_COMMAND_QUEUE_OPTION_TURBO in init command queue options");
-            commandQueueOptions = commandQueueOptions | ZE_NPU_COMMAND_QUEUE_OPTION_TURBO;
-        }
-    }
-    CommandQueueDesc commandQueueDesc{
-        zeroUtils::toZeQueuePriority(config.get<MODEL_PRIORITY>()),
-        config.has<WORKLOAD_TYPE>() ? zeroUtils::toZeQueueWorkloadType(config.get<WORKLOAD_TYPE>()) : std::nullopt,
-        commandQueueOptions,
-        this,
-        config.get<SHARED_COMMON_QUEUE>()};
-    _initsCommandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct, commandQueueDesc);
+    auto commandQueueParams = CommandQueueParams::from_config(config);
+    // Init schedules don't need device-sync ordering
+    commandQueueParams.runInferencesSequentially = false;
+    _initsCommandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context,
+                                                                         _device,
+                                                                         create_command_queue_desc(commandQueueParams));
 
 #if USE_SINGLE_THREADED_RUN_INIT
     run_init_single_threaded();
@@ -447,8 +393,15 @@ WeightlessGraph::InputData WeightlessGraph::allocate_inputs(
 
     // Due to the large number of init inputs, allocating a single buffer for all of them is more efficient. "View
     // tensors" are used for separating them.
-    const std::shared_ptr<ZeroTensor> initInputsAllocatedTensor =
-        std::make_shared<ZeroTensor>(_zeroInitStruct, ov::element::Type_t::u8, ov::Shape({initInputsByteSize}), true);
+    const ov::Shape initInputsShape({initInputsByteSize});
+    const std::shared_ptr<ZeroTensor> initInputsAllocatedTensor = std::make_shared<ZeroTensor>(
+        _zeroInitStruct,
+        ov::element::Type_t::u8,
+        initInputsShape,
+        true,
+        AllocationInfo(
+            memory_purpose::input,
+            make_allocation_name(name_origin::weightless_init, "inputs", ov::element::Type_t::u8, initInputsShape)));
 
     std::vector<size_t> noLongerRequiredIds;
     noLongerRequiredIds.reserve(_initsMetadata.at(initIndex).inputs.size());
@@ -524,8 +477,15 @@ WeightlessGraph::OutputData WeightlessGraph::allocate_outputs(const size_t initI
         initOutputsByteSize += size.value();
     }
 
-    const std::shared_ptr<ZeroTensor> initOutputsAllocatedTensor =
-        std::make_shared<ZeroTensor>(_zeroInitStruct, ov::element::Type_t::u8, ov::Shape({initOutputsByteSize}), false);
+    const ov::Shape initOutputsShape({initOutputsByteSize});
+    const std::shared_ptr<ZeroTensor> initOutputsAllocatedTensor = std::make_shared<ZeroTensor>(
+        _zeroInitStruct,
+        ov::element::Type_t::u8,
+        initOutputsShape,
+        false,
+        AllocationInfo(
+            memory_purpose::output,
+            make_allocation_name(name_origin::weightless_init, "outputs", ov::element::Type_t::u8, initOutputsShape)));
 
     size_t offset = 0;
     for (const IODescriptor& descriptor : _initsMetadata.at(initIndex).outputs) {
@@ -614,7 +574,7 @@ void WeightlessGraph::create_pipeline(const size_t initIndex,
         OPENVINO_THROW("Zero init structure wasn't initialized");
     }
 
-    _initsCommandLists.at(initIndex) = std::make_unique<CommandList>(_zeroInitStruct);
+    _initsCommandLists.at(initIndex) = std::make_unique<CommandList>(_context, _device);
     _initsFences.at(initIndex) = std::make_unique<Fence>(_initsCommandQueue);
 
     size_t io_index = 0;
@@ -633,9 +593,7 @@ void WeightlessGraph::create_pipeline(const size_t initIndex,
                                            static_cast<const unsigned char*>(data));
     }
 
-    _initsCommandLists.at(initIndex)->appendGraphExecute(
-        static_cast<ze_graph_handle_t>(_initsGraphDesc.at(initIndex)._handle),
-        nullptr);
+    _initsCommandLists.at(initIndex)->appendGraphExecute(_initsGraphDesc.at(initIndex)._handle, nullptr);
 
     _wgLogger.debug("Init Pipeline - initialize completed");
 }

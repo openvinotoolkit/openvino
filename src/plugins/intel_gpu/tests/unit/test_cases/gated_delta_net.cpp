@@ -10,6 +10,7 @@
 #include <numeric>
 #include <vector>
 
+#include "common_utils/device_queries.hpp"
 #include "gated_delta_net_inst.h"
 #include "openvino/util/file_util.hpp"
 #include "random_generator.hpp"
