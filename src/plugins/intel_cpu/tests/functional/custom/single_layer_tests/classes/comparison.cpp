@@ -54,8 +54,11 @@ void ComparisonLayerCPUTest::SetUp() {
     const auto currModelPrc = ov::element::Type(modelPrc).is_real() ? inferPrc : modelPrc;
 
     const auto primitiveType = getPrimitiveType(comparisonType, currModelPrc);
+    const bool exactI32Reference = primitiveType == "ref" && currModelPrc == ov::element::i32;
     const auto primiticePrcType =
-        ov::intel_cpu::any_of(primitiveType, "ref", "acl") ? ov::element::f32.to_string() : currModelPrc.to_string();
+        ov::intel_cpu::any_of(primitiveType, "ref", "acl") && !exactI32Reference
+            ? ov::element::f32.to_string()
+            : currModelPrc.to_string();
     selectedType = primitiveType.empty() ? "" : primitiveType + "_" + primiticePrcType;
 
     init_input_shapes(shapes);
@@ -109,6 +112,11 @@ void ComparisonLayerCPUTest::generate_inputs(const std::vector<ov::Shape>& targe
 }
 
 std::string ComparisonLayerCPUTest::getPrimitiveType(const utils::ComparisonTypes& type, ov::element::Type modelType) const {
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::intel_cpu::hasAvx2Support()) {
+        return "ref";
+    }
+#endif
 #if defined(OPENVINO_ARCH_ARM64)
     return "jit";
 #endif

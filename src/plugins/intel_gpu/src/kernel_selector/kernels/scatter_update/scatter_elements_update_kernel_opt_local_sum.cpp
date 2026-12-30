@@ -8,30 +8,6 @@
 
 namespace kernel_selector {
 
-namespace {
-// Mirrors _ref.cpp's file-local GetScatterElementsUpdateChannelIndex.
-size_t GetChannelIndex(const scatter_elements_update_params& params) {
-    const size_t input_size = params.inputs[0].GetDims().size();
-    switch (params.axis) {
-    case ScatterUpdateAxis::X:
-        return input_size - 1;
-    case ScatterUpdateAxis::Y:
-        return input_size - 2;
-    case ScatterUpdateAxis::Z:
-        return input_size - 3;
-    case ScatterUpdateAxis::W:
-        return 2;
-    case ScatterUpdateAxis::FEATURE:
-        return 1;
-    case ScatterUpdateAxis::BATCH:
-        return 0;
-    default:
-        break;
-    }
-    return DataTensor::Channelndex(params.outputs[0].GetLayout(), Tensor::DataChannelName::X);
-}
-}  // namespace
-
 ParamsKey ScatterElementsUpdateKernelOptLocalSum::GetSupportedKey() const {
     ParamsKey k;
     const std::vector<Datatype> supportedTypes{Datatype::F16,
@@ -141,7 +117,7 @@ CommonDispatchData ScatterElementsUpdateKernelOptLocalSum::SetDefault(const scat
 JitConstants ScatterElementsUpdateKernelOptLocalSum::GetJitConstants(
     const scatter_elements_update_params& params) const {
     JitConstants jit = MakeBaseParamsJitConstants(params);
-    jit.AddConstant(MakeJitConstant("AXIS_VALUE", GetChannelIndex(params)));
+    jit.AddConstant(MakeJitConstant("AXIS_VALUE", GetScatterElementsUpdateChannelIndex(params)));
     jit.AddConstant(MakeJitConstant("WINDOW_SIZE", kWindowSize));
     return jit;
 }
