@@ -24,6 +24,10 @@ TEST(onnx_importer, attention_invalid_mask_length) {
     EXPECT_THROW(convert_model("com.microsoft/attention_invalid_mask_length.onnx"), Exception);
 }
 
+TEST(onnx_importer, split_opset13_uneven_negative_axis) {
+    EXPECT_THROW(convert_model("split_opset13_uneven_negative_axis.onnx"), Exception);
+}
+
 TEST(onnx_importer, exception_msg_Exception) {
     try {
         convert_model("depth_to_space_bad_blocksize.onnx");
