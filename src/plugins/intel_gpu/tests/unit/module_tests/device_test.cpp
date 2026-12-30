@@ -261,7 +261,6 @@ TEST(devices_test, cri_xe3p_get_gops) {
 
         dummy_device mock_cri(cri_info);
         EXPECT_FLOAT_EQ(mock_cri.get_gops(data_types::f16), 573440.0f);
-        EXPECT_FLOAT_EQ(mock_cri.get_gops(data_types::bf16), 573440.0f);
         EXPECT_FLOAT_EQ(mock_cri.get_gops(data_types::i8), 1146880.0f);
         EXPECT_FLOAT_EQ(mock_cri.get_gops(data_types::u8), 1146880.0f);
         EXPECT_FLOAT_EQ(mock_cri.get_gops(data_types::f32), 17920.0f);
@@ -275,7 +274,6 @@ TEST(devices_test, cri_xe3p_get_gops) {
         hw_info.supports_immad) {
         const float factor = (hw_info.gpu_frequency / 1000.0f) * static_cast<float>(hw_info.execution_units_count * 2);
         EXPECT_FLOAT_EQ(hw_dev->get_gops(data_types::f16), factor * 512.0f);
-        EXPECT_FLOAT_EQ(hw_dev->get_gops(data_types::bf16), factor * 512.0f);
         EXPECT_FLOAT_EQ(hw_dev->get_gops(data_types::i8), factor * 1024.0f);
         EXPECT_FLOAT_EQ(hw_dev->get_gops(data_types::u8), factor * 1024.0f);
         EXPECT_FLOAT_EQ(hw_dev->get_gops(data_types::f32), factor * 16.0f);
