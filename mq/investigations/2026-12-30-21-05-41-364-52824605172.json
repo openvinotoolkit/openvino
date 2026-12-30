@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-30-21-05-41-364-52824605172",
+  "timestamp": "2026-12-30T21:05:41Z",
+  "run_id": "52824605172",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52824605172",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41163",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41163",
+  "author": "aychun",
+  "category": "Network",
+  "title": "iGPU func tests fail on test-results artifact finalize with ECONNRESET (Upload Test Results)",
+  "signature": "Failed to FinalizeArtifact: Unable to make request: ECONNRESET|Network",
+  "signature_hash": "5cb954a06c32d453",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (func) / GPU",
+      "conclusion": "failure",
+      "symptom": "Upload Test Results step failed: artifact FinalizeArtifact request returned ECONNRESET after the GPU func tests reported success"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs failed because iGPU Tests (func) / GPU failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-30T20:51:10.9577910Z INFO:test_parallel_runner:Run is successful",
+    "2026-12-30T20:51:24.6646153Z Finalizing artifact upload",
+    "2026-12-30T20:53:39.2605846Z ##[error]Failed to FinalizeArtifact: Unable to make request: ECONNRESET"
+  ],
+  "root_cause": "The GPU func tests finished successfully (test_parallel_runner: Run is successful; 41626 passed, 3980 skipped, 204 disabled). The following upload-artifact step uploaded 45609 files (about 22.8 MB archive, SHA256 digest computed) to blob storage, then the FinalizeArtifact call to the GitHub artifact service failed with ECONNRESET about 2 minutes later on self-hosted runner ov-dmz-07. This is a transient connection reset between the runner and the artifact service, not a test failure. The PR only changes GPU plugin code (program_node.cpp and convolution_gpu_test.cpp). The overall-status job failed only because this step failed.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Re-run the failed jobs (remediation requested via remediate_transient_failure).",
+    "If it recurs on ov-dmz-07, check runner connectivity to the GitHub artifact service (ECONNRESET on FinalizeArtifact).",
+    "Consider archiving the igpu_func_tests logs (about 45k small files) into one archive before upload to reduce artifact finalization load."
+  ],
+  "prevention_strategies": "Add retry handling around the test-results upload for transient ECONNRESET/ECONNREFUSED errors on FinalizeArtifact. Archive the large per-test log tree before upload.",
+  "historical_context": "Sibling signature 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED, Network) has 8 occurrences, last seen 2026-12-24. Signature 8d2e91f9bfbbf373 (ListArtifacts ECONNRESET, download) had 1 occurrence on 2026-12-28. This is the first recorded FinalizeArtifact ECONNRESET. The rerunner's errors_to_look_for.json already matches the generic text 'Unable to make request'."
+}

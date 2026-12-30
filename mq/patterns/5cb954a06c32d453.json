@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "Failed to FinalizeArtifact: Unable to make request: ECONNRESET|Network",
+  "signature_hash": "5cb954a06c32d453",
+  "title": "iGPU func tests fail on test-results artifact finalize with ECONNRESET (Upload Test Results)",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-30T21:05:41Z",
+  "last_seen": "2026-12-30T21:05:41Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52824605172"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41163"
+  ],
+  "recent_timestamps": [
+    "2026-12-30T21:05:41Z"
+  ],
+  "rerun_search_string": "Failed to FinalizeArtifact: Unable to make request: ECONNRESET"
+}
