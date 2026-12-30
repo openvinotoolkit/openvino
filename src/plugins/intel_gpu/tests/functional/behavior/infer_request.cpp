@@ -1622,4 +1622,52 @@ TEST(TensorTest, smoke_passThroughOutputOverlapsInput) {
     }
 }
 
+TEST(TensorTest, smoke_passThroughOutputOverlapsOtherInput) {
+    const ov::Shape shape{1, 3, 2, 2};
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto y = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto relu = std::make_shared<ov::op::v0::Relu>(x);
+    // outputs: 0 = x, 1 = y, 2 = relu(x)
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{x, y, relu}, ov::ParameterVector{x, y});
+    auto request = ov::Core().compile_model(model, ov::test::utils::DEVICE_GPU).create_infer_request();
+    const auto make_input = [&shape](float start) {
+        ov::Tensor tensor(ov::element::f32, shape);
+        std::iota(tensor.data<float>(), tensor.data<float>() + tensor.get_size(), start);
+        return tensor;
+    };
+    const auto check = [&shape](const ov::Tensor& expected, const ov::Tensor& actual) {
+        ov::Tensor dense(ov::element::f32, shape);
+        actual.copy_to(dense);
+        ov::test::utils::compare(expected, dense, 0.0, 0.0);
+    };
+
+    // each pass-through output is the input tensor of the other one
+    {
+        auto x_input = make_input(-5.0f), y_input = make_input(20.0f);
+        const auto x_expected = make_input(-5.0f), y_expected = make_input(20.0f);
+        request.set_input_tensor(0, x_input);
+        request.set_input_tensor(1, y_input);
+        request.set_output_tensor(0, y_input);
+        request.set_output_tensor(1, x_input);
+        OV_ASSERT_NO_THROW(request.infer());
+
+        check(x_expected, y_input);
+        check(y_expected, x_input);
+    }
+    // another output is written to the input of a pass-through output
+    {
+        auto x_input = make_input(-5.0f);
+        const auto x_expected = make_input(-5.0f);
+        ov::Tensor x_output(ov::element::f32, shape);
+        request = ov::Core().compile_model(model, ov::test::utils::DEVICE_GPU).create_infer_request();
+        request.set_input_tensor(0, x_input);
+        request.set_input_tensor(1, make_input(20.0f));
+        request.set_output_tensor(0, x_output);
+        request.set_output_tensor(2, x_input);
+        OV_ASSERT_NO_THROW(request.infer());
+
+        check(x_expected, x_output);
+    }
+}
+
 } // namespace
