@@ -6,7 +6,7 @@ import numpy as np
 import onnx
 import pytest
 
-from tests.tests_python.utils import run_node
+from tests.tests_python.utils import get_node_model, import_onnx_model, run_node
 
 
 def import_and_compute(op_type, input_data, **node_attrs):
@@ -76,6 +76,20 @@ def test_parametric_relu(value, slope):
     node = onnx.helper.make_node("PRelu", inputs=["x", "slope"], outputs=["y"])
     output = run_node(node, [value, slope]).pop()
     assert np.allclose(output, expected_output)
+
+
+@pytest.mark.parametrize(
+    ("opset", "default_alpha", "default_gamma"),
+    [(1, 1.6732, 1.0507), (5, 1.6732, 1.0507), (6, 1.6732632, 1.050701)],
+)
+@pytest.mark.parametrize("attrs", [{}, {"alpha": 0.5}, {"gamma": 1.25}], ids=["defaults", "alpha", "gamma"])
+def test_selu_opset_defaults(opset, default_alpha, default_gamma, attrs):
+    model = get_node_model("Selu", np.array([-1, 1], dtype=np.float32), opset=opset, **attrs)
+    selu = import_onnx_model(model).get_result().input_value(0).get_node()
+    # The two gamma defaults differ by about 1e-6, within the usual inference tolerance.
+    assert selu.get_type_name() == "Selu"
+    assert selu.input_value(1).get_node().get_data().item() == np.float32(attrs.get("alpha", default_alpha))
+    assert selu.input_value(2).get_node().get_data().item() == np.float32(attrs.get("gamma", default_gamma))
 
 
 def test_selu():
