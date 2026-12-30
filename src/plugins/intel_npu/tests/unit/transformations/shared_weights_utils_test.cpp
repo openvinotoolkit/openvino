@@ -387,7 +387,8 @@ TEST(SharedWeightsAssignerTest, MutateModelWithConstantSharingReturnsExpectedBuf
 
     auto shared_sources_context =
         ov::intel_npu::transformations::SharedWeightsContextExtractor::extract_weight_sharing_context(
-            shared_sources_with_constants);
+            shared_sources_with_constants,
+            ov::intel_npu::transformations::AlreadySharedConstants{});
     ASSERT_EQ(shared_sources_context->m_runtime_sources.size(), expected_constant_partition_count);
     EXPECT_TRUE(shared_sources_context->m_cache_sources.empty());
     size_t shared_sources_constant_count = 0;

@@ -11,17 +11,8 @@ namespace ov {
 namespace intel_npu {
 namespace transformations {
 
-SharedWeightsContextExtractor::WeightSharingContextPtr SharedWeightsContextExtractor::extract_weight_sharing_context(
-    const std::shared_ptr<ov::Model>& model) {
-    OPENVINO_ASSERT(model, "Model for extracting weight sharing context must not be null");
-
-    auto context = std::make_shared<ov::weight_sharing::Context>();
-    context->m_weight_registry = ov::weight_sharing::Extension::get_weight_registry(*model);
-    context->m_runtime_sources = ov::weight_sharing::Extension::get_weight_sources(*model);
-    return context;
-}
-
-SharedWeightsContextExtractor::WeightSharingContextPtr SharedWeightsContextExtractor::extract_weight_sharing_context(
+// Creates a context registering each supplied source as a runtime source, together with its constants.
+static SharedWeightsContextExtractor::WeightSharingContextPtr make_context_with_runtime_sources(
     const SharedSourcesWithConstants& collected_sources_with_constants) {
     auto context = std::make_shared<ov::weight_sharing::Context>();
     for (const auto& [source, constants] : collected_sources_with_constants) {
@@ -34,9 +25,19 @@ SharedWeightsContextExtractor::WeightSharingContextPtr SharedWeightsContextExtra
 }
 
 SharedWeightsContextExtractor::WeightSharingContextPtr SharedWeightsContextExtractor::extract_weight_sharing_context(
+    const std::shared_ptr<ov::Model>& model) {
+    OPENVINO_ASSERT(model, "Model for extracting weight sharing context must not be null");
+
+    auto context = std::make_shared<ov::weight_sharing::Context>();
+    context->m_weight_registry = ov::weight_sharing::Extension::get_weight_registry(*model);
+    context->m_runtime_sources = ov::weight_sharing::Extension::get_weight_sources(*model);
+    return context;
+}
+
+SharedWeightsContextExtractor::WeightSharingContextPtr SharedWeightsContextExtractor::extract_weight_sharing_context(
     const SharedSourcesWithConstants& collected_sources_with_constants,
     const AlreadySharedConstants& already_shared_constants) {
-    auto context = extract_weight_sharing_context(collected_sources_with_constants);
+    auto context = make_context_with_runtime_sources(collected_sources_with_constants);
     for (const auto& already_shared : already_shared_constants) {
         OPENVINO_ASSERT(already_shared.constant && already_shared.source,
                         "Already shared constant must have a constant and a source buffer");

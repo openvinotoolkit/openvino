@@ -32,12 +32,6 @@ struct SharedWeightsContextExtractor {
     /// @return A context populated from the model's weight registry and runtime sources.
     static WeightSharingContextPtr extract_weight_sharing_context(const std::shared_ptr<ov::Model>& model);
 
-    /// Creates a context that registers the supplied shared sources and their constants.
-    /// @param collected_sources_with_constants Shared source buffers paired with their constants.
-    /// @return A context populated with the supplied sources and constants.
-    static WeightSharingContextPtr extract_weight_sharing_context(
-        const SharedSourcesWithConstants& collected_sources_with_constants);
-
     /// Creates a context that registers the supplied shared sources and their constants, and the constants already
     /// page-aligned in a memory-mapped file with their mappings.
     /// The copied constants' sources go to the runtime sources, the mappings to the cache sources; every constant
