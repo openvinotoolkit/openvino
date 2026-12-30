@@ -102,6 +102,8 @@ class OperatorSupport(OpSupport):
             "torch.ops.aten.copy_.default": None,
             "torch.ops.aten.cos.default": None,
             "torch.ops.aten.cosh.default": None,
+            "torch.ops.aten.cummax.default": None,
+            "torch.ops.aten.cummin.default": None,
             "torch.ops.aten.cumsum.default": None,
             "torch.ops.aten.detach.default": None,
             "torch.ops.aten.detach_.default": None,

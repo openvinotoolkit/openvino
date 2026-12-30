@@ -19,6 +19,16 @@ class aten_cum_extreme(torch.nn.Module):
         return values, indices
 
 
+class aten_cum_extreme_offset(aten_cum_extreme):
+    def __init__(self, op, dim, base):
+        super().__init__(op, dim)
+        self.base = base
+
+    def forward(self, x):
+        values, indices = self.op(x, self.dim)
+        return values - self.base, indices
+
+
 class TestCumMaxCumMin(PytorchLayerTest):
     def _prepare_input(self, shape, dtype):
         if dtype == "bool":
@@ -72,9 +82,6 @@ class TestCumMaxCumMinExactValues(PytorchLayerTest):
     @pytest.mark.parametrize("data,dtype", [
         ([-np.inf, -np.inf, 1.0, np.inf, np.inf, 2.0], "float32"),
         ([np.inf, np.inf, 1.0, -np.inf, -np.inf, 2.0], "float32"),
-        # Neighbouring integers that float32 cannot tell apart.
-        ([2 ** 24, 2 ** 24 + 1, 2 ** 24, 2 ** 24 + 1], "int32"),
-        ([2 ** 24 + 1, 2 ** 24, 2 ** 24 + 1, 2 ** 24], "int64"),
     ])
     @pytest.mark.nightly
     @pytest.mark.precommit
@@ -83,6 +90,21 @@ class TestCumMaxCumMinExactValues(PytorchLayerTest):
     def test_cum_extreme_exact(self, op, data, dtype, ie_device, precision, ir_version):
         self._test(aten_cum_extreme(op, 0), f"aten::{op}", ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"data": data, "dtype": dtype}, use_convert_model=True)
+
+    @pytest.mark.parametrize("op", ["cummax", "cummin"])
+    @pytest.mark.parametrize("offsets", [[0, 1, 0, 1], [1, 0, 1, 0]])
+    @pytest.mark.parametrize("dtype", ["int32", "int64"])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    def test_cum_extreme_large_integers(self, op, offsets, dtype, ie_device, precision, ir_version):
+        # float32 cannot tell 2**24 and 2**24 + 1 apart, and neither can the relative tolerance of the comparison. The
+        # model subtracts 2**24 from the values, so that a rounded value differs from the expected one by 1.
+        base = 2 ** 24
+        self._test(aten_cum_extreme_offset(op, 0, base), f"aten::{op}", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"data": [base + i for i in offsets], "dtype": dtype},
+                   use_convert_model=True)
 
 
 class TestCumMaxCumMinLongAxis(PytorchLayerTest):
@@ -108,11 +130,13 @@ class TestCumMaxCumMinScalar(PytorchLayerTest):
 
     @pytest.mark.parametrize("op", ["cummax", "cummin"])
     @pytest.mark.parametrize("dim", [0, -1])
+    # Without convert_model the rank is not known when the operation is translated.
+    @pytest.mark.parametrize("use_convert_model", [True, False])
     @pytest.mark.nightly
     @pytest.mark.precommit
-    def test_cum_extreme_scalar(self, op, dim, ie_device, precision, ir_version):
+    def test_cum_extreme_scalar(self, op, dim, use_convert_model, ie_device, precision, ir_version):
         self._test(aten_cum_extreme(op, dim), f"aten::{op}", ie_device, precision, ir_version,
-                   use_convert_model=True)
+                   use_convert_model=use_convert_model)
 
 
 class TestCumMaxCumMinUnknownRank(PytorchLayerTest):
@@ -120,9 +144,9 @@ class TestCumMaxCumMinUnknownRank(PytorchLayerTest):
         return (self.random.randint(-5, 5, size=[2, 3, 4]).astype(np.float32),)
 
     @pytest.mark.parametrize("op", ["cummax", "cummin"])
-    @pytest.mark.parametrize("dim", [0, 1, 2, -1])
+    @pytest.mark.parametrize("dim", [0, 1, 2, -1, -3])
     @pytest.mark.nightly
     @pytest.mark.precommit
     def test_cum_extreme_unknown_rank(self, op, dim, ie_device, precision, ir_version):
-        # Without convert_model the TorchScript input has no rank, which takes the shape-computed path for dim >= 0.
+        # Without convert_model the TorchScript input has no rank when the operation is translated.
         self._test(aten_cum_extreme(op, dim), f"aten::{op}", ie_device, precision, ir_version)
