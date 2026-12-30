@@ -538,6 +538,10 @@ class TestConvertModelParamsParsing(unittest.TestCase):
                 else:
                     assert param_name in cli_parser._option_string_actions
 
+    def test_compress_to_fp16_without_value(self):
+        argv = get_all_cli_parser().parse_args([__file__, '--compress_to_fp16'])
+        self.assertTrue(argv.compress_to_fp16)
+
 
 
 class GetModelNameTest(unittest.TestCase):
