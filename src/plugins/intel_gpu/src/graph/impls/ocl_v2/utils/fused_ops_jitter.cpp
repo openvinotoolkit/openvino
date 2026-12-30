@@ -1000,8 +1000,9 @@ JitConstants make_activation_jit_constants(const std::string& suffix,
         break;
     }
     case activation_func::softplus: {
-        const auto threshold = (calc_dt == ov::element::f32) ? "20.0f"_jit : "11.0h"_jit;
-        jit.add(make_jit_constant(macro_def, ternary(input.lt(threshold), log(exp(input) + one), input)));
+        const JitTerm fmax{"fmax"};
+        const JitTerm log1p{"log1p"};
+        jit.add(make_jit_constant(macro_def, fmax(input, zero) + log1p(exp(neg(fabs(input))))));
         break;
     }
     case activation_func::swoosh: {

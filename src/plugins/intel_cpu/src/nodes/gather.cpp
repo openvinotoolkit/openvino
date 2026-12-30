@@ -40,6 +40,7 @@
 #include "ov_ops/gather_compressed.hpp"
 #include "selective_build.h"
 #include "shape_inference/custom/gather.hpp"
+#include "utils/bit_util.hpp"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
 #include "utils/ngraph_utils.hpp"
@@ -53,6 +54,10 @@
 using namespace dnnl::impl::cpu;
 
 namespace ov::intel_cpu::node {
+
+ov::element::TypeVector Gather::getSupportedCompressedWeightsTypes() {
+    return {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4, ov::element::u3};
+}
 
 bool Gather::isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept {
     try {
@@ -153,7 +158,7 @@ void Gather::initSupportedPrimitiveDescriptors() {
     dataPrecision = getOriginalInputPrecisionAtPort(GATHER_DATA);
     // gather support same input and output precision or
     // input precision (f16/bf16) to output precision (f32) by convert node fusion.
-    // gather_compressed support input precision (u4/i4/u8/i8) to output precision (f16/bf16/f32).
+    // gather_compressed support input precision (u3/u4/i4/u8/i8) to output precision (f16/bf16/f32).
     outPrecision = compressed ? getOriginalOutputPrecisionAtPort(0) : dataPrecision;
     if (!fusedWith.empty()) {
         outPrecision = fusedWith[fusedWith.size() - 1]->getOriginalOutputPrecisionAtPort(0);
@@ -192,8 +197,8 @@ void Gather::initSupportedPrimitiveDescriptors() {
         }
     }
     if (compressed) {
-        // gatherCompressed support input precision (u4/i4/u8/i8) to output precision (f16/bf16/f32).
-        if (none_of(dataPrecision, ov::element::u8, ov::element::u4, ov::element::i8, ov::element::i4)) {
+        // gatherCompressed decompresses getSupportedCompressedWeightsTypes() to output precision (f16/bf16/f32).
+        if (!contains(getSupportedCompressedWeightsTypes(), dataPrecision)) {
             dataPrecision = ov::element::f32;
         }
 
@@ -288,7 +293,7 @@ void Gather::initSupportedPrimitiveDescriptors() {
 }
 
 void Gather::createPrimitive() {
-    if (isInPlace()) {
+    if (neverExecute()) {
         return;
     }
     m_threads_num = parallel_get_max_threads();
@@ -682,8 +687,8 @@ void Gather::initShortParams(threadExecParams& p, const uint64_t start) {
     }
 }
 
-template <typename OUT_TYPE, int8_t get4Bit(const uint8_t&, bool)>
-void Gather::execCompressed4Bit() {
+template <typename OUT_TYPE, int8_t getLowBit(const uint8_t*, size_t)>
+void Gather::execCompressedLowBit() {
     const auto& cpu_parallel = context->getCpuParallel();
     const auto* srcIndices = getSrcDataAtPortAs<const int32_t>(GATHER_INDICES);
     const auto* srcData = getSrcDataAtPortAs<const uint8_t>(GATHER_DATA);
@@ -727,8 +732,7 @@ void Gather::execCompressed4Bit() {
                     if (cond3) {
                         processed = true;
                         for (; p < srcIdx + afterAxisSize; p++) {
-                            auto val = srcData[p >> 1];
-                            pdst[dst_idx] = static_cast<OUT_TYPE>((get4Bit(val, p % 2) - zp[0]) * scale[0]);
+                            pdst[dst_idx] = static_cast<OUT_TYPE>((getLowBit(srcData, p) - zp[0]) * scale[0]);
                             dst_idx++;
                         }
                     } else if (cond1 || cond2) {
@@ -737,8 +741,7 @@ void Gather::execCompressed4Bit() {
                             const auto& cur_scale = scale[p / scale_group_size];
                             const auto& cur_zp = cond2 ? zp[0] : zp[p / zp_group_size];
                             for (size_t g = p; g < p + scale_group_size; g++) {
-                                auto val = srcData[g >> 1];
-                                pdst[dst_idx] = static_cast<OUT_TYPE>((get4Bit(val, g % 2) - cur_zp) * cur_scale);
+                                pdst[dst_idx] = static_cast<OUT_TYPE>((getLowBit(srcData, g) - cur_zp) * cur_scale);
                                 dst_idx++;
                             }
                         }
@@ -748,10 +751,9 @@ void Gather::execCompressed4Bit() {
                 // Reference
                 if (!processed) {
                     for (; p < srcIdx + afterAxisSize; p++) {
-                        auto val = srcData[p >> 1];
                         const size_t scale_offset = p / scale_group_size;
                         auto cur_zp = have_zp ? zp[p / zp_group_size] : 0;
-                        pdst[dst_idx] = static_cast<OUT_TYPE>((get4Bit(val, p % 2) - cur_zp) * scale[scale_offset]);
+                        pdst[dst_idx] = static_cast<OUT_TYPE>((getLowBit(srcData, p) - cur_zp) * scale[scale_offset]);
                         dst_idx++;
                     }
                 }
@@ -759,9 +761,7 @@ void Gather::execCompressed4Bit() {
         } else {
             for (size_t i = 0; i < betweenBatchAndAxisSize; i++) {
                 size_t dstIdx = c2 + specIdxAndAfterAxSize * i;
-                for (size_t p = 0; p < afterAxisSize; p++) {
-                    dstData[dstIdx] = 0;
-                }
+                std::fill_n(dstData + dstIdx, afterAxisSize, OUT_TYPE{0});
             }
         }
     });
@@ -844,16 +844,15 @@ void Gather::execCompressed8Bit() {
         } else {
             for (size_t i = 0; i < betweenBatchAndAxisSize; i++) {
                 size_t dstIdx = c2 + specIdxAndAfterAxSize * i;
-                for (size_t p = 0; p < afterAxisSize; p++) {
-                    dstData[dstIdx] = 0;
-                }
+                std::fill_n(dstData + dstIdx, afterAxisSize, OUT_TYPE{0});
             }
         }
     });
 }
 
-int8_t Gather::get_i4(const uint8_t& val, bool high) {
-    if (high) {
+int8_t Gather::get_i4(const uint8_t* src, size_t idx) {
+    const uint8_t val = src[idx >> 1];
+    if (idx % 2) {
         if (val & 0x80) {
             return static_cast<int8_t>((val >> 4) | 0xf8);
         }
@@ -866,11 +865,16 @@ int8_t Gather::get_i4(const uint8_t& val, bool high) {
     return static_cast<int8_t>(val & 0xF);
 }
 
-int8_t Gather::get_u4(const uint8_t& val, bool high) {
-    if (high) {
+int8_t Gather::get_u4(const uint8_t* src, size_t idx) {
+    const uint8_t val = src[idx >> 1];
+    if (idx % 2) {
         return static_cast<int8_t>((val >> 4) & 0xF);
     }
     return static_cast<int8_t>(val & 0xF);
+}
+
+int8_t Gather::get_u3(const uint8_t* src, size_t idx) {
+    return static_cast<int8_t>(ov::util::bit::get_u3(src, idx));
 }
 
 struct ExecCompressedContext {
@@ -884,7 +888,7 @@ struct ExecCompressedDispatcher {
         if (ctx.inType.bitwidth() == 8) {
             ExecCompressed8Bit_dispatch(ctx);
         } else {
-            ExecCompressed4Bit_dispatch(ctx);
+            ExecCompressedLowBit_dispatch(ctx);
         }
     }
 
@@ -904,14 +908,19 @@ private:
                   OV_CASE(ov::element::u8, uint8_t),
                   OV_CASE(ov::element::i8, int8_t));
     }
-    void ExecCompressed4Bit_dispatch(ExecCompressedContext& ctx) {
+    void ExecCompressedLowBit_dispatch(ExecCompressedContext& ctx) {
         switch (ctx.inType) {
         case ov::element::u4:
-            return ctx.node->execCompressed4Bit<OUT_PRECISION, Gather::get_u4>();
+            return ctx.node->execCompressedLowBit<OUT_PRECISION, Gather::get_u4>();
         case ov::element::i4:
-            return ctx.node->execCompressed4Bit<OUT_PRECISION, Gather::get_i4>();
+            return ctx.node->execCompressedLowBit<OUT_PRECISION, Gather::get_i4>();
+        case ov::element::u3:
+            return ctx.node->execCompressedLowBit<OUT_PRECISION, Gather::get_u3>();
         default:
-            break;
+            OPENVINO_THROW("Gather node with name '",
+                           ctx.node->getName(),
+                           "' has unsupported compressed data precision: ",
+                           ctx.inType);
         }
     }
 };

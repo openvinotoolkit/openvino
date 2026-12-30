@@ -183,17 +183,17 @@ OutputVector translate_paged_attention(const NodeContext& context) {
                     }
                 }
                 auto target = v0::Constant::create(element::i64, Shape{2}, std::vector<int64_t>{-1, trailing});
-                t = std::make_shared<v1::Reshape>(t, target, false);
+                t = context.mark_node(std::make_shared<v1::Reshape>(t, target, false));
                 return;
             }
         }
-        auto shp = std::make_shared<v3::ShapeOf>(t, element::i64);
+        auto shp = context.mark_node(std::make_shared<v3::ShapeOf>(t, element::i64));
         auto zero_i = v0::Constant::create(element::i64, Shape{1}, {0});
         auto axis0 = v0::Constant::create(element::i64, Shape{}, {0});
-        auto dim0 = std::make_shared<v8::Gather>(shp, zero_i, axis0);
+        auto dim0 = context.mark_node(std::make_shared<v8::Gather>(shp, zero_i, axis0));
         auto neg1 = v0::Constant::create(element::i64, Shape{1}, {-1});
-        auto target = std::make_shared<v0::Concat>(OutputVector{dim0, neg1}, 0);
-        t = std::make_shared<v1::Reshape>(t, target, false);
+        auto target = context.mark_node(std::make_shared<v0::Concat>(OutputVector{dim0, neg1}, 0));
+        t = context.mark_node(std::make_shared<v1::Reshape>(t, target, false));
     };
     // Only Q's upstream Reshape can be fused: K/V's has a consumer that needs the rank-3 shape.
     force_rank2(query, /*safe_to_fuse_upstream=*/true);
@@ -239,10 +239,10 @@ OutputVector translate_paged_attention(const NodeContext& context) {
         auto neg_one = v0::Constant::create(element::i32, Shape{1}, {-1});
         auto big = v0::Constant::create(element::i32, Shape{1}, {std::numeric_limits<int32_t>::max()});
         auto axis0 = v0::Constant::create(element::i32, Shape{1}, {0});
-        auto qsl_tail = std::make_shared<v8::Slice>(query_start_loc, one, big, one, axis0);
-        auto qsl_head = std::make_shared<v8::Slice>(query_start_loc, zero, neg_one, one, axis0);
-        auto q_lens = std::make_shared<v1::Subtract>(qsl_tail, qsl_head);
-        return std::make_shared<v1::Subtract>(seq_lens, q_lens);
+        auto qsl_tail = context.mark_node(std::make_shared<v8::Slice>(query_start_loc, one, big, one, axis0));
+        auto qsl_head = context.mark_node(std::make_shared<v8::Slice>(query_start_loc, zero, neg_one, one, axis0));
+        auto q_lens = context.mark_node(std::make_shared<v1::Subtract>(qsl_tail, qsl_head));
+        return context.mark_node(std::make_shared<v1::Subtract>(seq_lens, q_lens));
     });
 
     Output<Node> subsequence_begins = query_start_loc;
@@ -250,7 +250,7 @@ OutputVector translate_paged_attention(const NodeContext& context) {
     Output<Node> max_context_len = derive_or_cache("max_context_len", [&]() -> Output<Node> {
         auto axis0 = v0::Constant::create(element::i32, Shape{1}, {0});
         // keep_dims=false: PA expects a scalar.
-        return std::make_shared<v1::ReduceMax>(seq_lens, axis0, false);
+        return context.mark_node(std::make_shared<v1::ReduceMax>(seq_lens, axis0, false));
     });
 
     // f32 regardless of pa_dtype: the PA validator rejects bf16 here.
@@ -327,7 +327,7 @@ OutputVector translate_paged_attention(const NodeContext& context) {
     // The FX op returns only output 0; convert it back to query's dtype.
     Output<Node> pa_out = pa->output(0);
     if (original_q_et != element::f32 && !original_q_et.is_dynamic()) {
-        pa_out = std::make_shared<ov::op::v0::Convert>(pa_out, original_q_et);
+        pa_out = context.mark_node(std::make_shared<ov::op::v0::Convert>(pa_out, original_q_et));
     }
     return {pa_out};
 }
