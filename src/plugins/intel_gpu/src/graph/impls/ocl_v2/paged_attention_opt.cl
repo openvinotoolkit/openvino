@@ -26,6 +26,53 @@
     #define DISABLE_QK_LOOP_UNROLL
 #endif
 
+#if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
+// An empty token_type_ids input (runtime size 0) disables the bidirectional masking.
+#define TT_PRESENT (TOKEN_TYPE_IDS_BATCH_NUM > 0)
+// token_type_ids has one value per scheduled token (all subsequences joined). Indexes below are global token indexes.
+// A group is a run of 1s (type-1 tokens). All lanes of the sub-group get the same result.
+
+// End (exclusive) of the group that contains `token`.
+inline uint FUNC(pa_bidir_group_end)(const __global int* token_type_ids, const uint token, const uint subsequence_end) {
+    const uint sglid = get_sub_group_local_id();
+    uint e = token + 1;
+    while (true) {
+        const uint idx = e + sglid;
+        const bool is_boundary = (idx >= subsequence_end) || (token_type_ids[idx] != 1);
+        const uint first = sub_group_reduce_min(is_boundary ? idx : UINT_MAX);
+        if (first != UINT_MAX) {
+            return first;
+        }
+        e += SUBGROUP_SIZE;
+    }
+}
+
+// Start (inclusive) of the group that contains `token`.
+inline uint FUNC(pa_bidir_group_begin)(const __global int* token_type_ids, const uint token, const uint subsequence_begin) {
+    const int sglid = (int)get_sub_group_local_id();
+    const int lowest = (int)subsequence_begin - 1;  // boundary just before the subsequence
+    int e = (int)token;                              // lane l checks e - 1 - l
+    while (true) {
+        const int idx = e - 1 - sglid;
+        // a token that is not type 1, or the subsequence start, ends the group
+        const bool is_boundary = (idx <= lowest) || (token_type_ids[idx] != 1);
+        // the nearest boundary has the largest index
+        const int nearest = sub_group_reduce_max(is_boundary ? max(idx, lowest) : INT_MIN);
+        if (nearest != INT_MIN) {
+            return (uint)(nearest + 1);
+        }
+        e -= SUBGROUP_SIZE;
+    }
+}
+#endif
+
+#if SWA_BLOCK_SKIP_ENABLED
+// Partitions start at the first KV block of the sliding window of the first query token of a subsequence (query_len
+// keys up to and including that token). Later tokens' windows, and a type-1 token's group (it starts at or after
+// past_len), never start earlier, so one start serves the whole subsequence. pa_small_q_opt.cl uses the same start.
+#define SWA_START_BLOCK(query_len) ((query_len) > SLIDING_WINDOW_SIZE ? ((query_len) - SLIDING_WINDOW_SIZE) / PAGED_ATTENTION_BLOCK_SIZE : 0)
+#endif
+
 #ifdef SDPA_STAGE_0
 
 #if SEQ_LEN_PARTITION_SIZE % PAGED_ATTENTION_BLOCK_SIZE != 0
@@ -34,6 +81,28 @@
 
 #if SUBGROUP_SIZE != PAGED_ATTENTION_BLOCK_SIZE
     #error pa_sdpa_opt.cl
+#endif
+
+// The K page is token-major (paged_attention.hpp, layouts in pa_kv_cache_update_ref.cl): [PAGED_ATTENTION_BLOCK_SIZE
+// tokens][head] rows. The uncompressed / BY_TOKEN page keeps its per-token comp arrays after the data, the BY_CHANNEL
+// page one (scale, zp) pair per channel after it, and an INT4 one (always BY_CHANNEL) packs two CHANNELS per byte. The
+// INT4 cache relays the V page too: split nibbles (byte b holds head dim b and b + PACKED_V_HEAD_SIZE) and trailing
+// per-token (scale, zp) arrays.
+#if IS_INT4_COMPRESSED && !defined(IS_KEY_BY_CHANNEL)
+    #error pa_sdpa_opt.cl: an INT4 K cache is BY_CHANNEL only
+#endif
+
+// The K loads are fixed-width per-lane row loads (vload16 of 16 head dims, vload8 of 16 u4 head dims), so a subgroup
+// size other than 16 would silently read the wrong number of head dims per step.
+#if SUBGROUP_SIZE != 16
+    #error pa_sdpa_opt.cl: the K load assumes SUBGROUP_SIZE == 16
+#endif
+// USE_2D_BLOCK_IO_K_TM: the uncompressed 16-bit page read with a 2D block transpose (Xe2+, set by the host).
+#if USE_2D_BLOCK_IO_K_TM
+    #if defined(IS_KEY_BY_CHANNEL) || IS_KV_COMPRESSED || SUBGROUP_SIZE != 16 || PAGED_ATTENTION_BLOCK_SIZE != 16
+        #error pa_sdpa_opt.cl: USE_2D_BLOCK_IO_K_TM reads an uncompressed page of 16 tokens with SG16
+    #endif
+    #pragma OPENCL EXTENSION cl_intel_subgroup_2d_block_io : enable
 #endif
 
 #if HEADS_PER_WI > 1
@@ -84,6 +153,9 @@ KERNEL(pa_sdpa_opt)(
 #if HAS_QQ_BIAS
     const __global QQ_BIAS_DATA_T* qq_bias,
     const __global QQ_BIAS_BEGINS_DATA_T* qq_bias_begins,
+#endif
+#if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
+    const __global int* token_type_ids,
 #endif
     __global OUTPUT_TYPE* output,
 #if PAGED_ATTENTION_SCORES_OUTPUT
@@ -165,8 +237,23 @@ KERNEL(pa_sdpa_opt)(
     const int subsequence_idx = gws_subseq_mapping[seq_idx];
     const int subsequence_begin = subsequence_begins[subsequence_idx];
     const int subsequence_end = subsequence_begins[subsequence_idx + 1];
+#if !HAS_TOKEN_TYPE_IDS
     const uint seq_len = past_lens[subsequence_idx] + 1 + (seq_idx - subsequence_begin);
+#endif
     const uint past_len = past_lens[subsequence_idx];
+#if HAS_TOKEN_TYPE_IDS
+    // causal_len: keys up to the query itself (used by ALiBi and the sliding window).
+    // seq_len: keys really read. A type-1 token also reads the rest of its group.
+    const uint causal_len = past_len + 1 + (seq_idx - subsequence_begin);
+    uint seq_len = causal_len;
+    uint sliding_window_begin_ext = 0xFFFFFFFFu;  // window start of a type-1 token: its group start
+    if (TT_PRESENT && token_type_ids[seq_idx] == 1) {
+        seq_len = past_len + (FUNC_CALL(pa_bidir_group_end)(token_type_ids, seq_idx, subsequence_end) - subsequence_begin);
+    #if SLIDING_WINDOW_SIZE != 0
+        sliding_window_begin_ext = past_len + (FUNC_CALL(pa_bidir_group_begin)(token_type_ids, seq_idx, subsequence_begin) - subsequence_begin);
+    #endif
+    }
+#endif
     #if HAS_QQ_BIAS
         const uint qq_bias_num = qq_bias_begins[subsequence_idx + 1] - qq_bias_begins[subsequence_idx];
         const uint qq_bias_spec_num = (uint)native_sqrt((float)qq_bias_num);
@@ -181,8 +268,12 @@ KERNEL(pa_sdpa_opt)(
 
     const uint total_blocks_num = CEIL_DIV(seq_len, PAGED_ATTENTION_BLOCK_SIZE);
 
-#if SWA_BLOCK_SKIP_ENABLED && !MULTI_TOKENS_PROCESSING
-    const uint swa_start_block = (seq_len > SLIDING_WINDOW_SIZE) ? ((seq_len - SLIDING_WINDOW_SIZE) / PAGED_ATTENTION_BLOCK_SIZE) : 0;
+#if SWA_BLOCK_SKIP_ENABLED
+#if MULTI_TOKENS_PROCESSING
+    const uint swa_start_block = SWA_START_BLOCK(past_len + 1);
+#else
+    const uint swa_start_block = SWA_START_BLOCK(seq_len);
+#endif
     const uint swa_start_token = swa_start_block * PAGED_ATTENTION_BLOCK_SIZE;
     const uint effective_blocks_num = total_blocks_num - swa_start_block;
 #else
@@ -278,13 +369,11 @@ KERNEL(pa_sdpa_opt)(
             const uint head_stride = phys_adjusted_k_head_size * ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE;
             const uint block_stride = KV_HEADS_NUM * head_stride;
             const uint key_block_offset = block_indice * block_stride + head_idx * head_stride;
-            const uint hidden_stride = ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE;
     #else
             const uint block_offset = block_indice * phys_adjusted_k_head_size * KV_HEADS_NUM * SUBGROUP_SIZE + head_idx * phys_adjusted_k_head_size * SUBGROUP_SIZE;
             const uint key_block_offset = block_offset;
-            const uint hidden_stride = SUBGROUP_SIZE;
             const uint key_comp_offset = key_block_offset + phys_k_head_size * PAGED_ATTENTION_BLOCK_SIZE;
-            INPUT0_TYPE* key_comp_ptr = key_cache + key_comp_offset;
+            INPUT0_TYPE* key_comp_ptr = (INPUT0_TYPE*)(key_cache + key_comp_offset);
             INPUT0_TYPE comp_scale = key_comp_ptr[0 + sglid];
             INPUT0_TYPE comp_zp = key_comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + sglid];
     #endif
@@ -294,37 +383,41 @@ KERNEL(pa_sdpa_opt)(
 
             // Loop for qk_index
 #if IS_KV_COMPRESSED && IS_INT4_COMPRESSED && defined(IS_KEY_BY_CHANNEL)
-            // INT4 BY_CHANNEL: dim order {0,1,3,2}: [blocks, heads, head_size, packed_block+scales]
-            // Each column (head dim) = COMP_K_OFFSET packed bytes + 4 bytes scale/zp.
-            // Token sglid's u4 value is at packed byte sglid/2, nibble sglid%2.
-            // Lane sglid represents token sglid, reads its nibble from each column.
+            // INT4 BY_CHANNEL page: [PAGED_ATTENTION_BLOCK_SIZE tokens][K_HEAD_SIZE / 2] bytes, byte b of a row holding
+            // channel 2b in the low nibble and 2b + 1 in the high one, then one (scale, zp) pair per channel. Lane sglid
+            // is token sglid: it loads the 8 bytes of its own row that hold the 16 channels of this step, and the
+            // per-channel comp is loaded at lane == channel and broadcast.
             MAKE_VECTOR_TYPE(INPUT0_TYPE, KEY_VEC_SIZE) k_vals[K_HEAD_SIZE / KEY_VEC_SIZE];
             {
+                const __global uchar* k_page = (const __global uchar*)key_cache + key_block_offset;
+                const __global INPUT0_TYPE* k_comp = (const __global INPUT0_TYPE*)(k_page + (K_HEAD_SIZE / U4_ELEMS_PER_BYTE) * PAGED_ATTENTION_BLOCK_SIZE);
+#ifdef PA_U4_K_ROW_LOADS
+                // xe_hpg GQA single-token kernel (K_HEAD_SIZE % 32 == 0): the lane loads its whole row up front in 16-byte
+                // pieces instead of the per-step vload8 below ("u4 page reads of the opt kernels on xe_hpg" in the docs).
+                uint k_row[K_HEAD_SIZE / 8];
+                {
+                    const __global uint* k_row_ptr = (const __global uint*)(k_page + sglid * (K_HEAD_SIZE / U4_ELEMS_PER_BYTE));
+                    unroll_for (uint w = 0; w < K_HEAD_SIZE / 8; w += 4) {
+                        const uint4 piece = vload4(0, k_row_ptr + w);
+                        k_row[w] = piece.s0;
+                        k_row[w + 1] = piece.s1;
+                        k_row[w + 2] = piece.s2;
+                        k_row[w + 3] = piece.s3;
+                    }
+                }
+#endif
                 unroll_for (uint qk_idx = 0; qk_idx < K_HEAD_SIZE / KEY_VEC_SIZE; qk_idx++) {
-                    // Pre-read scale/zp: lane sglid reads scale for head dim (qk_idx*16 + sglid)
                     const uint comp_head_dim = qk_idx * KEY_VEC_SIZE + sglid;
-                    const uint comp_col_base = key_block_offset + comp_head_dim * hidden_stride;
-                    INPUT0_TYPE* comp_ptr = (INPUT0_TYPE*)(key_cache + comp_col_base + PACKED_K_BLOCK_SIZE);
-                    INPUT0_TYPE comp_scale = comp_ptr[0];
-                    INPUT0_TYPE comp_zp = comp_ptr[1];
-
-                    // Optimized: process 2 adjacent head dims per iteration to halve memory reads
-                    // and eliminate redundant unpack + branch operations.
-                    const uint sglid_byte_offset = sglid / U4_ELEMS_PER_BYTE;
-                    const uint is_odd_lane = sglid % U4_ELEMS_PER_BYTE;
-                    unroll_for (uint i = 0; i < KEY_VEC_SIZE; i += 2) {
-                        const uint head_dim0 = qk_idx * KEY_VEC_SIZE + i;
-                        const uint head_dim1 = head_dim0 + 1;
-
-                        const uint col_base0 = key_block_offset + head_dim0 * hidden_stride;
-                        const uint col_base1 = key_block_offset + head_dim1 * hidden_stride;
-                        char packed0 = key_cache[col_base0 + sglid_byte_offset];
-                        char packed1 = key_cache[col_base1 + sglid_byte_offset];
-                        char u4_val0 = is_odd_lane ? ((uchar)packed0 >> 4) : (packed0 & 0x0F);
-                        char u4_val1 = is_odd_lane ? ((uchar)packed1 >> 4) : (packed1 & 0x0F);
-
-                        k_vals[qk_idx][i]     = ((INPUT0_TYPE)u4_val0 - _sub_group_shuffle(comp_zp, i))     * _sub_group_shuffle(comp_scale, i);
-                        k_vals[qk_idx][i + 1] = ((INPUT0_TYPE)u4_val1 - _sub_group_shuffle(comp_zp, i + 1)) * _sub_group_shuffle(comp_scale, i + 1);
+                    const INPUT0_TYPE comp_scale = k_comp[2 * comp_head_dim];
+                    const INPUT0_TYPE comp_zp = k_comp[2 * comp_head_dim + 1];
+#ifdef PA_U4_K_ROW_LOADS
+                    const uchar8 packed = as_uchar8((uint2)(k_row[2 * qk_idx], k_row[2 * qk_idx + 1]));
+#else
+                    const uchar8 packed = vload8(0, k_page + sglid * (K_HEAD_SIZE / U4_ELEMS_PER_BYTE) + qk_idx * (KEY_VEC_SIZE / U4_ELEMS_PER_BYTE));
+#endif
+                    unroll_for (uint j = 0; j < KEY_VEC_SIZE / U4_ELEMS_PER_BYTE; j++) {
+                        k_vals[qk_idx][2 * j]     = ((INPUT0_TYPE)(packed[j] & 0x0F) - _sub_group_shuffle(comp_zp, 2 * j))     * _sub_group_shuffle(comp_scale, 2 * j);
+                        k_vals[qk_idx][2 * j + 1] = ((INPUT0_TYPE)(packed[j] >> 4)   - _sub_group_shuffle(comp_zp, 2 * j + 1)) * _sub_group_shuffle(comp_scale, 2 * j + 1);
                     }
                 }
             }
@@ -357,43 +450,49 @@ KERNEL(pa_sdpa_opt)(
 #endif
 
 #if IS_KV_COMPRESSED
-    #if IS_INT4_COMPRESSED
-                // INT4 BY_TOKEN head-major: [blocks, heads, packed_head_size * block_size, scales, zps]
-                // Each byte packs 2 adjacent head dims (lo nibble, hi nibble)
-                // Use scalar reads (not BLOCK_READN) to avoid subgroup block read issues with byte types
+                // Each lane loads its OWN token's 16 head dims (lane == token, as the mad below wants): k_vals[i] on lane L
+                // must be K[token = L][head dim = qk_idx*KEY_VEC_SIZE + i], so a BLOCK_READN, which walks head dims across
+                // lanes, would be the wrong axis.
                 KEY_BLOCK_UNCOMPRESSED k_vals;
-                unroll_for (uint i = 0; i < KEY_VEC_SIZE / 2; i++) {
-                    uint packed_h = qk_idx * (KEY_VEC_SIZE / 2) + i;
-                    INPUT1_TYPE packed_byte = key_cache[key_block_offset + packed_h * hidden_stride + sglid];
-                    MAKE_VECTOR_TYPE(char, U4_ELEMS_PER_BYTE) buff = unpack_to_char(*(uint4x2_t *)&packed_byte);
-                    k_vals[2 * i]     = ((INPUT0_TYPE)(char)buff.s0 - comp_zp) * comp_scale;
-                    k_vals[2 * i + 1] = ((INPUT0_TYPE)(char)buff.s1 - comp_zp) * comp_scale;
-                }
-    #else
-                KEY_BLOCK_UNCOMPRESSED k_vals;
-                uint init_index = key_block_offset + 0 * hidden_stride * KEY_VEC_SIZE;
-        #ifdef IS_KEY_BY_CHANNEL
-                // Per-channel scale/zp for i8 BY_CHANNEL: each column has PAGED_ATTENTION_BLOCK_SIZE data bytes + scale(fp16) + zp(fp16)
+    #ifdef IS_KEY_BY_CHANNEL
+                // i8 BY_CHANNEL page: [PAGED_ATTENTION_BLOCK_SIZE tokens][K_HEAD_SIZE] bytes, then one (scale, zp) pair per
+                // channel, loaded at lane == channel and broadcast.
                 const uint comp_head_dim = qk_idx * KEY_VEC_SIZE + sglid;
-                const uint comp_col_base = key_block_offset + comp_head_dim * hidden_stride;
-                INPUT0_TYPE* comp_ptr = (INPUT0_TYPE*)(key_cache + comp_col_base + PAGED_ATTENTION_BLOCK_SIZE);
+                const __global INPUT0_TYPE* comp_ptr =
+                    (const __global INPUT0_TYPE*)(key_cache + key_block_offset + K_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE) + 2 * comp_head_dim;
                 INPUT0_TYPE comp_scale = comp_ptr[0];
                 INPUT0_TYPE comp_zp = comp_ptr[1];
-        #endif
+                const MAKE_VECTOR_TYPE(INPUT1_TYPE, KEY_VEC_SIZE) k_quant =
+                    vload16(0, key_cache + key_block_offset + sglid * K_HEAD_SIZE + qk_idx * KEY_VEC_SIZE);
                 unroll_for (uint i = 0; i < KEY_VEC_SIZE; i++) {
-                    k_vals[i] = BLOCK_READN(INPUT1_TYPE, 1, key_cache, key_block_offset + qk_idx * hidden_stride * KEY_VEC_SIZE + i * hidden_stride);
-                #ifdef IS_KEY_BY_CHANNEL
-                    k_vals[i] = ((INPUT0_TYPE)k_vals[i] - _sub_group_shuffle(comp_zp, i)) * _sub_group_shuffle(comp_scale, i);
-                #else
-                    k_vals[i] = (k_vals[i] - comp_zp) * comp_scale;
-                #endif
+                    k_vals[i] = ((INPUT0_TYPE)k_quant[i] - _sub_group_shuffle(comp_zp, i)) * _sub_group_shuffle(comp_scale, i);
                 }
-    #endif  // IS_INT4_COMPRESSED
+    #else
+                // i8 BY_TOKEN page: [PAGED_ATTENTION_BLOCK_SIZE tokens][K_HEAD_SIZE] bytes, then the per-token scale and zp
+                // arrays; comp_scale / comp_zp were loaded at lane == token above.
+                const MAKE_VECTOR_TYPE(INPUT1_TYPE, KEY_VEC_SIZE) k_quant =
+                    vload16(0, key_cache + key_block_offset + sglid * K_HEAD_SIZE + qk_idx * KEY_VEC_SIZE);
+                unroll_for (uint i = 0; i < KEY_VEC_SIZE; i++) {
+                    k_vals[i] = ((INPUT0_TYPE)k_quant[i] - comp_zp) * comp_scale;
+                }
+    #endif
 #else  //  !IS_KV_COMPRESSED
                 KEY_BLOCK k_vals = 0;
-                unroll_for (uint i = 0; i < KEY_VEC_SIZE; i++) {
-                    k_vals[i] = BLOCK_READN(INPUT1_TYPE, 1, key_cache, block_offset + qk_idx * SUBGROUP_SIZE * KEY_VEC_SIZE + i * SUBGROUP_SIZE);
-                }
+                // Page: [PAGED_ATTENTION_BLOCK_SIZE tokens, K_HEAD_SIZE]. The mad below needs k_vals[i] on lane L to be
+                // K[token = L][head dim = qk_idx*KEY_VEC_SIZE + i], so each lane loads its OWN token's row (a block read
+                // would walk head dims across lanes). Reading the whole page is safe: rows past seq_len are inside the
+                // allocated page, and their scores are overwritten with SOFTMAX_ACCUMULATOR_VAL_MIN by the token_idx guard.
+    #if USE_2D_BLOCK_IO_K_TM
+                // The same operand from one block message: a 32-bit transpose of the page (16 token rows, pitch
+                // K_HEAD_SIZE halves) gives lane L row L with dword i = head dims qk_idx*KEY_VEC_SIZE + 2i, 2i + 1.
+                uint8 k_dw;
+                intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+                    (__global void*)(key_cache + block_offset), K_HEAD_SIZE * (int)sizeof(INPUT1_TYPE), PAGED_ATTENTION_BLOCK_SIZE,
+                    K_HEAD_SIZE * (int)sizeof(INPUT1_TYPE), (int2)(qk_idx * KEY_VEC_SIZE / 2, 0), (__private uint*)&k_dw);
+                k_vals = AS_TYPE(KEY_BLOCK, k_dw);
+    #else
+                k_vals = vload16(0, key_cache + block_offset + sglid * K_HEAD_SIZE + qk_idx * KEY_VEC_SIZE);
+    #endif
 #endif  // !IS_KV_COMPRESSED
 
 #if XE2_QK_MULTIPLICATION
@@ -434,14 +533,24 @@ KERNEL(pa_sdpa_opt)(
             const uint token_idx = swa_start_token + partition_idx * SEQ_LEN_PARTITION_SIZE + block_num * SUBGROUPS_PER_WG * SUBGROUP_SIZE + sgid * SUBGROUP_SIZE + sglid;
 
 #ifdef HAS_ALIBI
+#if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
+            const int alibi_val = (1 - (int)causal_len) + token_idx;
+#else
             const int alibi_val = (1 - seq_len) + token_idx;
+#endif
             unroll_for (uint q_idx = 0; q_idx < HEADS_PER_WI; q_idx++) {
                 GET_VECTOR_ELEMENT(qk_acc, q_idx) += alibi_slopes[head_num_idx + q_idx] * alibi_val;
             }
 #endif
 
 #if SLIDING_WINDOW_SIZE != 0
+    #if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
+            // a type-1 token keeps its whole group inside the window
+            if (token_idx >= seq_len ||
+                (causal_len > SLIDING_WINDOW_SIZE && token_idx < min(causal_len - SLIDING_WINDOW_SIZE, sliding_window_begin_ext)))
+    #else
             if (token_idx >= seq_len || (seq_len > SLIDING_WINDOW_SIZE && token_idx < (seq_len - SLIDING_WINDOW_SIZE)))
+    #endif
 #else
             if (token_idx >= seq_len)
 #endif
@@ -449,6 +558,7 @@ KERNEL(pa_sdpa_opt)(
 
 #if HAS_QQ_BIAS && MULTI_TOKENS_PROCESSING
             // token_idx < seq_len, speculative tree mask
+            // (seq_len includes the group, so a key hidden by qq_bias stays hidden)
             if (qq_bias_num > 0 && token_idx >= past_len && token_idx < seq_len) {
                 const uint spec_offset = token_idx - past_len;
                 if (spec_offset < qq_bias_spec_num) {
@@ -585,24 +695,29 @@ KERNEL(pa_sdpa_opt)(
         barrier(CLK_LOCAL_MEM_FENCE);
 
         {
-            // Save temporary exm_sums and max_logits values for each partition_num
+            // Save temporary exm_sums and max_logits values for each partition_num.
+            // Subgroups stride over heads: with small head sizes SUBGROUPS_PER_WG may be smaller than HEADS_PER_WI.
 #if HEADS_PER_WI > 1 && HEADS_LEFTOVERS_NUM > 0
-            if (seq_len > SEQ_LEN_PARTITION_SIZE && sgid < HEADS_PER_WI && sgid < iter_heads_num) {
+            const uint stats_heads_num = iter_heads_num;
 #else
-            if (seq_len > SEQ_LEN_PARTITION_SIZE && sgid < HEADS_PER_WI) {
+            const uint stats_heads_num = HEADS_PER_WI;
 #endif
-                const uint head_idx = GET_MULTIPLE_HEAD_IDX_OR_FIXED_VAL(sgid, 0);
-                const uint exp_sums_offset = seq_idx * HEADS_NUM * total_partitions_num +
-                                             (head_num_idx + head_idx) * total_partitions_num +
-                                             partition_idx;
-                exp_sums[exp_sums_offset] = GET_VECTOR_ELEMENT(exp_sum, head_idx);
+            if (seq_len > SEQ_LEN_PARTITION_SIZE) {
+                for (uint q_idx = sgid; q_idx < stats_heads_num; q_idx += SUBGROUPS_PER_WG) {
+                    const uint head_idx = GET_MULTIPLE_HEAD_IDX_OR_FIXED_VAL(q_idx, 0);
+                    const uint exp_sums_offset = seq_idx * HEADS_NUM * total_partitions_num +
+                                                 (head_num_idx + head_idx) * total_partitions_num +
+                                                 partition_idx;
+                    exp_sums[exp_sums_offset] = GET_VECTOR_ELEMENT(exp_sum, head_idx);
 
-                const uint max_logits_offset = exp_sums_offset;
-                max_logits[max_logits_offset] = GET_VECTOR_ELEMENT(qk_max, head_idx);
+                    const uint max_logits_offset = exp_sums_offset;
+                    max_logits[max_logits_offset] = GET_VECTOR_ELEMENT(qk_max, head_idx);
+                }
             }
 
 #if PAGED_ATTENTION_SCORES_OUTPUT
 #if MULTI_TOKENS_PROCESSING
+            // NOTE: scores output with token_type_ids is not tested. A type-1 token saves its whole group range.
             const uint subsequence_idx = gws_subseq_mapping[seq_idx];
             const uint subsequence_start_pos = subsequence_begins[subsequence_idx];
             const uint subsequence_end_pos = subsequence_begins[subsequence_idx + 1];
@@ -658,7 +773,7 @@ KERNEL(pa_sdpa_opt)(
         MAKE_VECTOR_TYPE(OUTPUT_TYPE, QUERIES_PER_WI) acc = OUTPUT_VAL_ZERO;
 #endif
 
-#if SWA_BLOCK_SKIP_ENABLED && !MULTI_TOKENS_PROCESSING
+#if SWA_BLOCK_SKIP_ENABLED
         const uint effective_seq_len = seq_len - swa_start_token;
 #else
         const uint effective_seq_len = seq_len;
@@ -693,17 +808,11 @@ KERNEL(pa_sdpa_opt)(
 #if IS_KV_COMPRESSED
             const uint packed_block_offset = block_indices[start_block_idx + block_num] * KV_HEADS_NUM * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE
                                                 + head_idx * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
-#if IS_INT4_COMPRESSED
-            // INT4: per-token embedded scales at end of each token's row
-            INPUT0_TYPE* my_token_comp_ptr = (INPUT0_TYPE*)(value_cache + packed_block_offset + sglid * phys_adjusted_v_head_size + phys_v_head_size);
-            INPUT0_TYPE comp_scale = my_token_comp_ptr[0];
-            INPUT0_TYPE comp_zp = my_token_comp_ptr[1];
-#else
+            // i8 and INT4 V pages: rows of phys_v_head_size bytes, then the per-token scale and zp arrays.
             const uint value_comp_offset = packed_block_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
-            INPUT0_TYPE* value_comp_ptr = value_cache + value_comp_offset;
+            INPUT0_TYPE* value_comp_ptr = (INPUT0_TYPE*)(value_cache + value_comp_offset);
             INPUT0_TYPE comp_scale = value_comp_ptr[0 + sglid];
             INPUT0_TYPE comp_zp = value_comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + sglid];
-#endif
 
 #endif
 
@@ -712,6 +821,7 @@ KERNEL(pa_sdpa_opt)(
             #define VALUE_BLOCK MAKE_VECTOR_TYPE(INPUT2_TYPE, VALUE_VEC_SIZE)
             #define VALUE_BLOCK_UNCOMPRESSED MAKE_VECTOR_TYPE(INPUT0_TYPE, VALUE_VEC_SIZE)
             #define TO_VALUE_UNCOMPRESSED_TYPE(val) CAT(convert_, VALUE_UNCOMPRESSED)(val)
+            #define TO_VALUE_BLOCK_UNCOMPRESSED_TYPE(v) CAT(convert_, VALUE_BLOCK_UNCOMPRESSED)(v)
 
 
 #ifdef USE_DUAL_NIBBLE_V_OPT
@@ -719,12 +829,29 @@ KERNEL(pa_sdpa_opt)(
             // Then unpack both nibbles → 2 dequantized values per lane
             VALUE_BLOCK_UNCOMPRESSED value_vals_lo;
             VALUE_BLOCK_UNCOMPRESSED value_vals_hi;
+#ifdef PA_U4_V_BYTE_PER_LANE
+            // xe_hpg single-token kernels: this lane owns byte packed_byte_idx of a row, head dims packed_byte_idx (low
+            // nibble, acc_lo) and packed_byte_idx + PACKED_V_HEAD_SIZE (high, acc_hi), so a subgroup reads its 16 bytes of
+            // a token with one block read ("u4 page reads of the opt kernels on xe_hpg" in the docs). PACKED_V_HEAD_SIZE %
+            // SUBGROUP_SIZE == 0 under USE_DUAL_NIBBLE_V_OPT, so the 16 bytes are one aligned run.
+            const uint v_sg_byte = packed_byte_idx - sglid;
             unroll_for (uint i = 0; i < VALUE_VEC_SIZE; i++) {
-                INPUT2_TYPE packed_byte = BLOCK_READN(INPUT2_TYPE, 1, value_cache, packed_block_offset + i * phys_adjusted_v_head_size + packed_byte_idx);
-                MAKE_VECTOR_TYPE(char, U4_ELEMS_PER_BYTE) buff = unpack_to_char(*(uint4x2_t *)&packed_byte);
-                value_vals_lo[i] = (TO_VALUE_UNCOMPRESSED_TYPE(buff.s0) - sub_group_broadcast(comp_zp, i)) * sub_group_broadcast(comp_scale, i);
-                value_vals_hi[i] = (TO_VALUE_UNCOMPRESSED_TYPE(buff.s1) - sub_group_broadcast(comp_zp, i)) * sub_group_broadcast(comp_scale, i);
+                const uchar packed = as_uchar(BLOCK_READN(INPUT2_TYPE, 1, value_cache, packed_block_offset + i * phys_v_head_size + v_sg_byte));
+                value_vals_lo[i] = (TO_VALUE_UNCOMPRESSED_TYPE(packed & 0x0F) - sub_group_broadcast(comp_zp, i)) * sub_group_broadcast(comp_scale, i);
+                value_vals_hi[i] = (TO_VALUE_UNCOMPRESSED_TYPE(packed >> 4) - sub_group_broadcast(comp_zp, i)) * sub_group_broadcast(comp_scale, i);
             }
+#else
+            // Split packing: byte c of a row holds head dim c (low nibble) and c + PACKED_V_HEAD_SIZE (high). This lane
+            // owns head dims 2 * packed_byte_idx and + 1 (acc_lo / acc_hi), i.e. bytes v_tm_byte and + 1, both low
+            // nibbles or both high (PACKED_V_HEAD_SIZE == V_HEAD_SIZE / 2 is even under USE_DUAL_NIBBLE_V_OPT).
+            const uint v_tm_byte = (2 * packed_byte_idx) % PACKED_V_HEAD_SIZE;
+            const uint v_tm_shift = (2 * packed_byte_idx) < PACKED_V_HEAD_SIZE ? 0 : 4;
+            unroll_for (uint i = 0; i < VALUE_VEC_SIZE; i++) {
+                const uchar2 packed_pair = vload2(0, (const __global uchar*)value_cache + packed_block_offset + i * phys_v_head_size + v_tm_byte);
+                value_vals_lo[i] = (TO_VALUE_UNCOMPRESSED_TYPE((packed_pair.s0 >> v_tm_shift) & 0x0F) - sub_group_broadcast(comp_zp, i)) * sub_group_broadcast(comp_scale, i);
+                value_vals_hi[i] = (TO_VALUE_UNCOMPRESSED_TYPE((packed_pair.s1 >> v_tm_shift) & 0x0F) - sub_group_broadcast(comp_zp, i)) * sub_group_broadcast(comp_scale, i);
+            }
+#endif
 
             unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
                 OUTPUT_TYPE qk_val = slm_qk_vals[q_idx * SEQ_LEN_PARTITION_SIZE + block_num * PAGED_ATTENTION_BLOCK_SIZE + sglid];
@@ -736,18 +863,14 @@ KERNEL(pa_sdpa_opt)(
             }
 
 #elif IS_KV_COMPRESSED && IS_INT4_COMPRESSED
-            // INT4 adjacent packing: V layout [blocks, heads, block_size, packed_head+scales]
-            // packed_byte = head_size_idx/2, nibble = head_size_idx%2
-            // Token stride = phys_adjusted_v_head_size
-            const uint packed_byte_idx = head_size_idx / 2;
-            const uint nibble_sel = head_size_idx & 1;
             VALUE_BLOCK v_vals_packed;
-
+            // Split packing: head dim d is the low nibble of byte d, or the high nibble of byte d - PACKED_V_HEAD_SIZE;
+            // rows are phys_v_head_size bytes.
+            const uint v_tm_byte = head_size_idx < PACKED_V_HEAD_SIZE ? head_size_idx : head_size_idx - PACKED_V_HEAD_SIZE;
+            const uint v_tm_shift = head_size_idx < PACKED_V_HEAD_SIZE ? 0 : 4;
             unroll_for (uint i = 0; i < VALUE_VEC_SIZE; i++) {
-                uint token_offset = packed_block_offset + i * phys_adjusted_v_head_size + packed_byte_idx;
-                char packed_val = value_cache[token_offset];
-                MAKE_VECTOR_TYPE(char, U4_ELEMS_PER_BYTE) buff = unpack_to_char(*(uint4x2_t *)&packed_val);
-                v_vals_packed[i] = (nibble_sel == 0) ? buff.s0 : buff.s1;
+                const uchar packed_val = ((const __global uchar*)value_cache)[packed_block_offset + i * phys_v_head_size + v_tm_byte];
+                v_vals_packed[i] = (packed_val >> v_tm_shift) & 0x0F;
             }
 
             VALUE_BLOCK_UNCOMPRESSED value_vals;
@@ -775,7 +898,7 @@ KERNEL(pa_sdpa_opt)(
                 value_vals[i] = (TO_VALUE_UNCOMPRESSED_TYPE(v_vals_packed[i]) - sub_group_broadcast(comp_zp, i)) * sub_group_broadcast(comp_scale, i);
             }
 #else
-            VALUE_BLOCK value_vals = v_vals_packed;
+            VALUE_BLOCK_UNCOMPRESSED value_vals = TO_VALUE_BLOCK_UNCOMPRESSED_TYPE(v_vals_packed);
 #endif
 
             unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
@@ -801,21 +924,31 @@ KERNEL(pa_sdpa_opt)(
             const uint packed_block_offset = block_indices[last_block_idx] * KV_HEADS_NUM * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE
                                                 + head_idx * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
 
-            // INT4: per-token embedded scales
-            INPUT0_TYPE* my_token_comp_ptr = (INPUT0_TYPE*)(value_cache + packed_block_offset + sglid * phys_adjusted_v_head_size + phys_v_head_size);
-            INPUT0_TYPE comp_scale = my_token_comp_ptr[0];
-            INPUT0_TYPE comp_zp = my_token_comp_ptr[1];
+            // Per-token scale and zp arrays after the data (see the main loop above).
+            const __global INPUT0_TYPE* v_comp_ptr = (const __global INPUT0_TYPE*)(value_cache + packed_block_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE);
+            INPUT0_TYPE comp_scale = v_comp_ptr[sglid];
+            INPUT0_TYPE comp_zp = v_comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + sglid];
+#ifdef PA_U4_V_BYTE_PER_LANE
+            const uint v_sg_byte = packed_byte_idx - sglid;
+#else
+            const uint v_tm_byte = (2 * packed_byte_idx) % PACKED_V_HEAD_SIZE;
+            const uint v_tm_shift = (2 * packed_byte_idx) < PACKED_V_HEAD_SIZE ? 0 : 4;
+#endif
 
             MAKE_VECTOR_TYPE(OUTPUT_TYPE, QUERIES_PER_WI) qk_val;
             unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
                 GET_VECTOR_ELEMENT(qk_val, q_idx) = slm_qk_vals[q_idx * SEQ_LEN_PARTITION_SIZE + blocks_num_per_partition * PAGED_ATTENTION_BLOCK_SIZE + sglid];
             }
             for (uint i = 0; i < leftovers; i++) {
-                // Dual-nibble: BLOCK_READN reads 1 packed byte per lane
-                INPUT2_TYPE packed_val = BLOCK_READN(INPUT2_TYPE, 1, value_cache, packed_block_offset + i * phys_adjusted_v_head_size + packed_byte_idx);
-                MAKE_VECTOR_TYPE(char, U4_ELEMS_PER_BYTE) buff = unpack_to_char(*(uint4x2_t *)&packed_val);
-                INPUT0_TYPE val_lo = (CAT(convert_, INPUT0_TYPE)(buff.s0) - sub_group_broadcast(comp_zp, i)) * sub_group_broadcast(comp_scale, i);
-                INPUT0_TYPE val_hi = (CAT(convert_, INPUT0_TYPE)(buff.s1) - sub_group_broadcast(comp_zp, i)) * sub_group_broadcast(comp_scale, i);
+#ifdef PA_U4_V_BYTE_PER_LANE
+                const uchar packed = as_uchar(BLOCK_READN(INPUT2_TYPE, 1, value_cache, packed_block_offset + i * phys_v_head_size + v_sg_byte));
+                INPUT0_TYPE val_lo = (CAT(convert_, INPUT0_TYPE)(packed & 0x0F) - sub_group_broadcast(comp_zp, i)) * sub_group_broadcast(comp_scale, i);
+                INPUT0_TYPE val_hi = (CAT(convert_, INPUT0_TYPE)(packed >> 4) - sub_group_broadcast(comp_zp, i)) * sub_group_broadcast(comp_scale, i);
+#else
+                const uchar2 packed_pair = vload2(0, (const __global uchar*)value_cache + packed_block_offset + i * phys_v_head_size + v_tm_byte);
+                INPUT0_TYPE val_lo = (CAT(convert_, INPUT0_TYPE)((packed_pair.s0 >> v_tm_shift) & 0x0F) - sub_group_broadcast(comp_zp, i)) * sub_group_broadcast(comp_scale, i);
+                INPUT0_TYPE val_hi = (CAT(convert_, INPUT0_TYPE)((packed_pair.s1 >> v_tm_shift) & 0x0F) - sub_group_broadcast(comp_zp, i)) * sub_group_broadcast(comp_scale, i);
+#endif
 
                 unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
                     GET_VECTOR_ELEMENT(acc_lo, q_idx) = mad(sub_group_broadcast(GET_VECTOR_ELEMENT(qk_val, q_idx), i), val_lo, GET_VECTOR_ELEMENT(acc_lo, q_idx));
@@ -829,13 +962,13 @@ KERNEL(pa_sdpa_opt)(
             const uint packed_block_offset = block_indices[last_block_idx] * KV_HEADS_NUM * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE
                                                 + head_idx * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
 
-            // INT4: per-token embedded scales
-            INPUT0_TYPE* my_token_comp_ptr = (INPUT0_TYPE*)(value_cache + packed_block_offset + sglid * phys_adjusted_v_head_size + phys_v_head_size);
-            INPUT0_TYPE comp_scale = my_token_comp_ptr[0];
-            INPUT0_TYPE comp_zp = my_token_comp_ptr[1];
+            // Per-token scale and zp arrays after the data (see the main loop above).
+            const __global INPUT0_TYPE* v_comp_ptr = (const __global INPUT0_TYPE*)(value_cache + packed_block_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE);
+            INPUT0_TYPE comp_scale = v_comp_ptr[sglid];
+            INPUT0_TYPE comp_zp = v_comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + sglid];
 #elif IS_KV_COMPRESSED && !IS_INT4_COMPRESSED
             const uint value_comp_offset = block_offset + V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE;
-            INPUT0_TYPE* value_comp_ptr = value_cache + value_comp_offset;
+            INPUT0_TYPE* value_comp_ptr = (INPUT0_TYPE*)(value_cache + value_comp_offset);
             INPUT0_TYPE comp_scale = value_comp_ptr[0 + sglid];
             INPUT0_TYPE comp_zp = value_comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + sglid];
 #endif
@@ -846,14 +979,11 @@ KERNEL(pa_sdpa_opt)(
             }
             for (uint i = 0; i < leftovers; i++) {
 #if IS_KV_COMPRESSED && IS_INT4_COMPRESSED
-                // INT4 adjacent packing: scalar read of packed byte + nibble selection
-                const uint packed_byte_idx = head_size_idx / 2;
-                const uint nibble_sel = head_size_idx & 1;
-                uint token_offset = packed_block_offset + i * phys_adjusted_v_head_size + packed_byte_idx;
-                char packed_value = value_cache[token_offset];
-                MAKE_VECTOR_TYPE(char, U4_ELEMS_PER_BYTE) buff = unpack_to_char(*(uint4x2_t *)&packed_value);
-                INPUT2_TYPE value_packed = (nibble_sel == 0) ? buff.s0 : buff.s1;
-
+                // Split packing, as in the main loop above.
+                const uint v_tm_byte = head_size_idx < PACKED_V_HEAD_SIZE ? head_size_idx : head_size_idx - PACKED_V_HEAD_SIZE;
+                const uint v_tm_shift = head_size_idx < PACKED_V_HEAD_SIZE ? 0 : 4;
+                const uchar packed_value = ((const __global uchar*)value_cache)[packed_block_offset + i * phys_v_head_size + v_tm_byte];
+                INPUT2_TYPE value_packed = (packed_value >> v_tm_shift) & 0x0F;
 #else  // !(IS_KV_COMPRESSED && IS_INT4_COMPRESSED)
                 INPUT2_TYPE value_packed = BLOCK_READN(INPUT2_TYPE, 1, value_cache, value_offset + i * V_HEAD_SIZE);
 
@@ -887,8 +1017,13 @@ KERNEL(pa_sdpa_opt)(
             if (sgid >= SUBGROUPS_PER_WG / SG_SCALE_FACTOR) {
 #ifdef USE_DUAL_NIBBLE_V_OPT
                 unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
+#ifdef PA_U4_V_BYTE_PER_LANE
+                    tmp_reduction_slm_mem[q_idx * V_HEAD_SIZE + packed_byte_idx] = GET_VECTOR_ELEMENT(acc_lo, q_idx);
+                    tmp_reduction_slm_mem[q_idx * V_HEAD_SIZE + packed_byte_idx + PACKED_V_HEAD_SIZE] = GET_VECTOR_ELEMENT(acc_hi, q_idx);
+#else
                     tmp_reduction_slm_mem[q_idx * V_HEAD_SIZE + packed_byte_idx * 2] = GET_VECTOR_ELEMENT(acc_lo, q_idx);
                     tmp_reduction_slm_mem[q_idx * V_HEAD_SIZE + packed_byte_idx * 2 + 1] = GET_VECTOR_ELEMENT(acc_hi, q_idx);
+#endif
                 }
 #else
                 unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
@@ -902,8 +1037,13 @@ KERNEL(pa_sdpa_opt)(
             if (sgid < SUBGROUPS_PER_WG / SG_SCALE_FACTOR) {
 #ifdef USE_DUAL_NIBBLE_V_OPT
                 unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
+#ifdef PA_U4_V_BYTE_PER_LANE
+                    GET_VECTOR_ELEMENT(acc_lo, q_idx) += tmp_reduction_slm_mem[q_idx * V_HEAD_SIZE + packed_byte_idx];
+                    GET_VECTOR_ELEMENT(acc_hi, q_idx) += tmp_reduction_slm_mem[q_idx * V_HEAD_SIZE + packed_byte_idx + PACKED_V_HEAD_SIZE];
+#else
                     GET_VECTOR_ELEMENT(acc_lo, q_idx) += tmp_reduction_slm_mem[q_idx * V_HEAD_SIZE + packed_byte_idx * 2];
                     GET_VECTOR_ELEMENT(acc_hi, q_idx) += tmp_reduction_slm_mem[q_idx * V_HEAD_SIZE + packed_byte_idx * 2 + 1];
+#endif
                 }
 #else
                 unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
@@ -929,8 +1069,13 @@ KERNEL(pa_sdpa_opt)(
                                          (head_num_idx + q_idx) * (V_HEAD_SIZE * total_partitions_num) +
                                          partition_idx * V_HEAD_SIZE;
 
+#ifdef PA_U4_V_BYTE_PER_LANE
+                tmp_out[base_offset + packed_byte_idx] = GET_VECTOR_ELEMENT(acc_lo, q_idx);
+                tmp_out[base_offset + packed_byte_idx + PACKED_V_HEAD_SIZE] = GET_VECTOR_ELEMENT(acc_hi, q_idx);
+#else
                 tmp_out[base_offset + packed_byte_idx * 2] = GET_VECTOR_ELEMENT(acc_lo, q_idx);
                 tmp_out[base_offset + packed_byte_idx * 2 + 1] = GET_VECTOR_ELEMENT(acc_hi, q_idx);
+#endif
             }
         } else {
             unroll_for (uint q_idx = 0; q_idx < HEADS_PER_WI; q_idx++) {
@@ -941,8 +1086,13 @@ KERNEL(pa_sdpa_opt)(
                 const uint base_offset = seq_idx * (HEADS_NUM * V_HEAD_SIZE) +
                                          (head_num_idx + q_idx) * V_HEAD_SIZE;
 
+#ifdef PA_U4_V_BYTE_PER_LANE
+                output[base_offset + packed_byte_idx] = GET_VECTOR_ELEMENT(acc_lo, q_idx);
+                output[base_offset + packed_byte_idx + PACKED_V_HEAD_SIZE] = GET_VECTOR_ELEMENT(acc_hi, q_idx);
+#else
                 output[base_offset + packed_byte_idx * 2] = GET_VECTOR_ELEMENT(acc_lo, q_idx);
                 output[base_offset + packed_byte_idx * 2 + 1] = GET_VECTOR_ELEMENT(acc_hi, q_idx);
+#endif
             }
         }
 #else  // !USE_DUAL_NIBBLE_V_OPT
@@ -996,9 +1146,15 @@ KERNEL(pa_sdpa_opt)(
 
 REQD_SUB_GROUP_SIZE(SUBGROUP_SIZE)
 KERNEL(pa_sdpa_finalization_stage)(
+#if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
+    OPTIONAL_SHAPE_INFO_ARG
+#endif
     const __global INPUT3_TYPE* past_lens,
 #if MULTI_TOKENS_PROCESSING
     const __global INPUT6_TYPE* subsequence_begins,
+#endif
+#if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
+    const __global int* token_type_ids,
 #endif
     __global OUTPUT_TYPE* output,
 #if PAGED_ATTENTION_SCORES_OUTPUT
@@ -1023,13 +1179,26 @@ KERNEL(pa_sdpa_finalization_stage)(
 #if MULTI_TOKENS_PROCESSING
     const int subsequence_idx = gws_subseq_mapping[seq_idx];
     const int subsequence_begin = subsequence_begins[subsequence_idx];
+#if HAS_TOKEN_TYPE_IDS
+    // same as the main kernel
+    uint seq_len = past_lens[subsequence_idx] + 1 + (seq_idx - subsequence_begin);
+    if (TT_PRESENT && token_type_ids[seq_idx] == 1) {
+        const int subsequence_end = subsequence_begins[subsequence_idx + 1];
+        seq_len = past_lens[subsequence_idx] + (FUNC_CALL(pa_bidir_group_end)(token_type_ids, seq_idx, subsequence_end) - subsequence_begin);
+    }
+#else
     const uint seq_len = past_lens[subsequence_idx] + 1 + (seq_idx - subsequence_begin);
+#endif
 #else
     const uint seq_len = past_lens[seq_idx] + 1;
 #endif
 
-#if SWA_BLOCK_SKIP_ENABLED && !MULTI_TOKENS_PROCESSING
-    const uint swa_start_block = (seq_len > SLIDING_WINDOW_SIZE) ? ((seq_len - SLIDING_WINDOW_SIZE) / PAGED_ATTENTION_BLOCK_SIZE) : 0;
+#if SWA_BLOCK_SKIP_ENABLED
+#if MULTI_TOKENS_PROCESSING
+    const uint swa_start_block = SWA_START_BLOCK(past_lens[subsequence_idx] + 1);
+#else
+    const uint swa_start_block = SWA_START_BLOCK(seq_len);
+#endif
     const uint effective_seq_len = seq_len - swa_start_block * PAGED_ATTENTION_BLOCK_SIZE;
 #else
     const uint effective_seq_len = seq_len;
@@ -1330,4 +1499,69 @@ KERNEL(pa_sdpa_scores_calculation)(
 }
 
 #undef MAX_PARTITIONS_NUM
+#endif
+
+#ifdef TT_BOUNDS_STAGE
+/* Per-token bidirectional group bounds from token_type_ids, consumed by sdpa_micro (USE_TT_BOUNDS).
+   One work-group of TT_BOUNDS_WG work-items per subsequence. For token u (index among the subsequence's new tokens):
+   bounds[2 * (subsequence_begin + u)]     = first index of its type-1 run,
+   bounds[2 * (subsequence_begin + u) + 1] = last index of its type-1 run (inclusive).
+   Text tokens, and every token when token_type_ids is empty, get the empty range (1, 0). */
+#define TT_BOUNDS_WG 256
+__attribute__((reqd_work_group_size(TT_BOUNDS_WG, 1, 1)))
+KERNEL(pa_tt_bounds)(
+    const __global int* subsequence_begins,
+    const __global int* token_type_ids,
+    __global int* bounds,
+    int num_seqs,
+    int tt_count) {
+    const int s = get_group_id(0);
+    if (s >= num_seqs) {
+        return;
+    }
+    const int lid = get_local_id(0);
+    const int b = subsequence_begins[s];
+    const int n = subsequence_begins[s + 1] - b;
+
+    /* run begin = running max of run-start indices */
+    int carry = -1;
+    for (int c0 = 0; c0 < n; c0 += TT_BOUNDS_WG) {
+        const int u = c0 + lid;
+        int tt = 0;
+        int start = -1;
+        if (u < n && tt_count > 0) {
+            tt = token_type_ids[b + u];
+            if (tt == 1 && (u == 0 || token_type_ids[b + u - 1] != 1)) {
+                start = u;
+            }
+        }
+        const int pm = max(work_group_scan_inclusive_max(start), carry);
+        carry = max(carry, work_group_reduce_max(start));
+        if (u < n) {
+            bounds[2 * (b + u)] = (tt == 1) ? pm : 1;
+        }
+    }
+
+    /* run end = running min of run-end indices, scanning the chunks from the back (lane order reversed) */
+    const int big = 0x7fffffff;
+    int carry_end = big;
+    const int last_chunk = ((n + TT_BOUNDS_WG - 1) / TT_BOUNDS_WG - 1) * TT_BOUNDS_WG;
+    for (int c0 = last_chunk; c0 >= 0; c0 -= TT_BOUNDS_WG) {
+        const int u = c0 + (TT_BOUNDS_WG - 1 - lid);
+        int tt = 0;
+        int end = big;
+        if (u < n && tt_count > 0) {
+            tt = token_type_ids[b + u];
+            if (tt == 1 && (u == n - 1 || token_type_ids[b + u + 1] != 1)) {
+                end = u;
+            }
+        }
+        const int sm = min(work_group_scan_inclusive_min(end), carry_end);
+        carry_end = min(carry_end, work_group_reduce_min(end));
+        if (u < n) {
+            bounds[2 * (b + u) + 1] = (tt == 1) ? sm : 0;
+        }
+    }
+}
+#undef TT_BOUNDS_WG
 #endif

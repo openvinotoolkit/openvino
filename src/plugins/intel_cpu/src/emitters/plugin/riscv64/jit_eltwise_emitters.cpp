@@ -738,10 +738,13 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     h->vmflt_vf(mask_vreg(), src, ln_flt_min_f);
     h->vmv1r_v(zero_mask, mask_vreg());  // save mask
 
-    h->vfmax_vf(dst, src, ln_flt_min_f);
-
+    // Clamp to [log(FLT_MIN), log(FLT_MAX)] into aux1, then restore NaN lanes from src because RVV vfmin/vfmax
+    // return the numeric operand when the other operand is NaN.
+    h->vfmax_vf(aux1, src, ln_flt_min_f);
     load_table_val("ln_flt_max_f", fp1);
-    h->vfmin_vf(dst, dst, fp1);
+    h->vfmin_vf(aux1, aux1, fp1);
+    h->vmfne_vv(mask_vreg(), src, src);
+    h->vmerge_vvm(dst, aux1, src);
 
     // keep dst = x for further computations
     h->vmv_v_v(aux0, dst);
@@ -767,45 +770,56 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     load_table_val("ln2f", fp1);
     h->vfnmsac_vf(aux0, fp1, aux1);
 
-    // compute 2^n
-    h->vfcvt_x_f_v(aux1, dst);
-    load_table_val("exponent_bias", tmp);
-    h->vadd_vx(aux1, aux1, tmp);
-    const int n_mantissa_bits = 23;
-    h->vsll_vi(aux1, aux1, n_mantissa_bits);
-
-    // set zeroes at those points which were < log(FLT_MIN)
-    // Note: Xbyak doesn't support vmv_v_i with mask to set zero where masked
+    // Restore the < log(FLT_MIN) predicate into mask_vreg() before aux2 (which aliases zero_mask) is overwritten.
     h->vmv1r_v(mask_vreg(), zero_mask);  // pop mask
-    h->vand_vx(aux1, aux1, zero, VM::masked);
 
-    // compute polynomial
+    // compute polynomial y = exp(r) into aux1, freeing aux0 afterwards
     FReg pol = fp1;
     load_table_val("pol5", pol);
-    h->vfmv_v_f(dst, pol);
+    h->vfmv_v_f(aux1, pol);
 
     load_table_val("pol4", pol);
     h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
+    h->vfmadd_vv(aux1, aux0, aux2);
 
     load_table_val("pol3", pol);
     h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
+    h->vfmadd_vv(aux1, aux0, aux2);
 
     load_table_val("pol2", pol);
     h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
+    h->vfmadd_vv(aux1, aux0, aux2);
 
     load_table_val("pol1", pol);
     h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
+    h->vfmadd_vv(aux1, aux0, aux2);
 
     load_table_val("one", pol);
     h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
+    h->vfmadd_vv(aux1, aux0, aux2);
 
-    // y = y * 2^n
+    // Split 2^n = 2^n1 * 2^n2 (n1 = round(n / 2), n2 = n - n1) so both factors stay in normal fp32 range
+    // for all n in [-126, 128], avoiding both 2^128 overflow and 2^-127 premature underflow.
+    load_table_val("half", fp1);
+    h->vfmul_vf(aux0, dst, fp1);
+    h->vfcvt_x_f_v(aux0, aux0);  // n1
+    h->vfcvt_x_f_v(dst, dst);    // n
+    h->vsub_vv(dst, dst, aux0);  // n2 = n - n1
+
+    load_table_val("exponent_bias", tmp);
+    const int n_mantissa_bits = 23;
+    h->vadd_vx(aux0, aux0, tmp);
+    h->vsll_vi(aux0, aux0, n_mantissa_bits);  // 2^n1
+    h->vadd_vx(dst, dst, tmp);
+    h->vsll_vi(dst, dst, n_mantissa_bits);  // 2^n2
+
+    // set zeroes at those points which were < log(FLT_MIN)
+    // Note: Xbyak doesn't support vmv_v_i with mask to set zero where masked
+    h->vand_vx(dst, dst, zero, VM::masked);
+
+    // y = (y * 2^n2) * 2^n1
     h->vfmul_vv(dst, dst, aux1);
+    h->vfmul_vv(dst, dst, aux0);
 }
 
 std::set<std::vector<element::Type>> jit_exp_emitter::get_supported_precisions(
@@ -833,23 +847,19 @@ void jit_exp_emitter::register_table_entries() {
 jit_mod_emitter::jit_mod_emitter(ov::intel_cpu::riscv64::jit_generator_t* host,
                                  ov::intel_cpu::riscv64::cpu_isa_t host_isa,
                                  const std::shared_ptr<ov::Node>& node)
-    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {
-    prepare_table();
-}
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {}
 
 jit_mod_emitter::jit_mod_emitter(ov::intel_cpu::riscv64::jit_generator_t* host,
                                  ov::intel_cpu::riscv64::cpu_isa_t host_isa,
                                  ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {
-    prepare_table();
-}
+    : jit_emitter(host, host_isa, exec_prc) {}
 
 size_t jit_mod_emitter::get_inputs_num() const {
     return 2;
 }
 size_t jit_mod_emitter::aux_vecs_count() const {
     if (exec_prc_ == ov::element::f32) {
-        return 2;
+        return 1;
     }
     if (exec_prc_ == ov::element::i32) {
         return 0;
@@ -857,10 +867,7 @@ size_t jit_mod_emitter::aux_vecs_count() const {
     OV_CPU_JIT_EMITTER_THROW("Unsupported precision: ", exec_prc_);
 }
 size_t jit_mod_emitter::aux_fp_gprs_count() const {
-    if (exec_prc_ == ov::element::f32) {
-        return 1;
-    }
-    if (exec_prc_ == ov::element::i32) {
+    if (exec_prc_ == ov::element::f32 || exec_prc_ == ov::element::i32) {
         return 0;
     }
     OV_CPU_JIT_EMITTER_THROW("Unsupported precision: ", exec_prc_);
@@ -881,20 +888,15 @@ void jit_mod_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
 
     switch (exec_prc_) {
     case ov::element::i32:
-        h->vremu_vv(dst, src0, src1);
+        h->vrem_vv(dst, src0, src1);
         break;
     case ov::element::f32: {
-        auto tmp0 = VReg(aux_vec_idxs[0]);
-        auto tmp1 = VReg(aux_vec_idxs[1]);
-        auto fp0 = FReg(aux_fp_gpr_idxs[0]);
-        h->vfdiv_vv(tmp0, src0, src1);
-        h->vfcvt_x_f_v(tmp1, tmp0);
-        h->vfcvt_f_x_v(tmp1, tmp1);
-        h->vmfgt_vv(mask_vreg(), tmp1, tmp0);
-        load_table_val("one", fp0);
-        h->vfsub_vf(tmp1, tmp1, fp0, VM::masked);
-        h->vfmul_vv(tmp0, tmp1, src1);
-        h->vfsub_vv(dst, src0, tmp0);
+        auto tmp = VReg(aux_vec_idxs[0]);
+        h->vfdiv_vv(tmp, src0, src1);
+        h->vfcvt_rtz_x_f_v(tmp, tmp);
+        h->vfcvt_f_x_v(tmp, tmp);
+        h->vfmul_vv(tmp, tmp, src1);
+        h->vfsub_vv(dst, src0, tmp);
         break;
     }
     default:
@@ -905,12 +907,6 @@ std::set<std::vector<element::Type>> jit_mod_emitter::get_supported_precisions(
     [[maybe_unused]] const std::shared_ptr<ov::Node>& node) {
     return {{element::i32, element::i32}, {element::f32, element::f32}};
 }
-void jit_mod_emitter::register_table_entries() {
-    if (exec_prc_ == ov::element::f32) {
-        push_arg_entry_of("one", CONST_1_F);
-    }
-}
-
 /// FLOOR ///
 jit_floor_emitter::jit_floor_emitter(jit_generator_t* host, cpu_isa_t host_isa, const element::Type exec_prc)
     : jit_emitter(host, host_isa, exec_prc) {

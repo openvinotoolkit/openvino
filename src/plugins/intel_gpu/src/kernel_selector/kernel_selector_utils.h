@@ -1,10 +1,11 @@
-﻿// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
 #pragma once
 
 #include "jitter.h"
+#include <array>
 #include <vector>
 
 namespace kernel_selector {
@@ -81,8 +82,8 @@ struct DimensionAccessHelperJit : virtual DimensionAccessHelperBase {
     bool has_dynamic_pad;
 };
 
-std::vector<size_t> GetImageSizes(const kernel_selector::WeightsTensor& dimensions, const WeightsLayout layout);
-bool CheckImageSize(const weight_bias_params& newParams, const WeightsLayout layout);
+std::vector<size_t> GetImageSizes(const kernel_selector::WeightsTensor& dimensions, WeightsLayout layout);
+bool CheckImageSize(const weight_bias_params& newParams, WeightsLayout layout);
 bool UpdateWeightsParams(weight_bias_params& newParams,
                          WeightsLayout layout,
                          WeightsReorderParams& weightsReorderParams,
@@ -97,5 +98,16 @@ std::vector<size_t> GetOptimalLocalWorkGroupSizes(std::vector<size_t> gws, const
                                                       {{ Tensor::DataChannelName::X, Tensor::DataChannelName::Y },
                                                        { Tensor::DataChannelName::FEATURE },
                                                        { Tensor::DataChannelName::BATCH }});
+// Same as GetOptimalLocalWorkGroupSizes, but chooses the local size as if gws were laid out as
+// {gws[order[0]], gws[order[1]], gws[order[2]]} and returns it in the original dimension order, so that each value
+// respects the per-dimension limit of the dimension it ends up in. input_layout, output_layout and dims_by_gws are
+// passed through unchanged, so they describe the permuted gws. order must be a permutation of {0, 1, 2}.
+std::vector<size_t> GetOptimalLocalWorkGroupSizesPermuted(const std::vector<size_t>& gws, const std::array<size_t, 3>& order,
+                                                          const EngineInfo& info,
+                                                          DataLayout input_layout = DataLayout::bfyx, DataLayout output_layout = DataLayout::bfyx,
+                                                          std::vector<std::vector<Tensor::DataChannelName>> dims_by_gws =
+                                                              {{ Tensor::DataChannelName::X, Tensor::DataChannelName::Y },
+                                                               { Tensor::DataChannelName::FEATURE },
+                                                               { Tensor::DataChannelName::BATCH }});
 bool CheckInputsOutputNoPitchSameDims(const base_params& params);
 }  // namespace kernel_selector

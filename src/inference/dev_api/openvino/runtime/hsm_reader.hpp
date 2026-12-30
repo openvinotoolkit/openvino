@@ -12,8 +12,8 @@
 #include <variant>
 #include <vector>
 
-#include "openvino/runtime/hsm_format.hpp"
 #include "openvino/runtime/common.hpp"
+#include "openvino/runtime/hsm_format.hpp"
 
 namespace ov::runtime::hsm {
 inline namespace v1 {
@@ -58,24 +58,24 @@ public:
 
     /**
      * @brief Zero-copy view of the whole section.
-     * @return `std::nullopt` only for a pointer-mode section read from a stream-only #Reader - there's no
-     * addressable memory to view; use #read() instead. Slice the returned view yourself for a sub-range.
+     * @return Default memory view to addressable memory or empty view if no such memory is available.
      */
-    std::optional<ov::util::MemoryView> view() const noexcept;
+    ov::util::MemoryView view() const noexcept;
 
     /**
      * @brief Reads `[offset, offset + length)` into caller-owned @p destination - the only copy this type
      * ever makes. Always works, regardless of source; prefer #view() first to avoid the copy when possible.
      * @param destination Must point to at least @p length writable bytes, kept alive by the caller - `void*`
      * so any buffer type (`ov::Tensor::data()`, `vector<uint8_t>::data()`, ...) can be passed without a cast.
-     * @return false if `[offset, offset + length)` exceeds this section's size, or the underlying read failed.
+     * @return false if `[offset, offset + length)` exceeds this section's size, or the underlying read failed,
+     * including a stream that reports failure by throwing.
      */
-    bool read(size_t offset, size_t length, void* destination) const;
+    bool read(size_t offset, size_t length, void* destination) const noexcept;
 
     /**
      * @overload Reads the whole section; @p destination must point to at least #size() writable bytes.
      */
-    bool read(void* destination) const {
+    bool read(void* destination) const noexcept {
         return read(0, size(), destination);
     }
 
@@ -119,20 +119,20 @@ using SectionDecoder = std::function<std::optional<T>(const Section&)>;
 template <typename T>
 SectionDecoder<T> make_section_decoder(std::function<std::optional<T>(ov::util::MemoryView)> parse) {
     return [parse = std::move(parse)](const Section& section) -> std::optional<T> {
-        if (const auto view = section.view()) {
-            return parse(*view);
-        } else {
+        if (const auto view = section.view(); view.empty()) {
             const auto bytes = section.to_bytes();
             return bytes ? parse(ov::util::MemoryView(bytes->data(), bytes->size())) : std::nullopt;
+        } else {
+            return parse(view);
         }
     };
 }
 
 /**
- * @brief Per-entry hook a #Reader offers to plugins/devices: given one manifest entry's section content, a
- * concrete handler self-selects by checking `(entry.device, entry.tag)` and returns whether it recognized
- * and handled it. Per the unknown-tag rule on #SectionTag, an entry no handler recognizes must be skipped,
- * never fail import.
+ * @brief Per-entry hook a #Reader offers to plugins/devices: given one manifest entry and its #Section
+ * handle, a concrete handler self-selects by checking `(entry.device, entry.tag)` and reports whether it
+ * recognized and handled it. Per the unknown-tag rule on #SectionTag, an entry no handler recognizes must be
+ * skipped, never fail import.
  */
 class OPENVINO_RUNTIME_API ISectionReaderHandler {
 public:
@@ -143,10 +143,10 @@ public:
      * @note Not itself a dispatch loop - a caller tries this once per candidate entry against each handler
      * it holds, in turn, until one returns true.
      * @param entry Manifest entry being considered - not necessarily one this extension owns.
-     * @param section Bounds-checked view of the payload.
+     * @param section Lazy handle to @p entry's payload. The handler reads it if needed.
      * @return true if `(entry.device, entry.tag)` was recognized and handled, false otherwise.
      */
-    virtual bool handle_section(const ManifestEntry& entry, ov::util::MemoryView section) = 0;
+    virtual bool handle_section(const ManifestEntry& entry, const Section& section) = 0;
 };
 
 /**
@@ -189,82 +189,76 @@ public:
     /**
      * @brief Returns a reference to the vector of all manifest entries in the container.
      * @return A reference to the vector of all manifest entries in the container.
-    */
+     */
     const std::vector<ManifestEntry>& entries() const noexcept {
         return m_manifest;
     }
 
     /**
      * @brief Number of manifest entries matching (@p device, @p tag) - no section payload is read.
+     * @note Matches the tag id and the reserved bytes exactly, as #IWriter::add_section() writes them; a bare
+     * #SectionTag converts to a #SectionTagReserved with zeros as reserved bytes. The inline/pointer flag is ignored.
      *
      * @param device The device ID to match.
-     * @param tag The tag to match.
+     * @param tag The tag and reserved bytes to match.
      * @return size_t The number of matching manifest entries.
      */
-    template <typename Tag>
-    size_t count(DeviceId device, Tag tag) const noexcept {
-        return count_by_id(device, static_cast<uint32_t>(tag));
-    }
+    size_t count(DeviceId device, const SectionTagReserved& tag) const noexcept;
 
     /**
      * @overload Uses #any_device_id - shorthand for a Core-owned section.
      */
-    template <typename Tag>
-    size_t count(Tag tag) const noexcept {
-        return count_by_id(any_device_id, static_cast<uint32_t>(tag));
+    size_t count(const SectionTagReserved& tag) const noexcept {
+        return count(any_device_id, tag);
     }
 
     /**
      * @brief Finds the first manifest entry matching (@p device, @p tag) and returns a #Section handle for it.
+     * @note Matches the tag id and the reserved bytes exactly, as #IWriter::add_section() writes them; a bare
+     * #SectionTag converts to a #SectionTagReserved with zeros as reserved bytes. The inline/pointer flag is ignored.
      *
      * @param device The device ID to match.
-     * @param tag The tag to match.
+     * @param tag The tag and reserved bytes to match.
      * @return std::optional<Section> A handle to the matching section, or `std::nullopt` if not found.
      */
-    template <typename Tag>
-    std::optional<Section> section(DeviceId device, Tag tag) const {
-        return section_by_id(device, static_cast<uint32_t>(tag));
-    }
+    std::optional<Section> section(DeviceId device, const SectionTagReserved& tag) const;
 
     /**
-     * @overload Uses #any_device_id - shorthand for Core sections; no new accessor needed as tags grow.
+     * @overload Uses #any_device_id - shorthand for Core sections.
      */
-    template <typename Tag>
-    std::optional<Section> section(Tag tag) const {
-        return section_by_id(any_device_id, static_cast<uint32_t>(tag));
+    std::optional<Section> section(const SectionTagReserved& tag) const {
+        return section(any_device_id, tag);
     }
 
     /**
-     * @brief Finds all manifest entries matching (@p device, @p tag) and returns a #Section handle for each, in manifest order.
+     * @brief Finds all manifest entries matching (@p device, @p tag) and returns a #Section handle for each, in
+     * manifest order.
+     * @note Matches the tag id and the reserved bytes exactly, as #IWriter::add_section() writes them; a bare
+     * #SectionTag converts to a #SectionTagReserved with zeros as reserved bytes. The inline/pointer flag is ignored.
      *
-     * @tparam Tag The type of the tag, typically an enum or `uint32_t`.
      * @param device The device ID to match.
-     * @param tag The tag to match.
+     * @param tag The tag and reserved bytes to match.
      * @return std::vector<Section> A vector of handles to the matching sections, in manifest order.
      */
-    template <typename Tag>
-    std::vector<Section> sections(DeviceId device, Tag tag) const {
-        return sections_by_id(device, static_cast<uint32_t>(tag));
-    }
+    std::vector<Section> sections(DeviceId device, const SectionTagReserved& tag) const;
 
     /**
      * @overload Uses #any_device_id - shorthand for a Core-owned section.
      */
-    template <typename Tag>
-    std::vector<Section> sections(Tag tag) const {
-        return sections_by_id(any_device_id, static_cast<uint32_t>(tag));
+    std::vector<Section> sections(const SectionTagReserved& tag) const {
+        return sections(any_device_id, tag);
     }
 
     /**
      * @brief Runs @p decoder over the first manifest entry matching (@p device, @p tag).
      * @note Returns std::nullopt if no matching entry is found, or if @p decoder itself returns std::nullopt.
      * @param device The device ID to match.
-     * @param tag The tag to match.
+     * @param tag The tag and reserved bytes to match - see #count() for more details on how the matching is performed.
      * @param decoder The decoder to run over the matching section.
      * @return A decoded value if the section is found and the decoder succeeds; otherwise, `std::nullopt`.
      */
-    template <typename T, typename Tag>
-    std::optional<T> decode(DeviceId device, Tag tag, const SectionDecoder<T>& decoder) const {
+    template <typename T>
+    std::optional<T> decode(DeviceId device, const SectionTagReserved& tag, const SectionDecoder<T>& decoder) const {
         const auto found = section(device, tag);
         return found ? decoder(*found) : std::nullopt;
     }
@@ -272,8 +266,8 @@ public:
     /**
      * @overload Uses #any_device_id - shorthand for a Core-owned section.
      */
-    template <typename T, typename Tag>
-    std::optional<T> decode(Tag tag, const SectionDecoder<T>& decoder) const {
+    template <typename T>
+    std::optional<T> decode(const SectionTagReserved& tag, const SectionDecoder<T>& decoder) const {
         return decode(any_device_id, tag, decoder);
     }
 
@@ -283,12 +277,12 @@ public:
      * @note If no matching entries are found, an empty vector is returned.
      *
      * @param device The device ID to match.
-     * @param tag The tag to match.
+     * @param tag The tag and reserved bytes to match - see #count() for more details on how the matching is performed.
      * @param decoder The decoder to run over the matching sections.
      * @return A vector of decoded values for the matching sections that the decoder accepts.
      */
-    template <typename T, typename Tag>
-    std::vector<T> decode_all(DeviceId device, Tag tag, const SectionDecoder<T>& decoder) const {
+    template <typename T>
+    std::vector<T> decode_all(DeviceId device, const SectionTagReserved& tag, const SectionDecoder<T>& decoder) const {
         std::vector<T> result;
         for (const auto& found : sections(device, tag)) {
             if (auto value = decoder(found)) {
@@ -301,14 +295,15 @@ public:
     /**
      * @overload Uses #any_device_id - shorthand for a Core-owned section.
      */
-    template <typename T, typename Tag>
-    std::vector<T> decode_all(Tag tag, const SectionDecoder<T>& decoder) const {
+    template <typename T>
+    std::vector<T> decode_all(const SectionTagReserved& tag, const SectionDecoder<T>& decoder) const {
         return decode_all(any_device_id, tag, decoder);
     }
 
     /**
      * @brief Dispatches every manifest entry - Core-owned sections included - to @p handlers, in order,
      * stopping at the first one that recognizes it. An entry no handler recognizes is silently skipped.
+     * Handlers receive a lazy #Section and read its payload only if needed.
      *
      * @param handlers The list of handlers to dispatch the manifest entries to.
      * @return The number of entries actually handled by some handler.
@@ -317,19 +312,15 @@ public:
 
 private:
     Reader(std::optional<ov::util::MemoryView> buffer,
-              std::istream* stream,
-              std::streampos start,
-              std::vector<ManifestEntry> manifest) noexcept
+           std::istream* stream,
+           std::streampos start,
+           std::vector<ManifestEntry> manifest) noexcept
         : m_buffer(buffer),
           m_stream(stream),
           m_start(start),
           m_manifest(std::move(manifest)) {}
 
     Section make_section(const ManifestEntry& entry) const;
-
-    std::optional<Section> section_by_id(DeviceId device, uint32_t tag_id) const;
-    std::vector<Section> sections_by_id(DeviceId device, uint32_t tag_id) const;
-    size_t count_by_id(DeviceId device, uint32_t tag_id) const noexcept;
 
     std::optional<ov::util::MemoryView> m_buffer;  //!< set only by open(data,size)
     std::istream* m_stream;                        //!< non-owning; set only by open(stream)

@@ -414,3 +414,4 @@ IE_CPU.onnx_model_dft_inverse_length_provided_onesided
 IE_GPU.onnx_model_max_unpool_2d_opset9
 IE_GPU.onnx_model_max_unpool_2d_opset22
 IE_GPU.onnx_model_max_unpool
+

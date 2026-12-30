@@ -80,16 +80,16 @@
             "dependencies": [
                 {
                     "name": "onnx",
-                    "version>=": "1.22.0"
+                    "version>=": "1.23.2"
                 },
                 {
                     "name": "protobuf",
-                    "version>=": "5.26.0"
+                    "version>=": "6.31.1"
                 },
                 {
                     "name": "protobuf",
                     "host": true,
-                    "version>=": "5.26.0"
+                    "version>=": "6.31.1"
                 }
             ]
         },
