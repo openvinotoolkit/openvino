@@ -12,6 +12,14 @@
 
 namespace ov::frontend::gguf {
 
+/// Override GGML_OP_GATED_DELTA_NET with a public Loop for IR export.
+/// Register on the GGUF frontend before conversion. Other internal operations are unaffected.
+GGUF_FRONTEND_API ov::Extension::Ptr make_gated_delta_net_decomposition();
+
+struct LoadOptions {
+    bool include_mtp_draft = false;
+};
+
 class GGUF_FRONTEND_API FrontEnd : public ov::frontend::FrontEnd {
 public:
     using Ptr = std::shared_ptr<FrontEnd>;
@@ -41,8 +49,8 @@ public:
     /// - `ov::frontend::gguf::ArchitectureExtension` — registers decoder or custom-family builders
     ///   before load(), without rebuilding the frontend. See docs/extensions.md.
     /// - `ov::frontend::gguf::ProjectorExtension` — registers one mmproj branch before load().
-    /// - `ov::frontend::gguf::GenAIExtension` — creates stateful decoder caches during normalization
-    ///   and adapts the normalized model to GenAI IO before convert() returns.
+    /// - `ov::frontend::gguf::GenAIExtension` — deprecated; calls ov::frontend::gguf::adapt_to_genai
+    ///   before convert() returns.
     /// - `ov::frontend::TelemetryExtension` — stored; callbacks are not currently invoked.
     /// - `ov::detail::SOExtension` — shared-library extension; its inner extension is recursively registered.
     /// - `ov::BaseOpExtension` — recursively registers attached op-level extensions.

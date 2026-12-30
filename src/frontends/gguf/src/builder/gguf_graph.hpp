@@ -41,12 +41,16 @@ struct GgufOp {
 // a parsed GGUF file; consumed by GgufBuilderDecoder.
 struct GgufGraph {
     std::string architecture;
+    std::string component;
+    ov::AnyMap model_rt_info;
+    ModelContract model_contract;
+    ModelAdapters model_adapters;
     std::vector<GgufOp> nodes;
     std::shared_ptr<TensorMap> values = std::make_shared<TensorMap>();
 
     // Model inputs (Parameters) and extra inputs (e.g. attention_size; Parameter or Constant).
     // Same semantics as the corresponding GgufDecoder getters. Weights are not here: they are
-    // emitted into `nodes` as GGML_OP_NONE leaves (see emit_weight_op).
+    // emitted into `nodes` as GGML_OP_NONE leaves (see add_weight).
     std::map<std::string, std::shared_ptr<ov::Node>> model_inputs;
     std::map<std::string, std::shared_ptr<ov::Node>> model_extra_inputs;
     std::vector<std::string> model_output_names;
@@ -79,6 +83,10 @@ struct GgufGraph {
     ov::AnyMap tokenizer_config;
     // Serializable strings containing the full clip.* keys and resolved graph contracts.
     ov::AnyMap mmproj_config;
+
+    // MTP draft built with this graph. It reuses this graph's weight leaves, which
+    // TranslateSession materializes once for both models.
+    std::shared_ptr<GgufGraph> mtp_draft;
 };
 
 }  // namespace ov::frontend::gguf

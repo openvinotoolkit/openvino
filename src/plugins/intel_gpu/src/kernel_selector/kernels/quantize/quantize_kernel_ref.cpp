@@ -11,6 +11,7 @@ static const size_t sub_group_size = 32;
 namespace kernel_selector {
 ParamsKey QuantizeKernelRef::GetSupportedKey() const {
     ParamsKey k;
+    k.EnableInputDataType(Datatype::UINT8);
     k.EnableInputDataType(Datatype::F16);
     k.EnableInputDataType(Datatype::BF16);
     k.EnableInputDataType(Datatype::F32);

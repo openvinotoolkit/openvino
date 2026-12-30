@@ -24,8 +24,9 @@ public:
     static std::shared_ptr<ZeroMem> allocate_memory(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                                                     const size_t bytes,
                                                     const size_t alignment,
-                                                    const bool is_input) {
-        auto zero_memory = std::shared_ptr<ZeroMem>(new ZeroMem(init_structs, bytes, alignment, is_input),
+                                                    const bool is_input,
+                                                    const AllocationInfo& info) {
+        auto zero_memory = std::shared_ptr<ZeroMem>(new ZeroMem(init_structs, bytes, alignment, is_input, info),
                                                     [init_structs](ZeroMem* ptr) {
                                                         ZeroMemPoolManager::delete_pool_entry(init_structs, ptr);
                                                     });
@@ -42,8 +43,9 @@ public:
 
     static std::shared_ptr<ZeroMem> import_shared_memory(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                                                          const void* data,
-                                                         const size_t bytes) {
-        auto zero_memory = std::shared_ptr<ZeroMem>(new ZeroMem(init_structs, data, bytes, false, false),
+                                                         const size_t bytes,
+                                                         const AllocationInfo& info) {
+        auto zero_memory = std::shared_ptr<ZeroMem>(new ZeroMem(init_structs, data, bytes, false, false, info),
                                                     [init_structs](ZeroMem* ptr) {
                                                         ZeroMemPoolManager::delete_pool_entry(init_structs, ptr);
                                                     });
@@ -62,7 +64,8 @@ public:
         const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
         const void* data,
         const size_t bytes,
-        const bool is_input) {
+        const bool is_input,
+        const AllocationInfo& info) {
         bool out_of_bounds = false;
         {
             std::lock_guard<std::mutex> lock(init_structs->getZeroMemPool().mem_pool_mutex);
@@ -71,7 +74,7 @@ public:
             auto memory_id = zeroUtils::get_l0_context_memory_allocation_id(init_structs->getContext(), data);
             if (memory_id == 0) {
                 // try to import memory if it isn't part of the same zero context
-                return import_standard_allocation(init_structs, data, bytes, is_input);
+                return import_standard_allocation(init_structs, data, bytes, is_input, info);
             }
 
             auto& zero_mem_pool = init_structs->getZeroMemPool().mem_pool;
@@ -101,7 +104,7 @@ public:
                     notify_zero_mem_pool.erase(memory_id);
 
                     // import again memory after make sure it is destroyed
-                    return ZeroMemPoolManager::import_standard_allocation(init_structs, data, bytes, is_input);
+                    return ZeroMemPoolManager::import_standard_allocation(init_structs, data, bytes, is_input, info);
                 }
             }
         }
@@ -117,9 +120,10 @@ private:
         const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
         const void* data,
         const size_t bytes,
-        const bool is_input) {
+        const bool is_input,
+        const AllocationInfo& info) {
         auto zero_memory = std::shared_ptr<ZeroMem>(
-            new ZeroMem(init_structs, data, bytes, is_input, true),
+            new ZeroMem(init_structs, data, bytes, is_input, true, info),
             [init_structs](ZeroMem* ptr) {
                 auto memory_id = ptr->id();
                 auto& notify_zero_mem_pool = init_structs->getZeroMemPool().notify_mem_pool;
@@ -168,21 +172,24 @@ private:
 std::shared_ptr<ZeroMem> allocate_memory(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                                          const size_t bytes,
                                          const size_t alignment,
-                                         const bool is_input) {
-    return ZeroMemPoolManager::allocate_memory(init_structs, bytes, alignment, is_input);
+                                         const bool is_input,
+                                         const AllocationInfo& info) {
+    return ZeroMemPoolManager::allocate_memory(init_structs, bytes, alignment, is_input, info);
 }
 
 std::shared_ptr<ZeroMem> import_shared_memory(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                                               const void* data,
-                                              const size_t bytes) {
-    return ZeroMemPoolManager::import_shared_memory(init_structs, data, bytes);
+                                              const size_t bytes,
+                                              const AllocationInfo& info) {
+    return ZeroMemPoolManager::import_shared_memory(init_structs, data, bytes, info);
 }
 
 std::shared_ptr<ZeroMem> import_standard_allocation_memory(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                                                            const void* data,
                                                            const size_t bytes,
-                                                           const bool is_input) {
-    return ZeroMemPoolManager::import_standard_allocation_memory(init_structs, data, bytes, is_input);
+                                                           const bool is_input,
+                                                           const AllocationInfo& info) {
+    return ZeroMemPoolManager::import_standard_allocation_memory(init_structs, data, bytes, is_input, info);
 }
 
 }  // namespace zero_mem

@@ -31,7 +31,7 @@ ov::util::MemoryView Section::view() const noexcept {
     }
 }
 
-bool Section::read(size_t offset, size_t length, void* destination) const {
+bool Section::read(size_t offset, size_t length, void* destination) const noexcept {
     if (const auto total = size(); destination == nullptr || offset > total || length > total - offset) {
         return false;
     }
@@ -40,6 +40,9 @@ bool Section::read(size_t offset, size_t length, void* destination) const {
         std::memcpy(destination, m_entry.inline_bytes.data() + offset, length);
         return true;
     } else {
+        // m_source's alternatives are all nothrow-constructible and m_source is only ever set once via a constructor
+        // init-list, never reassigned - valueless_by_exception() is unreachable.
+        // coverity[UNCAUGHT_EXCEPT:FALSE]
         return std::visit(ov::util::VariantVisitor{
                               [](const auto&) {
                                   return false;
@@ -50,9 +53,13 @@ bool Section::read(size_t offset, size_t length, void* destination) const {
                               },
                               [&](const StreamSource& stream_source) {
                                   auto& [stream, payload_start] = stream_source;
-                                  stream->seekg(payload_start + static_cast<std::streamoff>(offset));
-                                  return static_cast<bool>(stream->read(reinterpret_cast<char*>(destination),
-                                                                        static_cast<std::streamsize>(length)));
+                                  try {
+                                      stream->seekg(payload_start + static_cast<std::streamoff>(offset));
+                                      return static_cast<bool>(stream->read(reinterpret_cast<char*>(destination),
+                                                                            static_cast<std::streamsize>(length)));
+                                  } catch (...) {
+                                      return false;
+                                  }
                               },
                           },
                           m_source);
@@ -60,8 +67,8 @@ bool Section::read(size_t offset, size_t length, void* destination) const {
 }
 
 namespace {
-bool entry_matches(const ManifestEntry& entry, DeviceId device, uint32_t tag_id) noexcept {
-    return entry.device == device && entry.tag.id() == tag_id;
+bool entry_matches(const ManifestEntry& entry, DeviceId device, const SectionTagReserved& tag) noexcept {
+    return entry.device == device && entry.tag.id() == tag.tag.id() && entry.tag_reserved == tag.bytes;
 }
 
 // Resizes `manifest` per header.manifest_size and reads it in; a no-op read for an empty manifest.
@@ -79,10 +86,14 @@ bool read_manifest(std::istream& stream,
     }
 }
 
+constexpr bool is_valid_offset(std::streamoff start, uint64_t container_size) noexcept {
+    constexpr auto max_offset = static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
+    return container_size <= max_offset - static_cast<uint64_t>(start);
+}
+
 bool has_container_size_bytes(std::istream& stream, std::streampos start, const Header& header) {
-    stream.seekg(start);
-    stream.ignore(static_cast<std::streamsize>(header.container_size));
-    return stream.gcount() == static_cast<std::streamsize>(header.container_size);
+    stream.seekg(start + static_cast<std::streamoff>(header.container_size - 1));
+    return stream.peek() != std::istream::traits_type::eof();
 }
 
 // 32-bit size_t can't represent every SizeType value - reject oversized sections before they're constructed.
@@ -101,8 +112,9 @@ std::optional<Reader> Reader::open(std::istream& stream) {
     std::vector<ManifestEntry> manifest;
 
     if (start == std::streampos(-1) || !stream.read(reinterpret_cast<char*>(&header), sizeof(header)) ||
-        !is_valid_header_fields(header) || !read_manifest(stream, start, header, manifest) ||
-        !has_container_size_bytes(stream, start, header) ||
+        !is_valid_header_fields(header) ||
+        !is_valid_offset(static_cast<std::streamoff>(start), header.container_size) ||
+        !read_manifest(stream, start, header, manifest) || !has_container_size_bytes(stream, start, header) ||
         !std::all_of(manifest.begin(), manifest.end(), [&header](const ManifestEntry& entry) {
             return is_valid_section_bounds(entry, header) && section_size_fits_size_t(entry);
         })) {
@@ -139,26 +151,26 @@ Section Reader::make_section(const ManifestEntry& entry) const {
     }
 }
 
-std::optional<Section> Reader::section_by_id(DeviceId device, uint32_t tag_id) const {
-    const auto found = std::find_if(m_manifest.begin(), m_manifest.end(), [device, tag_id](const auto& entry) {
-        return entry_matches(entry, device, tag_id);
+std::optional<Section> Reader::section(DeviceId device, const SectionTagReserved& tag) const {
+    const auto found = std::find_if(m_manifest.begin(), m_manifest.end(), [device, &tag](const auto& entry) {
+        return entry_matches(entry, device, tag);
     });
     return found != m_manifest.end() ? std::optional<Section>(make_section(*found)) : std::nullopt;
 }
 
-std::vector<Section> Reader::sections_by_id(DeviceId device, uint32_t tag_id) const {
+std::vector<Section> Reader::sections(DeviceId device, const SectionTagReserved& tag) const {
     std::vector<Section> result;
     for (const auto& entry : m_manifest) {
-        if (entry_matches(entry, device, tag_id)) {
+        if (entry_matches(entry, device, tag)) {
             result.push_back(make_section(entry));
         }
     }
     return result;
 }
 
-size_t Reader::count_by_id(DeviceId device, uint32_t tag_id) const noexcept {
-    return static_cast<size_t>(std::count_if(m_manifest.begin(), m_manifest.end(), [device, tag_id](const auto& entry) {
-        return entry_matches(entry, device, tag_id);
+size_t Reader::count(DeviceId device, const SectionTagReserved& tag) const noexcept {
+    return static_cast<size_t>(std::count_if(m_manifest.begin(), m_manifest.end(), [device, &tag](const auto& entry) {
+        return entry_matches(entry, device, tag);
     }));
 }
 

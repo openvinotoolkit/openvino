@@ -168,6 +168,11 @@ KERNEL(convolution_mmad_bfyx_to_b_fs_yx_fsv32)(
                     const int x_chunk = x_wg_start + sg*SLM_CHUNK_SIZE + c;
                     bool x_cross_fm = x_chunk + lid < 0 || x_chunk + lid >= INPUT0_SIZE_X;
 
+#if SLM_TAIL == 0 && SLM_CHUNK_SIZE % SUB_GROUP_SIZE != 0
+                    // Do not write past the end of the line
+                    if (sg*SLM_CHUNK_SIZE + c + lid >= SLM_LINE_SIZE)
+                        continue;
+#endif
                     if (!x_cross_fm) {
                     #if INPUT0_LAYOUT_BFYX || INPUT0_LAYOUT_BFZYX
                         MAKE_VECTOR_TYPE(INPUT0_TYPE, ISV) src = 0;
@@ -180,9 +185,9 @@ KERNEL(convolution_mmad_bfyx_to_b_fs_yx_fsv32)(
                         }
                         slm_block[c + lid] = AS_PACKED_IN_TYPE(src);
                     #elif INPUT0_LAYOUT_B_FS_YX_FSV4
-                        const __global uint* ptr = input + input_offset
+                        const __global uint* ptr = (const __global uint*)(input + input_offset
                                                    + (kh * DILATION_SIZE_Y + INPUT0_PAD_BEFORE_SIZE_Y) * input_y_pitch
-                                                   + (x_chunk + lid + INPUT0_PAD_BEFORE_SIZE_X) * input_x_pitch;
+                                                   + (x_chunk + lid + INPUT0_PAD_BEFORE_SIZE_X) * input_x_pitch);
                         PACKED_IN_TYPE src = AS_PACKED_IN_TYPE(ptr[0]);
                         slm_block[c + lid] = src;
                     #endif
@@ -211,9 +216,9 @@ KERNEL(convolution_mmad_bfyx_to_b_fs_yx_fsv32)(
                         }
                         slm_block_tail[lid] = AS_PACKED_IN_TYPE(src);
                     #elif INPUT0_LAYOUT_B_FS_YX_FSV4
-                        const __global uint* ptr = input + input_offset
+                        const __global uint* ptr = (const __global uint*)(input + input_offset
                                                    + (kh * DILATION_SIZE_Y + INPUT0_PAD_BEFORE_SIZE_Y) * input_y_pitch
-                                                   + (x_chunk + lid + INPUT0_PAD_BEFORE_SIZE_X) * input_x_pitch;
+                                                   + (x_chunk + lid + INPUT0_PAD_BEFORE_SIZE_X) * input_x_pitch);
                         PACKED_IN_TYPE src = AS_PACKED_IN_TYPE(ptr[0]);
                         slm_block_tail[lid] = src;
                     #endif

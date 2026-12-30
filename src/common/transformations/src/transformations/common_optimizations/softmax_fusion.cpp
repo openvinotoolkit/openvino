@@ -41,7 +41,7 @@ SoftmaxFusion::SoftmaxFusion() {
     auto reduce_sum_pattern = pattern::wrap_type<v1::ReduceSum>({exp_pattern, reduce_sum_axes_pattern});
     auto div_pattern = pattern::wrap_type<v1::Divide>({exp_pattern, reduce_sum_pattern});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         if (transformation_callback(m.get_match_root()))
             return false;
 
