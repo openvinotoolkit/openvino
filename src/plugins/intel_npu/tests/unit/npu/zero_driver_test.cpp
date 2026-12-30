@@ -198,6 +198,38 @@ TEST_F(ZeroDriverStubbedTest, MissingExtensionGetsATableWithVersionZero) {
     EXPECT_TRUE(driver.isCommandQueueExtSupported());
 }
 
+TEST_F(ZeroDriverStubbedTest, DeviceSyncIsNotSupportedByTheFirstCommandQueueExtensionVersion) {
+    const ZeroDriver driver;  // the default driver has command queue extension 1.0
+
+    EXPECT_FALSE(driver.isCommandQueueDeviceSyncSupported());
+}
+
+TEST_F(ZeroDriverStubbedTest, DeviceSyncIsSupportedFromCommandQueueExtensionVersion1_1) {
+    g.extensions[1] = makeExtension(ZE_COMMAND_QUEUE_NPU_EXT_NAME, ZE_MAKE_VERSION(1, 1));
+
+    const ZeroDriver driver;
+
+    EXPECT_TRUE(driver.isCommandQueueDeviceSyncSupported());
+}
+
+TEST_F(ZeroDriverStubbedTest, DeviceSyncIsNotSupportedWithoutTheCommandQueueExtension) {
+    g.extensions.erase(g.extensions.begin() + 1);
+
+    const ZeroDriver driver;
+
+    EXPECT_FALSE(driver.isCommandQueueDeviceSyncSupported());
+}
+
+TEST_F(ZeroDriverStubbedTest, DeviceSyncIsNotSupportedWhenTheCommandQueueExtensionHasAnOlderMajorVersion) {
+    g.extensions[1] = makeExtension(ZE_COMMAND_QUEUE_NPU_EXT_NAME, ZE_MAKE_VERSION(0, 9));
+    // a driver ahead of the plugin is clamped to the version the plugin asks for, only an older major is rejected
+
+    const ZeroDriver driver;
+
+    EXPECT_FALSE(driver.isExtensionSupported(ZE_COMMAND_QUEUE_NPU_EXT_NAME));
+    EXPECT_FALSE(driver.isCommandQueueDeviceSyncSupported());
+}
+
 TEST_F(ZeroDriverStubbedTest, MissingProfilingExtensionGetsATableWhoseFunctionsThrow) {
     g.extensions.pop_back();
     ASSERT_EQ(std::string(g.extensions.back().name), std::string(ZE_COMMAND_QUEUE_NPU_EXT_NAME));

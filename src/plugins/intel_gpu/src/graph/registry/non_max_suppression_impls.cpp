@@ -63,7 +63,12 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<non_m
                 const size_t kKeyValue = kBatchNum * std::min(kClassNum, static_cast<size_t>(8)) * kNStreams;
                 return kKeyValue > 64;
         })
-        OV_GPU_GET_INSTANCE_CPU(non_max_suppression, shape_types::static_shape)
+        // The CPU implementation reads four coordinates per box and ignores the rotation, so it takes plain NMS only: a
+        // rotated NMS that the OCL implementation does not take gets no implementation rather than wrong boxes.
+        OV_GPU_GET_INSTANCE_CPU(non_max_suppression, shape_types::static_shape,
+            [](const program_node& node) {
+                return node.as<non_max_suppression>().get_primitive()->rotation == non_max_suppression::Rotation::NONE;
+            })
     };
 
     return impls;
