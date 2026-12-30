@@ -21,6 +21,7 @@
 #include "permute_inst.h"
 #include "concatenation_inst.h"
 #include "fully_connected_inst.h"
+#include "gemm_inst.h"
 #include "mvn_inst.h"
 #include "reduce_inst.h"
 #include "resample_inst.h"
@@ -897,5 +898,62 @@ TEST(reorder_inputs, two_connections_with_different_format) {
     ASSERT_NE(node.get_selected_impl(), nullptr);
     auto kernel_name = node.get_selected_impl()->get_kernel_name();
     ASSERT_EQ(kernel_name, "deformable_convolution_gpu_bfyx_opt");
+}
+
+TEST(reorder_inputs, f32_onednn_conv_to_ocl_gemm_plain_input) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        return;
+
+    const int64_t b = 32, ic = 16, oc = 32, y = 8, m = 4;
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    auto input = engine.allocate_memory({ ov::PartialShape{ b, ic, y, 1 }, data_types::f32, format::bfyx });
+    auto weights = engine.allocate_memory({ ov::PartialShape{ oc, ic, 1, 1 }, data_types::f32, format::bfyx });
+    auto in0 = engine.allocate_memory({ ov::PartialShape{ 1, m, oc }, data_types::f32, format::bfyx });
+
+    auto input_data = rg.generate_random_1d<float>(b * ic * y, -1, 1);
+    auto weights_data = rg.generate_random_1d<float>(oc * ic, -1, 1);
+    auto in0_data = rg.generate_random_1d<float>(m * oc, -1, 1);
+    set_values(input, input_data);
+    set_values(weights, weights_data);
+    set_values(in0, in0_data);
+
+    topology topology;
+    topology.add(input_layout("input", input->get_layout()));
+    topology.add(data("weights", weights));
+    topology.add(data("in0", in0));
+    topology.add(convolution("conv", input_info("input"), "weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+    topology.add(gemm("gemm", { input_info("in0"), input_info("conv") }, data_types::f32, false, false, 1.0f, 0.0f, 3, 3));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+
+    auto gemm_in1_fmt = network.get_primitive("gemm")->get_input_layout(1).format;
+    ASSERT_TRUE(format::is_simple_data_format(gemm_in1_fmt)) << gemm_in1_fmt.to_string();
+
+    auto outputs = network.execute();
+    auto out_mem = outputs.at("gemm").get_memory();
+    cldnn::mem_lock<float> out_ptr(out_mem, get_test_stream());
+    ASSERT_EQ(out_mem->count(), static_cast<size_t>(b * m * y));
+
+    for (int64_t bi = 0; bi < b; ++bi) {
+        for (int64_t mi = 0; mi < m; ++mi) {
+            for (int64_t yi = 0; yi < y; ++yi) {
+                float ref = 0.0f;
+                for (int64_t o = 0; o < oc; ++o) {
+                    float conv = 0.0f;
+                    for (int64_t i = 0; i < ic; ++i) {
+                        conv += input_data[(bi * ic + i) * y + yi] * weights_data[o * ic + i];
+                    }
+                    ref += in0_data[mi * oc + o] * conv;
+                }
+                ASSERT_NEAR(ref, out_ptr[(bi * m + mi) * y + yi], 1e-3f);
+            }
+        }
+    }
 }
 #endif

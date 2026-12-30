@@ -176,3 +176,66 @@ TEST(reduce_to_reshape, reduce_logical_or_to_reshape) {
     auto res = compare_functions(model, model_ref);
     ASSERT_TRUE(res.first) << res.second;
 }
+
+TEST(reduce_to_reshape, reduce_mean_to_reshape_6d) {
+    const Shape input_shape{1, 64, 1, 3, 4, 4};
+    const std::vector<int32_t> axis{2};
+    const Shape output_shape = get_output_shape(input_shape, axis);
+    auto model = create_model<op::v1::ReduceMean>(element::f32, input_shape, axis);
+    auto model_ref = create_ref_model(element::f32, input_shape, output_shape);
+
+    pass::Manager pass_manager;
+    pass_manager.register_pass<pass::InitNodeInfo>();
+    pass_manager.register_pass<pass::ConvertReduceToReshape>();
+    pass_manager.run_passes(model);
+
+    auto res = compare_functions(model, model_ref);
+    ASSERT_TRUE(res.first) << res.second;
+}
+
+TEST(reduce_to_reshape, reduce_max_to_reshape_7d) {
+    const Shape input_shape{2, 3, 1, 4, 5, 1, 3};
+    const std::vector<int32_t> axis{2, 5};
+    const Shape output_shape = get_output_shape(input_shape, axis);
+    auto model = create_model<op::v1::ReduceMax>(element::f32, input_shape, axis);
+    auto model_ref = create_ref_model(element::f32, input_shape, output_shape);
+
+    pass::Manager pass_manager;
+    pass_manager.register_pass<pass::InitNodeInfo>();
+    pass_manager.register_pass<pass::ConvertReduceToReshape>();
+    pass_manager.run_passes(model);
+
+    auto res = compare_functions(model, model_ref);
+    ASSERT_TRUE(res.first) << res.second;
+}
+
+TEST(reduce_to_reshape, reduce_sum_to_reshape_8d) {
+    const Shape input_shape{1, 3, 2, 4, 5, 2, 3, 2};
+    const std::vector<int32_t> axis{0};
+    const Shape output_shape = get_output_shape(input_shape, axis);
+    auto model = create_model<op::v1::ReduceSum>(element::f32, input_shape, axis);
+    auto model_ref = create_ref_model(element::f32, input_shape, output_shape);
+
+    pass::Manager pass_manager;
+    pass_manager.register_pass<pass::InitNodeInfo>();
+    pass_manager.register_pass<pass::ConvertReduceToReshape>();
+    pass_manager.run_passes(model);
+
+    auto res = compare_functions(model, model_ref);
+    ASSERT_TRUE(res.first) << res.second;
+}
+
+TEST(reduce_to_reshape, reduce_sum_to_reshape_6d_fail) {
+    const Shape input_shape{1, 64, 2, 3, 4, 4};
+    const std::vector<int32_t> axis{2};
+    auto model = create_model<op::v1::ReduceSum>(element::f32, input_shape, axis);
+    auto model_ref = model->clone();
+
+    pass::Manager pass_manager;
+    pass_manager.register_pass<pass::InitNodeInfo>();
+    pass_manager.register_pass<pass::ConvertReduceToReshape>();
+    pass_manager.run_passes(model);
+
+    auto res = compare_functions(model, model_ref);
+    ASSERT_TRUE(res.first) << res.second;
+}

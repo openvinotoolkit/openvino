@@ -31,25 +31,13 @@ static constexpr Property<bool> enable_startup_fallback{"ENABLE_STARTUP_FALLBACK
 static constexpr Property<bool> enable_runtime_fallback{"ENABLE_RUNTIME_FALLBACK"};
 
 /**
- * @brief auto device setting that enables compiling the model to the remaining candidate devices in the background,
- * after the actual device is ready, to populate cache blobs for faster device switching.
- * Enabling it disables ov::intel_auto::enable_startup_fallback and ov::intel_auto::enable_runtime_fallback.
- * Requires ov::cache_dir or ov::cache_path, otherwise compiling the model throws on every host. Ignored in
- * cumulative throughput mode, when there is no other candidate device, and when
- * ov::cache_blob_id is set. Devices are skipped when the cache path is a single-file cache (*.bin).
- * In dynamic device selection, an inactive device, including the initial device, releases its compiled model only
- * if it supports model caching and has a cache location with an existing blob. It is reloaded when selected again.
- *
- * When ov::device::priorities (or a device string such as "AUTO:GPU,NPU") is set, it determines the candidates;
- * otherwise AUTO discovers its usual eligible devices. For example, to warm up the cache for GPU and NPU, so that
- * the one not selected by AUTO is compiled in the background:
- * @code
- * core.compile_model(model,
- *                    "AUTO",
- *                    ov::device::priorities("GPU,NPU"),
- *                    ov::cache_dir("model_cache"),
- *                    ov::intel_auto::compile_for_all(true));
- * @endcode
+ * @brief auto device setting that compiles the model for the other candidate devices, including CPU, in the
+ * background to populate their cache blobs. It does not switch the current compiled model to another device.
+ * Requires ov::cache_dir or ov::cache_path and model caching support: compiling the model throws if a listed device
+ * has neither, while an AUTO-discovered one is dropped from the candidates.
+ * When active, startup and runtime fallbacks are disabled.
+ * Ignored in cumulative throughput mode, when ov::cache_blob_id is set, or when there is no other candidate.
+ * See the AUTO device selection article for details.
  */
 static constexpr Property<bool> compile_for_all{"COMPILE_FOR_ALL"};
 
