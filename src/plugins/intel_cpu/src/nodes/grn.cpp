@@ -62,8 +62,10 @@ void GRN::initSupportedPrimitiveDescriptors() {
         return;
     }
 
-    addSupportedPrimDesc({{LayoutType::ncsp, ov::element::f32, false, 0}},
-                         {{LayoutType::ncsp, ov::element::f32, false, 0}},
+    // Never run in place on a constant input (see Node::canBeInPlace()).
+    const int inPlace = getParentEdgeAt(0)->getParent()->isConstant() ? -1 : 0;
+    addSupportedPrimDesc({{LayoutType::ncsp, ov::element::f32, false, inPlace}},
+                         {{LayoutType::ncsp, ov::element::f32, false, inPlace}},
                          impl_desc_type::ref_any);
 }
 

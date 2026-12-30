@@ -113,6 +113,13 @@ OutputVector translate_conv_transpose_1d(const NodeContext& context) {
     const auto stride = context.get_attribute<int64_t>("stride");
     FRONT_END_OP_CONVERSION_CHECK(stride > 0, "CONV_TRANSPOSE_1D requires a positive stride");
     auto w = context.get_input(0), x = context.get_input(1);
+    // llama.cpp graphs carry rank-4 [1,IC,OC,K] weights and [1,1,IC,T] input (ggml asserts a matrix input).
+    const bool rank4 = x.get_partial_shape().rank() == 4;
+    const auto lead = i64_const({0});
+    if (w.get_partial_shape().rank() == 4)
+        w = std::make_shared<ov::op::v0::Squeeze>(w, lead);
+    if (rank4)
+        x = std::make_shared<ov::op::v0::Squeeze>(x, lead);
     FRONT_END_OP_CONVERSION_CHECK(w.get_partial_shape().rank() == 3 && x.get_partial_shape().rank() == 3,
                                   "CONV_TRANSPOSE_1D expects [IC,OC,K] weights and [B,IC,T] input");
     if (w.get_element_type() != x.get_element_type())
@@ -126,7 +133,9 @@ OutputVector translate_conv_transpose_1d(const NodeContext& context) {
                                                               ov::CoordinateDiff{0, 0},
                                                               ov::CoordinateDiff{0, 0},
                                                               ov::Strides{1, 1});
-    auto result = std::make_shared<ov::op::v0::Squeeze>(convolution, axis);
+    ov::Output<ov::Node> result = std::make_shared<ov::op::v0::Squeeze>(convolution, axis);
+    if (rank4)
+        result = std::make_shared<ov::op::v0::Unsqueeze>(result, lead);
     return rename_outputs_with_suffix({result}, context.get_name());
 }
 
@@ -163,7 +172,9 @@ OutputVector translate_upscale(const NodeContext& context) {
     return rename_outputs_with_suffix({result}, context.get_name());
 }
 
-OutputVector translate_conv_2d(const NodeContext& context) {
+namespace {
+
+OutputVector conv_2d(const NodeContext& context, bool depthwise) {
     num_inputs_check(context, 2, 2);
     const auto p = context.get_attribute<std::vector<int64_t>>("conv_params");
     FRONT_END_OP_CONVERSION_CHECK(p.size() == 6, "CONV_2D requires sx,sy,px,py,dx,dy");
@@ -179,7 +190,7 @@ OutputVector translate_conv_2d(const NodeContext& context) {
     const auto dilation = ov::Strides{size_t(p[5]), size_t(p[4])};
     const auto auto_pad =
         context.get_attribute<bool>("same_padding", false) ? ov::op::PadType::SAME_UPPER : ov::op::PadType::EXPLICIT;
-    if (context.get_attribute<bool>("depthwise", false)) {
+    if (depthwise) {
         const auto shape = w.get_partial_shape();
         FRONT_END_OP_CONVERSION_CHECK(shape.rank() == 4 && shape[1] == 1,
                                       "Depthwise CONV_2D expects [channels, 1, height, width] weights");
@@ -203,6 +214,17 @@ OutputVector translate_conv_2d(const NodeContext& context) {
     return rename_outputs_with_suffix(
         {std::make_shared<ov::op::v1::Convolution>(x, w, strides, pads, pads, dilation, auto_pad)},
         context.get_name());
+}
+
+}  // namespace
+
+OutputVector translate_conv_2d(const NodeContext& context) {
+    return conv_2d(context, context.get_attribute<bool>("depthwise", false));
+}
+
+// GGML_OP_CONV_2D_DW (conv_2d_dw_direct): [C, 1, KH, KW] weights, same "conv_params" as CONV_2D.
+OutputVector translate_conv_2d_dw(const NodeContext& context) {
+    return conv_2d(context, true);
 }
 
 OutputVector translate_win_part(const NodeContext& context) {

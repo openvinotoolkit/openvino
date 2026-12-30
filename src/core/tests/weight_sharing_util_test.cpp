@@ -4,6 +4,7 @@
 
 #include "openvino/core/weight_sharing_util.hpp"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "common_test_utils/common_utils.hpp"
@@ -16,6 +17,7 @@
 #include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/file_util.hpp"
+#include "openvino/util/memory.hpp"
 #include "openvino/util/mmap_object.hpp"
 #include "openvino/util/variant_visitor.hpp"
 
@@ -125,6 +127,27 @@ TEST_F(WeightShareExtensionTest, get_constant_source_buffer_check_id) {
     const auto src_desc = src_buffer->get_descriptor();
     ASSERT_TRUE(src_desc);
     EXPECT_NE(src_desc->get_id(), weight_sharing::invalid_source_id);
+}
+
+TEST_F(WeightShareExtensionTest, constant_from_mapped_memory_has_descriptor_of_shared_buffer) {
+    const auto w_path = test_dir / "weights.bin";
+    constexpr size_t size = 16;
+    create_test_weights_file(w_path, size);
+
+    const auto w_buffer = ov::load_mmap_object(w_path);
+    const auto wrapped = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(w_buffer->data(),
+                                                                                               w_buffer->size(),
+                                                                                               w_buffer);
+    auto constant = Constant(element::f32, Shape{size}, w_buffer);
+    auto wrapped_constant = Constant(element::f32, Shape{size}, wrapped);
+
+    EXPECT_EQ(constant.get_data_ptr(), w_buffer->data());
+    EXPECT_NE(weight_sharing::Extension::get_constant_source_id(constant), weight_sharing::invalid_source_id);
+    EXPECT_EQ(weight_sharing::Extension::get_constant_source_id(constant),
+              weight_sharing::Extension::get_constant_source_id(wrapped_constant));
+    EXPECT_EQ(weight_sharing::Extension::get_constant_id(constant),
+              weight_sharing::Extension::get_constant_id(wrapped_constant));
+    EXPECT_NE(weight_sharing::Extension::get_constant_source_buffer(constant), nullptr);
 }
 
 TEST_F(WeightShareExtensionTest, get_constant_sources_for_model_with_no_source_tags) {
@@ -428,6 +451,69 @@ TEST_F(WeightShareExtensionTest, get_buffer_by_mmap_oob_throws) {
     ctx.m_weight_registry[mmap_id.value()][const_id] = {0, 0x1000000000ULL, element::f32};
 
     OV_EXPECT_THROW(weight_sharing::get_buffer(ctx, mmap, const_id), ov::Exception, testing::_);
+}
+
+namespace {
+class PlainMutableBuffer : public ov::util::IMutableBuffer {
+public:
+    explicit PlainMutableBuffer(size_t size) : m_data(size) {}
+
+    const std::byte* data() const noexcept override {
+        return m_data.data();
+    }
+    std::byte* data() noexcept override {
+        return m_data.data();
+    }
+    size_t size() const noexcept override {
+        return m_data.size();
+    }
+    const ov::util::MemoryProperties& get_properties() const noexcept override {
+        return m_properties;
+    }
+
+    MOCK_METHOD(void, hint_evict, (size_t offset, size_t size), (noexcept, override));
+    MOCK_METHOD(ov::util::PrefetchToken, hint_prefetch, (size_t offset, size_t size), (noexcept, override));
+
+private:
+    std::vector<std::byte> m_data;
+    ov::util::MemoryProperties m_properties;
+};
+}  // namespace
+
+class WeightShareExtensionPlainBufferTest : public testing::Test {
+protected:
+    static constexpr size_t m_size = 4;
+    std::shared_ptr<PlainMutableBuffer> m_buffer = std::make_shared<PlainMutableBuffer>(m_size * sizeof(float));
+    std::shared_ptr<Constant> m_constant = std::make_shared<Constant>(element::f32, Shape{m_size}, m_buffer);
+};
+
+TEST_F(WeightShareExtensionPlainBufferTest, constant_has_no_source_ids_and_no_source_buffer) {
+    EXPECT_EQ(wsh::Extension::get_constant_source_id(*m_constant), wsh::invalid_source_id);
+    EXPECT_EQ(wsh::Extension::get_constant_id(*m_constant), wsh::invalid_constant_id);
+    EXPECT_EQ(wsh::Extension::get_constant_source_buffer(*m_constant), nullptr);
+}
+
+TEST_F(WeightShareExtensionPlainBufferTest, constant_is_not_set_in_weight_registry) {
+    wsh::WeightRegistry registry;
+
+    EXPECT_FALSE(wsh::Extension::set_constant_in_weight_registry(registry, *m_constant));
+    EXPECT_TRUE(registry.empty());
+}
+
+TEST_F(WeightShareExtensionPlainBufferTest, model_has_no_weight_registry_and_sources) {
+    const auto param = std::make_shared<Parameter>(element::f32, Shape{m_size});
+    const auto model = std::make_shared<ov::Model>(std::make_shared<Add>(param, m_constant)->outputs(), "Plain buffer");
+
+    EXPECT_TRUE(wsh::Extension::get_weight_registry(*model).empty());
+    EXPECT_TRUE(wsh::Extension::get_weight_sources(*model).empty());
+}
+
+TEST_F(WeightShareExtensionPlainBufferTest, memory_hints_are_not_forwarded_to_buffer) {
+    EXPECT_CALL(*m_buffer, hint_evict(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*m_buffer, hint_prefetch(testing::_, testing::_)).Times(0);
+
+    wsh::Extension::hint_evict(*m_constant);
+    EXPECT_FALSE(wsh::Extension::hint_prefetch(*m_constant).valid());
 }
 
 }  // namespace ov::test
