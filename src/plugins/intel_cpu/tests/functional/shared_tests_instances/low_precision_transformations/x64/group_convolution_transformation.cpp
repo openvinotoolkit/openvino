@@ -2,14 +2,27 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "low_precision_transformations/group_convolution_transformation.hpp"
+
 #include <vector>
 
-#include "low_precision_transformations/group_convolution_transformation.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "utils/precision_support.h"
 
 using namespace LayerTestsDefinitions;
 
 namespace {
+std::vector<GroupConvolutionTransformationParam> cpuParams(std::vector<GroupConvolutionTransformationParam> values) {
+    if (!ov::intel_cpu::hasAvx2Support()) {
+        for (auto& value : values) {
+            if (value.expectedKernelType == "u8" || value.expectedKernelType == "i8") {
+                value.expectedKernelType = "f32";
+            }
+        }
+    }
+    return values;
+}
+
 const std::vector<ov::element::Type> netPrecisions = {
         ov::element::f32
 };
@@ -86,7 +99,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_LPT, GroupConvolutionTransformation,
          ::testing::ValuesIn(netPrecisions),
          ::testing::Values(ov::test::utils::DEVICE_CPU),
          ::testing::ValuesIn(inputShapes),
-         ::testing::ValuesIn(params),
+         ::testing::ValuesIn(cpuParams(params)),
          ::testing::ValuesIn(addPrecisionPreserved)),
          GroupConvolutionTransformation::getTestCaseName);
 
@@ -136,7 +149,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_LPT, GroupConvolutionTransformation,
          ::testing::ValuesIn(netPrecisions),
          ::testing::Values(ov::test::utils::DEVICE_CPU),
          ::testing::ValuesIn(inputShapes),
-         ::testing::ValuesIn(params),
+         ::testing::ValuesIn(cpuParams(params)),
          ::testing::Values(false)),
          GroupConvolutionTransformation::getTestCaseName);
 }  // namespace test_values_4d
@@ -187,7 +200,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_LPT, GroupConvolutionTransformation,
          ::testing::ValuesIn(netPrecisions),
          ::testing::Values(ov::test::utils::DEVICE_CPU),
          ::testing::ValuesIn(inputShapes),
-         ::testing::ValuesIn(params),
+         ::testing::ValuesIn(cpuParams(params)),
          ::testing::Values(false)),
          GroupConvolutionTransformation::getTestCaseName);
 }  // namespace test_values_3d
@@ -281,9 +294,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_LPT, GroupConvolutionTransformation,
         ::testing::ValuesIn(netPrecisions),
         ::testing::Values(ov::test::utils::DEVICE_CPU),
         ::testing::ValuesIn(inputShapes),
-        ::testing::ValuesIn(params),
+        ::testing::ValuesIn(cpuParams(params)),
         ::testing::ValuesIn(addPrecisionPreserved)),
     GroupConvolutionTransformation::getTestCaseName);
 }  // namespace i8_3d
 }  // namespace
-

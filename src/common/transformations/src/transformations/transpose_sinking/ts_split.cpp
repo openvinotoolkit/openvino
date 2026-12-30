@@ -104,8 +104,8 @@ TSSplitForward::TSSplitForward() {
 
     create_pattern<v1::Split, v1::VariadicSplit>({0});
 
-    auto sinking_transformation = [OV_CAPTURE_CPY_AND_THIS](const std::shared_ptr<Node>& main_node,
-                                                            const TransposeInputsInfo& transpose_info) -> bool {
+    auto sinking_transformation = [=, this](const std::shared_ptr<Node>& main_node,
+                                            const TransposeInputsInfo& transpose_info) -> bool {
         auto split_axis_constant = as_type_ptr<v0::Constant>(main_node->input_value(1).get_node_shared_ptr());
         if (!split_axis_constant) {
             return false;
@@ -165,7 +165,7 @@ TSSplitBackward::TSSplitBackward() {
     auto transpose_label =
         pattern::wrap_type<v1::Transpose>({pattern::any_input(), transpose_const_label}, IsSplitSinked);
 
-    matcher_pass_callback matcher_pass_callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback matcher_pass_callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_to_output = m.get_pattern_value_map();
         auto transpose_label_node = pattern_to_output.at(transpose_label).get_node();
 
