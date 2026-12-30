@@ -8,6 +8,8 @@
 #include <openvino/core/model.hpp>
 #include <string>
 #include <transformations/convert_precision.hpp>
+#include <transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp>
+#include <transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp>
 #include <transformations/rt_info/disable_constant_folding.hpp>
 #include <transformations/rt_info/disable_precision_conversion.hpp>
 #include <tuple>
@@ -224,6 +226,8 @@ protected:
         TransformationTestsF::SetUp();
         manager.register_pass<DisableFP16CompForGaussianTopK>();
         precisions_map fp_convert_precision_map = {{ov::element::f32, ov::element::f16}};
+        manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
         manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map,
                                                           type_to_fuse_map{},
                                                           true,   // keep_precision_sensitive_in_fp32

@@ -63,7 +63,8 @@ public:
     // can detect and reject descriptors produced by a different build.
     // v2: added the compile-time runtime tag (rt=) to partition OCL/ZE blobs.
     // v3: custom primitives persist dispatch rules and their shape-inference operation.
-    static constexpr uint32_t runtime_requirements_version = 3;
+    // v4: rope primitive persists config.cos_sin_ndims.
+    static constexpr uint32_t runtime_requirements_version = 4;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
     // the importer reject blobs that lack it (e.g. produced by an OpenVINO build predating this
