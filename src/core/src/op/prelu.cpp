@@ -4,6 +4,8 @@
 
 #include "openvino/op/prelu.hpp"
 
+#include <algorithm>
+
 #include "element_visitor.hpp"
 #include "itt.hpp"
 #include "openvino/reference/prelu.hpp"
@@ -25,6 +27,27 @@ struct Evaluate : element::NoAction<bool> {
         return true;
     }
 };
+
+// Whether `slope_shape` broadcasts to `arg_shape` without growing it, following the slope handling in
+// reference::prelu.
+bool slope_fits_arg(const Shape& arg_shape, const Shape& slope_shape) {
+    const auto channel_dim_idx = arg_shape.size() > 1 ? 1 : 0;
+    if (!arg_shape.empty() && slope_shape.size() == 1 && arg_shape[channel_dim_idx] == slope_shape[0]) {
+        return true;
+    }
+    const auto extra_rank = slope_shape.size() > arg_shape.size() ? slope_shape.size() - arg_shape.size() : 0;
+    return std::all_of(slope_shape.begin(),
+                       slope_shape.begin() + extra_rank,
+                       [](size_t dim) {
+                           return dim == 1;
+                       }) &&
+           std::equal(slope_shape.rbegin(),
+                      slope_shape.rend() - extra_rank,
+                      arg_shape.rbegin(),
+                      [](size_t slope, size_t arg) {
+                          return slope == 1 || slope == arg;
+                      });
+}
 }  // namespace prelu
 
 namespace v0 {
@@ -52,6 +75,9 @@ bool PRelu::evaluate(TensorVector& outputs, const TensorVector& inputs) const {
 
     auto& out = outputs[0];
     const auto& arg_shape = inputs[0].get_shape();
+    if (!prelu::slope_fits_arg(arg_shape, inputs[1].get_shape())) {
+        return false;
+    }
     out.set_shape(arg_shape);
 
     using namespace ov::element;
