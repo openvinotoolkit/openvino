@@ -51,6 +51,8 @@ public:
 
     bool canBeInPlace() const override;
     bool created() const override;
+    bool neverExecute() const override;
+    bool isExecutable() const override;
 
     // if generator is set, it would execute generated code otherwise it would fallback to nGraph reference
     void execute(const dnnl::stream& strm) override;
@@ -124,6 +126,9 @@ private:
     mutable std::vector<VectorDims> in_shapes;
 
     std::shared_ptr<SubgraphBaseExecutor> execPtr = nullptr;
+    // Unlowered body saved only for dynamic domain-sensitive subgraphs so runtime empty inputs
+    // with non-empty outputs (e.g. MHA with kv_len == 0) can evaluate accurately instead of skipping.
+    std::shared_ptr<ov::Model> m_fallback_body = nullptr;
 };
 
 }  // namespace ov::intel_cpu::node

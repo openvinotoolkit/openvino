@@ -480,6 +480,22 @@ ov::snippets::pass::TokenizeMHASnippets::TokenizeMHASnippets(const Config& confi
             }
 
             /* ======= Plugin related checks ========= */
+            const auto has_static_zero_dim = [](const std::shared_ptr<Node>& n) {
+                for (const auto& in : n->inputs()) {
+                    const auto& pshape = in.get_partial_shape();
+                    if (pshape.rank().is_static() &&
+                        std::any_of(pshape.cbegin(), pshape.cend(), [](const Dimension& d) {
+                            return d.is_static() && d.get_length() == 0;
+                        })) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (std::any_of(ordered_ops.cbegin(), ordered_ops.cend(), has_static_zero_dim)) {
+                return false;
+            }
+
             const bool is_dynamic =
                 std::any_of(ordered_ops.cbegin(), ordered_ops.cend(), [](const std::shared_ptr<Node>& n) {
                     return n->is_dynamic();

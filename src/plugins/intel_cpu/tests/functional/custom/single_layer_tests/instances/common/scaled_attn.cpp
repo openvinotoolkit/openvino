@@ -91,6 +91,46 @@ INSTANTIATE_TEST_SUITE_P(smoke_ScaledAttn_CPU,
                          params,
                          ScaledAttnLayerCPUTest::getTestCaseName);
 
+const std::vector<std::vector<InputShape>> emptyKVShapes{
+    // Dynamic KV length including empty-first, non-empty, and empty-after-non-empty
+    {
+        {ov::test::InputShape{ov::PartialShape{-1, 8, -1, 64},
+            {ov::Shape{1, 8, 10, 64}, ov::Shape{1, 8, 4, 64}, ov::Shape{1, 8, 10, 64}}}
+        },
+        {ov::test::InputShape{ov::PartialShape{-1, 8, -1, 64},
+            {ov::Shape{1, 8, 0, 64}, ov::Shape{1, 8, 6, 64}, ov::Shape{1, 8, 0, 64}}}
+        },
+        {ov::test::InputShape{ov::PartialShape{-1, 8, -1, -1},
+            {ov::Shape{1, 8, 10, 0}, ov::Shape{1, 8, 4, 6}, ov::Shape{1, 8, 10, 0}}}
+        },
+    },
+    // Static zero KV length with dynamic Q
+    {
+        {ov::test::InputShape{ov::PartialShape{1, 8, -1, 64},
+            {ov::Shape{1, 8, 4, 64}}}
+        },
+        {ov::test::InputShape{ov::PartialShape{1, 8, 0, 64},
+            {ov::Shape{1, 8, 0, 64}}}
+        },
+        {ov::test::InputShape{ov::PartialShape{1, 8, -1, 0},
+            {ov::Shape{1, 8, 4, 0}}}
+        },
+    },
+};
+
+const auto emptyKVParams = testing::Combine(testing::Values(ElementType::f32, ElementType::bf16),
+                                            testing::ValuesIn(emptyKVShapes),
+                                            testing::Values(true, false),
+                                            testing::Values(false),
+                                            testing::Values(true, false),
+                                            testing::Values(ov::test::utils::DEVICE_CPU),
+                                            testing::Values(cpuSpec));
+
+INSTANTIATE_TEST_SUITE_P(smoke_ScaledAttn_EmptyKV_CPU,
+                         ScaledAttnLayerCPUTest,
+                         emptyKVParams,
+                         ScaledAttnLayerCPUTest::getTestCaseName);
+
 }  // namespace ScaledAttn
 }  // namespace test
 }  // namespace ov

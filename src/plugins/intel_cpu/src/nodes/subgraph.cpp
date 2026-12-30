@@ -23,10 +23,13 @@
 #include "nodes/executors/subgraph.hpp"
 #include "nodes/node_config.h"
 #include "onednn/iml_type_mapper.h"
+#include "openvino/core/model.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/parallel.hpp"
+#include "openvino/core/shape.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/runtime/tensor.hpp"
 #include "shape_inference/custom/subgraph.hpp"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "snippets/lowered/pass/pass_config.hpp"
@@ -260,6 +263,21 @@ Subgraph::Subgraph(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr
     // Note: we have to update shapeInfer, so it uses the per-thread op::Subgraph copy
     shapeInference = SnippetShapeInferFactory(subgraph_attrs->snippet).makeShapeInfer();
     is_dynamic = isDynamicNgraphNode(op);
+    if (is_dynamic && has_domain_sensitive_ops() && tmp_snippet->body_ptr()) {
+        const auto cloned = tmp_snippet->body_ptr()->clone();
+        // Snippets' custom Result subclass overrides evaluate() to return false; wrap outputs in plain v0::Result.
+        ov::ResultVector results;
+        results.reserve(cloned->get_results().size());
+        for (const auto& res : cloned->get_results()) {
+            results.push_back(std::make_shared<ov::op::v0::Result>(res->input_value(0)));
+        }
+        m_fallback_body = std::make_shared<ov::Model>(results, cloned->get_parameters());
+        // Subgraph parameter shapes may carry static broadcast/scalar forms that differ from runtime
+        // BlockedMemoryDesc dims (e.g. scalar {} vs {1}); allow evaluate() to accept runtime tensor shapes.
+        for (const auto& param : m_fallback_body->get_parameters()) {
+            param->set_partial_shape(ov::PartialShape::dynamic());
+        }
+    }
 }
 
 uint64_t Subgraph::getBodyHash(const std::shared_ptr<snippets::op::Subgraph>& snippet) {
@@ -911,6 +929,9 @@ void Subgraph::optimizeIR() {
 }
 
 void Subgraph::prepareParams() {
+    if (hasEmptyInputTensors()) {
+        return;
+    }
 #if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64) || defined(OPENVINO_ARCH_RISCV64)
     const auto& cache = context->getSnippetsParamsCache();
 
@@ -1034,7 +1055,42 @@ bool Subgraph::created() const {
     return getType() == Type::Subgraph;
 }
 
+bool Subgraph::neverExecute() const {
+    return m_fallback_body ? getSelectedPrimitiveDescriptor()->hasZeroOutputDims() : Node::neverExecute();
+}
+
+bool Subgraph::isExecutable() const {
+    return m_fallback_body ? !hasEmptyOutputTensors() : Node::isExecutable();
+}
+
 void Subgraph::execute(const dnnl::stream& strm) {
+    if (hasEmptyInputTensors()) {
+        CPU_NODE_ASSERT(m_fallback_body, "Can't execute Subgraph node with empty input tensors.");
+        const size_t num_inputs = m_fallback_body->get_parameters().size();
+        const size_t num_outputs = m_fallback_body->get_results().size();
+        ov::TensorVector inputs;
+        ov::TensorVector outputs;
+        inputs.reserve(num_inputs);
+        outputs.reserve(num_outputs);
+        auto make_tensor = [](const MemoryPtr& mem) {
+            const auto prec = mem->getDesc().getPrecision();
+            const auto& dims = mem->getStaticDims();
+            const ov::Shape shape(dims.begin(), dims.end());
+            if (mem->getSize() == 0) {
+                return ov::Tensor(prec, shape);
+            }
+            return ov::Tensor(prec, shape, mem->getData());
+        };
+        for (size_t i = 0; i < num_inputs; ++i) {
+            inputs.push_back(make_tensor(getSrcMemoryAtPort(i)));
+        }
+        for (size_t i = 0; i < num_outputs; ++i) {
+            outputs.push_back(make_tensor(getDstMemoryAtPort(i)));
+        }
+        CPU_NODE_ASSERT(m_fallback_body->evaluate(outputs, inputs),
+                        "Fallback evaluation failed for Subgraph node with empty input tensors.");
+        return;
+    }
     CPU_NODE_ASSERT(execPtr, "Can't execute Subgraph node. Primitive didn't created");
     execPtr->execute(strm, srcMemPtrs, dstMemPtrs);
 }
