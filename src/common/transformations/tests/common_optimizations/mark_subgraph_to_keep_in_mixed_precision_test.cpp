@@ -4,6 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
+#include <string>
+
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
@@ -22,13 +25,20 @@
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/op/sqrt.hpp"
+#include "openvino/op/tensor_iterator.hpp"
 #include "openvino/op/tile.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
 #include "openvino/opsets/opset2_decl.hpp"
+#include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
+#include "ov_ops/type_relaxed.hpp"
 #include "transformations/convert_precision.hpp"
+#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
+#include "transformations/fp16_compression/mark_floatpoint_range.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
@@ -38,6 +48,105 @@ using namespace std;
 using namespace ov::opset10;
 
 namespace v0 = ov::op::v0;
+
+class SquarePrecisionTests : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        // The runtime-key comparator does not detect unexpected keys.
+        ASSERT_EQ(is_conversion_disabled(checked_node, element::f16), expected_disabled);
+    }
+
+    shared_ptr<Node> checked_node;
+    bool expected_disabled = false;
+};
+
+TEST_F(SquarePrecisionTests, MarkSquareForMixedPrecision) {
+    auto input = make_shared<Parameter>(element::f32, PartialShape::dynamic());
+    auto square = make_shared<Multiply>(input, input);
+    checked_node = square;
+    expected_disabled = true;
+    model = make_shared<Model>(OutputVector{square}, ParameterVector{input});
+    model_ref = model->clone();
+    disable_conversion(model_ref->get_results().at(0)->input_value(0).get_node_shared_ptr(), element::f16);
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkSquareOnQuantizedPath) {
+    auto input = make_shared<Parameter>(element::f32, Shape{1, 16});
+    auto low = Constant::create(element::f32, Shape{}, {-1000.0f});
+    auto high = Constant::create(element::f32, Shape{}, {1000.0f});
+    auto fq = make_shared<FakeQuantize>(input, low, high, low, high, 256);
+    auto square = make_shared<Multiply>(fq, fq);
+    checked_node = square;
+    model = make_shared<Model>(OutputVector{square}, ParameterVector{input});
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkSquareAfterReshapeOnQuantizedPath) {
+    auto input = make_shared<Parameter>(element::f32, Shape{1, 16});
+    auto low = Constant::create(element::f32, Shape{}, {-1000.0f});
+    auto high = Constant::create(element::f32, Shape{}, {1000.0f});
+    auto fq = make_shared<FakeQuantize>(input, low, high, low, high, 256);
+    auto shape = Constant::create(element::i64, Shape{2}, {2, 8});
+    auto reshape = make_shared<Reshape>(fq, shape, false);
+    auto quantized_square = make_shared<Multiply>(reshape, reshape);
+    auto square = make_shared<Multiply>(input, input);
+    checked_node = quantized_square;
+    model = make_shared<Model>(OutputVector{quantized_square, square}, ParameterVector{input});
+    model_ref = model->clone();
+    disable_conversion(model_ref->get_results().at(1)->input_value(0).get_node_shared_ptr(), element::f16);
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkMultiplyOfDifferentInputs) {
+    auto input = make_shared<Parameter>(element::f32, Shape{1, 16});
+    auto other = make_shared<Parameter>(element::f32, Shape{1, 16});
+    auto multiply = make_shared<Multiply>(input, other);
+    checked_node = multiply;
+    model = make_shared<Model>(OutputVector{multiply}, ParameterVector{input, other});
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkMultiplyOfDifferentOutputs) {
+    auto input = make_shared<Parameter>(element::f32, Shape{2, 16});
+    auto axis = Constant::create(element::i64, Shape{}, {0});
+    auto split = make_shared<ov::op::v1::Split>(input, axis, 2);
+    auto multiply = make_shared<Multiply>(split->output(0), split->output(1));
+    checked_node = multiply;
+    model = make_shared<Model>(OutputVector{multiply}, ParameterVector{input});
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkNonF32Square) {
+    auto input = make_shared<Parameter>(element::i32, Shape{1, 16});
+    auto square = make_shared<Multiply>(input, input);
+    checked_node = square;
+    model = make_shared<Model>(OutputVector{square}, ParameterVector{input});
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkF16SquareWithF32Output) {
+    auto input = make_shared<Parameter>(element::f16, Shape{1, 16});
+    auto square =
+        make_shared<ov::op::TypeRelaxed<ov::op::v1::Multiply>>(element::TypeVector{element::f16, element::f16},
+                                                               element::TypeVector{element::f32},
+                                                               input,
+                                                               input);
+    checked_node = square;
+    model = make_shared<Model>(OutputVector{square}, ParameterVector{input});
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkF32SquareWithF16Output) {
+    auto input = make_shared<Parameter>(element::f32, Shape{1, 16});
+    auto square =
+        make_shared<ov::op::TypeRelaxed<ov::op::v1::Multiply>>(element::TypeVector{element::f32, element::f32},
+                                                               element::TypeVector{element::f16},
+                                                               input,
+                                                               input);
+    checked_node = square;
+    model = make_shared<Model>(OutputVector{square}, ParameterVector{input});
+}
+
 TEST(TransformationTests, keep_precission_sensitive_fp32_1) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
@@ -1383,5 +1492,174 @@ TEST_F(TransformationTestsF, MarkRandomUniformAsPrecisionSensitive) {
     type_to_fuse_map empty_fuse_map;
 
     model_ref = model->clone();
+    manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
     manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map, empty_fuse_map, true, false, true);
 }
+
+namespace {
+
+class MarkAndAlignTests : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::AlignMixedFP32FP16Types>();
+    }
+
+    // Exp -> ReduceMean is a precision-sensitive path
+    static std::shared_ptr<Model> getModel(bool is_marked) {
+        auto param = make_shared<Parameter>(element::f32, Shape{1, 1, 4});
+        auto exp = make_shared<Exp>(param);
+        auto mean = make_shared<ReduceMean>(exp, Constant::create(element::i64, Shape{1}, {2}), true);
+        return wrapIntoTensorIterator(param, make_shared<Result>(mean), is_marked);
+    }
+
+    static std::shared_ptr<Model> getModelRef(bool is_marked) {
+        auto param = make_shared<Parameter>(element::f32, Shape{1, 1, 4});
+        auto decompressed_to_f32 = make_shared<Convert>(param, element::f32);
+        disable_conversion(decompressed_to_f32, element::f16);
+        pass::disable_constant_folding(decompressed_to_f32);
+        auto exp = make_shared<Exp>(decompressed_to_f32);
+        disable_conversion(exp, element::f16);
+        auto mean = make_shared<ReduceMean>(exp, Constant::create(element::i64, Shape{1}, {2}), true);
+        disable_conversion(mean, element::f16);
+        auto compressed_to_f16 = make_shared<Convert>(mean, element::f32);
+        pass::disable_constant_folding(compressed_to_f16);
+        return wrapIntoTensorIterator(param, make_shared<Result>(compressed_to_f16), is_marked);
+    }
+
+private:
+    // TensorIterator, because FunctionsComparator compares the bodies of SubGraphOp only
+    static std::shared_ptr<Model> wrapIntoTensorIterator(const std::shared_ptr<Parameter>& body_param,
+                                                         const std::shared_ptr<Result>& body_result,
+                                                         bool is_marked) {
+        auto input = make_shared<Parameter>(element::f32, Shape{2, 1, 4});
+        auto tensor_iterator = make_shared<TensorIterator>();
+        tensor_iterator->set_body(make_shared<Model>(OutputVector{body_result}, ParameterVector{body_param}));
+        tensor_iterator->set_sliced_input(body_param, input, 0, 1, 1, -1, 0);
+        auto output = tensor_iterator->get_concatenated_slices(body_result, 0, 1, 1, -1, 0);
+        if (is_marked) {
+            // ConvertPrecision still enters the body of such a node, when another conversion pair is left for it
+            disable_conversion(tensor_iterator, element::f32, element::f16);
+        }
+        return make_shared<Model>(OutputVector{make_shared<Result>(output)}, ParameterVector{input});
+    }
+};
+
+}  // namespace
+
+TEST_F(MarkAndAlignTests, ProcessBodyOfTensorIterator) {
+    model = getModel(false);
+    model_ref = getModelRef(false);
+}
+
+TEST_F(MarkAndAlignTests, ProcessBodyOfMarkedTensorIterator) {
+    model = getModel(true);
+    model_ref = getModelRef(true);
+}
+
+namespace {
+
+class MarkSugraphsTests : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        // FunctionsComparator reports only the rt_info keys of model_ref that are missing in model,
+        // so a temporary key left in the transformed body is not detected by the comparison
+        for (const auto& node : model->get_ops()) {
+            if (const auto tensor_iterator = as_type_ptr<TensorIterator>(node)) {
+                for (const auto& body_node : tensor_iterator->get_function()->get_ops()) {
+                    EXPECT_FALSE(pass::is_range_path(body_node)) << body_node;
+                }
+            }
+        }
+    }
+
+    // The body has no f32, but the parent has
+    static std::shared_ptr<Model> getModel(bool is_marked) {
+        auto body_param = make_shared<Parameter>(element::bf16, Shape{1, 1, 4});
+        auto begin = Constant::create(element::bf16, Shape{}, {0.f});
+        auto end = Constant::create(element::bf16, Shape{}, {8.f});
+        auto step = Constant::create(element::bf16, Shape{}, {1.f});
+        auto range = make_shared<op::v4::Range>(begin, end, step, element::bf16);
+        if (is_marked) {
+            for (const auto& node : NodeVector{begin, end, step, range}) {
+                disable_conversion(node, element::f16);
+            }
+        }
+        auto body_result = make_shared<Result>(range);
+        auto tensor_iterator = make_shared<TensorIterator>();
+        tensor_iterator->set_body(make_shared<Model>(OutputVector{body_result}, ParameterVector{body_param}));
+        auto input = make_shared<Parameter>(element::bf16, Shape{2, 1, 4});
+        tensor_iterator->set_sliced_input(body_param, input, 0, 1, 1, -1, 0);
+        auto output = tensor_iterator->get_iter_value(body_result, -1);
+        auto f32_param = make_shared<Parameter>(element::f32, Shape{1});
+        return make_shared<Model>(OutputVector{make_shared<Result>(output), make_shared<Result>(f32_param)},
+                                  ParameterVector{input, f32_param});
+    }
+};
+
+}  // namespace
+
+TEST_F(MarkSugraphsTests, ErasesTemporaryMarkersInBodyWithoutF32) {
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+struct NoF32Case {
+    std::string name;
+    std::function<std::shared_ptr<Model>()> getModel;
+};
+
+// ConvertPrecision(f32 -> f16) doesn't change a model without f32 tensors, so the passes must leave it as is
+class MarkAndAlignSkipModelWithoutF32 : public testing::WithParamInterface<NoF32Case>, public MarkAndAlignTests {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<NoF32Case>& info) {
+        return info.param.name;
+    }
+
+protected:
+    void SetUp() override {
+        MarkAndAlignTests::SetUp();
+        model = GetParam().getModel();
+    }
+};
+
+TEST_P(MarkAndAlignSkipModelWithoutF32, ModelIsNotChanged) {}
+
+INSTANTIATE_TEST_SUITE_P(
+    TransformationTests,
+    MarkAndAlignSkipModelWithoutF32,
+    testing::Values(NoF32Case{"BF16_ExpInReduceOpPath",
+                              [] {
+                                  auto input = make_shared<Parameter>(element::bf16, Shape{1, 4});
+                                  auto exp = make_shared<Exp>(input);
+                                  auto mean =
+                                      make_shared<ReduceMean>(exp, Constant::create(element::i64, Shape{1}, {1}), true);
+                                  return make_shared<Model>(OutputVector{mean}, ParameterVector{input});
+                              }},
+                    NoF32Case{"BF16_Range",
+                              [] {
+                                  auto range =
+                                      make_shared<op::v4::Range>(Constant::create(element::bf16, Shape{}, {0.f}),
+                                                                 Constant::create(element::bf16, Shape{}, {8.f}),
+                                                                 Constant::create(element::bf16, Shape{}, {1.f}),
+                                                                 element::bf16);
+                                  return make_shared<Model>(OutputVector{range}, ParameterVector{});
+                              }},
+                    NoF32Case{"F16_DivWithEps",
+                              [] {
+                                  auto input_1 = make_shared<Parameter>(element::f16, PartialShape::dynamic(3));
+                                  auto input_2 = make_shared<Parameter>(element::f16, PartialShape::dynamic(3));
+                                  auto add =
+                                      make_shared<Add>(input_2, Constant::create(element::f16, Shape{1}, {1.0e-5f}));
+                                  auto divide = make_shared<Divide>(input_1, add);
+                                  return make_shared<Model>(OutputVector{divide}, ParameterVector{input_1, input_2});
+                              }}),
+    MarkAndAlignSkipModelWithoutF32::getTestCaseName);
