@@ -10,10 +10,29 @@
 #include "test_utils.h"
 
 #include "intel_gpu/runtime/format.hpp"
+#include "intel_gpu/primitives/fully_connected.hpp"
 #include "graph/impls/onednn/utils.hpp"
 
 using namespace cldnn;
 using namespace cldnn::onednn;
+
+TEST(onednn_fc_decompression, distinguish_leading_batch_from_legacy_padding) {
+    const fully_connected fc("fc", input_info("input"), "weights", "", "scale", "", data_types::f16, 3, 2);
+    const layout weights(ov::PartialShape{4, 64}, data_types::u8, format::bfyx);
+    const layout per_channel(ov::PartialShape{1, 4, 1}, data_types::f16, format::bfyx);
+    for (const bool new_shape_infer : {false, true}) {
+        const auto params = get_fc_decompression_params(fc, weights, per_channel, true, new_shape_infer);
+        EXPECT_EQ(params.group_count, 1);
+        EXPECT_EQ(params.mask, 0b100);
+        EXPECT_TRUE(params.groups().empty());
+    }
+
+    const layout padded_groups(data_types::f16, format::bfyx, tensor{1, 4, 1, 1});
+    const auto params = get_fc_decompression_params(fc, weights, padded_groups, true, false);
+    EXPECT_EQ(params.group_count, 4);
+    EXPECT_EQ(params.mask, 0b011);
+    EXPECT_EQ(params.groups(), (dnnl::memory::dims{16, 1}));
+}
 
 struct dnnl_desc_params {
     // Descriptor info to test

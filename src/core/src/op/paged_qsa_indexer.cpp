@@ -103,29 +103,44 @@ void PagedQSAIndexer::validate_and_infer_types() {
                           raw_index_keys_ps.rank().is_dynamic() || raw_index_keys_ps.size() == 2,
                           "PagedQSAIndexer expects a rank-2 [tokens, H_ik*D_idx] raw_index_keys input, got ",
                           raw_index_keys_ps);
-    // All floating-point inputs must share one element type.
-    element::Type float_et = element::dynamic;
+    // Activations and writable caches may use different precisions. Backend passes select and enforce the cache
+    // precision independently, while the activation ports still share one precision within the operation.
+    element::Type activation_et = element::dynamic;
     for (const auto idx : {InputIdx::INDEX_QUERY,
                            InputIdx::RAW_INDEX_KEYS,
                            InputIdx::ROPE_COS,
                            InputIdx::ROPE_SIN,
-                           InputIdx::BLOCK_INDEX_KEYS_CACHE,
-                           InputIdx::INDEX_KEY_CACHE,
                            InputIdx::Q_NORM_WEIGHT,
-                           InputIdx::K_NORM_WEIGHT,
-                           InputIdx::INDEX_BLOCK_ROPE_CACHE}) {
+                           InputIdx::K_NORM_WEIGHT}) {
+        const auto& in_et = get_input_element_type(idx);
+        NODE_VALIDATION_CHECK(
+            this,
+            element::Type::merge(activation_et, activation_et, in_et),
+            "PagedQSAIndexer expects all floating-point activation inputs to share one element type; input ",
+            idx,
+            " is ",
+            in_et);
+    }
+    NODE_VALIDATION_CHECK(this,
+                          activation_et.is_dynamic() || activation_et.is_real(),
+                          "PagedQSAIndexer expects floating-point activation inputs, got ",
+                          activation_et);
+
+    element::Type cache_et = element::dynamic;
+    for (const auto idx :
+         {InputIdx::BLOCK_INDEX_KEYS_CACHE, InputIdx::INDEX_KEY_CACHE, InputIdx::INDEX_BLOCK_ROPE_CACHE}) {
         const auto& in_et = get_input_element_type(idx);
         NODE_VALIDATION_CHECK(this,
-                              element::Type::merge(float_et, float_et, in_et),
-                              "PagedQSAIndexer expects all floating-point inputs to share one element type; input ",
+                              element::Type::merge(cache_et, cache_et, in_et),
+                              "PagedQSAIndexer expects all cache inputs to share one element type; input ",
                               idx,
                               " is ",
                               in_et);
     }
     NODE_VALIDATION_CHECK(this,
-                          float_et.is_dynamic() || float_et.is_real(),
-                          "PagedQSAIndexer expects floating-point inputs, got ",
-                          float_et);
+                          cache_et.is_dynamic() || cache_et.is_real(),
+                          "PagedQSAIndexer expects floating-point cache inputs, got ",
+                          cache_et);
 
     // The kernels read every integer input as int32_t.
     for (const auto idx :

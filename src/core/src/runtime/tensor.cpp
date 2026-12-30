@@ -6,6 +6,7 @@
 
 #include <fstream>
 #include <numeric>
+#include <span>
 
 #include "openvino/core/except.hpp"
 #include "openvino/core/memory_util.hpp"
@@ -220,7 +221,7 @@ size_t get_size_for_mapping(const ov::element::Type& element_type, const ov::Par
                         partial_shape);
         return *memory_size;
     } else {
-        return auto_size;
+        return std::dynamic_extent;
     }
 }
 
