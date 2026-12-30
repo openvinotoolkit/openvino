@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-30-15-38-46-073-52726124709",
+  "timestamp": "2026-12-30T15:38:46Z",
+  "run_id": "52726124709",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52726124709",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "7ade8a28cba2f85f5a69a6c16e75848a32e40b97",
+  "pr_number": "41124",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41124",
+  "author": null,
+  "category": "Code Issue",
+  "title": "CoreThreadingCpuMultiAppThreadSyncTest fails: CPU reports 2 streams instead of requested 4 on Windows runner",
+  "signature": "CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams: Expected equality numThreads(4) vs compiled num_streams(2)|Code Issue",
+  "signature_hash": "5f19aa32669f42ce",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "1 of 181294 CPU func tests fails: CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams/PERF_COUNT=YES at core_threading_tests.cpp:71 (num_streams 2 != 4); parallel runner reports failed counter 1"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because the CPU functional tests job failed; downstream symptom only"
+    }
+  ],
+  "key_errors": [
+    "core_threading_tests.cpp(71): error: Expected equality of these values:\n  static_cast<int32_t>(numThreads)\n    Which is: 4\n  compiledModel.get_property(ov::num_streams)\n    Which is: 2",
+    "[  FAILED  ] CPU/CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams/targetDevice=CPU_config=PERF_COUNT=YES_ (81 ms)\nERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Not localized to the failing commit. The test compiles with ov::num_streams set to 4 and asserts that compiled_model.get_property(ov::num_streams) returns 4. The CPU plugin returned 2. Stream count is resolved from host topology in src/plugins/intel_cpu/src/cpu_streams_calculation.cpp (streams_info_table), so the hard-coded expectation of 4 streams appears to depend on the core and hyper-thread layout of the aks-win-8-cores-16gb-test runner. The failing commit 7ade8a28 (#41124) changes only src/plugins/intel_gpu according to the pre-analysis snapshot (6 files) and does not touch intel_cpu or this test, so it is unlikely to be the direct cause. The exact clamp that reduced 4 to 2 on this runner was not verified.",
+  "reproduction_steps": "1. Build the CPU functional tests (ov_cpu_func_tests) on a Windows host per docs/dev/build.md.\n2. Run: ov_cpu_func_tests.exe --gtest_filter=CPU/CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams/*\n3. Print the resolved stream count and streams_info_table for num_streams=4 with PERF_COUNT=YES, and compare the host core and hyper-thread topology. Reproducing on a machine with the same topology as aks-win-8-cores-16gb-test is needed to confirm the cause.",
+  "recommended_actions": [
+    "Log streams_info_table and the host core and hyper-thread topology on aks-win-8-cores-16gb-test during this test to confirm why 4 requested streams resolve to 2.",
+    "Decide whether the test should derive the expected stream count from the host (for example min(4, available streams)) instead of hard-coding 4.",
+    "Re-run the job once to determine whether the failure is deterministic on this runner or a flake.",
+    "Route to the intel_cpu test owner for triage. Do not revert commit 7ade8a28 on this evidence, because it touches only intel_gpu."
+  ],
+  "prevention_strategies": "Do not hard-code stream counts in CPU functional tests that depend on host core topology. Derive the expected value from the plugin's resolved streams, or gate the assertion on the number of streams the host can provide.",
+  "historical_context": "No prior investigation matches signature 5f19aa32669f42ce; recorded as a first occurrence. Two earlier AUTO-plugin investigations (signature 84bb750d9a41099b) also involve stream counts, but they cover a different test and failure."
+}

@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams: Expected equality numThreads(4) vs compiled num_streams(2)|Code Issue",
+  "signature_hash": "5f19aa32669f42ce",
+  "title": "CoreThreadingCpuMultiAppThreadSyncTest fails: CPU reports 2 streams instead of requested 4 on Windows runner",
+  "category": "Code Issue",
+  "count": 1,
+  "first_seen": "2026-12-30T15:38:46Z",
+  "last_seen": "2026-12-30T15:38:46Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52726124709"
+  ],
+  "affected_commits": [
+    "7ade8a28cba2f85f5a69a6c16e75848a32e40b97"
+  ],
+  "recent_timestamps": [
+    "2026-12-30T15:38:46Z"
+  ]
+}
