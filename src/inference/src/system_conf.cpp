@@ -5,6 +5,7 @@
 #include "openvino/runtime/system_conf.hpp"
 
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -19,6 +20,11 @@
 #    include <sched.h>
 #endif
 
+#ifdef _WIN32
+#    define WIN32_LEAN_AND_MEAN
+#    include <windows.h>
+#endif
+
 #if !defined(BARE_METAL) && !defined(__APPLE__) && !defined(__OpenBSD__) && (defined(__arm__) || defined(__aarch64__))
 #    include <asm/hwcap.h> /* Get HWCAP bits from asm/hwcap.h */
 #    include <sys/auxv.h>
@@ -26,6 +32,9 @@
 #    define ARM_COMPUTE_CPU_FEATURE_HWCAP_ASIMDHP (1 << 10)
 #    define ARM_COMPUTE_CPU_FEATURE_HWCAP2_I8MM   (1 << 13)
 #    define ARM_COMPUTE_CPU_FEATURE_HWCAP_SVE     (1 << 22)
+#    ifndef HWCAP_ASIMDFHM  // Linux 4.16 uapi; older headers lack it
+#        define HWCAP_ASIMDFHM (1 << 23)
+#    endif
 #elif defined(__APPLE__) && defined(__aarch64__)
 #    include <sys/sysctl.h>
 #    include <sys/types.h>
@@ -38,10 +47,15 @@
 #include "openvino/runtime/threading/cpu_streams_info.hpp"
 #include "openvino/util/log.hpp"
 #include "os/cpu_map_info.hpp"
+#include "system_conf_internal.hpp"
 
 #ifdef __APPLE__
 #    include <sys/sysctl.h>
 #    include <sys/types.h>
+#endif
+
+#if defined(_WIN32)
+#    include <windows.h>
 #endif
 
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
@@ -62,33 +76,54 @@ static Xbyak::util::Cpu& get_cpu_info() {
     return cpu;
 }
 
-// OV_CPU_MAX_ISA caps runtime ISA dispatch for OV kernels. Debug-caps only:
-// release builds get `isa_allowed() == true` which the compiler inlines away,
-// keeping the ISA getters branch-free. Useful to force lower-ISA path on
-// higher-ISA hardware (e.g., cap AVX-512 machine to AVX2 to reproduce
-// non-AVX-512 behavior).
+// OV_CPU_MAX_ISA caps runtime ISA dispatch for OV kernels.
+// Useful to force lower-ISA path on higher-ISA hardware (e.g., cap AVX-512 machine
+// to AVX2 to reproduce non-AVX-512 behavior).
 //
 // Only OV kernels are affected. oneDNN has its own independent ONEDNN_MAX_CPU_ISA,
 // which has to be set separately (oneDNN caches it on first mayiuse() call, and
 // static init order across TUs is undefined, so it cannot be reliably propagated
 // from here). Keeping the two knobs independent is intentional: it allows capping
 // one side only. Setting them to different values is the user's responsibility.
-enum class CpuIsaCap : int {
-    SSE41 = 10,
-    AVX = 20,
-    AVX2 = 30,
-    AVX2_VNNI = 31,
-    AVX2_VNNI_2 = 32,
-    AVX512_CORE = 40,
-    AVX512_CORE_VNNI = 41,
-    AVX512_CORE_BF16 = 42,
-    AVX512_CORE_FP16 = 43,
-    AVX512_CORE_AMX = 44,
-    AVX512_CORE_AMX_FP16 = 45,
-    ALL = 1000,
+constexpr uint32_t f_sse41 = 1U << 0;
+constexpr uint32_t f_avx = 1U << 1;
+constexpr uint32_t f_avx2 = 1U << 2;
+constexpr uint32_t f_vex_vnni = 1U << 3;
+constexpr uint32_t f_vex_vnni_2 = 1U << 4;
+constexpr uint32_t f_evex = 1U << 5;
+constexpr uint32_t f_evex_vnni = 1U << 6;
+constexpr uint32_t f_evex_bf16 = 1U << 7;
+constexpr uint32_t f_evex_fp16 = 1U << 8;
+constexpr uint32_t f_amx = 1U << 9;
+constexpr uint32_t f_amx_fp16 = 1U << 10;
+
+constexpr uint32_t m_sse41 = f_sse41;
+constexpr uint32_t m_avx = m_sse41 | f_avx;
+constexpr uint32_t m_avx2 = m_avx | f_avx2;
+constexpr uint32_t m_avx2_vnni = m_avx2 | f_vex_vnni;
+constexpr uint32_t m_avx2_vnni_2 = m_avx2_vnni | f_vex_vnni_2;
+constexpr uint32_t m_avx512_core = m_avx2 | f_evex;
+constexpr uint32_t m_avx512_core_vnni = m_avx512_core | f_evex_vnni;
+constexpr uint32_t m_avx512_core_bf16 = m_avx512_core_vnni | f_evex_bf16;
+constexpr uint32_t m_avx512_core_fp16 = m_avx512_core_bf16 | f_evex_fp16;
+constexpr uint32_t m_avx512_core_amx = m_avx512_core_fp16 | f_amx;
+constexpr uint32_t m_avx512_core_amx_fp16 = m_avx512_core_amx | f_amx_fp16;
+
+enum class CpuIsaCap : uint32_t {
+    SSE41 = m_sse41,
+    AVX = m_avx,
+    AVX2 = m_avx2,
+    AVX2_VNNI = m_avx2_vnni,
+    AVX2_VNNI_2 = m_avx2_vnni_2,
+    AVX512_CORE = m_avx512_core,
+    AVX512_CORE_VNNI = m_avx512_core_vnni,
+    AVX512_CORE_BF16 = m_avx512_core_bf16,
+    AVX512_CORE_FP16 = m_avx512_core_fp16,
+    AVX512_CORE_AMX = m_avx512_core_amx,
+    AVX512_CORE_AMX_FP16 = m_avx512_core_amx_fp16,
+    ALL = ~0U,
 };
 
-#    ifdef ENABLE_DEBUG_CAPS
 static CpuIsaCap parse_isa_cap(const std::string& v) {
     if (v == "SSE41" || v == "SSE42")
         return CpuIsaCap::SSE41;
@@ -131,13 +166,9 @@ static CpuIsaCap resolve_isa_cap() {
 
 static bool isa_allowed(CpuIsaCap level) {
     static const CpuIsaCap cap = resolve_isa_cap();
-    return static_cast<int>(level) <= static_cast<int>(cap);
+    const auto lvl = static_cast<uint32_t>(level);
+    return (lvl & static_cast<uint32_t>(cap)) == lvl;
 }
-#    else
-static constexpr bool isa_allowed(CpuIsaCap /*level*/) {
-    return true;
-}
-#    endif
 
 bool with_cpu_x86_sse42() {
     return isa_allowed(CpuIsaCap::SSE41) && get_cpu_info().has(Xbyak::util::Cpu::tSSE42);
@@ -213,6 +244,10 @@ bool with_cpu_arm_dotprod() {
 }
 
 bool with_cpu_arm_i8mm() {
+    return false;
+}
+
+bool with_cpu_arm_fhm() {
     return false;
 }
 
@@ -331,6 +366,25 @@ bool with_cpu_arm_i8mm() {
 #    endif
 }
 
+bool with_cpu_arm_fhm() {
+#    if !defined(_WIN64) && !defined(BARE_METAL) && !defined(__APPLE__) && !defined(__OpenBSD__) && \
+        !defined(__arm__) && defined(__aarch64__)
+    const uint32_t hwcaps = getauxval(AT_HWCAP);
+    return hwcaps & HWCAP_ASIMDFHM;
+#    elif !defined(_WIN64) && !defined(BARE_METAL) && !defined(__APPLE__) && !defined(__OpenBSD__) && \
+        !defined(__aarch64__) && defined(__arm__)
+    return false;
+#    elif defined(__aarch64__) && defined(__APPLE__)
+    int64_t result(0);
+    size_t size = sizeof(result);
+    const std::string& cap = "hw.optional.arm.FEAT_FHM";
+    sysctlbyname(cap.c_str(), &result, &size, NULL, 0);
+    return result > 0;
+#    else
+    return false;
+#    endif
+}
+
 #endif  // OPENVINO_ARCH_X86 || OPENVINO_ARCH_X86_64
 
 bool check_open_mp_env_vars(bool include_omp_num_threads) {
@@ -432,6 +486,10 @@ int get_org_numa_id(int numa_node_id) {
     return -1;
 }
 
+TbbCoreKindTopology get_tbb_core_kind_topology() {
+    return {};
+}
+
 #elif defined(__APPLE__)
 // for Linux and Windows the getNumberOfCPUCores (that accounts only for physical cores) implementation is OS-specific
 // (see cpp files in corresponding folders), for __APPLE__ it is default :
@@ -501,6 +559,10 @@ int get_org_numa_id(int numa_node_id) {
         return iter->second;
     }
     return -1;
+}
+
+TbbCoreKindTopology get_tbb_core_kind_topology() {
+    return {};
 }
 
 #else
@@ -681,6 +743,11 @@ int get_org_numa_id(int numa_node_id) {
         return iter->second;
     }
     return numa_node_id;
+}
+
+TbbCoreKindTopology get_tbb_core_kind_topology() {
+    const auto& cpu = cpu_info();
+    return {cpu._tbb_core_kind_presence, cpu._tbb_frequency_group_counts};
 }
 #endif
 

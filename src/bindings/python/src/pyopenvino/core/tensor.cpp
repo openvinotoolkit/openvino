@@ -216,7 +216,16 @@ void regclass_Tensor(py::module m) {
             py::arg("end"));
 
     cls.def(py::init([](py::object& image) {
-                if (!py::isinstance(image, py::module::import("PIL.Image").attr("Image"))) {
+                // Pillow is optional, without it no object can be a Pillow Image.
+                py::object pil_image_class;
+                try {
+                    pil_image_class = py::module::import("PIL.Image").attr("Image");
+                } catch (py::error_already_set& e) {
+                    if (!e.matches(PyExc_ImportError)) {
+                        throw;
+                    }
+                }
+                if (!pil_image_class || !py::isinstance(image, pil_image_class)) {
                     throw py::type_error(
                         "Input argument must be a PIL.Image.Image/numpy.array/list[int, float, str] object");
                 }
@@ -320,9 +329,9 @@ void regclass_Tensor(py::module m) {
 
             For tensors with string element type, returns a numpy array of bytes
             without any decoding.
-            To change the underlaying data use `str_data`/`bytes_data` properties
+            To change the underlying data use `str_data`/`bytes_data` properties
             or the `copy_from` function.
-            Warning: Data of string type is always a copy of underlaying memory!
+            Warning: Data of string type is always a copy of underlying memory!
 
             :rtype: numpy.array
         )");
@@ -348,9 +357,9 @@ void regclass_Tensor(py::module m) {
             Access to Tensor's data with string Type in `np.bytes_` dtype.
 
             Getter returns a numpy array with corresponding shape and dtype.
-            Warning: Data of string type is always a copy of underlaying memory!
+            Warning: Data of string type is always a copy of underlying memory!
 
-            Setter fills underlaying Tensor's memory by copying strings from `other`.
+            Setter fills underlying Tensor's memory by copying strings from `other`.
             `other` must have the same size (number of elements) as the Tensor.
             Tensor's shape is not changed by performing this operation!
         )");
@@ -376,9 +385,9 @@ void regclass_Tensor(py::module m) {
             Access to Tensor's data with string Type in `np.str_` dtype.
 
             Getter returns a numpy array with corresponding shape and dtype.
-            Warning: Data of string type is always a copy of underlaying memory!
+            Warning: Data of string type is always a copy of underlying memory!
 
-            Setter fills underlaying Tensor's memory by copying strings from `other`.
+            Setter fills underlying Tensor's memory by copying strings from `other`.
             `other` must have the same size (number of elements) as the Tensor.
             Tensor's shape is not changed by performing this operation!
         )");

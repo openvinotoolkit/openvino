@@ -55,12 +55,22 @@ ov::npuw::UnfoldInferRequest::UnfoldInferRequest(const std::shared_ptr<ov::npuw:
 
         LOG_DEBUG("Subgraph[" << subm_idx_from << "]/" << port_idx_from << " --> " << "Subgraph[" << subm_idx_to << "]/"
                               << port_idx_to);
-        NPUW_ASSERT(m_subrequests[subm_idx_from]);  // prod request is created
-        NPUW_ASSERT(m_subrequests[subm_idx_to]);    // cons request is created
+
+        const auto is_optimized_out = [&](std::size_t idx) {
+            const auto& desc = m_npuw_model->m_compiled_submodels[idx];
+            return !desc.compiled_model && !desc.replaced_by;
+        };
+        if (is_optimized_out(subm_idx_from) || is_optimized_out(subm_idx_to)) {
+            LOG_DEBUG("Skip: connection involves an optimized-out subgraph");
+            continue;
+        }
+
+        NPUW_ASSERT(m_subrequests.at(subm_idx_from));  // prod request is created
+        NPUW_ASSERT(m_subrequests.at(subm_idx_to));    // cons request is created
         NPUW_ASSERT(m_subrequests[subm_idx_from]._ptr != m_subrequests[subm_idx_to]._ptr);
 
-        const auto& iport = m_subrequests[subm_idx_to]->get_compiled_model()->inputs()[port_idx_to];
-        const auto& oport = m_subrequests[subm_idx_from]->get_compiled_model()->outputs()[port_idx_from];
+        const auto& iport = m_subrequests[subm_idx_to]->get_compiled_model()->inputs().at(port_idx_to);
+        const auto& oport = m_subrequests[subm_idx_from]->get_compiled_model()->outputs().at(port_idx_from);
         const auto& tensor = m_subrequests[subm_idx_from]->get_tensor(oport);
         LOG_DEBUG("Set Subgraph[" << subm_idx_to << "]/" << iport << " to Subgraph[" << subm_idx_from << "]/" << oport);
         m_subrequests[subm_idx_to]->set_tensor(iport, tensor);

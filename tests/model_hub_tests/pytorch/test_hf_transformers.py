@@ -9,8 +9,8 @@ import pytest
 import torch
 
 from models_hub_common.constants import hf_cache_dir, clean_hf_cache_dir
-from models_hub_common.utils import cleanup_dir, get_models_list, retry
-from torch_utils import TestTorchConvertModel, skip_npu_precommit
+from models_hub_common.utils import cleanup_new_hf_cache_entries, get_models_list, list_hf_cache_entries, retry
+from torch_utils import TestTorchConvertModel
 
 
 def flattenize_tuples(list_input):
@@ -33,14 +33,6 @@ def flattenize_outputs(outputs):
 
 # To make tests reproducible we seed the random generator
 torch.manual_seed(0)
-
-# Precommit models out of the NPU scope, per platform ("*" = all platforms).
-NPU_PRECOMMIT_SKIP = {
-    "google/flan-t5-base": "*",
-    "google/tapas-large-finetuned-wtq": "*",
-    "allenai/led-base-16384": "*",
-    "openai/clip-vit-large-patch14": "*",
-}
 
 
 class TestTransformersModel(TestTorchConvertModel):
@@ -525,10 +517,12 @@ class TestTransformersModel(TestTorchConvertModel):
             model(*self.example)
         return model
 
+    def setup_method(self):
+        self.hf_cache_entries = list_hf_cache_entries(hf_cache_dir) if clean_hf_cache_dir else set()
+
     def teardown_method(self):
         if clean_hf_cache_dir:
-            # remove all downloaded files from cache
-            cleanup_dir(hf_cache_dir)
+            cleanup_new_hf_cache_entries(hf_cache_dir, self.hf_cache_entries)
 
         super().teardown_method()
 
@@ -561,7 +555,7 @@ class TestTransformersModel(TestTorchConvertModel):
     def test_convert_model_precommit(self, name, type, ie_device):
         if platform.machine() in ['arm', 'armv7l', 'aarch64', 'arm64', 'ARM64']:
             pytest.skip("hf_transformers models are not enabled on ARM")
-        skip_npu_precommit(name, ie_device, NPU_PRECOMMIT_SKIP)
+        self.mode = "trace"
         self.run(model_name=name, model_link=type, ie_device=ie_device)
 
     @pytest.mark.parametrize("name,type", [("bert-base-uncased", "bert"),
@@ -571,7 +565,6 @@ class TestTransformersModel(TestTorchConvertModel):
     def test_convert_model_precommit_export(self, name, type, ie_device):
         if platform.machine() in ['arm', 'armv7l', 'aarch64', 'arm64', 'ARM64']:
             pytest.skip("hf_transformers models are not enabled on ARM")
-        skip_npu_precommit(name, ie_device, NPU_PRECOMMIT_SKIP)
         self.mode = "export"
         self.run(model_name=name, model_link=type, ie_device=ie_device)
 
@@ -585,4 +578,5 @@ class TestTransformersModel(TestTorchConvertModel):
             pytest.skip(reason)
         elif mark == 'xfail':
             pytest.xfail(reason)
+        self.mode = "trace"
         self.run(model_name=name, model_link=None, ie_device=ie_device)

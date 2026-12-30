@@ -32,29 +32,7 @@
 #else
 #include <unistd.h>
 #include <climits>
-#include <link.h>
 #include <dlfcn.h>
-#endif
-
-#if __cplusplus > 201703L
-
-// Add operators `==` and `!=` for rapidjson::GenericMemberIterator for non const iterator when build with C++20,
-// is more strict regarding type checks.
-namespace rapidjson {
-
-template <typename Encoding, typename Allocator>
-inline bool operator==(GenericMemberIterator<false, Encoding, Allocator> lhs,
-                       GenericMemberIterator<false, Encoding, Allocator> rhs) {
-    return static_cast<GenericMemberIterator<true, Encoding, Allocator>>(lhs) ==
-           static_cast<GenericMemberIterator<true, Encoding, Allocator>>(rhs);
-}
-
-template <typename Encoding, typename Allocator>
-inline bool operator!=(GenericMemberIterator<false, Encoding, Allocator> lhs,
-                       GenericMemberIterator<false, Encoding, Allocator> rhs) {
-    return !(lhs == rhs);
-}
-}  // namespace rapidjson
 #endif
 
 namespace kernel_selector {
@@ -236,7 +214,7 @@ TuningCache* TuningCache::get() {
     GetModuleFileName(hm, module_path, sizeof(module_path));
     std::string bin_path(module_path);
     path = bin_path.substr(0, bin_path.find_last_of("\\")) + "\\cache.json";
-#elif __linux__
+#elif defined(__linux__) || defined(__APPLE__)
     const char* device_info_failed_msg = "Device lookup failed";
     Dl_info dl_info;
     dladdr((void*)(device_info_failed_msg), &dl_info);  // NOLINT

@@ -31,6 +31,8 @@ target_sources(${TARGET_NAME}
     ${SHAPE_INFER_INCLUDE_DIR}/broadcast_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/bucketize_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/col2im_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/collective_all_reduce_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/collective_gather_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/compare.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/concat_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/convolution_backprop_shape_inference.hpp
@@ -66,6 +68,7 @@ target_sources(${TARGET_NAME}
     ${SHAPE_INFER_INCLUDE_DIR}/fft_base_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/fft_common_validation.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/gated_delta_net_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/gated_residual_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/gather_elements_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/gather_nd_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/gather_shape_inference.hpp
@@ -79,12 +82,14 @@ target_sources(${TARGET_NAME}
     ${SHAPE_INFER_INCLUDE_DIR}/grouped_matmul_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/gru_cell_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/gru_sequence_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/histc_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/i420_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/identity_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/interpolate_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/inverse_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/irdft_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/istft_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/linear_attention_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/lstm_cell_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/lstm_sequence_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/matmul_shape_inference.hpp
@@ -92,21 +97,25 @@ target_sources(${TARGET_NAME}
     ${SHAPE_INFER_INCLUDE_DIR}/max_pool_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/multiclass_nms_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/multinomial_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/ngram_hash_function_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/nms_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/nv12_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/one_hot_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/pa_kv_reorder_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/pad_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/paged_attention_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/multi_head_latent_attention_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/paged_causal_conv1d_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/paged_gated_delta_net_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/paged_selective_ssm_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/paged_sparse_attention_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/pooling_shape_inference_util.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/prior_box_clustered_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/prior_box_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/prior_box_shape_inference_util.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/proposal_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/psroi_pooling_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/qsa_prepare_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/random_uniform_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/range_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/rdft_shape_inference.hpp
@@ -142,6 +151,8 @@ target_sources(${TARGET_NAME}
     ${SHAPE_INFER_INCLUDE_DIR}/slice_shape_inference_utils.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/space_to_batch_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/space_to_depth_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/sparse_attention_indexer_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/sparse_attention_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/sparse_fill_empty_rows_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/split_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/squeeze_shape_inference.hpp

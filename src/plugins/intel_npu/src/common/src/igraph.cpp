@@ -8,12 +8,24 @@
 
 namespace intel_npu {
 
-std::pair<uint64_t, std::optional<std::vector<uint64_t>>> IGraph::export_blob(std::ostream&) const {
-    OPENVINO_THROW("export_blob not implemented");
+uint64_t IGraph::export_main_blob(const ov::runtime::hsm::SectionSink&) const {
+    OPENVINO_NOT_IMPLEMENTED;
+}
+
+std::vector<uint64_t> IGraph::export_init_blobs(const ov::runtime::hsm::SectionSink&) const {
+    OPENVINO_NOT_IMPLEMENTED;
+}
+
+size_t IGraph::get_number_of_inits() const {
+    return 0;
 }
 
 std::vector<ov::ProfilingInfo> IGraph::process_profiling_output(const std::vector<uint8_t>&) const {
     OPENVINO_THROW("process_profiling_output not implemented");
+}
+
+bool IGraph::has_profiling_decoder() const {
+    return false;
 }
 
 void IGraph::set_argument_value(uint32_t, const void*) const {
@@ -28,7 +40,7 @@ std::optional<std::string_view> IGraph::get_compatibility_descriptor() const {
     OPENVINO_THROW("get_compatibility_descriptor not implemented");
 }
 
-void IGraph::initialize(const FilteredConfig& config) {
+void IGraph::initialize(const Config& config) {
     std::lock_guard<std::mutex> lock(_initialize_mutex);
 
     if (_init_completed.load(std::memory_order_acquire)) {
@@ -38,7 +50,7 @@ void IGraph::initialize(const FilteredConfig& config) {
     initialize_impl(config);
 }
 
-void IGraph::initialize_impl(const FilteredConfig&) {
+void IGraph::initialize_impl(const Config&) {
     OPENVINO_THROW("initialize_impl not implemented");
 }
 
@@ -68,6 +80,14 @@ CommandQueueDesc IGraph::get_command_queue_desc() const {
 
 void IGraph::set_workload_type(const ov::WorkloadType) {
     OPENVINO_THROW("set_workload_type not implemented");
+}
+
+void IGraph::set_qos(const ov::QoS) {
+    OPENVINO_THROW("set_qos not implemented");
+}
+
+ov::QoSInfo IGraph::get_qos_info() const {
+    OPENVINO_THROW("get_qos_info not implemented");
 }
 
 void IGraph::set_model_priority(const ov::hint::Priority) {

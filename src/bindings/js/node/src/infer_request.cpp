@@ -71,7 +71,7 @@ void InferRequestWrap::set_input_tensor(const Napi::CallbackInfo& info) {
         if (info.Length() == 1 && info[0].IsObject()) {
             _infer_request.set_input_tensor(cast_to_tensor(info, 0));
         } else if (info.Length() == 2 && info[0].IsNumber() && info[1].IsObject()) {
-            const auto idx = info[0].ToNumber().Int32Value();
+            const auto idx = js_to_cpp<size_t>(info.Env(), info[0]);
             _infer_request.set_input_tensor(idx, cast_to_tensor(info, 1));
         } else {
             OPENVINO_THROW(std::string("InferRequest.setInputTensor() invalid argument."));
@@ -86,7 +86,7 @@ void InferRequestWrap::set_output_tensor(const Napi::CallbackInfo& info) {
         if (info.Length() == 1 && info[0].IsObject()) {
             _infer_request.set_output_tensor(cast_to_tensor(info, 0));
         } else if (info.Length() == 2 && info[0].IsNumber() && info[1].IsObject()) {
-            const auto idx = info[0].ToNumber().Int32Value();
+            const auto idx = js_to_cpp<size_t>(info.Env(), info[0]);
             _infer_request.set_output_tensor(idx, cast_to_tensor(info, 1));
         } else {
             OPENVINO_THROW(std::string("InferRequest.setOutputTensor() invalid argument."));
@@ -128,7 +128,7 @@ Napi::Value InferRequestWrap::get_input_tensor(const Napi::CallbackInfo& info) {
         if (info.Length() == 0) {
             tensor = _infer_request.get_input_tensor();
         } else {
-            tensor = _infer_request.get_input_tensor(info[0].ToNumber().Int32Value());
+            tensor = _infer_request.get_input_tensor(js_to_cpp<size_t>(info.Env(), info[0]));
         }
         return TensorWrap::wrap(info.Env(), tensor);
     } catch (std::exception& e) {
@@ -149,7 +149,7 @@ Napi::Value InferRequestWrap::get_output_tensor(const Napi::CallbackInfo& info) 
         if (info.Length() == 0) {
             tensor = _infer_request.get_output_tensor();
         } else {
-            tensor = _infer_request.get_output_tensor(info[0].ToNumber().Int32Value());
+            tensor = _infer_request.get_output_tensor(js_to_cpp<size_t>(info.Env(), info[0]));
         }
         return TensorWrap::wrap(info.Env(), tensor);
     } catch (std::exception& e) {
@@ -227,20 +227,20 @@ void perform_inference_thread(TsfnContext* context) {
         const std::lock_guard<std::mutex> lock(infer_mutex);
         if (const auto* positional_inputs = std::get_if<ov::TensorVector>(&context->_inputs)) {
             for (size_t i = 0; i < positional_inputs->size(); ++i) {
-                context->_ir->set_input_tensor(i, positional_inputs->at(i));
+                context->_ir.set_input_tensor(i, positional_inputs->at(i));
             }
         } else {
             for (const auto& [name, tensor] : std::get<NamedInputData>(context->_inputs)) {
-                context->_ir->set_tensor(name, tensor);
+                context->_ir.set_tensor(name, tensor);
             }
         }
-        context->_ir->infer();
+        context->_ir.infer();
 
-        auto compiled_model = context->_ir->get_compiled_model().outputs();
+        auto compiled_model = context->_ir.get_compiled_model().outputs();
         std::map<std::string, ov::Tensor> outputs;
 
         for (auto& node : compiled_model) {
-            const auto& tensor = context->_ir->get_tensor(node);
+            const auto& tensor = context->_ir.get_tensor(node);
             auto new_tensor = ov::Tensor(tensor.get_element_type(), tensor.get_shape());
             tensor.copy_to(new_tensor);
             outputs.insert({node.get_any_name(), new_tensor});
@@ -279,8 +279,7 @@ Napi::Value InferRequestWrap::infer_async(const Napi::CallbackInfo& info) {
     try {
         OPENVINO_ASSERT(info.Length() == 1, "InferAsync method takes as an argument an array or an object.");
 
-        context = new TsfnContext(env);
-        context->_ir = &_infer_request;
+        context = new TsfnContext(env, _infer_request);
         context->_inputs = parse_input_data(info[0]);
 
         context->tsfn = Napi::ThreadSafeFunction::New(env,

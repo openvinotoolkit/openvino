@@ -9,7 +9,8 @@ import onnx.backend.test
 from tests import (
     BACKEND_NAME,
     skip_rng_tests,
-    xfail_issue_33488,
+    xfail_maxunpool_output_shape_onnx_ref,
+    skip_maxunpool_gpu,
     xfail_issue_33596,
     xfail_issue_33606,
     xfail_issue_33651,
@@ -29,7 +30,6 @@ from tests import (
     xfail_issue_47323,
     xfail_issue_48052,
     xfail_issue_52463,
-    xfail_issue_63043,
     xfail_issue_63137,
     xfail_issue_69444,
     xfail_issue_82039,
@@ -43,7 +43,6 @@ from tests import (
     xfail_issue_119896,
     skip_issue_119896,
     xfail_issue_119900,
-    xfail_issue_119903,
     xfail_issue_119919,
     xfail_issue_119922,
     xfail_issue_119925,
@@ -60,18 +59,18 @@ from tests import (
     xfail_issue_139936,
     xfail_issue_171767,
     xfail_issue_171771,
-    xfail_attention_onnx_version,
     xfail_attention_nan_robustness,
     xfail_issue_onnx122_linearattention,
     xfail_issue_onnx122_causalconv,
     xfail_issue_onnx122_flexattention,
     xfail_issue_onnx122_bitcast,
     xfail_issue_onnx122_cumprod,
-    xfail_issue_onnx122_tensorscatter,
     xfail_issue_onnx122_attention,
     xfail_issue_onnx122_newdtype,
     xfail_issue_onnx122_accuracy,
     xfail_issue_onnx122_cast_infinity,
+    xfail_issue_onnx123_mod,
+    xfail_issue_onnx123_attention,
 )
 from tests.tests_python.utils.onnx_backend import OpenVinoTestBackend
 
@@ -220,8 +219,11 @@ tests_expected_to_fail = [
         "OnnxBackendNodeModelTest.test_momentum_multiple_cpu",
     ),
     (
-        xfail_issue_33488,
+        xfail_maxunpool_output_shape_onnx_ref,
         "OnnxBackendNodeModelTest.test_maxunpool_export_with_output_shape_cpu",
+    ),
+    (
+        skip_maxunpool_gpu,
         "OnnxBackendNodeModelTest.test_maxunpool_export_without_output_shape_cpu",
     ),
     (
@@ -270,12 +272,6 @@ tests_expected_to_fail = [
         "OnnxBackendNodeModelTest.test_sequence_insert_at_front_cpu",
     ),
     (
-        xfail_issue_63043,
-        "OnnxBackendNodeModelTest.test_gru_batchwise_cpu",
-        "OnnxBackendNodeModelTest.test_lstm_batchwise_cpu",
-        "OnnxBackendNodeModelTest.test_simple_rnn_batchwise_cpu",
-    ),
-    (
         skip_rng_tests,
         "OnnxBackendNodeModelTest.test_bernoulli_cpu",
         "OnnxBackendNodeModelTest.test_bernoulli_double_cpu",
@@ -312,8 +308,6 @@ tests_expected_to_fail = [
         "OnnxBackendNodeModelTest.test_sequence_map_identity_1_sequence_1_tensor_cpu",
         "OnnxBackendNodeModelTest.test_sequence_map_identity_1_sequence_cpu",
         "OnnxBackendNodeModelTest.test_sequence_map_identity_2_sequences_cpu",
-        "OnnxBackendNodeModelTest.test_stft_cpu",
-        "OnnxBackendNodeModelTest.test_stft_with_window_cpu",
     ),
     (
         xfail_issue_99952,
@@ -406,13 +400,6 @@ tests_expected_to_fail = [
         xfail_issue_119900,
         "OnnxBackendNodeModelTest.test_resize_downsample_scales_linear_half_pixel_symmetric_cpu",
         "OnnxBackendNodeModelTest.test_resize_upsample_scales_linear_half_pixel_symmetric_cpu",
-    ),
-    (
-        xfail_issue_119903,
-        "OnnxBackendNodeModelTest.test_basic_deform_conv_with_padding_cpu",
-        "OnnxBackendNodeModelTest.test_basic_deform_conv_without_padding_cpu",
-        "OnnxBackendNodeModelTest.test_deform_conv_with_mask_bias_cpu",
-        "OnnxBackendNodeModelTest.test_deform_conv_with_multiple_offset_groups_cpu",
     ),
     (
         xfail_issue_119919,
@@ -514,86 +501,29 @@ tests_expected_to_fail = [
         "OnnxBackendNodeModelTest.test_top_k_same_values_largest_cpu",
     ),
     (
-        xfail_attention_onnx_version,
-        # Pass locally with ONNX >= 1.23
-        "OnnxBackendNodeModelTest.test_attention_3d_attn_mask_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_causal_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_diff_heads_sizes_attn_mask_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_diff_heads_sizes_causal_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_diff_heads_sizes_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_diff_heads_sizes_scaled_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_diff_heads_sizes_softcap_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_diff_heads_with_past_and_present_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_gqa_attn_mask_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_gqa_causal_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_gqa_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_gqa_scaled_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_gqa_softcap_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_gqa_with_past_and_present_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_scaled_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_softcap_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_with_past_and_present_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_with_past_and_present_qk_matmul_bias_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_with_past_and_present_qk_matmul_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_with_past_and_present_qk_matmul_softcap_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_with_past_and_present_qk_matmul_softmax_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_gqa_attn_mask_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_gqa_causal_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_gqa_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_gqa_scaled_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_gqa_softcap_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_gqa_with_past_and_present_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_with_past_and_present_qk_matmul_bias_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_with_qk_matmul_bias_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_with_qk_matmul_softcap_cpu",
-    ),
-    (
-        xfail_attention_onnx_version,
-        # These 4 tests pass locally with ONNX >= 1.23
-        # They are skipped in CI because ONNX 1.18 does not provide correct reference values for opset-23/24 tests.
-        "OnnxBackendNodeModelTest.test_attention_23_fullymasked_qk_matmul_output_mode3_zero_cpu",
-        "OnnxBackendNodeModelTest.test_attention_24_fullymasked_qk_matmul_output_mode3_zero_cpu",
-        "OnnxBackendNodeModelTest.test_attention_24_qk_matmul_output_mode3_softmax_precision_cpu",
-        "OnnxBackendNodeModelTest.test_attention_23_boolmask_fullymasked_row_nan_robustness_cpu",
-    ),
-    (
         xfail_attention_nan_robustness,
         # expanded variants use the ONNX reference decomposition (not our translator) and do not yet pass.
         "OnnxBackendNodeModelTest.test_attention_23_boolmask_fullymasked_row_nan_robustness_expanded_cpu",
+        "OnnxBackendNodeModelTest.test_attention_causal_boolmask_nan_robustness_expanded_cpu",
         "OnnxBackendNodeModelTest.test_attention_23_fullymasked_qk_matmul_output_mode3_zero_expanded_cpu",
         "OnnxBackendNodeModelTest.test_attention_24_fullymasked_qk_matmul_output_mode3_zero_expanded_cpu",
         "OnnxBackendNodeModelTest.test_attention_24_qk_matmul_output_mode3_softmax_precision_expanded_cpu",
     ),
     (
         xfail_issue_onnx122_linearattention,
-        "OnnxBackendNodeModelTest.test_linear_attention_decode_step_cpu",
         "OnnxBackendNodeModelTest.test_linear_attention_decode_step_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_linear_attention_delta_cpu",
         "OnnxBackendNodeModelTest.test_linear_attention_delta_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_linear_attention_explicit_scale_cpu",
         "OnnxBackendNodeModelTest.test_linear_attention_explicit_scale_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_linear_attention_fp16_cpu",
         "OnnxBackendNodeModelTest.test_linear_attention_fp16_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_linear_attention_gated_cpu",
-        "OnnxBackendNodeModelTest.test_linear_attention_gated_delta_beta_scalar_cpu",
         "OnnxBackendNodeModelTest.test_linear_attention_gated_delta_beta_scalar_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_linear_attention_gated_delta_cpu",
         "OnnxBackendNodeModelTest.test_linear_attention_gated_delta_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_linear_attention_gated_delta_gqa_cpu",
         "OnnxBackendNodeModelTest.test_linear_attention_gated_delta_gqa_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_linear_attention_gated_delta_mqa_cpu",
         "OnnxBackendNodeModelTest.test_linear_attention_gated_delta_mqa_expanded_cpu",
         "OnnxBackendNodeModelTest.test_linear_attention_gated_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_linear_attention_gated_per_head_decay_cpu",
         "OnnxBackendNodeModelTest.test_linear_attention_gated_per_head_decay_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_linear_attention_linear_cpu",
         "OnnxBackendNodeModelTest.test_linear_attention_linear_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_linear_attention_linear_t1_no_past_cpu",
         "OnnxBackendNodeModelTest.test_linear_attention_linear_t1_no_past_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_linear_attention_no_past_explicit_zeros_cpu",
         "OnnxBackendNodeModelTest.test_linear_attention_no_past_explicit_zeros_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_linear_attention_prefill_with_past_cpu",
         "OnnxBackendNodeModelTest.test_linear_attention_prefill_with_past_expanded_cpu",
     ),
     (
@@ -650,12 +580,6 @@ tests_expected_to_fail = [
         "OnnxBackendNodeModelTest.test_cumprod_2d_axis_1_cpu",
         "OnnxBackendNodeModelTest.test_cumprod_2d_int32_cpu",
         "OnnxBackendNodeModelTest.test_cumprod_2d_negative_axis_cpu",
-    ),
-    (
-        xfail_issue_onnx122_tensorscatter,
-        "OnnxBackendNodeModelTest.test_tensorscatter_3d_cpu",
-        "OnnxBackendNodeModelTest.test_tensorscatter_circular_cpu",
-        "OnnxBackendNodeModelTest.test_tensorscatter_cpu",
     ),
     (
         xfail_issue_onnx122_attention,
@@ -749,7 +673,7 @@ tests_expected_to_fail = [
     ),
     (
         xfail_issue_onnx122_cast_infinity,
-        # Plain float-width casts: ONNX 1.22 changed the reference so double/float ->
+        # Plain float-width casts: ONNX 1.22+ changed the reference so double/float ->
         # narrower-float overflow yields +/-inf, while the OV Cast saturates to +/-FLT_MAX.
         # Non-strict (infinity handling in OV core): tolerated whether they pass or fail.
         "OnnxBackendNodeModelTest.test_cast_DOUBLE_to_FLOAT_cpu",
@@ -767,7 +691,7 @@ tests_expected_to_fail = [
     ),
     (
         xfail_issue_onnx122_accuracy,
-        # float8 Cast/CastLike variants and other ONNX 1.22 reference-data mismatches.
+        # float8 Cast/CastLike variants and other ONNX 1.22+ reference-data mismatches.
         "OnnxBackendNodeModelTest.test_castlike_FLOAT16_to_FLOAT8E4M3FN_cpu",
         "OnnxBackendNodeModelTest.test_castlike_FLOAT16_to_FLOAT8E4M3FN_expanded_cpu",
         "OnnxBackendNodeModelTest.test_castlike_FLOAT16_to_FLOAT8E5M2_cpu",
@@ -787,6 +711,32 @@ tests_expected_to_fail = [
         "OnnxBackendNodeModelTest.test_nonmaxsuppression_iou_threshold_boundary_cpu",
         "OnnxBackendNodeModelTest.test_range_bfloat16_type_positive_delta_cpu",
         "OnnxBackendNodeModelTest.test_range_bfloat16_type_positive_delta_expanded_cpu",
+    ),
+    (
+        xfail_issue_onnx123_mod,
+        # Mod-28 conversion fails for fmod float edge cases and mixed-sign fmod by zero.
+        "OnnxBackendNodeModelTest.test_mod_float_edge_cases_fmod_0_float16_cpu",
+        "OnnxBackendNodeModelTest.test_mod_float_edge_cases_fmod_0_float32_cpu",
+        "OnnxBackendNodeModelTest.test_mod_float_edge_cases_fmod_0_float64_cpu",
+        "OnnxBackendNodeModelTest.test_mod_float16_mixed_sign_fmod_0_cpu",
+        "OnnxBackendNodeModelTest.test_mod_float32_mixed_sign_fmod_0_cpu",
+        "OnnxBackendNodeModelTest.test_mod_float64_mixed_sign_fmod_0_cpu",
+    ),
+    (
+        xfail_issue_onnx123_attention,
+        # Attention accuracy mismatch for local/sliding-window variants and bf16 causal padded-KV expanded.
+        "OnnxBackendNodeModelTest.test_attention_3d_local_window_cpu",
+        "OnnxBackendNodeModelTest.test_attention_4d_causal_nonpad_negative_offset_structural_empty_expanded_cpu",
+        "OnnxBackendNodeModelTest.test_attention_4d_causal_padded_kv_bf16_expanded_cpu",
+        "OnnxBackendNodeModelTest.test_attention_bidirectional_window_cpu",
+        "OnnxBackendNodeModelTest.test_attention_local_window_cpu",
+        "OnnxBackendNodeModelTest.test_attention_local_window_ext_cache_rank2_mask_cpu",
+        "OnnxBackendNodeModelTest.test_attention_local_window_ext_cache_rank3_head_mask_cpu",
+        "OnnxBackendNodeModelTest.test_attention_local_window_ext_cache_rank4_batch_mask_cpu",
+        "OnnxBackendNodeModelTest.test_attention_local_window_gqa_rank4_mask_cpu",
+        "OnnxBackendNodeModelTest.test_attention_local_window_gqa_rank4_mask_expanded_cpu",
+        "OnnxBackendNodeModelTest.test_attention_local_window_rank1_boolean_mask_cpu",
+        "OnnxBackendNodeModelTest.test_attention_local_window_with_past_cpu",
     ),
 ]
 

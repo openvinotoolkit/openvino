@@ -4,13 +4,28 @@
 
 #pragma once
 
+#include <map>
+#include <memory>
+#include <string>
+
 #include "input_model.hpp"
 #include "openvino/frontend/extension/telemetry.hpp"
 #include "openvino/frontend/pytorch/node_context.hpp"
+#include "openvino/op/parameter.hpp"
 
-namespace ov {
-namespace frontend {
-namespace pytorch {
+namespace ov::frontend::pytorch {
+
+/// vLLM PagedAttention state shared by the PagedAttention translator calls of one translation session.
+struct VLLMPagedAttentionState {
+    // Shared PagedAttention side-channel Parameters, keyed by tag.
+    std::map<std::string, std::shared_ptr<ov::op::v0::Parameter>> shared_params;
+    // Shared PA inputs derived from seq_lens and query_start_loc (past_lens, max_context_len, ...).
+    std::map<std::string, ov::Output<ov::Node>> shared_outputs;
+    // Per-layer PagedAttention key/value by vLLM layer name, reused by the layers sharing that KV cache.
+    std::map<std::string, std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>>> layer_kv;
+    // PagedAttention calls without a constant layer_name, to give each a distinct tag.
+    size_t unknown_layer_count{0};
+};
 
 /// For one call of convert and decode method of Frontend, it creates one TranslateSession object to save data for the
 /// translation session: telemetry statistics, operation translators (including extensions) registered for this
@@ -56,10 +71,21 @@ public:
         Output<Node> base_value;
         // Constructed containers hold references to distinct tensors, not views of input 0.
         std::vector<size_t> element_ids;
+        bool same_tensor = false;
     };
     std::map<size_t, AliasInfo> m_may_be_alias;
+    // Aliases of tuple elements returned by inlined subgraphs, keyed by tuple tensor id and element index and
+    // registered when an element is selected.
+    std::map<std::pair<size_t, int64_t>, AliasInfo> m_tuple_element_aliases;
+    // Declared outputs of the last converted internal body which are views of its inputs: output index to input id.
+    std::map<size_t, size_t> m_body_output_aliases;
 
     OutputVector convert_node(const NodeContext& context);
+
+    /// \brief Returns the vLLM PagedAttention state shared across translator calls of this session
+    VLLMPagedAttentionState& get_vllm_paged_attention_state() {
+        return m_pa_state;
+    }
 
 private:
     const frontend::InputModel::Ptr m_input_model;
@@ -71,8 +97,7 @@ private:
     std::map<std::string, uint64_t> m_op_statistics;
     // Set per converted graph in convert_pytorch_model; the decoder type never varies within one.
     bool m_is_fx = false;
+    VLLMPagedAttentionState m_pa_state;
 };
 
-}  // namespace pytorch
-}  // namespace frontend
-}  // namespace ov
+}  // namespace ov::frontend::pytorch

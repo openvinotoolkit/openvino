@@ -11,15 +11,13 @@
 #include "openvino/core/rt_info.hpp"
 #include "openvino/frontend/gguf/set_rows_op.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scatter_update.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 
-namespace ov {
-namespace frontend {
-namespace gguf {
-namespace pass {
+namespace ov::frontend::gguf::pass {
 
 LowerSetRowsStateless::LowerSetRowsStateless() {
     auto set_rows_pattern = ov::pass::pattern::wrap_type<SetRows>();
@@ -56,6 +54,8 @@ LowerSetRowsStateless::LowerSetRowsStateless() {
 
         res->set_friendly_name(set_rows->get_friendly_name());
         ov::copy_runtime_info(set_rows, res);
+        if (ov::as_type_ptr<ov::op::v0::Parameter>(dst.get_node_shared_ptr()))
+            res->get_rt_info()[kv_cache_write_key()] = true;
         ov::replace_node(set_rows, res);
         return true;
     };
@@ -64,7 +64,4 @@ LowerSetRowsStateless::LowerSetRowsStateless() {
                      callback);
 }
 
-}  // namespace pass
-}  // namespace gguf
-}  // namespace frontend
-}  // namespace ov
+}  // namespace ov::frontend::gguf::pass

@@ -31,7 +31,7 @@ TransposeToReshape::TransposeToReshape() {
 
     auto transpose_label = pattern::wrap_type<v1::Transpose>(
         {pattern::any_input(pattern::has_static_rank()), pattern::wrap_type<v0::Constant>()});
-    matcher_pass_callback matcher_pass_callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback matcher_pass_callback = [=, this](pattern::Matcher& m) {
         auto transpose = m.get_match_root();
         auto data = transpose->input_value(0);
         const auto input_shape = transpose->input(0).get_partial_shape();

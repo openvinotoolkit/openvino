@@ -33,9 +33,9 @@ struct ZeroCmdQueueKey {
 struct ZeroCmdQueueKeyHash {
     size_t operator()(const ZeroCmdQueueKey& key) const {
         uint64_t hash = zero_hashing::kFnvOffsetBasis64;
-        hash = zero_hashing::hash_combine64(hash, std::hash<void*>{}(key.context));
-        hash = zero_hashing::hash_combine64(hash, std::hash<void*>{}(key.device));
-        hash = zero_hashing::hash_combine64(hash, key.desc.key());
+        hash = zero_hashing::hashCombine64(hash, std::hash<void*>{}(key.context));
+        hash = zero_hashing::hashCombine64(hash, std::hash<void*>{}(key.device));
+        hash = zero_hashing::hashCombine64(hash, key.desc.key());
 
         return static_cast<size_t>(hash);
     }
@@ -50,7 +50,8 @@ public:
 
     static ZeroCmdQueuePool& getInstance();
 
-    std::shared_ptr<CommandQueue> getCommandQueue(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
+    std::shared_ptr<CommandQueue> getCommandQueue(const std::shared_ptr<IContext>& context,
+                                                  const std::shared_ptr<IDevice>& device,
                                                   const CommandQueueDesc& command_queue_desc);
 
 private:

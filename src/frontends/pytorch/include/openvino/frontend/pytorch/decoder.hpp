@@ -4,14 +4,14 @@
 
 #pragma once
 
+#include <map>
+
 #include "openvino/core/node.hpp"
 #include "openvino/frontend/decoder.hpp"
 #include "openvino/frontend/node_context.hpp"
 #include "openvino/frontend/pytorch/visibility.hpp"
 
-namespace ov {
-namespace frontend {
-namespace pytorch {
+namespace ov::frontend::pytorch {
 
 using DecoderRTInfo = std::unordered_map<std::string, ov::Any>;
 
@@ -88,8 +88,8 @@ public:
     // TODO: use canonical name output_size
     virtual size_t num_of_outputs() const = 0;
 
-    // If the node output is a list of getitem nodes, returns the size of the list
-    // If the node output is not a list of getitem nodes, returns 0
+    // Returns the known or inferred number of elements in a sequence output.
+    // Returns 0 when the size is unavailable or the sequence is empty.
     virtual size_t output_list_size() const = 0;
 
     // Return a vector of output IDs
@@ -144,8 +144,19 @@ public:
 
     /// \brief Converts the node if `has_converter` returns true
     virtual OutputVector convert(const ov::frontend::NodeContext* context) const = 0;
+
+    using InputSequences = std::map<size_t, std::vector<size_t>>;
+
+    // Sequence input indices mapped to their ordered element output indices; empty when unknown.
+    virtual InputSequences get_input_sequences() const {
+        return {};
+    }
+
+    /// \brief Returns the model's float dtype, f32 unless given. Otherwise the frontend converts the model to f32
+    /// activations with the weights kept in that type, and records it in rt_info as "default_float_type".
+    virtual element::Type get_default_float_type() const {
+        return element::f32;
+    }
 };
 
-}  // namespace pytorch
-}  // namespace frontend
-}  // namespace ov
+}  // namespace ov::frontend::pytorch

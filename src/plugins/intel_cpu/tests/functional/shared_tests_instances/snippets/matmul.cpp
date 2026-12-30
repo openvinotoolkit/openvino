@@ -117,17 +117,33 @@ std::vector<std::vector<ov::test::InputShape>> transpose_b_shapes{
     }
 };
 
-static constexpr size_t expected_num_subgraphs = 1; // MatMul
+#if defined(OPENVINO_ARCH_RISCV64)
+static constexpr size_t expected_num_nodes = 2;
+#else
+static constexpr size_t expected_num_nodes = 1;
+#endif
 
 INSTANTIATE_TEST_SUITE_P(smoke_Snippets_MatMulTransposeB, MatMulTransposeB,
                          ::testing::Combine(
                              ::testing::ValuesIn(transpose_b_shapes),
                              ::testing::ValuesIn(precisions()),
                              ::testing::Values(MatMulType::MatMul),
-                             ::testing::Values(expected_num_subgraphs),
+                             ::testing::Values(expected_num_nodes),
                              ::testing::Values(1), // Tokenized MatMul
                              ::testing::Values(ov::test::utils::DEVICE_CPU),
                              ::testing::Values(CPUTestUtils::empty_plugin_config)),
+                         MatMul::getTestCaseName);
+
+// f32 inputs + bf16 inference precision: f32 -> bf16 weights conversion is fused into transposed BrgemmCopyB
+INSTANTIATE_TEST_SUITE_P(smoke_Snippets_MatMulTransposeBEnforceBF16, MatMulTransposeB,
+                         ::testing::Combine(
+                             ::testing::ValuesIn(transpose_b_shapes),
+                             ::testing::ValuesIn(precision_f32(2)),
+                             ::testing::Values(MatMulType::MatMul),
+                             ::testing::Values(expected_num_nodes),
+                             ::testing::Values(1), // Tokenized MatMul
+                             ::testing::Values(ov::test::utils::DEVICE_CPU),
+                             ::testing::Values(CPUTestUtils::cpu_bf16_plugin_config)),
                          MatMul::getTestCaseName);
 
 std::vector<std::vector<ov::test::InputShape>> input_shapes_bias{

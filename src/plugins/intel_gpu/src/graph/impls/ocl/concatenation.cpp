@@ -112,10 +112,12 @@ attach_concatenation_impl::attach_concatenation_impl() {
 
     auto dyn_formats = {
         format::bfyx,
+        format::byxf,
         format::bfzyx,
         format::bfwzyx,
         format::bfuwzyx,
-        format::bfvuwzyx
+        format::bfvuwzyx,
+        format::b_fs_yx_fsv16
     };
 
     implementation_map<concatenation>::add(impl_types::ocl,
