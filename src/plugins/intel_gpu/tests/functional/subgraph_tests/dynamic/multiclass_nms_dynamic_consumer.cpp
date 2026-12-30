@@ -203,7 +203,22 @@ TEST(MulticlassNmsDynamicConsumerGPU, RemoteOutputHandlesEmptyAndNonemptyFirstIn
             EXPECT_EQ(output.get_shape(), (ov::Shape{batch * num_boxes, 6}));
             ov::Tensor host_output(ov::element::f32, output.get_shape());
             ASSERT_NO_THROW(output.copy_to(host_output));
-            EXPECT_EQ(host_output.get_size(), batch * num_boxes * 6);
+            ASSERT_EQ(host_output.get_size(), batch * num_boxes * 6);
+            for (size_t batch_idx = 0; batch_idx < batch; ++batch_idx) {
+                for (size_t row = 0; row < num_boxes; ++row) {
+                    // The default zero IoU threshold keeps only the top-scoring box.
+                    std::array<float, 6> expected{-1.f, -1.f, -1.f, -1.f, -1.f, -1.f};
+                    if (row == 0) {
+                        const float x = static_cast<float>(batch_idx * 8);
+                        expected = {0.f, 0.9f, x, 0.f, x + 1.f, 1.f};
+                    }
+                    const size_t offset = (batch_idx * num_boxes + row) * expected.size();
+                    for (size_t col = 0; col < expected.size(); ++col) {
+                        EXPECT_FLOAT_EQ(host_output.data<float>()[offset + col], expected[col])
+                            << "batch=" << batch_idx << ", row=" << row << ", column=" << col;
+                    }
+                }
+            }
         }
     };
 
