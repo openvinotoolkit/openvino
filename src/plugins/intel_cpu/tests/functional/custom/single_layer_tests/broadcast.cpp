@@ -400,6 +400,84 @@ INSTANTIATE_TEST_SUITE_P(smoke_DynamicShapes1D,
                         BroadcastLayerCPUTest::getTestCaseName);
 /* ========= */
 
+// Empty shapes (zero-sized dimensions)
+const std::vector<std::vector<ov::test::InputShape>> staticEmptyShapes2D = {{{{}, {{0, 3}}}}, {{{}, {{0, 1}}}}};
+
+INSTANTIATE_TEST_SUITE_P(smoke_StaticEmptyShape2D,
+                        BroadcastLayerCPUTest,
+                        ::testing::Combine(::testing::Combine(::testing::ValuesIn(staticEmptyShapes2D),
+                                                              ::testing::Values(std::vector<int64_t>{0, 3}),
+                                                              ::testing::Values(std::vector<int64_t>{}),
+                                                              ::testing::Values(ov::op::BroadcastType::NUMPY),
+                                                              ::testing::ValuesIn(inputPrecisions),
+                                                              ::testing::Values(std::vector<bool>{true, true}),
+                                                              ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                                           ::testing::Values(CPUSpecificParams{{}, {}, {}, "ref"})),
+                        BroadcastLayerCPUTest::getTestCaseName);
+
+const std::vector<std::vector<ov::test::InputShape>> staticEmptyShapesExplicit = {{{{}, {{0}}}}};
+
+INSTANTIATE_TEST_SUITE_P(smoke_StaticEmptyShapeExplicit,
+                        BroadcastLayerCPUTest,
+                        ::testing::Combine(::testing::Combine(::testing::ValuesIn(staticEmptyShapesExplicit),
+                                                              ::testing::Values(std::vector<int64_t>{0, 3}),
+                                                              ::testing::Values(std::vector<int64_t>{0}),
+                                                              ::testing::Values(ov::op::BroadcastType::EXPLICIT),
+                                                              ::testing::ValuesIn(inputPrecisions),
+                                                              ::testing::Values(std::vector<bool>{true, true}),
+                                                              ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                                           ::testing::Values(CPUSpecificParams{{}, {}, {}, "ref"})),
+                        BroadcastLayerCPUTest::getTestCaseName);
+
+const std::vector<std::vector<ov::test::InputShape>> dynamicEmptyShapes2D = {
+    {{{-1, -1}, {{0, 3}, {0, 1}, {1, 3}}}}};
+
+INSTANTIATE_TEST_SUITE_P(smoke_DynamicEmptyShape2D,
+                        BroadcastLayerCPUTest,
+                        ::testing::Combine(::testing::Combine(::testing::ValuesIn(dynamicEmptyShapes2D),
+                                                              ::testing::Values(std::vector<int64_t>{0, 3}),
+                                                              ::testing::Values(std::vector<int64_t>{}),
+                                                              ::testing::Values(ov::op::BroadcastType::NUMPY),
+                                                              ::testing::ValuesIn(inputPrecisions),
+                                                              ::testing::ValuesIn(std::vector<std::vector<bool>>{
+                                                                  {true, true},
+                                                                  {false, true}}),
+                                                              ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                                           ::testing::Values(CPUSpecificParams{{}, {}, {}, "ref"})),
+                        BroadcastLayerCPUTest::getTestCaseName);
+
+const std::vector<std::vector<ov::test::InputShape>> dynamicEmptyShapesExplicit = {{{{-1}, {{0}}}}};
+
+INSTANTIATE_TEST_SUITE_P(smoke_DynamicEmptyShapeExplicit,
+                        BroadcastLayerCPUTest,
+                        ::testing::Combine(::testing::Combine(::testing::ValuesIn(dynamicEmptyShapesExplicit),
+                                                              ::testing::Values(std::vector<int64_t>{0, 3}),
+                                                              ::testing::Values(std::vector<int64_t>{0}),
+                                                              ::testing::Values(ov::op::BroadcastType::EXPLICIT),
+                                                              ::testing::ValuesIn(inputPrecisions),
+                                                              ::testing::ValuesIn(std::vector<std::vector<bool>>{
+                                                                  {true, true},
+                                                                  {true, false}}),
+                                                              ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                                           ::testing::Values(CPUSpecificParams{{}, {}, {}, "ref"})),
+                        BroadcastLayerCPUTest::getTestCaseName);
+
+const std::vector<std::vector<ov::test::InputShape>> staticEmptyShapesPlainExecute8D = {
+    {{{}, {{1, 2, 1, 2, 1, 2, 1, 2}}}}};
+
+INSTANTIATE_TEST_SUITE_P(smoke_StaticEmptyShapePlainExecute8D,
+                        BroadcastLayerCPUTest,
+                        ::testing::Combine(::testing::Combine(::testing::ValuesIn(staticEmptyShapesPlainExecute8D),
+                                                              ::testing::Values(std::vector<int64_t>{0, 2, 2, 2, 2, 2, 2, 2}),
+                                                              ::testing::Values(std::vector<int64_t>{}),
+                                                              ::testing::Values(ov::op::BroadcastType::NUMPY),
+                                                              ::testing::Values(ov::element::f32),
+                                                              ::testing::Values(std::vector<bool>{true, true}),
+                                                              ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                                           ::testing::Values(CPUSpecificParams{{}, {}, {}, "ref"})),
+                        BroadcastLayerCPUTest::getTestCaseName);
+
+
 }  // namespace
 
 }  // namespace test

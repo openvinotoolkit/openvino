@@ -389,6 +389,54 @@ TEST(deconvolution_f32_fw_gpu, dynamic_byxf_wsiz2x2_in2x2x2x1_stride2_nopad) {
     }
 }
 
+TEST(deconvolution_f32_fw_gpu, dynamic_byxf_wsiz2x2_in2x2x2x1_stride2_nopad_bias_add) {
+    // Same as dynamic_byxf_wsiz2x2_in2x2x2x1_stride2_nopad with the bias as an Add, which becomes the deconvolution bias
+    auto& engine = get_test_engine();
+
+    auto input = engine.allocate_memory({ ov::PartialShape{ 1, 2, 2, 2 }, data_types::f32, format::byxf });
+    auto weights = engine.allocate_memory({ ov::PartialShape{ 1, 2, 2, 2 }, data_types::f32, format::oiyx });
+    auto biases = engine.allocate_memory({ ov::PartialShape{ 1, 1, 1, 1 }, data_types::f32, format::bfyx });
+
+    set_values(input, { 8.f, 1.f, 0.5f, 2.f, 6.f, 3.f, 9.f, 4.f });
+    set_values(weights, { -2.0f, 0.5f, 3.5f, 1.5f, 1.f, 0.f, 0.f, 1.f });
+    set_values(biases, { 1.0f });
+
+    topology topology(
+        input_layout("input", { ov::PartialShape{ ov::Dimension::dynamic(), 2, 2, 2 }, data_types::f32, format::byxf }),
+        data("weights", weights),
+        data("biases", biases),
+        deconvolution("deconv", input_info("input"), "weights", ov::Strides{ 2, 2 }),
+        eltwise("bias_add", { input_info("deconv"), input_info("biases") }, eltwise_mode::sum),
+        reorder("plane_output", input_info("bias_add"), format::bfyx, cldnn::data_types::f32)
+    );
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+
+    auto outputs = network.execute();
+
+    auto output_prim = outputs.at("plane_output").get_memory();
+    ASSERT_EQ(output_prim->get_layout().get_partial_shape(), (ov::PartialShape{ 1, 1, 4, 4 }));
+
+    cldnn::mem_lock<float> output_ptr (output_prim, get_test_stream());
+
+    std::vector<float> expected_output_vec = {
+        -14.f, 5.f, 2.f, 1.25f,
+        29.f, 14.f, 2.75f, 3.75f,
+        -8.f, 4.f, -13.f, 5.5f,
+        22.f, 13.f, 32.5f, 18.5f
+    };
+
+    ASSERT_EQ(output_ptr.size(), expected_output_vec.size());
+    for (unsigned int i = 0; i < expected_output_vec.size(); i++)
+    {
+        ASSERT_FLOAT_EQ(expected_output_vec[i], output_ptr[i]);
+    }
+}
+
 TYPED_TEST(deconvolution_basic, basic_wsiz2x2_in2x2x1x1_nopad_bfyx) {    //  Filter : 2x2
     //  Input  : 2x2
     //  Output : 3x3
@@ -3146,7 +3194,11 @@ public:
     }
 
     self& add_smoke_3d(data_types in_dt, data_types wei_dt, data_types out_dt, format::type in_fmt, format::type out_fmt) {
-        std::vector<int> batches = { 1, 2, 16, 32 };
+        // Batch 2 is only needed for layouts with a 16-wide batch block (bs_fs_zyx_bsv16_*): it is the only
+        // case with a partial batch block of more than one item (batch 1 has a single item, 16 and 32 are
+        // full blocks). For other layouts batches 16 and 32 already cover multi-batch indexing.
+        const bool has_bsv16_block = in_fmt == format::bs_fs_zyx_bsv16_fsv16 || in_fmt == format::bs_fs_zyx_bsv16_fsv32;
+        std::vector<int> batches = has_bsv16_block ? std::vector<int>{ 1, 2, 16, 32 } : std::vector<int>{ 1, 16, 32 };
         for (auto b : batches) {
             // 1x1
             push_back(deconvolution_random_test_params{ in_dt, in_fmt, {b, 15, 7, 7, 7}, wei_dt, format::oizyx, {15, 15, 1, 1, 1}, {1, 1, 1}, {0, 0, 0}, true, out_dt, ov::intel_gpu::ImplementationDesc{out_fmt, ""} });

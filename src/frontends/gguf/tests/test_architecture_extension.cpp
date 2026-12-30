@@ -338,6 +338,45 @@ TEST(GGUFArchitectureExtension, DecoderDefinitionMatchesBuiltInGraph) {
         << "an architecture enabled by extension must build the same graph as the built-in path";
 }
 
+TEST(GGUFArchitectureExtension, SoftCapRemovalIsLimitedToGemma2) {
+    using namespace ov::frontend::gguf;
+    for (const std::string architecture : {"gemma2", "gemma3", "qwen3"}) {
+        SCOPED_TRACE(architecture);
+        const auto arrays = cnpy::npz_load(test_data_dir() + "/arch_accuracy/" + architecture + ".npz");
+        const TemporaryGguf fixture(npz_array(arrays, "model"));
+        auto loaded = get_gguf_data(fixture.path);
+        ov::Tensor cap(ov::element::f32, {});
+        *cap.data<float>() = 2.0f;
+        std::get<0>(loaded)[architecture + ".attn_logit_softcapping"] = cap;
+        const detail::MetadataStore meta_store{std::get<0>(loaded)};
+        const GgufMetadata meta(meta_store);
+        const auto definition = ArchRegistry{}.find(meta);
+        ASSERT_TRUE(definition);
+        detail::WeightStore tensors{std::get<1>(loaded)};
+        const auto graph = definition->factory(BuildContext{meta, architecture, &tensors})->build();
+        size_t attention_count = 0;
+        for (const auto& node : graph->nodes)
+            attention_count += node.op_type == "GGML_OP_FLASH_ATTN_EXT";
+        ASSERT_GT(attention_count, 0);
+        std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(graph);
+        FrontEnd frontend;
+        frontend.add_extension(
+            std::make_shared<ov::frontend::DecoderTransformationExtension>(pass::GGUFMakeStateful()));
+        const auto converted = frontend.convert(frontend.load(decoder));
+        const auto before = op_histogram(converted)["Tanh"];
+        ASSERT_GE(before, attention_count);
+        for (const bool reload : {false, true}) {
+            SCOPED_TRACE(reload);
+            auto source = reload ? reload_ir_model(converted) : converted->clone();
+            ModelMap models;
+            ASSERT_NO_THROW(models = adapt_to_genai(source));
+            const auto adapted = models.at("language");
+            const auto after = op_histogram(adapted)["Tanh"];
+            EXPECT_EQ(after + (architecture == "gemma2" ? attention_count : 0), before);
+        }
+    }
+}
+
 TEST(GGUFArchitectureExtension, DecoderRopeModeReachesTheBuilder) {
     ScratchDir scratch;
     const auto path = write_decoder_gguf(scratch.path(), kUnknownArch);

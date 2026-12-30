@@ -229,7 +229,11 @@ TEST_P(roi_pooling_gpu_test_float, test) {
     ASSERT_NO_FATAL_FAILURE(test(false));
 }
 
-TEST_P(roi_pooling_gpu_test_float, test_cached) {
+// Export/import of the compiled network does not depend on the input sizes or the ROI values. The cached variant
+// runs the first input of every pooling mode with all the layout formats.
+using roi_pooling_gpu_test_float_cached = roi_pooling_gpu_test_float;
+
+TEST_P(roi_pooling_gpu_test_float_cached, test) {
     ASSERT_NO_FATAL_FAILURE(test(true));
 }
 
@@ -846,6 +850,70 @@ INSTANTIATE_TEST_SUITE_P(smoke_ps_roi_pooling_bilinear,
 INSTANTIATE_TEST_SUITE_P(smoke_deformable_ps_roi_pooling,
                          roi_pooling_gpu_test_float,
                          testing::Combine(testing::ValuesIn(deformable_ps_roi_pooling_inputs),
+                                          testing::Values(pooling_mode::deformable_bilinear),
+                                          testing::Values(true),
+                                          testing::Values(1e-5f),
+                                          testing::ValuesIn(layout_formats)),
+                         roi_pooling_gpu_test_float::PrintToStringParamName);
+
+static std::vector<roi_pooling_test_inputs<float>> first_input_only(std::vector<roi_pooling_test_inputs<float>> all) {
+    all.resize(1);
+    return all;
+}
+
+// Deformable cached suite: no_trans is used after import (get_arguments() passes the offsets buffer only when
+// !no_trans), so keep the first input plus one input with no_trans == true.
+static std::vector<roi_pooling_test_inputs<float>> first_and_no_trans_input(std::vector<roi_pooling_test_inputs<float>> all) {
+    std::vector<roi_pooling_test_inputs<float>> res;
+    bool has_trans = false, has_no_trans = false;
+    for (auto& in : all) {
+        if (in.no_trans ? has_no_trans : has_trans)
+            continue;
+        (in.no_trans ? has_no_trans : has_trans) = true;
+        res.push_back(in);
+    }
+    return res;
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_roi_pooling_max,
+                         roi_pooling_gpu_test_float_cached,
+                         testing::Combine(testing::ValuesIn(first_input_only(roi_pooling_max_inputs)),
+                                          testing::Values(pooling_mode::max),
+                                          testing::Values(false),
+                                          testing::Values(1e-45f),
+                                          testing::ValuesIn(layout_formats)),
+                         roi_pooling_gpu_test_float::PrintToStringParamName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_roi_pooling_bilinear,
+                         roi_pooling_gpu_test_float_cached,
+                         testing::Combine(testing::ValuesIn(first_input_only(roi_pooling_bilinear_inputs)),
+                                          testing::Values(pooling_mode::bilinear),
+                                          testing::Values(false),
+                                          testing::Values(1e-6f),
+                                          testing::ValuesIn(layout_formats)),
+                         roi_pooling_gpu_test_float::PrintToStringParamName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_ps_roi_pooling_average,
+                         roi_pooling_gpu_test_float_cached,
+                         testing::Combine(testing::ValuesIn(first_input_only(ps_roi_pooling_average_inputs)),
+                                          testing::Values(pooling_mode::average),
+                                          testing::Values(true),
+                                          testing::Values(1e-1f),
+                                          testing::ValuesIn(layout_formats)),
+                         roi_pooling_gpu_test_float::PrintToStringParamName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_ps_roi_pooling_bilinear,
+                         roi_pooling_gpu_test_float_cached,
+                         testing::Combine(testing::ValuesIn(first_input_only(ps_roi_pooling_bilinear_inputs)),
+                                          testing::Values(pooling_mode::bilinear),
+                                          testing::Values(true),
+                                          testing::Values(1e-1f),
+                                          testing::ValuesIn(layout_formats)),
+                         roi_pooling_gpu_test_float::PrintToStringParamName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_deformable_ps_roi_pooling,
+                         roi_pooling_gpu_test_float_cached,
+                         testing::Combine(testing::ValuesIn(first_and_no_trans_input(deformable_ps_roi_pooling_inputs)),
                                           testing::Values(pooling_mode::deformable_bilinear),
                                           testing::Values(true),
                                           testing::Values(1e-5f),
