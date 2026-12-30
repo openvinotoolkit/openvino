@@ -129,6 +129,48 @@ void NodeContext::mutate_input(const std::string& name, Output<Node> ov_output) 
 void NodeContext::mutate_tensor(size_t input_id, Output<Node> ov_output, const std::string& name) const {
     auto tensor_it = m_tensor_map->find(input_id);
     FRONT_END_GENERAL_CHECK(tensor_it != m_tensor_map->end(), "No tensor corresponding input: ", input_id, " exist.");
+    if (normalize_op_type(get_op_type()) == "aten::reverse" && ov::is_type<SequenceMark>(ov_output.get_node())) {
+        auto& aliases = m_translate_session->m_may_be_alias;
+        std::set<size_t> list_ids{input_id};
+        std::vector<size_t> pending{input_id};
+        while (!pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            for (const auto& [alias_id, info] : aliases) {
+                if ((alias_id == id || info.base_id == id) && ov::is_type<SequenceMark>(info.base_value.get_node()) &&
+                    (info.same_tensor ||
+                     (info.output == info.base_value && info.decoder->get_schema().find('!') != std::string::npos))) {
+                    const auto related = alias_id == id ? info.base_id : alias_id;
+                    if (list_ids.insert(related).second) {
+                        pending.push_back(related);
+                    }
+                }
+            }
+        }
+        for (auto& [alias_id, info] : aliases) {
+            if (!list_ids.count(alias_id) && info.element_ids.empty() && list_ids.count(info.base_id)) {
+                // Keep previously extracted tensors attached to their original members.
+                resolve_tensor(alias_id);
+                info.base_value = ov_output;
+            }
+        }
+        m_translate_session->encode_tensor_name(ov_output, input_id, {name});
+        for (const auto id : list_ids) {
+            const auto alias = aliases.find(id);
+            if (alias != aliases.end()) {
+                auto& info = alias->second;
+                if (list_ids.count(info.base_id)) {
+                    info.base_value = ov_output;
+                }
+                info.output = ov_output;
+                std::reverse(info.element_ids.begin(), info.element_ids.end());
+            }
+            (*m_tensor_map)[id] = ov_output;
+            m_mutated_tensors->insert(id);
+        }
+        return;
+    }
+
     static const std::set<std::string> metadata_ops{"aten::unsqueeze_",
                                                     "aten::squeeze_",
                                                     "aten::transpose_",
@@ -162,8 +204,6 @@ void NodeContext::mutate_tensor(size_t input_id, Output<Node> ov_output, const s
             alias->second.output = ov_output;
             if (!alias->second.element_ids.empty() && normalize_op_type(get_op_type()) == "aten::append") {
                 alias->second.element_ids.push_back(m_decoder_inputs.at(1));
-            } else if (normalize_op_type(get_op_type()) == "aten::reverse") {
-                std::reverse(alias->second.element_ids.begin(), alias->second.element_ids.end());
             }
         }
         return;

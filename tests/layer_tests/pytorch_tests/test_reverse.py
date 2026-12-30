@@ -1,10 +1,11 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import List
+
 import numpy as np
 import pytest
 import torch
-from typing import List
 
 from pytorch_layer_test_class import PytorchLayerTest
 
@@ -33,6 +34,7 @@ class TestReverse(PytorchLayerTest):
                     values.append(x + 3)
                 values.reverse()
                 values.append(x + 4)
+                values.append(x + 5)
                 return torch.cat(values, dim=0)
 
         self._test(Model(), "aten::reverse", ie_device, precision, ir_version, freeze_model=False)
@@ -61,3 +63,43 @@ class TestReverse(PytorchLayerTest):
                 return x.reshape(shape)
 
         self._test(Model(), "aten::reverse", ie_device, precision, ir_version, freeze_model=False)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_reverse_nested_list_alias(self, ie_device, precision, ir_version):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                values = [x + 1, x + 2]
+                nested = [values]
+                alias = nested[0]
+                nested[0].reverse()
+                return values[0], alias[-1]
+
+        self._test(Model(), "aten::reverse", ie_device, precision, ir_version, freeze_model=False)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_reverse_unpacked_split(self, ie_device, precision, ir_version):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                parts = torch.split_with_sizes(x, [1, 2], dim=1)
+                first, _ = parts
+                parts.reverse()
+                first.add_(5)
+                return first, parts[0], parts[1]
+
+        self._test(Model(), ["aten::split_with_sizes", "aten::reverse", "aten::add_"],
+                   ie_device, precision, ir_version, freeze_model=False)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_reverse_appended_shape(self, ie_device, precision, ir_version):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                shape = x.size()
+                shape.append(1)
+                shape.reverse()
+                return x.reshape(shape)
+
+        self._test(Model(), ["aten::append", "aten::reverse"],
+                   ie_device, precision, ir_version, freeze_model=False)
