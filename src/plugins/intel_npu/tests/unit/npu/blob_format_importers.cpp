@@ -6,15 +6,16 @@
 
 #include <gtest/gtest.h>
 
-#include <limits>
 #include <sstream>
 #include <string_view>
 
 #include "common_test_utils/test_assertions.hpp"
+#include "intel_npu/utils/utils.hpp"
 #include "metadata.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/runtime/hsm_deferred_writer.hpp"
 
 using namespace intel_npu;
 
@@ -66,11 +67,15 @@ TEST_F(BlobFormatImportersTest, FactoryEmptyInputFails) {
     const std::string empty_buffer("");
     std::istringstream input_stream(empty_buffer);
     BlobSource source(input_stream);
-    OV_EXPECT_THROW(blob_format_importer_factory::create(source, false, nullptr, config), ov::Exception, _);
+    OV_EXPECT_THROW(blob_format_importer_factory::create(source, false, nullptr, {nullptr}, nullptr, config),
+                    ov::Exception,
+                    _);
 
     const ov::Tensor input_tensor(ov::element::Type_t::u8, ov::Shape({0}), empty_buffer.data());
     source = BlobSource(input_tensor);
-    OV_EXPECT_THROW(blob_format_importer_factory::create(source, false, nullptr, config), ov::Exception, _);
+    OV_EXPECT_THROW(blob_format_importer_factory::create(source, false, nullptr, {nullptr}, nullptr, config),
+                    ov::Exception,
+                    _);
 }
 
 /**
@@ -85,42 +90,49 @@ TEST_F(BlobFormatImportersTest, FactoryTensorSmallerThanMagicFails) {
                                       ov::Shape({blob.size()}),
                                       const_cast<char*>(blob.data()));
         BlobSource source(input_tensor);
-        OV_EXPECT_THROW(blob_format_importer_factory::create(source, false, nullptr, config), ov::Exception, _);
+        OV_EXPECT_THROW(blob_format_importer_factory::create(source, false, nullptr, {nullptr}, nullptr, config),
+                        ov::Exception,
+                        _);
     }
 }
 
 /**
- * @brief Non-raw blobs must contain the magic bytes
+ * @brief Format v1 blobs ("metadata format") must contain the magic bytes
  */
 TEST_F(BlobFormatImportersTest, FactoryNoMagicNoRawFails) {
     const std::string blob = build_blob_format_v1_without_magic();
 
     std::istringstream input_stream(blob);
     BlobSource source(input_stream);
-    OV_EXPECT_THROW(blob_format_importer_factory::create(source, false, nullptr, config), ov::Exception, _);
+    OV_EXPECT_THROW(blob_format_importer_factory::create(source, false, nullptr, {nullptr}, nullptr, config),
+                    ov::Exception,
+                    _);
 
     const ov::Tensor input_tensor(ov::element::Type_t::u8, ov::Shape({blob.size()}), blob.data());
     source = BlobSource(input_tensor);
-    OV_EXPECT_THROW(blob_format_importer_factory::create(source, false, nullptr, config), ov::Exception, _);
+    OV_EXPECT_THROW(blob_format_importer_factory::create(source, false, nullptr, {nullptr}, nullptr, config),
+                    ov::Exception,
+                    _);
 }
 
 /**
- * @brief Only raw blobs can be created when the magic bytes are missing
+ * @brief Raw blobs do not require any magic bytes
  */
 TEST_F(BlobFormatImportersTest, FactoryNoMagicRawPasses) {
     const std::string blob(RAW_BLOB);
 
     std::istringstream input_stream(blob);
     BlobSource source(input_stream);
-    OV_ASSERT_NO_THROW(blob_format_importer_factory::create(source, true, nullptr, config));
+    OV_ASSERT_NO_THROW(blob_format_importer_factory::create(source, true, nullptr, {nullptr}, nullptr, config));
 
     const ov::Tensor input_tensor(ov::element::Type_t::u8, ov::Shape({blob.size()}), blob.data());
     source = BlobSource(input_tensor);
-    OV_ASSERT_NO_THROW(blob_format_importer_factory::create(source, true, nullptr, config));
+    OV_ASSERT_NO_THROW(blob_format_importer_factory::create(source, true, nullptr, {nullptr}, nullptr, config));
 }
 
 /**
- * @brief If the magic bytes are present at the end of the input, then the factory can create "blob format v1" importers
+ * @brief If the magic bytes are present at the end of the input, then the factory can create "blob format v1"
+ importers
  */
 TEST_F(BlobFormatImportersTest, FactoryCanCreateImporterForBlobFormatV1) {
     const std::string blob = build_blob_format_v1_with_magic();
@@ -129,18 +141,40 @@ TEST_F(BlobFormatImportersTest, FactoryCanCreateImporterForBlobFormatV1) {
     BlobSource stream_source(input_stream);
     BlobSource tensor_source(input_tensor);
 
-    OV_ASSERT_NO_THROW(blob_format_importer_factory::create(stream_source, true, nullptr, config));
-    OV_ASSERT_NO_THROW(blob_format_importer_factory::create(tensor_source, true, nullptr, config));
+    OV_ASSERT_NO_THROW(blob_format_importer_factory::create(stream_source, true, nullptr, {nullptr}, nullptr, config));
+    OV_ASSERT_NO_THROW(blob_format_importer_factory::create(tensor_source, true, nullptr, {nullptr}, nullptr, config));
 
     stream_source.seekg(0, std::ios::beg);
     tensor_source.seekg(0, std::ios::beg);
-    OV_ASSERT_NO_THROW(blob_format_importer_factory::create(stream_source, false, nullptr, config));
-    OV_ASSERT_NO_THROW(blob_format_importer_factory::create(tensor_source, false, nullptr, config));
+    OV_ASSERT_NO_THROW(blob_format_importer_factory::create(stream_source, false, nullptr, {nullptr}, nullptr, config));
+    OV_ASSERT_NO_THROW(blob_format_importer_factory::create(tensor_source, false, nullptr, {nullptr}, nullptr, config));
 
     stream_source.seekg(0, std::ios::beg);
     tensor_source.seekg(0, std::ios::beg);
-    OV_ASSERT_NO_THROW(blob_format_importer_factory::create(stream_source, false, create_simple_model(), config));
-    OV_ASSERT_NO_THROW(blob_format_importer_factory::create(tensor_source, false, create_simple_model(), config));
+    OV_ASSERT_NO_THROW(
+        blob_format_importer_factory::create(stream_source, false, create_simple_model(), {nullptr}, nullptr, config));
+    OV_ASSERT_NO_THROW(
+        blob_format_importer_factory::create(tensor_source, false, create_simple_model(), {nullptr}, nullptr, config));
+}
+
+TEST_F(BlobFormatImportersTest, BlobFormatV2MissingBackendAndOptionHelper) {
+    std::stringstream input_stream;
+    auto writer = ov::runtime::hsm::DeferredWriter::open(input_stream);
+    ASSERT_TRUE(writer);
+    ASSERT_FALSE(writer->finalize());
+
+    input_stream.seekg(0);
+    const std::string blob = input_stream.str();
+    const ov::Tensor input_tensor(ov::element::Type_t::u8, ov::Shape({blob.size()}), blob.data());
+    BlobSource stream_source(input_stream);
+    BlobSource tensor_source(input_tensor);
+
+    OV_EXPECT_THROW(blob_format_importer_factory::create(stream_source, false, nullptr, {nullptr}, nullptr, config),
+                    ov::Exception,
+                    _);
+    OV_EXPECT_THROW(blob_format_importer_factory::create(tensor_source, false, nullptr, {nullptr}, nullptr, config),
+                    ov::Exception,
+                    _);
 }
 
 /**
@@ -151,11 +185,13 @@ TEST_F(BlobFormatImportersTest, CannotCreateModelBeforeGraph) {
     const ov::Tensor input_tensor(ov::element::Type_t::u8, ov::Shape({blob.size()}), blob.data());
     BlobSource source(input_tensor);
 
-    OV_ASSERT_NO_THROW(importer = blob_format_importer_factory::create(source, true, nullptr, config));
+    OV_ASSERT_NO_THROW(importer =
+                           blob_format_importer_factory::create(source, true, nullptr, {nullptr}, nullptr, config));
     OV_EXPECT_THROW(importer->create_dummy_model(), ov::Exception, _);
 }
 
 using blob_format_importer_utils::validate_main_schedule_descriptors;
+using intel_npu::utils::DYNAMIC_BATCH_SIZE;
 
 namespace {
 
@@ -191,4 +227,128 @@ TEST_F(BlobFormatImportersTest, MainScheduleRejectsInitWeightsDescriptors) {
     init_output.isInitOutputWeights = true;
     metadata.outputs.push_back(std::move(init_output));
     OV_EXPECT_THROW_HAS_SUBSTRING(validate_main_schedule_descriptors(metadata), ov::Exception, "init_output");
+}
+
+/**
+ * @brief A static or dynamic batch size declared by the metadata means that the schedule was compiled with a batch of 1
+ */
+TEST_F(BlobFormatImportersTest, BatchSizeRequiresBatchOfOneInCompiledSchedule) {
+    NetworkMetadata metadata;
+    metadata.inputs.push_back(create_descriptor("input", ov::Shape{1, 3}));
+    metadata.outputs.push_back(create_descriptor("output", ov::Shape{1, 3}));
+
+    OV_ASSERT_NO_THROW(blob_format_importer_utils::validate_batch_size(metadata, 2));
+    OV_ASSERT_NO_THROW(blob_format_importer_utils::validate_batch_size(metadata, DYNAMIC_BATCH_SIZE));
+    // no batch size declared by the metadata means that the batching is not handled by the plugin
+    OV_ASSERT_NO_THROW(blob_format_importer_utils::validate_batch_size(metadata, std::nullopt));
+    OV_EXPECT_THROW_HAS_SUBSTRING(blob_format_importer_utils::validate_batch_size(metadata, 0),
+                                  ov::Exception,
+                                  "invalid batch size");
+    OV_EXPECT_THROW_HAS_SUBSTRING(blob_format_importer_utils::validate_batch_size(metadata, DYNAMIC_BATCH_SIZE - 1),
+                                  ov::Exception,
+                                  "invalid batch size");
+
+    // e.g. an output that does not depend on the batch, like the ShapeOf of a NonZero result
+    metadata.outputs.push_back(create_descriptor("not_batched_output", ov::Shape{2}));
+    // a dynamic batch is handled by the plugin in the same way as a static one, so the compiled schedule must have a
+    // batch of 1 in this case as well, otherwise the outputs would be written out of bounds
+    OV_EXPECT_THROW_HAS_SUBSTRING(blob_format_importer_utils::validate_batch_size(metadata, DYNAMIC_BATCH_SIZE),
+                                  ov::Exception,
+                                  "not_batched_output");
+    OV_EXPECT_THROW_HAS_SUBSTRING(blob_format_importer_utils::validate_batch_size(metadata, 2),
+                                  ov::Exception,
+                                  "not_batched_output");
+
+    metadata.outputs.pop_back();
+    metadata.inputs.push_back(create_descriptor("not_batched_input", ov::Shape{4, 3}));
+    OV_EXPECT_THROW_HAS_SUBSTRING(blob_format_importer_utils::validate_batch_size(metadata, 4),
+                                  ov::Exception,
+                                  "not_batched_input");
+    OV_EXPECT_THROW_HAS_SUBSTRING(blob_format_importer_utils::validate_batch_size(metadata, DYNAMIC_BATCH_SIZE),
+                                  ov::Exception,
+                                  "not_batched_input");
+
+    // the weights of the main schedule are not batched, thus they are skipped
+    metadata.inputs.pop_back();
+    IODescriptor main_weights = create_descriptor("main_weights", ov::Shape{5});
+    main_weights.isMainInputWeights = true;
+    metadata.inputs.push_back(std::move(main_weights));
+    OV_ASSERT_NO_THROW(blob_format_importer_utils::validate_batch_size(metadata, 2));
+    OV_ASSERT_NO_THROW(blob_format_importer_utils::validate_batch_size(metadata, DYNAMIC_BATCH_SIZE));
+    metadata.inputs.pop_back();
+
+    // states and shape tensors cannot be combined with the plugin batching
+    IODescriptor shape_tensor = create_descriptor("shape_tensor", ov::Shape{1});
+    shape_tensor.isShapeTensor = true;
+    metadata.inputs.push_back(std::move(shape_tensor));
+    OV_EXPECT_THROW_HAS_SUBSTRING(blob_format_importer_utils::validate_batch_size(metadata, DYNAMIC_BATCH_SIZE),
+                                  ov::Exception,
+                                  "shape_tensor");
+    OV_EXPECT_THROW_HAS_SUBSTRING(blob_format_importer_utils::validate_batch_size(metadata, 2),
+                                  ov::Exception,
+                                  "shape_tensor");
+    metadata.inputs.pop_back();
+
+    IODescriptor state_input = create_descriptor("state_input", ov::Shape{1, 3});
+    state_input.isStateInput = true;
+    metadata.inputs.push_back(std::move(state_input));
+    OV_EXPECT_THROW_HAS_SUBSTRING(blob_format_importer_utils::validate_batch_size(metadata, 2),
+                                  ov::Exception,
+                                  "state_input");
+    OV_EXPECT_THROW_HAS_SUBSTRING(blob_format_importer_utils::validate_batch_size(metadata, DYNAMIC_BATCH_SIZE),
+                                  ov::Exception,
+                                  "state_input");
+    metadata.inputs.pop_back();
+
+    IODescriptor state_output = create_descriptor("state_output", ov::Shape{1, 3});
+    state_output.isStateOutput = true;
+    metadata.outputs.push_back(std::move(state_output));
+    OV_EXPECT_THROW_HAS_SUBSTRING(blob_format_importer_utils::validate_batch_size(metadata, 2),
+                                  ov::Exception,
+                                  "state_output");
+    OV_EXPECT_THROW_HAS_SUBSTRING(blob_format_importer_utils::validate_batch_size(metadata, DYNAMIC_BATCH_SIZE),
+                                  ov::Exception,
+                                  "state_output");
+}
+
+/**
+ * @brief Dynamic dimensions other than the batch are accepted, as the batch is still 1 in the compiled schedule
+ */
+TEST_F(BlobFormatImportersTest, BatchSizeAcceptsDynamicDimensionsOtherThanBatch) {
+    NetworkMetadata metadata;
+    metadata.inputs.push_back(create_descriptor("input", ov::PartialShape{1, ov::Dimension(1, 10), -1}));
+    metadata.outputs.push_back(create_descriptor("output", ov::PartialShape{1, ov::Dimension(1, 10)}));
+    OV_ASSERT_NO_THROW(blob_format_importer_utils::validate_batch_size(metadata, 2));
+    OV_ASSERT_NO_THROW(blob_format_importer_utils::validate_batch_size(metadata, DYNAMIC_BATCH_SIZE));
+}
+
+/**
+ * @brief A declared batch requires every descriptor to have a static batch dimension of 1
+ */
+TEST_F(BlobFormatImportersTest, BatchSizeRejectsDescriptorsWithoutStaticBatchDimension) {
+    const std::vector<std::pair<std::string, ov::PartialShape>> invalid_shapes = {
+        {"dynamic_batch", ov::PartialShape{ov::Dimension(1, 10), 3}},
+        {"unbounded_batch", ov::PartialShape{-1, 3}},
+        {"dynamic_rank", ov::PartialShape::dynamic()},
+        {"scalar", ov::PartialShape{}}};
+
+    for (const auto& [name, shape] : invalid_shapes) {
+        for (const int64_t batch_size : {int64_t{2}, DYNAMIC_BATCH_SIZE}) {
+            NetworkMetadata input_metadata;
+            input_metadata.inputs.push_back(create_descriptor(name, shape));
+            OV_EXPECT_THROW_HAS_SUBSTRING(blob_format_importer_utils::validate_batch_size(input_metadata, batch_size),
+                                          ov::Exception,
+                                          name);
+
+            NetworkMetadata output_metadata;
+            output_metadata.outputs.push_back(create_descriptor(name, shape));
+            OV_EXPECT_THROW_HAS_SUBSTRING(blob_format_importer_utils::validate_batch_size(output_metadata, batch_size),
+                                          ov::Exception,
+                                          name);
+
+            // nothing is checked if no batch size is declared
+            OV_ASSERT_NO_THROW(blob_format_importer_utils::validate_batch_size(input_metadata, std::nullopt));
+            OV_ASSERT_NO_THROW(blob_format_importer_utils::validate_batch_size(output_metadata, std::nullopt));
+        }
+    }
 }

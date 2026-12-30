@@ -9,6 +9,7 @@
 #include <intel_gpu/primitives/border.hpp>
 
 #include <border_inst.h>
+#include "intel_gpu/runtime/compilation_context.hpp"
 
 #include <cstddef>
 #include <array>
@@ -2115,5 +2116,88 @@ TEST(border_gpu, 3d_input_bf16) {
             }
         }
     }
+}
+
+// One dynamic network runs every shape; each result must match a network compiled for that static shape.
+// A new shape runs the shape-agnostic impl and queues a static impl in the background, which the same shape
+// runs once it is compiled.
+void test_border_dynamic_vs_static(data_types dt,
+                                   format::type fmt,
+                                   ov::op::PadMode mode,
+                                   const ov::CoordinateDiff& lt,
+                                   const ov::CoordinateDiff& rb,
+                                   const std::vector<ov::Shape>& shapes) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    auto create_topology = [&](const ov::PartialShape& in_shape) {
+        const auto plain = format::get_default_format(in_shape.size());
+        topology topology;
+        topology.add(input_layout("input", layout{in_shape, data_types::f32, plain}));
+        topology.add(reorder("cast", input_info("input"), plain, dt));
+        topology.add(border("border", {input_info("cast")}, 0, lt, rb, mode, 0.0f));
+        topology.add(reorder("out", input_info("border"), plain, data_types::f32));
+        return topology;
+    };
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"border", {fmt, "", impl_types::any}}}));
+
+    ov::PartialShape dyn_shape(shapes.front());
+    for (size_t i = 2; i < dyn_shape.size(); ++i) {
+        dyn_shape[i] = ov::Dimension::dynamic();
+    }
+    network net_dyn(engine, create_topology(dyn_shape), config);
+    std::vector<ov::Shape> seen_shapes;
+    for (const auto& shape : shapes) {
+        auto input = engine.allocate_memory(layout{ov::PartialShape(shape), data_types::f32, format::get_default_format(shape.size())});
+        set_values(input, rg.generate_random_1d<float>(ov::shape_size(shape), -8, 8));
+
+        network net_static(engine, create_topology(ov::PartialShape(shape)), config);
+        net_static.set_input_data("input", input);
+        auto out_static = net_static.execute().at("out").get_memory();
+
+        auto run = [&](bool expect_shape_agnostic) {
+            net_dyn.set_input_data("input", input);
+            auto outputs_dyn = net_dyn.execute();
+            auto impl = net_dyn.get_primitive("border")->get_impl();
+            ASSERT_NE(impl, nullptr);
+            ASSERT_EQ(impl->is_dynamic(), expect_shape_agnostic) << "shape " << shape;
+
+            // The dynamic network may reuse a larger buffer, so take the shape from the output, not from its memory.
+            ASSERT_EQ(outputs_dyn.at("out").get_layout().get_partial_shape(), out_static->get_layout().get_partial_shape());
+            cldnn::mem_lock<float, mem_lock_type::read> dyn_ptr(outputs_dyn.at("out").get_memory(), get_test_stream());
+            cldnn::mem_lock<float, mem_lock_type::read> static_ptr(out_static, get_test_stream());
+            for (size_t i = 0; i < out_static->count(); ++i) {
+                ASSERT_EQ(dyn_ptr[i], static_ptr[i]) << "shape " << shape << ", i = " << i;
+            }
+        };
+
+        const bool new_shape = std::find(seen_shapes.begin(), seen_shapes.end(), shape) == seen_shapes.end();
+        seen_shapes.push_back(shape);
+        ASSERT_NO_FATAL_FAILURE(run(new_shape));
+        if (new_shape) {
+            net_dyn.get_program()->get_compilation_context().wait_all();
+            ASSERT_NO_FATAL_FAILURE(run(false));
+        }
+    }
+}
+
+// Kokoro reflection pad: one element before the time axis of a blocked 1D activation.
+TEST(border_gpu_dynamic, shape_agnostic_reflect_1d_fsv16_f32) {
+    test_border_dynamic_vs_static(data_types::f32, format::b_fs_yx_fsv16, ov::op::PadMode::REFLECT, {0, 0, 1}, {0, 0, 0},
+                                  {{1, 24, 5}, {1, 24, 9}, {1, 24, 3}, {1, 24, 5}});
+}
+
+TEST(border_gpu_dynamic, shape_agnostic_reflect_2d_fsv16_f16) {
+    test_border_dynamic_vs_static(data_types::f16, format::b_fs_yx_fsv16, ov::op::PadMode::REFLECT, {0, 0, 1, 2}, {0, 0, 2, 1},
+                                  {{1, 20, 4, 6}, {1, 20, 7, 5}, {1, 20, 5, 5}});
+}
+
+TEST(border_gpu_dynamic, shape_agnostic_constant_2d_fsv16_f32) {
+    test_border_dynamic_vs_static(data_types::f32, format::b_fs_yx_fsv16, ov::op::PadMode::CONSTANT, {0, 3, 1, 0}, {0, 2, 0, 2},
+                                  {{1, 20, 4, 6}, {1, 20, 7, 5}, {1, 20, 5, 5}});
 }
 };  // namespace
