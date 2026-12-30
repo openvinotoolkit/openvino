@@ -9,15 +9,17 @@
 // (stages_helper, moe prefill flags) without requiring a full model compilation,
 // verifying that the save/load contract is correct.
 
-#include "test_utils.h"
-#include "intel_gpu/graph/serialization/binary_buffer.hpp"
-#include "intel_gpu/graph/serialization/utils.hpp"
-#include "intel_gpu/primitives/data.hpp"
-
 #include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <vector>
+
+#include "intel_gpu/graph/serialization/binary_buffer.hpp"
+#include "intel_gpu/graph/serialization/utils.hpp"
+#include "intel_gpu/plugin/compiled_model.hpp"
+#include "intel_gpu/primitives/data.hpp"
+#include "intel_gpu/primitives/rope.hpp"
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -165,40 +167,35 @@ TEST(cache_serialization, kv_cache_stages_scatter_only_round_trip) {
 // --------------------------------------------------------------------------
 // MoE prefill execution flags round-trip tests
 // --------------------------------------------------------------------------
-// Mirrors the save/load logic for the three boolean flags in
-// moe_3gemm_swiglu_opt_impl: use_micro_gemm_prefill,
-// use_gpu_mask_gen_prefill, use_grouped_gemm_prefill.
+// Mirrors the save/load logic for the two boolean flags in
+// moe_3gemm_swiglu_opt_impl: use_gpu_mask_gen_prefill, use_grouped_gemm_prefill.
 // Before the fix, these flags were not serialized, causing mismatched
 // execution paths and buffer counts after cache load.
 
 namespace {
 struct moe_prefill_flags_test {
-    bool use_micro_gemm_prefill = false;
     bool use_gpu_mask_gen_prefill = false;
     bool use_grouped_gemm_prefill = false;
 
     void save(BinaryOutputBuffer& ob) const {
-        ob << use_micro_gemm_prefill;
         ob << use_gpu_mask_gen_prefill;
         ob << use_grouped_gemm_prefill;
     }
 
     void load(BinaryInputBuffer& ib) {
-        ib >> use_micro_gemm_prefill;
         ib >> use_gpu_mask_gen_prefill;
         ib >> use_grouped_gemm_prefill;
     }
 };
 }  // namespace
 
-// Test: micro_gemm path — only micro_gemm flag set
-TEST(cache_serialization, moe_prefill_flags_micro_gemm_round_trip) {
+// Test: grouped_gemm path with GPU mask gen
+TEST(cache_serialization, moe_prefill_flags_grouped_gemm_gpu_mask_gen_round_trip) {
     auto& engine = get_test_engine();
 
     moe_prefill_flags_test original;
-    original.use_micro_gemm_prefill = true;
     original.use_gpu_mask_gen_prefill = true;
-    original.use_grouped_gemm_prefill = false;
+    original.use_grouped_gemm_prefill = true;
 
     membuf mem_buf;
     {
@@ -214,9 +211,8 @@ TEST(cache_serialization, moe_prefill_flags_micro_gemm_round_trip) {
         loaded.load(ib);
     }
 
-    ASSERT_EQ(loaded.use_micro_gemm_prefill, true);
     ASSERT_EQ(loaded.use_gpu_mask_gen_prefill, true);
-    ASSERT_EQ(loaded.use_grouped_gemm_prefill, false);
+    ASSERT_EQ(loaded.use_grouped_gemm_prefill, true);
 }
 
 // Test: grouped_gemm path — only grouped_gemm flag set
@@ -224,7 +220,6 @@ TEST(cache_serialization, moe_prefill_flags_grouped_gemm_round_trip) {
     auto& engine = get_test_engine();
 
     moe_prefill_flags_test original;
-    original.use_micro_gemm_prefill = false;
     original.use_gpu_mask_gen_prefill = false;
     original.use_grouped_gemm_prefill = true;
 
@@ -242,7 +237,6 @@ TEST(cache_serialization, moe_prefill_flags_grouped_gemm_round_trip) {
         loaded.load(ib);
     }
 
-    ASSERT_EQ(loaded.use_micro_gemm_prefill, false);
     ASSERT_EQ(loaded.use_gpu_mask_gen_prefill, false);
     ASSERT_EQ(loaded.use_grouped_gemm_prefill, true);
 }
@@ -252,7 +246,6 @@ TEST(cache_serialization, moe_prefill_flags_fallback_round_trip) {
     auto& engine = get_test_engine();
 
     moe_prefill_flags_test original;
-    original.use_micro_gemm_prefill = false;
     original.use_gpu_mask_gen_prefill = false;
     original.use_grouped_gemm_prefill = false;
 
@@ -270,7 +263,6 @@ TEST(cache_serialization, moe_prefill_flags_fallback_round_trip) {
         loaded.load(ib);
     }
 
-    ASSERT_EQ(loaded.use_micro_gemm_prefill, false);
     ASSERT_EQ(loaded.use_gpu_mask_gen_prefill, false);
     ASSERT_EQ(loaded.use_grouped_gemm_prefill, false);
 }
@@ -281,7 +273,6 @@ TEST(cache_serialization, moe_prefill_flags_all_true_round_trip) {
     auto& engine = get_test_engine();
 
     moe_prefill_flags_test original;
-    original.use_micro_gemm_prefill = true;
     original.use_gpu_mask_gen_prefill = true;
     original.use_grouped_gemm_prefill = true;
 
@@ -299,7 +290,6 @@ TEST(cache_serialization, moe_prefill_flags_all_true_round_trip) {
         loaded.load(ib);
     }
 
-    ASSERT_EQ(loaded.use_micro_gemm_prefill, true);
     ASSERT_EQ(loaded.use_gpu_mask_gen_prefill, true);
     ASSERT_EQ(loaded.use_grouped_gemm_prefill, true);
 }
@@ -408,4 +398,44 @@ TEST(cache_serialization, otd_partial_allocation_uses_weightless_metadata) {
     // OTD exposes the full Constant layout while allocating only resident slots.
     // Weightless caching must serialize metadata instead of reading that full layout.
     EXPECT_LT(serialized_size(partial_data), serialized_size(plain_data));
+}
+
+TEST(cache_serialization, rope_cos_sin_ndims_contract_and_round_trip) {
+    static_assert(ov::intel_gpu::CompiledModel::runtime_requirements_version >= 4u);
+    auto& engine = get_test_engine();
+
+    RoPE::Config cfg{};
+    cfg.head_cnt = 4;
+    cfg.head_size = 64;
+    cfg.rotary_ndims = 64;
+    cfg.cos_sin_ndims = 32;
+    cfg.support_3d_rope = false;
+
+    const std::vector<input_info> inputs = {input_info("x"), input_info("cos"), input_info("sin")};
+    cldnn::rope original("rope_0", inputs, cfg, 0, false, 0.0f);
+
+    RoPE::Config diff_cos_sin = cfg;
+    diff_cos_sin.cos_sin_ndims = 16;
+    cldnn::rope other_cos_sin("rope_0", inputs, diff_cos_sin, 0, false, 0.0f);
+    EXPECT_NE(original, other_cos_sin);
+    EXPECT_NE(original.hash(), other_cos_sin.hash());
+
+    membuf mem_buf;
+    {
+        std::ostream out_mem(&mem_buf);
+        BinaryOutputBuffer ob(out_mem);
+        original.save(ob);
+    }
+
+    cldnn::rope loaded;
+    {
+        std::istream in_mem(&mem_buf);
+        BinaryInputBuffer ib(in_mem, engine);
+        loaded.load(ib);
+    }
+
+    EXPECT_EQ(loaded.config.cos_sin_ndims, 32u);
+    EXPECT_EQ(loaded.config.rotary_ndims, 64u);
+    EXPECT_EQ(loaded, original);
+    EXPECT_EQ(loaded.hash(), original.hash());
 }

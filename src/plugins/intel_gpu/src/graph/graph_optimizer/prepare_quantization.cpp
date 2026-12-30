@@ -16,9 +16,13 @@
 #include "pass_manager.h"
 #include "program_helpers.h"
 #include "to_string_utils.h"
+#ifdef ENABLE_ONEDNN_FOR_GPU
+#    include "graph/impls/onednn/utils.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <string>
 #include <memory>
 #include <tuple>
@@ -207,19 +211,19 @@ void prepare_quantization::prepare_scale_shift_opt(program &p, quantize_node& qu
 
         float out_lo = get_data_output_low(get_offset_safe(out_lo_layout, idx));
         float out_hi = get_data_output_high(get_offset_safe(out_hi_layout, idx));
-        float in_shift_basic = (static_cast<float>(levels) - 1.f) / (in_hi - in_lo);
+        float in_shift_basic = (static_cast<float>(levels) - 1.F) / (in_hi - in_lo);
         set_data_input_scale(s_offset, in_shift_basic);
         set_data_input_shift(s_offset, -in_lo * in_shift_basic);
-        set_data_output_scale(s_offset, (out_hi - out_lo) / (static_cast<float>(levels) - 1.f));
+        set_data_output_scale(s_offset, (out_hi - out_lo) / (static_cast<float>(levels) - 1.F));
         set_data_output_shift(s_offset, out_lo);
 
-        if (get_data_output_scale(s_offset) != 1.0f) {
+        if (get_data_output_scale(s_offset) != 1.0F) {
             need_post_scale = true;
         }
-        if (get_data_output_shift(s_offset) != 0.0f) {
+        if (get_data_output_shift(s_offset) != 0.0F) {
             need_post_shift = true;
         }
-        if (get_data_input_scale(s_offset) < 0.0f) {
+        if (get_data_input_scale(s_offset) < 0.0F) {
             has_negative_scales = true;
         }
     }
@@ -240,23 +244,30 @@ void prepare_quantization::prepare_scale_shift_opt(program &p, quantize_node& qu
     float out_lo_val = get_data_output_low(0);
     float out_hi_val = get_data_output_high(0);
     for (size_t i = 0; i < scales_layout.count(); i++) {
-        if (in_scale_val != get_data_input_scale(i))
+        if (in_scale_val != get_data_input_scale(i)) {
             per_tensor_in_scale = false;
-        if (in_shift_val != get_data_input_shift(i))
+        }
+        if (in_shift_val != get_data_input_shift(i)) {
             per_tensor_in_shift = false;
-        if (out_scale_val != get_data_output_scale(i))
+        }
+        if (out_scale_val != get_data_output_scale(i)) {
             per_tensor_out_scale = false;
-        if (out_shift_val != get_data_output_shift(i))
+        }
+        if (out_shift_val != get_data_output_shift(i)) {
             per_tensor_out_shift = false;
-        if (get_data_input_shift(i) != 0.0f)
+        }
+        if (get_data_input_shift(i) != 0.0F) {
             need_pre_shift = true;
+        }
 
         if (in_lo_val != get_data_input_low(i % mem_input_low->get_layout().count()) ||
-            in_hi_val != get_data_input_high(i % mem_input_high->get_layout().count()))
+            in_hi_val != get_data_input_high(i % mem_input_high->get_layout().count())) {
             per_tensor_in_range = false;
+        }
         if (out_lo_val != get_data_output_low(i % mem_output_low->get_layout().count()) ||
-            out_hi_val != get_data_output_high(i % mem_output_high->get_layout().count()))
+            out_hi_val != get_data_output_high(i % mem_output_high->get_layout().count())) {
             per_tensor_out_range = false;
+        }
     }
 
     auto out_is_int8 = quantize_node.get_output_layout().data_type == data_types::i8;
@@ -268,10 +279,12 @@ void prepare_quantization::prepare_scale_shift_opt(program &p, quantize_node& qu
 
     // Check that we can optimize clamp operation for int8 data using saturation clamp only
     if (per_tensor_out_range && !out_is_fp && levels != 256) {
-        if ((out_is_int8 && out_lo_val == -128.f) || (out_is_uint8 && out_lo_val == 0.f))
+        if ((out_is_int8 && out_lo_val == -128.F) || (out_is_uint8 && out_lo_val == 0.F)) {
             need_min_clamp = false;
-        if ((out_is_int8 && out_hi_val == 127.f) || (out_is_uint8 && out_hi_val == 255.f))
+        }
+        if ((out_is_int8 && out_hi_val == 127.F) || (out_is_uint8 && out_hi_val == 255.F)) {
             need_max_clamp = false;
+        }
     }
 
     if (has_negative_scales) {
@@ -333,10 +346,10 @@ void prepare_quantization::prepare_scale_shift_opt(program &p, quantize_node& qu
 
     p.replace(quantize_node, new_quantize_node);
 
-    p.add_connection(in_scale_node, new_quantize_node);
-    p.add_connection(in_shift_node, new_quantize_node);
-    p.add_connection(out_scale_node, new_quantize_node);
-    p.add_connection(out_shift_node, new_quantize_node);
+    program::add_connection(in_scale_node, new_quantize_node);
+    program::add_connection(in_shift_node, new_quantize_node);
+    program::add_connection(out_scale_node, new_quantize_node);
+    program::add_connection(out_shift_node, new_quantize_node);
     new_quantize_node.add_memory_dependency(in_scale_node);
     new_quantize_node.add_memory_dependency(in_shift_node);
     new_quantize_node.add_memory_dependency(out_scale_node);
@@ -348,8 +361,9 @@ void prepare_quantization::prepare_scale_shift_opt(program &p, quantize_node& qu
 }
 
 void prepare_quantization::handle_quantize_node(program& p, quantize_node& quantize_node) {
-    if (optimize_quantize(p, quantize_node))
+    if (optimize_quantize(p, quantize_node)) {
         return;
+    }
 
     auto l = quantize_node.get_primitive()->levels;
     if (l > 2 && l <= 256 && !quantize_node.get_scale_shift_opt()) {
@@ -371,22 +385,26 @@ void prepare_quantization::prepare_dequantize_merge(program& p, eltwise_node& el
     };
 
     const auto& eltw_mode = eltwise_node.get_primitive()->mode;
-    if (eltw_mode != eltwise_mode::sum && eltw_mode != eltwise_mode::prod)
+    if (eltw_mode != eltwise_mode::sum && eltw_mode != eltwise_mode::prod) {
         return;
+    }
 
     auto& input = eltwise_node.input();
     const auto& stream = p.get_stream();
 
     for (const auto& user : input.get_users()) {
-        if (user == &eltwise_node)
+        if (user == &eltwise_node) {
             continue;
+        }
 
-        if (!user->is_type<eltwise>() || user->get_dependencies().size() != eltwise_node.get_dependencies().size())
+        if (!user->is_type<eltwise>() || user->get_dependencies().size() != eltwise_node.get_dependencies().size()) {
             continue;
+        }
 
         auto& eltwise_dep = user->as<eltwise>();
-        if (eltwise_dep.get_primitive()->mode != eltwise_node.get_primitive()->mode)
+        if (eltwise_dep.get_primitive()->mode != eltwise_node.get_primitive()->mode) {
             continue;
+        }
 
         bool valid_scale_node = true;
         for (size_t i = 1; i < eltwise_dep.get_dependencies().size(); i++) {
@@ -395,8 +413,9 @@ void prepare_quantization::prepare_dequantize_merge(program& p, eltwise_node& el
             }
         }
 
-        if (!valid_scale_node)
+        if (!valid_scale_node) {
             continue;
+        }
 
         bool same_params = true;
         for (size_t i = 1; i < eltwise_node.get_dependencies().size(); i++) {
@@ -428,11 +447,11 @@ void prepare_quantization::prepare_dequantize_merge(program& p, eltwise_node& el
         if (same_params) {
             while (!eltwise_node.get_dependencies().empty()) {
                 auto& dep = eltwise_node.get_dependency(0);
-                p.remove_connection(dep, eltwise_node);
+                program::remove_connection(dep, eltwise_node);
                 p.remove_if_dangling(dep);
             }
             p.add_optimized_primitive_info(eltwise_node.id(), {user->id()});
-            p.replace_all_usages(eltwise_node, *user);
+            program::replace_all_usages(eltwise_node, *user);
         }
     }
 }
@@ -445,17 +464,16 @@ void prepare_quantization::remove_fake_reorders(program& p, reorder_node& reorde
     const auto& usr = reorder_node.get_users().front();
     auto &dep = reorder_node.get_dependency(0);
     const bool is_reorder_node_non_fp = !one_of(reorder_node.get_output_layout().data_type, {data_types::f32, data_types::f16, data_types::bf16});
-    if (!usr->is_type<convolution>() || usr->get_input_layout(1).data_type != data_types::i8 ||
-        !dep.is_input() ||
-        dep.get_output_layout().data_type != data_types::u8 ||
-        is_reorder_node_non_fp ||
+    if (!usr->is_type<convolution>() || usr->get_input_layout(1).data_type != data_types::i8 || !dep.is_input() ||
+        dep.get_output_layout().data_type != data_types::u8 || is_reorder_node_non_fp ||
         dep.get_output_layout().format != reorder_node.get_output_layout().format ||
-        dep.get_output_layout().get_tensor() != reorder_node.get_output_layout().get_tensor())
+        dep.get_output_layout().get_tensor() != reorder_node.get_output_layout().get_tensor()) {
         return;
+    }
 
-    p.replace_all_usages(reorder_node, dep);
+    program::replace_all_usages(reorder_node, dep);
     p.add_optimized_primitive_info(reorder_node.id());
-    p.remove_all_connections(reorder_node);
+    program::remove_all_connections(reorder_node);
     p.remove_if_dangling(reorder_node);
 }
 
@@ -465,12 +483,14 @@ bool prepare_quantization::optimize_quantize(program &p, quantize_node& quantize
     auto& input = quantize_node.get_dependency(0);
     auto parallel_quantizes_num = 0;
     for (const auto& usr : input.get_users()) {
-        if (usr->is_type<quantize>())
+        if (usr->is_type<quantize>()) {
             parallel_quantizes_num++;
+        }
     }
 
-    if (parallel_quantizes_num < 2)
+    if (parallel_quantizes_num < 2) {
         return false;
+    }
 
     auto quantize_prim_first = quantize_node.get_primitive();
 
@@ -496,8 +516,9 @@ bool prepare_quantization::optimize_quantize(program &p, quantize_node& quantize
 
     program_node* same_quantize = nullptr;
     for (const auto& usr : input.get_users()) {
-        if (!usr->is_type<quantize>() || usr == &quantize_node)
+        if (!usr->is_type<quantize>() || usr == &quantize_node) {
             continue;
+        }
 
         auto quantize_prim_second = usr->as<quantize>().get_primitive();
 
@@ -506,9 +527,10 @@ bool prepare_quantization::optimize_quantize(program &p, quantize_node& quantize
         program_node &output_low_node_second = usr->get_dependency(3);
         program_node &output_high_node_second = usr->get_dependency(4);
 
-        if (!input_low_node_second.is_type<data>() || !input_high_node_second.is_type<data>() ||
-            !output_low_node_second.is_type<data>() || !output_high_node_second.is_type<data>())
+        if (!input_low_node_second.is_type<data>() || !input_high_node_second.is_type<data>() || !output_low_node_second.is_type<data>() ||
+            !output_high_node_second.is_type<data>()) {
             continue;
+        }
 
         auto mem_input_low_second = input_low_node_second.as<data>().get_attached_memory_ptr();
         auto mem_input_high_second = input_high_node_second.as<data>().get_attached_memory_ptr();
@@ -521,46 +543,172 @@ bool prepare_quantization::optimize_quantize(program &p, quantize_node& quantize
         mem_lock<uint8_t, mem_lock_type::read> mem_output_high_lock_second{mem_output_high_second, stream};
 
         if (mem_input_low_first->count() != mem_input_low_second->count() || mem_input_high_first->count() != mem_input_high_second->count() ||
-            mem_output_low_first->count() != mem_output_low_second->count() || mem_output_high_first->count() != mem_output_high_second->count())
+            mem_output_low_first->count() != mem_output_low_second->count() || mem_output_high_first->count() != mem_output_high_second->count()) {
             continue;
+        }
 
         if (memcmp(mem_input_low_lock_first.data(), mem_input_low_lock_second.data(), mem_input_low_first->size()) != 0 ||
             memcmp(mem_input_high_lock_first.data(), mem_input_high_lock_second.data(), mem_input_high_first->size()) != 0 ||
             memcmp(mem_output_low_lock_first.data(), mem_output_low_lock_second.data(), mem_output_low_first->size()) != 0 ||
-            memcmp(mem_output_high_lock_first.data(), mem_output_high_lock_second.data(), mem_output_high_first->size()) != 0)
+            memcmp(mem_output_high_lock_first.data(), mem_output_high_lock_second.data(), mem_output_high_first->size()) != 0) {
             continue;
+        }
 
         if (quantize_prim_first->output_data_types[0] != quantize_prim_second->output_data_types[0] ||
-            quantize_prim_first->levels != quantize_prim_second->levels)
+            quantize_prim_first->levels != quantize_prim_second->levels) {
             continue;
+        }
 
         same_quantize = usr;
         break;
     }
 
-    if (!same_quantize)
+    if (!same_quantize) {
         return false;
+    }
 
     while (!quantize_node.get_dependencies().empty()) {
         auto& dep = quantize_node.get_dependency(0);
-        p.remove_connection(dep, quantize_node);
+        program::remove_connection(dep, quantize_node);
         p.remove_if_dangling(dep);
     }
 
     p.add_optimized_primitive_info(quantize_node.id(), {same_quantize->id()});
-    p.replace_all_usages(quantize_node, *same_quantize);
+    program::replace_all_usages(quantize_node, *same_quantize);
 
     return true;
 }
 
-static void optimize_weights_decompression_parameters(fully_connected_node& fc_node, program& p) {
+// Fractional floating-point zero points (e.g. GGUF Q4_K) use oneDNN's static_sbzp: w = scale * q - zp * scale.
+// Store zp * scale and flag the FC; the OpenCL kernels don't support it.
+static void use_zero_point_after_scale(fully_connected_node& fc_node, program& p) {
+#ifdef ENABLE_ONEDNN_FOR_GPU
     auto fc_prim = fc_node.get_primitive();
+    // static_sbzp needs f16 / bf16 activations
+    if (!fc_prim->compressed_weights || !fc_prim->decompression_scale.is_valid() || !fc_prim->decompression_zero_point.is_valid() ||
+        fc_prim->decompression_zero_point_after_scale || fc_prim->dynamic_quantized_activation) {
+        return;
+    }
+
+    const auto& info = p.get_engine().get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown || !p.get_config().get_use_onednn()) {
+        return;
+    }
+
+    const size_t scale_idx = fc_node.bias_term() ? 3 : 2;
+    const size_t zp_idx = scale_idx + 1;
+    auto& scale_node = fc_node.get_dependency(scale_idx);
+    auto& zp_node = fc_node.get_dependency(zp_idx);
+    if (!scale_node.is_type<data>() || !zp_node.is_type<data>()) {
+        return;
+    }
+
+    const auto in_dt = fc_node.get_input_layout(0).data_type;
+    const auto wei_dt = fc_node.get_input_layout(1).data_type;
+    const auto& scale_layout = scale_node.get_output_layout();
+    const auto& zp_layout = zp_node.get_output_layout();
+    if (!one_of(in_dt, {data_types::f16, data_types::bf16}) || !one_of(wei_dt, {data_types::u4, data_types::i4, data_types::u8}) ||
+        zp_layout.data_type != in_dt || scale_layout.data_type != in_dt) {
+        return;
+    }
+    if (scale_layout.is_dynamic() || zp_layout.get_partial_shape() != scale_layout.get_partial_shape() || zp_layout.format != scale_layout.format ||
+        scale_layout.data_padding || zp_layout.data_padding) {
+        return;
+    }
+
+    // 2D weights; [N, groups] or [groups, N] scale and zero point with at least two groups along K
+    const auto& weights_shape = fc_node.get_input_layout(1).get_partial_shape();
+    auto weights_rank = std::count_if(weights_shape.begin(), weights_shape.end(), [](ov::Dimension d) {
+        return d.get_length() > 1;
+    });
+    if (!fc_prim->weights_transposed || weights_rank > 2 || fc_prim->transpose_b_scale != fc_prim->transpose_b_zp) {
+        return;
+    }
+    const auto& param_shape = scale_layout.get_partial_shape();
+    if (param_shape.size() != 2 || !one_of(scale_layout.format, {format::bfyx, format::fbyx})) {
+        return;
+    }
+    const bool n_major = fc_prim->transpose_b_zp;
+    const size_t rows = static_cast<size_t>(param_shape[n_major ? 0 : 1].get_length());
+    const size_t groups = static_cast<size_t>(param_shape[n_major ? 1 : 0].get_length());
+    if (groups < 2 || rows * groups != zp_layout.count()) {
+        return;
+    }
+    // the OpenCL kernels no longer take the FC once it is flagged, so the group size must be one oneDNN accepts
+    const auto params = onednn::get_fc_decompression_params(*fc_prim, fc_node.get_input_layout(1), scale_layout,
+                                                            fc_prim->transpose_b_scale, p.is_new_shape_infer());
+    if (!onednn::is_supported_scale_group(params.group_count, params.group_size)) {
+        return;
+    }
+
+    auto& stream = p.get_stream();
+    auto scale_mem = scale_node.as<data>().get_attached_memory_ptr();
+    auto zp_mem = zp_node.as<data>().get_attached_memory_ptr();
+
+    // Some IRs store integer zero points as f16 / bf16. Their current path is already exact, so they keep it and only
+    // fractional zero points (e.g. GGUF Q4_K) use static_sbzp.
+    auto has_fractional_zp = [&](auto tag) {
+        using T = decltype(tag);
+        mem_lock<T, mem_lock_type::read> zp_lock{zp_mem, stream};
+        for (size_t i = 0; i < zp_layout.count(); i++) {
+            const float v = static_cast<float>(zp_lock[i]);
+            if (v != std::floor(v)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (!(in_dt == data_types::f16 ? has_fractional_zp(ov::float16{}) : has_fractional_zp(ov::bfloat16{}))) {
+        return;
+    }
+
+    // Write [N, groups] in fbyx, the layout the later reorder would produce, to avoid another copy
+    auto out_layout = zp_layout;
+    if (n_major) {
+        out_layout.format = format::fbyx;
+    }
+
+    auto zp_after_scale_mem = p.get_engine().allocate_memory(out_layout, false);
+    auto compute = [&](auto tag) {
+        using T = decltype(tag);
+        mem_lock<T, mem_lock_type::read> scale_lock{scale_mem, stream};
+        mem_lock<T, mem_lock_type::read> zp_lock{zp_mem, stream};
+        mem_lock<T, mem_lock_type::write> out_lock{zp_after_scale_mem, stream};
+        // the inputs are [groups][N] in memory when they are [groups, N], or [N, groups] already in fbyx
+        const bool in_groups_major = !n_major || scale_layout.format == format::fbyx;
+        for (size_t n = 0; n < rows; n++) {
+            for (size_t g = 0; g < groups; g++) {
+                const size_t i = in_groups_major ? (g * rows) + n : (n * groups) + g;
+                out_lock[(g * rows) + n] = T(static_cast<float>(zp_lock[i]) * static_cast<float>(scale_lock[i]));
+            }
+        }
+    };
+    if (in_dt == data_types::f16) {
+        compute(ov::float16{});
+    } else {
+        compute(ov::bfloat16{});
+    }
+
+    auto zp_after_scale_prim = std::make_shared<data>(zp_node.id() + "_after_scale_" + fc_node.id(), zp_after_scale_mem);
+    auto& zp_after_scale_node = p.get_or_create(zp_after_scale_prim);
+    p.get_inputs().push_back(&zp_after_scale_node);
+    p.get_processing_order().insert(&fc_node, &zp_after_scale_node);
+    fc_node.replace_dependency(zp_idx, zp_after_scale_node);  // removes the old zero point if it has no other user
+    std::const_pointer_cast<fully_connected>(fc_prim)->decompression_zero_point_after_scale = true;
+#endif  // ENABLE_ONEDNN_FOR_GPU
+}
+
+std::vector<program_node*> cldnn::reorder_fc_decompression_params_if_needed(fully_connected_node& fc_node, program& p) {
+    auto fc_prim = fc_node.get_primitive();
+    std::vector<program_node*> new_reorders;
     // Grouped scale/zp of non-transposed weights [K, N] are [K / G, N], so they already have the [groups, N] physical layout.
-    if (!fc_prim->compressed_weights || !fc_prim->weights_transposed)
-        return;
+    if (!fc_prim->compressed_weights || !fc_prim->weights_transposed) {
+        return new_reorders;
+    }
     // The reorder below assumes NK / KN weight ranks.
-    if (fc_prim->weights_layout == ov::intel_gpu::op::FcWeightsLayout::GNK)
-        return;
+    if (fc_prim->weights_layout == ov::intel_gpu::op::FcWeightsLayout::GNK) {
+        return new_reorders;
+    }
 
     auto reorder_bfyx = [&](size_t dep_id, cldnn::format format) {
         auto& dep = fc_node.get_dependency(dep_id);
@@ -569,11 +717,13 @@ static void optimize_weights_decompression_parameters(fully_connected_node& fc_n
         auto reorder_prim = std::make_shared<reorder>(dep.id() + "_reorder_" + fc_node.id(), dep.id(), target_layout);
         p.add_intermediate(reorder_prim, fc_node, dep_id, true);
         fc_node.get_dependency(dep_id).recalc_output_layout(false);
+        new_reorders.push_back(&fc_node.get_dependency(dep_id));
     };
 
     auto need_reorder = [&](size_t dep_id, size_t weight_rank, bool transpose_b_param) {
-        if (!transpose_b_param)
+        if (!transpose_b_param) {
             return false;
+        }
         auto dep_layout = fc_node.get_input_layout(dep_id);
         auto dep_pshape = dep_layout.get_partial_shape();
         auto dep_rank = dep_pshape.size();
@@ -601,43 +751,66 @@ static void optimize_weights_decompression_parameters(fully_connected_node& fc_n
     }
 
     cldnn::format format = format::fbyx;
-    if (weight_rank == 3)
-      format = format::byfx;
+    if (weight_rank == 3) {
+        format = format::byfx;
+    }
+
+    // Already in the target layout (e.g. reordered earlier): a second reorder would be a no-op.
+    auto reorder_needed = [&](size_t dep_id, bool transpose_b_param) {
+        return need_reorder(dep_id, weight_rank, transpose_b_param) && fc_node.get_input_layout(dep_id).format != format;
+    };
 
     auto decompression_scale_idx = !fc_node.bias_term() ? 2 : 3;
     // OCL/oneDNN kernel requires decompression scale/zp in layout where scale_ofm dimension is innermost
-    if (need_reorder(decompression_scale_idx, weight_rank, fc_prim->transpose_b_scale)) {
+    if (reorder_needed(decompression_scale_idx, fc_prim->transpose_b_scale)) {
         reorder_bfyx(decompression_scale_idx, format);
     }
 
     if (fc_prim->decompression_zero_point.is_valid()) {
         auto decompression_zp_idx = decompression_scale_idx + 1;
-        if (need_reorder(decompression_zp_idx, weight_rank, fc_prim->transpose_b_zp)) {
+        if (reorder_needed(decompression_zp_idx, fc_prim->transpose_b_zp)) {
             reorder_bfyx(decompression_zp_idx, format);
         }
     }
+    return new_reorders;
+}
+
+static void optimize_weights_decompression_parameters(fully_connected_node& fc_node, program& p) {
+    // u2: whether scale/zp need a reorder depends on the selected impl (CM takes them as they are); decided in select_preferred_formats.
+    if (defer_u2_decompression_reorder(fc_node)) {
+        return;
+    }
+
+    use_zero_point_after_scale(fc_node, p);
+    reorder_fc_decompression_params_if_needed(fc_node, p);
 }
 
 // Reorder per-group scales/zp to byfx so physical layout is [E, G, N, 1] (N innermost for SIMD reads).
 // Mirrors optimize_weights_decompression_parameters for FullyConnected.
 static void reorder_decompression_param_to_byfx(program_node& node, size_t dep_id, program& p) {
-    if (dep_id >= node.get_dependencies().size())
+    if (dep_id >= node.get_dependencies().size()) {
         return;
+    }
     auto& dep = node.get_dependency(dep_id);
     const auto dep_layout = dep.get_output_layout();
     const auto dep_pshape = dep_layout.get_partial_shape();
-    if (dep_pshape.rank().is_dynamic())
+    if (dep_pshape.rank().is_dynamic()) {
         return;
+    }
     const auto rank = dep_pshape.size();
     // Groups at index 2; rank-4 trailing dim must be 1 for the bfyx→byfx swap.
-    if (rank != 3 && rank != 4)
+    if (rank != 3 && rank != 4) {
         return;
-    if (dep_pshape[2].is_dynamic() || dep_pshape[2].get_length() <= 1)
+    }
+    if (dep_pshape[2].is_dynamic() || dep_pshape[2].get_length() <= 1) {
         return;
-    if (rank == 4 && (dep_pshape[3].is_dynamic() || dep_pshape[3].get_length() != 1))
+    }
+    if (rank == 4 && (dep_pshape[3].is_dynamic() || dep_pshape[3].get_length() != 1)) {
         return;
-    if (dep_layout.format == cldnn::format::byfx)
+    }
+    if (dep_layout.format == cldnn::format::byfx) {
         return;
+    }
 
     auto target_layout = dep_layout;
     target_layout.format = cldnn::format::byfx;
@@ -650,20 +823,23 @@ static void reorder_decompression_param_to_byfx(program_node& node, size_t dep_i
 static void optimize_gather_matmul_decompression_parameters(gather_matmul_node& node, program& p) {
     auto prim = node.get_primitive();
     reorder_decompression_param_to_byfx(node, gather_matmul::WEIGHT_SCALE, p);
-    if (prim->has_zp)
+    if (prim->has_zp) {
         reorder_decompression_param_to_byfx(node, gather_matmul::WEIGHT_ZP, p);
+    }
 }
 
 // onednn grouped matmul reads group-wise scales/zp as [G, K/gs, N] (N innermost), while the graph provides
 // [G, N, K/gs]. The reorder to byfx is constant-folded at compile time.
 static void optimize_grouped_matmul_decompression_parameters(grouped_matmul_node& node, program& p) {
     auto prim = node.get_primitive();
-    if (!prim->compressed_weights)
+    if (!prim->compressed_weights) {
         return;
+    }
     size_t idx = grouped_matmul::GroupedMatmulInputIdx::OFFSETS + 1;
     reorder_decompression_param_to_byfx(node, idx++, p);
-    if (prim->decompression_zero_point.is_valid())
+    if (prim->decompression_zero_point.is_valid()) {
         reorder_decompression_param_to_byfx(node, idx, p);
+    }
 }
 
 static void optimize_moe_gemm_decompression_parameters(moe_gemm_node& node, program& p) {
@@ -672,20 +848,18 @@ static void optimize_moe_gemm_decompression_parameters(moe_gemm_node& node, prog
     const size_t scale_idx = prim->has_bias ? static_cast<size_t>(moe_gemm::WEIGHT_SCALE)
                                             : static_cast<size_t>(moe_gemm::WEIGHT_SCALE) - 1;
     const size_t zp_idx = scale_idx + 1;
-    if (scale_idx >= node.get_dependencies().size())
+    if (scale_idx >= node.get_dependencies().size()) {
         return;
+    }
     reorder_decompression_param_to_byfx(node, scale_idx, p);
-    if (zp_idx < node.get_dependencies().size())
+    if (zp_idx < node.get_dependencies().size()) {
         reorder_decompression_param_to_byfx(node, zp_idx, p);
+    }
 }
 
 static void optimize_moe_3gemm_fused_decompression_parameters(moe_node& node, program& p) {
     using ov::intel_gpu::ocl::MOE3GemmInputIndex;
     auto prim = node.get_primitive();
-    if (prim->_otd.lru_expert_num > 0) {
-        // OTD routed weights are backed by resident-size allocations; reorders would materialize full logical tensors.
-        return;
-    }
     const auto& cfg = prim->_config;
     // Routed-expert scales (gate/up/down); zp at +1 when has_zp.
     constexpr std::array<size_t, 3> routed_scale_indices{
@@ -695,8 +869,9 @@ static void optimize_moe_3gemm_fused_decompression_parameters(moe_node& node, pr
     };
     for (size_t idx : routed_scale_indices) {
         reorder_decompression_param_to_byfx(node, idx, p);
-        if (cfg.has_zp)
+        if (cfg.has_zp) {
             reorder_decompression_param_to_byfx(node, idx + 1, p);
+        }
     }
     if (cfg.num_shared_expert > 0) {
         constexpr std::array<size_t, 3> shared_scale_indices{
@@ -706,8 +881,9 @@ static void optimize_moe_3gemm_fused_decompression_parameters(moe_node& node, pr
         };
         for (size_t idx : shared_scale_indices) {
             reorder_decompression_param_to_byfx(node, idx, p);
-            if (cfg.has_zp)
+            if (cfg.has_zp) {
                 reorder_decompression_param_to_byfx(node, idx + 1, p);
+            }
         }
     }
 }

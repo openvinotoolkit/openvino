@@ -11,6 +11,7 @@ namespace ov::frontend::gguf {
 
 /// Prepare a decoder for GenAI during convert(): stateful caches, then normalized GenAI IO.
 /// Register before convert(), without separate GGUFMakeStateful or AdaptToGenAI passes.
+/// \deprecated Call ov::frontend::gguf::adapt_to_genai on the converted model instead.
 class GGUF_FRONTEND_API GenAIExtension : public ov::Extension {
 public:
     OPENVINO_RTTI("gguf::GenAIExtension", "", ov::Extension);
@@ -25,12 +26,16 @@ public:
     const std::shared_ptr<ov::Model>& get_per_layer_embedding_model() const {
         return m_per_layer_embedding_model;
     }
+    const std::shared_ptr<ov::Model>& get_ngram_embedding_model() const {
+        return m_ngram_embedding_model;
+    }
 
 private:
     friend class FrontEnd;
     InputMode m_mode;
     std::shared_ptr<ov::Model> m_embedding_model;
     std::shared_ptr<ov::Model> m_per_layer_embedding_model;
+    std::shared_ptr<ov::Model> m_ngram_embedding_model;
 };
 
 }  // namespace ov::frontend::gguf

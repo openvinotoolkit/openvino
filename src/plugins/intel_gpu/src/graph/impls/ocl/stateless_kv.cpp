@@ -113,8 +113,9 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
 
     stateless_kv_impl() = default;
 
-    stateless_kv_impl(const std::vector<kernel_selector::kernel_data>& kernels_data, const std::vector<stateless_kv_stage>& stages)
+    stateless_kv_impl(const std::vector<kernel_selector::kernel_data>& kernels_data, const std::vector<stateless_kv_stage>& stages, bool should_zero_tail)
         : parent(kernels_data),
+          _should_zero_tail(should_zero_tail),
           _stages(stages) {
         OPENVINO_ASSERT(!kernels_data.empty());
         verify_stages();
@@ -126,8 +127,9 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
     std::unique_ptr<primitive_impl> clone() const override {
         auto cloned = std::make_unique<stateless_kv_impl>(*this);
         for (size_t i = 0; i < _stages.size(); ++i) {
-            if (!_kernels_data[i].params)
+            if (!_kernels_data[i].params) {
                 continue;
+            }
 
             if (_stages[i] == stateless_kv_stage::new_scatter_present) {
                 const auto* params = dynamic_cast<const scatter_kernel_params_t*>(_kernels_data[i].params.get());
@@ -144,13 +146,16 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
 
     void save(BinaryOutputBuffer& ob) const override {
         parent::save(ob);
+        ob << _should_zero_tail;
         ob << _stages.size();
-        for (const auto stage : _stages)
+        for (const auto stage : _stages) {
             ob << static_cast<uint8_t>(stage);
+        }
     }
 
     void load(BinaryInputBuffer& ib) override {
         parent::load(ib);
+        ib >> _should_zero_tail;
         size_t stages_size = 0;
         ib >> stages_size;
         _stages.resize(stages_size);
@@ -160,8 +165,9 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
             stage = static_cast<stateless_kv_stage>(serialized_stage);
         }
         verify_stages();
-        if ((!is_dynamic() && !is_swa()) || _kernels_data.front().kernelName.empty())
+        if ((!is_dynamic() && !is_swa()) || _kernels_data.front().kernelName.empty()) {
             return;
+        }
 
         for (size_t i = 0; i < _stages.size(); ++i) {
             auto& kernel_data = _kernels_data[i];
@@ -226,8 +232,9 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
         const auto& present_shape = impl_param.get_output_layout(1).get_partial_shape();
         const auto& new_dim = new_shape[desc.concat_axis];
         const auto& present_dim = present_shape[desc.concat_axis];
-        if (!present_dim.is_static())
+        if (!present_dim.is_static()) {
             return {};
+        }
         OPENVINO_ASSERT(new_dim.is_static() && impl_param.get_input_layout(0).get_partial_shape()[desc.concat_axis].is_static());
         const auto begin = present_dim.get_length() - new_dim.get_length();
         OPENVINO_ASSERT(begin <= std::numeric_limits<uint32_t>::max(), "[GPU] stateless_kv update offset exceeds concat kernel scalar range");
@@ -237,8 +244,9 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
 
     static layout get_concat_input0_layout(const kernel_impl_params& impl_param, std::optional<int64_t> input0_len) {
         auto input0_layout = impl_param.get_input_layout(0);
-        if (!input0_len)
+        if (!input0_len) {
             return input0_layout;
+        }
 
         const auto& primitive = impl_param.typed_desc<stateless_kv>();
         auto input0_shape = input0_layout.get_partial_shape();
@@ -350,18 +358,19 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
     static std::unique_ptr<primitive_impl> create(const typed_program_node<stateless_kv>& arg, const kernel_impl_params& impl_param) {
         auto params = static_canonicalize_shapes(impl_param);
         const auto& primitive = params.typed_desc<stateless_kv>();
-        const auto swa = primitive->window_size > 0;
+        const auto swa = primitive->sliding_window_cache;
         std::vector<kernel_selector::kernel_data> kernels_data;
         std::vector<stateless_kv_stage> stages;
         kernels_data.reserve(swa ? swa_stage_count : 1);
         stages.reserve(swa ? swa_stage_count : 1);
         const auto new_layout = get_seq_dynamic_layout(params.get_input_layout(1), primitive->concat_axis);
 
-        if (primitive->window_size > 0) {
+        if (swa) {
             OPENVINO_ASSERT(!primitive->has_pos_idx, "[GPU] stateless_kv doesn't support window_size together with pos_idx");
             auto& kernel_selector = concat_kernel_selector_t::Instance();
             const auto past_view_layout = get_seq_dynamic_layout(params.get_input_layout(0), primitive->concat_axis);
-            auto concat_to_sdpa_params = get_concat2_to1_kernel_params(params, past_view_layout, new_layout, primitive->input.size(), 1, 1, true);
+            const auto sdpa_past_idx = primitive->input.size();
+            auto concat_to_sdpa_params = get_concat2_to1_kernel_params(params, past_view_layout, new_layout, sdpa_past_idx, sdpa_past_idx + 1, 1, true);
             concat_to_sdpa_params.stage_id = stages.size();
             auto concat_to_sdpa_data = kernel_selector.get_best_kernel(concat_to_sdpa_params);
             OPENVINO_ASSERT(concat_to_sdpa_data.kernels.size() == 2, "[GPU] stateless_kv concat-to-SDPA stage expects two sub-kernels");
@@ -369,7 +378,7 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
             stages.push_back(stateless_kv_stage::concat_to_sdpa);
 
             auto sdpa_to_present_params =
-                get_swa_concat_kernel_params(params, stages.size(), params.get_output_layout(1), params.get_output_layout(0), primitive->input.size() + 1, 0, true);
+                get_swa_concat_kernel_params(params, stages.size(), params.get_output_layout(1), params.get_output_layout(0), sdpa_past_idx + 2, 0, true);
             auto sdpa_to_present_data = kernel_selector.get_best_kernel(sdpa_to_present_params);
             OPENVINO_ASSERT(sdpa_to_present_data.kernels.size() == 1, "[GPU] stateless_kv SDPA-to-present stage expects one sub-kernel");
             kernels_data.push_back(std::move(sdpa_to_present_data));
@@ -395,7 +404,7 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
             kernels_data.push_back(std::move(best_kernel));
             stages.push_back(stateless_kv_stage::new_scatter_present);
         }
-        return std::make_unique<stateless_kv_impl>(kernels_data, stages);
+        return std::make_unique<stateless_kv_impl>(kernels_data, stages, primitive->should_zero_tail);
     }
 
     void update_dispatch_data(const kernel_impl_params& impl_param) override {
@@ -414,8 +423,9 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
             const auto stage = _stages[stage_idx];
             auto& kernel_data = _kernels_data[stage_idx];
             const auto skip_stage = [&kernel_data]() {
-                for (auto& kernel : kernel_data.kernels)
+                for (auto& kernel : kernel_data.kernels) {
                     kernel.skip_execution = true;
+                }
             };
 
             switch (stage) {
@@ -426,8 +436,9 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
                     break;
                 }
                 const auto past_view = state->get_past_to_sdpa_input_layout(impl_param.get_input_layout(0), primitive->concat_axis);
-                const auto new_view = state->get_new_input_layout(impl_param.get_input_layout(1), primitive->concat_axis);
-                auto updated_params = get_concat2_to1_kernel_params(impl_param, past_view, new_view, primitive->input.size(), 1, 1, true);
+                const auto new_view = state->get_new_input_layout(impl_param.get_input_layout(1), primitive->concat_axis, _should_zero_tail);
+                const auto sdpa_past_idx = primitive->input.size();
+                auto updated_params = get_concat2_to1_kernel_params(impl_param, past_view, new_view, sdpa_past_idx, sdpa_past_idx + 1, 1, true);
                 updated_params.stage_id = stage_idx;
                 if (!kernel_data.params) {
                     kernel_data.params = std::make_shared<concat_kernel_params_t>(std::move(updated_params));
@@ -444,9 +455,10 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
                     skip_stage();
                     break;
                 }
-                const auto sdpa_view = state->get_sdpa_to_present_input_layout(impl_param.get_output_layout(1), primitive->concat_axis);
-                auto updated_params =
-                    get_swa_concat_kernel_params(impl_param, stage_idx, sdpa_view, impl_param.get_output_layout(0), primitive->input.size() + 1, 0, false);
+                const auto& present_layout = impl_param.get_output_layout(0);
+                const auto& sdpa_layout = impl_param.get_output_layout(1);
+                const auto sdpa_view = state->get_sdpa_to_present_input_layout(sdpa_layout, present_layout, primitive->concat_axis, _should_zero_tail);
+                auto updated_params = get_swa_concat_kernel_params(impl_param, stage_idx, sdpa_view, present_layout, primitive->input.size() + 2, 0, false);
                 if (!kernel_data.params) {
                     kernel_data.params = std::make_shared<concat_kernel_params_t>(std::move(updated_params));
                 } else {
@@ -468,8 +480,11 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
                 OPENVINO_ASSERT(!primitive->has_cur_len() || _runtime_state.has_value(), "[GPU] stateless_kv with cur_len requires runtime state");
                 const auto concat_offset = _runtime_state ? std::optional<int64_t>(_runtime_state->get_new_in_present_offset()) : get_concat_offset(impl_param);
                 const auto input0_layout = get_concat_input0_layout(impl_param, concat_offset);
-                const auto input1_layout = _runtime_state ? _runtime_state->get_new_input_layout(impl_param.get_input_layout(1), primitive->concat_axis)
-                                                          : impl_param.get_input_layout(1);
+                const auto& new_layout = impl_param.get_input_layout(1);
+                const auto& present_layout = impl_param.get_output_layout(0);
+                const auto input1_layout =
+                    _runtime_state ? _runtime_state->get_new_to_present_input_layout(new_layout, present_layout, primitive->concat_axis, _should_zero_tail)
+                                   : new_layout;
                 auto updated_params = get_concat2_to1_kernel_params(impl_param, input0_layout, input1_layout, 0, 1, 0, true);
                 updated_params.stage_id = stage_idx;
                 if (!kernel_data.params) {
@@ -504,9 +519,11 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
         }
     }
 
-    void set_arguments_impl(stateless_kv_inst&) override {}
+    void set_arguments_impl(stateless_kv_inst& /*instance*/) override {}
 
 private:
+    bool _should_zero_tail = false;
+
     const stateless_kv_runtime_state& get_swa_runtime_state() const {
         OPENVINO_ASSERT(_runtime_state.has_value(), "[GPU] stateless_kv SWA runtime state wasn't initialized during shape update");
         return *_runtime_state;
@@ -524,8 +541,9 @@ private:
 
         auto& kernel_data = _kernels_data[stage];
         for (size_t kernel_idx = 0; kernel_idx < kernel_data.kernels.size(); ++kernel_idx) {
-            if (kernel_data.kernels[kernel_idx].skip_execution)
+            if (kernel_data.kernels[kernel_idx].skip_execution) {
                 continue;
+            }
 
             const auto compiled_kernel_idx = kernel_offset + kernel_idx;
             auto& params = kernel_data.kernels[kernel_idx].params;
@@ -538,14 +556,16 @@ private:
 
             stream.set_arguments(*_kernels[compiled_kernel_idx], params, args);
             auto event = stream.enqueue_kernel(*_kernels[compiled_kernel_idx], params, args, tmp_events, instance.needs_completion_event() || is_swa());
-            if (kernel_data.needs_sub_kernels_sync)
+            if (kernel_data.needs_sub_kernels_sync) {
                 tmp_events = {event};
+            }
             all_events.push_back(event);
             kernel_dump_info.add_entry_point(_kernels[compiled_kernel_idx]->get_id());
         }
 
-        if (all_events.empty())
+        if (all_events.empty()) {
             return stream.aggregate_events(tmp_events, tmp_events.size() > 1, instance.is_output());
+        }
         return stream.aggregate_events(all_events, all_events.size() > 1);
     }
 

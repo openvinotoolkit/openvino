@@ -9,6 +9,8 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/ceiling.hpp"
+#include "openvino/op/collective_all_reduce.hpp"
+#include "openvino/op/collective_gather.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
@@ -26,6 +28,7 @@
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/tile.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "ov_ops/type_relaxed.hpp"
 
 using namespace ov;
 
@@ -495,6 +498,32 @@ TEST_F(SharedTransformationTestsF, SharedShapeOfTestMixed) {
     }
 }
 
+// ConvertPrecision(i64->i32) turns v0::ShapeOf into TypeRelaxed<v0::ShapeOf> with i32 output,
+// the upgrade to v3::ShapeOf must keep i32, otherwise the i32 shape subgraph gets an i64 input
+TEST_F(SharedTransformationTestsF, ShapeOfUpgradeKeepsRelaxedOutputType) {
+    PartialShape input_shape{-1, -1, 4};
+    auto make_shape_subgraph = [](const Output<Node>& shape_of) {
+        auto gather = std::make_shared<v8::Gather>(shape_of,
+                                                   v0::Constant::create(element::i32, Shape{1}, {0}),
+                                                   v0::Constant::create(element::i32, Shape{}, {0}));
+        auto minus_one = v0::Constant::create(element::i32, Shape{1}, {-1});
+        return std::make_shared<v0::Concat>(OutputVector{gather, minus_one}, 0);
+    };
+    {
+        auto input = std::make_shared<v0::Parameter>(element::f32, input_shape);
+        auto shape_of = std::make_shared<ov::op::TypeRelaxed<v0::ShapeOf>>(*std::make_shared<v0::ShapeOf>(input),
+                                                                           element::TypeVector{},
+                                                                           element::TypeVector{element::i32});
+        model = std::make_shared<Model>(OutputVector{make_shape_subgraph(shape_of)}, ParameterVector{input});
+        manager.register_pass<pass::SharedOpOptimization>();
+    }
+    {
+        auto input = std::make_shared<v0::Parameter>(element::f32, input_shape);
+        auto shape_of = std::make_shared<v3::ShapeOf>(input, element::i32);
+        model_ref = std::make_shared<Model>(OutputVector{make_shape_subgraph(shape_of)}, ParameterVector{input});
+    }
+}
+
 namespace {
 OutputVector createShapeNodesInMemory(const std::vector<size_t>& node_order_in_memory,
                                       std::shared_ptr<void>& memory,
@@ -626,6 +655,25 @@ TEST_F(SharedTransformationTestsF, SharedRelu) {
 
         auto concat = std::make_shared<v0::Concat>(OutputVector{op_1, op_1}, 0);
         model_ref = std::make_shared<ov::Model>(OutputVector{concat}, ParameterVector{data});
+    }
+}
+
+// Each collective is a call every rank joins; merging two on one rank would leave the others waiting. Equal ids,
+// so only the collective guard keeps them apart.
+TEST_F(SharedTransformationTestsF, CollectivesAreNotShared) {
+    {
+        auto data = std::make_shared<v0::Parameter>(element::f32, PartialShape{-1, 64});
+        auto op_0 =
+            std::make_shared<ov::op::internal::CollectiveAllReduce>(data, 0, 2, 0, 0, ov::op::internal::ReduceOp::SUM);
+        auto op_1 =
+            std::make_shared<ov::op::internal::CollectiveAllReduce>(data, 0, 2, 0, 0, ov::op::internal::ReduceOp::SUM);
+        auto gather_0 = std::make_shared<ov::op::internal::CollectiveGather>(data, 0, 2, 0, 0, -1);
+        auto gather_1 = std::make_shared<ov::op::internal::CollectiveGather>(data, 0, 2, 0, 0, -1);
+
+        auto concat = std::make_shared<v0::Concat>(OutputVector{op_0, op_1}, 0);
+        auto gathers = std::make_shared<v0::Concat>(OutputVector{gather_0, gather_1}, 0);
+        model = std::make_shared<ov::Model>(OutputVector{concat, gathers}, ParameterVector{data});
+        manager.register_pass<ov::pass::SharedOpOptimization>();
     }
 }
 

@@ -5,7 +5,6 @@
 #include "openvino/op/clamp.hpp"
 
 #include "bound_evaluate.hpp"
-#include "compare.hpp"
 #include "element_visitor.hpp"
 #include "itt.hpp"
 #include "openvino/reference/clamp.hpp"
@@ -18,9 +17,12 @@ namespace clamp {
 // Make it part of reference/convert.hpp (requires to move compare.hpp to reference from shape inference)
 template <class TO, class FROM>
 TO convert(const FROM value) {
-    if (cmp::lt(value, std::numeric_limits<TO>::min())) {
+    static_assert(std::is_integral_v<TO> && std::is_floating_point_v<FROM>,
+                  "Only floating point to integral supported");
+
+    if (value < static_cast<FROM>(std::numeric_limits<TO>::min())) {
         return std::numeric_limits<TO>::lowest();
-    } else if (cmp::ge(value, std::numeric_limits<TO>::max())) {
+    } else if (value >= static_cast<FROM>(std::numeric_limits<TO>::max())) {
         return std::numeric_limits<TO>::max();
     } else {
         return static_cast<TO>(value);

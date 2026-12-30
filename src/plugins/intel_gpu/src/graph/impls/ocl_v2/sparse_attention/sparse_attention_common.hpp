@@ -167,9 +167,11 @@ protected:
             break;
         case AttKind::Gqa:
             jit.make("QSA_IS_CAUSAL", desc->causal ? 1 : 0);
+            jit.make("QSA_GQA_WORKERS", gqa_workers);
             break;
         case AttKind::GqaSplit:
             jit.make("QSA_IS_CAUSAL", desc->causal ? 1 : 0);
+            jit.make("QSA_GQA_WORKERS", gqa_workers);
             jit.make("QSA_GQA_SPLIT", 1);
             jit.make("QSA_SPLIT_PARTITIONS", gqa_split_partitions);
             break;
@@ -177,7 +179,7 @@ protected:
             jit.make("QSA_SPLIT_PARTITIONS", split_partitions);
             break;
         case AttKind::Reduce:
-            jit.make("QSA_SPLIT_PARTITIONS", decode_split_partitions(*desc, page, params.get_device_info()));
+            jit.make("QSA_SPLIT_PARTITIONS", decode_split_partitions(*desc, page, params.get_device_info(), params.get_program().get_config()));
             jit.make("QSA_REDUCE_COLS", split_reduce_cols(desc->v_head_size));
             break;
         default:
@@ -228,7 +230,15 @@ protected:
                 args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});
             }
         }
-        const uint32_t scalars = m_kind == AttKind::Reduce ? (m_slots.paged ? 1 : 2) : (m_slots.paged ? 4 : (dense_compressed(params) ? 7 : 5));
+        const uint32_t scalars = [this, &params]() {
+            if (m_kind == AttKind::Reduce) {
+                return m_slots.paged ? 1U : 2U;
+            }
+            if (m_slots.paged) {
+                return 4U;
+            }
+            return dense_compressed(params) ? 7U : 5U;
+        }();
         for (uint32_t i = 0; i < scalars; i++) {
             args.push_back({ArgumentDescriptor::Types::SCALAR, i});
         }

@@ -19,6 +19,7 @@ struct stateless_kv_runtime_state {
     int64_t new_token_size = 0;
     int64_t new_seq_len = 0;
     int64_t padded_seq_len = 0;
+    int64_t total_seq_len = -1;
     int64_t past_front_idx = 0;
     int64_t present_front_idx = 0;
     int64_t padded_front_idx = 0;
@@ -60,11 +61,13 @@ struct stateless_kv_runtime_state {
         return window_size > 0 ? present_seq_len - sdpa_front_idx : present_seq_len;
     }
 
-    layout get_new_input_layout(const layout& input_layout, int64_t concat_axis) const;
+    layout get_new_input_layout(const layout& input_layout, int64_t concat_axis, bool should_zero_tail) const;
+
+    layout get_new_to_present_input_layout(const layout& input_layout, const layout& present_layout, int64_t concat_axis, bool should_zero_tail) const;
 
     layout get_past_to_sdpa_input_layout(const layout& input_layout, int64_t concat_axis) const;
 
-    layout get_sdpa_to_present_input_layout(const layout& input_layout, int64_t concat_axis) const;
+    layout get_sdpa_to_present_input_layout(const layout& input_layout, const layout& present_layout, int64_t concat_axis, bool should_zero_tail) const;
 };
 
 template <>
@@ -80,15 +83,21 @@ public:
     }
 
     std::vector<size_t> get_shape_infer_dependencies() const override {
-        if (get_primitive()->has_cur_len())
+        const auto desc = get_primitive();
+        if (desc->has_cur_len()) {
+            return {2, 3, 4};
+        }
+        if (desc->has_total_seq_len()) {
             return {2, 3};
+        }
         return {2};
     }
 
     std::vector<layout> get_shape_info_input_layouts() const override {
         auto layouts = parent::get_shape_info_input_layouts();
-        if (get_primitive()->has_pos_idx)
+        if (get_primitive()->has_pos_idx) {
             return layouts;
+        }
 
         OPENVINO_ASSERT(layouts.size() == get_primitive()->input.size());
         const auto rank = layouts.front().get_rank();
@@ -104,10 +113,10 @@ public:
         };
         // concat-based always treats input0 as dynamic in case input0 need to be copied
         layouts[0] = get_dynamic_layout(layouts[0]);
-        // only the first new_seq_len tokens of input1 are copied
         layouts[1] = get_dynamic_layout(layouts[1]);
-        if (get_primitive()->window_size != 0) {
+        if (get_primitive()->sliding_window_cache) {
             layouts.push_back(layouts[0]);
+            layouts.push_back(layouts[1]);
             layouts.push_back(is_valid_output_layout(1) ? get_dynamic_layout(get_output_layout(1)) : layouts[0]);
         }
         return layouts;
@@ -146,7 +155,7 @@ public:
                                                                            const stateless_kv& desc);
     void update_shape_info_tensor(const kernel_impl_params& params) override;
 
-    typed_primitive_inst(network& network, const stateless_kv_node& desc);
+    typed_primitive_inst(network& network, const stateless_kv_node& node);
     typed_primitive_inst(network& network) : parent(network) {}
 
 private:
