@@ -12,8 +12,8 @@ from pytorch_layer_test_class import PytorchLayerTest
 class TestCosineSimilarity(PytorchLayerTest):
 
     def _prepare_input(self):
-        x1 = self.random.randn(*self.x1_shape, dtype=self.dtype) * self.scale
-        x2 = self.random.randn(*self.x2_shape, dtype=self.dtype) * self.scale
+        x1 = np.asarray(self.random.randn(*self.x1_shape, dtype=self.dtype) * self.scale)
+        x2 = np.asarray(self.random.randn(*self.x2_shape, dtype=self.dtype) * self.scale)
         if self.zero_x1:
             x1 = np.zeros_like(x1)
         return (x1, x2)
@@ -91,3 +91,13 @@ class TestCosineSimilarity(PytorchLayerTest):
     @pytest.mark.parametrize("dtype", ["float16", "float64"])
     def test_cosine_similarity_dtype(self, dtype, ie_device, precision, ir_version):
         self._run(ie_device, precision, ir_version, [4, 8], [4, 8], 1, None, dtype=dtype)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    @pytest.mark.parametrize("dim", [0, -1])
+    @pytest.mark.parametrize(("x1_shape", "x2_shape"), [([], []), ([], [5]), ([5], [])])
+    def test_cosine_similarity_scalar(self, x1_shape, x2_shape, dim, ie_device, precision, ir_version):
+        # PyTorch treats a scalar as a vector with one element.
+        self._run(ie_device, precision, ir_version, x1_shape, x2_shape, dim, None)

@@ -105,6 +105,13 @@ OutputVector translate_cosine_similarity(const NodeContext& context) {
         eps = context.get_input(3);
     }
     eps = context.mark_node(std::make_shared<v1::ConvertLike>(eps, x1));
+    // PyTorch treats a scalar as a vector with one element, but ReduceL2 needs an axis to reduce.
+    // Broadcasting with [1] makes a scalar 1D and leaves the other shapes unchanged.
+    const auto x1_rank = x1.get_partial_shape().rank();
+    if (x1_rank.is_dynamic() || x1_rank.get_length() == 0) {
+        auto const_1 = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {1}));
+        x1 = context.mark_node(std::make_shared<v3::Broadcast>(x1, const_1, BroadcastType::BIDIRECTIONAL));
+    }
     // PyTorch broadcasts the inputs before taking the norms, so a size-1 input along dim is
     // repeated first. Each norm is then clamped to eps separately, not their product.
     auto x1_shape = context.mark_node(std::make_shared<v3::ShapeOf>(x1, element::i32));
