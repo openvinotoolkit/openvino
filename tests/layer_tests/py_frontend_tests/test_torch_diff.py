@@ -51,7 +51,8 @@ def test_torch_diff(capture, dtype, order, axis, prepend, append, monkeypatch):
                             lambda *args, **kwargs: pytest.fail("Conversion must not run decompositions"))
     else:
         program = torch.jit.script(model)
-    converted = ov.convert_model(program, example_input=inputs if capture == "script" else None)
+    converted = ov.convert_model(program, example_input=inputs if capture == "script" else None,
+                                 dynamo=capture == "export")
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     runtime = {port: inputs[i].numpy() for i, port in enumerate(compiled.inputs)}
     actual = compiled(runtime)[0]
@@ -92,7 +93,8 @@ def test_torch_diff_promotes_all_boundaries(capture, prepend_dtype, input_dtype,
               torch.tensor([prepend_value], dtype=prepend_dtype),
               torch.tensor([2048], dtype=torch.float32))
     program = torch.export.export(model, inputs) if capture == "export" else torch.jit.script(model)
-    converted = ov.convert_model(program, example_input=inputs if capture == "script" else None)
+    converted = ov.convert_model(program, example_input=inputs if capture == "script" else None,
+                                 dynamo=capture == "export")
     expected = model(*inputs).numpy()
     reference = ov.Tensor(np.empty_like(expected))
     assert converted.evaluate([reference], [ov.Tensor(value.numpy()) for value in inputs])
@@ -128,7 +130,8 @@ def test_torch_diff_out(capture, order, input_dtype, out_dtype):
     inputs = (torch.tensor(values, dtype=input_dtype), torch.zeros(3 - order, dtype=out_dtype))
     model = Model()
     program = torch.export.export(model, inputs) if capture == "export" else torch.jit.script(model)
-    converted = ov.convert_model(program, example_input=inputs if capture == "script" else None)
+    converted = ov.convert_model(program, example_input=inputs if capture == "script" else None,
+                                 dynamo=capture == "export")
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     actual = list(compiled([inputs[i].numpy() for i in range(len(compiled.inputs))]).values())
     expected = model(*(value.clone() for value in inputs))
@@ -161,7 +164,8 @@ def test_torch_diff_polar(capture, order, axis):
               torch.arange(-4, 4, dtype=torch.float32).reshape(2, 4) / 3)
     model = Model()
     program = torch.export.export(model, inputs) if capture == "export" else torch.jit.script(model)
-    converted = ov.convert_model(program, example_input=inputs if capture == "script" else None)
+    converted = ov.convert_model(program, example_input=inputs if capture == "script" else None,
+                                 dynamo=capture == "export")
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     np.testing.assert_allclose(compiled([x.numpy() for x in inputs])[0], model(*inputs).numpy(),
                                rtol=1e-5, atol=1e-5)
@@ -197,7 +201,7 @@ def test_torch_diff_script_branch_promotion(prepend, input_dtype, boundary_dtype
     boundary = torch.tensor([3, 250], dtype=torch.uint8).to(boundary_dtype)
     model = Model()
     inputs = (x, boundary, torch.tensor(True))
-    converted = ov.convert_model(torch.jit.script(model), example_input=inputs)
+    converted = ov.convert_model(torch.jit.script(model), example_input=inputs, dynamo=False)
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     for take_branch in [True, False]:
         inputs = (x, boundary, torch.tensor(take_branch))

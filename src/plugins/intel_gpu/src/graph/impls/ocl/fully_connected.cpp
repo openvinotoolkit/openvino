@@ -110,7 +110,9 @@ public:
             }
             if (input1_pshape.size() != 2) {
                 input1_layout.set_partial_shape(reshape_to_2d(input1_pshape, feature, primitive->weights_rank));
-                // input1_layout.format = format::bfyx;
+                if (format::is_default_format(input1_layout.format)) {
+                    input1_layout.format = format::bfyx;
+                }
             }
 
             std::vector<layout> layouts{input0_layout, input1_layout};
@@ -205,7 +207,7 @@ public:
             if (with_zp) {
                 params.has_decompression_zp = true;
                 params.decompression_zero_point = convert_decompression_tensor(updated_impl_param.input_layouts[3], primitive->transpose_b_zp);
-                if (updated_impl_param.input_layouts[3].get_linear_size() == 1 && primitive->decompression_zero_point_scalar.has_value()) {
+                if (fc_has_scalar_zero_point(*primitive, updated_impl_param.input_layouts[3])) {
                     params.scalar_zp = true;
                     params.zp_value = primitive->decompression_zero_point_scalar.value();
                 }

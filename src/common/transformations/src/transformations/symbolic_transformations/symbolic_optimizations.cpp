@@ -19,6 +19,7 @@
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/pass/visualize_tree.hpp"
 #include "transformations/common_optimizations/dimension_tracking.hpp"
+#include "transformations/common_optimizations/eliminate_nop_sdpa_mask.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
 #include "transformations/common_optimizations/shared_ops_optimization.hpp"
 #include "transformations/common_optimizations/simplify_shape_of_sub_graph.hpp"
@@ -174,10 +175,13 @@ LabelResolvingThroughSelect::LabelResolvingThroughSelect() {
 }
 
 SymbolicOptimizations::SymbolicOptimizations(bool full_run, std::shared_ptr<PassConfig> pass_config) {
-    if (pass_config)
+    if (pass_config) {
+        PassBase::set_pass_config(pass_config);
         m_manager = std::make_shared<pass::Manager>(*pass_config, "Symbolic");
-    else
+    } else {
         m_manager = std::make_shared<pass::Manager>("Symbolic");
+        PassBase::set_pass_config(m_manager->get_pass_config());
+    }
 
     m_manager->set_per_pass_validation(false);
 
@@ -200,6 +204,7 @@ SymbolicOptimizations::SymbolicOptimizations(bool full_run, std::shared_ptr<Pass
         REGISTER_SYMBOLIC(DeReshapeMatMul)
         REGISTER_SYMBOLIC(DeReshapeFullyConnected)
         REGISTER_SYMBOLIC(ReshapeOptimizations)
+        REGISTER_SYMBOLIC(EliminateNopSDPAMask)
         REGISTER_SYMBOLIC(SimplifyShapeOfSubGraph)
     }
 }
@@ -207,11 +212,17 @@ SymbolicOptimizations::SymbolicOptimizations(bool full_run, std::shared_ptr<Pass
 bool SymbolicOptimizations::run_on_model(const std::shared_ptr<ov::Model>& m) {
     RUN_ON_FUNCTION_SCOPE(SymbolicOptimizations);
 
+    // Sync the caller's PassConfig (passed to the constructor or assigned by an outer Manager
+    // via set_pass_config) into the internal manager's private PassConfig copy so disables and
+    // callbacks apply to nested symbolic passes without leaking local overrides back out.
+    const auto& pass_config = m_manager->get_pass_config();
+    if (const auto outer_pass_config = get_pass_config(); outer_pass_config && outer_pass_config != pass_config) {
+        *pass_config = *outer_pass_config;
+    }
+
     // Eliminate Squeeze/Unsqueeze might convert Squeeze/Unsqueeze ops to Reshape
     // it may break NNCF patterns and lead to unexpected FakeQuantize ops in the model.
     // So we decided to disable these passes in SymbolicOptimizations.
-    const auto& pass_config = m_manager->get_pass_config();
-
     pass_config->disable<EliminateSqueeze>();
     pass_config->disable<EliminateUnsqueeze>();
 
