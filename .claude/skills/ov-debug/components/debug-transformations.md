@@ -4,7 +4,7 @@ The debug and troubleshooting of OpenVINO transformations can be performed using
 Read [src/common/transformations/docs/debug_capabilities/README.md](../../../../src/common/transformations/docs/debug_capabilities/README.md) — use the "When to use" guidance to match the observed problem to the right capability.
 
 # Specialized diagnosis
-For a MatcherPass that does not fire (transformation not applied, pattern not matching, callback never called), consider the [`ov-debug-matcher-pass`](../../ov-debug-matcher-pass/SKILL.md) skill for deeper diagnosis with matcher log analysis and reproducer test generation. The debug capabilities below can also help investigate these symptoms.
+When a MatcherPass does not fire and reading the pattern, its predicates and the graph does not explain why, use the [`ov-debug-matcher-pass`](../../ov-debug-matcher-pass/SKILL.md) skill for matcher log analysis and a reproducer test. The debug capabilities below can also help investigate these symptoms.
 
 # Steps
 1. Read the debug capabilities README

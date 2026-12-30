@@ -35,14 +35,26 @@ inline size_t GetOptimalLocalClassSize(std::vector<size_t> gws, const EngineInfo
     return optimal_values[lws_idx];
 }
 
+// Boxes one stage-0 work-item scans: whole 8-box bit-mask bytes, enough that NUM_SCORE_BLOCK work-items cover every
+// box without exceeding the device's local size limit along z.
+inline size_t GetNumScorePerItem(const non_max_suppression_params& params) {
+    const size_t boxes_num = params.inputs[0].Feature().v;
+    return RoundUp(std::max<size_t>(1, CeilDiv(boxes_num, params.engineInfo.GetMaxWorkItemSize(2))), 8);
+}
+
+// Stage-0 work-items along z, one per NUM_SCORE_PER_ITEM boxes; also the length of the kernel's local block_num.
+inline size_t GetNumScoreBlock(const non_max_suppression_params& params) {
+    return CeilDiv(params.inputs[0].Feature().v, GetNumScorePerItem(params));
+}
+
 NonMaxSuppressionKernelRef::DispatchData SetDefault(const non_max_suppression_params& params, int idx) {
     NonMaxSuppressionKernelRef::DispatchData dispatchData;
 
     const auto& input = params.inputs[1];
     if (idx == 0) {
-        const size_t boxesGroupSize = std::min(params.inputs[0].Feature().v, params.engineInfo.maxWorkGroupSize);
-        dispatchData.gws = {input.Batch().v, input.Feature().v, boxesGroupSize};
-        dispatchData.lws = {1, 1, boxesGroupSize};
+        const size_t num_score_block = GetNumScoreBlock(params);
+        dispatchData.gws = {input.Batch().v, input.Feature().v, num_score_block};
+        dispatchData.lws = {1, 1, num_score_block};
     } else if (idx == 1) {
         const size_t kSplitNum = 16;
         dispatchData.gws = {input.Batch().v, input.Feature().v, kSplitNum};
@@ -278,11 +290,9 @@ KernelsData NonMaxSuppressionKernelRef::GetKernelsData(const Params& params) con
 
         if (i == 0) {
             size_t num_bit_mask = CeilDiv(boxes_num, 8);
-            size_t num_score_per_item = RoundUp(CeilDiv(boxes_num, params.engineInfo.maxWorkGroupSize), 8);
-            size_t num_score_block = CeilDiv(boxes_num, num_score_per_item);
             cldnn_jit.AddConstants({MakeJitConstant("NUM_BIT_MASK", num_bit_mask),
-                                    MakeJitConstant("NUM_SCORE_PER_ITEM", num_score_per_item),
-                                    MakeJitConstant("NUM_SCORE_BLOCK", num_score_block)});
+                                    MakeJitConstant("NUM_SCORE_PER_ITEM", GetNumScorePerItem(orgParams)),
+                                    MakeJitConstant("NUM_SCORE_BLOCK", GetNumScoreBlock(orgParams))});
         } else if (i == 1) {
             cldnn_jit.AddConstants({MakeJitConstant("LOCAL_BATCH_NUM", dispatchData.lws[0]),
                                     MakeJitConstant("LOCAL_CLASS_NUM", dispatchData.lws[1]),
