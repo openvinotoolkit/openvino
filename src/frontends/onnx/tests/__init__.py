@@ -159,7 +159,6 @@ skip_issue_127649 = pytest.mark.skip(reason="Not equal to tolerance rtol=0.001, 
 # ONNX 1.16
 skip_misalignment = pytest.mark.skip(reason="Misalignment between onnx versions") # Need to enable after bumping to 1.16
 xfail_issue_139934 = xfail_test(reason = "Int4 isn't supported")
-xfail_issue_139936 = xfail_test(reason = "MaxPool accuracy fails")
 
 # ONNX 1.17
 skip_issue_119896 = pytest.mark.skip(reason="Unsupported element type: FLOAT8")

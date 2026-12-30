@@ -56,7 +56,6 @@ from tests import (
     skip_misalignment,
     skip_issue_124587,
     xfail_issue_139934,
-    xfail_issue_139936,
     xfail_issue_171767,
     xfail_issue_171771,
     xfail_attention_nan_robustness,
@@ -480,10 +479,6 @@ tests_expected_to_fail = [
         "OnnxBackendNodeModelTest.test_dequantizelinear_uint4_cpu",
         "OnnxBackendNodeModelTest.test_quantizelinear_int4_cpu",
         "OnnxBackendNodeModelTest.test_quantizelinear_uint4_cpu",
-    ),
-    (
-        xfail_issue_139936,
-        "OnnxBackendNodeModelTest.test_maxpool_2d_ceil_output_size_reduce_by_one_cpu",
     ),
     (
         xfail_issue_171767,

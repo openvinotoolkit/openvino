@@ -23,9 +23,9 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "onnx_utils.hpp"
-#include "openvino/op/max_pool.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
 #include "openvino/op/util/framework_node.hpp"
+#include "openvino/op/util/max_pool_base.hpp"
 
 using namespace ov;
 using namespace ov::frontend::onnx::tests;
@@ -463,7 +463,7 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_max_pool_empty_auto_pad) {
     const auto model = convert_model("max_pool_empty_auto_pad.onnx");
 
     for (const auto& op : model->get_ops()) {
-        if (const auto max_pool = ov::as_type_ptr<op::v8::MaxPool>(op)) {
+        if (const auto max_pool = ov::as_type_ptr<op::util::MaxPoolBase>(op)) {
             EXPECT_EQ(max_pool->get_auto_pad(), op::PadType::EXPLICIT);
             return;
         }
