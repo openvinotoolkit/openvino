@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-30-03-56-15-757-52661836674",
+  "timestamp": "2026-12-30T03:56:15Z",
+  "run_id": "52661836674",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52661836674",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "commit_sha": "ffebe4e70a697a17a61913ed2bbe51e0d4553a77",
+  "pr_number": "39580",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39580",
+  "author": "kkm121",
+  "category": "Flaky Test",
+  "title": "smoke_tf2_keras_lstm test_keras_lstm_flags_float32 fails on small numeric mismatch vs TensorFlow reference",
+  "signature": "AssertionError: Comparing with Framework failed in test_keras_lstm_flags_float32: small numeric mismatch between OpenVINO CPU inference output and TensorFlow Keras LSTM reference output (max diff ~0.07, exceeds FP32 eps 1e-4)|Flaky Test",
+  "signature_hash": "da5b0923c1cd0777",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "1 failed, 2113 passed: test_keras_lstm_flags_float32[CPU, flags True, dropouts (0.1, 0.3), units 3, use_bias False] output differs from TF reference by max abs diff 0.0505 (eps 5e-2 because precision is empty)"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate fails because TensorFlow Layer Tests failed (downstream consequence, not a separate cause)"
+    }
+  ],
+  "key_errors": [
+    "[gw0] [ 90%] FAILED tensorflow2_keras_tests/test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32[ ie_device:CPU - precision: - params:{'input_names': ['x'], 'input_shapes': [[4, 8, 3]], 'input_type': tf.float32, 'dropouts': (0.1, 0.3), 'units': 3, 'activation': 'relu', 'use_bias': False, 'recurrent_activation': 'tanh', 'flags': True} ]",
+    "E       AssertionError: Comparing with Framework failed: ie_res={'output_0': array([[  0.        , -22.915129  ,  -0.        ], [ -0.25781262,   5.6997795 ,   0.        ], [  0.08332793,  -0.        ,  -0.3234047 ], ...",
+    "E       framework_res={'output_0': ... array([[  0.        , -22.920584  ,  -0.        ], [ -0.2553985 ,   5.6971602 ,   0.        ], [  0.03281045,  -0.        ,  -0.32192823], ...",
+    "/home/runner/_work/openvino/openvino/install/tests/layer_tests/common/layer_test_class.py:111: AssertionError",
+    "Max diff is 0.050517480820417404",
+    "= 1 failed, 2113 passed, 111 skipped, 6 xfailed, 27 xpassed, 2604 warnings in 533.66s (0:08:53) ="
+  ],
+  "root_cause": "The CPU TF2 Keras LSTM layer test test_keras_lstm_flags_float32 (flags True, dropouts (0.1, 0.3), units 3, use_bias False) returned an output whose max absolute difference from the TensorFlow reference is 0.0505 (element [2,0]: 0.0833 vs 0.0328). The failing parametrization ran with an empty precision (the log shows precision = ''), so layer_test_class.py set compress_to_fp16=True and applied the 5e-2 tolerance instead of the 1e-4 FP32 tolerance named in the stored signature. The element still fails both atol and rtol at 5e-2 (relative difference about 1.54), so the mismatch is just over the threshold. The test file sets no TensorFlow or Keras seed for weight initialisation, so weights and error size vary between runs. The head commit message (PR #39580, PyTorch frontend aten::softplus) does not describe any change to the TF frontend or CPU LSTM path. The source of the error (FP16 weight compression versus a CPU LSTM go_backwards accuracy issue) is not confirmed from these logs.",
+  "reproduction_steps": "Build OpenVINO with the TensorFlow frontend and layer tests installed, then run pytest tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py -k test_keras_lstm_flags_float32 on the CPU device several times, recording the max absolute difference printed by the assertion on each run. To match this failure, run with an empty precision parametrization so compress_to_fp16 is True and the 5e-2 tolerance applies.",
+  "recommended_actions": [
+    "Confirm why the job ran this test with an empty precision (log shows precision = ''). With an empty precision the harness uses compress_to_fp16=True and eps 5e-2, which this run exceeded by about 0.0005.",
+    "Seed TensorFlow and NumPy RNGs in create_keras_lstm_net (or the TF2 layer test base class) so LSTM weights are reproducible, then rerun test_keras_lstm_flags_float32 repeatedly to see whether the mismatch is deterministic.",
+    "If the mismatch is deterministic, compare an FP32 IR against the TensorFlow reference with fixed weights to separate FP16 compression error from a CPU LSTM go_backwards accuracy bug.",
+    "If it is not deterministic, mark the flags=True parametrization as a known flaky case (xfail referencing pattern da5b0923c1cd0777) until the seed is fixed."
+  ],
+  "prevention_strategies": "Seed all framework RNGs in TF2 layer tests so weight initialisation is reproducible. Make the precision parametrization explicit so FP16-compressed runs are not silently checked against a looser tolerance. Track recurring layer-test signatures across unrelated commits and escalate them to a flaky-test ticket once the count passes a threshold.",
+  "historical_context": "Pattern da5b0923c1cd0777 (test_keras_lstm_flags_float32, category Flaky Test) now has 8 occurrences from 2026-10-16 to 2026-12-30, across unrelated commits. The most recent prior occurrence was run 51439886267 (2026-12-23, PR #41396), which recorded max diff about 0.144 against an FP32 eps of 1e-4. This run recorded 0.0505 against eps 5e-2, so the error size varies between runs, which is consistent with weight-dependent error. No resolution has been recorded."
+}

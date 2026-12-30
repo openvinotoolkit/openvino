@@ -4,10 +4,11 @@
   "signature_hash": "da5b0923c1cd0777",
   "title": "smoke_tf2_keras_lstm test_keras_lstm_flags_float32 fails on small numeric mismatch vs TensorFlow reference",
   "category": "Flaky Test",
-  "count": 7,
+  "count": 8,
   "first_seen": "2026-10-16T19:24:25Z",
-  "last_seen": "2026-12-23T22:34:10Z",
+  "last_seen": "2026-12-30T03:56:15Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52661836674",
     "https://github.com/openvinotoolkit/openvino/actions/runs/51439886267",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50017004800",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49364218389",
@@ -17,6 +18,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/38942875639"
   ],
   "affected_commits": [
+    "ffebe4e70a697a17a61913ed2bbe51e0d4553a77",
     "a35798e955fc748e7d716f37b2688374fd454221",
     "d025a05ed525c66ebc2780133ffb9434d653ac75",
     "7e645d31848f2cd09303ee6a478d85cf31545edc",
@@ -26,6 +28,6 @@
     "a1cc667e1f27aa82045943e0d0292079c8fc61cd"
   ],
   "recent_timestamps": [
-    "2026-12-23T22:34:10Z"
+    "2026-12-30T03:56:15Z"
   ]
 }
