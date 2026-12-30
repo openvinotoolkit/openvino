@@ -245,6 +245,22 @@ TEST(HostGatherClosureTest, NonClosureVocabIsNotGathered) {
     EXPECT_NO_THROW(graph.model->validate_nodes_and_infer_types());
 }
 
+TEST(HostGatherClosureTest, PreservesConvertedVocabPrecision) {
+    auto graph = make_gather_model();
+    graph.vocab->set_element_type(element::f16);
+    graph.vocab->validate_and_infer_types();
+    graph.gather->set_argument(0, std::make_shared<op::v0::Convert>(graph.vocab, element::f32));
+    graph.model->validate_nodes_and_infer_types();
+    ov::npuw::patterns::opt::Context ctx(graph.model, 0);
+
+    run_host_gather(graph, ctx);
+
+    ASSERT_TRUE(ctx.params_to_gather.has_value());
+    EXPECT_EQ(graph.convert->get_input_element_type(0), element::f32);
+    EXPECT_EQ(graph.convert->input_value(0).get_node()->input_value(0).get_node_shared_ptr(),
+              ctx.params_to_gather->pnew);
+}
+
 TEST(HostGatherClosureTest, ClosureVocabIsGathered) {
     auto graph = make_gather_model();
     ov::npuw::patterns::opt::Context ctx(graph.model, 0);

@@ -78,6 +78,27 @@ bool has_output_name(const std::shared_ptr<ov::op::v0::Result>& result, const st
            result->output(0).get_names().count(name);
 }
 
+void bind_token_ids(const std::shared_ptr<ov::op::v0::Parameter>& tokens, const ov::Output<ov::Node>& ids) {
+    using namespace ov::op;
+    auto ids_i32 = make_shared<v0::Convert>(ids, ov::element::i32);
+    const std::vector<int64_t> axes{0, 1};
+    // get_rows removes the same two leading dimensions that GGML inputs require.
+    for (const auto& input : tokens->output(0).get_target_inputs()) {
+        const auto squeeze = ov::as_type_ptr<v0::Squeeze>(input.get_node()->shared_from_this());
+        if (!squeeze || input.get_index() != 0 || squeeze->get_input_size() != 2)
+            continue;
+        const auto dims = ov::as_type_ptr<v0::Constant>(squeeze->get_input_node_shared_ptr(1));
+        if (!dims || dims->cast_vector<int64_t>() != axes)
+            continue;
+        for (const auto& user : squeeze->output(0).get_target_inputs()) {
+            if (user.get_index() == 1 && ov::is_type<v8::Gather>(user.get_node()))
+                user.replace_source_output(ids_i32);
+        }
+    }
+    auto lifted = make_shared<v0::Unsqueeze>(ids_i32, v0::Constant::create(ov::element::i64, {2}, axes));
+    tokens->output(0).replace(lifted->output(0));
+}
+
 // translate_get_rows's embedding-table lookup restores ggml's rank-4 form with a fixed
 // Unsqueeze(axis=0), pinning the residual stream's leading axis to a literal 1 regardless of
 // backend -- correct for SDPA, but wrong once SDPAToPagedAttention rewrites input_ids to rank-1
@@ -538,9 +559,7 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
             auto ids = make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
             name_output(ids, "input_ids");
             auto old_ids = extracted->get_parameters().front();
-            old_ids->output(0).replace(make_shared<v0::Unsqueeze>(make_shared<v0::Convert>(ids, ov::element::i32),
-                                                                  v0::Constant::create(ov::element::i64, {2}, {0, 1}))
-                                           ->output(0));
+            bind_token_ids(old_ids, ids);
             extracted->remove_parameter(old_ids);
             extracted->add_parameters({ids});
             extracted->output(0).get_tensor().set_names({"ngram_embeddings"});
@@ -618,11 +637,9 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
             auto ids = make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
             name_output(ids, "input_ids");
             auto lookup_ids = pad_media ? pad_media_placeholders(*model, ids) : ids->output(0);
-            auto ids4 = make_shared<v0::Unsqueeze>(make_shared<v0::Convert>(lookup_ids, ov::element::i32),
-                                                   v0::Constant::create(ov::element::i64, {2}, {0, 1}));
             auto old_ids = find_parameter(extracted, "inp_tokens");
             OPENVINO_ASSERT(old_ids, "[GGUF] extracted embedding lookup requires token IDs");
-            old_ids->output(0).replace(ids4->output(0));
+            bind_token_ids(old_ids, lookup_ids);
             extracted->remove_parameter(old_ids);
             extracted->add_parameters({ids});
             extracted->output(0).get_tensor().set_names({name});
@@ -808,9 +825,12 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     //   PA  : [tokens,1,1,1] -> cos/sin [tokens,1,1,half], which broadcasts against [tokens,H,1,S]
     const auto shape_keep0_1_1_rest = v0::Constant::create(ov::element::i64, {4}, {0, 1, 1, -1});
 
-    auto tokens_i32 = make_shared<v0::Convert>(input_ids, ov::element::i32);
-    auto tokens_4d = make_shared<v1::Reshape>(tokens_i32, shape_1_1_batch_seq, false);
-    inp_tokens->output(0).replace(tokens_4d->output(0));
+    if (inputs_embeds) {
+        auto tokens_i32 = make_shared<v0::Convert>(input_ids, ov::element::i32);
+        inp_tokens->output(0).replace(make_shared<v1::Reshape>(tokens_i32, shape_1_1_batch_seq, false));
+    } else {
+        bind_token_ids(inp_tokens, input_ids);
+    }
 
     ov::Output<ov::Node> pos_i32 = make_shared<v0::Convert>(position_ids, ov::element::i32);
     if (multimodal_positions) {

@@ -7,6 +7,8 @@
 #include "../../logging.hpp"
 #include "../../npuw_transformations/insert_vocab_sub128.hpp"
 #include "../../util.hpp"
+#include "openvino/core/graph_util.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/pattern/op/label.hpp"  // any_input
@@ -1805,21 +1807,18 @@ HostGather::HostGather(Context::Ref ctx) {
             (matched_out_gather.get_target_inputs().size() > 1 ||
              ov::is_type<ov::op::v0::Convert>(sole_reader(matched_out_gather)))) {
             auto matched_node_ids = node_to_output.at(pids).get_node_shared_ptr();
-            const auto& matched_out_gthr = node_to_output.at(qgthrw);
             auto matched_ids = std::static_pointer_cast<ov::op::v0::Parameter>(matched_node_ids);
 
             if (qweight_type == ov::element::f32) {
                 ctx.get().to_f16(matched_qweight);
             }
             auto new_param = ctx.get().host_gather(matched_qweight, matched_ids);
-            std::shared_ptr<ov::Node> new_cvt;
-            if (qweight_type == ov::element::f16) {
-                new_cvt = new_param;
-            } else {
-                new_cvt = std::make_shared<ov::op::v0::Convert>(new_param, ov::element::f32);
+            std::shared_ptr<ov::Node> new_cvt = new_param;
+            if (matched_out_gather.get_element_type() != new_param->get_element_type()) {
+                new_cvt = std::make_shared<ov::op::v0::Convert>(new_param, matched_out_gather.get_element_type());
+                copy_runtime_info(matched_out_gather.get_node_shared_ptr(), new_cvt);
             }
-            NPUW_ASSERT(new_cvt);
-            for (auto&& r : matched_out_gthr.get_target_inputs()) {
+            for (auto&& r : matched_out_gather.get_target_inputs()) {
                 r.replace_source_output(new_cvt);
             }
             return true;  // Root has changed
@@ -2094,6 +2093,66 @@ DQUnpackDictMatMulCWf8::DQUnpackDictMatMulCWf8(Context::Ref ctx) {
         return false;  // root has changed (yet)
     };
     register_matcher(std::make_shared<opp::Matcher>(qres, "OptDQUnpackDictMatMulCWf8"), std::move(callback));
+}
+
+// Unpack small groups once in the weights bank, shared by prefill and generation.
+UnpackSmallGroups::UnpackSmallGroups(Context::Ref ctx) {
+    using namespace ov::op;
+    const auto grouped = opp::has_static_shape() && opp::rank_equals(3) && opp::consumers_count(1);
+    auto weight = opp::wrap_type<v0::Parameter>(opp::type_matches_any({element::u4, element::i8}) && grouped);
+    auto zero = opp::wrap_type<v0::Parameter>(opp::type_matches_any({element::u4, element::u8}) && grouped);
+    auto scale = opp::wrap_type<v0::Parameter>(opp::type_matches(element::f16) && grouped);
+    auto w = opp::wrap_type<v0::Convert>({weight}, opp::consumers_count(1));
+    auto z = opp::wrap_type<v0::Convert>({zero}, opp::consumers_count(1));
+    auto sub = opp::optional<v1::Subtract>({w, z}, opp::consumers_count(1));
+    auto s = opp::optional<v0::Convert>({scale}, opp::consumers_count(1));
+    auto mul = opp::wrap_type<v1::Multiply>({sub, s}, opp::consumers_count(1));
+    auto reshape = opp::wrap_type<v1::Reshape>({mul, opp::any_input()}, opp::has_static_shape() && opp::rank_equals(2));
+
+    auto callback = [=](opp::Matcher& m) {
+        const auto& match = m.get_pattern_value_map();
+        auto codes = find_matched_param(match, weight);
+        auto scales = find_matched_param(match, scale);
+        auto zeros = find_matched_param(match, zero);
+        auto& context = ctx.get();
+        if (!context.is_closure(codes) || !context.is_closure(scales) || (zeros && !context.is_closure(zeros))) {
+            return false;
+        }
+        const auto& shape = codes->get_shape();
+        const auto& root = m.get_match_root();
+        const auto type = root->get_output_element_type(0);
+        const bool asymmetric = codes->get_element_type() == element::u4 && zeros && shape[2] == 32 &&
+                                zeros->get_shape() == scales->get_shape() && type == element::f16;
+        const bool symmetric = codes->get_element_type() == element::i8 && !zeros &&
+                               ((shape[2] == 16 && type == element::f32) || (shape[2] == 32 && type == element::f16));
+        if ((!asymmetric && !symmetric) || scales->get_shape() != Shape{shape[0], shape[1], 1} ||
+            root->get_output_shape(0) != Shape{shape[0], shape[1] * shape[2]}) {
+            return false;
+        }
+        // A partition boundary may already narrow the weight to f16.
+        if (type == element::f32) {
+            for (const auto& input : root->output(0).get_target_inputs()) {
+                const auto* user = input.get_node();
+                const bool weight_input = (is_type<v0::MatMul>(user) && input.get_index() == 1) ||
+                                          (is_type<v8::Gather>(user) && input.get_index() == 0);
+                if (!weight_input &&
+                    !(is_type<v0::Convert>(user) && user->get_output_element_type(0) == element::f16)) {
+                    return false;
+                }
+            }
+        }
+        auto unpacked = context.unpack(codes, zeros, scales, element::f16);
+        std::shared_ptr<Node> result = unpacked;
+        if (type != element::f16) {
+            result = std::make_shared<v0::Convert>(unpacked, type);
+            copy_runtime_info(root, unpacked);
+        }
+        result->set_friendly_name(root->get_friendly_name());
+        copy_runtime_info(root, result);
+        replace_node(root, result);
+        return true;
+    };
+    register_matcher(std::make_shared<opp::Matcher>(reshape, "UnpackSmallGroups"), std::move(callback));
 }
 
 // FROM:

@@ -22,6 +22,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/parallel.hpp"
+#include "openvino/core/type/element_iterator.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/decompositions/low_precision_dequantize.hpp"
 #include "openvino/op/add.hpp"
@@ -186,6 +187,21 @@ std::shared_ptr<ov::Node> make_compressed(const WeightTensors& tensors, ov::elem
                    : tensors.zero_point
                        ? make_shared_constant(tensors.zero_point.get_element_type(), scale_shape, tensors.zero_point)
                        : nullptr;
+    // Dense U4 weights can share their storage type with zero points that fit in a nibble.
+    if (et == ov::element::u4 && orig_shape.size() == 2 && zp_node && zp_node->get_element_type() == ov::element::u8) {
+        const auto* values = tensors.zero_point.data<const uint8_t>();
+        const auto count = tensors.zero_point.get_size();
+        const auto fits_u4 = [](uint8_t value) {
+            return value <= 15;
+        };
+        if (count == ov::shape_size(scale_shape) && std::all_of(values, values + count, fits_u4)) {
+            ov::Tensor packed(ov::element::u4, scale_shape);
+            if (count % 2)
+                static_cast<uint8_t*>(packed.data())[count / 2] = 0;
+            std::copy_n(values, count, ov::element::iterator<ov::element::u4>(packed.data()));
+            zp_node = std::make_shared<ov::op::v0::Constant>(packed);
+        }
+    }
     if (et == ov::element::u2 && tensors.zero_point) {
         const auto all_one = [&](const auto* values) {
             return std::all_of(values, values + tensors.zero_point.get_size(), [](auto value) {
