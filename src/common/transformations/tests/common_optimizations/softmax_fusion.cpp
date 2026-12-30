@@ -6,12 +6,19 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/exp.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/reduce_logical_or.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/select.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/opsets/opset6_decl.hpp"
@@ -117,6 +124,36 @@ INSTANTIATE_TEST_SUITE_P(SoftmaxFusionSimplePatternTests,
                                            std::make_tuple(2),
                                            std::make_tuple(-1),
                                            std::make_tuple(-2)));
+
+TEST(SoftmaxFusion, DynamicGuardedReduceMax) {
+    for (int64_t length : {0, 1}) {
+        SCOPED_TRACE(length);
+        auto data = std::make_shared<opset6::Parameter>(element::f32, PartialShape::dynamic(2));
+        auto axis = opset6::Constant::create(element::i64, Shape{1}, {-1});
+        auto maximum = std::make_shared<opset6::ReduceMax>(data, axis, true);
+        auto zero = opset6::Constant::create(element::i64, Shape{}, {0});
+        auto size = std::make_shared<op::v8::Gather>(std::make_shared<opset6::ShapeOf>(data), axis, zero);
+        auto check = std::make_shared<opset6::Equal>(size, opset6::Constant::create(element::i64, Shape{}, {length}));
+        auto condition = std::make_shared<opset6::ReduceLogicalOr>(check, zero);
+        auto neg_inf = opset6::Constant::create(element::f32, Shape{}, {-std::numeric_limits<float>::infinity()});
+        auto guarded = std::make_shared<opset6::Select>(condition, neg_inf, maximum);
+        auto sub = std::make_shared<opset6::Subtract>(data, guarded);
+        auto exp = std::make_shared<opset6::Exp>(sub);
+        auto sum = std::make_shared<opset6::ReduceSum>(exp, axis, true);
+        auto div = std::make_shared<opset6::Divide>(exp, sum);
+        auto model = std::make_shared<Model>(OutputVector{div, guarded}, ParameterVector{data});
+
+        pass::Manager manager;
+        manager.register_pass<pass::SoftmaxFusion>();
+        manager.run_passes(model);
+        auto softmax = as_type_ptr<opset6::Softmax>(model->get_results()[0]->input_value(0).get_node_shared_ptr());
+        ASSERT_NE(softmax, nullptr);
+        EXPECT_EQ(softmax->get_axis(), 1);
+        // A nonzero comparison may change a nonempty result, so keep that subtraction.
+        EXPECT_EQ(softmax->input_value(0), length == 0 ? data->output(0) : sub->output(0));
+        EXPECT_EQ(model->get_results()[1]->input_value(0), guarded->output(0));
+    }
+}
 
 class NegativeSoftmaxFusionFixture
     : public ::testing::TestWithParam<std::tuple<std::vector<int64_t>, std::vector<int64_t>>> {};

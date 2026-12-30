@@ -72,6 +72,37 @@ def import_and_compute_with_axes_as_const(op_type, data, axes, **node_attrs):
     return computation(data_input)[0]
 
 
+@pytest.mark.parametrize("opset", [1, 13, 18, 20])
+@pytest.mark.parametrize("width", [None, 768])
+def test_reduce_max_negative_axis(opset, width):
+    inputs = ["x"]
+    initializers = []
+    attrs = {}
+    if opset < 18:
+        attrs["axes"] = [-1]
+    else:
+        inputs.append("axes")
+        initializers.append(onnx.helper.make_tensor("axes", onnx.TensorProto.INT64, [1], [-1]))
+    graph = onnx.helper.make_graph(
+        [onnx.helper.make_node("ReduceMax", inputs, ["y"], keepdims=1, **attrs)],
+        "reduce_max_negative_axis",
+        [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [None, width])],
+        [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [None, 1])],
+        initializer=initializers,
+    )
+    model = import_onnx_model(onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", opset)]))
+    if width is not None:
+        # A dynamic batch does not make the last dimension empty.
+        assert model.get_results()[0].input_value(0).get_node().get_type_name() == "ReduceMax"
+        return
+
+    compute = get_runtime().computation(model)
+    result = compute(np.empty((2, 0), dtype=np.float32))[0]
+    np.testing.assert_array_equal(result, np.full((2, 1), -np.inf, dtype=np.float32))
+    data = np.array([[-1, -3], [0, 2]], dtype=np.float32)
+    np.testing.assert_array_equal(compute(data)[0], np.max(data, axis=-1, keepdims=True))
+
+
 @pytest.mark.parametrize(("operation", "ref_operation"),
                          reduce_operation_parameters_as_attr + reduce_operation_parameters_as_const)
 def test_reduce_operation_keepdims_none_axes(operation, ref_operation):

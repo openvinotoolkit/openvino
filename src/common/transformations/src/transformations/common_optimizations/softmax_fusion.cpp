@@ -12,9 +12,14 @@
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/exp.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/reduce_logical_or.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/select.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
@@ -32,7 +37,20 @@ SoftmaxFusion::SoftmaxFusion() {
     auto data_pattern = pattern::any_input(pattern::has_static_rank());
     auto reduce_max_axes_pattern = pattern::wrap_type<v0::Constant>();
     auto reduce_max_pattern = pattern::wrap_type<v1::ReduceMax>({data_pattern, reduce_max_axes_pattern});
-    auto sub_pattern = pattern::wrap_type<v1::Subtract>({data_pattern, reduce_max_pattern});
+
+    // The ONNX empty-axis guard selects a scalar only when the input itself has no elements.
+    // Require the same data and axes as ReduceMax. Other Selects must stay in the graph.
+    const auto zero = [] {
+        return pattern::wrap_type<v0::Constant>(pattern::value_matches("0"));
+    };
+    auto shape = pattern::wrap_type<ov::op::v3::ShapeOf>({data_pattern});
+    auto lengths = pattern::wrap_type<ov::op::v8::Gather>({shape, reduce_max_axes_pattern, zero()});
+    auto empty = pattern::wrap_type<v1::Equal>({lengths, zero()});
+    auto is_empty = pattern::wrap_type<v1::ReduceLogicalOr>({empty, zero()}, pattern::rank_equals(0));
+    auto guarded_max =
+        pattern::wrap_type<v1::Select>({is_empty, pattern::any_input(pattern::rank_equals(0)), reduce_max_pattern});
+    auto maximum = std::make_shared<pattern::op::Or>(OutputVector{reduce_max_pattern, guarded_max});
+    auto sub_pattern = pattern::wrap_type<v1::Subtract>({data_pattern, maximum});
 
     auto exp_input = std::make_shared<pattern::op::Or>(OutputVector{sub_pattern, data_pattern});
     auto exp_pattern = pattern::wrap_type<v0::Exp>({exp_input});
@@ -70,6 +88,10 @@ SoftmaxFusion::SoftmaxFusion() {
                 reduce_max_axis += rank;
             }
 
+            if (pattern_map.count(guarded_max) &&
+                !ov::as_type_ptr<v1::ReduceMax>(pattern_map.at(reduce_max_pattern).get_node_shared_ptr())
+                     ->get_keep_dims())
+                return false;
             if (reduce_max_axis != reduce_sum_axis)
                 return false;
         }
@@ -84,6 +106,8 @@ SoftmaxFusion::SoftmaxFusion() {
         fused_nodes.push_back(div);
         if (exp_input_is_subtract) {
             fused_nodes.push_back(pattern_map.at(reduce_max_pattern).get_node_shared_ptr());
+            if (pattern_map.count(guarded_max))
+                fused_nodes.push_back(pattern_map.at(guarded_max).get_node_shared_ptr());
             fused_nodes.push_back(pattern_map.at(sub_pattern).get_node_shared_ptr());
         }
         copy_runtime_info(fused_nodes, softmax);

@@ -149,18 +149,29 @@ std::shared_ptr<ov::Node> make_ov_reduction_op(const Node& node,
 }
 
 std::shared_ptr<ov::Node> make_onnx_reduce_max(const Node& node,
-                                             const std::set<element::Type>& supported_types,
-                                             bool axes_as_attr = true) {
+                                               const std::set<element::Type>& supported_types,
+                                               bool axes_as_attr = true) {
     const auto data = node.get_ov_inputs().at(0);
     const auto reduced = make_ov_reduction_op<v1::ReduceMax>(node, data, supported_types, axes_as_attr);
-    if (!data.get_element_type().is_real() || !ov::is_type<v1::ReduceMax>(reduced)) {
+    const auto maximum = ov::as_type_ptr<v1::ReduceMax>(reduced);
+    if (!data.get_element_type().is_real() || !maximum) {
         return reduced;
     }
 
     const auto& shape = data.get_partial_shape();
-    if (shape.rank().is_static() &&
-        std::all_of(shape.begin(), shape.end(), [](const Dimension& dim) { return dim.get_min_length() > 0; })) {
-        return reduced;
+    if (shape.rank().is_static()) {
+        if (maximum->reduction_axes_constant()) {
+            const auto axes = maximum->get_reduction_axes();
+            if (std::all_of(axes.begin(), axes.end(), [&](size_t axis) {
+                    return shape[axis].get_min_length() > 0;
+                })) {
+                return reduced;
+            }
+        } else if (std::all_of(shape.begin(), shape.end(), [](const Dimension& dim) {
+                       return dim.get_min_length() > 0;
+                   })) {
+            return reduced;
+        }
     }
 
     // ONNX uses negative infinity when a reduced dimension has length zero.
