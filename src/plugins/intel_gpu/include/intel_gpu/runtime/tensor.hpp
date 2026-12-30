@@ -5,17 +5,19 @@
 #pragma once
 
 #include "format.hpp"
-#include "compounds.hpp"
 #include "utils.hpp"
 
 #include <openvino/core/partial_shape.hpp>
 
 #include <map>
 #include <list>
+#include <cassert>
 #include <cstdint>
 #include <iostream>
+#include <iterator>
 #include <numeric>
 #include <algorithm>
+#include <span>
 #include <sstream>
 #include <vector>
 #include <string>
@@ -125,11 +127,11 @@ struct tensor {
 
     using value_type = ov::Dimension::value_type;   ///< Values type stored in tensor.
     // TODO find the way to prevent direct change of following fields.
-    mutable_array_ref<value_type> raw;      ///< Raw representation of all dimensions.
-    mutable_array_ref<value_type> batch;    ///< Batch dimensions.
-    mutable_array_ref<value_type> feature;  ///< Feature maps.
-    mutable_array_ref<value_type> spatial;  ///< Spatial dimensions.
-    mutable_array_ref<value_type> group;    ///< Group dimensions.
+    std::span<value_type> raw;      ///< Raw representation of all dimensions.
+    std::span<value_type> batch;    ///< Batch dimensions.
+    std::span<value_type> feature;  ///< Feature maps.
+    std::span<value_type> spatial;  ///< Spatial dimensions.
+    std::span<value_type> group;    ///< Group dimensions.
 
 private:
     value_type _sizes[tensor_dim_max];
