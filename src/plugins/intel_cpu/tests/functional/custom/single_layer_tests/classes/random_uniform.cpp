@@ -90,6 +90,16 @@ void RandomUniformLayerTestCPU::SetUp() {
     }
 #endif
 
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::with_cpu_x86_avx2()) {
+        // The scalar descriptor is ref_any, including the narrowed i64/f64/f16 execution types.
+        const auto executionPrecision = output_prc == ElementType::i64 ? ElementType::i32
+                                      : output_prc == ElementType::f64 || output_prc == ElementType::f16
+                                          ? ElementType::f32 : output_prc;
+        selectedType = makeSelectedTypeStr("ref_any", executionPrecision);
+    }
+#endif
+
     std::vector<InputShape> in_shapes;
     ov::ParameterVector in_params;
     std::vector<std::shared_ptr<ov::Node>> inputs;

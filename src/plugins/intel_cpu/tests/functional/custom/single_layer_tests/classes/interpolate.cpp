@@ -115,6 +115,9 @@ void InterpolateLayerCPUTest::SetUp() {
     const auto& [specificParams, shapeParams, origPrc, cpuParams, fusingParams, additionalConfig] = this->GetParam();
     std::tie(inFmts, outFmts, priority, selectedType) = cpuParams;
     std::tie(postOpMgrPtr, fusedOps) = fusingParams;
+#if defined(OPENVINO_ARCH_X86_64)
+    expectPostOpsToBeFused = ov::with_cpu_x86_avx2();
+#endif
     configuration.insert(additionalConfig.begin(), additionalConfig.end());
     const auto& [mode, transfMode, nearMode, antiAlias, padBegin, padEnd, cubeCoef] = specificParams;
     const auto& [_shapeCalcMode, dataShape, shapeInputType, shapeDataForInput, axes] = shapeParams;
@@ -193,7 +196,16 @@ void InterpolateLayerCPUTest::SetUp() {
     if (selectedType.empty()) {
         selectedType = getPrimitiveType();
     }
-    selectedType = makeSelectedTypeStr(selectedType, ngPrc);
+    if (ngPrc == ElementType::u8) {
+        if (mode == ov::op::v11::Interpolate::InterpolateMode::BILINEAR_PILLOW ||
+            mode == ov::op::v11::Interpolate::InterpolateMode::BICUBIC_PILLOW) {
+            // the JIT kernel rounds halves to even, the reference rounds them up
+            abs_threshold = 1.0;
+        }
+        selectedType += "_I8";
+    } else {
+        selectedType = makeSelectedTypeStr(selectedType, ngPrc);
+    }
 }
 
 TEST_P(InterpolateLayerCPUTest, CompareWithRefs) {

@@ -53,8 +53,6 @@ static bool is_global_memory(const scatter_elements_update_params& params) {
 }
 
 size_t GetScatterElementsUpdateChannelIndex(const scatter_elements_update_params& params) {
-    Tensor::DataChannelName name = Tensor::DataChannelName::X;
-
     const size_t input_size = params.inputs[0].GetDims().size();
     switch (params.axis) {
     case ScatterUpdateAxis::X:
@@ -70,10 +68,8 @@ size_t GetScatterElementsUpdateChannelIndex(const scatter_elements_update_params
     case ScatterUpdateAxis::BATCH:
         return 0;
     default:
-        break;
+        OPENVINO_THROW("[GPU] Unsupported scatter elements update axis");
     }
-
-    return DataTensor::Channelndex(params.outputs[0].GetLayout(), name);
 }
 
 ParamsKey ScatterElementsUpdateKernelRef::GetSupportedKey() const {
