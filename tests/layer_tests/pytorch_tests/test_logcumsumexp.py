@@ -17,6 +17,15 @@ class aten_logcumsumexp(torch.nn.Module):
         return torch.logcumsumexp(x, self.dim)
 
 
+class aten_logcumsumexp_scaled(aten_logcumsumexp):
+    def __init__(self, dim, scale):
+        super().__init__(dim)
+        self.scale = scale
+
+    def forward(self, x):
+        return torch.logcumsumexp(x, self.dim) * self.scale
+
+
 class aten_logcumsumexp_out(torch.nn.Module):
     def __init__(self, dim):
         super().__init__()
@@ -60,11 +69,11 @@ class TestLogCumSumExp(PytorchLayerTest):
         self._test(aten_logcumsumexp_out(dim), "aten::logcumsumexp", ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"shape": [4, 7], "dtype": "float32", "out": True})
 
-    @pytest.mark.parametrize("dim", [0, 1, -1])
+    @pytest.mark.parametrize("dim", [0, 1, -1, -2])
     @pytest.mark.nightly
     @pytest.mark.precommit
     def test_logcumsumexp_unknown_rank(self, dim, ie_device, precision, ir_version):
-        # Without convert_model the TorchScript input has no rank, which takes the shape-computed path for dim >= 0.
+        # Without convert_model the TorchScript input has no rank when the operation is translated.
         self._test(aten_logcumsumexp(dim), "aten::logcumsumexp", ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"shape": [3, 10], "dtype": "float32"})
 
@@ -87,6 +96,21 @@ class TestLogCumSumExpSpecialValues(PytorchLayerTest):
         # -inf prefixes stay -inf, +inf and NaN propagate, and values far below later ones stay exact
         # ([-104, 0] -> [-104, 0]) instead of underflowing to -inf.
         self._test(aten_logcumsumexp(dim), "aten::logcumsumexp", ie_device, precision, ir_version,
+                   use_convert_model=True)
+
+
+class TestLogCumSumExpNearZero(PytorchLayerTest):
+    def _prepare_input(self):
+        return (np.array([0.0, -20.0, -40.0, -19.0], dtype=np.float32),)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    def test_logcumsumexp_near_zero(self, ie_device, precision, ir_version):
+        # log(exp(0) + exp(-20)) is about 2e-9, although 1 + exp(-20) rounds to 1 in f32. The model scales the result,
+        # so that losing this correction is far outside the absolute tolerance of the comparison.
+        self._test(aten_logcumsumexp_scaled(0, 1e9), "aten::logcumsumexp", ie_device, precision, ir_version,
                    use_convert_model=True)
 
 
@@ -117,3 +141,10 @@ class TestLogCumSumExpScalar(PytorchLayerTest):
     def test_logcumsumexp_scalar(self, dim, ie_device, precision, ir_version):
         self._test(aten_logcumsumexp(dim), "aten::logcumsumexp", ie_device, precision, ir_version,
                    use_convert_model=True)
+
+    @pytest.mark.parametrize("dim", [0, -1])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_logcumsumexp_scalar_unknown_rank(self, dim, ie_device, precision, ir_version):
+        # Without convert_model the rank is not known when the operation is translated.
+        self._test(aten_logcumsumexp(dim), "aten::logcumsumexp", ie_device, precision, ir_version)

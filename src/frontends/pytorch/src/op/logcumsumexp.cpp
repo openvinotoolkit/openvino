@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <cstdint>
 #include <limits>
 #include <vector>
 
@@ -13,6 +14,8 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convert_like.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/exp.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater_eq.hpp"
@@ -29,6 +32,7 @@
 #include "openvino/op/range.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/scatter_elements_update.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
@@ -52,6 +56,13 @@ Output<Node> log_add_exp(const NodeContext& context, const Output<Node>& a, cons
     auto one_like = context.mark_node(std::make_shared<v1::ConvertLike>(one, a));
     auto one_plus_exp = context.mark_node(std::make_shared<v1::Add>(one_like, exp_val));
     auto log_val = context.mark_node(std::make_shared<v0::Log>(one_plus_exp));
+    // log(1 + e) loses precision for small e, because 1 + e is rounded. Compensate the rounding error of u = 1 + e as
+    // log(u) * (e / (u - 1)), and return e itself where u rounds to exactly 1 (see translate_log1p).
+    auto u_minus_one = context.mark_node(std::make_shared<v1::Subtract>(one_plus_exp, one_like));
+    auto scale = context.mark_node(std::make_shared<v1::Divide>(exp_val, u_minus_one));
+    log_val = context.mark_node(std::make_shared<v1::Multiply>(log_val, scale));
+    auto u_is_one = context.mark_node(std::make_shared<v1::Equal>(one_plus_exp, one_like));
+    log_val = context.mark_node(std::make_shared<v1::Select>(u_is_one, exp_val, log_val));
     auto result = context.mark_node(std::make_shared<v1::Add>(max_val, log_val));
     // With both inputs infinite of the same sign, a - b is NaN; the result is that infinity.
     auto max_is_inf = context.mark_node(std::make_shared<v10::IsInf>(max_val));
@@ -87,14 +98,22 @@ OutputVector translate_logcumsumexp(const NodeContext& context) {
         if (rank.is_static()) {
             const auto r = rank.get_length();
             PYTORCH_OP_CONVERSION_CHECK(dim >= -r && dim < r, "aten::logcumsumexp: dim is out of range.");
-            // The negative form needs no rank to place the mask below.
-            if (dim >= 0) {
-                dim -= r;
-            }
+        }
+
+        // The shape to scan. An input of unknown rank can still turn out to be 0-d: it is scanned as one element of
+        // shape [1], and the original shape is restored at the end.
+        auto one_1d = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {1}));
+        auto input_shape = context.mark_node(std::make_shared<v3::ShapeOf>(x, element::i64));
+        auto shape = input_shape;
+        if (rank.is_dynamic()) {
+            auto input_rank = context.mark_node(std::make_shared<v3::ShapeOf>(input_shape, element::i64));
+            // [1][rank:] is [1] for a 0-d input and empty otherwise.
+            auto extra_dim = context.mark_node(std::make_shared<v8::Slice>(one_1d, input_rank, one_1d, one_1d));
+            shape = context.mark_node(std::make_shared<v0::Concat>(OutputVector{input_shape, extra_dim}, 0));
+            x = context.mark_node(std::make_shared<v1::Reshape>(x, shape, false));
         }
 
         // n = x.shape[dim], positions = [0, 1, ..., n - 1]
-        auto shape = context.mark_node(std::make_shared<v3::ShapeOf>(x, element::i64));
         auto dim_scalar = context.mark_node(v0::Constant::create(element::i64, Shape{}, {dim}));
         auto zero_axis = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
         auto n = context.mark_node(std::make_shared<v8::Gather>(shape, dim_scalar, zero_axis));
@@ -102,33 +121,21 @@ OutputVector translate_logcumsumexp(const NodeContext& context) {
         auto one = context.mark_node(v0::Constant::create(element::i64, Shape{}, {1}));
         auto positions = context.mark_node(std::make_shared<v4::Range>(zero, n, one, element::i64));
 
-        // A per-position mask along dim must broadcast against x: shape [n, 1, ..., 1] with one unit dimension per
-        // axis after dim.
+        // A per-position mask along dim must broadcast against x: shape [1, ..., n, ..., 1] with n at dim. It is built
+        // from the runtime rank, so an out of range dim cannot affect the size of any tensor.
         auto dim_1d = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {dim}));
         auto n_1d = context.mark_node(std::make_shared<v8::Gather>(shape, dim_1d, zero_axis));
-        Output<Node> trailing_ones;
-        if (dim < 0) {
-            trailing_ones = context.mark_node(v0::Constant::create(element::i64,
-                                                                   Shape{static_cast<size_t>(-dim - 1)},
-                                                                   std::vector<int64_t>(-dim - 1, 1)));
-        } else {
-            // Unknown rank and non-negative dim: as many ones as x has axes after dim.
-            auto rank_1d = context.mark_node(std::make_shared<v3::ShapeOf>(shape, element::i64));
-            auto ones = context.mark_node(std::make_shared<v3::Broadcast>(one, rank_1d));
-            auto start = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {dim + 1}));
-            auto stop =
-                context.mark_node(v0::Constant::create(element::i64, Shape{1}, {std::numeric_limits<int64_t>::max()}));
-            auto step = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {1}));
-            trailing_ones = context.mark_node(std::make_shared<v8::Slice>(ones, start, stop, step));
-        }
-        auto mask_shape = context.mark_node(std::make_shared<v0::Concat>(OutputVector{n_1d, trailing_ones}, 0));
+        auto scan_rank = context.mark_node(std::make_shared<v3::ShapeOf>(shape, element::i64));
+        auto ones = context.mark_node(std::make_shared<v3::Broadcast>(one, scan_rank));
+        auto mask_shape =
+            context.mark_node(std::make_shared<v12::ScatterElementsUpdate>(ones, dim_1d, n_1d, zero_axis));
 
         // Number of scan steps: ceil(log2(n)), counted exactly as the number of shifts 1, 2, 4, ... below n (a float
         // log2 rounds down for n just above a large power of two and would skip the last step). At least one step
         // is made; for n <= 1 it only adds -inf terms.
         std::vector<int64_t> shift_values;
-        for (int64_t shift = 1; shift < std::numeric_limits<int32_t>::max(); shift *= 2) {
-            shift_values.push_back(shift);
+        for (int bit = 0; bit < 63; ++bit) {
+            shift_values.push_back(int64_t{1} << bit);
         }
         auto shifts = context.mark_node(v0::Constant::create(element::i64, Shape{shift_values.size()}, shift_values));
         auto is_needed = context.mark_node(std::make_shared<v1::Less>(shifts, n));
@@ -136,16 +143,19 @@ OutputVector translate_logcumsumexp(const NodeContext& context) {
         auto steps = context.mark_node(std::make_shared<v1::ReduceSum>(is_needed_i64, zero_axis, false));
         steps = context.mark_node(std::make_shared<v1::Maximum>(steps, one));
 
-        // Loop body: y_new[i] = log_add_exp(y[i], y[i - k]), where y[i - k] is -inf for i < k; then k *= 2.
+        // Loop body: y_new[i] = log_add_exp(y[i], y[i - k]), where y[i - k] is -inf for i < k and k is the
+        // shift of the current step.
         auto y_param = std::make_shared<v0::Parameter>(x.get_element_type(), x.get_partial_shape());
-        auto k_param = std::make_shared<v0::Parameter>(element::i64, PartialShape{});
+        auto step_param = std::make_shared<v0::Parameter>(element::i64, PartialShape{});
+        auto shifts_param = std::make_shared<v0::Parameter>(element::i64, PartialShape{Dimension::dynamic()});
         auto positions_param = std::make_shared<v0::Parameter>(element::i64, PartialShape{Dimension::dynamic()});
         auto mask_shape_param = std::make_shared<v0::Parameter>(element::i64, PartialShape{Dimension::dynamic()});
 
-        context.mark_nodes({y_param, k_param, positions_param, mask_shape_param});
+        context.mark_nodes({y_param, step_param, shifts_param, positions_param, mask_shape_param});
 
-        auto source = context.mark_node(std::make_shared<v1::Subtract>(positions_param, k_param));
         auto body_zero = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
+        auto k = context.mark_node(std::make_shared<v8::Gather>(shifts_param, step_param, body_zero));
+        auto source = context.mark_node(std::make_shared<v1::Subtract>(positions_param, k));
         auto has_source = context.mark_node(std::make_shared<v1::GreaterEqual>(source, body_zero));
         auto source_index = context.mark_node(std::make_shared<v1::Maximum>(source, body_zero));
         auto gather_axis = context.mark_node(v0::Constant::create(element::i64, Shape{}, {dim}));
@@ -156,22 +166,24 @@ OutputVector translate_logcumsumexp(const NodeContext& context) {
         auto neg_inf_like = context.mark_node(std::make_shared<v1::ConvertLike>(neg_inf, y_param));
         shifted = context.mark_node(std::make_shared<v1::Select>(has_source_b, shifted, neg_inf_like));
         auto y_new = log_add_exp(context, y_param, shifted);
-        auto two = context.mark_node(v0::Constant::create(element::i64, Shape{}, {2}));
-        auto k_new = context.mark_node(std::make_shared<v1::Multiply>(k_param, two));
         auto body_condition = context.mark_node(v0::Constant::create(element::boolean, Shape{}, {true}));
 
-        auto body = std::make_shared<Model>(OutputVector{y_new, k_new, body_condition},
-                                            ParameterVector{y_param, k_param, positions_param, mask_shape_param});
+        auto body = std::make_shared<Model>(
+            OutputVector{y_new, body_condition},
+            ParameterVector{y_param, step_param, shifts_param, positions_param, mask_shape_param});
         auto exec_condition = context.mark_node(v0::Constant::create(element::boolean, Shape{}, {true}));
         auto loop = std::make_shared<v5::Loop>(steps, exec_condition);
         loop->set_function(body);
-        loop->set_special_body_ports({-1, 2});
+        loop->set_special_body_ports({1, 1});
         loop->set_merged_input(y_param, x, y_new);
-        loop->set_merged_input(k_param, one, k_new);
+        loop->set_invariant_input(shifts_param, shifts);
         loop->set_invariant_input(positions_param, positions);
         loop->set_invariant_input(mask_shape_param, mask_shape);
         result = loop->get_iter_value(y_new, -1);
         context.mark_node(loop);
+        if (rank.is_dynamic()) {
+            result = context.mark_node(std::make_shared<v1::Reshape>(result, input_shape, false));
+        }
     }
 
     if (!context.input_is_none(2)) {
