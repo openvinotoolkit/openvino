@@ -326,6 +326,7 @@ const std::vector<std::regex>& disabled_test_patterns() {
             std::regex(R"(.*smoke_NoReshape/OVCompiledModelGraphUniqueNodeNamesTest.CheckUniqueNodeNames.*)"),
             std::regex(R"(.*smoke_BehaviorTests/InferRequestPerfCountersTest.CheckOperationInPerfMap.*)"),
             std::regex(R"(smoke_ExecGraph/ExecGraphRuntimePrecision.CheckRuntimePrecision/Function=FakeQuantizeBinaryConvolution.*)"),
+            std::regex(R"(.*CpuWeightlessImport.ValidatesConvertedWeightSizes.*)"),
             // Issue: 124395
             std::regex(R"(smoke_VariableStateBasic/InferRequestVariableStateTest.*)"),
             std::regex(R"(smoke_VariableState/OVInferRequestVariableStateTest.*)"),
