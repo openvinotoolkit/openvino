@@ -4,6 +4,8 @@
 
 #include "test_utils.h"
 #include "intel_gpu/runtime/device.hpp"
+#include "intel_gpu/runtime/device_query.hpp"
+#include "intel_gpu/runtime/dispatch_probe.hpp"
 #include "runtime/ocl/ocl_device_detector.hpp"
 #include "runtime/ocl/ocl_device.hpp"
 
@@ -46,6 +48,23 @@ private:
 };
 
 }  // namespace
+
+TEST(devices_test, dispatch_probe_matches_ocl_detector) {
+    const auto devices = ocl::ocl_device_detector::get_available_devices(nullptr, nullptr);
+    if (devices.empty())
+        GTEST_SKIP() << "No available OpenCL devices found";
+
+    const auto probed = lightweight_enumerate();
+    ASSERT_EQ(probed.size(), devices.size());
+    auto expected = devices.begin();
+    for (const auto& reported : probed) {
+        const auto& expected_info = expected->second->get_info();
+        EXPECT_EQ(reported.map_id, expected->first);
+        EXPECT_EQ(make_fingerprint(reported.info), make_fingerprint(expected_info));
+        EXPECT_EQ(probe_score(runtime_types::ocl, reported.info, {}), probe_score(runtime_types::ocl, expected_info, {}));
+        ++expected;
+    }
+}
 
 TEST(devices_test, sort_order_single_vendor) {
     size_t device_id = 0;

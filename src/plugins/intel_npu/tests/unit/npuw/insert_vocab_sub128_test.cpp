@@ -190,6 +190,16 @@ TEST(InsertVocabSub128ReportTest, ReportsNothingForAShiftedVocabulary) {
     EXPECT_TRUE(shifted.empty());
 }
 
+// A scalar zero point stays in the function body, so it cannot become an i8 closure input.
+TEST(InsertVocabSub128ReportTest, ReportsNothingForAScalarZeroPoint) {
+    auto vocab = make_vocab();
+    vocab.zerop = op::v0::Constant::create(element::u8, Shape{}, {128});
+    std::vector<npuw::Vocab> shifted;
+
+    EXPECT_FALSE(npuw::InsertVocabSub128(shifted).run_on_model(make_lm_head_model(vocab, false)));
+    EXPECT_TRUE(shifted.empty());
+}
+
 // The sequence of LLMCompiledModel: the LM head model is shifted first, then the embedding of the other
 // models with the vocabulary that was reported. Both readers end up with the same shifted graph.
 TEST(InsertVocabSub128ReportTest, EmbeddingAndLmHeadAreShiftedTogether) {

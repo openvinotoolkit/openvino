@@ -139,7 +139,7 @@ public:
 
     FilePosition write(const char* ptr, size_t size, size_t& new_size, bool, ov::element::Type, bool) override {
         auto weights = std::make_shared<ov::AlignedBuffer>(size);
-        std::memcpy(weights->get_ptr(), ptr, size);
+        std::memcpy(weights->data(), ptr, size);
 
         auto w_id = reinterpret_cast<size_t>(weights.get());
         m_weights_map.get().emplace(w_id, std::move(weights));
@@ -289,7 +289,7 @@ protected:
         return {};
     }
 
-    void set_constant_num_buffer(ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>& adapter) override {
+    void set_constant_num_buffer(ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>& adapter) override {
         // custom adapter to set AlignedBuffer as node (Constant) attribute
         const auto node = get_node();
         const auto& dn = node.child("data");

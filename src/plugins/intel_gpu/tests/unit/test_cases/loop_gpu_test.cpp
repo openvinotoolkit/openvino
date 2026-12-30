@@ -22,8 +22,19 @@
 
 #include "program_wrapper.h"
 
+#include "common_test_utils/common_utils.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/lstm_sequence.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/runtime/core.hpp"
+
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
 #include <gmock/gmock.h>
 #include <limits>
 
@@ -1398,4 +1409,183 @@ void test_loop_gpu_zero_bytes_layout(bool is_caching_test)
 
 TEST(loop_gpu, zero_bytes_layout) {
     test_loop_gpu_zero_bytes_layout<float>(false);
+}
+
+#ifdef GPU_DEBUG_CONFIG
+namespace {
+// Sets an environment variable for the lifetime of the guard and restores the previous state on destruction.
+class scoped_env_var {
+public:
+    scoped_env_var(std::string name, const std::string& value) : m_name(std::move(name)) {
+        if (const char* prev = std::getenv(m_name.c_str())) {
+            m_had_prev = true;
+            m_prev = prev;
+        }
+        set(value);
+    }
+
+    ~scoped_env_var() {
+        if (m_had_prev)
+            set(m_prev);
+        else
+            unset();
+    }
+
+    scoped_env_var(const scoped_env_var&) = delete;
+    scoped_env_var& operator=(const scoped_env_var&) = delete;
+
+private:
+    void set(const std::string& value) {
+#    ifdef _WIN32
+        _putenv_s(m_name.c_str(), value.c_str());
+#    else
+        ::setenv(m_name.c_str(), value.c_str(), 1);
+#    endif
+    }
+
+    void unset() {
+#    ifdef _WIN32
+        _putenv_s(m_name.c_str(), "");
+#    else
+        ::unsetenv(m_name.c_str());
+#    endif
+    }
+
+    std::string m_name;
+    std::string m_prev;
+    bool m_had_prev = false;
+};
+}  // namespace
+
+// OV_GPU_DUMP_PROFILING_DATA_PATH and OV_GPU_AVERAGE_COUNTERS profile every primitive, also in the body of a dynamic
+// loop, whose layouts can stay dynamic. The GPU plugin runs an LSTMSequence with a dynamic sequence length as such a loop.
+TEST(loop_gpu, profiling_dump_with_dynamic_lstm_sequence) {
+    const size_t hidden_size = 8;
+    const size_t input_size = 4;
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, static_cast<int64_t>(input_size)});
+    auto seq_len = std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(x, ov::element::i32),
+                                                        ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {1}),
+                                                        ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0}));
+    auto h0 = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, hidden_size}, {0.0f});
+    auto w = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 4 * hidden_size, input_size}, {0.1f});
+    auto r = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 4 * hidden_size, hidden_size}, {0.1f});
+    auto b = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 4 * hidden_size}, {0.1f});
+    auto lstm = std::make_shared<ov::op::v5::LSTMSequence>(x, h0, h0, seq_len, w, r, b, hidden_size, ov::op::RecurrentSequenceDirection::FORWARD);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{lstm->output(0)}, ov::ParameterVector{x});
+
+    const auto dump_dir = std::filesystem::temp_directory_path() / (ov::test::utils::generateTestFilePrefix() + "_profiling_dump");
+    // The dump option takes a directory, the average counters option a file name prefix
+    const std::vector<std::pair<std::string, std::filesystem::path>> options = {{"OV_GPU_DUMP_PROFILING_DATA_PATH", dump_dir},
+                                                                                {"OV_GPU_AVERAGE_COUNTERS", dump_dir / "average_counters"}};
+    for (const auto& [env_name, env_value] : options) {
+        std::filesystem::remove_all(dump_dir);
+        std::filesystem::create_directories(dump_dir);
+        {
+            scoped_env_var env(env_name, env_value.string());
+            ov::Core core;
+            auto request = core.compile_model(model, get_engine_gpu_device_name()).create_infer_request();
+            for (size_t seq : {10, 7}) {
+                ov::Tensor input(ov::element::f32, ov::Shape{1, seq, input_size});
+                std::fill_n(input.data<float>(), input.get_size(), 1.0f);
+                request.set_input_tensor(input);
+                ASSERT_NO_THROW(request.infer()) << env_name;
+                ASSERT_EQ(request.get_output_tensor().get_shape(), (ov::Shape{1, 1, seq, hidden_size})) << env_name;
+            }
+        }  // The files are written when the networks are destroyed
+        EXPECT_FALSE(std::filesystem::is_empty(dump_dir)) << env_name;
+    }
+    std::filesystem::remove_all(dump_dir);
+}
+#endif  // GPU_DEBUG_CONFIG
+
+// The loop reads trip_count on the host from outer memory. When trip_count is produced by a GPU primitive into usm_host memory, mem_lock does not
+// synchronize, so the loop must wait for its dependency events first; otherwise it observes the previous round's trip_count.
+TEST(loop_gpu, trip_count_from_gpu_eltwise_waits_for_producer) {
+    auto& eng = get_test_engine();
+    if (!(eng.type() == engine_types::ocl && eng.runtime_type() == runtime_types::ocl)) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    const layout dl{data_types::f32, format::bfyx, tensor{1, 1, 4, 5}};
+    const layout il{data_types::i32, format::bfyx, tensor{1, 1, 1, 1}};
+    auto operand = eng.allocate_memory(dl);
+    std::vector<float> op_data(20);
+    for (size_t i = 0; i < 20; ++i) {
+        op_data[i] = static_cast<float>(i % 5) - 1.f;
+    }
+    set_values(operand, op_data);
+    topology body(input_layout("input", dl),
+                  data("eltwise_operand", operand),
+                  eltwise("eltwise", input_info("input"), input_info("eltwise_operand"), eltwise_mode::sum));
+    std::vector<loop::io_primitive_map> in_maps{loop::io_primitive_map("input", "input")};
+    std::vector<loop::io_primitive_map> out_maps{loop::io_primitive_map("loop", "eltwise")};
+    std::vector<loop::backedge_mapping> back_edges{loop::backedge_mapping("eltwise", "input")};
+    ExecutionConfig bcfg = get_test_default_config(eng);
+    bcfg.set_property(ov::intel_gpu::optimize_data(true));
+    bcfg.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"eltwise", "eltwise"}));
+    bcfg.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    auto body_program = program::build_program(eng, body, bcfg, false, false, true);
+
+    auto num_iteration_mem = eng.allocate_memory(il);
+    auto one = eng.allocate_memory(il);
+    set_values<int32_t>(one, {1});
+    topology t;
+    t.add(input_layout("input", dl));
+    t.add(input_layout("tc_in", il));
+    t.add(input_layout("initial_condition", il));
+    t.add(data("tc_one", one));
+    t.add(eltwise("trip_count", {input_info("tc_in"), input_info("tc_one")}, eltwise_mode::sum, data_types::i32));
+    t.add(mutable_data("num_iteration", num_iteration_mem));
+    t.add(loop("loop",
+               {input_info("num_iteration"), input_info("trip_count"), input_info("initial_condition"), input_info("input")},
+               body_program,
+               "trip_count",
+               "initial_condition",
+               "num_iteration",
+               in_maps,
+               out_maps,
+               back_edges,
+               8));
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    network net(eng, t, cfg);
+
+    size_t bad_out = 0, bad_iter = 0;
+    const int R = 200;
+    std::string tc_alloc;
+    // One input buffer is reused on purpose: swapping the outer input buffer between rounds is a separate issue of static loops.
+    auto in = eng.allocate_memory(dl);
+    for (int r = 0; r < R; ++r) {
+        const int32_t tc = (r % 2 == 0) ? 8 : 1;
+        std::vector<float> iv(20);
+        for (size_t i = 0; i < 20; ++i) {
+            iv[i] = static_cast<float>((i * 3 + r) % 11);
+        }
+        set_values(in, iv);
+        auto tcm = eng.allocate_memory(il);
+        set_values<int32_t>(tcm, {tc - 1});
+        auto ic = eng.allocate_memory(il);
+        set_values<int32_t>(ic, {1});
+        net.set_input_data("input", in);
+        net.set_input_data("tc_in", tcm);
+        net.set_input_data("initial_condition", ic);
+        auto outs = net.execute();
+        if (tc_alloc.empty()) {
+            std::ostringstream s;
+            s << net.get_primitive("trip_count")->output_memory_ptr()->get_allocation_type();
+            tc_alloc = s.str();
+        }
+        cldnn::mem_lock<float, mem_lock_type::read> got(outs.at("loop").get_memory(), get_test_stream());
+        bool bad = got.size() != 20;
+        for (size_t i = 0; i < got.size() && i < 20 && !bad; ++i) {
+            bad = got[i] != iv[i] + op_data[i] * static_cast<float>(tc);
+        }
+        bad_out += bad ? 1 : 0;
+        cldnn::mem_lock<int32_t, mem_lock_type::read> nl(num_iteration_mem, get_test_stream());
+        bad_iter += (nl[0] != tc) ? 1 : 0;
+    }
+    if (tc_alloc.find("usm_host") == std::string::npos) {
+        GTEST_SKIP() << "trip_count producer output is '" << tc_alloc << "', not usm_host: the unsynchronized host read cannot be observed";
+    }
+    EXPECT_EQ(bad_out, 0u) << "of " << R << " rounds";
+    EXPECT_EQ(bad_iter, 0u) << "of " << R << " rounds";
 }

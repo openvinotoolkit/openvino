@@ -326,6 +326,94 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_space_to_depth_no_blocksize) {
     EXPECT_THROW(convert_model("space_to_depth_no_blocksize.onnx"), std::runtime_error);
 }
 
+// Input/output data of the ONNX backend test `test_spacetodepth_dcr_mode_example` (SpaceToDepth-28).
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_space_to_depth_dcr) {
+    auto model = convert_model("space_to_depth_dcr.onnx");
+
+    std::vector<float> input{0.f,  18.f, 1.f,  19.f, 2.f,  20.f, 36.f, 54.f, 37.f, 55.f, 38.f, 56.f,
+                             3.f,  21.f, 4.f,  22.f, 5.f,  23.f, 39.f, 57.f, 40.f, 58.f, 41.f, 59.f,
+                             9.f,  27.f, 10.f, 28.f, 11.f, 29.f, 45.f, 63.f, 46.f, 64.f, 47.f, 65.f,
+                             12.f, 30.f, 13.f, 31.f, 14.f, 32.f, 48.f, 66.f, 49.f, 67.f, 50.f, 68.f};
+
+    std::vector<float> expected_output{0.f,  1.f,  2.f,  3.f,  4.f,  5.f,  9.f,  10.f, 11.f, 12.f, 13.f, 14.f,
+                                       18.f, 19.f, 20.f, 21.f, 22.f, 23.f, 27.f, 28.f, 29.f, 30.f, 31.f, 32.f,
+                                       36.f, 37.f, 38.f, 39.f, 40.f, 41.f, 45.f, 46.f, 47.f, 48.f, 49.f, 50.f,
+                                       54.f, 55.f, 56.f, 57.f, 58.f, 59.f, 63.f, 64.f, 65.f, 66.f, 67.f, 68.f};
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input(Shape{1, 2, 4, 6}, input);
+    test_case.add_expected_output(Shape{1, 8, 2, 3}, expected_output);
+    test_case.run();
+}
+
+// Input/output data of the ONNX backend test `test_spacetodepth_crd_mode_example` (SpaceToDepth-28).
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_space_to_depth_crd) {
+    auto model = convert_model("space_to_depth_crd.onnx");
+
+    std::vector<float> input{0.f,  9.f,  1.f,  10.f, 2.f,  11.f, 18.f, 27.f, 19.f, 28.f, 20.f, 29.f,
+                             3.f,  12.f, 4.f,  13.f, 5.f,  14.f, 21.f, 30.f, 22.f, 31.f, 23.f, 32.f,
+                             36.f, 45.f, 37.f, 46.f, 38.f, 47.f, 54.f, 63.f, 55.f, 64.f, 56.f, 65.f,
+                             39.f, 48.f, 40.f, 49.f, 41.f, 50.f, 57.f, 66.f, 58.f, 67.f, 59.f, 68.f};
+
+    std::vector<float> expected_output{0.f,  1.f,  2.f,  3.f,  4.f,  5.f,  9.f,  10.f, 11.f, 12.f, 13.f, 14.f,
+                                       18.f, 19.f, 20.f, 21.f, 22.f, 23.f, 27.f, 28.f, 29.f, 30.f, 31.f, 32.f,
+                                       36.f, 37.f, 38.f, 39.f, 40.f, 41.f, 45.f, 46.f, 47.f, 48.f, 49.f, 50.f,
+                                       54.f, 55.f, 56.f, 57.f, 58.f, 59.f, 63.f, 64.f, 65.f, 66.f, 67.f, 68.f};
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input(Shape{1, 2, 4, 6}, input);
+    test_case.add_expected_output(Shape{1, 8, 2, 3}, expected_output);
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_space_to_depth_opset28_default_mode) {
+    // Without the `mode` attribute SpaceToDepth-28 must behave as DCR.
+    auto model = convert_model("space_to_depth_opset28_default_mode.onnx");
+
+    std::vector<float> input(48);
+    std::iota(input.begin(), input.end(), 0.f);
+
+    std::vector<float> expected_output{0.f, 2.f, 4.f,  12.f, 14.f, 16.f, 24.f, 26.f, 28.f, 36.f, 38.f, 40.f,
+                                       1.f, 3.f, 5.f,  13.f, 15.f, 17.f, 25.f, 27.f, 29.f, 37.f, 39.f, 41.f,
+                                       6.f, 8.f, 10.f, 18.f, 20.f, 22.f, 30.f, 32.f, 34.f, 42.f, 44.f, 46.f,
+                                       7.f, 9.f, 11.f, 19.f, 21.f, 23.f, 31.f, 33.f, 35.f, 43.f, 45.f, 47.f};
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input(Shape{1, 2, 4, 6}, input);
+    test_case.add_expected_output(Shape{1, 8, 2, 3}, expected_output);
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_space_to_depth_crd_blocksize_3) {
+    auto model = convert_model("space_to_depth_crd_blocksize_3.onnx");
+
+    std::vector<float> input(72);
+    std::iota(input.begin(), input.end(), 0.f);
+
+    std::vector<float> expected_output{
+        0.f,  3.f,  1.f,  4.f,  2.f,  5.f,  6.f,  9.f,  7.f,  10.f, 8.f,  11.f, 12.f, 15.f, 13.f, 16.f, 14.f, 17.f,
+        18.f, 21.f, 19.f, 22.f, 20.f, 23.f, 24.f, 27.f, 25.f, 28.f, 26.f, 29.f, 30.f, 33.f, 31.f, 34.f, 32.f, 35.f,
+        36.f, 39.f, 37.f, 40.f, 38.f, 41.f, 42.f, 45.f, 43.f, 46.f, 44.f, 47.f, 48.f, 51.f, 49.f, 52.f, 50.f, 53.f,
+        54.f, 57.f, 55.f, 58.f, 56.f, 59.f, 60.f, 63.f, 61.f, 64.f, 62.f, 65.f, 66.f, 69.f, 67.f, 70.f, 68.f, 71.f};
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input(Shape{2, 2, 3, 6}, input);
+    test_case.add_expected_output(Shape{2, 18, 1, 2}, expected_output);
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_space_to_depth_bad_mode) {
+    try {
+        convert_model("space_to_depth_bad_mode.onnx");
+        FAIL() << "The onnx_importer did not throw for unknown mode to SpaceToDepth op";
+    } catch (const ov::Exception& e) {
+        std::string msg{e.what()};
+        EXPECT_NE(msg.find("only 'DCR' and 'CRD' modes are supported"), std::string::npos);
+    } catch (...) {
+        FAIL() << "Expected ov::Exception";
+    }
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_squeeze) {
     auto model = convert_model("squeeze.onnx");
 
