@@ -4,6 +4,8 @@
 
 #include "openvino/op/roi_align.hpp"
 
+#include <algorithm>
+
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -32,7 +34,8 @@ OutputVector translate_roi_align(const NodeContext& context) {
     auto spatial_scale = context.const_input<float>(2);
     int output_size_h = context.const_input<int32_t>(3);
     int output_size_w = context.const_input<int32_t>(4);
-    int sampling_ratio = context.const_input<int32_t>(5);
+    // torchvision uses an adaptive grid for any sampling_ratio <= 0 (its default is -1), ROIAlign only for 0
+    int sampling_ratio = std::max(context.const_input<int32_t>(5), 0);
 
     auto aligned = context.const_input<bool>(6);
 
