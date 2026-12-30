@@ -727,6 +727,10 @@ std::vector<CompressedConvParams> get_output_mismatch_params() {
         CompressedConvParams("input_transpose_last_dim_not_channel", {1, 2, 3, 2}, {2, 2, 1, 1})
             .with_input(Op::Transpose, {0, 1, 3, 2})
             .with_output(Op::Transpose, {0, 1, 3, 2}),
+        // With an output Reshape, the same input Transpose must not be taken as a plain NCHW activation either
+        CompressedConvParams("input_transpose_last_dim_not_channel_output_reshape", {1, 2, 3, 2}, {2, 2, 1, 1})
+            .with_input(Op::Transpose, {0, 1, 3, 2})
+            .with_output(Op::Reshape, {0, -1}),
         // The NWHC MatMul output is not NCHW after the NHWC to NCHW Transpose that restores the Convolution layout
         CompressedConvParams("nwhc_input", {1, 3, 2, 2}, {2, 2, 1, 1}).with_input(Op::Transpose, {0, 3, 2, 1}),
         CompressedConvParams("nwhc_input_output_reshape", {1, 3, 2, 2}, {2, 2, 1, 1})
