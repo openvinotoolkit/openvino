@@ -35,6 +35,12 @@ endfunction()
 function(ov_build_kleidiai_static)
     set(BUILD_SHARED_LIBS OFF)
     set(KLEIDIAI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+
+    if(MSVC AND AARCH64)
+        string(REPLACE "/D_ARM64_DISTINCT_NEON_TYPES" "" CMAKE_C_FLAGS "${CMAKE_C_FLAGS}")
+        string(REPLACE "/D_ARM64_DISTINCT_NEON_TYPES" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+    endif()
+
     add_subdirectory(kleidiai EXCLUDE_FROM_ALL)
 endfunction()
 
@@ -158,7 +164,7 @@ function(ov_add_onednn)
         # use ACLConfig.cmake in OpenVINOConfig.cmake in case of static build
         # we cannot use 'ov_install_static_lib' for imported targets,
         # but for this we need to install library files
-        install(FILES $<TARGET_PROPERTY:arm_compute::arm_compute,IMPORTED_LOCATION>
+        install(FILES $<TARGET_FILE:arm_compute::arm_compute>
                 DESTINATION ${OV_CPACK_ARCHIVEDIR}
                 COMPONENT ${OV_CPACK_COMP_CORE}
                 ${OV_CPACK_COMP_CORE_EXCLUDE_ALL})

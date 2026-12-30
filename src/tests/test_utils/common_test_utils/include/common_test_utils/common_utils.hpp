@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -15,6 +16,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "openvino/core/partial_shape.hpp"
@@ -233,6 +235,49 @@ size_t getVmSizeInKB();
 size_t getVmRSSInKB();
 
 size_t count_resident_pages(const void* data, size_t size);
+
+// Sets an environment variable for the lifetime of the guard and restores the previous state on destruction.
+class ScopedEnvVar {
+public:
+    ScopedEnvVar(std::string name, const std::string& value) : m_name(std::move(name)) {
+        if (const char* prev = std::getenv(m_name.c_str())) {
+            m_had_prev = true;
+            m_prev = prev;
+        }
+        set(value);
+    }
+
+    ~ScopedEnvVar() {
+        if (m_had_prev)
+            set(m_prev);
+        else
+            unset();
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+private:
+    void set(const std::string& value) {
+#ifdef _WIN32
+        _putenv_s(m_name.c_str(), value.c_str());
+#else
+        ::setenv(m_name.c_str(), value.c_str(), 1);
+#endif
+    }
+
+    void unset() {
+#ifdef _WIN32
+        _putenv_s(m_name.c_str(), "");
+#else
+        ::unsetenv(m_name.c_str());
+#endif
+    }
+
+    std::string m_name;
+    std::string m_prev;
+    bool m_had_prev = false;
+};
 
 }  // namespace utils
 }  // namespace test

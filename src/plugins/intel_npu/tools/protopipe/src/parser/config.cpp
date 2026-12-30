@@ -301,6 +301,17 @@ struct convert<MAP::Ptr> {
                 THROW_ERROR("Metric \"map\" attribute \"num_classes\" must be positive!");
             }
         }
+        if (node["box_format"]) {
+            const auto box_format = node["box_format"].as<std::string>();
+            if (box_format == "cxcywh") {
+                params.box_format = MAP::BoxFormat::CXCYWH;
+            } else if (box_format == "xyxy") {
+                params.box_format = MAP::BoxFormat::XYXY;
+            } else {
+                THROW_ERROR("Metric \"map\" attribute \"box_format\" must be \"cxcywh\" or \"xyxy\", but got: "
+                            << box_format);
+            }
+        }
         metric = std::make_shared<MAP>(params);
         return true;
     }
@@ -836,7 +847,7 @@ static ScenarioGraph buildGraph(const std::vector<OpDesc>& op_descs,
             }
             auto& dep_set = deps_it->second;
             // NB: Check if such connection already exists
-            auto is_inserted = deps_it->second.emplace(tags[i - 1]).second;
+            auto is_inserted = dep_set.emplace(tags[i - 1]).second;
             if (!is_inserted) {
                 THROW_ERROR("Connection between \"" << tags[i - 1] << "\" and \"" << tags[i]
                                                     << "\" operations already exists!");

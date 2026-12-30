@@ -32,3 +32,11 @@ ov_property_key_intel_auto_enable_startup_fallback;
  */
 OPENVINO_C_VAR(const char*)
 ov_property_key_intel_auto_enable_runtime_fallback;
+
+/**
+ * @brief Read-write property<string> ("YES" or "NO") to enable/disable background cache warm-up for other AUTO
+ * candidate devices. Requires a cache directory; startup and runtime fallbacks are disabled when active.
+ * @ingroup ov_property_c_api
+ */
+OPENVINO_C_VAR(const char*)
+ov_property_key_intel_auto_compile_for_all;

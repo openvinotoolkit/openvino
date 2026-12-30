@@ -16,7 +16,7 @@ import typing
 """
 Package openvino._pyopenvino which wraps openvino C++ APIs
 """
-__all__: list[str] = ['AsyncInferQueue', 'AttributeVisitor', 'AxisSet', 'AxisVector', 'CompiledModel', 'ConstOutput', 'ConversionExtension', 'ConversionExtensionBase', 'Coordinate', 'CoordinateDiff', 'Core', 'DecoderTransformationExtension', 'DescriptorTensor', 'Dimension', 'DiscreteTypeInfo', 'Extension', 'FrontEnd', 'FrontEndManager', 'GeneralFailure', 'InferRequest', 'InitializationFailure', 'Input', 'InputModel', 'Iterator', 'Layout', 'Model', 'Node', 'NodeContext', 'NodeFactory', 'NotImplementedFailure', 'OVAny', 'Op', 'OpConversionFailure', 'OpExtension', 'OpValidationFailure', 'Output', 'PartialShape', 'Place', 'ProfilingInfo', 'ProgressReporterExtension', 'RTMap', 'RemoteContext', 'RemoteTensor', 'Shape', 'Strides', 'Symbol', 'TelemetryExtension', 'Tensor', 'TensorVector', 'Type', 'VAContext', 'VASurfaceTensor', 'VariableState', 'Version', 'experimental', 'frontend', 'get_batch', 'get_version', 'layout_helpers', 'op', 'passes', 'preprocess', 'properties', 'save_model', 'serialize', 'set_batch', 'shutdown', 'util']
+__all__: list[str] = ['AsyncInferQueue', 'AttentionCache', 'AttributeVisitor', 'AxisSet', 'AxisVector', 'CompiledModel', 'ConstOutput', 'ConversionExtension', 'ConversionExtensionBase', 'Coordinate', 'CoordinateDiff', 'Core', 'DecoderTransformationExtension', 'DescriptorTensor', 'Dimension', 'DiscreteTypeInfo', 'Extension', 'FrontEnd', 'FrontEndManager', 'GeneralFailure', 'InferRequest', 'InitializationFailure', 'Input', 'InputModel', 'Iterator', 'Layout', 'Model', 'Node', 'NodeContext', 'NodeFactory', 'NotImplementedFailure', 'OVAny', 'Op', 'OpConversionFailure', 'OpExtension', 'OpValidationFailure', 'Output', 'PartialShape', 'Place', 'ProfilingInfo', 'ProgressReporterExtension', 'RTMap', 'RemoteContext', 'RemoteTensor', 'Shape', 'Strides', 'Symbol', 'TelemetryExtension', 'Tensor', 'TensorVector', 'Type', 'VAContext', 'VASurfaceTensor', 'VariableState', 'Version', 'experimental', 'frontend', 'get_batch', 'get_version', 'layout_helpers', 'op', 'passes', 'preprocess', 'properties', 'save_model', 'serialize', 'set_batch', 'shutdown', 'util']
 class AsyncInferQueue:
     """
     openvino.AsyncInferQueue represents a helper that creates a pool of asynchronousInferRequests and provides synchronization functions to control flow of a simple pipeline.
@@ -131,6 +131,170 @@ class AsyncInferQueue:
         """
                 :return: list of all passed userdata. list is filled with `None` if the data wasn't passed yet.
                 :rtype: list[Any]
+        """
+class AttentionCache:
+    """
+    openvino.AttentionCache is the paged storage for attention state that the plugin of a compiled model manages, e.g. because it splits the state across devices. When from_compiled_model() returns None, the application allocates and binds the cache inputs itself. The object keeps the plugin loaded and may outlive the compiled model; blocks allocated after the compiled model is gone are bound to no infer request. Everything is model-level: layouts, sizes and block indices refer to the model as if it were not split. A block index addresses the same tokens (KEY_VALUE) or the same sequence slot (LINEAR_ATTENTION_STATE) in every layer of the group, and an operation applies to all tensors of the group. An operation's effect is visible to the next inference when it returns; operations must not overlap an inference.
+    """
+    class TensorInfo:
+        """
+        openvino.AttentionCache.TensorInfo is one model input whose storage the plugin manages.
+        """
+        @property
+        def element_type(self) -> Type:
+            ...
+        @property
+        def layer(self) -> int:
+            ...
+        @property
+        def name(self) -> str:
+            ...
+        @property
+        def shape(self) -> PartialShape:
+            ...
+    class GroupInfo:
+        """
+        openvino.AttentionCache.GroupInfo is one kind of attention state with its own block pool. Later versions may add kinds: a consumer must handle a kind it does not know.
+        """
+        class Kind:
+            """
+            Members:
+            
+              KEY_VALUE
+            
+              LINEAR_ATTENTION_STATE
+            """
+            KEY_VALUE: typing.ClassVar[AttentionCache.GroupInfo.Kind]  # value = <Kind.KEY_VALUE: 0>
+            LINEAR_ATTENTION_STATE: typing.ClassVar[AttentionCache.GroupInfo.Kind]  # value = <Kind.LINEAR_ATTENTION_STATE: 1>
+            __members__: typing.ClassVar[dict[str, AttentionCache.GroupInfo.Kind]]  # value = {'KEY_VALUE': <Kind.KEY_VALUE: 0>, 'LINEAR_ATTENTION_STATE': <Kind.LINEAR_ATTENTION_STATE: 1>}
+            def __eq__(self, other: typing.Any) -> bool:
+                ...
+            def __ge__(self, other: typing.Any) -> bool:
+                ...
+            def __getstate__(self) -> int:
+                ...
+            def __gt__(self, other: typing.Any) -> bool:
+                ...
+            def __hash__(self) -> int:
+                ...
+            def __index__(self) -> int:
+                ...
+            def __init__(self, value: typing.SupportsInt | typing.SupportsIndex) -> None:
+                ...
+            def __int__(self) -> int:
+                ...
+            def __le__(self, other: typing.Any) -> bool:
+                ...
+            def __lt__(self, other: typing.Any) -> bool:
+                ...
+            def __ne__(self, other: typing.Any) -> bool:
+                ...
+            def __repr__(self) -> str:
+                ...
+            def __setstate__(self, state: typing.SupportsInt | typing.SupportsIndex) -> None:
+                ...
+            def __str__(self) -> str:
+                ...
+            @property
+            def name(self) -> str:
+                ...
+            @property
+            def value(self) -> int:
+                ...
+        @property
+        def block_size(self) -> int:
+            ...
+        @property
+        def block_size_in_bytes(self) -> int:
+            ...
+        @property
+        def kind(self) -> AttentionCache.GroupInfo.Kind:
+            ...
+        @property
+        def tensors(self) -> list[AttentionCache.TensorInfo]:
+            ...
+    @staticmethod
+    def from_compiled_model(compiled_model: CompiledModel) -> AttentionCache | None:
+        """
+                    :param compiled_model: The compiled model.
+                    :type compiled_model: openvino.CompiledModel
+                    :return: The storage the plugin of the model manages, or None if the application allocates it.
+                    :rtype: Optional[openvino.AttentionCache]
+                    :raises TypeError: If compiled_model is not an openvino.CompiledModel.
+        """
+    def __repr__(self) -> str:
+        ...
+    def allocate(self, group: typing.SupportsInt | typing.SupportsIndex, num_blocks: typing.SupportsInt | typing.SupportsIndex, zero_initialize: bool) -> None:
+        """
+                    Allocates blocks for a group that holds none.
+        
+                    :param group: Index of the group in get_groups().
+                    :type group: int
+                    :param num_blocks: Number of blocks, more than 0.
+                    :type num_blocks: int
+                    :param zero_initialize: Whether to zero the blocks.
+                    :type zero_initialize: bool
+                    :raises RuntimeError: If the group is unknown or already holds blocks, or the devices cannot allocate them.
+        """
+    def copy_blocks(self, group: typing.SupportsInt | typing.SupportsIndex, block_copies: collections.abc.Sequence[tuple[typing.SupportsInt | typing.SupportsIndex, typing.SupportsInt | typing.SupportsIndex]]) -> None:
+        """
+                    Copies blocks within a group, one (source, destination) pair per copy.
+        
+                    :param group: Index of the group in get_groups().
+                    :type group: int
+                    :param block_copies: Source and destination block indices of each copy.
+                    :type block_copies: list[tuple[int, int]]
+                    :raises RuntimeError: If the group is unknown or holds no blocks, or a block index is out of range.
+        """
+    def deallocate(self, group: typing.SupportsInt | typing.SupportsIndex) -> None:
+        """
+                    Frees a group's storage.
+        
+                    :param group: Index of the group in get_groups().
+                    :type group: int
+                    :raises RuntimeError: If the group is unknown.
+        """
+    def get_available_memory(self) -> int:
+        """
+                    :return: Memory, in bytes, available to all groups together.
+                    :rtype: int
+                    :raises RuntimeError: If the plugin cannot query the device memory.
+        """
+    def get_groups(self) -> list[AttentionCache.GroupInfo]:
+        """
+                    :return: The groups the plugin manages.
+                    :rtype: list[openvino.AttentionCache.GroupInfo]
+        """
+    def get_num_allocated_blocks(self, group: typing.SupportsInt | typing.SupportsIndex) -> int:
+        """
+                    :param group: Index of the group in get_groups().
+                    :type group: int
+                    :return: The blocks the group holds now.
+                    :rtype: int
+                    :raises RuntimeError: If the group is unknown.
+        """
+    def reallocate(self, group: typing.SupportsInt | typing.SupportsIndex, num_blocks: typing.SupportsInt | typing.SupportsIndex, zero_initialize_new_blocks: bool) -> None:
+        """
+                    Grows or shrinks a group's storage; the blocks both sizes have keep their contents.
+        
+                    :param group: Index of the group in get_groups().
+                    :type group: int
+                    :param num_blocks: New number of blocks, more than 0.
+                    :type num_blocks: int
+                    :param zero_initialize_new_blocks: Whether to zero the blocks the storage gains.
+                    :type zero_initialize_new_blocks: bool
+                    :raises RuntimeError: If the group is unknown or holds no blocks, or the devices cannot allocate the new
+                        storage; the previous storage and its contents stay then.
+        """
+    def zero_blocks(self, group: typing.SupportsInt | typing.SupportsIndex, block_indices: collections.abc.Sequence[typing.SupportsInt | typing.SupportsIndex]) -> None:
+        """
+                    Zeroes the listed blocks of a group; order and repeats do not matter.
+        
+                    :param group: Index of the group in get_groups().
+                    :type group: int
+                    :param block_indices: Indices of the blocks to zero.
+                    :type block_indices: list[int]
+                    :raises RuntimeError: If the group is unknown or holds no blocks, or a block index is out of range.
         """
 class AttributeVisitor:
     def on_attributes(self, arg0: dict) -> None:
@@ -645,7 +809,7 @@ class Core:
                     This can be more efficient than using read_model + compile_model(model_in_memory_object) flow,
                     especially for cases when caching is enabled and cached model is available.
         
-                    GIL is released while runing this function.
+                    GIL is released while running this function.
         
                     :param model_buffer: A string buffer of IR xml in memory
                     :type model_buffer: str
@@ -4230,7 +4394,7 @@ class ProfilingInfo:
         ...
 class ProgressReporterExtension(Extension):
     """
-    An extension class intented to use as progress reporting utility
+    An extension class intended to use as progress reporting utility
     """
     @typing.overload
     def __init__(self) -> None:
@@ -4820,9 +4984,9 @@ class Tensor:
                     Access to Tensor's data with string Type in `np.bytes_` dtype.
         
                     Getter returns a numpy array with corresponding shape and dtype.
-                    Warning: Data of string type is always a copy of underlaying memory!
+                    Warning: Data of string type is always a copy of underlying memory!
         
-                    Setter fills underlaying Tensor's memory by copying strings from `other`.
+                    Setter fills underlying Tensor's memory by copying strings from `other`.
                     `other` must have the same size (number of elements) as the Tensor.
                     Tensor's shape is not changed by performing this operation!
         """
@@ -4841,9 +5005,9 @@ class Tensor:
         
                     For tensors with string element type, returns a numpy array of bytes
                     without any decoding.
-                    To change the underlaying data use `str_data`/`bytes_data` properties
+                    To change the underlying data use `str_data`/`bytes_data` properties
                     or the `copy_from` function.
-                    Warning: Data of string type is always a copy of underlaying memory!
+                    Warning: Data of string type is always a copy of underlying memory!
         
                     :rtype: numpy.array
         """
@@ -4875,9 +5039,9 @@ class Tensor:
                     Access to Tensor's data with string Type in `np.str_` dtype.
         
                     Getter returns a numpy array with corresponding shape and dtype.
-                    Warning: Data of string type is always a copy of underlaying memory!
+                    Warning: Data of string type is always a copy of underlying memory!
         
-                    Setter fills underlaying Tensor's memory by copying strings from `other`.
+                    Setter fills underlying Tensor's memory by copying strings from `other`.
                     `other` must have the same size (number of elements) as the Tensor.
                     Tensor's shape is not changed by performing this operation!
         """
@@ -5266,7 +5430,7 @@ def save_model(model: typing.Any, output_model: typing.Any, compress_to_fp16: bo
     """
                 Save model into IR files (xml and bin). Floating point weights are compressed to FP16 by default.
                 This method saves a model to IR applying all necessary transformations that usually applied
-                in model conversion flow provided by OVC tool. Paricularly, floatting point weights are
+                in model conversion flow provided by OVC tool. Particularly, floating point weights are
                 compressed to FP16, debug information in model nodes are cleaned up, etc.
     
                 :param model: model which will be converted to IR representation

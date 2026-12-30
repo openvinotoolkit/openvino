@@ -52,6 +52,8 @@ protected:
     std::shared_ptr<ExecutorContext> transpose_context;
 
 private:
+    bool prepareReorder();
+
     TransposeExecutorPtr execPtr = nullptr;
     dnnl::primitive prim;
     VectorDims order;
@@ -64,7 +66,10 @@ private:
     static constexpr size_t INPUT_DATA_IDX = 0LU;
     static constexpr size_t INPUT_ORDER_IDX = 1LU;
 
+    // Execute as a oneDNN reorder instead of the transpose executor (permute kernel)
     bool performAsReorder = false;
+    // Only with performAsReorder: the reorder is tried per shape, the transpose executor is the fallback
+    bool reorderIsOptional = false;
     bool isOptimized = false;
 };
 

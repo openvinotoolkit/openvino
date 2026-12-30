@@ -23,6 +23,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/tile.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::gguf::op {
@@ -83,15 +84,33 @@ OutputVector translate_soft_max(const NodeContext& context) {
     ov::Output<Node> res;
 
     // ggml SOFT_MAX reduces ne[0] == the OV last axis (rank-3 attention -> 2, rank-4 router -> 3);
-    // derive it from the rank instead of hardcoding 2. Reused by both Softmax paths below.
+    // derive it from the rank instead of hardcoding 2. The native builder may request another
+    // axis, e.g. the gpt-oss top-k gating weights [1,T,K,1] normalize over K. Reused by both
+    // Softmax paths below.
     const auto& in_ps = input0.get_partial_shape();
-    const int64_t softmax_axis = in_ps.rank().is_static() ? in_ps.rank().get_length() - 1 : 2;
+    const bool has_softmax_axis = context.has_attribute("softmax_axis");
+    const int64_t softmax_axis = has_softmax_axis ? context.get_attribute<int64_t>("softmax_axis")
+                                                  : (in_ps.rank().is_static() ? in_ps.rank().get_length() - 1 : 2);
+    if (has_softmax_axis && in_ps.rank().is_static()) {
+        const int64_t rank = in_ps.rank().get_length();
+        FRONT_END_OP_CONVERSION_CHECK(-rank <= softmax_axis && softmax_axis < rank,
+                                      "SOFT_MAX softmax_axis ",
+                                      softmax_axis,
+                                      " is out of range for input rank ",
+                                      rank);
+    }
 
     float scale = context.get_attribute<float>("scale", 1.0f);
     float max_bias = context.get_attribute<float>("max_bias", 0.0f);
 
-    auto scale_node = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{}, std::vector<float>{scale});
-    ov::Output<ov::Node> scaled_input = std::make_shared<ov::op::v1::Multiply>(input0, scale_node);
+    // The MoE router omits the unit-scale Multiply: plugin router fusions that run before constant
+    // folding match Softmax(MatMul).
+    ov::Output<ov::Node> scaled_input = input0;
+    if (scale != 1.0f || !context.get_attribute<bool>("omit_unit_scale", false)) {
+        auto scale_node =
+            std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{}, std::vector<float>{scale});
+        scaled_input = std::make_shared<ov::op::v1::Multiply>(input0, scale_node);
+    }
 
     // Disambiguate a 2nd input: it is either the additive mask or (gpt-oss) the attention sinks.
     const bool second_input_is_sinks =
@@ -100,6 +119,11 @@ OutputVector translate_soft_max(const NodeContext& context) {
     const bool has_mask = context.get_input_size() > 1 && !second_input_is_sinks;
     const bool has_sinks = second_input_is_sinks || context.get_input_size() > 2;
     const int sinks_input_idx = second_input_is_sinks ? 1 : 2;
+    if (has_sinks && has_softmax_axis) {
+        const bool last_axis =
+            softmax_axis == -1 || (in_ps.rank().is_static() && softmax_axis == in_ps.rank().get_length() - 1);
+        FRONT_END_OP_CONVERSION_CHECK(last_axis, "SOFT_MAX with attention sinks supports only the last softmax_axis");
+    }
 
     if (!has_mask) {
         if (has_sinks) {
@@ -124,6 +148,30 @@ OutputVector translate_soft_max(const NodeContext& context) {
     auto output_type = input0.get_element_type();
     if (mask_node_sliced.get_element_type() != output_type) {
         mask_node_sliced = std::make_shared<ov::op::v0::Convert>(mask_node_sliced, output_type);
+    }
+
+    // ggml repeats the mask over the head and stream dims (i02 % ne12, i03 % ne13); numpy broadcasting
+    // covers only size 1.
+    const auto& mask_ps = mask_node_sliced.get_partial_shape();
+    if (mask_ps.rank().is_static() && mask_ps.rank().get_length() == 4 && in_ps.rank().is_static() &&
+        in_ps.rank().get_length() == 4) {
+        std::vector<int64_t> repeats{1, 1, 1, 1};
+        bool need_tile = false;
+        for (size_t i = 0; i < 2; ++i) {
+            if (mask_ps[i].is_static() && in_ps[i].is_static()) {
+                const int64_t m = mask_ps[i].get_length();
+                const int64_t a = in_ps[i].get_length();
+                if (m > 1 && a != m && a % m == 0) {
+                    repeats[i] = a / m;
+                    need_tile = true;
+                }
+            }
+        }
+        if (need_tile) {
+            mask_node_sliced =
+                std::make_shared<ov::op::v0::Tile>(mask_node_sliced,
+                                                   ov::op::v0::Constant::create(ov::element::i64, {4}, repeats));
+        }
     }
 
     ov::Output<ov::Node> biased_input = scaled_input;

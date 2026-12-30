@@ -35,3 +35,16 @@
 #define PGDN_SENC_BF16(f) _convert_bfloat16_as_ushort(f)
 #define PGDN_SDEC(KT, x)  CAT(PGDN_SDEC_, KT)(x)
 #define PGDN_SENC(KT, f)  CAT(PGDN_SENC_, KT)(f)
+
+// Gate (log of the decay) and beta of value head h from the input element x. With PGDN_FUSED_GATE the inputs hold the raw
+// projections: gate = gate_scale * softplus(a + gate_bias), beta = sigmoid(b).
+#if PGDN_FUSED_GATE
+#    define GB_KT PGDN_KT(INPUT11_TYPE_SIZE, INPUT11_IS_FP)
+#    define GS_KT PGDN_KT(INPUT12_TYPE_SIZE, INPUT12_IS_FP)
+#    define PGDN_SOFTPLUS(v)    ((v) > 20.0f ? (v) : log1p(exp(v)))
+#    define PGDN_GATE_VAL(x, h) (PGDN_SDEC(GS_KT, gate_scale[h]) * PGDN_SOFTPLUS(PGDN_SDEC(G_KT, x) + PGDN_SDEC(GB_KT, gate_bias[h])))
+#    define PGDN_BETA_VAL(x)    (1.0f / (1.0f + exp(-PGDN_SDEC(B_KT, x))))
+#else
+#    define PGDN_GATE_VAL(x, h) PGDN_SDEC(G_KT, x)
+#    define PGDN_BETA_VAL(x)    PGDN_SDEC(B_KT, x)
+#endif

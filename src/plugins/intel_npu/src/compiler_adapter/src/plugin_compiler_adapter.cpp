@@ -9,26 +9,25 @@
 
 #include "dynamic_graph.hpp"
 #include "graph.hpp"
-#include "intel_npu/common/device_helpers.hpp"
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
-#include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/vm/npu_vm_runtime_api.hpp"
-#include "intel_npu/utils/zero/zero_result.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 #include "mem_usage.hpp"
 #include "openvino/core/model.hpp"
-#include "openvino/runtime/make_tensor.hpp"
 #include "weightless_graph.hpp"
 #include "weightless_utils.hpp"
 
 namespace intel_npu {
 
 PluginCompilerAdapter::PluginCompilerAdapter(const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct,
-                                             std::shared_ptr<IVCLCompiler> compiler)
+                                             const std::shared_ptr<IVCLCompiler>& compiler,
+                                             const std::shared_ptr<IProfilingDecoder>& profilingDecoder)
     : _zeroInitStruct(zeroInitStruct),
-      _compiler(std::move(compiler)),
+      _compiler(compiler),
+      _profilingDecoder(profilingDecoder),
       _logger("PluginCompilerAdapter", Logger::global().level()) {
     _logger.info("initialize PluginCompilerAdapter start");
 
@@ -42,7 +41,7 @@ PluginCompilerAdapter::PluginCompilerAdapter(const std::shared_ptr<ZeroInitStruc
 
     _logger.info("PluginCompilerAdapter creating adapter using graphExtVersion");
 
-    _zeGraphExt = std::make_shared<ZeGraphExtWrappers>(_zeroInitStruct);
+    _zeGraphExt = std::make_shared<ZeroGraphExtWrappers>(_zeroInitStruct);
 
     _logger.info("initialize PluginCompilerAdapter complete, using graphExtVersion: %d.%d",
                  ZE_MAJOR_VERSION(graphExtVersion),
@@ -57,7 +56,6 @@ std::shared_ptr<IGraph> PluginCompilerAdapter::compile(const std::shared_ptr<con
     _logger.debug("compile start");
     auto [tensor, compatibilityDescriptor] = _compiler->compile(model, config);
     _logger.debug("compile end");
-
     const auto& compilationMode = config.get<COMPILATION_MODE>();
     const bool isHostCompile = compilationMode.find("HostCompile_Interpreter") != std::string::npos;
     const BlobType blobType = isHostCompile ? BlobType::BYTECODE : BlobType::ELF;
@@ -78,7 +76,7 @@ std::shared_ptr<IGraph> PluginCompilerAdapter::compile(const std::shared_ptr<con
         // Depending on the config, we may get an error when trying to get the graph handle from the compiled
         // network
         try {
-            graphDesc = _zeGraphExt->getGraphDescriptor(tensor.data(), tensor.get_byte_size());
+            graphDesc = _zeGraphExt->parseGraph(tensor.data(), tensor.get_byte_size());
             networkMeta = _zeGraphExt->getNetworkMeta(graphDesc);
             networkMeta.name = model->get_friendly_name();
         } catch (const std::exception& ex) {
@@ -97,7 +95,8 @@ std::shared_ptr<IGraph> PluginCompilerAdapter::compile(const std::shared_ptr<con
         std::move(networkMeta),
         std::move(tensor),
         compatibilityDescriptor,
-        /* persistentBlob = */ true);  // exporting the blob shall be available in such a scenario
+        /* persistentBlob = */ true,  // exporting the blob shall be available in such a scenario
+        _profilingDecoder);
 }
 
 std::shared_ptr<IGraph> PluginCompilerAdapter::compileWS(std::shared_ptr<ov::Model>&& model,
@@ -148,7 +147,7 @@ std::shared_ptr<IGraph> PluginCompilerAdapter::compileWS(std::shared_ptr<ov::Mod
             // Depending on the config, we may get an error when trying to
             // get the graph handle from the compiled network
             try {
-                mainGraphDesc = _zeGraphExt->getGraphDescriptor(tensorMain.data(), tensorMain.get_byte_size());
+                mainGraphDesc = _zeGraphExt->parseGraph(tensorMain.data(), tensorMain.get_byte_size());
                 mainNetworkMetadata = _zeGraphExt->getNetworkMeta(mainGraphDesc);
             } catch (const std::exception& ex) {
                 _logger.info("Failed to use the level zero graph handle: %s. Inference requests for this model are not "
@@ -167,7 +166,7 @@ std::shared_ptr<IGraph> PluginCompilerAdapter::compileWS(std::shared_ptr<ov::Mod
             NetworkMetadata initNetworkMeta;
             if (_zeGraphExt) {
                 try {
-                    initGraphDesc = _zeGraphExt->getGraphDescriptor(tensor.data(), tensor.get_byte_size());
+                    initGraphDesc = _zeGraphExt->parseGraph(tensor.data(), tensor.get_byte_size());
                     initNetworkMeta = _zeGraphExt->getNetworkMeta(initGraphDesc);
                 } catch (const std::exception& ex) {
                     _logger.info(
@@ -208,7 +207,7 @@ std::shared_ptr<IGraph> PluginCompilerAdapter::compileWS(std::shared_ptr<ov::Mod
             if (!tensor) {
                 break;
             }
-            GraphDescriptor graphDesc = _zeGraphExt->getGraphDescriptor(tensor.data(), tensor.get_byte_size());
+            GraphDescriptor graphDesc = _zeGraphExt->parseGraph(tensor.data(), tensor.get_byte_size());
             NetworkMetadata networkMetadata = _zeGraphExt->getNetworkMeta(graphDesc);
 
             if (isInitMetadata(networkMetadata)) {
@@ -253,8 +252,9 @@ std::shared_ptr<IGraph> PluginCompilerAdapter::compileWS(std::shared_ptr<ov::Mod
         std::move(initNetworkMetadata),
         tensorsInits,
         std::move(model),
-        /* persistentBlob = */ true,
-        compatibilityDescriptor);  // exporting the blob shall be available in such a scenario
+        /* persistentBlob = */ true,  // exporting the blob shall be available in such a scenario
+        compatibilityDescriptor,
+        _profilingDecoder);
 }
 
 ov::SupportedOpsMap PluginCompilerAdapter::query(const std::shared_ptr<const ov::Model>& model,
