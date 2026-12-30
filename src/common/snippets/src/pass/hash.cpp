@@ -36,6 +36,7 @@
 #include "openvino/op/util/variable.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/util/common_util.hpp"
+#include "openvino/util/memory.hpp"
 
 namespace ov::snippets::pass {
 
@@ -197,12 +198,13 @@ public:
     void on_adapter(const std::string& name, ov::ValueAccessor<void>& adapter) override {
         if (const auto& a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::op::util::Variable>>>(&adapter)) {
             m_hash = hash_combine(hash_combine(m_hash, name), a->get()->get_info().variable_id);
-        } else if (const auto& a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>>(&adapter)) {
+        } else if (const auto& a =
+                       ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>>(&adapter)) {
             if (name == "value" && m_node_type_name == "Constant") {
                 m_hash = hash_combine(m_hash, AttrType::constant);
                 const int64_t size = a->get()->size();
                 m_hash = hash_combine(hash_combine(m_hash, AttrType::size), size);
-                const auto* data = static_cast<const char*>(a->get()->get_ptr());
+                const auto* data = a->get()->data_as<char>();
                 for (int64_t i = 0; i < size; i++) {
                     m_hash = hash_combine(m_hash, data[i]);
                 }

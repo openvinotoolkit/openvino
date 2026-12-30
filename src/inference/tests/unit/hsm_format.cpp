@@ -135,14 +135,15 @@ constexpr std::array<uint32_t, 5> k_core_tag_ids{hsm::model_id,
                                                  hsm::model,
                                                  hsm::runtime_requirements,
                                                  hsm::weights,
-                                                 hsm::compiled_options};
+                                                 hsm::compile_options};
 
 // Every assigned device id, pinned the same way as k_core_tag_ids.
-constexpr std::array<hsm::DeviceId, 5> k_device_ids{hsm::any_device_id,
+constexpr std::array<hsm::DeviceId, 6> k_device_ids{hsm::any_device_id,
                                                     hsm::cpu_device_id,
                                                     hsm::gpu_device_id,
                                                     hsm::npu_device_id,
-                                                    hsm::hetero_device_id};
+                                                    hsm::hetero_device_id,
+                                                    hsm::mp_device_id};
 
 }  // namespace
 
@@ -218,8 +219,8 @@ TEST_F(HsmFormatLayoutCompatibilityTest, core_tags_have_fixed_mode) {
     static_assert(hsm::weights_tag.id() == hsm::weights, "weights_tag id");
     static_assert(hsm::weights_tag.is_pointer(), "weights_tag must always be pointer-mode");
 
-    static_assert(hsm::compiled_options_tag.id() == hsm::compiled_options, "compiled_options_tag id");
-    static_assert(hsm::compiled_options_tag.is_pointer(), "compiled_options_tag must always be pointer-mode");
+    static_assert(hsm::compile_options_tag.id() == hsm::compile_options, "compile_options_tag id");
+    static_assert(hsm::compile_options_tag.is_pointer(), "compile_options_tag must always be pointer-mode");
 
     SUCCEED();
 }
@@ -235,6 +236,7 @@ TEST_F(HsmFormatLayoutCompatibilityTest, device_tags_cannot_collide_with_core_ta
                   "device tag ids must never fall below core_tag_id_range_end");
     static_assert(hsm::model_id < hsm::core_tag_id_range_end, "model_id must stay below core_tag_id_range_end");
     static_assert(hsm::model < hsm::core_tag_id_range_end, "model must stay below core_tag_id_range_end");
+    static_assert(hsm::weights < hsm::core_tag_id_range_end, "weights must stay below core_tag_id_range_end");
 
     SUCCEED();
 }
@@ -246,7 +248,7 @@ TEST_F(HsmFormatLayoutCompatibilityTest, core_tag_values_are_pinned) {
     static_assert(static_cast<uint32_t>(hsm::Tags::runtime_requirements) == 3,
                   "Tags::runtime_requirements value changed");
     static_assert(static_cast<uint32_t>(hsm::Tags::weights) == 4, "Tags::weights value changed");
-    static_assert(static_cast<uint32_t>(hsm::Tags::compiled_options) == 5, "Tags::compiled_options value changed");
+    static_assert(static_cast<uint32_t>(hsm::Tags::compile_options) == 5, "Tags::compile_options value changed");
 
     SUCCEED();
 }
@@ -267,6 +269,7 @@ TEST_F(HsmFormatLayoutCompatibilityTest, device_values_are_pinned_and_cannot_be_
     static_assert(static_cast<hsm::DeviceId>(hsm::Devices::gpu) == 2, "Devices::gpu value changed");
     static_assert(static_cast<hsm::DeviceId>(hsm::Devices::npu) == 3, "Devices::npu value changed");
     static_assert(static_cast<hsm::DeviceId>(hsm::Devices::hetero) == 4, "Devices::hetero value changed");
+    static_assert(static_cast<hsm::DeviceId>(hsm::Devices::mp) == 5, "Devices::mp value changed");
     static_assert(k_device_ids.size() == static_cast<size_t>(hsm::Devices::sentinel_count),
                   "a device was added to Devices but not listed in k_device_ids");
 
