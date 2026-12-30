@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-30-00-33-40-000-52621667882",
+  "timestamp": "2026-12-30T00:33:40Z",
+  "run_id": "52621667882",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52621667882",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "39580",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39580",
+  "author": "kkm121",
+  "category": "Network",
+  "title": "NPU Models Tests fail downloading TF/Keras/Kaggle model weights - DNS resolution failure (getaddrinfo failed)",
+  "signature": "urlopen error errno 11001 getaddrinfo failed|Network",
+  "signature_hash": "688d70acdbdfc8ce",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 4000",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only (convert_model) failed: ResNet50 Keras weights download raised getaddrinfo failed (Errno 11001)"
+    },
+    {
+      "name": "NPU Models Tests / 6010",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only (convert_model) failed: ResNet50 Keras weights download raised getaddrinfo failed (Errno 11001)"
+    },
+    {
+      "name": "NPU Models Tests / 5020",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only (convert_model) failed: URLError getaddrinfo failed (Errno 11001) downloading Kaggle ESRGAN model"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job failed because the NPU Models Tests jobs failed"
+    }
+  ],
+  "key_errors": [
+    "E           Exception: URL fetch failure on https://storage.googleapis.com/tensorflow/keras-applications/resnet/resnet50_weights_tf_dim_ordering_tf_kernels.h5: None -- [Errno 11001] getaddrinfo failed   (job 162859360948, log line 4927)",
+    "E           URLError: <urlopen error [Errno 11001] getaddrinfo failed>   (job 162859361017, log line 5007, step TensorFlow Models Tests - NPU compile-only (convert_model))",
+    "FAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-esrgan-tf2-https:\\www.kaggle.com\\...] - multiprocessing.context.ProcessError   (job 162859361017, log line 5022)"
+  ],
+  "root_cause": "The Windows NPU runners (aks-win-4-cores-8gb-test) could not resolve DNS names (getaddrinfo error 11001) while the TF model-hub convert_model tests downloaded pretrained weights from storage.googleapis.com and www.kaggle.com. The failure is confined to the convert_model step in all three NPU Models Tests shards; the read_model, JAX and PyTorch steps in the same run passed. PR #39580 changes only src/frontends/pytorch/src/op/softplus.cpp, src/frontends/pytorch/src/op_table.cpp and tests/layer_tests/pytorch_tests/test_softplus.py, none of which touch model download or the network path. This is a transient runner or external network issue, not a regression from the PR.",
+  "reproduction_steps": "N/A: depends on runner DNS resolution and on external download hosts (storage.googleapis.com, www.kaggle.com). Not reproducible outside CI without network access to those hosts.",
+  "recommended_actions": [
+    "Request remediation of the failed jobs via remediate_transient_failure (Network category)",
+    "If the failure recurs on the aks-win-4-cores-8gb-test pool, check DNS resolution on those runners",
+    "Consider caching the Keras/TF Hub/Kaggle weights in the test artifacts or a proxy so NPU model-hub tests do not depend on live downloads"
+  ],
+  "prevention_strategies": "Route model-weight downloads for NPU model-hub tests through the existing Hugging Face or artifact proxy, or pre-stage the weights, so that a transient DNS failure on the runner does not fail the convert_model step.",
+  "historical_context": "Same signature seen 5 times before this run (patterns/688d70acdbdfc8ce.json, first seen 2026-09-28), mostly on NPU Models Tests. The Keras ResNet50 variant is tracked separately as patterns/cdd9e42c945f8586.json (2 earlier occurrences). The rerunner allowlist already contains the 'getaddrinfo failed' entry (ticket 182238)."
+}
