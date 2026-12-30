@@ -598,6 +598,12 @@ EliminateConcatStridedSlice::EliminateConcatStridedSlice() {
                     return false;
                 }
 
+                // with a non-unit stride the slice does not take every element of its range
+                if (strided_slice_node->get_input_size() > 3 &&
+                    !op_util::is_constant_and_all_values_equal_int(strided_slice_node->input_value(3), 1)) {
+                    return false;
+                }
+
                 auto begin_node = strided_slice_node->get_input_node_shared_ptr(1);
                 const auto& begin_constant_node = ov::util::get_constant_from_source(begin_node);
                 if (begin_constant_node == nullptr)
@@ -692,7 +698,9 @@ EliminateConcatStridedSlice::EliminateConcatStridedSlice() {
         replace_output_update_name(concat, new_concat_node);
 
         for (const auto& [slice_node, slice_begin, slice_end] : mismatch_slices) {
-            if (slice_node->get_users().size() == 1 && ov::is_type<v0::Concat>(slice_node->get_users()[0]) &&
+            // the slice can be replaced with the Concat inputs only if it takes all of them completely
+            if (slice_begin == new_start_value && slice_end == new_end_value && slice_node->get_users().size() == 1 &&
+                ov::is_type<v0::Concat>(slice_node->get_users()[0]) &&
                 ov::as_type_ptr<v0::Concat>(slice_node->get_users()[0])->get_axis() == concat_axis) {
                 auto next_concat = ov::as_type_ptr<v0::Concat>(slice_node->get_users()[0]);
                 auto next_concat_inputs = next_concat->input_values();
@@ -927,8 +935,12 @@ bool check_axis(const std::shared_ptr<v0::Concat>& concat,
 
     // in case of LSTM/GRU/RNN Sequence case described below and Split/VariadicSplit op,
     // we have to check that the last slice length equals 1,
-    // it corresponds output(1) of Seq op
+    // it corresponds output(1) of Seq op.
+    // The split axis has to be the sequence axis, which is always 1 after Squeeze (Reshape).
     if (is_special_case) {
+        if (make_positive(axis_val[0], split->output(0)) != 1) {
+            return false;
+        }
         auto last_out_shape = split->output(split->get_output_size() - 1).get_partial_shape();
         if (!last_out_shape.rank().is_static() || !last_out_shape[axis_val[0]].is_static() ||
             last_out_shape[axis_val[0]].get_length() != 1) {
@@ -958,7 +970,8 @@ std::shared_ptr<T> check_all_inputs(const std::shared_ptr<v0::Concat>& concat) {
         // for Concat and the last input to Concat is output(1) of Sequence op, which is actually Hn,
         // this is also a valid case for this Elimination.
         if (!cast_to_split) {
-            if (idx != (concat_in_values.size() - 1) || !split) {
+            // Hn can only replace the last output of Split
+            if (idx != (concat_in_values.size() - 1) || !split || idx != split->get_output_size() - 1) {
                 return {};
             }
             std::shared_ptr<Node> in_to_split = split->input_value(0).get_node_shared_ptr();

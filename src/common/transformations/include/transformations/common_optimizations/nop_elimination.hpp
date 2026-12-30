@@ -101,6 +101,7 @@ public:
  * @ingroup ov_transformation_common_api
  * @brief EliminateConcatStridedSlice eliminates StrideSlice & Concat,
  * if the StridedSlices split the tensor into the parts and these parts be equal to the original parts before Concat.
+ * Applied only if all strides are 1. A StridedSlice that covers a Concat input only partially is kept.
 // Before:
           ┌─────────┐             ┌─────────┐             ┌─────────┐
           │ Input A │             │ Input B │             │ Input C │
@@ -205,7 +206,10 @@ public:
 
 /**
  * @ingroup ov_transformation_common_api
- * @brief EliminateSplit eliminates split+concat pairs which do nothing
+ * @brief EliminateSplitConcat eliminates split+concat pairs which do nothing.
+ * All Split outputs have to be concatenated in the original order. The last hidden state of RNN/GRU/LSTMSequence can be
+ * used instead of the last Split output if Sequence is connected to Split through Squeeze (Reshape), Split is done
+ * along the sequence axis and its last output has length 1 on this axis.
  */
 class ov::pass::EliminateSplitConcat : public ov::pass::MatcherPass {
 public:
