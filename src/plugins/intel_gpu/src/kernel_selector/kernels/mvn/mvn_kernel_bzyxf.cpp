@@ -39,7 +39,6 @@ ParamsKey MVNKernel_bzyxf::GetSupportedKey() const {
 DeviceFeaturesKey MVNKernel_bzyxf::get_required_device_features_key(const Params& params) const {
     auto k = get_common_subgroups_device_features_key(params);
     k.requires_subgroup_shuffle();
-    k.requires_subgroup_reduce();
     return k;
 }
 
