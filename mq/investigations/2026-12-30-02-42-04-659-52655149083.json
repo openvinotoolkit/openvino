@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-30-02-42-04-659-52655149083",
+  "timestamp": "2026-12-30T02:42:04Z",
+  "run_id": "52655149083",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52655149083",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41500",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41500",
+  "author": "yasharth-0910",
+  "category": "Network",
+  "title": "PyTorch Models tests fail: git clone of ALIKED GitHub repo aborted by GnuTLS recv error (RPC failed, early EOF)",
+  "signature": "rpc failed curl 56 gnutls recv error in the pull function|Network",
+  "signature_hash": "11195d7784997a2f",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "test_convert_model[CPU-aliked-n16rot-3ch-256x320-trace] errored in setup: git clone of https://github.com/Shiaoming/ALIKED.git exited 128 (1 failed, 11 passed, 46 skipped)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the PyTorch Models tests job failed"
+    }
+  ],
+  "key_errors": [
+    "error: RPC failed; curl 56 GnuTLS recv error (-54): Error in the pull function.",
+    "error: 8093 bytes of body are still expected",
+    "fatal: fetch-pack: unexpected disconnect while reading sideband packet",
+    "fatal: early EOF",
+    "fatal: fetch-pack: invalid index-pack output",
+    "FAILED install/tests/model_hub_tests/pytorch/test_keypoint_detectors.py::TestKeypointDetectorsConvertModel::test_convert_model[CPU-aliked-n16rot-3ch-256x320-trace] - subprocess.CalledProcessError: Command '['git', 'clone', '-q', 'https://github.com/Shiaoming/ALIKED.git', '/tmp/tmpk4ox5hwc']' returned non-zero exit status 128."
+  ],
+  "root_cause": "The model-hub test helper get_aliked_repo() runs git clone of https://github.com/Shiaoming/ALIKED.git without retry. The HTTPS transfer from GitHub was reset mid-pack (curl 56 GnuTLS recv error -54, early EOF), git exited 128, and the single ALIKED test failed in setup. The other 11 tests passed. The failure is external network I/O and is unrelated to PR #41500, whose changed files are src/plugins/intel_cpu interpolate kernel and tests.",
+  "reproduction_steps": "N/A: depends on transient reachability of https://github.com/Shiaoming/ALIKED.git from the CI runner. Locally: git clone https://github.com/Shiaoming/ALIKED.git, then pytest install/tests/model_hub_tests/pytorch/test_keypoint_detectors.py -k aliked.",
+  "recommended_actions": [
+    "Re-run the failed jobs. The failure is transient; remediation was requested via remediate_transient_failure.",
+    "No change to PR #41500 is needed. Its changed files do not touch the model-hub PyTorch tests.",
+    "Follow-up (test infrastructure): add bounded retry with backoff to get_aliked_repo() in tests/model_hub_tests/pytorch/test_keypoint_detectors.py, or use a pre-staged copy of the repo, so a single mid-transfer reset does not fail the job."
+  ],
+  "prevention_strategies": "Wrap external git clones in model_hub_tests in retry/backoff, or pre-stage external test assets in the setup step. Keep the existing rerunner entry 'GnuTLS recv error' in .github/scripts/workflow_rerun/errors_to_look_for.json, which already covers this failure class.",
+  "historical_context": "Pattern 11195d7784997a2f (rpc failed curl 56 gnutls recv error) was previously seen in runs 49568228932 (2026-12-15, PR #40834) and 49834255992 (2026-12-16, PR #41000). This is occurrence 3. Related but distinct patterns: bba899b95ab90f76 (certificate verification failure cloning ALIKED, PR #37085) and 2e6aac1671dde42f (proxy resolution failure, PR #38045)."
+}

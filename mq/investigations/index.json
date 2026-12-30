@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 746,
+  "total": 747,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -8081,6 +8081,17 @@
       "category": "Network",
       "signature_hash": "688d70acdbdfc8ce",
       "pr_number": "39580"
+    },
+    {
+      "investigation_id": "2026-12-30-02-42-04-659-52655149083",
+      "run_id": "52655149083",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52655149083",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-30T02:42:04Z",
+      "title": "PyTorch Models tests fail: git clone of ALIKED GitHub repo aborted by GnuTLS recv error (RPC failed, early EOF)",
+      "category": "Network",
+      "signature_hash": "11195d7784997a2f",
+      "pr_number": "41500"
     }
   ]
 }
