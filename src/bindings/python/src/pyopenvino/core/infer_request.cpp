@@ -689,7 +689,8 @@ void regclass_InferRequest(py::module m) {
             Sets output tensor of InferRequest.
 
             If the output is connected directly to an input (Parameter -> Result),
-            setting it is not required; a different tensor gets a copy of the input data.
+            setting it is not required; a different tensor gets a copy of the input data
+            and must not share memory with input tensors.
             Outputs produced by the same operation output share one tensor.
             See https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
 

@@ -126,7 +126,8 @@ ov_infer_request_set_input_tensor(ov_infer_request_t* infer_request, const ov_te
  * @brief Set an output tensor to infer by the index of output tensor.
  * @note Index of the output preserved accross ov_model_t, ov_compiled_model_t.
  * @note If the output is connected directly to an input (Parameter -> Result), setting it is not required: by default
- * the output is the input tensor; a different tensor gets a copy of the input data. Outputs produced by the same
+ * the output is the input tensor; a different tensor gets a copy of the input data and must not share memory with
+ * input tensors. Outputs produced by the same
  * operation output share one tensor. See
  * https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
  * @ingroup ov_infer_request_c_api

@@ -559,27 +559,6 @@ void SyncInferRequest::enqueue() {
 
     network->set_shape_predictor(m_shape_predictor);
 
-    // copied before execution and output writes, which can overwrite the input; the device output can have a lower precision
-    m_passthrough_copies.clear();
-    std::unordered_set<size_t> copied_inputs;
-    for (const auto& [output_idx, output_port] : m_output_ports_map) {
-        const auto input_idx = get_passthrough_input(output_idx);
-        if (input_idx && !is_passthrough_shared(output_idx) && !is_batched_input(m_input_ports_map.at(*input_idx))) {
-            const auto input = get_tensor(m_input_ports_map.at(*input_idx))._ptr;
-            const auto output = m_user_outputs.read()->at(output_idx).ptr;
-            if (!std::dynamic_pointer_cast<ov::IRemoteTensor>(input) && !std::dynamic_pointer_cast<ov::IRemoteTensor>(output)) {
-                auto& copy = m_passthrough_input_copies[*input_idx];
-                if (copied_inputs.insert(*input_idx).second) {
-                    if (!copy || copy->get_element_type() != input->get_element_type() || copy->get_shape() != input->get_shape()) {
-                        copy = ov::make_tensor(input->get_element_type(), input->get_shape());
-                    }
-                    input->copy_to(copy);
-                }
-                m_passthrough_copies.emplace(output_idx, copy);
-            }
-        }
-    }
-
     m_internal_outputs.clear();
 
     auto network_enqueue_start = std::chrono::high_resolution_clock::now();
@@ -665,9 +644,13 @@ void SyncInferRequest::wait() {
         if (is_passthrough_shared(port_idx)) {
             continue;
         }
-        if (const auto copy = m_passthrough_copies.find(port_idx); copy != m_passthrough_copies.end()) {
-            copy->second->copy_to(output_tensor);
-            continue;
+        if (const auto input_idx = get_passthrough_input(port_idx); input_idx && !is_batched_input(m_input_ports_map.at(*input_idx))) {
+            // the device output can have a lower precision than a host input
+            const auto input = get_tensor(m_input_ports_map.at(*input_idx))._ptr;
+            if (!std::dynamic_pointer_cast<ov::IRemoteTensor>(input) && !std::dynamic_pointer_cast<ov::IRemoteTensor>(output_tensor)) {
+                input->copy_to(output_tensor);
+                continue;
+            }
         }
         auto remote_tensor_impl_ptr = std::dynamic_pointer_cast<RemoteTensorImpl>(output_tensor);
         auto iremote_tensor_ptr = std::dynamic_pointer_cast<IRemoteTensor>(output_tensor);

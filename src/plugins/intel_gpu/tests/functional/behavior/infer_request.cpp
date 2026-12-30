@@ -3,31 +3,30 @@
 //
 
 #include <atomic>
-#include <numeric>
 #include <thread>
 #include <vector>
 
+#include "common_test_utils/ov_tensor_utils.hpp"
+#include "common_test_utils/test_common.hpp"
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/node_builders/activation.hpp"
-#include "common_test_utils/ov_tensor_utils.hpp"
-#include "common_test_utils/subgraph_builders/read_concat_split_assign.hpp"
-#include "common_test_utils/subgraph_builders/split_multi_conv_concat.hpp"
-#include "common_test_utils/test_common.hpp"
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/core/preprocess/pre_post_process.hpp"
-#include "openvino/op/add.hpp"
-#include "openvino/op/constant.hpp"
-#include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/result.hpp"
-#include "openvino/op/unsqueeze.hpp"
 #include "openvino/runtime/core.hpp"
+#include "transformations/utils/utils.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
+#include "common_test_utils/subgraph_builders/split_multi_conv_concat.hpp"
+#include "common_test_utils/subgraph_builders/read_concat_split_assign.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/matmul.hpp"
 #include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
 #include "openvino/runtime/intel_gpu/ocl/ocl_wrapper.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
-#include "shared_test_classes/base/ov_subgraph.hpp"
-#include "transformations/utils/utils.hpp"
 
 namespace {
 typedef std::tuple<
@@ -1582,120 +1581,6 @@ TEST(CoreTest, smoke_singletonOclContext) {
     auto ctx2 = core2.get_default_context("GPU");
     auto& oclContext2 = static_cast<ov::intel_gpu::ocl::ClContext&>(ctx2);
     ASSERT_EQ(oclContext1.get(), oclContext2.get());
-}
-
-TEST(TensorTest, smoke_passThroughOutputOverlapsInput) {
-    const ov::Shape shape{1, 3, 2, 2};
-    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
-    // the output written first must not change the input which the other output reads
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{param, param}, ov::ParameterVector{param});
-    auto request = ov::Core().compile_model(model, ov::test::utils::DEVICE_GPU).create_infer_request();
-    const auto dense = ov::Tensor(ov::element::f32, shape).get_strides();
-    auto doubled = dense;
-    for (auto& stride : doubled) {
-        stride *= 2;
-    }
-    std::vector<float> buffer(3 * ov::shape_size(shape));
-    std::iota(buffer.begin(), buffer.end(), 1.0f);
-
-    // views of the same memory, so a copy of the input to the output can overwrite unread input values
-    for (const auto& [input_strides, output_offset, output_strides] : {std::tuple{dense, size_t{0}, doubled}, std::tuple{doubled, size_t{3}, dense}}) {
-        for (size_t overlapping_output : {0, 1}) {
-            ov::Tensor input(ov::element::f32, shape, buffer.data(), input_strides);
-            ov::Tensor output(ov::element::f32, shape, buffer.data() + output_offset, output_strides);
-            ov::Tensor separate_output(ov::element::f32, shape);
-            ov::Tensor expected(ov::element::f32, shape);
-            input.copy_to(expected);
-
-            request.set_input_tensor(input);
-            request.set_output_tensor(overlapping_output, output);
-            request.set_output_tensor(1 - overlapping_output, separate_output);
-            OV_ASSERT_NO_THROW(request.infer());
-
-            for (const auto& result : {output, separate_output}) {
-                // compare() ignores strides
-                ov::Tensor actual(ov::element::f32, shape);
-                result.copy_to(actual);
-                ov::test::utils::compare(expected, actual, 0.0, 0.0);
-            }
-        }
-    }
-}
-
-TEST(TensorTest, smoke_passThroughOutputOverlapsOtherInput) {
-    const ov::Shape shape{1, 3, 2, 2};
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
-    auto y = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
-    auto relu = std::make_shared<ov::op::v0::Relu>(x);
-    // outputs: 0 = x, 1 = y, 2 = relu(x)
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{x, y, relu}, ov::ParameterVector{x, y});
-    auto request = ov::Core().compile_model(model, ov::test::utils::DEVICE_GPU).create_infer_request();
-    const auto make_input = [&shape](float start) {
-        ov::Tensor tensor(ov::element::f32, shape);
-        std::iota(tensor.data<float>(), tensor.data<float>() + tensor.get_size(), start);
-        return tensor;
-    };
-    const auto check = [&shape](const ov::Tensor& expected, const ov::Tensor& actual) {
-        ov::Tensor dense(ov::element::f32, shape);
-        actual.copy_to(dense);
-        ov::test::utils::compare(expected, dense, 0.0, 0.0);
-    };
-
-    // each pass-through output is the input tensor of the other one
-    {
-        auto x_input = make_input(-5.0f), y_input = make_input(20.0f);
-        const auto x_expected = make_input(-5.0f), y_expected = make_input(20.0f);
-        request.set_input_tensor(0, x_input);
-        request.set_input_tensor(1, y_input);
-        request.set_output_tensor(0, y_input);
-        request.set_output_tensor(1, x_input);
-        OV_ASSERT_NO_THROW(request.infer());
-
-        check(x_expected, y_input);
-        check(y_expected, x_input);
-    }
-    // another output is written to the input of a pass-through output, also to the plugin input tensor shared with the device
-    for (bool plugin_input : {false, true}) {
-        request = ov::Core().compile_model(model, ov::test::utils::DEVICE_GPU).create_infer_request();
-        auto x_input = plugin_input ? request.get_input_tensor(0) : make_input(-5.0f);
-        make_input(-5.0f).copy_to(x_input);
-        const auto x_expected = make_input(-5.0f);
-        ov::Tensor x_output(ov::element::f32, shape);
-        request.set_input_tensor(0, x_input);
-        request.set_input_tensor(1, make_input(20.0f));
-        request.set_output_tensor(0, x_output);
-        request.set_output_tensor(2, x_input);
-        OV_ASSERT_NO_THROW(request.infer());
-
-        check(x_expected, x_output);
-    }
-}
-
-TEST(TensorTest, smoke_passThroughOutputGrowsOverOtherInput) {
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1});
-    auto y = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1});
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{x, y}, ov::ParameterVector{x, y});
-    auto request = ov::Core().compile_model(model, ov::test::utils::DEVICE_GPU).create_infer_request();
-    // both output orders: the output of one input keeps its allocation when shrunk, so growing it writes over the other input
-    for (size_t growing : {0, 1}) {
-        const size_t other = 1 - growing;
-        ov::Tensor growing_output(ov::element::f32, {3});
-        const std::vector<float> other_values{20.0f, 21.0f};
-        ov::Tensor other_input(ov::element::f32, {2}, growing_output.data<float>() + 1);
-        std::copy(other_values.begin(), other_values.end(), other_input.data<float>());
-        growing_output.set_shape({1});
-        std::vector<float> growing_values{-5.0f, -4.0f, -3.0f};
-        ov::Tensor other_output(ov::element::f32, {2});
-
-        request.set_input_tensor(growing, ov::Tensor(ov::element::f32, {3}, growing_values.data()));
-        request.set_input_tensor(other, other_input);
-        request.set_output_tensor(growing, growing_output);
-        request.set_output_tensor(other, other_output);
-        OV_ASSERT_NO_THROW(request.infer());
-
-        ov::test::utils::compare(ov::Tensor(ov::element::f32, {3}, growing_values.data()), growing_output, 0.0, 0.0);
-        ov::test::utils::compare(ov::Tensor(ov::element::f32, {2}, const_cast<float*>(other_values.data())), other_output, 0.0, 0.0);
-    }
 }
 
 } // namespace

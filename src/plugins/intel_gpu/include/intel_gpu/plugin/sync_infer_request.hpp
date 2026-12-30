@@ -223,11 +223,6 @@ private:
     // Keyed by output port index. Only populated when USM host memory is available.
     std::unordered_map<size_t, std::unique_ptr<OutputMemoryBlock>> m_output_memory_blocks;
 
-    // Host inputs copied by enqueue() for pass-through outputs which are not the input tensor, by input index.
-    std::unordered_map<size_t, std::shared_ptr<ov::ITensor>> m_passthrough_input_copies;
-    // The input copy to fill each such output in wait(), by output index.
-    std::unordered_map<size_t, std::shared_ptr<ov::ITensor>> m_passthrough_copies;
-
     // Variable to hold the inference request string with compiled model name
     // to prevent this string being constructed for each inference call
     std::string m_itt_infer_request_str;

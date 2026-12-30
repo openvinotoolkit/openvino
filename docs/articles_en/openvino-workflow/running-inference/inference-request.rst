@@ -302,6 +302,7 @@ can be set in any order, and inference never modifies the input tensor:
      - The input data is copied into the output tensor on each inference.
 
 To avoid the copy, do not set such outputs and read them with ``get_output_tensor``.
+An output tensor which is not the input tensor must not share memory with any input tensor.
 Such an output can be detected by checking that ``get_output_tensor(i)`` shares memory with
 ``get_input_tensor(j)`` (the same ``data`` pointer) when the output tensor has not been set
 and the input tensor is not empty.
