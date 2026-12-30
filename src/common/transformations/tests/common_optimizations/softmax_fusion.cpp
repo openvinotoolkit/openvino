@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <string>
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
@@ -24,6 +25,7 @@
 #include "openvino/opsets/opset6_decl.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/serialize.hpp"
+#include "transformations/common_optimizations/moc_transformations.hpp"
 #include "transformations/init_node_info.hpp"
 
 using namespace testing;
@@ -125,35 +127,100 @@ INSTANTIATE_TEST_SUITE_P(SoftmaxFusionSimplePatternTests,
                                            std::make_tuple(-1),
                                            std::make_tuple(-2)));
 
-TEST(SoftmaxFusion, DynamicGuardedReduceMax) {
-    for (int64_t length : {0, 1}) {
-        SCOPED_TRACE(length);
-        auto data = std::make_shared<opset6::Parameter>(element::f32, PartialShape::dynamic(2));
-        auto axis = opset6::Constant::create(element::i64, Shape{1}, {-1});
-        auto maximum = std::make_shared<opset6::ReduceMax>(data, axis, true);
-        auto zero = opset6::Constant::create(element::i64, Shape{}, {0});
-        auto size = std::make_shared<op::v8::Gather>(std::make_shared<opset6::ShapeOf>(data), axis, zero);
-        auto check = std::make_shared<opset6::Equal>(size, opset6::Constant::create(element::i64, Shape{}, {length}));
-        auto condition = std::make_shared<opset6::ReduceLogicalOr>(check, zero);
-        auto neg_inf = opset6::Constant::create(element::f32, Shape{}, {-std::numeric_limits<float>::infinity()});
-        auto guarded = std::make_shared<opset6::Select>(condition, neg_inf, maximum);
-        auto sub = std::make_shared<opset6::Subtract>(data, guarded);
-        auto exp = std::make_shared<opset6::Exp>(sub);
-        auto sum = std::make_shared<opset6::ReduceSum>(exp, axis, true);
-        auto div = std::make_shared<opset6::Divide>(exp, sum);
-        auto model = std::make_shared<Model>(OutputVector{div, guarded}, ParameterVector{data});
+namespace {
+using namespace ov::opset6;
 
-        pass::Manager manager;
-        manager.register_pass<pass::SoftmaxFusion>();
-        manager.run_passes(model);
-        auto softmax = as_type_ptr<opset6::Softmax>(model->get_results()[0]->input_value(0).get_node_shared_ptr());
-        ASSERT_NE(softmax, nullptr);
-        EXPECT_EQ(softmax->get_axis(), 1);
-        // A nonzero comparison may change a nonempty result, so keep that subtraction.
-        EXPECT_EQ(softmax->input_value(0), length == 0 ? data->output(0) : sub->output(0));
-        EXPECT_EQ(model->get_results()[1]->input_value(0), guarded->output(0));
-    }
+std::shared_ptr<Node> make_guarded_max(const Output<Node>& data,
+                                       const Output<Node>& axis,
+                                       const Output<Node>& checked_axis,
+                                       int64_t length,
+                                       bool keep_dims) {
+    auto maximum = std::make_shared<ReduceMax>(data, axis, keep_dims);
+    auto zero = Constant::create(element::i64, Shape{}, {0});
+    auto size = std::make_shared<op::v8::Gather>(std::make_shared<ShapeOf>(data), checked_axis, zero);
+    auto check = std::make_shared<Equal>(size, Constant::create(element::i64, Shape{}, {length}));
+    auto condition = std::make_shared<ReduceLogicalOr>(check, Constant::create(element::i64, Shape{1}, {0}));
+    auto neg_inf = Constant::create(element::f32, Shape{}, {-std::numeric_limits<float>::infinity()});
+    return std::make_shared<Select>(condition, neg_inf, maximum);
 }
+
+std::shared_ptr<Node> make_softmax_division(const Output<Node>& sub, const Output<Node>& axis) {
+    auto exp = std::make_shared<Exp>(sub);
+    auto sum = std::make_shared<ReduceSum>(exp, axis, true);
+    return std::make_shared<Divide>(exp, sum);
+}
+
+struct GuardedMaxCase {
+    const char* name;
+    int64_t length;
+    bool keep_dims;
+    bool same_axis;
+    bool remove_subtract;
+};
+
+class GuardedSoftmaxFusion : public TransformationTestsF, public WithParamInterface<GuardedMaxCase> {
+public:
+    static std::string getTestCaseName(const TestParamInfo<GuardedMaxCase>& info) {
+        return info.param.name;
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+        model = getModel(GetParam());
+        model_ref = getModelRef(GetParam());
+        manager.register_pass<pass::SoftmaxFusion>();
+    }
+
+private:
+    static std::shared_ptr<Model> getModel(const GuardedMaxCase& p) {
+        auto data = std::make_shared<Parameter>(element::f32, PartialShape::dynamic(2));
+        auto axis = Constant::create(element::i64, Shape{1}, {-1});
+        auto checked_axis = p.same_axis ? axis : Constant::create(element::i64, Shape{1}, {0});
+        auto guard = make_guarded_max(data, axis, checked_axis, p.length, p.keep_dims);
+        auto div = make_softmax_division(std::make_shared<Subtract>(data, guard), axis);
+        return std::make_shared<Model>(OutputVector{div, guard}, ParameterVector{data});
+    }
+
+    static std::shared_ptr<Model> getModelRef(const GuardedMaxCase& p) {
+        auto data = std::make_shared<Parameter>(element::f32, PartialShape::dynamic(2));
+        auto axis = Constant::create(element::i64, Shape{1}, {-1});
+        auto checked_axis = p.same_axis ? axis : Constant::create(element::i64, Shape{1}, {0});
+        auto guard = make_guarded_max(data, axis, checked_axis, p.length, p.keep_dims);
+        Output<Node> input = data;
+        if (!p.remove_subtract)
+            input = std::make_shared<Subtract>(data, guard);
+        auto softmax = std::make_shared<Softmax>(input, 1);
+        return std::make_shared<Model>(OutputVector{softmax, guard}, ParameterVector{data});
+    }
+};
+
+TEST_P(GuardedSoftmaxFusion, PreserveSecondConsumer) {}
+
+INSTANTIATE_TEST_SUITE_P(SoftmaxFusion,
+                         GuardedSoftmaxFusion,
+                         Values(GuardedMaxCase{"EmptyAxis", 0, true, true, true},
+                                GuardedMaxCase{"NonzeroComparison", 1, true, true, false},
+                                GuardedMaxCase{"DroppedDimension", 0, false, true, false},
+                                GuardedMaxCase{"DifferentAxis", 0, true, false, false}),
+                         GuardedSoftmaxFusion::getTestCaseName);
+
+TEST_F(TransformationTestsF, SoftmaxFusion_RankOneGuardAfterShapeSimplification) {
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    auto data = std::make_shared<Parameter>(element::f32, PartialShape::dynamic(1));
+    auto axis = Constant::create(element::i64, Shape{1}, {0});
+    auto guard = make_guarded_max(data, axis, axis, 0, true);
+    auto div = make_softmax_division(std::make_shared<Subtract>(data, guard), axis);
+    model = std::make_shared<Model>(OutputVector{div}, ParameterVector{data});
+    manager.register_pass<pass::MOCTransformations>(true);
+
+    auto ref_data = std::make_shared<Parameter>(element::f32, PartialShape::dynamic(1));
+    auto softmax = std::make_shared<Softmax>(ref_data, 0);
+    model_ref = std::make_shared<Model>(OutputVector{softmax}, ParameterVector{ref_data});
+}
+}  // namespace
 
 class NegativeSoftmaxFusionFixture
     : public ::testing::TestWithParam<std::tuple<std::vector<int64_t>, std::vector<int64_t>>> {};
