@@ -102,6 +102,11 @@ struct fully_connected_onednn : typed_primitive_onednn_impl<fully_connected> {
     using parent = typed_primitive_onednn_impl<fully_connected>;
     using parent::parent;
 
+    // static_sbzp when prepare_quantization replaced a floating-point zero point by zp * scale
+    static dnnl::quantization_mode get_weights_quantization_mode(const fully_connected& prim) {
+        return prim.decompression_zero_point_after_scale ? dnnl::quantization_mode::static_sbzp : dnnl::quantization_mode::static_sazp;
+    }
+
     DECLARE_OBJECT_TYPE_SERIALIZATION(cldnn::onednn::fully_connected_onednn)
 
 private:
@@ -367,6 +372,7 @@ public:
         int idx = !arg.bias_term() ? 1 : 2;
         int grouped = (1 << prim->input_size) - 1;
 
+        const auto qmode = get_weights_quantization_mode(*prim);
         bool has_decompression_scale = prim->decompression_scale.is_valid();
         if (has_decompression_scale) {
             ib >> _ds_group_size;
@@ -376,7 +382,7 @@ public:
             auto scale_layout = arg.get_dependency(decompression_scale_idx).get_output_layout();
             const auto params = get_fc_decompression_params(*prim, impl_params->get_input_layout(1), scale_layout,
                                                             prim->transpose_b_scale, arg.get_program().is_new_shape_infer());
-            _attrs->set_scales(DNNL_ARG_WEIGHTS, params.mask, params.groups(), _ds_data_type);
+            _attrs->set_scales(DNNL_ARG_WEIGHTS, params.mask, params.groups(), _ds_data_type, false, qmode);
         }
 
         bool has_decompression_zp = prim->decompression_zero_point.is_valid() || prim->decompression_zero_point_scalar.has_value();
@@ -388,7 +394,7 @@ public:
 
                 const auto params = get_fc_decompression_params(*prim, impl_params->get_input_layout(1), dzp_layout,
                                                                 prim->transpose_b_zp, arg.get_program().is_new_shape_infer());
-                _attrs->set_zero_points(DNNL_ARG_WEIGHTS, params.mask, params.groups(), _dzp_data_type);
+                _attrs->set_zero_points(DNNL_ARG_WEIGHTS, params.mask, params.groups(), _dzp_data_type, false, qmode);
             }
             // Note: scalar ZP (decompression_zero_point_scalar) requires no dependency node,
             // so skip get_dependency(). The scalar value is used during inference directly.
@@ -460,6 +466,7 @@ public:
             const auto weight_rank = prim->weights_rank;
             OPENVINO_ASSERT(weight_rank <= 3, "Currently only weights with equal to or less than 3D is supported");
             int grouped = (1 << prim->input_size) - 1;
+            const auto qmode = get_weights_quantization_mode(*prim);
 
             if (prim->decompression_scale.is_valid()) {
                 auto decompression_scale_idx = ++idx;
@@ -470,7 +477,7 @@ public:
                 group_size = static_cast<int>(params.group_size);
                 OPENVINO_ASSERT(is_supported_scale_group(params.group_count, group_size),
                     "[GPU] group_size should be aligned to 16 if it is not a single scale group or the group_size is not one.");
-                attr->set_scales(DNNL_ARG_WEIGHTS, params.mask, params.groups(), ds_data_type);
+                attr->set_scales(DNNL_ARG_WEIGHTS, params.mask, params.groups(), ds_data_type, false, qmode);
             }
 
             if (prim->decompression_zero_point.is_valid()) {
@@ -480,7 +487,7 @@ public:
 
                 const auto params = get_fc_decompression_params(*prim, weights_layout, dzp_layout,
                                                                 prim->transpose_b_zp, arg.get_program().is_new_shape_infer());
-                attr->set_zero_points(DNNL_ARG_WEIGHTS, params.mask, params.groups(), dzp_data_type);
+                attr->set_zero_points(DNNL_ARG_WEIGHTS, params.mask, params.groups(), dzp_data_type, false, qmode);
             }
 
             if (is_dyn_quan_input && prim->dynamic_quantized_activation) {

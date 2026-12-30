@@ -7,12 +7,10 @@
 
 #if defined(SHIM) || defined(CMRT_EMU)
 #    define ATTR
-#    define ATTR_BUF
 #    define CM_LOCAL_BARRIER 0x20
 #    include "emu/block2d.h"
 #else
-#    define ATTR     [[type("svmptr_t")]]
-#    define ATTR_BUF [[type("buffer_t")]]
+#    define ATTR [[type("svmptr_t")]]
 #endif
 
 #define MYMIN(x, y) ((x) < (y) ? (x) : (y))
@@ -118,69 +116,36 @@ CM_INLINE void write_2d(matrix_ref<TSRC, M, N> out, svmptr_t base, uint pitch) {
     }
 }
 
-template <typename TSRC, int M, int N>
-CM_INLINE void write_2d(matrix_ref<TSRC, M, N> out, SurfaceIndex base, uint offset, uint pitch) {
-#pragma unroll
-    for (int i = 0; i < out.n_rows(); i++, offset += pitch) {
-        cm_store<int, N / (sizeof(int) / sizeof(TSRC)), DataSize::Default, CacheHint::WriteBack, CacheHint::WriteBack>(base, offset, out.row(i).format<int>());
-    }
-}
-
 template <int M, int N>
-CM_INLINE void cm_load_2d(matrix_ref<uint, M, N> out, SurfaceIndex base, uint offset, uint pitch) {
+CM_INLINE void cm_ptr_load_2d(matrix_ref<half, M, N> out, svmptr_t base, uint offset, uint pitch, int valid_rows) {
 #pragma unroll
     for (int i = 0; i < out.n_rows(); i++) {
-        out.row(i).format<uint>() = cm_load<uint, N>(base, offset + i * pitch);
-    }
-}
-
-template <int M, int N>
-CM_INLINE void cm_load_2d(matrix_ref<half, M, N> out, SurfaceIndex base, uint offset, uint pitch, bool showit = 0) {
-#pragma unroll
-    for (int i = 0; i < out.n_rows(); i++) {
-        out.row(i).format<uint>() = cm_load<uint, N / 2, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(base, offset + i * pitch);
+        if (i < valid_rows)
+            out.row(i).format<uint>() = cm_ptr_load<uint, N / 2, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
+                reinterpret_cast<const uint*>(base + static_cast<uint64_t>(offset) + static_cast<uint64_t>(i) * pitch),
+                0);
+        else
+            out.row(i) = 0;
     }
 }
 
 // half
 template <int M, int N>
-CM_INLINE void cm_prefetch_2d(SurfaceIndex base, uint offset, uint pitch) {
+CM_INLINE void cm_ptr_prefetch_2d(svmptr_t base, uint offset, uint pitch, int valid_rows) {
 #pragma unroll
     for (int i = 0; i < M; i++) {
-        cm_prefetch<N / 2, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(base, offset + i * pitch);
+        if (i < valid_rows)
+            cm_ptr_prefetch<N / 2, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
+                reinterpret_cast<const uint*>(base + static_cast<uint64_t>(offset) + static_cast<uint64_t>(i) * pitch),
+                0);
     }
 }
 
 template <int M, int N>
-CM_INLINE void cm_gather_2d(matrix_ref<half, M, N> out, SurfaceIndex base, uint offset, uint pitch, bool showit = 0) {
-    vector<uint, M> offsets;
-#pragma unroll
-    for (int i = 0; i < M; i++) {
-        offsets[i] = offset + i * pitch;
-    }
-    // if (showit) {
-    //     // printf("M=%d", M);
-    //     show_i(offsets);
-    // }
-    out.format<uint>() = cm_load<uint, VectorSize::N8>(base, offsets);
-    // if (showit) {
-    //     show(out.format<half, M, N>());
-    // }
-}
-
-template <int M, int N>
-CM_INLINE void cm_store_2d(matrix_ref<half, M, N> out, SurfaceIndex base, uint offset, uint pitch) {
+CM_INLINE void cm_ptr_store_2d(matrix_ref<uint, M, N> out, svmptr_t base, uint offset, uint pitch) {
 #pragma unroll
     for (int i = 0; i < out.n_rows(); i++) {
-        cm_store<uint, N / 2>(base, offset + i * pitch, out.row(i).format<uint>());
-    }
-}
-
-template <int M, int N>
-CM_INLINE void cm_store_2d(matrix_ref<uint, M, N> out, SurfaceIndex base, uint offset, uint pitch) {
-#pragma unroll
-    for (int i = 0; i < out.n_rows(); i++) {
-        cm_store<uint, N>(base, offset + i * pitch, out.row(i).format<uint>());
+        cm_ptr_store<uint, N>(reinterpret_cast<uint*>(base + static_cast<uint64_t>(offset) + static_cast<uint64_t>(i) * pitch), 0, out.row(i).format<uint>());
     }
 }
 
@@ -196,27 +161,17 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                        uint id_wg_n,
                        uint hq,
                        uint slm,
-#    ifdef CM_HAS_LSC_UNTYPED_2D
                        svmptr_t key_cache ATTR,
                        svmptr_t query ATTR,
-#    else
-                       SurfaceIndex key_cache [[type("buffer_t")]],
-                       SurfaceIndex query [[type("buffer_t")]],
-#    endif
                        svmptr_t block_indices ATTR,
                        int block_index_begin,
                        svmptr_t kq_max_wg ATTR,
-#    ifdef CM_HAS_LSC_UNTYPED_2D
                        svmptr_t kq_exp_partial_sum ATTR,
-#    else
-                       SurfaceIndex kq_exp_partial_sum [[type("buffer_t")]],
-#    endif
                        const uint M,
                        const uint N,
                        const uint query_stride,
                        const uint q_start_strided,
                        const uint offset_partial_sum) {
-
     constexpr int SG_SIZE = details::get_dpas_execution_size((CmPrecisionType)9);
     // constexpr int BLOCK_WG_K = 64;	// same in sg  // because unroll 4 times along K ??
     // Only SUB_BLOCK_SIZE==STRIDE(16) supported: dec/load_scale_zp assume BLOCK_REG_K==SUB_BLOCK_SIZE.
@@ -259,6 +214,11 @@ CM_INLINE void gemm_qk(uint id_wg_m,
     constexpr bool IS64 = (BLOCK_WG_K == 64);
     constexpr bool IS32 = (BLOCK_WG_K == 32);
     constexpr int PHASE_SIZE = IS64 ? 32 : 16;
+#    if (KV_CACHE_COMPRESSION != 0)
+    constexpr int PHASE_SIZE_B = PHASE_SIZE / 2;
+#    else
+    constexpr int PHASE_SIZE_B = PHASE_SIZE;
+#    endif
 
     static_assert(REG_N == 2, "block_2d_desc for b is manually unrolled by 2");
     static_assert(HEAD_SIZE % BLOCK_WG_K == 0, "K dimension must be multiple of BLOCK_WG_K");
@@ -310,7 +270,7 @@ CM_INLINE void gemm_qk(uint id_wg_m,
 
 #            pragma unroll
             for (uint i = 0; i < BLOCK_SG_M / 8; i++) {
-                cm_store_2d(sum_t.format<uint, 8, SUM_N>(), kq_exp_partial_sum, off_c + (8 * i) * pitch_c, pitch_c);
+                cm_ptr_store_2d(sum_t.format<uint, 8, SUM_N>(), kq_exp_partial_sum, off_c + (8 * i) * pitch_c, pitch_c);
             }
 #        endif
         }
@@ -340,10 +300,14 @@ CM_INLINE void gemm_qk(uint id_wg_m,
     uint base_off_a = hq * HEAD_SIZE * (uint)sizeof(half); /*q header base*/
     uint base_off_prefetch_a = base_off_a;
 
-    base_off_a += pitch_a * /*Y_offset*/ (id_wg_m * BLOCK_WG_M + id_sg_m * BLOCK_SG_M);
+    uint y_a = id_wg_m * BLOCK_WG_M + id_sg_m * BLOCK_SG_M;
+    int valid_rows_a = (y_a < M) ? (int)MYMIN((uint)BLOCK_SG_M, M - y_a) : 0;
+    base_off_a += pitch_a * /*Y_offset*/ y_a;
     uint off_a = base_off_a + /*X_offset*/ ((STRIDE - 1) * b_adjacent_between_head) * sizeof(half);
 
-    base_off_prefetch_a += pitch_a * (id_wg_m * BLOCK_WG_M + id_sg_mn * (BLOCK_WG_M / SG_MN));
+    uint y_pf_a = id_wg_m * BLOCK_WG_M + id_sg_mn * (BLOCK_WG_M / SG_MN);
+    int valid_rows_pf_a = (y_pf_a < M) ? (int)MYMIN((uint)(BLOCK_WG_M / SG_MN), M - y_pf_a) : 0;
+    base_off_prefetch_a += pitch_a * y_pf_a;
     uint off_prefetch_a = base_off_prefetch_a + ((STRIDE - 1) * b_adjacent_between_head) * sizeof(half);
 #    endif
     // M[0:16*2]xK[0:16]    // should be M[0:32*2]xK[0:16] instead ?                                                              --> 8+8 regs
@@ -402,6 +366,7 @@ CM_INLINE void gemm_qk(uint id_wg_m,
 #        else
     uint off_prefetch_b = hk * (KV_BLOCK_SIZE * HEAD_SIZE_KEY * (uint)sizeof(char));
     off_prefetch_b += offset;
+    const uint off_prefetch_b_end = off_prefetch_b + pitch_b;
 #            if (KV_CACHE_COMPRESSION == 2)
     vector<uint, KEY_LINES_PER_LOAD> offsets_scale0 = (gather_offsets_b)*HEAD_SIZE * sizeof(half) + scale_offset0;
     vector<uint, KEY_LINES_PER_LOAD> offsets_scale1 = offsets_scale0 + KEY_LINES_PER_LOAD * HEAD_SIZE * sizeof(half);
@@ -464,6 +429,7 @@ CM_INLINE void gemm_qk(uint id_wg_m,
 #        else
     uint off_prefetch_b = hk * (KV_BLOCK_SIZE * HEAD_SIZE_KEY * (uint)sizeof(half));
     off_prefetch_b += offset;
+    const uint off_prefetch_b_end = off_prefetch_b + pitch_b;
 
 #        endif
     // 0~2 M[:]xK[0:16] 2~4 K[16:32]                                                     --> 32 * 2 regs
@@ -479,9 +445,11 @@ CM_INLINE void gemm_qk(uint id_wg_m,
         cm_prefetch<CacheHint::Cached, CacheHint::Cached>(desc_prefetch_a);
         desc_prefetch_a.set_block_x(desc_prefetch_a.get_block_x() + 32);
 #    else
-        cm_prefetch_2d<BLOCK_WG_N / SG_MN, 32>(key_cache, off_prefetch_b, pitch_b);
-        off_prefetch_b += 32 * sizeof(half);
-        cm_prefetch_2d<BLOCK_WG_M / SG_MN, 32>(query, off_prefetch_a, pitch_a);
+        if (off_prefetch_b + PHASE_SIZE_B * sizeof(half) <= off_prefetch_b_end) {
+            cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, PHASE_SIZE_B>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
+            off_prefetch_b += PHASE_SIZE_B * sizeof(half);
+        }
+        cm_ptr_prefetch_2d<BLOCK_WG_M / SG_MN, 32>(query, off_prefetch_a, pitch_a, valid_rows_pf_a);
         off_prefetch_a += 32 * sizeof(half);
 #    endif
     }
@@ -516,20 +484,20 @@ CM_INLINE void gemm_qk(uint id_wg_m,
         zps_block[1].format<half, 16, 16>().select<8, 2, 16, 1>(1) = tmp_zp.format<half, 8, 32>().select<8, 1, 16, 2>(0, 1);
 #            else
         matrix<half, KEY_LINES_PER_LOAD, STRIDE> tmp_scale, tmp_zp;  // KV_BLOCK_SIZE/2
-        tmp_scale.format<uint>() = cm_load<uint, VectorSize::N8 /*(STRIDE / 2)*/>(key_cache, offsets_scale0);
+        tmp_scale.format<uint>() = cm_ptr_load<uint, VectorSize::N8 /*(STRIDE / 2)*/>(reinterpret_cast<const uint*>(key_cache), offsets_scale0);
         scales_block[0].format<half, 16, 8>().select<8, 2, 8, 1>(0) = tmp_scale.format<half, 4, 32>().select<4, 1, 16, 2>(0, 0);
         scales_block[0].format<half, 16, 8>().select<8, 2, 8, 1>(1) = tmp_scale.format<half, 4, 32>().select<4, 1, 16, 2>(0, 1);
 
         vector<uint, KEY_LINES_PER_LOAD> offsets_scale0_ = offsets_scale0 + KEY_LINES_PER_LOAD * STRIDE * sizeof(half);
-        tmp_scale.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_scale0_);
+        tmp_scale.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_scale0_);
         scales_block[1].format<half, 16, 8>().select<8, 2, 8, 1>(0) = tmp_scale.format<half, 4, 32>().select<4, 1, 16, 2>(0, 0);
         scales_block[1].format<half, 16, 8>().select<8, 2, 8, 1>(1) = tmp_scale.format<half, 4, 32>().select<4, 1, 16, 2>(0, 1);
-        tmp_zp.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_scale1);
+        tmp_zp.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_scale1);
         zps_block[0].format<half, 16, 8>().select<8, 2, 8, 1>(0) = tmp_zp.format<half, 4, 32>().select<4, 1, 16, 2>(0, 0);
         zps_block[0].format<half, 16, 8>().select<8, 2, 8, 1>(1) = tmp_zp.format<half, 4, 32>().select<4, 1, 16, 2>(0, 1);
 
         vector<uint, KEY_LINES_PER_LOAD> offsets_scale1_ = offsets_scale1 + KEY_LINES_PER_LOAD * STRIDE * sizeof(half);
-        tmp_zp.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_scale1_);
+        tmp_zp.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_scale1_);
         zps_block[1].format<half, 16, 8>().select<8, 2, 8, 1>(0) = tmp_zp.format<half, 4, 32>().select<4, 1, 16, 2>(0, 0);
         zps_block[1].format<half, 16, 8>().select<8, 2, 8, 1>(1) = tmp_zp.format<half, 4, 32>().select<4, 1, 16, 2>(0, 1);
 
@@ -547,8 +515,8 @@ CM_INLINE void gemm_qk(uint id_wg_m,
 #        else
         offsets_0 = (gather_offsets_b)*pitch_b + off_b0;
         offsets_1 = (gather_offsets_b)*pitch_b + off_b1;
-        b0_up_s8.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_0);
-        b0_down_s8.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_1);
+        b0_up_s8.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
+        b0_down_s8.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
 #        endif
     } else {
 #        ifndef CM_HAS_LSC_UNTYPED_2D
@@ -568,8 +536,8 @@ CM_INLINE void gemm_qk(uint id_wg_m,
 #        else
         offsets_0 = (gather_offsets_b)*pitch_b + off_b0;
         offsets_1 = (gather_offsets_b)*pitch_b + off_b1;
-        b0[0].format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_0);
-        b0[1].format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_1);
+        b0[0].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
+        b0[1].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
 #        endif
     } else {
 #        ifndef CM_HAS_LSC_UNTYPED_2D
@@ -690,19 +658,19 @@ CM_INLINE void gemm_qk(uint id_wg_m,
         uint channel_base_bytes = channel_base * (uint)sizeof(half);
 
         vector<uint, KEY_LINES_PER_LOAD> offsets_scale0_ch = offsets_scale0 + channel_base_bytes;
-        tmp_scale.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_scale0_ch);
+        tmp_scale.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_scale0_ch);
         scales_block[0].format<half, BLOCK_REG_K / 2, BLOCK_REG_N * 2>() = tmp_scale.format<half, BLOCK_REG_K / 2, BLOCK_REG_N * 2>();
 
         vector<uint, KEY_LINES_PER_LOAD> offsets_zp0_ch = offsets_scale0_ch + (zp_offset0 - scale_offset0);
-        tmp_zp.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_zp0_ch);
+        tmp_zp.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_zp0_ch);
         zps_block[0].format<half, BLOCK_REG_K / 2, BLOCK_REG_N * 2>() = tmp_zp.format<half, BLOCK_REG_K / 2, BLOCK_REG_N * 2>();
 
         vector<uint, KEY_LINES_PER_LOAD> offsets_scale1_ch = offsets_scale1 + channel_base_bytes;
-        tmp_scale.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_scale1_ch);
+        tmp_scale.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_scale1_ch);
         scales_block[1].format<half, BLOCK_REG_K / 2, BLOCK_REG_N * 2>() = tmp_scale.format<half, BLOCK_REG_K / 2, BLOCK_REG_N * 2>();
 
         vector<uint, KEY_LINES_PER_LOAD> offsets_zp1_ch = offsets_scale1_ch + (zp_offset1 - scale_offset1);
-        tmp_zp.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_zp1_ch);
+        tmp_zp.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_zp1_ch);
         zps_block[1].format<half, BLOCK_REG_K / 2, BLOCK_REG_N * 2>() = tmp_zp.format<half, BLOCK_REG_K / 2, BLOCK_REG_N * 2>();
     };
 #            endif
@@ -751,14 +719,17 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 else
                     desc_prefetch_a.set_block_x(desc_prefetch_a.get_block_x() + 32);
 #    else
-                // cm_prefetch<16, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(key_cache, off_prefetch_b);
-                cm_prefetch_2d<BLOCK_WG_N / SG_MN, 32>(key_cache, off_prefetch_b, pitch_b);
-                cm_prefetch_2d<BLOCK_WG_M / SG_MN, 32>(query, off_prefetch_a, pitch_a);
-                off_prefetch_b += 32 * sizeof(half);
-                if (hs == HEAD_SIZE / BLOCK_WG_K - 1)
-                    off_prefetch_a = base_off_prefetch_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
-                else
+                if (off_prefetch_b + PHASE_SIZE_B * sizeof(half) <= off_prefetch_b_end) {
+                    cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, PHASE_SIZE_B>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
+                    off_prefetch_b += PHASE_SIZE_B * sizeof(half);
+                }
+                cm_ptr_prefetch_2d<BLOCK_WG_M / SG_MN, 32>(query, off_prefetch_a, pitch_a, valid_rows_pf_a);
+                if (hs == HEAD_SIZE / BLOCK_WG_K - 1) {
+                    if (s + 1 < STRIDE)
+                        off_prefetch_a = base_off_prefetch_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
+                } else {
                     off_prefetch_a += 32 * sizeof(half);
+                }
 #    endif
 
 // load a: M[0:16*4]xK[0:16]
@@ -766,7 +737,7 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 cm_load<lsc::Normal, CacheHint::Cached, CacheHint::Cached, 0, 0>(a0.select<4, 1, BLOCK_REG_A, 1>(0).format<half>(), desc_a);
                 cm_load<lsc::Normal, CacheHint::Cached, CacheHint::Cached, 0, 32>(a0.select<4, 1, BLOCK_REG_A, 1>(4).format<half>(), desc_a);
 #    else
-                cm_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a, (id_sg_mn == 0 && s == 0));
+                cm_ptr_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a, valid_rows_a);
 
                 uint query_header_xbase = hq * HEAD_SIZE;
                 uint offset_a_x = ((STRIDE - 1) * b_adjacent_between_head + query_header_xbase) * sizeof(half);
@@ -781,8 +752,8 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 cm_load<lsc::Transpose, CacheHint::Cached, CacheHint::Cached>(b1_up_s8.format<int>(), desc_b0);
                 cm_load<lsc::Transpose, CacheHint::Cached, CacheHint::Cached>(b1_down_s8.format<int>(), desc_b1);
 #        else
-                b1_up_s8.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_0);
-                b1_down_s8.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_1);
+                b1_up_s8.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
+                b1_down_s8.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
 #        endif
 #        if (KV_CACHE_COMPRESSION == 1)
                 dec(b0_up_s8.format<int>().select<KEY_LINES_PER_LOAD * 4, 1>(), b0_down_s8.format<int>().select<KEY_LINES_PER_LOAD * 4, 1>(), b0);
@@ -799,8 +770,8 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 cm_load<lsc::Transpose, CacheHint::Cached, CacheHint::Cached>(b1[1].format<int>(), desc_b1);
 #        else
 
-                b1[0].format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_0);
-                b1[1].format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_1);
+                b1[0].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
+                b1[1].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
 #        endif
                 // if(id_sg_mn==0 && s==0) show(b0.format<half, 2, 16*16>());
                 dot(a0, b0);
@@ -822,7 +793,7 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 cm_load<lsc::Normal, CacheHint::Cached, CacheHint::Cached, 0, 0>(a0.select<4, 1, BLOCK_REG_A, 1>(0).format<half>(), desc_a);
                 cm_load<lsc::Normal, CacheHint::Cached, CacheHint::Cached, 0, 32>(a0.select<4, 1, BLOCK_REG_A, 1>(4).format<half>(), desc_a);
 #    else
-                cm_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a);
+                cm_ptr_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a, valid_rows_a);
 #    endif
 
 #    if (KV_CACHE_COMPRESSION != 0)
@@ -846,8 +817,8 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 desc_b0.set_block_x(desc_b0.get_block_x() + 8);
                 desc_b1.set_block_x(desc_b1.get_block_x() + 8);
 #        else
-                b0[0].format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_0);
-                b0[1].format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_1);
+                b0[0].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
+                b0[1].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
                 offsets_0 += 8 * sizeof(uint);  // 16 fp16, 32 int8
                 offsets_1 += 8 * sizeof(uint);
 #        endif
@@ -873,13 +844,17 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 cm_load<lsc::Normal, CacheHint::Cached, CacheHint::Cached, 0, 0>(a0.select<4, 1, BLOCK_REG_A, 1>(0).format<half>(), desc_a);
                 cm_load<lsc::Normal, CacheHint::Cached, CacheHint::Cached, 0, 32>(a0.select<4, 1, BLOCK_REG_A, 1>(4).format<half>(), desc_a);
 #    else
-                cm_prefetch_2d<BLOCK_WG_N / SG_MN, 32>(key_cache, off_prefetch_b, pitch_b);
-                cm_prefetch_2d<BLOCK_WG_M / SG_MN, 32>(query, off_prefetch_a, pitch_a);
-                off_prefetch_b += 32 * sizeof(half);
-                off_prefetch_a += 32 * sizeof(half);
+                if (off_prefetch_b + PHASE_SIZE_B * sizeof(half) <= off_prefetch_b_end) {
+                    cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, PHASE_SIZE_B>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
+                    off_prefetch_b += PHASE_SIZE_B * sizeof(half);
+                }
+                if (hs < HEAD_SIZE / BLOCK_WG_K - 1 || s + 1 < STRIDE) {
+                    cm_ptr_prefetch_2d<BLOCK_WG_M / SG_MN, 32>(query, off_prefetch_a, pitch_a, valid_rows_pf_a);
+                    off_prefetch_a += 32 * sizeof(half);
+                }
 
                 // load a: M[0:16*4]xK[32:48]
-                cm_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a);
+                cm_ptr_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a, valid_rows_a);
 #    endif
 
                 // load b: N[0:16*2]xK[32:64]
@@ -888,8 +863,11 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 cm_load<lsc::Transpose, CacheHint::Cached, CacheHint::Cached>(b0_up_s8.format<int>(), desc_b0);
                 cm_load<lsc::Transpose, CacheHint::Cached, CacheHint::Cached>(b0_down_s8.format<int>(), desc_b1);
 #        else
-                b0_up_s8.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_0);
-                b0_down_s8.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_1);
+                // Lookahead load for the next iteration's unroll 0/1; skip on the final iteration.
+                if (hs < HEAD_SIZE / BLOCK_WG_K - 1 || s + 1 < STRIDE) {
+                    b0_up_s8.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
+                    b0_down_s8.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
+                }
 #        endif
 #        if (KV_CACHE_COMPRESSION == 1)
                 dec(b1_up_s8.format<int>().select<KEY_LINES_PER_LOAD * 4, 1>(), b1_down_s8.format<int>().select<KEY_LINES_PER_LOAD * 4, 1>(), b0);
@@ -905,8 +883,8 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 cm_load<lsc::Transpose, CacheHint::Cached, CacheHint::Cached>(b1[0].format<int>(), desc_b0);
                 cm_load<lsc::Transpose, CacheHint::Cached, CacheHint::Cached>(b1[1].format<int>(), desc_b1);
 #        else
-                b1[0].format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_0);
-                b1[1].format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_1);
+                b1[0].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
+                b1[1].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
 #        endif
                 dot(a0, b0);
 #    endif
@@ -932,9 +910,10 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                     desc_a.set_block_x(desc_a.get_block_x() + BLOCK_REG_K);
                 }
 #    else
-                cm_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a);
+                cm_ptr_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a, valid_rows_a);
                 if (hs == HEAD_SIZE / BLOCK_WG_K - 1) {
-                    off_a = base_off_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
+                    if (s + 1 < STRIDE)
+                        off_a = base_off_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
                 } else {
                     off_a += BLOCK_REG_K * sizeof(half);
                 }
@@ -962,10 +941,13 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 desc_b0.set_block_x(desc_b0.get_block_x() + 8);
                 desc_b1.set_block_x(desc_b1.get_block_x() + 8);
 #        else
-                b0[0].format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_0);
-                b0[1].format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_1);
-                offsets_0 += 8 * sizeof(uint);
-                offsets_1 += 8 * sizeof(uint);
+                // Lookahead load for the next iteration's unroll 0; skip on the final iteration to avoid OOB stateless reads.
+                if (hs < HEAD_SIZE / BLOCK_WG_K - 1 || s + 1 < STRIDE) {
+                    b0[0].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
+                    b0[1].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
+                    offsets_0 += 8 * sizeof(uint);
+                    offsets_1 += 8 * sizeof(uint);
+                }
 #        endif
                 dot(a0, b1);
 #    endif
@@ -1046,18 +1028,20 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 // 2 phases with single buffer b0 (non-lsc)
 
                 // prefetch
-                cm_prefetch_2d<BLOCK_WG_N / SG_MN, PHASE_SIZE>(key_cache, off_prefetch_b, pitch_b);
-                cm_prefetch_2d<BLOCK_WG_M / SG_MN, PHASE_SIZE>(query, off_prefetch_a, pitch_a);
-                off_prefetch_b += PHASE_SIZE * sizeof(half);
+                if (off_prefetch_b + PHASE_SIZE_B * sizeof(half) <= off_prefetch_b_end) {
+                    cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, PHASE_SIZE_B>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
+                    off_prefetch_b += PHASE_SIZE_B * sizeof(half);
+                }
+                cm_ptr_prefetch_2d<BLOCK_WG_M / SG_MN, PHASE_SIZE>(query, off_prefetch_a, pitch_a, valid_rows_pf_a);
                 off_prefetch_a += PHASE_SIZE * sizeof(half);
 
                 // load a: M[0:16*4]xK[0:16]
-                cm_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a);
+                cm_ptr_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a, valid_rows_a);
 
 #        if (KV_CACHE_COMPRESSION != 0)
                 // load b once: N[0:16*2]xK[0:32], then split into 2 phases
-                b0_up_s8.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_0);
-                b0_down_s8.format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_1);
+                b0_up_s8.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
+                b0_down_s8.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
 #            if (KV_CACHE_COMPRESSION == 1)
                 dec(b0_up_s8.format<int>().select<KEY_LINES_PER_LOAD * 4, 1>(), b0_down_s8.format<int>().select<KEY_LINES_PER_LOAD * 4, 1>(), b0);
                 dot(a0, b0);
@@ -1069,8 +1053,8 @@ CM_INLINE void gemm_qk(uint id_wg_m,
 #            endif
 #        else
                 // load b: N[0:16*2]xK[0:16]
-                b0[0].format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_0);
-                b0[1].format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_1);
+                b0[0].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
+                b0[1].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
                 dot(a0, b0);
 #        endif
 
@@ -1079,18 +1063,23 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 offsets_1 += 8 * sizeof(uint);
 
                 // prefetch
-                cm_prefetch_2d<BLOCK_WG_N / SG_MN, PHASE_SIZE>(key_cache, off_prefetch_b, pitch_b);
-                cm_prefetch_2d<BLOCK_WG_M / SG_MN, PHASE_SIZE>(query, off_prefetch_a, pitch_a);
-                off_prefetch_b += PHASE_SIZE * sizeof(half);
-                if (hs == HEAD_SIZE / BLOCK_WG_K - 1)
-                    off_prefetch_a = base_off_prefetch_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
-                else
+                if (off_prefetch_b + PHASE_SIZE_B * sizeof(half) <= off_prefetch_b_end) {
+                    cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, PHASE_SIZE_B>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
+                    off_prefetch_b += PHASE_SIZE_B * sizeof(half);
+                }
+                cm_ptr_prefetch_2d<BLOCK_WG_M / SG_MN, PHASE_SIZE>(query, off_prefetch_a, pitch_a, valid_rows_pf_a);
+                if (hs == HEAD_SIZE / BLOCK_WG_K - 1) {
+                    if (s + 1 < STRIDE)
+                        off_prefetch_a = base_off_prefetch_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
+                } else {
                     off_prefetch_a += PHASE_SIZE * sizeof(half);
+                }
 
                 // load a: M[0:16*4]xK[16:32]
-                cm_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a);
+                cm_ptr_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a, valid_rows_a);
                 if (hs == HEAD_SIZE / BLOCK_WG_K - 1) {
-                    off_a = base_off_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
+                    if (s + 1 < STRIDE)
+                        off_a = base_off_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
                 } else {
                     off_a += PHASE_SIZE * sizeof(half);
                 }
@@ -1111,12 +1100,12 @@ CM_INLINE void gemm_qk(uint id_wg_m,
 #            endif
 #        else
                 // load b: N[0:16*2]xK[16:32]
-                b0[0].format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_0);
-                b0[1].format<uint>() = cm_load<uint, VectorSize::N8>(key_cache, offsets_1);
+                b0[0].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
+                b0[1].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
                 dot(a0, b0);
-#        endif
                 offsets_0 += 8 * sizeof(uint);
                 offsets_1 += 8 * sizeof(uint);
+#        endif
 #    endif
             }
         }
@@ -1278,7 +1267,7 @@ CM_INLINE void gemm_qk(uint id_wg_m,
 
 #        pragma unroll
     for (uint i = 0; i < BLOCK_SG_M / 8; i++) {
-        cm_store_2d(sum_t.select<8, 1, SUM_N, 1>(i * 8).format<uint, 8, SUM_N>(), kq_exp_partial_sum, off_c + (8 * i) * pitch_c, pitch_c);
+        cm_ptr_store_2d(sum_t.select<8, 1, SUM_N, 1>(i * 8).format<uint, 8, SUM_N>(), kq_exp_partial_sum, off_c + (8 * i) * pitch_c, pitch_c);
     }
 
 #    endif

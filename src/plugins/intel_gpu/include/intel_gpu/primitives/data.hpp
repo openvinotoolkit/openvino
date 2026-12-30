@@ -6,11 +6,13 @@
 #include <algorithm>
 #include <climits>
 #include <variant>
+
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/runtime/memory.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -18,9 +20,8 @@
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
-#include "openvino/util/memory.hpp"
-#include "openvino/core/memory_util.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
+#include "openvino/util/memory.hpp"
 #include "openvino/util/mmap_object.hpp"
 #include "primitive.hpp"
 #include "transformations/convert_precision.hpp"
@@ -38,9 +39,7 @@ bool is_alloc_host_accessible(const cldnn::allocation_type& alloc_type) {
 void copy_to_dst_mem(cldnn::memory::ptr mem_ptr, const uint8_t* data_ptr) {
     if (is_alloc_host_accessible(mem_ptr->get_allocation_type())) {
         size_t data_size = mem_ptr->size();
-        std::memcpy(reinterpret_cast<uint8_t*>(mem_ptr->buffer_ptr()),
-                    data_ptr,
-                    data_size);
+        std::memcpy(reinterpret_cast<uint8_t*>(mem_ptr->buffer_ptr()), data_ptr, data_size);
     } else {
         auto& strm = mem_ptr->get_engine()->get_service_stream();
         mem_ptr->copy_from(strm, data_ptr);
@@ -53,8 +52,8 @@ namespace cldnn {
 
 class WeightsMemory {
 public:
-    WeightsMemory(std::shared_ptr<const ov::Model> model,
-                  std::shared_ptr<ov::intel_gpu::GpuWeightlessCacheMap> cache_attr_map = nullptr) : weights_memory(model) {
+    WeightsMemory(std::shared_ptr<const ov::Model> model, std::shared_ptr<ov::intel_gpu::GpuWeightlessCacheMap> cache_attr_map = nullptr)
+        : weights_memory(model) {
         fill_offset_to_constant_map(model, cache_attr_map);
     }
 
@@ -63,23 +62,19 @@ public:
     constant_memory_ptr get_constant_buf(size_t bin_offset, size_t original_size) {
         if (std::holds_alternative<std::shared_ptr<ov::MappedMemory>>(weights_memory)) {
             auto mapped_memory = std::get<std::shared_ptr<ov::MappedMemory>>(weights_memory);
-            return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(
-                mapped_memory->data() + bin_offset,
-                original_size,
-                mapped_memory);
+            return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mapped_memory->data() + bin_offset, original_size, mapped_memory);
         }
         auto model_ptr = std::get<std::shared_ptr<const ov::Model>>(weights_memory);
         auto const_it = offset_to_constant_map.find(bin_offset);
         if (const_it == offset_to_constant_map.end()) {
             OPENVINO_THROW("Constant with bin_offset ", bin_offset, " not found in the model");
         }
-            auto const_ptr = const_it->second;
-            return const_ptr;
+        auto const_ptr = const_it->second;
+        return const_ptr;
     }
 
 private:
-    void fill_offset_to_constant_map(std::shared_ptr<const ov::Model> model,
-                                     std::shared_ptr<ov::intel_gpu::GpuWeightlessCacheMap> cache_attr_map = nullptr) {
+    void fill_offset_to_constant_map(std::shared_ptr<const ov::Model> model, std::shared_ptr<ov::intel_gpu::GpuWeightlessCacheMap> cache_attr_map = nullptr) {
         const auto& ops = model->get_ops();
 
         if (cache_attr_map != nullptr && !cache_attr_map->empty()) {
@@ -121,11 +116,7 @@ struct reorder_replication {
 };
 
 struct weightless_cache_manager {
-    void set_constant_info(size_t bin_offset,
-                           size_t original_size,
-                           ov::element::Type original_dtype,
-                           ov::element::Type curr_dtype,
-                           ov::Shape shape) {
+    void set_constant_info(size_t bin_offset, size_t original_size, ov::element::Type original_dtype, ov::element::Type curr_dtype, ov::Shape shape) {
         this->bin_offset = bin_offset;
         this->original_size = original_size;
         this->original_dtype = original_dtype;
@@ -216,12 +207,11 @@ struct weightless_cache_manager {
                 copy_to_dst_mem(dst_mem, reinterpret_cast<const uint8_t*>(cptr->get_data_ptr()));
             } else {
                 auto shared_buf = std::get<shared_mapped_memory_ptr>(constant_ptr);
-                copy_to_dst_mem(dst_mem, shared_buf->get_ptr<uint8_t>());
+                copy_to_dst_mem(dst_mem, shared_buf->data_as<uint8_t>());
             }
         }
         return true;
     }
-
 
 private:
     bool do_weightless_caching = false;
@@ -242,9 +232,7 @@ private:
         return do_precision_conversion || should_run_reorder();
     }
 
-    void run_transformations(engine& engine,
-                             memory::ptr dst_mem,
-                             constant_memory_ptr constant_ptr) {
+    void run_transformations(engine& engine, memory::ptr dst_mem, constant_memory_ptr constant_ptr) {
         std::shared_ptr<ov::op::v0::Constant> transformed_constant = nullptr;
 
         // Note: this works only until the data is copied to dst_mem.
@@ -258,8 +246,7 @@ private:
                 return reinterpret_cast<const uint8_t*>(cptr->get_data_ptr());
             }
             auto shared_buf = std::get<shared_mapped_memory_ptr>(constant_ptr);
-            return shared_buf->get_ptr<uint8_t>();
-
+            return shared_buf->data_as<uint8_t>();
         };
 
         // Note: this works only until the data is copied to dst_mem.
@@ -276,8 +263,7 @@ private:
                 orig_constant = std::get<std::shared_ptr<ov::op::v0::Constant>>(constant_ptr);
             } else {
                 auto shared_buf = std::get<shared_mapped_memory_ptr>(constant_ptr);
-                orig_constant =
-                    std::make_shared<ov::op::v0::Constant>(original_dtype, shape, get_intermediate_data(), shared_buf);
+                orig_constant = std::make_shared<ov::op::v0::Constant>(original_dtype, shape, get_intermediate_data(), shared_buf);
             }
 
             ov::ParameterVector inputParams;
@@ -305,17 +291,14 @@ private:
             memory::ptr input_mem = engine.allocate_memory(*reorder_rep.input_layout, allocation_type, false);
 
             if (is_alloc_host_accessible(allocation_type)) {
-                std::memcpy(reinterpret_cast<uint8_t*>(input_mem->buffer_ptr()),
-                            get_intermediate_data(),
-                            get_current_data_size());
+                std::memcpy(reinterpret_cast<uint8_t*>(input_mem->buffer_ptr()), get_intermediate_data(), get_current_data_size());
             } else {
                 auto& strm = engine.get_service_stream();
                 input_mem->copy_from(strm, get_intermediate_data());
             }
 
             reorder_rep.reorder->input = {input_info("input")};
-            topology topology(input_layout("input", *reorder_rep.input_layout),
-                              *reorder_rep.reorder);
+            topology topology(input_layout("input", *reorder_rep.input_layout), *reorder_rep.reorder);
 
             ExecutionConfig config;
             config.set_property(ov::intel_gpu::optimize_data(false));
@@ -353,7 +336,9 @@ struct data : public primitive_base<data> {
     /// @param mem @ref memory object which contains data.
     /// @note If memory is attached by memory::attach(), the attached buffer should be valid till network build.
     data(const primitive_id& id, memory::ptr mem, bool skip_device_transfer = false)
-        : primitive_base(id, {}), mem(std::move(mem)), _skip_device_transfer(skip_device_transfer) {
+        : primitive_base(id, {}),
+          mem(std::move(mem)),
+          _skip_device_transfer(skip_device_transfer) {
         cache_info = std::make_shared<weightless_cache_manager>();
     }
 
@@ -371,13 +356,14 @@ struct data : public primitive_base<data> {
     memory::ptr mem;
 
     /// @brief Whether transfer_memory_to_device skips this node (e.g. OTD partial upload).
-    bool skip_device_transfer() const { return _skip_device_transfer; }
+    bool skip_device_transfer() const {
+        return _skip_device_transfer;
+    }
 
 private:
     bool _skip_device_transfer = false;
 
 public:
-
     std::shared_ptr<weightless_cache_manager> cache_info;
 
     size_t hash() const override {
@@ -434,8 +420,10 @@ public:
         ib >> make_data(&data_size, sizeof(size_t));
 
         OPENVINO_ASSERT(data_size == output_layout.bytes_count(),
-               "[GPU] Corrupt cache blob: data_size=", data_size,
-               ", expected=", output_layout.bytes_count());
+                        "[GPU] Corrupt cache blob: data_size=",
+                        data_size,
+                        ", expected=",
+                        output_layout.bytes_count());
 
         bool weightless_caching = false;
         ib >> weightless_caching;
@@ -481,8 +469,7 @@ public:
                     // new data into it (the OTHER buffer's event is waited, but that
                     // event was submitted after waiting for THIS buffer's previous
                     // event, so this buffer is always free by the time we reuse it).
-                    const layout staging_layout{{static_cast<int64_t>(DATA_BLOCK_SIZE)},
-                                                data_types::u8, format::bfyx};
+                    const layout staging_layout{{static_cast<int64_t>(DATA_BLOCK_SIZE)}, data_types::u8, format::bfyx};
                     auto host_buf1 = eng.allocate_memory(staging_layout, allocation_type::usm_host, false);
                     auto host_buf2 = eng.allocate_memory(staging_layout, allocation_type::usm_host, false);
                     bool buf_flag = true;
@@ -492,8 +479,7 @@ public:
                     while (dst_offset < data_size) {
                         const bool is_blocking = false;
                         const size_t src_offset = 0;
-                        size_t copy_size =
-                            (data_size > (dst_offset + DATA_BLOCK_SIZE)) ? DATA_BLOCK_SIZE : (data_size - dst_offset);
+                        size_t copy_size = (data_size > (dst_offset + DATA_BLOCK_SIZE)) ? DATA_BLOCK_SIZE : (data_size - dst_offset);
                         if (buf_flag) {
                             ib >> make_data(static_cast<uint8_t*>(host_buf1->buffer_ptr()), copy_size);
                             if (ev2 != nullptr) {
