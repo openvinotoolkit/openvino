@@ -4,10 +4,11 @@
   "signature_hash": "391fe92c2ec33482",
   "title": "Hugging Face Hub 429 rate limit fails PyTorch model-hub tests",
   "category": "External Service",
-  "count": 6,
+  "count": 7,
   "first_seen": "2026-08-27T16:46:44Z",
-  "last_seen": "2026-12-02T15:33:32Z",
+  "last_seen": "2026-12-30T12:15:00Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52733591811",
     "https://github.com/openvinotoolkit/openvino/actions/runs/46897268372",
     "https://github.com/openvinotoolkit/openvino/actions/runs/46895778769",
     "https://github.com/openvinotoolkit/openvino/actions/runs/41683559401",
@@ -16,6 +17,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/33081710335"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/39486",
     "https://github.com/openvinotoolkit/openvino/pull/40419",
     "https://github.com/openvinotoolkit/openvino/pull/40358",
     "https://github.com/openvinotoolkit/openvino/pull/38197",
@@ -24,8 +26,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/37616"
   ],
   "recent_timestamps": [
-    "2026-12-02T15:33:32Z",
-    "2026-12-02T15:16:28.184Z"
+    "2026-12-30T12:15:00Z"
   ],
   "rerun_search_string": "We had to rate limit you, you hit the quota"
 }
