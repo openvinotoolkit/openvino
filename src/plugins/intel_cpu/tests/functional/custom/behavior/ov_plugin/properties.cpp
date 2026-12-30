@@ -7,6 +7,8 @@
 
 #include "utils/precision_support.h"
 #include "utils/properties_test.hpp"
+#include "common_test_utils/common_utils.hpp"
+#include "common_test_utils/subgraph_builders/conv_pool_relu.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/core.hpp"
@@ -16,6 +18,7 @@
 #include "internal_properties.hpp"
 
 #include <algorithm>
+#include <filesystem>
 
 namespace {
 
@@ -338,5 +341,63 @@ TEST_F(OVClassConfigTestCPU, smoke_PluginCheckCPUDeviceArchitecture) {
     ASSERT_EQ(value.as<std::string>(), "riscv");
 #endif
 }
+
+#ifdef CPU_DEBUG_CAPS
+void set_dump_ir_env(const std::string& value) {
+#    ifdef _WIN32
+    _putenv_s("OV_CPU_DUMP_IR", value.c_str());
+#    else
+    setenv("OV_CPU_DUMP_IR", value.c_str(), 1);
+#    endif
+}
+
+class TransformationDumpDirTestCPU : public ::testing::Test {
+protected:
+    const std::filesystem::path root =
+        std::filesystem::absolute(ov::test::utils::generateTestFilePrefix() + "_transformation_dump");
+    const std::filesystem::path dump_dir = root / "dump";
+    ov::Core core;  // keeps the plugin, and so its dump counters, loaded between compiles
+
+    // An existing dump directory lets a relative name such as '..' resolve through it.
+    void SetUp() override {
+        std::filesystem::create_directories(dump_dir);
+    }
+
+    void TearDown() override {
+        set_dump_ir_env("");
+        std::filesystem::remove_all(root);
+    }
+
+    // Counts the IR files dumped to <dump_dir>/<single directory>/.
+    size_t compile_and_count_contained_dumps(const std::string& model_name) {
+        set_dump_ir_env("dir=" + dump_dir.string() + " transformations=prelpt");
+        core.compile_model(ov::test::utils::make_conv_pool_relu(),
+                           "CPU",
+                           ov::trace_model_info(std::map<std::string, std::string>{{"model_name", model_name}}));
+        return std::count_if(std::filesystem::recursive_directory_iterator(root),
+                             std::filesystem::recursive_directory_iterator(),
+                             [this](const std::filesystem::directory_entry& entry) {
+                                 return entry.is_regular_file() && entry.path().parent_path().parent_path() == dump_dir;
+                             });
+    }
+};
+
+TEST_F(TransformationDumpDirTestCPU, smoke_RelativePathInModelNameStaysInDumpDirectory) {
+    EXPECT_EQ(compile_and_count_contained_dumps("../outside"), 2);
+}
+
+TEST_F(TransformationDumpDirTestCPU, smoke_ParentDirectoryAsModelNameStaysInDumpDirectory) {
+    EXPECT_EQ(compile_and_count_contained_dumps(".."), 2);
+}
+
+TEST_F(TransformationDumpDirTestCPU, smoke_AbsolutePathAsModelNameStaysInDumpDirectory) {
+    EXPECT_EQ(compile_and_count_contained_dumps((root / "absolute").string()), 2);
+}
+
+TEST_F(TransformationDumpDirTestCPU, smoke_ModelNamesSharingDirectoryKeepAllDumps) {
+    EXPECT_EQ(compile_and_count_contained_dumps("shared/name"), 2);
+    EXPECT_EQ(compile_and_count_contained_dumps("shared_name"), 4);
+}
+#endif  // CPU_DEBUG_CAPS
 
 } // namespace

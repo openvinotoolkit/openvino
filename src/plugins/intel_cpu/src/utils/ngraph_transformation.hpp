@@ -20,6 +20,7 @@
 
 #    include "debug_caps_config.h"
 #    include "openvino/util/file_util.hpp"
+#    include "utils/node_dumper.h"
 #    include "utils/platform.h"
 
 namespace ov::intel_cpu {
@@ -75,10 +76,16 @@ private:
     void dump(const std::string&& postfix) {
         static std::unordered_map<std::string, int> numPerModel;
         const std::filesystem::path dir{config.dumpIR.dir};
+        // a model name like '../x' must not move the dumps out of the dump directory
+        auto modelDirName = model->get_friendly_name();
+        formatNodeName(modelDirName);
+        if (modelDirName == "." || modelDirName == "..") {
+            modelDirName = "_";
+        }
         // include model name to a path so more than one model can be dumped without overriding dumps of each other
-        const std::filesystem::path dumpDir{dir / model->get_friendly_name()};
+        const std::filesystem::path dumpDir{dir / modelDirName};
         // add a serial number to the prefix to ensure the correct order in 'ls' output
-        auto& num = numPerModel[model->get_friendly_name()];
+        auto& num = numPerModel[modelDirName];
         const std::filesystem::path irFileName{"ir_" + std::to_string(num) + '_' + infoMap.at(type).name + postfix};
         // fullPath example: intel_cpu_dump/<model_name>/ir_0_preLpt_in.xml
         const auto fullPath = dumpDir / irFileName;
