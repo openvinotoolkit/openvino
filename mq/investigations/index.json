@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 748,
+  "total": 749,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -8103,6 +8103,17 @@
       "category": "Flaky Test",
       "signature_hash": "888e75100389da06",
       "pr_number": "41500"
+    },
+    {
+      "investigation_id": "2026-12-30-10-49-28-745-52719320844",
+      "run_id": "52719320844",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52719320844",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-30T10:49:28Z",
+      "title": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams gets 2 streams instead of 4 on Windows CPU func tests",
+      "category": "Code Issue",
+      "signature_hash": "df2a595ac3748d88",
+      "pr_number": "41509"
     }
   ]
 }

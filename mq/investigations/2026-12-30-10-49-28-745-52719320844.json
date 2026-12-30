@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-30-10-49-28-745-52719320844",
+  "timestamp": "2026-12-30T10:49:28Z",
+  "run_id": "52719320844",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52719320844",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41509",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41509",
+  "author": "mryzhov",
+  "category": "Code Issue",
+  "title": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams gets 2 streams instead of 4 on Windows CPU func tests",
+  "signature": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams Expected equality numThreads num_streams|Code Issue",
+  "signature_hash": "df2a595ac3748d88",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "parallel test runner reports 1 failed test: CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams (PERF_COUNT=YES), two EXPECT_EQ failures with numThreads=4 vs compiled model ov::num_streams=2"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "aggregate status job failed because the CPU functional tests job failed"
+    }
+  ],
+  "key_errors": [
+    "core_threading_tests.cpp(71): error: Expected equality of these values:\n  static_cast<int32_t>(numThreads)\n    Which is: 4\n  compiledModel.get_property(ov::num_streams)\n    Which is: 2",
+    "[ FAILED ] CPU/CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams/targetDevice=CPU_config=PERF_COUNT=YES_ (114 ms)",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The test sets ov::num_streams to 4 (numThreads) for the CPU plugin and asserts that the compiled model reports 4 streams. On the aks-win-8-cores-16gb-test runner the plugin reports 2, and both EXPECT_EQ checks fail the same way in the same run. The stream count is computed from host processor topology in cpu_streams_calculation.cpp, so the test assumes a topology the runner does not provide. The PR changes only CI workflows, a Dockerfile tag, docs and sample build scripts, and does not touch the CPU plugin or this test, so the PR diff does not explain the change. The exact code path that reduces 4 to 2 was not reproduced, so the root cause is not confirmed.",
+  "reproduction_steps": "On a Windows host with a comparable processor topology (8 logical CPUs, 16 GB), build OpenVINO with the CPU plugin and tests, then run: install/tests/ov_cpu_func_tests.exe --gtest_filter=*CoreThreadingCpuMultiAppThreadSyncTest*smoke_CpuExecNetworkMultiAppThreadSyncWithStreams*",
+  "recommended_actions": [
+    "Print the host processor topology (proc_type_table, n_threads) and the streams result from cpu_streams_calculation.cpp on the failing runner to confirm the 4 to 2 reduction.",
+    "If the runner topology cannot grant 4 streams, make the test derive its expected stream count from the requested value and the host capability instead of hard-coding numThreads, or skip the stream assertion when the host cannot provide it.",
+    "Check whether master shows the same failure for this test on the same runner pool before blocking the merge queue on this PR, since the PR does not change CPU plugin code.",
+    "Route to a human for triage: the root cause in the plugin stream calculation is not verified."
+  ],
+  "prevention_strategies": "Do not assert a fixed stream count from a host-dependent plugin property in functional tests. Derive expectations from the host topology or from the value the plugin reports at compile time.",
+  "historical_context": "No pattern record has this signature. Related records in mq/patterns (099f84cf324f62da, 9a33a1bb95efe59d, 9ccdd0e30ddfa489) are Flaky Test crash or exit-code signatures for other CoreThreading tests and do not match this num_streams assertion. Not seen before in this database."
+}
