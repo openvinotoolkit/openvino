@@ -112,7 +112,7 @@ TEST_P(MulticlassNmsDynamicConsumerGPUTest, OutputsFollowRuntimeBoxCount) {
     }
 }
 
-TEST(MulticlassNmsDynamicConsumerGPU, OutputZeroOnlyHandlesEmptyFirstInference) {
+TEST(smoke_MulticlassNmsDynamicConsumerGPU, OutputZeroOnlyHandlesEmptyFirstInference) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     auto boxes = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, 4});
     auto scores = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 1, -1});
@@ -171,6 +171,9 @@ TEST(MulticlassNmsDynamicConsumerGPU, RemoteOutputHandlesEmptyAndNonemptyFirstIn
     auto model = std::make_shared<ov::Model>(ov::OutputVector{nms->output(0)}, ov::ParameterVector{boxes, scores});
     auto remote_context = core.get_default_context(ov::test::utils::DEVICE_GPU);
     auto compiled = core.compile_model(model, remote_context, ov::hint::inference_precision(ov::element::f32));
+    if (!compiled.get_context().is<ov::intel_gpu::ocl::ClContext>()) {
+        GTEST_SKIP() << "This test requires an OpenCL-compatible USM context";
+    }
     auto gpu_context = compiled.get_context().as<ov::intel_gpu::ocl::ClContext>();
 
     auto run_sequence = [&](const std::vector<std::pair<size_t, size_t>>& input_shapes) -> void {

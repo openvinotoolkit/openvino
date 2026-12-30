@@ -91,7 +91,6 @@ TEST_F(CompatibilityStringGPU, PreviousBlobLayoutRequirementsAreUnsupported) {
     const std::string blob_token = "blob=5";
     const auto blob_version = requirements.find(blob_token);
     ASSERT_NE(blob_version, std::string::npos);
-    requirements.replace(schema_version, std::string("meta=1.1").size(), "meta=1.0");
     // Remove the whole blob token together with a single adjacent delimiter to keep the
     // descriptor well-formed (avoid ";;" or leading ';' like "desc=[;rt=...]").
     const auto blob_len = blob_token.size();
@@ -247,7 +246,7 @@ TEST_F(CompatibilityStringGPU, ImportRejectsCorruptedDescriptorHeader) {
     // is parsed. This protects serialized condition primitives after their payload layout changes.
     {
         std::string corrupted = original;
-        const uint32_t previous_version = 2;
+        const uint32_t previous_version = 4;
         std::memcpy(&corrupted[version_offset], &previous_version, sizeof(previous_version));
         std::stringstream blob(corrupted);
         EXPECT_THROW((void)core.import_model(blob, ov::test::utils::DEVICE_GPU), ov::Exception);
