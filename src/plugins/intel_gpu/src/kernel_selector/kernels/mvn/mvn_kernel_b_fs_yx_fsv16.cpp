@@ -256,10 +256,10 @@ bool MVNKernel_b_fs_yx_fsv16::CanUseSinglePassStats(const mvn_params& params) {
 KernelsData MVNKernel_b_fs_yx_fsv16::GetSinglePassStatsKernelsData(const mvn_params& params) const {
     constexpr size_t rows_per_sg = 8;
     constexpr size_t max_stats_groups = 1024;
-    constexpr size_t finalize_parts = 16;
     const std::string stats_kernel_name = "mvn_gpu_b_fs_yx_fsv16_stats";
 
     auto dispatchData = SetDefaultForMulti(params);
+    const size_t finalize_parts = std::max<size_t>(1, std::min<size_t>(16, params.engineInfo.maxWorkGroupSize / fsv));
     const size_t items_num = params.outputs[0].X().v * params.outputs[0].Y().v * params.outputs[0].Z().v;
     const size_t f_blocks = CeilDiv(params.outputs[0].Feature().v, fsv);
     const size_t batch = params.outputs[0].Batch().v;
