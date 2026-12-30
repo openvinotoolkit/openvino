@@ -9,7 +9,7 @@
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/shape_of.hpp"
-#include "openvino/op/util/sub_graph_base.hpp"
+#include "openvino/op/util/mp_collective_base.hpp"
 #include "transformations/utils/utils.hpp"
 
 using namespace std;
@@ -51,6 +51,9 @@ bool nodes_are_equal(const std::shared_ptr<Node>& lhs,
     if (!lhs->get_control_dependents().empty() || !lhs->get_control_dependencies().empty())
         return false;
     if (!rhs->get_control_dependents().empty() || !rhs->get_control_dependencies().empty())
+        return false;
+    // a collective is a call the other ranks join: merging two on one rank leaves that rank a call short
+    if (ov::is_type<ov::op::util::MPCollectiveBase>(lhs))
         return false;
     // skip comparing rt_info. example: fused_name may have different strings
     // compare inputs: should be same Output<Node> or equal constants
@@ -145,7 +148,9 @@ bool shape_of_upgrade(const shared_ptr<Model>& model) {
                     rewritten = shape_of_upgrade(sub_graph) || rewritten;
             }
         } else if (auto v1_shape_of = ov::as_type_ptr<v0::ShapeOf>(op)) {
-            auto v3_shape_of = std::make_shared<ov::op::v3::ShapeOf>(v1_shape_of->input_value(0), element::i64);
+            // keep the output type: a type-relaxed v0::ShapeOf may already produce i32
+            auto v3_shape_of = std::make_shared<ov::op::v3::ShapeOf>(v1_shape_of->input_value(0),
+                                                                     v1_shape_of->get_output_element_type(0));
             v3_shape_of->set_friendly_name(v1_shape_of->get_friendly_name());
             ov::replace_output_update_name(v1_shape_of, v3_shape_of);
             rewritten = true;

@@ -1,0 +1,25 @@
+ir_version: 6
+graph {
+  node {
+    input: "input"
+    input: "weights"
+    input: ""
+    input: ""
+    input: "past"
+    output: "output"
+    output: "present"
+    op_type: "Attention"
+    domain: "com.microsoft"
+    attribute { name: "num_heads" i: 1 type: INT }
+    attribute { name: "do_rotary" i: 1 type: INT }
+    attribute { name: "rotary_embedding_dim" i: 32 type: INT }
+  }
+  name: "attention_rotary_past"
+  input { name: "input" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 2 } dim { dim_value: 64 } } } } }
+  input { name: "weights" type { tensor_type { elem_type: 1 shape { dim { dim_value: 64 } dim { dim_value: 192 } } } } }
+  input { name: "past" type { tensor_type { elem_type: 1 shape { dim { dim_value: 2 } dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_value: 3 } dim { dim_value: 64 } } } } }
+  output { name: "output" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 2 } dim { dim_value: 64 } } } } }
+  output { name: "present" type { tensor_type { elem_type: 1 shape { dim { dim_value: 2 } dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_value: 5 } dim { dim_value: 64 } } } } }
+}
+opset_import { version: 11 }
+opset_import { domain: "com.microsoft" version: 1 }

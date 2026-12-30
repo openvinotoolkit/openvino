@@ -341,6 +341,10 @@ void find_params_by_channel(const T* src,
             min = std::min(min, tmp);
         }
         float temp_scale = (max - min) / integer_range;
+#if defined(OPENVINO_ARCH_X86_64) && !defined(HAVE_AVX2) && !defined(HAVE_AVX512F)
+        // Match the SIMD scale calculation in the x64 scalar fallback.
+        temp_scale = (max - min) * (1.0F / integer_range);
+#endif
         if (temp_scale == 0) {
             temp_scale = 0.0001F;
         }
@@ -478,9 +482,16 @@ void quantize_by_channel(const T* src,
     for (; j < hidden_dims; j++) {
         for (size_t i = 0; i < seq_dim; i++) {
             float tmp = src[i * src_stride + j];
+#if defined(OPENVINO_ARCH_X86_64) && !defined(HAVE_AVX2) && !defined(HAVE_AVX512F)
+            // Requantizing a partial page must use the same FMA and nearest-even rounding
+            // as the SIMD path. Clamp in floating point before narrowing to a nibble.
+            tmp = std::nearbyint(std::fma(tmp, 1.0F / scale[j], zp[j]));
+            uint8_t src_val = static_cast<uint8_t>(std::clamp(tmp, 0.0F, 15.0F));
+#else
             tmp = std::round(tmp / scale[j] + zp[j]);
             uint8_t src_val = std::min(static_cast<uint8_t>(15), static_cast<uint8_t>(tmp));
             src_val = std::max(static_cast<uint8_t>(0), static_cast<uint8_t>(tmp));
+#endif
             uint8_t dst_val = j % 2 == 0 ? 0 : dst[i * dst_stride + j / 2];
             dst_val = insert_half_byte(dst_val, src_val, static_cast<uint8_t>(j % 2));
             dst[i * dst_stride + j / 2] = dst_val;
@@ -543,8 +554,13 @@ void quant_u4(const T* src, void* dst, size_t n, float& scale, float& zp) {
 #endif
     for (; i < n; i++) {
         float tmp = src[i];
+#if defined(OPENVINO_ARCH_X86_64) && !defined(HAVE_AVX2) && !defined(HAVE_AVX512F)
+        tmp = std::nearbyint(std::fma(tmp, 1.0F / scale, zp));
+        uint8_t src_val = static_cast<uint8_t>(std::clamp(tmp, 0.0F, 15.0F));
+#else
         uint8_t src_val = std::min(static_cast<uint8_t>(15), static_cast<uint8_t>(std::round(tmp / scale + zp)));
         src_val = std::max(static_cast<uint8_t>(0), static_cast<uint8_t>(std::round(tmp / scale + zp)));
+#endif
         uint8_t dst_val = i % 2 == 0 ? 0 : dst_ptr[i / 2];
         dst_val = insert_half_byte(dst_val, src_val, static_cast<uint8_t>(i % 2));
         dst_ptr[i / 2] = dst_val;
@@ -845,6 +861,47 @@ void attn_dequant_by_channel_kernel(const void* src,
             dst[i * dst_stride + j + 1] = (tmp1 - zp[j + 1]) * scale[j + 1];
         }
     }
+}
+
+/// @brief Dequantizes `n` consecutive by-token rows of D elements. A row is a sequence of groups of `group_size`
+/// elements (0: one group per row), each stored as `[scale f32][zero point f32][group data]` (i8: `[scale f32][group
+/// data]`), so a row takes `D / sub_byte_multiplier + params_size * groups` bytes. Row r is written to dst + r *
+/// dst_stride.
+template <typename TDST, ov::element::Type_t PREC>
+void attn_dequant_rows_by_token(const void* src, TDST* dst, size_t n, size_t D, size_t group_size, size_t dst_stride) {
+    constexpr size_t sub_byte_multiplier = get_sub_byte_multiplier(PREC);
+    constexpr size_t params_size = sizeof(float) * (PREC == ov::element::i8 ? 1 : 2);
+    const size_t gs = group_size ? group_size : D;
+    const auto* s = static_cast<const uint8_t*>(src);
+    for (size_t r = 0; r < n; r++) {
+        size_t src_offset = 0;
+        for (size_t d = 0; d < D; d += gs) {
+            const auto* params = reinterpret_cast<const float*>(s + src_offset);
+            attn_dequant_kernel<TDST, PREC>(s + src_offset + params_size, dst + r * dst_stride + d, gs, params);
+            src_offset += gs / sub_byte_multiplier + params_size;
+        }
+        s += src_offset;
+    }
+}
+
+/// @brief Dequantizes `n` rows of D elements of a by-channel page (u8 / u4), starting at row `first_row`: the page is
+/// `f32 scale[D] | f32 zero point[D] | data[page rows, D]`. Row r is written to dst + r * dst_stride.
+template <typename TDST, ov::element::Type_t PREC>
+void attn_dequant_page_rows_by_channel(const void* page,
+                                       TDST* dst,
+                                       size_t first_row,
+                                       size_t n,
+                                       size_t D,
+                                       size_t dst_stride) {
+    static_assert(ov::intel_cpu::any_of(PREC, ov::element::u8, ov::element::u4),
+                  "by-channel quantization is u8 / u4 only");
+    constexpr size_t sub_byte_multiplier = get_sub_byte_multiplier(PREC);
+    const auto* scales = static_cast<const float*>(page);
+    const float* zps = scales + D;
+    const auto* data = reinterpret_cast<const uint8_t*>(zps + D);
+    const size_t row_stride = D / sub_byte_multiplier;
+    attn_dequant_by_channel_kernel<TDST,
+                                   PREC>(data + first_row * row_stride, dst, n, D, row_stride, dst_stride, scales, zps);
 }
 
 #if defined(HAVE_SVE)

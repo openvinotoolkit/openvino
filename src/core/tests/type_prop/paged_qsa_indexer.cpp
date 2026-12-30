@@ -185,6 +185,27 @@ TEST(type_prop, paged_qsa_indexer_rejects_invalid_types_and_arity) {
                  NodeValidationFailure);
 }
 
+TEST(type_prop, paged_qsa_indexer_allows_different_activation_and_cache_precisions) {
+    auto inputs = make_paged_qsa_indexer_inputs();
+    for (const auto idx : {PagedQSAIndexer::InputIdx::INDEX_KEY_CACHE,
+                           PagedQSAIndexer::InputIdx::INDEX_BLOCK_ROPE_CACHE,
+                           PagedQSAIndexer::InputIdx::BLOCK_INDEX_KEYS_CACHE}) {
+        inputs[idx] = std::make_shared<Parameter>(element::f16, inputs[idx].get_partial_shape());
+    }
+
+    EXPECT_NO_THROW(std::ignore = std::make_shared<PagedQSAIndexer>(inputs, make_paged_qsa_indexer_config()));
+}
+
+TEST(type_prop, paged_qsa_indexer_rejects_different_cache_precisions) {
+    auto inputs = make_paged_qsa_indexer_inputs();
+    inputs[PagedQSAIndexer::InputIdx::INDEX_KEY_CACHE] =
+        std::make_shared<Parameter>(element::f16,
+                                    inputs[PagedQSAIndexer::InputIdx::INDEX_KEY_CACHE].get_partial_shape());
+
+    EXPECT_THROW(std::ignore = std::make_shared<PagedQSAIndexer>(inputs, make_paged_qsa_indexer_config()),
+                 NodeValidationFailure);
+}
+
 TEST(type_prop, paged_qsa_indexer_effective_scale_defaults_to_inverse_sqrt_head_dim) {
     auto config = make_paged_qsa_indexer_config();
     // scale = 0 selects 1 / sqrt(indexer_head_dim) = 1 / 2 for D_idx = 4.

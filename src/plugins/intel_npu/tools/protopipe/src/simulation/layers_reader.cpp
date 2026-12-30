@@ -7,7 +7,7 @@
 #include "utils/error.hpp"
 #include "utils/logger.hpp"
 
-OpenVINOLayersReader& getOVReader() {
+static OpenVINOLayersReader& getOVReader() {
     static OpenVINOLayersReader reader;
     return reader;
 }
