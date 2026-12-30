@@ -1,4 +1,3 @@
-//
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -35,6 +34,11 @@ public:
                                               cv::GCompileArgs&& ref_compiler_args, cv::GCompileArgs&& tgt_compiler_args);
     std::shared_ptr<PipelinedCompiled> compilePipelined(DummySources&& ref_sources, DummySources&& tgt_sources,
                                                         cv::GCompileArgs&& ref_compile_args, cv::GCompileArgs&& tgt_compile_args);
+
+protected:
+    // Keep the base (sources, compile_args) overloads visible next to the ref/tgt ones above (-Woverloaded-virtual).
+    using Simulation::compilePipelined;
+    using Simulation::compileSync;
 
 private:
     Options m_opts;

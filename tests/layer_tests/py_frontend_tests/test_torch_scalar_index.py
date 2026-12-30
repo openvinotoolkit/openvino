@@ -46,7 +46,8 @@ def test_scalar_advanced_index(capture, pattern, vector_index):
     j = torch.tensor([0, 2]) if vector_index else torch.tensor(2)
     inputs = (x, i, j)
     program = torch.export.export(model, inputs) if capture == "export" else torch.jit.script(model)
-    converted = ov.convert_model(program, example_input=inputs if capture == "script" else None)
+    converted = ov.convert_model(program, example_input=inputs if capture == "script" else None,
+                                 dynamo=capture == "export")
     expected = model(*inputs).numpy()
     assert converted.output(0).get_partial_shape().rank.get_length() == expected.ndim
     compiled = ov.Core().compile_model(converted, "CPU")

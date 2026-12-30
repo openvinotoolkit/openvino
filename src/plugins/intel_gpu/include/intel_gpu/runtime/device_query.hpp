@@ -47,6 +47,7 @@ private:
 struct lightweight_device {
     std::string map_id;    ///< Detector's own id for the device (this library's ".N").
     device_info info;      ///< Device info populated without engine/context construction.
+    bool verified_single_ocl_device = false;
 };
 
 // Cheap device enumeration for pre-construction dispatch: lists the devices this build's

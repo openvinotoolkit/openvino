@@ -146,12 +146,19 @@ KERNEL(quantize_ref)(
     const int output_high_offset = INPUT4_GET_INDEX_SAFE(b, of, y, x);
 #endif
 
+#if INPUT0_IS_FP
     INPUT0_COMPUTE_TYPE val = DECODE_INPUT0_COMPUTE_TYPE(input[input_offset]);
-
-    INPUT0_COMPUTE_TYPE  input_low_val  = TO_INPUT0_COMPUTE_TYPE(input_low[input_low_offset]);
-    INPUT0_COMPUTE_TYPE  input_high_val  = TO_INPUT0_COMPUTE_TYPE(input_high[input_high_offset]);
-    INPUT0_COMPUTE_TYPE  output_low_val  = TO_INPUT0_COMPUTE_TYPE(output_low[output_low_offset]);
-    INPUT0_COMPUTE_TYPE  output_high_val  = TO_INPUT0_COMPUTE_TYPE(output_high[output_high_offset]);
+    INPUT0_COMPUTE_TYPE input_low_val = TO_INPUT0_COMPUTE_TYPE(input_low[input_low_offset]);
+    INPUT0_COMPUTE_TYPE input_high_val = TO_INPUT0_COMPUTE_TYPE(input_high[input_high_offset]);
+    INPUT0_COMPUTE_TYPE output_low_val = TO_INPUT0_COMPUTE_TYPE(output_low[output_low_offset]);
+    INPUT0_COMPUTE_TYPE output_high_val = TO_INPUT0_COMPUTE_TYPE(output_high[output_high_offset]);
+#else
+    float val = convert_float(input[input_offset]);
+    float input_low_val = convert_float(DECODE_INPUT1_COMPUTE_TYPE(input_low[input_low_offset]));
+    float input_high_val = convert_float(DECODE_INPUT2_COMPUTE_TYPE(input_high[input_high_offset]));
+    float output_low_val = convert_float(DECODE_INPUT3_COMPUTE_TYPE(output_low[output_low_offset]));
+    float output_high_val = convert_float(DECODE_INPUT4_COMPUTE_TYPE(output_high[output_high_offset]));
+#endif
 
     if (val <= input_low_val)
     {
