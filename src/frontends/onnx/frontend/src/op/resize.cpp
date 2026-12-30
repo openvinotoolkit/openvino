@@ -6,9 +6,12 @@
 #include "core/operator_set.hpp"
 #include "exceptions.hpp"
 #include "openvino/core/validation_util.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/interpolate.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/slice.hpp"
 #include "utils/common.hpp"
 using namespace ov::op;
 
@@ -116,18 +119,39 @@ bool is_bilinear_pillow_compatible(const ov::frontend::onnx::Node& node, const I
            node.get_attribute_value<int64_t>("exclude_outside", 0) == 1;
 }
 
-// BILINEAR_PILLOW takes exactly two axes, so batch and channels must not be resized. Only the batch size may be
-// unknown: ONNX Runtime never resizes it in a 4D linear Resize, but the second dimension can be the height (NHWC).
+// Returns how many leading sizes are copied from the shape of data, as in Concat(Shape(data, end=2), [height, width]).
+size_t count_sizes_copied_from_shape(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& sizes) {
+    const auto concat = ov::as_type_ptr<v0::Concat>(sizes.get_node_shared_ptr());
+    const auto slice = concat ? ov::as_type_ptr<v8::Slice>(concat->get_input_node_shared_ptr(0)) : nullptr;
+    if (!slice || slice->get_output_partial_shape(0).is_dynamic() ||
+        !ov::is_type<v3::ShapeOf>(slice->get_input_node_ptr(0)) ||
+        slice->get_input_node_ptr(0)->input_value(0) != data) {
+        return 0;
+    }
+    const auto start = ov::util::get_constant_from_source(slice->input_value(1));
+    const auto step = ov::util::get_constant_from_source(slice->input_value(3));
+    const auto copied_from_start = start && step && start->cast_vector<int64_t>() == std::vector<int64_t>{0} &&
+                                   step->cast_vector<int64_t>() == std::vector<int64_t>{1};
+    return copied_from_start ? ov::shape_size(slice->get_output_shape(0)) : 0;
+}
+
+// BILINEAR_PILLOW takes exactly two axes, so the other sizes can be dropped only if they are proven to resize nothing.
 bool resizes_only_last_two_dims(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& sizes) {
     const auto& data_shape = data.get_partial_shape();
     ov::PartialShape target_shape;
-    return data_shape.size() == 4 && ov::util::evaluate_as_partial_shape(sizes, target_shape) &&
-           target_shape.size() == 4 && target_shape[0].compatible(data_shape[0]) && data_shape[1].is_static() &&
-           target_shape[1] == data_shape[1];
+    if (!ov::util::evaluate_as_partial_shape(sizes, target_shape) || target_shape.size() != data_shape.size()) {
+        return false;
+    }
+    for (size_t i = count_sizes_copied_from_shape(data, sizes); i + 2 < data_shape.size(); ++i) {
+        if (data_shape[i].is_dynamic() || target_shape[i] != data_shape[i]) {
+            return false;
+        }
+    }
+    return true;
 }
 
-// Without downscaling, antialias changes nothing and LINEAR_ONNX is faster. The sizes end with height and width whether
-// or not they include the leading dimensions.
+// Without downscaling, antialias changes nothing, so the conversion to LINEAR_ONNX is already correct. The sizes end
+// with height and width whether or not they include the leading dimensions.
 bool may_downscale(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& sizes) {
     const auto& data_shape = data.get_partial_shape();
     ov::PartialShape target_shape;
@@ -164,9 +188,8 @@ ov::OutputVector resize(const ov::frontend::onnx::Node& node) {
         axis = common::normalize_axis(node.get_description(), axis, data_rank);
     }
 
-    // Pillow modes are not optimized above 4D or available for integer data on every device, so keep LINEAR_ONNX there.
-    if (data_rank.is_static() && data_rank.get_length() <= 4 && data.get_element_type().is_real() &&
-        is_bilinear_pillow_compatible(node, attrs) && may_downscale(data, scale_or_sizes)) {
+    if (data_rank.is_static() && data_rank.get_length() >= 2 && is_bilinear_pillow_compatible(node, attrs) &&
+        may_downscale(data, scale_or_sizes)) {
         const auto rank = data_rank.get_length();
         const std::vector<int64_t> last_two_axes{rank - 2, rank - 1};
         if (axes_attr.empty() && resizes_only_last_two_dims(data, scale_or_sizes)) {

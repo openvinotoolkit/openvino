@@ -2843,13 +2843,15 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_down_sizes_linear_antialias_dynamic
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_sizes_linear_antialias_interpolate_mode) {
     using InterpolateMode = op::v11::Interpolate::InterpolateMode;
-    const auto get_mode = [](const PartialShape& shape, const element::Type& type) {
+    const auto convert = [](const std::string& model_name, const PartialShape& shape, const element::Type& type) {
         ov::frontend::FrontEnd::Ptr front_end;
-        const auto input_model = load_model("resize18_down_sizes_linear_antialias_axes.onnx", &front_end);
+        const auto input_model = load_model(model_name, &front_end);
         const auto input = input_model->get_place_by_tensor_name("X");
         input_model->set_partial_shape(input, shape);
         input_model->set_element_type(input, type);
-        const auto model = front_end->convert(input_model);
+        return front_end->convert(input_model);
+    };
+    const auto get_mode = [](const std::shared_ptr<Model>& model) {
         const auto node = model->get_results().at(0)->get_input_node_shared_ptr(0);
         const auto interpolate = ov::as_type_ptr<op::v11::Interpolate>(node);
         OPENVINO_ASSERT(interpolate, "Expected Interpolate-11, got: ", node);
@@ -2857,12 +2859,28 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_sizes_linear_antialias_interpolate_
     };
 
     // The model resizes the last two dimensions to 2x3.
-    EXPECT_EQ(get_mode({1, 1, 5, 8}, element::f32), InterpolateMode::BILINEAR_PILLOW);
-    EXPECT_EQ(get_mode({1, 1, -1, -1}, element::f32), InterpolateMode::BILINEAR_PILLOW);
-    EXPECT_EQ(get_mode({1, 1, 5, 2}, element::f32), InterpolateMode::BILINEAR_PILLOW);
-    EXPECT_EQ(get_mode({1, 1, 2, 2}, element::f32), InterpolateMode::LINEAR_ONNX);
-    EXPECT_EQ(get_mode({1, 1, 1, 5, 8}, element::f32), InterpolateMode::LINEAR_ONNX);
-    EXPECT_EQ(get_mode({1, 1, 5, 8}, element::u8), InterpolateMode::LINEAR_ONNX);
+    const std::string axes_model = "resize18_down_sizes_linear_antialias_axes.onnx";
+    EXPECT_EQ(get_mode(convert(axes_model, {1, 1, 5, 8}, element::f32)), InterpolateMode::BILINEAR_PILLOW);
+    EXPECT_EQ(get_mode(convert(axes_model, {1, 1, -1, -1}, element::f32)), InterpolateMode::BILINEAR_PILLOW);
+    EXPECT_EQ(get_mode(convert(axes_model, {1, 1, 5, 2}, element::f32)), InterpolateMode::BILINEAR_PILLOW);
+    EXPECT_EQ(get_mode(convert(axes_model, {1, 1, 1, 5, 8}, element::f32)), InterpolateMode::BILINEAR_PILLOW);
+    EXPECT_EQ(get_mode(convert(axes_model, {1, 1, 5, 8}, element::u8)), InterpolateMode::BILINEAR_PILLOW);
+    EXPECT_EQ(get_mode(convert(axes_model, {1, 1, 2, 2}, element::f32)), InterpolateMode::LINEAR_ONNX);
+
+    // The model requests the constant sizes {1, 1, 2, 3}, so a dynamic batch may have to be resized to 1.
+    const auto fixed_batch = convert("resize18_down_sizes_linear_antialias.onnx", {-1, 1, 5, 8}, element::f32);
+    EXPECT_EQ(get_mode(fixed_batch), InterpolateMode::LINEAR_ONNX);
+    EXPECT_EQ(fixed_batch->get_output_partial_shape(0), (PartialShape{1, 1, 2, 3}));
+
+    // Here the batch size is copied from the shape of the input, so it cannot change.
+    const auto same_batch =
+        convert("resize18_down_sizes_linear_antialias_dynamic_batch.onnx", {-1, 2, 2, 5}, element::f32);
+    EXPECT_EQ(get_mode(same_batch), InterpolateMode::BILINEAR_PILLOW);
+
+    // Here it is copied from the shape of another input, so it can change.
+    const auto other_batch =
+        convert("resize18_down_sizes_linear_antialias_other_batch.onnx", {-1, 2, 2, 5}, element::f32);
+    EXPECT_EQ(get_mode(other_batch), InterpolateMode::LINEAR_ONNX);
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_shape) {
