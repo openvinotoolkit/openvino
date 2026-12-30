@@ -5,9 +5,11 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <string>
+#include <vector>
 
 #include "graph_context.h"
 #include "node.h"
@@ -42,6 +44,9 @@ private:
 
     // RDFT executor
     std::shared_ptr<RDFTExecutor> rdft_executor = nullptr;
+    // Twiddles of the last used frame size, reused across frames and inferences
+    std::vector<std::vector<float>> m_twiddles;
+    int64_t m_twiddles_frame_size = 0;
     bool m_is_frame_size_const = false;
     bool m_is_frame_step_const = false;
 
