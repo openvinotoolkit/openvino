@@ -316,19 +316,32 @@ public:
                 return false;
             }
 
-            // This constraint helps to avoid detection of other Gathers that do not perform RIC
+            // This constraint helps to avoid detection of other Gathers that do not perform RIC.
+            // RIC keeps the data shape, so batch_dims must be 0 and indices 1-D.
             const auto& data_shape = m.get_match_root()->input(0).get_partial_shape();
-            if (shape_size(order->get_shape()) == 1 || axis_value < 0 || axis_value >= data_shape.rank().get_length() ||
+            if (ov::as_type_ptr<v8::Gather>(gather)->get_batch_dims() != 0 || order->get_shape().size() != 1 ||
+                shape_size(order->get_shape()) == 1 || axis_value < 0 || axis_value >= data_shape.rank().get_length() ||
                 data_shape[axis_value].is_dynamic() ||
                 shape_size(order->get_shape()) != static_cast<size_t>(data_shape[axis_value].get_length())) {
                 return false;
             }
 
-            // Check that all order values are unique, otherwise it is not RIC
-            const auto& order_values = order->cast_vector<int64_t>();
-            std::set<int64_t> unique_values(order_values.cbegin(), order_values.cend());
-            if (unique_values.size() != order_values.size()) {
-                return false;
+            // Check that the order is a permutation of [0, axis_dim), otherwise it is not RIC.
+            // Negative values are normalized as Gather does.
+            const auto axis_dim = static_cast<int64_t>(data_shape[axis_value].get_length());
+            auto order_values = order->cast_vector<int64_t>();
+            std::vector<bool> seen(axis_dim, false);
+            for (auto& value : order_values) {
+                if (value < -axis_dim || value >= axis_dim) {
+                    return false;
+                }
+                if (value < 0) {
+                    value += axis_dim;
+                }
+                if (seen[value]) {
+                    return false;
+                }
+                seen[value] = true;
             }
             ric_attr::init(output, order_values, axis_value);
             add_node_with_inputs_to_vector(gather, nodes_to_fuse);
