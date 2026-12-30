@@ -41,18 +41,6 @@ using namespace ::tests;
 
 namespace {
 const std::string no_bias = "";
-template<typename T>
-T kahan_summation(std::vector<T> &input) {
-    T sum = 0;
-    T c = 0;
-    for (T x : input) {
-        T y = x - c;
-        T t = sum + y;
-        c = (t - sum) - y;
-        sum = t;
-    }
-    return sum;
-}
 }  // namespace
 
 template <typename InputT>
@@ -194,7 +182,7 @@ VVVF<OutputT> reference_convolve(VVVVF<InputT> &input, VVVVF<WeightsT> &filter,
                             }
                         }
                     }
-                    // Kahan summation, identical to kahan_summation().
+                    // Kahan summation.
                     AccT sum = 0;
                     AccT c = 0;
                     for (size_t i = 0; i < n; ++i) {

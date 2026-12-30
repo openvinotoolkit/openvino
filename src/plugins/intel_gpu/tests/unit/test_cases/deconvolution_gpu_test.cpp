@@ -45,18 +45,6 @@ struct deconvolution_traits<ov::float16> {
     using accumulator_type = float;
 };
 
-template<typename T>
-T kahan_summation(std::vector<T> &input) {
-    T sum = 0;
-    T c = 0;
-    for (T x : input) {
-        T y = x - c;
-        T t = sum + y;
-        c = (t - sum) - y;
-        sum = t;
-    }
-    return sum;
-}
 
 template <typename InputT, typename WeightsT, typename OutputT, typename AccumulatorT = typename deconvolution_traits<InputT>::accumulator_type>
 VVVF<OutputT> reference_deconvolution(
@@ -144,7 +132,7 @@ VVVF<OutputT> reference_deconvolution(
     for (size_t oz = 0; oz < static_cast<size_t>(out_z); ++oz) {
         for (size_t oy = 0; oy < static_cast<size_t>(out_y); ++oy) {
             for (size_t ox = 0; ox < static_cast<size_t>(out_x); ++ox) {
-                // Inlined Kahan summation (same operations and order as kahan_summation).
+                // Inlined Kahan summation (Kahan summation).
                 AccumulatorT sum = 0;
                 AccumulatorT comp = 0;
                 for (const auto& tz : taps_z[oz]) {
