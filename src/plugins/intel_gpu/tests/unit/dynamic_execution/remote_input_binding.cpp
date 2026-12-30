@@ -11,9 +11,10 @@
 #include "openvino/runtime/intel_gpu/properties.hpp"
 #include "test_utils.h"
 
-// A static remote input bound by the previous inference of a request is not prepared again. These cases must still read the
-// tensor the request is given: new contents of the same tensor, a tensor replaced by set_tensor, and two requests that share
-// one network and bind different tensors. A tensor of another shape is checked before it is used.
+// A remote input bound by the previous inference of a request is not prepared again. These cases must still read the tensor
+// the request is given: new contents of the same tensor, a tensor replaced by set_tensor, and two requests that share one
+// network and bind different tensors. A tensor of another shape is checked before it is used on a static port, and bound
+// again on a dynamic port, also when set_shape() kept its buffer.
 namespace {
 
 const ov::Shape shape{1, 16};
@@ -24,29 +25,34 @@ protected:
 #ifdef OV_GPU_WITH_SYCL_RT
         GTEST_SKIP() << "RemoteTensor is not supported with SYCL runtime yet";
 #endif
-        auto a = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
-        auto b = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        compile(shape);
+    }
+
+    void compile(const ov::PartialShape& port_shape) {
+        auto a = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, port_shape);
+        auto b = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, port_shape);
         auto add = std::make_shared<ov::op::v1::Add>(a, b);
         model = std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{a, b});
         context = core.get_default_context("GPU");
         compiled_model = core.compile_model(model, context, ov::hint::inference_precision(ov::element::f32), ov::num_streams(1));
     }
 
-    ov::RemoteTensor make_input(float value) {
-        auto tensor = context.create_tensor(ov::element::f32, shape);
+    ov::RemoteTensor make_input(float value, const ov::Shape& tensor_shape = shape) {
+        auto tensor = context.create_tensor(ov::element::f32, tensor_shape);
         fill(tensor, value);
         return tensor;
     }
 
     static void fill(ov::RemoteTensor& tensor, float value) {
-        ov::Tensor host(ov::element::f32, shape);
+        ov::Tensor host(ov::element::f32, tensor.get_shape());
         std::fill_n(host.data<float>(), host.get_size(), value);
         tensor.copy_from(host);
     }
 
-    static void infer_and_check(ov::InferRequest& request, float expected) {
+    static void infer_and_check(ov::InferRequest& request, float expected, const ov::Shape& expected_shape = shape) {
         request.infer();
         auto output = request.get_output_tensor(0);
+        ASSERT_EQ(output.get_shape(), expected_shape);
         const auto* data = output.data<const float>();
         for (size_t i = 0; i < output.get_size(); ++i) {
             ASSERT_FLOAT_EQ(data[i], expected) << "index " << i;
@@ -169,6 +175,84 @@ TEST_F(remote_input_binding, smaller_shape_with_user_queue) {
     out.copy_to(host);
     for (size_t i = 0; i < host.get_size(); ++i) {
         ASSERT_FLOAT_EQ(host.data<const float>()[i], -1.0f) << "index " << i;
+    }
+}
+
+class remote_input_binding_dynamic : public remote_input_binding {
+protected:
+    void SetUp() override {
+#ifdef OV_GPU_WITH_SYCL_RT
+        GTEST_SKIP() << "RemoteTensor is not supported with SYCL runtime yet";
+#endif
+        compile(ov::PartialShape{1, -1});
+    }
+};
+
+TEST_F(remote_input_binding_dynamic, same_tensor_new_contents) {
+    auto request = compiled_model.create_infer_request();
+    auto a = make_input(1.0f);
+    request.set_input_tensor(0, a);
+    request.set_input_tensor(1, make_input(10.0f));
+    infer_and_check(request, 11.0f);
+    infer_and_check(request, 11.0f);
+    fill(a, 2.0f);
+    infer_and_check(request, 12.0f);
+}
+
+// A smaller set_shape() keeps the buffer, so only the shape shows that the network still holds the previous view.
+TEST_F(remote_input_binding_dynamic, same_tensor_smaller_shape) {
+    auto request = compiled_model.create_infer_request();
+    auto a = make_input(1.0f);
+    auto b = make_input(10.0f);
+    request.set_input_tensor(0, a);
+    request.set_input_tensor(1, b);
+    infer_and_check(request, 11.0f);
+    const ov::Shape smaller{1, 8};
+    a.set_shape(smaller);
+    b.set_shape(smaller);
+    fill(a, 2.0f);
+    fill(b, 20.0f);
+    infer_and_check(request, 22.0f, smaller);
+    infer_and_check(request, 22.0f, smaller);
+    a.set_shape(shape);
+    b.set_shape(shape);
+    fill(a, 3.0f);
+    fill(b, 30.0f);
+    infer_and_check(request, 33.0f);
+}
+
+// A larger set_shape() reallocates the tensor; set back to the shape it was bound with, it is backed by another new buffer.
+TEST_F(remote_input_binding_dynamic, same_tensor_reallocated) {
+    auto request = compiled_model.create_infer_request();
+    auto a = make_input(1.0f);
+    auto b = make_input(10.0f);
+    request.set_input_tensor(0, a);
+    request.set_input_tensor(1, b);
+    infer_and_check(request, 11.0f);
+    const ov::Shape larger{1, 64};
+    a.set_shape(larger);
+    b.set_shape(larger);
+    fill(a, 2.0f);
+    fill(b, 20.0f);
+    infer_and_check(request, 22.0f, larger);
+    a.set_shape({1, 128});
+    a.set_shape(larger);
+    fill(a, 3.0f);
+    infer_and_check(request, 23.0f, larger);
+}
+
+TEST_F(remote_input_binding_dynamic, requests_sharing_network) {
+    auto first = compiled_model.create_infer_request();
+    auto second = compiled_model.create_infer_request();
+    const ov::Shape smaller{1, 8};
+    first.set_input_tensor(0, make_input(1.0f));
+    first.set_input_tensor(1, make_input(10.0f));
+    second.set_input_tensor(0, make_input(2.0f, smaller));
+    second.set_input_tensor(1, make_input(20.0f, smaller));
+    for (int i = 0; i < 3; ++i) {
+        SCOPED_TRACE("round " + std::to_string(i));
+        infer_and_check(first, 11.0f);
+        infer_and_check(second, 22.0f, smaller);
     }
 }
 
