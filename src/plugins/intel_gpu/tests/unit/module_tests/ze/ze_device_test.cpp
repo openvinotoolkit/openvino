@@ -8,6 +8,7 @@
 
 #include "intel_gpu/runtime/device.hpp"
 #include "intel_gpu/runtime/memory_caps.hpp"
+#include "runtime/device_arch.hpp"
 #include "runtime/ze/ze_device_detector.hpp"
 #include "runtime/ze/ze_device.hpp"
 #include "runtime/ze/ze_ocl_interop.hpp"
@@ -231,6 +232,42 @@ TEST(ze_devices_test, user_device_initialization_not_implemented) {
 	ASSERT_TRUE(user_device.handle() != nullptr);
 
 	ASSERT_ANY_THROW(device_detector.get_available_devices(nullptr, user_device.handle(), 0, std::numeric_limits<int>::max() /* ignore sub-devices */));
+}
+
+TEST(ze_devices_test, arch_from_gfx_ver_mapping) {
+	EXPECT_EQ(arch_from_gfx_ver(0x10DE, gfx_version{9, 0, 0}), gpu_arch::unknown);
+	EXPECT_EQ(arch_from_gfx_ver(INTEL_VENDOR_ID, gfx_version{0, 0, 0}), gpu_arch::unknown);
+	EXPECT_EQ(arch_from_gfx_ver(INTEL_VENDOR_ID, gfx_version{9, 0, 0}), gpu_arch::gen9);
+	EXPECT_EQ(arch_from_gfx_ver(INTEL_VENDOR_ID, gfx_version{11, 0, 0}), gpu_arch::gen11);
+	EXPECT_EQ(arch_from_gfx_ver(INTEL_VENDOR_ID, gfx_version{12, 0, 0}), gpu_arch::xe_lp);
+	EXPECT_EQ(arch_from_gfx_ver(INTEL_VENDOR_ID, gfx_version{12, 50, 0}), gpu_arch::xe_hp);
+	EXPECT_EQ(arch_from_gfx_ver(INTEL_VENDOR_ID, gfx_version{12, 55, 0}), gpu_arch::xe_hpg);
+	EXPECT_EQ(arch_from_gfx_ver(INTEL_VENDOR_ID, gfx_version{12, 60, 0}), gpu_arch::xe_hpc);
+	EXPECT_EQ(arch_from_gfx_ver(INTEL_VENDOR_ID, gfx_version{12, 70, 0}), gpu_arch::xe_hpg);
+	EXPECT_EQ(arch_from_gfx_ver(INTEL_VENDOR_ID, gfx_version{12, 74, 0}), gpu_arch::xe_hpg);
+	EXPECT_EQ(arch_from_gfx_ver(INTEL_VENDOR_ID, gfx_version{20, 4, 0}), gpu_arch::xe2);
+	EXPECT_EQ(arch_from_gfx_ver(INTEL_VENDOR_ID, gfx_version{30, 0, 0}), gpu_arch::xe3);
+	EXPECT_EQ(arch_from_gfx_ver(INTEL_VENDOR_ID, gfx_version{35, 10, 0}), gpu_arch::xe3p);
+}
+
+TEST(ze_devices_test, detected_intel_device_has_known_arch) {
+	ze::ze_device_detector device_detector;
+	const bool initialize = false;
+	auto devices = device_detector.get_available_devices(nullptr, nullptr, 0, std::numeric_limits<int>::max(), initialize);
+
+	if (devices.empty())
+		GTEST_SKIP() << "No available devices found";
+
+	for (const auto& device : devices) {
+		const auto& info = device.second->get_info();
+		if (info.vendor_id == INTEL_VENDOR_ID && info.gfx_ver.major >= 9) {
+			const auto expected_arch = arch_from_gfx_ver(info.vendor_id, info.gfx_ver);
+			EXPECT_EQ(info.arch, expected_arch);
+			if (expected_arch != gpu_arch::unknown) {
+				EXPECT_NE(info.arch, gpu_arch::unknown);
+			}
+		}
+	}
 }
 
 #endif  // OV_GPU_WITH_ZE_RT

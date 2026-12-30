@@ -16,7 +16,7 @@ namespace ov::intel_gpu::ocl {
 class TPRecording {
 public:
     TPRecording() = default;
-    TPRecording(const TPRecording&) : TPRecording() {}
+    TPRecording(const TPRecording& /*unused*/) : TPRecording() {}
     TPRecording& operator=(const TPRecording&) = delete;
     ~TPRecording();
 
