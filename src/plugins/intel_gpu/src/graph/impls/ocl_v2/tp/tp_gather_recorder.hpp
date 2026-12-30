@@ -22,7 +22,7 @@ namespace ov::intel_gpu::ocl {
 class TPGatherRecorder {
 public:
     TPGatherRecorder() = default;
-    TPGatherRecorder(const TPGatherRecorder&) : TPGatherRecorder() {}
+    TPGatherRecorder(const TPGatherRecorder& /*unused*/) : TPGatherRecorder() {}
     TPGatherRecorder& operator=(const TPGatherRecorder&) = delete;
 
     /// `out` is the destination on rank 0 and ignored elsewhere. `model_queue`

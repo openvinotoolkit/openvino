@@ -7,6 +7,7 @@
 #include "intel_gpu/runtime/device.hpp"
 
 #include <list>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +25,8 @@ public:
                                                                     int ctx_device_id = 0,
                                                                     int target_tile_id = -1,
                                                                     bool initialize_devices = false);
+
+    static std::optional<device_info> try_get_single_probe_device();
 
 private:
     static std::vector<device::ptr> create_device_list();
