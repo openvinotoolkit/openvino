@@ -12,7 +12,7 @@
 
 #include <gtest/gtest.h>
 
-#include "intel_npu/common/network_metadata.hpp"
+#include "intel_npu/utils/network_metadata.hpp"
 #include "openvino/core/except.hpp"
 
 using intel_npu::IODescriptor;

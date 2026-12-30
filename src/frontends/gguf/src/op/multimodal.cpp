@@ -5,6 +5,7 @@
 #include "op_table.hpp"
 #include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convert_like.hpp"
@@ -12,7 +13,9 @@
 #include "openvino/op/divide.hpp"
 #include "openvino/op/floor_mod.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/gather_elements.hpp"
 #include "openvino/op/greater.hpp"
+#include "openvino/op/greater_eq.hpp"
 #include "openvino/op/group_conv.hpp"
 #include "openvino/op/interpolate.hpp"
 #include "openvino/op/less.hpp"
@@ -110,6 +113,13 @@ OutputVector translate_conv_transpose_1d(const NodeContext& context) {
     const auto stride = context.get_attribute<int64_t>("stride");
     FRONT_END_OP_CONVERSION_CHECK(stride > 0, "CONV_TRANSPOSE_1D requires a positive stride");
     auto w = context.get_input(0), x = context.get_input(1);
+    // llama.cpp graphs carry rank-4 [1,IC,OC,K] weights and [1,1,IC,T] input (ggml asserts a matrix input).
+    const bool rank4 = x.get_partial_shape().rank() == 4;
+    const auto lead = i64_const({0});
+    if (w.get_partial_shape().rank() == 4)
+        w = std::make_shared<ov::op::v0::Squeeze>(w, lead);
+    if (rank4)
+        x = std::make_shared<ov::op::v0::Squeeze>(x, lead);
     FRONT_END_OP_CONVERSION_CHECK(w.get_partial_shape().rank() == 3 && x.get_partial_shape().rank() == 3,
                                   "CONV_TRANSPOSE_1D expects [IC,OC,K] weights and [B,IC,T] input");
     if (w.get_element_type() != x.get_element_type())
@@ -123,7 +133,9 @@ OutputVector translate_conv_transpose_1d(const NodeContext& context) {
                                                               ov::CoordinateDiff{0, 0},
                                                               ov::CoordinateDiff{0, 0},
                                                               ov::Strides{1, 1});
-    auto result = std::make_shared<ov::op::v0::Squeeze>(convolution, axis);
+    ov::Output<ov::Node> result = std::make_shared<ov::op::v0::Squeeze>(convolution, axis);
+    if (rank4)
+        result = std::make_shared<ov::op::v0::Unsqueeze>(result, lead);
     return rename_outputs_with_suffix({result}, context.get_name());
 }
 
@@ -160,7 +172,9 @@ OutputVector translate_upscale(const NodeContext& context) {
     return rename_outputs_with_suffix({result}, context.get_name());
 }
 
-OutputVector translate_conv_2d(const NodeContext& context) {
+namespace {
+
+OutputVector conv_2d(const NodeContext& context, bool depthwise) {
     num_inputs_check(context, 2, 2);
     const auto p = context.get_attribute<std::vector<int64_t>>("conv_params");
     FRONT_END_OP_CONVERSION_CHECK(p.size() == 6, "CONV_2D requires sx,sy,px,py,dx,dy");
@@ -176,7 +190,7 @@ OutputVector translate_conv_2d(const NodeContext& context) {
     const auto dilation = ov::Strides{size_t(p[5]), size_t(p[4])};
     const auto auto_pad =
         context.get_attribute<bool>("same_padding", false) ? ov::op::PadType::SAME_UPPER : ov::op::PadType::EXPLICIT;
-    if (context.get_attribute<bool>("depthwise", false)) {
+    if (depthwise) {
         const auto shape = w.get_partial_shape();
         FRONT_END_OP_CONVERSION_CHECK(shape.rank() == 4 && shape[1] == 1,
                                       "Depthwise CONV_2D expects [channels, 1, height, width] weights");
@@ -200,6 +214,17 @@ OutputVector translate_conv_2d(const NodeContext& context) {
     return rename_outputs_with_suffix(
         {std::make_shared<ov::op::v1::Convolution>(x, w, strides, pads, pads, dilation, auto_pad)},
         context.get_name());
+}
+
+}  // namespace
+
+OutputVector translate_conv_2d(const NodeContext& context) {
+    return conv_2d(context, context.get_attribute<bool>("depthwise", false));
+}
+
+// GGML_OP_CONV_2D_DW (conv_2d_dw_direct): [C, 1, KH, KW] weights, same "conv_params" as CONV_2D.
+OutputVector translate_conv_2d_dw(const NodeContext& context) {
+    return conv_2d(context, true);
 }
 
 OutputVector translate_win_part(const NodeContext& context) {
@@ -264,8 +289,32 @@ OutputVector translate_win_unpart(const NodeContext& context) {
 
 OutputVector translate_get_rel_pos(const NodeContext& context) {
     num_inputs_check(context, 2, 2);
-    FRONT_END_OP_CONVERSION_CHECK(context.get_op_case() == 1, "Indexed relative positions require case 1");
     using namespace ov::op;
+    if (context.get_op_case() == 2) {
+        // Per-query distance table [B, H, T, extent + 1] gathered by query-key distance [B, 1, T, K]:
+        // distances outside [0, extent) select the fallback column `extent`.
+        const auto table = context.get_input(0);
+        auto distance = context.get_input(1);
+        if (distance.get_element_type() != ov::element::i64)
+            distance = std::make_shared<v0::Convert>(distance, ov::element::i64);
+        const auto& table_shape = table.get_partial_shape();
+        FRONT_END_OP_CONVERSION_CHECK(table_shape.rank() == 4 && table_shape[1].is_static(),
+                                      "Relative distance gather requires a rank-4 table with static heads");
+        const auto extent = i64_const({context.get_attribute<int64_t>("relative_extent")});
+        auto valid = std::make_shared<v1::LogicalAnd>(std::make_shared<v1::GreaterEqual>(distance, i64_const({0})),
+                                                      std::make_shared<v1::Less>(distance, extent));
+        auto indices = std::make_shared<v1::Select>(valid, distance, extent);
+        auto distance_shape = std::make_shared<v3::ShapeOf>(distance);
+        auto shape = std::make_shared<v0::Concat>(
+            OutputVector{std::make_shared<v8::Gather>(distance_shape, i64_const({0}), i64_const({0})),
+                         i64_const({table_shape[1].get_length()}),
+                         std::make_shared<v8::Gather>(distance_shape, i64_const({2, 3}), i64_const({0}))},
+            0);
+        return rename_outputs_with_suffix(
+            {std::make_shared<v6::GatherElements>(table, std::make_shared<v3::Broadcast>(indices, shape), 3)},
+            context.get_name());
+    }
+    FRONT_END_OP_CONVERSION_CHECK(context.get_op_case() == 1, "Indexed relative positions require case 1 or 2");
     auto table = context.get_input(0), indices = context.get_input(1);
     const auto& c = i64_const;
     // The table is a weight, so its width is known at conversion time.
