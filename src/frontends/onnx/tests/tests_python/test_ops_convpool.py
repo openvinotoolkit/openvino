@@ -258,6 +258,22 @@ def test_2d_conv_transpose():
     )
 
 
+@pytest.mark.parametrize(
+    ("auto_pad", "expected"),
+    [
+        ("SAME_UPPER", [[1, 4], [6, 20]]),
+        ("SAME_LOWER", [[20, 16], [24, 16]]),
+        ("NOTSET", [[20, 16], [24, 16]]),
+    ],
+)
+def test_conv_transpose_odd_padding_with_output_shape(auto_pad, expected):
+    # Cropping the full 3x3 result to 2x2 removes one row and one column.
+    data = np.array([[[[1, 2], [3, 4]]]], dtype=np.float32)
+    weights = np.array([[[[1, 2], [3, 4]]]], dtype=np.float32)
+    result = import_and_compute_conv(data, weights, transpose=True, auto_pad=auto_pad, output_shape=[2, 2])
+    np.testing.assert_array_equal(result, [[expected]])
+
+
 def test_pad_opset_1():
     inputs = np.ones((2, 2), dtype=np.float32)
     outputs = np.pad(inputs, pad_width=1, mode="constant")

@@ -214,8 +214,8 @@ ov::OutputVector conv_transpose(const ov::frontend::onnx::Node& node) {
             const int64_t total_pad =
                 std::max<int64_t>(0, (in_size - 1) * stride + adj + (kernel_size - 1) * dilation + 1 - out_size);
 
-            // Distribute padding: for NOTSET/EXPLICIT, put more on head when odd
-            // (ONNX Runtime default for non-SAME modes)
+            // For odd totals, SAME_UPPER puts the extra element at the end.
+            // SAME_LOWER and NOTSET put it at the beginning.
             pads_begin[i] = auto_pad_type == ov::op::PadType::SAME_UPPER ? total_pad / 2 : total_pad - total_pad / 2;
             pads_end[i] = total_pad - pads_begin[i];
         }
