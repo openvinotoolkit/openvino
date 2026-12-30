@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-30-19-35-19-280-52808939924",
+  "timestamp": "2026-12-30T19:35:19Z",
+  "run_id": "52808939924",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52808939924",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "39486",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39486",
+  "author": "Somay-kousis",
+  "category": "Code Issue",
+  "title": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams gets 2 streams instead of 4 on Windows CPU func tests",
+  "signature": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams Expected equality numThreads num_streams|Code Issue",
+  "signature_hash": "df2a595ac3748d88",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "1 failed test of the smoke filter: CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams expected 4 streams, got 2"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregator job exits with code 1 because CPU functional tests failed"
+    }
+  ],
+  "key_errors": [
+    "core_threading_tests.cpp(71): error: Expected equality of these values: static_cast<int32_t>(numThreads) Which is: 4 compiledModel.get_property(ov::num_streams) Which is: 2",
+    "[  FAILED  ] CPU/CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams/targetDevice=CPU_config=PERF_COUNT=YES_, where GetParam() = (\"CPU\", { (\"PERF_COUNT\", YES) }) (118 ms)",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The test sets numThreads = 4 and ov::num_streams = 4 with ov::intel_cpu::multi_app_thread_sync_execution enabled and CPU pinning disabled, then asserts that the compiled model reports 4 streams. On the aks-win-8-cores-16gb-test runner the plugin reports 2 in both EXPECT_EQ checks. The stream table is built in generate_stream_info() and force_single_thread_per_stream() in src/plugins/intel_cpu/src/cpu_streams_calculation.cpp, so the result depends on host processor topology, which the test hardcodes. The exact branch that turns 4 into 2 was not reproduced. The PR changes only PyTorch frontend Python files (src/bindings/python/src/openvino/frontend/pytorch/utils.py and tests/layer_tests/py_frontend_tests/test_torch_frontend.py), so it cannot change the CPU plugin stream count. The same assertion failed on five earlier runs today on PRs 41509, 37083, 39486 and 39981, so this is a master-level, deterministic failure and not a flake.",
+  "reproduction_steps": "Not reproduced locally. On a Windows Release build of the CPU functional tests, run on a host with the aks-win-8-cores-16gb-test topology: ov_cpu_func_tests.exe --gtest_filter=*CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams*",
+  "recommended_actions": [
+    "Do not rerun: the failure is deterministic and has now occurred on six runs across four PRs.",
+    "Bisect master commits touching src/plugins/intel_cpu/src/cpu_streams_calculation.cpp since the last green Windows CPU functional run. Unverified candidates from the recent history: #39719 (thread heuristics), #37785 (TBB partitioner rules), #35276 (caller-thread sync path that this test exercises).",
+    "Make src/plugins/intel_cpu/tests/functional/shared_tests_instances/behavior/ov_plugin/core_threading_tests.cpp host-aware (lines 60-71): derive the expected num_streams from the plugin-reported value, or skip when the runner cannot provide 4 streams.",
+    "If the merge queue must be unblocked sooner, exclude CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams on Windows CPU functional tests under a tracked ticket, not by weakening the assertion silently."
+  ],
+  "prevention_strategies": "Tests that depend on host core topology should query the plugin-reported stream count or skip on hosts that cannot provide it, instead of hardcoding stream counts. Run topology-sensitive CPU stream tests on the matching Windows runner before merging changes to intel_cpu stream planning.",
+  "historical_context": "Signature df2a595ac3748d88 was recorded 5 times earlier today: runs 52719320844 (PR 41509), 52734922918 (PR 41509), 52755923225 (PR 37083), 52733591684 (PR 39486) and 52793239342 (PR 39981). This run (PR 39486) is the 6th occurrence within 12 hours, which meets the recurring escalation threshold. No resolution is recorded yet. Related but distinct Flaky Test patterns: 099f84cf324f62da and 9ccdd0e30ddfa489 (CoreThreadingTestsWithIter crashes) and 9a33a1bb95efe59d (CoreThreadingTests.ReadModel crash)."
+}

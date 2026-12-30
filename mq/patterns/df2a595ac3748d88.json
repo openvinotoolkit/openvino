@@ -4,10 +4,11 @@
   "signature_hash": "df2a595ac3748d88",
   "title": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams gets 2 streams instead of 4 on Windows CPU func tests",
   "category": "Code Issue",
-  "count": 5,
+  "count": 6,
   "first_seen": "2026-12-30T10:49:28Z",
-  "last_seen": "2026-12-30T18:09:23Z",
+  "last_seen": "2026-12-30T19:35:19Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52808939924",
     "https://github.com/openvinotoolkit/openvino/actions/runs/52793239342",
     "https://github.com/openvinotoolkit/openvino/actions/runs/52733591684",
     "https://github.com/openvinotoolkit/openvino/actions/runs/52755923225",
@@ -15,12 +16,13 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/52719320844"
   ],
   "affected_prs": [
-    "https://github.com/openvinotoolkit/openvino/pull/39981",
     "https://github.com/openvinotoolkit/openvino/pull/39486",
+    "https://github.com/openvinotoolkit/openvino/pull/39981",
     "https://github.com/openvinotoolkit/openvino/pull/37083",
     "https://github.com/openvinotoolkit/openvino/pull/41509"
   ],
   "recent_timestamps": [
+    "2026-12-30T19:35:19Z",
     "2026-12-30T18:09:23Z",
     "2026-12-30T17:27:32Z",
     "2026-12-30T16:57:46Z",
