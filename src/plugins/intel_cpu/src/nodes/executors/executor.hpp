@@ -167,6 +167,10 @@ public:
         OPENVINO_THROW_NOT_IMPLEMENTED("This version of the 'execute' method is not implemented by executor");
     }
     [[nodiscard]] virtual impl_desc_type implType() const = 0;
+    // true if the executor keeps its own copy of the weights and never reads the ones it was created from
+    [[nodiscard]] virtual bool ownsWeights() const {
+        return false;
+    }
     virtual void moveMemToNumaNode([[maybe_unused]] int numaID) {
         OPENVINO_THROW_NOT_IMPLEMENTED("This version of the 'moveMemToNumaNode' method is not implemented by executor");
     }

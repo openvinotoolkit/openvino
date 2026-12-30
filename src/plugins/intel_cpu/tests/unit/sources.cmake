@@ -236,6 +236,7 @@ set(CPU_UNIT_TESTS_AARCH64_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/nodes/executors/aarch64/reduce_f16_supported_operation_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/nodes/executors/aarch64/reduce_f16_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/nodes/executors/dnnl/convolution_sve_fp16_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/nodes/fullyconnected_release_weights_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/nodes/kernels/aarch64/jit_sdot_convolution_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/softmax_kernel_fp16_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/snippets_transformations/aarch64/snipptes_mark_skipped.cpp

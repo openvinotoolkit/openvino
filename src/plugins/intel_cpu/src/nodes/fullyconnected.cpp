@@ -61,6 +61,8 @@
 #    include "utils/arm_isa_support.h"
 #endif
 #if defined(OV_CPU_WITH_ACL)
+#    include <functional>
+
 #    include "nodes/executors/common/common_utils.hpp"
 #endif
 
@@ -820,6 +822,102 @@ void FullyConnected::createPrimitive() {
 
     Node::createPrimitive();
 }
+
+#if defined(OV_CPU_WITH_ACL)
+namespace {
+// Keeps only the descriptor of a freed buffer. If the data is still requested, it is computed again.
+class ReleasedMemory : public Memory {
+public:
+    ReleasedMemory(const dnnl::engine& engine, const MemoryDescPtr& desc, std::function<MemoryPtr()> restore = {})
+        : Memory(engine, desc, noData(desc->getCurrentMemSize())),
+          m_restore(std::move(restore)) {}
+
+    // No lock is needed: the graph lock serialises the requests of one stream, and the streams don't share what they
+    // write here.
+    void* getData() const override {
+        if (!m_restored && m_restore) {
+            m_restored = m_restore();
+        }
+        return m_restored ? m_restored->getData() : Memory::getData();
+    }
+
+private:
+    static MemoryBlockPtr noData(size_t size) {
+        auto block = std::make_shared<DnnlMemoryBlock>(std::make_unique<MemoryBlockWithReuse>());
+        block->setExtBuff(nullptr, size);
+        return block;
+    }
+
+    std::function<MemoryPtr()> m_restore;
+    mutable MemoryPtr m_restored;
+};
+}  // namespace
+
+void FullyConnected::releaseDecompressedWeights() {
+    if (tp_cfg.enable_tensor_parallel || !executor->ownsWeights()) {
+        return;
+    }
+
+    // The constant nodes that have computed the weights, in the execution order
+    std::vector<NodePtr> producers;
+    for (auto node = getParentEdgeAt(WEIGHTS)->getParent();
+         node->isConstant() && any_of(node->getType(), Type::Convert, Type::Eltwise, Type::Reshape) &&
+         node->getChildEdges().size() == 1;
+         node = node->getParentEdgeAt(0)->getParent()) {
+        producers.insert(producers.begin(), node);
+    }
+    if (producers.empty()) {
+        return;
+    }
+
+    // ACL rejects tensors with more than 2^31 - 17 elements. The next executor (KleidiAI or oneDNN) is created at that
+    // moment and reads the original weights, so decompress them again from the model constant.
+    auto restore = [producers, engine = getEngine()] {
+        std::vector<MemoryPtr> released;
+        released.reserve(producers.size());
+        for (const auto& node : producers) {
+            released.push_back(node->getChildEdgeAt(0)->getMemoryPtr());
+        }
+        // The nodes can write only to their edges, so the new buffers are there just for the time of the execution
+        auto resetEdges = [&] {
+            for (size_t i = 0; i < producers.size(); i++) {
+                producers[i]->getChildEdgeAt(0)->replaceMemory(released[i]);
+                producers[i]->cleanup();
+            }
+        };
+        try {
+            for (size_t i = 0; i < producers.size(); i++) {
+                const auto& node = producers[i];
+                const auto edge = node->getChildEdgeAt(0);
+                const auto desc = released[i]->getDescPtr();
+                if (node->isExecutable()) {
+                    edge->replaceMemory(std::make_shared<Memory>(engine, desc));
+                    node->invalidateDynamicPreparationCache();
+                    node->createPrimitive();
+                    node->executeStatic({});
+                } else {  // in-place Reshape
+                    auto block = node->getParentEdgeAt(0)->getMemoryPtr()->getMemoryBlock();
+                    edge->replaceMemory(std::make_shared<Memory>(engine, desc, block));
+                }
+            }
+        } catch (...) {
+            resetEdges();
+            throw;
+        }
+        auto weights = producers.back()->getChildEdgeAt(0)->getMemoryPtr();
+        resetEdges();
+        return weights;
+    };
+
+    for (const auto& node : producers) {
+        const auto edge = node->getChildEdgeAt(0);
+        edge->replaceMemory(std::make_shared<ReleasedMemory>(getEngine(), edge->getMemoryPtr()->getDescPtr()));
+        node->cleanup();
+    }
+    memory[ARG_WEI] = std::make_shared<ReleasedMemory>(getEngine(), memory.at(ARG_WEI)->getDescPtr(), restore);
+    getParentEdgeAt(WEIGHTS)->replaceMemory(memory[ARG_WEI]);
+}
+#endif
 
 ov::element::Type FullyConnected::getRuntimePrecision() const {
     std::vector<ov::element::Type> srcTypes;

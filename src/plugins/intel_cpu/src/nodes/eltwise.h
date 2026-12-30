@@ -99,6 +99,8 @@ public:
 
     static bool isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept;
 
+    void cleanup() override;
+
 private:
     using Initializer = std::function<void(const std::shared_ptr<ov::Node>&, Eltwise& node)>;
     static const std::map<const ov::DiscreteTypeInfo, Initializer>& getInitializers();
