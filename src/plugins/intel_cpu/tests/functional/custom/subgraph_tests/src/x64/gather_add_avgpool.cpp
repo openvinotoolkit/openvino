@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "openvino/runtime/exec_model_info.hpp"
-#include "shared_test_classes/base/ov_subgraph.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/avg_pool.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
+#include "utils/precision_support.h"
 
 namespace ov {
 namespace test {
@@ -46,6 +47,7 @@ protected:
 
     void check_results() {
         auto exec_model = compiledModel.get_runtime_model();
+        const bool snippetsAvailable = ov::intel_cpu::hasAvx2Support();
 
         int eltwise_nodes_found = 0;
         int pool_nodes_found = 0;
@@ -53,15 +55,29 @@ protected:
             auto layer_type = n->get_rt_info().at(ov::exec_model_info::LAYER_TYPE).as<std::string>();
             auto output_layout = n->get_rt_info().at(ov::exec_model_info::OUTPUT_LAYOUTS).as<std::string>();
             if (layer_type == "Subgraph") {
+                ASSERT_TRUE(snippetsAvailable);
                 eltwise_nodes_found++;
                 ASSERT_EQ("abcd", output_layout);
+            } else if (layer_type == "Eltwise" && !snippetsAvailable) {
+                eltwise_nodes_found++;
+                ASSERT_EQ("abcd", output_layout);
+                ASSERT_EQ(n->get_rt_info().at(ov::exec_model_info::IMPL_TYPE).as<std::string>(), "ref_f32");
             } else if (layer_type == "Pooling") {
                 pool_nodes_found++;
-                ASSERT_TRUE(output_layout == "aBcd8b" || output_layout == "aBcd16b");
+                if (snippetsAvailable) {
+                    ASSERT_TRUE(output_layout == "aBcd8b" || output_layout == "aBcd16b");
+                } else {
+                    ASSERT_EQ("abcd", output_layout);
+                    ASSERT_EQ(n->get_rt_info().at(ov::exec_model_info::IMPL_TYPE).as<std::string>(), "ref_any_f32");
+                }
             }
         }
         ASSERT_GT(eltwise_nodes_found, 0);
         ASSERT_GT(pool_nodes_found, 0);
+        if (!snippetsAvailable) {
+            ASSERT_EQ(eltwise_nodes_found, 1);
+            ASSERT_EQ(pool_nodes_found, 1);
+        }
     }
 };
 

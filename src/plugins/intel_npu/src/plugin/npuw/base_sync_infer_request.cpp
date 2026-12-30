@@ -152,7 +152,9 @@ void ov::npuw::IBaseInferRequest::handle_set_remote_input(const ov::Output<const
             // is properly allocated externally, to prevent runtime copy as well.
             // Also we can get a strided remote tensor. The copy can be avoided only if the port
             // is listed among "strided" in the compilation parameters (NPU_ENABLE_STRIDES_FOR).
-            if (m_is_npu_global_mem) {
+            // A device tensor has no host memory to look up: bind_global_params()
+            // sets it on the subrequest as is.
+            if (m_is_npu_global_mem && !std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr)) {
                 auto remote_ctx =
                     m_npuw_model->get_plugin()->get_core()->get_default_context(m_npuw_model->global_mem_device())._ptr;
                 auto zrh = remote_ctx->get_property().at(ov::intel_npu::l0_context.name());
@@ -479,6 +481,12 @@ void ov::npuw::IBaseInferRequest::bind_global_params(std::size_t idx, RqPtr requ
             // function pipelining
             NPUW_ASSERT(false && "Global parameter can't be spatial");
             m_spatial_io[real_idx].inputs.at(sub_in_idx) = g_tnsr;
+        } else if (std::dynamic_pointer_cast<ov::IRemoteTensor>(g_tnsr._ptr)) {
+            // A device tensor has no host memory to copy from. The subgraph
+            // takes it as is, so it must run on that device, like the PA
+            // blocks on GPU taking the cache pools the pipeline allocated there.
+            LOG_DEBUG("Will be set (device tensor)");
+            request->set_tensor(s_port, g_tnsr);
         } else if (bind_behavior_input(idx, real_idx, sub_in_idx, g_tnsr, request)) {
             continue;
         } else {
