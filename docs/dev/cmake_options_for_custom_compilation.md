@@ -102,7 +102,11 @@ This document provides description and default values for CMake options that can
 
 * `ENABLE_SSE42` enables SSE4.2 optimizations:
     * `ON` is default for x86 platforms; not available for other platforms.
-    * Affects only OpenVINO Runtime common part and preprocessing plugin, **does not affect the oneDNN library**
+    * Controls SSE optimizations in the GPU plugin's CPU `DetectionOutput` implementation and compiler flags for GPU unit tests.
+    * Enables the SSE42 variant for sources that explicitly request it through `cross_compiled_file`.
+    * The CPU plugin no longer provides SSE/AVX JIT implementations; its x86 JIT implementations require AVX2 or newer.
+      This option does not re-enable SSE/AVX JIT in the CPU plugin.
+    * Does not control runtime CPU feature detection or the oneDNN library's ISA selection.
 * `ENABLE_AVX2` enables AVX2 optimizations:
     * `ON` is default for x86 platforms, not available for other platforms.
     * Affects only OpenVINO Runtime common part and preprocessing plugin, **does not affect the oneDNN library**
