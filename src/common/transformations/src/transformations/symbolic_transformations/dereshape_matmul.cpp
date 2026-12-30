@@ -67,6 +67,19 @@ bool batches_are_equal(const ov::PartialShape& lhs, const ov::PartialShape& rhs,
     return num_dims_differ <= (one_dim_can_differ ? 1 : 0);
 }
 
+// A one-element BEA operand of a higher rank than the input Reshape's data would broadcast the data back to that rank
+// once the Reshape is removed.
+bool bea_scalar_fits_reshape_input(const pattern::PatternValueMap& vm,
+                                   const std::shared_ptr<ov::Node>& bea_label,
+                                   const std::shared_ptr<ov::Node>& scalar_label,
+                                   const std::shared_ptr<ov::Node>& in_reshape) {
+    if (!vm.count(bea_label))
+        return true;
+    const auto scalar_rank = vm.at(scalar_label).get_partial_shape().rank();
+    const auto data_rank = in_reshape->get_input_partial_shape(0).rank();
+    return scalar_rank.is_static() && data_rank.is_static() && scalar_rank.get_length() <= data_rank.get_length();
+}
+
 bool batches_are_equal(const std::shared_ptr<ov::Node>& op_0, const std::shared_ptr<ov::Node>& op_1) {
     auto input_0 = op_0->get_input_partial_shape(0);
     auto input_1 = op_1->get_input_partial_shape(0);
@@ -184,8 +197,11 @@ void pull_reshape_through_optional_concat_and_bea(const pattern::PatternValueMap
         }
         ov::replace_output_update_name(concat_node->output(0), output_reshape->output(0));
     } else {
-        // no Concat and it doesn't matter if BEA is present -- just delete reshape
+        // no Concat -- just delete reshape
         ov::replace_output_update_name(reshape_output, original_reshape->input_value(0));
+        // BEA now consumes the Reshape input, so it has to be re-inferred before MatMul
+        if (vm.count(bea_label))
+            nodes_for_revalidation.insert(nodes_for_revalidation.begin(), vm.at(bea_label).get_node_shared_ptr().get());
     }
 }
 }  // namespace
@@ -293,6 +309,12 @@ DeReshapeMatMul::DeReshapeMatMul() {
         if (vm.count(lhs_concat) && !ov::as_type_ptr<v0::Concat>(pm.at(lhs_concat)))
             return false;
         if (vm.count(rhs_concat) && !ov::as_type_ptr<v0::Concat>(pm.at(rhs_concat)))
+            return false;
+        // both MatMul inputs may come from the same Concat, which can't be pulled through twice
+        if (in_reshape_0 == in_reshape_1)
+            return false;
+        if (!bea_scalar_fits_reshape_input(vm, lhs_bea, lhs_bea_scalar, in_reshape_0) ||
+            !bea_scalar_fits_reshape_input(vm, rhs_bea, rhs_bea_scalar, in_reshape_1))
             return false;
 
         pull_reshape_through_optional_concat_and_bea(vm,

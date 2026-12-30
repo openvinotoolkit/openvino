@@ -59,6 +59,10 @@ class TRANSFORMATIONS_API DeReshapeFullyConnected;
  *
  *   NOTE: input branches could be (and in observed model cases are) asymmetrical, meaning that the presence of Concat
  *         on one input of MatMul doesn't require the other input to also have Concat
+ *
+ *  The transformation is not applied when:
+ *    - both MatMul inputs come from the same Reshape (e.g. through the same Concat)
+ *    - the rank of the BEA scalar input exceeds the rank of the input of the Reshape on that branch
  */
 class ov::pass::DeReshapeMatMul : public ov::pass::MatcherPass {
 public:

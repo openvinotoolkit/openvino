@@ -12,6 +12,7 @@
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
@@ -445,3 +446,76 @@ INSTANTIATE_TEST_SUITE_P(
                      testing::ValuesIn(concat_modes),
                      testing::ValuesIn(final_add_modes)),
     DeReshapeMatMulTest::getTestCaseName);
+
+namespace {
+shared_ptr<Node> reshape_to(const Output<Node>& source, const vector<int64_t>& target_shape) {
+    return make_shared<v1::Reshape>(source,
+                                    v0::Constant::create(element::i64, {target_shape.size()}, target_shape),
+                                    false);
+}
+}  // namespace
+
+TEST_F(TransformationTestsF, DeReshapeMatMul_SameConcatOnBothInputs) {
+    {
+        auto x = make_shared<v0::Parameter>(element::f32, Shape{4, 1, 8, 4});
+        auto y = make_shared<v0::Parameter>(element::f32, Shape{4, 8, 4});
+        auto concat = make_shared<v0::Concat>(OutputVector{y, reshape_to(x, {4, 8, 4})}, 2);
+        auto add = make_shared<v1::Add>(concat, v0::Constant::create(element::f32, {}, {1}));
+        auto matmul = make_shared<v0::MatMul>(concat, add);
+        model = make_shared<Model>(OutputVector{reshape_to(matmul, {4, 1, 8, 8})}, ParameterVector{x, y});
+    }
+    manager.register_pass<pass::DeReshapeMatMul>();
+}
+
+TEST_F(TransformationTestsF, DeReshapeMatMul_RevalidatesBEAWithoutConcat) {
+    // so the comparator sees the shapes inferred by the pass itself
+    manager.set_per_pass_validation(false);
+    {
+        auto lhs = make_shared<v0::Parameter>(element::f32, Shape{1, 8, 2, 4});
+        auto rhs = make_shared<v0::Parameter>(element::f32, Shape{1, 8, 4, 6});
+        auto lhs_bea = make_shared<v1::Add>(reshape_to(lhs, {8, 1, 2, 4}), v0::Constant::create(element::f32, {}, {1}));
+        auto rhs_bea = make_shared<v1::Add>(reshape_to(rhs, {8, 1, 4, 6}), v0::Constant::create(element::f32, {}, {1}));
+        auto matmul = make_shared<v0::MatMul>(lhs_bea, rhs_bea);
+        model = make_shared<Model>(OutputVector{reshape_to(matmul, {1, 8, 2, 6})}, ParameterVector{lhs, rhs});
+    }
+    manager.register_pass<pass::DeReshapeMatMul>();
+    {
+        auto lhs = make_shared<v0::Parameter>(element::f32, Shape{1, 8, 2, 4});
+        auto rhs = make_shared<v0::Parameter>(element::f32, Shape{1, 8, 4, 6});
+        auto lhs_bea = make_shared<v1::Add>(lhs, v0::Constant::create(element::f32, {}, {1}));
+        auto rhs_bea = make_shared<v1::Add>(rhs, v0::Constant::create(element::f32, {}, {1}));
+        auto matmul = make_shared<v0::MatMul>(lhs_bea, rhs_bea);
+        model_ref = make_shared<Model>(OutputVector{matmul}, ParameterVector{lhs, rhs});
+    }
+}
+
+TEST_F(TransformationTestsF, DeReshapeMatMul_BEAOperandRankHigherThanReshapeInput) {
+    {
+        auto lhs = make_shared<v0::Parameter>(element::f32, Shape{8, 2, 4});
+        auto rhs = make_shared<v0::Parameter>(element::f32, Shape{8, 4, 6});
+        auto lhs_bea =
+            make_shared<v1::Add>(reshape_to(lhs, {1, 8, 2, 4}), v0::Constant::create(element::f32, {1, 1, 1, 1}, {1}));
+        auto matmul = make_shared<v0::MatMul>(lhs_bea, reshape_to(rhs, {1, 8, 4, 6}));
+        model = make_shared<Model>(OutputVector{reshape_to(matmul, {8, 2, 6})}, ParameterVector{lhs, rhs});
+    }
+    manager.register_pass<pass::DeReshapeMatMul>();
+}
+
+TEST_F(TransformationTestsF, DeReshapeMatMul_BEAOperandRankEqualToReshapeInput) {
+    {
+        auto lhs = make_shared<v0::Parameter>(element::f32, Shape{1, 8, 2, 4});
+        auto rhs = make_shared<v0::Parameter>(element::f32, Shape{1, 8, 4, 6});
+        auto lhs_bea =
+            make_shared<v1::Add>(reshape_to(lhs, {8, 1, 2, 4}), v0::Constant::create(element::f32, {1, 1, 1, 1}, {1}));
+        auto matmul = make_shared<v0::MatMul>(lhs_bea, reshape_to(rhs, {8, 1, 4, 6}));
+        model = make_shared<Model>(OutputVector{reshape_to(matmul, {1, 8, 2, 6})}, ParameterVector{lhs, rhs});
+    }
+    manager.register_pass<pass::DeReshapeMatMul>();
+    {
+        auto lhs = make_shared<v0::Parameter>(element::f32, Shape{1, 8, 2, 4});
+        auto rhs = make_shared<v0::Parameter>(element::f32, Shape{1, 8, 4, 6});
+        auto lhs_bea = make_shared<v1::Add>(lhs, v0::Constant::create(element::f32, {1, 1, 1, 1}, {1}));
+        auto matmul = make_shared<v0::MatMul>(lhs_bea, rhs);
+        model_ref = make_shared<Model>(OutputVector{matmul}, ParameterVector{lhs, rhs});
+    }
+}
