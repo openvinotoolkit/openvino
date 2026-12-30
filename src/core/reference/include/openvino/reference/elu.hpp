@@ -16,7 +16,7 @@ void elu(const T* arg, T* out, size_t count, double alpha) {
         copy(arg, out, count);
     } else {
         for (size_t i = 0; i < count; i++) {
-            out[i] = arg[i] < T(0) ? T(alpha * (std::exp(arg[i]) - 1.0)) : arg[i];
+            out[i] = arg[i] < T(0) ? T(alpha * std::expm1(arg[i])) : arg[i];
         }
     }
 }

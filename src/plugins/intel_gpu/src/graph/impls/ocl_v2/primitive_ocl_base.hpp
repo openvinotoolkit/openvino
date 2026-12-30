@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "common_utils/dispatch_utils.hpp"
 #include "common_utils/kernel_generator_base.hpp"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 #include "intel_gpu/graph/network.hpp"
@@ -168,17 +169,20 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
     [[nodiscard]] virtual cldnn::kernel_arguments_data get_arguments(const cldnn::primitive_inst& instance) const {
         cldnn::kernel_arguments_data args;
 
+        args.inputs.reserve(instance.inputs_memory_count());
         for (size_t i = 0; i < instance.inputs_memory_count(); i++) {
             args.inputs.push_back(instance.input_memory_ptr(i));
         }
 
         if (instance.has_fused_primitives()) {
             size_t count = instance.get_fused_mem_count();
+            args.fused_op_inputs.reserve(count);
             for (size_t i = 0; i < count; i++) {
                 args.fused_op_inputs.push_back(instance.fused_memory(i));
             }
         }
 
+        args.outputs.reserve(instance.outputs_memory_count());
         for (size_t i = 0; i < instance.outputs_memory_count(); i++) {
             args.outputs.push_back(instance.output_memory_ptr(i));
         }
@@ -235,6 +239,9 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
 
         if (kd.need_dispatch_data_update) {
             kd.update_dispatch_data_func(*instance.get_impl_params(), kd, m_rt_params.get());
+            // Checked whenever the dispatch data is updated, as kernel_selector checks its own in
+            // KernelBase::CheckDispatchData().
+            check_work_group_limits(stage.kernel->get_id(), params.workGroups.local, instance.get_impl_params()->get_device_info());
             kd.need_dispatch_data_update = false;
         }
 

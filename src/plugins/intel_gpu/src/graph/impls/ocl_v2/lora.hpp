@@ -11,6 +11,11 @@ namespace ov::intel_gpu::ocl {
 
 struct Lora : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("ocl::lora")
+    // Its optimized kernels use sub-group built-ins, but on a device without them it builds and runs only its
+    // reference kernels, which use none.
+    bool requires_sub_groups() const override {
+        return false;
+    }
 
     explicit Lora(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, std::move(vf)) {}
 

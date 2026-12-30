@@ -43,9 +43,12 @@ KERNEL (permute_ref)(
         const uint v = gid_2 % INPUT0_SIZE_V;
     #endif
 #else
-    //gws(x, y * z * w, b*f)
+    //gws(x, y * z * w, b*f), or gws(x, y * z * w / OUT_VEC_SIZE, b*f) with OUT_VEC_SIZE
     const uint gid_0 = get_global_id(1);
-    #if INPUT0_DIMS == 4
+    #ifdef OUT_VEC_SIZE
+        // The input axis OUT_VEC_AXIS, which becomes the output x, is dispatched in blocks of OUT_VEC_SIZE values
+        OUT_VEC_COORDS
+    #elif INPUT0_DIMS == 4
         const uint y = gid_0;
     #elif INPUT0_DIMS == 5
         const uint z = gid_0 / INPUT0_SIZE_Y;
@@ -71,6 +74,22 @@ KERNEL (permute_ref)(
     const uint f = (uint)get_global_id(2) % INPUT0_FEATURE_NUM;
     const uint b = (uint)get_global_id(2) / INPUT0_FEATURE_NUM;
 #endif
+#ifdef OUT_VEC_SIZE
+    // Consecutive values of OUT_VEC_AXIS are consecutive in the output: compute them and store them at once
+    MAKE_VECTOR_TYPE(OUTPUT_TYPE, OUT_VEC_SIZE) result;
+    unroll_for (uint i = 0; i < OUT_VEC_SIZE; ++i) {
+        const uint OUT_VEC_AXIS = out_vec_block * OUT_VEC_SIZE + i;
+        INPUT0_TYPE input_var = input[IN_IDX];
+    #if HAS_FUSED_OPS
+        FUSED_OPS;
+        result[i] = FUSED_OPS_RESULT;
+    #else
+        result[i] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(input_var), ACTIVATION_PARAMS));
+    #endif
+    }
+    const uint OUT_VEC_AXIS = out_vec_block * OUT_VEC_SIZE;
+    CAT(vstore, OUT_VEC_SIZE)(result, 0, output + OUT_IDX);
+#else
     INPUT0_TYPE input_var = input[IN_IDX];
 
 #if HAS_FUSED_OPS
@@ -78,5 +97,6 @@ KERNEL (permute_ref)(
     output[OUT_IDX] = FUSED_OPS_RESULT;
 #else
     output[OUT_IDX] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(input[IN_IDX]), ACTIVATION_PARAMS));
+#endif
 #endif
 }

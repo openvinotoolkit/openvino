@@ -287,6 +287,26 @@ INSTANTIATE_TEST_SUITE_P(smoke_Interpolate_11_Pillow, Interpolate11LayerTest, ::
     Interpolate11LayerTest::getTestCaseName);
 
 
+INSTANTIATE_TEST_SUITE_P(smoke_Interpolate_11_Pillow_Downscale, Interpolate11LayerTest, ::testing::Combine(
+    ::testing::Combine(
+            ::testing::ValuesIn(modesPillow),
+            ::testing::Values(ov::op::util::InterpolateBase::ShapeCalcMode::SCALES),
+            ::testing::Values(ov::op::util::InterpolateBase::CoordinateTransformMode::TF_HALF_PIXEL_FOR_NN),
+            ::testing::Values(ov::op::util::InterpolateBase::NearestMode::SIMPLE),
+            ::testing::Values(false),
+            ::testing::Values(std::vector<size_t>{0, 0, 0, 0}),
+            ::testing::Values(std::vector<size_t>{0, 0, 0, 0}),
+            ::testing::ValuesIn(cubeCoefs),
+            ::testing::Values(std::vector<int64_t>{2, 3}),
+            ::testing::Values(std::vector<float>{0.5f, 0.25f})),
+        ::testing::ValuesIn(pillowModePrecisions),
+        ::testing::Values(ov::test::static_shapes_to_test_representation(std::vector<ov::Shape>{{1, 1, 32, 32}})),
+        ::testing::Values(ov::Shape{1, 1, 16, 8}),
+        ::testing::Values(ov::test::utils::DEVICE_GPU),
+        ::testing::Values(additional_config)),
+    Interpolate11LayerTest::getTestCaseName);
+
+
 INSTANTIATE_TEST_SUITE_P(smoke_Interpolate_11_Pillow_Horizontal, Interpolate11LayerTest, ::testing::Combine(
     ::testing::Combine(
             ::testing::ValuesIn(modesPillow),
