@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-30-16-57-46-961-52755923225",
+  "timestamp": "2026-12-30T16:57:46Z",
+  "run_id": "52755923225",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52755923225",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "37083",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/37083",
+  "author": "intelgaoxiong",
+  "category": "Code Issue",
+  "title": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams gets 2 streams instead of 4 on Windows CPU func tests",
+  "signature": "CoreThreadingCpuMultiAppThreadSyncTest smoke_CpuExecNetworkMultiAppThreadSyncWithStreams Expected equality numThreads num_streams|Code Issue",
+  "signature_hash": "df2a595ac3748d88",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams (PERF_COUNT=YES): numThreads=4 but compiled model ov::num_streams=2"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "aggregate status job failed because CPU functional tests failed"
+    }
+  ],
+  "key_errors": [
+    "core_threading_tests.cpp(71): error: Expected equality of these values:\n  static_cast<int32_t>(numThreads)\n    Which is: 4\n  compiledModel.get_property(ov::num_streams)\n    Which is: 2",
+    "[  FAILED  ] CPU/CoreThreadingCpuMultiAppThreadSyncTest.smoke_CpuExecNetworkMultiAppThreadSyncWithStreams/targetDevice=CPU_config=PERF_COUNT=YES_, where GetParam() = (\"CPU\", { (\"PERF_COUNT\", YES) }) ...",
+    "ERROR:test_parallel_runner:Printing [1/1] failed tests"
+  ],
+  "root_cause": "The test sets ov::num_streams=4 with CPU pinning disabled and asserts the compiled model reports 4. On the aks-win 8-core runner the CPU plugin reports 2. Stream count is derived from the processor-type topology in src/plugins/intel_cpu/src/cpu_streams_calculation.cpp (streams = proc_type_count / threads_per_stream), so the test implicitly assumes a host layout the runner does not provide. The PR changes only NPU plugin files and does not touch the CPU plugin or this test, so the failure is pre-existing and host-dependent. Same failure was seen on PR 41509 (runs 52719320844 and 52734922918). Exact clamping path not reproduced.",
+  "reproduction_steps": "Run ov_cpu_func_tests --gtest_filter=*CoreThreadingCpuMultiAppThreadSyncTest* on a Windows host with 8 logical cores (aks-win-8-cores-16gb-test class), and inspect ov::num_streams of the compiled model with ov::hint::enable_cpu_pinning=false.",
+  "recommended_actions": [
+    "Check whether CoreThreadingCpuMultiAppThreadSyncTest fails on master and other PRs on the same Windows 8-core runner type",
+    "Make the test derive the expected stream count from the host topology (or skip when fewer streams are available) instead of hard-coding 4",
+    "Route to CPU plugin owners; do not change the NPU PR to address this failure"
+  ],
+  "prevention_strategies": "Avoid hard-coded stream or thread counts in CPU functional tests that depend on host processor topology.",
+  "historical_context": "Third merge-queue occurrence of this signature. Earlier runs 52719320844 and 52734922918 were on PR 41509. This run is on PR 37083 (NPU-only changes), which confirms the failure is not caused by the PR under test."
+}
