@@ -6,6 +6,7 @@
 #include "intel_gpu/primitives/dynamic_quantize.hpp"
 #include "primitive_inst.h"
 
+#include <optional>
 #include <string>
 
 namespace cldnn {
@@ -48,10 +49,8 @@ public:
     static layout calc_output_layout(dynamic_quantize_node const& node, kernel_impl_params const& impl_params);
 
     // Internal function to be used from fakealignment
-    template<typename ShapeType>
-    static std::vector<layout> __calc_output_layouts(dynamic_quantize_node const& node,
-                                                     const layout &act_layout,
-                                                     const dynamic_quantize::Attributes& config);
+    template <typename ShapeType>
+    static std::vector<layout> __calc_output_layouts(const dynamic_quantize_node& node, const layout& act_layout, const dynamic_quantize::Attributes& attrs);
     static std::string to_string(dynamic_quantize_node const& node);
 
     typed_primitive_inst(network& network, dynamic_quantize_node const& node);
@@ -60,6 +59,10 @@ public:
 private:
     void on_execute() override;
 };
+
+// Extra output layouts a host node must publish when a dynamic_quantize is fused into it.
+std::optional<std::vector<layout>> get_fused_dynamic_quantize_output_layouts(const kernel_impl_params& impl_param,
+                                                                            const layout& input_layout);
 
 using dynamic_quantize_inst = typed_primitive_inst<dynamic_quantize>;
 

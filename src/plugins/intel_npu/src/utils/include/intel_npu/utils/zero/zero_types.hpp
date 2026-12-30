@@ -12,6 +12,7 @@
 #include <ze_graph_profiling_ext.h>
 
 #include <string_view>
+#include <utility>
 
 /**
  * @brief Table of Graph Extension functions pointers and function wrappers
@@ -278,12 +279,14 @@ public:
 };
 
 /**
- * @brief Graph profiling function pointers
- * @details Use original Graph profiling functions pointers from driver for function from within lower driver versions.
+ * @brief Graph profiling functions
+ * @details The profiling extension has only the version 1.0. If the driver does not have it, the table has the version
+ * 0, and every function throws when it is called, instead of calling a null function pointer.
  */
 struct ze_graph_profiling_dditable_ext_decorator final {
 private:
     ze_graph_profiling_dditable_ext_t* const _impl;
+    const uint32_t _profilingExtVersion;
 
     ze_graph_profiling_dditable_ext_decorator(const ze_graph_profiling_dditable_ext_decorator&) = delete;
     ze_graph_profiling_dditable_ext_decorator(ze_graph_profiling_dditable_ext_decorator&&) = delete;
@@ -291,27 +294,68 @@ private:
     ze_graph_profiling_dditable_ext_decorator& operator=(const ze_graph_profiling_dditable_ext_decorator&) = delete;
     ze_graph_profiling_dditable_ext_decorator& operator=(ze_graph_profiling_dditable_ext_decorator&&) = delete;
 
+    void throwWhenUnsupported(std::string_view func, uint32_t since) const {
+        if (_impl == nullptr || _profilingExtVersion < since) {
+            OPENVINO_THROW("Driver graph profiling extension function ",
+                           func,
+                           " is only available with version ",
+                           ZE_MAJOR_VERSION(since),
+                           ".",
+                           ZE_MINOR_VERSION(since),
+                           " or later");
+        }
+    }
+
 public:
-    ze_graph_profiling_dditable_ext_decorator(ze_graph_profiling_dditable_ext_t* impl)
+    /**
+     * @param impl The table of the driver, null if the driver does not have the profiling extension.
+     * @param profilingExtVersion The negotiated version of the extension, 0 if the driver does not have it.
+     */
+    ze_graph_profiling_dditable_ext_decorator(ze_graph_profiling_dditable_ext_t* impl, uint32_t profilingExtVersion)
         : _impl(impl),
-          // version 1.0
-          pfnProfilingPoolCreate(_impl->pfnProfilingPoolCreate),
-          pfnProfilingPoolDestroy(_impl->pfnProfilingPoolDestroy),
-          pfnProfilingQueryCreate(_impl->pfnProfilingQueryCreate),
-          pfnProfilingQueryDestroy(_impl->pfnProfilingQueryDestroy),
-          pfnProfilingQueryGetData(_impl->pfnProfilingQueryGetData),
-          pfnDeviceGetProfilingDataProperties(_impl->pfnDeviceGetProfilingDataProperties),
-          pfnProfilingLogGetString(_impl->pfnProfilingLogGetString) {}
+          _profilingExtVersion(profilingExtVersion) {}
     ~ze_graph_profiling_dditable_ext_decorator() = default;
 
+    inline uint32_t version() const {
+        return _profilingExtVersion;
+    }
+
     // version 1.0
-    ze_pfnGraphProfilingPoolCreate_ext_t pfnProfilingPoolCreate;
-    ze_pfnGraphProfilingPoolDestroy_ext_t pfnProfilingPoolDestroy;
-    ze_pfnGraphProfilingQueryCreate_ext_t pfnProfilingQueryCreate;
-    ze_pfnGraphProfilingQueryDestroy_ext_t pfnProfilingQueryDestroy;
-    ze_pfnGraphProfilingQueryGetData_ext_t pfnProfilingQueryGetData;
-    ze_pfnDeviceGetProfilingDataProperties_ext_t pfnDeviceGetProfilingDataProperties;
-    ze_pfnGraphProfilingLogGetString_ext_t pfnProfilingLogGetString;
+    template <class... Args>
+    ze_result_t pfnProfilingPoolCreate(Args&&... args) {
+        throwWhenUnsupported("pfnProfilingPoolCreate", ZE_PROFILING_DATA_EXT_VERSION_1_0);
+        return _impl->pfnProfilingPoolCreate(std::forward<Args>(args)...);
+    }
+    template <class... Args>
+    ze_result_t pfnProfilingPoolDestroy(Args&&... args) {
+        throwWhenUnsupported("pfnProfilingPoolDestroy", ZE_PROFILING_DATA_EXT_VERSION_1_0);
+        return _impl->pfnProfilingPoolDestroy(std::forward<Args>(args)...);
+    }
+    template <class... Args>
+    ze_result_t pfnProfilingQueryCreate(Args&&... args) {
+        throwWhenUnsupported("pfnProfilingQueryCreate", ZE_PROFILING_DATA_EXT_VERSION_1_0);
+        return _impl->pfnProfilingQueryCreate(std::forward<Args>(args)...);
+    }
+    template <class... Args>
+    ze_result_t pfnProfilingQueryDestroy(Args&&... args) {
+        throwWhenUnsupported("pfnProfilingQueryDestroy", ZE_PROFILING_DATA_EXT_VERSION_1_0);
+        return _impl->pfnProfilingQueryDestroy(std::forward<Args>(args)...);
+    }
+    template <class... Args>
+    ze_result_t pfnProfilingQueryGetData(Args&&... args) {
+        throwWhenUnsupported("pfnProfilingQueryGetData", ZE_PROFILING_DATA_EXT_VERSION_1_0);
+        return _impl->pfnProfilingQueryGetData(std::forward<Args>(args)...);
+    }
+    template <class... Args>
+    ze_result_t pfnDeviceGetProfilingDataProperties(Args&&... args) {
+        throwWhenUnsupported("pfnDeviceGetProfilingDataProperties", ZE_PROFILING_DATA_EXT_VERSION_1_0);
+        return _impl->pfnDeviceGetProfilingDataProperties(std::forward<Args>(args)...);
+    }
+    template <class... Args>
+    ze_result_t pfnProfilingLogGetString(Args&&... args) {
+        throwWhenUnsupported("pfnProfilingLogGetString", ZE_PROFILING_DATA_EXT_VERSION_1_0);
+        return _impl->pfnProfilingLogGetString(std::forward<Args>(args)...);
+    }
 };
 
 /**

@@ -33,6 +33,7 @@ using namespace dnnl::impl::cpu;
 #    include <cpu/x64/cpu_isa_traits.hpp>
 
 #    include "nodes/kernels/x64/jit_uni_eltwise_generic.hpp"
+#    include "utils/precision_support.h"
 using namespace ov::intel_cpu::x64;
 using namespace dnnl::impl::cpu::x64;
 #endif
@@ -288,11 +289,6 @@ EltwiseJitExecutor::EltwiseJitExecutor(const Key& key)
                                                                                          key.eltwise_data,
                                                                                          key.ops_list,
                                                                                          key.postOps);
-    } else if (mayiuse(dnnl::impl::cpu::x64::sse41)) {
-        m_kernel = std::make_unique<jit_uni_eltwise_generic<dnnl::impl::cpu::x64::sse41>>(jep,
-                                                                                          key.eltwise_data,
-                                                                                          key.ops_list,
-                                                                                          key.postOps);
     } else {
         OPENVINO_THROW("Can't create jit eltwise kernel");
     }
@@ -378,7 +374,7 @@ bool EltwiseJitExecutor::supports(const EltwiseAttrs& attrs,
                                   [[maybe_unused]] const std::vector<ov::element::Type>& input_precisions,
                                   [[maybe_unused]] const std::vector<ov::element::Type>& output_precisions) {
 #if defined(OPENVINO_ARCH_X86_64)
-    const auto isISASupportedByJIT = dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::sse41);
+    const auto isISASupportedByJIT = hasAvx2Support();
 #elif defined(OPENVINO_ARCH_ARM64)
     const auto isISASupportedByJIT = dnnl::impl::cpu::aarch64::mayiuse(dnnl::impl::cpu::aarch64::asimd);
 #elif defined(OPENVINO_ARCH_RISCV64)
@@ -414,19 +410,15 @@ bool EltwiseJitExecutor::supports(const EltwiseAttrs& attrs,
                                                                                                ov::element::u8};
 
     std::vector<ov::element::Type> supported_output_precisions = supported_input_precisions;
-    if (any_of(algorithm, Algorithm::EltwiseDivide, Algorithm::EltwiseFloor)) {
+    if (algorithm == Algorithm::EltwiseDivide) {
         supported_input_precisions = std::vector<ov::element::Type>{ov::element::f16, ov::element::f32};
     }
 
     const auto& postOps = attrs.postOps;
     if (!postOps.empty()) {
-        // Divide and Floor (issue #138629) operations are supported for fp32 and fp16 only.
+        // Divide is supported for fp32 and fp16 only; integer inputs use the reference executor.
         if (const auto* const scaleShiftPostOp = std::any_cast<ScaleShiftPostOp>(&postOps.back())) {
             if (scaleShiftPostOp->type() == ScaleShiftPostOp::Type::divide) {
-                supported_input_precisions = std::vector<ov::element::Type>{ov::element::f16, ov::element::f32};
-            }
-        } else if (const auto* const activationPostOp = std::any_cast<ActivationPostOp>(&postOps.back())) {
-            if (activationPostOp->type() == ActivationPostOp::Type::floor) {
                 supported_input_precisions = std::vector<ov::element::Type>{ov::element::f16, ov::element::f32};
             }
         }
@@ -563,10 +555,6 @@ impl_desc_type EltwiseJitExecutor::implType() {
 
     if (mayiuse(dnnl::impl::cpu::x64::avx2)) {
         return impl_desc_type::jit_avx2;
-    }
-
-    if (mayiuse(dnnl::impl::cpu::x64::sse41)) {
-        return impl_desc_type::jit_sse42;
     }
 #endif
     OPENVINO_THROW("Unsupported architecture for Eltwise JIT executor");

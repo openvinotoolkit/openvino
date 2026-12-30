@@ -5,6 +5,7 @@
 #include "node/include/node_output.hpp"
 
 #include "node/include/addon.hpp"
+#include "node/include/errors.hpp"
 #include "node/include/helper.hpp"
 #include "node/include/partial_shape_wrap.hpp"
 
@@ -18,6 +19,7 @@ Napi::Function Output<ov::Node>::get_class(Napi::Env env) {
          Output<ov::Node>::InstanceAccessor("shape", &Output<ov::Node>::get_shape, nullptr),
          Output<ov::Node>::InstanceMethod("getPartialShape", &Output<ov::Node>::get_partial_shape),
          Output<ov::Node>::InstanceMethod("getAnyName", &Output<ov::Node>::get_any_name),
+         Output<ov::Node>::InstanceMethod("setNames", &Output<ov::Node>::set_names),
          Output<ov::Node>::InstanceAccessor("anyName", &Output<ov::Node>::get_any_name, nullptr),
          Output<ov::Node>::InstanceMethod("toString", &Output<ov::Node>::get_any_name)});
 }
@@ -38,15 +40,41 @@ Napi::Object Output<ov::Node>::wrap(Napi::Env env, ov::Output<ov::Node> output) 
 }
 
 Napi::Value Output<ov::Node>::get_shape(const Napi::CallbackInfo& info) {
-    return cpp_to_js<ov::Shape, Napi::Array>(info, _output.get_shape());
+    try {
+        return cpp_to_js<ov::Shape, Napi::Array>(info, _output.get_shape());
+    } catch (const std::exception& e) {
+        reportError(info.Env(), e.what());
+        return info.Env().Undefined();
+    }
 }
 
 Napi::Value Output<ov::Node>::get_partial_shape(const Napi::CallbackInfo& info) {
-    return PartialShapeWrap::wrap(info.Env(), _output.get_partial_shape());
+    try {
+        return PartialShapeWrap::wrap(info.Env(), _output.get_partial_shape());
+    } catch (const std::exception& e) {
+        reportError(info.Env(), e.what());
+        return info.Env().Undefined();
+    }
 }
 
 Napi::Value Output<ov::Node>::get_any_name(const Napi::CallbackInfo& info) {
-    return Napi::String::New(info.Env(), _output.get_any_name());
+    try {
+        return Napi::String::New(info.Env(), _output.get_any_name());
+    } catch (const std::exception& e) {
+        reportError(info.Env(), e.what());
+        return info.Env().Undefined();
+    }
+}
+
+Napi::Value Output<ov::Node>::set_names(const Napi::CallbackInfo& info) {
+    try {
+        OPENVINO_ASSERT(info.Length() == 1, "setNames() expects exactly one array argument.");
+        OPENVINO_ASSERT(_output.get_node(), "setNames() called on an uninitialized Output.");
+        _output.set_names(js_to_cpp<std::unordered_set<std::string>>(info, 0));
+    } catch (const std::exception& e) {
+        reportError(info.Env(), e.what());
+    }
+    return info.Env().Undefined();
 }
 
 Output<const ov::Node>::Output(const Napi::CallbackInfo& info)
@@ -81,13 +109,28 @@ Napi::Object Output<const ov::Node>::wrap(Napi::Env env, ov::Output<const ov::No
 }
 
 Napi::Value Output<const ov::Node>::get_shape(const Napi::CallbackInfo& info) {
-    return cpp_to_js<ov::Shape, Napi::Array>(info, _output.get_shape());
+    try {
+        return cpp_to_js<ov::Shape, Napi::Array>(info, _output.get_shape());
+    } catch (const std::exception& e) {
+        reportError(info.Env(), e.what());
+        return info.Env().Undefined();
+    }
 }
 
 Napi::Value Output<const ov::Node>::get_partial_shape(const Napi::CallbackInfo& info) {
-    return PartialShapeWrap::wrap(info.Env(), _output.get_partial_shape());
+    try {
+        return PartialShapeWrap::wrap(info.Env(), _output.get_partial_shape());
+    } catch (const std::exception& e) {
+        reportError(info.Env(), e.what());
+        return info.Env().Undefined();
+    }
 }
 
 Napi::Value Output<const ov::Node>::get_any_name(const Napi::CallbackInfo& info) {
-    return Napi::String::New(info.Env(), _output.get_any_name());
+    try {
+        return Napi::String::New(info.Env(), _output.get_any_name());
+    } catch (const std::exception& e) {
+        reportError(info.Env(), e.what());
+        return info.Env().Undefined();
+    }
 }

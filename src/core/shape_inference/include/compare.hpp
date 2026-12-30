@@ -4,10 +4,8 @@
 
 #pragma once
 
+#include <cstdint>
 #include <type_traits>
-
-#include "openvino/core/type/bfloat16.hpp"
-#include "openvino/core/type/float16.hpp"
 
 namespace ov {
 namespace cmp {
@@ -95,108 +93,5 @@ public:
         return value < m_exp_value;
     }
 };
-
-/**
- * \brief Compare two values (a < b) in safe way against lossy integer conversion.
- *
- * \tparam T Type of a value.
- * \tparam U Type of b value.
- *
- * \param a  Value a.
- * \param b  Value b.
- *
- * \return true if a less b otherwise false.
- */
-template <class T,
-          class U,
-          typename std::enable_if<
-              ((std::is_signed<T>::value || std::is_same<T, float16>::value || std::is_same<T, bfloat16>::value) &&
-               (std::is_signed<U>::value || std::is_same<U, float16>::value || std::is_same<U, bfloat16>::value)) ||
-              (std::is_unsigned<T>::value && std::is_unsigned<U>::value)>::type* = nullptr>
-constexpr bool lt(T a, U b) noexcept {
-    return a < b;
-}
-
-template <class T,
-          class U,
-          typename std::enable_if<std::is_signed<T>::value && std::is_integral<T>::value &&
-                                  std::is_unsigned<U>::value>::type* = nullptr>
-constexpr bool lt(T a, U b) noexcept {
-    return a < 0 ? true : static_cast<typename std::make_unsigned<T>::type>(a) < b;
-}
-
-template <class T,
-          class U,
-          typename std::enable_if<(std::is_floating_point<T>::value || std::is_same<T, float16>::value ||
-                                   std::is_same<T, bfloat16>::value) &&
-                                  std::is_unsigned<U>::value>::type* = nullptr>
-constexpr bool lt(T a, U b) noexcept {
-    return a < 0 ? true : a < b;
-}
-
-template <class T,
-          class U,
-          typename std::enable_if<std::is_unsigned<T>::value && std::is_integral<U>::value &&
-                                  std::is_signed<U>::value>::type* = nullptr>
-constexpr bool lt(T a, U b) noexcept {
-    return b < 0 ? false : a < static_cast<typename std::make_unsigned<U>::type>(b);
-}
-
-template <class T,
-          class U,
-          typename std::enable_if<std::is_unsigned<T>::value &&
-                                  (std::is_floating_point<U>::value || std::is_same<U, float16>::value ||
-                                   std::is_same<U, bfloat16>::value)>::type* = nullptr>
-constexpr bool lt(T a, U b) noexcept {
-    return b < 0 ? false : a < b;
-}
-
-/**
- * \brief Compare two values (a > b) in safe way against lossy integer conversion.
- *
- * \tparam T Type of a value.
- * \tparam U Type of b value.
- *
- * \param a  Value a.
- * \param b  Value b.
- *
- * \return true if a > b otherwise false.
- */
-template <class T, class U>
-constexpr bool gt(T a, U b) noexcept {
-    return lt(b, a);
-}
-
-/**
- * \brief Compare two values (a <= b) in safe way against lossy integer conversion.
- *
- * \tparam T Type of a value.
- * \tparam U Type of b value.
- *
- * \param a  Value a.
- * \param b  Value b.
- *
- * \return true if a <= b otherwise false.
- */
-template <class T, class U>
-constexpr bool le(T a, U b) noexcept {
-    return !gt(a, b);
-}
-
-/**
- * \brief Compare two values (a >= b) in safe way against lossy integer conversion.
- *
- * \tparam T Type of a value.
- * \tparam U Type of b value.
- *
- * \param a  Value a.
- * \param b  Value b.
- *
- * \return true if a >= b otherwise false.
- */
-template <class T, class U>
-constexpr bool ge(T a, U b) noexcept {
-    return !lt(a, b);
-}
 }  // namespace cmp
 }  // namespace ov
