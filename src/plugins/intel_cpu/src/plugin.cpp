@@ -57,6 +57,7 @@
 #include "openvino/runtime/threading/executor_manager.hpp"
 #include "openvino/runtime/threading/istreams_executor.hpp"
 #include "openvino/runtime/weightless_properties_utils.hpp"
+#include "openvino/util/log.hpp"
 #include "openvino/util/xml_parse_utils.hpp"
 #include "sigstack_manager.h"
 #include "transformations/transformation_pipeline.h"
@@ -248,6 +249,11 @@ static std::string getDeviceFullName() {
 
 Plugin::Plugin() : deviceFullName(getDeviceFullName()), specialSetup(new CPUSpecialSetup) {
     set_device_name("CPU");
+#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+    if (!ov::with_cpu_x86_avx2()) {
+        OPENVINO_WARN("CPU plugin: AVX2 or higher is recommended; support below AVX2 is limited.");
+    }
+#endif
 #if defined(OPENVINO_ARCH_X86_64)
     // Initialize Xbyak::util::Cpu object on Pcore for hybrid cores machine
     get_executor_manager()->execute_task_by_streams_executor(ov::hint::SchedulingCoreType::PCORE_ONLY, [] {
@@ -262,6 +268,7 @@ Plugin::Plugin() : deviceFullName(getDeviceFullName()), specialSetup(new CPUSpec
 Plugin::~Plugin() {
     executor_manager()->clear("CPU");
     executor_manager()->clear("CPUStreamsExecutor");
+    executor_manager()->clear(CALLER_THREAD_STREAMS_EXECUTOR_NAME);
     executor_manager()->clear("CPUMainStreamExecutor");
     executor_manager()->clear("CPUCallbackExecutor");
 }
@@ -283,7 +290,14 @@ void Plugin::get_performance_streams(Config& config, const std::shared_ptr<ov::M
         streams = streams_set == 1 ? 0 : streams_set;
     }
 
-    if ((0 != streams_set) || !config.streamsChanged) {
+    // Caller-thread sync needs a real stream plan (graph slots, 1 thread per stream, eager graph init), so explicit
+    // num_streams(0) resolves to a single stream through the regular planner instead of the zero-stream config.
+    const bool zero_streams_in_caller_thread_mode =
+        config.streamsChanged && 0 == streams_set && is_caller_thread_sync_candidate(config);
+    if (zero_streams_in_caller_thread_mode) {
+        config.streams = 1;
+        get_num_streams(config.streams, model, config);
+    } else if ((0 != streams_set) || !config.streamsChanged) {
         get_num_streams(streams, model, config);
     } else {
         config.streamExecutorConfig = IStreamsExecutor::Config{"CPUStreamsExecutor", streams};
@@ -611,6 +625,7 @@ ov::Any Plugin::get_ro_property(const std::string& name, [[maybe_unused]] const 
                                                    RW_property(ov::intel_cpu::denormals_optimization.name()),
                                                    RW_property(ov::log::level.name()),
                                                    RW_property(ov::intel_cpu::sparse_weights_decompression_rate.name()),
+                                                   RW_property(ov::intel_cpu::multi_app_thread_sync_execution.name()),
                                                    RW_property(ov::intel_cpu::enable_tensor_parallel.name()),
                                                    RW_property(ov::intel_cpu::tbb_partitioner.name()),
                                                    RW_property(ov::hint::dynamic_quantization_group_size.name()),
@@ -688,6 +703,10 @@ ov::Any Plugin::get_ro_property(const std::string& name, [[maybe_unused]] const 
     if (name == ov::intel_cpu::sparse_weights_decompression_rate) {
         return static_cast<decltype(ov::intel_cpu::sparse_weights_decompression_rate)::value_type>(
             engConfig.fcSparseWeiDecompressionRate);
+    }
+    if (name == ov::intel_cpu::multi_app_thread_sync_execution) {
+        return static_cast<decltype(ov::intel_cpu::multi_app_thread_sync_execution)::value_type>(
+            engConfig.multiAppThreadSyncExecution);
     }
     if (name == ov::intel_cpu::enable_tensor_parallel) {
         return static_cast<decltype(ov::intel_cpu::enable_tensor_parallel)::value_type>(engConfig.enableTensorParallel);

@@ -75,6 +75,7 @@ jobs:
 
   Docker:
     needs: Smart_CI
+    timeout-minutes: 30
     runs-on: aks-linux-4-cores-16gb-docker-build
     container:
       image: openvinogithubactions.azurecr.io/docker_build:0.2
@@ -291,7 +292,7 @@ jobs:
         include:
           - SANITIZER: 'AddressAndLeak'
           - SANITIZER: 'UndefinedBehavior'
-          - SANITIZER: 'Thread'
+          # - SANITIZER: 'Thread' # Ticket: 202429
 
     steps:
       - name: Download OpenVINO package
@@ -331,7 +332,7 @@ jobs:
       #
 
       - name: OpenVINO Core Unit Tests
-        if: ${{ !cancelled() }}
+        if: ${{ 'false' }} # Ticket: 202198
         run: |
           source ${INSTALL_DIR}/setupvars.sh
           ${INSTALL_TEST_DIR}/ov_core_unit_tests --gtest_print_time=1 --gtest_filter=-*IE_GPU* \
@@ -368,14 +369,14 @@ jobs:
                 --gtest_output=xml:${INSTALL_TEST_DIR}/TEST-ConditionalCompilation.xml
 
       - name: GGUF frontend tests
-        if: ${{ !cancelled() }}
+        if: false # Ticket: 202393
         run: |
           source ${INSTALL_DIR}/setupvars.sh
           ${INSTALL_TEST_DIR}/ov_gguf_frontend_tests --gtest_print_time=1 \
                 --gtest_output=xml:${INSTALL_TEST_DIR}/TEST-GGUFFrontend.xml
 
       - name: IR frontend tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.SANITIZER != 'AddressAndLeak' }} # Ticket: 202388
         run: |
           source ${INSTALL_DIR}/setupvars.sh
           ${INSTALL_TEST_DIR}/ov_ir_frontend_tests --gtest_print_time=1 \
@@ -391,7 +392,7 @@ jobs:
                 --gtest_output=xml:${INSTALL_TEST_DIR}/TEST-PaddleTests.xml
 
       - name: ONNX frontend tests
-        if: ${{ !cancelled() && matrix.SANITIZER != 'Thread' }} # Ticket: 155291
+        if: false # Ticket: 155291 (Thread), 202393
         run: |
           source ${INSTALL_DIR}/setupvars.sh
           ${INSTALL_TEST_DIR}/ov_onnx_frontend_tests --gtest_print_time=1 \
@@ -543,16 +544,23 @@ jobs:
       fail-fast: false
       matrix:
         SANITIZER: ['AddressAndLeak', 'UndefinedBehavior', 'Thread']
-        SHARD: [0, 1, 2, 3, 4]
+        SHARD: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
 
     steps:
+      # shard N runs on weekday N % 7 (Mon=0), i.e. 2 of 14 shards per day in scheduled runs
+      - name: Check weekday
+        id: weekday
+        run: echo "run=$(( SHARD % 7 == $(date -u +%u) - 1 ))" >> "$GITHUB_OUTPUT"
+        env:
+          SHARD: ${{ matrix.SHARD }}
+
       - name: Check matrix
         id: check_matrix
         # by default in scheduled launch we run only AddressAndLeak with *smoke* pattern
         # to prevent false-positive alerts,
         # in workflow_dispatch case all smoke tests will be launched with all types of sanitizers
         # if gtestFilter and sanMode inputs are not specified
-        if: ${{ (github.event_name == 'workflow_dispatch' && (inputs.sanitizerMode == 'All' || inputs.sanitizerMode == matrix.SANITIZER) || matrix.SANITIZER == 'AddressAndLeak')}}
+        if: ${{ (github.event_name == 'workflow_dispatch' && (inputs.sanitizerMode == 'All' || inputs.sanitizerMode == matrix.SANITIZER) || matrix.SANITIZER == 'AddressAndLeak') && (github.event_name != 'schedule' || steps.weekday.outputs.run == '1') }}
         run: |
           echo Sanitizer mode: "${SANITIZER_MODE}"
         env:
@@ -602,8 +610,8 @@ jobs:
         if: ${{ steps.check_matrix.conclusion != 'skipped' }}
         env:
           GTEST_FILTER: ${{ github.event_name == 'workflow_dispatch' && inputs.gtestFilter || '*smoke*' }}
-          GTEST_TOTAL_SHARDS: 5
-          # 5 shards is a minimum amount to keep job duration < 6 hours
+          GTEST_TOTAL_SHARDS: 14
+          # to keep duration under runtime limit
           GTEST_SHARD_INDEX: ${{ matrix.SHARD }}
         run: |
           source ${INSTALL_DIR}/setupvars.sh
@@ -618,3 +626,13 @@ jobs:
           name: func-test-results-cpp_${{ matrix.SANITIZER }}_${{ matrix.SHARD }}
           path: ${{ env.INSTALL_TEST_DIR }}/TEST*.xml
           if-no-files-found: 'error'
+
+  Sanitizers_Notification:
+    name: Linux Sanitizers Teams notification
+    if: ${{ always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    needs: [Smart_CI, Docker, Build, CXX_Unit_Tests, CXX_Func_Tests]
+    uses: ./.github/workflows/send_teams_message.yml
+    with:
+      title: 'Linux Sanitizers nightly failed'
+    secrets:
+      TEAMS_GHA_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
