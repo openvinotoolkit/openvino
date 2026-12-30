@@ -216,6 +216,22 @@ class TestFFTC2R(PytorchLayerTest):
         # PyTorch CPU implements the FFT for the float32 reference.
         np.testing.assert_array_equal(result, model(x.float()).half().numpy())
 
+    @pytest.mark.parametrize("op,size,dim", [
+        (torch.fft.irfft, None, -1),
+        (torch.fft.irfft2, (3, 7), (1, -1)),
+    ])
+    def test_double_precision(self, ie_device, precision, ir_version, op, size, dim, norm):
+        model = aten_fft(op, size, dim, norm, in_complex=True)
+        x = torch.from_numpy(self.random.randn(3, 4, 5, 2, dtype=np.float64))
+        exported = self._decompose(model, x)
+        converted = ov.convert_model(exported)
+        assert converted.output(0).get_element_type() == ov.Type.f64
+        compiled = ov.Core().compile_model(converted, ie_device, {"INFERENCE_PRECISION_HINT": "f32"})
+        result = compiled([x.numpy()])[0]
+        assert result.dtype == np.float64
+        # v9::IRDFT computes in f32 internally, so compare within f32 tolerance.
+        np.testing.assert_allclose(result, model(x).numpy(), atol=1e-5, rtol=1e-5)
+
     def test_dynamic_signal_size(self, ie_device, precision, ir_version, norm):
         model = aten_fft(torch.fft.irfft2, None, (1, -1), norm, in_complex=True)
         x = self.random.torch_randn(3, 4, 5, 2)

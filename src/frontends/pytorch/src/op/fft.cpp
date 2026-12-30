@@ -4,7 +4,8 @@
 
 #include "openvino/frontend/complex_type_mark.hpp"
 #include "openvino/frontend/pytorch/node_context.hpp"
-#include "openvino/op/convert_promote_types.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/dft.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/equal.hpp"
@@ -194,6 +195,10 @@ OutputVector translate_fft_c2r(const NodeContext& context) {
     const auto complex_type_mark = as_type_ptr<ComplexTypeMark>(context.get_input(0).get_node_shared_ptr());
     PYTORCH_OP_CONVERSION_CHECK(complex_type_mark, "aten::_fft_c2r expects a complex input.");
     const auto data = complex_type_mark->get_data();
+    const auto data_type = data.get_element_type();
+    PYTORCH_OP_CONVERSION_CHECK(data_type.is_dynamic() || data_type.is_real(),
+                                "aten::_fft_c2r expects a floating-point complex input, got: ",
+                                data_type);
 
     // PyTorch fft_norm_mode: none (0), by_root_n (1), by_n (2).
     const auto normalization = context.const_input<int64_t>(2);
@@ -205,8 +210,12 @@ OutputVector translate_fft_c2r(const NodeContext& context) {
     const auto one = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {1}));
     const auto last_dim_size = context.mark_node(std::make_shared<v0::Convert>(context.get_input(3), element::i64));
     Output<Node> signal_size = context.mark_node(std::make_shared<v1::Reshape>(last_dim_size, one, false));
-    const auto zero = context.mark_node(v0::Constant::create(element::i32, Shape{}, {0}));
-    if (axes.get_partial_shape() != PartialShape{1}) {
+    const bool multi_axis = axes.get_partial_shape() != PartialShape{1};
+    Output<Node> zero;
+    if (multi_axis || normalization != 2) {
+        zero = context.mark_node(v0::Constant::create(element::i32, Shape{}, {0}));
+    }
+    if (multi_axis) {
         // Pass the actual input sizes for earlier axes because the CPU plugin does not resolve -1.
         const auto input_shape = get_complex_shape(context, data, element::i64);
         const auto input_sizes = context.mark_node(std::make_shared<v8::Gather>(input_shape, axes, zero));
@@ -215,18 +224,33 @@ OutputVector translate_fft_c2r(const NodeContext& context) {
             context.mark_node(std::make_shared<v12::ScatterElementsUpdate>(input_sizes, last_index, signal_size, zero));
     }
 
-    if (normalization == 2) {
-        return {context.mark_node(std::make_shared<v9::IRDFT>(data, axes, signal_size))};
+    // v9::IRDFT only supports f32, f16, and bf16. Compute in f32 when the input is f64 or
+    // dynamic (which may specialize to f64 or f16/bf16), and for non-backward normalizations
+    // on f16/bf16 to avoid overflow/underflow before rescaling.
+    const bool compute_in_f32 =
+        data_type.is_dynamic() || (data_type != element::f32 &&
+                                   (normalization != 2 || (data_type != element::f16 && data_type != element::bf16)));
+
+    Output<Node> irdft_input = data;
+    if (compute_in_f32) {
+        irdft_input = context.mark_node(std::make_shared<v0::Convert>(data, element::f32));
     }
 
-    // Keep the normalized transform and its scale in at least f32 until they are multiplied.
-    const auto zero_f32 = context.mark_node(v0::Constant::create(element::f32, Shape{}, {0}));
-    const auto promoted = context.mark_node(std::make_shared<v14::ConvertPromoteTypes>(data, zero_f32))->output(0);
-    const auto irdft = context.mark_node(std::make_shared<v9::IRDFT>(promoted, axes, signal_size));
-    const auto output_shape = context.mark_node(std::make_shared<v3::ShapeOf>(irdft, element::i64));
-    const auto output_sizes = context.mark_node(std::make_shared<v8::Gather>(output_shape, axes, zero));
-    const auto normalized = normalize(context, irdft, output_sizes, normalization == 0 ? "forward" : "ortho", true);
-    return {context.mark_node(std::make_shared<v1::ConvertLike>(normalized, data))};
+    Output<Node> result = context.mark_node(std::make_shared<v9::IRDFT>(irdft_input, axes, signal_size));
+    if (normalization != 2) {
+        const auto output_shape = context.mark_node(std::make_shared<v3::ShapeOf>(result, element::i64));
+        const auto output_sizes = context.mark_node(std::make_shared<v8::Gather>(output_shape, axes, zero));
+        result = normalize(context, result, output_sizes, normalization == 0 ? "forward" : "ortho", true);
+    }
+
+    if (compute_in_f32) {
+        if (data_type.is_static()) {
+            result = context.mark_node(std::make_shared<v0::Convert>(result, data_type));
+        } else {
+            result = context.mark_node(std::make_shared<v1::ConvertLike>(result, data));
+        }
+    }
+    return {result};
 }
 
 OutputVector translate_fft_fft(const NodeContext& context) {
