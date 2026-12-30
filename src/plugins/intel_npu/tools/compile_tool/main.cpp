@@ -87,7 +87,8 @@ static const char shape_message[] =
     " Set shape for model input. For example, \"input1[1,3,224,224],input2[1,4]\" or \"[1,3,224,224]\""
     " in case of one input size. This parameter affect model input shape and can be dynamic."
     " For dynamic dimensions use symbol `?` or '-1'. Ex. [?,3,?,?]."
-    " For bounded dimensions specify range 'min..max'. Ex. [1..10,3,?,?].";
+    " For bounded dimensions specify range 'min..max'. Ex. [1..10,3,?,?]."
+    " The shape is given in the user layout (-il), not in the model layout (-iml).";
 
 static constexpr char override_model_batch_size_message[] = "Enforce a model to be compiled for batch size";
 

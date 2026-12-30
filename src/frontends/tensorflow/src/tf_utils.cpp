@@ -10,6 +10,7 @@
 
 #include "helper_ops/merge.hpp"
 #include "helper_ops/switch.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/frontend/exception.hpp"
 #include "openvino/op/constant.hpp"
@@ -223,6 +224,13 @@ Any unpack_tensor_proto(const ::tensorflow::TensorProto& tensor_proto,
     FRONT_END_GENERAL_CHECK(
         ov_type.is_static(),
         "Encountered unknown element type " + DataType_Name(tensor_type) + " on an empty tensor_proto");
+
+    // validate before allocation, so a corrupted shape cannot request a huge buffer
+    if (!tensor_proto.tensor_content().empty() && tensor_proto.has_tensor_shape() && ov_type != element::string) {
+        const auto byte_size = ov::util::get_memory_size_safe(ov_type, pshape.get_shape());
+        FRONT_END_GENERAL_CHECK(byte_size && *byte_size == tensor_proto.tensor_content().size(),
+                                "Size of tensor is not equal to tensor_content size.");
+    }
 
     Tensor res(ov_type, pshape.get_shape());
     auto tensor_content = tensor_proto.tensor_content();
