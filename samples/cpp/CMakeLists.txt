@@ -150,21 +150,26 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/common/utils")
     set(gflags_required ON)
 endif()
 
-if(NOT TARGET gflags)
+# Installed samples can retain an empty gflags submodule directory.
+if(NOT TARGET gflags AND NOT TARGET gflags::gflags
+   AND NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/gflags/gflags/CMakeLists.txt"
+   AND NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../thirdparty/gflags/gflags/CMakeLists.txt")
     find_package(gflags QUIET)
 endif()
 
 if(TARGET gflags)
     set(GFLAGS_TARGET gflags)
+elseif(TARGET gflags::gflags)
+    set(GFLAGS_TARGET gflags::gflags)
 elseif(gflags_required)
     # CMake 4.0 and higher will drop support for CMake versions <= 3.5.
     # By explicitly setting CMAKE_POLICY_VERSION_MINIMUM, we ensure compatibility with dependencies like gflags,
     # which require at least CMake 3.0.2, and avoid policy warnings or errors in future CMake versions.
     set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
     set(GFLAGS_TARGET gflags_nothreads_static)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/gflags")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/gflags/gflags/CMakeLists.txt")
         add_subdirectory(thirdparty/gflags EXCLUDE_FROM_ALL)
-    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../thirdparty/gflags")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../thirdparty/gflags/gflags/CMakeLists.txt")
         # Allow running samples CMakeLists.txt as stand alone from openvino sources
         add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../thirdparty/gflags"
                             "${CMAKE_CURRENT_BINARY_DIR}/thirdparty/gflags" EXCLUDE_FROM_ALL)

@@ -27,18 +27,21 @@ ov_add_sample(NAME ${TARGET_NAME}
 
 # Required nlohmann_json dependency
 
-if(NOT TARGET nlohmann_json::nlohmann_json)
+# Prefer populated bundled sources; installed packages may leave empty directories.
+if(NOT TARGET nlohmann_json::nlohmann_json
+   AND NOT EXISTS "${Samples_SOURCE_DIR}/thirdparty/nlohmann_json/CMakeLists.txt"
+   AND NOT EXISTS "${Samples_SOURCE_DIR}/../../thirdparty/json/nlohmann_json/CMakeLists.txt")
     find_package(nlohmann_json QUIET)
 endif()
 
 if(NOT TARGET nlohmann_json::nlohmann_json)
-    if(EXISTS "${Samples_SOURCE_DIR}/thirdparty/nlohmann_json")
+    if(EXISTS "${Samples_SOURCE_DIR}/thirdparty/nlohmann_json/CMakeLists.txt")
         # OpenVINO package puts thirdparty to samples dir
         # suppress shadowing names warning
         set(JSON_SystemInclude ON CACHE BOOL "" FORCE)
         add_subdirectory("${Samples_SOURCE_DIR}/thirdparty/nlohmann_json"
                             "${Samples_BINARY_DIR}/thirdparty/nlohmann_json" EXCLUDE_FROM_ALL)
-    elseif(EXISTS "${Samples_SOURCE_DIR}/../../thirdparty/json/nlohmann_json")
+    elseif(EXISTS "${Samples_SOURCE_DIR}/../../thirdparty/json/nlohmann_json/CMakeLists.txt")
         # Allow running samples CMakeLists.txt as stand alone from openvino sources
         # suppress shadowing names warning
         set(JSON_SystemInclude ON CACHE BOOL "" FORCE)
