@@ -256,3 +256,135 @@ TEST_F(TransformationTestsF, NormalizeL2FusionWithMaxSqrtAsPowerIncorrectPowerEx
         manager.register_pass<ov::pass::NormalizeL2Fusion>();
     }
 }
+
+namespace {
+// Builds either x / sqrt(max(ReduceSum(x^2, axes), eps)) or x * pow(add(ReduceSum(x^2, axes), eps), -0.5)
+std::shared_ptr<ov::Model> make_normalize_l2_subgraph(const PartialShape& data_shape,
+                                                      const std::vector<int64_t>& axes,
+                                                      bool keep_dims,
+                                                      const Shape& eps_shape = Shape{},
+                                                      bool mul_add_form = false) {
+    auto input = std::make_shared<opset8::Parameter>(element::f32, data_shape);
+    auto exp = opset8::Constant::create(element::f32, Shape{}, {2.f});
+    auto pow = std::make_shared<opset8::Power>(input, exp);
+    auto axes_const = opset8::Constant::create(element::i64, Shape{axes.size()}, axes);
+    auto reduce_sum = std::make_shared<opset8::ReduceSum>(pow, axes_const, keep_dims);
+    auto eps_const = opset8::Constant::create(element::f32, eps_shape, {0.001f});
+    std::shared_ptr<Node> result;
+    if (mul_add_form) {
+        auto add = std::make_shared<opset8::Add>(reduce_sum, eps_const);
+        auto neg_half = opset8::Constant::create(element::f32, Shape{}, {-0.5f});
+        auto rsqrt = std::make_shared<opset8::Power>(add, neg_half);
+        result = std::make_shared<opset8::Multiply>(input, rsqrt);
+    } else {
+        auto max = std::make_shared<opset8::Maximum>(reduce_sum, eps_const);
+        auto sqrt = std::make_shared<opset8::Sqrt>(max);
+        result = std::make_shared<opset8::Divide>(input, sqrt);
+    }
+    return std::make_shared<ov::Model>(OutputVector{result}, ParameterVector{input});
+}
+
+std::shared_ptr<ov::Model> make_normalize_l2_ref(const PartialShape& data_shape,
+                                                 const std::vector<int64_t>& axes,
+                                                 op::EpsMode eps_mode) {
+    auto input = std::make_shared<opset8::Parameter>(element::f32, data_shape);
+    auto axes_const = opset8::Constant::create(element::i64, Shape{axes.size()}, axes);
+    auto normalize_l2 = std::make_shared<opset8::NormalizeL2>(input, axes_const, 0.001f, eps_mode);
+    return std::make_shared<ov::Model>(OutputVector{normalize_l2}, ParameterVector{input});
+}
+}  // namespace
+
+class NormalizeL2FusionShapeTest : public TransformationTestsF {
+protected:
+    // The subgraph must be replaced by an equivalent NormalizeL2 (same axes, eps and eps mode).
+    void expect_fused(const PartialShape& data_shape,
+                      const std::vector<int64_t>& axes,
+                      bool keep_dims,
+                      bool mul_add_form = false) {
+        model = make_normalize_l2_subgraph(data_shape, axes, keep_dims, Shape{}, mul_add_form);
+        manager.register_pass<ov::pass::NormalizeL2Fusion>();
+        model_ref = make_normalize_l2_ref(data_shape, axes, mul_add_form ? op::EpsMode::ADD : op::EpsMode::MAX);
+        comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+        comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    }
+
+    // Without model_ref the fixture checks that the model is left unchanged.
+    void expect_not_fused(const PartialShape& data_shape,
+                          const std::vector<int64_t>& axes,
+                          bool keep_dims,
+                          const Shape& eps_shape = Shape{},
+                          bool mul_add_form = false) {
+        model = make_normalize_l2_subgraph(data_shape, axes, keep_dims, eps_shape, mul_add_form);
+        manager.register_pass<ov::pass::NormalizeL2Fusion>();
+    }
+};
+
+TEST_F(NormalizeL2FusionShapeTest, KeepDimsStaticShape) {
+    expect_fused({2, 3, 4}, {1, 2}, true);
+}
+
+TEST_F(NormalizeL2FusionShapeTest, KeepDimsDynamicBatch) {
+    expect_fused({-1, 3, 4}, {1, 2}, true);
+}
+
+TEST_F(NormalizeL2FusionShapeTest, KeepDimsMulAddForm) {
+    expect_fused({2, 3, 4}, {1}, true, true);
+}
+
+TEST_F(NormalizeL2FusionShapeTest, NoKeepDimsLeadingAxes) {
+    expect_fused({2, 3, 4}, {0, 1}, false);
+}
+
+TEST_F(NormalizeL2FusionShapeTest, NoKeepDimsLeadingAxesDynamicDims) {
+    expect_fused({-1, -1, 4}, {0, 1}, false);
+}
+
+TEST_F(NormalizeL2FusionShapeTest, NoKeepDimsLeadingAxesUnsorted) {
+    expect_fused({2, 3, 4}, {1, 0}, false);
+}
+
+TEST_F(NormalizeL2FusionShapeTest, NoKeepDimsLeadingNegativeAxes) {
+    expect_fused({2, 3, 4}, {-3, -2}, false);
+}
+
+TEST_F(NormalizeL2FusionShapeTest, NoKeepDimsLeadingAxisMulAddForm) {
+    expect_fused({2, 3, 4}, {0}, false, true);
+}
+
+TEST_F(NormalizeL2FusionShapeTest, NoKeepDimsReportedShapeNotFused) {
+    // x:[A,1,C] reduced over axis 2 without keep_dims gives [A,1], so Divide broadcasts the output to [A,A,C],
+    // while NormalizeL2 would output [A,1,C].
+    expect_not_fused({4, 1, 3}, {2}, false);
+}
+
+TEST_F(NormalizeL2FusionShapeTest, NoKeepDimsTrailingAxisNotFused) {
+    // Reduced tensor [N] would broadcast against the last dimension of [N, N]: not equivalent to NormalizeL2.
+    expect_not_fused({4, 4}, {1}, false);
+}
+
+TEST_F(NormalizeL2FusionShapeTest, NoKeepDimsNegativeTrailingAxisNotFused) {
+    expect_not_fused({4, 4}, {-1}, false);
+}
+
+TEST_F(NormalizeL2FusionShapeTest, NoKeepDimsNonContiguousAxesNotFused) {
+    // axes {0, 2} on [3,3,3] reduce to [3], which broadcasts against the last dimension.
+    expect_not_fused({3, 3, 3}, {0, 2}, false);
+}
+
+TEST_F(NormalizeL2FusionShapeTest, NoKeepDimsTrailingAxisMulAddFormNotFused) {
+    expect_not_fused({4, 4}, {1}, false, Shape{}, true);
+}
+
+TEST_F(NormalizeL2FusionShapeTest, NoKeepDimsBroadcastToLargerShapeNotFused) {
+    // data [3, 3] reduced over leading axis 0 without keep_dims gives [3]; with eps [1, 1, 1] the Divide
+    // output is [1, 3, 3] (rank 3), while NormalizeL2 would output the data shape [3, 3].
+    expect_not_fused({3, 3}, {0}, false, Shape{1, 1, 1});
+}
+
+TEST_F(NormalizeL2FusionShapeTest, KeepDimsHighRankEpsNotFused) {
+    expect_not_fused({3, 4}, {1}, true, Shape{1, 1, 1});
+}
+
+TEST_F(NormalizeL2FusionShapeTest, DynamicRankNotFused) {
+    expect_not_fused(PartialShape::dynamic(), {1}, true);
+}
