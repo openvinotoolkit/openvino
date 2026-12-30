@@ -13,6 +13,7 @@
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
+#include <intel_gpu/primitives/quantize.hpp>
 #include <intel_gpu/runtime/debug_configuration.hpp>
 
 #include <iostream>
@@ -1998,6 +1999,8 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 20, 32, 32}, true, true, 0.f, 0.f, 1e19f},
         // all values +-2e38: differences of opposite extremes overflow f32 unless the statistics are scaled
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 0.f, 0.f, 2e38f},
+        // 20479 x 3e38 and one -3e38 per channel: the outlier minus the mean overflows, although its output is ~-143.1
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 3e38f, 0.f, 0.f, -3e38f},
         // +-2e19: the variance 4e38 overflows, yet a huge epsilon must still be applied (outputs +-2/3 and ~+-0.756)
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, false, 0.f, 0.f, 2e19f, 0.f, 0.f, 1e19f},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 0.f, 0.f, 2e19f, 0.f, 0.f, 3e38f},
@@ -2236,6 +2239,97 @@ TEST(mvn_gpu_test, fsv16_stats_mixed_precision_in_one_program) {
             mem_lock<float> out(outputs.at(name).get_memory(), get_test_stream());
             for (size_t i = 0; i < out.size(); ++i)
                 ASSERT_NEAR(out[i], 0.f, tol) << name << " f16_first=" << f16_first << " i=" << i;
+        }
+    }
+}
+
+// Fused eltwise and quantize ops on the three-kernel fsv16 statistics path must match unfused execution, including
+// the integer output branch of the final kernel, an odd spatial size and a partial feature block.
+TEST(mvn_gpu_test, fsv16_stats_fused_ops_match_unfused) {
+    using namespace cldnn;
+    auto& engine = get_test_engine();
+    const ov::Shape shape = {1, 24, 151, 143};
+    const ov::Shape channel_shape = {1, shape[1], 1, 1};
+    const size_t max_wg = engine.get_device_info().max_work_group_size;
+    ASSERT_GE(shape[2] * shape[3], max_wg / 16 * 16 * 16) << "spatial size is below the multi-stage threshold";
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    const auto src = rg.generate_random_1d<float>(ov::shape_size(shape), -2.f, 2.f);
+    const auto scale = rg.generate_random_1d<float>(shape[1], 0.5f, 2.f);
+    const auto shift = rg.generate_random_1d<float>(shape[1], -1.f, 1.f);
+
+    auto make_mem = [&](const ov::Shape& s, const std::vector<float>& vals) {
+        auto mem = engine.allocate_memory({ov::PartialShape(s), data_types::f32, format::bfyx});
+        set_values(mem, vals);
+        return mem;
+    };
+
+    for (auto dt : {data_types::f16, data_types::f32}) {
+        for (auto quant_dt : {data_types::f32, data_types::i8, data_types::u8}) {
+            const bool quant = quant_dt != data_types::f32;
+            auto run = [&](bool fuse) {
+                auto input = make_mem(shape, src);
+                topology topo;
+                topo.add(input_layout("input", input->get_layout()));
+                topo.add(data("scale", make_mem(channel_shape, scale)));
+                topo.add(data("shift", make_mem(channel_shape, shift)));
+                topo.add(reorder("to_fmt", input_info("input"), format::b_fs_yx_fsv16, dt));
+                topo.add(mvn("mvn", input_info("to_fmt"), true, 1e-5f, true, {2, 3}));
+                topo.add(eltwise("mul", {input_info("mvn"), input_info("scale")}, eltwise_mode::prod, dt));
+                topo.add(eltwise("add", {input_info("mul"), input_info("shift")}, eltwise_mode::sum, dt));
+                std::vector<std::string> fused = {"mul", "add"};
+                if (quant) {
+                    const bool is_i8 = quant_dt == data_types::i8;
+                    topo.add(data("in_lo", make_mem({1, 1, 1, 1}, {-3.f})));
+                    topo.add(data("in_hi", make_mem({1, 1, 1, 1}, {3.f})));
+                    topo.add(data("out_lo", make_mem({1, 1, 1, 1}, {is_i8 ? -128.f : 0.f})));
+                    topo.add(data("out_hi", make_mem({1, 1, 1, 1}, {is_i8 ? 127.f : 255.f})));
+                    topo.add(quantize("quant", input_info("add"), input_info("in_lo"), input_info("in_hi"),
+                                      input_info("out_lo"), input_info("out_hi"), 256, quant_dt));
+                    fused.push_back("quant");
+                }
+                topo.add(reorder("out", input_info(fused.back()), format::bfyx, data_types::f32));
+
+                ExecutionConfig config = get_test_default_config(engine);
+                config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+                    {"mvn", {format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", impl_types::ocl}}}));
+                config.set_property(ov::intel_gpu::optimize_data(true));
+                // Network outputs cannot be fused into the MVN.
+                if (!fuse)
+                    config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"mvn", "mul", "add", "out"}));
+                network net(engine, topo, config);
+                net.set_input_data("input", input);
+
+                const auto impl = net.get_primitive("mvn")->get_impl();
+                EXPECT_EQ(impl->get_kernel_name().find("mvn_gpu_b_fs_yx_fsv16"), 0u);
+                // stats, finalize and the final normalization kernel
+                EXPECT_EQ(impl->get_kernels().size(), 3u);
+                const auto infos = net.get_primitives_info();
+                const auto mvn_info = std::find_if(infos.begin(), infos.end(), [](const primitive_info& info) {
+                    return info.original_id == "mvn";
+                });
+                EXPECT_NE(mvn_info, infos.end());
+                if (mvn_info != infos.end()) {
+                    for (const auto& id : fused) {
+                        const bool found = std::find(mvn_info->c_fused_ids.begin(), mvn_info->c_fused_ids.end(), id) !=
+                                           mvn_info->c_fused_ids.end();
+                        EXPECT_EQ(found, fuse) << id;
+                    }
+                }
+
+                mem_lock<float> out(net.execute().at("out").get_memory(), get_test_stream());
+                return std::vector<float>(out.begin(), out.end());
+            };
+
+            const auto fused_out = run(true);
+            const auto unfused_out = run(false);
+            ASSERT_FALSE(::testing::Test::HasFailure()) << "dt=" << dt << " quant_dt=" << quant_dt;
+            ASSERT_EQ(fused_out.size(), unfused_out.size());
+            // A quantized value may land one level apart when the unfused path rounds to f16 first.
+            const float tol = quant ? 1.f : dt == data_types::f16 ? 2e-2f : 1e-4f;
+            for (size_t i = 0; i < fused_out.size(); ++i)
+                ASSERT_NEAR(fused_out[i], unfused_out[i], tol + (quant ? 0.f : tol * std::fabs(unfused_out[i])))
+                    << "dt=" << dt << " quant_dt=" << quant_dt << " i=" << i;
         }
     }
 }
