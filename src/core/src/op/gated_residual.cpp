@@ -69,6 +69,7 @@ const GatedResidual::Config& GatedResidual::get_config() const {
 }
 
 void GatedResidual::set_config(const Config& config) {
+    OV_OP_SCOPE(internal_GatedResidual_set_config);
     m_config = config;
 }
 
@@ -210,6 +211,7 @@ void GatedResidual::validate_and_infer_types() {
 }
 
 void GatedResidual::validate_manifold() {
+    OV_OP_SCOPE(internal_GatedResidual_validate_manifold);
     const auto input_size = get_input_size();
     NODE_VALIDATION_CHECK(this,
                           m_config.mode == Mode::WRITE,

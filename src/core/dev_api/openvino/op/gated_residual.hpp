@@ -121,8 +121,8 @@ private:
 }  // namespace ov::op::internal
 
 namespace ov {
-std::ostream& operator<<(std::ostream& s, const ov::op::internal::GatedResidual::Mode& mode);
-std::ostream& operator<<(std::ostream& s, const ov::op::internal::GatedResidual::Kind& kind);
+OPENVINO_API std::ostream& operator<<(std::ostream& s, const ov::op::internal::GatedResidual::Mode& mode);
+OPENVINO_API std::ostream& operator<<(std::ostream& s, const ov::op::internal::GatedResidual::Kind& kind);
 
 template <>
 class AttributeAdapter<ov::op::internal::GatedResidual::Mode>
