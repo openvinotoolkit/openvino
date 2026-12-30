@@ -12,7 +12,37 @@
 // tile reads an entry that exists (key < k) or none.
 SDPA_OCL_INLINE void FUNC(pa_v_pages)(__private PA_PAGE_T *v_blk, const __global INPUT3_TYPE *block_indices,
                                       const uint base_block_index, const int k0, const int k, const int lane_i PA_CHUNK_PARAMS) {
-#if SG8 || HAS_CHUNK_TABLE
+#if HAS_CHUNK_TABLE
+    uint gb[sv_key_blocks];
+    uint valid = 0;
+#if SG8
+    // SG8: one uniform load per cp page (the broadcast form miscompiles on xe_hpg under some code shapes, see below).
+    #pragma unroll
+    for (int cp = 0; cp < sv_key_blocks; ++cp) {
+        const int key = k0 + cp * DPAS_K;
+        const bool v = key < k;
+        gb[cp] = v ? block_indices[base_block_index + key / PAGED_ATTENTION_BLOCK_SIZE] : pa_v_memo->first_blk;
+        valid |= v ? (1u << cp) : 0u;
+    }
+#else
+    // Same lane-load + broadcast index fetch as the plain path (one load per SUBGROUP_SIZE pages), then the chunk lookup.
+    #pragma unroll
+    for (int g = 0; g < (sv_key_blocks + SUBGROUP_SIZE - 1) / SUBGROUP_SIZE; ++g) {
+        const int key = k0 + (g * SUBGROUP_SIZE + lane_i) * DPAS_K;
+        const uint blk = (key < k) ? block_indices[base_block_index + key / PAGED_ATTENTION_BLOCK_SIZE] : pa_v_memo->first_blk;
+        #pragma unroll
+        for (int c = 0; c < SUBGROUP_SIZE; ++c) {
+            if (g * SUBGROUP_SIZE + c < sv_key_blocks) {
+                gb[g * SUBGROUP_SIZE + c] = sub_group_broadcast(blk, c);
+                valid |= (k0 + (g * SUBGROUP_SIZE + c) * DPAS_K < k) ? (1u << (g * SUBGROUP_SIZE + c)) : 0u;
+            }
+        }
+    }
+#endif
+    FUNC_CALL(pa_chunk_pages)(v_blk, gb, valid, sv_key_blocks, kv_chunk_table, pa_chunk_hdr, kv_layer_idx, 1u, (ulong)V,
+                              (long)sizeof(VAL_DATA_T), (long)KV_HEADS_NUM * PAGED_ATTENTION_BLOCK_SIZE * ADJUSTED_V_HEAD_SIZE,
+                              pa_v_memo);
+#elif SG8
     // SG8: one uniform load per cp page. The lane-load + sub_group_broadcast form below miscompiles on xe_hpg under some
     // code shapes (keys of a later page read another block), and which shapes fail moves with unrelated S*V loop edits.
     #pragma unroll

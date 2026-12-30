@@ -217,10 +217,37 @@ SDPA_OCL_INLINE long FUNC(pa_chunk_page)(const __global ulong *table, const uint
     const uint chunk_end = ((const __global uint *)(table + hdr.w))[chunk];
     const ulong base = table[hdr.z + (ulong)layer * 2u * hdr.x + (is_value ? hdr.x : 0u) + chunk];
     memo->first_blk = (granule - granule_in_chunk) << hdr.y;
-    memo->nblk = (chunk_end - (granule - granule_in_chunk)) << hdr.y;
+    memo->nblk = min((chunk_end - (granule - granule_in_chunk)) << hdr.y, 0xFFFFFFFFu / (uint)block_stride);
     memo->off0 = ((long)(base - ref)) / esize;
     const uint local_block = (granule_in_chunk << hdr.y) | (gbid & ((1u << hdr.y) - 1u));
     return memo->off0 + (long)local_block * block_stride;
+}
+
+// Pages of n global blocks gb[] (bit i of `valid` clear: page 0). All block ids are loaded by the caller first, so the
+// index loads overlap; the common case, every block inside the chunk the memo already holds, is then straight-line
+// (no branch between an index load and its use). Any other block takes the resolving path.
+SDPA_OCL_INLINE void FUNC(pa_chunk_pages)(__private long *pages, const __private uint *gb, const uint valid, const int n,
+                                          const __global ulong *table, const uint4 hdr, const uint layer, const uint is_value,
+                                          const ulong ref, const long esize, const long block_stride,
+                                          __private FUNC(pa_chunk_memo_t) *memo) {
+    const uint first = memo->first_blk, nblk = memo->nblk;
+    const long off0 = memo->off0;
+    // An invalid block carries gb == first (rel 0), so it can neither miss nor need a test.
+    uint max_rel = 0;
+    #pragma unroll
+    for (int i = 0; i < n; ++i)
+        max_rel = max(max_rel, gb[i] - first);
+    if (max_rel < nblk) {
+        // memo->nblk is capped so that rel * block_stride fits 32 bits (see pa_chunk_page).
+        #pragma unroll
+        for (int i = 0; i < n; ++i)
+            pages[i] = ((valid >> i) & 1u) ? off0 + (long)((gb[i] - first) * (uint)block_stride) : 0;
+    } else {
+        #pragma unroll
+        for (int i = 0; i < n; ++i)
+            pages[i] = ((valid >> i) & 1u)
+                ? FUNC_CALL(pa_chunk_page)(table, hdr, layer, is_value, gb[i], ref, esize, block_stride, memo) : 0;
+    }
 }
 #endif
 
@@ -229,12 +256,26 @@ SDPA_OCL_INLINE long FUNC(pa_chunk_page)(const __global ulong *table, const uint
 // lookup stays inside this subsequence's blocks.
 SDPA_OCL_INLINE void FUNC(pa_k_pages)(__private PA_PAGE_T *k_page, const __global INPUT3_TYPE *block_indices,
                                       const uint base_block_index, const int key_base, const int k PA_CHUNK_PARAMS) {
+#if HAS_CHUNK_TABLE
+    uint gb[kq_key_blocks];
+    uint valid = 0;
+    #pragma unroll
+    for (int mb = 0; mb < kq_key_blocks; ++mb) {
+        const int mb_key0 = key_base + mb * DPAS_ROWS;
+        const bool v = mb_key0 < k;
+        gb[mb] = v ? block_indices[base_block_index + mb_key0 / PAGED_ATTENTION_BLOCK_SIZE] : pa_k_memo->first_blk;
+        valid |= v ? (1u << mb) : 0u;
+    }
+    FUNC_CALL(pa_chunk_pages)(k_page, gb, valid, kq_key_blocks, kv_chunk_table, pa_chunk_hdr, kv_layer_idx, 0u, (ulong)K,
+                              (long)sizeof(KEY_DATA_T), (long)KV_HEADS_NUM * PA_K_PAGE_STRIDE, pa_k_memo);
+#else
     #pragma unroll
     for (int mb = 0; mb < kq_key_blocks; ++mb) {
         const int mb_key0 = key_base + mb * DPAS_ROWS;
         k_page[mb] = (mb_key0 < k) ? PA_K_PAGE_OF(block_indices[base_block_index + mb_key0 / PAGED_ATTENTION_BLOCK_SIZE])
                                    : (PA_PAGE_T)0;
     }
+#endif
 }
 
 #if IS_PA_K_BY_CHANNEL
