@@ -4,6 +4,7 @@
 
 #include "lazy_tensor.hpp"
 
+#include <cstdint>
 #include <limits>
 #include <tuple>
 #include <type_traits>
@@ -17,6 +18,7 @@
 #include "logging.hpp"
 #include "openvino/core/memory_util.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/reference/convert.hpp"
 #include "openvino/runtime/make_tensor.hpp"
@@ -38,10 +40,10 @@ Const::Const(const std::shared_ptr<ov::op::v0::Constant>& n) : m_node(n) {
     m_cached_ptr = m_node->get_data_ptr();
     m_byte_size = m_node->get_byte_size();
 
-    auto rt_info = m_node->get_rt_info();
-    auto weightless_cache_attr = rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static());
-    if (weightless_cache_attr != rt_info.end()) {
-        m_offset = weightless_cache_attr->second.as<ov::WeightlessCacheAttribute>().bin_offset;
+    std::optional<ov::weight_sharing::WeightOriginMetaData> origin_metadata =
+        ov::weight_sharing::Extension::get_constant_origin(*m_node);
+    if (origin_metadata) {
+        m_offset = origin_metadata->m_offset;
     } else {
         // See the comment in serialize() for more details
         LOG_WARN("Some pattern introduced a new Constant node not present in the original weights file. We need to "
@@ -97,8 +99,7 @@ ov::Tensor Const::eval() const {
         std::shared_ptr<ov::MappedMemory> mapped_memory;
         // Use handle_provider if available, otherwise use default mmap
         if (m_handle_provider) {
-            ov::FileHandle handle = m_handle_provider();
-            mapped_memory = ov::load_mmap_object(handle);
+            mapped_memory = ov::npuw::s11n::mmap_weights(m_handle_provider);
         } else {
             mapped_memory = ov::load_mmap_object(ov::util::make_path(m_weights_path));
         }
@@ -107,7 +108,7 @@ ov::Tensor Const::eval() const {
         validate_weight_range(mapped_memory->size());
         m_mmaped_weights =
             std::make_shared<ov::npuw::s11n::Weights>(mapped_memory->data(), mapped_memory->size(), mapped_memory);
-        return ov::Tensor(m_cached_type, m_cached_shape, m_mmaped_weights->get_ptr(m_offset));
+        return ov::Tensor(m_cached_type, m_cached_shape, m_mmaped_weights->data() + m_offset);
     }
 
     NPUW_ASSERT(m_read_from_bin && "Underlying data should have been read first! Or the tensor is already detached.");
@@ -128,7 +129,7 @@ LazyTensor::Meta Const::eval_meta() const {
     return {m_read_from_bin.get_shape(), m_read_from_bin.get_element_type()};
 }
 
-void Const::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
+void Const::read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx) {
     NPUW_ASSERT(!m_node &&
                 "LazyTensor can only read weight when it's being deserialized and not created from a Constant!");
     if (m_read_from_bin) {
@@ -136,7 +137,7 @@ void Const::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
         return;
     }
     if (ctx.weights) {
-        // ctx.weights maps the very same file eval() maps lazily later on, so a malformed
+        // The context maps the same file eval() maps lazily later on, so a malformed
         // weight description is rejected already at import time - for both branches below.
         validate_weight_range(ctx.weights->size());
         if (ctx.bf16_consts.find({m_offset, m_byte_size}) != ctx.bf16_consts.end()) {
@@ -144,7 +145,7 @@ void Const::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
             // Read original bf16 weight
             auto bf16_tensor = ov::Tensor(ov::element::bf16, m_cached_shape);
             NPUW_ASSERT(bf16_tensor.get_byte_size() == m_byte_size);
-            std::memcpy(bf16_tensor.data(), ctx.weights->get_ptr(m_offset), m_byte_size);
+            std::memcpy(bf16_tensor.data(), ctx.weights->data() + m_offset, m_byte_size);
 
             m_read_from_bin = ov::Tensor(m_cached_type, m_cached_shape);
             NPUW_ASSERT(bf16_tensor.get_size() == m_read_from_bin.get_size());
@@ -191,7 +192,14 @@ static void drop_file_range(const std::string& path,
     if (fd < 0) {
         return;
     }
-    ::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(size), POSIX_FADV_DONTNEED);
+    // A provider may position the handle at the start of a weights region embedded in a larger
+    // file (see ov::FileHandleProvider); `offset` is relative to that position, posix_fadvise is
+    // not. Re-base it, and skip the hint rather than dropping the wrong range on overflow.
+    const auto base = provider ? ov::util::get_file_position(fd).value_or(0u) : 0u;
+    const auto max_off = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());
+    if (base <= max_off - offset - size) {
+        ::posix_fadvise(fd, static_cast<off_t>(base + offset), static_cast<off_t>(size), POSIX_FADV_DONTNEED);
+    }
     ::close(fd);
 #else
     static_cast<void>(path);
@@ -240,7 +248,7 @@ LazyTensor::Meta Concat::eval_meta() const {
     return {shape, meta.type};
 }
 
-void Concat::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
+void Concat::read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx) {
     for (auto& lt : tensors) {
         lt.read_weight(ctx);
     }
@@ -288,7 +296,7 @@ LazyTensor::Meta Unpack::eval_meta() const {
     return {shape, type};
 }
 
-void Unpack::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
+void Unpack::read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx) {
     w.read_weight(ctx);
     if (z) {  // could be empty
         z.read_weight(ctx);
@@ -328,7 +336,7 @@ LazyTensor::Meta Permute::eval_meta() const {
     return {new_shape, meta.type};
 }
 
-void Permute::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
+void Permute::read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx) {
     tensor.read_weight(ctx);
 }
 
@@ -355,7 +363,7 @@ LazyTensor::Meta Convert::eval_meta() const {
     return {tensor.eval_meta().shape, type};
 }
 
-void Convert::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
+void Convert::read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx) {
     tensor.read_weight(ctx);
 }
 
@@ -386,7 +394,7 @@ LazyTensor::Meta Subtract128::eval_meta() const {
     return {meta.shape, ov::element::i8};
 }
 
-void Subtract128::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
+void Subtract128::read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx) {
     tensor.read_weight(ctx);
 }
 
@@ -445,7 +453,7 @@ LazyTensor::Meta Gather::eval_meta() const {
     return {dst_shape, dst_type};
 }
 
-void Gather::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
+void Gather::read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx) {
     w.read_weight(ctx);
 }
 
@@ -480,7 +488,7 @@ struct LazyTensorImpl {
 
     void detach();
 
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void serialize(ov::npuw::orc::Stream& stream);
 
     LazyTensor::Transform m_transform;
@@ -715,7 +723,7 @@ LazyTensor::Meta LazyTensorImpl::eval_meta() const {
                       m_transform);
 }
 
-void LazyTensorImpl::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
+void LazyTensorImpl::read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx) {
     std::visit(overloaded{[&ctx](auto& op) {
                    return op.read_weight(ctx);
                }},
@@ -835,7 +843,7 @@ LazyTensor::Meta LazyTensor::eval_meta() const {
     return m_impl->eval_meta();
 }
 
-void LazyTensor::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
+void LazyTensor::read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx) {
     NPUW_ASSERT(m_impl && "Trying to read weights into uninitialized tensor!");
     m_impl->read_weight(ctx);
 }

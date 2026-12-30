@@ -29,7 +29,7 @@ OutputVector translate_unary_gelu_quick(const NodeContext& context) {
     auto input = context.get_input(0);
     // ggml_gelu_quick_f32: x * (1 / (1 + exp(-1.702 * x))) == x * sigmoid(1.702 * x).
     // A different approximation from GGML_UNARY_OP_GELU; the two are not interchangeable.
-    auto coef = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.702f});
+    auto coef = ov::op::v0::Constant::create(input.get_element_type(), ov::Shape{}, {1.702f});
     auto scaled = std::make_shared<ov::op::v1::Multiply>(input, coef);
     auto res = std::make_shared<ov::op::v1::Multiply>(input, std::make_shared<ov::op::v0::Sigmoid>(scaled));
 

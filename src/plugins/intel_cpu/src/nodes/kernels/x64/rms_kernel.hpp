@@ -27,11 +27,14 @@ struct jit_rms_compile_params {
     size_t data_size = 0UL;
     float eps = 0.0F;
     size_t scale_size = 0UL;
+    // Element type of the scale (gain): loaded and converted to f32 in the kernel. jit_rms_call_args then holds a raw
+    // pointer to elements of this type (scale_size == 1 reads one element).
+    ov::element::Type scale_prc = ov::element::f32;
 };
 
 struct jit_rms_call_args {
     const uint8_t* src;
-    const float* scale;
+    const uint8_t* scale;  // elements of jcp.scale_prc
     uint8_t* dst;
 };
 
@@ -45,11 +48,8 @@ struct jit_rms_kernel : public JitKernel<jit_rms_compile_params, jit_rms_call_ar
 
 private:
     using Xmm = Xbyak::Xmm;
-    using Vmm = typename dnnl::impl::utils::conditional3<isa == dnnl::impl::cpu::x64::sse41,
-                                                         Xbyak::Xmm,
-                                                         isa == dnnl::impl::cpu::x64::avx2,
-                                                         Xbyak::Ymm,
-                                                         Xbyak::Zmm>::type;
+    using Vmm =
+        typename dnnl::impl::utils::conditional<isa == dnnl::impl::cpu::x64::avx2, Xbyak::Ymm, Xbyak::Zmm>::type;
 
     void generate() override;
     void load(const Vmm& vmm_dst,

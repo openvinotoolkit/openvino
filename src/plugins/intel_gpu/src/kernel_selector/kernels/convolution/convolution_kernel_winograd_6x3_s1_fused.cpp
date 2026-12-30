@@ -4,6 +4,7 @@
 
 #include "convolution_kernel_winograd_6x3_s1_fused.h"
 #include "kernel_selector_utils.h"
+#include <limits>
 #include <vector>
 
 namespace kernel_selector {
@@ -88,9 +89,8 @@ WeightsLayout ConvolutionKernel_Winograd_6x3_s1_fused::GetPreferredWeightsLayout
     return WeightsLayout::winograd_6x3_s1_fused_weights;
 }
 
-ConvolutionKernel_Winograd_6x3_s1_fused::Parent::DispatchData ConvolutionKernel_Winograd_6x3_s1_fused::SetDefault(
-    const convolution_params& arg,
-    int) const {
+ConvolutionKernel_Winograd_6x3_s1_fused::Parent::DispatchData ConvolutionKernel_Winograd_6x3_s1_fused::SetDefault(const convolution_params& arg,
+                                                                                                                  int /*autoTuneIndex*/) const {
     Parent::DispatchData dispatchData = Parent::SetDefault(arg);
 
     const auto odepth = arg.outputs[0].Feature().v;
@@ -133,14 +133,33 @@ bool ConvolutionKernel_Winograd_6x3_s1_fused::Validate(const Params& p) const {
 
     const convolution_params& params = static_cast<const convolution_params&>(p);
 
-    if ((params.weights.X().v != 3) || (params.weights.Y().v != 3) || (params.stride.x != 1) ||
-        (params.stride.y != 1) || (params.filterSize.x != 3) || (params.filterSize.y != 3) ||
-        ((params.outputs[0].Feature().v % 32) != 0u) || ((params.inputs[0].Feature().v % 32) != 0u) ||
-        (params.outputs[0].Feature().pad.before != 0) || (params.outputs[0].Feature().pad.after != 0) ||
-        (params.outputs[0].Batch().pad.before != 0) || (params.outputs[0].Batch().pad.after != 0) ||
+    if ((params.weights.X().v != 3) || (params.weights.Y().v != 3) || (params.stride.x != 1) || (params.stride.y != 1) || (params.filterSize.x != 3) ||
+        (params.filterSize.y != 3) || ((params.outputs[0].Feature().v % 32) != 0U) || ((params.inputs[0].Feature().v % 32) != 0U) ||
+        (params.outputs[0].Feature().pad.before != 0) || (params.outputs[0].Feature().pad.after != 0) || (params.outputs[0].Batch().pad.before != 0) ||
+        (params.outputs[0].Batch().pad.after != 0) ||
         // TODO: add support to batch > 1
         (params.inputs[0].Batch().v != 1)) {
         return {};
+    }
+
+    // The kernel reads the input as a dense byxf buffer and would take physical padding for zero padding, but an
+    // in-place crop leaves data there. It derives the output size from padding_begin only. Spatial output padding is
+    // not supported: GetJitConstants takes GetDims()[0] and [1] for X and Y, but in byxf they are F and X.
+    const auto& input = params.inputs[0];
+    const auto& output = params.outputs[0];
+    if (input.PitchesDifferFromLogicalDims() || input.GetFirstElementOffset() != 0 || params.padding_begin.x != params.padding_end.x ||
+        params.padding_begin.y != params.padding_end.y || output.X().pad.before != 0 || output.X().pad.after != 0 || output.Y().pad.before != 0 ||
+        output.Y().pad.after != 0) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    // The kernel indexes the output, the weights (8x3 winograd values per input and output feature) and the input
+    // relative to the first row of a tile (up to padding_begin.y rows above the input) with 32-bit unsigned offsets.
+    const uint64_t input_rows = static_cast<uint64_t>(input.Y().v) + params.padding_begin.y;
+    const uint64_t weights_size = static_cast<uint64_t>(params.weights.IFM().v) * params.weights.OFM().v * 8 * 3;
+    if (input_rows * input.X().v * input.Feature().v > std::numeric_limits<uint32_t>::max() || weights_size > std::numeric_limits<uint32_t>::max() ||
+        output.PhysicalSize() > std::numeric_limits<uint32_t>::max()) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
     return true;

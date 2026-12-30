@@ -88,6 +88,7 @@ Operation Specifications
    GRUCell-3 <operation-specs/sequence/gru-cell-3>
    GRUSequence-5 <operation-specs/sequence/gru-sequence-5>
    GatedDeltaNet <operation-specs/internal/gated-delta-net>
+   GatedResidual <operation-specs/internal/gated-residual>
    GatherTree-1 <operation-specs/movement/gather-tree-1>
    Gather-1 <operation-specs/movement/gather-1>
    Gather-7 <operation-specs/movement/gather-7>
@@ -125,6 +126,7 @@ Operation Specifications
    LSTMSequence-5 <operation-specs/sequence/lstm-sequence-5>
    LessEqual-1 <operation-specs/comparison/lessequal-1>
    Less-1 <operation-specs/comparison/less-1>
+   LinearAttention-17 <operation-specs/sequence/linear-attention-17>
    Log-1 <operation-specs/arithmetic/log-1>
    LogicalAnd-1 <operation-specs/logical/logical-and-1>
    LogicalNot-1 <operation-specs/logical/logical-not-1>

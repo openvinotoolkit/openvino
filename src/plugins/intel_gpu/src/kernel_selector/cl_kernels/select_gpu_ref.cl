@@ -17,7 +17,11 @@
 KERNEL(select)(
     OPTIONAL_SHAPE_INFO_ARG
     INPUTS_DECLS
-    __global OUTPUT_TYPE* output)
+    __global OUTPUT_TYPE* output
+#if HAS_FUSED_OPS_DECLS
+    , FUSED_OPS_DECLS
+#endif
+)
 {
     const uint x = (uint)get_global_id(0);
 #if OUTPUT_DIMS == 5
@@ -37,6 +41,12 @@ KERNEL(select)(
     uint output_offset = OUTPUT_GET_INDEX(b, f, y, x);
 #endif
 
+#if HAS_FUSED_OPS
+    // The fused ops take the select result in the compute type of the then/else inputs.
+    INPUT1_COMPUTE_TYPE res = select(INPUT_2, INPUT_1, MASK);
+    FUSED_OPS;
+    output[output_offset] = FUSED_OPS_RESULT;
+#else
     #if INPUT1_IS_FP && !OUTPUT_IS_FP
      const OUTPUT_COMPUTE_TYPE res = TO_OUTPUT_COMPUTE_TYPE(convert_long(select(INPUT_2, INPUT_1, MASK)));
     #else
@@ -44,4 +54,5 @@ KERNEL(select)(
     #endif
 
     output[output_offset] = TO_OUTPUT_TYPE(res);
+#endif
 }
