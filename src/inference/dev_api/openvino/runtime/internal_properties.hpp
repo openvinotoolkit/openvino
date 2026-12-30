@@ -19,6 +19,8 @@ struct Context;
 
 namespace ov {
 
+class IAttentionCache;
+
 namespace internal {
 /**
  * @brief Read-only property to get a std::vector<PropertyName> of supported internal properties.
@@ -261,5 +263,13 @@ using WeightSharingCtxPtr = std::shared_ptr<const weight_sharing::Context>;
  * for further sharing of weights between models.
  */
 inline constexpr Property<WeightSharingCtxPtr, PropertyMutability::RW> model_sharing_context{"MODEL_SHARING_CONTEXT"};
+
+/**
+ * @brief Read-only compiled-model property: the attention cache the plugin manages (ov::IAttentionCache).
+ * A plugin that manages one lists it in ov::internal::supported_properties; ov::AttentionCache::from_compiled_model()
+ * wraps it.
+ * @ingroup ov_dev_api_plugin_api
+ */
+static constexpr Property<std::shared_ptr<IAttentionCache>, PropertyMutability::RO> attention_cache{"ATTENTION_CACHE"};
 }  // namespace internal
 }  // namespace ov

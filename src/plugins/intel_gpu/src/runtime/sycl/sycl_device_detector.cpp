@@ -22,6 +22,21 @@
 #endif
 
 namespace {
+#if defined(OV_GPU_VENDOR_NVIDIA)
+// Whether the CUDA device `device` can run the NVIDIA OpenCL compatibility prelude, whose newest instruction is the
+// fma.rn.f16 of sm_53 (see nvidia/compat_common.cl), and the half kernels at all. Without it, every kernel built on
+// the prelude fails in ptxas with an error that does not say why. aspect::fp16 says exactly that: the CUDA backend
+// reports cl_khr_fp16, which the aspect stands for, from compute capability 5.3.
+bool supports_nvidia_kernels(const ::sycl::device& device) {
+    if (!device.has(::sycl::aspect::fp16)) {
+        GPU_DEBUG_LOG << "[GPU] Skipping " << device.get_info<::sycl::info::device::name>()
+                      << ": it has no half support (aspect::fp16), which the NVIDIA kernels need" << std::endl;
+        return false;
+    }
+    return true;
+}
+#endif
+
 bool does_device_match_config(const ::sycl::device& device) {
     if (!device.is_gpu()) {
         return false;
@@ -34,6 +49,9 @@ bool does_device_match_config(const ::sycl::device& device) {
     // listed and could even become the default "GPU" device
     if (device.get_info<::sycl::info::device::vendor_id>() != cldnn::NVIDIA_VENDOR_ID ||
         device.get_backend() != ::sycl::backend::ext_oneapi_cuda) {
+        return false;
+    }
+    if (!supports_nvidia_kernels(device)) {
         return false;
     }
 #endif
@@ -100,7 +118,9 @@ std::map<std::string, device::ptr> sycl_device_detector::get_available_devices(v
         auto root_device = std::dynamic_pointer_cast<sycl_device>(dptr);
         OPENVINO_ASSERT(root_device != nullptr, "[GPU] Invalid device type created in sycl_device_detector");
 
-        auto sub_devices = getSubDevices(root_device->get_device());
+        // A sub-device is created in a SYCL context of its own, so it can't belong to a user context. Don't partition the
+        // device of a user context at all.
+        auto sub_devices = user_context == nullptr ? getSubDevices(root_device->get_device()) : std::vector<::sycl::device>{};
         if (!sub_devices.empty()) {
             uint32_t sub_idx = 0;
             for (auto& sub_device : sub_devices) {

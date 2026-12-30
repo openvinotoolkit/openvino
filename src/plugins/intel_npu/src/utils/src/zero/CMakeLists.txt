@@ -8,12 +8,19 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_cmd_queue_pool.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_host_tensor.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_init.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/zero_context.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/zero_device.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/zero_driver.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_mem.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_mem_pool.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/zero_profiling.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/network_metadata.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/zero_mem_types.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_remote_tensor.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_result.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_tensor.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_wrappers.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/zero_graph_ext_wrappers.cpp
 )
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCES})
 
@@ -29,7 +36,7 @@ target_include_directories(${TARGET_NAME}
     $<TARGET_PROPERTY:LevelZero::NPUExt,INTERFACE_INCLUDE_DIRECTORIES>
     $<BUILD_INTERFACE:${NPU_UTILS_SOURCE_DIR}/include>)
 
-target_link_libraries(${TARGET_NAME} PUBLIC openvino::runtime::dev openvino::zero_loader)
+target_link_libraries(${TARGET_NAME} PUBLIC openvino::runtime::dev openvino::zero_loader openvino::npu_al openvino::npu_logger_utils)
 
 #
 # targets install

@@ -145,6 +145,16 @@ macro(ov_cpack_settings)
         set(hetero_copyright "generic")
     endif()
 
+    # model parallel
+    if(ENABLE_MP)
+        set(CPACK_COMPONENT_MP_DESCRIPTION "OpenVINO Model Parallel software plugin")
+        set(CPACK_COMPONENT_MP_DEPENDS "${OV_CPACK_COMP_CORE}")
+        set(CPACK_DEBIAN_MP_PACKAGE_NAME "libopenvino-mp-plugin-${cpack_name_ver}")
+        set(CPACK_DEBIAN_MP_PACKAGE_CONTROL_EXTRA "${def_postinst};${def_postrm}")
+        _ov_add_plugin(mp ON)
+        set(mp_copyright "generic")
+    endif()
+
     # auto batch
     if(ENABLE_AUTO_BATCH)
         set(CPACK_COMPONENT_BATCH_DESCRIPTION "OpenVINO Automatic Batching software plugin")

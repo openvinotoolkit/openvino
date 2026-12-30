@@ -21,7 +21,7 @@ def convert_model(
         extension: [str, pathlib.Path, list, Any] = None,
         verbose: bool = False,
         share_weights: bool = True,
-        dynamo: bool = False,
+        dynamo: bool = None,
 ) -> Model:
     """
     Converts the model from original framework to OpenVino Model.
@@ -99,7 +99,8 @@ def convert_model(
         :param dynamo:
             Export a PyTorch torch.nn.Module using torch.export instead of
             torch.jit.trace. Requires example_input and PyTorch >= 2.6.
-            Default is False.
+            Default is None, which selects True for PyTorch >= 2.16, where TorchScript
+            is removed, and False for older PyTorch versions.
             The resulting model uses static shapes derived from example_input by default.
             To enable dynamic dimensions, combine with the input parameter:
             dimensions set to -1 or Dimension(-1) become fully dynamic
@@ -112,6 +113,8 @@ def convert_model(
     params = locals()
     logger_state = get_logger_state()
     cli_parser = get_all_cli_parser()
-    ov_model, _ = _convert(cli_parser, params, True)
-    restore_logger_state(logger_state)
+    try:
+        ov_model, _ = _convert(cli_parser, params, True)
+    finally:
+        restore_logger_state(logger_state)
     return ov_model

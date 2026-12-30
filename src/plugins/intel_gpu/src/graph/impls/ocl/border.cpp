@@ -193,7 +193,8 @@ attach_border_impl::attach_border_impl() {
     auto dyn_formats = {
         format::bfyx,
         format::bfzyx,
-        format::bfwzyx
+        format::bfwzyx,
+        format::b_fs_yx_fsv16
     };
 
     implementation_map<border>::add(impl_types::ocl,
