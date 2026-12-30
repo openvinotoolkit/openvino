@@ -14,6 +14,7 @@
 #include <tuple>
 
 #include "common/npu_test_env_cfg.hpp"
+#include "common/utils.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_mem.hpp"
 #include "intel_npu/utils/zero/zero_result.hpp"
@@ -254,16 +255,20 @@ protected:
             const auto ext = std::filesystem::path(modelPath).extension().string();
             if (ext == ".xml") {
                 compileBlobFromOvIR(core, modelPath, targetDevice, configuration);
+
+                const std::optional<ov::Tensor> scheduleOptional = ov::test::utils::extractDynamicSchedule(stream);
+                ASSERT_TRUE(scheduleOptional.has_value());
+                schedule = scheduleOptional.value();
             } else if (ext == ".blob") {
                 loadBlobFromFile(modelPath);
             } else {
                 compileBlobFromCustomModel(core, modelPath, targetDevice, configuration);
+
+                const std::optional<ov::Tensor> scheduleOptional = ov::test::utils::extractDynamicSchedule(stream);
+                ASSERT_TRUE(scheduleOptional.has_value());
+                schedule = scheduleOptional.value();
             }
 
-            if (blob.str().empty()) {
-                std::cerr << "[SetUp] Cannot export blob" << std::endl;
-                GTEST_FAIL() << "Cannot export blob";
-            }
         } catch (const std::runtime_error& error) {
             std::cerr << "[SetUp] std::runtime_error: " << error.what() << std::endl;
             GTEST_FAIL() << error.what();
@@ -284,7 +289,7 @@ protected:
             preprocessor.output(i).tensor().set_element_type(ov::element::f16);
         }
         auto compiledModel = core.compile_model(preprocessor.build(), targetDevice, config);
-        compiledModel.export_model(blob);
+        compiledModel.export_model(stream);
     }
 
     // Reads a pre-compiled blob file directly into the blob stream, bypassing compilation.
@@ -295,7 +300,10 @@ protected:
         if (!file) {
             throw std::runtime_error("Failed to read blob file: " + resolvedPath.string());
         }
-        blob << file.rdbuf();
+        stream << file.rdbuf();
+        streamString = stream.str();
+        schedule = ov::Tensor(ov::element::Type_t::u8, ov::Shape({streamString.size()}));
+        std::memcpy(schedule.data(), streamString.data(), streamString.size());
     }
 
     // Builds a named model via the OpenVINO C++ API, compiles, and exports to blob.
@@ -311,7 +319,7 @@ protected:
             throw std::runtime_error("Unknown custom model name: " + modelName);
         }
         auto compiledModel = core.compile_model(it->second(), targetDevice, config);
-        compiledModel.export_model(blob);
+        compiledModel.export_model(stream);
     }
 
     using ZeroMemRef = std::pair<std::shared_ptr<intel_npu::ZeroMem>, npu_vm_runtime_mem_ref_handle_t>;
@@ -319,10 +327,9 @@ protected:
     // Creates a runtime handle from the compiled blob. Uses ASSERT to abort on failure so callers
     // receive a valid, non-null handle.
     void createRuntimeHandle(npu_vm_runtime_handle_t& handle, npu_vm_runtime_properties_t& props) {
-        const std::string content = blob.str();
         npu_vm_runtime_blob_desc_t blobDesc;
-        blobDesc.pInput = reinterpret_cast<const uint8_t*>(content.data());
-        blobDesc.inputSize = content.size();
+        blobDesc.pInput = reinterpret_cast<const uint8_t*>(static_cast<const ov::Tensor&>(schedule).data());
+        blobDesc.inputSize = schedule.get_byte_size();
         ASSERT_EQ(fntbl.npuVMRuntimeCreate(&blobDesc, &handle, &props), NPU_VM_RUNTIME_RESULT_SUCCESS);
         ASSERT_NE(handle, nullptr);
     }
@@ -455,10 +462,9 @@ protected:
     // Creates a runtime handle from the compiled blob. Uses ASSERT to abort on failure so callers
     // receive a valid, non-null handle.
     void createRuntimeHandle_v2(npu_vm_runtime_handle_t& handle, npu_vm_runtime_properties_t& props) {
-        const std::string content = blob.str();
         npu_vm_runtime_blob_desc_t blobDesc;
-        blobDesc.pInput = reinterpret_cast<const uint8_t*>(content.data());
-        blobDesc.inputSize = content.size();
+        blobDesc.pInput = reinterpret_cast<const uint8_t*>(static_cast<const ov::Tensor&>(schedule).data());
+        blobDesc.inputSize = schedule.get_byte_size();
         ASSERT_EQ(fntbl.npuVMRuntimeCreate2(&blobDesc, nullptr, &handle, &props), NPU_VM_RUNTIME_RESULT_SUCCESS);
         ASSERT_NE(handle, nullptr);
     }
@@ -481,7 +487,9 @@ protected:
         return execParams;
     }
 
-    std::stringstream blob;
+    std::stringstream stream;
+    std::string streamString;
+    ov::Tensor schedule;
     std::shared_ptr<void> lib;
     npu_vm_runtime_fntbl fntbl;
 };
