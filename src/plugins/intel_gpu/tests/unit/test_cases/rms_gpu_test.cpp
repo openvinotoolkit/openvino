@@ -11,6 +11,17 @@
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/rms.hpp>
 
+#include "openvino/core/model.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/power.hpp"
+#include "openvino/op/reduce_mean.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/runtime/core.hpp"
 #include "rms_inst.h"
 #include "test_utils.h"
 
@@ -1399,4 +1410,726 @@ TYPED_TEST(rms_gpu_mixed_gamma_type_test, bfyx_opt_feature_axis) {
 
 TYPED_TEST(rms_gpu_mixed_gamma_type_test, ref_feature_axis) {
     run_rms_test_bfyx_feature_axis<typename TestFixture::input_type, typename TestFixture::gamma_type>("rms_gpu_ref");
+}
+
+// Feature-axis RMS on fsv16-blocked tensors (b_fs_yx_fsv16 / b_fs_zyx_fsv16). Whole-fsv16-block cases are served by
+// rms_gpu_fsv16 (sub-group block read/write over XBLK columns), the others by the feature-axis path of rms_gpu_bfyx_opt;
+// the tiling rms_gpu_fsv16 picks is checked through the jit constants of the compiled kernel.
+// A blocked input with a plain output is not covered: rms takes its output format from its input
+// (calc_output_layout), so forcing a plain rms format just moves the reorder in front of rms.
+namespace {
+
+enum class rms_fsv16_gamma { per_channel, scalar, none };
+
+struct rms_fsv16_case {
+    std::string name;
+    ov::Shape shape;  // [B, C, (Z,) Y, X]
+    data_types dt;
+    rms_fsv16_gamma gamma;
+    bool fused_sum;            // eltwise sum (full-shape bias) fused into rms
+    padding in_pad;            // padding of the blocked rms input
+    padding out_pad;           // padding of the rms output
+    bool expect_fsv16_kernel;  // rms_gpu_fsv16 selected, else rms_gpu_bfyx_opt
+    int64_t expect_xblk;       // -1: don't check
+    int64_t expect_fsplit;     // -1: don't check, 0: expect > 1, else exact value
+    int64_t expect_cache;      // -1: don't check
+};
+
+std::string rms_fsv16_jit_value(const std::string& jit, const std::string& name) {
+    const std::string key = "#define " + name + " ";
+    const auto pos = jit.find(key);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    const auto begin = pos + key.size();
+    return jit.substr(begin, jit.find_first_of(" \n\r\\", begin) - begin);
+}
+
+int64_t rms_fsv16_jit_int(const std::string& jit, const std::string& name) {
+    const auto value = rms_fsv16_jit_value(jit, name);
+    return value.empty() ? -1 : std::stoll(value);
+}
+
+template <typename T>
+void run_rms_fsv16_feature_axis(const rms_fsv16_case& p) {
+    auto& engine = get_test_engine();
+    const bool is_5d = p.shape.size() == 5;
+    const auto plain_fmt = is_5d ? format::bfzyx : format::bfyx;
+    const auto blocked_fmt = is_5d ? format::b_fs_zyx_fsv16 : format::b_fs_yx_fsv16;
+    const size_t batch_size = p.shape[0];
+    const size_t channels = p.shape[1];
+    const size_t spatial = ov::shape_size(p.shape) / (batch_size * channels);
+    constexpr float epsilon = 1e-5f;
+
+    uint32_t random_state = 0x2468ace1u + static_cast<uint32_t>(ov::shape_size(p.shape));
+    auto next_unit = [&]() {
+        random_state = random_state * 1664525u + 1013904223u;
+        return static_cast<float>(random_state >> 8) / static_cast<float>(1u << 24);
+    };
+
+    std::vector<T> input_values(ov::shape_size(p.shape));
+    for (auto& v : input_values) {
+        v = static_cast<T>((next_unit() * 2.0f - 1.0f) * 3.0f);
+    }
+    const size_t gamma_size = p.gamma == rms_fsv16_gamma::scalar ? 1 : channels;
+    std::vector<T> gamma_values(gamma_size);
+    for (auto& v : gamma_values) {
+        v = static_cast<T>(0.25f + next_unit() * 1.75f);
+    }
+    std::vector<T> bias_values(p.fused_sum ? input_values.size() : 0);
+    for (auto& v : bias_values) {
+        v = static_cast<T>(next_unit() * 2.0f - 1.0f);
+    }
+
+    // Reference on the plain [B, C, S] view, computed in double from the (rounded) host values.
+    std::vector<float> expected(input_values.size());
+    for (size_t b = 0; b < batch_size; ++b) {
+        for (size_t s = 0; s < spatial; ++s) {
+            double sum_squares = 0.0;
+            for (size_t c = 0; c < channels; ++c) {
+                const double v = static_cast<float>(input_values[(b * channels + c) * spatial + s]);
+                sum_squares += v * v;
+            }
+            const double inv_rms = 1.0 / std::sqrt(sum_squares / channels + epsilon);
+            for (size_t c = 0; c < channels; ++c) {
+                const size_t idx = (b * channels + c) * spatial + s;
+                double g = 1.0;
+                if (p.gamma != rms_fsv16_gamma::none) {
+                    g = static_cast<float>(gamma_values[p.gamma == rms_fsv16_gamma::scalar ? 0 : c]);
+                }
+                double r = static_cast<float>(input_values[idx]) * inv_rms * g;
+                if (p.fused_sum) {
+                    r += static_cast<float>(bias_values[idx]);
+                }
+                expected[idx] = static_cast<float>(r);
+            }
+        }
+    }
+
+    auto input = engine.allocate_memory({ov::PartialShape(p.shape), p.dt, plain_fmt});
+    set_values(input, input_values);
+
+    topology topology;
+    topology.add(input_layout("input", input->get_layout()));
+    topology.add(reorder("input_blocked", input_info("input"), layout{ov::PartialShape(p.shape), p.dt, blocked_fmt, p.in_pad}));
+    std::shared_ptr<rms> rms_prim;
+    if (p.gamma == rms_fsv16_gamma::none) {
+        rms_prim = std::make_shared<rms>("rms", input_info("input_blocked"), epsilon, 1);
+    } else {
+        auto gamma = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(gamma_size)}, p.dt, format::bfyx});
+        set_values(gamma, gamma_values);
+        topology.add(data("gamma", gamma));
+        rms_prim = std::make_shared<rms>("rms", input_info("input_blocked"), input_info("gamma"), epsilon, 1);
+    }
+    rms_prim->output_paddings = {p.out_pad};
+    topology.add_primitive(rms_prim);
+    std::string last = "rms";
+    if (p.fused_sum) {
+        auto bias = engine.allocate_memory({ov::PartialShape(p.shape), p.dt, plain_fmt});
+        set_values(bias, bias_values);
+        topology.add(data("bias", bias));
+        topology.add(eltwise("sum", {input_info("rms"), input_info("bias")}, eltwise_mode::sum, p.dt));
+        last = "sum";
+    }
+    topology.add(reorder("output", input_info(last), plain_fmt, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"rms", {blocked_fmt, ""}}}));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+
+    auto inst = network.get_primitive("rms");
+    auto impl = inst->get_impl();
+    ASSERT_NE(impl, nullptr);
+    ASSERT_EQ(impl->get_kernel_name(), p.expect_fsv16_kernel ? "rms_gpu_fsv16" : "rms_gpu_bfyx_opt");
+    const auto& node = inst->get_node();
+    const auto in_layout = node.get_input_layout(0);
+    const auto out_layout = node.get_output_layout(0);
+    ASSERT_EQ(in_layout.format, blocked_fmt) << in_layout.to_short_string();
+    ASSERT_EQ(out_layout.format, blocked_fmt) << out_layout.to_short_string();
+    ASSERT_EQ(in_layout.data_padding, p.in_pad) << in_layout.to_short_string();
+    ASSERT_EQ(out_layout.data_padding, p.out_pad) << out_layout.to_short_string();
+    ASSERT_EQ(node.has_fused_primitives(), p.fused_sum);
+
+    std::string jit;
+    auto source_impl = node.type()->create_impl(node);
+    ASSERT_NE(source_impl, nullptr);
+    for (const auto& source : source_impl->get_kernels_source()) {
+        if (source) {
+            jit += source->jit;
+        }
+    }
+    ASSERT_FALSE(jit.empty());
+    if (p.expect_xblk >= 0) {
+        EXPECT_EQ(rms_fsv16_jit_int(jit, "XBLK"), p.expect_xblk);
+    }
+    if (p.expect_fsplit > 0) {
+        EXPECT_EQ(rms_fsv16_jit_int(jit, "FSPLIT"), p.expect_fsplit);
+    } else if (p.expect_fsplit == 0) {
+        EXPECT_GT(rms_fsv16_jit_int(jit, "FSPLIT"), 1);
+    }
+    if (p.expect_cache >= 0) {
+        EXPECT_EQ(rms_fsv16_jit_int(jit, "CACHE_INPUT"), p.expect_cache);
+    }
+
+    auto outputs = network.execute();
+    if (p.fused_sum) {
+        ASSERT_EQ(network.get_executed_primitives().count("sum"), 0);
+    }
+    auto output = outputs.at("output").get_memory();
+    ASSERT_EQ(output->get_layout().format, plain_fmt);
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    const bool is_f32 = p.dt == data_types::f32;
+    const bool is_bf16 = p.dt == data_types::bf16;
+    const float abs_tol = is_f32 ? 1e-4f : (is_bf16 ? 3e-2f : 1e-2f);
+    const float rel_tol = is_f32 ? 1e-5f : (is_bf16 ? 1.6e-2f : 4e-3f);
+    size_t failures = 0;
+    for (size_t i = 0; i < expected.size() && failures < 10; ++i) {
+        const float tol = abs_tol + rel_tol * std::fabs(expected[i]);
+        if (!std::isfinite(output_ptr[i]) || std::fabs(output_ptr[i] - expected[i]) > tol) {
+            ++failures;
+            ADD_FAILURE() << "index=" << i << " got=" << output_ptr[i] << " expected=" << expected[i];
+        }
+    }
+}
+
+const padding no_pad{};
+const padding pad_4d_in({0, 0, 1, 2}, {0, 0, 2, 1});
+const padding pad_4d_out({0, 0, 2, 1}, {0, 0, 1, 3});
+const padding pad_5d_in({0, 0, 1, 1, 2}, {0, 0, 0, 2, 1});
+const padding pad_5d_out({0, 0, 0, 1, 1}, {0, 0, 1, 0, 2});
+
+// Tiling (get_fsv16_tiling): XBLK = largest of 8/4/2/1 dividing X; FSPLIT grows while blocks per sub-group * XBLK > 64
+// or tiles * FSPLIT < 32 * EUs (capped at 16 and F/16); CACHE_INPUT = blocks per sub-group * XBLK <= 64.
+const std::vector<rms_fsv16_case> rms_fsv16_cases = {
+    // clang-format off
+    // name                         shape                     dt              gamma                         fused  in_pad     out_pad     fsv16  xblk fsplit cache
+    {"f32_4d_xblk8",                {2, 32, 3, 8},            data_types::f32, rms_fsv16_gamma::per_channel, false, no_pad,    no_pad,     true,  8,   -1,  1},
+    {"f16_4d_xblk4",                {1, 48, 5, 4},            data_types::f16, rms_fsv16_gamma::per_channel, false, no_pad,    no_pad,     true,  4,   -1,  1},
+    {"f32_4d_xblk2",                {1, 32, 2, 6},            data_types::f32, rms_fsv16_gamma::per_channel, false, no_pad,    no_pad,     true,  2,   -1,  1},
+    {"f16_4d_xblk1",                {2, 16, 3, 3},            data_types::f16, rms_fsv16_gamma::per_channel, false, no_pad,    no_pad,     true,  1,    1,  1},
+    {"f16_5d_xblk8",                {1, 32, 2, 3, 8},         data_types::f16, rms_fsv16_gamma::per_channel, false, no_pad,    no_pad,     true,  8,   -1,  1},
+    {"f32_5d_xblk1",                {1, 48, 2, 2, 3},         data_types::f32, rms_fsv16_gamma::per_channel, false, no_pad,    no_pad,     true,  1,   -1,  1},
+    {"f16_4d_fsplit",               {1, 256, 1, 2},           data_types::f16, rms_fsv16_gamma::per_channel, false, no_pad,    no_pad,     true,  2,    0,  1},
+    {"f32_5d_fsplit",               {1, 128, 1, 1, 4},        data_types::f32, rms_fsv16_gamma::per_channel, false, no_pad,    no_pad,     true,  4,    0,  1},
+    {"f16_4d_no_cache",             {1, 4096, 1, 8},          data_types::f16, rms_fsv16_gamma::per_channel, false, no_pad,    no_pad,     true,  8,   16,  0},
+    {"f32_5d_no_cache",             {1, 4096, 1, 1, 8},       data_types::f32, rms_fsv16_gamma::per_channel, false, no_pad,    no_pad,     true,  8,   16,  0},
+    {"f16_4d_scalar_gamma",         {1, 64, 2, 4},            data_types::f16, rms_fsv16_gamma::scalar,      false, no_pad,    no_pad,     true,  4,   -1,  1},
+    {"f32_5d_scalar_gamma",         {1, 32, 2, 2, 6},         data_types::f32, rms_fsv16_gamma::scalar,      false, no_pad,    no_pad,     true,  2,   -1,  1},
+    {"f32_4d_no_gamma",             {1, 32, 3, 8},            data_types::f32, rms_fsv16_gamma::none,        false, no_pad,    no_pad,     true,  8,   -1,  1},
+    {"f16_5d_no_gamma",             {1, 16, 2, 2, 4},         data_types::f16, rms_fsv16_gamma::none,        false, no_pad,    no_pad,     true,  4,    1,  1},
+    {"f16_4d_fused_sum",            {1, 32, 3, 8},            data_types::f16, rms_fsv16_gamma::per_channel, true,  no_pad,    no_pad,     true,  8,   -1,  1},
+    {"f32_5d_fused_sum_xblk2",      {1, 48, 2, 2, 6},         data_types::f32, rms_fsv16_gamma::per_channel, true,  no_pad,    no_pad,     true,  2,   -1,  1},
+    {"f16_4d_in_out_pad",           {1, 32, 3, 8},            data_types::f16, rms_fsv16_gamma::per_channel, false, pad_4d_in, pad_4d_out, true,  8,   -1,  1},
+    {"f32_4d_in_pad_xblk1",         {1, 32, 3, 5},            data_types::f32, rms_fsv16_gamma::per_channel, false, pad_4d_in, no_pad,     true,  1,   -1,  1},
+    {"f32_5d_in_out_pad",           {1, 32, 2, 3, 4},         data_types::f32, rms_fsv16_gamma::per_channel, false, pad_5d_in, pad_5d_out, true,  4,   -1,  1},
+    // F % 16 != 0: generic feature-axis path on the blocked layout
+    {"f16_4d_generic_f24",          {1, 24, 3, 8},            data_types::f16, rms_fsv16_gamma::per_channel, false, no_pad,    no_pad,     false, -1,  -1, -1},
+    {"f32_5d_generic_f40_fused",    {1, 40, 2, 2, 4},         data_types::f32, rms_fsv16_gamma::per_channel, true,  no_pad,    no_pad,     false, -1,  -1, -1},
+    {"bf16_4d_xblk8",               {1, 32, 3, 8},            data_types::bf16, rms_fsv16_gamma::per_channel, false, no_pad,   no_pad,     true,  8,   -1,  1},
+    {"bf16_5d_no_gamma",            {1, 16, 2, 2, 4},         data_types::bf16, rms_fsv16_gamma::none,        false, no_pad,   no_pad,     true,  4,    1,  1},
+    {"bf16_4d_scalar_gamma_fsplit", {1, 256, 1, 2},           data_types::bf16, rms_fsv16_gamma::scalar,      false, no_pad,   no_pad,     true,  2,    0,  1},
+    {"bf16_4d_fused_sum_in_out_pad",{1, 32, 3, 8},            data_types::bf16, rms_fsv16_gamma::per_channel, true,  pad_4d_in, pad_4d_out, true, 8,   -1,  1},
+    {"bf16_4d_no_cache",            {1, 4096, 1, 8},          data_types::bf16, rms_fsv16_gamma::per_channel, false, no_pad,   no_pad,     true,  8,   16,  0},
+    {"bf16_5d_fused_sum_xblk2",     {1, 48, 2, 2, 6},         data_types::bf16, rms_fsv16_gamma::per_channel, true,  no_pad,   no_pad,     true,  2,   -1,  1},
+    {"bf16_4d_generic_f24",         {1, 24, 3, 8},            data_types::bf16, rms_fsv16_gamma::per_channel, false, no_pad,   no_pad,     false, -1,  -1, -1},
+    // clang-format on
+};
+
+}  // namespace
+
+class rms_gpu_fsv16_feature_axis_test : public ::testing::TestWithParam<rms_fsv16_case> {};
+
+TEST_P(rms_gpu_fsv16_feature_axis_test, feature_axis) {
+    const auto& p = GetParam();
+    if (p.dt == data_types::f16) {
+        run_rms_fsv16_feature_axis<ov::float16>(p);
+    } else if (p.dt == data_types::bf16) {
+        run_rms_fsv16_feature_axis<ov::bfloat16>(p);
+    } else {
+        run_rms_fsv16_feature_axis<float>(p);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(rms_gpu_fsv16,
+                         rms_gpu_fsv16_feature_axis_test,
+                         ::testing::ValuesIn(rms_fsv16_cases),
+                         [](const ::testing::TestParamInfo<rms_fsv16_case>& info) {
+                             return info.param.name;
+                         });
+
+namespace {
+
+bool gpu_in_core(ov::Core& core) {
+    std::vector<std::string> devices;
+    try {
+        devices = core.get_available_devices();
+    } catch (...) {
+    }
+    return std::any_of(devices.begin(), devices.end(), [](const std::string& dev) {
+        return dev.rfind("GPU", 0) == 0;
+    });
+}
+
+}  // namespace
+
+// End-to-end GPU compilation & execution check: 6D decomposed Power(0.5) RMSNorm stays decomposed because GPU RMS
+// supports only up to 5D layouts (bfyx / bfzyx).
+TEST(rms_gpu_test, power_half_rank_six_rms_stays_decomposed_on_gpu) {
+    ov::Core core;
+    if (!gpu_in_core(core)) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    constexpr size_t norm_hidden = 64;
+    constexpr float norm_eps = 1e-5F;
+
+    std::vector<float> gamma_f32(norm_hidden, 1.25F);
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 2, 2, 2, 4, norm_hidden});
+    auto sq = std::make_shared<ov::op::v1::Power>(x, ov::op::v0::Constant::create(ov::element::f32, {1}, {2.0F}));
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {5});
+    auto mean = std::make_shared<ov::op::v1::ReduceMean>(sq, axes, true);
+    auto add_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f32, {1}, {norm_eps}));
+    auto pow_half = std::make_shared<ov::op::v1::Power>(add_eps, ov::op::v0::Constant::create(ov::element::f32, {1}, {0.5F}));
+    auto rsqrt = std::make_shared<ov::op::v1::Power>(pow_half, ov::op::v0::Constant::create(ov::element::f32, {1}, {-1.0F}));
+    auto mul_x = std::make_shared<ov::op::v1::Multiply>(x, rsqrt);
+    auto gamma = ov::op::v0::Constant::create(ov::element::f32, {norm_hidden}, gamma_f32);
+    auto out = std::make_shared<ov::op::v1::Multiply>(mul_x, gamma);
+    auto ov_model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{x});
+
+    ov::CompiledModel compiled;
+    ASSERT_NO_THROW(compiled = core.compile_model(ov_model, tests::get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32)));
+
+    auto runtime_model = compiled.get_runtime_model();
+    bool found_rms = false;
+    for (const auto& op : runtime_model->get_ordered_ops()) {
+        const auto& rt = op->get_rt_info();
+        auto it = rt.find("layerType");
+        if (it != rt.end() && it->second.is<std::string>()) {
+            const auto& layer_type = it->second.as<std::string>();
+            if (layer_type == "rms" || layer_type == "RMS") {
+                found_rms = true;
+            }
+        }
+    }
+    EXPECT_FALSE(found_rms) << "Expected 6D RMSNorm to remain decomposed on GPU";
+
+    auto req = compiled.create_infer_request();
+    std::vector<float> input_vals(ov::shape_size(ov::Shape{2, 2, 2, 2, 4, norm_hidden}), 2.0F);
+    req.set_input_tensor(0, ov::Tensor(ov::element::f32, {2, 2, 2, 2, 4, norm_hidden}, input_vals.data()));
+    ASSERT_NO_THROW(req.infer());
+    const float* actual = req.get_output_tensor(0).data<const float>();
+    const float expected_val = 2.0F / std::sqrt(4.0F + norm_eps) * 1.25F;
+    EXPECT_NEAR(actual[0], expected_val, 1e-3F);
+}
+
+// End-to-end GPU execution check: decomposed Power(0.5) RMSNorm with large finite inputs (400..1700, where
+// x^2 > 65504 overflows FP16 if left unfused) fuses to RMS and executes in FP32 accumulation without Inf/NaN.
+TEST(rms_gpu_test, power_half_decomposed_rms_fuses_to_rms) {
+    ov::Core core;
+    if (!gpu_in_core(core)) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    constexpr size_t seq_len = 4;
+    constexpr size_t norm_hidden = 1024;
+    constexpr float norm_eps = 1e-5F;
+
+    std::vector<float> gamma_f32(norm_hidden);
+    std::vector<ov::bfloat16> gamma_bf16(norm_hidden);
+    for (size_t i = 0; i < norm_hidden; ++i) {
+        gamma_f32[i] = 0.75F + 0.5F * static_cast<float>(i % 7) / 6.0F;
+        gamma_bf16[i] = ov::bfloat16(gamma_f32[i]);
+    }
+
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::bf16, ov::PartialShape{1, -1, norm_hidden});
+    auto sq = std::make_shared<ov::op::v1::Power>(x, ov::op::v0::Constant::create(ov::element::bf16, {1}, {2.0F}));
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {2});
+    auto mean = std::make_shared<ov::op::v1::ReduceMean>(sq, axes, true);
+    auto add_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::bf16, {1}, {norm_eps}));
+    auto pow_half = std::make_shared<ov::op::v1::Power>(add_eps, ov::op::v0::Constant::create(ov::element::bf16, {1}, {0.5F}));
+    auto rsqrt = std::make_shared<ov::op::v1::Power>(pow_half, ov::op::v0::Constant::create(ov::element::bf16, {1}, {-1.0F}));
+    auto mul_x = std::make_shared<ov::op::v1::Multiply>(x, rsqrt);
+    auto gamma = ov::op::v0::Constant::create(ov::element::bf16, {1, 1, norm_hidden}, gamma_bf16);
+    auto mul_gamma = std::make_shared<ov::op::v1::Multiply>(mul_x, gamma);
+    auto out_f32 = std::make_shared<ov::op::v0::Convert>(mul_gamma, ov::element::f32);
+    auto ov_model = std::make_shared<ov::Model>(ov::OutputVector{out_f32}, ov::ParameterVector{x});
+
+    auto compiled = core.compile_model(ov_model, tests::get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f16));
+    auto runtime_model = compiled.get_runtime_model();
+    bool found_rms = false;
+    bool found_reduce_mean = false;
+    for (const auto& op : runtime_model->get_ordered_ops()) {
+        const auto& rt = op->get_rt_info();
+        auto it = rt.find("layerType");
+        if (it != rt.end() && it->second.is<std::string>()) {
+            const auto& layer_type = it->second.as<std::string>();
+            if (layer_type == "rms" || layer_type == "RMS") {
+                found_rms = true;
+            } else if (layer_type == "ReduceMean" || layer_type == "Reduce") {
+                found_reduce_mean = true;
+            }
+        }
+    }
+    EXPECT_TRUE(found_rms) << "Expected decomposed Power(0.5) RMSNorm to fuse into a GPU RMS primitive";
+    EXPECT_FALSE(found_reduce_mean) << "Expected ReduceMean to be fused into RMS";
+
+    std::vector<ov::bfloat16> in_bf16(seq_len * norm_hidden);
+    std::vector<float> expected(seq_len * norm_hidden);
+    const float row_scales[seq_len] = {408.0F, 900.0F, 1400.0F, 1700.0F};
+    for (size_t s = 0; s < seq_len; ++s) {
+        float sum_sq = 0.0F;
+        for (size_t i = 0; i < norm_hidden; ++i) {
+            const float sign = (i % 2 == 0) ? 1.0F : -1.0F;
+            const float v = sign * row_scales[s] * (0.5F + 0.5F * static_cast<float>(i % 16) / 15.0F);
+            in_bf16[s * norm_hidden + i] = ov::bfloat16(v);
+            const float v_q = static_cast<float>(in_bf16[s * norm_hidden + i]);
+            sum_sq += v_q * v_q;
+        }
+        const float inv_rms = 1.0F / std::sqrt(sum_sq / static_cast<float>(norm_hidden) + norm_eps);
+        for (size_t i = 0; i < norm_hidden; ++i) {
+            const float v_q = static_cast<float>(in_bf16[s * norm_hidden + i]);
+            expected[s * norm_hidden + i] = v_q * inv_rms * static_cast<float>(gamma_bf16[i]);
+        }
+    }
+
+    auto req = compiled.create_infer_request();
+    req.set_input_tensor(0, ov::Tensor(ov::element::bf16, {1, seq_len, norm_hidden}, in_bf16.data()));
+    req.infer();
+    const float* actual = req.get_output_tensor(0).data<const float>();
+    for (size_t idx = 0; idx < expected.size(); ++idx) {
+        ASSERT_TRUE(std::isfinite(actual[idx])) << "Non-finite output at index " << idx;
+        EXPECT_NEAR(actual[idx], expected[idx], 2e-2F) << "Mismatch at index " << idx;
+    }
+}
+
+// End-to-end GPU numerical check: last-axis Power(0.5) RMSNorm with row-varying gamma ({2, 1} and {2, 2})
+// leaves the broadcast Multiply outside GPU RMS so per-row scaling is preserved accurately.
+TEST(rms_gpu_test, power_half_nonuniform_row_gamma_preserves_numerical_accuracy) {
+    ov::Core core;
+    if (!gpu_in_core(core)) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    constexpr float norm_eps = 1e-5F;
+    const std::vector<float> input_vals = {1.0F, 3.0F, 2.0F, 4.0F};
+
+    auto run_case = [&](const ov::Shape& gamma_shape, const std::vector<float>& gamma_vals) {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 2});
+        auto sq = std::make_shared<ov::op::v1::Power>(x, ov::op::v0::Constant::create(ov::element::f32, {1}, {2.0F}));
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(sq, axes, true);
+        auto add_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f32, {1}, {norm_eps}));
+        auto pow_half = std::make_shared<ov::op::v1::Power>(add_eps, ov::op::v0::Constant::create(ov::element::f32, {1}, {0.5F}));
+        auto rsqrt = std::make_shared<ov::op::v1::Power>(pow_half, ov::op::v0::Constant::create(ov::element::f32, {1}, {-1.0F}));
+        auto mul_x = std::make_shared<ov::op::v1::Multiply>(x, rsqrt);
+        auto gamma = ov::op::v0::Constant::create(ov::element::f32, gamma_shape, gamma_vals);
+        auto out = std::make_shared<ov::op::v1::Multiply>(mul_x, gamma);
+        auto ov_model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{x});
+
+        auto compiled = core.compile_model(ov_model, tests::get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32));
+        auto req = compiled.create_infer_request();
+        std::vector<float> in_buf = input_vals;
+        req.set_input_tensor(0, ov::Tensor(ov::element::f32, {2, 2}, in_buf.data()));
+        req.infer();
+        const float* actual = req.get_output_tensor(0).data<const float>();
+
+        for (size_t r = 0; r < 2; ++r) {
+            const float x0 = input_vals[r * 2];
+            const float x1 = input_vals[r * 2 + 1];
+            const float inv_rms = 1.0F / std::sqrt(0.5F * (x0 * x0 + x1 * x1) + norm_eps);
+            for (size_t c = 0; c < 2; ++c) {
+                const float g = gamma_shape[1] == 1 ? gamma_vals[r] : gamma_vals[r * 2 + c];
+                const float expected = input_vals[r * 2 + c] * inv_rms * g;
+                EXPECT_NEAR(actual[r * 2 + c], expected, 1e-4F)
+                    << "Mismatch at (" << r << ", " << c << ") for gamma shape " << gamma_shape;
+            }
+        }
+    };
+
+    run_case({2, 1}, {2.0F, 3.0F});
+    run_case({2, 2}, {2.0F, 4.0F, 3.0F, 5.0F});
+}
+
+// End-to-end GPU pipeline regression: Multiply(scalar_gamma, normalized_x) with scalar gamma as input 0
+// must compile and execute cleanly without accessing an empty shape vector in the RMSFusionMatcher callback.
+TEST(rms_gpu_test, power_half_scalar_gamma_as_first_multiply_input) {
+    ov::Core core;
+    if (!gpu_in_core(core)) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    constexpr size_t norm_hidden = 16;
+    constexpr float norm_eps = 1e-5F;
+    constexpr float scalar_scale = 2.5F;
+
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, norm_hidden});
+    auto sq = std::make_shared<ov::op::v1::Power>(x, ov::op::v0::Constant::create(ov::element::f32, {1}, {2.0F}));
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+    auto mean = std::make_shared<ov::op::v1::ReduceMean>(sq, axes, true);
+    auto add_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f32, {1}, {norm_eps}));
+    auto pow_half = std::make_shared<ov::op::v1::Power>(add_eps, ov::op::v0::Constant::create(ov::element::f32, {1}, {0.5F}));
+    auto rsqrt = std::make_shared<ov::op::v1::Power>(pow_half, ov::op::v0::Constant::create(ov::element::f32, {1}, {-1.0F}));
+    auto mul_x = std::make_shared<ov::op::v1::Multiply>(x, rsqrt);
+    auto scalar_gamma = ov::op::v0::Constant::create(ov::element::f32, {}, {scalar_scale});
+    auto out = std::make_shared<ov::op::v1::Multiply>(scalar_gamma, mul_x);
+    auto ov_model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{x});
+
+    ov::CompiledModel compiled;
+    ASSERT_NO_THROW(compiled = core.compile_model(ov_model, tests::get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32)));
+
+    auto runtime_model = compiled.get_runtime_model();
+    bool found_rms = false;
+    for (const auto& op : runtime_model->get_ordered_ops()) {
+        const auto& rt = op->get_rt_info();
+        auto it = rt.find("layerType");
+        if (it != rt.end() && it->second.is<std::string>()) {
+            const auto& layer_type = it->second.as<std::string>();
+            if (layer_type == "rms" || layer_type == "RMS") {
+                found_rms = true;
+            }
+        }
+    }
+    EXPECT_TRUE(found_rms) << "Expected scalar-gamma Power(0.5) RMSNorm to fuse into a GPU RMS primitive";
+
+    std::vector<float> input_vals(2 * norm_hidden);
+    for (size_t i = 0; i < input_vals.size(); ++i) {
+        input_vals[i] = static_cast<float>(i % 5) - 2.0F;
+    }
+
+    auto req = compiled.create_infer_request();
+    req.set_input_tensor(0, ov::Tensor(ov::element::f32, {2, norm_hidden}, input_vals.data()));
+    ASSERT_NO_THROW(req.infer());
+    const float* actual = req.get_output_tensor(0).data<const float>();
+
+    for (size_t r = 0; r < 2; ++r) {
+        float sum_sq = 0.0F;
+        for (size_t c = 0; c < norm_hidden; ++c) {
+            const float v = input_vals[r * norm_hidden + c];
+            sum_sq += v * v;
+        }
+        const float inv_rms = 1.0F / std::sqrt(sum_sq / static_cast<float>(norm_hidden) + norm_eps);
+        for (size_t c = 0; c < norm_hidden; ++c) {
+            const float expected = input_vals[r * norm_hidden + c] * inv_rms * scalar_scale;
+            EXPECT_NEAR(actual[r * norm_hidden + c], expected, 1e-4F);
+        }
+    }
+}
+
+// End-to-end GPU semantic regression: standalone Power(-0.0, 0.5) must return +0.0 (not -0.0 from Sqrt),
+// so Divide(1.0, Power(-0.0, 0.5)) produces +inf rather than -inf.
+TEST(rms_gpu_test, power_half_negative_zero_preserves_positive_infinity) {
+    ov::Core core;
+    if (!gpu_in_core(core)) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+    auto pow_half = std::make_shared<ov::op::v1::Power>(x, ov::op::v0::Constant::create(ov::element::f32, {1}, {0.5F}));
+    auto inv = std::make_shared<ov::op::v1::Divide>(ov::op::v0::Constant::create(ov::element::f32, {1}, {1.0F}), pow_half);
+    auto ov_model = std::make_shared<ov::Model>(ov::OutputVector{inv}, ov::ParameterVector{x});
+
+    auto compiled = core.compile_model(ov_model, tests::get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32));
+    auto req = compiled.create_infer_request();
+    std::vector<float> input_vals = {-0.0F, -0.0F, 4.0F, +0.0F};
+    req.set_input_tensor(0, ov::Tensor(ov::element::f32, {1, 4}, input_vals.data()));
+    req.infer();
+
+    const float* actual = req.get_output_tensor(0).data<const float>();
+    EXPECT_TRUE(std::isinf(actual[0]) && !std::signbit(actual[0])) << "Expected +inf for 1/pow(-0.0, 0.5), got " << actual[0];
+    EXPECT_TRUE(std::isinf(actual[1]) && !std::signbit(actual[1])) << "Expected +inf for 1/pow(-0.0, 0.5), got " << actual[1];
+    EXPECT_NEAR(actual[2], 0.5F, 1e-5F);
+    EXPECT_TRUE(std::isinf(actual[3]) && !std::signbit(actual[3])) << "Expected +inf for 1/pow(+0.0, 0.5), got " << actual[3];
+}
+
+// End-to-end GPU numerical regression: last-axis ReduceMean with keep_dims=false whose reduced dimension is not
+// restored (or reshaped into column broadcasting {1, 2}) broadcasts the denominator by column rather than by row,
+// so it must stay decomposed instead of fusing into GPU RMS.
+TEST(rms_gpu_test, power_half_keep_dims_false_unrestored_stays_decomposed_on_gpu) {
+    ov::Core core;
+    if (!gpu_in_core(core)) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    constexpr float norm_eps = 1e-5F;
+    const std::vector<float> input_vals = {1.0F, 3.0F, 2.0F, 4.0F};
+    // Row 0 mean = (1 + 9) / 2 = 5; Row 1 mean = (4 + 16) / 2 = 10.
+    // Unrestored denominator [sqrt(5 + eps), sqrt(10 + eps)] broadcasts by column across {2, 2}.
+    const float denom_col0 = std::sqrt(5.0F + norm_eps);
+    const float denom_col1 = std::sqrt(10.0F + norm_eps);
+    const std::vector<float> expected = {
+        1.0F / denom_col0,
+        3.0F / denom_col1,
+        2.0F / denom_col0,
+        4.0F / denom_col1,
+    };
+
+    auto run_case = [&](bool with_column_reshape) {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 2});
+        auto sq = std::make_shared<ov::op::v1::Power>(x, ov::op::v0::Constant::create(ov::element::f32, {1}, {2.0F}));
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(sq, axes, false);
+        auto add_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f32, {1}, {norm_eps}));
+        std::shared_ptr<ov::Node> variance = add_eps;
+        if (with_column_reshape) {
+            variance = std::make_shared<ov::op::v1::Reshape>(
+                add_eps,
+                ov::op::v0::Constant::create(ov::element::i64, {2}, {1, 2}),
+                false);
+        }
+        auto pow_half = std::make_shared<ov::op::v1::Power>(variance, ov::op::v0::Constant::create(ov::element::f32, {1}, {0.5F}));
+        auto rsqrt = std::make_shared<ov::op::v1::Power>(pow_half, ov::op::v0::Constant::create(ov::element::f32, {1}, {-1.0F}));
+        auto mul_x = std::make_shared<ov::op::v1::Multiply>(x, rsqrt);
+        auto gamma = ov::op::v0::Constant::create(ov::element::f32, {2}, {1.0F, 1.0F});
+        auto out = std::make_shared<ov::op::v1::Multiply>(mul_x, gamma);
+        auto ov_model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{x});
+
+        auto compiled = core.compile_model(ov_model, tests::get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32));
+        auto runtime_model = compiled.get_runtime_model();
+        bool found_rms = false;
+        for (const auto& op : runtime_model->get_ordered_ops()) {
+            const auto& rt = op->get_rt_info();
+            auto it = rt.find("layerType");
+            if (it != rt.end() && it->second.is<std::string>()) {
+                const auto& layer_type = it->second.as<std::string>();
+                if (layer_type == "rms" || layer_type == "RMS") {
+                    found_rms = true;
+                }
+            }
+        }
+        EXPECT_FALSE(found_rms) << "Expected keep_dims=false unrestored denominator not to fuse into GPU RMS"
+                                << " (with_column_reshape=" << with_column_reshape << ")";
+
+        auto req = compiled.create_infer_request();
+        std::vector<float> in_buf = input_vals;
+        req.set_input_tensor(0, ov::Tensor(ov::element::f32, {2, 2}, in_buf.data()));
+        req.infer();
+        const float* actual = req.get_output_tensor(0).data<const float>();
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_NEAR(actual[i], expected[i], 1e-4F)
+                << "Mismatch at index " << i << " (with_column_reshape=" << with_column_reshape << ")";
+        }
+    };
+
+    run_case(/*with_column_reshape=*/false);
+    run_case(/*with_column_reshape=*/true);
+}
+
+// End-to-end GPU regression: a rank-expanding gamma Multiply after RMS must keep its higher-rank output
+// shape instead of being fused as a post-op into the lower-rank RMS primitive, while the inner RMS still fuses.
+TEST(rms_gpu_test, power_half_rank_expanding_gamma_preserves_shape_and_accuracy) {
+    ov::Core core;
+    if (!gpu_in_core(core)) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    constexpr size_t norm_hidden = 64;
+    constexpr float norm_eps = 1e-5F;
+    const ov::Shape in_shape{1, 2, 2, norm_hidden};
+    const ov::Shape gamma_shape{1, 1, 1, 1, norm_hidden};
+    const ov::Shape expected_out_shape{1, 1, 2, 2, norm_hidden};
+
+    std::vector<float> gamma_vals(norm_hidden);
+    for (size_t i = 0; i < norm_hidden; ++i) {
+        gamma_vals[i] = 0.5F + static_cast<float>(i % 7) * 0.25F;
+    }
+
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, in_shape);
+    auto sq = std::make_shared<ov::op::v1::Power>(x, ov::op::v0::Constant::create(ov::element::f32, {1}, {2.0F}));
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
+    auto mean = std::make_shared<ov::op::v1::ReduceMean>(sq, axes, true);
+    auto add_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f32, {1}, {norm_eps}));
+    auto pow_half = std::make_shared<ov::op::v1::Power>(add_eps, ov::op::v0::Constant::create(ov::element::f32, {1}, {0.5F}));
+    auto rsqrt = std::make_shared<ov::op::v1::Power>(pow_half, ov::op::v0::Constant::create(ov::element::f32, {1}, {-1.0F}));
+    auto mul_x = std::make_shared<ov::op::v1::Multiply>(x, rsqrt);
+    auto gamma = ov::op::v0::Constant::create(ov::element::f32, gamma_shape, gamma_vals);
+    auto out = std::make_shared<ov::op::v1::Multiply>(mul_x, gamma);
+    auto ov_model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{x});
+
+    auto compiled = core.compile_model(ov_model, tests::get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32));
+    auto runtime_model = compiled.get_runtime_model();
+    bool found_rms = false;
+    for (const auto& op : runtime_model->get_ordered_ops()) {
+        const auto& rt = op->get_rt_info();
+        auto it = rt.find("layerType");
+        if (it != rt.end() && it->second.is<std::string>()) {
+            const auto& layer_type = it->second.as<std::string>();
+            if (layer_type == "rms" || layer_type == "RMS") {
+                found_rms = true;
+            }
+        }
+    }
+    EXPECT_TRUE(found_rms) << "Expected inner Power(0.5) RMSNorm to fuse into a GPU RMS primitive";
+
+    std::vector<float> input_vals(ov::shape_size(in_shape));
+    for (size_t i = 0; i < input_vals.size(); ++i) {
+        input_vals[i] = static_cast<float>(static_cast<int>(i % 11) - 5) * 0.75F;
+    }
+
+    auto req = compiled.create_infer_request();
+    req.set_input_tensor(0, ov::Tensor(ov::element::f32, in_shape, input_vals.data()));
+    ASSERT_NO_THROW(req.infer());
+
+    const auto out_tensor = req.get_output_tensor(0);
+    ASSERT_EQ(out_tensor.get_shape(), expected_out_shape);
+    const float* actual = out_tensor.data<const float>();
+
+    const size_t num_rows = ov::shape_size(in_shape) / norm_hidden;
+    for (size_t r = 0; r < num_rows; ++r) {
+        float sum_sq = 0.0F;
+        for (size_t c = 0; c < norm_hidden; ++c) {
+            const float v = input_vals[r * norm_hidden + c];
+            sum_sq += v * v;
+        }
+        const float inv_rms = 1.0F / std::sqrt(sum_sq / static_cast<float>(norm_hidden) + norm_eps);
+        for (size_t c = 0; c < norm_hidden; ++c) {
+            const float expected = input_vals[r * norm_hidden + c] * inv_rms * gamma_vals[c];
+            EXPECT_NEAR(actual[r * norm_hidden + c], expected, 1e-4F) << "Mismatch at row=" << r << " col=" << c;
+        }
+    }
+}
+
+// End-to-end GPU regression: gamma expanding the normalized axis ({2, 1} * {4} -> {2, 4}) leaves Multiply
+// outside RMS and preserves the expanded output shape and numerical values.
+TEST(rms_gpu_test, power_half_gamma_expands_normalized_axis_preserves_shape_and_accuracy) {
+    ov::Core core;
+    if (!gpu_in_core(core)) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    constexpr float norm_eps = 1e-5F;
+    const std::vector<float> input_vals = {2.0F, -3.0F};
+    const std::vector<float> gamma_vals = {1.0F, 2.0F, 3.0F, 4.0F};
+
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 1});
+    auto sq = std::make_shared<ov::op::v1::Power>(x, ov::op::v0::Constant::create(ov::element::f32, {1}, {2.0F}));
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
+    auto mean = std::make_shared<ov::op::v1::ReduceMean>(sq, axes, true);
+    auto add_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f32, {1}, {norm_eps}));
+    auto pow_half = std::make_shared<ov::op::v1::Power>(add_eps, ov::op::v0::Constant::create(ov::element::f32, {1}, {0.5F}));
+    auto rsqrt = std::make_shared<ov::op::v1::Power>(pow_half, ov::op::v0::Constant::create(ov::element::f32, {1}, {-1.0F}));
+    auto mul_x = std::make_shared<ov::op::v1::Multiply>(x, rsqrt);
+    auto gamma = ov::op::v0::Constant::create(ov::element::f32, {4}, gamma_vals);
+    auto out = std::make_shared<ov::op::v1::Multiply>(mul_x, gamma);
+    auto ov_model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{x});
+
+    auto compiled = core.compile_model(ov_model, tests::get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32));
+    auto req = compiled.create_infer_request();
+    std::vector<float> in_buf = input_vals;
+    req.set_input_tensor(0, ov::Tensor(ov::element::f32, {2, 1}, in_buf.data()));
+    ASSERT_NO_THROW(req.infer());
+
+    const auto out_tensor = req.get_output_tensor(0);
+    ASSERT_EQ(out_tensor.get_shape(), (ov::Shape{2, 4}));
+    const float* actual = out_tensor.data<const float>();
+    for (size_t r = 0; r < 2; ++r) {
+        const float v = input_vals[r];
+        const float inv_rms = 1.0F / std::sqrt(v * v + norm_eps);
+        for (size_t c = 0; c < 4; ++c) {
+            EXPECT_NEAR(actual[r * 4 + c], v * inv_rms * gamma_vals[c], 1e-4F)
+                << "Mismatch at (" << r << ", " << c << ")";
+        }
+    }
 }

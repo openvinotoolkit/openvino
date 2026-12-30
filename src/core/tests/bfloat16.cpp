@@ -143,7 +143,7 @@ TEST(bfloat16, numeric_limits) {
 TEST(benchmark, bfloat16) {
     size_t buffer_size = 128 * 3 * 224 * 224;
     ov::AlignedBuffer data(buffer_size * sizeof(float), 4096);
-    float* f = static_cast<float*>(data.get_ptr());
+    float* f = data.data_as<float>();
     // vector<float> data(buffer_size);
     std::mt19937 rng(2112);
     std::uniform_real_distribution<float> distribution(-300, 300);
@@ -154,7 +154,7 @@ TEST(benchmark, bfloat16) {
 
     {
         ov::AlignedBuffer bf_data(buffer_size * sizeof(bfloat16), 4096);
-        bfloat16* p = static_cast<bfloat16*>(bf_data.get_ptr());
+        bfloat16* p = bf_data.data_as<bfloat16>();
         for (size_t i = 0; i < buffer_size; ++i) {
             p[i] = bfloat16(f[i]);
         }
@@ -162,7 +162,7 @@ TEST(benchmark, bfloat16) {
 
     {
         ov::AlignedBuffer bf_data(buffer_size * sizeof(bfloat16), 4096);
-        bfloat16* p = static_cast<bfloat16*>(bf_data.get_ptr());
+        bfloat16* p = bf_data.data_as<bfloat16>();
         for (size_t i = 0; i < buffer_size; ++i) {
             p[i] = bfloat16::truncate(f[i]);
         }
@@ -170,7 +170,7 @@ TEST(benchmark, bfloat16) {
 
     {
         ov::AlignedBuffer bf_data(buffer_size * sizeof(bfloat16), 4096);
-        bfloat16* p = static_cast<bfloat16*>(bf_data.get_ptr());
+        bfloat16* p = bf_data.data_as<bfloat16>();
         for (size_t i = 0; i < buffer_size; ++i) {
             p[i] = bfloat16::round_to_nearest(f[i]);
         }
@@ -178,7 +178,7 @@ TEST(benchmark, bfloat16) {
 
     {
         ov::AlignedBuffer bf_data(buffer_size * sizeof(bfloat16), 4096);
-        bfloat16* p = static_cast<bfloat16*>(bf_data.get_ptr());
+        bfloat16* p = bf_data.data_as<bfloat16>();
         for (size_t i = 0; i < buffer_size; ++i) {
             p[i] = bfloat16::round_to_nearest_even(f[i]);
         }

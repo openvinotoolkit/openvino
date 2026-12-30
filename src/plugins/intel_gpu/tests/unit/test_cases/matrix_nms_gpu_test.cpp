@@ -117,6 +117,7 @@ public:
             network->set_input_data("boxes", boxes);
             network->set_input_data("scores", scores);
             network->execute();
+            network->get_stream().finish();
 
             cldnn::mem_lock<int, mem_lock_type::write> valid_outputs_reset(valid_outputs, get_test_stream());
             std::fill(valid_outputs_reset.begin(), valid_outputs_reset.end(), 0);

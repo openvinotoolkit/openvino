@@ -166,7 +166,7 @@ logical-token count; only the coefficients applied to the pooled result come fro
 
 For a query at logical position :math:`p` with normalized and rotated query
 :math:`q_h = \mathrm{RoPE}_{\rho(p)}(\mathrm{RMSNorm}(q^{idx}_h)) \in \mathbb{R}^{D_{idx}}` (per index-query
-head :math:`h`, stored as *T*) and block :math:`b` whose per-index-key-head summary key is
+head :math:`h`, stored as *T_ACT*) and block :math:`b` whose per-index-key-head summary key is
 :math:`\bar{k}_{b,\mathrm{kv}(h)} \in \mathbb{R}^{D_{idx}}`, the per-selection-head score is a **grouped reduction
 over index-query heads**:
 
@@ -220,16 +220,16 @@ The RMSNorm used for the pooled block key is defined as
 computed in ``fp32`` regardless of the input precision. Qwen's Gemma-style scale :math:`(1 + w)` is folded by the
 model converter into the stored weight :math:`w' = 1 + w`, so the op consumes the already-shifted weight.
 
-**Numerics of the block summary.** The pooled key is accumulated in ``fp32`` and rounded to *T* before RMSNorm,
+**Numerics of the block summary.** The pooled key is accumulated in ``fp32`` and rounded to *T_CACHE* before RMSNorm,
 matching the reference model (``mean(k.float()).to(k.dtype)``); RMSNorm and RoPE are then evaluated in ``fp32``
-and the result is stored to ``block_index_keys_cache`` as *T*. An implementation MAY keep the pooled mean in ``fp32``
-instead of rounding it to *T*; the summaries then differ by at most one rounding of *T*, which can change the
+and the result is stored to ``block_index_keys_cache`` as *T_CACHE*. An implementation MAY keep the pooled mean in ``fp32``
+instead of rounding it to *T_CACHE*; the summaries then differ by at most one rounding of *T_CACHE*, which can change the
 selection only among blocks whose scores are equal within that error.
 
-**Numerics of the query.** ``index_query`` is RMSNorm'ed and rotated in ``fp32`` and the result is rounded once to *T*
+**Numerics of the query.** ``index_query`` is RMSNorm'ed and rotated in ``fp32`` and the result is rounded once to *T_ACT*
 (``f16`` on GPU) before scoring. The dot products, ReLU, head reduction and ``scale`` are evaluated in ``fp32``
-on the *T* query and *T* summary values. The reference model rounds the query to *T* after RMSNorm and again
-after RoPE; an implementation MAY do so, which differs by at most one rounding of *T*.
+on the *T_ACT* query and *T_CACHE* summary values. The reference model rounds the query to *T_ACT* after RMSNorm and again
+after RoPE; an implementation MAY do so, which differs by at most one rounding of *T_ACT*.
 
 **Score scale.** ``scale`` multiplies every score of a query by the same positive constant, so it never changes
 the ranking: in exact arithmetic ``selected_block_indices`` and ``selected_block_count`` do not depend on its value. It is kept for
@@ -318,7 +318,7 @@ multiplication.
         q = np.reshape(index_query, (tokens, Hiq, indexer_head_dim))
         q = rms_norm(q, q_norm_weight, epsilon)
         q = apply_partial_rope(q, rope_cos[:, None, :], rope_sin[:, None, :], indexer_rotary_dim)
-        q = q.astype(index_query.dtype)                     # rounded once to T before scoring
+        q = q.astype(index_query.dtype)                     # rounded once to T_ACT before scoring
         # 1. Per-token K-side update, addressed by logical page and offset. Full-history raw K
         #    means no ring wraparound or ring-capacity constraint.
         for s in range(num_sequences):
@@ -328,21 +328,21 @@ multiplication.
                 # page_size % r == 0, so a block's raw keys, summary and rope row share one physical page.
                 phys = block_indices[block_indices_begins[s] + pos // page_size]
                 slot = (pos // r) % spp
-                index_key_cache[phys, :, pos % page_size, :] = k[t]  # [Hik, Di] (H_ik configurable)
+                index_key_cache[phys, :, pos % page_size, :] = k[t].astype(index_key_cache.dtype)  # [Hik, Di]
                 if pos % r == 0:
                     # First token of block `pos // r`: record its RoPE coefficients once.
-                    index_block_rope_cache[phys, slot, 0::2] = rope_cos[t]
-                    index_block_rope_cache[phys, slot, 1::2] = rope_sin[t]
+                    index_block_rope_cache[phys, slot, 0::2] = rope_cos[t].astype(index_block_rope_cache.dtype)
+                    index_block_rope_cache[phys, slot, 1::2] = rope_sin[t].astype(index_block_rope_cache.dtype)
                 if pos % r == r - 1:
                     # Block `pos // r` is now complete: read its page-local raw-K slice, mean-pool (fp32),
                     # RMSNorm, then rotate with its first token's recorded coefficients.
                     raw_start = (pos - (r - 1)) % page_size
                     pooled = np.mean(index_key_cache[phys, :, raw_start:raw_start + r, :]
-                                     .astype(np.float32), axis=1).astype(raw_index_keys.dtype)  # [Hik, Di]
+                                     .astype(np.float32), axis=1).astype(block_index_keys_cache.dtype)  # [Hik, Di]
                     nb = rms_norm(pooled, k_norm_weight, epsilon)                     # [Hik, Di]
                     row = index_block_rope_cache[phys, slot, :]
                     bar = apply_partial_rope(nb, row[0::2], row[1::2], Dr)
-                    block_index_keys_cache[phys, :, slot, :] = bar                         # [Hik, Di]
+                    block_index_keys_cache[phys, :, slot, :] = bar.astype(block_index_keys_cache.dtype)  # [Hik, Di]
 
         # 2. Score the causally-valid complete blocks per selection head (grouped per-query-head reduction).
         scores = {}
@@ -470,31 +470,31 @@ multiplication.
 **Inputs**
 
 * **0**: ``index_query``
-  A 2D tensor of type *T* with shape ``[tokens, H_iq * D_idx]``.
+  A 2D tensor of type *T_ACT* with shape ``[tokens, H_iq * D_idx]``.
   Raw projected indexer queries before indexer RMSNorm and RoPE. The operation applies both internally. **Required.**
 
 * **1**: ``raw_index_keys``
-  A 2D tensor of type *T* with shape ``[tokens, H_ik * D_idx]``.
+  A 2D tensor of type *T_ACT* with shape ``[tokens, H_ik * D_idx]``.
   Current-step projected indexer keys. The index-key head count ``H_ik`` is derived from this shape and may be
   greater than one. Keys are written to the full-history
   raw-K cache at the logical token position. **Required.**
 
 * **2**: ``rope_cos``
-  A 2D tensor of type *T* with shape ``[tokens, indexer_rotary_dim]``. ``rope_cos[t, :]`` is the rotate-half RoPE
+  A 2D tensor of type *T_ACT* with shape ``[tokens, indexer_rotary_dim]``. ``rope_cos[t, :]`` is the rotate-half RoPE
   cosine of token ``t`` for the first ``indexer_rotary_dim`` channels, in the Hugging Face layout
   (``cat(freqs, freqs)``, both halves equal).
   Intended to be the same per-token cosine tensor consumed by the main attention RoPE; the operation does not
-  recompute angles, so producers should evaluate them in ``fp32`` before any cast to *T*. **Required.**
+  recompute angles, so producers should evaluate them in ``fp32`` before any cast to *T_ACT*. **Required.**
 
 * **3**: ``rope_sin``
-  A 2D tensor of type *T* with shape ``[tokens, indexer_rotary_dim]``; the sine counterpart of ``rope_cos``
+  A 2D tensor of type *T_ACT* with shape ``[tokens, indexer_rotary_dim]``; the sine counterpart of ``rope_cos``
   with the same layout. **Required.**
 
 * **4**: ``q_norm_weight``
-  A 1D tensor of type *T* with shape ``[D_idx]``. RMSNorm weight for raw projected indexer queries. **Required.**
+  A 1D tensor of type *T_ACT* with shape ``[D_idx]``. RMSNorm weight for raw projected indexer queries. **Required.**
 
 * **5**: ``k_norm_weight``
-  A 1D tensor of type *T* with shape ``[D_idx]``.
+  A 1D tensor of type *T_ACT* with shape ``[D_idx]``.
   RMSNorm weight for pooled block keys. **Required.**
 
 * **6**: ``past_lens``
@@ -519,14 +519,14 @@ multiplication.
   ``block_indices[block_indices_begins[s] : block_indices_begins[s+1]]``. **Required.**
 
 * **10**: ``index_key_cache``
-  A 4D tensor of type *T* with shape ``[num_blocks, H_ik, page_size, D_idx]``; ``page_size`` is read from
+  A 4D tensor of type *T_CACHE* with shape ``[num_blocks, H_ik, page_size, D_idx]``; ``page_size`` is read from
   ``shape[2]``. Full-history cache of projected, unnormalized, unrotated keys, addressed through the same ``block_indices`` /
   ``block_indices_begins`` page table as the main KV cache. For logical position ``pos``, the operation writes to physical
   page ``block_indices[block_indices_begins[s] + pos // page_size]`` and offset ``pos % page_size``. The ``H_ik``
   head count is configurable, never hard-coded to ``1``. Updated in place. **Required.**
 
 * **11**: ``index_block_rope_cache``
-  A 3D tensor of type *T* with shape ``[num_blocks, page_size // key_block_size, 2 * indexer_rotary_dim]``.
+  A 3D tensor of type *T_CACHE* with shape ``[num_blocks, page_size // key_block_size, 2 * indexer_rotary_dim]``.
   One row per QSA block holding the RoPE coefficients of that block's first logical token, interleaved as
   ``(cos_0, sin_0, cos_1, sin_1, ...)``, i.e. ``row[2j] = rope_cos[t, j]`` and ``row[2j + 1] = rope_sin[t, j]``
   for ``0 <= j < indexer_rotary_dim``.
@@ -537,7 +537,7 @@ multiplication.
   Updated in place. **Required.**
 
 * **12**: ``block_index_keys_cache``
-  A 4D tensor of type *T* with shape ``[num_blocks, H_ik, page_size // key_block_size, D_idx]``.
+  A 4D tensor of type *T_CACHE* with shape ``[num_blocks, H_ik, page_size // key_block_size, D_idx]``.
   Mean-pooled + RMSNorm'ed + first-token-RoPE'ed summary keys of each completed block, addressed through the
   shared main PA page table (``block_indices`` / ``block_indices_begins``). The ``H_ik`` head count is
   configurable, never hard-coded to ``1``. Updated in place. **Required.**
@@ -570,7 +570,9 @@ the generalized multi-selection-head form.
 
 **Shape inference and type rules**
 
-* ``T`` is a floating-point type (``float32``, ``float16``, ``bfloat16``) shared by all floating-point inputs.
+* ``T_ACT`` is a floating-point type (``float32``, ``float16``, ``bfloat16``) shared by inputs 0-5.
+* ``T_CACHE`` is a floating-point type (``float32``, ``float16``, ``bfloat16``) shared by inputs 10-12.
+  ``T_ACT`` and ``T_CACHE`` may differ; implementations that require equal types must reject that combination explicitly.
 * ``T_IND`` is ``int32`` (the page-table inputs and both outputs).
 * ``tokens``, ``num_sequences`` and ``subsequence_begins`` must be consistent:
   ``subsequence_begins[0] == 0`` and ``subsequence_begins[-1] == tokens``.
@@ -597,7 +599,8 @@ the generalized multi-selection-head form.
 
 **Types**
 
-* *T*: ``float32``, ``float16`` or ``bfloat16``.
+* *T_ACT*: ``float32``, ``float16`` or ``bfloat16``.
+* *T_CACHE*: ``float32``, ``float16`` or ``bfloat16``.
 * *T_IND*: ``int32``.
 
 

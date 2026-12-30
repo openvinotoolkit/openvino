@@ -10,7 +10,7 @@
 
 namespace ov::intel_cpu {
 
-// ARM-only: referenced solely by the ARM executors (ACL / KleidiAI). Not defined on x86_64 / RISC-V.
+// ARM ISA capabilities used by CPU executors.
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
 
 // ISA an ARM executor requires in its supports() predicate. ASIMD is the baseline (declare
@@ -18,6 +18,9 @@ namespace ov::intel_cpu {
 enum class ArmISA : uint8_t { ASIMD, SVE, DOTPROD, I8MM };
 
 bool hasArmISASupport(ArmISA isa);
+
+// Includes the ISA limits set in oneDNN.
+bool hasOneDnnSveSupport();
 
 #endif  // OPENVINO_ARCH_ARM || OPENVINO_ARCH_ARM64
 
