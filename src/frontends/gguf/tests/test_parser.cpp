@@ -469,6 +469,17 @@ TEST_F(GGUFParser, GeneralAlignmentRejectsBoolean) {
                     testing::HasSubstr("'general.alignment' must be a scalar u32 value"));
 }
 
+TEST_F(GGUFParser, GeneralAlignmentRejectsString) {
+    GgufWriter writer;
+    writer.kv_str("general.alignment", "32");
+    writer.tensor("weight", {1}, {1.0f});
+    ASSERT_TRUE(writer.write(m_path));
+
+    OV_EXPECT_THROW(get_gguf_data(m_path),
+                    ov::Exception,
+                    testing::HasSubstr("'general.alignment' must be a scalar u32 value"));
+}
+
 TEST_F(GGUFParser, GeneralAlignmentRejectsWrongIntegerType) {
     GgufWriter writer;
     writer.kv_u16("general.alignment", 32);
