@@ -51,6 +51,16 @@ void KernelBase::CheckDispatchData(const std::string& kernelName, const kernel_s
                                     ": GWS must be divisible by corresponding LWS. Actual: " +
                                     toString(dispatchData));
         }
+
+        // Some devices also limit each dimension separately (CUDA allows at most 64 along z); such a local size
+        // passes the checks above but cannot be launched.
+        const size_t max_lws_in_dim = engineInfo.GetMaxWorkItemSize(i);
+        if (dispatchData.lws[i] > max_lws_in_dim) {
+            throw std::runtime_error("ERROR: Invalid dispatch data for kernel: " + kernelName +
+                                     ": LWS[" + std::to_string(i) + "] cannot be greater than " +
+                                     std::to_string(max_lws_in_dim) + " on this device. Actual: " +
+                                     toString(dispatchData));
+        }
     }
 }
 
