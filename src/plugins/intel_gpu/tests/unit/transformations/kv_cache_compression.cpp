@@ -184,6 +184,50 @@ TEST_F(TransformationTestsF, KVCacheCompression) {
     }
 }
 
+// The compressed IndirectSDPA keeps the lower-right causal alignment and the sliding window of the original one.
+TEST(KVCacheCompressionIndirectSDPA, KeepsCausalAlignmentAndWindow) {
+    const ov::PartialShape shape{1, 8, -1, 64};
+    const std::vector<int64_t> order = {0, 1, 2, 3};
+    auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{1, 32, -1, 64});
+    auto beam_idx = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1});
+    auto make_cache = [&](const std::string& name, const std::shared_ptr<ov::op::v0::Parameter>& current) {
+        auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{shape, ov::element::f16, name});
+        auto past = std::make_shared<ov::intel_gpu::op::ReadValue>(variable);
+        return std::make_shared<ov::intel_gpu::op::KVCache>(past, current, beam_idx, variable, 2, 0);
+    };
+    auto key_current = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, shape);
+    auto value_current = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, shape);
+    auto key_cache = make_cache("v0", key_current);
+    auto value_cache = make_cache("v1", value_current);
+    auto sdpa = std::make_shared<ov::intel_gpu::op::IndirectSDPA>(ov::OutputVector{query, key_cache->output(0), value_cache->output(0)},
+                                                                  key_cache->output(1),
+                                                                  true,
+                                                                  0,
+                                                                  order,
+                                                                  order,
+                                                                  order,
+                                                                  order,
+                                                                  ov::element::dynamic,
+                                                                  ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT,
+                                                                  3);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)},
+                                             ov::ParameterVector{beam_idx, query, key_current, value_current});
+    ov::pass::Manager manager;
+    manager.register_pass<KVCacheCompression>(ov::element::i8, false);
+    manager.run_passes(model);
+
+    std::shared_ptr<ov::intel_gpu::op::IndirectSDPA> compressed;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (const auto s = ov::as_type_ptr<ov::intel_gpu::op::IndirectSDPA>(node)) {
+            compressed = s;
+        }
+    }
+    ASSERT_NE(compressed, nullptr);
+    ASSERT_TRUE(compressed->get_kv_compressed());
+    EXPECT_EQ(compressed->get_causal_mask_alignment(), ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
+    EXPECT_EQ(compressed->get_sliding_window_size(), 3);
+}
+
 TEST_F(TransformationTestsF, KVCacheCompressionWithPastSeqLen) {
     bool causal = false;
     bool with_mask = true;
@@ -793,6 +837,7 @@ constexpr int64_t sparse_head_size = 64;
 struct SparseCacheModelOptions {
     bool key_shape_read = false;                  ///< a ShapeOf of the key cache is a model output
     std::optional<ov::PartialShape> initializer;  ///< the shape of a ReadValue initializer of both caches
+    bool shared_past_read = false;                ///< the past ReadValue of the key cache is also a model output
 };
 
 ov::intel_gpu::op::SparseSDPA::Config sparse_sdpa_config() {
@@ -815,6 +860,7 @@ std::shared_ptr<ov::Model> make_sparse_attention_kv_cache_model(const SparseCach
     const auto count = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1, 1, -1});
     const auto key_length = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1});
     ov::ParameterVector params{query, beam_idx, indices, count, key_length};
+    ov::ResultVector extra_results;
     const auto cache = [&](const char* name) {
         const auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{{-1, 2, -1, sparse_head_size}, f16, name});
         const auto current = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{-1, 2, -1, sparse_head_size});
@@ -829,6 +875,9 @@ std::shared_ptr<ov::Model> make_sparse_attention_kv_cache_model(const SparseCach
         }
         const auto kv_cache = std::make_shared<ov::intel_gpu::op::KVCache>(past, current, beam_idx, variable, 2, 0, f16);
         kv_cache->get_rt_info()[ov::intel_gpu::op::KV_CACHE_REQUIRES_IDENTITY_BEAM_IDX] = true;
+        if (options.shared_past_read && extra_results.empty()) {
+            extra_results.push_back(std::make_shared<ov::op::v0::Result>(past));
+        }
         return kv_cache;
     };
     const auto key = cache("k");
@@ -838,6 +887,7 @@ std::shared_ptr<ov::Model> make_sparse_attention_kv_cache_model(const SparseCach
         std::make_shared<ov::intel_gpu::op::SparseSDPA>(ov::OutputVector{query, key->output(0), value->output(0), indices, count, key_length, scale},
                                                         sparse_sdpa_config());
     ov::ResultVector results{std::make_shared<ov::op::v0::Result>(attention)};
+    results.insert(results.end(), extra_results.begin(), extra_results.end());
     if (options.key_shape_read) {
         results.push_back(std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v3::ShapeOf>(key, ov::element::i32)));
     }
@@ -982,6 +1032,14 @@ TEST(KVCacheCompressionSparseAttention, KeepsUncompressedCachesWithoutImmadOrQua
     model = make_sparse_attention_kv_cache_model();
     compress(model, ov::element::f16, true);
     EXPECT_FALSE(is_compressed(model));
+}
+
+// Retyping the variable would change what another reader of the past state sees.
+TEST_F(TransformationTestsF, KVCacheCompressionSparseAttention_KeepsUncompressedCachesWhenPastStateHasAnotherReader) {
+    SparseCacheModelOptions options;
+    options.shared_past_read = true;
+    model = make_sparse_attention_kv_cache_model(options);
+    manager.register_pass<KVCacheCompression>(ov::element::i8, true);
 }
 
 }  // namespace intel_gpu

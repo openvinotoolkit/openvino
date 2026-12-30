@@ -3,6 +3,7 @@
 //
 
 #include "custom/single_layer_tests/classes/matmul.hpp"
+#include "internal_properties.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/filter_cpu_info.hpp"
 #include "utils/fusing_test_utils.hpp"
@@ -139,6 +140,70 @@ const auto testParams4D_smoke_f16 = ::testing::Combine(
     ::testing::ValuesIn(fusingParamsSet4D_smoke_f16),
     ::testing::ValuesIn(filterCPUInfo(filterSpecificParamsFC())));
 INSTANTIATE_TEST_SUITE_P(smoke_FC_4D_f16, MatMulLayerCPUTest, testParams4D_smoke_f16, MatMulLayerCPUTest::getTestCaseName);
+
+// The ACL FullyConnected executor does not support 5D inputs. With f32 weights a fused activation must not select
+// the KleidiAI executor, which clamps the matmul output before the activation.
+const std::vector<ShapeRelatedParams> IS5D = {
+        {static_shapes_to_test_representation({{1, 1, 1, 2, 4}, {4, 4}}), {false, false}},
+};
+
+const auto testParams5D_activation_smoke =
+    ::testing::Combine(::testing::Combine(::testing::ValuesIn(IS5D),
+                                          ::testing::Values(ElementType::f32),
+                                          ::testing::Values(ElementType::dynamic),
+                                          ::testing::Values(ElementType::dynamic),
+                                          ::testing::Values(utils::InputLayerType::CONSTANT),
+                                          ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                          ::testing::Values(ov::AnyMap(
+                                              {ov::hint::inference_precision(ov::element::f32),
+                                               ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE)}))),
+                       ::testing::Values(MatMulNodeType::FullyConnected),
+                       ::testing::Values(fusingRelu),
+                       ::testing::ValuesIn(filterCPUInfo(filterSpecificParamsFC())));
+INSTANTIATE_TEST_SUITE_P(smoke_FC_5D_Activation, MatMulLayerCPUTest, testParams5D_activation_smoke,
+                         MatMulLayerCPUTest::getTestCaseName);
+
+const std::vector<ShapeRelatedParams> IS6D_f16_fallback = {
+    {static_shapes_to_test_representation({{1, 1, 8, 4, 2, 2}, {1, 2, 8, 4, 2, 1}}), {false, false}},
+};
+
+const auto testParams6D_MM_f16_fallback = ::testing::Combine(
+    ::testing::Combine(::testing::ValuesIn(IS6D_f16_fallback),
+                       ::testing::Values(ElementType::f32),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(utils::InputLayerType::PARAMETER),
+                       ::testing::Values(ov::test::utils::DEVICE_CPU),
+                       ::testing::Values(ov::AnyMap({ov::hint::inference_precision(ov::element::f16),
+                                                     ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE)}))),
+    ::testing::Values(MatMulNodeType::MatMul),
+    ::testing::Values(emptyFusingSpec),
+    ::testing::Values(CPUSpecificParams{{}, {}, {}, "ref_any"}));
+INSTANTIATE_TEST_SUITE_P(smoke_MM_6D_f16_Fallback,
+                         MatMulLayerCPUTest,
+                         testParams6D_MM_f16_fallback,
+                         MatMulLayerCPUTest::getTestCaseName);
+
+const std::vector<ShapeRelatedParams> IS4D_f16_acl = {
+    {static_shapes_to_test_representation({{1, 2, 8, 4}, {1, 2, 4, 2}}), {false, false}},
+};
+
+const auto testParams4D_MM_f16_acl = ::testing::Combine(
+    ::testing::Combine(::testing::ValuesIn(IS4D_f16_acl),
+                       ::testing::Values(ElementType::f32),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(utils::InputLayerType::PARAMETER),
+                       ::testing::Values(ov::test::utils::DEVICE_CPU),
+                       ::testing::Values(ov::AnyMap({ov::hint::inference_precision(ov::element::f16),
+                                                     ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE)}))),
+    ::testing::Values(MatMulNodeType::MatMul),
+    ::testing::Values(emptyFusingSpec),
+    ::testing::Values(CPUSpecificParams{{}, {}, {}, "gemm_acl"}));
+INSTANTIATE_TEST_SUITE_P(smoke_MM_4D_f16_ACL,
+                         MatMulLayerCPUTest,
+                         testParams4D_MM_f16_acl,
+                         MatMulLayerCPUTest::getTestCaseName);
 
 }  // namespace matmul
 }  // namespace MatMul

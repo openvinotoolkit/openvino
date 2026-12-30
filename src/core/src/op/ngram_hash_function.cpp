@@ -5,8 +5,8 @@
 #include "openvino/op/ngram_hash_function.hpp"
 
 #include <limits>
+#include <utility>
 
-#include "compare.hpp"
 #include "itt.hpp"
 #include "ngram_hash_function_shape_inference.hpp"
 #include "openvino/core/validation_util.hpp"
@@ -42,13 +42,13 @@ size_t NGramHashFunction::get_num_heads() const {
     int64_t heads = 0;
     for (const auto h : m_heads_per_order) {
         NODE_VALIDATION_CHECK(this, h >= 0, "heads_per_order values must be non-negative. Got: ", h);
-        int64_t next_heads = 0;
         NODE_VALIDATION_CHECK(this,
-                              !ov::util::add_overflow(heads, h, next_heads) &&
-                                  ov::cmp::le(next_heads, std::numeric_limits<size_t>::max()),
+                              !ov::util::add_overflow(heads, h, heads),
                               "sum(heads_per_order) exceeds the supported limit.");
-        heads = next_heads;
     }
+    NODE_VALIDATION_CHECK(this,
+                          std::cmp_less_equal(heads, std::numeric_limits<size_t>::max()),
+                          "sum(heads_per_order) exceeds the supported limit.");
     return static_cast<size_t>(heads);
 }
 
