@@ -121,6 +121,9 @@ public:
     /// Returns true if current engine supports zero copy via host buffer access
     bool can_use_host_usm_zero_copy() const;
 
+    /// Returns true if constants are kept in usm_device memory on this engine
+    bool keeps_constants_in_device_memory() const;
+
     /// Returns device structure which represents stores device capabilities
     const device_info& get_device_info() const;
 
@@ -142,6 +145,9 @@ public:
     /// Returns statistics of GPU memory allocated by engine in current process for all allocation types.
     /// @note It contains information about current memory usage
     std::map<std::string, uint64_t> get_memory_statistics() const;
+
+    /// The same, summed over every live engine on @p device, whichever context created it.
+    static std::map<std::string, uint64_t> get_device_memory_statistics(device::ptr device);
 
     /// Adds @p bytes count to currently used memory size of the specified allocation @p type
     void add_memory_used(uint64_t bytes, allocation_type type);
@@ -209,6 +215,9 @@ protected:
 
     std::array<std::atomic<uint64_t>, static_cast<size_t>(allocation_type::max_value)> _memory_usage_data{};
     std::array<std::atomic<uint64_t>, static_cast<size_t>(allocation_type::max_value)> _peak_memory_usage_data{};
+
+private:
+    static void register_engine(const std::shared_ptr<engine>& created);
 };
 
 }  // namespace cldnn

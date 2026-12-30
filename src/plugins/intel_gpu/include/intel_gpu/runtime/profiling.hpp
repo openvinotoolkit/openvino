@@ -139,21 +139,18 @@ struct perf_counter_hash {
         seed = hash_combine(seed, static_cast<std::underlying_type<instrumentation::pipeline_stage>::type>(k.stage));
         seed = hash_combine(seed, static_cast<int>(k.cache_hit));
         seed = hash_combine(seed, k.iteration_num);
-        for (const auto& layout : k.network_input_layouts) {
-            for (auto& d : layout.get_shape()) {
-                seed = hash_combine(seed, d);
+        // The layouts can be dynamic (e.g. in the body of a dynamic loop), so hash the partial shapes:
+        // get_shape() would throw, and this runs from the destructor of profiled_stage.
+        const auto hash_layouts = [&seed](const std::vector<layout>& layouts) {
+            for (const auto& l : layouts) {
+                for (const auto& d : l.get_partial_shape()) {
+                    seed = hash_combine(seed, d.is_static() ? d.get_length() : int64_t{-1});
+                }
             }
-        }
-        for (const auto& layout : k.input_layouts) {
-            for (auto& d : layout.get_shape()) {
-                seed = hash_combine(seed, d);
-            }
-        }
-        for (const auto& layout : k.output_layouts) {
-            for (auto& d : layout.get_shape()) {
-                seed = hash_combine(seed, d);
-            }
-        }
+        };
+        hash_layouts(k.network_input_layouts);
+        hash_layouts(k.input_layouts);
+        hash_layouts(k.output_layouts);
         return seed;
     }
 };
