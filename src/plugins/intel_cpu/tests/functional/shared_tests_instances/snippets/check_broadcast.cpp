@@ -4,6 +4,7 @@
 
 #include "snippets/check_broadcast.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "openvino/runtime/system_conf.hpp"
 
 namespace ov {
 namespace test {
@@ -113,10 +114,22 @@ const std::vector<CheckBroadcastTestCaseParams> test_cases = {
     },
 };
 
+std::vector<CheckBroadcastTestCaseParams> test_cases_for_isa() {
+    auto cases = test_cases;
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::with_cpu_x86_avx2()) {
+        for (auto& test_case : cases) {
+            test_case.num_subgraphs = 0;
+        }
+    }
+#endif
+    return cases;
+}
+
 INSTANTIATE_TEST_SUITE_P(smoke_Snippets_CheckBroadcast, CheckBroadcast,
                          ::testing::Combine(
                                  ::testing::ValuesIn(input_types),
-                                 ::testing::ValuesIn(test_cases),
+                                 ::testing::ValuesIn(test_cases_for_isa()),
                                  ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          CheckBroadcast::getTestCaseName);
 
