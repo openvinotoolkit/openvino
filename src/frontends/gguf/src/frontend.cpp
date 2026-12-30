@@ -22,9 +22,11 @@
 #include "openvino/frontend/gguf/extension/architecture.hpp"
 #include "openvino/frontend/gguf/extension/genai.hpp"
 #include "openvino/frontend/gguf/extension/weight_normalization.hpp"
+#include "openvino/frontend/gguf/extension/weight_sharing.hpp"
 #include "openvino/frontend/gguf/make_stateful.hpp"
 #include "openvino/frontend/manager.hpp"
 #include "openvino/util/file_util.hpp"
+#include "shared_weights.hpp"
 #include "translate_session.hpp"
 
 namespace ov::frontend::gguf {
@@ -181,6 +183,8 @@ void FrontEnd::add_extension(const std::shared_ptr<ov::Extension>& extension) {
     } else if (const auto& weights = std::dynamic_pointer_cast<WeightNormalizationExtension>(extension)) {
         FRONT_END_GENERAL_CHECK(!m_impl->weight_normalization, "Weight normalization extension already registered");
         m_impl->weight_normalization = weights;
+    } else if (const auto& weight_sharing = std::dynamic_pointer_cast<WeightSharingExtension>(extension)) {
+        add_extension(make_weight_normalization(weight_sharing->m_weights));
     } else if (const auto& transformation = std::dynamic_pointer_cast<DecoderTransformationExtension>(extension)) {
         m_impl->transformation_extensions.push_back(transformation);
     } else if (const auto& arch_ext = std::dynamic_pointer_cast<ArchitectureExtension>(extension)) {
