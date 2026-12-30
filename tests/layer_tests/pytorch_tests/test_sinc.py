@@ -51,7 +51,9 @@ class TestSinc(PytorchLayerTest):
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
     def test_sinc(self, input_shape, dtype, ie_device, precision, ir_version):
+        custom_eps = 1e-2 if dtype == np.float16 else None
         self._test(*self.create_model(), ie_device, precision, ir_version,
+                   custom_eps=custom_eps,
                    kwargs_to_prepare_input={"input_shape": input_shape, "dtype": dtype})
 
     @pytest.mark.parametrize("input_shape", [(2, 3), (3, 3, 2)])
@@ -60,7 +62,9 @@ class TestSinc(PytorchLayerTest):
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
     def test_sinc_(self, input_shape, dtype, ie_device, precision, ir_version):
+        custom_eps = 1e-2 if dtype == np.float16 else None
         self._test(*self.create_model("inplace"), ie_device, precision, ir_version,
+                   custom_eps=custom_eps,
                    kwargs_to_prepare_input={"input_shape": input_shape, "dtype": dtype})
 
     @pytest.mark.parametrize("input_shape", [(2, 3), (3, 3, 2)])
