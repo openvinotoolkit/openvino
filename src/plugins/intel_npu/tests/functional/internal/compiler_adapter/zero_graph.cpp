@@ -5,19 +5,18 @@
 #include <gtest/gtest.h>
 #include <stdlib.h>
 
-#include <tuple>
-
 #include <common_test_utils/test_assertions.hpp>
+#include <tuple>
 
 #include "common/npu_test_env_cfg.hpp"
 #include "common/utils.hpp"
-#include "common/zero_init_mock.hpp"
 #include "common_test_utils/subgraph_builders/multi_single_conv.hpp"
 #include "driver_compiler_adapter.hpp"
 #include "graph.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "intel_npu/utils/utils.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 #include "intel_npu/utils/zero/zero_mem.hpp"
 #include "intel_npu/utils/zero/zero_mem_pool.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
@@ -25,7 +24,6 @@
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/util/codec_xor.hpp"
 #include "plugin_compiler_adapter.hpp"
-#include "ze_graph_ext_wrappers.hpp"
 
 using namespace intel_npu;
 
@@ -66,10 +64,14 @@ public:
     size_t make_blob() {
         size_t alignedSize = 0;
         // use local zeGraphExt;
-        auto localZeGraphExt = std::make_shared<ZeGraphExtWrappers>(zeroInitStruct);
+        auto localZeGraphExt = std::make_shared<ZeroGraphExtWrappers>(zeroInitStruct);
         GraphDescriptor localGraphDescriptor = {};
         serializeIR();
-        localGraphDescriptor = localZeGraphExt->getGraphDescriptor(serializedIR, "", bypassUmdCache());
+        localGraphDescriptor = localZeGraphExt->compileGraph(serializedIR.buffer.get(),
+                                                             serializedIR.size,
+                                                             serializedIR.hash,
+                                                             "",
+                                                             bypassUmdCache());
         const uint8_t* blobPtr = nullptr;
         std::vector<uint8_t> blobVec;  // plugin needs to keep a copy of the blob for older drivers
         size_t blobSize = 0;
@@ -93,11 +95,10 @@ protected:
         model = ov::test::utils::make_multi_single_conv();
         blob = nullptr;
 
-        std::shared_ptr<ZeroInitStructsMock> zeroInitMock =
-            std::make_shared<ZeroInitStructsMock>(::intel_npu::test_constants::TARGET_ZE_DRIVER_NPU_EXT_VERSION,
-                                                  zeGraphNpuExtVersion);
-        zeroInitStruct = std::reinterpret_pointer_cast<ZeroInitStructsHolder>(zeroInitMock);
-        zeGraphExt = std::make_shared<ZeGraphExtWrappers>(zeroInitStruct);
+        ZeroTargetVersions targets;
+        targets.graphNpuExtVersion = zeGraphNpuExtVersion;
+        zeroInitStruct = std::make_shared<ZeroInitStructsHolder>(targets);
+        zeGraphExt = std::make_shared<ZeroGraphExtWrappers>(zeroInitStruct);
     }
 
     void TearDown() override {
@@ -111,13 +112,16 @@ protected:
     }
 
     void serializeIR() {
-        auto compilerProperties = zeroInitStruct->getCompilerProperties();
-        const auto maxOpsetVersion = compilerProperties.maxOVOpsetVersionSupported;
+        const auto compilerProperties = zeroInitStruct->getCompilerProperties();
+        ze_graph_compiler_version_info_t compilerVersion = {};
+        compilerVersion.major = compilerProperties.versionMajor;
+        compilerVersion.minor = compilerProperties.versionMinor;
+        const auto maxOpsetVersion = compilerProperties.maxOpsetVersionSupported;
         // The test is not concerned with validating the serialization algorithm. Choose the "all-weights-copy" as the
         // safest version.
         serializedIR =
             ::intel_npu::compiler_utils::serializeIR(model,
-                                                     compilerProperties.compilerVersion,
+                                                     compilerVersion,
                                                      maxOpsetVersion,
                                                      ov::intel_npu::ModelSerializerVersion::ALL_WEIGHTS_COPY,
                                                      [](const std::string&, const std::optional<std::string>&) {
@@ -146,7 +150,7 @@ protected:
     }
 
     std::shared_ptr<ZeroInitStructsHolder> zeroInitStruct;
-    std::shared_ptr<ZeGraphExtWrappers> zeGraphExt;
+    std::shared_ptr<ZeroGraphExtWrappers> zeGraphExt;
     ov::AnyMap configuration;
 
     ::intel_npu::SerializedIR serializedIR;
@@ -165,13 +169,21 @@ using ZeroGraphCompilationTests = ZeroGraphTest;
 
 TEST_P(ZeroGraphCompilationTests, GetGraphInitIR) {
     serializeIR();
-    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(serializedIR, "", bypassUmdCache()));
+    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->compileGraph(serializedIR.buffer.get(),
+                                                                  serializedIR.size,
+                                                                  serializedIR.hash,
+                                                                  "",
+                                                                  bypassUmdCache()));
     OV_ASSERT_NO_THROW(zeGraphExt->initializeGraph(graphDescriptor));
 }
 
 TEST_P(ZeroGraphCompilationTests, GetInitSetArgsDestroyGraphAlignedMemoryIR) {
     serializeIR();
-    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(serializedIR, "", bypassUmdCache()));
+    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->compileGraph(serializedIR.buffer.get(),
+                                                                  serializedIR.size,
+                                                                  serializedIR.hash,
+                                                                  "",
+                                                                  bypassUmdCache()));
     OV_ASSERT_NO_THROW(zeGraphExt->initializeGraph(graphDescriptor));
 
     size_t totalSize = 1 * 3 * 24 * 24 * sizeof(float);
@@ -186,27 +198,31 @@ TEST_P(ZeroGraphTest, GetGraphInitBlob) {
     size_t alignedSize = 0;
     OV_ASSERT_NO_THROW(alignedSize = make_blob());
 
-    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(blob, alignedSize));
+    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->parseGraph(blob, alignedSize));
     OV_ASSERT_NO_THROW(zeGraphExt->initializeGraph(graphDescriptor));
 }
 
 TEST_P(ZeroGraphTest, GetNetworkMeta) {
     serializeIR();
-    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(serializedIR, "", bypassUmdCache()));
+    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->compileGraph(serializedIR.buffer.get(),
+                                                                  serializedIR.size,
+                                                                  serializedIR.hash,
+                                                                  "",
+                                                                  bypassUmdCache()));
 
     OV_ASSERT_NO_THROW(NetworkMetadata meta = zeGraphExt->getNetworkMeta(graphDescriptor));
 }
 
 TEST_P(ZeroGraphTest, QueryGraph) {
     serializeIR();
-    OV_ASSERT_NO_THROW(zeGraphExt->queryGraph(std::move(serializedIR), ""));
+    OV_ASSERT_NO_THROW(zeGraphExt->queryGraph(serializedIR.buffer.get(), serializedIR.size, ""));
 }
 
 TEST_P(ZeroGraphTest, GetGraphBinary) {
     size_t alignedSize = 0;
     OV_ASSERT_NO_THROW(alignedSize = make_blob());
 
-    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(blob, alignedSize));
+    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->parseGraph(blob, alignedSize));
     OV_ASSERT_NO_THROW(zeGraphExt->initializeGraph(graphDescriptor));
 
     const uint8_t* blobPtr = nullptr;
@@ -217,7 +233,11 @@ TEST_P(ZeroGraphTest, GetGraphBinary) {
 TEST_P(ZeroGraphTest, SetGraphArgOnNullBuffer) {
     serializeIR();
 
-    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(serializedIR, "", bypassUmdCache()));
+    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->compileGraph(serializedIR.buffer.get(),
+                                                                  serializedIR.size,
+                                                                  serializedIR.hash,
+                                                                  "",
+                                                                  bypassUmdCache()));
     OV_ASSERT_NO_THROW(zeGraphExt->initializeGraph(graphDescriptor));
 
     ASSERT_ANY_THROW(zeGraphExt->setGraphArgumentValue(graphDescriptor, 0, nullptr));
@@ -227,7 +247,7 @@ TEST_P(ZeroGraphTest, GetInitSetArgsDestroyGraphAlignedMemoryMallocBlob) {
     size_t alignedSize = 0;
     OV_ASSERT_NO_THROW(alignedSize = make_blob());
 
-    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(blob, alignedSize));
+    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->parseGraph(blob, alignedSize));
     OV_ASSERT_NO_THROW(zeGraphExt->initializeGraph(graphDescriptor));
 
     std::shared_ptr<ZeroMem> buffer;
@@ -242,7 +262,7 @@ TEST_P(ZeroGraphTest, GetInitSetArgsDestroyGraphNotAlignedMemoryMallocBlob) {
     size_t alignedSize = 0;
     OV_ASSERT_NO_THROW(alignedSize = make_blob());
 
-    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(blob, alignedSize));
+    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->parseGraph(blob, alignedSize));
     OV_ASSERT_NO_THROW(zeGraphExt->initializeGraph(graphDescriptor));
 
     std::shared_ptr<ZeroMem> buffer;
@@ -259,11 +279,14 @@ TEST_P(ZeroGraphTest, SetUnalignedAddressBlob) {
     size_t alignedSize;
     {
         // use local zeGraphExt;
-        auto localZeGraphExt = std::make_shared<ZeGraphExtWrappers>(zeroInitStruct);
+        auto localZeGraphExt = std::make_shared<ZeroGraphExtWrappers>(zeroInitStruct);
         GraphDescriptor localGraphDescriptor;
         serializeIR();
-        OV_ASSERT_NO_THROW(localGraphDescriptor =
-                               localZeGraphExt->getGraphDescriptor(serializedIR, "", bypassUmdCache()));
+        OV_ASSERT_NO_THROW(localGraphDescriptor = localZeGraphExt->compileGraph(serializedIR.buffer.get(),
+                                                                                serializedIR.size,
+                                                                                serializedIR.hash,
+                                                                                "",
+                                                                                bypassUmdCache()));
         const uint8_t* blobPtr = nullptr;
         std::vector<uint8_t> blobVec;  // plugin needs to keep a copy of the blob for older drivers
         size_t blobSize = 0;
@@ -277,7 +300,7 @@ TEST_P(ZeroGraphTest, SetUnalignedAddressBlob) {
         localZeGraphExt->destroyGraph(localGraphDescriptor);
     }
 
-    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(blobAddressUnaligned, alignedSize));
+    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->parseGraph(blobAddressUnaligned, alignedSize));
     OV_ASSERT_NO_THROW(zeGraphExt->initializeGraph(graphDescriptor));
     ASSERT_FALSE(zeGraphExt->isBlobDataImported(graphDescriptor));
 }
@@ -288,11 +311,14 @@ TEST_P(ZeroGraphTest, SetUnalignedSizeBlob) {
     size_t unalignedSize;
     {
         // use local zeGraphExt;
-        auto localZeGraphExt = std::make_shared<ZeGraphExtWrappers>(zeroInitStruct);
+        auto localZeGraphExt = std::make_shared<ZeroGraphExtWrappers>(zeroInitStruct);
         GraphDescriptor localGraphDescriptor;
         serializeIR();
-        OV_ASSERT_NO_THROW(localGraphDescriptor =
-                               localZeGraphExt->getGraphDescriptor(serializedIR, "", bypassUmdCache()));
+        OV_ASSERT_NO_THROW(localGraphDescriptor = localZeGraphExt->compileGraph(serializedIR.buffer.get(),
+                                                                                serializedIR.size,
+                                                                                serializedIR.hash,
+                                                                                "",
+                                                                                bypassUmdCache()));
         const uint8_t* blobPtr = nullptr;
         std::vector<uint8_t> blobVec;  // plugin needs to keep a copy of the blob for older drivers
         size_t blobSize = 0;
@@ -305,7 +331,7 @@ TEST_P(ZeroGraphTest, SetUnalignedSizeBlob) {
         localZeGraphExt->destroyGraph(localGraphDescriptor);
     }
 
-    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(blob, unalignedSize));
+    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->parseGraph(blob, unalignedSize));
     OV_ASSERT_NO_THROW(zeGraphExt->initializeGraph(graphDescriptor));
 
     ASSERT_FALSE(zeGraphExt->isBlobDataImported(graphDescriptor));
@@ -316,7 +342,7 @@ TEST_P(ZeroGraphTest, SetAlignedBlob) {
     size_t alignedSize = 0;
     OV_ASSERT_NO_THROW(alignedSize = make_blob());
 
-    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(blob, alignedSize));
+    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->parseGraph(blob, alignedSize));
     OV_ASSERT_NO_THROW(zeGraphExt->initializeGraph(graphDescriptor));
     if (zeroInitStruct->getGraphDdiTable().version() >= ZE_MAKE_VERSION(1, 13) &&
         zeroInitStruct->isExternalMemoryStandardAllocationSupported()) {
@@ -352,22 +378,21 @@ TEST_P(ZeroGraphTest, DontDestroyZeroGraphWhenZeroContextIsDestroyed) {
         logs.push_back('\n');
     };
 
-    auto localZeroInitMock = std::make_shared<::intel_npu::ZeroInitStructsMock>();
-
-    std::shared_ptr<::intel_npu::ZeroInitStructsHolder> localZeroInitStruct =
-        std::reinterpret_pointer_cast<::intel_npu::ZeroInitStructsHolder>(localZeroInitMock);
+    auto localZeroInitStruct = std::make_shared<::intel_npu::ZeroInitStructsHolder>();
 
     {
         utils::LogCallbackGuard log_callback_guard(logCb);
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::WARNING);
 
-        auto localZeroGraphExt = std::make_shared<ZeGraphExtWrappers>(localZeroInitStruct);
+        auto localZeroGraphExt = std::make_shared<ZeroGraphExtWrappers>(localZeroInitStruct);
         serializeIR();
         GraphDescriptor localGraphDescriptor;
-        OV_ASSERT_NO_THROW(localGraphDescriptor = localZeroGraphExt->getGraphDescriptor(serializedIR, ""));
+        OV_ASSERT_NO_THROW(
+            localGraphDescriptor =
+                localZeroGraphExt->compileGraph(serializedIR.buffer.get(), serializedIR.size, serializedIR.hash, ""));
         OV_ASSERT_NO_THROW(localZeroGraphExt->initializeGraph(localGraphDescriptor));
 
-        ::intel_npu::ZeroInitStructsMock::destroyContextForInstance(localZeroInitMock);
+        ::intel_npu::ZeroInitStructsHolder::destroyContextForInstance(localZeroInitStruct);
 
         try {
             localZeroGraphExt->destroyGraph(localGraphDescriptor);
@@ -416,17 +441,25 @@ TEST_P(IsOptionSupported, PropertySupportedByDriver) {
 using EncryptionCallbacks = ZeroGraphTest;
 
 TEST_P(EncryptionCallbacks, EncryptionCallbacksSetSecureCompileFlag) {
-    auto localZeGraphExt = std::make_shared<ZeGraphExtWrappers>(zeroInitStruct);
+    auto localZeGraphExt = std::make_shared<ZeroGraphExtWrappers>(zeroInitStruct);
     serializeIR();
     if (zeroInitStruct->getGraphDdiTable().version() < ZE_MAKE_VERSION(1, 17)) {
-        OV_EXPECT_THROW(
-            localZeGraphExt->getGraphDescriptor(serializedIR, "", bypassUmdCache(), /* secureCompile = */ true),
-            ov::Exception,
-            testing::HasSubstr(
-                "Secure compilation was requested, but the current driver version does not support it."));
+        OV_EXPECT_THROW(localZeGraphExt->compileGraph(serializedIR.buffer.get(),
+                                                      serializedIR.size,
+                                                      serializedIR.hash,
+                                                      "",
+                                                      bypassUmdCache(),
+                                                      /* secureCompile = */ true),
+                        ov::Exception,
+                        testing::HasSubstr(
+                            "Secure compilation was requested, but the current driver version does not support it."));
     } else {
-        OV_ASSERT_NO_THROW(
-            localZeGraphExt->getGraphDescriptor(serializedIR, "", bypassUmdCache(), /* secureCompile = */ true));
+        OV_ASSERT_NO_THROW(localZeGraphExt->compileGraph(serializedIR.buffer.get(),
+                                                         serializedIR.size,
+                                                         serializedIR.hash,
+                                                         "",
+                                                         bypassUmdCache(),
+                                                         /* secureCompile = */ true));
     }
 }
 
@@ -447,7 +480,11 @@ protected:
 
     // The Graph takes ownership of its descriptor and destroys it, so each graph gets its own one.
     std::shared_ptr<Graph> createGraph() {
-        auto localGraphDescriptor = zeGraphExt->getGraphDescriptor(serializedIR, "", bypassUmdCache());
+        auto localGraphDescriptor = zeGraphExt->compileGraph(serializedIR.buffer.get(),
+                                                             serializedIR.size,
+                                                             serializedIR.hash,
+                                                             "",
+                                                             bypassUmdCache());
         auto metadata = zeGraphExt->getNetworkMeta(localGraphDescriptor);
         return std::make_shared<Graph>(zeGraphExt,
                                        zeroInitStruct,
@@ -624,11 +661,9 @@ TEST_P(ZeroGraphQosTest, ModelPriorityChangeAfterInitializeKeepsQos) {
         // Priority first, then QoS, then priority again.
         OV_ASSERT_NO_THROW(graph->set_model_priority(ov::hint::Priority::HIGH));
         OV_ASSERT_NO_THROW(graph->set_qos(ov::QoS::UTILITY));
-        EXPECT_TRUE(graph->get_qos_info().is_overridden)
-            << "sharedCommonQueue=" << sharedCommonQueue;
+        EXPECT_TRUE(graph->get_qos_info().is_overridden) << "sharedCommonQueue=" << sharedCommonQueue;
         OV_ASSERT_NO_THROW(graph->set_model_priority(ov::hint::Priority::LOW));
-        EXPECT_TRUE(graph->get_qos_info().is_overridden)
-            << "sharedCommonQueue=" << sharedCommonQueue;
+        EXPECT_TRUE(graph->get_qos_info().is_overridden) << "sharedCommonQueue=" << sharedCommonQueue;
     }
 }
 

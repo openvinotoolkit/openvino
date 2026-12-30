@@ -32,6 +32,10 @@ struct MLIRGpuRuntime;
 }  // namespace mlir
 }  // namespace ov::intel_gpu
 
+namespace cldnn::mp {
+class Channel;
+}  // namespace cldnn::mp
+
 namespace cldnn {
 
 /// @brief Represents network output returned by @ref network::get_output().
@@ -68,6 +72,9 @@ private:
 
 class primitive_inst;
 class ICompilationContext;
+#ifdef GPU_DEBUG_CONFIG
+class buffer_inspect_gpu_context;
+#endif
 
 struct network {
 public:
@@ -105,6 +112,22 @@ public:
     program::cptr get_program() const { return _program; }
     program::ptr get_program() { return _program; }
     engine& get_engine() const { return _engine; }
+
+    /// @brief Called when @p trigger has to create its static impl synchronously. Predicts the layouts of the following nodes from
+    /// the current ones the way update_shape() computes them and, if at least two of those that
+    /// primitive_inst::can_create_static_impl_ahead() need a new static impl, creates them on a few threads and waits for them.
+    /// The impls are kept for take_static_impl_created_ahead() until the next execution starts.
+    void create_static_impls_ahead(const primitive_inst& trigger);
+    /// @brief Returns the impl that create_static_impls_ahead() created in the current execution for @p params, or nullptr
+    std::unique_ptr<primitive_impl> take_static_impl_created_ahead(const kernel_impl_params& params);
+    /// @brief Number of impls that create_static_impls_ahead() has created so far
+    size_t get_static_impls_created_ahead() const {
+        return _static_impls_created_ahead;
+    }
+    /// @brief Number of impls created ahead that execution has taken so far
+    size_t get_static_impls_used_ahead() const {
+        return _static_impls_used_ahead;
+    }
 
     void reset_execution(bool wait = true) const;
     event::ptr set_input_data(const primitive_id& id, memory::ptr data, bool need_to_check_memory_to_set = true);
@@ -234,6 +257,15 @@ public:
 
     const ExecutionConfig& get_config() const { return _program->get_config(); }
 
+    /// The channel this network's model-parallel collectives run through. Attached when the model is bound
+    /// to an MP context at compile or import, so neither the graph nor the primitives carry runtime pointers.
+    void set_mp_channel(std::shared_ptr<cldnn::mp::Channel> channel) {
+        _mp_channel = std::move(channel);
+    }
+    const std::shared_ptr<cldnn::mp::Channel>& get_mp_channel() const {
+        return _mp_channel;
+    }
+
     std::shared_ptr<ShapePredictor> get_shape_predictor() { return _shape_predictor; }
     void set_shape_predictor(std::shared_ptr<ShapePredictor> shape_predictor) { _shape_predictor = shape_predictor; }
 
@@ -275,6 +307,16 @@ private:
     std::list<std::shared_ptr<primitive_inst>> _exec_order;
     // First position of each primitive in _exec_order.
     std::unordered_map<const primitive_inst*, size_t> _exec_positions;
+    // Set when create_static_impls_ahead() is enabled and some primitive can_create_static_impl_ahead()
+    bool _create_static_impls_ahead = false;
+    // Primitives whose layouts create_static_impls_ahead() predicted in the current execution: a cache miss among them does
+    // not predict again
+    std::set<const primitive_inst*> _static_impls_ahead_predicted;
+    // Impls created ahead in the current execution and not taken yet. They are kept out of the implementations cache, so it
+    // can neither evict them before use nor keep the ones of wrongly predicted params.
+    std::unordered_map<kernel_impl_params, std::unique_ptr<primitive_impl>, kernel_impl_params::Hasher> _static_impls_ahead;
+    size_t _static_impls_created_ahead = 0;
+    size_t _static_impls_used_ahead = 0;
     std::list<std::shared_ptr<primitive_inst>> _data_outputs;
 
     ov::intel_gpu::VariablesMap _variables_states;
@@ -289,6 +331,8 @@ private:
     output_chains_map _remote_output_chains;
 
     std::shared_ptr<ShapePredictor> _shape_predictor;
+
+    std::shared_ptr<cldnn::mp::Channel> _mp_channel;
 
     /// @brief Invalidate the recording of the previous iteration
     void invalidate_recording();
@@ -318,6 +362,8 @@ private:
 
 #ifdef GPU_DEBUG_CONFIG
     mutable int64_t iteration = 0;
+    // State of the GPU statistics kernel of OV_GPU_VALIDATE_OUTPUT_BUFFER (kernel objects and params / partials buffers of this network)
+    mutable std::shared_ptr<buffer_inspect_gpu_context> _buffer_inspect_gpu_ctx;
     friend class NetworkDebugHelper;
     friend class NodeDebugHelper;
 #endif
