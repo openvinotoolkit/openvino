@@ -95,16 +95,10 @@ OutputVector translate_cosine_similarity(const NodeContext& context) {
     num_inputs_check(context, 2, 4);
     auto x1 = context.get_input(0);
     auto x2 = context.get_input(1);
-    align_eltwise_input_types(context, x1, x2, is_python_scalar_input(context, 0), is_python_scalar_input(context, 1));
     Output<Node> dim = context.mark_node(v0::Constant::create(element::i32, Shape{}, {1}));
     if (!context.input_is_none(2)) {
         dim = get_input_as_i32(context, 2);
     }
-    Output<Node> eps = context.mark_node(v0::Constant::create(element::f64, Shape{}, {1e-08}));
-    if (!context.input_is_none(3)) {
-        eps = context.get_input(3);
-    }
-    eps = context.mark_node(std::make_shared<v1::ConvertLike>(eps, x1));
     // PyTorch treats a scalar as a vector with one element, but ReduceL2 needs an axis to reduce.
     // Broadcasting with [1] makes a scalar 1D and leaves the other shapes unchanged.
     const auto x1_rank = x1.get_partial_shape().rank();
@@ -118,6 +112,14 @@ OutputVector translate_cosine_similarity(const NodeContext& context) {
     auto x2_shape = context.mark_node(std::make_shared<v3::ShapeOf>(x2, element::i32));
     x1 = context.mark_node(std::make_shared<v3::Broadcast>(x1, x2_shape, BroadcastType::BIDIRECTIONAL));
     x2 = context.mark_node(std::make_shared<v3::Broadcast>(x2, x1_shape, BroadcastType::BIDIRECTIONAL));
+    // Align the types after the broadcast. PyTorch expands floating-point inputs before their types are
+    // promoted, so a 0D input takes part in the promotion like any other tensor.
+    align_eltwise_input_types(context, x1, x2, is_python_scalar_input(context, 0), is_python_scalar_input(context, 1));
+    Output<Node> eps = context.mark_node(v0::Constant::create(element::f64, Shape{}, {1e-08}));
+    if (!context.input_is_none(3)) {
+        eps = context.get_input(3);
+    }
+    eps = context.mark_node(std::make_shared<v1::ConvertLike>(eps, x1));
     auto x1_norm = context.mark_node(std::make_shared<v4::ReduceL2>(x1, dim, true));
     auto x2_norm = context.mark_node(std::make_shared<v4::ReduceL2>(x2, dim, true));
     x1_norm = context.mark_node(std::make_shared<v1::Maximum>(x1_norm, eps));

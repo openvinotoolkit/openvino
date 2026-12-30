@@ -12,8 +12,9 @@ from pytorch_layer_test_class import PytorchLayerTest
 class TestCosineSimilarity(PytorchLayerTest):
 
     def _prepare_input(self):
-        x1 = np.asarray(self.random.randn(*self.x1_shape, dtype=self.dtype) * self.scale)
-        x2 = np.asarray(self.random.randn(*self.x2_shape, dtype=self.dtype) * self.scale)
+        # The dtype is set after scaling because NumPy 1.x turns a scaled 0D f32 array into f64.
+        x1 = np.asarray(self.random.randn(*self.x1_shape) * self.scale, dtype=self.dtype)
+        x2 = np.asarray(self.random.randn(*self.x2_shape) * self.scale, dtype=self.x2_dtype)
         if self.zero_x1:
             x1 = np.zeros_like(x1)
         return (x1, x2)
@@ -36,10 +37,11 @@ class TestCosineSimilarity(PytorchLayerTest):
         return aten_cosine_similarity(dim, eps), "aten::cosine_similarity"
 
     def _run(self, ie_device, precision, ir_version, x1_shape, x2_shape, dim, eps,
-             dtype="float32", scale=1.0, zero_x1=False):
+             dtype="float32", x2_dtype=None, scale=1.0, zero_x1=False):
         self.x1_shape = x1_shape
         self.x2_shape = x2_shape
         self.dtype = dtype
+        self.x2_dtype = x2_dtype or dtype
         self.scale = scale
         self.zero_x1 = zero_x1
         kwargs = {}
@@ -101,3 +103,14 @@ class TestCosineSimilarity(PytorchLayerTest):
     def test_cosine_similarity_scalar(self, x1_shape, x2_shape, dim, ie_device, precision, ir_version):
         # PyTorch treats a scalar as a vector with one element.
         self._run(ie_device, precision, ir_version, x1_shape, x2_shape, dim, None)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize(("dtype", "x2_dtype"), [("float32", "float64"), ("float64", "float32")])
+    @pytest.mark.parametrize(("x1_shape", "x2_shape"), [([], [5]), ([5], []), ([5], [5])])
+    def test_cosine_similarity_mixed_dtype(self, x1_shape, x2_shape, dtype, x2_dtype,
+                                           ie_device, precision, ir_version):
+        # The result is f64 even if the f64 input is a scalar.
+        self._run(ie_device, precision, ir_version, x1_shape, x2_shape, 0, None,
+                  dtype=dtype, x2_dtype=x2_dtype)
