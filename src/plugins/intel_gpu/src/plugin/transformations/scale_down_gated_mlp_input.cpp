@@ -86,7 +86,7 @@ ScaleDownGatedMLPInput::ScaleDownGatedMLPInput(float scale_factor) {
     // FullyConnectedCompressed takes a varying number of inputs, so the gated product on input 0 is checked in the callback.
     auto down_m = wrap_type<op::FullyConnectedCompressed>();
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto down = ov::as_type_ptr<op::FullyConnectedCompressed>(m.get_match_root());
         if (!down || transformation_callback(down)) {
             return false;

@@ -14,6 +14,7 @@
 #include "nodes/executors/gated_delta_net_config.hpp"
 #include "nodes/executors/gated_residual_config.hpp"
 #include "nodes/executors/gathermatmul_config.hpp"
+#include "nodes/executors/grouped_matmul_config.hpp"
 #include "nodes/executors/matmul_config.hpp"
 #include "nodes/executors/paged_selective_ssm_config.hpp"
 #include "nodes/executors/selective_ssm_config.hpp"
@@ -45,6 +46,10 @@ const std::vector<ExecutorImplementation<EltwiseAttrs>>& getImplementations();
 // GatherMatmul
 template <>
 const std::vector<ExecutorImplementation<GatherMatmulAttrs>>& getImplementations();
+
+// GroupedMatMul
+template <>
+const std::vector<ExecutorImplementation<GroupedMatMulAttrs>>& getImplementations();
 
 // GatedDeltaNet
 template <>

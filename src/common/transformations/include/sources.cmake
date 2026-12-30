@@ -3,6 +3,7 @@ set(TRANSFORMATIONS_VISIBILITY_HEADERS
 )
 
 set(DECOMPOSITIONS_HEADERS
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/decompositions/linear_attention.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/decompositions/low_precision_dequantize.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/decompositions/rms_norm.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/decompositions/rope.hpp
@@ -49,6 +50,7 @@ set(COMMON_OPTIMIZATIONS_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/add_fake_quantize_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/align_eltwise_input_ranks.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/augru_cell_fusion.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/avg_pool_to_reduce.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/batch_to_space_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/binarize_weights.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/broadcast_elementwise_fusion.hpp
@@ -78,6 +80,7 @@ set(COMMON_OPTIMIZATIONS_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/dropout_with_random_uniform_replacer.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/eliminate_duplicate_ti_inputs.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/eliminate_loop_inputs_outputs.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/eliminate_nop_sdpa_mask.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/eliminate_unsqueeze_gather.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/enable_shapeof_constant_folding.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/fold_subgraph_empty_inputs.hpp
@@ -158,6 +161,7 @@ set(COMMON_OPTIMIZATIONS_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/space_to_batch_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/split_concat_pair_to_interpolate_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/split_squeeze_concat_fusion.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/stacked_weighted_sum_to_matmul.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/strided_slice_reshape_concat_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/strides_optimization.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/subtract_fusion.hpp
@@ -181,6 +185,7 @@ set(FP16_COMPRESSION_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_floatpoint_range.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_sum_div_count.hpp
 )
 
 set(LOW_PRECISION_HEADERS
@@ -217,6 +222,7 @@ set(OP_CONVERSIONS_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_grouped_matmul_to_matmul.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_interpolate11_downgrade.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_interpolate1_to_interpolate4.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_linear_attention_to_gated_delta_net.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_matrix_nms_to_matrix_nms_ie.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_maxpool_downgrade.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_maxpool_upgrade.hpp
@@ -266,10 +272,12 @@ set(OP_CONVERSIONS_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/gelu7_downgrade.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/group_normalization_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/group_query_attention_decomposition.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/multi_head_latent_attention_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/gru_cell_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hard_sigmoid_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hsigmoid_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hswish_decomposition.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/linear_attention_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/log_softmax_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/lstm_cell_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/mvn6_decomposition.hpp
