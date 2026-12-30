@@ -13,11 +13,10 @@ For single-model, single-stream workloads, set `OV_CPU_ENABLE_CONSTANT_EVICTION=
 * **Unread sweep.** Once the graph is created and its constant nodes have run, the plugin can evict ranges of
   each weights mapping that the graph no longer reads. Examples include weights replaced by a fusion, constants
   read only by constant nodes, and constants copied by the graph. The plugin registers mappings before CPU
-  transformations so it can also sweep a mapping whose constants were all replaced. The sweep is disabled
-  for nested CPU graphs. A Snippets `Subgraph` does not create a nested CPU graph.
+  transformations so it can also sweep a mapping whose constants were all replaced. Models with nested CPU graphs,
+  such as the bodies of `If` or `Loop`, are swept too, but all constants of the bodies are kept.
 * **After repacking.** Once an eligible node has prepared its own packed copy, the plugin can evict the pages
-  of the original constant. It skips shared or overlapping constants. With nested CPU graphs, only top-level
-  constants that do not share pages with constants in a nested graph are eligible.
+  of the original constant. It skips shared or overlapping constants. Only top-level constants are eligible.
 
 ## Operators that support eviction after repacking
 

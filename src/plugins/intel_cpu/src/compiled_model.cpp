@@ -266,7 +266,7 @@ CompiledModel::GraphGuard::Lock CompiledModel::get_graph(
                     !m_cfg.enableNodeSplit && ConstantEvictionPlan::isEnabled()) {
                     auto plan = constant_eviction ? constant_eviction : std::make_shared<ConstantEvictionPlan>();
                     plan->init(*model);
-                    if (!plan->done()) {
+                    if (plan->hasPendingEvictions()) {
                         graphLock->_graph.SetConstantEvictionPlan(std::move(plan));
                     }
                 }

@@ -31,6 +31,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/if.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
@@ -183,8 +184,6 @@ ConstantEvictionPlan::AddressRanges rangesOf(const std::vector<std::shared_ptr<o
         const auto begin = reinterpret_cast<uintptr_t>(constant->get_data_ptr());
         ranges.emplace_back(begin, begin + constant->get_byte_size());
     }
-    // evictUnread requires coalesced ranges; constants of separate mappings come in heap-dependent address order.
-    ConstantEvictionPlan::coalesce(ranges);
     return ranges;
 }
 
@@ -266,9 +265,9 @@ TEST(ConstantEvictionTest, KeepsConstantsOfSnippetsBodies) {
     EXPECT_EQ(weights.evictions(), (Evictions{{2 * page, page}}));
 }
 
-TEST(ConstantEvictionTest, OnlyEvictsReleasedOuterWeightsOnUnsharedPagesWithNestedGraphs) {
+TEST(ConstantEvictionTest, OnlyEvictsReleasedOuterWeightsNotOverlappingNestedGraphWeights) {
     const Weights weights(5 * page);
-    const auto sharesBodyPage = weights.constant(0, {page + 1});
+    const auto overlapsBody = weights.constant(0, {2 * page});
     const auto independent = weights.constant(3 * page, {page});
     const auto bodyWeight = weights.constant(2 * page - 1, {page});
     const auto tripCount = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
@@ -281,20 +280,17 @@ TEST(ConstantEvictionTest, OnlyEvictsReleasedOuterWeightsOnUnsharedPagesWithNest
         std::make_shared<ov::Model>(ov::OutputVector{condition, bodyValue}, ov::ParameterVector{bodyParam}));
     loop->set_special_body_ports({-1, 0});
     loop->set_invariant_input(bodyParam, input);
-    const auto model = modelReading({sharesBodyPage, independent}, {input}, {loop->get_iter_value(bodyValue, -1)});
+    const auto model = modelReading({overlapsBody, independent}, {input}, {loop->get_iter_value(bodyValue, -1)});
     ConstantEvictionPlan plan;
     plan.registerMappings(*model);
     plan.init(*model);
 
-    EXPECT_FALSE(plan.hasMappingsToSweep());
-    plan.onInputReleased(*sharesBodyPage, *memoryOf(sharesBodyPage));
+    plan.onInputReleased(*overlapsBody, *memoryOf(overlapsBody));
     plan.onInputReleased(*bodyWeight, *memoryOf(bodyWeight));
     EXPECT_TRUE(weights.requests().empty());
     plan.onInputReleased(*independent, *memoryOf(independent));
-    plan.evictUnread({});
 
     EXPECT_EQ(weights.requests(), (Evictions{{3 * page, page}}));
-    EXPECT_TRUE(plan.done());
 }
 
 TEST(ConstantEvictionTest, EvictsACandidateOnceItIsReleased) {
@@ -308,7 +304,7 @@ TEST(ConstantEvictionTest, EvictsACandidateOnceItIsReleased) {
     plan.onInputReleased(*constant, *memory);
     plan.evictUnread(rangesOf({constant}));
 
-    EXPECT_TRUE(plan.done());
+    EXPECT_FALSE(plan.hasPendingEvictions());
     EXPECT_EQ(weights.evictions(), (Evictions{{0, mib}}));
 }
 
@@ -507,6 +503,14 @@ TEST(ConstantEvictionTest, GraphKeepsAConstantReadThroughAView) {
     EXPECT_TRUE(weights.evictions().empty());
 }
 
+TEST(ConstantEvictionTest, GraphKeepsAConstantTheModelReturns) {
+    const Weights weights(mib);
+
+    createGraph(std::make_shared<ov::Model>(ov::OutputVector{weights.constant(0, {mib})}, ov::ParameterVector{}));
+
+    EXPECT_TRUE(weights.evictions().empty());
+}
+
 TEST(ConstantEvictionTest, GraphKeepsAConstantAnExecutedNodeReturnsInPlace) {
     const Weights weights(mib);
     const auto constant = weights.constant(0, {1, 4, 512, 512});
@@ -547,6 +551,65 @@ TEST(ConstantEvictionTest, GraphKeepsGatheredEmbeddings) {
     createGraph(std::make_shared<ov::Model>(ov::OutputVector{gather}, ov::ParameterVector{indices}));
 
     EXPECT_TRUE(weights.evictions().empty());
+}
+
+std::shared_ptr<ov::Model> bodyAdding(const std::shared_ptr<ov::op::v0::Constant>& constant,
+                                      const std::shared_ptr<ov::op::v0::Parameter>& parameter) {
+    return std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<ov::op::v1::Add>(parameter, constant)},
+                                       ov::ParameterVector{parameter});
+}
+
+TEST(ConstantEvictionTest, GraphSweepsOuterWeightsAroundAnIf) {
+    const Weights weights(3 * mib);
+    const ov::Shape shape{mib / sizeof(float)};
+    const auto parameterOf = [&shape](const ov::element::Type& type = ov::element::f32) {
+        return std::make_shared<ov::op::v0::Parameter>(type, shape);
+    };
+    const auto condition = std::make_shared<ov::op::v0::Parameter>(ov::element::boolean, ov::Shape{1});
+    const auto value = parameterOf();
+    const auto thenParameter = parameterOf();
+    const auto elseParameter = parameterOf();
+    const auto thenBody = bodyAdding(weights.constant(0, shape, ov::element::f32), thenParameter);
+    const auto elseBody = bodyAdding(weights.constant(mib, shape, ov::element::f32), elseParameter);
+    const auto branch = std::make_shared<ov::op::v8::If>(condition);
+    branch->set_then_body(thenBody);
+    branch->set_else_body(elseBody);
+    branch->set_input(value, thenParameter, elseParameter);
+    const auto output = branch->set_output(thenBody->get_results()[0], elseBody->get_results()[0]);
+    const auto outerParameter = parameterOf(ov::element::i32);
+    const auto outer = std::make_shared<ov::op::v1::Add>(
+        outerParameter,
+        std::make_shared<ov::op::v0::Convert>(weights.constant(2 * mib, shape, ov::element::f32), ov::element::i32));
+
+    createGraph(std::make_shared<ov::Model>(ov::OutputVector{output, outer},
+                                            ov::ParameterVector{condition, value, outerParameter}));
+
+    EXPECT_EQ(weights.evictions(), (Evictions{{2 * mib, mib}}));
+}
+
+TEST(ConstantEvictionTest, GraphSweepsOuterWeightsAroundALoop) {
+    const Weights weights(2 * mib);
+    const ov::Shape shape{mib / sizeof(float)};
+    const auto tripCount = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {2});
+    const auto condition = ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{}, {true});
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    const auto bodyParameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    const auto body = bodyAdding(weights.constant(0, shape, ov::element::f32), bodyParameter);
+    const auto bodyValue = body->get_results()[0]->input_value(0);
+    const auto loop = std::make_shared<ov::op::v5::Loop>(tripCount, condition);
+    loop->set_function(
+        std::make_shared<ov::Model>(ov::OutputVector{condition, bodyValue}, ov::ParameterVector{bodyParameter}));
+    loop->set_special_body_ports({-1, 0});
+    loop->set_invariant_input(bodyParameter, input);
+    const auto outerParameter = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, shape);
+    const auto outer = std::make_shared<ov::op::v1::Add>(
+        outerParameter,
+        std::make_shared<ov::op::v0::Convert>(weights.constant(mib, shape, ov::element::f32), ov::element::i32));
+
+    createGraph(std::make_shared<ov::Model>(ov::OutputVector{loop->get_iter_value(bodyValue, -1), outer},
+                                            ov::ParameterVector{input, outerParameter}));
+
+    EXPECT_EQ(weights.evictions(), (Evictions{{mib, mib}}));
 }
 
 #if defined(OPENVINO_ARCH_X86_64)
@@ -829,6 +892,7 @@ TEST(ConstantEvictionTest, GraphDefersDynamicFullyConnectedWeightEvictionAfterEm
     const auto input = graph->getInputNodeByIndex(0)->getChildEdgeAt(0)->getMemoryPtr();
 
     input->redefineDesc(std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32, Shape{0, channels}));
+    graph->Infer();
     graph->Infer();
     ASSERT_TRUE(weights.requests().empty());
 

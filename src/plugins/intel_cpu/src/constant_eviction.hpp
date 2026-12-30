@@ -36,8 +36,7 @@ public:
     // Separate mappings of the same file range are registered independently.
     void registerMappings(const ov::Model& model);
 
-    // Selects candidates for eviction after weight repacking, and records live Snippets body ranges.
-    // For nested CPU graphs, only outer-graph post-repack eviction is enabled.
+    // Selects candidates for eviction after weight repacking, and records subgraph body ranges.
     void init(const ov::Model& model);
 
     // After a node releases its input, evicts the original weights once if the constant is a post-repack
@@ -47,17 +46,13 @@ public:
     void deferInput(const ov::op::v0::Constant& constant, const IMemory& memory);
     void finishInference();
 
-    // Nothing is left to evict.
-    [[nodiscard]] bool done() const;
+    [[nodiscard]] bool hasPendingEvictions() const;
 
     // Returns whether any registered mappings remain eligible for the unread sweep.
     [[nodiscard]] bool hasMappingsToSweep() const;
 
-    // Sorts and merges overlapping ranges and ranges less than a page apart: such a gap holds no page to evict.
-    static void coalesce(AddressRanges& ranges);
-
-    // Evicts, once, every source in the gaps between the ranges the graph still reads; hint_evict skips gaps below a
-    // page. `live` is coalesced.
+    // Evicts every source in the gaps between the ranges the graph still reads; hint_evict skips gaps below a
+    // page.
     void evictUnread(AddressRanges live);
 
 private:
@@ -74,13 +69,16 @@ private:
     };
 
     // Adds the constant's source buffer if available, using its mapping base address to avoid duplicates.
-    void addSource(const ov::op::v0::Constant& constant, uintptr_t begin);
+    void addSource(const ov::op::v0::Constant& constant);
 
-    // Merges overlapping ranges and gaps smaller than a page in place. Ranges must be sorted by start address.
-    static void coalesceSorted(AddressRanges& ranges);
+    // Sorts and merges overlapping ranges and ranges less than a page apart: such a gap holds no page to evict.
+    static void coalesce(AddressRanges& ranges);
 
+    // Source buffers still to be swept, keyed by base address; cleared by evictUnread().
     Sources m_sources;
-    AddressRanges m_snippetsBodyRanges;
+    // Address ranges of subgraph body constants, which the sweep must keep.
+    AddressRanges m_subgraphRanges;
+    // constants whose original weights can be evicted once their consumer releases them.
     std::unordered_map<const ov::op::v0::Constant*, Candidate> m_postRepackEvictionCandidates;
 };
 

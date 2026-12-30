@@ -409,11 +409,14 @@ static ConstantEvictionPlan::AddressRanges constantRangesStillRead(const std::ve
                 return false;
             }
             const auto consumer = edge->getChild();
-            // Constant nodes run once, at graph creation, and are skipped at inference.
-            if (!consumer->isConstant() || !consumer->isExecutable()) {
+            // non-constant nodes need the constant data at inference.
+            if (!consumer->isConstant()) {
                 return true;
             }
             const auto& outputs = consumer->getChildEdges();
+            // Should not evict the constant if any of its outputs overlap(inplace) with it.
+            // This inplace check covers executable(such as eltwise) and non-executable(such as reshape, it's a view)
+            // cases.
             return std::any_of(outputs.begin(), outputs.end(), [&](const auto& weakOutput) {
                 const auto output = weakOutput.lock();
                 return !output || overlaps(*output->getMemoryPtr(), begin, end);
@@ -423,7 +426,6 @@ static ConstantEvictionPlan::AddressRanges constantRangesStillRead(const std::ve
             live.emplace_back(begin, end);
         }
     }
-    ConstantEvictionPlan::coalesce(live);
     return live;
 }
 
@@ -431,10 +433,12 @@ static void evictReleasedInputs(const Node& node, ConstantEvictionPlan& eviction
     if (node.isConstant()) {
         return;
     }
+    // The FC repack may not happen in the first inference: an empty input skips it, so the candidate must be kept.
     const auto* fullyConnected = afterDynamicUpdate ? dynamic_cast<const node::FullyConnected*>(&node) : nullptr;
     const bool preparationSkipped = fullyConnected != nullptr && !fullyConnected->isExecutable();
     for (size_t port = 0; port < node.getParentEdges().size(); ++port) {
         const bool released = node.isInputReleased(port);
+        // could evict, but not this time
         const bool deferred = preparationSkipped && fullyConnected->canReleaseInputAfterPreparation(port);
         if (!released && !deferred) {
             continue;
@@ -445,14 +449,14 @@ static void evictReleasedInputs(const Node& node, ConstantEvictionPlan& eviction
         if (!constant || input->getChildEdges().size() != 1) {
             continue;
         }
-        // Checked per port: a Convolution with a fused Sum is in-place on the sum input, not on its weights.
+        // Checked inplace per port, not by isInPlace(): a fused-Sum Convolution is in-place on the sum, not weights.
         const auto& outConfs = node.getSelectedPrimitiveDescriptor()->getConfig().outConfs;
         const auto inPort = static_cast<int>(port);
-        const bool aliased = node.inPlaceInputPort(inPort) >= 0 ||
-                             std::any_of(outConfs.begin(), outConfs.end(), [inPort](const auto& conf) {
-                                 return conf.inPlace() == inPort;
-                             });
-        if (!aliased) {
+        const bool inPlaceOnPort = node.inPlaceInputPort(inPort) >= 0 ||
+                                   std::any_of(outConfs.begin(), outConfs.end(), [inPort](const auto& conf) {
+                                       return conf.inPlace() == inPort;
+                                   });
+        if (!inPlaceOnPort) {
             if (released) {
                 eviction.onInputReleased(*constant, *edge->getMemoryPtr());
             } else {
@@ -492,7 +496,7 @@ void Graph::Activate() {
             m_constantEviction->evictUnread(constantRangesStillRead(graphNodes));
         }
         // A static graph prepares no node again.
-        if (m_constantEviction->done() || IsStatic()) {
+        if (!m_constantEviction->hasPendingEvictions() || IsStatic()) {
             m_constantEviction.reset();
         }
     }
@@ -1815,7 +1819,7 @@ void Graph::Infer(SyncInferRequest* request) {
 
     if (m_constantEviction) {
         m_constantEviction->finishInference();
-        if (m_constantEviction->done()) {
+        if (!m_constantEviction->hasPendingEvictions()) {
             m_constantEviction.reset();
         }
     }

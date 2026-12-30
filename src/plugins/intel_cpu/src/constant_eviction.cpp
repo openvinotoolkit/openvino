@@ -1,3 +1,7 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
 #include "constant_eviction.hpp"
 
 #include <algorithm>
@@ -17,28 +21,39 @@
 #include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/util/env_util.hpp"
 #include "openvino/util/mmap_object.hpp"
-#include "snippets/op/subgraph.hpp"
 
 namespace ov::intel_cpu {
+
+namespace {
+
+// Visits every constant in the model, subgraph bodies included.
+template <typename Visitor>
+void visitConstants(const ov::Model& model, const Visitor& visit, bool inSubgraph = false) {
+    for (const auto& op : model.get_ordered_ops()) {
+        if (const auto subgraph = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(op)) {
+            for (const auto& body : subgraph->get_functions()) {
+                if (body) {
+                    visitConstants(*body, visit, true);
+                }
+            }
+        } else if (const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op)) {
+            if (constant->get_byte_size() && constant->get_data_ptr()) {
+                visit(constant, inSubgraph);
+            }
+        }
+    }
+}
+
+}  // namespace
 
 bool ConstantEvictionPlan::isEnabled() {
     return ov::util::getenv_string("OV_CPU_ENABLE_CONSTANT_EVICTION") == "1";
 }
 
 void ConstantEvictionPlan::registerMappings(const ov::Model& model) {
-    for (const auto& op : model.get_ops()) {
-        if (const auto* constant = ov::as_type<ov::op::v0::Constant>(op.get())) {
-            if (constant->get_byte_size() && constant->get_data_ptr()) {
-                addSource(*constant, reinterpret_cast<uintptr_t>(constant->get_data_ptr()));
-            }
-        } else if (const auto* subgraph = ov::as_type<ov::op::util::MultiSubGraphOp>(op.get())) {
-            for (const auto& body : subgraph->get_functions()) {
-                if (body) {
-                    registerMappings(*body);
-                }
-            }
-        }
-    }
+    visitConstants(model, [this](const auto& constant, bool) {
+        addSource(*constant);
+    });
 }
 
 void ConstantEvictionPlan::init(const ov::Model& model) {
@@ -49,50 +64,19 @@ void ConstantEvictionPlan::init(const ov::Model& model) {
     };
     // Used to check for overlaps when choosing post-repack eviction candidates, not to track live ranges.
     std::vector<Range> ranges;
-    AddressRanges snippetsBodyRanges;
     const auto page = static_cast<uintptr_t>(ov::util::get_system_page_size());
-    bool hasNestedGraph = false;
-    const auto addRange = [&](std::shared_ptr<ov::op::v0::Constant> constant, bool inBody, bool inNestedGraph) {
-        if (!constant || !constant->get_byte_size() || !constant->get_data_ptr()) {
-            return;
-        }
+    visitConstants(model, [&](const auto& constant, bool inSubgraph) {
+        addSource(*constant);
         const auto begin = reinterpret_cast<uintptr_t>(constant->get_data_ptr());
         const auto end = begin + constant->get_byte_size();
-        if (!hasNestedGraph) {
-            addSource(*constant, begin);
+        // Save all body constants in subgraphs. Live in sweep ranges.
+        if (inSubgraph) {
+            m_subgraphRanges.emplace_back(begin, end);
         }
-        if (inNestedGraph) {
-            ranges.push_back({begin - begin % page, end + (page - end % page) % page, nullptr});
-            return;
-        }
-        if (inBody) {
-            snippetsBodyRanges.emplace_back(begin, end);
-        }
-        ranges.push_back({begin, end, inBody ? nullptr : std::move(constant)});
-    };
-    const auto collectRanges =
-        [&](const auto& self, const ov::Model& current, bool inBody, bool inNestedGraph) -> void {
-        for (const auto& op : current.get_ordered_ops()) {
-            if (const auto subgraph = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(op)) {
-                const bool nestedGraph = inNestedGraph || !ov::is_type<ov::snippets::op::Subgraph>(op);
-                hasNestedGraph |= nestedGraph;
-                for (const auto& body : subgraph->get_functions()) {
-                    if (body) {
-                        self(self, *body, true, nestedGraph);
-                    }
-                }
-            } else {
-                addRange(ov::as_type_ptr<ov::op::v0::Constant>(op), inBody, inNestedGraph);
-            }
-        }
-    };
-    collectRanges(collectRanges, model, false, false);
-    if (hasNestedGraph) {
-        m_sources.clear();
-    } else {
-        coalesce(snippetsBodyRanges);
-        m_snippetsBodyRanges = std::move(snippetsBodyRanges);
-    }
+        // All ranges take part in overlap checks.
+        // top-level constants can be candidates. subgraph constant with nullptr are not candidates.
+        ranges.push_back({begin, end, inSubgraph ? nullptr : constant});
+    });
     std::sort(ranges.begin(), ranges.end(), [](const Range& lhs, const Range& rhs) {
         return lhs.begin < rhs.begin;
     });
@@ -138,24 +122,18 @@ void ConstantEvictionPlan::finishInference() {
     }
 }
 
-bool ConstantEvictionPlan::done() const {
-    return m_postRepackEvictionCandidates.empty() && m_sources.empty();
+bool ConstantEvictionPlan::hasPendingEvictions() const {
+    return !m_postRepackEvictionCandidates.empty() || !m_sources.empty();
 }
 
 bool ConstantEvictionPlan::hasMappingsToSweep() const {
     return !m_sources.empty();
 }
 
-void ConstantEvictionPlan::coalesce(AddressRanges& ranges) {
-    std::sort(ranges.begin(), ranges.end());
-    coalesceSorted(ranges);
-}
-
 void ConstantEvictionPlan::evictUnread(AddressRanges live) {
-    const auto liveSize = static_cast<std::ptrdiff_t>(live.size());
-    live.insert(live.end(), m_snippetsBodyRanges.begin(), m_snippetsBodyRanges.end());
-    std::inplace_merge(live.begin(), live.begin() + liveSize, live.end());
-    coalesceSorted(live);
+    live.insert(live.end(), m_subgraphRanges.begin(), m_subgraphRanges.end());
+    coalesce(live);
+    // Evicts the complement: each mapping minus the live ranges to keep.
     // The ranges are disjoint, so their ends are sorted too and each source binary-searches its first range.
     for (const auto& entry : m_sources) {
         const auto& source = entry.second;
@@ -163,25 +141,29 @@ void ConstantEvictionPlan::evictUnread(AddressRanges live) {
         auto cursor = source.begin;
         const auto evictUpTo = [&](uintptr_t end) {
             if (end > cursor) {
+                // hint_evict(offset, size)
                 source.buffer->hint_evict(cursor - source.begin, end - cursor);
             }
         };
-        const auto first = std::lower_bound(live.begin(), live.end(), source.begin, [](const auto& range, auto value) {
-            return range.second <= value;
-        });
-        for (auto it = first; it != live.end() && it->first < sourceEnd; ++it) {
+        const auto firstLive =
+            std::lower_bound(live.begin(), live.end(), source.begin, [](const auto& range, auto value) {
+                return range.second <= value;
+            });
+        for (auto it = firstLive; it != live.end() && it->first < sourceEnd; ++it) {
+            // start of next live range is end of evict range[cursor,it->first]
             evictUpTo(it->first);
             cursor = std::min(it->second, sourceEnd);
         }
         evictUpTo(sourceEnd);
     }
     m_sources.clear();
-    m_snippetsBodyRanges.clear();
+    m_subgraphRanges.clear();
 }
 
-void ConstantEvictionPlan::addSource(const ov::op::v0::Constant& constant, uintptr_t begin) {
+void ConstantEvictionPlan::addSource(const ov::op::v0::Constant& constant) {
     if (ov::wsh::Extension::get_constant_source_id(constant) != ov::wsh::invalid_source_id) {
-        const auto base = begin - static_cast<size_t>(ov::wsh::Extension::get_constant_id(constant));
+        const auto base = reinterpret_cast<uintptr_t>(constant.get_data_ptr()) -
+                          static_cast<size_t>(ov::wsh::Extension::get_constant_id(constant));
         if (!m_sources.count(base)) {
             if (const std::shared_ptr<ov::AlignedBuffer> buffer =
                     ov::wsh::Extension::get_constant_source_buffer(constant)) {
@@ -191,7 +173,8 @@ void ConstantEvictionPlan::addSource(const ov::op::v0::Constant& constant, uintp
     }
 }
 
-void ConstantEvictionPlan::coalesceSorted(AddressRanges& ranges) {
+void ConstantEvictionPlan::coalesce(AddressRanges& ranges) {
+    std::sort(ranges.begin(), ranges.end());
     const auto page = static_cast<uintptr_t>(ov::util::get_system_page_size());
     auto merged = ranges.begin();
     for (auto it = ranges.begin(); it != ranges.end(); ++it) {
