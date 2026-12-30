@@ -228,7 +228,8 @@ public:
                 descs.emplace_back(rows, ov::element::i32);                                            // 18: row_token
                 descs.emplace_back(rows, ov::element::i32);                                            // 19: row_slot
             }
-            if (!(has_stage(t1d[6]) && n_tokens >= gathermatmul_t1_dpas_min_tokens()) && gathermatmul_t1_shared_quant(params)) {
+            const bool has_dpas_buffers = has_stage(t1d[6]) && n_tokens >= gathermatmul_t1_dpas_min_tokens();
+            if (!has_dpas_buffers && gathermatmul_t1_shared_quant(params)) {
                 while (descs.size() < 20) {
                     descs.emplace_back(static_cast<size_t>(1), ov::element::i32);  // DPAS buffers absent: placeholders
                 }

@@ -140,6 +140,7 @@
 #include "plugin/transformations/kv_cache_fusion.hpp"
 #include "plugin/transformations/lora_horizontal_fusion.hpp"
 #include "plugin/transformations/lora_subgraph_horizontal_fusion.hpp"
+#include "plugin/transformations/fold_stray_u1_weights.hpp"
 #include "plugin/transformations/mark_low_bit_gather_matmul.hpp"
 #include "plugin/transformations/mark_uniform_scatter_indices.hpp"
 #include "plugin/transformations/stateless_kv_fusion.hpp"
@@ -477,58 +478,6 @@ bool has_shared_kv_cache_vars(const std::shared_ptr<ov::Model>& model) {
 }
 
 }  // namespace
-
-// Model passes carry RTTI with hidden visibility, which GCC rejects for types in an anonymous namespace.
-namespace ov::intel_gpu {
-
-// u1 weights stay compressed only for the binary GatherMatmul kernel. A u1 constant that did not become a
-// GatherMatmulCompressed weight (a dense MatMul / FullyConnected: no u1 FC kernel here) gets its decompression
-// unmarked so the following ConstantFolding turns it into f16 as before.
-class FoldStrayU1Weights : public ov::pass::ModelPass {
-public:
-    OPENVINO_MODEL_PASS_RTTI("FoldStrayU1Weights");
-    bool run_on_model(const std::shared_ptr<ov::Model>& model) override {
-        RUN_ON_MODEL_SCOPE(FoldStrayU1Weights);
-        bool changed = false;
-        for (const auto& node : model->get_ordered_ops()) {
-            const auto c = ov::as_type_ptr<ov::op::v0::Constant>(node);
-            if (!c || c->get_element_type() != ov::element::u1) {
-                continue;
-            }
-            bool expert = false;
-            for (const auto& in : c->output(0).get_target_inputs()) {
-                expert |= ov::is_type<ov::op::internal::GatherMatmulCompressed>(in.get_node()) && in.get_index() == 1;
-            }
-            if (expert) {
-                continue;
-            }
-            ov::disable_keep_const_precision(c);
-            std::vector<ov::Node*> frontier{c.get()};
-            for (int depth = 0; depth < 6 && !frontier.empty(); ++depth) {
-                std::vector<ov::Node*> next;
-                for (auto* n : frontier) {
-                    for (const auto& in : n->output(0).get_target_inputs()) {
-                        auto* user = in.get_node();
-                        if (!ov::is_type<ov::op::v0::Convert>(user) && !ov::is_type<ov::op::v1::Subtract>(user) &&
-                            !ov::is_type<ov::op::v1::Multiply>(user) && !ov::is_type<ov::op::v1::Reshape>(user)) {
-                            continue;
-                        }
-                        const auto sp = user->shared_from_this();
-                        ov::enable_constant_folding(sp);
-                        ov::unmark_dequantization_node(sp);
-                        ov::unmark_as_decompression(sp);
-                        next.push_back(user);
-                    }
-                }
-                frontier = std::move(next);
-            }
-            changed = true;
-        }
-        return changed;
-    }
-};
-
-}  // namespace ov::intel_gpu
 
 static bool should_decompose_sdpa_for_memory_size(size_t max_size,
                                                     std::shared_ptr<const ov::op::v13::ScaledDotProductAttention> sdpa) {
