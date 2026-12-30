@@ -98,6 +98,48 @@ bool uses_short_stage(const RuntimeParams& params) {
     return get_xe_core_count(params.get_device_info()) > 20 || is_short_call(params);
 }
 
+int32_t layout_pitch(const cldnn::layout& layout, size_t idx) {
+    const auto& pitches = layout.get_pitches();
+    return idx < pitches.size() ? static_cast<int32_t>(pitches[idx]) : 1;
+}
+
+constexpr size_t pgdn_scalar_count = 14;
+
+// The scalar arguments of the kernels: the sequence count; the head offset of query, key and value; their token and head
+// strides; then the token stride and first element of gate and beta, which are crops of a fused projection with fused_gate
+void set_kernel_scalars(const RuntimeParams& params, size_t sequences, KernelData& kd) {
+    const auto head_offset = [](const cldnn::layout& layout) {
+        const auto& lower_pads = layout.data_padding._lower_size;
+        return static_cast<int32_t>(lower_pads.size() > 1 ? lower_pads[1] : 0);
+    };
+    const auto& q_layout = params.input_layouts[paged_gated_delta_net::QUERY];
+    const auto& k_layout = params.input_layouts[paged_gated_delta_net::KEY];
+    const auto& v_layout = params.input_layouts[paged_gated_delta_net::VALUE];
+    std::vector<int32_t> scalars{static_cast<int32_t>(sequences),
+                                 head_offset(q_layout),
+                                 head_offset(k_layout),
+                                 head_offset(v_layout),
+                                 layout_pitch(q_layout, 0),
+                                 layout_pitch(q_layout, 1),
+                                 layout_pitch(k_layout, 0),
+                                 layout_pitch(k_layout, 1),
+                                 layout_pitch(v_layout, 0),
+                                 layout_pitch(v_layout, 1)};
+    for (const auto idx : {paged_gated_delta_net::GATE, paged_gated_delta_net::BETA}) {
+        const auto& layout = params.input_layouts[idx];
+        scalars.push_back(layout_pitch(layout, 0));
+        scalars.push_back(static_cast<int32_t>(layout.get_linear_offset()));
+    }
+    OPENVINO_ASSERT(scalars.size() == pgdn_scalar_count, "[GPU] paged_gated_delta_net: ", scalars.size(), " scalars for ", pgdn_scalar_count, " arguments");
+    kd.params.scalars.clear();
+    for (const auto v : scalars) {
+        scalar_desc desc;
+        desc.t = scalar_desc::Types::INT32;
+        desc.v.s32 = v;
+        kd.params.scalars.push_back(desc);
+    }
+}
+
 class PagedGatedDeltaNetBaseGenerator : public KernelGenerator {
 public:
     PagedGatedDeltaNetBaseGenerator(std::string_view kernel_name, bool force_ref_path) : KernelGenerator(kernel_name), m_force_ref_path(force_ref_path) {}
@@ -129,6 +171,7 @@ protected:
         jit.make("Q_L2_NORM_EPS", desc->q_l2_norm_eps);
         jit.make("K_L2_NORM_EPS", desc->k_l2_norm_eps);
         jit.make("SCALE_FACTOR", scale_factor);
+        jit.make("PGDN_FUSED_GATE", desc->fused_gate ? 1 : 0);
 
         return jit;
     }
@@ -142,7 +185,7 @@ protected:
 
         args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});
 
-        for (size_t i = 0; i < 10; i++) {
+        for (size_t i = 0; i < pgdn_scalar_count; i++) {
             args.push_back({ArgumentDescriptor::Types::SCALAR, static_cast<uint32_t>(i)});
         }
 
@@ -163,56 +206,10 @@ protected:
             const size_t v_blocks = (v_head_dims + current_v_block_size - 1) / current_v_block_size;
             const size_t subgroup_size = paged_gated_delta_net_jit::get_subgroup_size(params.get_device_info().arch);
 
-            auto get_head_offset = [](const cldnn::layout& layout, size_t head_dim_idx) {
-                const auto& lower_pads = layout.data_padding._lower_size;
-                return lower_pads.size() > head_dim_idx ? lower_pads[head_dim_idx] : 0;
-            };
-
-            const auto& q_layout = params.input_layouts[paged_gated_delta_net::QUERY];
-            const auto& k_layout = params.input_layouts[paged_gated_delta_net::KEY];
-            const auto& v_layout = params.input_layouts[paged_gated_delta_net::VALUE];
-            auto read_pitch = [](const cldnn::layout& layout, size_t idx) -> int32_t {
-                const auto& pitches = layout.get_pitches();
-                if (idx < pitches.size()) {
-                    return static_cast<int32_t>(pitches[idx]);
-                }
-                return 1;
-            };
-
-            const int32_t q_token_stride = read_pitch(q_layout, 0);
-            const int32_t q_head_stride = read_pitch(q_layout, 1);
-            const int32_t k_token_stride = read_pitch(k_layout, 0);
-            const int32_t k_head_stride = read_pitch(k_layout, 1);
-            const int32_t v_token_stride = read_pitch(v_layout, 0);
-            const int32_t v_head_stride = read_pitch(v_layout, 1);
-
-            const int32_t query_head_offset = static_cast<int32_t>(get_head_offset(q_layout, 1));
-            const int32_t key_head_offset = static_cast<int32_t>(get_head_offset(k_layout, 1));
-            const int32_t value_head_offset = static_cast<int32_t>(get_head_offset(v_layout, 1));
-
             wgs.global = {sequences, head_nums, v_blocks * subgroup_size};
             wgs.local = {1, 1, subgroup_size};
 
-            kd.params.scalars.clear();
-            std::vector<int32_t> scalars{
-                static_cast<int32_t>(sequences),
-                query_head_offset,
-                key_head_offset,
-                value_head_offset,
-                q_token_stride,
-                q_head_stride,
-                k_token_stride,
-                k_head_stride,
-                v_token_stride,
-                v_head_stride,
-            };
-
-            for (auto v : scalars) {
-                scalar_desc desc;
-                desc.t = scalar_desc::Types::INT32;
-                desc.v.s32 = v;
-                kd.params.scalars.push_back(desc);
-            }
+            set_kernel_scalars(params, sequences, kd);
         }};
     }
 };
@@ -296,42 +293,7 @@ protected:
             wgs.global = {v_tiles * subgroup_size, head_nums, sequences};
             wgs.local = {subgroup_size, 1, 1};
 
-            auto get_head_offset = [](const cldnn::layout& layout, size_t head_dim_idx) {
-                const auto& lower_pads = layout.data_padding._lower_size;
-                return lower_pads.size() > head_dim_idx ? lower_pads[head_dim_idx] : 0;
-            };
-
-            const auto& q_layout = params.input_layouts[paged_gated_delta_net::QUERY];
-            const auto& k_layout = params.input_layouts[paged_gated_delta_net::KEY];
-            const auto& v_layout = params.input_layouts[paged_gated_delta_net::VALUE];
-            auto read_pitch = [](const cldnn::layout& layout, size_t idx) -> int32_t {
-                const auto& pitches = layout.get_pitches();
-                if (idx < pitches.size()) {
-                    return static_cast<int32_t>(pitches[idx]);
-                }
-                return 1;
-            };
-
-            kd.params.scalars.clear();
-            std::vector<int32_t> scalars{
-                static_cast<int32_t>(sequences),
-                static_cast<int32_t>(get_head_offset(q_layout, 1)),
-                static_cast<int32_t>(get_head_offset(k_layout, 1)),
-                static_cast<int32_t>(get_head_offset(v_layout, 1)),
-                read_pitch(q_layout, 0),
-                read_pitch(q_layout, 1),
-                read_pitch(k_layout, 0),
-                read_pitch(k_layout, 1),
-                read_pitch(v_layout, 0),
-                read_pitch(v_layout, 1),
-            };
-
-            for (auto v : scalars) {
-                scalar_desc desc;
-                desc.t = scalar_desc::Types::INT32;
-                desc.v.s32 = v;
-                kd.params.scalars.push_back(desc);
-            }
+            set_kernel_scalars(params, sequences, kd);
         }};
     }
 };

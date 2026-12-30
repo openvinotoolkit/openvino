@@ -1212,6 +1212,23 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_space_to_depth_dynamic_input) {
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_space_to_depth_crd_dynamic_input) {
+    auto model = convert_model("dynamic_shapes/space_to_depth_crd.onnx");
+
+    std::vector<float> input(48);
+    std::iota(input.begin(), input.end(), 0.f);
+
+    std::vector<float> expected_output{0.f,  2.f,  4.f,  12.f, 14.f, 16.f, 1.f,  3.f,  5.f,  13.f, 15.f, 17.f,
+                                       6.f,  8.f,  10.f, 18.f, 20.f, 22.f, 7.f,  9.f,  11.f, 19.f, 21.f, 23.f,
+                                       24.f, 26.f, 28.f, 36.f, 38.f, 40.f, 25.f, 27.f, 29.f, 37.f, 39.f, 41.f,
+                                       30.f, 32.f, 34.f, 42.f, 44.f, 46.f, 31.f, 33.f, 35.f, 43.f, 45.f, 47.f};
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input(Shape{1, 2, 4, 6}, input);
+    test_case.add_expected_output(Shape{1, 8, 2, 3}, expected_output);
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_eye_like_dyn_shape) {
     const auto model = convert_model("dynamic_shapes/eye_like_dyn_shape.onnx");
 

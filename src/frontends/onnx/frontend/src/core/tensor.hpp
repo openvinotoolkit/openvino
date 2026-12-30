@@ -332,7 +332,7 @@ private:
         } else {
             buffer = ext_data.load_external_data(m_model_dir);
         }
-        return std::vector<T>(buffer->get_ptr<T>(), buffer->get_ptr<T>() + (buffer->size() / sizeof(T)));
+        return std::vector<T>(buffer->data_as<T>(), buffer->data_as<T>() + (buffer->size() / sizeof(T)));
     }
 
     const void* get_data_ptr() const {

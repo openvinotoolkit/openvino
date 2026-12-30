@@ -46,7 +46,7 @@ bool CompilerOptionSupportHelper::isOptionSupported(ov::intel_npu::CompilerType 
     }
 
     std::unique_ptr<ICompilerAdapter> compiler;
-    compiler = _adapterFactory->getCompiler(compilerType, "");
+    compiler = _adapterFactory->getCompiler(compilerType, std::nullopt);
 
     std::once_flag* optionsLoaded = nullptr;
     {
