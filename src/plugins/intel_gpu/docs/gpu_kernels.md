@@ -27,7 +27,7 @@ public:
     KernelsData GetBestKernels(const Params& params) const override;
 }
 
-// The list of available kernels is usually specified in kernel_selector c-tor using `Attach` method whith creates instance of each type
+// The list of available kernels is usually specified in kernel_selector c-tor using `Attach` method which creates instance of each type
 // and append it to implementations list.
 // In this case we have 3 available kernels for MVN operation. Kernels might have different priorities and support only subset of operation parameters
 // E.g. MVNKernel_b_fs_yx_fsv16 supports `fsv16`/`fsv32` blocked layouts and F16/F32/INT8/UINT8 input data types

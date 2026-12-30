@@ -19,14 +19,32 @@ if: ${{ contains(fromJSON('["akashchi","mryzhov","akladiev","ababushk","dorloff"
 
 permissions: read-all
 
-model: claude-sonnet-5
 engine:
   id: copilot
+model: router
+model-routing:
+  learning: observe
+  allowed-models:
+    - claude-sonnet-5.5
+    - gpt-6.2-sol
+    - gpt-6.1-terra
+    - gemini-3.8-flash
+    - gpt-6-luna
+    - claude-haiku-5.5
+    - mai-code-2
+    - mai-code-2-flash
 network: defaults
 
 imports:
-  - shared/agentic-workflows/download-failure-logs.md
-  - shared/agentic-workflows/collect-pr-info.md
+  - uses: shared/agentic-workflows/download-failure-logs.md
+    with:
+      repository: ${{ github.repository }}
+      run_id: ${{ github.event.workflow_run.id || github.event.inputs.run_id }}
+      run_attempt: ${{ github.event.workflow_run.run_attempt || github.event.inputs.run_attempt }}
+  - uses: shared/agentic-workflows/collect-pr-info.md
+    with:
+      repository: ${{ github.repository }}
+      run_id: ${{ github.event.workflow_run.id || github.event.inputs.run_id }}
 
 safe-outputs:
   add-comment:
