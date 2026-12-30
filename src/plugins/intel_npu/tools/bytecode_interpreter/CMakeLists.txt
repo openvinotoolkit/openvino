@@ -18,8 +18,7 @@ ov_add_target(TYPE EXECUTABLE
                         openvino::npu_zero_utils)
 
 set_target_properties(${TARGET_NAME} PROPERTIES
-                      FOLDER intel_npu_tools
-                      CXX_STANDARD 17)
+    FOLDER intel_npu_tools)
 
 #
 # Install

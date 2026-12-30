@@ -107,11 +107,11 @@ GPU plugin requires CPU with Intel® SSE/Intel® AVX support.
 
 The software dependencies are:
 - [CMake](https://cmake.org/download/) 3.5 or later
-- C++ compiler with C++11 standard support compatible with:
-    * GNU Compiler Collection 4.8 or later
-    * clang 3.5 or later
-    * [Intel® C++ Compiler](https://software.intel.com/en-us/intel-parallel-studio-xe) 17.0 or later
-    * Visual C++ 2015 (MSVC++ 19.0) or later
+- C++ compiler with C++20 standard support compatible with:
+    * GNU Compiler Collection 10 or later
+    * clang 14 or later
+    * Intel® oneAPI DPC++/C++ Compiler 2024.2 or later
+    * Visual C++ 2019 version 16.8 (MSVC++ 19.28) or later
 - [python™](https://www.python.org/downloads/) 3.8 or later.
 
 ## Trademark Information
