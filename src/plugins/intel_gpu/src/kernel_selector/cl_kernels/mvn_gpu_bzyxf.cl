@@ -184,7 +184,7 @@ KERNEL(mvn_bzyxf_finalize)(const __global INPUT0_TYPE* input, const __global flo
 #if SCALED_M2
     const bool scaled = isinf(m2);
     const bool up = !scaled && EPSILON < 0x1p64f;
-    const float var = fmax(scaled ? m2s : up ? m2 / S_SIZE : m2 / S_SIZE * 0x1p-32f, 0.f);
+    const float var = fmax(scaled ? m2s : (up ? m2 / S_SIZE : (m2 / S_SIZE) * 0x1p-32f), 0.f);
     const float unit = scaled ? 0x1p-64f : up ? 0x1p16f : 1.f;
     const float out_unit = scaled ? unit : 1.f;
 #else
