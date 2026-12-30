@@ -216,6 +216,20 @@ TEST(type_prop, grid_sample_mismatched_data_grid_rank) {
     EXPECT_THROW(op::v9::GridSample(data, grid, op::v9::GridSample::Attributes{}), ov::NodeValidationFailure);
 }
 
+TEST(type_prop, grid_sample_zero_data_spatial_dim_is_rejected) {
+    for (const auto& data_shape : {PartialShape{1, 1, 0, 1}, PartialShape{1, 1, 1, 0}}) {
+        const auto data = make_shared<op::v0::Parameter>(element::f32, data_shape);
+        const auto grid = make_shared<op::v0::Parameter>(element::f32, PartialShape{1, 1, 1, 2});
+        EXPECT_THROW(op::v9::GridSample(data, grid, op::v9::GridSample::Attributes{}), ov::NodeValidationFailure);
+    }
+    for (const auto& data_shape :
+         {PartialShape{1, 1, 0, 1, 1}, PartialShape{1, 1, 1, 0, 1}, PartialShape{1, 1, 1, 1, 0}}) {
+        const auto data = make_shared<op::v0::Parameter>(element::f32, data_shape);
+        const auto grid = make_shared<op::v0::Parameter>(element::f32, PartialShape{1, 1, 1, 1, 3});
+        EXPECT_THROW(op::v9::GridSample(data, grid, op::v9::GridSample::Attributes{}), ov::NodeValidationFailure);
+    }
+}
+
 TEST(type_prop, grid_sample_unsupported_data_rank) {
     const auto data = make_shared<op::v0::Parameter>(element::i32, PartialShape{1, 3, 16, 16, 16, 16});
     const auto grid = make_shared<op::v0::Parameter>(element::f64, PartialShape{1, 5, 5, 5, 5, 3});

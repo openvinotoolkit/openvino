@@ -34,6 +34,15 @@ std::vector<TRShape> shape_infer(const GridSample* op, const std::vector<TShape>
                               "The rank of the data and grid input tensors must be equal.");
     }
 
+    if (data_shape.rank().is_static()) {
+        // There is nothing to sample or pad from in an empty input
+        for (size_t i = 2; i < data_shape.size(); ++i) {
+            NODE_VALIDATION_CHECK(op,
+                                  data_shape[i].is_dynamic() || data_shape[i].get_length() > 0,
+                                  "The spatial dimensions of the input data tensor must not be zero.");
+        }
+    }
+
     if (data_shape.rank().is_dynamic() && grid_shape.rank().is_dynamic()) {
         // Bicubic is defined only for 4D inputs.
         return {op->get_attributes().mode == GridSample::InterpolationMode::BICUBIC ? PartialShape::dynamic(4)
