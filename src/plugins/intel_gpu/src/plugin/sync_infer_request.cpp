@@ -122,16 +122,6 @@ std::pair<const void*, size_t> tensor_alias_range(const std::shared_ptr<ov::ITen
     if (std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor)) {
         return {nullptr, 0};
     }
-    if (!tensor->is_continuous() && tensor->get_size() != 0) {
-        // a strided view spans more memory than its dense byte size
-        const auto& shape = tensor->get_shape();
-        const auto& strides = tensor->get_strides();
-        size_t span = tensor->get_element_type().size();
-        for (size_t i = 0; i < shape.size(); ++i) {
-            span += (shape[i] - 1) * strides[i];
-        }
-        return {tensor->data(), span};
-    }
     return {tensor->data(), tensor->get_byte_size()};
 }
 
@@ -569,6 +559,27 @@ void SyncInferRequest::enqueue() {
 
     network->set_shape_predictor(m_shape_predictor);
 
+    // copied before execution and output writes, which can overwrite the input; the device output can have a lower precision
+    m_passthrough_copies.clear();
+    std::unordered_set<size_t> copied_inputs;
+    for (const auto& [output_idx, output_port] : m_output_ports_map) {
+        const auto input_idx = get_passthrough_input(output_idx);
+        if (input_idx && !is_passthrough_shared(output_idx) && !is_batched_input(m_input_ports_map.at(*input_idx))) {
+            const auto input = get_tensor(m_input_ports_map.at(*input_idx))._ptr;
+            const auto output = m_user_outputs.read()->at(output_idx).ptr;
+            if (!std::dynamic_pointer_cast<ov::IRemoteTensor>(input) && !std::dynamic_pointer_cast<ov::IRemoteTensor>(output)) {
+                auto& copy = m_passthrough_input_copies[*input_idx];
+                if (copied_inputs.insert(*input_idx).second) {
+                    if (!copy || copy->get_element_type() != input->get_element_type() || copy->get_shape() != input->get_shape()) {
+                        copy = ov::make_tensor(input->get_element_type(), input->get_shape());
+                    }
+                    input->copy_to(copy);
+                }
+                m_passthrough_copies.emplace(output_idx, copy);
+            }
+        }
+    }
+
     m_internal_outputs.clear();
 
     auto network_enqueue_start = std::chrono::high_resolution_clock::now();
@@ -622,45 +633,6 @@ void SyncInferRequest::wait() {
 
     std::vector<cldnn::event::ptr> copy_events;
 
-    // host pass-through outputs are copied from the input, as the device output can have a lower precision
-    std::unordered_map<size_t, std::shared_ptr<ov::ITensor>> passthrough_sources;
-    for (const auto& [output_idx, output_port] : m_output_ports_map) {
-        const auto input_idx = get_passthrough_input(output_idx);
-        if (input_idx && !is_passthrough_shared(output_idx) && !is_batched_input(m_input_ports_map.at(*input_idx))) {
-            auto input = get_tensor(m_input_ports_map.at(*input_idx))._ptr;
-            const auto output = m_user_outputs.read()->at(output_idx).ptr;
-            if (!std::dynamic_pointer_cast<ov::IRemoteTensor>(input) && !std::dynamic_pointer_cast<ov::IRemoteTensor>(output)) {
-                passthrough_sources.emplace(output_idx, std::move(input));
-            }
-        }
-    }
-    // a source which any written output overlaps is copied, so the order of writing outputs does not matter
-    if (!passthrough_sources.empty()) {
-        std::vector<std::pair<const void*, size_t>> written_ranges;
-        for (const auto& [output_idx, output] : *m_user_outputs.read()) {
-            if (!is_passthrough_shared(output_idx)) {
-                written_ranges.push_back(tensor_alias_range(output.ptr));
-            }
-        }
-        std::unordered_map<std::shared_ptr<ov::ITensor>, std::shared_ptr<ov::ITensor>> source_copies;
-        for (auto& [output_idx, source] : passthrough_sources) {
-            auto [copy, inserted] = source_copies.try_emplace(source);
-            if (inserted) {
-                const auto [source_ptr, source_size] = tensor_alias_range(source);
-                const bool overwritten = std::any_of(written_ranges.begin(), written_ranges.end(), [&](const auto& range) {
-                    return byte_ranges_overlap(source_ptr, source_size, range.first, range.second);
-                });
-                if (overwritten) {
-                    copy->second = ov::make_tensor(source->get_element_type(), source->get_shape());
-                    source->copy_to(copy->second);
-                }
-            }
-            if (copy->second) {
-                source = copy->second;
-            }
-        }
-    }
-
     for (const auto& it : m_output_ports_map) {
         size_t port_idx = it.first;
         const auto& port = it.second;
@@ -693,8 +665,8 @@ void SyncInferRequest::wait() {
         if (is_passthrough_shared(port_idx)) {
             continue;
         }
-        if (const auto source = passthrough_sources.find(port_idx); source != passthrough_sources.end()) {
-            source->second->copy_to(output_tensor);
+        if (const auto copy = m_passthrough_copies.find(port_idx); copy != m_passthrough_copies.end()) {
+            copy->second->copy_to(output_tensor);
             continue;
         }
         auto remote_tensor_impl_ptr = std::dynamic_pointer_cast<RemoteTensorImpl>(output_tensor);

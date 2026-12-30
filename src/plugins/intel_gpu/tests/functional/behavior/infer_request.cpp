@@ -1654,12 +1654,13 @@ TEST(TensorTest, smoke_passThroughOutputOverlapsOtherInput) {
         check(x_expected, y_input);
         check(y_expected, x_input);
     }
-    // another output is written to the input of a pass-through output
-    {
-        auto x_input = make_input(-5.0f);
+    // another output is written to the input of a pass-through output, also to the plugin input tensor shared with the device
+    for (bool plugin_input : {false, true}) {
+        request = ov::Core().compile_model(model, ov::test::utils::DEVICE_GPU).create_infer_request();
+        auto x_input = plugin_input ? request.get_input_tensor(0) : make_input(-5.0f);
+        make_input(-5.0f).copy_to(x_input);
         const auto x_expected = make_input(-5.0f);
         ov::Tensor x_output(ov::element::f32, shape);
-        request = ov::Core().compile_model(model, ov::test::utils::DEVICE_GPU).create_infer_request();
         request.set_input_tensor(0, x_input);
         request.set_input_tensor(1, make_input(20.0f));
         request.set_output_tensor(0, x_output);
@@ -1667,6 +1668,33 @@ TEST(TensorTest, smoke_passThroughOutputOverlapsOtherInput) {
         OV_ASSERT_NO_THROW(request.infer());
 
         check(x_expected, x_output);
+    }
+}
+
+TEST(TensorTest, smoke_passThroughOutputGrowsOverOtherInput) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1});
+    auto y = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{x, y}, ov::ParameterVector{x, y});
+    auto request = ov::Core().compile_model(model, ov::test::utils::DEVICE_GPU).create_infer_request();
+    // both output orders: the output of one input keeps its allocation when shrunk, so growing it writes over the other input
+    for (size_t growing : {0, 1}) {
+        const size_t other = 1 - growing;
+        ov::Tensor growing_output(ov::element::f32, {3});
+        const std::vector<float> other_values{20.0f, 21.0f};
+        ov::Tensor other_input(ov::element::f32, {2}, growing_output.data<float>() + 1);
+        std::copy(other_values.begin(), other_values.end(), other_input.data<float>());
+        growing_output.set_shape({1});
+        std::vector<float> growing_values{-5.0f, -4.0f, -3.0f};
+        ov::Tensor other_output(ov::element::f32, {2});
+
+        request.set_input_tensor(growing, ov::Tensor(ov::element::f32, {3}, growing_values.data()));
+        request.set_input_tensor(other, other_input);
+        request.set_output_tensor(growing, growing_output);
+        request.set_output_tensor(other, other_output);
+        OV_ASSERT_NO_THROW(request.infer());
+
+        ov::test::utils::compare(ov::Tensor(ov::element::f32, {3}, growing_values.data()), growing_output, 0.0, 0.0);
+        ov::test::utils::compare(ov::Tensor(ov::element::f32, {2}, const_cast<float*>(other_values.data())), other_output, 0.0, 0.0);
     }
 }
 
