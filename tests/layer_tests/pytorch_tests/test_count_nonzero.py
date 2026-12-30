@@ -1,6 +1,8 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import List
+
 import numpy as np
 import pytest
 import torch
@@ -67,3 +69,23 @@ class TestCountNonzeroEdgeCases(PytorchLayerTest):
     def test_count_nonzero_edge_cases(self, values, dtype, dim, ie_device, precision, ir_version):
         self._test(*self.create_model(dim), ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"values": values, "dtype": dtype})
+
+
+class TestCountNonzeroEmptyDim(PytorchLayerTest):
+    def _prepare_input(self):
+        return (np.array([[0.0, 1.0], [2.0, 0.0]], dtype=np.float32),)
+
+    @pytest.mark.parametrize("trace_model", [True, False])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    def test_count_nonzero_empty_dim(self, trace_model, ie_device, precision, ir_version):
+        class aten_count_nonzero_empty_dim(torch.nn.Module):
+            def forward(self, x):
+                dim: List[int] = []
+                return torch.count_nonzero(x, dim=dim)
+
+        # An empty list of dimensions means all of them.
+        self._test(aten_count_nonzero_empty_dim(), "aten::count_nonzero", ie_device, precision, ir_version,
+                   trace_model=trace_model)

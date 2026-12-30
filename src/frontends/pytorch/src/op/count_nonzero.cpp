@@ -30,6 +30,11 @@ OutputVector translate_count_nonzero(const NodeContext& context) {
         axes = get_axes_range(context, 0);
     } else {
         axes = get_input_concat_if_list(context, 1);
+        // An empty list of dimensions means all of them.
+        const auto axes_const = ov::as_type_ptr<v0::Constant>(axes.get_node_shared_ptr());
+        if (axes_const && axes_const->get_byte_size() == 0) {
+            axes = get_axes_range(context, 0);
+        }
     }
     return {context.mark_node(std::make_shared<v1::ReduceSum>(ones, axes, false))};
 };
