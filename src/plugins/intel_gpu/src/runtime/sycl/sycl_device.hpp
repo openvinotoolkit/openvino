@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <optional>
 
 #include "intel_gpu/runtime/device.hpp"
@@ -13,6 +14,8 @@
 
 namespace cldnn {
 namespace sycl {
+
+bool matches_build_config(uint32_t vendor_id, ::sycl::backend backend) noexcept;
 
 // Parses the PCI address of a device, unset if the backend does not provide it or it is malformed
 std::optional<pci_bus_info> get_pci_bus_info(const ::sycl::device& device);

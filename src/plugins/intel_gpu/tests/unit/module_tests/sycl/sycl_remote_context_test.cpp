@@ -779,7 +779,40 @@ TEST_F(sycl_remote_shared_context, rejects_unlisted_device) {
     OV_EXPECT_THROW(create_shared_context(shared_context_params()), ov::Exception, testing::HasSubstr("not among the devices enumerated by the GPU plugin"));
 }
 
+TEST(sycl_remote_context, rejects_unsupported_vendors_and_backends) {
+    const auto supported = [](const ::sycl::device& device) {
+        return cldnn::sycl::matches_build_config(device.get_info<::sycl::info::device::vendor_id>(), device.get_backend());
+    };
+    cldnn::sycl::sycl_device_detector detector;
+    const auto listed = detector.get_available_devices(nullptr, nullptr, 0, -1);
+    for (const auto& [id, device] : listed) {
+        const auto listed_device = std::dynamic_pointer_cast<cldnn::sycl::sycl_device>(device);
+        ASSERT_NE(listed_device, nullptr);
+        EXPECT_TRUE(supported(listed_device->get_device())) << id;
+    }
+
+    bool checked = false;
+    for (const auto& device : ::sycl::device::get_devices(::sycl::info::device_type::gpu)) {
+        if (supported(device)) {
+            continue;
+        }
+        ::sycl::context context(device);
+        OV_EXPECT_THROW(detector.get_available_devices(&context, nullptr, 0, -1),
+                        ov::Exception,
+                        testing::HasSubstr("User defined context does not have supported GPU device"));
+        checked = true;
+    }
+    if (!checked) {
+        GTEST_SKIP() << "No GPU with an unsupported vendor or backend available";
+    }
+}
+
 TEST(sycl_remote_context, deduplicates_level_zero_and_opencl_before_sharing) {
+    if (!cldnn::sycl::matches_build_config(cldnn::INTEL_VENDOR_ID, ::sycl::backend::ext_oneapi_level_zero) ||
+        !cldnn::sycl::matches_build_config(cldnn::INTEL_VENDOR_ID, ::sycl::backend::opencl)) {
+        GTEST_SKIP() << "This build does not support both Level Zero and OpenCL for Intel GPUs";
+    }
+
     const auto is_target_gpu = [](const ::sycl::device& device) {
         const auto backend = device.get_backend();
         return (backend == ::sycl::backend::ext_oneapi_level_zero || backend == ::sycl::backend::opencl) &&

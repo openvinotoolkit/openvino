@@ -122,6 +122,16 @@ uint32_t query_device_ip_version(const ::sycl::device& device) {
 
 }  // namespace
 
+bool matches_build_config(uint32_t vendor_id, ::sycl::backend backend) noexcept {
+#if defined(OV_GPU_VENDOR_INTEL)
+    return vendor_id == INTEL_VENDOR_ID && (backend == ::sycl::backend::ext_oneapi_level_zero || backend == ::sycl::backend::opencl);
+#elif defined(OV_GPU_VENDOR_NVIDIA)
+    return vendor_id == NVIDIA_VENDOR_ID && backend == ::sycl::backend::ext_oneapi_cuda;
+#else
+#    error "Set GPU_VENDOR to a vendor supported by the SYCL runtime."
+#endif
+}
+
 std::optional<pci_bus_info> get_pci_bus_info(const ::sycl::device& device) {
     if (!device.has(::sycl::aspect::ext_intel_pci_address)) {
         return std::nullopt;

@@ -132,6 +132,24 @@ TEST(sycl_devices_test, sort_order_three_vendors) {
     ASSERT_EQ(expected_devices_order, actual_devices_order);
 }
 
+TEST(sycl_devices_test, supported_backends_match_one_vendor) {
+    using ::sycl::backend;
+    using cldnn::sycl::matches_build_config;
+
+    const bool intel_level_zero = matches_build_config(INTEL_VENDOR_ID, backend::ext_oneapi_level_zero);
+    const bool intel_opencl = matches_build_config(INTEL_VENDOR_ID, backend::opencl);
+    const bool nvidia_cuda = matches_build_config(NVIDIA_VENDOR_ID, backend::ext_oneapi_cuda);
+    EXPECT_EQ(intel_level_zero, intel_opencl);
+    EXPECT_NE(intel_level_zero, nvidia_cuda);
+
+    EXPECT_FALSE(matches_build_config(INTEL_VENDOR_ID, backend::ext_oneapi_cuda));
+    EXPECT_FALSE(matches_build_config(INTEL_VENDOR_ID, backend::ext_oneapi_hip));
+    EXPECT_FALSE(matches_build_config(NVIDIA_VENDOR_ID, backend::ext_oneapi_level_zero));
+    EXPECT_FALSE(matches_build_config(NVIDIA_VENDOR_ID, backend::opencl));
+    EXPECT_FALSE(matches_build_config(NVIDIA_VENDOR_ID, backend::ext_oneapi_hip));
+    EXPECT_FALSE(matches_build_config(0, backend::opencl));
+}
+
 TEST(sycl_devices_test, device_identity_matches_sycl_queries) {
     const std::regex bdf("([[:xdigit:]]{4}):([[:xdigit:]]{2}):([01][[:xdigit:]])\\.([0-7])");
     bool checked = false;
