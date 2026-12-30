@@ -1,8 +1,11 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import numpy as np
+import openvino.properties.hint as hints
 import pytest
 import torch
+from openvino import Core, Type, convert_model
 from pytorch_layer_test_class import PytorchLayerTest
 
 
@@ -12,6 +15,7 @@ def _scan(*args, **kwargs):
     return scan(*args, **kwargs)
 
 
+@pytest.mark.skipif(not PytorchLayerTest.use_torch_export(), reason="Tests the exported ATen graph")
 class TestScanFX(PytorchLayerTest):
     """Tests for the ``scan`` higher-order op from ``torch.export``.
 
@@ -117,7 +121,7 @@ class TestScanFX(PytorchLayerTest):
 
     def _run(self, model_and_kind, ie_device, precision, ir_version, **kwargs):
         self._test(*model_and_kind, ie_device, precision, ir_version,
-                   trace_model=False, use_torch_export=True, fx_kind="scan", **kwargs)
+                   trace_model=False, fx_kind="scan", **kwargs)
 
     @pytest.mark.parametrize("seq_len", [1, 5])
     @pytest.mark.nightly
@@ -158,8 +162,35 @@ class TestScanFX(PytorchLayerTest):
 
     @pytest.mark.nightly
     @pytest.mark.precommit_torch_export
-    def test_scan_dynamic_length(self, ie_device, precision, ir_version):
+    def test_scan_dynamic_length(self, ie_device, precision):
         """The trip count comes from a dynamic dim 0, so it must be computed from the input shape at runtime."""
-        self.input_shapes = [(5, 2, 4)]
-        self._run(self.create_model_single_carry(), ie_device, precision, ir_version,
-                  dynamic_shapes_for_export={"xs": {0: torch.export.Dim("seq", min=2)}})
+        self._reset_random_state()
+        model, _ = self.create_model_single_carry()
+        model.eval()
+        example_xs = torch.from_numpy(self.random.randn(5, 2, 4))
+        exported = torch.export.export(
+            model,
+            (example_xs,),
+            dynamic_shapes={"xs": {0: torch.export.Dim("seq", min=2)}},
+        )
+        assert self._check_fx_op_exist(exported, "scan"), f"Operation scan doesn't exist in FX graph. Graph:\n{exported.graph}"
+        ov_model = convert_model(exported, dynamo=True)
+        config = {hints.inference_precision: Type.f32} if precision == "FP32" else {}
+        compiled = Core().compile_model(ov_model, ie_device, config)
+        eps = 1e-4 if precision == "FP32" else 5e-2
+
+        # Infer the same compiled model at lengths other than the export example (5)
+        # so a trip count specialized to 5 would fail.
+        for seq_len in (3, 5, 7):
+            xs_np = self.random.randn(seq_len, 2, 4)
+            with torch.no_grad():
+                ref_carry, ref_ys = model(torch.from_numpy(xs_np))
+            ov_out = compiled([xs_np])
+            ov_carry, ov_ys = ov_out[0], ov_out[1]
+            ref_carry_np, ref_ys_np = ref_carry.numpy(), ref_ys.numpy()
+            assert ov_carry.shape == ref_carry_np.shape
+            assert ov_ys.shape == ref_ys_np.shape
+            assert ov_carry.dtype == ref_carry_np.dtype
+            assert ov_ys.dtype == ref_ys_np.dtype
+            np.testing.assert_allclose(ov_carry, ref_carry_np, rtol=eps, atol=eps)
+            np.testing.assert_allclose(ov_ys, ref_ys_np, rtol=eps, atol=eps)

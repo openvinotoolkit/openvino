@@ -321,6 +321,8 @@ OutputVector translate_scan_fx(const NodeContext& context) {
     PYTORCH_OP_CONVERSION_CHECK(
         group_sizes.size() == 3,
         "scan expects 3 input groups (init, xs, additional_inputs), got " + std::to_string(group_sizes.size()));
+    PYTORCH_OP_CONVERSION_CHECK(group_sizes[0] >= 0 && group_sizes[1] >= 0 && group_sizes[2] >= 0,
+                                "scan input group sizes must be non-negative.");
     const auto num_init = static_cast<size_t>(group_sizes[0]);
     const auto num_xs = static_cast<size_t>(group_sizes[1]);
     const auto num_additional = static_cast<size_t>(group_sizes[2]);
@@ -341,13 +343,14 @@ OutputVector translate_scan_fx(const NodeContext& context) {
 
     // Loop slices xs with part_size 1, so the body receives [1, ...]: squeeze axis 0 to give combine_fn the slice it
     // expects. Each xs parameter is replaced with a new one that feeds that Squeeze.
-    auto axis_0 = v0::Constant::create(element::i64, Shape{1}, {0});
+    auto axis_0 = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {0}));
     std::vector<std::shared_ptr<v0::Parameter>> sliced_params;
     for (size_t i = num_init; i < num_init + num_xs; i++) {
         const auto& param = body_params[i];
         auto sliced_param = std::make_shared<v0::Parameter>(param->get_element_type(), PartialShape::dynamic());
+        context.mark_node(sliced_param);
         sliced_param->set_friendly_name(param->get_friendly_name());
-        param->output(0).replace(std::make_shared<v0::Squeeze>(sliced_param, axis_0));
+        param->output(0).replace(context.mark_node(std::make_shared<v0::Squeeze>(sliced_param, axis_0)));
         body->replace_parameter(body->get_parameter_index(param), sliced_param);
         sliced_params.push_back(std::move(sliced_param));
     }
@@ -355,18 +358,20 @@ OutputVector translate_scan_fx(const NodeContext& context) {
     // Each ys is one step's slice: unsqueeze axis 0 so Loop concatenates the steps into [seq, ...].
     for (size_t i = num_init; i < body_results.size(); i++) {
         const auto& result = body_results[i];
-        result->input(0).replace_source_output(std::make_shared<v0::Unsqueeze>(result->input_value(0), axis_0));
+        result->input(0).replace_source_output(
+            context.mark_node(std::make_shared<v0::Unsqueeze>(result->input_value(0), axis_0)));
     }
 
     // scan always runs every step, so the body's condition is a constant true and there is no iteration counter.
-    auto body_condition = std::make_shared<v0::Result>(v0::Constant::create(element::boolean, Shape{}, {true}));
+    auto body_condition_val = context.mark_node(v0::Constant::create(element::boolean, Shape{}, {true}));
+    auto body_condition = std::make_shared<v0::Result>(body_condition_val);
+    context.mark_node(body_condition);
     body->add_results({body_condition});
 
     auto xs_shape = context.mark_node(std::make_shared<v3::ShapeOf>(inputs[num_init], element::i64));
-    auto trip_count = context.mark_node(std::make_shared<v8::Gather>(xs_shape,
-                                                                     v0::Constant::create(element::i64, Shape{}, {0}),
-                                                                     v0::Constant::create(element::i64, Shape{}, {0})));
-    auto execution_condition = v0::Constant::create(element::boolean, Shape{}, {true});
+    auto zero = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
+    auto trip_count = context.mark_node(std::make_shared<v8::Gather>(xs_shape, zero, zero));
+    auto execution_condition = context.mark_node(v0::Constant::create(element::boolean, Shape{}, {true}));
 
     auto loop = std::make_shared<v5::Loop>(trip_count, execution_condition);
     loop->set_function(body);
