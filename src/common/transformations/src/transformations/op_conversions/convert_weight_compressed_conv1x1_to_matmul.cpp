@@ -4,6 +4,7 @@
 
 #include "transformations/op_conversions/convert_weight_compressed_conv1x1_to_matmul.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <ostream>
 #include <vector>
@@ -85,6 +86,32 @@ ov::pass::ConvertWeightCompressedConv1x1ToMatmul::ConvertWeightCompressedConv1x1
             return false;
         }
 
+        // MatMul keeps the spatial dimensions of the activation, so the Convolution must keep them too: a 1x1
+        // kernel with unit strides and no padding (dilations have no effect on a 1x1 kernel).
+        const auto is_one = [](size_t stride) {
+            return stride == 1;
+        };
+        const auto is_zero = [](std::ptrdiff_t pad) {
+            return pad == 0;
+        };
+        const auto& strides = conv1x1->get_strides();
+        const auto& pads_begin = conv1x1->get_pads_begin();
+        const auto& pads_end = conv1x1->get_pads_end();
+        const auto& filter_shape = conv1x1->get_input_partial_shape(1);
+        if (!std::all_of(strides.begin(), strides.end(), is_one) ||
+            !std::all_of(pads_begin.begin(), pads_begin.end(), is_zero) ||
+            !std::all_of(pads_end.begin(), pads_end.end(), is_zero) || filter_shape.rank() != 4 ||
+            filter_shape[2] != 1 || filter_shape[3] != 1) {
+            return false;
+        }
+        // The weight Reshape may only merge the group dimensions: [O, G, S, 1, 1] -> [O, G * S, 1, 1]
+        if (weight_reshape) {
+            const auto& grouped_shape = weight_reshape->get_input_partial_shape(0);
+            if (grouped_shape.rank() != 5 || grouped_shape[0] != filter_shape[0]) {
+                return false;
+            }
+        }
+
         // Dynamically detect optional bias, convert, and output transpose/reshape
         // by walking consumers forward from conv1x1.
         auto get_single_consumer = [](const std::shared_ptr<Node>& node) -> std::shared_ptr<Node> {
@@ -152,21 +179,30 @@ ov::pass::ConvertWeightCompressedConv1x1ToMatmul::ConvertWeightCompressedConv1x1
             return false;
         }
 
-        // If two transpose nodes are present, confirm they match each other
-        if (has_input_transpose && consumer_transpose != nullptr) {
+        // MatMul contracts the last dimension of its activation and keeps the order of the others, so its output is
+        // the Convolution output transposed by matmul_order: NCHW->NHWC, or the inverse of the input Transpose, which
+        // must then make the last dimension the channel one.
+        const std::vector<int64_t> nchw_to_nhwc{0, 2, 3, 1};
+        auto matmul_order = nchw_to_nhwc;
+        if (has_input_transpose) {
             auto a_order = ov::as_type_ptr<ov::op::v0::Constant>(pattern_map.at(a_order_m).get_node_shared_ptr());
             const auto a_order_value = a_order->cast_vector<int64_t>();
-            auto c_order = ov::as_type_ptr<ov::op::v0::Constant>(consumer_transpose->get_input_node_shared_ptr(1));
-            if (c_order == nullptr) {
+            if (a_order_value.size() != 4 || a_order_value[1] != 3) {
                 return false;
             }
-            const auto c_order_value = c_order->cast_vector<int64_t>();
-            OPENVINO_ASSERT(a_order_value.size() == c_order_value.size());
             for (size_t i = 0; i < a_order_value.size(); ++i) {
-                if (c_order_value[a_order_value[i]] != static_cast<int64_t>(i)) {
-                    return false;
-                }
+                matmul_order.at(static_cast<size_t>(a_order_value[i])) = static_cast<int64_t>(i);
             }
+        }
+        if (consumer_transpose != nullptr) {
+            // The absorbed consumer Transpose must produce the layout of the MatMul output
+            auto c_order = ov::as_type_ptr<ov::op::v0::Constant>(consumer_transpose->get_input_node_shared_ptr(1));
+            if (c_order == nullptr || c_order->cast_vector<int64_t>() != matmul_order) {
+                return false;
+            }
+        } else if (matmul_order != nchw_to_nhwc) {
+            // The NCHW output is restored below by an NHWC->NCHW Transpose
+            return false;
         }
 
         auto reshape_const_to_2d = [](std::shared_ptr<ov::Node> node) {

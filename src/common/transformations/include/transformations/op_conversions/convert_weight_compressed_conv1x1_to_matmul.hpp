@@ -19,6 +19,7 @@ class TRANSFORMATIONS_API ConvertWeightCompressedConv1x1ToMatmul;
  * @ingroup ov_transformation_common_api
  * @brief ConvertWeightCompressedConv1x1ToMatmul transformation matches a weight-compressed
  *        Convolution with a 1x1 kernel and replaces it with a MatMul operation.
+ *        The Convolution must have unit strides and no padding, so that the MatMul keeps its output shape.
  *
  * The transformation identifies the following pattern:
  *
