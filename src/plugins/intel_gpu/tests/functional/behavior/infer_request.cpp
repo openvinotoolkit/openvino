@@ -1589,23 +1589,30 @@ TEST(TensorTest, smoke_passThroughOutputOverlapsInput) {
     auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{param}, ov::ParameterVector{param});
     auto request = ov::Core().compile_model(model, ov::test::utils::DEVICE_GPU).create_infer_request();
-    // the output is another view of the input memory, so a copy of the input over it overwrites unread values
-    std::vector<float> buffer(2 * ov::shape_size(shape));
-    ov::Tensor input(ov::element::f32, shape, buffer.data());
-    std::iota(input.data<float>(), input.data<float>() + input.get_size(), 1.0f);
-    ov::Tensor expected(ov::element::f32, shape);
-    input.copy_to(expected);
-    auto strides = input.get_strides();
-    for (auto& stride : strides) {
+    const auto dense = ov::Tensor(ov::element::f32, shape).get_strides();
+    auto doubled = dense;
+    for (auto& stride : doubled) {
         stride *= 2;
     }
-    ov::Tensor output(ov::element::f32, shape, buffer.data(), strides);
+    std::vector<float> buffer(3 * ov::shape_size(shape));
+    std::iota(buffer.begin(), buffer.end(), 1.0f);
 
-    request.set_input_tensor(input);
-    request.set_output_tensor(output);
-    OV_ASSERT_NO_THROW(request.infer());
+    // views of the same memory, so a copy of the input to the output can overwrite unread input values
+    for (const auto& [input_strides, output_offset, output_strides] : {std::tuple{dense, size_t{0}, doubled}, std::tuple{doubled, size_t{3}, dense}}) {
+        ov::Tensor input(ov::element::f32, shape, buffer.data(), input_strides);
+        ov::Tensor output(ov::element::f32, shape, buffer.data() + output_offset, output_strides);
+        ov::Tensor expected(ov::element::f32, shape);
+        input.copy_to(expected);
 
-    ov::test::utils::compare(expected, output, 0.0, 0.0);
+        request.set_input_tensor(input);
+        request.set_output_tensor(output);
+        OV_ASSERT_NO_THROW(request.infer());
+
+        // compare() ignores strides
+        ov::Tensor actual(ov::element::f32, shape);
+        output.copy_to(actual);
+        ov::test::utils::compare(expected, actual, 0.0, 0.0);
+    }
 }
 
 } // namespace
