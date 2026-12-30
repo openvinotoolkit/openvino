@@ -221,9 +221,12 @@ JitConstants FullyConnected_GEMV::GetJitConstants(const fully_connected_params& 
     jit.Merge(MakeActivationJitConstants(params.activations, activation_dt, "_TYPED"));
 
     if (!params.fused_ops.empty() && !is_swiglu_fused(params)) {
-        std::vector<std::string> idx_order = {"0", "0", "(cur_n + 16 * i)", "0"};
-        if (params.weights.GetLayout() == WeightsLayout::os_iyx_osv16) {
-            idx_order = {"0", "0", "(cur_n + i)", "0"};
+        const std::string n_idx = params.weights.GetLayout() == WeightsLayout::os_iyx_osv16 ? "(cur_n + i)" : "(cur_n + 16 * i)";
+        // A 3D FC output stays bfyx with N in y, a 2D one is flattened to bf with N in f (as in the bf_tiled kernel).
+        // Fused operands are addressed by these indices, so N must be passed in the matching dimension.
+        std::vector<std::string> idx_order = {"0", "0", n_idx, "0"};
+        if (params.outputs[0].GetLayout() != DataLayout::bfyx) {
+            idx_order = {"0", n_idx, "0", "0"};
         }
         FusedOpsConfiguration conf_vec = {"_VEC", idx_order, "sum_value[i]", activation_dt, 1};
         jit.Merge(MakeFusedOpsJitConstants(params, {conf_vec}));

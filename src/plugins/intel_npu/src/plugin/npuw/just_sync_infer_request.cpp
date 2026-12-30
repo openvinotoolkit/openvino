@@ -43,7 +43,7 @@ ov::npuw::TensorPtr ov::npuw::JustInferRequest::allocate_mem(const ov::element::
 }
 
 bool ov::npuw::JustInferRequest::is_gather_closure(size_t idx, size_t cidx) {
-    return m_npuw_model->is_gather_closure(idx, cidx);
+    return m_npuw_model->is_host_write_gather_closure(idx, cidx);
 }
 
 bool ov::npuw::JustInferRequest::unpack_required(size_t idx, size_t cidx) {

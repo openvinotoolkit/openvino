@@ -1,5 +1,6 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
+//
 
 #include "convert_reduce_multi_axis.hpp"
 
@@ -27,6 +28,9 @@ ov::matcher_pass_callback ov::intel_cpu::ConvertReduceMultiAxisBase::convert_red
     return [&](ov::pass::pattern::Matcher& m) {
         auto reduce = std::dynamic_pointer_cast<T>(m.get_match_root());
         if (!reduce) {
+            return false;
+        }
+        if (transformation_callback(reduce)) {
             return false;
         }
 

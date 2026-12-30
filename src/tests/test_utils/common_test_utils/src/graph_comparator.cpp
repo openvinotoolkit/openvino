@@ -947,8 +947,8 @@ void ReadAndStoreAttributes::on_adapter(const std::string& name, ov::ValueAccess
     } else if (ov::is_type<ov::AttributeAdapter<SpecialBodyPorts>>(&adapter)) {
         // drop comparison, no more info than port indexes which will be check in
         // subgraph::compare_io
-    } else if (auto a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>>(&adapter)) {
-        const auto beg = static_cast<unsigned char*>(a->get()->get_ptr());
+    } else if (auto a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>>(&adapter)) {
+        const auto beg = a->get()->data_as<unsigned char>();
         const auto end = beg + a->get()->size();
         insert(name, storage::MemoryChunk{storage::MemoryChunk::Data(beg, end)});
     } else if (auto framework_node_attr =
@@ -988,7 +988,7 @@ void ReadAndCompareAttributes::verify(const std::string& name, const AttrValue& 
 }
 
 void ReadAndCompareAttributes::verify_mem_buf(const std::string& name,
-                                              const std::shared_ptr<ov::AlignedBuffer>& buffer) {
+                                              const std::shared_ptr<ov::util::IMutableBuffer>& buffer) {
     if (should_return()) {
         return;
     }
@@ -999,8 +999,7 @@ void ReadAndCompareAttributes::verify_mem_buf(const std::string& name,
         return;
     }
 
-    if (buffer->size() != ref_value->size() ||
-        std::memcmp(ref_value->data(), buffer->get_ptr(), ref_value->size()) != 0) {
+    if (buffer->size() != ref_value->size() || std::memcmp(ref_value->data(), buffer->data(), ref_value->size()) != 0) {
         m_cmp_result += "mismatch in value: '" + name + "' : look in to the mem buffer";
         return;
     }
@@ -1022,8 +1021,8 @@ void ReadAndCompareAttributes::verify_string_aligned_buffer(const std::string& n
         m_cmp_result += "number of string elements mismatch";
         return;
     }
-    std::string* ref_strings = static_cast<std::string*>(ref_value->get_ptr());
-    std::string* cmp_strings = static_cast<std::string*>(buffer->get_ptr());
+    std::string* ref_strings = ref_value->data_as<std::string>();
+    std::string* cmp_strings = buffer->data_as<std::string>();
     for (size_t ind = 0; ind < num_elements; ++ind) {
         if (ref_strings[ind].compare(cmp_strings[ind])) {
             m_cmp_result += "string elements mismatch";
@@ -1057,7 +1056,7 @@ void ReadAndCompareAttributes::verify_others(const std::string& name, ov::ValueA
     } else if (ov::is_type<ov::AttributeAdapter<SpecialBodyPorts>>(&adapter)) {
         // drop comparison, no more info than port indexes which will be check in
         // subgraph::compare_io
-    } else if (auto a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>>(&adapter)) {
+    } else if (auto a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>>(&adapter)) {
         verify_mem_buf(name, a->get());
     } else if (auto attrs = ov::as_type<ov::AttributeAdapter<ov::op::util::FrameworkNodeAttrs>>(&adapter)) {
         verify(name, attrs->get());
