@@ -47,37 +47,48 @@ SDPA_OCL_INLINE int FUNC(bidir_scan_begin)(const __global int *token_type_ids, c
 #endif
 
 #if WITH_ATTN_MASK
-// Full 2D mask tile [query x key]: each lane loads its own query row, pre-scaled by iscale and clamped
-// (SDPA_SAT_MASK), so the max loop only adds. For a dynamic mask the host infers kind 2 from the stage, so a
-// [B, H, 1, K] or [B, H, q, 1] mask can arrive here: its size-1 axis is clamped to 0, or the read goes OOB.
-SDPA_OCL_INLINE void FUNC(mask_tile_2d)(OPTIONAL_SHAPE_INFO_ARG
-                                        __private float16 (*mask_full)[kq_sg_tile_keys / MASK_VEC_KEYS],
-                                        const __global half *msk, const float iscale, const float mask_sat,
-                                        const size_t wg_j0,
-                                        const size_t sg_j0_kq, const size_t lane, const int key_base) {
+// One query block of a full 2D mask tile [query x key]: each lane loads its own query row, pre-scaled by iscale
+// and clamped (SDPA_SAT_MASK), so the max loop only adds. On SG16 with a 2D-block-compatible surface, interior
+// 16 x 16 tiles take one hardware 2D block transpose read instead of 16 uncoalesced per-lane vload16 gathers.
+// For a dynamic mask the host infers kind 2 from the stage, so a [B, H, 1, K] or [B, H, q, 1] mask can arrive
+// here: msk_2d is false when MSK_D2 <= 1 or MSK_D3 <= 1, and its size-1 axis is clamped to 0.
+SDPA_OCL_INLINE void FUNC(mask_tile_2d_qb)(OPTIONAL_SHAPE_INFO_ARG
+                                           __private float16 *mask_qb,
+                                           const __global half *msk,
+#if !SG8
+                                           const __global void *msk_b2d, const int msk_w, const int msk_h,
+                                           const int msk_p, const int msk_x0, const bool msk_2d,
+#endif
+                                           const float iscale, const float mask_sat,
+                                           const size_t query_base, const size_t lane, const int key_base) {
+    const int mask_query = (MSK_D2 == 1) ? 0 : (int)(query_base + lane);
     #pragma unroll
-    for (int qb = 0; qb < kq_query_blocks; ++qb) {
-        const int mask_query = (MSK_D2 == 1) ? 0
-                                             : (wg_j0 + sg_j0_kq + qb * SUBGROUP_SIZE + lane);
-        #pragma unroll
-        for (int ii = 0; ii < kq_sg_tile_keys / MASK_VEC_KEYS; ++ii) {
-            const int mask_key = key_base + ii * MASK_VEC_KEYS;
-            half16 mv = (half16)0.0f;
-            if (mask_query < MSK_D2) {
-                if (MSK_D3 == 1) {
-                    mv = (half16)msk[MSK_OFF(0, 0, mask_query, 0)];
-                } else if (mask_key + MASK_VEC_KEYS <= MSK_D3) {
-                    mv = vload16(0, msk + MSK_OFF(0, 0, mask_query, mask_key));
-                } else {
-                    #pragma unroll
-                    for (int kk = 0; kk < MASK_VEC_KEYS; ++kk) {
-                        if (mask_key + kk < MSK_D3)
-                            mv[kk] = msk[MSK_OFF(0, 0, mask_query, mask_key + kk)];
-                    }
+    for (int ii = 0; ii < kq_sg_tile_keys / MASK_VEC_KEYS; ++ii) {
+        const int mask_key = key_base + ii * MASK_VEC_KEYS;
+        half16 mv = (half16)0.0f;
+#if !SG8
+        if (msk_2d && (int)query_base + SUBGROUP_SIZE <= msk_h && mask_key + MASK_VEC_KEYS <= MSK_D3) {
+            uint8 mv_dw;
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+                (global void *)msk_b2d, msk_w, msk_h, msk_p,
+                (int2)(msk_x0 + mask_key / 2, (int)query_base), (private uint *)&mv_dw);
+            mv = as_half16(mv_dw);
+        } else
+#endif
+        if (mask_query < MSK_D2) {
+            if (MSK_D3 == 1) {
+                mv = (half16)msk[MSK_OFF(0, 0, mask_query, 0)];
+            } else if (mask_key + MASK_VEC_KEYS <= MSK_D3) {
+                mv = vload16(0, msk + MSK_OFF(0, 0, mask_query, mask_key));
+            } else {
+                #pragma unroll
+                for (int kk = 0; kk < MASK_VEC_KEYS; ++kk) {
+                    if (mask_key + kk < MSK_D3)
+                        mv[kk] = msk[MSK_OFF(0, 0, mask_query, mask_key + kk)];
                 }
             }
-            mask_full[qb][ii] = SDPA_SAT_MASK(MASK_TO_FLOAT16(mv) * iscale, mask_sat);
         }
+        mask_qb[ii] = SDPA_SAT_MASK(MASK_TO_FLOAT16(mv) * iscale, mask_sat);
     }
 }
 #endif

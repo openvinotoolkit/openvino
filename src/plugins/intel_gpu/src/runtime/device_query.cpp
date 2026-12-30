@@ -74,8 +74,14 @@ device_query::device_query(engine_types engine_type,
 std::vector<lightweight_device> lightweight_enumerate() noexcept {
     std::vector<lightweight_device> result;
     try {
-        // Reuse the standard detector for this build's runtime, but do NOT initialize
-        // devices (no engine/context) - only the info populated at detection is read.
+#ifdef OV_GPU_WITH_OCL_RT
+        if (get_default_runtime_type() == runtime_types::ocl) {
+            if (auto info = ocl::ocl_device_detector::try_get_single_probe_device()) {
+                result.push_back({"0", std::move(*info), true});
+                return result;
+            }
+        }
+#endif
         device_query query(nullptr, nullptr, 0, -1, /*initialize_devices=*/false);
         for (const auto& [map_id, dev] : query.get_available_devices()) {
             result.push_back({map_id, dev->get_info()});
