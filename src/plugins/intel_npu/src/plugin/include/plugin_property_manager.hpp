@@ -56,6 +56,11 @@ private:
     std::optional<ov::intel_npu::CompilerType> getCompilerTypeOrDefault(const ov::AnyMap& arguments) const;
     std::optional<ov::intel_npu::CompilerType> resolveCompilerType(const ov::AnyMap& arguments) const;
 
+    // Returns the properties of the device to compile for, or nullopt for offline compilation.
+    // getDeviceById() can be costly, and the same (deviceId, platform) pair is frequently re-resolved by multiple
+    // property predicates/getters for a single call; cache the last result.
+    std::optional<IDevice::DeviceProperties> resolveOnlineDeviceProperties(const ov::AnyMap& arguments) const;
+
     void warnCompilerOnlyOptionSkipped(const std::string& key) const;
 
     Config _config;
@@ -66,6 +71,10 @@ private:
     Logger& _logger;
 
     mutable std::mutex _mutex;
+
+    // {deviceIdArg, platformArg, result}
+    mutable std::optional<std::tuple<std::string, std::string, std::optional<IDevice::DeviceProperties>>>
+        _onlineDevicePropertiesCache;
 
     const std::vector<ov::PropertyName> _cachingProperties = [] {
         std::vector<ov::PropertyName> properties = {

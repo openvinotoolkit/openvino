@@ -85,6 +85,65 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_same_nonzero_output_
     comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
+namespace {
+// `widths.size()` u8 per-channel FCs with zero points (e.g. a linear-attention qkv/z/a/b projection) on one input. FC i has
+// weights i + 1, scales 0.125 * (i + 1) and zero points 128 + i, so that the fused constants show the concatenation order.
+std::shared_ptr<ov::Model> make_u8_fc_group(const std::vector<size_t>& widths) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1, 256});
+    ov::OutputVector outputs;
+    for (size_t i = 0; i < widths.size(); ++i) {
+        const auto value = static_cast<float>(i + 1);
+        auto weights = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{widths[i], 256}, {value});
+        auto scales = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{widths[i], 1}, {0.125F * value});
+        auto zps = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{widths[i], 1}, {127.0F + value});
+        auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
+        auto fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, weights, bias, scales, zps);
+        outputs.push_back(std::make_shared<ov::op::v0::Convert>(fc, ov::element::f32));
+    }
+    return std::make_shared<ov::Model>(outputs, ov::ParameterVector{input});
+}
+}  // namespace
+
+TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_four_fcs) {
+    const std::vector<size_t> widths = {64, 32, 16, 16};
+    model = make_u8_fc_group(widths);
+    {
+        // The fused constants: the rows of each FC in order
+        std::vector<float> weights_values;
+        std::vector<float> scale_values;
+        std::vector<float> zp_values;
+        for (size_t i = 0; i < widths.size(); ++i) {
+            const auto value = static_cast<float>(i + 1);
+            weights_values.insert(weights_values.end(), widths[i] * 256, value);
+            scale_values.insert(scale_values.end(), widths[i], 0.125F * value);
+            zp_values.insert(zp_values.end(), widths[i], 127.0F + value);
+        }
+        const size_t rows = scale_values.size();
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1, 256});
+        auto weights = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{rows, 256}, weights_values);
+        auto scales = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{rows, 1}, scale_values);
+        auto zps = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{rows, 1}, zp_values);
+        auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
+        auto fused = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, weights, bias, scales, zps);
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
+        auto lengths = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{widths.size()}, widths);
+        auto split = std::make_shared<ov::op::v1::VariadicSplit>(fused, axis, lengths);
+        ov::OutputVector outputs;
+        for (const auto& output : split->outputs()) {
+            outputs.push_back(std::make_shared<ov::op::v0::Convert>(output, ov::element::f32));
+        }
+        model_ref = std::make_shared<ov::Model>(outputs, ov::ParameterVector{input});
+    }
+    manager.register_pass<FullyConnectedHorizontalFusion>();
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+}
+
+TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_five_fcs_no_fusion) {
+    model = make_u8_fc_group({64, 32, 16, 16, 16});
+    manager.register_pass<FullyConnectedHorizontalFusion>();
+}
+
 TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_no_bias_no_zp) {
     std::vector<int64_t> pattern = {7, -1};
     {
@@ -721,9 +780,16 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_mixed_q5_q6_groups) 
     comparator.enable(FunctionsComparator::CONST_VALUES);
 }
 
-TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_matching_i8_group32) {
+class FullyConnectedHorizontalFusionMatchingI8Group32 : public testing::WithParamInterface<bool>, public TransformationTestsF {
+public:
+    static std::string get_test_case_name(const testing::TestParamInfo<bool>& info) {
+        return info.param ? "evict_folded_weights" : "keep_folded_weights";
+    }
+};
+
+TEST_P(FullyConnectedHorizontalFusionMatchingI8Group32, Fuse) {
     model = make_i8_fc_model({{4, 8}, {2, 8}, {2, 8}});
-    manager.register_pass<FullyConnectedHorizontalFusion>();
+    manager.register_pass<FullyConnectedHorizontalFusion>(/*fuse_mlp_swiglu=*/false, /*evict_folded_weights=*/GetParam());
     comparator.enable(FunctionsComparator::ATTRIBUTES);
     comparator.enable(FunctionsComparator::CONST_VALUES);
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 7, 256});
@@ -747,3 +813,8 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_matching_i8_group32)
     }
     model_ref = std::make_shared<ov::Model>(results, ov::ParameterVector{input});
 }
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         FullyConnectedHorizontalFusionMatchingI8Group32,
+                         ::testing::Bool(),
+                         FullyConnectedHorizontalFusionMatchingI8Group32::get_test_case_name);
