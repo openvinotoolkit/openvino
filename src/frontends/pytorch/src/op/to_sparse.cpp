@@ -13,14 +13,22 @@ OutputVector translate_to_sparse(const NodeContext& context) {
     // aten::to_sparse.sparse_dim(Tensor self, int sparse_dim) -> Tensor
     // aten.to_sparse.default(Tensor self, *, Layout? layout=None) -> Tensor
     //
-    // Identity only for a dense OpenVINO tensor with the default layout, which is
-    // the torch.sparse.mm(lhs.to_sparse(), rhs) export pattern. Layout / sparse_dim
-    // arguments that would change the conversion are rejected so this is not a
-    // global dense passthrough of arbitrary to_sparse() uses.
+    // Identity only for the torch.export pattern torch.sparse.mm(lhs.to_sparse(), rhs):
+    // a dense OpenVINO tensor, default layout, and every FX consumer is aten::_sparse_mm.
+    // Standalone or returned sparse values are rejected so this is not a global dense
+    // passthrough of arbitrary to_sparse() uses.
     num_inputs_check(context, 1, 1);
     PYTORCH_OP_CONVERSION_CHECK(!context.has_attribute("layout"),
                                 "aten::to_sparse with a layout argument is not supported. "
                                 "Only the dense default-layout pattern is converted.");
+
+    const auto consumed_only_by_sparse_mm =
+        context.get_decoder()->get_attribute("__openvino_consumed_only_by_sparse_mm");
+    PYTORCH_OP_CONVERSION_CHECK(
+        consumed_only_by_sparse_mm.is<std::string>() && consumed_only_by_sparse_mm.as<std::string>() == "true",
+        "aten::to_sparse is converted only when every consumer is "
+        "aten::_sparse_mm. Standalone or returned sparse values are "
+        "not supported.");
 
     auto data = context.get_input(0);
     PYTORCH_OP_CONVERSION_CHECK(!ov::as_type_ptr<PtFrameworkNode>(data.get_node_shared_ptr()),

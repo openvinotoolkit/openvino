@@ -714,6 +714,8 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             return OVAny(_real_dtype_from_meta(self.pt_module))
         if name == "__openvino_legacy_op_type":
             return OVAny(self.get_legacy_op_type())
+        if name == "__openvino_consumed_only_by_sparse_mm":
+            return OVAny("true" if self._consumed_only_by_sparse_mm() else "false")
         if name in self.pt_module.kwargs:
             attr = self.pt_module.kwargs[name]
             if isinstance(attr, torch.dtype):
@@ -824,6 +826,31 @@ class TorchFXPythonDecoder (BaseFXDecoder):
                 and inspect.isfunction(self.pt_module.target)):
             return str(self.pt_module.target)
         return ""
+
+    @staticmethod
+    def _fx_call_target_name(node):
+        if not isinstance(node, torch.fx.Node) or node.op != "call_function":
+            return ""
+        target = node.target
+        if type(target).__name__ == "EdgeOpOverload":
+            return target.__name__
+        if inspect.isfunction(target):
+            return f"{target.__module__}.{target.__qualname__}"
+        return str(TorchFXPythonDecoder._functional_out_target(target))
+
+    def _consumed_only_by_sparse_mm(self):
+        # Used by the aten::to_sparse translator: identity conversion is valid only
+        # when every FX user is aten._sparse_mm (the dense torch.sparse.mm export).
+        if not isinstance(self.pt_module, torch.fx.Node):
+            return False
+        users = list(self.pt_module.users)
+        if not users:
+            return False
+        for user in users:
+            name = self._fx_call_target_name(user).replace("::", ".")
+            if not name.startswith("aten._sparse_mm"):
+                return False
+        return True
 
     def get_schema(self):
         schema = getattr(getattr(self.pt_module, "target", None), "_schema", None)
