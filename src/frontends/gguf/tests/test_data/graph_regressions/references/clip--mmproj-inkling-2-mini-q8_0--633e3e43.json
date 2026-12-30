@@ -1,0 +1,48 @@
+{
+  "models": {
+    "vision_embeddings": {
+      "graph_sha256": "5474827036ea67fb08fc96b3fbfc600e8dcfca4b0364c569013cb1943b917619",
+      "ops": [
+        ["Add","opset1",325],
+        ["Broadcast","opset3",184],
+        ["Concat","opset1",139],
+        ["Constant","opset1",1655],
+        ["Convert","opset1",92],
+        ["Convolution","opset1",1],
+        ["Cos","opset1",92],
+        ["GGUFPlannedWeight","gguf",422],
+        ["Gather","opset8",2],
+        ["Gelu","opset7",24],
+        ["Interpolate","opset4",1],
+        ["MVN","opset6",47],
+        ["MatMul","opset1",140],
+        ["Multiply","opset1",760],
+        ["Parameter","opset1",4],
+        ["Reshape","opset1",465],
+        ["Result","opset1",1],
+        ["ScaledDotProductAttention","opset13",23],
+        ["ShapeOf","opset3",1],
+        ["Sin","opset1",92],
+        ["Slice","opset8",1],
+        ["Split","opset1",92],
+        ["Squeeze","opset1",3],
+        ["Transpose","opset1",187],
+        ["Unsqueeze","opset1",185],
+        ["VariadicSplit","opset1",46]
+      ],
+      "projections": [
+        ["MatMul","4","f32","ggml:8/group:32/weight:i8",140]
+      ],
+      "totals": {
+        "edges": 5580,
+        "inputs": 4,
+        "nodes": 4984,
+        "outputs": 1,
+        "states": 0,
+        "top_level_nodes": 4984
+      }
+    }
+  },
+  "projectors": ["vision.inkling2v"],
+  "version": 3
+}
