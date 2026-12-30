@@ -52,6 +52,7 @@ set(TENSORFLOW_GEN_SCRIPTS
 )
 set(TENSORFLOW_MODELS_PBTXT
     ${CMAKE_CURRENT_LIST_DIR}/test_models/models_pbtxt/concat_with_non_constant_axis.pbtxt
+    ${CMAKE_CURRENT_LIST_DIR}/test_models/models_pbtxt/const_tensor_content_mismatch_huge.pbtxt
     ${CMAKE_CURRENT_LIST_DIR}/test_models/models_pbtxt/dilated_gconv_model.pbtxt
     ${CMAKE_CURRENT_LIST_DIR}/test_models/models_pbtxt/dynpart_negative_partitions.pbtxt
     ${CMAKE_CURRENT_LIST_DIR}/test_models/models_pbtxt/dynpart_overflow_partitions.pbtxt

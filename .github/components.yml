@@ -72,6 +72,10 @@ HETERO:
     - TEMPLATE
     - IR_FE
 
+MP:
+  revalidate: []
+  build: []
+
 AUTO_BATCH:
   revalidate:
     - GPU
@@ -216,6 +220,7 @@ IE_Tests:
     - CPU
     - GPU
     - HETERO
+    - MP
     - AUTO_BATCH
     - TEMPLATE
     - AUTO
@@ -243,7 +248,7 @@ tools:
 docs:
   revalidate: []
   build: []
-  
+
 docs_snippets:
   revalidate:
     - docs_snippets

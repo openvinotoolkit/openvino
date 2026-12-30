@@ -16,7 +16,7 @@ from __future__ import annotations
 import glob
 import json
 import os
-import subprocess
+import subprocess  # nosec B404 - gh is called with a fixed argv, no shell
 import sys
 from typing import TYPE_CHECKING, Any, TextIO
 

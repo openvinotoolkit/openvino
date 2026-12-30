@@ -50,6 +50,7 @@ from openvino._pyopenvino import save_model
 from openvino._pyopenvino import layout_helpers
 from openvino._pyopenvino import RemoteContext
 from openvino._pyopenvino import RemoteTensor
+from openvino._pyopenvino import AttentionCache
 
 # Import public classes from _ov_api
 from openvino._op_base import Op
