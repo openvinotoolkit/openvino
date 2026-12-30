@@ -4,6 +4,8 @@
 
 #include "graph_debug_dump.hpp"
 
+#include <algorithm>
+
 #include "openvino/pass/visualize_tree.hpp"
 
 namespace ov {
@@ -26,10 +28,23 @@ static const std::vector<std::string> colors = {
     "cornsilk4",
 };
 
+// A model name like '../x' must not move the dump out of the working directory.
+static std::string to_file_name_part(const std::string& name) {
+    auto result = name;
+    std::replace_if(
+        result.begin(),
+        result.end(),
+        [](char c) {
+            return c == '/' || c == '\\' || c == ':';
+        },
+        '_');
+    return result;
+}
+
 void dump_affinities(const std::shared_ptr<ov::Model>& model,
                      const std::map<std::string, std::string>& supported_ops_map,
                      const std::unordered_set<std::string>& devices) {
-    const auto& name = model->get_friendly_name();
+    const auto name = to_file_name_part(model->get_friendly_name());
     // clang-format off
     ov::pass::VisualizeTree{
         "hetero_affinity_" + name + ".dot",
@@ -60,7 +75,7 @@ void dump_affinities(const std::shared_ptr<ov::Model>& model,
 void dump_subgraphs(const std::shared_ptr<ov::Model>& model,
                     const std::map<std::string, std::string>& supported_ops_map,
                     const std::map<std::string, int>& map_id) {
-    const auto& name = model->get_friendly_name();
+    const auto name = to_file_name_part(model->get_friendly_name());
     // clang-format off
     ov::pass::VisualizeTree{
         "hetero_subgraphs_" + name + ".dot",

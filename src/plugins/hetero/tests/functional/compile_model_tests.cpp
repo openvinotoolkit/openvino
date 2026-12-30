@@ -1,6 +1,9 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
+#include <filesystem>
+
+#include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/test_constants.hpp"
 #include "hetero_tests.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
@@ -48,6 +51,23 @@ TEST_F(HeteroTests, compile_dynamic_model_fail) {
     core.set_property(ov::test::utils::DEVICE_HETERO, ov::device::priorities("MOCK0,MOCK1"));
     auto model = create_model_with_subtract_reshape(true);
     EXPECT_THROW(core.compile_model(model, ov::test::utils::DEVICE_HETERO), ov::Exception);
+}
+
+TEST_F(HeteroTests, model_name_stays_part_of_visualization_file_name) {
+    const ov::test::utils::ScopedEnvVar visualize("OPENVINO_HETERO_VISUALIZE", "1");
+    const auto prefix = ov::test::utils::generateTestFilePrefix();
+    const std::map<std::string, std::string> info{{"model_name", prefix + "/../../outside"}};
+    EXPECT_NO_THROW(core.compile_model(create_model_with_subtract_reshape(),
+                                       ov::test::utils::DEVICE_HETERO,
+                                       ov::device::priorities("MOCK0,MOCK1"),
+                                       ov::trace_model_info(info)));
+
+    const std::filesystem::path affinity = "hetero_affinity_" + prefix + "_.._.._outside.dot";
+    const std::filesystem::path subgraphs = "hetero_subgraphs_" + prefix + "_.._.._outside.dot";
+    EXPECT_TRUE(std::filesystem::exists(affinity)) << affinity;
+    EXPECT_TRUE(std::filesystem::exists(subgraphs)) << subgraphs;
+    std::filesystem::remove(affinity);
+    std::filesystem::remove(subgraphs);
 }
 
 TEST_F(HeteroTests, compile_model_shapeof) {

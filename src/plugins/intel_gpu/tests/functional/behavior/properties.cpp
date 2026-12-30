@@ -205,7 +205,7 @@ TEST_F(TestPropertiesGPU, LegacyBlobWithoutModelNameIsImported) {
     const auto version_pos = requirements_pos - sizeof(uint64_t) - sizeof(uint32_t);
     uint32_t version = 0;
     std::memcpy(&version, &blob[version_pos], sizeof(version));
-    ASSERT_EQ(version, 4u);
+    ASSERT_EQ(version, 5u);
     --version;
     std::memcpy(&blob[version_pos], &version, sizeof(version));
     blob.erase(requirements_pos + requirements.size(), sizeof(uint64_t) + model->get_friendly_name().size());
