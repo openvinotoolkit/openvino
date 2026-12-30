@@ -268,4 +268,13 @@ FileHandle open_ro_file(const std::filesystem::path& path) {
 #endif
 }
 
+bool is_file_handle_open(FileHandle handle) {
+#ifdef _WIN32
+    DWORD flags = 0;
+    return ::GetHandleInformation(handle, &flags) != 0;
+#else
+    return ::fcntl(handle, F_GETFD) != -1;
+#endif
+}
+
 }  // namespace ov::test::utils

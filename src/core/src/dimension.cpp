@@ -73,8 +73,6 @@ Dimension::Dimension(value_type dimension)
 Dimension::Dimension(value_type min_dimension, value_type max_dimension)
     : m_dimension(min_dimension == -1 ? 0 : min_dimension, max_dimension == -1 ? Interval::s_max : max_dimension) {}
 
-Dimension::Dimension(const std::string& value) : Dimension(std::string_view(value)) {}
-
 Dimension::Dimension(std::string_view sv) {
     auto trimmed_value = ov::util::trim(sv);
     if (trimmed_value == "?" || trimmed_value == "-1") {

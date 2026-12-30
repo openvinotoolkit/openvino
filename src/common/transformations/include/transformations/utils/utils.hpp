@@ -358,6 +358,9 @@ bool is_on_path(const ov::Output<ov::Node>& output) {
 
 TRANSFORMATIONS_API bool process_subgraph(ov::pass::ModelPass& model_pass, const std::shared_ptr<Node>& node);
 
+/// \brief Checks whether any node output of the model, including the bodies of MultiSubGraphOp, has the given type
+TRANSFORMATIONS_API bool has_element_type(const std::shared_ptr<const ov::Model>& model, const element::Type& type);
+
 /// \brief Disconnect output from consumer's target inputs (internal utility for transformations)
 /// \param output_to_disconnect The output that should be disconnected
 /// \param consumer_output The output whose targets should be cleaned
