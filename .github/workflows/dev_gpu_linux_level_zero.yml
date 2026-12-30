@@ -196,9 +196,23 @@ jobs:
           pigz -dc openvino_tests.tar.gz | tar -xf -
         working-directory: ${{ env.INSTALL_DIR }}
 
+      - name: Expose the GPU by its PCI path
+        # The driver multiplies a device only when it finds it in /dev/dri/by-path, which the container lacks.
+        run: |
+          pci=$(basename "$(readlink -f /sys/class/drm/renderD129/device)")
+          mkdir -p /dev/dri/by-path
+          ln -sf ../renderD129 "/dev/dri/by-path/pci-${pci}-render"
+          ls -l /dev/dri/by-path
+
       - name: Verify devices
         timeout-minutes: 5
-        run: clinfo -l
+        run: |
+          clinfo -l
+          devices=$(clinfo -l | grep -c 'Device #')
+          if [[ "${devices}" -ne "${CreateMultipleRootDevices}" ]]; then
+            echo "Expected ${CreateMultipleRootDevices} devices, the driver exposes ${devices}"
+            exit 1
+          fi
 
       - name: MP collectives unit tests
         run: |
