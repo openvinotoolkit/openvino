@@ -2334,6 +2334,58 @@ TEST(mvn_gpu_test, fsv16_stats_fused_ops_match_unfused) {
     }
 }
 
+// An fsv16 input with an fsv32 output must take the per-spatial final path on both the small and the statistics paths.
+TEST(mvn_gpu_test, fsv16_input_fsv32_output) {
+    using namespace cldnn;
+    auto& engine = get_test_engine();
+    for (const ov::Shape& shape : {ov::Shape{1, 40, 7, 9}, ov::Shape{1, 40, 160, 128}}) {
+        for (auto dt : {data_types::f16, data_types::f32}) {
+            const layout in_l{ov::PartialShape(shape), data_types::f32, format::bfyx};
+            tests::random_generator rg(GET_SUITE_NAME);
+            const auto src = rg.generate_random_1d<float>(ov::shape_size(shape), -2.f, 2.f);
+            auto input = engine.allocate_memory(in_l);
+            set_values(input, src);
+
+            topology topo;
+            topo.add(input_layout("input", in_l));
+            topo.add(reorder("to_fmt", input_info("input"), format::b_fs_yx_fsv16, dt));
+            topo.add(mvn("mvn", input_info("to_fmt"), true, 1e-5f, true, {2, 3}));
+            topo.add(reorder("out", input_info("mvn"), format::bfyx, data_types::f32));
+
+            ExecutionConfig config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+                {"mvn", {format::b_fs_yx_fsv32, "mvn_gpu_b_fs_yx_fsv16", impl_types::ocl}}}));
+            config.set_property(ov::intel_gpu::optimize_data(true));
+            // Keeps the fsv16 reorder from being retargeted to the MVN's fsv32 format.
+            config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"to_fmt", "out"}));
+            network net(engine, topo, config);
+            net.set_input_data("input", input);
+
+            const auto mvn_inst = net.get_primitive("mvn");
+            ASSERT_EQ(mvn_inst->get_impl()->get_kernel_name().find("mvn_gpu_b_fs_yx_fsv16"), 0u);
+            ASSERT_EQ(mvn_inst->get_input_layout(0).format, format::b_fs_yx_fsv16);
+            ASSERT_EQ(mvn_inst->get_output_layout().format, format::b_fs_yx_fsv32);
+
+            mem_lock<float> out(net.execute().at("out").get_memory(), get_test_stream());
+            const size_t F = shape[1], S = shape[2] * shape[3];
+            const float tol = dt == data_types::f16 ? 2e-2f : 1e-4f;
+            for (size_t f = 0; f < F; ++f) {
+                double mean = 0, var = 0;
+                for (size_t s = 0; s < S; ++s)
+                    mean += src[f * S + s];
+                mean /= S;
+                for (size_t s = 0; s < S; ++s)
+                    var += (src[f * S + s] - mean) * (src[f * S + s] - mean);
+                const double inv = 1.0 / std::sqrt(var / S + 1e-5);
+                for (size_t s = 0; s < S; ++s) {
+                    const float ref = static_cast<float>((src[f * S + s] - mean) * inv);
+                    ASSERT_NEAR(out[f * S + s], ref, tol + tol * std::fabs(ref)) << "dt=" << dt << " S=" << S << " f=" << f << " s=" << s;
+                }
+            }
+        }
+    }
+}
+
 // bzyxf MVN is only accepted when mvn_gpu_bzyxf can run it; otherwise a reorder to planar must be inserted.
 TEST(mvn_gpu_test, bzyxf_validate_mirrors_kernel_limits) {
     using namespace cldnn;

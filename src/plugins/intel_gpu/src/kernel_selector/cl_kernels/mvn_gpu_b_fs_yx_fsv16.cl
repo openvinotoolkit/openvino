@@ -499,7 +499,7 @@ KERNEL(mvn_final)(
     MEAN_TYPE inv_variance = 1;
 #endif
 
-#if OUTPUT_IS_FP && (INPUT_SLICE_PITCH == FSV)
+#if OUTPUT_IS_FP && (INPUT_SLICE_PITCH == FSV) && (OUTPUT_SLICE_PITCH == FSV)
     input_offset = data_sets_offset + sgid * SIMD * FSV;
     uint output_spatial_base = sgid * SIMD;
 #if OUTPUT_DIMS == 5
@@ -647,7 +647,7 @@ KERNEL(mvn_final)(
 #endif
         }
     }
-#else  // => !OUTPUT_IS_FP || INPUT_SLICE_PITCH != FSV
+#else  // => !OUTPUT_IS_FP || INPUT_SLICE_PITCH != FSV || OUTPUT_SLICE_PITCH != FSV
     // Per-spatial-position path: works for both int types and cross-layout (e.g. fsv32 in, fsv16 out)
     input_offset = data_sets_offset + sgid * SIMD * INPUT_SLICE_PITCH;
 #if OUTPUT_DIMS == 5
