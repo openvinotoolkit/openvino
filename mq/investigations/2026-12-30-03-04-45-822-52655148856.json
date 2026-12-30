@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-30-03-04-45-822-52655148856",
+  "timestamp": "2026-12-30T03:04:45Z",
+  "run_id": "52655148856",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52655148856",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41500",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41500",
+  "author": "yasharth-0910",
+  "category": "Flaky Test",
+  "title": "smoke/benchmark_app_sub_ms_console_output_only fails when average latency exceeds 1.0ms threshold",
+  "signature": "test_benchmark_app_sub_ms_console_output_only avg latency exceeds 1 0 ms sub millisecond threshold assertionerror|Flaky Test",
+  "signature_hash": "888e75100389da06",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "test_benchmark_app_sub_ms_console_output_only[True-Python] failed the ' us' assertion (line 527) because the 20-iteration average latency was 2.99 ms (1 failed, 205 passed, 13 skipped)"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because the Samples job failed"
+    }
+  ],
+  "key_errors": [
+    "E       assert ' us' in \"[Step 1/11] Parsing and validating input arguments ... [ INFO ] Latency: [ INFO ]    Median:        0.01 ms [ INFO ]    Average:       2.99 ms [ INFO ]    Min:           0.01 ms [ INFO ]    Max:           58.67 ms [ INFO ] Throughput:   332.04 FPS\"",
+    "tests\\smoke_tests\\test_benchmark_app.py:527: AssertionError",
+    "FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[True-Python] - assert ' us' in \"[Step 1/11] Parsing and validating input arguments ...\"",
+    "[ INFO ]    Average:       2.99 ms"
+  ],
+  "root_cause": "The test asserts that the Python benchmark_app prints latency in microseconds (' us'). In tools/benchmark_tool/openvino/tools/benchmark/main.py, format_console_latency prints microseconds only when use_console_microseconds(avg_latency_ms) holds, that is when the 20-iteration average is below 1.0 ms. In this run the trivial Relu model on CPU measured Median 0.01 ms, Min 0.01 ms, Average 2.99 ms and Max 58.67 ms (Duration 60.23 ms), so one slow iteration pulled the average above 1.0 ms. The console therefore printed ' ms' and the assertion at tests/samples_tests/smoke_tests/test_benchmark_app.py:527 failed. The test is timing-dependent by design, since its next assertion also requires the average to be below 1.0 ms, and the shared Windows runner produces such outliers. PR 41500 only changes src/plugins/intel_cpu Interpolate code and its tests, not benchmark_app or this Relu path, so it is not the cause.",
+  "reproduction_steps": "Not reliably reproducible: the test fails only when the 20-iteration sync average on CPU is at or above 1.0 ms. To check the formatter branches deterministically, call format_console_latency(0.01, 0.5) (expects microseconds) and format_console_latency(0.01, 2.99) (expects milliseconds) from tools/benchmark_tool.",
+  "recommended_actions": [
+    "Remediation requested via remediate_transient_failure (re-runs failed jobs if PR 41500 is still queued, otherwise re-adds it when the removal was a failed-checks removal).",
+    "Replace the wall-clock-dependent assertions in test_benchmark_app_sub_ms_console_output_only with a deterministic unit test of format_console_latency using fixed inputs, or accept either unit in the smoke test.",
+    "Track pattern 888e75100389da06 for a permanent fix; it now has 10 occurrences."
+  ],
+  "prevention_strategies": "Do not assert on wall-clock-dependent output units or thresholds in end-to-end smoke tests. Drive threshold-based formatters with controlled inputs in unit tests and cover both branches.",
+  "historical_context": "Pattern 888e75100389da06 (smoke/benchmark_app_sub_ms_console_output_only, Flaky Test) was first seen 2026-11-05; this is occurrence 10. Earlier occurrences include 2026-12-29 (run 52457151071, PR 40890), 2026-12-24 (run 51602389962), 2026-12-23 (run 51306701879) and 2026-12-22 (run 51183234310), all with the same assertion and timing mechanism. No permanent fix is recorded, and issue search returned no visible tracking issue."
+}

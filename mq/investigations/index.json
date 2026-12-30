@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 747,
+  "total": 748,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -8091,6 +8091,17 @@
       "title": "PyTorch Models tests fail: git clone of ALIKED GitHub repo aborted by GnuTLS recv error (RPC failed, early EOF)",
       "category": "Network",
       "signature_hash": "11195d7784997a2f",
+      "pr_number": "41500"
+    },
+    {
+      "investigation_id": "2026-12-30-03-04-45-822-52655148856",
+      "run_id": "52655148856",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52655148856",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-30T03:04:45Z",
+      "title": "smoke/benchmark_app_sub_ms_console_output_only fails when average latency exceeds 1.0ms threshold",
+      "category": "Flaky Test",
+      "signature_hash": "888e75100389da06",
       "pr_number": "41500"
     }
   ]
