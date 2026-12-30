@@ -148,6 +148,81 @@ jobs:
         options: "--group-add 44 --group-add 993 --device /dev/dri/renderD129:/dev/dri/renderD129"
         test_filter: 'smoke_MatMulCompressedWeights_corner_cases*'
 
+  Arc_BMG_dGPU_MP_emulated:
+    name: Arc BMG dGPU MP Tests on Emulated Devices Level Zero
+    needs: [ Build, Docker, Smart_CI ]
+    if: fromJSON(needs.smart_ci.outputs.affected_components).GPU
+    timeout-minutes: 40
+    runs-on:
+      group: 'Intel-GPU'
+      labels: [ 'self-hosted', 'dgpu', 'BMG-precommit', 'Linux' ]
+    container:
+      image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64_dgpu }}
+      volumes:
+        - /usr/local/share/ca-certificates:/usr/local/share/ca-certificates:ro
+        - ${{ github.workspace }}:${{ github.workspace }}
+        - /opt/home/actions_runner/.cache/neo_compiler_cache:/root/.cache/neo_compiler_cache # Persistent cl_cache across runs
+      options: "--group-add 44 --group-add 993 --device /dev/dri/renderD129:/dev/dri/renderD129"
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      INSTALL_DIR: ${{ github.workspace }}/install
+      INSTALL_TEST_DIR: ${{ github.workspace }}/install/tests
+      TEST_RESULTS_DIR: ${{ github.workspace }}/install/tests/mp_emulated_tests
+      NEO_CACHE_DIR: /root/.cache/neo_compiler_cache
+      # The GPU driver exposes the runner's one GPU as 4 devices, each with hardware queues of its own,
+      # so the ranks of a device group run concurrently and wait for each other on the device.
+      NEOReadDebugKeys: '1'
+      CreateMultipleRootDevices: '4'
+    steps:
+      - name: Download OpenVINO artifacts (package)
+        uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
+        with:
+          name: openvino_package
+          path: ${{ env.INSTALL_DIR }}
+
+      - name: Download OpenVINO artifacts (tests)
+        uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
+        with:
+          name: openvino_tests
+          path: ${{ env.INSTALL_DIR }}
+
+      - name: Extract OpenVINO packages
+        run: |
+          pigz -dc openvino_package.tar.gz | tar -xf -
+          pigz -dc openvino_tests.tar.gz | tar -xf -
+        working-directory: ${{ env.INSTALL_DIR }}
+
+      - name: Verify devices
+        timeout-minutes: 5
+        run: clinfo -l
+
+      - name: MP collectives unit tests
+        run: |
+          source ${INSTALL_DIR}/setupvars.sh
+          mkdir -p ${TEST_RESULTS_DIR}
+          ${INSTALL_TEST_DIR}/ov_gpu_unit_tests --gtest_filter='TP*' \
+            --gtest_output=xml:${TEST_RESULTS_DIR}/ov_gpu_unit_tests_mp.xml
+
+      - name: MP functional tests
+        if: ${{ !cancelled() }}
+        run: |
+          source ${INSTALL_DIR}/setupvars.sh
+          mkdir -p ${TEST_RESULTS_DIR}
+          # The emulated devices are one GPU and rightly report one uuid.
+          ${INSTALL_TEST_DIR}/ov_gpu_func_tests --gtest_filter='smoke_MP*:-*EveryDeviceHasItsOwnUuid*' \
+            --gtest_output=xml:${TEST_RESULTS_DIR}/ov_gpu_func_tests_mp.xml
+
+      - name: Upload Test Results
+        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        if: always()
+        with:
+          name: test-results-mp-emulated-dgpu
+          path: ${{ env.TEST_RESULTS_DIR }}
+          if-no-files-found: 'warn'
+
   Arc_BMG_dGPU_remote_tensor_sample:
     name: Arc BMG dGPU hello_remote_tensor Sample Level Zero
     needs: [ Build, Docker, Smart_CI ]
@@ -221,7 +296,7 @@ jobs:
 
   Overall_Status:
     name: ci/gha_overall_status_dev_gpu_linux_level_zero
-    needs: [ Smart_CI, Docker, Build, Arc_BMG_dGPU_unit, Arc_BMG_dGPU_func, Arc_BMG_dGPU_remote_tensor_sample ]
+    needs: [ Smart_CI, Docker, Build, Arc_BMG_dGPU_unit, Arc_BMG_dGPU_func, Arc_BMG_dGPU_MP_emulated, Arc_BMG_dGPU_remote_tensor_sample ]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
