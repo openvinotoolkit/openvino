@@ -72,7 +72,9 @@ protected:
         std::shared_ptr<ov::Node> poolInput = params[0];
 
         std::shared_ptr<ov::Node> pooling;
-        if (ov::test::utils::PoolingTypes::MAX == poolType) {
+        if (poolType == ov::test::utils::PoolingTypes::MAX && roundingType == ov::op::RoundingType::CEIL_TORCH) {
+            pooling = std::make_shared<ov::op::v14::MaxPool>(poolInput, stride, ov::Strides(stride.size(), 1), padBegin, padEnd, kernel, roundingType, padType);
+        } else if (ov::test::utils::PoolingTypes::MAX == poolType) {
             pooling = std::make_shared<ov::op::v1::MaxPool>(poolInput, stride, padBegin, padEnd, kernel, roundingType, padType);
         } else if (roundingType == ov::op::RoundingType::CEIL_TORCH) {
             pooling = std::make_shared<ov::op::v16::AvgPool>(poolInput,
@@ -305,6 +307,21 @@ INSTANTIATE_TEST_SUITE_P(smoke_MaxPool_GPU_4D, PoolingLayerGPUTest,
                             ::testing::ValuesIn(inputShapes4D),
                             ::testing::ValuesIn(inpOutPrecision)),
                         PoolingLayerGPUTest::getTestCaseName);
+
+// Both outputs are checked. Materializing the leading pad shifts indices while preserving the maxima.
+INSTANTIATE_TEST_SUITE_P(smoke_MaxPool_CeilTorch_Indices_GPU_4D,
+                         PoolingLayerGPUTest,
+                         ::testing::Combine(::testing::Values(ov::test::poolSpecificParams{ov::test::utils::PoolingTypes::MAX,
+                                                                                           {2, 2},
+                                                                                           {2, 2},
+                                                                                           {1, 1},
+                                                                                           {0, 0},
+                                                                                           ov::op::RoundingType::CEIL_TORCH,
+                                                                                           ov::op::PadType::EXPLICIT,
+                                                                                           false}),
+                                            ::testing::Values(InputShape{{}, {{1, 1, 3, 3}}}),
+                                            ::testing::ValuesIn(inpOutPrecision)),
+                         PoolingLayerGPUTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_AvgPool_GPU_4D, PoolingLayerGPUTest,
                         ::testing::Combine(
