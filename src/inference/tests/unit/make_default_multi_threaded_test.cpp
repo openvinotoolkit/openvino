@@ -182,6 +182,32 @@ MakeDefaultMultiThreadsTestCase _feasible_no_core_limit_39171 = {
     false,
 };
 
+// Automatic P+LP sizing: 3 streams across 2 MAIN and 4 LP cores use width 2 on each row.
+MakeDefaultMultiThreadsTestCase _p_lp_streams_3 = {
+    {
+        {6, 2, 0, 4, 0, 0, 0},
+    },
+    3,
+    {
+        {1, MAIN_CORE_PROC, 2, 0, 0},
+        {2, LP_EFFICIENT_CORE_PROC, 2, 0, 0},
+    },
+    true,
+};
+
+// Automatic P+LP sizing reduces initial width 3 (4/3 + 5/3 = 2 < 3) down to width 2 (4/2 + 5/2 = 4 >= 3).
+MakeDefaultMultiThreadsTestCase _p_lp_width_reduction_streams_3 = {
+    {
+        {9, 4, 0, 5, 0, 0, 0},
+    },
+    3,
+    {
+        {2, MAIN_CORE_PROC, 2, 0, 0},
+        {1, LP_EFFICIENT_CORE_PROC, 2, 0, 0},
+    },
+    true,
+};
+
 TEST_P(MakeDefaultMultiThreadsTest, MakeDefaultMultiThreads) {}
 
 INSTANTIATE_TEST_SUITE_P(smoke_MakeDefaultMultiThreads,
@@ -195,6 +221,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MakeDefaultMultiThreads,
                                          _pecore32_streams_1,
                                          _pecore32_streams_5,
                                          _infinite_loop_regression_39171,
-                                         _feasible_no_core_limit_39171));
+                                         _feasible_no_core_limit_39171,
+                                         _p_lp_streams_3,
+                                         _p_lp_width_reduction_streams_3));
 #endif
 }  // namespace

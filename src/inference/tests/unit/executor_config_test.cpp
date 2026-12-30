@@ -1605,6 +1605,47 @@ ExecutorConfigTestCase _p_lp_partial_row_streams_3_threads_2 = {
     {{0, 1}, {2, 3}, {5}},
 };
 
+// First-pool lookup must follow core-type-first allocation order on asymmetric NUMA layouts.
+ExecutorConfigTestCase _asymmetric_numa_streams_1_threads_4 = {
+    {
+        {5, 1, 4, 0, 0, -1, -1},
+        {4, 0, 4, 0, 0, 0, 0},
+        {1, 1, 0, 0, 0, 1, 1},
+    },
+    {},
+    1,
+    4,
+    ov::hint::SchedulingCoreType::ANY_CORE,
+    false,
+    false,
+    true,
+    {},
+    {
+        {1, ALL_PROC, 4, -1, -1},
+        {0, MAIN_CORE_PROC, 1, 1, 1},
+        {0, EFFICIENT_CORE_PROC, 3, 0, 0},
+    },
+    {},
+};
+
+// Standalone partial-width rows must debit their nominal width so allocation does not exceed _streams.
+ExecutorConfigTestCase _partial_width_streams_2_threads_4 = {
+    {{8, 2, 4, 2, 0, 0, 0}},
+    {},
+    2,
+    4,
+    ov::hint::SchedulingCoreType::ANY_CORE,
+    false,
+    false,
+    true,
+    {},
+    {
+        {1, MAIN_CORE_PROC, 2, 0, 0},
+        {1, EFFICIENT_CORE_PROC, 4, 0, 0},
+    },
+    {},
+};
+
 TEST_P(ExecutorConfigTest, ExecutorConfig) {}
 
 INSTANTIATE_TEST_SUITE_P(smoke_ExecutorConfig,
@@ -1653,6 +1694,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_ExecutorConfig,
                                          _lp_ecore_only_streams_2_threads_1,
                                          _mixed_ecore_pools_streams_4_threads_1,
                                          _mixed_ecore_pools_streams_2_threads_3,
-                                         _p_lp_partial_row_streams_3_threads_2));
+                                         _p_lp_partial_row_streams_3_threads_2,
+                                         _asymmetric_numa_streams_1_threads_4,
+                                         _partial_width_streams_2_threads_4));
 #endif
 }  // namespace
