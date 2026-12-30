@@ -182,12 +182,25 @@ template <typename Attrs>
 std::optional<executor::Config<Attrs>> createOptimalConfigCommon(const executor::Config<Attrs>& config,
                                                                  const TypeMapping& typeMapping,
                                                                  const std::vector<LayoutType>& layoutConfig,
-                                                                 const MappingNotation& notation) {
+                                                                 const MappingNotation& notation,
+                                                                 bool requireDense = false) {
+    const auto matchesDescriptor = [requireDense](const MemoryDesc& desc, ov::element::Type type, LayoutType layout) {
+        if (desc.getPrecision() != type) {
+            return false;
+        }
+        if (!requireDense) {
+            return desc.getShape().getRank() == 1 || desc.hasLayoutType(layout);
+        }
+        return BlockedDescCreator::getCommonCreators()
+            .at(layout)
+            ->createSharedDesc(type, desc.getShape())
+            ->isCompatible(desc);
+    };
     // @todo lambdas inside a template function can potentially increase binary size
-    auto fullyMatchConfiguration = [](const MemoryDescArgs& currentDescriptors,
-                                      const TypeOfArg& typeConfig,
-                                      const std::vector<LayoutType>& layoutConfig,
-                                      const MappingNotation& notation) {
+    auto fullyMatchConfiguration = [&matchesDescriptor](const MemoryDescArgs& currentDescriptors,
+                                                        const TypeOfArg& typeConfig,
+                                                        const std::vector<LayoutType>& layoutConfig,
+                                                        const MappingNotation& notation) {
         return std::all_of(currentDescriptors.begin(), currentDescriptors.end(), [&](const auto& entry) {
             const auto& [argId, desc] = entry;
 
@@ -202,22 +215,15 @@ std::optional<executor::Config<Attrs>> createOptimalConfigCommon(const executor:
                 return true;  // empty descriptor is considered as a match
             }
 
-            if (desc->getPrecision() != type) {
-                return false;  // type mismatch
-            }
-
-            if (desc->getShape().getRank() == 1) {
-                return true;  // rank 1 tensors are always ncsp
-            }
-
-            return desc->hasLayoutType(layoutConfig[i]);
+            const auto layout = desc->getShape().getRank() == 1 ? LayoutType::ncsp : layoutConfig[i];
+            return matchesDescriptor(*desc, type, layout);
         });
     };
 
-    auto createOptimalDescriptors = [](const MemoryDescArgs& currentDescriptors,
-                                       const TypeOfArg& typeConfig,
-                                       const std::vector<LayoutType>& layoutConfig,
-                                       const MappingNotation& notation) {
+    auto createOptimalDescriptors = [&matchesDescriptor](const MemoryDescArgs& currentDescriptors,
+                                                         const TypeOfArg& typeConfig,
+                                                         const std::vector<LayoutType>& layoutConfig,
+                                                         const MappingNotation& notation) {
         MemoryDescArgs descs = currentDescriptors;
 
         const auto& creatorsMap = BlockedDescCreator::getCommonCreators();
@@ -232,14 +238,8 @@ std::optional<executor::Config<Attrs>> createOptimalConfigCommon(const executor:
 
             const size_t i = notation.at(argId);
             const auto& type = typeConfig.at(argId);
-            const auto& layout = layoutConfig[i];
-
-            if (desc->getPrecision() == type && desc->hasLayoutType(layout)) {
-                continue;  // already optimal
-            }
-
-            if (desc->getShape().getRank() < 2) {  // rank 1 tensors are always ncsp
-                descs[argId] = creatorsMap.at(LayoutType::ncsp)->createSharedDesc(type, desc->getShape());
+            const auto layout = desc->getShape().getRank() < 2 ? LayoutType::ncsp : layoutConfig[i];
+            if (matchesDescriptor(*desc, type, layout)) {
                 continue;
             }
 

@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -70,7 +70,7 @@ JitConstants PermuteKernel_bfzyx_to_bfyxz::GetJitConstants(const permute_params&
     std::string x_remainder_cond = "true";
     std::string z_remainder_cond = "true";
 
-    if ((params.inputs[0].X().v % tile_size) != 0u) {
+    if ((params.inputs[0].X().v % tile_size) != 0U) {
         jit.AddConstant(MakeJitConstant("X_REMAINDER_ITEM", params.inputs[0].X().v / tile_size));
         jit.AddConstant(MakeJitConstant("X_REMAINDER_SIZE", params.inputs[0].X().v % tile_size));
         jit.AddConstant(MakeJitConstant("X_REMAINDER_SIZE_AS_VECTOR", CeilDiv(params.inputs[0].X().v % tile_size, vector_width)));
@@ -78,7 +78,7 @@ JitConstants PermuteKernel_bfzyx_to_bfyxz::GetJitConstants(const permute_params&
         x_remainder_cond += " && (x == X_REMAINDER_ITEM)";
         z_remainder_cond += " && (x < X_REMAINDER_ITEM)";
     }
-    if ((params.inputs[0].Z().v % tile_size) != 0u) {
+    if ((params.inputs[0].Z().v % tile_size) != 0U) {
         jit.AddConstant(MakeJitConstant("Z_REMAINDER_ITEM", params.inputs[0].Z().v / tile_size));
         jit.AddConstant(MakeJitConstant("Z_REMAINDER_SIZE", params.inputs[0].Z().v % tile_size));
         jit.AddConstant(MakeJitConstant("Z_REMAINDER_SIZE_AS_VECTOR", CeilDiv(params.inputs[0].Z().v % tile_size, vector_width)));
@@ -120,14 +120,18 @@ static std::vector<size_t> GetBestLwsFromGws(const permute_params& params, const
 
     for (size_t i = 0; i < dims.size(); ++i) {
         size_t dim = dims[i];
+        // Also respect the device's per-dimension limit (CUDA allows at most 64 along z). Each work-item only
+        // touches its own slice of transpose_buf, so a smaller local size keeps the kernel correct, and
+        // TRANS_BUF_SIZE is derived from the resulting dispatch data.
+        const size_t max_lws_in_dim = std::min(max_num_work_items, params.engineInfo.GetMaxWorkItemSize(dim));
         size_t max_divider = static_cast<size_t>(std::sqrt(gws[dim]) + 1);
         for (size_t divider = 1; divider <= max_divider; ++divider) {
             if (gws[dim] % divider == 0) {
                 const size_t lws0 = gws[dim] / divider;
-                if (lws0 <= max_num_work_items) {
+                if (lws0 <= max_lws_in_dim) {
                     lws[dim] = std::max(lws[dim], lws0);
                 }
-                if (divider <= max_num_work_items) {
+                if (divider <= max_lws_in_dim) {
                     lws[dim] = std::max(lws[dim], divider);
                 }
             }

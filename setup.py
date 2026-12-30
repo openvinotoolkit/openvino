@@ -117,6 +117,13 @@ LIB_INSTALL_CFG = {
         "rpath": LIBS_RPATH,
         "binary_dir": OPENVINO_BINARY_DIR,
     },
+    "mp_plugin": {
+        "name": "mp",
+        "prefix": f"{BUILD_BASE}/libs.mp",
+        "install_dir": OV_RUNTIME_LIBS_DIR,
+        "rpath": LIBS_RPATH,
+        "binary_dir": OPENVINO_BINARY_DIR,
+    },
     "tbb_libs": {
         "name": "tbb",
         "prefix": f"{BUILD_BASE}/libs.tbb",
@@ -774,6 +781,7 @@ def find_entry_points(install_cfg):
     entry_points = {
         "console_scripts": [],
         "torch_dynamo_backends": ["openvino=openvino.frontend.pytorch.torchdynamo.backend:openvino"],
+        "vllm.general_plugins": ["openvino_vllm_cpu=openvino.frontend.pytorch.torchdynamo.vllm.plugin:register"],
     }
     for comp_info in install_cfg.values():
         empty_point = comp_info.get("entry_point")

@@ -268,3 +268,29 @@ TEST_F(TransformationTestsF, SDPAScaleFusionTest6) {
 
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
 }
+
+// An integer Multiply on the key wraps on overflow (u8: 200 * 2 = 144), so its factor must stay in the graph
+// instead of moving into the floating-point scale. The query's scale is still fused.
+TEST_F(TransformationTestsF, SDPAScaleFusionIntegerKeyScaleKept) {
+    const PartialShape shape{1, 32, -1, 32};
+    const auto query = std::make_shared<v0::Parameter>(element::f32, shape);
+    const auto key = std::make_shared<v0::Parameter>(element::u8, shape);
+    const auto value = std::make_shared<v0::Parameter>(element::f32, shape);
+    const auto k_scaled =
+        std::make_shared<v1::Multiply>(key, v0::Constant::create(element::u8, ov::Shape{}, std::vector<uint8_t>{2}));
+    {
+        const auto q_scaled =
+            std::make_shared<v1::Multiply>(query, v0::Constant::create(element::f32, ov::Shape{}, {8.0f}));
+        const auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q_scaled, k_scaled, value, false);
+        model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{query, key, value});
+        manager.register_pass<ov::pass::SDPAScaleFusion>();
+    }
+    {
+        const auto mask = v0::Constant::create(element::f32, ov::Shape{}, {0.0f});
+        const auto scale = v0::Constant::create(element::f32, ov::Shape{}, {8.0f / std::sqrt(32.0f)});
+        const auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(query, k_scaled, value, mask, scale, false);
+        model_ref = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{query, key, value});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}

@@ -10,6 +10,7 @@
 
 #include "helper_ops/merge.hpp"
 #include "helper_ops/switch.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/frontend/exception.hpp"
 #include "openvino/op/constant.hpp"
@@ -105,7 +106,11 @@ void extract_compressed_tensor_content(const ::tensorflow::TensorProto& tensor_p
                 val_i = tensor_proto.int64_val()[i];
                 break;
             case f16:
-                val_i = float16::from_bits(tensor_proto.half_val()[i]);
+                val_i = static_cast<SRC_T>(float16::from_bits(static_cast<uint16_t>(tensor_proto.half_val()[i])));
+                break;
+            case bf16:
+                // TensorFlow stores bfloat16 values as raw 16-bit patterns in half_val, the same field as DT_HALF
+                val_i = static_cast<SRC_T>(bfloat16::from_bits(static_cast<uint16_t>(tensor_proto.half_val()[i])));
                 break;
             case f32:
                 val_i = tensor_proto.float_val()[i];
@@ -220,6 +225,13 @@ Any unpack_tensor_proto(const ::tensorflow::TensorProto& tensor_proto,
         ov_type.is_static(),
         "Encountered unknown element type " + DataType_Name(tensor_type) + " on an empty tensor_proto");
 
+    // validate before allocation, so a corrupted shape cannot request a huge buffer
+    if (!tensor_proto.tensor_content().empty() && tensor_proto.has_tensor_shape() && ov_type != element::string) {
+        const auto byte_size = ov::util::get_memory_size_safe(ov_type, pshape.get_shape());
+        FRONT_END_GENERAL_CHECK(byte_size && *byte_size == tensor_proto.tensor_content().size(),
+                                "Size of tensor is not equal to tensor_content size.");
+    }
+
     Tensor res(ov_type, pshape.get_shape());
     auto tensor_content = tensor_proto.tensor_content();
     if (!tensor_content.empty() && tensor_proto.has_tensor_shape()) {
@@ -328,6 +340,10 @@ Any unpack_tensor_proto(const ::tensorflow::TensorProto& tensor_proto,
         case f16:
             val_size = tensor_proto.half_val_size();
             extract_compressed_tensor_content<float16>(tensor_proto, val_size, &res);
+            break;
+        case bf16:
+            val_size = tensor_proto.half_val_size();
+            extract_compressed_tensor_content<bfloat16>(tensor_proto, val_size, &res);
             break;
         case element::string: {
             auto string_val_size = static_cast<size_t>(tensor_proto.string_val_size());
