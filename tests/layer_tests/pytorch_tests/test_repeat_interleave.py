@@ -180,6 +180,51 @@ class TestRepeatInterleaveTensorRepeatsWithDim(PytorchLayerTest):
 
     @pytest.mark.nightly
     @pytest.mark.precommit
+    @pytest.mark.parametrize("dim_shape", [[], [1], [1, 1]])
+    def test_repeat_interleave_dim_from_one_element_tensor(self, ie_device, precision, ir_version, dim_shape):
+        class aten_repeat_interleave_dim_from_tensor(torch.nn.Module):
+            def forward(self, input_tensor, repeats, dim):
+                return input_tensor.repeat_interleave(repeats, int(dim))
+
+        repeats = np.array([1, 0, 2], dtype=np.int64)
+        self._prepare_input = lambda: (self.random.randn(2, 3, 4), repeats, np.ones(dim_shape, dtype=np.int64))
+        self._test(aten_repeat_interleave_dim_from_tensor(), "aten::repeat_interleave", ie_device, precision,
+                   ir_version, dynamic_shapes=False)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("dim_shape", [[], [1], [1, 1]])
+    def test_repeat_interleave_int_repeats_dim_from_one_element_tensor(self, ie_device, precision, ir_version,
+                                                                       dim_shape):
+        class aten_repeat_interleave_int_repeats_dim_from_tensor(torch.nn.Module):
+            def forward(self, input_tensor, dim):
+                return input_tensor.repeat_interleave(2, int(dim))
+
+        self._prepare_input = lambda: (self.random.randn(2, 3, 4), np.ones(dim_shape, dtype=np.int64))
+        self._test(aten_repeat_interleave_int_repeats_dim_from_tensor(), "aten::repeat_interleave", ie_device,
+                   precision, ir_version, dynamic_shapes=False)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("dim_shape", [[], [1], [1, 1]])
+    def test_repeat_interleave_const_repeats_dim_from_one_element_tensor(self, ie_device, precision, ir_version,
+                                                                         dim_shape):
+        class aten_repeat_interleave_const_repeats_dim_from_tensor(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.repeats = torch.tensor([1, 0, 2])
+                self.dim = torch.ones(dim_shape, dtype=torch.long)
+
+            def forward(self, input_tensor):
+                return input_tensor.repeat_interleave(self.repeats, int(self.dim))
+
+        self._prepare_input = lambda: (self.random.randn(2, 3, 4),)
+        # freezing the model would replace int(self.dim) with a constant
+        self._test(aten_repeat_interleave_const_repeats_dim_from_tensor(), "aten::repeat_interleave", ie_device,
+                   precision, ir_version, dynamic_shapes=False, freeze_model=False)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
     @pytest.mark.parametrize("dim", [1, -2, None])
     @pytest.mark.parametrize("repeats_op", ["full", "arange"])

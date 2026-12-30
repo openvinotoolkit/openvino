@@ -49,6 +49,7 @@ OutputVector translate_repeat_interleave(const NodeContext& context) {
     auto const_1 = context.mark_node(v0::Constant::create(element::i32, Shape{}, {1}));
     auto const_1_list = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {1}));
     auto const_neg_1 = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {-1}));
+    auto empty_shape = context.mark_node(v0::Constant::create(element::i32, Shape{0}, {}));
 
     // inputs
     auto input = context.get_input(0);
@@ -80,7 +81,7 @@ OutputVector translate_repeat_interleave(const NodeContext& context) {
             result = std::make_shared<v8::Gather>(reshape, all_indices, const_0);
         } else {
             // case (repeats=tensor, dim=number)
-            auto dimension = context.get_input(2);
+            auto dimension = context.mark_node(std::make_shared<v1::Reshape>(context.get_input(2), empty_shape, false));
             auto all_indices = generate_indices_from_repeats_tensor(context, repeats);
             result = std::make_shared<v8::Gather>(input, all_indices, dimension);
         }
@@ -118,7 +119,7 @@ OutputVector translate_repeat_interleave(const NodeContext& context) {
             // case (repeats=number, dim=number)
             repeats = context.mark_node(std::make_shared<v0::Concat>(OutputVector{repeats, const_1_list}, 0));
             auto shape_perm = context.mark_node(v0::Constant::create(element::i32, Shape{2}, {1, 0}));
-            auto dimension = context.get_input(2);
+            auto dimension = context.mark_node(std::make_shared<v1::Reshape>(context.get_input(2), empty_shape, false));
             auto input_shape = context.mark_node(std::make_shared<v3::ShapeOf>(input, element::i32));
             auto input_dim_size = context.mark_node(std::make_shared<v8::Gather>(input_shape, dimension, const_0));
             auto range = context.mark_node(std::make_shared<v4::Range>(const_0, input_dim_size, const_1, element::i32));
@@ -130,7 +131,7 @@ OutputVector translate_repeat_interleave(const NodeContext& context) {
         } else {
             // case (repeats=tensor, dim=number)
             // The number of repeats may be unknown here, a single value is broadcasted to the whole dimension
-            auto dimension = context.get_input(2);
+            auto dimension = context.mark_node(std::make_shared<v1::Reshape>(context.get_input(2), empty_shape, false));
             auto input_shape = context.mark_node(std::make_shared<v3::ShapeOf>(input, element::i32));
             auto input_dim_size = context.mark_node(std::make_shared<v8::Gather>(input_shape, dimension, const_0));
             auto repeats_shape = context.mark_node(std::make_shared<v0::Unsqueeze>(input_dim_size, const_0));
