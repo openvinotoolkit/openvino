@@ -203,6 +203,8 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
             weighted = fma(s[0], (s[1] - rh) + (s[2] - rl), weighted);
         }
         float rel = gn > 0.f ? weighted / gn : 0.f;
+#if INPUT0_TYPE_SIZE == 4
+        // With f16 inputs |weighted| <= INT32_MAX * 2 * 65504, so it is always finite.
         if (!isfinite(weighted)) {
             const float inv_gn = 1.f / gn;
             rel = 0.f;
@@ -211,6 +213,7 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
                 rel = fma(s[0] * inv_gn, (s[1] - rh) + (s[2] - rl), rel);
             }
         }
+#endif
         float gm2 = 0.f, gm2s = 0.f;
         for (uint i = 0; i < SG_NUM; ++i) {
             const __local float* s = slm + (i * FSV + l) * NSTATS;
@@ -254,6 +257,8 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
         weighted = fma(s[0], (s[1] - rh) + (s[2] - rl), weighted);
     }
     float rel = n > 0.f ? weighted / n : 0.f;
+#if INPUT0_TYPE_SIZE == 4
+    // With f16 inputs |weighted| <= INT32_MAX * 2 * 65504, so it is always finite.
     if (!isfinite(weighted)) {
         const float inv_n = 1.f / n;
         rel = 0.f;
@@ -262,6 +267,7 @@ KERNEL(mvn_fsv16_stats_finalize)(const __global INPUT0_TYPE* input,
             rel = fma(s[0] * inv_n, (s[1] - rh) + (s[2] - rl), rel);
         }
     }
+#endif
     float m2 = 0.f, m2s = 0.f;
     for (uint g = part; g < GROUPS; g += FINALIZE_PARTS) {
         const __global float* s = p + g * FSV * NSTATS;
