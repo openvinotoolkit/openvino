@@ -1387,7 +1387,8 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::string& mod
                                                           const ov::Tensor& weights,
                                                           const std::string& device_name,
                                                           const ov::AnyMap& config) const {
-    OV_ITT_SCOPED_TASK(ov::itt::domains::OV, "Core::compile_model::from_memory");
+    OV_ITT_SCOPED_TASK_BASE(ov::itt::domains::OV,
+                            openvino::itt::handle(itt_task_name("Core::compile_model::from_memory", config, nullptr)));
     auto parsed = parse_device_name_into_config(device_name, m_core_config, config);
     auto plugin = get_plugin(parsed.m_device_name, parsed.m_config);
     inject_model_name(plugin, parsed.m_config, nullptr);
