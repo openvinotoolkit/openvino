@@ -105,11 +105,12 @@ void Broadcast::getSupportedDescriptors() {
 
         if (broadcastType == NUMPY) {
             for (size_t i = 0LU; i < srcDims.size(); i++) {
-                repeats[ndims - 1LU - i] /= srcDims[srcDims.size() - 1LU - i];
+                const auto srcDim = srcDims[srcDims.size() - 1LU - i];
+                repeats[ndims - 1LU - i] = srcDim ? (repeats[ndims - 1LU - i] / srcDim) : 1;
             }
         } else if (broadcastType == EXPLICIT) {
             for (size_t i = 0LU; i < axesMapping.size(); i++) {
-                repeats[axesMapping[i]] /= srcDims[i];
+                repeats[axesMapping[i]] = srcDims[i] ? (repeats[axesMapping[i]] / srcDims[i]) : 1;
             }
         }
         needPrepareParamsVar = true;
@@ -148,11 +149,12 @@ void Broadcast::prepareParams() {
 
     if (broadcastType == NUMPY) {
         for (size_t i = 0LU; i < srcDims.size(); i++) {
-            repeats[ndims - 1LU - i] /= srcDims[srcDims.size() - 1LU - i];
+            const auto srcDim = srcDims[srcDims.size() - 1LU - i];
+            repeats[ndims - 1LU - i] = srcDim ? (repeats[ndims - 1LU - i] / srcDim) : 1;
         }
     } else if (broadcastType == EXPLICIT) {
         for (size_t i = 0; i < getInputShapeAtPort(AXES_MAPPING_IDX).getDims()[0]; i++) {
-            repeats[axesMapping[i]] /= srcDims[i];
+            repeats[axesMapping[i]] = srcDims[i] ? (repeats[axesMapping[i]] / srcDims[i]) : 1;
         }
 
         VectorDims newSrcBlockedDims = VectorDims(dstBlockedDims.size(), 1);
@@ -250,6 +252,9 @@ void Broadcast::plainExecute([[maybe_unused]] const dnnl::stream& strm) {
     }
 
     const size_t workAmountDst = dstStrides[0] * dstDims[0];
+    if (workAmountDst == 0) {
+        return;
+    }
     const auto* srcData = getSrcDataAtPortAs<const uint8_t>(INPUT_DATA_IDX);
     auto* dstData = getDstDataAtPortAs<uint8_t>(0);
 
