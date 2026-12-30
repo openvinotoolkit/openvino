@@ -88,13 +88,13 @@ TEST_F(CompatibilityStringGPU, PreviousBlobLayoutRequirementsAreUnsupported) {
     auto requirements = compiled_model.get_property(ov::runtime_requirements);
     const auto schema_version = requirements.find("meta=1.1");
     ASSERT_NE(schema_version, std::string::npos);
-    const auto blob_version = requirements.find("blob=3");
+    const std::string blob_token = "blob=5";
+    const auto blob_version = requirements.find(blob_token);
     ASSERT_NE(blob_version, std::string::npos);
     requirements.replace(schema_version, std::string("meta=1.1").size(), "meta=1.0");
-    // Remove the whole "blob=3" token together with a single adjacent delimiter to keep the
+    // Remove the whole blob token together with a single adjacent delimiter to keep the
     // descriptor well-formed (avoid ";;" or leading ';' like "desc=[;rt=...]").
-    constexpr const char* blob_token = "blob=3";
-    const auto blob_len = std::strlen(blob_token);
+    const auto blob_len = blob_token.size();
     auto erase_pos = blob_version;
     auto erase_len = blob_len;
     if (erase_pos + erase_len < requirements.size() && requirements[erase_pos + erase_len] == ';') {
@@ -112,6 +112,25 @@ TEST_F(CompatibilityStringGPU, PreviousBlobLayoutRequirementsAreUnsupported) {
                                                   ov::compatibility_check,
                                                   {{ov::runtime_requirements.name(), requirements}}));
     ASSERT_EQ(result, ov::CompatibilityCheck::UNSUPPORTED);
+}
+
+// Cache shape-operation metadata requires a distinct outer compatibility schema.
+TEST_F(CompatibilityStringGPU, CustomCacheSchemaRejectsLegacyRequirements) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    ov::Core core;
+    auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU);
+    const auto requirements = compiled.get_property(ov::runtime_requirements);
+    ASSERT_EQ(requirements.find("meta=1.1;"), 0u);
+    auto legacy = requirements;
+    legacy.replace(0, std::string("meta=1.1;").size(), "meta=1.0;");
+    EXPECT_EQ(core.get_property(ov::test::utils::DEVICE_GPU,
+                               ov::compatibility_check,
+                               {{ov::runtime_requirements.name(), requirements}}),
+              ov::CompatibilityCheck::SUPPORTED);
+    EXPECT_EQ(core.get_property(ov::test::utils::DEVICE_GPU,
+                               ov::compatibility_check,
+                               {{ov::runtime_requirements.name(), legacy}}),
+              ov::CompatibilityCheck::UNSUPPORTED);
 }
 
 // A tampered descriptor is reported as UNSUPPORTED.

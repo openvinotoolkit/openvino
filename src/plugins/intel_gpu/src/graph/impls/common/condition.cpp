@@ -93,7 +93,7 @@ struct condition_impl : typed_primitive_impl<condition> {
                             output_events.push_back(events[dep_idx]);
                         }
                         output_mem_ptr = instance.input_memory_ptr(dep_idx);
-                        output_layout = dep_info.first->get_output_layout(dep_info.second);
+                        output_layout = dep_info.first->get_impl_params()->get_output_layout(dep_info.second);
                     }
                 }
 
@@ -121,7 +121,7 @@ struct condition_impl : typed_primitive_impl<condition> {
                 }
                 GPU_DEBUG_LOG << "    set output layout : " << output_layout.to_short_string() << std::endl;
                 instance.set_output_layout(output_layout, out_idx);
-                instance.set_output_memory(output_mem_ptr, out_idx != 0u, out_idx);
+                instance.set_output_memory(output_mem_ptr, false, out_idx);
                 instance.set_flag(ExecutionFlags::MEMORY_CHANGED);
             }
             return stream.group_events(output_events);
@@ -166,6 +166,7 @@ struct condition_impl : typed_primitive_impl<condition> {
 
         // Set output memory of condition_inst to inner network output memory after inner network execution
         instance.postprocess_output_memory(executed_net, branch);
+        instance.set_flag(ExecutionFlags::MEMORY_CHANGED);
 
         for (auto& output : sub_net_results) {
             if (output.second.get_event() != nullptr) {
@@ -176,11 +177,11 @@ struct condition_impl : typed_primitive_impl<condition> {
         return stream.group_events(output_events);
     }
 
-    static std::unique_ptr<primitive_impl> create(const condition_node& arg, const kernel_impl_params&) {
+    static std::unique_ptr<primitive_impl> create(const condition_node& arg, const kernel_impl_params& /*unused*/) {
         return std::make_unique<condition_impl>(arg);
     }
 
-    void init_kernels(const kernels_cache& , const kernel_impl_params&) override {}
+    void init_kernels(const kernels_cache& /*kernels_cache*/, const kernel_impl_params& /*params*/) override {}
 
     void save(BinaryOutputBuffer& ob) const override {
         parent::save(ob);

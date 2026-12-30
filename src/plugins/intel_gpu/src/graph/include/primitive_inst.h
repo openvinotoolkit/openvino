@@ -3,35 +3,40 @@
 //
 
 #pragma once
+
+#include <algorithm>
+
+#include "impls/ocl/kernels_cache.hpp"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
-#include "intel_gpu/primitives/primitive.hpp"
-#include "intel_gpu/primitives/concatenation.hpp"
-#include "intel_gpu/runtime/event.hpp"
-#include "intel_gpu/runtime/memory.hpp"
-#include "intel_gpu/runtime/lru_cache.hpp"
-#include "intel_gpu/runtime/tensor_accessor.hpp"
 #include "intel_gpu/graph/network.hpp"
-#include "intel_gpu/runtime/utils.hpp"
-#include "openvino/core/partial_shape.hpp"
-#include "program_node.h"
-#include "primitive_type.h"
-#include "kernel_dump_info.hpp"
 #include "intel_gpu/graph/serialization/binary_buffer.hpp"
-#include "intel_gpu/graph/serialization/helpers.hpp"
 #include "intel_gpu/graph/serialization/cl_kernel_data_serializer.hpp"
+#include "intel_gpu/graph/serialization/helpers.hpp"
+#include "intel_gpu/graph/serialization/layout_serializer.hpp"
 #include "intel_gpu/graph/serialization/polymorphic_serializer.hpp"
 #include "intel_gpu/graph/serialization/string_serializer.hpp"
-#include "intel_gpu/graph/serialization/layout_serializer.hpp"
 #include "intel_gpu/graph/serialization/vector_serializer.hpp"
+#include "intel_gpu/primitives/concatenation.hpp"
+#include "intel_gpu/primitives/primitive.hpp"
+#include "intel_gpu/runtime/event.hpp"
 #include "intel_gpu/runtime/itt.hpp"
-#include "impls/ocl/kernels_cache.hpp"
+#include "intel_gpu/runtime/lru_cache.hpp"
+#include "intel_gpu/runtime/memory.hpp"
+#include "intel_gpu/runtime/tensor_accessor.hpp"
+#include "intel_gpu/runtime/utils.hpp"
+#include "kernel_dump_info.hpp"
+#include "openvino/core/partial_shape.hpp"
+#include "primitive_type.h"
+#include "program_node.h"
 
 // TODO: add generic interface for weights_reorder_params and get rid of this dependency
-#include "impls/ocl/kernel_selector_helper.h"
-
+#include <initializer_list>
 #include <memory>
-#include <vector>
+#include <optional>
 #include <string>
+#include <vector>
+
+#include "impls/ocl/kernel_selector_helper.h"
 
 namespace cldnn {
 
@@ -58,6 +63,33 @@ struct BufferDescriptor {
     layout m_layout;
 };
 
+// Structural kind of one compiled oneDNN post-op slot, derived from the node-side fused_desc_onednn list so that an impl
+// can verify its compiled attrs really correspond to that list before trusting an index into it.
+enum class post_op_kind : uint8_t { eltwise, binary, prelu, sum, unsupported };
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+// the node-side description of the compiled oneDNN post-op chain. `kinds` has one entry per compiled slot of `list` (entries of type
+// `optimized` occupy no slot; a type without a compiled kind maps to post_op_kind::unsupported). `slot` is the compiled slot of the entry
+// whose mem_dep is `mem_dep` and whose type is one of `wanted` (empty if there is none). Shared by the mul guard, the sum re-freeze guard
+// and the cache-import check, so that all of them index the compiled chain identically.
+struct compiled_post_op_slots {
+    std::vector<post_op_kind> kinds;
+    std::optional<size_t> slot;
+};
+compiled_post_op_slots get_compiled_post_op_slots(const std::vector<fused_primitive_desc_onednn>& list,
+                                                  size_t mem_dep,
+                                                  std::initializer_list<onednn_post_op_type> wanted);
+
+// Whether a list entry occupies a compiled post-op slot. Entries of type `optimized` are folded into a neighbour and occupy none.
+inline bool occupies_compiled_post_op_slot(const fused_primitive_desc_onednn& entry) {
+    return entry.op_type != onednn_post_op_type::optimized;
+}
+
+// The single mapping between the compiled post-op chain and the node-side list: result[slot] is the index in `list` of the entry that was
+// compiled at `slot`. Everything that walks the compiled chain next to the list (cache import, sum downgrade, slot lookup) goes through it.
+std::vector<size_t> compiled_slot_list_indices(const std::vector<fused_primitive_desc_onednn>& list);
+#endif  // ENABLE_ONEDNN_FOR_GPU
+
 /*
     Base class for all implementations.
 */
@@ -71,7 +103,7 @@ struct primitive_impl {
     virtual ~primitive_impl() = default;
 
     virtual std::vector<BufferDescriptor> get_internal_buffer_descs(const kernel_impl_params& impl_params) const = 0;
-    virtual void set_node_params(const program_node&) {}
+    virtual void set_node_params(const program_node& /*unused*/) {}
     virtual const std::string& get_type_info() const = 0;
     virtual void set_arguments(primitive_inst& instance) = 0;
     virtual void set_arguments(primitive_inst& instance, kernel_arguments_data& args) = 0;
@@ -81,6 +113,37 @@ struct primitive_impl {
     // class typed_primitive_gpu_impl override this with return false;
     virtual bool is_cpu() const { return true; }
     virtual bool is_onednn() const { return false; }
+    // True only if this impl was compiled with a binary_mul_inplace post-op at oneDNN post-op slot `onednn_idx`, and the compiled
+    // post-op chain has exactly the structure `expected` (one entry per compiled slot). Fail-safe: any mismatch or out-of-range index
+    // answers false. Non-oneDNN impls never alias dst onto a post-op source.
+    virtual bool is_binary_mul_inplace_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const {
+        (void)expected;
+        (void)onednn_idx;
+        return false;
+    }
+    // true only if the compiled post-op chain has exactly the structure `expected` (one entry per compiled slot, every kind known).
+    // Meaningful for oneDNN impls only; other impls have no compiled chain and answer true.
+    virtual bool post_op_structure_matches(const std::vector<post_op_kind>& expected) const {
+        (void)expected;
+        return true;
+    }
+    // true only if the compiled chain has the structure `expected` and slot `onednn_idx` is an in-place sum (dst already holds the
+    // addend). Fail-safe like is_binary_mul_inplace_post_op; non-oneDNN impls answer false.
+    virtual bool is_sum_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const {
+        (void)expected;
+        (void)onednn_idx;
+        return false;
+    }
+
+    // false if a oneDNN impl was created without compiled attributes (e.g. a gemm with a zero-element input has no primitive at all), so
+    // there is no compiled post-op chain to compare with the node-side list. Non-oneDNN impls have none either way.
+    virtual bool has_compiled_post_op_chain() const {
+        return false;
+    }
+    // The compiled post-op slots that hold an in-place sum (dst already holds the addend). Meaningful for oneDNN impls only; others have none.
+    virtual std::vector<size_t> compiled_sum_post_op_slots() const {
+        return {};
+    }
 
     // Recording captures GPU API calls made during execute()
     // Implementation supports replay only when captured calls remain valid and host side logic can be skipped.
@@ -97,8 +160,10 @@ struct primitive_impl {
     // this to return false so their input producers are not forced to allocate lockable memory.
     virtual bool requires_lockable_input() const { return is_cpu(); }
     virtual void init_kernels(const kernels_cache& kernels_cache, const kernel_impl_params& params) = 0;
-    virtual void init_by_cached_kernels(const kernels_cache&, std::vector<std::string>& cached_kernel_ids) {}
-    virtual std::vector<std::string> get_cached_kernel_ids(const kernels_cache&) { return {}; }
+    virtual void init_by_cached_kernels(const kernels_cache& /*unused*/, std::vector<std::string>& cached_kernel_ids) {}
+    virtual std::vector<std::string> get_cached_kernel_ids(const kernels_cache& /*unused*/) {
+        return {};
+    }
     virtual std::unique_ptr<primitive_impl> clone() const = 0;
     virtual std::vector<std::shared_ptr<cldnn::kernel_string>> get_kernels_source() { return {}; }
     virtual void reset_kernels_source() {}
@@ -195,6 +260,11 @@ struct ImplementationsFactory {
     std::vector<std::shared_ptr<primitive_impl>> m_dynamic_impls_cache;
 
     std::shared_ptr<primitive_impl> get_primitive_impl_for_params(primitive_inst& inst, const kernel_impl_params& params, bool use_async_compilation);
+    // First available impl of the given shape type that supports `params`; it is created from `create_params` if given.
+    std::unique_ptr<primitive_impl> find_impl(const program_node* node,
+                                              const kernel_impl_params& params,
+                                              shape_types shape_type,
+                                              const kernel_impl_params* create_params = nullptr) const;
     bool has(impl_types impl_type) const;
 };
 
@@ -230,11 +300,9 @@ public:
     size_t inputs_memory_count() const { return _inputs_memory_count; }
     size_t outputs_memory_count() const { return _outputs_memory_count; }
     bool outputs_allocated() const {
-        if (_outputs.empty()) return false;
-        for (const auto& output : _outputs) {
-            if (!output) return false;
-        }
-        return true;
+        return !_outputs.empty() && std::all_of(_outputs.begin(), _outputs.end(), [](const auto& output) {
+            return output != nullptr;
+        });
     }
     primitive_type_id type() const { return _type; }
     const primitive_id& id() const { return _id; }
@@ -255,6 +323,19 @@ public:
     const ExecutionConfig& get_config() const { return get_network().get_config(); }
 
     virtual event::ptr set_output_memory(memory::ptr mem, bool check = true, size_t idx = 0);
+    // Static oneDNN sum writer only. Index of the reused (outer) dependency recorded by the constructor, or -1.
+    int32_t get_reused_eltw_dep_idx() const { return _reused_eltw_dep_idx; }
+    // Re-points dst to the (possibly re-bound) output of the reused dependency. No-op unless dst is still the ctor-bound buffer.
+    // Returns false only when a pending rebind could not run (dst bound externally, or the addend buffer is not allocated yet); the
+    // Debug assertion in network::allocate_primitives applies to the other outcomes.
+    bool rebind_reused_eltw_output();
+    // May dst alias the reused (outer) dependency `idx` of the fused eltwise sum/prod? Both need the CURRENT impl to be a oneDNN impl whose
+    // compiled post-op at that slot is the in-place kind: a sum post-op (sum or optimized_sum) for a sum, binary_mul_inplace for a prod.
+    // An impl compiled with a binary_add (or any other kind) at that slot, a non-oneDNN impl, or a missing impl is never allowed.
+    bool reused_eltw_alias_allowed(int32_t idx) const;
+    // Binds dst to `mem` (a view of the reused dependency's buffer) and records that dst now aliases it.
+    void bind_output_as_reused_eltw_alias(memory::ptr mem);
+    bool output_aliases_reused_eltw() const { return _output_aliases_reused_eltw; }
     /**
     * Validates whether the provided memory object can be set for a primitive.
     * This function checks that:
@@ -278,6 +359,12 @@ public:
     const memory_restricter<uint32_t>& get_runtime_memory_dependencies() const { return _runtime_memory_dependencies; }
 
     const kernel_impl_params* get_impl_params() const { return _impl_params.get(); }
+    const ImplementationsFactory& get_impls_factory() const {
+        return *_impls_factory;
+    }
+    // A dynamic convolution/deconvolution with a static-only oneDNN impl, constant weights, no zero points and no fused f32
+    // constant: its static impl for a new shape can be created ahead of execution, see network::create_static_impls_ahead().
+    bool can_create_static_impl_ahead() const;
     // return pointer to const to prevent arbitrary 'execute' call -> use primitive_inst.execute() instead
     const primitive_impl* get_impl() const { return _impl.get(); }
     primitive_impl* get_impl() { return _impl.get(); }
@@ -316,6 +403,8 @@ public:
 
     void prepare_primitive();
     void execute();
+    // A gated_delta_net with an empty sequence output still copies its input state to present_state.
+    bool is_empty_state_passthrough() const;
     void init_kernels(const kernels_cache& kernels_cache) {
         _impl->init_kernels(kernels_cache, *_impl_params);
     }
@@ -338,6 +427,7 @@ public:
     size_t get_fused_mem_count() const { return _fused_mem_count; }
     size_t get_fused_mem_offset() const { return _fused_mem_offset; }
     bool has_mutable_input() const { return _has_mutable_input; }
+    const std::vector<size_t>& shape_infer_dependencies() const { return _shape_infer_deps; }
     void set_mutable_input(bool val) { _has_mutable_input = val; }
     bool is_input() const { return _is_input; }
     bool is_output() const { return _is_output; }
@@ -347,6 +437,7 @@ public:
     bool is_constant() const { return _is_constant; }
     bool needs_completion_event() const { return _needs_completion_event; }
     bool has_unfused_subgraph() const { return (_unfused_subgraph != nullptr); }
+    bool use_unfused_subgraph() const { return _use_unfused_subgraph; }
     bool has_node() const { return _node != nullptr; }
     bool has_inner_networks() const;
     void allocate_internal_buffers(bool reset = true);
@@ -418,6 +509,13 @@ protected:
     // this is a set of dependencies in terms of memory, if execution of this primitive requires data from another one,
     // it should be added to this set
     std::vector<std::pair<primitive_inst*, int32_t>> _deps;
+    // indices into _deps of the dependencies that can change between executions, i.e. all but the constant `data` ones (weights)
+    std::vector<size_t> _runtime_dep_idx;
+    // the layouts of the constant dependencies in the impl params are verified once, with the first update_shape()
+    bool _const_deps_checked = false;
+    // Computed once in build_deps(): the node does not change at runtime. The runtime ones skip constant memory deps.
+    std::vector<size_t> _shape_infer_deps;
+    std::vector<size_t> _runtime_shape_infer_deps;
 
     // List of dependant shape_of primitives for shape_of subgraphs
     std::vector<primitive_inst*> _dependant_shape_of_insts;
@@ -439,6 +537,8 @@ protected:
     // Needed for dynamic path only, as fusion in some cases may be illegal, but it can't be checked on program build phase,
     // thus we do less restrictive fusion with runtime sanity check and unfusion when needed.
     cldnn::network::ptr _unfused_subgraph = nullptr;
+    // Fusion validity depends on runtime shapes, so the cached subgraph is used only when the current execution needs it.
+    bool _use_unfused_subgraph = false;
 
     // _output is optional because its initialization might be postponed (reshape_inst may either allocate it's own
     // buffer or attach input as output
@@ -457,6 +557,10 @@ protected:
     bool _has_valid_input = true;  // by default all primitives has valid inputs, exception is input_layout (see input_layout_inst)
     bool _has_mutable_input = false;
     bool _mem_allocated = false;
+    int32_t _reused_eltw_dep_idx = -1;
+    bool _output_aliases_reused_eltw = false;   // _outputs[0] was bound as a view of the reused eltwise dependency (not owned)
+    bool _reused_eltw_rebind_pending = false;   // one-shot: consumed by rebind_reused_eltw_output()
+    void* _reused_eltw_ctor_dst_ptr = nullptr;  // raw pointer on purpose: must not keep the ctor-bound buffer alive
     bool _is_dynamic = false;
     primitive_type_id _type;
     primitive_id _id;
@@ -491,7 +595,7 @@ protected:
     virtual void update_shape();
     virtual void update_weights();
 
-    void fill_shape_info_data(const layout& runtime_layout, const layout& node_layout, int32_t* shape_info_ptr, size_t& offset);
+    static void fill_shape_info_data(const layout& runtime_layout, const layout& node_layout, int32_t* shape_info_ptr, size_t& offset);
     bool use_async_compilation();
     // if primitive_inst doesn't replace impl to new impl(static impl with opt kerenl or dynamic impl), return false
     void update_impl(bool use_async_compilation);
@@ -533,7 +637,7 @@ protected:
         return { layout(in_layout.get<ShapeType>(), output_type, in_layout.format) };
     }
 
-    virtual bool need_reset_input_memory(size_t) const {
+    virtual bool need_reset_input_memory(size_t /*unused*/) const {
         return false;
     }
 
@@ -552,7 +656,7 @@ private:
     void do_runtime_skip_permute();
     void do_runtime_skip_strided_slice();
     void do_runtime_skip_broadcast();
-    void do_runtime_in_place_concat();
+    void do_runtime_in_place_concat() const;
     void do_runtime_in_place_kv_cache();
     void do_runtime_in_place_crop();
     void do_runtime_skip_scatter_update();

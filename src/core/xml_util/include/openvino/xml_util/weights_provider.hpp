@@ -9,10 +9,7 @@
 #include <memory>
 
 #include "openvino/util/file_util.hpp"
-
-namespace ov {
-class AlignedBuffer;
-}  // namespace ov
+#include "openvino/util/memory.hpp"
 
 namespace ov::util {
 
@@ -33,7 +30,7 @@ public:
      * @param size Number of bytes to load.
      * @return Buffer containing the requested weights region.
      */
-    virtual std::shared_ptr<ov::AlignedBuffer> make_region(size_t offset, size_t size) = 0;
+    virtual std::shared_ptr<IMutableBuffer> make_region(size_t offset, size_t size) = 0;
 
     /**
      * @brief Returns the total size of the weights source in bytes.
@@ -43,9 +40,9 @@ public:
     virtual size_t size() const = 0;
 
     /**
-     * @brief Returns the path to the weights source when the provider is file-backed.
+     * @brief Returns the path of the weights file behind this provider, if any.
      *
-     * @return Path to the weights source, or an empty path if the provider is not file-backed.
+     * @return Path of the file the weights are read or were loaded from, or an empty path when there is none.
      */
     virtual std::filesystem::path path() const;
 };
@@ -59,8 +56,10 @@ public:
      * @brief Constructs a weights provider over an existing buffer.
      *
      * @param weights Buffer containing the full weights blob.
+     * @param origin_path Path of the weights file the buffer was loaded from (for example by memory mapping), or an
+     * empty path when the buffer has no file origin.
      */
-    explicit BufferWeightsProvider(std::shared_ptr<ov::AlignedBuffer> weights);
+    explicit BufferWeightsProvider(std::shared_ptr<IMutableBuffer> weights, std::filesystem::path origin_path = {});
 
     /**
      * @brief Returns a view of the requested region from the backing buffer.
@@ -69,7 +68,7 @@ public:
      * @param size Number of bytes to expose.
      * @return Buffer referencing the requested region.
      */
-    std::shared_ptr<ov::AlignedBuffer> make_region(size_t offset, size_t size) override;
+    std::shared_ptr<IMutableBuffer> make_region(size_t offset, size_t size) override;
 
     /**
      * @brief Returns the total size of the backing weights buffer in bytes.
@@ -78,8 +77,16 @@ public:
      */
     size_t size() const override;
 
+    /**
+     * @brief Returns the path of the weights file the buffer was loaded from.
+     *
+     * @return Path given at construction, or an empty path when the buffer has no file origin.
+     */
+    std::filesystem::path path() const override;
+
 private:
-    std::shared_ptr<ov::AlignedBuffer> m_weights;
+    std::shared_ptr<IMutableBuffer> m_weights;
+    std::filesystem::path m_origin_path{};
 };
 
 /**
@@ -114,7 +121,7 @@ public:
      * @param size Number of bytes to load.
      * @return Buffer containing the requested file region.
      */
-    std::shared_ptr<ov::AlignedBuffer> make_region(size_t offset, size_t size) override;
+    std::shared_ptr<IMutableBuffer> make_region(size_t offset, size_t size) override;
 
     /**
      * @brief Returns the total size of the weights file in bytes.
@@ -137,6 +144,6 @@ private:
     size_t m_weights_size{};
     ov::FileHandle m_weights_handle{ov::invalid_handle};
     // Cache of previously loaded weights regions, keyed by (offset, size) of the region in the weights file.
-    std::map<WeightsRegionKey, std::weak_ptr<ov::AlignedBuffer>> m_loaded_weights_regions;
+    std::map<WeightsRegionKey, std::weak_ptr<IMutableBuffer>> m_loaded_weights_regions;
 };
 }  // namespace ov::util

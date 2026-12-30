@@ -672,31 +672,6 @@ def test_serialize_rt_info(request, tmp_path):
     os.remove(bin_path)
 
 
-def test_serialize_node_rt_info_disable_fp16(request, tmp_path):
-    # "precise_0" is the legacy DisableFP16Compression RTTI key.
-    # serialize.cpp converts it into DisablePrecisionConversion before serialization.
-    core = Core()
-    xml_path, bin_path = create_filenames_for_ir(request.node.name, tmp_path)
-
-    param = ops.parameter(PartialShape([1, 3]), dtype=np.float32, name="data")
-    relu = ops.relu(param, name="relu_node")
-    model = Model(relu, [param], "TestModel")
-
-    with pytest.warns(DeprecationWarning, match="precise_0"):
-        relu.get_rt_info()["precise_0"] = ""
-    assert "precise_0" in relu.get_rt_info()
-
-    serialize(model, xml_path, bin_path)
-    res_model = core.read_model(model=xml_path, weights=bin_path)
-
-    for op in res_model.get_ops():
-        if op.get_friendly_name() == "relu_node":
-            assert "DisablePrecisionConversion_0" in op.get_rt_info()
-
-    os.remove(xml_path)
-    os.remove(bin_path)
-
-
 def make_enum_info():
     from enum import Enum
 
