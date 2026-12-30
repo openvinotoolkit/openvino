@@ -295,6 +295,8 @@ class TestSoftshrinkSpecialFloats(PytorchLayerTest):
             precision,
             ir_version,
         )
+
+
 class TestHardshrinkFloat16Rounding(PytorchLayerTest):
     def _prepare_input(self):
         return (np.array([1.2001953125, -1.2001953125], dtype=np.float16),)

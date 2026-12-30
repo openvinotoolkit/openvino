@@ -270,6 +270,7 @@ OP_CONVERTER(translate_sign);
 OP_CONVERTER(translate_size);
 OP_CONVERTER(translate_slice);
 OP_CONVERTER(translate_softmax);
+OP_CONVERTER(translate_softplus);
 OP_CONVERTER(translate_softshrink);
 OP_CONVERTER(translate_sort);
 OP_CONVERTER(translate_split_with_sizes);
@@ -778,7 +779,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::size", op::translate_size},
         {"aten::slice", op::quantizable_op<op::translate_slice>},
         {"aten::softmax", op::translate_softmax},
-        {"aten::softplus", op::translate_1to1_match_1_inputs<opset10::SoftPlus>},
+        {"aten::softplus", op::translate_softplus},
         {"aten::softshrink", op::optional_out<op::translate_softshrink, 2>},
         {"aten::softshrink_", op::inplace_op<op::translate_softshrink>},
         {"aten::sort", op::translate_sort},

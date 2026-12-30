@@ -176,7 +176,7 @@ std::map<std::string, device::ptr> ocl_device_detector::get_available_devices(vo
     return ret;
 }
 
-std::vector<device::ptr> ocl_device_detector::create_device_list() {
+static std::vector<cl_platform_id> get_platform_ids() {
     cl_uint num_platforms = 0;
     // Get number of platforms available
     cl_int error_code = clGetPlatformIDs(0, nullptr, &num_platforms);
@@ -197,9 +197,49 @@ std::vector<device::ptr> ocl_device_detector::create_device_list() {
     if (intel_platform != platform_ids.end()) {
         std::rotate(platform_ids.begin(), intel_platform, std::next(intel_platform));
     }
+    return platform_ids;
+}
 
+std::optional<device_info> ocl_device_detector::try_get_single_probe_device() {
+    try {
+        cl::Device candidate;
+        cl::Platform candidate_platform;
+        for (auto* const id : get_platform_ids()) {
+            cl::Platform platform(id);
+            std::vector<cl::Device> devices;
+            platform.getDevices(CL_DEVICE_TYPE_ALL, &devices);
+            for (const auto& device : devices) {
+                if (!does_device_match_config(device)) {
+                    continue;
+                }
+                if (candidate.get() != nullptr || device.getInfo<CL_DEVICE_VENDOR_ID>() != INTEL_VENDOR_ID) {
+                    return std::nullopt;
+                }
+                candidate = device;
+                candidate_platform = platform;
+            }
+        }
+
+        if (candidate.get() == nullptr || candidate.getInfo<CL_DEVICE_AVAILABLE>() == CL_FALSE ||
+            !getSubDevices(candidate).empty()) {
+            return std::nullopt;
+        }
+
+        const ocl_device probe_device(candidate, cl::Context(), candidate_platform, false);
+        const auto& info = probe_device.get_info();
+        if (info.pci_info == pci_bus_info{} || info.gfx_ver.major == 0) {
+            return std::nullopt;
+        }
+        return info;
+    } catch (const std::exception& ex) {
+        GPU_DEBUG_LOG << "Context-free device query failed: " << ex.what() << std::endl;
+        return std::nullopt;
+    }
+}
+
+std::vector<device::ptr> ocl_device_detector::create_device_list() {
     std::vector<device::ptr> supported_devices;
-    for (auto& id : platform_ids) {
+    for (auto* const id : get_platform_ids()) {
         cl::Platform platform = cl::Platform(id);
 
         try {
