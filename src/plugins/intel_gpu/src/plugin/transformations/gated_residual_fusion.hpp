@@ -6,6 +6,7 @@
 
 #include "openvino/pass/graph_rewrite.hpp"
 #include "openvino/pass/matcher_pass.hpp"
+#include "openvino/pass/pass.hpp"
 
 namespace ov::intel_gpu {
 
@@ -45,6 +46,11 @@ public:
 ///
 /// The gate `S` is consumed as an opaque [*, C] input; the `2 * Sigmoid(...)` that produces
 /// it stays outside the fused op.
+///
+/// Y and S are read as [*, D] and [*, C] with the leading dimensions of R. When a source has another rank (e.g. [T, D] tokens
+/// reshaped straight to [B, L, 1, D] once L is static), the op takes a Squeeze of the broadcast view instead: the same rows.
+/// The pass refuses to fuse when a static dimension shows that Y or S broadcasts over the rows of R. Dynamic dimensions are assumed
+/// equal: the WRITE kernel checks the row counts at run time.
 class GatedResidualWriteFusion : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("GatedResidualWriteFusion");
@@ -59,6 +65,35 @@ public:
         add_matcher<GatedResidualReadFusion>(systolic);
         add_matcher<GatedResidualWriteFusion>();
     }
+};
+
+/// @brief Merges the WRITE of one sub-layer with the READ that consumes its result into one WRITE_READ node.
+/// Saves one primitive (host-side scheduling) per sub-layer. Runs after ConvertGatedResidualScaleLayout, which converts READ nodes only.
+///
+///   before:                                 after:
+///   +---------------------+                 +-------------------------------+
+///   | WRITE(R, Y, S_prev) |                 | WRITE_READ(R, ..., Y, S_prev) |--> mixed [, S], R'
+///   +---------------------+                 +-------------------------------+
+///             | R'
+///             v
+///   +---------------------+
+///   | READ(R', ...)       |--> mixed [, S]
+///   +---------------------+
+///
+/// The node has the inputs of the READ (its residual input is R) followed by Y and S_prev, and the outputs of the READ followed by R'.
+/// Other consumers of the WRITE's result read R' from the merged node.
+///
+/// The pass fuses only when:
+///   * the READ's residual input is output 0 of a WRITE (the only output of a WRITE);
+///   * both have the same branch count C and hidden size D, so the merged node has one geometry;
+///   * no other input of the READ depends on the WRITE's result (the merged node would feed itself);
+///   * the merged node's READ and R' output shapes are compatible with the replaced nodes' shapes.
+///
+/// It is a ModelPass because the rewrite changes nodes outside the matched READ: the other consumers of the WRITE.
+class GatedResidualWriteReadFusion : public ov::pass::ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("GatedResidualWriteReadFusion");
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
 };
 
 }  // namespace ov::intel_gpu

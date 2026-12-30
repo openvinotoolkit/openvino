@@ -27,7 +27,15 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "common_test_utils/test_constants.hpp"
+#include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
+
+inline bool supports_ocl_remote_context() {
+    ov::Core core;
+    const auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+    return context.is<ov::intel_gpu::ocl::ClContext>();
+}
 
 namespace {
 template <typename T>

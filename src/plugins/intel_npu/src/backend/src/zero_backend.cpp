@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "intel_npu/config/options.hpp"
-#include "zero_device.hpp"
+#include "zero_engine_device.hpp"
 
 namespace intel_npu {
 
@@ -16,7 +16,7 @@ ZeroEngineBackend::ZeroEngineBackend() : _logger("ZeroEngineBackend", Logger::gl
 
     _initStruct = ZeroInitStructsHolder::getInstance();
 
-    auto device = std::make_shared<ZeroDevice>(_initStruct);
+    auto device = std::make_shared<ZeroEngineDevice>(_initStruct);
     _devices.emplace(std::make_pair(device->getName(), device));
     _logger.debug("ZeroEngineBackend - initialize completed");
 }
@@ -26,7 +26,7 @@ uint32_t ZeroEngineBackend::getDriverVersion() const {
 }
 
 uint32_t ZeroEngineBackend::getGraphExtVersion() const {
-    return _initStruct->getGraphExtVersion();
+    return _initStruct->getGraphDdiTable().version();
 }
 
 bool ZeroEngineBackend::isCommandQueueExtSupported() const {
@@ -41,7 +41,11 @@ bool ZeroEngineBackend::isContextExtSupported() const {
     return _initStruct->isContextExtSupported();
 }
 
-const std::shared_ptr<IDevice> ZeroEngineBackend::getDevice() const {
+bool ZeroEngineBackend::isCommandQueueQosExtSupported() const {
+    return _initStruct->isCommandQueueQosSupported();
+}
+
+const std::shared_ptr<IEngineDevice> ZeroEngineBackend::getDevice() const {
     if (_devices.empty()) {
         _logger.debug("ZeroEngineBackend - getDevice() returning empty list");
         return {};
@@ -51,7 +55,7 @@ const std::shared_ptr<IDevice> ZeroEngineBackend::getDevice() const {
     }
 }
 
-const std::shared_ptr<IDevice> ZeroEngineBackend::getDevice(const std::string& name) const {
+const std::shared_ptr<IEngineDevice> ZeroEngineBackend::getDevice(const std::string& name) const {
     // sanity check. are we off-device?
     // return empty device for off-device compilation case
     if (_devices.empty()) {

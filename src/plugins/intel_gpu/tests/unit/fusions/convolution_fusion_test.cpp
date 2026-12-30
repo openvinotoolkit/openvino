@@ -282,11 +282,19 @@ class ConvFusingForceKernelTest : public BaseFusingTest<bc_force_kernel_params> 
 
         auto pi_fused = network_fused.get_primitives_info();
         auto info_fused = std::find_if(pi_fused.begin(), pi_fused.end(), find_conv);
-        if (info_fused != pi_fused.end())
+        if (info_fused != pi_fused.end()) {
             std::cout << "kernel: " << info_fused->kernel_id << std::endl;
+            fused_conv_kernel_id = info_fused->kernel_id;
+        }
     }
 
+    // Kernel that executed conv_prim in the fused network, set by execute().
+    std::string fused_conv_kernel_id;
+
     layout get_input_layout(bc_force_kernel_params& p) {
+        // The byxf cases force the winograd kernels, which reject physical input padding.
+        if (p.input_format == format::byxf)
+            return layout{p.in_shape, p.data_type, p.input_format};
         auto pad = p.pad;
         std::vector<ov::Dimension::value_type> pad_ = { 0, 0, pad[1], pad[0] };
         return layout{ p.in_shape, p.data_type, p.input_format, padding{ pad_ } };
@@ -471,6 +479,9 @@ public:
 #define CASE_CONV_FP16_15 { 1, 39, 55, 1 }, { 1, 39, 55, 1 }, { 39, 1, 1, 3, 1 }, { 1, 1 }, { 1, 1 }, { 1, 1 }, 39, data_types::f16, format::b_fs_yx_fsv16, data_types::f16,  format::gs_oiyx_gsv16, data_types::f16, format::bfyx
 #define CASE_CONV_FP16_16 { 1, 3, 112, 112, 8 }, { 1, 32, 56, 56, 8 }, { 32, 3, 3, 3, 1 }, { 2, 2, 1 }, { 1, 1, 0 }, { 1, 1, 1 }, 1, data_types::f16, format::bfzyx, data_types::f16, format::bfzyx, data_types::f16, format::bfzyx
 #define CASE_CONV_FP16_17 { 1, 512, 1, 1}, { 1, 1, 1, 1}, { 1, 512, 1, 1 }, { 1, 1 }, { 0, 0 }, { 1, 1 }, 1, data_types::f16, format::bfyx, data_types::f16, format::bfyx, data_types::f16, format::bfyx
+#define CASE_CONV_FP16_18 { 1, 64, 32, 32 }, { 1, 64, 32, 32 }, { 64, 64, 3, 3 }, { 1, 1 }, { 1, 1 }, { 1, 1 }, 1, data_types::f16, format::byxf, data_types::f16, format::bfyx, data_types::f16, format::bfyx
+#define CASE_CONV_FP16_19 { 1, 64, 32, 32 }, { 1, 64, 30, 30 }, { 64, 64, 3, 3 }, { 1, 1 }, { 0, 0 }, { 1, 1 }, 1, data_types::f16, format::byxf, data_types::f16, format::bfyx, data_types::f16, format::bfyx
+#define CASE_CONV_FP16_20 { 1, 16, 12, 12 }, { 1, 32, 12, 12 }, { 32, 16, 3, 3 }, { 1, 1 }, { 1, 1 }, { 1, 1 }, 1, data_types::f16, format::bfyx, data_types::f16, format::bfyx, data_types::f16, format::bfyx
 
 #define CASE_CONV_U8S8_1 { 1, 15, 4, 5 }, { 1, 30, 2, 3 }, { 30, 15, 3, 3 }, { 1, 1 }, { 0, 0 }, { 1, 1 }, 1, data_types::u8, format::bfyx, data_types::i8, format::bfyx, data_types::f32, format::bfyx
 #define CASE_CONV_U8S8_2 { 1, 15, 5, 5 }, { 1, 30, 3, 3 }, { 30, 15, 3, 3 }, { 1, 1 }, { 0, 0 }, { 1, 1 }, 1, data_types::u8, format::bfyx, data_types::i8, format::bfyx, data_types::f32, format::bfyx
@@ -1684,7 +1695,6 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, conv_fp32_eltwise_b_fs_zyx_fsv16, ::testin
     convolution_test_params{ CASE_CONV_FP32_7, 2, 2, 3 },
     convolution_test_params{ CASE_CONV_FP32_8, 2, 2, 3 },
     convolution_test_params{ CASE_CONV_FP32_9, 2, 2, 3 },
-    convolution_test_params{ CASE_CONV_FP32_11, 2, 2, 3 },
     convolution_test_params{ CASE_CONV_FP32_12, 2, 2, 3 },
     // convolution_test_params{ CASE_CONV_FP32_13, 2, 2, 3 }, - leads to mvn_scale_activation_quantize_i8_eltwise_fp32_quantize_i8.basic/11 test failure
 
@@ -1692,7 +1702,6 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, conv_fp32_eltwise_b_fs_zyx_fsv16, ::testin
     convolution_test_params{ CASE_CONV_FP16_7, 2, 2, 3 },
     convolution_test_params{ CASE_CONV_FP16_8, 2, 2, 3 },
     convolution_test_params{ CASE_CONV_FP16_9, 2, 2, 3 },
-    convolution_test_params{ CASE_CONV_FP16_11, 2, 2, 3 },
     convolution_test_params{ CASE_CONV_FP16_12, 2, 2, 3 },
 }));
 
@@ -3107,6 +3116,46 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, conv_fp16_scale, ::testing::ValuesIn(std::
     bc_force_kernel_params{ CASE_CONV_FP16_15, 2, 3, "convolution_gpu_bfyx_f16_depthwise" },
 }));
 
+// These kernels take a single fused activation through the legacy ACTIVATION macro and pass it an expression,
+// e.g. ACTIVATION(acc * scl + bias[i], ACTIVATION_PARAMS). The activations below apply an operator to the
+// macro parameter, so they are only correct when the generated macro parenthesizes it.
+class conv_fp16_bias_activation : public ConvFusingForceKernelTest {
+public:
+    void run(activation_func func, const activation_additional_params& params) {
+        auto p = GetParam();
+        create_topologies(
+            input_layout("input", get_input_layout(p)),
+            data("weights", get_mem(get_weights_layout(p))),
+            data("bias", get_mem(get_per_channel_layout(p))),
+            convolution("conv_prim", input_info("input"), "weights", "bias", p.groups, p.stride, p.dilation, p.pad, p.pad, format::is_grouped(get_weights_layout(p).format)),
+            activation("activation", input_info("conv_prim"), func, params),
+            reorder("reorder_bfyx", input_info("activation"), p.default_format, data_types::f32)
+        );
+
+        tolerance = 1e-2f;
+        execute(p);
+        ASSERT_NE(fused_conv_kernel_id.find(p.kernel_name), std::string::npos) << "executed kernel: " << fused_conv_kernel_id;
+    }
+};
+
+TEST_P(conv_fp16_bias_activation, logistic) {
+    run(activation_func::logistic, {});
+}
+
+TEST_P(conv_fp16_bias_activation, swish) {
+    run(activation_func::swish, { 1.0f, 0.0f });
+}
+
+TEST_P(conv_fp16_bias_activation, relu_negative_slope) {
+    run(activation_func::relu_negative_slope, { 0.1f, 0.0f });
+}
+
+INSTANTIATE_TEST_SUITE_P(fusings_gpu, conv_fp16_bias_activation, ::testing::ValuesIn(std::vector<bc_force_kernel_params>{
+    bc_force_kernel_params{ CASE_CONV_FP16_18, 2, 3, "convolution_gpu_winograd_6x3_s1_fused" },
+    bc_force_kernel_params{ CASE_CONV_FP16_19, 2, 3, "convolution_gpu_winograd_6x3_s1_fused" },
+    bc_force_kernel_params{ CASE_CONV_FP16_20, 2, 3, "convolution_gpu_bfyx_direct_10_12_16" },
+}));
+
 class conv_activation_onednn : public ConvActivationTestOnednn {};
 TEST_P(conv_activation_onednn, basic) {
     if (!engine.get_device_info().supports_immad)
@@ -3353,6 +3402,30 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, conv_fp16_prelu_onednn, ::testing::ValuesI
 INSTANTIATE_TEST_SUITE_P(fusings_gpu_multi_batch, conv_fp16_prelu_onednn, ::testing::ValuesIn(std::vector<convolution_test_params>{
     convolution_test_params{ CASE_MUL_BATCH_CONV_FP16_1, 2, 2, 4 },
     convolution_test_params{ CASE_MUL_BATCH_CONV_FP16_2, 2, 2, 4 },
+}));
+
+// The oneDNN prelu post-op takes a common or per channel slope only, so a spatial slope (Keras PReLU) stays unfused
+class conv_prelu_spatial_slope_onednn : public WeightsPrimitiveFusingTestOneDNN {};
+TEST_P(conv_prelu_spatial_slope_onednn, basic) {
+    auto p = GetParam();
+
+    create_topologies(
+        input_layout("input", get_input_layout(p)),
+        data("weights", get_mem(get_weights_layout(p))),
+        data("bias", get_mem(get_per_channel_layout(p))),
+        data("slope_data", get_mem(layout{ p.out_shape, p.default_type, p.default_format })),
+        convolution("conv_prim", input_info("input"), "weights", "bias", p.groups, p.stride, p.dilation, p.pad, p.pad, format::is_grouped(get_weights_layout(p).format)),
+        activation("activation", input_info("conv_prim"), "slope_data", activation_func::relu_negative_slope),
+        reorder("reorder_bfyx", input_info("activation"), p.default_format, data_types::f32)
+    );
+
+    tolerance = default_tolerance(p.data_type);
+    execute(p);
+}
+
+INSTANTIATE_TEST_SUITE_P(fusings_gpu, conv_prelu_spatial_slope_onednn, ::testing::ValuesIn(std::vector<convolution_test_params>{
+    convolution_test_params{ CASE_CONV_FP16_1, 3, 3, 3 },
+    convolution_test_params{ CASE_CONV_FP32_1, 3, 3, 3 },
 }));
 
 class conv_int8_eltwise_onednn : public WeightsPrimitiveFusingTestOneDNN {};

@@ -8,7 +8,9 @@
 
 #include <tuple>
 
+#include "common_test_utils/ov_test_utils.hpp"
 #include "embedding/redirect_new_kv_to_output.hpp"
+#include "llm_compiled_model_utils.hpp"
 #include "llm_pass_test_fixture.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
@@ -445,4 +447,90 @@ INSTANTIATE_TEST_SUITE_P(ShapeOfVersions,
                          OptimizeValueTensorsDynamicShapeTest,
                          ::testing::Combine(::testing::Bool(), ::testing::Bool(), ::testing::Values(0, 1, 2)));
 
+// The prefill SDPA mask is added in f32 (HighPrecisionAttr), except for the boolean mask of the dense QSA SDPA: it is a
+// 0/-inf selection, exact in f16. A float mask of that SDPA and the boolean mask of any other SDPA keep the attribute,
+// and the generate model never gets it. The reference is the same decomposition without the attribute, with the
+// attribute set on the mask where it is expected.
+class OptimizeValueTensorsMaskPrecisionTest : public TransformationTestsF,
+                                              public ::testing::WithParamInterface<std::tuple<bool, bool, bool>> {
+protected:
+    bool prefill() const {
+        return std::get<0>(GetParam());
+    }
+
+    bool expects_high_precision() const {
+        const auto [is_prefill, dense_qsa, boolean_mask] = GetParam();
+        return is_prefill && !(dense_qsa && boolean_mask);
+    }
+
+    std::shared_ptr<ov::Model> build_model() const {
+        const auto [is_prefill, dense_qsa, boolean_mask] = GetParam();
+        auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 2, 3, 4});
+        auto key = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 2, 5, 4});
+        auto value = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 2, 5, 4});
+        auto mask = std::make_shared<ov::op::v0::Parameter>(boolean_mask ? ov::element::boolean : ov::element::f32,
+                                                            ov::Shape{1, 1, 3, 5});
+        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(query, key, value, mask, false);
+        if (dense_qsa) {
+            sdpa->get_rt_info()["NPUW_QSA_DENSE_SDPA"] = true;
+        }
+        return std::make_shared<ov::Model>(ov::OutputVector{sdpa->output(0)},
+                                           ov::ParameterVector{query, key, value, mask});
+    }
+
+    // the input of the Add that feeds the only Softmax of the decomposed SDPA
+    static ov::Output<ov::Node> softmax_mask(const std::shared_ptr<ov::Model>& decomposed) {
+        ov::Output<ov::Node> mask;
+        size_t softmaxes = 0;
+        for (const auto& op : decomposed->get_ordered_ops()) {
+            if (auto softmax = ov::as_type_ptr<ov::op::v8::Softmax>(op)) {
+                const auto add = softmax->input_value(0).get_node_shared_ptr();
+                OPENVINO_ASSERT(ov::is_type<ov::op::v1::Add>(add));
+                mask = add->input_value(1);
+                ++softmaxes;
+            }
+        }
+        OPENVINO_ASSERT(softmaxes == 1u);
+        return mask;
+    }
+
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::npuw::util::OptimizeValueTensors>(prefill());
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (HasFatalFailure()) {
+            return;
+        }
+        // the comparison of the runtime keys cannot see an attribute that the reference does not have
+        const auto& attributes = softmax_mask(model).get_rt_info();
+        EXPECT_EQ(attributes.count(ov::npuw::util::HighPrecisionAttr::get_type_info_static()) > 0,
+                  expects_high_precision());
+    }
+};
+
+TEST_P(OptimizeValueTensorsMaskPrecisionTest, HighPrecisionAttributeOfTheAttentionMask) {
+    model = build_model();
+
+    model_ref = build_model();
+    ov::npuw::util::OptimizeValueTensors(false).run_on_model(model_ref);
+    if (expects_high_precision()) {
+        ov::npuw::util::HighPrecisionAttr attr;
+        attr.compute_precision_type = ov::element::f32;
+        softmax_mask(model_ref).get_rt_info()[ov::npuw::util::HighPrecisionAttr::get_type_info_static()] = attr;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(PrefillAndGenerate,
+                         OptimizeValueTensorsMaskPrecisionTest,
+                         ::testing::Combine(::testing::Bool(), ::testing::Bool(), ::testing::Bool()),
+                         [](const ::testing::TestParamInfo<OptimizeValueTensorsMaskPrecisionTest::ParamType>& info) {
+                             const auto prefill = std::get<0>(info.param);
+                             const auto dense_qsa = std::get<1>(info.param);
+                             const auto boolean_mask = std::get<2>(info.param);
+                             return std::string(prefill ? "Prefill" : "Generate") +
+                                    (dense_qsa ? "_DenseQSA" : "_Other") + (boolean_mask ? "_BoolMask" : "_FloatMask");
+                         });
 }  // namespace

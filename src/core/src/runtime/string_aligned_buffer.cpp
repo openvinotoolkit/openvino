@@ -57,7 +57,7 @@ void aux_unpack_string_tensor(const char* const data,
                                                               alignment,
                                                               initialize);
 
-    std::string* strings = static_cast<std::string*>(string_buffer->get_ptr());
+    std::string* strings = string_buffer->data_as<std::string>();
 
     const header_element_t* begin_offsets = header + 1;
     const header_element_t* end_offsets = header + 2;
@@ -120,7 +120,7 @@ void aux_get_header(const std::shared_ptr<ov::StringAlignedBuffer>& string_align
     header += 2;
     size_t current_string_end = 0;
 
-    auto strings = reinterpret_cast<std::string*>(string_aligned_buffer_ptr->get_ptr());
+    auto strings = string_aligned_buffer_ptr->data_as<std::string>();
 
     for (size_t idx = 0; idx < strings_count; ++idx, ++header, ++strings) {
         current_string_end += strings->size();
@@ -138,7 +138,7 @@ void aux_get_raw_string_by_index(const std::shared_ptr<ov::StringAlignedBuffer>&
     OPENVINO_ASSERT(string_aligned_buffer_ptr, "StringAlignedBuffer pointer is nullptr");
     OPENVINO_ASSERT(string_ind < string_aligned_buffer_ptr->get_num_elements(),
                     "Incorrect packed string tensor format: no batch size in the packed string tensor");
-    const auto strings = string_aligned_buffer_ptr->get_ptr<const std::string>();
+    const auto strings = string_aligned_buffer_ptr->data_as<const std::string>();
     raw_string_ptr = strings[string_ind].data();
     raw_string_size = strings[string_ind].size();
 }
@@ -156,13 +156,13 @@ StringAlignedBuffer::StringAlignedBuffer(size_t num_elements, size_t byte_size, 
                     m_num_elements,
                     " std::string objects");
     if (initialize) {
-        std::uninitialized_fill_n(get_ptr<std::string>(), m_num_elements, std::string{});
+        std::uninitialized_fill_n(data_as<std::string>(), m_num_elements, std::string{});
     }
 }
 
 StringAlignedBuffer::~StringAlignedBuffer() {
     if (m_aligned_buffer) {
-        const auto first = get_ptr<std::string>();
+        const auto first = data_as<std::string>();
         for_each(first, first + m_num_elements, [](std::string& s) {
             using std::string;
             s.~string();
@@ -171,7 +171,7 @@ StringAlignedBuffer::~StringAlignedBuffer() {
 }
 
 SharedStringAlignedBuffer::SharedStringAlignedBuffer(char* ptr, size_t size) {
-    m_aligned_buffer = ptr;
+    m_aligned_buffer = reinterpret_cast<std::byte*>(ptr);
     m_byte_size = size;
     m_num_elements = size / ov::element::string.size();
 }

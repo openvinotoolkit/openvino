@@ -755,6 +755,11 @@ struct Equal<std::shared_ptr<Constant>> {
             return false;
         }
 
+        // Empty optional inputs can have a dynamic element type, which cannot be cast.
+        if (shape_size(lhs->get_shape()) == 0 && shape_size(rhs->get_shape()) == 0) {
+            return true;
+        }
+
         switch (lhs_t) {
         case ov::element::Type_t::u1: {
             const auto lhs_v = static_cast<const uint8_t*>(lhs->get_data_ptr());
@@ -976,7 +981,7 @@ private:
     template <typename AttrValue>
     void verify(const std::string& name, const AttrValue& attr_value);
 
-    void verify_mem_buf(const std::string& name, const std::shared_ptr<ov::AlignedBuffer>& buffer);
+    void verify_mem_buf(const std::string& name, const std::shared_ptr<ov::util::IMutableBuffer>& buffer);
     void verify_string_aligned_buffer(const std::string& name, const std::shared_ptr<ov::StringAlignedBuffer>& buffer);
 
     using ModelAccessor = ov::ValueAccessor<std::shared_ptr<ov::Model>>;
