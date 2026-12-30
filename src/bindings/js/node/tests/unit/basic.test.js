@@ -292,6 +292,10 @@ describe("ov basic tests.", () => {
       assert.ok(compiledModel.output() instanceof ov.ConstOutput);
     });
 
+    it("does not expose setNames() on compiled model outputs", () => {
+      assert.strictEqual(compiledModel.output().setNames, undefined);
+    });
+
     it("output() methods/properties", () => {
       modelLike.forEach((obj) => {
         assert.strictEqual(obj.outputs.length, 1);
@@ -311,6 +315,9 @@ describe("ov basic tests.", () => {
         assert.throws(() => obj.output("nonexistent_output"), /nonexistent_output/);
         assert.throws(() => obj.output(1e9), Error);
         assert.throws(() => obj.output(-1), Error);
+        assert.throws(() => obj.output(2 ** 32), Error);
+        assert.throws(() => obj.output(0.7), Error);
+        assert.throws(() => obj.output(NaN), Error);
       });
     });
 
@@ -333,6 +340,28 @@ describe("ov basic tests.", () => {
       assert.ok(compiledModel.input() instanceof ov.ConstOutput);
     });
 
+    it("sets model input names", () => {
+      const input = model.input();
+      input.setNames(["renamed_input"]);
+
+      assert.strictEqual(input.anyName, "renamed_input");
+      assert.strictEqual(model.input("renamed_input").anyName, "renamed_input");
+
+      input.setNames(["replacement_input"]);
+      assert.strictEqual(input.anyName, "replacement_input");
+      assert.throws(() => model.input("renamed_input"), /renamed_input/);
+
+      input.setNames([]);
+      assert.throws(() => input.anyName);
+    });
+
+    it("validates model input names", () => {
+      assert.throws(() => model.input().setNames("renamed_input"), /must be of type Array/);
+      assert.throws(() => model.input().setNames(["valid", 1]), /must contain only strings/);
+      assert.throws(() => model.input().setNames(["a"], 1), /expects exactly one array argument/);
+      assert.throws(() => new ov.Output().setNames(["a"]));
+    });
+
     it("input() methods/properties", () => {
       modelLike.forEach((obj) => {
         assert.strictEqual(typeof obj.input(), "object");
@@ -353,6 +382,9 @@ describe("ov basic tests.", () => {
         assert.throws(() => obj.input("nonexistent_input"), /nonexistent_input/);
         assert.throws(() => obj.input(1e9), Error);
         assert.throws(() => obj.input(-1), Error);
+        assert.throws(() => obj.input(2 ** 32), Error);
+        assert.throws(() => obj.input(0.7), Error);
+        assert.throws(() => obj.input(NaN), Error);
       });
     });
 
