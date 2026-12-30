@@ -5,6 +5,7 @@
 #include "shared_test_classes/subgraph/shared_matmul_gather_weights_decompression.hpp"
 
 #include "common_test_utils/test_constants.hpp"
+#include "utils/precision_support.h"
 
 using namespace ov::test;
 
@@ -12,6 +13,18 @@ namespace {
 TEST_P(SharedMatmulAndGatherWeightsDecompression, CompareWithRefs) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
     run();
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::intel_cpu::hasAvx2Support() && ov::element::Type(std::get<2>(GetParam())).is_integral_number()) {
+        const auto results = compiledModel.get_runtime_model()->get_results();
+        ASSERT_EQ(results.size(), 2);
+        const auto gather = results[0]->get_input_node_shared_ptr(0);
+        EXPECT_EQ(gather->get_input_element_type(0), std::get<2>(GetParam()));
+        const auto matmul = results[1]->get_input_node_shared_ptr(0);
+        ASSERT_GE(matmul->get_input_size(), 2);
+        EXPECT_EQ(matmul->get_input_element_type(1), matmul->get_input_element_type(0));
+        return;
+    }
+#endif
     check_results();
 }
 
@@ -19,7 +32,10 @@ const std::vector<GatherDecompressionShapeParams> input_shapes = {
     {{128, 256}, {{}, {{256, 256}}}, 1, 0},
     {{128, 256}, {{}, {{256, 256}}}, 1, 0, 16},
 };
-const std::vector<ElementType> weights_precisions = {ov::element::u8, ov::element::u4, ov::element::i4};
+const std::vector<ElementType> weights_precisions = {ov::element::u8,
+                                                     ov::element::u4,
+                                                     ov::element::i4,
+                                                     ov::element::u3};
 const std::vector<ElementType> decompression_precisions = {ov::element::f32};
 const std::vector<ov::test::utils::DecompressionType> decompression_subtract_types = {
     ov::test::utils::DecompressionType::full,

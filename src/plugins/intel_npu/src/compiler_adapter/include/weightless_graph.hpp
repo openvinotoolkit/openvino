@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "graph.hpp"
+#include "intel_npu/common/iprofiling_decoder.hpp"
 #include "intel_npu/utils/zero/zero_tensor.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/runtime/iremote_context.hpp"
@@ -29,7 +30,7 @@ namespace intel_npu {
  */
 class WeightlessGraph final : public Graph {
 public:
-    WeightlessGraph(const std::shared_ptr<ZeGraphExtWrappers>& zeGraphExt,
+    WeightlessGraph(const std::shared_ptr<ZeroGraphExtWrappers>& zeGraphExt,
                     const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct,
                     const GraphDescriptor& mainGraphDesc,
                     NetworkMetadata mainMetadata,
@@ -41,12 +42,12 @@ public:
                                  std::shared_ptr<const ov::Model>,
                                  std::pair<std::string, std::shared_ptr<ov::ICore>>>&& weightsSource,
                     const bool blobIsPersistent = false,
-                    const std::optional<std::string>& compatibilityDescriptor = std::nullopt);
+                    const std::optional<std::string>& compatibilityDescriptor = std::nullopt,
+                    const std::shared_ptr<IProfilingDecoder>& profilingDecoder = nullptr);
 
-    /**
-     * @brief The main schedule along with the weights initialization ones are exported.
-     */
-    std::pair<uint64_t, std::optional<std::vector<uint64_t>>> export_blob(std::ostream& stream) const override;
+    std::vector<uint64_t> export_init_blobs(const ov::runtime::hsm::SectionSink& sink) const override;
+
+    size_t get_number_of_inits() const override;
 
     GraphKind get_kind() const override {
         return GraphKind::Weightless;

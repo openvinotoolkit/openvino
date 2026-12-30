@@ -7,6 +7,8 @@ set(GPU_RUNTIME_MAIN_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/device.cpp
     ${CMAKE_CURRENT_LIST_DIR}/device_query.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dispatch_probe.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/driver_dev_id.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/driver_dev_id.hpp
     ${CMAKE_CURRENT_LIST_DIR}/engine.cpp
     ${CMAKE_CURRENT_LIST_DIR}/engine_configuration.cpp
     ${CMAKE_CURRENT_LIST_DIR}/event.cpp
@@ -16,6 +18,9 @@ set(GPU_RUNTIME_MAIN_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/memory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/memory_pool.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mp/communication_backend.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mp/communication_backend.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/mp/communicator.hpp
     ${CMAKE_CURRENT_LIST_DIR}/runtime_common.hpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_predictor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/stream.cpp
@@ -61,6 +66,16 @@ set(GPU_RUNTIME_OCL_SYCL_SOURCES
 )
 
 set(GPU_RUNTIME_ZE_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/collective_options.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/group_state.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/group_state.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/l0_p2p_backend.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/l0_p2p_backend.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/mp_l0_shared_context.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/mp_l0_shared_context.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/mp_profiling.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/rank_communicator.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/rank_communicator.hpp
     ${CMAKE_CURRENT_LIST_DIR}/ze/ze_base_event.hpp
     ${CMAKE_CURRENT_LIST_DIR}/ze/ze_base_event_factory.hpp
     ${CMAKE_CURRENT_LIST_DIR}/ze/ze_command_list.cpp
@@ -103,13 +118,6 @@ set(GPU_RUNTIME_ZE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ze/ze_stream.hpp
 )
 
-set(GPU_RUNTIME_ZE_COMPUTE_RUNTIME_HEADERS
-    ${CMAKE_CURRENT_LIST_DIR}/ze/compute_runtime/ze_intel_gpu.h
-    ${CMAKE_CURRENT_LIST_DIR}/ze/compute_runtime/ze_stypes.h
-    ${CMAKE_CURRENT_LIST_DIR}/ze/compute_runtime/zex_common.h
-    ${CMAKE_CURRENT_LIST_DIR}/ze/compute_runtime/zex_event.h
-)
-
 set(GPU_RUNTIME_SYCL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sycl/sycl_base_event.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sycl/sycl_base_kernel.cpp
@@ -135,6 +143,16 @@ set(GPU_RUNTIME_SYCL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sycl/sycl_user_event.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sycl/sycl_user_event.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sycl/sycl_wrapper.hpp
+)
+
+set(GPU_RUNTIME_SYCL_INTEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sycl/intel/sycl_kernel_builder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sycl/intel/sycl_kernel_builder.hpp
+)
+
+set(GPU_RUNTIME_SYCL_NVIDIA_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/sycl/nvidia/sycl_kernel_builder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sycl/nvidia/sycl_kernel_builder.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sycl/nvidia/sycl_ptx_kernel.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sycl/nvidia/sycl_ptx_kernel.hpp
 )

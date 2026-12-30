@@ -18,6 +18,9 @@ using namespace ::tests;
 namespace {
 // Floating-point data types the strided_slice tests are parametrized over.
 using slice_data_types = ::testing::Types<float, ov::float16, ov::bfloat16>;
+// Variants that only change how begin/end/stride are supplied (constants, 4 inputs, i32 indices) run the same
+// ref kernel as strided_slice_gpu, so bf16 (same element size as f16, no dtype-specific kernel code) is covered there.
+using slice_data_types_no_bf16 = ::testing::Types<float, ov::float16>;
 
 // Produces readable type suffixes (f32/f16/bf16) for the generated typed tests.
 struct slice_type_names {
@@ -2522,7 +2525,7 @@ public:
     }
 };
 
-TYPED_TEST_SUITE(strided_slice_gpu_four_inputs, slice_data_types, slice_type_names);
+TYPED_TEST_SUITE(strided_slice_gpu_four_inputs, slice_data_types_no_bf16, slice_type_names);
 
 class strided_slice_gpu_i8: public ::testing::Test {
 public:
@@ -2902,32 +2905,14 @@ TYPED_TEST(strided_slice_gpu, test_2x2x2x2_full_pad_cached) {
     this->test_2x2x2x2_full_pad(true);
 }
 
+// begin_mask / end_mask are serialized with the impl. The tests below are the only cached ones with non-empty
+// begin_mask/end_mask (together with begin/end/strides constants in the _constants fixture).
 TYPED_TEST(strided_slice_gpu, test_2x2x2x2_ignore_cached) {
     this->test_2x2x2x2_ignore(true);
 }
 
 TYPED_TEST(strided_slice_gpu_constants, test_2x2x2x2_ignore_cached) {
     this->test_2x2x2x2_ignore(true);
-}
-
-TYPED_TEST(strided_slice_gpu, test_2x2x2x2_single_cached) {
-    this->test_2x2x2x2_single(true);
-}
-
-TYPED_TEST(strided_slice_gpu_constants, test_2x2x2x2_single_cached) {
-    this->test_2x2x2x2_single(true);
-}
-
-TYPED_TEST(strided_slice_gpu, test_2x2x4x3_stride_cached) {
-    this->test_2x2x4x3_stride(true);
-}
-
-TYPED_TEST(strided_slice_gpu_constants, test_2x2x4x3_stride_cached) {
-    this->test_2x2x4x3_stride(true);
-}
-
-TYPED_TEST(strided_slice_gpu, test_2x2x4x4_part_stride_cached) {
-    this->test_2x2x4x4_part_stride(true);
 }
 
 TYPED_TEST(strided_slice_gpu_constants, test_2x2x4x4_part_stride_cached) {
@@ -2946,26 +2931,6 @@ TYPED_TEST(strided_slice_gpu_four_inputs, test_2x2x4x1_new_axis_mask_cached) {
     this->test_2x2x4x1_new_axis_mask(true);
 }
 
-TYPED_TEST(strided_slice_gpu, test_2x2x1x1_new_axis_mask_2_cached) {
-    this->test_2x2x1x1_new_axis_mask_2(true);
-}
-
-TYPED_TEST(strided_slice_gpu_constants, test_2x2x1x1_new_axis_mask_2_cached) {
-    this->test_2x2x1x1_new_axis_mask_2(true);
-}
-
-TYPED_TEST(strided_slice_gpu_four_inputs, test_2x2x1x1_new_axis_mask_2_cached) {
-    this->test_2x2x1x1_new_axis_mask_2(true);
-}
-
-TYPED_TEST(strided_slice_gpu, test_2x2x1x1_cached) {
-    this->test_2x2x1x1(true);
-}
-
-TYPED_TEST(strided_slice_gpu_constants, test_2x2x1x1_cached) {
-    this->test_2x2x1x1(true);
-}
-
 TYPED_TEST(strided_slice_gpu, test_2x2x2x1x1_cached) {
     this->test_2x2x2x1x1(true);
 }
@@ -2976,14 +2941,6 @@ TYPED_TEST(strided_slice_gpu_constants, test_2x2x2x1x1_cached) {
 
 TEST_F(strided_slice_gpu_i8, test_2x2x2x1x1_cached) {
     this->test_2x2x2x1x1(true);
-}
-
-TYPED_TEST(strided_slice_gpu, test_2x2x2x1x1_2_cached) {
-    this->test_2x2x2x1x1_2(true);
-}
-
-TYPED_TEST(strided_slice_gpu_constants, test_2x2x2x1x1_2_cached) {
-    this->test_2x2x2x1x1_2(true);
 }
 
 TYPED_TEST(strided_slice_gpu_i32_indices, test_1x1x1x8x1_new_axis_5d_cached) {
@@ -3002,26 +2959,7 @@ TYPED_TEST(strided_slice_gpu, test_2x2x2x2_full_negative_stride_pad_cached) {
     this->test_2x2x2x2_full_negative_stride_pad(true);
 }
 
-TYPED_TEST(strided_slice_gpu_constants, test_2x2x2x2_full_negative_stride_f_axis_cached) {
-    this->test_2x2x2x2_full_negative_stride_f_axis(true);
-}
-
-TYPED_TEST(strided_slice_gpu_constants, test_2x2x2x2_full_negative_stride_negative_begin_f_axis_cached) {
-    this->test_2x2x2x2_full_negative_stride_negative_begin_f_axis(true);
-}
-
-TYPED_TEST(strided_slice_gpu_constants, test_2x2x2x2_full_negative_stride_f_axis_clamp_cached) {
-    this->test_2x2x2x2_full_negative_stride_f_axis_clamp(true);
-}
-
-TYPED_TEST(strided_slice_gpu, test_2x2x2x1x1_2_negative_all_cached) {
-    this->test_2x2x2x1x1_2_negative_all(true);
-}
 #endif
-TYPED_TEST(strided_slice_gpu_constants, test_2x2x2x1x1_2_negative_all_cached) {
-    this->test_2x2x2x1x1_2_negative_all(true);
-}
-
 // test_2x2x2x2_full_activation
 TYPED_TEST(strided_slice_gpu, test_2x2x2x2_full_legacy_activation) {
     this->test_2x2x2x2_full_legacy_activation(true);
@@ -3121,4 +3059,39 @@ TEST(strided_slice_gpu_mark_skippable, full_end_mask_is_skippable) {
     auto& ss_node = prog->get_node("strided_slice");
     // All dims are full-slice, so it should be runtime skippable
     ASSERT_TRUE(ss_node.is_runtime_skippable());
+}
+
+TEST(strided_slice_gpu_mark_skippable, runtime_strides_not_skippable) {
+    auto& engine = get_test_engine();
+    const auto input_layout_value = layout{ov::PartialShape{1, 2, 8, 4}, data_types::f32, format::bfyx};
+    const auto indices_layout = layout{ov::PartialShape{4}, data_types::i64, format::bfyx};
+
+    topology topology;
+    topology.add(input_layout("input", input_layout_value));
+    topology.add(input_layout("begin", indices_layout));
+    topology.add(input_layout("end", indices_layout));
+    topology.add(input_layout("strides", indices_layout));
+    topology.add(strided_slice("strided_slice",
+                               input_info("input"),
+                               input_info("begin"),
+                               input_info("end"),
+                               input_info("strides"),
+                               {1, 1, 1, 1},
+                               {1, 1, 1, 1},
+                               {},
+                               {},
+                               {},
+                               {1, 2, 8, 4}));
+    topology.add(reorder("output", input_info("strided_slice"), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    auto prog = program::build_program(engine, topology, config, false, true);
+    ASSERT_NE(prog, nullptr);
+    program_wrapper::apply_opt_pass<mark_runtime_skippable_nodes>(*prog);
+
+    const auto& node = prog->get_node("strided_slice");
+    ASSERT_FALSE(node.is_runtime_skippable());
 }

@@ -251,7 +251,7 @@ void CPUTestsBase::CheckPluginRelatedResultsImpl(const std::shared_ptr<const ov:
     }
 }
 
-bool CPUTestsBase::primTypeCheck(std::string primType) const {
+bool CPUTestsBase::primTypeCheck(const std::string& primType) const {
 #ifndef NDEBUG
     std::cout << "selectedType: " << selectedType << ", primType: " << primType << std::endl;
 #endif
@@ -263,6 +263,7 @@ bool CPUTestsBase::primTypeCheck(std::string primType) const {
         return selectedType.find(CPUTestsBase::any_type) != std::string::npos ||
                std::regex_match(primType, std::regex(selectedType, std::regex::icase));
 }
+
 std::string CPUTestsBase::getTestCaseName(const CPUSpecificParams& params) {
     const auto& [inFmts, outFmts, priority, selectedType] = params;
     std::ostringstream result;
@@ -296,8 +297,6 @@ std::string CPUTestsBase::getPrimitiveType() const {
         isaType = "jit_avx512";
     } else if (ov::with_cpu_x86_avx2()) {
         isaType = "jit_avx2";
-    } else if (ov::with_cpu_x86_sse42()) {
-        isaType = "jit_sse42";
     } else {
         isaType = "ref";
     }
@@ -313,8 +312,6 @@ std::string CPUTestsBase::getISA(bool skip_amx) const {
         isaType = "avx512";
     } else if (ov::with_cpu_x86_avx2()) {
         isaType = "avx2";
-    } else if (ov::with_cpu_x86_sse42()) {
-        isaType = "sse42";
     } else {
         isaType = "";
     }

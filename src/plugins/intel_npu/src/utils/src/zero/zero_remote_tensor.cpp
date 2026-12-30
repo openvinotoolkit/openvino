@@ -8,6 +8,8 @@
 
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/zero/zero_mem_pool.hpp"
+#include "intel_npu/utils/zero/zero_mem_types.hpp"
+#include "intel_npu/utils/zero/zero_tensor.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 #include "openvino/core/memory_util.hpp"
 #include "openvino/runtime/tensor.hpp"
@@ -33,7 +35,7 @@ void validate_src_roi_bounds(const ov::Shape& owner_shape,
     OPENVINO_ASSERT(owner_shape.size() == roi_shape.size(), "ROI rank must match parent tensor rank");
 
     size_t total_bytes = ov::util::get_memory_size(type, ov::shape_size(owner_shape));
-    size_t roi_bytes = intel_npu::zeroUtils::get_capacity_size(roi_shape, owner_strides);
+    size_t roi_bytes = intel_npu::zeroUtils::get_capacity_size(type, roi_shape, owner_strides);
 
     OPENVINO_ASSERT(offset + roi_bytes <= total_bytes,
                     "ROI with offset ",
@@ -202,6 +204,18 @@ void copy_data(const std::shared_ptr<const ov::ITensor>& src,
     }
 }
 
+::intel_npu::memory_purpose tensor_purpose(const ov::intel_npu::TensorType tensor_type) {
+    switch (tensor_type) {
+    case ov::intel_npu::TensorType::INPUT:
+        return ::intel_npu::memory_purpose::input;
+    case ov::intel_npu::TensorType::OUTPUT:
+        return ::intel_npu::memory_purpose::output;
+    default:
+        // a bound tensor is used as both an input and an output
+        return ::intel_npu::memory_purpose::input_output;
+    }
+}
+
 }  // namespace
 namespace intel_npu {
 
@@ -212,7 +226,8 @@ ZeroRemoteTensor::ZeroRemoteTensor(const std::shared_ptr<ov::IRemoteContext>& co
                                    TensorType zero_tensor_type,
                                    MemType memory_type,
                                    const void* memory,
-                                   const std::optional<FileDescriptor>& file_desc)
+                                   const std::optional<FileDescriptor>& file_desc,
+                                   std::optional<size_t> import_size)
     : _context(context),
       _init_structs(init_structs),
       _element_type(element_type),
@@ -229,7 +244,20 @@ ZeroRemoteTensor::ZeroRemoteTensor(const std::shared_ptr<ov::IRemoteContext>& co
     const auto byte_size = ov::util::get_memory_size_safe(element_type, shape);
     OPENVINO_ASSERT(byte_size, "Cannot allocate memory for type: ", element_type, " and shape: ", shape);
 
-    allocate(*byte_size);
+    if (import_size.has_value()) {
+        OPENVINO_ASSERT(*import_size >= *byte_size,
+                        "Import size (",
+                        *import_size,
+                        " bytes) is smaller than the tensor size (",
+                        *byte_size,
+                        " bytes) for type: ",
+                        element_type,
+                        " and shape: ",
+                        shape);
+    }
+
+    // import_size is only accepted for imported memory, so other memory types always use the tensor size
+    allocate(import_size.value_or(*byte_size));
 }
 
 const ov::element::Type& ZeroRemoteTensor::get_element_type() const {
@@ -264,19 +292,9 @@ void ZeroRemoteTensor::set_shape(ov::Shape new_shape) {
 }
 
 void ZeroRemoteTensor::update_strides() {
-    if (_element_type.bitwidth() < 8) {
-        return;
-    }
-
     auto& shape = get_shape();
-    if (_strides.empty() && !shape.empty()) {
-        _strides.resize(shape.size());
-        _strides.back() = shape.back() == 0 ? 0 : _element_type.size();
-        std::transform(shape.crbegin(),
-                       shape.crend() - 1,
-                       _strides.rbegin(),
-                       _strides.rbegin() + 1,
-                       std::multiplies<size_t>());
+    if (_strides.empty() && ov::util::can_compute_byte_strides(_element_type, shape)) {
+        _strides = ov::util::get_dense_byte_strides(_element_type, shape);
     }
 }
 
@@ -321,10 +339,14 @@ void ZeroRemoteTensor::copy_file_data_to_level_zero_memory(const size_t size_to_
 
     fin.seekg(offset, std::ios::beg);
 
-    _host_memory = zero_mem::allocate_memory(_init_structs,
-                                             size_to_read,
-                                             utils::STANDARD_PAGE_SIZE,
-                                             _tensor_type == TensorType::INPUT ? true : false);
+    const auto purpose = tensor_purpose(_tensor_type);
+
+    _host_memory = zero_mem::allocate_memory(
+        _init_structs,
+        size_to_read,
+        utils::STANDARD_PAGE_SIZE,
+        _tensor_type == TensorType::INPUT ? true : false,
+        AllocationInfo(purpose, make_allocation_name(name_origin::remote_file, "", _element_type, _shape)));
     _data = _host_memory->data();
 
     std::streamoff bytes_to_read = static_cast<std::streamoff>(size_to_read);
@@ -337,18 +359,26 @@ void ZeroRemoteTensor::copy_file_data_to_level_zero_memory(const size_t size_to_
 }
 
 void ZeroRemoteTensor::allocate(const size_t bytes) {
+    const auto purpose = tensor_purpose(_tensor_type);
+
     switch (_mem_type) {
     case MemType::L0_INTERNAL_BUF: {
-        _host_memory = zero_mem::allocate_memory(_init_structs,
-                                                 bytes,
-                                                 utils::STANDARD_PAGE_SIZE,
-                                                 _tensor_type == TensorType::INPUT ? true : false);
+        _host_memory = zero_mem::allocate_memory(
+            _init_structs,
+            bytes,
+            utils::STANDARD_PAGE_SIZE,
+            _tensor_type == TensorType::INPUT ? true : false,
+            AllocationInfo(purpose, make_allocation_name(name_origin::remote_l0, "", _element_type, _shape)));
         _data = _host_memory->data();
         break;
     }
     case MemType::SHARED_BUF: {
         // set up the request to import the external memory handle
-        _host_memory = zero_mem::import_shared_memory(_init_structs, _mem, bytes);
+        _host_memory = zero_mem::import_shared_memory(
+            _init_structs,
+            _mem,
+            bytes,
+            AllocationInfo(purpose, make_allocation_name(name_origin::remote_shared, "", _element_type, _shape)));
         _data = _host_memory->data();
         break;
     }
@@ -383,11 +413,13 @@ void ZeroRemoteTensor::allocate(const size_t bytes) {
 
         try {
             size_t aligned_size = utils::align_size_to_standard_page_size(bytes);
-            _host_memory =
-                zero_mem::import_standard_allocation_memory(_init_structs,
-                                                            std::as_const(_mmap_tensor).data(),
-                                                            aligned_size,
-                                                            _tensor_type == TensorType::INPUT ? true : false);
+            const AllocationInfo info(tensor_purpose(_tensor_type),
+                                      make_allocation_name(name_origin::remote_mmap, "", _element_type, _shape));
+            _host_memory = zero_mem::import_standard_allocation_memory(_init_structs,
+                                                                       std::as_const(_mmap_tensor).data(),
+                                                                       aligned_size,
+                                                                       _tensor_type == TensorType::INPUT ? true : false,
+                                                                       info);
             _data = _host_memory->data();
         } catch (const ZeroMemException&) {
             _logger.info("Failed to import mmaped memory. File data will be copied to the level zero memory");
@@ -397,10 +429,12 @@ void ZeroRemoteTensor::allocate(const size_t bytes) {
         break;
     }
     case MemType::CPU_VA: {
+        const AllocationInfo info(purpose, make_allocation_name(name_origin::remote_cpu_va, "", _element_type, _shape));
         _host_memory = zero_mem::import_standard_allocation_memory(_init_structs,
                                                                    _mem,
                                                                    bytes,
-                                                                   _tensor_type == TensorType::INPUT ? true : false);
+                                                                   _tensor_type == TensorType::INPUT ? true : false,
+                                                                   info);
         _data = _host_memory->data();
         break;
     }
