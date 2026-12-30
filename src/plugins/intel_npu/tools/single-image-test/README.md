@@ -133,6 +133,17 @@ Running the application with the `-help` option yields the following usage messa
 single-image-test.exe: Usage: Release\single-image-test.exe[<options>]
 
   Flags from C:\Users\mdoronin\work\applications.ai.vpu-accelerators.vpux-plugin\tools\single-image-test\main.cpp:
+    -align_min_overlap (Optional. With --align_outputs: minimum fraction (0..1)
+      of the reference keypoints (per image) that must be shared with the
+      output, and of the reference matches that must be found in the output.
+      The test fails when either fraction is below this value. 0 disables the
+      check.) type: double default: 0
+    -align_outputs (Optional. Align the keypoints / matches / match-scores
+      outputs of a LightGlue-style model before the 'nrmse' or 'cosim' metric
+      is applied. Three output names separated by ';' in this order:
+      '<keypoints>;<matches>;<match_scores>', e.g.
+      'keypoints;matches;/matcher/Reshape_2_output_0'.) type: string
+      default: ""
     -apply_soft_max (Apply SoftMax for 'nrmse' mode) type: bool default: false
     -box_tolerance (Box tolerance for 'detection' mode. Can be a single value
       or per-layer: 'layer1:0.01;layer2:0.02') type: string default: "0.000100"
@@ -273,7 +284,8 @@ single-image-test.exe: Usage: Release\single-image-test.exe[<options>]
       "input1[1,3,224,224],input2[1,4]" or "[1,3,224,224]" in case of one
       input size. This parameter affects model input shape and can be dynamic.
       For dynamic dimensions use symbol '?' or '-1'. Ex. [?,3,?,?].
-      For bounded dimensions specify range 'min..max'. Ex. [1..10,3,?,?].)
+      For bounded dimensions specify range 'min..max'. Ex. [1..10,3,?,?].
+      The shape is given in the user layout (--il), not in the model layout (--iml).)
       type: string default: ""
     -skip_arg_max (Skip ArgMax post processing step) type: bool default: false
     -skip_output_layers (Skip output layers from the network. Accept ';'

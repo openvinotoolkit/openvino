@@ -147,6 +147,13 @@ struct loop_impl : typed_primitive_impl<loop> {
         auto num_iterations = instance.get_num_iterations();
         GPU_DEBUG_LOG << "num_iterations : " << num_iterations << std::endl;
 
+        // Outer scalars (trip_count, initial_execution_condition) are read on the host from usm_host memory, whose
+        // mem_lock does not synchronize. update_shape only synchronizes what shape infer depends on (dep0,
+        // num_iteration), not trip_count. Wait for the dependencies only when such a scalar will actually be read.
+        if (!instance.get_trip_count_id().empty() || !instance.get_initial_execution_id().empty()) {
+            stream.wait_for_events(events);
+        }
+
         // read trip_count from outer network
         int64_t trip_count = -1;
         if (!instance.get_trip_count_id().empty()) {

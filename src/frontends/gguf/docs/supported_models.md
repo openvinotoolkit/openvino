@@ -1,14 +1,13 @@
 # GGUF frontend supported models
 
-The frontend converts graphs from two paths that share operation converters but are validated
-separately:
+The frontend converts graphs from two paths that share operation converters:
 
 - **Native GGUF:** builds the graph from a `.gguf` file through the architecture catalog.
 - **llama.cpp cgraph:** converts graphs built by llama.cpp's OpenVINO backend.
 
-Validation applies to the tested checkpoint and configuration, not to every model, modality,
-context length or quantization sharing an architecture name. Acceptance limits are defined in
-[testing.md](testing.md#acceptance). Projector files (`mmproj-*.gguf`) are covered in [mmproj.md](mmproj.md).
+A listed checkpoint does not cover every model, modality, context length or quantization sharing
+its architecture name; acceptance limits are in [testing.md](testing.md#acceptance). Projector
+files (`mmproj-*.gguf`) are covered in [mmproj.md](mmproj.md).
 
 ## Native GGUF path
 
@@ -67,6 +66,7 @@ Tested models list real checkpoints and their quantization. `—` means no check
 | `qwen3moe` | Qwen3-0.9B-A0.6B Q4_K_M | NEOX RoPE, per-head QK-norm, normalized experts |
 | `qwen3vl` | Qwen3-VL-2B Q4_0 | Interleaved multimodal RoPE and DeepStack inputs |
 | `qwen3vlmoe` | Qwen3-Omni-30B-A3B Q4_K_M | Multimodal RoPE and routed experts |
+| `qwen4exp` | Qwen4-35B-A3B Q3_K_M / Q4_0 | Qwen4 text model: GatedDeltaNet + block-sparse attention (QSA), hyper-connection streams, hashed n-gram embeddings, shared-expert MoE; see [Qwen4](#qwen4) |
 | `smollm3` | SmolLM3-3B Q4_K_M | NORMAL RoPE, skipped on every fourth layer |
 | `spark2_5` | Spark-X2.5-1.7B Q4_K_M / Q8_0, Spark-X2.5-4B Q4_K_M | Fused QKV, per-head sigmoid output gate, GeGLU, three sliding layers then one global layer with partial RoPE |
 
@@ -82,17 +82,13 @@ Tested models list real checkpoints and their quantization. `—` means no check
   (`lfm3.attention.causal=false`) whole-prompt logits; the LFM2 Decision head
   (`lfm2.decision.block_count`) is unsupported. D1 has no GenAI adaptation; its iterative denoising
   sampler is left to the application.
-- **Classifier head:** MiniCPM-OCR-Jev class scores were compared with llama.cpp `e087c6c4e` on
-  its three bundled examples, using the same image embeddings and M-RoPE positions. With F16 weights,
-  CPU F32 inference matches llama.cpp CPU within 4e-4 per logit; on a Panther Lake iGPU, F32
-  inference matches within 4e-4 and the default precision within 0.012 of llama.cpp Vulkan. Q8_0 and
-  Q4_K_M differ by up to 0.05 and 0.21 per logit through quantized arithmetic, keeping every decision.
-  A GGUF application pipeline is not connected yet.
+- **Classifier head:** the MiniCPM-OCR-Jev `cls.output` head returns class scores; a GGUF
+  application pipeline is not connected yet.
 - **Quantization and memory:** see [quantization.md](quantization.md).
 
 ## llama.cpp cgraph path
 
-Manually validated with the backend's stateful execution:
+Architectures run with the backend's stateful execution:
 
 | Architecture | Tested model | Notes |
 |---|---|---|
@@ -105,11 +101,63 @@ Manually validated with the backend's stateful execution:
 | `gemma4` | gemma-4-E4B-it Q4_K_M | Per-op RoPE, F16 KV cache |
 | `qwen35` | Qwen3.5-4B Q4_K_M | GatedDeltaNet, partial-rotary IMROPE, interleaved Q/gate; F16 KV cache |
 
-These runs record no llama.cpp revision. [llama.cpp compatibility CI](../../../../.github/workflows/job_gguf_llamacpp_validation.yml)
-pins the backend revision and runs its operator tests plus state scenarios on generated
-`llama`, `qwen2` and `qwen3` models only.
+The path also has converters for `LIGHTNING_INDEXER`, `TOP_K_MASK`, `DSV4_HC_PRE` (plain and
+gated) and `DSV4_HC_POST`, used by `qwen4exp`, without an end-to-end backend run.
+[llama.cpp compatibility CI](../../../../.github/workflows/job_gguf_llamacpp_validation.yml) pins
+the backend revision it is checked against.
 
-Checkpoints used `Q2_K`, `Q4_0`, `Q4_K_M`, `Q6_K` and `Q8_0`; other formats are covered by unit tests only.
+## Qwen4
+
+`qwen4exp` is the llama.cpp architecture of Qwen4 (`qwen4_exp` in Transformers), for example
+Qwen4-35B-A3B, and of its preview Qwen3.8-Flash-Next. The builder converts the text model:
+
+- Gated DeltaNet layers with a sigmoid output gate and q/k normalization `x / sqrt(sum(x^2) + eps)`;
+  packed (`attn_qkv_gate`, `ssm_beta_alpha`) and separate projections.
+- Qwen Sparse Attention layers as the internal `QSAIndexer` followed by opset17 `SparseAttention`:
+  blocks of `attention.compress_ratios` tokens, a budget of `attention.indexer.top_k` tokens and the
+  query's incomplete block, with a partially rotated RMS-normalized index query.
+- Four hyper-connection residual streams (fused or separate `down`/`inject` projections) in place
+  of every norm, including the output mixer. The streams are kept as one `[B,T,hc*n]` tensor, in
+  the form that the CPU `GatedResidualFusion` matches.
+- Hashed n-gram embeddings (PLE) before one layer, with a gated, dilated causal convolution. An FP8
+  table's per-tensor `per_layer_token_embd.scale` multiplies the gathered rows, and the convolution
+  kernel may be stored as `[K, C]` or `[K, 1, C]`.
+- Shared-expert MoE.
+- NextN (MTP) blocks, embedded or published as separate `mtp-*.gguf` heads; see
+  [Qwen4 MTP](runtime.md#qwen4-mtp).
+
+Design decisions:
+- The frontend emits `QSAIndexer`, with the index query norm and RoPE inside it, rather than the
+  public `QSAPrepare` and `SparseAttentionIndexer`, because the plugins only run the fused form.
+  Emitting it directly keeps the converted model independent of fusion patterns, which break when
+  other passes reshape the query or change its precision.
+- `QSAIndexer` follows the CPU cache contract: it takes the block-key cache as is and returns it
+  grown to `max(key_length) / block` blocks, so the graph needs no zero-block padding around it. A
+  plugin that keeps the cache at its input size instead never stores block keys and selects decode
+  blocks from an empty cache while still reporting the operation as supported.
+- The n-gram hash is the internal `NGramHashFunction`, which keeps the 64-bit multiply, XOR and
+  modulo inside one operation instead of thousands of exact i32 operations that plugins without
+  64-bit integer arithmetic would need. Its signed modulo equals llama.cpp's unsigned one because
+  conversion checks that every token product stays below 2^63.
+- `IDS_TO_LOGITS` and `EMBEDS_TO_LOGITS_TEXT` keep the n-gram lookup in the language model with the
+  token history as a state. `EMBEDS_TO_LOGITS` moves it into a separate model with explicit history
+  IO, as exported by optimum-intel (`input_ids`, `ngram_history` -> `ngram_embeddings`,
+  `new_ngram_history`), so the lookup can run on another device than the language model.
+  `split_ngram_embeddings` does the same for the token-input modes. The table is the input of a
+  plain row lookup, so keeping it in host memory costs only the copy of the selected rows.
+- The n-gram table is the largest tensor (about 10.7 GiB as Q4_0 for Qwen4-35B-A3B), so its type
+  decides whether a file converts compactly: `Q4_0` stays 4-bit, `Q5_0` expands to `i8`, and
+  i-quants such as `IQ4_NL` do not convert.
+
+Limitations:
+- Only `EMBEDS_TO_LOGITS` converts with `SDPAToPagedAttention`, to `PagedQSAIndexer` and
+  `PagedSparseAttention`: the other modes keep the n-gram token history as a state, which has no
+  paged form. The adapter pins the static widths of the embedding inputs, so the token axis stays
+  statically 1 in the paged layout and the paged sparse attention keeps static head widths.
+- The GPU plugin has no `NGramHashFunction` kernel, so on GPU the n-gram lookup must be split
+  (`EMBEDS_TO_LOGITS` or `split_ngram_embeddings`) and run on the CPU. The GPU `QSAIndexer` accepts only f16 inputs, and the
+  GPU does not fuse the hyper-connection mixer.
+- The vision projector is not covered.
 
 ## Inkling 2
 
@@ -153,8 +201,7 @@ respectively. The builder detects each convolution or attention layer from its w
 it supports arbitrary layer ordering, separate or fused QKV, per-head QK normalization,
 dense leading layers, softmax/sigmoid expert routing with selection bias, tied output
 weights, and attention sliding windows. No model-size-specific layer schedule is hardcoded.
-LFM2.5 8B-A1B and LFM2 24B-A2B use the same MoE builder; the 24B checkpoint has not been
-replayed. LFM2-VL and LFM2.5-VL language backbones use `lfm2`; their separate SigLIP vision
+LFM2.5 8B-A1B and LFM2 24B-A2B use the same MoE builder. LFM2-VL and LFM2.5-VL language backbones use `lfm2`; their separate SigLIP vision
 projector is covered in [mmproj.md](mmproj.md).
 
 The standalone `lfm2.audio_vocoder` architecture loads LFM2.5 Audio depthformer and
@@ -167,27 +214,16 @@ convert to stateless models with one `embeddings` output: centered short convolu
 bidirectional attention, then mean/CLS/last pooling (`lfm2.pooling_type`) and the optional
 `dense_2` projection, matching llama.cpp. Without pooling they return per-token rows, one model
 call per sequence; inputs are `inp_tokens` and `inp_pos` (positions `0..T-1`). Noncausal
-attention is accepted only for `lfm2`, not `lfm2moe`. Five F32 fixtures cover per-token, mean-with-biased-projection, CLS, last and
-ColBERT outputs. LFM3 D1 (`lfm3` with `lfm3.attention.causal=false`) reads a whole prompt with
+attention is accepted only for `lfm2`, not `lfm2moe`. LFM3 D1 (`lfm3` with `lfm3.attention.causal=false`) reads a whole prompt with
 bidirectional full-attention layers and causal sliding-window layers. Its inputs are
 `inp_tokens`, `inp_pos`, `self_kq_mask_swa` and `inp_out_ids`; it returns logits for the rows
 selected by `inp_out_ids` (pass `0..T-1` for every token) and has no KV or convolution state.
-
-Real checkpoints were compared with llama.cpp `604cc430239c76ff636c443e3400bf552b750421` CPU on
-identical tokens. Q8_0 NMSE is `1.29e-4` for LFM2.5-ColBERT-350M, `3.12e-4` (CLS) for LFM2.5-Embedding-350M, `1.77e-3` for
-LFM2.5-Encoder-230M and `8.94e-4` for LFM2.5-Encoder-350M; the same weights represented in F32
-give `6.7e-8`, `2.3e-7`, `1.2e-6` and `4.4e-7`. D1-2B Q4_0 matches every top-1 token for six prompt
-positions with NMSE `3.0e-4..3.8e-3`, and `<1e-10` represented in F32. Revisions are
-`bc240003aba07253e261a8aaf0d2c9683318a967`, `a80de9c5b941d429104f0038292a0ef5a860e486`,
-`bb26e78c7164b386028928ebfcecebcc42467689`, `6559103d6c7136150cf989a4eda1462e5ef7b0c4` and
-`4a181094d1b6addfaa3a0956f78e7ab2aa406a0c` from LiquidAI's GGUF repositories.
 
 LFM2.5-Audio's `lfm2a`
 conformer projector and LFM2.5 speech components are supported as described in
 [mmproj.md](mmproj.md#lfm2-audio-components). GenAI waveform preprocessing and generation
 require the `gguf-frontend-mmproj` integration. Older Mimi-based LFM2 speech output
-requires a separate codec. Other sizes, quantizations, long contexts,
-and downstream fine-tunes require their own checkpoint validation.
+requires a separate codec.
 
 ## Block drafters
 
