@@ -118,7 +118,7 @@ ConvertGroupedMatMulToGatherMatmul::ConvertGroupedMatMulToGatherMatmul() {
 
     auto gmm_pattern = gmm_3d_3d | gmm_2d_3d;
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         auto gmm = ov::as_type_ptr<v17::GroupedMatMul>(m.get_match_root());
         if (!gmm || transformation_callback(gmm)) {
             return false;

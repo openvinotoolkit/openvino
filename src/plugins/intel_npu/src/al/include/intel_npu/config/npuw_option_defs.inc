@@ -39,6 +39,7 @@ INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_PARALLEL_COMPILE, bool, false, ov::intel_npu::npu
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_ENSURE_COMPATIBILITY, bool, false, ov::intel_npu::npuw, ensure_compatibility, "NPUW_ENSURE_COMPATIBILITY", ROOT, EXPOSED, CACHED, ALL)
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_WEIGHTS_BANK, std::string, "", ov::intel_npu::npuw, weights_bank, "NPUW_WEIGHTS_BANK", ROOT, EXPOSED, CACHED, ALL)
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_WEIGHTS_BANK_ALLOC, std::string, "", ov::intel_npu::npuw, weights_bank_alloc, "NPUW_WEIGHTS_BANK_ALLOC", ROOT, EXPOSED, CACHED, ALL)
+INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_WEIGHTS_BANK_NONCOHERENT, bool, true, ov::intel_npu::npuw, weights_bank_noncoherent, "NPUW_WEIGHTS_BANK_NONCOHERENT", ROOT, EXPOSED, UNCACHED, ALL)
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_CACHE_DIR, std::string, "", ov::intel_npu::npuw, cache_dir, "NPUW_CACHE_DIR", ROOT, HIDDEN, UNCACHED, ALL)
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_FUNCALL_ASYNC, bool, false, ov::intel_npu::npuw, funcall_async, "NPUW_FUNCALL_ASYNC", ROOT, EXPOSED, CACHED, ALL)
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_UNFOLD_IREQS, bool, false, ov::intel_npu::npuw, unfold_ireqs, "NPUW_UNFOLD_IREQS", ROOT, EXPOSED, CACHED, ALL)

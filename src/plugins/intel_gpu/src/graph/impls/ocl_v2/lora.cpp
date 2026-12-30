@@ -4,6 +4,8 @@
 
 #include "lora.hpp"
 
+#include <algorithm>
+
 #include "common_utils/dispatch_utils.hpp"
 #include "common_utils/jitter.hpp"
 #include "intel_gpu/primitives/lora.hpp"
@@ -89,6 +91,11 @@ protected:
         } else {
             jit_constants.make("HORIZONTAL_FUSED", 1);
         }
+
+        // The kernels keep one value per work-item of a work-group in local memory, and a work-group is lora_rank
+        // work-items along dim 1, so a rank that the device can launch never exceeds max_work_group_size.
+        // MAX_LORA_RANK stays the bound the optimized kernels size their buffers by.
+        jit_constants.make("LORA_REF_MAX_RANK", params.get_device_info().max_work_group_size);
         return jit_constants;
     }
 
@@ -109,7 +116,10 @@ protected:
             size_t y = extract_channel(ChannelName::Y, out_l);
             size_t x = extract_channel(ChannelName::X, out_l);
 
-            wgs.global = {b * f, align_to(y * x, lora_rank), 1};
+            // The horizontally fused kernel ignores get_group_id(1): each work-group loops over the whole output row,
+            // so it runs as a single work-group along dim 1; more would only repeat that work.
+            const size_t gws_1 = LT == LoraType::SINGLE ? align_to(y * x, lora_rank) : lora_rank;
+            wgs.global = {b * f, gws_1, 1};
             wgs.local = {1, lora_rank, 1};
         }};
     }
@@ -749,7 +759,21 @@ protected:
     }
 };
 
+bool can_compile_optimized_kernels(const RuntimeParams& params) {
+    const auto& info = params.get_device_info();
+    if (!info.supports_sub_groups()) {
+        return false;
+    }
+
+    const size_t subgroup_size = LoraOptBase<>::get_subgroup_size(params);
+    return std::ranges::find(info.supported_simd_sizes, subgroup_size) != info.supported_simd_sizes.end();
+}
+
 bool is_optimized_kernel_supported(const RuntimeParams& params) {
+    if (!can_compile_optimized_kernels(params)) {
+        return false;
+    }
+
     size_t subgroup_size = LoraOptBase<>::get_subgroup_size(params);
 
     const auto& state_a_layout = params.get_input_layout(2);
@@ -907,31 +931,37 @@ public:
     LoraImpl() : PrimitiveImplOCL(Lora::get_type_info_static()) {}
     LoraImpl(const program_node& node, const RuntimeParams& params) : LoraImpl() {
         size_t lora_count = LoraRefBase<>::get_lora_count(params);
+        // Skip the optimized kernels where they do not compile: is_optimized_kernel_supported() never selects them there.
+        const bool add_optimized = can_compile_optimized_kernels(params);
 
         if (lora_count == 1) {
             add_stage(lora_ref, params);
-            add_stage(lora_opt_first_token_a_ref, params);
-            add_stage(lora_opt_first_token_a_small, params);
-            add_stage(lora_opt_first_token_a_medium, params);
-            add_stage(lora_opt_first_token_a_large, params);
-            add_stage(lora_opt_first_token_b_ref, params);
-            add_stage(lora_opt_first_token_b_medium, params);
-            add_stage(lora_opt_first_token_b_large, params);
-            add_stage(lora_opt_second_token_a, params);
-            add_stage(lora_opt_second_token_b, params);
+            if (add_optimized) {
+                add_stage(lora_opt_first_token_a_ref, params);
+                add_stage(lora_opt_first_token_a_small, params);
+                add_stage(lora_opt_first_token_a_medium, params);
+                add_stage(lora_opt_first_token_a_large, params);
+                add_stage(lora_opt_first_token_b_ref, params);
+                add_stage(lora_opt_first_token_b_medium, params);
+                add_stage(lora_opt_first_token_b_large, params);
+                add_stage(lora_opt_second_token_a, params);
+                add_stage(lora_opt_second_token_b, params);
+            }
             add_stage(fused_ops, params);
         } else {
             add_stage(lora_hf_ref, params);
-            add_stage(lora_opt_hf_first_token_a_ref, params);
-            add_stage(lora_opt_hf_first_token_a_small, params);
-            add_stage(lora_opt_hf_first_token_a_medium, params);
-            add_stage(lora_opt_hf_first_token_a_large, params);
-            add_stage(lora_opt_hf_first_token_b_ref, params);
-            add_stage(lora_opt_hf_first_token_b_small, params);
-            add_stage(lora_opt_hf_first_token_b_medium, params);
-            add_stage(lora_opt_hf_first_token_b_large, params);
-            add_stage(lora_opt_hf_second_token_a, params);
-            add_stage(lora_opt_hf_second_token_b, params);
+            if (add_optimized) {
+                add_stage(lora_opt_hf_first_token_a_ref, params);
+                add_stage(lora_opt_hf_first_token_a_small, params);
+                add_stage(lora_opt_hf_first_token_a_medium, params);
+                add_stage(lora_opt_hf_first_token_a_large, params);
+                add_stage(lora_opt_hf_first_token_b_ref, params);
+                add_stage(lora_opt_hf_first_token_b_small, params);
+                add_stage(lora_opt_hf_first_token_b_medium, params);
+                add_stage(lora_opt_hf_first_token_b_large, params);
+                add_stage(lora_opt_hf_second_token_a, params);
+                add_stage(lora_opt_hf_second_token_b, params);
+            }
         }
     }
 
@@ -946,6 +976,14 @@ public:
         size_t lora_rank = extract_channel(ChannelName::FEATURE, state_alpha_lo);
 
         if (lora_rank == 0) {
+            return {};
+        }
+
+        // The buffer holds intermediate results of the optimized kernels, sized for their work-groups. The reference
+        // kernels, which run whenever is_optimized_kernel_supported() is false (always on a device without sub-groups),
+        // use none, and a rank they run may not fit that sizing: max_work_group_size / (rank * LoRA count) below is 0
+        // once the fused ranks exceed max_work_group_size.
+        if (!is_optimized_kernel_supported(params)) {
             return {};
         }
 

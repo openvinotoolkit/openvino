@@ -76,6 +76,11 @@ ModelMap adapt_decoder(const std::shared_ptr<ov::Model>& model, const GenAIAdapt
         models.emplace("mtp_draft", draft.at("language"));
         return models;
     }
+    if (model->has_rt_info("gguf_mtp_draft_only")) {
+        // An MTP head stored without its target converts to the draft alone.
+        model->get_rt_info().erase("gguf_mtp_draft_only");
+        return {{"mtp_draft", adapt_decoder(model, options).at("language")}};
+    }
     if (!find_parameter(model, "beam_idx")) {
         auto live = std::make_shared<std::unordered_set<const ov::Node*>>();
         pass::SnapshotLiveParameters(live).run_on_model(model);
@@ -83,7 +88,7 @@ ModelMap adapt_decoder(const std::shared_ptr<ov::Model>& model, const GenAIAdapt
         // The stateful caches no longer read the lowered write indices.
         pass::PruneParametersOrphanedSince(live).run_on_model(model);
     }
-    pass::AdaptToGenAI adapter(options.input, options.keep_attention_soft_cap);
+    pass::AdaptToGenAI adapter(options.input, options.keep_attention_soft_cap, options.split_ngram_embeddings);
     OPENVINO_ASSERT(adapter.run_on_model(model),
                     "[GGUF] adapt_to_genai requires a model converted by the GGUF frontend; the model is already "
                     "adapted or has no GGUF decoder inputs");
@@ -92,6 +97,8 @@ ModelMap adapt_decoder(const std::shared_ptr<ov::Model>& model, const GenAIAdapt
         models.emplace("text_embeddings", embeddings);
     if (const auto& per_layer = adapter.get_per_layer_embedding_model())
         models.emplace("text_embeddings_per_layer", per_layer);
+    if (const auto& ngram = adapter.get_ngram_embedding_model())
+        models.emplace("text_embeddings_ngram", ngram);
     return models;
 }
 

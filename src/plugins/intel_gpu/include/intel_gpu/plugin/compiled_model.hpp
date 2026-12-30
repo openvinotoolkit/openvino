@@ -65,7 +65,8 @@ public:
     // can detect and reject descriptors produced by a different build.
     // v2: added the compile-time runtime tag (rt=) to partition OCL/ZE blobs.
     // v3: custom primitives persist dispatch rules and their shape-inference operation.
-    static constexpr uint32_t runtime_requirements_version = 3;
+    // v4: rope primitive persists config.cos_sin_ndims.
+    static constexpr uint32_t runtime_requirements_version = 4;
 
     // Version of a legacy blob with the model name before the payload; HSM keeps the name in its own section.
     static constexpr uint32_t legacy_model_name_version = runtime_requirements_version + 1;

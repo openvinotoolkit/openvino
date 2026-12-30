@@ -57,24 +57,6 @@ std::optional<double> max_finite(const ov::element::Type& type) {
     return std::nullopt;
 }
 
-std::optional<double> denorm_min(const ov::element::Type& type) {
-    if (type == ov::element::f16) {
-        return std::ldexp(1.0, -24);
-    }
-    if (type == ov::element::bf16) {
-        return std::ldexp(1.0, -133);
-    }
-    if (type == ov::element::f32) {
-        return static_cast<double>(std::numeric_limits<float>::denorm_min());
-    }
-    return std::nullopt;
-}
-
-std::optional<double> max_negligible_eps(const ov::element::Type& type) {
-    const auto value = denorm_min(type);
-    return value ? std::optional<double>(*value / 1024.0) : std::nullopt;
-}
-
 std::optional<double> scalar_value(const ov::Output<ov::Node>& out) {
     const ov::Node* node = out.get_node();
     if (ov::is_type<v0::Convert>(node)) {
@@ -107,18 +89,18 @@ Predicate reduces_single_axis(int64_t axis) {
         "reduces_single_axis(" + std::to_string(axis) + ")");
 }
 
-bool is_negligible_eps(double eps, const ov::element::Type& type) {
-    const auto limit = max_negligible_eps(type);
-    return limit && eps >= 0.0 && eps <= *limit;
+// A negative floor is inactive, while RMS would still add eps^2.
+bool is_valid_eps(double eps) {
+    return std::isfinite(eps) && eps >= 0.0;
 }
 
-Predicate is_negligible_eps_max() {
+Predicate is_scalar_eps_max() {
     return Predicate(
         [](const ov::Output<ov::Node>& out) {
-            const auto value = scalar_value(out.get_node()->input_value(1));
-            return value && is_negligible_eps(*value, out.get_element_type());
+            const auto eps = scalar_value(out.get_node()->input_value(1));
+            return eps && is_valid_eps(*eps);
         },
-        "is_negligible_eps_max");
+        "is_scalar_eps_max");
 }
 
 Predicate is_no_op_clip() {
@@ -136,7 +118,7 @@ Predicate is_eps_clamp() {
         [](const ov::Output<ov::Node>& out) {
             const auto* const clamp = ov::as_type<const v0::Clamp>(out.get_node());
             const auto limit = max_finite(out.get_element_type());
-            return clamp != nullptr && limit && is_negligible_eps(clamp->get_min(), out.get_element_type()) && clamp->get_max() >= *limit;
+            return clamp != nullptr && limit && is_valid_eps(clamp->get_min()) && clamp->get_max() >= *limit;
         },
         "is_eps_clamp");
 }
@@ -237,7 +219,7 @@ L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size) {
     auto x_convert_m = optional<v0::Convert>({x_m});
     const Attributes numpy{{"auto_broadcast", "numpy"}};
     // "N" binds the normalized dimension, so gamma can be matched against it.
-    auto power_m = wrap_type<v1::Power>({x_convert_m, wrap_type<v0::Constant>(value_matches("2"))}, shape_matches("..., N"), numpy);
+    auto power_m = wrap_type<v1::Power>({x_convert_m, wrap_type<v0::Constant>(value_matches("2"))}, shape_matches("..., N") && consumers_count(1), numpy);
     auto sum_m =
         wrap_type<v1::ReduceSum>({power_m, wrap_type<v0::Constant>()}, consumers_count(1) && reduces_single_axis(-1) && fits_rms_kernel, {{"keep_dims", true}});
     auto eps_m = wrap_type<v0::Constant>(is_uniform_constant(false));
@@ -248,7 +230,7 @@ L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size) {
     auto mul_m = wrap_type<v1::Multiply>({div_m, gamma_m}, numpy);
     auto root_m = optional<v0::Convert>({mul_m}, converts_sole_consumer);
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
         const auto root = m.get_match_root();
         if (transformation_callback(root)) {
@@ -262,12 +244,18 @@ L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size) {
         OPENVINO_ASSERT(ov::op::util::get_single_value(ov::as_type_ptr<v0::Constant>(pm.at(eps_m).get_node_shared_ptr()), eps),
                         "L2NormToRMSLastAxis: eps is expected to be a uniform Constant");
         const auto n = static_cast<double>(m.get_symbols().at("N").i());
-        const auto& gamma = pm.at(gamma_m);
+        ov::Output<ov::Node> gamma = pm.at(gamma_m);
+        // Looks through a dequantization subgraph (e.g. of a u16 weight), so gamma / sqrt(n) is folded from the exact
+        // dequantized values; folded later, the dequantized gamma would be compressed to f16 first.
+        if (const auto constant = ov::util::get_constant_from_source(gamma)) {
+            gamma = constant;
+        }
 
         // x / sqrt(sum + eps) * gamma == x / sqrt(mean + eps / n) * (gamma / sqrt(n))
         auto inv_sqrt_n = v0::Constant::create(gamma.get_element_type(), {}, {1.0 / std::sqrt(n)});
         auto scaled_gamma = ov::op::util::make_try_fold<v1::Multiply>(gamma, inv_sqrt_n);
         auto rms = std::make_shared<ov::op::internal::RMS>(pm.at(x_m), scaled_gamma, eps / static_cast<float>(n), root->get_output_element_type(0));
+        rms->get_rt_info()[fused_l2_norm_key] = true;
 
         rms->set_friendly_name(root->get_friendly_name());
         ov::copy_runtime_info(m.get_matched_nodes(), {scaled_gamma, rms});
@@ -289,7 +277,7 @@ L2NormToRMSChannelAxis::L2NormToRMSChannelAxis() {
 
     auto clamp_m = wrap_type<v0::Clamp>({reduce_m}, consumers_count(1) && is_eps_clamp());
     auto eps_const_m = wrap_type<v0::Constant>();
-    auto max_m = wrap_type<v1::Maximum>({reduce_m, optional<v0::Convert>({eps_const_m})}, consumers_count(1) && is_negligible_eps_max(), numpy);
+    auto max_m = wrap_type<v1::Maximum>({reduce_m, optional<v0::Convert>({eps_const_m})}, consumers_count(1) && is_scalar_eps_max(), numpy);
     auto clip_m = optional<v0::Convert>({wrap_type<v0::Constant>(is_no_op_clip())}, is_no_op_clip());
     auto min_m = optional<v1::Minimum>({max_m, clip_m}, consumers_count(1), numpy);
     auto floor_m = clamp_m | min_m;
@@ -312,7 +300,7 @@ L2NormToRMSChannelAxis::L2NormToRMSChannelAxis() {
     auto zero_m = optional<v0::Convert>({wrap_type<v0::Constant>(is_uniform_constant(true))});
     auto root_m = optional<v1::Add>({weighted_m, zero_m}, applies_per_channel(), numpy);
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
         const auto root = m.get_match_root();
         if (transformation_callback(root)) {
