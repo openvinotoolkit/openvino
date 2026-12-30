@@ -220,7 +220,7 @@ public:
     }
 
     void on_adapter(const std::string& name, ValueAccessor<void>& adapter) override {
-        if (auto a = ::ov::as_type<::ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>>(&adapter)) {
+        if (auto a = ::ov::as_type<::ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>>(&adapter)) {
             auto& data = m_values.get<ov::Tensor>(name);
             std::memcpy(a->get()->data(), data.data(), a->get()->size());
         } else if (auto a = ov::as_type<::ov::AttributeAdapter<std::shared_ptr<ov::StringAlignedBuffer>>>(&adapter)) {
@@ -321,7 +321,7 @@ public:
     }
 
     void on_adapter(const std::string& name, ValueAccessor<void>& adapter) override {
-        if (auto a = ::ov::as_type<::ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>>(&adapter)) {
+        if (auto a = ::ov::as_type<::ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>>(&adapter)) {
             ov::Tensor data(element::u8, Shape{a->get()->size()});
             std::memcpy(data.data(), a->get()->data(), a->get()->size());
             m_values.insert(name, data);

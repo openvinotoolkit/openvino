@@ -26,7 +26,7 @@ inline bool supports_simd_size(const cldnn::device_info& info, const size_t simd
 }
 
 inline size_t get_subgroup_size(const cldnn::device_info& info, const device_kind kind) {
-    if ((!info.supports_khr_subgroups && !info.supports_intel_subgroups) || !info.supports_intel_required_subgroup_size) {
+    if (!info.supports_sub_groups() || !info.supports_intel_required_subgroup_size) {
         return 0;
     }
 
