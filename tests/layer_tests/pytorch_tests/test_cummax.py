@@ -29,6 +29,18 @@ class aten_cum_extreme_offset(aten_cum_extreme):
         return values - self.base, indices
 
 
+class aten_cummax_runtime_dim(torch.nn.Module):
+    def forward(self, x, dim: int):
+        values, indices = torch.cummax(x, dim)
+        return values, indices
+
+
+class aten_cummin_runtime_dim(torch.nn.Module):
+    def forward(self, x, dim: int):
+        values, indices = torch.cummin(x, dim)
+        return values, indices
+
+
 class TestCumMaxCumMin(PytorchLayerTest):
     def _prepare_input(self, shape, dtype):
         if dtype == "bool":
@@ -43,6 +55,7 @@ class TestCumMaxCumMin(PytorchLayerTest):
         ([7], -1),
         ([3, 6], 0),
         ([3, 6], 1),
+        ([3, 1], 1),
         ([2, 3, 5], 1),
         ([2, 3, 5], -1),
         ([2, 4, 3, 5], -3),
@@ -150,3 +163,44 @@ class TestCumMaxCumMinUnknownRank(PytorchLayerTest):
     def test_cum_extreme_unknown_rank(self, op, dim, ie_device, precision, ir_version):
         # Without convert_model the TorchScript input has no rank when the operation is translated.
         self._test(aten_cum_extreme(op, dim), f"aten::{op}", ie_device, precision, ir_version)
+
+
+class TestCumMaxCumMinRuntimeDim(PytorchLayerTest):
+    def _prepare_input(self, shape, dim):
+        return (np.array(self.random.randint(-5, 5, size=shape)).astype(np.float32), np.array(dim, dtype=np.int64))
+
+    @pytest.mark.parametrize("model", [aten_cummax_runtime_dim, aten_cummin_runtime_dim])
+    @pytest.mark.parametrize("shape,dim", [
+        ([3, 1, 10], 0),
+        ([3, 1, 10], 1),
+        ([3, 1, 10], 2),
+        ([3, 1, 10], -1),
+        ([3, 1, 10], -3),
+        ([], 0),
+        ([], -1),
+    ])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_cum_extreme_runtime_dim(self, model, shape, dim, ie_device, precision, ir_version):
+        kind = "aten::cummax" if model is aten_cummax_runtime_dim else "aten::cummin"
+        self._test(model(), kind, ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"shape": shape, "dim": dim}, trace_model=False)
+
+
+class TestCumMaxCumMinEmpty(PytorchLayerTest):
+    def _prepare_input(self, shape):
+        return (np.zeros(shape, dtype=np.float32),)
+
+    @pytest.mark.parametrize("op", ["cummax", "cummin"])
+    @pytest.mark.parametrize("shape,dim", [
+        ([0], 0),
+        ([3, 0], 1),
+        ([0, 2 ** 30], 1),  # must not allocate anything for the long axis
+        ([2 ** 30, 0], 0),
+    ])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_cum_extreme_empty(self, op, shape, dim, ie_device, precision, ir_version):
+        # Without convert_model the shape is only known at runtime.
+        self._test(aten_cum_extreme(op, dim), f"aten::{op}", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"shape": shape})

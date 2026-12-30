@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
+#include "openvino/core/validation_util.hpp"
 #include "openvino/frontend/pytorch/node_context.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
@@ -19,16 +23,21 @@
 #include "openvino/op/logical_or.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/maximum.hpp"
+#include "openvino/op/minimum.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/not_equal.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/range.hpp"
+#include "openvino/op/reduce_min.hpp"
+#include "openvino/op/reduce_prod.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
-#include "openvino/op/scatter_elements_update.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::pytorch::op {
@@ -50,18 +59,22 @@ OutputVector translate_cummax_common(const NodeContext& context, bool is_max) {
     auto x = context.get_input(0);
     const auto input_type = x.get_element_type();
     const auto rank = x.get_partial_shape().rank();
-    auto dim = context.const_input<int64_t>(1);
 
-    if (rank.is_static()) {
-        const auto r = rank.get_length();
-        if (r == 0) {
-            // A 0-d tensor accepts dim 0 or -1 and is returned as is, with index 0.
-            PYTORCH_OP_CONVERSION_CHECK(dim == 0 || dim == -1,
-                                        "aten::cummax/cummin: dim is out of range for a 0-d input.");
-            auto zero_index = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
-            return {x, zero_index};
-        }
+    // Along an axis of length 1, and for a 0-d input, every prefix is the element itself. `dim` can also be a runtime
+    // value in a scripted model.
+    const auto dim_const = ov::util::get_constant_from_source(context.get_input_from_visible_context(1));
+    bool is_identity = rank.is_static() && rank.get_length() == 0;
+    if (rank.is_static() && dim_const) {
+        const auto dim = dim_const->cast_vector<int64_t>()[0];
+        // PyTorch accepts dim 0 and -1 for a 0-d input.
+        const auto r = std::max<int64_t>(rank.get_length(), 1);
         PYTORCH_OP_CONVERSION_CHECK(dim >= -r && dim < r, "aten::cummax/cummin: dim is out of range.");
+        is_identity = is_identity || x.get_partial_shape()[dim < 0 ? dim + r : dim] == Dimension(1);
+    }
+    if (is_identity) {
+        auto zero_index = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
+        auto x_shape = context.mark_node(std::make_shared<v3::ShapeOf>(x, element::i64));
+        return {x, context.mark_node(std::make_shared<v3::Broadcast>(zero_index, x_shape))};
     }
 
     // Compare booleans as u8 and convert back.
@@ -70,40 +83,48 @@ OutputVector translate_cummax_common(const NodeContext& context, bool is_max) {
         x = context.mark_node(std::make_shared<v0::Convert>(x, element::u8));
     }
 
-    // The shape to scan. An input of unknown rank can still turn out to be 0-d: it is scanned as one element of shape
-    // [1], and the original shape is restored at the end.
-    auto one_1d = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {1}));
-    auto input_shape = context.mark_node(std::make_shared<v3::ShapeOf>(x, element::i64));
-    auto shape = input_shape;
-    if (rank.is_dynamic()) {
-        auto input_rank = context.mark_node(std::make_shared<v3::ShapeOf>(input_shape, element::i64));
-        // [1][rank:] is [1] for a 0-d input and empty otherwise.
-        auto extra_dim = context.mark_node(std::make_shared<v8::Slice>(one_1d, input_rank, one_1d, one_1d));
-        shape = context.mark_node(std::make_shared<v0::Concat>(OutputVector{input_shape, extra_dim}, 0));
-        x = context.mark_node(std::make_shared<v1::Reshape>(x, shape, false));
-    }
-
-    // n = x.shape[dim]; positions = [0, 1, ..., n - 1]
-    auto dim_const = context.mark_node(v0::Constant::create(element::i64, Shape{}, {dim}));
-    auto dim_1d = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {dim}));
+    // The scan runs on x reshaped to [before, n, after], where n = x.shape[dim]. This keeps the scan axis fixed for
+    // any rank and for a runtime dim, and a 0-d input becomes [1, 1, 1]. The input shape is restored at the end.
     auto zero = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
     auto one = context.mark_node(v0::Constant::create(element::i64, Shape{}, {1}));
-    auto n = context.mark_node(std::make_shared<v8::Gather>(shape, dim_const, zero));
-    auto n_1d = context.mark_node(std::make_shared<v8::Gather>(shape, dim_1d, zero));
+    auto zero_1d = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {0}));
+    auto one_1d = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {1}));
+    auto end_1d =
+        context.mark_node(v0::Constant::create(element::i64, Shape{1}, {std::numeric_limits<int64_t>::max()}));
+    auto input_shape = context.mark_node(std::make_shared<v3::ShapeOf>(x, element::i64));
+    auto input_rank = context.mark_node(std::make_shared<v3::ShapeOf>(input_shape, element::i64));
+    // [1][rank:] is [1] for a 0-d input and empty otherwise.
+    auto extra_dim = context.mark_node(std::make_shared<v8::Slice>(one_1d, input_rank, one_1d, one_1d));
+    auto shape = context.mark_node(std::make_shared<v0::Concat>(OutputVector{input_shape, extra_dim}, 0));
+    auto rank_1d = context.mark_node(std::make_shared<v3::ShapeOf>(shape, element::i64));
+
+    Output<Node> axis = context.mark_node(std::make_shared<v0::Convert>(context.get_input(1), element::i64));
+    axis = context.mark_node(std::make_shared<v1::Reshape>(axis, one_1d, false));
+    auto is_negative = context.mark_node(std::make_shared<v1::Less>(axis, zero_1d));
+    auto axis_from_end = context.mark_node(std::make_shared<v1::Add>(axis, rank_1d));
+    axis = context.mark_node(std::make_shared<v1::Select>(is_negative, axis_from_end, axis));
+    auto next_axis = context.mark_node(std::make_shared<v1::Add>(axis, one_1d));
+    auto dims_before = context.mark_node(std::make_shared<v8::Slice>(shape, zero_1d, axis, one_1d));
+    auto dims_after = context.mark_node(std::make_shared<v8::Slice>(shape, next_axis, end_1d, one_1d));
+    auto before = context.mark_node(std::make_shared<v1::ReduceProd>(dims_before, zero, true));
+    auto after = context.mark_node(std::make_shared<v1::ReduceProd>(dims_after, zero, true));
+    // If any dimension is 0, there is nothing to scan: n = 0 then avoids allocating positions for a long axis.
+    auto axis_size = context.mark_node(std::make_shared<v8::Gather>(shape, axis, zero));
+    auto min_size = context.mark_node(std::make_shared<v1::ReduceMin>(shape, zero, true));
+    auto is_not_empty = context.mark_node(std::make_shared<v1::Minimum>(min_size, one_1d));
+    auto n_1d = context.mark_node(std::make_shared<v1::Multiply>(axis_size, is_not_empty));
+    auto n = context.mark_node(std::make_shared<v0::Squeeze>(n_1d, zero));
+    auto scan_shape = context.mark_node(std::make_shared<v0::Concat>(OutputVector{before, n_1d, after}, 0));
+    x = context.mark_node(std::make_shared<v1::Reshape>(x, scan_shape, false));
     auto positions = context.mark_node(std::make_shared<v4::Range>(zero, n, one, element::i64));
 
-    // Values given per position along `dim` broadcast against x in the shape [1, ..., n, ..., 1], with n at `dim`. It
-    // is built from the runtime rank, so an out of range `dim` cannot affect the size of any tensor.
-    auto scan_rank = context.mark_node(std::make_shared<v3::ShapeOf>(shape, element::i64));
-    auto ones = context.mark_node(std::make_shared<v3::Broadcast>(one, scan_rank));
-    auto position_shape = context.mark_node(std::make_shared<v12::ScatterElementsUpdate>(ones, dim_1d, n_1d, zero));
+    // Every element starts as the extreme of its own one-element window. Shape [n, 1] broadcasts to [before, n, after].
+    auto positions_2d = context.mark_node(std::make_shared<v0::Unsqueeze>(positions, one));
+    auto initial_indices = context.mark_node(std::make_shared<v3::Broadcast>(positions_2d, scan_shape));
 
-    // Every element starts as the extreme of its own one-element window.
-    auto positions_nd = context.mark_node(std::make_shared<v1::Reshape>(positions, position_shape, false));
-    auto initial_indices = context.mark_node(std::make_shared<v3::Broadcast>(positions_nd, shape));
-
-    // Number of scan steps: ceil(log2(n)), counted exactly as the number of shifts 1, 2, 4, ... below n. At least one
-    // step is made; for n <= 1 it changes nothing.
+    // Number of scan steps: ceil(log2(n)), counted exactly as the number of shifts 1, 2, 4, ... below n (a float
+    // log2 rounds down for n just above a large power of two and would skip the last step). At least one step
+    // is made; for n <= 1 it changes nothing.
     std::vector<int64_t> shift_values;
     for (int bit = 0; bit < 63; ++bit) {
         shift_values.push_back(int64_t{1} << bit);
@@ -116,20 +137,20 @@ OutputVector translate_cummax_common(const NodeContext& context, bool is_max) {
 
     // Loop body: position i takes the value and index of position i - k if that one is more extreme, where k is the
     // shift of the current step.
-    auto values_param = std::make_shared<v0::Parameter>(x.get_element_type(), x.get_partial_shape());
-    auto indices_param = std::make_shared<v0::Parameter>(element::i64, x.get_partial_shape());
+    auto values_param = std::make_shared<v0::Parameter>(x.get_element_type(), PartialShape::dynamic(3));
+    auto indices_param = std::make_shared<v0::Parameter>(element::i64, PartialShape::dynamic(3));
     auto step_param = std::make_shared<v0::Parameter>(element::i64, PartialShape{});
     auto shifts_param = std::make_shared<v0::Parameter>(element::i64, PartialShape{Dimension::dynamic()});
     auto positions_param = std::make_shared<v0::Parameter>(element::i64, PartialShape{Dimension::dynamic()});
-    auto position_shape_param = std::make_shared<v0::Parameter>(element::i64, PartialShape{Dimension::dynamic()});
-    context.mark_nodes({values_param, indices_param, step_param, shifts_param, positions_param, position_shape_param});
+    context.mark_nodes({values_param, indices_param, step_param, shifts_param, positions_param});
 
     auto body_zero = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
-    auto body_axis = context.mark_node(v0::Constant::create(element::i64, Shape{}, {dim}));
+    auto body_axis = context.mark_node(v0::Constant::create(element::i64, Shape{}, {1}));
     auto k = context.mark_node(std::make_shared<v8::Gather>(shifts_param, step_param, body_zero));
     auto source = context.mark_node(std::make_shared<v1::Subtract>(positions_param, k));
     auto has_source = context.mark_node(std::make_shared<v1::GreaterEqual>(source, body_zero));
-    auto has_source_nd = context.mark_node(std::make_shared<v1::Reshape>(has_source, position_shape_param, false));
+    // Shape [n, 1] broadcasts against [before, n, after].
+    auto has_source_2d = context.mark_node(std::make_shared<v0::Unsqueeze>(has_source, body_axis));
     auto source_index = context.mark_node(std::make_shared<v1::Maximum>(source, body_zero));
     auto earlier_values = context.mark_node(std::make_shared<v8::Gather>(values_param, source_index, body_axis));
     auto earlier_indices = context.mark_node(std::make_shared<v8::Gather>(indices_param, source_index, body_axis));
@@ -150,7 +171,7 @@ OutputVector translate_cummax_common(const NodeContext& context, bool is_max) {
         take_earlier = context.mark_node(std::make_shared<v1::LogicalOr>(take_earlier, earlier_is_nan));
         take_earlier = context.mark_node(std::make_shared<v1::LogicalAnd>(take_earlier, current_is_number));
     }
-    take_earlier = context.mark_node(std::make_shared<v1::LogicalAnd>(take_earlier, has_source_nd));
+    take_earlier = context.mark_node(std::make_shared<v1::LogicalAnd>(take_earlier, has_source_2d));
 
     auto new_values = context.mark_node(std::make_shared<v1::Select>(take_earlier, earlier_values, values_param));
     auto new_indices = context.mark_node(std::make_shared<v1::Select>(take_earlier, earlier_indices, indices_param));
@@ -158,7 +179,10 @@ OutputVector translate_cummax_common(const NodeContext& context, bool is_max) {
 
     auto body = std::make_shared<Model>(
         OutputVector{new_values, new_indices, body_condition},
-        ParameterVector{values_param, indices_param, step_param, shifts_param, positions_param, position_shape_param});
+        ParameterVector{values_param, indices_param, step_param, shifts_param, positions_param});
+    for (const auto& body_result : body->get_results()) {
+        context.mark_node(body_result);
+    }
     auto exec_condition = context.mark_node(v0::Constant::create(element::boolean, Shape{}, {true}));
     auto loop = std::make_shared<v5::Loop>(steps, exec_condition);
     loop->set_function(body);
@@ -167,15 +191,12 @@ OutputVector translate_cummax_common(const NodeContext& context, bool is_max) {
     loop->set_merged_input(indices_param, initial_indices, new_indices);
     loop->set_invariant_input(shifts_param, shifts);
     loop->set_invariant_input(positions_param, positions);
-    loop->set_invariant_input(position_shape_param, position_shape);
     auto values = loop->get_iter_value(new_values, -1);
     auto indices = loop->get_iter_value(new_indices, -1);
     context.mark_node(loop);
 
-    if (rank.is_dynamic()) {
-        values = context.mark_node(std::make_shared<v1::Reshape>(values, input_shape, false));
-        indices = context.mark_node(std::make_shared<v1::Reshape>(indices, input_shape, false));
-    }
+    values = context.mark_node(std::make_shared<v1::Reshape>(values, input_shape, false));
+    indices = context.mark_node(std::make_shared<v1::Reshape>(indices, input_shape, false));
     if (is_bool) {
         values = context.mark_node(std::make_shared<v0::Convert>(values, element::boolean));
     }
