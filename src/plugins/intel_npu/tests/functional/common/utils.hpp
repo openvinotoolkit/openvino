@@ -5,9 +5,11 @@
 #pragma once
 
 #include <filesystem>
+#include <istream>
 
 #include "common_test_utils/subgraph_builders/conv_pool_relu.hpp"
 #include "common_test_utils/unicode_utils.hpp"
+#include "hsm_format/hsm_sections_registry.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
@@ -15,6 +17,7 @@
 #include "openvino/core/log.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
+#include "openvino/runtime/tensor.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
 
 std::string getBackendName(const ov::Core& core);
@@ -119,11 +122,7 @@ public:
 };
 }  // namespace ov::test::behavior
 
-namespace ov {
-
-namespace test {
-
-namespace utils {
+namespace ov::test::utils {
 
 template <typename T, bool COUNTER = false>
 std::string appendPlatformTypeTestName(const testing::TestParamInfo<typename T::ParamType>& obj) {
@@ -274,8 +273,23 @@ inline bool isGraphExtVersionLowerThan(uint32_t major, uint32_t minor) {
         }                                                                                                 \
     }
 
-}  // namespace utils
+/**
+ * @brief Parses the provided HSM container to retrieve all sections of the following types: ELF main schedule, dynamic
+ * schedule and batch size.
+ * @note The stream cursor is restored before returning.
+ */
+::intel_npu::HSMSectionsRegistry parseMainScheduleSections(std::istream& hsmContainer);
 
-}  // namespace test
+/**
+ * @brief Parses the provided HSM container to extract the unique ELF main schedule within it.
+ * @note The stream cursor is restored before returning.
+ */
+std::optional<ov::Tensor> extractELFMainSchedule(std::istream& hsmContainer);
 
-}  // namespace ov
+/**
+ * @brief Parses the provided HSM container to extract the unique dynamic schedule within it.
+ * @note The stream cursor is restored before returning.
+ */
+std::optional<ov::Tensor> extractDynamicSchedule(std::istream& hsmContainer);
+
+}  // namespace ov::test::utils
