@@ -98,6 +98,7 @@ bool ReaderHandler::handle_section(const runtime::hsm::ManifestEntry& entry, con
         OPENVINO_ASSERT(section.read(requirements.data()), "[GPU] Cannot read HSM runtime requirements");
     } else if (is_section(entry, hsm::model_name)) {
         check_section(m_model_name.has_value(), hsm::model_name, entry);
+        OPENVINO_ASSERT(section.size() <= CompiledModel::model_name_max_size, "[GPU] Invalid HSM model name size");
         auto& name = m_model_name.emplace(section.size(), '\0');
         OPENVINO_ASSERT(section.read(name.data()), "[GPU] Cannot read HSM model name");
     } else if (is_section(entry, compile_options)) {

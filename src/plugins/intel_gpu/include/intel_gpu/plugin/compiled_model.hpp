@@ -68,8 +68,8 @@ public:
     // v4: rope primitive persists config.cos_sin_ndims.
     static constexpr uint32_t runtime_requirements_version = 4;
 
-    // Version of a legacy blob with the model name before the payload; HSM keeps the name in its own section.
-    static constexpr uint32_t legacy_model_name_version = runtime_requirements_version + 1;
+    // Longer model names are truncated on HSM export.
+    static constexpr size_t model_name_max_size = 4096;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
     // the importer reject blobs that lack it (e.g. produced by an OpenVINO build predating this

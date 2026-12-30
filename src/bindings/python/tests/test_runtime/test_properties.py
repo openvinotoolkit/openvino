@@ -640,6 +640,21 @@ def test_properties_qos_in_config_dict():
     assert config["QOS"].value == props.QoS.ECO
 
 
+@pytest.mark.parametrize(
+    "config",
+    [
+        dict([props.trace_model_info({"model_name": "from_python"})]),  # noqa: C406
+        {"TRACE_MODEL_INFO": {"model_name": "from_python"}},
+    ],
+)
+def test_properties_trace_model_info(config):
+    assert props.trace_model_info == "TRACE_MODEL_INFO"
+    assert props.trace_model_info() == "TRACE_MODEL_INFO"
+
+    compiled_model = Core().compile_model(get_relu_model(), os.environ.get("TEST_DEVICE", "CPU"), config)
+    assert compiled_model.get_property(props.model_name) == "from_python"
+
+
 # The qos_info tests below need a device that supports QOS (NPU with the command queue QoS driver extension).
 # Python tests do not run on such a device in CI, so these tests are always skipped there and must be run manually,
 def skip_if_qos_not_supported(core, device):

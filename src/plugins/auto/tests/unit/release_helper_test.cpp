@@ -135,9 +135,11 @@ TEST_P(AutoCompiledModelGetPropertyWithReleaseHelper, getPropertyTestAfterReleas
         if (!cpuSleep) {
             OV_ASSERT_NO_THROW(result = exeNetwork->get_property(ov::model_name.name()).as<std::string>());
             EXPECT_EQ(result, modelNameCpu);
+            EXPECT_EQ(exeNetwork->get_model_name(), modelNameCpu);
         }
     } else {
         OV_ASSERT_NO_THROW(result = exeNetwork->get_property(ov::model_name.name()).as<std::string>());
+        EXPECT_EQ(exeNetwork->get_model_name(), result);
     }
 
     auto supported_config_keys =

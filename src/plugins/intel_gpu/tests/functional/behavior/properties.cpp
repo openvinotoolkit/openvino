@@ -151,7 +151,7 @@ TEST_F(TestPropertiesGPU, TraceModelInfoAcceptedBySetPropertyAndQueryModel) {
 
 class ModelNameBlobTestGPU : public TestPropertiesGPU, public ::testing::WithParamInterface<std::tuple<bool, bool>> {};
 
-TEST_P(ModelNameBlobTestGPU, ModelNameIsKeptInExportedBlob) {
+TEST_P(ModelNameBlobTestGPU, ImportedModelNameComesFromHsmBlobOrProperty) {
     const auto [use_hsm, encrypted] = GetParam();
     ov::Core core;
     const std::string name = "stored/model_name";
@@ -169,12 +169,10 @@ TEST_P(ModelNameBlobTestGPU, ModelNameIsKeptInExportedBlob) {
     std::stringstream blob;
     core.compile_model(model, ov::test::utils::DEVICE_GPU, compile_config).export_model(blob);
     const auto blob_str = blob.str();
-    if (encrypted && !use_hsm) {
-        EXPECT_EQ(blob_str.find(name), std::string::npos);
-    }
 
     std::stringstream plain{blob_str};
-    EXPECT_EQ(core.import_model(plain, ov::test::utils::DEVICE_GPU, config).get_property(ov::model_name), name);
+    // The legacy format does not store the name.
+    EXPECT_EQ(core.import_model(plain, ov::test::utils::DEVICE_GPU, config).get_property(ov::model_name), use_hsm ? name : std::string{});
 
     auto override_config = config;
     override_config.insert(name_config("other"));
@@ -189,48 +187,32 @@ INSTANTIATE_TEST_SUITE_P(smoke_ModelName,
                              return std::string(std::get<0>(info.param) ? "Hsm" : "Legacy") + (std::get<1>(info.param) ? "Encrypted" : "Plain");
                          });
 
-TEST_F(TestPropertiesGPU, LegacyBlobWithoutModelNameIsImported) {
+TEST_F(TestPropertiesGPU, LongModelNameIsTruncatedInHsmBlob) {
     ov::Core core;
-    // Removing exactly one page keeps the offset-dependent payload padding valid.
-    model->set_friendly_name(std::string(4096 - sizeof(uint64_t), 'x'));
-    auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU, ov::intel_gpu::export_hsm_format(false));
-    const auto requirements = compiled.get_property(ov::runtime_requirements);
-    std::stringstream stream;
-    compiled.export_model(stream);
-    auto blob = stream.str();
+    const auto name_config = ov::trace_model_info(std::map<std::string, std::string>{{"model_name", std::string(5000, 'x')}});
+    std::stringstream blob;
+    core.compile_model(model, ov::test::utils::DEVICE_GPU, name_config, ov::intel_gpu::export_hsm_format(true)).export_model(blob);
 
-    // [uint32 version][uint64 size][requirements][uint64 size][name]
-    const auto requirements_pos = blob.find(requirements);
-    ASSERT_NE(requirements_pos, std::string::npos);
-    const auto version_pos = requirements_pos - sizeof(uint64_t) - sizeof(uint32_t);
-    uint32_t version = 0;
-    std::memcpy(&version, &blob[version_pos], sizeof(version));
-    ASSERT_EQ(version, 5u);
-    --version;
-    std::memcpy(&blob[version_pos], &version, sizeof(version));
-    blob.erase(requirements_pos + requirements.size(), sizeof(uint64_t) + model->get_friendly_name().size());
-
-    std::stringstream previous{blob};
-    auto imported = core.import_model(previous, ov::test::utils::DEVICE_GPU);
-    EXPECT_EQ(imported.get_property(ov::model_name), "");
-    OV_ASSERT_NO_THROW(imported.create_infer_request().infer());
+    EXPECT_EQ(core.import_model(blob, ov::test::utils::DEVICE_GPU).get_property(ov::model_name), std::string(4096, 'x'));
 }
 
-TEST_F(TestPropertiesGPU, LegacyBlobWithForgedModelNameLengthIsRejected) {
+TEST_F(TestPropertiesGPU, HsmBlobWithOversizedModelNameIsRejected) {
     ov::Core core;
-    auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU, ov::intel_gpu::export_hsm_format(false));
-    const auto requirements = compiled.get_property(ov::runtime_requirements);
+    auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU, ov::intel_gpu::export_hsm_format(true));
     std::stringstream stream;
     compiled.export_model(stream);
     auto blob = stream.str();
 
-    const auto requirements_pos = blob.find(requirements);
-    ASSERT_NE(requirements_pos, std::string::npos);
-    const uint64_t forged_size = uint64_t{1} << 40;
-    std::memcpy(&blob[requirements_pos + requirements.size()], &forged_size, sizeof(forged_size));
+    const auto& section = ov::intel_gpu::hsm::model_name;
+    std::string entry(reinterpret_cast<const char*>(&section.device), sizeof(section.device));
+    entry.append(reinterpret_cast<const char*>(&section.tag), sizeof(section.tag));
+    const auto entry_pos = blob.rfind(entry);
+    ASSERT_NE(entry_pos, std::string::npos);
+    const uint64_t forged_size = 4097;
+    std::memcpy(&blob[entry_pos + offsetof(ov::runtime::hsm::ManifestEntry, size)], &forged_size, sizeof(forged_size));
 
     std::stringstream forged{blob};
-    OV_EXPECT_THROW_HAS_SUBSTRING(core.import_model(forged, ov::test::utils::DEVICE_GPU), ov::Exception, "Failed to read");
+    OV_EXPECT_THROW_HAS_SUBSTRING(core.import_model(forged, ov::test::utils::DEVICE_GPU), ov::Exception, "Invalid HSM model name size");
 }
 
 TEST_F(TestPropertiesGPU, HsmBlobWithoutModelNameSectionIsImported) {

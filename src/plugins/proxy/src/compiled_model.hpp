@@ -17,7 +17,9 @@ public:
                   const std::shared_ptr<const ov::IPlugin>& plugin,
                   const ov::SoPtr<ov::IRemoteContext>& context)
         : ov::ICompiledModel(nullptr, plugin, context),
-          m_compiled_model(model) {}
+          m_compiled_model(model) {
+        set_model_name(m_compiled_model->get_model_name());
+    }
 
     std::shared_ptr<ov::IAsyncInferRequest> create_infer_request() const override {
         return std::make_shared<ov::proxy::InferRequest>(

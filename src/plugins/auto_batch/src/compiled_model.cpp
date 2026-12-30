@@ -29,6 +29,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
     auto time_out = config.find(ov::auto_batch_timeout.name());
     OPENVINO_ASSERT(time_out != config.end(), "No timeout property be set in config, default will be used!");
     m_time_out = time_out->second.as<std::uint32_t>();
+    set_model_name(m_compiled_model_without_batch->get_model_name());
 }
 
 CompiledModel::~CompiledModel() {

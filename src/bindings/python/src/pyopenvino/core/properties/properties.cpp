@@ -91,6 +91,11 @@ void regmodule_properties(py::module m) {
     wrap_property_RO(m_properties, ov::qos_info, "qos_info");
 
     wrap_property_WO(m_properties, ov::cache_encryption_callbacks, "cache_encryption_callbacks");
+    wrap_property_WO(m_properties, ov::trace_model_info, "trace_model_info");
+    // Zero-argument overload returning the name, required by the openvino.properties Property wrapper
+    m_properties.def("trace_model_info", []() {
+        return ov::trace_model_info.name();
+    });
     wrap_property_WO(m_properties, ov::qos, "qos");
     // Zero-argument overload returning the name, required by the openvino.properties Property wrapper
     m_properties.def("qos", []() {
