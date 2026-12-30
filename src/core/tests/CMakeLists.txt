@@ -84,7 +84,6 @@ set(OV_CORE_TESTS_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/shape.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/shape_inference_utils_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/shared_buffer.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/span.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/string_align_buffer_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/tensor_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/threading.cpp

@@ -7,11 +7,13 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <iterator>
 #include <numeric>
+#include <stdexcept>
+#include <vector>
 
 #include "openvino/core/shape_util.hpp"
 #include "openvino/reference/utils/coordinate_transform.hpp"
-#include "utils/span.hpp"
 
 namespace ov {
 namespace reference {
@@ -67,21 +69,17 @@ void gather_nd(const T* const params,
         throw std::domain_error{"params_shape should have enough rank to be index by indices"};
     }
 
-    const auto slice_shape = span(params_shape).subspan(first_slice_index_in_params);
-    const auto slice_size = shape_size(slice_shape);
+    const auto slice_size = shape_size(next(begin(params_shape), first_slice_index_in_params), end(params_shape));
 
-    const auto dims_begin = next(rbegin(params_shape), slice_shape.size());
+    const auto dims_begin = next(rbegin(params_shape), params_shape.size() - first_slice_index_in_params);
     const auto dims_end = next(dims_begin, indices_shape.back() - 1);
 
     const auto indices_offsets = details::get_indices_offsets(dims_begin, dims_end, slice_size);
 
     const auto batch_offset = indices_offsets.front() * params_shape[batch_dims];
 
-    const auto k_1_indices = span(next(begin(indices_shape), batch_dims), prev(end(indices_shape)));
-
-    const auto k_1_params = span(next(begin(params_shape), batch_dims), prev(end(params_shape)));
-
-    const auto number_of_slices_to_copy_in_one_batch = shape_size(k_1_indices);
+    const auto number_of_slices_to_copy_in_one_batch =
+        shape_size(next(begin(indices_shape), batch_dims), prev(end(indices_shape)));
 
     const auto coordinates_size = indices_shape.back();
 
@@ -95,7 +93,8 @@ void gather_nd(const T* const params,
             size_t input_slice_offset = input_batch_offset;
             for (size_t c = 0; c != coordinates_size; ++c) {
                 const auto i_c = slice_coordinates[c];
-                const auto index = ov::util::normalize_shape_index(static_cast<std::ptrdiff_t>(i_c), k_1_params[c]);
+                const auto index =
+                    ov::util::normalize_shape_index(static_cast<std::ptrdiff_t>(i_c), params_shape[batch_dims + c]);
                 input_slice_offset += static_cast<size_t>(index) * indices_offsets[c];
             }
             const auto output_slice_offset = output_batch_offset + slice * slice_size;

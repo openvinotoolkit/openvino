@@ -4,10 +4,11 @@
 
 #pragma once
 
+#include <algorithm>
+#include <iterator>
 #include <numeric>
 
 #include "openvino/core/shape.hpp"
-#include "utils/span.hpp"
 
 namespace ov {
 namespace reference {
@@ -21,13 +22,14 @@ void gather(const T* const data,
             size_t axis,
             size_t batch_dims = 0) {
     // flattened shapes
-    int64_t batch_size = shape_size(span(data_shape).subspan(0, batch_dims));
-    int64_t outer_size = shape_size(span(data_shape).subspan(batch_dims, axis - batch_dims));
-    int64_t indices_size = shape_size(span(indices_shape).subspan(batch_dims));
-    int64_t inner_size = shape_size(span(data_shape).subspan(axis + 1));
+    const auto dims = data_shape.begin();
+    int64_t batch_size = shape_size(dims, dims + batch_dims);
+    int64_t outer_size = shape_size(dims + batch_dims, dims + axis);
+    int64_t indices_size = shape_size(indices_shape.begin() + batch_dims, indices_shape.end());
+    int64_t inner_size = shape_size(dims + axis + 1, data_shape.end());
 
-    int64_t batch_data_mul = shape_size(span(data_shape).subspan(batch_dims));
-    int64_t batch_out_mul = shape_size(span(out_shape).subspan(batch_dims));
+    int64_t batch_data_mul = shape_size(dims + batch_dims, data_shape.end());
+    int64_t batch_out_mul = shape_size(out_shape.begin() + batch_dims, out_shape.end());
 
     int64_t axis_size = data_shape[axis];
     int64_t data_offset, out_offset, idx;
