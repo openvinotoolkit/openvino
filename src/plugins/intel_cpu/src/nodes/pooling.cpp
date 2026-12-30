@@ -51,6 +51,12 @@
 
 // to access and change C pooling primitive desc internal padding field
 
+#if defined(OPENVINO_ARCH_X86_64)
+#    include <cpu/x64/cpu_isa_traits.hpp>
+
+#    include "utils/precision_support.h"
+#endif
+
 #if defined(OV_CPU_WITH_ACL)
 #    include <arm_compute/core/CoreTypes.h>
 #    include <arm_compute/core/TensorInfo.h>
@@ -66,6 +72,11 @@ using namespace dnnl;
 
 namespace ov::intel_cpu::node {
 namespace {
+
+ov::element::Type getInt8PoolingOutputPrecision(const ov::element::Type& precision) {
+    // oneDNN's i8/u8 pooling does not support bf16/f16 destinations; its descriptor uses f32 instead.
+    return any_of(precision, ov::element::bf16, ov::element::f16) ? ov::element::f32 : precision;
+}
 
 struct PoolingKey {
     DnnlMemoryDescCPtr inp;
@@ -304,6 +315,72 @@ void Pooling::initEffectiveAttributes(const Shape& inShape, const Shape& outShap
     }
 }
 
+Shape Pooling::getInputShapeForSelection() const {
+    const auto& parentShape = getInputShapeAtPort(0);
+    if (!isDynamicNode()) {
+        return parentShape;
+    }
+    const auto dummyShape = MemoryDescUtils::makeDummyShape(parentShape);
+    const auto& origDims = parentShape.getDims();
+    const auto& origMaxDims = parentShape.getMaxDims();
+
+    auto inDims = dummyShape.getStaticDims();
+    for (size_t i = 0; i < inDims.size() - 2; i++) {
+        if (origDims[i + 2] == Shape::UNDEFINED_DIM) {
+            inDims[i + 2] = std::min<Dim>(origMaxDims[i + 2], std::max<Dim>(inDims[i + 2], poolingAttrs.kernel[i]));
+        }
+    }
+    return Shape(inDims);
+}
+
+#if defined(OV_CPU_WITH_ACL)
+bool Pooling::isSupportedByAcl(const Shape& srcShape, const ov::element::Type& dstPrecision) const {
+    const auto& childShape = getOutputShapeAtPort(0);
+    // WA: we may specify any layout here (NCHW or NHWC) since both are supported by ACL
+    arm_compute::DataLayout dataLayout =
+        (srcShape.getDims().size() == 5) ? arm_compute::DataLayout::NDHWC : arm_compute::DataLayout::NCHW;
+    arm_compute::TensorInfo srcTensorInfo =
+        arm_compute::TensorInfo(shapeCast(srcShape.getDims()),
+                                1,
+                                convertToQuantizedType(precisionToAclDataType(getOriginalInputPrecisionAtPort(0))),
+                                dataLayout);
+    arm_compute::TensorInfo dstTensorInfo = arm_compute::TensorInfo(
+        shapeCast(isDynamicNode() ? MemoryDescUtils::makeDummyShape(childShape).getDims() : childShape.getDims()),
+        1,
+        convertToQuantizedType(precisionToAclDataType(dstPrecision)),
+        dataLayout);
+    arm_compute::Pooling3dLayerInfo pool3d_info;
+    arm_compute::PoolingLayerInfo pool_info;
+    VectorDims indDims;
+    if (getOriginalOutputsNumber() > 1) {
+        if (isDynamicNode()) {
+            indDims = MemoryDescUtils::makeDummyShape(getOutputShapeAtPort(1)).getDims();
+        } else {
+            indDims = getOutputShapeAtPort(1).getDims();
+        }
+    }
+
+    bool supported = AclPoolingExecutor::isSupported(srcTensorInfo,
+                                                     dstTensorInfo,
+                                                     poolingAttrs,
+                                                     srcShape.getDims().size(),
+                                                     getOriginalOutputsNumber(),
+                                                     dataLayout,
+                                                     &indDims,
+                                                     &pool_info,
+                                                     &pool3d_info,
+                                                     isDynamicNode());
+    // FIXME: 5D tensors case is not assigned to ACL because there is no way to check layout here
+    // NEPooling3dLayer supports NDHWC only
+    if (srcShape.getDims().size() == 5) {
+        supported = false;
+        DEBUG_LOG("FIXME: 5D tensors case is not assigned to ACL because there is no way to check layout in "
+                  "getSupportedDescriptors()");
+    }
+    return supported;
+}
+#endif
+
 void Pooling::getSupportedDescriptors() {
     if (!descs.empty()) {
         return;
@@ -319,65 +396,12 @@ void Pooling::getSupportedDescriptors() {
     const auto& childShape = getOutputShapeAtPort(0);
     const size_t inputRank = getInputShapeAtPort(0).getRank();
 
-    if (isDynamicNode()) {
-        inShape = MemoryDescUtils::makeDummyShape(parentShape);
-        const auto& origDims = parentShape.getDims();
-        const auto& origMaxDims = parentShape.getMaxDims();
-
-        auto inDims = inShape.getStaticDims();
-        for (size_t i = 0; i < inDims.size() - 2; i++) {
-            if (origDims[i + 2] == Shape::UNDEFINED_DIM) {
-                inDims[i + 2] = std::min<Dim>(origMaxDims[i + 2], std::max<Dim>(inDims[i + 2], poolingAttrs.kernel[i]));
-            }
-        }
-        inShape = Shape(inDims);
-    } else {
-        inShape = parentShape;
-    }
+    inShape = getInputShapeForSelection();
 
 #if defined(OV_CPU_WITH_ACL)
-    // WA: we may specify any layout here (NCHW or NHWC) since both are supported by ACL
-    arm_compute::DataLayout dataLayout =
-        (inShape.getDims().size() == 5) ? arm_compute::DataLayout::NDHWC : arm_compute::DataLayout::NCHW;
-    arm_compute::TensorInfo srcTensorInfo =
-        arm_compute::TensorInfo(shapeCast(inShape.getDims()),
-                                1,
-                                convertToQuantizedType(precisionToAclDataType(inputPrecision)),
-                                dataLayout);
-    arm_compute::TensorInfo dstTensorInfo = arm_compute::TensorInfo(
-        shapeCast(isDynamicNode() ? MemoryDescUtils::makeDummyShape(childShape).getDims() : childShape.getDims()),
-        1,
-        convertToQuantizedType(precisionToAclDataType(
-            fusedWith.empty() ? outputPrecision : fusedWith.back()->getOriginalOutputPrecisionAtPort(0))),
-        dataLayout);
-    arm_compute::Pooling3dLayerInfo pool3d_info;
-    arm_compute::PoolingLayerInfo pool_info;
-    VectorDims indDims;
-    if (getOriginalOutputsNumber() > 1) {
-        if (isDynamicNode()) {
-            indDims = MemoryDescUtils::makeDummyShape(getOutputShapeAtPort(1)).getDims();
-        } else {
-            indDims = getOutputShapeAtPort(1).getDims();
-        }
-    }
-
-    useACL = AclPoolingExecutor::isSupported(srcTensorInfo,
-                                             dstTensorInfo,
-                                             poolingAttrs,
-                                             inShape.getDims().size(),
-                                             getOriginalOutputsNumber(),
-                                             dataLayout,
-                                             &indDims,
-                                             &pool_info,
-                                             &pool3d_info,
-                                             isDynamicNode());
-    // FIXME: 5D tensors case is not assigned to ACL because there is no way to check layout here
-    // NEPooling3dLayer supports NDHWC only
-    if (inShape.getDims().size() == 5) {
-        useACL = false;
-        DEBUG_LOG("FIXME: 5D tensors case is not assigned to ACL because there is no way to check layout in "
-                  "getSupportedDescriptors()");
-    }
+    useACL =
+        isSupportedByAcl(inShape,
+                         fusedWith.empty() ? outputPrecision : fusedWith.back()->getOriginalOutputPrecisionAtPort(0));
 #endif
     if (useACL) {
         return;
@@ -410,10 +434,7 @@ void Pooling::getSupportedDescriptors() {
     initEffectiveAttributes(inShape, MemoryDescUtils::makeDummyShape(childShape));
 
     if (any_of(inputPrecision, ov::element::i8, ov::element::u8)) {
-        //  We have to extend i8i8_pooling_fwd_t from oneDNN to support BF16 output data type
-        if (any_of(outputDataType, memory::data_type::bf16, memory::data_type::f16)) {
-            outputDataType = memory::data_type::f32;
-        }
+        outputDataType = DnnlExtensionUtils::ElementTypeToDataType(getInt8PoolingOutputPrecision(outputPrecision));
         // i8 layers supports only ndhwc and nhwc layouts
         auto [in_candidate, out_candidate] = [&]() {
             std::shared_ptr<DnnlBlockedMemoryDesc> in_candidate;
@@ -609,7 +630,69 @@ bool Pooling::created() const {
 }
 
 bool Pooling::canFuse(const NodePtr& node) const {
+    // The oneDNN reference pooling applies a FakeQuantize fused into an average pooling twice, so the FakeQuantize
+    // stays a separate node when the pooling runs on it. A dilated pooling always does, because the x64 jit pooling
+    // does not support dilation.
+    if (std::any_of(poolingAttrs.dilation.begin(), poolingAttrs.dilation.end(), [](const ptrdiff_t d) {
+            return d != 1;
+        })) {
+        return false;
+    }
+#if defined(OPENVINO_ARCH_X86_64)
+    // Workaround: oneDNN's ref_pooling applies quantization post-ops twice for average pooling (ker_avg and
+    // ref_post_ops in thirdparty/onednn/src/cpu/ref_pooling.cpp). Keep FakeQuantize separate whenever x64
+    // falls back to ref_pooling:
+    // 1. Below AVX2 (no AVX2/AVX-512 JIT pooling available).
+    // 2. On AVX2-only (without AVX-512) for i8/u8 AvgPool whose min(in, out) element count is smaller than
+    //    one AVX2 vector (32 / dst_type_size), where jit_uni_i8i8_pooling<avx2> rejects safe_load_n_store.
+    //    For dynamic shapes, use dimension lower bounds (clamped to >= 1 for non-empty executed tensors) so
+    //    shapes guaranteed to stay >= one AVX2 vector keep fusing, while smaller ones stay unfused.
+    // Remove this guard once oneDNN's ref_pooling no longer double-applies quantization post-ops.
+    if (getAlgorithm() == Algorithm::PoolingAvg) {
+        if (!hasAvx2Support()) {
+            return false;
+        }
+        if (!dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core) &&
+            any_of(getOriginalInputPrecisionAtPort(0), ov::element::i8, ov::element::u8)) {
+            const auto& inShapeForSel = getInputShapeAtPort(0);
+            const auto& outShapeForSel = getOutputShapeAtPort(0);
+            const auto& inMinDims = inShapeForSel.getMinDims();
+            const auto& outMinDims = outShapeForSel.getMinDims();
+            if (inMinDims.size() == outMinDims.size() && inMinDims.size() >= 3) {
+                const auto dstPrc = node->getOriginalOutputPrecisionAtPort(0);
+                // Match getSupportedDescriptors and oneDNN's init_conf: simd_w = vlen / sizeof(dst_dt).
+                const auto effectiveDstSize = getInt8PoolingOutputPrecision(dstPrc).size();
+                constexpr size_t avx2Vlen = 32;
+                if (effectiveDstSize > 0) {
+                    const size_t simdW = avx2Vlen / effectiveDstSize;
+                    auto minNonEmpty = [](size_t dim) {
+                        return (dim == Shape::UNDEFINED_DIM || dim == 0) ? size_t{1} : dim;
+                    };
+                    size_t minElems = 1;
+                    auto accumulate = [&](size_t factor) {
+                        if (minElems < simdW) {
+                            minElems = (factor >= simdW) ? simdW : minElems * factor;
+                        }
+                    };
+                    accumulate(minNonEmpty(inMinDims[0]));
+                    accumulate(minNonEmpty(inMinDims[1]));
+                    for (size_t i = 2; i < inMinDims.size() && minElems < simdW; ++i) {
+                        accumulate(std::min(minNonEmpty(inMinDims[i]), minNonEmpty(outMinDims[i])));
+                    }
+                    if (minElems < simdW) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+#endif
 #if defined(OV_CPU_WITH_ACL)
+    // A pooling that the ACL executor does not support runs on the oneDNN reference pooling.
+    // This is the same check that getSupportedDescriptors uses to select the executor.
+    if (!isSupportedByAcl(getInputShapeForSelection(), node->getOriginalOutputPrecisionAtPort(0))) {
+        return false;
+    }
     // ACL int8 pooling takes a single destination scale and zero point, so only a per-tensor FakeQuantize whose
     // output scale/shift folds into them can be fused (see AclPoolingExecutor::init).
     if (const auto* fq = dynamic_cast<const FakeQuantize*>(node.get())) {

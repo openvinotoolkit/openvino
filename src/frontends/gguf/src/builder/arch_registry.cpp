@@ -14,6 +14,7 @@
 #include "builder/arch/lfm_builder.hpp"
 #include "builder/arch/mamba_builder.hpp"
 #include "builder/arch/mmproj_builder.hpp"
+#include "builder/arch/qwen4exp_builder.hpp"
 #include "openvino/core/except.hpp"
 
 namespace ov::frontend::gguf {
@@ -60,6 +61,7 @@ const ArchitectureEntry architectures[] = {
     {"ernie4_5-moe", RopeMode::Normal},
     {"exaone-moe", RopeMode::Neox},
     {"exaone4", RopeMode::Neox},
+    {"flint", RopeMode::Neox},
     {"gemma", RopeMode::Neox},
     {"gemma2", RopeMode::Neox},
     {"gemma3", RopeMode::Neox},
@@ -100,6 +102,7 @@ const ArchitectureEntry architectures[] = {
     {"qwen3vl", RopeMode::Interleaved},
     {"qwen3vlmoe", RopeMode::Interleaved},
     {"qwen3moe", RopeMode::Neox},
+    {"qwen4exp", make_qwen4exp_builder},
     {"smollm3", RopeMode::Normal},
     {"spark2_5", RopeMode::Neox},
 };

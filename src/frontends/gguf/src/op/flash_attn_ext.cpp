@@ -276,6 +276,8 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
     if (kq_soft_cap == 0.0f && sdpa_type != ov::element::f32) {
         res = std::make_shared<ov::op::v0::Convert>(res, ov::element::f32);
     }
+    if (kq_soft_cap != 0.0f && context.get_attribute<bool>(genai_soft_cap_removal_key, false))
+        res.get_node_shared_ptr()->get_rt_info()[genai_soft_cap_removal_rt_key] = std::string{"true"};
     return rename_outputs_with_suffix({std::move(res)}, context.get_name());
 }
 
