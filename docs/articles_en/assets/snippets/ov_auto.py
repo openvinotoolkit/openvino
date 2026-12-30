@@ -78,6 +78,20 @@ def part3():
     #! [part3]
 
 
+def cumulative_cpu_reservation():
+    #! [py_ov_auto_cumulative_cpu_reservation]
+    core = ov.Core()
+    compiled_model = core.compile_model(
+        model,
+        "AUTO:GPU,CPU",
+        {
+            device.properties: {"GPU": {hints.enable_cpu_reservation: True}},
+            hints.performance_mode: hints.PerformanceMode.CUMULATIVE_THROUGHPUT,
+        },
+    )
+    #! [py_ov_auto_cumulative_cpu_reservation]
+
+
 def part4():
     #! [part4]
     core = ov.Core()
@@ -181,6 +195,21 @@ def part7():
     #! [part7]
 
 
+def part8():
+    #! [compile_for_all]
+    core = ov.Core()
+    compiled_model = core.compile_model(
+        model=model,
+        device_name="AUTO",
+        config={
+            device.priorities: "GPU,CPU",
+            properties.cache_dir: "model_cache",
+            intel_auto.compile_for_all: True,
+        },
+    )
+    #! [compile_for_all]
+
+
 def main():
     part3()
     part4()
@@ -191,4 +220,5 @@ def main():
     if "GPU" not in core.available_devices:
         return 0
     part0()
-    part1()
+    part8()
+    cumulative_cpu_reservation()

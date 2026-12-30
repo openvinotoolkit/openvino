@@ -20,6 +20,7 @@
 #include "cpu_shape.h"
 #include "cpu_types.h"
 #include "dnnl_extension_utils.h"
+#include "memory_desc/blocked_memory_desc.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "memory_desc/dnnl_blocked_memory_desc.h"
 #include "node.h"
@@ -40,6 +41,12 @@ VectorDims TileBroadcastCommon::calculateDenseStrides(const VectorDims& dims) {
     }
 
     return strides;
+}
+
+// The edge memory may hold a different but compatible layout (e.g. abcd vs acdb when C == 1), so the blocked
+// dims must come from the selected port descriptor to match the layout used to reorder the repeats.
+VectorDims TileBroadcastCommon::getBlockedDims(const MemoryDescPtr& portDesc, const VectorDims& dims) {
+    return portDesc->cloneWithNewDims(dims)->as<BlockedMemoryDesc>()->getBlockDims();
 }
 
 void TileBroadcastCommon::fillOptimizedDimsAndSrcStrides(const VectorDims& srcBlockedDims,

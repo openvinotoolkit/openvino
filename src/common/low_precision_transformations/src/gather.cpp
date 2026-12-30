@@ -35,6 +35,12 @@ std::shared_ptr<opset1::Constant> gatherDeqConstant(
         return NetworkHelper::toScalar(constant);
     }
 
+    const auto axisConstant = ov::as_type_ptr<opset1::Constant>(gather->get_input_node_shared_ptr(2));
+    // Non-constant axis can't be folded, but equal values stay equal for any axis.
+    if (axisConstant == nullptr && NetworkHelper::isScalarLike(constant)) {
+        return NetworkHelper::toScalar(constant);
+    }
+
     const auto rank = gather->get_input_partial_shape(0).size();
     if (rank != constantShape.size()) {
         // case when constShape without batch
@@ -48,12 +54,18 @@ std::shared_ptr<opset1::Constant> gatherDeqConstant(
         constant = ov::as_type_ptr<ov::opset1::Constant>(newConstant);
     }
 
-    const int64_t axis = ov::as_type_ptr<opset1::Constant>(gather->get_input_node_shared_ptr(2))->cast_vector<int64_t>()[0];
+    const int64_t axis = axisConstant->cast_vector<int64_t>()[0];
     const size_t normalizedAxis =
         ov::util::try_normalize_axis(axis, gather->get_input_partial_shape(0).rank(), *gather);
 
     // Dequantization channel matches with gather axis
     if (normalizedAxis < constantShape.size() && constantShape[normalizedAxis] != 1ul) {
+        // Non-constant indices can't be folded, but equal values stay equal for any indices.
+        if (!ov::is_type<opset1::Constant>(gather->get_input_node_shared_ptr(1)) &&
+            NetworkHelper::isScalarLike(constant)) {
+            return NetworkHelper::toScalar(constant);
+        }
+
         const auto gather1 = ov::as_type_ptr<ov::opset1::Gather>(gather);
         if (gather1) {
             const auto output = fold<ov::opset1::Gather>(
@@ -83,6 +95,7 @@ std::shared_ptr<opset1::Constant> gatherDeqConstant(
             constant = ov::as_type_ptr<opset1::Constant>(NetworkHelper::toScalarIfPossible(output));
         }
     }
+    OPENVINO_ASSERT(constant != nullptr, "LPT: Gather dequantization constant can't be folded");
     return constant;
 }
 

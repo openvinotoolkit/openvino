@@ -63,13 +63,15 @@ ParamsKey DeconvolutionKernelRef::GetSupportedKey() const {
     k.EnableDifferentTypes();
     k.EnableDifferentInputWeightsTypes();
     k.EnableDilation();
+    k.EnableDynamicShapesSupport();
     return k;
 }
 
 CommonDispatchData DeconvolutionKernelRef::SetDefault(const deconvolution_params& params) const {
     CommonDispatchData dispatchData = DeconvolutionKernelBase::SetDefault(params);
 
-    if (params.outputs[0].Feature().v * params.outputs[0].Batch().v <= 16) {
+    // Shape-agnostic kernels always use the default b_f-major mapping because the choice is baked into the JIT.
+    if (!params.is_shape_agnostic && params.outputs[0].Feature().v * params.outputs[0].Batch().v <= 16) {
         const auto& out = params.outputs[0];
         dispatchData.gws[0] = Align(out.X().v, 32);
         dispatchData.gws[1] = out.Y().v * out.Z().v;
@@ -90,7 +92,7 @@ KernelsPriority DeconvolutionKernelRef::GetKernelsPriority(const Params& /*param
 JitConstants DeconvolutionKernelRef::GetJitConstants(const deconvolution_params& params) const {
     auto jit = DeconvolutionKernelBase::GetJitConstants(params);
 
-    if (params.outputs[0].Feature().v * params.outputs[0].Batch().v <= 16) {
+    if (!params.is_shape_agnostic && params.outputs[0].Feature().v * params.outputs[0].Batch().v <= 16) {
         jit.AddConstant(MakeJitConstant("DIM_ORDER_XYBF", 1));
     }
 
