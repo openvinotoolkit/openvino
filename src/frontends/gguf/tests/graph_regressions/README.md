@@ -8,7 +8,7 @@ weights are allocated.
 
 ## Coverage status
 
-The catalog contains original-dimensional profiles for 50 of the 51 native architecture
+The catalog contains original-dimensional profiles for 51 of the 52 native architecture
 handlers, including the separate LFM2.5 vocoder, and all 37 supported projector contracts.
 `inkling2` (Inkling 2 Small) is exempt: its published GGUFs store experts as NVFP4 or IQ
 types, which the frontend does not load.
