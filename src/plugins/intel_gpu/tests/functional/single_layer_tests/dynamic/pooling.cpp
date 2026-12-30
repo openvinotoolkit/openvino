@@ -2,15 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "common_test_utils/ov_tensor_utils.hpp"
-#include "shared_test_classes/base/ov_subgraph.hpp"
 #include "shared_test_classes/single_op/pooling.hpp"
 
-#include "openvino/op/parameter.hpp"
-#include "openvino/op/constant.hpp"
-#include "openvino/op/result.hpp"
+#include <numeric>
+
+#include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/avg_pool.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/max_pool.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/result.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
 
 namespace {
 using ov::test::InputShape;
@@ -103,6 +105,33 @@ protected:
 };
 
 TEST_P(PoolingLayerGPUTest, Inference) {
+    run();
+}
+
+class DilatedMaxPoolGPUTest : public ov::test::SubgraphBaseTest {
+protected:
+    void generate_inputs(const std::vector<ov::Shape>& shapes) override {
+        ov::Tensor data(ov::element::f32, shapes.at(0));
+        auto* values = data.data<float>();
+        std::iota(values, values + data.get_size(), 0.f);
+        inputs = {{function->get_parameters().at(0), data}};
+    }
+};
+
+TEST_F(DilatedMaxPoolGPUTest, smoke_CeilTorchPaddedIndices) {
+    targetDevice = ov::test::utils::DEVICE_GPU;
+    const ov::Shape shape{1, 1, 6, 6};
+    init_input_shapes({InputShape{{}, {shape}}});
+    auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto pool = std::make_shared<ov::op::v14::MaxPool>(data,
+                                                       ov::Strides{2, 2},
+                                                       ov::Strides{4, 4},
+                                                       ov::Shape{3, 3},
+                                                       ov::Shape{0, 0},
+                                                       ov::Shape{2, 2},
+                                                       ov::op::RoundingType::CEIL_TORCH);
+    // The first window starts at (-3, -3), but dilation puts its last sample at (1, 1).
+    function = std::make_shared<ov::Model>(pool->outputs(), ov::ParameterVector{data});
     run();
 }
 

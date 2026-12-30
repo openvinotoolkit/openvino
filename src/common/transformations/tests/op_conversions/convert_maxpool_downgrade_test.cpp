@@ -6,6 +6,9 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
+#include <vector>
+
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/op/max_pool.hpp"
 #include "openvino/op/parameter.hpp"
@@ -15,31 +18,6 @@
 namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
 namespace v8 = ov::op::v8;
-namespace {
-
-template <typename Pool>
-std::shared_ptr<ov::Model> create_pool(const ov::op::RoundingType rounding_type,
-                                       const ov::PartialShape& input_shape = {1, 3, 64, 64},
-                                       const ov::Shape& pads_end = {1, 1},
-                                       const ov::Strides& dilations = {1, 1},
-                                       const ov::op::PadType auto_pad = ov::op::PadType::EXPLICIT,
-                                       const ov::Shape& pads_begin = {1, 1}) {
-    const auto input = std::make_shared<v0::Parameter>(ov::element::f32, input_shape);
-    const auto pool = std::make_shared<Pool>(input,
-                                             ov::Strides{2, 2},
-                                             dilations,
-                                             pads_begin,
-                                             pads_end,
-                                             ov::Shape{2, 2},
-                                             rounding_type,
-                                             auto_pad,
-                                             ov::element::i64,
-                                             2);
-    pool->set_friendly_name("max_pool");
-    return std::make_shared<ov::Model>(pool->outputs(), ov::ParameterVector{input});
-}
-
-}  // namespace
 
 TEST_F(TransformationTestsF, ConvertMaxPool8ToMaxPool1) {
     {
@@ -62,69 +40,90 @@ TEST_F(TransformationTestsF, ConvertMaxPool8ToMaxPool1) {
     }
 }
 
-TEST_F(TransformationTestsF, ConvertMaxPool14ToMaxPool8_ceil_torch_padded_indices) {
-    model = create_pool<ov::op::v14::MaxPool>(ov::op::RoundingType::CEIL_TORCH, {1, 1, 3, 3}, {0, 0});
-    model_ref = create_pool<v8::MaxPool>(ov::op::RoundingType::FLOOR, {1, 1, 3, 3});
-    manager.register_pass<ov::pass::ConvertMaxPool14ToMaxPool8>();
-    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+namespace {
+using ov::op::PadType;
+using ov::op::RoundingType;
+
+struct MaxPoolCase {
+    std::string name;
+    ov::PartialShape shape;
+    ov::Shape pads_begin;
+    ov::Shape pads_end;
+    ov::Shape expected_end;
+    ov::Strides dilations{1, 1};
+    ov::Shape kernel{2, 2};
+    ov::Strides strides{2, 2};
+    PadType auto_pad = PadType::EXPLICIT;
+    RoundingType rounding = RoundingType::CEIL_TORCH;
+};
+
+template <typename Pool>
+std::shared_ptr<ov::Model> create_pool(const MaxPoolCase& test,
+                                       const ov::Shape& pads_end,
+                                       RoundingType rounding,
+                                       PadType auto_pad) {
+    const auto input = std::make_shared<v0::Parameter>(ov::element::f32, test.shape);
+    const auto pool = std::make_shared<Pool>(input,
+                                             test.strides,
+                                             test.dilations,
+                                             test.pads_begin,
+                                             pads_end,
+                                             test.kernel,
+                                             rounding,
+                                             auto_pad,
+                                             ov::element::i64,
+                                             2);
+    pool->set_friendly_name("max_pool");
+    return std::make_shared<ov::Model>(pool->outputs(), ov::ParameterVector{input});
 }
 
-TEST_F(TransformationTestsF, ConvertMaxPool14ToMaxPool8_ceil_torch_dynamic) {
-    const ov::PartialShape shape{-1, 3, -1, -1};
-    model = create_pool<ov::op::v14::MaxPool>(ov::op::RoundingType::CEIL_TORCH, shape, {1, 1}, {1, 2});
-    model_ref = create_pool<v8::MaxPool>(ov::op::RoundingType::FLOOR, shape, {1, 2}, {1, 2});
-    manager.register_pass<ov::pass::ConvertMaxPool14ToMaxPool8>();
-    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+class MaxPoolDowngrade : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::pass::ConvertMaxPool14ToMaxPool8>();
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+    }
+};
+
+TEST_F(MaxPoolDowngrade, IgnoreV8) {
+    const MaxPoolCase test{"V8", {1, 3, 4, 4}, {1, 1}, {1, 1}, {1, 1}};
+    model = create_pool<v8::MaxPool>(test, test.pads_end, RoundingType::CEIL, PadType::EXPLICIT);
 }
 
-TEST_F(TransformationTestsF, ConvertMaxPool14ToMaxPool8_ceil_torch_valid) {
-    const ov::PartialShape shape{1, 1, 3, 5};
-    model = create_pool<ov::op::v14::MaxPool>(ov::op::RoundingType::CEIL_TORCH,
-                                              shape,
-                                              {0, 0},
-                                              {1, 1},
-                                              ov::op::PadType::VALID,
-                                              {0, 0});
-    model_ref =
-        create_pool<v8::MaxPool>(ov::op::RoundingType::FLOOR, shape, {1, 1}, {1, 1}, ov::op::PadType::EXPLICIT, {0, 0});
-    manager.register_pass<ov::pass::ConvertMaxPool14ToMaxPool8>();
-    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+class ConvertMaxPool14ToMaxPool8 : public MaxPoolDowngrade, public testing::WithParamInterface<MaxPoolCase> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<MaxPoolCase>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(ConvertMaxPool14ToMaxPool8, PreserveValuesAndIndices) {
+    const auto& test = GetParam();
+    model = create_pool<ov::op::v14::MaxPool>(test, test.pads_end, test.rounding, test.auto_pad);
+    const auto rounding = test.rounding == RoundingType::CEIL_TORCH ? RoundingType::FLOOR : test.rounding;
+    const auto pad = test.auto_pad == PadType::VALID ? PadType::EXPLICIT : test.auto_pad;
+    model_ref = create_pool<v8::MaxPool>(test, test.expected_end, rounding, pad);
+    if (test.shape.is_static()) {
+        comparator.enable(FunctionsComparator::ACCURACY);
+    }
 }
 
-TEST_F(TransformationTestsF, ConvertMaxPool14ToMaxPool8_ceil_torch_same_lower) {
-    const ov::PartialShape shape{1, 1, -1, -1};
-    const auto pad = ov::op::PadType::SAME_LOWER;
-    model = create_pool<ov::op::v14::MaxPool>(ov::op::RoundingType::CEIL_TORCH, shape, {0, 0}, {1, 1}, pad);
-    model_ref = create_pool<v8::MaxPool>(ov::op::RoundingType::FLOOR, shape, {0, 0}, {1, 1}, pad);
-    manager.register_pass<ov::pass::ConvertMaxPool14ToMaxPool8>();
-    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
-}
+const std::vector<MaxPoolCase> max_pool_cases{
+    {"Padded", {1, 1, 3, 3}, {1, 1}, {0, 0}, {1, 1}},
+    {"Asymmetric", {1, 1, 3, 4}, {1, 0}, {0, 1}, {1, 1}},
+    {"StrideLimitsPadding", {1, 1, 5, 5}, {0, 0}, {0, 0}, {1, 1}, {1, 1}, {3, 3}, {2, 2}},
+    {"LargeEndPad", {1, 1, 3, 3}, {1, 1}, {2, 3}, {1, 2}},
+    {"Dilated", {1, 1, 6, 6}, {3, 3}, {0, 0}, {1, 1}, {4, 4}},
+    {"Dynamic", {-1, 3, -1, -1}, {1, 1}, {1, 1}, {1, 2}, {1, 2}},
+    {"Valid", {1, 1, 3, 5}, {0, 0}, {0, 0}, {1, 1}, {1, 1}, {2, 2}, {2, 2}, PadType::VALID},
+    {"SameLower", {1, 1, -1, -1}, {1, 1}, {0, 0}, {0, 0}, {1, 1}, {2, 2}, {2, 2}, PadType::SAME_LOWER},
+    {"Ceil", {1, 3, 4, 4}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {2, 2}, {2, 2}, PadType::EXPLICIT, RoundingType::CEIL},
+    {"Floor", {1, 3, 4, 4}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {2, 2}, {2, 2}, PadType::EXPLICIT, RoundingType::FLOOR},
+};
 
-TEST_F(TransformationTestsF, ConvertMaxPool14ToMaxPool8_ceil_torch_large_end_pad) {
-    const ov::PartialShape shape{1, 1, 3, 3};
-    model = create_pool<ov::op::v14::MaxPool>(ov::op::RoundingType::CEIL_TORCH, shape, {2, 3});
-    model_ref = create_pool<v8::MaxPool>(ov::op::RoundingType::FLOOR, shape, {1, 2});
-    manager.register_pass<ov::pass::ConvertMaxPool14ToMaxPool8>();
-    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
-}
-
-TEST_F(TransformationTestsF, ConvertMaxPool14ToMaxPool8_ceil_to_ceil) {
-    manager.register_pass<ov::pass::ConvertMaxPool14ToMaxPool8>();
-    model = create_pool<ov::op::v14::MaxPool>(ov::op::RoundingType::CEIL);
-    model_ref = create_pool<v8::MaxPool>(ov::op::RoundingType::CEIL);
-    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
-    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
-}
-
-TEST_F(TransformationTestsF, ConvertMaxPool14ToMaxPool8_floor_to_floor) {
-    model = create_pool<ov::op::v14::MaxPool>(ov::op::RoundingType::FLOOR);
-    manager.register_pass<ov::pass::ConvertMaxPool14ToMaxPool8>();
-    model_ref = create_pool<v8::MaxPool>(ov::op::RoundingType::FLOOR);
-    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
-    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
-}
-
-TEST_F(TransformationTestsF, ConvertMaxPool14ToMaxPool8_incorrect_version) {
-    manager.register_pass<ov::pass::ConvertMaxPool14ToMaxPool8>();
-    model = create_pool<v8::MaxPool>(ov::op::RoundingType::CEIL);
-}
+INSTANTIATE_TEST_SUITE_P(MaxPoolDowngrade,
+                         ConvertMaxPool14ToMaxPool8,
+                         testing::ValuesIn(max_pool_cases),
+                         ConvertMaxPool14ToMaxPool8::getTestCaseName);
+}  // namespace

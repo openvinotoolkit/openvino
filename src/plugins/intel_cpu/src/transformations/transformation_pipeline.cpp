@@ -875,9 +875,20 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
 
     CPU_SET_CALLBACK_COMMON(
         manager,
-        [](const_node_ptr& node) -> bool {
+        [useLpt](const_node_ptr& node) -> bool {
             const auto maxpool = ov::as_type_ptr<const ov::op::v14::MaxPool>(node);
-            return !maxpool || maxpool->get_rounding_type() == ov::op::RoundingType::CEIL_TORCH;
+            if (!maxpool) {
+                return true;
+            }
+            if (maxpool->get_rounding_type() != ov::op::RoundingType::CEIL_TORCH) {
+                return false;
+            }
+            // LPT moves dequantization through v1. Keep the native v14 path when v8 cannot lower to v1.
+            const auto& dilations = maxpool->get_dilations();
+            return !useLpt || !maxpool->get_output_target_inputs(1).empty() ||
+                   std::any_of(dilations.begin(), dilations.end(), [](size_t d) {
+                       return d != 1;
+                   });
         },
         ov::pass::ConvertMaxPool14ToMaxPool8);
 

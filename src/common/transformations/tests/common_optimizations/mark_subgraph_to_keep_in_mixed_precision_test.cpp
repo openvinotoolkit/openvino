@@ -17,6 +17,7 @@
 #include "openvino/op/greater.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/max_pool.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/power.hpp"
@@ -82,6 +83,18 @@ TEST_F(SquarePrecisionTests, DoNotMarkSquareOnQuantizedPath) {
     auto high = Constant::create(element::f32, Shape{}, {1000.0f});
     auto fq = make_shared<FakeQuantize>(input, low, high, low, high, 256);
     auto square = make_shared<Multiply>(fq, fq);
+    checked_node = square;
+    model = make_shared<Model>(OutputVector{square}, ParameterVector{input});
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkSquareAfterMaxPoolOnQuantizedPath) {
+    auto input = make_shared<Parameter>(element::f32, Shape{1, 1, 4, 4});
+    auto low = Constant::create(element::f32, Shape{}, {-1000.0f});
+    auto high = Constant::create(element::f32, Shape{}, {1000.0f});
+    auto fq = make_shared<FakeQuantize>(input, low, high, low, high, 256);
+    auto pool =
+        make_shared<ov::op::v14::MaxPool>(fq, Strides{2, 2}, Strides{1, 1}, Shape{0, 0}, Shape{0, 0}, Shape{2, 2});
+    auto square = make_shared<Multiply>(pool->output(0), pool->output(0));
     checked_node = square;
     model = make_shared<Model>(OutputVector{square}, ParameterVector{input});
 }
