@@ -232,6 +232,17 @@ INSTANTIATE_TEST_SUITE_P(smoke_Interpolate_corner_Layout_Test, InterpolateLayerC
             ::testing::ValuesIn(filterAdditionalConfig)),
     InterpolateLayerCPUTest::getTestCaseName);
 
+// NEScale accepts i8 only for bilinear interpolation in nhwc layout, the other cases use the reference executor
+INSTANTIATE_TEST_SUITE_P(smoke_InterpolateNN_I8_Test, InterpolateLayerCPUTest,
+        ::testing::Combine(
+            interpolateCornerCases,
+            ::testing::ValuesIn(shapeParams4D_Smoke),
+            ::testing::Values(ElementType::i8),
+            ::testing::Values(CPUSpecificParams{{}, {}, {}, CPUTestsBase::any_type}),
+            ::testing::ValuesIn(interpolateFusingParamsSet),
+            ::testing::Values(ov::AnyMap{})),
+    InterpolateLayerCPUTest::getTestCaseName);
+
 }  // namespace Interpolate
 }  // namespace test
 }  // namespace ov
