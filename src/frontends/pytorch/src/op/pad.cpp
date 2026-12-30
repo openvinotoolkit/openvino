@@ -31,8 +31,8 @@ OutputVector translate_pad_common(const NodeContext& context,
                                   const Output<Node>& pad_value,
                                   const std::string& mode = "constant") {
     Output<Node> shape;
-    Output<Node> rank;
-    std::tie(shape, rank) = get_shape_rank(context, data);
+    Output<Node> data_rank;
+    std::tie(shape, data_rank) = get_shape_rank(context, data);
     if (mode == "circular") {
         int64_t pad_l;
         int64_t pad_r;
@@ -42,28 +42,32 @@ OutputVector translate_pad_common(const NodeContext& context,
         const auto paddings_data = paddings_const->cast_vector<int64_t>();
         const auto pad_last_id = paddings_data.size();
         const auto pad_size_half = pad_last_id / 2;
-        const auto input_rank = data.get_partial_shape().rank();
-        PYTORCH_OP_CONVERSION_CHECK(input_rank.is_static(),
-                                    "aten::pad conversion for circular mode requires a statically known input rank");
-        const auto rank = static_cast<size_t>(input_rank.get_length());
-        PYTORCH_OP_CONVERSION_CHECK(
-            pad_size_half <= rank,
-            "aten::pad conversion for circular mode received more padding dimensions than input rank");
+        const auto partial_rank = data.get_partial_shape().rank();
+        if (partial_rank.is_static()) {
+            PYTORCH_OP_CONVERSION_CHECK(
+                pad_size_half <= static_cast<size_t>(partial_rank.get_length()),
+                "aten::pad conversion for circular mode received more padding dimensions than input rank");
+        }
         auto cur = data;
         const auto step = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {1}));
         const auto zero_1d = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {0}));
         for (size_t i = 0; i < pad_size_half; i++) {
             OutputVector tensors;
-            pad_r = paddings_data[pad_last_id - (2 * i + 1)];
-            pad_l = paddings_data[pad_last_id - (2 * i + 2)];
-            const auto axis = rank - pad_size_half + i;
-            const auto axes =
-                context.mark_node(v0::Constant::create(element::i32, Shape{1}, {static_cast<int32_t>(axis)}));
+            // PyTorch orders padding pairs from the last dimension outward.
+            pad_l = paddings_data[2 * i];
+            pad_r = paddings_data[2 * i + 1];
+            const auto axis = -1 - static_cast<int32_t>(i);
+            const auto axes = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {axis}));
+            // Slice shape inference cannot normalize negative axes for dynamic-rank inputs.
+            // `data_rank` is a one-element i32 tensor containing the runtime rank from ShapeOf(ShapeOf(data)).
+            // Adding it to the negative axis gives Slice the equivalent positive runtime axis.
+            const auto slice_axes = context.mark_node(std::make_shared<v1::Add>(axes, data_rank));
             if (pad_l > 0) {
                 const auto start = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {-pad_l}));
                 const auto end = context.mark_node(std::make_shared<v8::Gather>(shape, axes, zero_1d));
 
-                const auto left = context.mark_node(std::make_shared<v8::Slice>(cur, start, end, step, axes));
+                const auto left =
+                    context.mark_node(std::make_shared<v8::Slice>(cur, start, end, step, slice_axes));
                 tensors.push_back(left);
             }
             if (pad_l < 0 || pad_r < 0) {
@@ -71,18 +75,20 @@ OutputVector translate_pad_common(const NodeContext& context,
                     context.mark_node(v0::Constant::create(element::i32, Shape{1}, {pad_l < 0 ? -pad_l : 0}));
                 const auto end =
                     context.mark_node(v0::Constant::create(element::i32, Shape{1}, {pad_r < 0 ? pad_r : 0}));
-                const auto middle = context.mark_node(std::make_shared<v8::Slice>(cur, start, end, step, axes));
+                const auto middle =
+                    context.mark_node(std::make_shared<v8::Slice>(cur, start, end, step, slice_axes));
                 tensors.push_back(middle);
             } else {
                 tensors.push_back(cur);
             }
             if (pad_r > 0) {
                 const auto end = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {pad_r}));
-                const auto right = context.mark_node(std::make_shared<v8::Slice>(cur, zero_1d, end, step, axes));
+                const auto right =
+                    context.mark_node(std::make_shared<v8::Slice>(cur, zero_1d, end, step, slice_axes));
                 tensors.push_back(right);
             }
             if (tensors.size()) {
-                cur = context.mark_node(std::make_shared<v0::Concat>(tensors, static_cast<int64_t>(axis)));
+                cur = context.mark_node(std::make_shared<v0::Concat>(tensors, axis));
             }
         }
         return {cur};
