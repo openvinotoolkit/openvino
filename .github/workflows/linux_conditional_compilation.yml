@@ -65,6 +65,7 @@ jobs:
 
   Docker:
     needs: Smart_CI
+    timeout-minutes: 30
     runs-on: aks-linux-4-cores-16gb-docker-build
     container:
       image: openvinogithubactions.azurecr.io/docker_build:0.2
@@ -264,7 +265,7 @@ jobs:
   Build_And_Run_On_Mode:
     name: Conditional Compilation
     needs: [Build_And_Run_Collect_Mode, Docker]
-    timeout-minutes: 30
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
