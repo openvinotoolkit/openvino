@@ -83,8 +83,10 @@ inline bool has_mlir_op(const ov::CompiledModel& compiled) {
 template <typename Base>
 class MlirTestFixture : public Base {
 protected:
-    void run() override {
-        Base::run();
+    // 'run()' override is removed: 'Base::run()' calls 'validate()' only when the test is not skipped
+    // and the model is compiled, so the check below is skipped together with the test.
+    void validate() override {
+        Base::validate();
         if (m_check_mlir_execution) {
             check_mlir_execution();
         }

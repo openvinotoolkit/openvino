@@ -75,12 +75,14 @@ set(OPS_SRC
     ${CMAKE_CURRENT_LIST_DIR}/ops/is_inf.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/is_nan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/istft.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ops/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/log_softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/lrn.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/lstm_cell.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/matrix_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/mod.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ops/multi_head_latent_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/multiclass_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/multinomial.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/multiply.cpp
@@ -118,6 +120,8 @@ set(OPS_SRC
     ${CMAKE_CURRENT_LIST_DIR}/ops/sign.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/slice_scatter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/softsign.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ops/sparse_attention.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ops/sparse_attention_indexer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/sparse_fill_empty_rows.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/squared_difference.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/stft.cpp

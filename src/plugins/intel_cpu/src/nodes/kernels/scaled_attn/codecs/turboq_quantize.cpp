@@ -12,6 +12,7 @@
 #include "common_quantize.hpp"
 #include "cpu_parallel.hpp"
 #include "nodes/kernels/simd/simd.hpp"
+#include "openvino/core/except.hpp"
 #include "openvino/core/type/bfloat16.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "turboq_rotation.hpp"
@@ -73,7 +74,7 @@ void turboq_quantize_head(const void* src,
                           ov::element::Type src_precision,
                           float* ws,
                           const float* signs) {
-    assert((bits == 3 || bits == 4) && "bits must be 3 or 4");
+    OPENVINO_ASSERT(bits == 3 || bits == 4, "bits must be 3 or 4");
     assert(head_dim % 64 == 0 && "head_dim must be divisible by 64");
     assert(ws != nullptr && "per-thread scratch required");
     assert(signs != nullptr && "WHT signs required");

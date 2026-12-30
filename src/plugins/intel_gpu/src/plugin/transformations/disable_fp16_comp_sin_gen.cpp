@@ -40,7 +40,7 @@ DisableFP16ComSinGenPatternForHiFiGAN::DisableFP16ComSinGenPatternForHiFiGAN() {
     auto transpose = wrap_type<Transpose>({interpolate, any_input()});
     auto sin = wrap_type<Sin>({transpose});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto sin_node = pattern_map.at(sin).get_node_shared_ptr();
         auto transpose_node = pattern_map.at(transpose).get_node_shared_ptr();

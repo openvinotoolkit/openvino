@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "common_test_utils/test_assertions.hpp"
 #include "executor.hpp"
 #include "llm_block_kvcache_strategy.hpp"
 #include "llm_compiled_model.hpp"
@@ -126,6 +127,12 @@ struct LLMVariantSwitchTestAccess {
         return req.m_kvcache_request;
     }
 
+    static ov::SoPtr<ov::ITensor> largest_variant_tensor(const ov::npuw::LLMInferRequest& req,
+                                                         const std::string& name) {
+        const auto& largest = req.m_generate_requests.back();
+        return largest->get_tensor(req.m_generate_variant_in_ports.at(largest).at(name));
+    }
+
     static void generate(ov::npuw::LLMInferRequest& req,
                          ov::SoPtr<ov::ITensor> input_ids,
                          ov::SoPtr<ov::ITensor> attention_mask,
@@ -141,6 +148,10 @@ struct LLMVariantSwitchTestAccess {
     static void set_kvcache_sizes(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled,
                                   std::vector<uint32_t> sizes) {
         compiled->m_kvcache_sizes = std::move(sizes);
+    }
+
+    static void set_is_encoder_embedding(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled, bool value) {
+        compiled->m_is_encoder_embedding = value;
     }
 
     static std::size_t generate_request_count(const ov::npuw::LLMInferRequest& req) {
@@ -193,6 +204,13 @@ struct LLMVariantSwitchTestAccess {
     // deserializes successfully right up to the size-table/variant-count invariant check.
     static std::string serialize_meta_with_variant_count(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled,
                                                          uint32_t forged_variant_count) {
+        return serialize_meta_with_sizes_and_variant_count(compiled, compiled->m_kvcache_sizes, forged_variant_count);
+    }
+
+    static std::string serialize_meta_with_sizes_and_variant_count(
+        const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled,
+        const std::vector<uint32_t>& forged_kvcache_sizes,
+        uint32_t forged_variant_count) {
         namespace s = ov::npuw::s11n;
         std::ostringstream os;
         s::write(os, compiled->m_name);
@@ -223,7 +241,7 @@ struct LLMVariantSwitchTestAccess {
         s::write(os, compiled->m_swa_window_size);
         s::write(os, compiled->m_longrope_tables);
         s::write(os, compiled->m_cfg);
-        s::write(os, compiled->m_kvcache_sizes);
+        s::write(os, forged_kvcache_sizes);
         s::write(os, forged_variant_count);
         return os.str();
     }
@@ -449,6 +467,34 @@ TEST_F(LLMInferRequestVariantSwitchTest, ContinuousKvSwitchMigratesQuantizedAuxT
     check_continuous_switch_migration({{ov::hint::kv_cache_precision.name(), ov::element::i8}}, /*expect_aux=*/true);
 }
 
+// Smaller continuous variants must alias every past input of the largest one, including the
+// i8 scale/zero-point inputs: the CPU zero-fill on request creation clears only the largest.
+TEST_F(LLMInferRequestVariantSwitchTest, ContinuousKvVariantsShareQuantizedAuxPastTensors) {
+    VariantSwitchFactory factory;
+    // Asymmetric K/V so both scale and zero-point past inputs exist.
+    auto compiled = create_compiled_model({{ov::hint::kv_cache_precision.name(), ov::element::i8},
+                                           {"NPUW_LLM_KV_CACHE_COMPRESSION", "KEY:ASYM:BY_TOKEN,VALUE:ASYM:BY_TOKEN"}},
+                                          factory);
+    ASSERT_EQ(LLMVariantSwitchTestAccess::generate_variant_count(compiled), 2u);
+
+    ov::npuw::LLMInferRequest req(compiled);
+    LLMVariantSwitchTestAccess::select_smallest_generate_variant(req);
+
+    bool saw_scale = false, saw_key_zp = false, saw_value_zp = false;
+    for (const auto& name : LLMVariantSwitchTestAccess::kvcache_past_names(req)) {
+        const bool is_zp = name.find("zp") != std::string::npos;
+        saw_scale = saw_scale || name.find("scale") != std::string::npos;
+        saw_key_zp = saw_key_zp || (is_zp && ov::npuw::util::isDQScaleOrZPKey(name));
+        saw_value_zp = saw_value_zp || (is_zp && ov::npuw::util::isDQScaleOrZPValue(name));
+        auto small = LLMVariantSwitchTestAccess::kvcache_request(req)->get_tensor(
+            LLMVariantSwitchTestAccess::kvcache_in_ports(req).at(name));
+        EXPECT_EQ(small->data(), LLMVariantSwitchTestAccess::largest_variant_tensor(req, name)->data()) << name;
+    }
+    ASSERT_TRUE(saw_scale) << "Quantized model must expose scale past inputs";
+    ASSERT_TRUE(saw_key_zp) << "Asymmetric key compression must expose a zero-point past input";
+    ASSERT_TRUE(saw_value_zp) << "Asymmetric value compression must expose a zero-point past input";
+}
+
 TEST_F(LLMInferRequestVariantSwitchTest, BlockKvVariantsExposeCompatibleBindingsAcrossSwitchBoundary) {
     VariantSwitchFactory factory;
     auto compiled = create_compiled_model({{"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
@@ -537,6 +583,56 @@ TEST_F(LLMInferRequestVariantSwitchTest, ImportRejectsSizeTableThatDisagreesWith
     } catch (const ov::Exception& ex) {
         EXPECT_NE(std::string(ex.what()).find("does not match generate variant count"), std::string::npos) << ex.what();
     }
+}
+
+// Exact shape from the security report: two capacities {1, UINT32_MAX} but only one variant.
+TEST_F(LLMInferRequestVariantSwitchTest, ImportRejectsSizeTableLongerThanVariantCount) {
+    VariantSwitchFactory factory;
+    auto compiled = create_compiled_model({}, factory);
+    ASSERT_NE(compiled, nullptr);
+
+    const std::string blob = LLMVariantSwitchTestAccess::serialize_meta_with_sizes_and_variant_count(
+        compiled,
+        {1u, std::numeric_limits<uint32_t>::max()},
+        /*forged=*/1u);
+    std::istringstream in(blob);
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(LLMVariantSwitchTestAccess::deserialize(in, m_plugin),
+                                  ov::Exception,
+                                  "kvcache size table (2) does not match generate variant count (1)");
+}
+
+// A non-encoder model with no generate variants would make select_generate_request() call back() on an
+// empty vector, so an empty size table + zero variants must be rejected too.
+TEST_F(LLMInferRequestVariantSwitchTest, ImportRejectsEmptyVariantListForGenerativeModel) {
+    VariantSwitchFactory factory;
+    auto compiled = create_compiled_model({}, factory);
+    ASSERT_NE(compiled, nullptr);
+
+    const std::string blob =
+        LLMVariantSwitchTestAccess::serialize_meta_with_sizes_and_variant_count(compiled, {}, /*forged=*/0u);
+    std::istringstream in(blob);
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(LLMVariantSwitchTestAccess::deserialize(in, m_plugin),
+                                  ov::Exception,
+                                  "no generate variants for a model that requires them");
+}
+
+// m_is_encoder_embedding is blob-controlled: setting it without m_is_embedding still routes to
+// LLMInferRequest, so it must not exempt the blob from having generate variants.
+TEST_F(LLMInferRequestVariantSwitchTest, ImportRejectsEmptyVariantListWithForgedEncoderEmbeddingFlag) {
+    VariantSwitchFactory factory;
+    auto compiled = create_compiled_model({}, factory);
+    ASSERT_NE(compiled, nullptr);
+    LLMVariantSwitchTestAccess::set_is_encoder_embedding(compiled, true);
+
+    const std::string blob =
+        LLMVariantSwitchTestAccess::serialize_meta_with_sizes_and_variant_count(compiled, {}, /*forged=*/0u);
+    std::istringstream in(blob);
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(LLMVariantSwitchTestAccess::deserialize(in, m_plugin),
+                                  ov::Exception,
+                                  "no generate variants for a model that requires them");
 }
 
 // The loader now enforces the invariant, and this test pins the defence-in-depth guard in the consumer:
