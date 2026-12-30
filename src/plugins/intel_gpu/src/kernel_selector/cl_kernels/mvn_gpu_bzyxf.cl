@@ -87,19 +87,22 @@ KERNEL(mvn_bzyxf_stats)(const __global INPUT0_TYPE* input, __global float* parti
 
     float cnt = 0.f;
     float mean[F_NUM];
+    float mean_lo[F_NUM];
     float m2[F_NUM];
 #if SCALED_M2
     float m2s[F_NUM];
 #endif
     unroll_for (uint f = 0; f < F_NUM; ++f) {
         mean[f] = 0.f;
+        mean_lo[f] = 0.f;
         m2[f] = 0.f;
 #if SCALED_M2
         m2s[f] = 0.f;
 #endif
     }
 
-    // Per-work-item Welford update on x minus the work-item's first value.
+    // Per-work-item Welford update on x minus the work-item's first value. The mean is kept as mean + mean_lo, since
+    // with the group cap a work-item can see thousands of values and uncompensated rounding would bias it.
     const __global INPUT0_TYPE* first = in_b + (size_t)min((uint)get_global_id(0), (uint)S_SIZE - 1) * F_NUM;
     for (uint s = get_global_id(0); s < S_SIZE; s += GWS) {
         const __global INPUT0_TYPE* p = in_b + (size_t)s * F_NUM;
@@ -107,11 +110,14 @@ KERNEL(mvn_bzyxf_stats)(const __global INPUT0_TYPE* input, __global float* parti
         const float rcp = 1.f / cnt;
         unroll_for (uint f = 0; f < F_NUM; ++f) {
             const float y = TO_STAT((float)p[f]) - TO_STAT((float)first[f]);
-            const float d = y - mean[f];
-            mean[f] += d * rcp;
-            m2[f] = fma(RAW_UNIT * d, y - mean[f], m2[f]);
+            const float d = (y - mean[f]) - mean_lo[f];
+            float err = d * rcp;
+            FUNC_CALL(two_sum)(&mean[f], &err);
+            mean_lo[f] += err;
+            const float e = (y - mean[f]) - mean_lo[f];
+            m2[f] = fma(RAW_UNIT * d, e, m2[f]);
 #if SCALED_M2
-            m2s[f] += M2_PROD(d, y - mean[f]);
+            m2s[f] += M2_PROD(d, e);
 #endif
         }
     }
@@ -128,6 +134,7 @@ KERNEL(mvn_bzyxf_stats)(const __global INPUT0_TYPE* input, __global float* parti
         float qs = 0.f;
 #endif
         FUNC_CALL(two_sum)(&h, &l);
+        l += mean_lo[f];
         for (uint off = SIMD / 2; off > 0; off >>= 1) {
             FUNC_CALL(merge_stats)(&n, &h, &l, &q, &qs, _sub_group_shuffle(n, sglid ^ off),
                                    _sub_group_shuffle(h, sglid ^ off), _sub_group_shuffle(l, sglid ^ off),
@@ -171,25 +178,33 @@ KERNEL(mvn_bzyxf_finalize)(const __global INPUT0_TYPE* input, const __global flo
         FUNC_CALL(merge_stats)(&n, &h, &l, &m2, &m2s, partial[idx], partial[idx + 1], partial[idx + 2], partial[idx + 3],
                                partial[idx + 4]);
     }
+    // var is the variance times unit^2. The m2s fallback (unit 2^-64) has an inverse std that is only normal while
+    // scaled, so its unit is carried into normalization; otherwise unit 2^16 keeps tiny variances normal, unless
+    // epsilon is too large to scale, which makes them negligible.
 #if SCALED_M2
-    // An overflowed raw M2 falls back to m2s, the variance scaled by 2^-128; epsilon is applied in that scale.
     const bool scaled = isinf(m2);
-    const float var = fmax(scaled ? m2s : m2 / S_SIZE * 0x1p-32f, 0.f);
-    const float unit = scaled ? 0x1p-64f : 1.f;
+    const bool up = !scaled && EPSILON < 0x1p64f;
+    const float var = fmax(scaled ? m2s : up ? m2 / S_SIZE : m2 / S_SIZE * 0x1p-32f, 0.f);
+    const float unit = scaled ? 0x1p-64f : up ? 0x1p16f : 1.f;
+    const float out_unit = scaled ? unit : 1.f;
 #else
     const float var = fmax(m2 / S_SIZE, 0.f);
     const float unit = 1.f;
+    const float out_unit = 1.f;
 #endif
 
-    stats[(b * F_NUM + f) * 2] = FROM_STAT(h + l);
+    const uint idx = (b * F_NUM + f) * 3;
+    stats[idx] = FROM_STAT(h + l);
 #if NORMALIZE_VARIANCE
 #   if defined EPS_OUTSIDE_SQRT
-    stats[(b * F_NUM + f) * 2 + 1] = (1.f / (sqrt(var) + EPSILON * unit)) * unit;
+    stats[idx + 1] = (1.f / (sqrt(var) + EPSILON * unit)) * (unit / out_unit);
 #   else
-    stats[(b * F_NUM + f) * 2 + 1] = rsqrt(var + (EPSILON * unit) * unit) * unit;
+    stats[idx + 1] = rsqrt(var + (EPSILON * unit) * unit) * (unit / out_unit);
 #   endif
+    stats[idx + 2] = out_unit;
 #else
-    stats[(b * F_NUM + f) * 2 + 1] = 1.f;
+    stats[idx + 1] = 1.f;
+    stats[idx + 2] = 1.f;
 #endif
 }
 
@@ -214,12 +229,14 @@ KERNEL(mvn_bzyxf_normalize)(
     const size_t out_idx = OUTPUT_OFFSET + (size_t)b * OUTPUT_BATCH_PITCH + (size_t)s * F_NUM;
 
     unroll_for (uint f = 0; f < F_NUM; ++f) {
-        const float mean = stats[(b * F_NUM + f) * 2];
-        const float inv_std = stats[(b * F_NUM + f) * 2 + 1];
+        const float mean = stats[(b * F_NUM + f) * 3];
+        const float inv_std = stats[(b * F_NUM + f) * 3 + 1];
+        const float unit = stats[(b * F_NUM + f) * 3 + 2];
         const float v = (float)input[in_idx + f];
         const float d = v - mean;
         // Opposite extremes overflow v - mean while the normalized value is finite.
-        ACTIVATION_TYPE result = TO_ACTIVATION_TYPE(isinf(d) ? ((v * 0.5f - mean * 0.5f) * inv_std) * 2.f : d * inv_std);
+        ACTIVATION_TYPE result = TO_ACTIVATION_TYPE(
+            isinf(d) ? (((v * 0.5f - mean * 0.5f) * inv_std) * unit) * 2.f : (d * inv_std) * unit);
 #if HAS_FUSED_OPS
         FUSED_OPS;
         output[out_idx + f] = FUSED_OPS_RESULT;

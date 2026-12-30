@@ -149,7 +149,7 @@ KernelsData MVNKernel_bzyxf::GetKernelsData(const Params& p) const {
         kernel.params.arguments.push_back({ArgumentDescriptor::Types::INPUT, 0});
         kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});
         kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 1});
-        kd.internalBuffers.push_back(batch * features * 2 * sizeof(float));
+        kd.internalBuffers.push_back(batch * features * 3 * sizeof(float));
     }
     {
         auto jit = base_jit(d.normalize);

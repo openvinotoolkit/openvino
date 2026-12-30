@@ -2001,7 +2001,7 @@ TEST(mvn_gpu_test, bzyxf_mixed_precision_in_one_program) {
     }
 }
 
-// {-3e-23, 3e-23}: the raw M2 underflows to zero while the scaled one keeps the smallest subnormal variance.
+// {-3e-23, 3e-23}: the variance 9e-46 is subnormal, so it must stay scaled up for the outputs to be +-1 without denormals.
 TEST(mvn_gpu_test, bzyxf_raw_m2_underflow_stays_finite) {
     using namespace cldnn;
     auto& engine = get_test_engine();
@@ -2023,11 +2023,45 @@ TEST(mvn_gpu_test, bzyxf_raw_m2_underflow_stays_finite) {
     net.set_input_data("input", input);
 
     mem_lock<float> out(net.execute().at("out").get_memory(), get_test_stream());
-    // The true variance 9e-46 is not representable, so only finite, sign-correct outputs of about unit size are defined.
-    for (size_t i = 0; i < 2; ++i) {
-        ASSERT_TRUE(std::isfinite(out[i])) << "i=" << i;
-        ASSERT_NEAR(std::fabs(out[i]), 1.f, 0.5f) << "i=" << i;
-        ASSERT_EQ(out[i] > 0.f, i == 1) << "i=" << i;
+    for (size_t i = 0; i < 2; ++i)
+        ASSERT_NEAR(out[i], i == 1 ? 1.f : -1.f, 1e-3f) << "i=" << i;
+}
+
+// With the 512-group cap each of the 131072 work-items (LWS 256) sees one outlier and then 127 zeros, so an
+// uncompensated running mean drifts by several ulps of the outlier per work-item, the same for all of them.
+TEST(mvn_gpu_test, bzyxf_capped_groups_keep_means_unbiased) {
+    using namespace cldnn;
+    auto& engine = get_test_engine();
+    const ov::Shape shape = {1, 1, 128, 256, 512};
+    const size_t S = ov::shape_size(shape), outliers = 131072;
+    const float a = 2848.6162109375f;
+    const layout in_l{ov::PartialShape(shape), data_types::f32, format::bfzyx};
+    std::vector<float> src(S, 0.f);
+    std::fill(src.begin(), src.begin() + outliers, a);
+    auto input = engine.allocate_memory(in_l);
+    set_values(input, src);
+
+    topology topo;
+    topo.add(input_layout("input", in_l));
+    topo.add(reorder("to_fmt", input_info("input"), format::bzyxf, data_types::f32));
+    topo.add(mvn("mvn", input_info("to_fmt"), true, 0.f, true, {2, 3, 4}));
+    topo.add(reorder("out", input_info("mvn"), format::bfzyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"mvn", {format::bzyxf, "mvn_gpu_bzyxf", impl_types::ocl}}}));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topo, config);
+    net.set_input_data("input", input);
+
+    mem_lock<float> out(net.execute().at("out").get_memory(), get_test_stream());
+    const double p = static_cast<double>(outliers) / S;
+    const double inv_std = 1.0 / (a * std::sqrt(p * (1.0 - p)));
+    const double hi = a * (1.0 - p) * inv_std, lo = -a * p * inv_std;
+    // An uncompensated mean is off by ~6.5e-6 of the std here.
+    for (size_t i = 0; i < S; ++i) {
+        const double ref = i < outliers ? hi : lo;
+        ASSERT_NEAR(out[i], ref, 1e-6 * std::max(1.0, std::fabs(ref))) << "i=" << i;
     }
 }
 
