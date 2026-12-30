@@ -245,7 +245,8 @@ class TestFFTC2R(PytorchLayerTest):
         model = aten_fft(torch.fft.irfft, 12, -1, norm, in_complex=True)
         exported = self._decompose(model, self.random.torch_randn(3, 7, 2))
         # Export with the full spectrum so IRDFT handles the missing bins at inference.
-        converted = ov.convert_model(exported, input=[ov.PartialShape([3, -1, 2])])
+        converted = ov.convert_model(exported)
+        converted.reshape([3, -1, 2])
         compiled = ov.Core().compile_model(converted, ie_device, {"INFERENCE_PRECISION_HINT": "f32"})
         self._compare(compiled, model, self.random.torch_randn(3, 5, 2))
 
@@ -264,7 +265,7 @@ def test_fft_c2r_int64_signal_size(ie_device, precision, ir_version, axes, rows,
 
     # Reshape the converted graph to check large dimensions without allocating the tensors.
     x = torch.empty(2, 4, 2, device="meta")
-    exported = torch.export.export(FFTC2R(), (x,))
-    converted = ov.convert_model(exported, input=ov.PartialShape([-1, 4, 2]))
+    exported = torch.export.export(FFTC2R(), (x,), dynamic_shapes=({0: torch.export.Dim.DYNAMIC},))
+    converted = ov.convert_model(exported)
     converted.reshape([rows, 4, 2])
     assert list(converted.output(0).shape) == [rows, last_dim_size]
