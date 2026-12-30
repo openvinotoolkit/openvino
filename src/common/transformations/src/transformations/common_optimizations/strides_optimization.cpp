@@ -31,11 +31,22 @@ using ov::pass::pattern::wrap_type;
 namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
 namespace op_util = ov::op::util;
-static bool can_propagate_conv_stride(const std::shared_ptr<ov::Node>& conv) {
+
+// Moving the stride of a 1x1 Convolution to its input is only equivalent when
+// the Convolution has no padding: with padding p and stride s, the spatial size
+// is floor((H + 2p - 1) / s) + 1, while subsampling first gives
+// floor((H - 1) / s) + 1 + 2p. The pads are the ones resolved from auto_pad by
+// validate_and_infer_types().
+static bool can_propagate_conv_stride(const std::shared_ptr<v1::Convolution>& conv) {
     const auto& kernel_shape = conv->input_value(1).get_shape();
-    return std::all_of(kernel_shape.begin() + 2, kernel_shape.end(), [](size_t s) -> bool {
+    const bool is_1x1 = std::all_of(kernel_shape.begin() + 2, kernel_shape.end(), [](size_t s) -> bool {
         return s == 1;
     });
+    const auto is_zero = [](std::ptrdiff_t p) -> bool {
+        return p == 0;
+    };
+    return is_1x1 && std::all_of(conv->get_pads_begin().begin(), conv->get_pads_begin().end(), is_zero) &&
+           std::all_of(conv->get_pads_end().begin(), conv->get_pads_end().end(), is_zero);
 }
 
 static std::tuple<ov::Strides, bool> check_next_ops(const std::vector<ov::Input<ov::Node>>& next_ops) {

@@ -24,7 +24,8 @@ class TRANSFORMATIONS_API StridesOptimization;
  * @ingroup ov_transformation_common_api
  * @brief ConvStridesPropagation either propagates stride (greater than 1) from Convolution up through the graph
  * or inserts pooling between current node and its consumers if the consumers have different StridesProp attributes.
- * Strides can be propagated if Convolution kernel is {1, 1, ...}
+ * Strides can be propagated if Convolution kernel is {1, 1, ...} and the Convolution has no padding: with padding,
+ * subsampling the input instead of the output changes both the output shape and its values.
  */
 class ov::pass::ConvStridesPropagation : public ov::pass::MatcherPass {
 public:
