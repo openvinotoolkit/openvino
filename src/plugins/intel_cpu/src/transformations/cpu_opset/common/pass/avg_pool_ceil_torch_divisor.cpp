@@ -75,8 +75,9 @@ struct Axis {
 // The attributes of one spatial axis, or nothing when the kernel, stride or dilation is 0, or an attribute or the
 // dilated kernel span is above max_geometry_value.
 std::optional<Axis> make_axis(size_t kernel, size_t stride, size_t dilation, size_t pad_begin, size_t pad_end) {
-    const auto in_range = [](size_t value) {
-        return value <= static_cast<size_t>(max_geometry_value);
+    // compared as 64-bit values: the limit does not fit in a 32-bit size_t
+    const auto in_range = [](uint64_t value) {
+        return value <= static_cast<uint64_t>(max_geometry_value);
     };
     const std::array<size_t, 5> values{kernel, stride, dilation, pad_begin, pad_end};
     if (kernel == 0 || stride == 0 || dilation == 0 || !std::all_of(values.begin(), values.end(), in_range)) {
@@ -143,16 +144,20 @@ bool axis_can_overhang(const ov::Dimension& size, const Axis& axis) {
     return false;
 }
 
+// Number of taps at positions below `limit` in the window starting at `start`. Taps are `dilation` apart, so they
+// are counted with a division; visiting each one would cost outputs * kernel steps at model compilation.
+int64_t taps_below(int64_t limit, int64_t start, const Axis& axis) {
+    if (limit <= start) {
+        return 0;
+    }
+    return std::min(axis.kernel, (limit - start - 1) / axis.dilation + 1);
+}
+
 // Real input positions / padded positions covered by the window starting at `start`.
 // Positions beyond `size + pad_end` (the ceil overhang) belong to neither.
 float window_ratio(int64_t start, int64_t size, const Axis& axis) {
-    int64_t real = 0;
-    int64_t padded = 0;
-    for (int64_t tap = 0; tap < axis.kernel; tap++) {
-        const int64_t position = start + tap * axis.dilation;
-        real += (position >= 0 && position < size) ? 1 : 0;
-        padded += (position < size + axis.pad_end) ? 1 : 0;
-    }
+    const int64_t real = taps_below(size, start, axis) - taps_below(0, start, axis);
+    const int64_t padded = taps_below(size + axis.pad_end, start, axis);
     return static_cast<float>(real) / static_cast<float>(padded);
 }
 

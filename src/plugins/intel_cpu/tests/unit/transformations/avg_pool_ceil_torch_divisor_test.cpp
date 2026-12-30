@@ -204,6 +204,28 @@ TEST_F(AvgPoolCeilTorchDivisorTest, StaticSeparableAxes) {
     }
 }
 
+// Large kernel and many windows: size 1000001, kernel 500000, stride 2, pads 1 give 250003 windows, too many to
+// visit every tap of each one. Windows start at -1, 1, ..., 500001, 500003. Only the first holds pads_begin (one
+// position) and only the last reaches past the input: 499998 real positions, one of pads_end, one of overhang.
+TEST_F(AvgPoolCeilTorchDivisorTest, StaticLargeKernel) {
+    const ov::Shape shape{1, 1, 1000001};
+    {
+        auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        auto pool = make_pool(data, {500000}, {2}, {1}, false, RoundingType::CEIL_TORCH);
+        model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{data});
+    }
+    {
+        std::vector<float> ratios(250003, 1.0F);
+        ratios.front() = 499999.0F / 500000.0F;
+        ratios.back() = 499998.0F / 499999.0F;
+        auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        auto pool = make_exclude_pad_pool(data, {500000}, {2}, {1}, {1}, {1});
+        auto ratio = Constant::create(ov::element::f32, ov::Shape{1, 1, ratios.size()}, ratios);
+        auto multiply = std::make_shared<ov::op::v1::Multiply>(pool, ratio);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{multiply}, ov::ParameterVector{data});
+    }
+}
+
 // Dilated pool with a window made only of explicit padding: 1x1x3 input, kernel 2, dilation 4, stride 2,
 // pads 3/2. Windows start at -3, -1, 1 with taps (-3, 1), (-1, 3), (1, 5). The middle one has no real input,
 // so exclude_pad gives 0/0 there; its ratio is 0 and the guard selects 0. Ratios: 1/2, 0, 1 (tap 5 is overhang).
@@ -294,7 +316,6 @@ TEST_P(AvgPoolCeilTorchDivisorUntouched, CompareWithRef) {
 }
 
 const auto explicit_pad = ov::op::PadType::EXPLICIT;
-constexpr size_t span_overflow_dilation = size_t{1} << 62;
 const std::vector<UntouchedCase> untouched_cases = {
     // already exclude_pad: every executor is correct
     {"ExcludePad",
@@ -394,6 +415,29 @@ const std::vector<UntouchedCase> untouched_cases = {
      false,
      RoundingType::CEIL_TORCH,
      explicit_pad},
+    // a static size of 2^61 is above the pass's limit; the static rewrite would build a constant per output
+    {"StaticSizeAboveLimit",
+     {1, 1, int64_t{1} << 61},
+     ov::element::f32,
+     {3},
+     {2},
+     {1},
+     false,
+     RoundingType::CEIL_TORCH,
+     explicit_pad},
+};
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         AvgPoolCeilTorchDivisorUntouched,
+                         ValuesIn(untouched_cases),
+                         [](const TestParamInfo<UntouchedCase>& info) {
+                             return info.param.name;
+                         });
+
+// Attributes are size_t, so these values exist only where it has 64 bits.
+#if SIZE_MAX > UINT32_MAX
+constexpr size_t span_overflow_dilation = size_t{1} << 62;
+const std::vector<UntouchedCase> untouched_cases_64_bit = {
     // (5 - 1) * 2^62 + 1 overflows int64_t, so the dilated kernel span cannot be computed: left unchanged.
     // Core accepts these pools because its own span computation wraps around.
     {"DilatedSpanOverflowsStatic",
@@ -426,24 +470,15 @@ const std::vector<UntouchedCase> untouched_cases = {
      false,
      RoundingType::CEIL_TORCH,
      explicit_pad},
-    // a static size of 2^61 is above the pass's limit; the static rewrite would build a constant per output
-    {"StaticSizeAboveLimit",
-     {1, 1, int64_t{1} << 61},
-     ov::element::f32,
-     {3},
-     {2},
-     {1},
-     false,
-     RoundingType::CEIL_TORCH,
-     explicit_pad},
 };
 
-INSTANTIATE_TEST_SUITE_P(TransformationTests,
+INSTANTIATE_TEST_SUITE_P(TransformationTests64Bit,
                          AvgPoolCeilTorchDivisorUntouched,
-                         ValuesIn(untouched_cases),
+                         ValuesIn(untouched_cases_64_bit),
                          [](const TestParamInfo<UntouchedCase>& info) {
                              return info.param.name;
                          });
+#endif  // SIZE_MAX > UINT32_MAX
 
 // The same bound with dilation: kernel 2, dilation 2 (span 3), stride 2, pads 2 = span - 1. Left untouched for
 // every input size.
@@ -467,12 +502,12 @@ TEST_F(AvgPoolCeilTorchDivisorTest, StaticPadNotSmallerThanKernel) {
     model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{data});
 }
 
-// Bounded size 3..2^40 with stride 2^41: the range holds fewer sizes than the stride, so each size would have to
-// be checked, 2^40 of them. The pass does not check a range that wide and assumes a size overhangs; the dynamic
+// Bounded size 3..2^30 with stride 2^31: the range holds fewer sizes than the stride, so each size would have to
+// be checked, 2^30 of them. The pass does not check a range that wide and assumes a size overhangs; the dynamic
 // rewrite is right for every size, so the pool gets the ratio graph.
 TEST_F(AvgPoolCeilTorchDivisorTest, DynamicWideRangeHugeStride) {
-    const ov::PartialShape shape{1, 1, {3, int64_t{1} << 40}};
-    const ov::Strides strides{size_t{1} << 41};
+    const ov::PartialShape shape{1, 1, {3, int64_t{1} << 30}};
+    const ov::Strides strides{size_t{1} << 31};
     {
         auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
         auto pool = make_pool(data, {3}, strides, {1}, false, RoundingType::CEIL_TORCH);

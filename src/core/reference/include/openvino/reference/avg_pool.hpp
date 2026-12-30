@@ -34,13 +34,16 @@ inline bool elem_in_padding_area(const Coordinate& kernel_position,
 
 // True for positions past the explicit end padding. Only ceil rounding makes a window reach them; with
 // CEIL_TORCH (ONNX / PyTorch semantics) they are not part of the padded input and do not count towards the divisor.
+// Positions are compared from the start of the padded input, not of the data: there they are never negative, so
+// adding pads_begin back gives the exact value even where kernel_position (unsigned) wrapped around below zero.
 inline bool elem_beyond_pads_end(const Coordinate& kernel_position,
                                  const Coordinate& kernel_offset,
                                  const Shape& data_shape,
+                                 const Shape& pads_begin,
                                  const Shape& pads_end) {
     for (size_t dim = 0; dim + 2 < data_shape.size(); ++dim) {
-        const auto position = static_cast<int64_t>(kernel_position[dim] + kernel_offset[dim]);
-        if (position >= static_cast<int64_t>(data_shape[dim + 2] + pads_end[dim])) {
+        const auto padded_position = kernel_position[dim] + kernel_offset[dim] + pads_begin[dim];
+        if (padded_position >= pads_begin[dim] + data_shape[dim + 2] + pads_end[dim]) {
             return true;
         }
     }
@@ -107,9 +110,11 @@ void avg_pool_3d(const Values_t* data,
                                 sum += data[data_elem_index];
                             }
                             const bool counts_as_padding =
-                                pads_in_avg &&
-                                !(exclude_ceil_overhang &&
-                                  elem_beyond_pads_end(kernel_position, kernel_offset, data_shape, pads_end));
+                                pads_in_avg && !(exclude_ceil_overhang && elem_beyond_pads_end(kernel_position,
+                                                                                               kernel_offset,
+                                                                                               data_shape,
+                                                                                               pads_begin,
+                                                                                               pads_end));
                             if (!in_padding || counts_as_padding) {
                                 ++count;
                             }
