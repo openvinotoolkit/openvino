@@ -171,6 +171,7 @@ jobs:
       INSTALL_DIR: ${{ github.workspace }}/install
       INSTALL_TEST_DIR: ${{ github.workspace }}/install/tests
       TEST_RESULTS_DIR: ${{ github.workspace }}/install/tests/mp_emulated_tests
+      NODE_EXTRA_CA_CERTS: /usr/local/share/ca-certificates/IntelProxyRootCA-Base64.crt # Needed by Node.js actions behind the proxy
       NEO_CACHE_DIR: /root/.cache/neo_compiler_cache
       # The GPU driver exposes the runner's one GPU as 4 devices, each with hardware queues of its own,
       # so the ranks of a device group run concurrently and wait for each other on the device.
