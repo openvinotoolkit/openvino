@@ -19,7 +19,7 @@ ov::pass::ConvertScatterNDUpdate15ToScatterNDUpdate3::ConvertScatterNDUpdate15To
 
     const auto scatter_v15_pattern = ov::pass::pattern::wrap_type<v15::ScatterNDUpdate>();
 
-    const matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    const matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto scatter_v15 = ov::as_type_ptr<v15::ScatterNDUpdate>(m.get_match_root());
         if (!scatter_v15 || transformation_callback(scatter_v15)) {
             return false;

@@ -132,8 +132,8 @@ the table for more information.
    * - Gemma3n-e4b-it
      - Data Default WWB
      - Similarity
-     - %
-     - %
+     - 97.9%
+     - 88.4%
      - %
      - %
    * - Gemma-4-e2b-it
@@ -160,10 +160,10 @@ the table for more information.
    * - Kokoro-82m
      - Data Default WWB
      - Similarity
-     - %
-     - %
-     - %
-     - %
+     - 71.3%
+     - 72.0%
+     - 94.6%
+     - 93.9%
    * - Llama-3.2-3b-instruct
      - Data Default WWB
      - Similarity

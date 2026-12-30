@@ -1,0 +1,58 @@
+{
+  "models": {
+    "ids/language": {
+      "graph_sha256": "367375ad6ae903269ad57b5488ceac6130d315a041f4b0251da45523df828423",
+      "ops": [
+        ["Add","opset1",218],
+        ["Assign","opset6",72],
+        ["Broadcast","opset3",288],
+        ["Concat","opset1",256],
+        ["Constant","opset1",1975],
+        ["Convert","opset1",150],
+        ["Cos","opset1",1],
+        ["CumSum","opset3",1],
+        ["GGUFPlannedWeight","gguf",327],
+        ["Gather","opset8",112],
+        ["LessEqual","opset1",1],
+        ["LogicalAnd","opset1",1],
+        ["MatMul","opset1",253],
+        ["Multiply","opset1",402],
+        ["NotEqual","opset1",1],
+        ["Parameter","opset1",4],
+        ["Power","opset1",146],
+        ["ReadValue","opset6",72],
+        ["ReduceMean","opset1",73],
+        ["Reshape","opset1",726],
+        ["Result","opset1",1],
+        ["ScaledDotProductAttention","opset13",36],
+        ["Select","opset1",1],
+        ["ShapeOf","opset3",39],
+        ["Sin","opset1",1],
+        ["Slice","opset8",2],
+        ["Split","opset1",72],
+        ["Sqrt","opset1",73],
+        ["Squeeze","opset1",74],
+        ["Subtract","opset1",2],
+        ["Swish","opset4",36],
+        ["Transpose","opset1",145],
+        ["Unsqueeze","opset1",292]
+      ],
+      "projections": [
+        ["MatMul","3","f32","ggml:12/group:32/weight:u32",72],
+        ["MatMul","3","f32","ggml:14/group:16/weight:i8",1],
+        ["MatMul","4","f32","ggml:12/group:32/weight:u32",144],
+        ["MatMul","4","f32","ggml:14/group:16/weight:i8",36]
+      ],
+      "totals": {
+        "edges": 6878,
+        "inputs": 4,
+        "nodes": 5853,
+        "outputs": 1,
+        "states": 72,
+        "top_level_nodes": 5853
+      }
+    }
+  },
+  "projectors": [],
+  "version": 3
+}
