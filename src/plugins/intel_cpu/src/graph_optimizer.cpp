@@ -1009,10 +1009,14 @@ void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
                 if (current->getOriginalOutputPrecisionAtPort(0) != dataParent->getOriginalInputPrecisionAtPort(0)) {
                     return false;
                 }
-                // Convolution::canFuse does not fuse a FakeQuantize whose output scale/shift cannot be folded into an
-                // ACL int8 destination, so the u8 convolution would not run on ACL and the zero point would be dropped.
+                // Convolution::canFuse does not fuse a FakeQuantize whose input or output stage cannot be folded into
+                // an ACL int8 destination, so the u8 convolution would not run on ACL and the zero point would be
+                // dropped.
                 const auto* fq = dynamic_cast<const FakeQuantize*>(current.get());
-                return fq != nullptr && canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift());
+                return fq != nullptr && canFoldFakeQuantize(fq->getInputScale(),
+                                                            fq->getInputShift(),
+                                                            fq->getOutputScale(),
+                                                            fq->getOutputShift());
             }
         }
         return false;

@@ -6,6 +6,7 @@
 
 #include <iterator>
 #include <ostream>
+#include <utility>
 
 #include "intel_npu/common/compiler_adapter_factory.hpp"
 #include "intel_npu/config/options.hpp"
@@ -45,7 +46,8 @@ void populateRuntimeConfigChain(NpuVMRuntimeConfigChain& configChain, const Conf
 
 void DynamicGraph::create_execution_engine(const Config& config) {
     npu_vm_runtime_blob_desc_t blobDesc;
-    blobDesc.pInput = reinterpret_cast<const uint8_t*>(_blob.value().data());
+    // The blob may be a read-only view tensor (e.g. when imported from an ov::Tensor), use the const accessor
+    blobDesc.pInput = reinterpret_cast<const uint8_t*>(std::as_const(_blob.value()).data());
     blobDesc.inputSize = _blob.value().get_byte_size();
 
     if (npuVMRuntimeGetAPIVersion(&_apiVersion) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
@@ -132,13 +134,16 @@ DynamicGraph::DynamicGraph(const std::shared_ptr<ZeroInitStructsHolder>& zeroIni
                            ov::Tensor blob,
                            BlobType blobType)
     : _zeroInitStruct(zeroInitStruct),
+      // there is no init struct when there is no driver, then the graph is only exported
+      _context(zeroInitStruct ? zeroInitStruct->getZeroContext() : nullptr),
+      _device(zeroInitStruct ? zeroInitStruct->getZeroDevice() : nullptr),
       _blob(std::move(blob)),
       _blobType(blobType),
       _logger("DynamicGraph", Logger::global().level()) {
     _logger.info("Create DynamicGraph");
 }
 
-std::pair<uint64_t, std::optional<std::vector<uint64_t>>> DynamicGraph::export_blob(std::ostream& stream) const {
+uint64_t DynamicGraph::export_main_blob(const ov::runtime::hsm::SectionSink& sink) const {
     const uint8_t* blobPtr = nullptr;
     size_t blobSize = 0;
 
@@ -160,12 +165,7 @@ std::pair<uint64_t, std::optional<std::vector<uint64_t>>> DynamicGraph::export_b
     if (blobSize > static_cast<decltype(blobSize)>(std::numeric_limits<std::streamsize>::max())) {
         OPENVINO_THROW("Blob size is too large to be represented on a std::streamsize!");
     }
-    stream.write(reinterpret_cast<const char*>(blobPtr), static_cast<std::streamsize>(blobSize));
-
-    if (!stream) {
-        _logger.error("Write blob to stream failed. Blob is broken!");
-        return std::make_pair(0, std::nullopt);
-    }
+    sink(ov::util::MemoryView(reinterpret_cast<const std::byte*>(blobPtr), blobSize));
 
     if (_logger.level() >= ov::log::Level::INFO) {
         std::uint32_t result = 1171117u;
@@ -179,15 +179,12 @@ std::pair<uint64_t, std::optional<std::vector<uint64_t>>> DynamicGraph::export_b
     size_t size = utils::align_size_to_standard_page_size(blobSize);
     size_t paddingSize = size - blobSize;
     if (paddingSize > 0) {
-        std::fill_n(std::ostream_iterator<char>(stream), paddingSize, 0);
-        if (!stream) {
-            _logger.error("Write padding to stream failed. Blob is broken!");
-            return std::make_pair(0, std::nullopt);
-        }
+        const std::vector<uint8_t> padding(paddingSize, 0);
+        sink(ov::util::as_memory_view(padding));
         _logger.info("Blob size with padding: %zu", size);
     }
     _logger.info("Write blob to stream successfully.");
-    return std::make_pair(size, std::nullopt);
+    return size;
 }
 
 const NetworkMetadata& DynamicGraph::get_metadata() const {
@@ -250,7 +247,7 @@ void DynamicGraph::set_model_priority(const ov::hint::Priority modelPriority) {
         }
 
         _commandQueueDesc.setPriority(zeModelPriority);
-        _commandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct, _commandQueueDesc);
+        _commandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, _commandQueueDesc);
     }
 
     // Otherwise, the command queue is not created yet. Update the command queue descriptor,
@@ -307,7 +304,7 @@ void DynamicGraph::initialize_impl(const Config& runtimeConfig) {
 
         if (!_commandQueueDesc.sharedCommonQueue()) {
             // Keep it alive per compiled model when the shared common queue feature is disabled.
-            _commandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct, _commandQueueDesc);
+            _commandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, _commandQueueDesc);
         }
     }
 

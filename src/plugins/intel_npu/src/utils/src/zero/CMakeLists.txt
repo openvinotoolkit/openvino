@@ -13,7 +13,9 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_driver.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_mem.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_mem_pool.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/zero_profiling.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/network_metadata.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/zero_mem_types.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_remote_tensor.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_result.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_tensor.cpp
