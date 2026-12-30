@@ -107,7 +107,7 @@ ov::pass::MyFusion::MyFusion() {
     auto weights_m = any_input(type_matches(element::i8));
     auto conv_m    = wrap_type<ov::op::v1::Convolution>({any_input(), weights_m});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto conv = pattern_map.at(conv_m).get_node_shared_ptr();
         if (transformation_callback(conv)) {
@@ -124,11 +124,9 @@ ov::pass::MyFusion::MyFusion() {
 
 `MATCHER_SCOPE` / `RUN_ON_MODEL_SCOPE` are mandatory: they provide the ITT domain name used by transformation profiling and allow the pass to be excluded from conditionally-compiled builds.
 
-Use `OV_CAPTURE_CPY_AND_THIS` in the callback lambda capture list instead of `[=]` or `[&]`,
-unless the callback body never touches `this`/a member (e.g. it only uses captured-by-value
-locals or constructor parameters) — then use plain `[=]`. `OV_CAPTURE_CPY_AND_THIS` expands to
-`[=, this]` under C++20, and an unused `this` there is a hard error
-(`-Werror=unused-lambda-capture`) on GCC/Clang.
+Capture with `[=]` by default. Add `this` (`[=, this]`) only when the callback body uses `this` or a
+member of the pass, e.g. `transformation_callback(...)`. In C++20 the implicit `this` capture of `[=]` is
+deprecated, and an unused `this` capture triggers `-Wunused-lambda-capture` (an error with `-Werror`) on Clang.
 
 A few mechanics are worth remembering:
 
@@ -148,7 +146,7 @@ Avoid:
 ```cpp
 auto add_m = wrap_type<v1::Add>();
 
-ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+ov::matcher_pass_callback callback = [=, this](Matcher& m) {
     auto add = ov::as_type_ptr<v1::Add>(m.get_match_root());
     if (!add)
         return false;
@@ -168,7 +166,7 @@ Prefer:
 auto data_m = any_input(has_static_shape() && rank_equals(2) && type_matches_any({element::u8, element::i8}));
 auto add_m  = wrap_type<v1::Add>({data_m, any_input()});
 
-ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+ov::matcher_pass_callback callback = [=, this](Matcher& m) {
     const auto& pattern_map = m.get_pattern_value_map();
     const auto data = pattern_map.at(data_m);
     // ... actual rewrite only
@@ -238,7 +236,7 @@ Presence of an optional node is checked in the callback with `pattern_map.count(
 auto weights_m = any_input(has_static_shape() && shape_matches("OC, IC, 3, 3"));
 auto conv_m    = wrap_type<v1::Convolution>({any_input(), weights_m}, {{"strides", Strides{1, 1}}});
 
-ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+ov::matcher_pass_callback callback = [=, this](Matcher& m) {
     const auto& symbols = m.get_symbols();
     if (symbols.at("OC").i() < 512 || symbols.at("IC").i() < 512)
         return false;
