@@ -22,6 +22,7 @@
 
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 #    include "cpu/x64/cpu_isa_traits.hpp"
+#    include "openvino/runtime/system_conf.hpp"
 #    include "post_ops.hpp"
 #endif
 
@@ -125,6 +126,17 @@ struct CreateOptimalConfigArm64Int8 {
     return any_of(config.descs.at(ARG_SRC)->getPrecision(), ov::element::u8, ov::element::i8) &&
            config.descs.at(ARG_WEI)->getPrecision() == ov::element::i8;
 };
+
+// Preprocessor directives are not allowed inside macro arguments (MSVC), so the arch check lives here
+[[maybe_unused]] static inline bool isSupportedByDnnlNspcUnconditional([[maybe_unused]] const ConvConfig& config) {
+#if defined(OPENVINO_ARCH_ARM64)
+    return !aarch64::Int8ConvolutionExecutor::hasU8PerTensorZeroPoint(srcType(config),
+                                                                      config.attrs.inputZeroPointsType) ||
+           dstType(config) != ov::element::f32;
+#else
+    return true;
+#endif
+}
 
 // to keep OV_CPU_INSTANCE macros aligned
 // clang-format off
@@ -267,7 +279,7 @@ const std::vector<ExecutorImplementation<ConvAttrs>>& getImplementations() {
                                                  memoryFormatFilter, dnnlConvolutionMappingNotation), MEMORY_FORMAT_MISMATCH);
                 VERIFY(!isQuantized(config), UNSUPPORTED_SRC_PRECISIONS);
                 VERIFY(none_of(srcType(config), ov::element::bf16, ov::element::f16), UNSUPPORTED_SRC_PRECISIONS);
-                VERIFY(DnnlConvolutionPrimitive::isNspcAvailable(config), HEURISTICS_MISMATCH);
+                VERIFY(DnnlConvolutionPrimitive::isNspcAvailable(config) || !ov::with_cpu_x86_avx2(), HEURISTICS_MISMATCH);
 
                 return true;
             },
@@ -319,12 +331,7 @@ const std::vector<ExecutorImplementation<ConvAttrs>>& getImplementations() {
             "convolution_dnnl_nspc_nspc_unconditional_acl", ExecutorType::Dnnl, OperationType::Convolution,
             // supports
             [](const ConvConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {
-#if defined(OPENVINO_ARCH_ARM64)
-                VERIFY(!aarch64::Int8ConvolutionExecutor::hasU8PerTensorZeroPoint(srcType(config),
-                                                                                  config.attrs.inputZeroPointsType) ||
-                           dstType(config) != ov::element::f32,
-                       UNSUPPORTED_BY_EXECUTOR);
-#endif
+                VERIFY(isSupportedByDnnlNspcUnconditional(config), UNSUPPORTED_BY_EXECUTOR);
                 VERIFY(MatchesMemoryFormatFilter(config.descs, LayoutConfig{LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc, LayoutType::nspc},
                                                  memoryFormatFilter, dnnlConvolutionMappingNotation), MEMORY_FORMAT_MISMATCH);
                 return true;

@@ -1000,7 +1000,7 @@ IShapeInfer::Result Subgraph::shapeInfer() const {
 
 bool Subgraph::canBeInPlace() const {
     // Preserve cached constant results across inference calls.
-    if (getParentEdgeAt(0)->getParent()->isConstant() && !isConstant()) {
+    if (getParentEdgeAt(0)->getParent()->isConstant()) {
         return false;
     }
 

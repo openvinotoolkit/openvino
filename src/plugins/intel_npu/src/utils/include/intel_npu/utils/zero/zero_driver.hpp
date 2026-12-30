@@ -108,6 +108,11 @@ public:
 #endif
         return isExtensionSupported(ZE_COMMAND_QUEUE_QOS_EXT_NAME);
     }
+    inline bool isCommandQueueDeviceSyncSupported() const override {
+        // The extension is registered only when its major version matches the target one
+        return isExtensionSupported(ZE_COMMAND_QUEUE_NPU_EXT_NAME) &&
+               getExtensionVersion(ZE_COMMAND_QUEUE_NPU_EXT_NAME) >= ZE_MAKE_VERSION(1, 1);
+    }
     inline bool isExternalMemoryMappingSupported() const override {
         return isExtensionSupported(ZE_EXTERNAL_MEMORY_MAPPING_EXT_NAME);
     }
