@@ -210,4 +210,143 @@ INSTANTIATE_TEST_SUITE_P(PackGQATests,
                                            std::make_tuple(1, 128, 64, 16, 8, "ManyGroups")),
                          PackGQATestName);
 
+namespace {
+
+constexpr size_t kQLen = 4, kHeadDim = 8, kKvLen = 6, kProjDim = 16;
+
+std::shared_ptr<Node> build_unrolled_head(const ParameterVector& params,
+                                          const Output<Node>& mask,
+                                          bool with_reduce_sum) {
+    auto qk = std::make_shared<MatMul>(params[0], params[1]);
+    auto biased = std::make_shared<Add>(qk, mask);
+    auto softmax = std::make_shared<Softmax>(biased, -1);
+    auto qkv = std::make_shared<MatMul>(softmax, params[2]);
+    auto proj = std::make_shared<MatMul>(qkv, params[3]);
+    if (!with_reduce_sum)
+        return proj;
+    return std::make_shared<ReduceSum>(proj, Constant::create(element::i64, Shape{1}, {1}), false);
+}
+
+ParameterVector make_head_params(bool dynamic_batch) {
+    const Dimension batch = dynamic_batch ? Dimension::dynamic() : Dimension(1);
+    auto make = [&](size_t rows, size_t cols) {
+        return std::make_shared<Parameter>(element::f32, PartialShape{batch, 1, rows, cols});
+    };
+    return {make(kQLen, kHeadDim), make(kHeadDim, kKvLen), make(kKvLen, kHeadDim), make(kHeadDim, kProjDim)};
+}
+
+// Mask source with three outputs; tests only use outputs 1 and 2.
+std::shared_ptr<Split> make_mask_split(const std::shared_ptr<Parameter>& mask_src) {
+    const auto rank = static_cast<int64_t>(mask_src->get_output_partial_shape(0).size());
+    return std::make_shared<Split>(mask_src, Constant::create(element::i64, Shape{}, {rank - 1}), 3);
+}
+
+std::shared_ptr<Parameter> make_mask_src(size_t mask_rank) {
+    Shape shape(mask_rank, 1);
+    shape[mask_rank - 2] = kQLen;
+    shape[mask_rank - 1] = 3 * kKvLen;
+    return std::make_shared<Parameter>(element::f32, shape);
+}
+
+std::shared_ptr<ov::Model> build_unrolled_model(size_t mask_rank,
+                                                size_t mask_idx1,
+                                                size_t mask_idx2,
+                                                bool dynamic_batch,
+                                                bool with_reduce_sum) {
+    auto head1 = make_head_params(dynamic_batch);
+    auto head2 = make_head_params(dynamic_batch);
+    auto mask_src = make_mask_src(mask_rank);
+    auto split = make_mask_split(mask_src);
+    auto out = std::make_shared<Add>(build_unrolled_head(head1, split->output(mask_idx1), with_reduce_sum),
+                                     build_unrolled_head(head2, split->output(mask_idx2), with_reduce_sum));
+    ParameterVector params = head1;
+    params.insert(params.end(), head2.begin(), head2.end());
+    params.push_back(mask_src);
+    return std::make_shared<ov::Model>(OutputVector{out}, params);
+}
+
+std::shared_ptr<ov::Model> build_packed_ref(size_t mask_rank, size_t mask_idx1, size_t mask_idx2, bool dynamic_batch) {
+    auto head1 = make_head_params(dynamic_batch);
+    auto head2 = make_head_params(dynamic_batch);
+    auto mask_src = make_mask_src(mask_rank);
+    auto split = make_mask_split(mask_src);
+
+    auto concat = [](const Output<Node>& a, const Output<Node>& b) {
+        return std::make_shared<Concat>(OutputVector{a, b}, 1);
+    };
+    Output<Node> mask = split->output(mask_idx1);
+    if (mask_idx1 != mask_idx2) {
+        Output<Node> m1 = split->output(mask_idx1);
+        Output<Node> m2 = split->output(mask_idx2);
+        if (mask_rank < 4) {
+            auto axes = Constant::create(element::i64, Shape{1}, {1});
+            m1 = std::make_shared<Unsqueeze>(m1, axes);
+            m2 = std::make_shared<Unsqueeze>(m2, axes);
+        }
+        mask = concat(m1, m2);
+    }
+
+    auto qk = std::make_shared<MatMul>(concat(head1[0], head2[0]), concat(head1[1], head2[1]));
+    auto biased = std::make_shared<Add>(qk, mask);
+    auto softmax = std::make_shared<Softmax>(biased, -1);
+    auto qkv = std::make_shared<MatMul>(softmax, concat(head1[2], head2[2]));
+    auto proj = std::make_shared<MatMul>(qkv, concat(head1[3], head2[3]));
+    auto out = std::make_shared<ReduceSum>(proj, Constant::create(element::i64, Shape{1}, {1}), false);
+
+    ParameterVector params = head1;
+    params.insert(params.end(), head2.begin(), head2.end());
+    params.push_back(mask_src);
+    return std::make_shared<ov::Model>(OutputVector{out}, params);
+}
+
+}  // namespace
+
+class MergeUnrolledSDPATest : public TransformationTestsF {
+public:
+    MergeUnrolledSDPATest() {
+        comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+        comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::pass::MergeUnrolledSDPA>();
+        // concat_any() does not copy rt_info to the Concat nodes it creates.
+        disable_rt_info_check();
+    }
+};
+
+TEST_F(MergeUnrolledSDPATest, OutputShapeChange_NotFused) {
+    model = build_unrolled_model(4, 1, 1, false, false);
+}
+
+// mask_rank, mask_idx1, mask_idx2, dynamic_batch
+using MergeUnrolledSDPAMaskParams = std::tuple<size_t, size_t, size_t, bool>;
+
+class MergeUnrolledSDPAMaskTest : public MergeUnrolledSDPATest,
+                                  public ::testing::WithParamInterface<MergeUnrolledSDPAMaskParams> {
+public:
+    static std::string getTestCaseName(const ::testing::TestParamInfo<MergeUnrolledSDPAMaskParams>& info) {
+        const auto& [mask_rank, mask_idx1, mask_idx2, dynamic_batch] = info.param;
+        return "rank" + std::to_string(mask_rank) + "_mask" + std::to_string(mask_idx1) + "_" +
+               std::to_string(mask_idx2) + (dynamic_batch ? "_dynamic_batch" : "");
+    }
+};
+
+TEST_P(MergeUnrolledSDPAMaskTest, KeepsMaskOutputIndex) {
+    const auto& [mask_rank, mask_idx1, mask_idx2, dynamic_batch] = GetParam();
+    model = build_unrolled_model(mask_rank, mask_idx1, mask_idx2, dynamic_batch, true);
+    model_ref = build_packed_ref(mask_rank, mask_idx1, mask_idx2, dynamic_batch);
+}
+
+INSTANTIATE_TEST_SUITE_P(MergeUnrolledSDPAMaskTests,
+                         MergeUnrolledSDPAMaskTest,
+                         ::testing::Values(std::make_tuple(4, 1, 1, false),
+                                           std::make_tuple(4, 1, 2, false),
+                                           std::make_tuple(3, 1, 2, false),
+                                           std::make_tuple(4, 1, 1, true),
+                                           std::make_tuple(3, 1, 2, true)),
+                         MergeUnrolledSDPAMaskTest::getTestCaseName);
+
 }  // namespace ov::test

@@ -70,17 +70,17 @@ std::shared_ptr<ov::Node> get_packed_mha_concat(const std::shared_ptr<ov::Node>&
  *
  * @param output The output node whose rank needs to be aligned
  * @param target_rank The desired minimum rank for the output
- * @return A shared pointer to the node with aligned rank (either the original node
- *         or a new Unsqueeze node with added leading dimensions)
+ * @return The output with aligned rank (either the original output or the output of a new
+ *         Unsqueeze node with added leading dimensions)
  */
-std::shared_ptr<ov::Node> align_rank(const ov::Output<ov::Node>& output, int64_t target_rank) {
+ov::Output<ov::Node> align_rank(const ov::Output<ov::Node>& output, int64_t target_rank) {
     auto pshape = output.get_partial_shape();
     if (pshape.rank().is_dynamic())
-        return output.get_node_shared_ptr();
+        return output;
 
     int64_t cur_rank = pshape.rank().get_length();
     if (cur_rank >= target_rank)
-        return output.get_node_shared_ptr();
+        return output;
 
     const int64_t preserved_dims = 2;  // Preserve last two dimensions (seq_len and hidden_dim)
     const int64_t insert_pos = std::max(cur_rank - preserved_dims, static_cast<int64_t>(0));
@@ -88,7 +88,7 @@ std::shared_ptr<ov::Node> align_rank(const ov::Output<ov::Node>& output, int64_t
     std::iota(axes.begin(), axes.end(), insert_pos);
 
     auto axes_const = v0::Constant::create(ov::element::i64, ov::Shape{axes.size()}, axes);
-    auto unsqueezed = ov::op::util::make_try_fold<v0::Unsqueeze>(output.get_node_shared_ptr(), axes_const);
+    auto unsqueezed = ov::op::util::make_try_fold<v0::Unsqueeze>(output, axes_const);
 
     return unsqueezed;
 }
@@ -275,12 +275,19 @@ MergeUnrolledSDPA::MergeUnrolledSDPA() {
         std::shared_ptr<ov::Node> Q = concat_any(q_inputs, HEAD_AXIS, RANK);
         std::shared_ptr<ov::Node> K = concat_any(k_inputs, HEAD_AXIS, RANK);
         std::shared_ptr<ov::Node> V = concat_any(v_inputs, HEAD_AXIS, RANK);
-        std::shared_ptr<ov::Node> mask = (mask_inputs[0] == mask_inputs[1]) ? mask_inputs[0].get_node_shared_ptr()
-                                                                            : concat_any(mask_inputs, HEAD_AXIS, RANK);
+        // Keep the Output itself: a bare node would fall back to output 0 of a multi-output producer.
+        ov::Output<ov::Node> mask = mask_inputs[0];
+        if (mask_inputs[0] != mask_inputs[1]) {
+            auto mask_concat = concat_any(mask_inputs, HEAD_AXIS, RANK);
+            if (!mask_concat) {
+                return false;
+            }
+            mask = mask_concat;
+        }
         std::shared_ptr<ov::Node> sdpa_proj = concat_any(sdpa_proj_inputs, HEAD_AXIS, RANK);
 
         // Check that concatenation succeeded; abort transformation on failure
-        if (!Q || !K || !V || !mask || !sdpa_proj) {
+        if (!Q || !K || !V || !sdpa_proj) {
             return false;
         }
 
@@ -308,6 +315,11 @@ MergeUnrolledSDPA::MergeUnrolledSDPA() {
 
         auto reduce_axis = v0::Constant::create(element::i64, Shape{1}, {1});
         auto reduce = std::make_shared<v1::ReduceSum>(proj, reduce_axis, false);
+
+        // Bail out if fusion would change the output shape.
+        if (reduce->get_output_partial_shape(0) != add_node->get_output_partial_shape(0)) {
+            return false;
+        }
 
         reduce->set_friendly_name(add_node->get_friendly_name() + "_reduced");
         copy_runtime_info(add_node, reduce);
