@@ -138,16 +138,18 @@ PrimListUnpackReplacer::PrimListUnpackReplacer() {
                 // Adding an n-element constant keeps the split lengths shape static ([n]), so VariadicSplit
                 // keeps n outputs. A Reshape to [n] is not enough: SmartReshape relaxes it to [-1] and it is
                 // then removed, which leaves VariadicSplit with a single output.
-                const auto num_outs = static_cast<int32_t>(list_unpack->get_output_size());
-                std::vector<int32_t> extra(num_outs);
-                for (int32_t i = 0; i < num_outs; ++i) {
+                // i64 is used because L + n - 1 can exceed the i32 range even when all chunk lengths fit in it.
+                const auto num_outs = static_cast<int64_t>(list_unpack->get_output_size());
+                std::vector<int64_t> extra(num_outs);
+                for (int64_t i = 0; i < num_outs; ++i) {
                     extra[i] = num_outs - 1 - i;
                 }
-                auto input_shape = rg.make<v3::ShapeOf>(input, element::i32);
+                auto input_shape = rg.make<v3::ShapeOf>(input, element::i64);
                 auto axis_size = rg.make<v8::Gather>(input_shape, dim, const_0);
-                auto extra_const = v0::Constant::create(element::i32, Shape{extra.size()}, extra);
+                auto extra_const = v0::Constant::create(element::i64, Shape{extra.size()}, extra);
+                auto num_outs_const = v0::Constant::create(element::i64, Shape{}, {num_outs});
                 auto padded_size = rg.make<v1::Add>(axis_size, extra_const);
-                auto split_sizes = rg.make<v1::Divide>(padded_size, list_num_outs_scalar, true);
+                auto split_sizes = rg.make<v1::Divide>(padded_size, num_outs_const, true);
                 auto splits = rg.make<v1::VariadicSplit>(input, dim, split_sizes);
                 copy_runtime_info_and_name(list_unpack, rg.get(), {input_node});
                 replace_node(list_unpack, splits->outputs());

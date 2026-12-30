@@ -76,3 +76,12 @@ class TestTensorSplit(PytorchLayerTest):
         self.input_shape = input_shape
         self._test(*self.create_model(splits, axis), ie_device, precision, ir_version,
                    use_convert_model=True, trace_model=True)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_tensor_split_large_axis(self, ie_device, precision, ir_version):
+        # The chunk lengths fit in i32, but axis length + sections - 1 does not.
+        # The input has no elements, so nothing large is allocated.
+        self.input_shape = (0, 2**31 - 2)
+        self._test(*self.create_model(3, 1), ie_device, precision, ir_version,
+                   use_convert_model=True, trace_model=True, dynamic_shapes=False)
