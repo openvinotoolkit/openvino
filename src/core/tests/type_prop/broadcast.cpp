@@ -6,9 +6,12 @@
 
 #include <gtest/gtest.h>
 
+#include <tuple>
+
 #include "common_test_utils/test_assertions.hpp"
 #include "common_test_utils/type_prop.hpp"
 #include "openvino/core/validation_util.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/equal.hpp"
@@ -1358,4 +1361,40 @@ TEST(type_prop, broadcast_v3_bidirectional_zero_dim) {
 
     ASSERT_EQ(bc->get_shape(), (ov::Shape{0}));
     ASSERT_EQ(bc->get_broadcast_axes(), (make_pair<bool, ov::AxisSet>(true, ov::AxisSet{0})));
+}
+
+namespace {
+// Target shape ShapeOf(data) + shift, whose value bounds are [dim.min + shift, dim.max + shift]
+shared_ptr<ov::Node> make_shifted_shape_of(const ov::Dimension& dim, int64_t shift) {
+    auto data = make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{dim});
+    auto shape_of = make_shared<ov::op::v3::ShapeOf>(data);
+    return make_shared<ov::op::v1::Add>(shape_of, ov::op::v0::Constant::create(ov::element::i64, {1}, {shift}));
+}
+}  // namespace
+
+TEST(type_prop, broadcast_v3_target_shape_with_negative_lower_bound) {
+    auto arg = ov::op::v0::Constant::create(ov::element::i32, {1}, {1});
+    auto target_shape = make_shifted_shape_of({1, 5}, -2);
+
+    auto bc = make_shared<ov::op::v3::Broadcast>(arg, target_shape);
+
+    EXPECT_EQ(bc->get_output_partial_shape(0), (ov::PartialShape{{0, 3}}));
+}
+
+TEST(type_prop, broadcast_v3_target_shape_with_zero_upper_bound) {
+    auto arg = ov::op::v0::Constant::create(ov::element::i32, {1}, {1});
+    auto target_shape = make_shifted_shape_of({1, 2}, -2);
+
+    auto bc = make_shared<ov::op::v3::Broadcast>(arg, target_shape);
+
+    EXPECT_EQ(bc->get_output_partial_shape(0), (ov::PartialShape{0}));
+}
+
+TEST(type_prop, evaluate_as_partial_shape_negative_upper_bound) {
+    auto target_shape = make_shifted_shape_of({1, 2}, -5);
+
+    ov::PartialShape pshape;
+    OV_EXPECT_THROW(std::ignore = ov::util::evaluate_as_partial_shape(target_shape->output(0), pshape),
+                    ov::Exception,
+                    HasSubstr("Value for partial shape evaluation can't be lower than zero."));
 }
