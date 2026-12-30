@@ -8,6 +8,7 @@
 #include <iterator>
 #include <numeric>
 
+#include "openvino/core/except.hpp"
 #include "openvino/core/shape.hpp"
 
 namespace ov {
@@ -21,6 +22,8 @@ void gather(const T* const data,
             const Shape& out_shape,
             size_t axis,
             size_t batch_dims = 0) {
+    OPENVINO_ASSERT(batch_dims <= axis && axis < data_shape.size() && batch_dims <= indices_shape.size(),
+                    "Gather: invalid axis or batch_dims");
     // flattened shapes
     const auto dims = data_shape.begin();
     int64_t batch_size = shape_size(dims, dims + batch_dims);
