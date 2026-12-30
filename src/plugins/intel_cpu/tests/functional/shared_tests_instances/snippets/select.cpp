@@ -5,12 +5,21 @@
 #include "snippets/select.hpp"
 
 #include "common_test_utils/test_constants.hpp"
+#include "openvino/runtime/system_conf.hpp"
 
 namespace ov {
 namespace test {
 namespace snippets {
 
 namespace {
+
+bool useSnippets() {
+#if defined(OPENVINO_ARCH_X86_64)
+    return ov::with_cpu_x86_avx2();
+#else
+    return true;
+#endif
+}
 
 //============================Select=======================================//
 std::vector<ov::test::InputShape> inShapes_a{{{}, {{1, 5, 5, 35}}}};
@@ -23,8 +32,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Select,
                                             ::testing::ValuesIn({ov::element::f32, ov::element::i8}),
                                             // Expected num nodes increases 1, because one additional Convert layer will
                                             // be inserted for precision conversion(issue 115822)
-                                            ::testing::Values(2),
-                                            ::testing::Values(1),
+                                            ::testing::Values(useSnippets() ? 2 : 3),
+                                            ::testing::Values(useSnippets() ? 1 : 0),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          Select::getTestCaseName);
 
@@ -40,8 +49,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Select_Dynamic,
                                             ::testing::ValuesIn({ov::element::f32, ov::element::i8}),
                                             // Expected num nodes increases 1, because one additional Convert layer will
                                             // be inserted for precision conversion(issue 115822)
-                                            ::testing::Values(2),
-                                            ::testing::Values(1),
+                                            ::testing::Values(useSnippets() ? 2 : 3),
+                                            ::testing::Values(useSnippets() ? 1 : 0),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          Select::getTestCaseName);
 
@@ -51,18 +60,27 @@ std::vector<ov::test::InputShape> inShapes1{{{}, {{1, 8, 2, 10}}}, {{}, {{1, 8, 
 std::vector<ov::test::InputShape> inShapes2{{{}, {{1, 8, 2, 10}}}, {{}, {{1, 1, 1, 1}}}};
 std::vector<ov::PartialShape> inShapes3{{1, 8, 2, 1}, {1, 8, 2, 10}};
 
+std::vector<BroadcastSelectParams> broadcastSelectParams() {
+    std::vector<BroadcastSelectParams> params;
+    for (const auto& shape0 : inShapes0) {
+        for (const auto& shape1 : inShapes1) {
+            for (const auto& shape2 : inShapes2) {
+                for (const auto& broadcastShape : inShapes3) {
+                    for (const auto& type : {ov::element::f32, ov::element::i8}) {
+                        const size_t nodes = useSnippets() ? 2 : (shape0.second.front() == broadcastShape.get_shape() ? 3 : 5);
+                        params.emplace_back(shape0, shape1, shape2, broadcastShape, type, nodes,
+                                            useSnippets() ? 1 : 0, ov::test::utils::DEVICE_CPU);
+                    }
+                }
+            }
+        }
+    }
+    return params;
+}
+
 INSTANTIATE_TEST_SUITE_P(smoke_Snippets_BroadcastSelect,
                          BroadcastSelect,
-                         ::testing::Combine(::testing::ValuesIn(inShapes0),
-                                            ::testing::ValuesIn(inShapes1),
-                                            ::testing::ValuesIn(inShapes2),
-                                            ::testing::ValuesIn(inShapes3),
-                                            ::testing::ValuesIn({ov::element::f32, ov::element::i8}),
-                                            // Expected num nodes increases 1, because one additional Convert layer will
-                                            // be inserted for precision conversion(issue 115822)
-                                            ::testing::Values(2),
-                                            ::testing::Values(1),
-                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                         ::testing::ValuesIn(broadcastSelectParams()),
                          BroadcastSelect::getTestCaseName);
 
 // DS

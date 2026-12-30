@@ -348,3 +348,7 @@ REGISTER_FACTORY(internal, QSAIndexer);
 REGISTER_FACTORY(internal, QSAIndexerInPlace);
 REGISTER_FACTORY(internal, PagedSparseAttention);
 REGISTER_FACTORY(internal, SparseSDPA);
+
+// ------------------------- Tensor Parallel ops ----------------------------- //
+REGISTER_FACTORY(internal, CollectiveAllReduce);
+REGISTER_FACTORY(internal, CollectiveGather);

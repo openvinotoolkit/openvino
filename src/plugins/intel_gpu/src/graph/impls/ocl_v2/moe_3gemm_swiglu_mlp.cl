@@ -23,6 +23,14 @@
 #    error "Split GEMV iterations require the group size to be SUBGROUP_SIZE"
 #endif
 
+#ifndef U4_GROUP_LOAD8
+#    define U4_GROUP_LOAD8 0
+#endif
+// U4_GROUP_LOAD8 decodes unsigned nibbles, 2 per lane, of one 64-element group per iteration
+#if U4_GROUP_LOAD8 && (SUBGROUP_SIZE != 32 || FAKE_GROUP_SIZE != 64 || GATE_UP_SPLIT || DOWN_SPLIT || WEIGHT_IS_SIGNED)
+#    error "U4_GROUP_LOAD8 requires SUBGROUP_SIZE 32, FAKE_GROUP_SIZE 64 without split iterations, and unsigned weights"
+#endif
+
 // Expert slots per token of the batched GEMV buffers: MAX_TOPK, plus one with the shared expert. The work-groups map to
 // them through moe_grid_map().
 #if SHARED_EXPERT_ENABLE
@@ -112,6 +120,38 @@ inline float FUNC(moe_zp4_hi)(uchar zb, bool zp_signed) {
 inline float FUNC(moe_zp8)(uchar v, bool zp_signed) {
     return zp_signed ? (float)as_char(v) : (float)v;
 }
+
+// get_global_id(2) is subgroup-uniform (LWS {1, SUBGROUP_SIZE, SUBGROUP_NUM}); under U4_GROUP_LOAD8 the broadcast keeps the
+// row addresses scalar. Only U4_GROUP_LOAD8 uses it, which leaves the code generated for the other variants unchanged.
+#if U4_GROUP_LOAD8
+#define MOE_SG_UNIFORM_GID(dim) sub_group_broadcast((int)get_global_id(dim), 0)
+#else
+#define MOE_SG_UNIFORM_GID(dim) get_global_id(dim)
+#endif
+
+// U4_GROUP_LOAD8 path (unsigned u4 only): unpack a uint of 4 u4 pairs into exact half nibble values.
+// (0x6400 | n) is 1024 + n in fp16, so subtracting 1024 is exact and equals convert_half(n).
+#define MOE_U4X4_UNPACK(w, lo, hi, o)                                                                    \
+    {                                                                                                    \
+        const half2 l02 = as_half2(((w) & 0x000F000Fu) | 0x64006400u) - (half2)(1024.0h, 1024.0h);         \
+        const half2 l13 = as_half2((((w) >> 8) & 0x000F000Fu) | 0x64006400u) - (half2)(1024.0h, 1024.0h);  \
+        const half2 h02 = as_half2((((w) >> 4) & 0x000F000Fu) | 0x64006400u) - (half2)(1024.0h, 1024.0h);  \
+        const half2 h13 = as_half2((((w) >> 12) & 0x000F000Fu) | 0x64006400u) - (half2)(1024.0h, 1024.0h); \
+        lo[(o) + 0] = l02.s0;                                                                            \
+        lo[(o) + 1] = l13.s0;                                                                            \
+        lo[(o) + 2] = l02.s1;                                                                            \
+        lo[(o) + 3] = l13.s1;                                                                            \
+        hi[(o) + 0] = h02.s0;                                                                            \
+        hi[(o) + 1] = h13.s0;                                                                            \
+        hi[(o) + 2] = h02.s1;                                                                            \
+        hi[(o) + 3] = h13.s1;                                                                            \
+    }
+#define MOE_U4X8_UNPACK(v, lo, hi)        \
+    {                                     \
+        const uint2 w_ = as_uint2(v);     \
+        MOE_U4X4_UNPACK(w_.s0, lo, hi, 0) \
+        MOE_U4X4_UNPACK(w_.s1, lo, hi, 4) \
+    }
 
 // Split iteration (see GATE_UP_SPLIT): the iteration holds FAKE_GROUP_SIZE / GS whole groups. E.g. SUBGROUP_SIZE 32, GS 32:
 //   K-elements:       0..31 | 32..63 | 64..95 | 96..127
@@ -471,7 +511,7 @@ inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
     int num_sg = get_num_sub_groups();
     int id_local = get_sub_group_local_id();
 
-    int n_start = get_global_id(2) * N_BLOCK;
+    int n_start = MOE_SG_UNIFORM_GID(2) * N_BLOCK;
     int n_end = n_start + N_BLOCK;
     unroll_for(int n = n_start; n < n_end; n += 2) {
         const __global uchar* B = weight + n * K / 2;
@@ -481,8 +521,39 @@ inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
 #if HAS_ZP
         __global uchar* Z = zps + (zp_int4 ? n / 2 : n);
 #endif
+#    if U4_GROUP_LOAD8
+        // Lane l loads the scale pair / zp of group gc + l once per row pair; each group then reads it with a
+        // constant-lane broadcast instead of issuing its own scale and zp loads. The zero points are decoded to a half2
+        // here, once per lane, so that no group decodes them again after its broadcast.
+        unroll_for(int gc = 0; gc < K / FAKE_GROUP_SIZE; gc += SUBGROUP_SIZE) {
+            const int g_l = min(gc + id_local, K / FAKE_GROUP_SIZE - 1);
+            const uint s_l = as_uint(vload2(0, S + g_l * N));
+#if HAS_ZP
+            const uint z_l = as_uint(zp_int4 ? (half2)((half)FUNC_CALL(moe_zp4_lo)(Z[g_l * N / 2], zp_signed),
+                                                       (half)FUNC_CALL(moe_zp4_hi)(Z[g_l * N / 2], zp_signed))
+                                             : (half2)((half)FUNC_CALL(moe_zp8)(Z[g_l * N], zp_signed),
+                                                       (half)FUNC_CALL(moe_zp8)(Z[g_l * N + 1], zp_signed)));
+#endif
+        unroll_for(int gb = gc; gb < min(gc + SUBGROUP_SIZE, K / FAKE_GROUP_SIZE); gb += 8) {
+            uchar8 batch0 = intel_sub_group_block_read_uc8(B + gb * FAKE_GROUP_SIZE / 2);
+            uchar8 batch1 = intel_sub_group_block_read_uc8(B + K / 2 + gb * FAKE_GROUP_SIZE / 2);
+            half w_lo0[8], w_hi0[8], w_lo1[8], w_hi1[8];
+            MOE_U4X8_UNPACK(batch0, w_lo0, w_hi0)
+            MOE_U4X8_UNPACK(batch1, w_lo1, w_hi1)
+            unroll_for(int gg = 0; gg < 8; ++gg) {
+            const int gk = gb + gg;
+            const half2 s01 = as_half2(sub_group_broadcast(s_l, gk - gc));
+            half s0 = s01.s0;
+            half s1 = s01.s1;
+#if HAS_ZP
+            const half2 z01 = as_half2(sub_group_broadcast(z_l, gk - gc));
+            half z_hf0 = z01.s0;
+            half z_hf1 = z01.s1;
+#endif
+#    else
         unroll_for(int gk = 0; gk < K / FAKE_GROUP_SIZE; gk++) {
-#    if !GATE_UP_SPLIT
+#    endif
+#    if !GATE_UP_SPLIT && !U4_GROUP_LOAD8
             int scale_offset = (gk * FAKE_GROUP_SIZE / GATE_UP_GROUP_SIZE) * N;
             half s0 = S[scale_offset];
             half s1 = S[scale_offset + 1];
@@ -542,14 +613,21 @@ inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
             half sum0;
             half sum1;
             half2 a = as_half2(_sub_group_block_read_slm_us2((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
+#if U4_GROUP_LOAD8
+            const half b_lo = w_lo0[gg], b_hi = w_hi0[gg];
+            const half b2_lo = w_lo1[gg], b2_hi = w_hi1[gg];
+#else
             uchar b = intel_sub_group_block_read_uc((const __global uchar*)B + gk * FAKE_GROUP_SIZE / 2);
             uchar b2 = intel_sub_group_block_read_uc((const __global uchar*)(B + (K / 2) + gk * FAKE_GROUP_SIZE / 2));
+            const half b_lo = DEQUANT_4BIT_LO(b), b_hi = DEQUANT_4BIT_HI(b);
+            const half b2_lo = DEQUANT_4BIT_LO(b2), b2_hi = DEQUANT_4BIT_HI(b2);
+#endif
 
-            sum0 = fma(a.s0, (DEQUANT_4BIT_LO(b)), (half)0);
-            sum0 = fma(a.s1, (DEQUANT_4BIT_HI(b)), sum0);
+            sum0 = fma(a.s0, b_lo, (half)0);
+            sum0 = fma(a.s1, b_hi, sum0);
 
-            sum1 = fma(a.s0, (DEQUANT_4BIT_LO(b2)), (half)0);
-            sum1 = fma(a.s1, (DEQUANT_4BIT_HI(b2)), sum1);
+            sum1 = fma(a.s0, b2_lo, (half)0);
+            sum1 = fma(a.s1, b2_hi, sum1);
 
 #if HAS_ZP
             sum_all0 += (sum0 - xg_sum[gk] * z_hf0) * s0;
@@ -595,6 +673,10 @@ inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
 #    endif
         }
 
+#    if U4_GROUP_LOAD8
+        }
+        }
+#    endif
         sum_all0 = sub_group_reduce_add(sum_all0);
         sum_all1 = sub_group_reduce_add(sum_all1);
         if (id_local == 0) {
@@ -1126,7 +1208,7 @@ inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
                              const bool zp_int4,
                              const bool zp_signed) {
     int id_local = get_sub_group_local_id();
-    int n_start = get_global_id(2) * N_BLOCK;
+    int n_start = MOE_SG_UNIFORM_GID(2) * N_BLOCK;
     int n_end = n_start + N_BLOCK;
 
     unroll_for(int n = n_start; n < n_end; n += 2) {
@@ -1137,8 +1219,37 @@ inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
 #endif
         float sum_all0 = 0;
         float sum_all1 = 0;
+#    if U4_GROUP_LOAD8
+        // Same cooperative scale/zp load as gate_up_gemv_n2x_u4.
+        unroll_for(int gc = 0; gc < K / FAKE_GROUP_SIZE; gc += SUBGROUP_SIZE) {
+            const int g_l = min(gc + id_local, K / FAKE_GROUP_SIZE - 1);
+            const uint s_l = as_uint(vload2(0, S + g_l * N));
+#if HAS_ZP
+            const uint z_l = as_uint(zp_int4 ? (half2)((half)FUNC_CALL(moe_zp4_lo)(Z[g_l * N / 2], zp_signed),
+                                                       (half)FUNC_CALL(moe_zp4_hi)(Z[g_l * N / 2], zp_signed))
+                                             : (half2)((half)FUNC_CALL(moe_zp8)(Z[g_l * N], zp_signed),
+                                                       (half)FUNC_CALL(moe_zp8)(Z[g_l * N + 1], zp_signed)));
+#endif
+        unroll_for(int gb = gc; gb < min(gc + SUBGROUP_SIZE, K / FAKE_GROUP_SIZE); gb += 8) {
+            uchar8 batch0 = intel_sub_group_block_read_uc8(B + gb * FAKE_GROUP_SIZE / 2);
+            uchar8 batch1 = intel_sub_group_block_read_uc8(B + K / 2 + gb * FAKE_GROUP_SIZE / 2);
+            half w_lo0[8], w_hi0[8], w_lo1[8], w_hi1[8];
+            MOE_U4X8_UNPACK(batch0, w_lo0, w_hi0)
+            MOE_U4X8_UNPACK(batch1, w_lo1, w_hi1)
+            unroll_for(int gg = 0; gg < 8; ++gg) {
+            const int gk = gb + gg;
+            const half2 s01 = as_half2(sub_group_broadcast(s_l, gk - gc));
+            half s0 = s01.s0;
+            half s1 = s01.s1;
+#if HAS_ZP
+            const half2 z01 = as_half2(sub_group_broadcast(z_l, gk - gc));
+            half z_hf0 = z01.s0;
+            half z_hf1 = z01.s1;
+#endif
+#    else
         unroll_for(int gk = 0; gk < K / FAKE_GROUP_SIZE; gk++) {
-#    if !DOWN_SPLIT
+#    endif
+#    if !DOWN_SPLIT && !U4_GROUP_LOAD8
             int scale_offset = (gk * FAKE_GROUP_SIZE / DOWN_GROUP_SIZE) * N;
             half s0 = S[scale_offset];
             half s1 = S[scale_offset + 1];
@@ -1198,14 +1309,21 @@ inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
             half sum0;
             half sum1;
             half2 a = as_half2(_sub_group_block_read_slm_us2((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
+#if U4_GROUP_LOAD8
+            const half b_lo = w_lo0[gg], b_hi = w_hi0[gg];
+            const half b2_lo = w_lo1[gg], b2_hi = w_hi1[gg];
+#else
             uchar b = intel_sub_group_block_read_uc((const __global uchar*)B + gk * FAKE_GROUP_SIZE / 2);
             uchar b2 = intel_sub_group_block_read_uc((const __global uchar*)(B + (K / 2) + gk * FAKE_GROUP_SIZE / 2));
+            const half b_lo = DEQUANT_4BIT_LO(b), b_hi = DEQUANT_4BIT_HI(b);
+            const half b2_lo = DEQUANT_4BIT_LO(b2), b2_hi = DEQUANT_4BIT_HI(b2);
+#endif
 
-            sum0 = fma(a.s0, (DEQUANT_4BIT_LO(b)), (half)0);
-            sum0 = fma(a.s1, (DEQUANT_4BIT_HI(b)), sum0);
+            sum0 = fma(a.s0, b_lo, (half)0);
+            sum0 = fma(a.s1, b_hi, sum0);
 
-            sum1 = fma(a.s0, (DEQUANT_4BIT_LO(b2)), (half)0);
-            sum1 = fma(a.s1, (DEQUANT_4BIT_HI(b2)), sum1);
+            sum1 = fma(a.s0, b2_lo, (half)0);
+            sum1 = fma(a.s1, b2_hi, sum1);
 
 #if HAS_ZP
             sum_all0 += (sum0 - xg_sum[gk] * z_hf0) * s0;
@@ -1250,6 +1368,10 @@ inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
 #endif
 #    endif
         }
+#    if U4_GROUP_LOAD8
+        }
+        }
+#    endif
         sum_all0 = sub_group_reduce_add(sum_all0);
         sum_all1 = sub_group_reduce_add(sum_all1);
         if (id_local == 0) {
