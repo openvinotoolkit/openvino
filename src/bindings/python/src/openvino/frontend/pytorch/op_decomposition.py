@@ -74,13 +74,17 @@ def trace_decomposition(node, target, kwargs, module):
     examples = [_example(operand, module) for operand in operands]
     results = tree_leaves(node.meta.get("val"))
     decomposition = _get_decomposition(target)
+    # Implementation of a composite operator returns the same views as the operator. Metadata can't be used to check it,
+    # because values of a deserialized program do not share storages.
+    is_implementation = target not in _decomposition_table()
 
     def run(*values):
         call_args, call_kwargs = torch.fx.map_arg((node.args, kwargs), dict(zip(operands, values)).__getitem__)
         outputs = tree_leaves(decomposition(*call_args, **call_kwargs))
         # A decomposition may return a view where the operator returns a new tensor.
         return tuple(
-            output.clone() if _aliases_any(output, values) and not _aliases_any(result, examples) else output
+            output.clone() if not is_implementation and _aliases_any(output, values)
+            and not _aliases_any(result, examples) else output
             for output, result in zip(outputs, results, strict=True))
 
     shape_envs = {getattr(example.fake_mode if hasattr(example, "fake_mode") else getattr(example, "node", None),

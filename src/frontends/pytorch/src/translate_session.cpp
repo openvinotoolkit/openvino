@@ -43,40 +43,21 @@ bool has_decomposition(const TorchDecoder& decoder) {
     return value.is<bool>() && value.as<bool>();
 }
 
-// Returns the name requested for the model output which is produced by this node, e.g. a key of the returned dict.
-std::string get_model_output_name(const TorchDecoder& decoder) {
-    const auto value = decoder.get_attribute("__openvino_model_output_name");
-    return value.is<std::string>() ? value.as<std::string>() : std::string{};
-}
-
-// Names a model output which is an already named tensor. Default names of this tensor are dropped, but its tensor id
-// and the names of other model outputs are preserved.
-Output<Node> name_model_output(const NodeContext& context,
-                               const Output<Node>& output,
-                               const std::string& name,
-                               const TorchDecoder& model) {
-    const auto node = output.get_node_shared_ptr();
-    // decode_tensor_name expects that the tensor id is the first name in the lexicographical order.
-    if (name.empty() || name.front() <= '9' || ov::as_type_ptr<ov::op::util::FrameworkNode>(node)) {
-        return output;
-    }
-    if (ov::is_type<v0::Parameter>(node)) {
-        // Model input keeps its own name.
-        return context.mark_node(std::make_shared<v16::Identity>(output));
-    }
-    std::unordered_set<std::string> model_output_names;
-    for (size_t i = 0; i < model.num_of_outputs(); ++i) {
-        model_output_names.insert(model.get_output_debug_name(i));
-    }
-    std::unordered_set<std::string> names{name};
-    for (const auto& existing : output.get_names()) {
-        const bool is_tensor_id = !existing.empty() && std::isdigit(static_cast<unsigned char>(existing.front()));
-        if (is_tensor_id || model_output_names.count(existing)) {
-            names.insert(existing);
+// Returns the names requested for the outputs of an FX graph by their tensor ids, e.g. keys of the returned dict.
+std::unordered_map<size_t, std::string> get_model_output_names(const TorchDecoder& model) {
+    std::unordered_map<size_t, std::string> names_by_id;
+    const auto value = model.get_attribute("__openvino_model_output_names");
+    if (value.is<std::vector<std::string>>()) {
+        const auto& names = value.as<std::vector<std::string>>();
+        const auto& ids = model.outputs();
+        FRONT_END_GENERAL_CHECK(names.size() == ids.size(), "Each model output must have a name, which may be empty.");
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (!names[i].empty()) {
+                names_by_id[ids[i]] = names[i];
+            }
         }
     }
-    output.get_tensor().set_names(names);
-    return output;
+    return names_by_id;
 }
 
 // Alias views and their base values belong to the graph where they were converted.
@@ -164,20 +145,43 @@ std::shared_ptr<ov::Model> TranslateSession::translate_graph(const ov::frontend:
     auto pytorch_model = std::dynamic_pointer_cast<pytorch::InputModel>(input_model);
     FRONT_END_GENERAL_CHECK(pytorch_model != nullptr, "Invalid input model");
     auto model = convert_pytorch_model(pytorch_model->m_model_decoder, {}, pytorch_model);
+    std::unordered_map<size_t, std::string> output_names;
+    if (m_is_fx) {
+        output_names = get_model_output_names(*pytorch_model->m_model_decoder);
+    }
+    const auto output_places = input_model->get_outputs();
+    const auto& results = model->get_results();
+    FRONT_END_GENERAL_CHECK(results.size() == output_places.size(), "Each model output must have a single result.");
     // First delete tensor indexes from outputs then resolve input names, otherwise Parameter->Result will fail
     std::set<Output<Node>> named_outputs;
-    for (auto& result : model->get_results()) {
-        auto tensor_desc = result->input_value(0);
-        if (!named_outputs.insert(tensor_desc).second) {
-            continue;
-        }
-        auto names = tensor_desc.get_names();
-        if (!names.empty()) {
-            auto tensor_idx = decode_tensor_name(tensor_desc);
-            if (names.erase(std::to_string(tensor_idx))) {
-                tensor_desc.set_names(names);
+    for (size_t i = 0; i < results.size(); ++i) {
+        auto tensor_desc = results[i]->input_value(0);
+        const bool is_named = !named_outputs.insert(tensor_desc).second;
+        if (!is_named) {
+            auto names = tensor_desc.get_names();
+            if (!names.empty()) {
+                auto tensor_idx = decode_tensor_name(tensor_desc);
+                if (names.erase(std::to_string(tensor_idx))) {
+                    tensor_desc.set_names(names);
+                }
             }
         }
+        // Requested names are set when aliases are resolved and tensor ids are not needed, so they can be any strings.
+        const auto place = std::dynamic_pointer_cast<pytorch::Place>(output_places[i]);
+        const auto name = output_names.find(place->get_tensor_index());
+        if (name == output_names.end()) {
+            continue;
+        }
+        const auto node = tensor_desc.get_node_shared_ptr();
+        const bool is_framework_node = ov::is_type<ov::op::util::FrameworkNode>(node);
+        if ((is_named || ov::is_type<v0::Parameter>(node)) && !is_framework_node) {
+            // Model input and the other model output keep their own names.
+            tensor_desc = std::make_shared<v16::Identity>(tensor_desc);
+            results[i]->input(0).replace_source_output(tensor_desc);
+        } else if (is_named) {
+            continue;
+        }
+        tensor_desc.set_names({name->second});
     }
     // Set input tensor names to be equal to signature name saved in friendly name
     for (auto& param : model->get_parameters()) {
@@ -468,14 +472,8 @@ std::shared_ptr<Model> TranslateSession::convert_pytorch_model(
                     }
                 }
 #endif
-                auto output = converted_outputs[i];
-                if (m_is_fx && !output.get_names().empty()) {
-                    // The operation returned an existing tensor. If it is a named output of the model, the tensor gets
-                    // this name. The alias registered above refers to the original value.
-                    output = name_model_output(context, output, get_model_output_name(*node), *pytorch_model);
-                }
-                (*tensor_map)[fw_tensor_id] = output;
-                encode_tensor_name(output, fw_tensor_id, {node->get_output_debug_name(i)});
+                (*tensor_map)[fw_tensor_id] = converted_outputs[i];
+                encode_tensor_name(converted_outputs[i], fw_tensor_id, {node->get_output_debug_name(i)});
             }
         };
 

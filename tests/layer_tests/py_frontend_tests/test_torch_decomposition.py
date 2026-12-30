@@ -3,6 +3,7 @@
 
 """Conversion of exported operators which have no translator but have a PyTorch decomposition."""
 
+import io
 import operator
 from unittest.mock import patch
 
@@ -220,6 +221,19 @@ def test_aliases_of_decomposed_operator(mutate):
     _compare(model, function, (_randn(4, 6),))
 
 
+@pytest.mark.parametrize("mutate", [_mutate_view, _mutate_base, _mutate_split_element],
+                         ids=lambda mutate: mutate.__name__)
+def test_aliases_of_deserialized_operator(mutate):
+    def function(x):
+        return mutate(x + 1)
+
+    # Values in metadata of a loaded program do not share storages.
+    buffer = io.BytesIO()
+    torch.export.save(_export(function, (_randn(4, 6),)), buffer)
+    buffer.seek(0)
+    _compare(ov.convert_model(torch.export.load(buffer)), function, (_randn(4, 6),))
+
+
 def test_result_does_not_alias_operand():
     def function(x):
         y = x + 1
@@ -269,11 +283,16 @@ def test_repeated_conversion_of_input_model():
     decoder = TorchFXPythonDecoder.from_exported_program(_export(function, (_randn(3, 6),)))
     input_model = frontend.load(decoder)
     operations = []
-    for _ in range(3):
-        model = frontend.convert(input_model)
-        operations.append([node.get_type_name() for node in model.get_ordered_ops()])
-        _compare(model, function, (_randn(3, 6),))
+    node_counts = []
+    with patch.object(fx_decoder, "trace_decomposition", wraps=fx_decoder.trace_decomposition) as trace:
+        for _ in range(3):
+            model = frontend.convert(input_model)
+            operations.append([node.get_type_name() for node in model.get_ordered_ops()])
+            node_counts.append(len(decoder._nodes))
+            _compare(model, function, (_randn(3, 6),))
     assert operations[1:] == operations[:1] * 2
+    assert node_counts[1:] == node_counts[:1] * 2
+    trace.assert_called_once()
 
 
 def _return_input(x):
@@ -315,9 +334,34 @@ def _return_alias_of_mutated_base(x):
     return {"result": result, "base": y * 3}
 
 
+def _return_reshaped_view_of_mutated_base(x):
+    y = x + 1
+    result = torch.atleast_3d(y)
+    y.mul_(2)
+    return {"result": result, "base": y}
+
+
+def _return_native_view_of_mutated_base(x):
+    y = x + 1
+    result = y.unsqueeze(0)
+    y.mul_(2)
+    return {"result": result}
+
+
+def _return_non_ascii_name(x):
+    return {"\u00e9tiquette": torch.atleast_2d(x), "\u7d50\u679c": torch.atleast_2d(x + 1)}
+
+
+def _return_numeric_names(x):
+    # These names look like tensor ids, which the frontend uses during conversion.
+    return {"0": torch.atleast_2d(x), "1": torch.atleast_2d(x + 1), "2_3": x * 2, "!": x * 3}
+
+
 @pytest.mark.parametrize("function", [
     _return_input, _return_intermediate, _return_list_element, _return_input_twice, _return_intermediate_twice,
     _return_inplace_result, _return_mutated_alias, _return_alias_of_mutated_base,
+    _return_reshaped_view_of_mutated_base, _return_native_view_of_mutated_base, _return_non_ascii_name,
+    _return_numeric_names,
 ], ids=lambda function: function.__name__)
 def test_output_name_of_returned_operand(function):
     inputs = (_randn(3, 6),)
@@ -325,10 +369,32 @@ def test_output_name_of_returned_operand(function):
     model = ov.convert_model(exported)
     expected_names = list(function(*inputs))
     assert len(model.outputs) == len(expected_names)
-    for output, name in zip(model.outputs, expected_names):
-        assert name in output.names
-    assert model.input(0).names == set(exported.graph_signature.user_inputs)
+    for index, name in enumerate(expected_names):
+        assert model.output(name).node is model.outputs[index].node
+    # Operations which do nothing are removed, in this case the input also gets the name of their result.
+    assert model.input(0).names >= set(exported.graph_signature.user_inputs)
     _compare(model, lambda *args: tuple(function(*args).values()), inputs)
+
+
+def test_directly_returned_input_keeps_its_name():
+    exported = _export(lambda x: {"input": x, "result": x * 2}, (_randn(3, 6),))
+    model = ov.convert_model(exported)
+    assert model.output(0).names == set(exported.graph_signature.user_inputs)
+    assert "Identity" not in {node.get_type_name() for node in model.get_ops()}
+    assert model.output("result").node is model.outputs[1].node
+
+
+def test_output_names_are_requested_once():
+    def function(x):
+        return {f"output_{i}": (x * i).detach() for i in range(20)}
+
+    decoder = TorchFXPythonDecoder.from_exported_program(_export(function, (_randn(3, 6),)))
+    frontend = FrontEndManager().load_by_framework("pytorch")
+    input_model = frontend.load(decoder)
+    with patch.object(decoder, "_named_outputs", wraps=decoder._named_outputs) as named_outputs:
+        model = frontend.convert(input_model)
+    named_outputs.assert_called_once()
+    assert [output.any_name for output in model.outputs] == [f"output_{i}" for i in range(20)]
 
 
 def test_out_argument():
