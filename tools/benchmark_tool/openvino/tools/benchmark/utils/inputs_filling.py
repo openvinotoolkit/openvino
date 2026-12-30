@@ -54,8 +54,8 @@ def get_group_batch_sizes(app_input_info):
     for i in range(niter):
         batch_size = 0
         for info in app_input_info:
-            batch_index = info.layout.get_index_by_name('N') if info.layout.has_name('N') else -1
-            if batch_index != -1:
+            if info.layout.has_name('N'):
+                batch_index = info.layout.get_index_by_name('N')
                 shape = info.shapes[i % len(info.shapes)]
                 if batch_size == 0:
                     batch_size = shape[batch_index]

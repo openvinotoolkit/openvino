@@ -686,7 +686,7 @@ def get_inputs_info(shape_string, data_shape_string, layout_string, batch_size, 
             if batch_size.is_static and data_shape_map:
                  logger.warning(f"Batch size will be ignored. Provide batch deminsion in data_shape parameter.")
             else:
-                batch_index = -1
+                batch_index = None
                 if info.layout.has_name('N'):
                     batch_index = info.layout.get_index_by_name('N')
                 elif info.layout == Layout():
@@ -696,11 +696,13 @@ def get_inputs_info(shape_string, data_shape_string, layout_string, batch_size, 
                                         "The first dimension will be interpreted as batch size.")
                         batch_index = 0
                         info.layout = Layout("N...")
-                if batch_index != -1 and info.partial_shape[batch_index] != batch_size:
+                if batch_index is not None and info.partial_shape[batch_index] != batch_size:
+                    if batch_index < 0:
+                        batch_index += len(info.partial_shape)
                     info.partial_shape[batch_index] = batch_size
                     reshape = True
                     batch_found = True
-                elif batch_index == -1 and not batch_found and i == len(inputs) - 1:
+                elif batch_index is None and not batch_found and i == len(inputs) - 1:
                     raise RuntimeError("-b option is provided in command line, but there's no inputs with batch(B) " \
                             "dimension in input layout, so batch cannot be set. " \
                             "You may specify layout explicitly using -layout option.")
@@ -742,8 +744,8 @@ def get_network_batch_size(inputs_info):
     null_dimension = Dimension(0)
     batch_size = null_dimension
     for info in inputs_info:
-        batch_index = info.layout.get_index_by_name('N') if info.layout.has_name('N') else -1
-        if batch_index != -1:
+        if info.layout.has_name('N'):
+            batch_index = info.layout.get_index_by_name('N')
             if batch_size == null_dimension:
                 batch_size = info.partial_shape[batch_index]
             elif batch_size != info.partial_shape[batch_index]:
