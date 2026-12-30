@@ -109,8 +109,8 @@ TSSqueezeForward::TSSqueezeForward() {
 
     create_pattern<v0::Squeeze, v1::Reshape>({0});
 
-    auto sinking_transformation = [OV_CAPTURE_CPY_AND_THIS](const std::shared_ptr<Node>& main_node,
-                                                            const TransposeInputsInfo& transpose_info) -> bool {
+    auto sinking_transformation = [=, this](const std::shared_ptr<Node>& main_node,
+                                            const TransposeInputsInfo& transpose_info) -> bool {
         std::vector<size_t> non_negative_axes;
         std::shared_ptr<v0::Constant> squeeze_axes;
         if (main_node->get_input_size() > 1) {
@@ -196,7 +196,7 @@ TSSqueezeBackward::TSSqueezeBackward() {
                                                                  return pattern::has_static_rank()(output);
                                                              });
 
-    ov::matcher_pass_callback matcher_pass_callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback matcher_pass_callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_to_output = m.get_pattern_map();
 
         auto transpose = pattern_to_output.at(transpose_label);
