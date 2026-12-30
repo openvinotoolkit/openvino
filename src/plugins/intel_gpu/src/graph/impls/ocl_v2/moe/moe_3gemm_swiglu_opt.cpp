@@ -3182,13 +3182,26 @@ public:
 
         // Upload metadata: row_lut for scatter_reduce, token list for gather, end-offsets for OneDNN.
         // On an in-order queue, waiting on the final copy guarantees the preceding two host buffers are also done.
+        // Keep the non-blocking copy events alive until the final blocking upload completes: a Level Zero event
+        // must not be destroyed while a queued command can still reference it.
         const bool sync_each_upload = stream.get_queue_type() != QueueTypes::in_order || grouped_offsets_cpu.empty();
-        intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]
-            ->copy_from(stream, row_lut_cpu.data(), 0, 0, row_lut_cpu.size() * sizeof(row_lut_cpu[0]), sync_each_upload);
-        intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT]
-            ->copy_from(stream, tokens_per_expert_cpu.data(), 0, 0, tokens_per_expert_cpu.size() * sizeof(tokens_per_expert_cpu[0]), sync_each_upload);
+        cldnn::event::ptr row_lut_copy_event;
+        cldnn::event::ptr token_idx_copy_event;
+        if (sync_each_upload) {
+            intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]
+                ->copy_from(stream, row_lut_cpu.data(), 0, 0, row_lut_cpu.size() * sizeof(row_lut_cpu[0]), true);
+            intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT]
+                ->copy_from(stream, tokens_per_expert_cpu.data(), 0, 0, tokens_per_expert_cpu.size() * sizeof(tokens_per_expert_cpu[0]), true);
+        } else {
+            row_lut_copy_event = intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]
+                ->copy_from(stream, row_lut_cpu.data(), 0, 0, row_lut_cpu.size() * sizeof(row_lut_cpu[0]), false);
+            token_idx_copy_event = intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT]
+                ->copy_from(stream, tokens_per_expert_cpu.data(), 0, 0, tokens_per_expert_cpu.size() * sizeof(tokens_per_expert_cpu[0]), false);
+        }
         intermediates_memories[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS]
             ->copy_from(stream, grouped_offsets_cpu.data(), 0, 0, grouped_offsets_cpu.size() * sizeof(grouped_offsets_cpu[0]), true);
+        row_lut_copy_event.reset();
+        token_idx_copy_event.reset();
         size_t int3_tile_count = 0;
         if (impl == MoeGemmImpl::int3_grouped_gemm) {
             int3_tile_count = upload_int3_tiles(stream, instance, grouped_offsets_cpu);
