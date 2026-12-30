@@ -89,6 +89,8 @@ struct RopeConfig {
     // Per-axis frequency counts for temporal, height, width and extra positions.
     // An all-zero value retains the legacy interleaved three-axis assignment.
     std::array<int32_t, 4> sections{};
+    // YaRN correction-dimension rounding (ggml rope op_params[3] == 0); false keeps fractional dims.
+    bool truncate = true;
 };
 
 // Decoder interface consumed by the gguf frontend translators.

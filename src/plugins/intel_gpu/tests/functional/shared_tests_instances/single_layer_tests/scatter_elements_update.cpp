@@ -3,7 +3,15 @@
 //
 
 #include "single_op_tests/scatter_elements_update.hpp"
+
 #include "common_test_utils/test_constants.hpp"
+#include "openvino/core/except.hpp"
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/tile.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 
 namespace {
 using ov::test::ScatterElementsUpdateLayerTest;
@@ -97,15 +105,211 @@ const std::vector<std::vector<int64_t>> batch1100Indices = {
     std::vector<int64_t>(1100, 1),
 };
 
-INSTANTIATE_TEST_SUITE_P(
-    smoke_lws_constraint_batch1100_ScatterEltsUpdate12,
-    ScatterElementsUpdate12LayerTest,
-    ::testing::Combine(::testing::ValuesIn(combine_shapes(batch1100Shapes)),
-                       ::testing::ValuesIn(batch1100Indices),
-                       ::testing::ValuesIn(reduceModes),
-                       ::testing::Values(true),
-                       ::testing::Values(inputPrecisions[0]),
-                       ::testing::Values(idxPrecisions[0]),
-                       ::testing::Values(ov::test::utils::DEVICE_GPU)),
-    ScatterElementsUpdate12LayerTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_lws_constraint_batch1100_ScatterEltsUpdate12,
+                         ScatterElementsUpdate12LayerTest,
+                         ::testing::Combine(::testing::ValuesIn(combine_shapes(batch1100Shapes)),
+                                            ::testing::ValuesIn(batch1100Indices),
+                                            ::testing::ValuesIn(reduceModes),
+                                            ::testing::Values(true),
+                                            ::testing::Values(inputPrecisions[0]),
+                                            ::testing::Values(idxPrecisions[0]),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         ScatterElementsUpdate12LayerTest::getTestCaseName);
+
+// Derived from ScatterElementsUpdate12LayerTest to feed indices from a Broadcast or Tile of a
+// Parameter (a Constant would be folded before MarkUniformScatterIndices runs) and verify kernel selection.
+class ScatterElementsUpdate12RowReduceBase : public ScatterElementsUpdate12LayerTest {
+protected:
+    virtual std::shared_ptr<ov::Node> make_indices_producer(const std::shared_ptr<ov::op::v0::Parameter>& index_src,
+                                                            const std::shared_ptr<ov::op::v0::Parameter>& updates_param,
+                                                            const ov::Shape& target_shape,
+                                                            const ov::Shape& src_shape) const = 0;
+
+    virtual bool expect_row_reduce() const {
+        return true;
+    }
+
+    void SetUp() override {
+        ScatterElementsUpdate12LayerTest::SetUp();
+
+        const auto& params = GetParam();
+        OPENVINO_ASSERT(std::get<1>(params) == std::vector<int64_t>{0}, "The indices are built from a Parameter, the value is not used");
+        const int axis = std::get<1>(std::get<0>(params));
+        const auto indices_type = std::get<5>(params);
+        const auto& indices_dyn_shape = inputDynamicShapes.at(1);
+        const size_t rank = static_cast<size_t>(indices_dyn_shape.rank().get_length());
+        m_norm_axis = static_cast<size_t>(axis < 0 ? axis + static_cast<int>(rank) : axis);
+        const size_t varying_axis = expect_row_reduce() ? m_norm_axis : (m_norm_axis + 1) % rank;
+
+        ov::PartialShape src_dyn_shape(std::vector<ov::Dimension>(rank, ov::Dimension(1)));
+        src_dyn_shape[varying_axis] = indices_dyn_shape[varying_axis];
+
+        std::vector<ov::Shape> src_static_shapes;
+        src_static_shapes.reserve(targetStaticShapes.size());
+        for (const auto& static_shapes : targetStaticShapes) {
+            ov::Shape src_shape(rank, 1);
+            src_shape[varying_axis] = static_shapes.at(1)[varying_axis];
+            src_static_shapes.push_back(std::move(src_shape));
+        }
+
+        const auto updates_param = function->get_parameters().at(1);
+        auto indices_param = std::make_shared<ov::op::v0::Parameter>(indices_type, src_dyn_shape);
+        auto indices_node = make_indices_producer(indices_param, updates_param, targetStaticShapes.at(0).at(1), src_static_shapes.at(0));
+
+        auto scatter = function->get_result()->get_input_node_shared_ptr(0);
+        scatter->input(1).replace_source_output(indices_node);
+        function->add_parameters({indices_param});
+        function->validate_nodes_and_infer_types();
+
+        init_input_shapes({ov::test::InputShape{src_dyn_shape, std::move(src_static_shapes)}});
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
+        ScatterElementsUpdate12LayerTest::generate_inputs(target_input_static_shapes);
+
+        const size_t axis_size = target_input_static_shapes.at(0).at(m_norm_axis);
+        const auto& idx_param = function->get_parameters().back();
+        auto idx_tensor = ov::Tensor(idx_param->get_element_type(), target_input_static_shapes.back());
+        const auto fill_indices = [&](auto* ptr) {
+            using T = std::remove_pointer_t<decltype(ptr)>;
+            for (size_t i = 0; i < idx_tensor.get_size(); ++i) {
+                const auto dest = static_cast<int64_t>((i == 1) ? 0 : (i % axis_size));
+                ptr[i] = static_cast<T>((i % 3 == 0 && dest != 0) ? -dest : dest);
+            }
+        };
+        if (idx_param->get_element_type() == ov::element::i64) {
+            fill_indices(idx_tensor.data<int64_t>());
+        } else {
+            fill_indices(idx_tensor.data<int32_t>());
+        }
+        inputs[idx_param] = std::move(idx_tensor);
+    }
+
+    void validate() override {
+        ScatterElementsUpdate12LayerTest::validate();
+
+        const auto runtime_model = compiledModel.get_runtime_model();
+        ASSERT_NE(runtime_model, nullptr);
+        const auto nodes = ov::test::GetNodesWithTypes(runtime_model, {"ScatterElementsUpdate", "scatter_elements_update"});
+        ASSERT_EQ(nodes.size(), 1U);
+        const auto& rt_info = nodes.front()->get_rt_info();
+        const auto impl_it = rt_info.find(ov::exec_model_info::IMPL_TYPE);
+        ASSERT_NE(impl_it, rt_info.end());
+        const auto& implementation = impl_it->second.as<std::string>();
+        EXPECT_EQ(implementation.find("row_reduce") != std::string::npos, expect_row_reduce()) << implementation;
+    }
+
+private:
+    size_t m_norm_axis = 0;
+};
+
+class ScatterElementsUpdate12RowReduceBroadcastTest : public ScatterElementsUpdate12RowReduceBase {
+protected:
+    std::shared_ptr<ov::Node> make_indices_producer(const std::shared_ptr<ov::op::v0::Parameter>& index_src,
+                                                    const std::shared_ptr<ov::op::v0::Parameter>& updates_param,
+                                                    const ov::Shape& target_shape,
+                                                    const ov::Shape& /*src_shape*/) const override {
+        if (updates_param->get_partial_shape().is_dynamic()) {
+            auto target_shape_node = std::make_shared<ov::op::v3::ShapeOf>(updates_param, ov::element::i32);
+            return std::make_shared<ov::op::v3::Broadcast>(index_src, target_shape_node, ov::op::BroadcastType::NUMPY);
+        }
+        std::vector<int32_t> target_dims(target_shape.begin(), target_shape.end());
+        auto target_const = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{target_dims.size()}, target_dims);
+        return std::make_shared<ov::op::v3::Broadcast>(index_src, target_const, ov::op::BroadcastType::NUMPY);
+    }
+};
+
+class ScatterElementsUpdate12RowReduceTileTest : public ScatterElementsUpdate12RowReduceBase {
+protected:
+    std::shared_ptr<ov::Node> make_indices_producer(const std::shared_ptr<ov::op::v0::Parameter>& index_src,
+                                                    const std::shared_ptr<ov::op::v0::Parameter>& /*updates_param*/,
+                                                    const ov::Shape& target_shape,
+                                                    const ov::Shape& src_shape) const override {
+        std::vector<int64_t> repeats(target_shape.size(), 1);
+        for (size_t d = 0; d < target_shape.size(); ++d) {
+            repeats[d] = static_cast<int64_t>(target_shape[d] / src_shape[d]);
+        }
+        auto repeats_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{repeats.size()}, repeats);
+        return std::make_shared<ov::op::v0::Tile>(index_src, repeats_const);
+    }
+};
+
+class ScatterElementsUpdate12NonUniformBroadcastTest : public ScatterElementsUpdate12RowReduceBroadcastTest {
+protected:
+    bool expect_row_reduce() const override {
+        return false;
+    }
+};
+
+TEST_P(ScatterElementsUpdate12RowReduceBroadcastTest, Inference) {
+    run();
+}
+
+TEST_P(ScatterElementsUpdate12RowReduceTileTest, Inference) {
+    run();
+}
+
+TEST_P(ScatterElementsUpdate12NonUniformBroadcastTest, Inference) {
+    run();
+}
+
+const std::map<std::vector<size_t>, std::map<std::vector<size_t>, std::vector<int>>> rowReduceBroadcastShapes{
+    {{8, 32}, {{{6, 32}, {0}}}},
+    {{4, 8, 4, 2}, {{{4, 8, 5, 2}, {2}}}},
+};
+
+const std::map<std::vector<size_t>, std::map<std::vector<size_t>, std::vector<int>>> rowReduceSingleShape{
+    {{8, 32}, {{{6, 32}, {0}}}},
+};
+
+const std::vector<std::vector<int64_t>> dummySingleIndex{{0}};
+
+INSTANTIATE_TEST_SUITE_P(smoke_ScatterEltsUpdate12_RowReduce_Broadcast,
+                         ScatterElementsUpdate12RowReduceBroadcastTest,
+                         ::testing::Combine(::testing::ValuesIn(combine_shapes(rowReduceBroadcastShapes)),
+                                            ::testing::ValuesIn(dummySingleIndex),
+                                            ::testing::Values(ov::op::v12::ScatterElementsUpdate::Reduction::SUM),
+                                            ::testing::Values(true),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::ValuesIn(idxPrecisions),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         ScatterElementsUpdate12LayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_ScatterEltsUpdate12_RowReduce_Tile,
+                         ScatterElementsUpdate12RowReduceTileTest,
+                         ::testing::Combine(::testing::ValuesIn(combine_shapes(rowReduceSingleShape)),
+                                            ::testing::ValuesIn(dummySingleIndex),
+                                            ::testing::Values(ov::op::v12::ScatterElementsUpdate::Reduction::SUM),
+                                            ::testing::Values(true),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::i32),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         ScatterElementsUpdate12LayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_ScatterEltsUpdate12_RowReduce_NonUniformFallback,
+                         ScatterElementsUpdate12NonUniformBroadcastTest,
+                         ::testing::Combine(::testing::ValuesIn(combine_shapes(rowReduceSingleShape)),
+                                            ::testing::ValuesIn(dummySingleIndex),
+                                            ::testing::Values(ov::op::v12::ScatterElementsUpdate::Reduction::SUM),
+                                            ::testing::Values(true),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::i32),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         ScatterElementsUpdate12LayerTest::getTestCaseName);
+
+const std::vector<ov::test::axisShapeInShape> rowReduceDynamicShapes{
+    {{{{-1, -1}, {{8, 32}, {12, 48}}}, {{-1, -1}, {{6, 32}, {10, 48}}}}, 0},
+    {{{{-1, -1, -1}, {{6, 8, 4}, {4, 10, 6}}}, {{-1, -1, -1}, {{6, 5, 4}, {4, 7, 6}}}}, 1},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_ScatterEltsUpdate12_RowReduce_Dynamic,
+                         ScatterElementsUpdate12RowReduceBroadcastTest,
+                         ::testing::Combine(::testing::ValuesIn(rowReduceDynamicShapes),
+                                            ::testing::ValuesIn(dummySingleIndex),
+                                            ::testing::Values(ov::op::v12::ScatterElementsUpdate::Reduction::SUM),
+                                            ::testing::Values(true),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::i32),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         ScatterElementsUpdate12LayerTest::getTestCaseName);
 }  // namespace

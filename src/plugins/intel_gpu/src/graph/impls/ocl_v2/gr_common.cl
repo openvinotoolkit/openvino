@@ -239,6 +239,12 @@ inline float8 FUNC(gr_ld8)(const __local float* p) {
 #define GR_WQ_ONES ((int8)(GR_WQ_ONES_U))
 #define GR_WQ_U8H16(q, o) as_uint8(convert_half16(as_uchar16((uint4)((q)[(o)], (q)[(o) + 1], (q)[(o) + 2], (q)[(o) + 3]))))
 #define GR_WQ_U8B32(q, o) ((uint16)(GR_WQ_U8H16(q, o), GR_WQ_U8H16(q, (o) + 4)))
+// the 4 weights of a raw 8-bit dword as float4 q in the unsigned domain (signed weights shifted like GR_WQ_LOAD_RAW)
+#if GR_W_SIGNED
+#define GR_WQ_U8F4(u) convert_float4(as_uchar4((u) ^ GR_WQ_RAW_FLIP))
+#else
+#define GR_WQ_U8F4(u) convert_float4(as_uchar4(u))
+#endif
 // B operand of the group-fold loops: half(bias + q) of one K32 slice, no arithmetic (GR_WQ_BIAS)
 #if GR_W_TYPE == GR_WT_U4
     #define GR_WQ_GB32(q, o) GR_WQ_U4M32(q, o)
