@@ -195,6 +195,45 @@ TEST_P(OVRemotePermuteOutput_Test, imported_output_reshapes_without_reallocation
     EXPECT_EQ(memory_handle(output), original_handle);
 }
 
+TEST_P(OVRemotePermuteOutput_Test, pass_through_output_wraps_input_memory) {
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU).as<ov::intel_gpu::ocl::ClContext>();
+    OpenCL opencl(context);
+    if (GetParam() && !opencl.supports_usm()) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+    const ov::Shape shape{1, 6, 1};
+    const size_t bytes = ov::shape_size(shape) * sizeof(float);
+    auto free_usm = [&opencl](void* memory) {
+        opencl.free_mem(memory);
+    };
+    std::unique_ptr<void, decltype(free_usm)> usm(GetParam() ? opencl.allocate_usm_host_buffer(bytes) : nullptr, free_usm);
+    cl::Buffer buffer;
+    if (!GetParam()) {
+        buffer = cl::Buffer(opencl._context, CL_MEM_READ_WRITE, bytes);
+    }
+    auto make_tensor = [&]() -> ov::RemoteTensor {
+        if (GetParam()) {
+            return context.create_tensor(ov::element::f32, shape, usm.get());
+        }
+        return context.create_tensor(ov::element::f32, shape, buffer);
+    };
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{param}, ov::ParameterVector{param});
+    auto request = core.compile_model(model, context).create_infer_request();
+
+    // two remote tensors with the same memory
+    auto input = make_tensor();
+    auto output = make_tensor();
+    const std::vector<float> values{1, 2, 3, 4, 5, 6};
+    ov::Tensor(ov::element::f32, shape, const_cast<float*>(values.data())).copy_to(input);
+    request.set_input_tensor(input);
+    request.set_output_tensor(output);
+    OV_ASSERT_NO_THROW(request.infer());
+
+    expect_values(output, values);
+}
+
 INSTANTIATE_TEST_SUITE_P(smoke,
                          OVRemotePermuteOutput_Test,
                          testing::Bool(),

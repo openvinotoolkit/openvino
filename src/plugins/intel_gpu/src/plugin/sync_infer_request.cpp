@@ -641,12 +641,19 @@ void SyncInferRequest::wait() {
             output_tensor_wrapper = outputs->at(port_idx);
         }
         auto output_tensor = output_tensor_wrapper.ptr;
-        if (const auto input_idx = get_passthrough_input(port_idx); input_idx && !is_batched_input(m_input_ports_map.at(*input_idx))) {
-            // the device output can have a lower precision than the input
-            if (!is_passthrough_shared(port_idx)) {
-                get_tensor(m_input_ports_map.at(*input_idx))->copy_to(output_tensor);
-            }
+        if (is_passthrough_shared(port_idx)) {
             continue;
+        }
+        if (const auto input_idx = get_passthrough_input(port_idx); input_idx && !is_batched_input(m_input_ports_map.at(*input_idx))) {
+            // the device output can have a lower precision than a host input
+            const auto input_tensor = get_tensor(m_input_ports_map.at(*input_idx))._ptr;
+            const auto [input_ptr, input_size] = tensor_alias_range(input_tensor);
+            const auto [output_ptr, output_size] = tensor_alias_range(output_tensor);
+            if (!std::dynamic_pointer_cast<ov::IRemoteTensor>(input_tensor) && !std::dynamic_pointer_cast<ov::IRemoteTensor>(output_tensor) &&
+                !byte_ranges_overlap(input_ptr, input_size, output_ptr, output_size)) {
+                input_tensor->copy_to(output_tensor);
+                continue;
+            }
         }
         auto remote_tensor_impl_ptr = std::dynamic_pointer_cast<RemoteTensorImpl>(output_tensor);
         auto iremote_tensor_ptr = std::dynamic_pointer_cast<IRemoteTensor>(output_tensor);

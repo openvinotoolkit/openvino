@@ -302,10 +302,9 @@ can be set in any order, and inference never modifies the input tensor:
      - The input data is copied into the output tensor on each inference.
 
 To avoid the copy, do not set such outputs and read them with ``get_output_tensor``.
-Such an output can be detected before inference by comparing tensor descriptors of the compiled
-model ports, for example ``compiled_model.output(i).get_tensor_ptr() == compiled_model.input(j).get_tensor_ptr()``
-in C++, or by checking that ``get_output_tensor(i).data`` shares memory with ``get_input_tensor(j).data``
-when the output tensor has not been set.
+Such an output can be detected by checking that ``get_output_tensor(i)`` shares memory with
+``get_input_tensor(j)`` (the same ``data`` pointer) when the output tensor has not been set
+and the input tensor is not empty.
 
 .. note::
 
