@@ -549,6 +549,27 @@ def test_packing(shape, low, high, ov_type, dtype):
     assert np.array_equal(unpacked, data)
 
 
+@pytest.mark.parametrize("ov_type", [
+    ov.Type.u1, ov.Type.u2, ov.Type.u3, ov.Type.u4,
+    ov.Type.u6, ov.Type.i4, ov.Type.nf4, ov.Type.f4e2m1,
+])
+@pytest.mark.parametrize("buffer_size", [0, 3])
+def test_unpack_data_rejects_insufficient_buffer(ov_type, buffer_size):
+    # Three bytes contain a whole number of values for every supported bit width.
+    packed = np.full(buffer_size, 0x21, dtype=np.uint8)
+    shape = ov.Shape([buffer_size * 8 // ov_type.bitwidth + 1])
+    with pytest.raises(ValueError):
+        unpack_data(packed, ov_type, shape)
+
+
+@pytest.mark.parametrize("ov_type", [ov.Type.u1, ov.Type.u3, ov.Type.u4])
+@pytest.mark.parametrize("shape", [[-1], [2, -1]])
+def test_unpack_data_rejects_negative_shape(ov_type, shape):
+    packed = np.full(3, 0x21, dtype=np.uint8)
+    with pytest.raises(ValueError):
+        unpack_data(packed, ov_type, shape)
+
+
 # ops.constant rejects these values for the integer types and nf4 (in_t_range);
 # f4e2m1 is checked as raw 4-bit codes
 @pytest.mark.parametrize(
