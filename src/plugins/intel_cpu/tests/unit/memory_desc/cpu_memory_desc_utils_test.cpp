@@ -139,8 +139,15 @@ TEST_P(GenerateCpuBlockedMemoryDescSubByteTest, RoiTensorGetsDenseStrideForSizeO
 
     const auto desc = MemoryDescUtils::generateCpuBlockedMemoryDesc(ov::get_tensor_impl(roi));
 
-    EXPECT_EQ(desc->getStrides(), VectorDims({2 * cols, cols, 1}));
-    EXPECT_TRUE(desc->isCompatible(CpuBlockedMemoryDesc(GetParam(), Shape{VectorDims{1, 2, cols}})));
+    const CpuBlockedMemoryDesc dense(parent.get_element_type(), Shape{VectorDims{1, 2, cols}});
+    if (parent.get_element_type() == ov::element::u1) {
+        // u1 keeps the parent stride, so it is not taken for dense memory
+        EXPECT_EQ(desc->getStrides(), VectorDims({4 * cols, cols, 1}));
+        EXPECT_FALSE(desc->isCompatible(dense));
+    } else {
+        EXPECT_EQ(desc->getStrides(), VectorDims({2 * cols, cols, 1}));
+        EXPECT_TRUE(desc->isCompatible(dense));
+    }
 }
 
 TEST_P(GenerateCpuBlockedMemoryDescSubByteTest, OneDimensionalTensorHasUnitStride) {

@@ -254,7 +254,7 @@ TEST_P(LowPrecisionTensorROI, RoiInputMatchesDenseInput) {
 TEST_P(LowPrecisionTensorROI, RoiStateMatchesDenseState) {
     const auto& [type, roi] = GetParam();
     if (type == ov::element::u1) {
-        GTEST_SKIP() << "CPU plugin does not support u1 states";
+        GTEST_SKIP() << "cpu_convert overruns u1 sources, so u1 states do not work even with dense tensors";
     }
     const auto variable = std::make_shared<ov::op::util::Variable>(
         ov::op::util::VariableInfo{ov::PartialShape(roi_shape()), type, "state"});

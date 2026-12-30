@@ -11,6 +11,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_common.hpp>
@@ -558,8 +559,9 @@ std::shared_ptr<ov::ITensor> as_sub_byte_strided_tensor(const IMemory& mem) {
     const auto* blocked_desc = desc.as<BlockedMemoryDesc>();
     const auto shape = ov::Shape{desc.getShape().getStaticDims()};
     const auto& strides = blocked_desc->getStrides();
-    if (blocked_desc->getOffsetPadding() != 0 || strides.empty() || strides.back() != 1 ||
-        !ov::util::can_compute_byte_strides(precision, shape)) {
+    if (blocked_desc->getOffsetPadding() != 0 ||
+        !std::ranges::all_of(blocked_desc->getOffsetPaddingToData(), std::logical_not<>{}) || strides.empty() ||
+        strides.back() != 1 || !ov::util::can_compute_byte_strides(precision, shape)) {
         return nullptr;
     }
     ov::Strides byte_strides(strides.size(), precision.size());

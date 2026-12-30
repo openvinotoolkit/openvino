@@ -432,3 +432,15 @@ INSTANTIATE_TEST_SUITE_P(smoke_ReorderTestDynamism,
                          ReorderDynamismCPUTest,
                          reorderCpuTestDynamismParams,
                          ReorderDynamismCPUTest::getTestCaseName);
+
+TEST(ReorderSubByteTest, RejectsPerAxisOffsetPadding) {
+    const dnnl::engine engine(dnnl::engine::kind::cpu, 0);
+    const Shape shape{VectorDims{2, 8}};
+    const CpuBlockedMemoryDesc padded(ov::element::u4, shape, {4, 8}, {0, 1}, 0, {1, 0}, {8, 1});
+    // strides differ from the source, so the transfer is not a raw copy
+    const CpuBlockedMemoryDesc plain(ov::element::u4, shape, {2, 8}, {0, 1}, 0, {0, 0}, {16, 1});
+    const Memory src(engine, padded);
+    const Memory dst(engine, plain);
+
+    EXPECT_THROW(node::Reorder::reorderData(src, dst), std::exception);
+}
