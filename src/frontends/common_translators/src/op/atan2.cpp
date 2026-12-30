@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <limits>
+
+#include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/atan.hpp"
 #include "openvino/op/constant.hpp"
@@ -10,7 +13,6 @@
 #include "openvino/op/equal.hpp"
 #include "openvino/op/greater.hpp"
 #include "openvino/op/greater_eq.hpp"
-#include "openvino/op/is_inf.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/logical_and.hpp"
 #include "openvino/op/logical_not.hpp"
@@ -124,7 +126,9 @@ OutputVector translate_atan2_util(const NodeContext& context, const Output<Node>
 
     // Both inputs infinite: inf / inf is NaN, while IEEE 754 gives
     // atan2(+-inf, +inf) = +-pi/4 and atan2(+-inf, -inf) = +-3pi/4.
-    // Integer inputs cannot be infinite, and IsInf accepts only floating-point types.
+    // Infinity is detected as |v| == inf instead of IsInf: on some CPU ISAs the fused IsInf
+    // emitter currently overwrites its input register (see #41519, #41552).
+    // Integer inputs cannot be infinite, and inf has no integer representation.
     const auto& y_type = lhs.get_element_type();
     const auto& x_type = rhs.get_element_type();
     if ((y_type.is_dynamic() || y_type.is_real()) && (x_type.is_dynamic() || x_type.is_real())) {
@@ -133,8 +137,13 @@ OutputVector translate_atan2_util(const NodeContext& context, const Output<Node>
         quarter_pi = context.mark_node(make_shared<v1::ConvertLike>(quarter_pi, rhs));
         three_quarter_pi = context.mark_node(make_shared<v1::ConvertLike>(three_quarter_pi, rhs));
 
-        auto y_is_inf = context.mark_node(make_shared<v10::IsInf>(lhs));
-        auto x_is_inf = context.mark_node(make_shared<v10::IsInf>(rhs));
+        auto inf = context.mark_node(
+            v0::Constant::create(ov::element::f64, Shape{}, {std::numeric_limits<double>::infinity()}));
+        inf = context.mark_node(make_shared<v1::ConvertLike>(inf, rhs));
+        auto y_abs = context.mark_node(make_shared<v0::Abs>(lhs));
+        auto x_abs = context.mark_node(make_shared<v0::Abs>(rhs));
+        auto y_is_inf = context.mark_node(make_shared<v1::Equal>(y_abs, inf));
+        auto x_is_inf = context.mark_node(make_shared<v1::Equal>(x_abs, inf));
         auto both_inf_condition = context.mark_node(make_shared<v1::LogicalAnd>(y_is_inf, x_is_inf));
         auto both_inf_abs =
             context.mark_node(make_shared<v1::Select>(x_greater_than_zero, quarter_pi, three_quarter_pi));
