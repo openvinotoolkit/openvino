@@ -32,15 +32,14 @@ OutputVector translate_hardshrink(const NodeContext& context) {
     } else {
         lambd = context.get_input(1);
     }
+    lambd = context.mark_node(std::make_shared<v1::ConvertLike>(lambd, x));
 
     auto x_type = x.get_element_type();
     Output<Node> x_cmp = x;
-    Output<Node> lambd_cmp;
+    Output<Node> lambd_cmp = lambd;
     if (x_type == element::f16 || x_type == element::bf16) {
         x_cmp = context.mark_node(std::make_shared<v0::Convert>(x, element::f32));
         lambd_cmp = context.mark_node(std::make_shared<v0::Convert>(lambd, element::f32));
-    } else {
-        lambd_cmp = context.mark_node(std::make_shared<v1::ConvertLike>(lambd, x));
     }
 
     auto zero = context.mark_node(v0::Constant::create(element::f32, Shape{}, {0.0f}));
@@ -74,12 +73,12 @@ OutputVector translate_softshrink(const NodeContext& context) {
             }
         }
     }
+    lambd = context.mark_node(std::make_shared<v1::ConvertLike>(lambd, x));
 
     auto x_type = x.get_element_type();
     bool upcast = (x_type == element::f16 || x_type == element::bf16);
     Output<Node> x_cmp = upcast ? context.mark_node(std::make_shared<v0::Convert>(x, element::f32)) : x;
-    Output<Node> lambd_cmp = upcast ? context.mark_node(std::make_shared<v0::Convert>(lambd, element::f32))
-                                    : context.mark_node(std::make_shared<v1::ConvertLike>(lambd, x));
+    Output<Node> lambd_cmp = upcast ? context.mark_node(std::make_shared<v0::Convert>(lambd, element::f32)) : lambd;
 
     auto zero = context.mark_node(v0::Constant::create(element::f32, Shape{}, {0.0f}));
     zero = context.mark_node(std::make_shared<v1::ConvertLike>(zero, x_cmp));
