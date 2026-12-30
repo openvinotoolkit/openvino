@@ -3,6 +3,7 @@
 //
 // Copyright (C) 2026 FUJITSU LIMITED
 //
+// Not built: see the note at the top of eltwise.hpp.
 
 #include "eltwise.hpp"
 #include "eltwise_inst.h"

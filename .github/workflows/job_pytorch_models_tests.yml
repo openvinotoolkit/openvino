@@ -136,12 +136,26 @@ jobs:
       - name: PyTorch Models Tests Not Timm or Torchvision
         if: ${{ inputs.model_scope == 'precommit' || inputs.model_scope == 'nightly_scope2' }}
         run: |
+          if [[ "${USE_SYSTEM_CACHE}" == "True" ]]; then
+            hf_cache_real=""
+            runner_temp_real=""
+            if [[ -n "${HF_HUB_CACHE:-}" && -n "${RUNNER_TEMP:-}" ]]; then
+              hf_cache_real=$(realpath -m -- "${HF_HUB_CACHE}")
+              runner_temp_real=$(realpath -m -- "${RUNNER_TEMP}")
+            fi
+            if [[ -z "${hf_cache_real}" || -z "${runner_temp_real}" || "${runner_temp_real}" == "/" || "${hf_cache_real}" != "${runner_temp_real}"/* ]]; then
+              echo "::error::Refusing to clear Hugging Face cache outside RUNNER_TEMP: ${HF_HUB_CACHE:-<unset>}"
+              exit 1
+            fi
+          fi
           export PYTHONPATH=${MODEL_HUB_TESTS_INSTALL_DIR}:$PYTHONPATH
           python3 -m pytest ${MODEL_HUB_TESTS_INSTALL_DIR}/pytorch -m ${TYPE} --html=${INSTALL_TEST_DIR}/TEST-torch_model_"${TYPE}"_tests.html --self-contained-html -v -k "not (TestTimmConvertModel or TestTorchHubConvertModel or TestEdsrConvertModel or TestLLMModel or TestDetectron2ConvertModel or TestTorchbenchmarkConvertModel)"
         env:
           TYPE: ${{ inputs.model_scope == 'precommit' && 'precommit' || 'nightly' }}
           TEST_DEVICE: CPU
           OP_REPORT_FILE: ${{ env.INSTALL_TEST_DIR }}/TEST-torch_unsupported_ops.log
+          # Scope2 runs serially, so each model test can remove the Hugging Face cache entries it downloaded.
+          USE_SYSTEM_CACHE: ${{ inputs.model_scope == 'nightly_scope2' && 'True' || 'False' }}
 
       - name: Install deps for LLM model tests
         if: ${{ inputs.model_scope == 'precommit' || inputs.model_scope == 'nightly_scope2' }}
