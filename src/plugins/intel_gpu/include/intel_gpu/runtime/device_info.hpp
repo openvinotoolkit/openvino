@@ -6,6 +6,8 @@
 
 #include "openvino/runtime/properties.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -93,6 +95,10 @@ struct device_info {
     uint32_t gpu_frequency;                     ///< Clock frequency in MHz.
 
     uint64_t max_work_group_size;               ///< Maximum number of work-items in a work-group executing a kernel using the data parallel execution model.
+    /// Maximum number of work-items in each dimension of a work-group, in OpenCL dimension order (dim 0 is the
+    /// fastest-varying one), as the device reports it. 0 means the per-dimension limit is unknown. Use
+    /// get_max_work_item_size(), which combines it with max_work_group_size, rather than reading it directly.
+    std::array<uint64_t, 3> max_work_item_sizes = {0, 0, 0};
     uint64_t max_local_mem_size;                ///< Maximum size of local memory arena in bytes.
     uint64_t max_global_mem_size;               ///< Maximum size of global device memory in bytes.
     uint64_t max_alloc_mem_size;                ///< Maximum size of memory object allocation in bytes.
@@ -191,6 +197,21 @@ struct device_info {
         }
 
         return execution_units_count == other.execution_units_count && max_global_mem_size == other.max_global_mem_size;
+    }
+
+    /// Whether kernels using sub-group built-ins can run: the device supports cl_intel_subgroups or cl_khr_subgroups.
+    /// The single place that decides it, so that the layout choice, the implementation managers and the kernels agree.
+    [[nodiscard]] bool supports_sub_groups() const {
+        return supports_intel_subgroups || supports_khr_subgroups;
+    }
+
+    /// Maximum number of work-items along dimension `dim` (0, 1 or 2) of a work-group. Some devices limit each
+    /// dimension separately (CUDA allows at most 64 along z), so a local size within max_work_group_size can still be
+    /// unlaunchable. The per-dimension limit capped by max_work_group_size, or max_work_group_size alone when the
+    /// per-dimension limit is unknown, and never below 1. The single place that combines the two limits.
+    [[nodiscard]] uint64_t get_max_work_item_size(size_t dim) const {
+        const uint64_t limit = dim < max_work_item_sizes.size() ? max_work_item_sizes[dim] : 0;
+        return std::max<uint64_t>(1, limit == 0 ? max_work_group_size : std::min(limit, max_work_group_size));
     }
 };
 
