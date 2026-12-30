@@ -67,8 +67,8 @@ OutputVector translate_rope_cache(const NodeContext& context) {
     FRONT_END_OP_CONVERSION_CHECK(rope_config.n_dims > 0 && rope_config.n_dims % 2 == 0,
                                   "RoPE cache requires a positive even n_dims");
     const int64_t half = rope_config.n_dims / 2;
-    auto sin_cos =
-        make_sin_cos(rope_config, context.get_input(0).get_node_shared_ptr(), nullptr, rope_config.is_imrope);
+    const auto sections = rope_config.is_imrope ? RopeSections::INTERLEAVED : RopeSections::NONE;
+    auto sin_cos = make_sin_cos(rope_config, context.get_input(0).get_node_shared_ptr(), nullptr, sections);
     const auto table = [&](const ov::Output<ov::Node>& value) -> ov::Output<ov::Node> {
         auto rows = std::make_shared<v1::Reshape>(value, i64s({0, -1, half}), true);
         return std::make_shared<v0::Concat>(ov::OutputVector{rows, rows}, -1);

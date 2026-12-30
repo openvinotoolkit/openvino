@@ -30,7 +30,7 @@ struct SDPAOclTilingInfo {
     int kq_wg_tile_queries = 0;
     size_t slm_bytes = 0;
     // The tiling's jit switches: large_grf, prefill_pipeline, v_prefetch, v_prefetch_l3, micro_math, mixed_prefetch_v,
-    // mixed_prefetch_k, noncausal_kq_branch, plain_decode, causal_skip_off, v_i8_convert as bits 0-10, and wide_reads.
+    // mixed_prefetch_k, noncausal_kq_branch, plain_decode, causal_skip_off, v_i8_convert, grf512 as bits 0-11, and wide_reads.
     uint32_t flags = 0;
     int wide_reads = 0;
 };
@@ -44,7 +44,8 @@ struct SDPAOclTilingRequest {
     SDPAOclTilingStage stage = SDPAOclTilingStage::base;
     size_t k_head_size = 0;
     size_t v_head_size = 0;
-    bool few_heads = false;  // PA MIXED
+    bool few_heads = false;   // PA MIXED
+    bool many_heads = false;  // PA MIXED
     bool shape_agnostic = true;
     int64_t q_len = 0;
     int64_t n_keys = 0;
@@ -61,13 +62,18 @@ struct SDPAOclDecodeTuningInfo {
     int prefetch_dist = -1;
 };
 
-// The tiling sdpa_ocl uses for these head sizes on `arch`, with the SDPA_OCL_KQ_* overrides applied like choose_config() does;
-// false when there is none or it does not fit the device (local memory, workgroup size). Never throws.
+// The tiling sdpa_ocl uses for these head sizes on `arch`, with the SDPA_OCL_KQ_* and GRF overrides applied like choose_config()
+// does; false when there is none or it does not fit the device (local memory, workgroup size). Never throws.
 bool sdpa_ocl_describe_tiling(cldnn::gpu_arch arch, size_t k_head_size, size_t v_head_size, SDPAOclTilingInfo& info);
 
 // The same for one stage, as choose_config() picks it (no SDPA_OCL_KQ_* overrides): the tuned arch's tiling, the previous
 // tuned arch's where it has none, else the table tiling. False when there is none or it does not fit the device.
 bool sdpa_ocl_describe_tiling(cldnn::gpu_arch arch, const SDPAOclTilingRequest& request, SDPAOclTilingInfo& info);
+
+// make_problem()'s PA MIXED head-count rules on a device with `eus` EUs, which set SDPAOclTilingRequest::few_heads /
+// many_heads.
+bool sdpa_ocl_pa_mixed_few_heads(size_t heads, size_t eus);
+bool sdpa_ocl_pa_mixed_many_heads(size_t heads, size_t eus);
 
 // The decode overrides for a PA GENERATE shape (kv_u4: a u4 cache; heads_num / kv_heads_num give the kv group).
 SDPAOclDecodeTuningInfo sdpa_ocl_describe_decode_tuning(cldnn::gpu_arch arch,

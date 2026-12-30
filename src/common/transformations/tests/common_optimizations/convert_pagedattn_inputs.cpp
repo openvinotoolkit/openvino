@@ -18,6 +18,8 @@
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "transformations/convert_precision.hpp"
+#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
+#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
 #include "transformations/utils/gen_pattern.hpp"
 
@@ -452,6 +454,8 @@ TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedCausalConv1DInputsPreci
     precisions_map fp_convert_precision_map = {{ov::element::f64, ov::element::f32},
                                                {ov::element::f32, ov::element::f16}};
     type_to_fuse_map empty_fuse_map = {};
+    local_manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+    local_manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
     local_manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map,
                                                             empty_fuse_map,
                                                             /*keep_precision_sensitive_in_fp32*/ true,
@@ -520,6 +524,8 @@ TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedGatedDeltaNetPrecision)
     precisions_map fp_convert_precision_map = {{ov::element::f64, ov::element::f32},
                                                {ov::element::f32, ov::element::f16}};
     type_to_fuse_map empty_fuse_map = {};
+    local_manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+    local_manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
     local_manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map,
                                                             empty_fuse_map,
                                                             /*keep_precision_sensitive_in_fp32*/ true,
@@ -588,6 +594,8 @@ TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedSelectiveSSMPrecision) 
     precisions_map fp_convert_precision_map = {{ov::element::f64, ov::element::f32},
                                                {ov::element::f32, ov::element::f16}};
     type_to_fuse_map empty_fuse_map = {};
+    local_manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+    local_manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
     local_manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map,
                                                             empty_fuse_map,
                                                             /*keep_precision_sensitive_in_fp32*/ true,
@@ -657,6 +665,8 @@ TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedSelectiveSSMIndependent
     precisions_map fp_convert_precision_map = {{ov::element::f64, ov::element::f32},
                                                {ov::element::f32, ov::element::f16}};
     type_to_fuse_map empty_fuse_map = {};
+    local_manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+    local_manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
     local_manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map,
                                                             empty_fuse_map,
                                                             /*keep_precision_sensitive_in_fp32*/ true,

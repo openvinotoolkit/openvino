@@ -392,9 +392,9 @@ TEST_F(VirtualMachineApiTest, CallWithResultsFailsIfBufferResultIsNullAndSizeIsN
 }
 
 TEST_F(VirtualMachineApiTest, InferReturnsInvalidNullPointerForNullEngineOrParams) {
-    EXPECT_EQ(npu_vm_infer(nullptr, nullptr), NPU_VM_ERROR_INVALID_NULL_POINTER);
+    EXPECT_EQ(npu_vm_infer2(nullptr, nullptr), NPU_VM_ERROR_INVALID_NULL_POINTER);
     ASSERT_EQ(npu_vm_new_engine(&engine), NPU_VM_SUCCESS);
-    EXPECT_EQ(npu_vm_infer(engine, nullptr), NPU_VM_ERROR_INVALID_NULL_POINTER);
+    EXPECT_EQ(npu_vm_infer2(engine, nullptr), NPU_VM_ERROR_INVALID_NULL_POINTER);
 }
 
 TEST_F(VirtualMachineApiTest, PredictOutputShapeReturnsInvalidNullPointerForNullEngineOrParams) {
