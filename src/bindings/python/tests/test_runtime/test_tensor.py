@@ -558,7 +558,7 @@ def test_unpack_data_rejects_insufficient_buffer(ov_type, buffer_size):
     # Three bytes contain a whole number of values for every supported bit width.
     packed = np.full(buffer_size, 0x21, dtype=np.uint8)
     shape = ov.Shape([buffer_size * 8 // ov_type.bitwidth + 1])
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="cannot reshape array"):
         unpack_data(packed, ov_type, shape)
 
 
@@ -566,7 +566,7 @@ def test_unpack_data_rejects_insufficient_buffer(ov_type, buffer_size):
 @pytest.mark.parametrize("shape", [[-1], [2, -1]])
 def test_unpack_data_rejects_negative_shape(ov_type, shape):
     packed = np.full(3, 0x21, dtype=np.uint8)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Shape dimensions must be non-negative"):
         unpack_data(packed, ov_type, shape)
 
 
