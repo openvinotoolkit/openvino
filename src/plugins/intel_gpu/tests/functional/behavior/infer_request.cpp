@@ -1587,7 +1587,8 @@ TEST(CoreTest, smoke_singletonOclContext) {
 TEST(TensorTest, smoke_passThroughOutputOverlapsInput) {
     const ov::Shape shape{1, 3, 2, 2};
     auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{param}, ov::ParameterVector{param});
+    // the output written first must not change the input which the other output reads
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{param, param}, ov::ParameterVector{param});
     auto request = ov::Core().compile_model(model, ov::test::utils::DEVICE_GPU).create_infer_request();
     const auto dense = ov::Tensor(ov::element::f32, shape).get_strides();
     auto doubled = dense;
@@ -1599,19 +1600,25 @@ TEST(TensorTest, smoke_passThroughOutputOverlapsInput) {
 
     // views of the same memory, so a copy of the input to the output can overwrite unread input values
     for (const auto& [input_strides, output_offset, output_strides] : {std::tuple{dense, size_t{0}, doubled}, std::tuple{doubled, size_t{3}, dense}}) {
-        ov::Tensor input(ov::element::f32, shape, buffer.data(), input_strides);
-        ov::Tensor output(ov::element::f32, shape, buffer.data() + output_offset, output_strides);
-        ov::Tensor expected(ov::element::f32, shape);
-        input.copy_to(expected);
+        for (size_t overlapping_output : {0, 1}) {
+            ov::Tensor input(ov::element::f32, shape, buffer.data(), input_strides);
+            ov::Tensor output(ov::element::f32, shape, buffer.data() + output_offset, output_strides);
+            ov::Tensor separate_output(ov::element::f32, shape);
+            ov::Tensor expected(ov::element::f32, shape);
+            input.copy_to(expected);
 
-        request.set_input_tensor(input);
-        request.set_output_tensor(output);
-        OV_ASSERT_NO_THROW(request.infer());
+            request.set_input_tensor(input);
+            request.set_output_tensor(overlapping_output, output);
+            request.set_output_tensor(1 - overlapping_output, separate_output);
+            OV_ASSERT_NO_THROW(request.infer());
 
-        // compare() ignores strides
-        ov::Tensor actual(ov::element::f32, shape);
-        output.copy_to(actual);
-        ov::test::utils::compare(expected, actual, 0.0, 0.0);
+            for (const auto& result : {output, separate_output}) {
+                // compare() ignores strides
+                ov::Tensor actual(ov::element::f32, shape);
+                result.copy_to(actual);
+                ov::test::utils::compare(expected, actual, 0.0, 0.0);
+            }
+        }
     }
 }
 
