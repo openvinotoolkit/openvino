@@ -236,7 +236,7 @@ public:
     }
 
     /// Whether the driver has the splice extension at all.
-    bool splice_supported() const;
+    static bool splice_supported();
     /// Whether collectives run spliced into the model queue: the driver can,
     /// and no debug option asked for the synchronous fallback.
     bool run_spliced() const {
@@ -502,7 +502,7 @@ private:
     };
 
     void init_rank(RankState& rs);
-    void destroy_rank(RankState& rs);
+    static void destroy_rank(RankState& rs);
     void create_event_sets();
     void destroy_event_sets();
     RecordingResources create_recording_resources(uint32_t rank) const;
