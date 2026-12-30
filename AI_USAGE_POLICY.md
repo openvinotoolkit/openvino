@@ -38,15 +38,8 @@ If you use AI in any meaningful way, you must:
 2. **Verify correctness yourself** (build, tests, behavior, and edge cases).
 3. **Take full responsibility for every line submitted**, regardless of how it
    was drafted.
-4. **Disclose significant AI assistance** in the PR description.
-
-Suggested disclosure format:
-
-```text
-AI assistance used: <no | yes>
-If yes: <how AI was used>
-Human validation performed: <build/tests/manual checks>
-```
+4. **Disclose significant AI assistance** in the PR:
+   Check "[ ] I used AI to generate code or prepare this PR and followed the [AI Usage Policy]" checkbox
 
 ## Not Acceptable
 

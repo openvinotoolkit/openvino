@@ -14,9 +14,18 @@ description: |
   Output layout (identical in both modes):
     - /tmp/gh-aw/agent/ci-doctor/pr-info.json  (structured PR metadata)
     - /tmp/gh-aw/agent/ci-doctor/pr-info.txt   (human-readable summary)
+import-schema:
+  repository:
+    type: string
+    required: true
+    description: Repository containing the run, or the current repository for PR mode.
+  run_id:
+    type: string
+    required: true
+    description: Run ID resolved by the gate, or the triggering run/input when no gate exists.
 steps:
   - name: Set up Python
-    uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+    uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
     with:
       python-version: '3.13'
   - name: Install PyGithub
@@ -24,8 +33,8 @@ steps:
   - name: Collect PR info
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      REPO: ${{ github.repository }}
-      RUN_ID: ${{ github.event.workflow_run.id || github.event.inputs.run_id }}
+      REPO: ${{ github.aw.import-inputs.repository }}
+      RUN_ID: ${{ github.aw.import-inputs.run_id }}
       PR_NUMBER: ${{ github.event.issue.number }}
     run: |
       export PYTHONPATH=.github/scripts/agentic-workflows/:${PYTHONPATH}

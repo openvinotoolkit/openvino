@@ -147,7 +147,9 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
         const bool is_swa = context.get_attribute<bool>("is_swa", false) ||
                             context.get_input_names()[3].find("swa") != std::string::npos;
         const std::string mask_name = is_swa ? "KQ_mask_swa_sliced" : "KQ_mask_sliced";
-        if (context.has_input(mask_name)) {
+        if (context.get_attribute<bool>("explicit_mask", false)) {
+            mask_sliced = mask;
+        } else if (context.has_input(mask_name)) {
             mask_sliced = context.get_input(mask_name);
         } else {
             auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
@@ -274,6 +276,8 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
     if (kq_soft_cap == 0.0f && sdpa_type != ov::element::f32) {
         res = std::make_shared<ov::op::v0::Convert>(res, ov::element::f32);
     }
+    if (kq_soft_cap != 0.0f && context.get_attribute<bool>(genai_soft_cap_removal_key, false))
+        res.get_node_shared_ptr()->get_rt_info()[genai_soft_cap_removal_rt_key] = std::string{"true"};
     return rename_outputs_with_suffix({std::move(res)}, context.get_name());
 }
 

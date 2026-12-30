@@ -4,14 +4,19 @@
 
 #include "utils/attention.hpp"
 
+#include <cmath>
+#include <limits>
+
 #include "core/null_node.hpp"
 #include "core/operator_set.hpp"
+#include "openvino/core/type/bfloat16.hpp"
 #include "openvino/frontend/exception.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/cos.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/equal.hpp"
 #include "openvino/op/floor.hpp"
@@ -21,22 +26,30 @@
 #include "openvino/op/greater_eq.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/log.hpp"
+#include "openvino/op/logical_and.hpp"
 #include "openvino/op/logical_not.hpp"
 #include "openvino/op/logical_or.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/pad.hpp"
+#include "openvino/op/power.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/scatter_update.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/sin.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/softmax.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/op/sqrt.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "utils/common.hpp"
 #include "utils/split.hpp"
 using namespace ov::op;
 using ov::Shape;
@@ -44,71 +57,111 @@ using ov::Shape;
 namespace ov::frontend::onnx::com_microsoft {
 namespace detail {
 namespace {
-ov::NodeVector split_to_QKV(const std::shared_ptr<v1::Add>& node,
+ov::NodeVector split_to_QKV(const std::shared_ptr<ov::Node>& node,
                             int64_t num_heads,
                             const std::vector<int64_t>& qkv_hidden_sizes);
 
 using NodeTuple = std::tuple<std::shared_ptr<ov::Node>, std::shared_ptr<ov::Node>>;
 
-NodeTuple get_attention_mask(const ov::OutputVector& op_inputs, bool unidirectional);
+bool is_past_input_available(const ov::OutputVector& op_inputs);
 
-std::shared_ptr<ov::Node> attention_softmax(const ov::OutputVector& op_inputs,
-                                            const std::shared_ptr<ov::Node>& Q,
-                                            std::shared_ptr<ov::Node> K,
-                                            std::shared_ptr<ov::Node> V,
+NodeTuple apply_rotary(const std::shared_ptr<ov::Node>& query,
+                       const std::shared_ptr<ov::Node>& key,
+                       const ov::OutputVector& op_inputs,
+                       int64_t rotary_dim,
+                       bool past_present_share_buffer);
+
+NodeTuple get_attention_mask(const ov::OutputVector& op_inputs,
+                             bool unidirectional,
+                             float mask_filter_value,
+                             bool past_present_share_buffer);
+
+std::shared_ptr<ov::Node> attention_softmax(const std::shared_ptr<ov::Node>& Q,
+                                            const std::shared_ptr<ov::Node>& K,
+                                            const std::shared_ptr<ov::Node>& V,
                                             const std::shared_ptr<ov::Node>& attention_mask,
                                             const std::shared_ptr<ov::Node>& bin_mask,
-                                            const std::shared_ptr<ov::Node>& head_size,
-                                            bool unidirectional);
+                                            const ov::OutputVector& op_inputs,
+                                            bool unidirectional,
+                                            float scale_attr);
 
-std::shared_ptr<ov::Node> get_present_state(const std::shared_ptr<ov::Node>& K,
-                                            const std::shared_ptr<ov::Node>& V,
-                                            const ov::OutputVector& op_inputs);
+struct KvCacheResult {
+    std::shared_ptr<ov::Node> K;
+    std::shared_ptr<ov::Node> V;
+    std::shared_ptr<ov::Node> present;
+};
+
+KvCacheResult apply_kv_cache(const std::shared_ptr<ov::Node>& K,
+                             const std::shared_ptr<ov::Node>& V,
+                             const ov::OutputVector& op_inputs,
+                             bool past_present_share_buffer);
 }  // namespace
 }  // namespace detail
 
 namespace opset_1 {
 ov::OutputVector attention(const ov::frontend::onnx::Node& node) {
     auto nodes = node.get_ov_inputs();
+    FRONT_END_GENERAL_CHECK(common::is_input_valid(nodes, 0), "'input' is required");
+    FRONT_END_GENERAL_CHECK(common::is_input_valid(nodes, 1), "'weights' is required");
     const auto& input = nodes[0];
     const auto& weights = nodes[1];
-    const auto& bias = nodes[2];
+
+    bool do_rotary = node.get_attribute_value<int64_t>("do_rotary", 0) == 1;
 
     // Attention is defined as:
     // Q = input x Wq, K = input x Wk, V = input x Wv
-    // attention = softmax((Q x K') / sqrt(head_size)) x V
+    // attention = softmax((Q x K') * scale + mask) x V, scale = 1/sqrt(head_size) unless overridden
     //
     // In this operator, Wq, Wk and Wv are combined in a single input 'weights' along the second axis.
     // So the approach here is to do a single big matrix multiply
     // and then split the result into Q, K, V matrices
 
     auto matmul = std::make_shared<v0::MatMul>(input, weights);
-    auto add = std::make_shared<v1::Add>(matmul, bias);
+    bool has_bias = common::is_input_valid(nodes, 2);
+    const std::shared_ptr<ov::Node> projected =
+        has_bias ? std::make_shared<v1::Add>(matmul, nodes[2]) : std::static_pointer_cast<ov::Node>(matmul);
 
     const auto num_heads = node.get_attribute_value<int64_t>("num_heads");
+    FRONT_END_GENERAL_CHECK(num_heads > 0, "'num_heads' must be greater than zero");
     const auto qkv_hidden_sizes = node.get_attribute_value<std::vector<int64_t>>("qkv_hidden_sizes", {});
-    const auto split_result = detail::split_to_QKV(add, num_heads, qkv_hidden_sizes);
+    FRONT_END_GENERAL_CHECK(!detail::is_past_input_available(nodes) || qkv_hidden_sizes.size() != 3 ||
+                                qkv_hidden_sizes[1] == qkv_hidden_sizes[2],
+                            "'past' input requires 'qkv_hidden_sizes[1]' (K) to equal 'qkv_hidden_sizes[2]' (V)");
+    const auto split_result = detail::split_to_QKV(projected, num_heads, qkv_hidden_sizes);
 
     bool unidirectional = static_cast<bool>(node.get_attribute_value<int64_t>("unidirectional", 0));
-    // mask has values either 0 or -10000 and its shape must be
+    float mask_filter_value = node.get_attribute_value<float>("mask_filter_value", -10000.0f);
+    float scale_attr = node.get_attribute_value<float>("scale", 0.0f);
+    bool past_present_share_buffer =
+        static_cast<bool>(node.get_attribute_value<int64_t>("past_present_share_buffer", 0));
+
+    auto Q = split_result[0];
+    auto current_K = split_result[1];
+    if (do_rotary) {
+        FRONT_END_GENERAL_CHECK(qkv_hidden_sizes.empty() || qkv_hidden_sizes[0] == qkv_hidden_sizes[2],
+                                "'do_rotary' requires equal Q, K, and V hidden sizes");
+        std::tie(Q, current_K) = detail::apply_rotary(Q,
+                                                      current_K,
+                                                      nodes,
+                                                      node.get_attribute_value<int64_t>("rotary_embedding_dim", 0),
+                                                      past_present_share_buffer);
+    }
+
+    const auto kv_cache = detail::apply_kv_cache(current_K, split_result[2], nodes, past_present_share_buffer);
+    const auto& K = kv_cache.K;
+    const auto& V = kv_cache.V;
+
+    // mask has values either 0 or mask_filter_value and its shape must be
     // broadcastable to (batch_size, num_heads, sequence_length, past_sequence_length + sequence_length)
     // so it can be added to Q x K' later
     // past_sequence_length can be 0 if 'past' input is not available
     std::shared_ptr<ov::Node> attention_mask = nullptr, bin_mask = nullptr;
-    std::tie(attention_mask, bin_mask) = detail::get_attention_mask(nodes, unidirectional);
+    std::tie(attention_mask, bin_mask) =
+        detail::get_attention_mask(nodes, unidirectional, mask_filter_value, past_present_share_buffer);
 
-    const auto& Q = split_result[0];
-    const auto& K = split_result[1];
-    const auto& V = split_result[2];
-    const auto& head_size = split_result[3];
+    const auto output = detail::attention_softmax(Q, K, V, attention_mask, bin_mask, nodes, unidirectional, scale_attr);
 
-    // compute softmax((Q x K' + mask) / sqrt(head_size))
-    const auto output = detail::attention_softmax(nodes, Q, K, V, attention_mask, bin_mask, head_size, unidirectional);
-
-    // present = concat(K, V) if 'past' input is unavailable
-    // or
-    // present = concat(past, K, V)
-    const auto present = detail::get_present_state(K, V, nodes);
+    const auto present = kv_cache.present;
 
     return {output, present};
 }
@@ -122,19 +175,16 @@ using ov::frontend::onnx::attention::get_dimensions;
 
 std::shared_ptr<ov::Node> get_hidden_size(const std::shared_ptr<v3::ShapeOf>& node_shape) {
     // node has shape (batch_size, sequence_length, 3 * hidden_size)
-    const auto zero = v0::Constant::create(ov::element::i32, ov::Shape{}, {0});
     const auto hidden_size_x3 = get_dimensions(node_shape, {2});
     const auto three = v0::Constant::create(ov::element::i64, ov::Shape{}, {3});
     const auto hidden_size = std::make_shared<v1::Divide>(hidden_size_x3, three);
     return hidden_size;
 }
 
-ov::NodeVector split_to_QKV(const std::shared_ptr<v1::Add>& node,
+ov::NodeVector split_to_QKV(const std::shared_ptr<ov::Node>& node,
                             int64_t num_heads,
                             const std::vector<int64_t>& qkv_hidden_sizes) {
     ov::OutputVector split;
-    std::shared_ptr<ov::Node> head_size = nullptr;
-    const auto& node_type = node->get_element_type();
     const auto node_shape = std::make_shared<v3::ShapeOf>(node);
     // node has shape (batch_size, sequence_length, 3 * hidden_size)
     // fetch the first two dimensions
@@ -143,7 +193,7 @@ ov::NodeVector split_to_QKV(const std::shared_ptr<v1::Add>& node,
     if (qkv_hidden_sizes.size() == 0) {
         const auto hidden_size = get_hidden_size(node_shape);
         // head_size = hidden_size / num_heads
-        head_size = std::make_shared<v1::Divide>(hidden_size, num_heads_node);
+        const auto head_size = std::make_shared<v1::Divide>(hidden_size, num_heads_node);
         // split the node into 3 even parts Q, K, V with shape (batch_size, sequence_len, hidden_size)
         split = ov::op::util::make_split(node, 3, 2);
         // and reshape each part to new shape (batch_size, sequence_len, num_heads, head_size)
@@ -151,7 +201,6 @@ ov::NodeVector split_to_QKV(const std::shared_ptr<v1::Add>& node,
         for (size_t i = 0; i < split.size(); i++) {
             split[i] = std::make_shared<v1::Reshape>(split[i], new_shape, false);
         }
-        head_size = std::make_shared<v0::Convert>(head_size, node_type);
     } else {
         // in this case, weights have shape
         // (input_hidden_size, qkv_hidden_sizes[0] + qkv_hidden_sizes[1] + qkv_hidden_sizes[2])
@@ -159,6 +208,13 @@ ov::NodeVector split_to_QKV(const std::shared_ptr<v1::Add>& node,
         FRONT_END_GENERAL_CHECK(qkv_hidden_sizes.size() == 3, "qkv_hidden_sizes attribute needs to have 3 values");
         FRONT_END_GENERAL_CHECK(qkv_hidden_sizes[0] == qkv_hidden_sizes[1],
                                 "qkv_hidden_sizes first element should be same as the second");
+        for (auto size : qkv_hidden_sizes) {
+            FRONT_END_GENERAL_CHECK(size > 0 && size % num_heads == 0,
+                                    "each qkv_hidden_sizes value must be positive and divisible by num_heads, got: ",
+                                    size,
+                                    " with num_heads: ",
+                                    num_heads);
+        }
         // split the node into 3 parts Q, K, V with shapes
         // Q: (batch_size, sequence_len, qkv_hidden_sizes[0])
         // K: (batch_size, sequence_len, qkv_hidden_sizes[1])
@@ -173,9 +229,6 @@ ov::NodeVector split_to_QKV(const std::shared_ptr<v1::Add>& node,
                 0);
             split[i] = std::make_shared<v1::Reshape>(split[i], new_shape, false);
         }
-        float head_size_val = qkv_hidden_sizes[0] > 0 ? static_cast<float>(qkv_hidden_sizes[0]) / num_heads
-                                                      : static_cast<float>(qkv_hidden_sizes[2]) / num_heads;
-        head_size = v0::Constant::create(node_type, ov::Shape{1}, {head_size_val});
     }
 
     // transpose Q, K and V to (batch_size, num_heads, sequence_len, head_size)
@@ -184,7 +237,126 @@ ov::NodeVector split_to_QKV(const std::shared_ptr<v1::Add>& node,
     auto K = std::make_shared<v1::Transpose>(split[1], perm);
     auto V = std::make_shared<v1::Transpose>(split[2], perm);
 
-    return {Q, K, V, head_size};
+    return {Q, K, V};
+}
+
+NodeTuple apply_rotary(const std::shared_ptr<ov::Node>& query,
+                       const std::shared_ptr<ov::Node>& key,
+                       const ov::OutputVector& op_inputs,
+                       int64_t rotary_dim,
+                       bool past_present_share_buffer) {
+    const auto query_shape = query->get_output_partial_shape(0);
+    FRONT_END_GENERAL_CHECK(query_shape.rank().is_static() && query_shape.rank().get_length() == 4,
+                            "'do_rotary' requires a rank-4 query");
+    const bool head_size_is_static = query_shape[3].is_static();
+    const auto head_size = head_size_is_static ? query_shape[3].get_length() : -1;
+    if (rotary_dim != 0) {
+        FRONT_END_GENERAL_CHECK(rotary_dim == 32 || rotary_dim == 64 || rotary_dim == 128,
+                                "'rotary_embedding_dim' must be 32, 64, or 128");
+        FRONT_END_GENERAL_CHECK(!head_size_is_static || rotary_dim <= head_size,
+                                "'rotary_embedding_dim' must not exceed the head size");
+    } else if (head_size_is_static) {
+        rotary_dim = head_size;
+        FRONT_END_GENERAL_CHECK(rotary_dim == 32 || rotary_dim == 64 || rotary_dim == 128,
+                                "'rotary_embedding_dim' must be 32, 64, or 128 and no greater than the head size");
+    }
+    // rotary_dim == 0 here means the head size is runtime-only; ORT's default is then the full head,
+    // so no slicing is needed and the frequency table must come from ShapeOf(query), not a constant.
+    const bool rotary_dim_is_dynamic = rotary_dim == 0;
+    const bool rotate_full_head = rotary_dim_is_dynamic || rotary_dim == head_size;
+
+    const auto zero = v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
+    const auto one = v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+    const auto seq_len = get_dimensions(std::make_shared<v3::ShapeOf>(query), {2});
+    std::shared_ptr<ov::Node> past_len = zero;
+    if (is_past_input_available(op_inputs)) {
+        if (past_present_share_buffer) {
+            FRONT_END_GENERAL_CHECK(common::is_input_valid(op_inputs, 6),
+                                    "'past_sequence_length' is required when sharing a past buffer");
+            past_len = std::make_shared<v1::Reshape>(std::make_shared<v0::Convert>(op_inputs[6], ov::element::i64),
+                                                     one,
+                                                     false);
+        } else {
+            past_len = get_dimensions(std::make_shared<v3::ShapeOf>(op_inputs[4]), {3});
+        }
+    }
+    // Rotary position of each current-step token is its absolute index in the sequence:
+    // [past_len, past_len + seq_len). Generated directly by Range (no separate 0-based range
+    // plus an elementwise Add over it), and covers past_len == 0 (no cache) for free.
+    const auto range_stop = std::make_shared<v1::Add>(past_len, seq_len);
+    const auto position_values = std::make_shared<v4::Range>(std::make_shared<v0::Squeeze>(past_len),
+                                                             std::make_shared<v0::Squeeze>(range_stop),
+                                                             std::make_shared<v0::Squeeze>(one),
+                                                             ov::element::i64);
+    const auto position_4d =
+        std::make_shared<v0::Unsqueeze>(std::make_shared<v0::Convert>(position_values, ov::element::f32),
+                                        v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 1, 3}));
+    std::shared_ptr<ov::Node> frequencies;
+    std::shared_ptr<ov::Node> rotary_end;
+    if (rotary_dim_is_dynamic) {
+        // rotary_dim is the (runtime) full head size here; build the frequency table with graph ops.
+        const auto rotary_dim_node = get_dimensions(std::make_shared<v3::ShapeOf>(query), {3});
+        const auto half_count =
+            std::make_shared<v1::Divide>(rotary_dim_node, v0::Constant::create(ov::element::i64, ov::Shape{1}, {2}));
+        const auto k = std::make_shared<v4::Range>(std::make_shared<v0::Squeeze>(zero),
+                                                   std::make_shared<v0::Squeeze>(half_count),
+                                                   std::make_shared<v0::Squeeze>(one),
+                                                   ov::element::f32);
+        std::shared_ptr<ov::Node> exponent =
+            std::make_shared<v1::Multiply>(k, v0::Constant::create(ov::element::f32, ov::Shape{}, {-2.0f}));
+        exponent = std::make_shared<v1::Divide>(
+            exponent,
+            std::make_shared<v0::Convert>(std::make_shared<v0::Squeeze>(rotary_dim_node, zero), ov::element::f32));
+        std::shared_ptr<ov::Node> freq_1d =
+            std::make_shared<v1::Power>(v0::Constant::create(ov::element::f32, ov::Shape{}, {10000.0f}), exponent);
+        frequencies =
+            std::make_shared<v0::Unsqueeze>(freq_1d, v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 1, 2}));
+    } else {
+        std::vector<float> inverse_frequencies;
+        inverse_frequencies.reserve(static_cast<size_t>(rotary_dim / 2));
+        for (int64_t frequency_index = 0; frequency_index < rotary_dim / 2; ++frequency_index) {
+            inverse_frequencies.push_back(std::pow(10000.0f, -2.0f * static_cast<float>(frequency_index) / rotary_dim));
+        }
+        frequencies = v0::Constant::create(ov::element::f32,
+                                           ov::Shape{1, 1, 1, static_cast<size_t>(rotary_dim / 2)},
+                                           inverse_frequencies);
+        if (!rotate_full_head) {
+            rotary_end = v0::Constant::create(ov::element::i64, ov::Shape{1}, {rotary_dim});
+        }
+    }
+    const auto angles = std::make_shared<v1::Multiply>(position_4d, frequencies);
+    const auto cos = std::make_shared<v0::Cos>(angles);
+    const auto sin = std::make_shared<v0::Sin>(angles);
+    const auto axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {3});
+    const auto rotate = [&](const std::shared_ptr<ov::Node>& input) -> std::shared_ptr<ov::Node> {
+        ov::Output<ov::Node> rotary_input = input;
+        if (!rotate_full_head) {
+            rotary_input = std::make_shared<v8::Slice>(input, zero, rotary_end, one, axis);
+        }
+        if (input->get_element_type() != ov::element::f32) {
+            rotary_input = std::make_shared<v0::Convert>(rotary_input, ov::element::f32);
+        }
+        const auto split_axis = v0::Constant::create(ov::element::i64, ov::Shape{}, {-1});
+        const auto halves = std::make_shared<v1::Split>(rotary_input, split_axis, 2);
+        const auto first = std::make_shared<v1::Subtract>(std::make_shared<v1::Multiply>(halves->output(0), cos),
+                                                          std::make_shared<v1::Multiply>(halves->output(1), sin));
+        const auto second = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(halves->output(1), cos),
+                                                      std::make_shared<v1::Multiply>(halves->output(0), sin));
+        ov::Output<ov::Node> rotated = std::make_shared<v0::Concat>(ov::OutputVector{first, second}, -1);
+        if (input->get_element_type() != ov::element::f32) {
+            rotated = std::make_shared<v0::Convert>(rotated, input->get_element_type());
+        }
+        if (!rotate_full_head) {
+            const auto tail = std::make_shared<v8::Slice>(input,
+                                                          rotary_end,
+                                                          get_dimensions(std::make_shared<v3::ShapeOf>(input), {3}),
+                                                          one,
+                                                          axis);
+            rotated = std::make_shared<v0::Concat>(ov::OutputVector{rotated, tail}, 3);
+        }
+        return rotated.get_node_shared_ptr();
+    };
+    return {rotate(query), rotate(key)};
 }
 
 // This function handles the case when mask_index rank is 1 - so its shape is (batch_size) or (2 * batch_size).
@@ -260,7 +432,8 @@ ov::NodeVector split_to_QKV(const std::shared_ptr<v1::Add>& node,
 std::shared_ptr<ov::Node> attention_mask_from_indices(const ov::Output<ov::Node>& mask_index,
                                                       const ov::element::Type_t& type,
                                                       const std::shared_ptr<ov::Node>& batch_size,
-                                                      const std::shared_ptr<ov::Node>& all_seq_len) {
+                                                      const std::shared_ptr<ov::Node>& all_seq_len,
+                                                      float mask_filter_value) {
     const auto zero = v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
     const auto one = v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
     const auto stop = std::make_shared<v0::Squeeze>(all_seq_len, zero);
@@ -272,7 +445,17 @@ std::shared_ptr<ov::Node> attention_mask_from_indices(const ov::Output<ov::Node>
         ov::NodeVector{v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}), batch_size},
 
         0);
-    std::shared_ptr<ov::Node> indices = std::make_shared<v1::Reshape>(mask_index, indices_shape, false);
+    const auto mask_index_first_dim = get_dimensions(std::make_shared<v3::ShapeOf>(mask_index), {0});
+    const auto two_batch =
+        std::make_shared<v1::Multiply>(batch_size, v0::Constant::create(ov::element::i64, ov::Shape{1}, {2}));
+    // ORT CPU ignores the 3B+2 cumulative offsets; CUDA's efficient path uses them.
+    const auto has_start = std::make_shared<v1::Equal>(mask_index_first_dim, two_batch);
+    const auto end = std::make_shared<v1::Select>(has_start, two_batch, batch_size);
+    const auto sliced = std::make_shared<v8::Slice>(mask_index,
+                                                    v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}),
+                                                    end,
+                                                    v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
+    std::shared_ptr<ov::Node> indices = std::make_shared<v1::Reshape>(sliced, indices_shape, false);
     // fetch first row from indices
     std::shared_ptr<ov::Node> tail_range_indices = std::make_shared<v8::Gather>(indices, zero, zero);
     tail_range_indices = std::make_shared<v1::Reshape>(tail_range_indices,
@@ -280,8 +463,9 @@ std::shared_ptr<ov::Node> attention_mask_from_indices(const ov::Output<ov::Node>
                                                        false);
     const auto greater_eq = std::make_shared<v1::GreaterEqual>(base, tail_range_indices);
     std::shared_ptr<ov::Node> tail_range_mask =
-        std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(greater_eq, type),
-                                       v0::Constant::create(type, ov::Shape{}, {-10000}));
+        std::make_shared<v1::Select>(greater_eq,
+                                     v0::Constant::create(type, ov::Shape{}, {mask_filter_value}),
+                                     v0::Constant::create(type, ov::Shape{}, {0}));
     tail_range_mask =
         std::make_shared<v0::Unsqueeze>(tail_range_mask, v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 2}));
 
@@ -294,18 +478,13 @@ std::shared_ptr<ov::Node> attention_mask_from_indices(const ov::Output<ov::Node>
                                                        false);
     const auto less = std::make_shared<v1::Less>(base, head_range_indices);
     std::shared_ptr<ov::Node> mask = std::make_shared<v1::LogicalOr>(less, greater_eq);
-    mask = std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(mask, type),
-                                          v0::Constant::create(type, ov::Shape{}, {-10000}));
+    mask = std::make_shared<v1::Select>(mask,
+                                        v0::Constant::create(type, ov::Shape{}, {mask_filter_value}),
+                                        v0::Constant::create(type, ov::Shape{}, {0}));
     // reshape from (batch_size, all_seq_len) to (batch_size, 1, 1, all_seq_len)
     mask = std::make_shared<v0::Unsqueeze>(mask, v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 2}));
 
-    const auto mask_index_first_dim = get_dimensions(mask_index.get_node_shared_ptr(), {0});
-    // compare mask_index.shape[0] with batch_size value
-    // if they're equal - select tail_range_mask
-    // else select full mask
-    mask = std::make_shared<v1::Select>(std::make_shared<v1::Equal>(batch_size, mask_index_first_dim),
-                                        tail_range_mask,
-                                        mask);
+    mask = std::make_shared<v1::Select>(has_start, mask, tail_range_mask);
 
     return mask;
 }
@@ -369,11 +548,15 @@ NodeTuple unidirectional_mask(const ov::element::Type_t& type,
 // https://github.com/microsoft/onnxruntime/blob/851554536ca8185b3413ee57449ea5ac93370193/onnxruntime/contrib_ops/cpu/bert/attention_helper.h#L78
 std::shared_ptr<ov::Node> raw_mask(const ov::Output<ov::Node>& mask_index,
                                    ov::Dimension::value_type mask_rank,
-                                   const ov::element::Type_t& type) {
-    std::shared_ptr<ov::Node> mask = std::make_shared<v0::Convert>(mask_index, type);
-    mask = std::make_shared<v0::Convert>(mask, type);
-    mask = std::make_shared<v1::Subtract>(v0::Constant::create(type, ov::Shape{}, {1}), mask);
-    mask = std::make_shared<v1::Multiply>(mask, v0::Constant::create(type, ov::Shape{}, {-10000}));
+                                   const ov::element::Type_t& type,
+                                   float mask_filter_value) {
+    const auto valid =
+        std::make_shared<v1::Greater>(mask_index,
+                                      v0::Constant::create(mask_index.get_element_type(), ov::Shape{}, {0}));
+    std::shared_ptr<ov::Node> mask =
+        std::make_shared<v1::Select>(valid,
+                                     v0::Constant::create(type, ov::Shape{}, {0}),
+                                     v0::Constant::create(type, ov::Shape{}, {mask_filter_value}));
     switch (mask_rank) {
     // Handle mask_index with (batch_size, past_sequence_length + sequence_length) shape
     // Reshape it to (batch_size, 1, 1, past_sequence_length + sequence_length)
@@ -394,19 +577,28 @@ std::shared_ptr<ov::Node> raw_mask(const ov::Output<ov::Node>& mask_index,
 }
 
 bool is_past_input_available(const ov::OutputVector& op_inputs) {
-    return op_inputs.size() > 4 && !ov::op::util::is_null(op_inputs[4]);
+    return common::is_input_valid(op_inputs, 4);
 }
 
-NodeTuple get_attention_mask(const ov::OutputVector& op_inputs, bool unidirectional) {
+NodeTuple get_attention_mask(const ov::OutputVector& op_inputs,
+                             bool unidirectional,
+                             float mask_filter_value,
+                             bool past_present_share_buffer) {
     const auto zero = v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
     const auto one = v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
 
     std::shared_ptr<ov::Node> past_seq_len;
     // get the value of past_sequence_length
     if (is_past_input_available(op_inputs)) {
-        const auto& past = op_inputs[4];
-        // 'past' node has shape (2, batch_size, num_heads, past_sequence_length, head_size)
-        past_seq_len = get_dimensions(past.get_node_shared_ptr(), {3});
+        if (past_present_share_buffer) {
+            FRONT_END_GENERAL_CHECK(common::is_input_valid(op_inputs, 6),
+                                    "'past_sequence_length' is required when sharing a past buffer");
+            past_seq_len = std::make_shared<v1::Reshape>(std::make_shared<v0::Convert>(op_inputs[6], ov::element::i64),
+                                                         one,
+                                                         false);
+        } else {
+            past_seq_len = get_dimensions(std::make_shared<v3::ShapeOf>(op_inputs[4]), {3});
+        }
     } else {
         past_seq_len = zero;
     }
@@ -421,7 +613,7 @@ NodeTuple get_attention_mask(const ov::OutputVector& op_inputs, bool unidirectio
     if (unidirectional) {
         std::tie(attention_mask, bin_mask) = unidirectional_mask(type, seq_len, all_seq_len, past_seq_len);
     }
-    if (op_inputs.size() > 3 && !ov::op::util::is_null(op_inputs[3])) {
+    if (common::is_input_valid(op_inputs, 3)) {
         const auto& mask_index = op_inputs[3];
         FRONT_END_GENERAL_CHECK(mask_index.get_element_type() == ov::element::i32, "'mask_index' type must be int32");
         auto batch_size = get_dimensions(input_shape, {0});
@@ -430,11 +622,32 @@ NodeTuple get_attention_mask(const ov::OutputVector& op_inputs, bool unidirectio
         auto mask_rank_val = mask_rank.get_length();
         std::shared_ptr<ov::Node> mask;
         if (mask_rank_val == 1) {
+            const auto input_shape_static = op_inputs[0].get_partial_shape();
+            const auto mask_shape = mask_index.get_partial_shape();
+            if (input_shape_static.rank().is_static() && input_shape_static.rank().get_length() > 0 &&
+                input_shape_static[0].is_static() && mask_shape[0].is_static()) {
+                const auto batch = input_shape_static[0].get_length();
+                const auto length = mask_shape[0].get_length();
+                FRONT_END_GENERAL_CHECK(length == batch || length == 2 * batch || length == 3 * batch + 2,
+                                        "'mask_index' length must be B, 2B, or 3B+2");
+            }
             // case when mask_index has shape (batch_size) or (2 * batch_size)
             // so it contains positions that specify how mask should be generated
-            mask = attention_mask_from_indices(mask_index, type, batch_size, all_seq_len);
-        } else if (mask_rank_val < 4) {
-            mask = raw_mask(mask_index, mask_rank.get_length(), type);
+            mask = attention_mask_from_indices(mask_index, type, batch_size, all_seq_len, mask_filter_value);
+        } else if (mask_rank_val == 2 || mask_rank_val == 3) {
+            mask = raw_mask(mask_index, mask_rank.get_length(), type, mask_filter_value);
+            const auto mask_shape = mask_index.get_partial_shape();
+            if (mask_rank_val == 2 && (mask_shape[1].is_dynamic() || mask_shape[1].get_length() == 1)) {
+                const auto mask_shape_of = std::make_shared<v3::ShapeOf>(mask_index);
+                const auto mask_batch = get_dimensions(mask_shape_of, {0});
+                const auto mask_width = get_dimensions(mask_shape_of, {1});
+                const auto dummy_batch =
+                    std::make_shared<v1::LogicalOr>(std::make_shared<v1::Equal>(mask_batch, one),
+                                                    std::make_shared<v1::Equal>(mask_batch, batch_size));
+                const auto dummy =
+                    std::make_shared<v1::LogicalAnd>(std::make_shared<v1::Equal>(mask_width, one), dummy_batch);
+                mask = std::make_shared<v1::Select>(dummy, v0::Constant::create(type, ov::Shape{}, {0}), mask);
+            }
         } else {
             FRONT_END_GENERAL_CHECK(false,
                                     "mask_index with rank " + std::to_string(mask_rank_val) + " is not supported");
@@ -450,56 +663,42 @@ NodeTuple get_attention_mask(const ov::OutputVector& op_inputs, bool unidirectio
 }
 
 // Compute softmax(Q x K' / sqrt(head_size)) x V
-std::shared_ptr<ov::Node> attention_softmax(const ov::OutputVector& op_inputs,
-                                            const std::shared_ptr<ov::Node>& Q,
-                                            std::shared_ptr<ov::Node> K,
-                                            std::shared_ptr<ov::Node> V,
+std::shared_ptr<ov::Node> attention_softmax(const std::shared_ptr<ov::Node>& Q,
+                                            const std::shared_ptr<ov::Node>& K,
+                                            const std::shared_ptr<ov::Node>& V,
                                             const std::shared_ptr<ov::Node>& attention_mask,
                                             const std::shared_ptr<ov::Node>& bin_mask,
-                                            const std::shared_ptr<ov::Node>& head_size,
-                                            bool unidirectional) {
-    auto zero = v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
-    if (is_past_input_available(op_inputs)) {
-        // concat past K and V with present ones
-        const auto& past = op_inputs[4];
-        // 'past' input has two matrices K and V with shape (1, batch_size, num_heads, past_sequence_length, head_size)
-        // concatenated along first axis to a single
-        // (2, batch_size, num_heads, past_sequence_length + sequence_length, head_size)
-        // so we need to split it into two parts, remove first dimension from each part and concatenate first part
-        // with current K and second part with current V
-        const auto split = ov::op::util::make_split(past, 2, 0);
-        const auto past_K = std::make_shared<v0::Squeeze>(split[0], zero);
-        K = std::make_shared<v0::Concat>(ov::NodeVector{past_K, K}, 2);
-        const auto past_V = std::make_shared<v0::Squeeze>(split[1], zero);
-        V = std::make_shared<v0::Concat>(ov::NodeVector{past_V, V}, 2);
-    }
-    // perform Q x K'
-    std::shared_ptr<ov::Node> softmax_input = std::make_shared<v0::MatMul>(Q, K, false, true);
-    // Q x K' + mask
+                                            const ov::OutputVector& op_inputs,
+                                            bool unidirectional,
+                                            float scale_attr) {
+    ov::Output<ov::Node> mask;
     if (attention_mask) {
-        if (unidirectional) {
-            // Perform the equivalent of
-            // https://github.com/microsoft/onnxruntime/blob/851554536ca8185b3413ee57449ea5ac93370193/onnxruntime/contrib_ops/cpu/bert/attention_cpu_base.h#L158-L166
-            // For positions where unidirectional_mask has -10000 values - attention_mask is moved to softmax input
-            softmax_input = std::make_shared<v1::Multiply>(softmax_input, bin_mask);
-        }
-        softmax_input = std::make_shared<v1::Add>(softmax_input, attention_mask);
+        mask = attention_mask;
     }
-    const auto sqrt = std::make_shared<v0::Sqrt>(head_size);
-    // (Q x K' + mask) / sqrt(head_size)
-    softmax_input = std::make_shared<v1::Divide>(softmax_input, sqrt);
-    // handle 'extra_add' input
-    if (op_inputs.size() > 5 && !ov::op::util::is_null(op_inputs[5])) {
+    if (unidirectional) {
+        const auto type = Q->get_element_type();
+        const auto zero = v0::Constant::create(type, ov::Shape{}, {0});
+        const auto masked = std::make_shared<v1::Equal>(bin_mask, zero);
+        const float lowest = type == ov::element::f16 ? -65504.0f
+                             : type == ov::element::bf16
+                                 ? static_cast<float>(std::numeric_limits<ov::bfloat16>::lowest())
+                                 : std::numeric_limits<float>::lowest();
+        mask = std::make_shared<v1::Select>(masked, v0::Constant::create(type, ov::Shape{}, {lowest}), mask);
+    }
+    if (common::is_input_valid(op_inputs, 5)) {
         FRONT_END_GENERAL_CHECK(!is_past_input_available(op_inputs),
                                 "Cannot use both 'past' and 'extra_add' inputs in the same node");
-        const auto& extra_add = op_inputs[5];
-        softmax_input = std::make_shared<v1::Add>(softmax_input, extra_add);
+        mask = mask.get_node() ? std::make_shared<v1::Add>(mask, op_inputs[5])->output(0) : op_inputs[5];
     }
-    // softmax((Q x K' + mask) / sqrt(head_size))
-    const auto softmax = std::make_shared<v8::Softmax>(softmax_input, 3);
-
-    // softmax((Q x K' + mask) / sqrt(head_size)) x V
-    std::shared_ptr<ov::Node> output = std::make_shared<v0::MatMul>(softmax, V);
+    ov::OutputVector attention_inputs{Q, K, V};
+    if (mask.get_node() || scale_attr != 0.0f) {
+        attention_inputs.push_back(
+            mask.get_node() ? mask : v0::Constant::create(Q->get_element_type(), ov::Shape{}, {0})->output(0));
+    }
+    if (scale_attr != 0.0f) {
+        attention_inputs.push_back(v0::Constant::create(Q->get_element_type(), ov::Shape{}, {scale_attr}));
+    }
+    std::shared_ptr<ov::Node> output = std::make_shared<v13::ScaledDotProductAttention>(attention_inputs, false);
     // transpose the result from (batch_size, num_heads, sequence_length, head_size)
     // to (batch_size, sequence_length, num_heads, head_size)
     const auto perm = v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 2, 1, 3});
@@ -516,9 +715,10 @@ std::shared_ptr<ov::Node> attention_softmax(const ov::OutputVector& op_inputs,
 // (batch_size, num_heads, sequence_length, head_size) to (1, batch_size, num_heads, sequence_length, head_size)
 // and concatenating them along first axis to make 'present' output.
 // If fifth input ('past') is available, it gets concatenated with 'present' output along fourth axis.
-std::shared_ptr<ov::Node> get_present_state(const std::shared_ptr<ov::Node>& K,
-                                            const std::shared_ptr<ov::Node>& V,
-                                            const ov::OutputVector& op_inputs) {
+KvCacheResult apply_kv_cache(const std::shared_ptr<ov::Node>& K,
+                             const std::shared_ptr<ov::Node>& V,
+                             const ov::OutputVector& op_inputs,
+                             bool past_present_share_buffer) {
     auto zero = v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
     // expand K shape (batch_size, num_heads, sequence_length, head_size) to
     // (1, batch_size, num_heads, sequence_length, head_size)
@@ -539,14 +739,37 @@ std::shared_ptr<ov::Node> get_present_state(const std::shared_ptr<ov::Node>& K,
     // concat key and value tensors along first axis to make 'present' state
     // after that operation, 'present' has shape (2, batch_size, num_heads, sequence_length, head_size)
     std::shared_ptr<ov::Node> present = std::make_shared<v0::Concat>(ov::NodeVector{K_padded, V_padded}, 0);
+    std::shared_ptr<ov::Node> merged_K = K;
+    std::shared_ptr<ov::Node> merged_V = V;
     if (is_past_input_available(op_inputs)) {
-        const auto& past = op_inputs[4];
-        // concat 'past' to 'present' output along fourth axis
-        // after that operation, 'present' has shape:
-        // (2, batch_size, num_heads, past_sequence_length + sequence_length, head_size)
-        present = std::make_shared<v0::Concat>(ov::OutputVector{past, present}, 3);
+        ov::Output<ov::Node> past = op_inputs[4];
+        if (past_present_share_buffer) {
+            FRONT_END_GENERAL_CHECK(common::is_input_valid(op_inputs, 6),
+                                    "'past_sequence_length' is required when sharing a past buffer");
+            const auto one = v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+            const auto past_len =
+                std::make_shared<v1::Reshape>(std::make_shared<v0::Convert>(op_inputs[6], ov::element::i64),
+                                              one,
+                                              false);
+            const auto seq_len = get_dimensions(std::make_shared<v3::ShapeOf>(K), {2});
+            const auto zero_scalar = v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+            const auto step = v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+            const auto axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {3});
+            const auto rows = std::make_shared<v4::Range>(zero_scalar,
+                                                          std::make_shared<v0::Squeeze>(seq_len),
+                                                          step,
+                                                          ov::element::i64);
+            const auto indices = std::make_shared<v1::Add>(rows, past_len);
+            present = std::make_shared<v3::ScatterUpdate>(past, indices, present, axis);
+            past = std::make_shared<v8::Slice>(past, zero, past_len, one, axis);
+        } else {
+            present = std::make_shared<v0::Concat>(ov::OutputVector{past, present}, 3);
+        }
+        const auto split = ov::op::util::make_split(past, 2, 0);
+        merged_K = std::make_shared<v0::Concat>(ov::NodeVector{std::make_shared<v0::Squeeze>(split[0], zero), K}, 2);
+        merged_V = std::make_shared<v0::Concat>(ov::NodeVector{std::make_shared<v0::Squeeze>(split[1], zero), V}, 2);
     }
-    return present;
+    return {merged_K, merged_V, present};
 }
 }  // namespace
 }  // namespace detail

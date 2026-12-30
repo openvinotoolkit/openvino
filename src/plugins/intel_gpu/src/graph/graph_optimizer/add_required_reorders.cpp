@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "assign_inst.h"
+#include "concatenation_inst.h"
 #include "condition_inst.h"
 #include "convert_color_inst.h"
 #include "fully_connected_inst.h"
@@ -19,6 +20,13 @@
 using namespace cldnn;
 
 namespace {
+// True if some user of the node is a concatenation optimized to work in place (the node is then a slot of its buffer).
+bool has_in_place_concat_user(const program_node& n) {
+    return std::ranges::any_of(n.get_users(), [](const program_node* u) {
+        return u->is_type<concatenation>() && u->can_be_optimized();
+    });
+}
+
 void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
     // Padded offsets aren't supported by onednn kernels
     bool has_paddings = false;
@@ -82,7 +90,10 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
                     layout_wo_padding.data_padding = cldnn::padding{};
                     layout_wo_padding.data_padding._lower_size[1] = in_layout.data_padding._lower_size[1];
                     layout_wo_padding.data_padding._upper_size[1] = in_layout.data_padding._upper_size[1];
-                    if (input.is_type<reorder>()) {
+                    // F7: an in-place concat predecessor's padding positions it inside the concat buffer (set earlier by
+                    // prepare_buffer_fusing); clearing it would make the predecessor write at the wrong offsets and corrupt the
+                    // concat output. Give this node an unpadded copy instead, exactly as for non-reorder inputs.
+                    if (input.is_type<reorder>() && !has_in_place_concat_user(input)) {
                         input.set_output_padding(padding());
                         input.set_output_layout(layout_wo_padding, false, port);
                     } else {
@@ -244,14 +255,16 @@ void add_required_reorders::run(program& p) {
         // If usr is assign and input and output data types are different
         // add reorder with usr's output data type between dep and usr
         if (usr->is_type<assign>()) {
-            auto& dep = usr->get_dependency(0);
-            auto dep_layout = dep.get_output_layout();
+            // The assigned value can be any output of a multi-output producer (e.g. a QSA indexer state).
+            const auto [dep, port] = usr->get_dependency_with_port(0);
+            auto dep_layout = dep->get_output_layout(true, port);
             auto out_layout = usr->get_output_layout();
             bool required_reorder = out_layout.data_type != dep_layout.data_type;
             if (required_reorder) {
-                auto new_reorder = std::make_shared<reorder>(dep.id() + "_reorder_" + usr->id(), dep.id(), out_layout.format, out_layout.data_type);
+                auto new_reorder =
+                    std::make_shared<reorder>(dep->id() + "_reorder_" + usr->id(), input_info(dep->id(), port), out_layout.format, out_layout.data_type);
                 auto& new_reorder_node = p.get_or_create(new_reorder);
-                p.add_intermediate(new_reorder_node, *usr, dep);
+                p.add_intermediate(new_reorder_node, *usr, 0);
                 new_reorder_node.recalc_output_layouts(false);
             }
         }
