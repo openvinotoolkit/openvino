@@ -144,10 +144,10 @@ using DeviceId = uint8_t;
 /**
  * @brief Catalog of assigned #DeviceId values; never change or reuse a value once shipped.
  * #sentinel_count auto-tracks the count and must stay last.
- * @note A plugin gets an id here if it emits a blob of its own - including HETERO, whose `export_model()`
- * writes its own container around the submodel blobs it embeds. AUTO, MULTI and AUTO-BATCH have no id:
- * their `export_model()` is not implemented, so they never own a section. Anything else - sample, test and out-of-tree
- * plugins - takes an id from #private_device_id_range_start instead.
+ * @note A plugin gets an id here if it emits a blob of its own - including the meta-plugins HETERO and MP, whose
+ * `export_model()` writes their own container around the device blobs they embed. AUTO, MULTI and AUTO-BATCH have no
+ * id: their `export_model()` is not implemented, so they never own a section. Anything else - sample, test and
+ * out-of-tree plugins - takes an id from #private_device_id_range_start instead.
  */
 enum class Devices : DeviceId {
     any = 0,     //!< See #any_device_id.
@@ -155,6 +155,7 @@ enum class Devices : DeviceId {
     gpu = 2,     //!< See #gpu_device_id.
     npu = 3,     //!< See #npu_device_id.
     hetero = 4,  //!< See #hetero_device_id.
+    mp = 5,      //!< See #mp_device_id.
     // Add new real devices above this line only, each with the next explicit value - never change or reuse an
     // existing device's value.
     sentinel_count,  // Not a real device id - always exactly one past the last real entry above.
@@ -175,8 +176,11 @@ inline constexpr DeviceId cpu_device_id = static_cast<DeviceId>(Devices::cpu);  
 inline constexpr DeviceId gpu_device_id = static_cast<DeviceId>(Devices::gpu);  //!< GPU plugin.
 inline constexpr DeviceId npu_device_id = static_cast<DeviceId>(Devices::npu);  //!< NPU plugin.
 
-/// HETERO plugin - the one meta-plugin with an id; see the #Devices note for why.
+/// HETERO plugin - a meta-plugin with an id; see the #Devices note for why.
 inline constexpr DeviceId hetero_device_id = static_cast<DeviceId>(Devices::hetero);
+
+/// MP (model-parallel) plugin - a meta-plugin with an id; see the #Devices note for why.
+inline constexpr DeviceId mp_device_id = static_cast<DeviceId>(Devices::mp);
 
 /**
  * @brief Boundary in the 23-bit #SectionTag id space: Core ids are `< core_tag_id_range_end`;
@@ -245,8 +249,6 @@ struct SectionTag {
  * from a bare #SectionTag (reserved bytes default to zero), so existing #IWriter::add_section() callers
  * are unaffected - only a caller whose `(device, tag)` pair redefines #ManifestEntry::tag_reserved's
  * meaning needs to construct one explicitly.
- * @note Never part of `(device, tag)` dispatch - see #SectionTag's unknown-tag rule; opaque sub-dispatch
- * data for the handler that already owns the pair, nothing more.
  */
 struct SectionTagReserved {
     SectionTag tag;
@@ -272,7 +274,7 @@ enum class Tags : uint32_t {
     model = 2,                 //!< See #model.
     runtime_requirements = 3,  //!< See #runtime_requirements_tag.
     weights = 4,               //!< See #weights_tag.
-    compiled_options = 5,      //!< See #compiled_options_tag.
+    compile_options = 5,       //!< See #compile_options_tag.
     // Add new Core tags above this line only, each with the next explicit value - never change or reuse an
     // existing tag's value.
     sentinel_count,  // Not a real tag id - always exactly one past the last real entry above.
@@ -284,7 +286,7 @@ inline constexpr uint32_t model_id = static_cast<uint32_t>(Tags::model_id);  //!
 inline constexpr uint32_t model = static_cast<uint32_t>(Tags::model);        //!< The serialized compiled model itself.
 inline constexpr uint32_t runtime_requirements = static_cast<uint32_t>(Tags::runtime_requirements);
 inline constexpr uint32_t weights = static_cast<uint32_t>(Tags::weights);
-inline constexpr uint32_t compiled_options = static_cast<uint32_t>(Tags::compiled_options);
+inline constexpr uint32_t compile_options = static_cast<uint32_t>(Tags::compile_options);
 
 /// Wire tag for #model_id - always inline-mode.
 inline constexpr SectionTag model_id_tag = SectionTag::make(model_id, /*is_inline=*/true);
@@ -301,11 +303,11 @@ inline constexpr SectionTag model_tag = SectionTag::make(model, /*is_inline=*/fa
  */
 inline constexpr SectionTag runtime_requirements_tag = SectionTag::make(runtime_requirements, /*is_inline=*/false);
 
-/// Wire tag for #weights - always pointer-mode. Payload contract: CVS-196451.
+/// Wire tag for #weights - always pointer-mode. Payload: see openvino/runtime/hsm_weights.hpp.
 inline constexpr SectionTag weights_tag = SectionTag::make(weights, /*is_inline=*/false);
 
-/// Wire tag for #compiled_options - always pointer-mode. Payload contract: CVS-196452.
-inline constexpr SectionTag compiled_options_tag = SectionTag::make(compiled_options, /*is_inline=*/false);
+/// Wire tag for #compile_options - always pointer-mode. Payload: see openvino/runtime/hsm_compile_options_codec.hpp.
+inline constexpr SectionTag compile_options_tag = SectionTag::make(compile_options, /*is_inline=*/false);
 
 /**
  * @brief One fixed-size, 32-byte record of the manifest table (see #Header::manifest_offset).
@@ -447,10 +449,10 @@ public:
      * @brief Bounds-checked payload bytes of a pointer-mode manifest entry; empty view for an invalid or inline entry.
      */
     constexpr ov::util::MemoryView section(const ManifestEntry& entry) const noexcept {
-        if (m_view.empty() || entry.tag.is_inline() || entry.offset > size() || entry.size > size() - entry.offset) {
+        if (entry.tag.is_inline() || entry.offset > size() || entry.size > size() - entry.offset) {
             return {};
         } else {
-            return {begin() + static_cast<size_t>(entry.offset), static_cast<size_t>(entry.size)};
+            return m_view.subspan(static_cast<size_t>(entry.offset), static_cast<size_t>(entry.size));
         }
     }
 
@@ -461,13 +463,6 @@ public:
     bool validate() const noexcept;
 
 private:
-    constexpr const std::byte* begin() const noexcept {
-        return m_view.begin();
-    }
-    constexpr const std::byte* end() const noexcept {
-        return m_view.end();
-    }
-
     ov::util::MemoryView m_view{};
 };
 
