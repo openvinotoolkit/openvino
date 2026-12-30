@@ -15,6 +15,9 @@ static constexpr size_t kOptVecSize = 8;
 static constexpr size_t kMinXForOpt = 32;
 static constexpr size_t kBatchRepeatInputBytesThreshold = 16 * 1024;
 static constexpr size_t kWIsPerRow = 32;
+static constexpr size_t kMinRowLenForYXSwap = 256;
+// cl_intel_subgroups block writes to global memory require a 16-byte-aligned pointer.
+static constexpr size_t kBlockWriteAlignBytes = 16;
 
 ParamsKey BroadcastKernelOpt::GetSupportedKey() const {
     ParamsKey k;
@@ -53,6 +56,10 @@ struct OptChoices {
     size_t out_x = 0;
 };
 
+bool IsRowBlockWriteAligned(size_t row_len, Datatype dt) {
+    return (row_len * BytesPerElement(dt)) % kBlockWriteAlignBytes == 0;
+}
+
 OptChoices PickStaticChoices(const broadcast_params& p) {
     const auto& input = p.inputs[0];
     const auto& output = p.outputs[0];
@@ -74,17 +81,51 @@ OptChoices PickStaticChoices(const broadcast_params& p) {
     // Gate requires X >= 128 to make the block-write loop meaningful; smaller X
     // takes the vstore8 splat path which is fine for tiny rows.
     //
-    // intel_sub_group_block_write requires a 4-byte-aligned base address; the HW
-    // silently rounds a misaligned base down, corrupting output. Two conditions:
+    // intel_sub_group_block_write to global memory requires a 16-byte-aligned base address;
+    // the HW silently rounds a misaligned base down, corrupting output. Two conditions:
     //  - output must be contiguous & offset-0 (no padding/buffer offset), and
-    //  - every row base (row * out_x elements) must be 4-byte aligned. Since row can be
-    //    any value, this holds for all rows iff one row's byte-width is a multiple of 4:
-    //    (out_x * BytesPerElement) % 4 == 0. f32/i32/i64 always pass; f16 needs even X;
-    //    i8/u8 need X % 4 == 0. Otherwise fall back to the vstore8 splat path.
+    //  - every row base (row * out_x elements) must be 16-byte aligned. Since row can be
+    //    any value, this holds for all rows iff one row's byte-width is a multiple of 16:
+    //    (out_x * BytesPerElement) % 16 == 0. i64 needs even X; f32/i32 need X % 4 == 0;
+    //    f16 needs X % 8 == 0; i8/u8 need X % 16 == 0. Otherwise fall back to the vstore8 splat path.
     const bool output_contiguous = !output.PitchesDifferFromLogicalDims() && output.GetFirstElementOffset() == 0;
-    const bool row_4byte_aligned = (c.out_x * BytesPerElement(output.GetDType())) % 4 == 0;
-    c.x_broadcast_block_write = c.is_x_broadcast && (c.out_x >= 128) && output_contiguous && row_4byte_aligned;
+    const bool row_aligned = IsRowBlockWriteAligned(c.out_x, output.GetDType());
+    c.x_broadcast_block_write = c.is_x_broadcast && (c.out_x >= 128) && output_contiguous && row_aligned;
     return c;
+}
+
+// A last-axis expand such as rank-3 [M, N, 1] -> [M, N, K] maps to bfyx with X == 1 on both sides and a
+// Y-broadcast, which the ref kernel writes element by element. With no padding this is memory-equivalent
+// to the X-broadcast splat once Y and X are swapped, so it can take the vectorized splat path.
+// The splat path runs one work-group per row, while the ref kernel spreads the long Y axis over many
+// work-items, so the swap is only taken when there are enough rows to occupy every compute unit, and
+// when each row is long and aligned enough to stay on the block-write path; otherwise ref is faster.
+bool IsSwappableYSplat(const broadcast_params& p) {
+    if (p.has_dynamic_tensors() || p.is_explicit_mode) {
+        return false;
+    }
+    const auto& input = p.inputs[0];
+    const auto& output = p.outputs[0];
+    const auto is_unpadded_bfyx = [](const DataTensor& t) {
+        return t.GetLayout() == DataLayout::bfyx && !t.PitchesDifferFromLogicalDims() && t.GetFirstElementOffset() == 0;
+    };
+    if (!is_unpadded_bfyx(input) || !is_unpadded_bfyx(output)) {
+        return false;
+    }
+    if (input.X().v != 1 || output.X().v != 1 || input.Y().v != 1) {
+        return false;
+    }
+    const size_t num_rows = output.Batch().v * output.Feature().v;
+    const size_t row_len = output.Y().v;
+    return num_rows >= p.engineInfo.computeUnitsCount && row_len >= kMinRowLenForYXSwap && IsRowBlockWriteAligned(row_len, output.GetDType());
+}
+
+// The swapped params have output Y == 1, so they never match IsSwappableYSplat again.
+broadcast_params SwapYXForSplat(const broadcast_params& p) {
+    broadcast_params swapped = p;
+    swapped.inputs[0].SwapXY();
+    swapped.outputs[0].SwapXY();
+    return swapped;
 }
 
 CommonDispatchData ComputeDispatch(const OptChoices& c) {
@@ -116,6 +157,9 @@ DeviceFeaturesKey BroadcastKernelOpt::get_required_device_features_key(const Par
 
 bool BroadcastKernelOpt::Validate(const Params& params) const {
     const auto& p = static_cast<const broadcast_params&>(params);
+    if (IsSwappableYSplat(p)) {
+        return Validate(SwapYXForSplat(p));
+    }
     const auto& input = p.inputs[0];
     const auto& output = p.outputs[0];
 
@@ -229,6 +273,10 @@ KernelsData BroadcastKernelOpt::GetKernelsData(const Params& params) const {
 
     if (!Validate(params)) {
         return {};
+    }
+
+    if (IsSwappableYSplat(prim_params)) {
+        return GetKernelsData(SwapYXForSplat(prim_params));
     }
 
     OptChoices choices;

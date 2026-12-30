@@ -61,6 +61,13 @@ void OVSetPropComplieModleGetPropTests::SetUp() {
     model = ov::test::utils::make_split_concat();
 }
 
+void OVSetPropComplieModleGetPropTests::TearDown() {
+    if (!properties.empty()) {
+        utils::PluginCache::get().reset();
+    }
+    APIBaseTest::TearDown();
+}
+
 std::string OVPropertiesTestsWithCompileModelProps::getTestCaseName(testing::TestParamInfo<PropertiesParams> obj) {
     const auto& [_target_device, properties] = obj.param;
     auto target_device = _target_device;

@@ -16,7 +16,8 @@ namespace snippets {
 typedef std::tuple<
         PartialShape,                    // Input 0 Shape
         size_t,                          // numGroup
-        float                            // epsilon
+        float,                           // epsilon
+        bool                             // residual: Relu -> GroupNormalization -> Add(GroupNormalization, Relu)
 > GroupNormalizationParams;
 
 class TokenizeGNSnippetsTests : public TransformationTestsF, public testing::WithParamInterface<GroupNormalizationParams> {

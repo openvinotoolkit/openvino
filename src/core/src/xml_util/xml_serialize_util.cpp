@@ -744,11 +744,11 @@ void XmlSerializer::on_adapter(const std::string& name, ov::ValueAccessor<void>&
             m_xml_node.append_attribute("offset").set_value(static_cast<unsigned long long>(offset));
             m_xml_node.append_attribute("size").set_value(static_cast<unsigned long long>(new_size));
         }
-    } else if (const auto& a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>>(&adapter)) {
+    } else if (const auto& a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>>(&adapter)) {
         if (name == "value" && translate_type_name(m_node_type_name) == "Const") {
             const auto size = a->get()->size();
             size_t new_size = 0lu;
-            int64_t offset = get_constant_write_handler().write(static_cast<const char*>(a->get()->get_ptr()),
+            int64_t offset = get_constant_write_handler().write(a->get()->data_as<char>(),
                                                                 size,
                                                                 new_size,
                                                                 m_compress_to_fp16,

@@ -22,8 +22,9 @@ namespace {
 ov::element::Type get_accumulator_type(const kernel_impl_params& params) {
     auto input_dt = params.get_input_layout(0).data_type;
     // Use f32 accumulator for bf16 inputs to maintain precision
-    if (input_dt == ov::element::bf16)
+    if (input_dt == ov::element::bf16) {
         return ov::element::f32;
+    }
     return input_dt;
 }
 
@@ -46,6 +47,10 @@ protected:
         size_t scale_idx = ScaledDotProductAttentionInputIdx::SCALE;
         if (data_inputs_num > scale_idx) {
             jit.make("HAS_SCALE_INPUT", 1);
+        }
+        // One scale (and zp) per head-dim channel instead of per token (the GQA decomposition's quantized cache).
+        if (SDPABase::has_per_channel_compressed_kv(params)) {
+            jit.make("COMPRESSED_PER_CHANNEL", 1);
         }
         return jit;
     }

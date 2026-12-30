@@ -268,6 +268,9 @@ describe("ov.InferRequest tests", () => {
       assert.throws(() => inferRequest.setInputTensor(testIdx, tensor), {
         message: /Input port for index [0-9]+ was not found!/,
       });
+      for (const idx of [-1, 2 ** 32]) {
+        assert.throws(() => inferRequest.setInputTensor(idx, tensor), Error);
+      }
     });
 
     it("setInputTensor(idx, object) throws if object is not a Tensor.", () => {
@@ -299,6 +302,9 @@ describe("ov.InferRequest tests", () => {
       assert.throws(() => inferRequest.setOutputTensor(testIdx, tensor), {
         message: /Output port for index [0-9]+ was not found!/,
       });
+      for (const idx of [-1, 2 ** 32]) {
+        assert.throws(() => inferRequest.setOutputTensor(idx, resTensor), Error);
+      }
     });
 
     it("setOutputTensor(idx, tensor)", () => {
@@ -397,6 +403,13 @@ describe("ov.InferRequest tests", () => {
       assert.ok(res1 instanceof ov.Tensor);
       assert.ok(res2 instanceof ov.Tensor);
       assert.deepStrictEqual(res1.data[0], res2.data[0]);
+    });
+
+    it("Test get{Input,Output}Tensor(idx) throws for invalid index", () => {
+      for (const idx of [-1, 2 ** 32]) {
+        assert.throws(() => inferRequest.getInputTensor(idx), Error);
+        assert.throws(() => inferRequest.getOutputTensor(idx), Error);
+      }
     });
 
     it("Test getCompiledModel()", () => {
