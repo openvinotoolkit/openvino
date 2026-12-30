@@ -35,7 +35,7 @@ CompilerOptionSupportTestContext makeContext(
 // (no device available) without requiring an actual NPU driver/compiler in the test environment.
 class MockEngineBackendNoDevice : public ::intel_npu::IEngineBackend {
 public:
-    const std::shared_ptr<::intel_npu::IDevice> getDevice() const override {
+    const std::shared_ptr<::intel_npu::IEngineDevice> getDevice() const override {
         return nullptr;
     }
     const std::string getName() const override {
@@ -48,6 +48,9 @@ public:
         return false;
     }
     bool isContextExtSupported() const override {
+        return false;
+    }
+    bool isCommandQueueQosExtSupported() const override {
         return false;
     }
     void updateInfo(const ov::AnyMap&) override {}

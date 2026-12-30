@@ -5,6 +5,7 @@
 
 #include <openvino/op/reverse.hpp>
 
+#include "compare.hpp"
 #include "utils.hpp"
 
 namespace ov {
@@ -18,7 +19,7 @@ struct ClipNegative {
 
     template <class T>
     constexpr value_type operator()(const T value) const {
-        return ov::cmp::lt(value, 0) ? 0 : static_cast<value_type>(value);
+        return value < 0 ? 0 : static_cast<value_type>(value);
     }
 };
 }  // namespace util

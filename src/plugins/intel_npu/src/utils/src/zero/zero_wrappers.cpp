@@ -6,6 +6,8 @@
 
 #include <functional>
 
+#include "intel_npu/utils/zero/idriver.hpp"
+#include "intel_npu/utils/zero/iext_tables.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 
@@ -16,11 +18,13 @@ CommandQueueDesc::CommandQueueDesc() {
 }
 CommandQueueDesc::CommandQueueDesc(ze_command_queue_priority_t priority,
                                    std::optional<ze_command_queue_workload_type_t> workload,
+                                   std::optional<ze_command_queue_qos_ext_t> qos,
                                    uint32_t options,
                                    const void* owner_tag,
                                    bool shared_common_queue)
     : _priority(priority),
       _workload(workload),
+      _qos(qos),
       _options(options),
       _owner_tag(owner_tag),
       _shared_common_queue(shared_common_queue) {
@@ -34,9 +38,13 @@ void CommandQueueDesc::setWorkload(std::optional<ze_command_queue_workload_type_
     _workload = workload;
     updateKey();
 }
+void CommandQueueDesc::setQos(std::optional<ze_command_queue_qos_ext_t> qos) {
+    _qos = qos;
+    updateKey();
+}
 bool CommandQueueDesc::operator==(const CommandQueueDesc& other) const {
-    if (_priority != other._priority || _workload != other._workload || _options != other._options ||
-        _shared_common_queue != other._shared_common_queue) {
+    if (_priority != other._priority || _workload != other._workload || _qos != other._qos ||
+        _options != other._options || _shared_common_queue != other._shared_common_queue) {
         return false;
     }
 
@@ -62,6 +70,12 @@ void CommandQueueDesc::updateKey() {
     } else {
         hash = zero_hashing::hashCombine64(hash, 0ULL);
     }
+    if (_qos.has_value()) {
+        hash = zero_hashing::hashCombine64(hash, 1ULL);
+        hash = zero_hashing::hashCombine64(hash, static_cast<uint64_t>(_qos.value()));
+    } else {
+        hash = zero_hashing::hashCombine64(hash, 0ULL);
+    }
     hash = zero_hashing::hashCombine64(hash, static_cast<uint64_t>(_options));
     hash = zero_hashing::hashCombine64(hash, static_cast<uint64_t>(_shared_common_queue));
 
@@ -74,20 +88,26 @@ void CommandQueueDesc::updateKey() {
     _key = hash;
 }
 
-EventPool::EventPool(const std::shared_ptr<ZeroInitStructsHolder>& init_structs, uint32_t event_count)
-    : _init_structs(init_structs),
+EventPool::EventPool(const std::shared_ptr<IContext>& context,
+                     const std::shared_ptr<IDevice>& device,
+                     uint32_t event_count)
+    : _context(context),
+      _device(device),
       _log("EventPool", Logger::global().level()) {
     ze_event_pool_desc_t event_pool_desc = {ZE_STRUCTURE_TYPE_EVENT_POOL_DESC,
                                             nullptr,
                                             ZE_EVENT_POOL_FLAG_HOST_VISIBLE,
                                             event_count};
-    auto device_handle = _init_structs->getDevice();
-    THROW_ON_FAIL_FOR_LEVELZERO(
-        "zeEventPoolCreate",
-        zeEventPoolCreate(_init_structs->getContext(), &event_pool_desc, 1, &device_handle, &_handle));
+    auto device_handle = static_cast<ze_device_handle_t>(_device->getHandle());
+    THROW_ON_FAIL_FOR_LEVELZERO("zeEventPoolCreate",
+                                zeEventPoolCreate(static_cast<ze_context_handle_t>(_context->getHandle()),
+                                                  &event_pool_desc,
+                                                  1,
+                                                  &device_handle,
+                                                  &_handle));
 }
 EventPool::~EventPool() {
-    if (_init_structs->getContext() == nullptr || _handle == nullptr) {
+    if (_context->getHandle() == nullptr || _handle == nullptr) {
         _log.warning("Context or EventPool handle is null during destruction. EventPool might be already destroyed.");
         _handle = nullptr;
         return;
@@ -139,20 +159,27 @@ Event::~Event() {
     }
 }
 
-CommandList::CommandList(const std::shared_ptr<ZeroInitStructsHolder>& init_structs)
-    : _init_structs(init_structs),
+CommandList::CommandList(const std::shared_ptr<IContext>& context, const std::shared_ptr<IDevice>& device)
+    : _context(context),
+      _device(device),
       _log("CommandList", Logger::global().level()) {
+    const auto driver = _device->getDriver();
+    _graph_ext = driver->getExtTables()->getGraphExt();
+    _drv_api_version = static_cast<ze_api_version_t>(driver->getApiVersion());
+
     ze_mutable_command_list_exp_desc_t mutable_desc = {ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_LIST_EXP_DESC, nullptr, 0};
     ze_command_list_desc_t desc = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
                                    &mutable_desc,
-                                   _init_structs->getCommandQueueGroupOrdinal(),
+                                   _device->getCommandQueueGroupOrdinal(),
                                    0};
-    THROW_ON_FAIL_FOR_LEVELZERO(
-        "zeCommandListCreate",
-        zeCommandListCreate(_init_structs->getContext(), _init_structs->getDevice(), &desc, &_handle));
+    THROW_ON_FAIL_FOR_LEVELZERO("zeCommandListCreate",
+                                zeCommandListCreate(static_cast<ze_context_handle_t>(_context->getHandle()),
+                                                    static_cast<ze_device_handle_t>(_device->getHandle()),
+                                                    &desc,
+                                                    &_handle));
 
     try {
-        uint32_t mutable_command_list_ext_version = _init_structs->getMutableCommandListExtVersion();
+        uint32_t mutable_command_list_ext_version = driver->getMutableCommandListExtVersion();
         if (mutable_command_list_ext_version >= ZE_MAKE_VERSION(1, 0)) {
             ze_mutable_command_id_exp_desc_t mutable_cmd_id_desc = {};
 
@@ -195,15 +222,18 @@ void CommandList::appendMemoryCopy(void* dst, const void* src, const std::size_t
                                 zeCommandListAppendMemoryCopy(_handle, dst, src, size, nullptr, 0, nullptr));
 }
 void CommandList::appendGraphInitialize(const ze_graph_handle_t& graph_handle) const {
-    ze_result_t result =
-        _init_structs->getGraphDdiTable().pfnAppendGraphInitialize(_handle, graph_handle, nullptr, 0, nullptr);
-    THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnAppendGraphInitialize", result, _init_structs->getGraphDdiTable());
+    ze_result_t result = _graph_ext->pfnAppendGraphInitialize(_handle, graph_handle, nullptr, 0, nullptr);
+    THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnAppendGraphInitialize", result, (*_graph_ext));
 }
-void CommandList::appendGraphExecute(const ze_graph_handle_t& graph_handle,
-                                     const ze_graph_profiling_query_handle_t& profiling_query_handle) const {
-    ze_result_t result = _init_structs->getGraphDdiTable()
-                             .pfnAppendGraphExecute(_handle, graph_handle, profiling_query_handle, nullptr, 0, nullptr);
-    THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnAppendGraphExecute", result, _init_structs->getGraphDdiTable());
+void CommandList::appendGraphExecute(void* graph_handle, void* profiling_query_handle) const {
+    ze_result_t result =
+        _graph_ext->pfnAppendGraphExecute(_handle,
+                                          static_cast<ze_graph_handle_t>(graph_handle),
+                                          static_cast<ze_graph_profiling_query_handle_t>(profiling_query_handle),
+                                          nullptr,
+                                          0,
+                                          nullptr);
+    THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnAppendGraphExecute", result, (*_graph_ext));
 }
 void CommandList::appendNpuTimestamp(uint64_t* timestamp_buff) const {
     THROW_ON_FAIL_FOR_LEVELZERO("zeCommandListAppendWriteGlobalTimestamp",
@@ -216,7 +246,7 @@ void CommandList::close() const {
     THROW_ON_FAIL_FOR_LEVELZERO("zeCommandListClose", zeCommandListClose(_handle));
 }
 CommandList::~CommandList() {
-    if (_init_structs->getContext() == nullptr || _handle == nullptr) {
+    if (_context->getHandle() == nullptr || _handle == nullptr) {
         _log.warning(
             "Context or CommandList handle is null during destruction. CommandList might be already destroyed.");
         _handle = nullptr;
@@ -233,7 +263,7 @@ CommandList::~CommandList() {
 void CommandList::updateMutableCommandList(uint32_t index, const void* data) const {
     ze_mutable_graph_argument_exp_desc_t desc = {};
 
-    desc.stype = (_init_structs->getZeDrvApiVersion() >= ZE_MAKE_VERSION(1, 11))
+    desc.stype = (_drv_api_version >= ZE_MAKE_VERSION(1, 11))
                      ? ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_ARGUMENT_EXP_DESC
                      : static_cast<ze_structure_type_t>(ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_ARGUMENT_EXP_DESC_DEPRECATED);
     desc.commandId = _command_id;
@@ -252,7 +282,7 @@ void CommandList::updateMutableCommandListWithStrides(uint32_t index,
                                                       const std::vector<size_t>& strides) const {
     ze_mutable_graph_argument_exp_desc_t desc = {};
 
-    desc.stype = (_init_structs->getZeDrvApiVersion() >= ZE_MAKE_VERSION(1, 11))
+    desc.stype = (_drv_api_version >= ZE_MAKE_VERSION(1, 11))
                      ? ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_ARGUMENT_EXP_DESC
                      : static_cast<ze_structure_type_t>(ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_ARGUMENT_EXP_DESC_DEPRECATED);
     desc.commandId = _command_id;
@@ -261,7 +291,7 @@ void CommandList::updateMutableCommandListWithStrides(uint32_t index,
 
     ze_graph_argument_value_strides_t strides_value = {};
     if (!strides.empty()) {
-        if (_init_structs->getGraphDdiTable().version() < ZE_MAKE_VERSION(1, 15)) {
+        if (_graph_ext->version() < ZE_MAKE_VERSION(1, 15)) {
             OPENVINO_THROW("Strides are not supported by the current driver version.");
         }
 
@@ -290,13 +320,21 @@ void CommandList::updateMutableCommandListWithStrides(uint32_t index,
                                 zeCommandListUpdateMutableCommandsExp(_handle, &mutable_commands_exp_desc_t));
 }
 
-CommandQueue::CommandQueue(const std::shared_ptr<ZeroInitStructsHolder>& init_structs, const CommandQueueDesc& desc)
-    : _init_structs(init_structs),
+CommandQueue::CommandQueue(const std::shared_ptr<IContext>& context,
+                           const std::shared_ptr<IDevice>& device,
+                           const CommandQueueDesc& desc)
+    : _context(context),
+      _device(device),
       _desc(desc),
       _log("CommandQueue", Logger::global().level()) {
+    const auto driver = _device->getDriver();
+    _command_queue_ext = driver->getExtTables()->getCommandQueueExt();
+    _qos_supported = driver->isCommandQueueQosSupported();
+    _set_priority_supported = driver->isCommandQueueSetPrioritySupported();
+
     ze_command_queue_desc_t ze_queue_desc = {ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
                                              nullptr,
-                                             _init_structs->getCommandQueueGroupOrdinal(),
+                                             _device->getCommandQueueGroupOrdinal(),
                                              0,
                                              0,
                                              ZE_COMMAND_QUEUE_MODE_DEFAULT,
@@ -305,20 +343,33 @@ CommandQueue::CommandQueue(const std::shared_ptr<ZeroInitStructsHolder>& init_st
     ze_command_queue_desc_npu_ext_2_t command_queue_desc = {};
 
     if (_desc.options()) {
-        if (_init_structs->getCommandQueueDdiTable().version() == ZE_MAKE_VERSION(1, 0)) {
+        if (_command_queue_ext->version() == ZE_MAKE_VERSION(1, 0)) {
             turbo_cfg.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC_NPU_EXT;
             turbo_cfg.turbo = _desc.options() & ZE_NPU_COMMAND_QUEUE_OPTION_TURBO;
             ze_queue_desc.pNext = &turbo_cfg;
-        } else if (_init_structs->getCommandQueueDdiTable().version() > ZE_MAKE_VERSION(1, 0)) {
+        } else if (_command_queue_ext->version() > ZE_MAKE_VERSION(1, 0)) {
             command_queue_desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC_NPU_EXT_2;
             command_queue_desc.options = _desc.options();
             ze_queue_desc.pNext = &command_queue_desc;
         }
     }
 
-    THROW_ON_FAIL_FOR_LEVELZERO(
-        "zeCommandQueueCreate",
-        zeCommandQueueCreate(_init_structs->getContext(), _init_structs->getDevice(), &ze_queue_desc, &_handle));
+    ze_command_queue_qos_ext_desc_t qos_desc = {};
+    if (_desc.qos().has_value()) {
+        if (!_qos_supported) {
+            OPENVINO_THROW("The QoS property is not supported by the current Driver Version!");
+        }
+        qos_desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_QOS_EXT_DESC;
+        qos_desc.pNext = ze_queue_desc.pNext;
+        qos_desc.qos = _desc.qos().value();
+        ze_queue_desc.pNext = &qos_desc;
+    }
+
+    THROW_ON_FAIL_FOR_LEVELZERO("zeCommandQueueCreate",
+                                zeCommandQueueCreate(static_cast<ze_context_handle_t>(_context->getHandle()),
+                                                     static_cast<ze_device_handle_t>(_device->getHandle()),
+                                                     &ze_queue_desc,
+                                                     &_handle));
 
     if (_desc.workload().has_value()) {
         try {
@@ -335,17 +386,32 @@ CommandQueue::CommandQueue(const std::shared_ptr<ZeroInitStructsHolder>& init_st
     }
 }
 void CommandQueue::setWorkloadType(ze_command_queue_workload_type_t workloadType) const {
-    if (_init_structs->getCommandQueueDdiTable().version() < ZE_MAKE_VERSION(1, 0)) {
+    if (_command_queue_ext->version() < ZE_MAKE_VERSION(1, 0)) {
         OPENVINO_THROW("The WorkloadType property is not supported by the current Driver Version!");
     }
-    THROW_ON_FAIL_FOR_LEVELZERO("zeSetWorkloadType",
-                                _init_structs->getCommandQueueDdiTable().pfnSetWorkloadType(_handle, workloadType));
+    THROW_ON_FAIL_FOR_LEVELZERO("zeSetWorkloadType", _command_queue_ext->pfnSetWorkloadType(_handle, workloadType));
 }
 void CommandQueue::setPriority(ze_command_queue_priority_t priority) const {
-    if (!_init_structs->isCommandQueueSetPrioritySupported()) {
+    if (!_set_priority_supported) {
         OPENVINO_THROW("The Priority property is not supported by the current Driver Version!");
     }
     THROW_ON_FAIL_FOR_LEVELZERO("zeCommandQueueSetPriorityExt", zeCommandQueueSetPriorityExt(_handle, priority));
+}
+void CommandQueue::setQos(ze_command_queue_qos_ext_t qos) const {
+    if (!_qos_supported) {
+        OPENVINO_THROW("The QoS property is not supported by the current Driver Version!");
+    }
+    ze_command_queue_qos_ext_desc_t qos_desc = {ZE_STRUCTURE_TYPE_COMMAND_QUEUE_QOS_EXT_DESC, nullptr, qos};
+    THROW_ON_FAIL_FOR_LEVELZERO("zeCommandQueueSetQosExt", zeCommandQueueSetQosExt(_handle, &qos_desc));
+}
+ze_command_queue_qos_ext_properties_t CommandQueue::getQos() const {
+    if (!_qos_supported) {
+        OPENVINO_THROW("The QoS property is not supported by the current Driver Version!");
+    }
+    ze_command_queue_qos_ext_properties_t qos_properties = {};
+    qos_properties.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_QOS_EXT_PROPERTIES;
+    THROW_ON_FAIL_FOR_LEVELZERO("zeCommandQueueGetQosExt", zeCommandQueueGetQosExt(_handle, &qos_properties));
+    return qos_properties;
 }
 void CommandQueue::executeCommandList(CommandList& command_list) const {
     THROW_ON_FAIL_FOR_LEVELZERO("zeCommandQueueExecuteCommandLists",
@@ -356,7 +422,7 @@ void CommandQueue::executeCommandList(CommandList& command_list, Fence& fence) c
                                 zeCommandQueueExecuteCommandLists(_handle, 1, &command_list._handle, fence.handle()));
 }
 CommandQueue::~CommandQueue() {
-    if (_init_structs->getContext() == nullptr || _handle == nullptr) {
+    if (_context->getHandle() == nullptr || _handle == nullptr) {
         _log.warning(
             "Context or CommandQueue handle is null during destruction. CommandQueue might be already destroyed.");
         _handle = nullptr;

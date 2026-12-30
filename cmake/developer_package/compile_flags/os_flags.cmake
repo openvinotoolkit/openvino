@@ -71,6 +71,10 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     ov_add_compiler_flags(/EHsc)
     # Allows the compiler to package individual functions in the form of packaged functions (COMDATs).
     ov_add_compiler_flags(/Gy)
+    # Eliminates unreferenced COMDATs and unused entities with internal linkage when safe to do so. Visual Studio projects pass it by default,
+    # cl.exe itself (e.g. with the Ninja generator) does not: without it static libraries are ~2.4 times bigger and
+    # link.exe needs ~2.3 times more memory to read and then discard (/OPT:REF) the same functions.
+    ov_add_compiler_flags(/Zc:inline)
     # This option helps ensure the fewest possible hard-to-find code defects. Similar to -Wall on GNU / Clang
     ov_add_compiler_flags(/W3)
 
