@@ -47,7 +47,7 @@ inline std::optional<ConversionContext::DimOrder> grouped_param_order(ArrayRef<i
 // Indexing map for a scale/zp tensor: weights [E, N, K], scale/zp [E, N, G]:
 //   (e, n, k) -> (e, n, k floordiv (K / G))
 inline AffineMap get_scale_zp_indexing_map(MLIRContext* ctx, ArrayRef<int64_t> scale_zp_shape, ArrayRef<int64_t> weights_shape) {
-    const auto rank = weights_shape.size();
+    const auto rank = static_cast<unsigned>(weights_shape.size());
     OPENVINO_ASSERT(scale_zp_shape.size() == rank && scale_zp_shape.drop_back() == weights_shape.drop_back(),
                     "Scale / zp shape must match the weights one except the last (K) dim");
     const auto k = weights_shape.back();
@@ -85,7 +85,7 @@ inline Value decompress_weights(ConversionContext& context, Location op_loc, con
                     "Weights decompression expects static shapes");
 
     const auto weights_shape = tensor_shape(cw.weights);
-    const auto rank = weights_shape.size();
+    const auto rank = static_cast<unsigned>(weights_shape.size());
     const auto out_elem_type = importPrecision(ctx, ov_out_type);
     const auto out_type = RankedTensorType::get(weights_shape, out_elem_type);
     Value dequantized_weights = tensor::EmptyOp::create(op_builder, op_loc, out_type, ValueRange{}).getResult();

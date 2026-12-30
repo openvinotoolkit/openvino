@@ -4,6 +4,7 @@
 
 set(PYOPENVINO_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/async_infer_queue.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/attention_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/common.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/compiled_model.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/core.cpp

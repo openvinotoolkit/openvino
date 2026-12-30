@@ -7,6 +7,7 @@
 #include "low_precision_transformations/groupconvolution_qdq_transformation.hpp"
 #include "low_precision_transformations/convolution_with_incorrect_weights.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "utils/precision_support.h"
 
 using namespace LayerTestsDefinitions;
 
@@ -605,13 +606,28 @@ const std::vector<ov::PartialShape> shapes = {
     { 1, 6, 24, 24 }
 };
 
+const auto cpuParams = [] {
+    auto values = params;
+    if (!ov::intel_cpu::hasAvx2Support()) {
+        for (auto& value : values) {
+            value.layerName = "output";
+            value.expectedKernelType = "f32";
+        }
+    }
+    return values;
+}();
+
 INSTANTIATE_TEST_SUITE_P(smoke_LPT, GroupConvolutionQDqTransformation,
     ::testing::Combine(
         ::testing::ValuesIn(netPrecisions),
         ::testing::ValuesIn(shapes),
         ::testing::Values(ov::test::utils::DEVICE_CPU),
-        ::testing::ValuesIn(params)),
-    GroupConvolutionQDqTransformation::getTestCaseName);
+        ::testing::ValuesIn(cpuParams)),
+    [](const testing::TestParamInfo<GroupConvolutionQDqTransformationParams>& info) {
+        auto original = info;
+        std::get<3>(original.param) = params.at(info.index % params.size());
+        return GroupConvolutionQDqTransformation::getTestCaseName(original);
+    });
 
 // clang-format on
 }  // namespace

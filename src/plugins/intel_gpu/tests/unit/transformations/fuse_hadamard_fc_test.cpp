@@ -126,7 +126,7 @@ TEST_F(TransformationTestsF, FuseHadamardIntoFC_NonHadamardConstantNotFused) {
     manager.register_pass<FuseHadamardIntoFC>();
 }
 
-// As emitted by bonsai2_gguf_to_ir.py: [?, ?, K] -> Multiply(signs) -> Reshape([0, 0, K/B, B]) -> MatMul(H) -> Reshape([0, 0, K]) -> FC.
+// As emitted by the GGUF frontend: [?, ?, K] -> Multiply(signs) -> Reshape([0, 0, K/B, B]) -> MatMul(H) -> Reshape([0, 0, K]) -> FC.
 TEST_F(TransformationTestsF, FuseHadamardIntoFC_Rank3SpecialZeroFused) {
     constexpr size_t k = 2048, b = 512;
     const auto s = make_signs(k);
