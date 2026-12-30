@@ -1435,7 +1435,7 @@ void enumerate_dispatch_devices(std::vector<ov::EnumeratedDevice>& out) {
             ov::EnumeratedDevice e;
             e.internal_id = d.map_id;
             e.fingerprint = cldnn::make_fingerprint(d.info);
-            e.score = cldnn::probe_score(cldnn::get_default_runtime_type(), d.info, forced);
+            e.score = cldnn::probe_score(cldnn::get_default_runtime_type(), d.info, forced, d.verified_single_ocl_device);
             out.push_back(std::move(e));
         }
     } catch (...) {

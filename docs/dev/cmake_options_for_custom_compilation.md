@@ -74,7 +74,7 @@ This document provides description and default values for CMake options that can
     * `ON` is on Debian (Ubuntu) OSes.
     * `OFF` is in other cases.
 * `ENABLE_SYSTEM_OPENCL` use OpenCL installed on the system:
-    * `ON` is default.
+    * `OFF` is default.
 
 ## Options affecting binary size
 
