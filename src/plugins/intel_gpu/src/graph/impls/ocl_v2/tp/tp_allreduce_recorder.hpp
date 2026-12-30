@@ -25,7 +25,7 @@ namespace ov::intel_gpu::ocl {
 class TPAllReduceRecorder {
 public:
     TPAllReduceRecorder() = default;
-    TPAllReduceRecorder(const TPAllReduceRecorder&) : TPAllReduceRecorder() {}
+    TPAllReduceRecorder(const TPAllReduceRecorder& /*unused*/) : TPAllReduceRecorder() {}
     TPAllReduceRecorder& operator=(const TPAllReduceRecorder&) = delete;
 
     /// Sums `in` over all ranks into `out` (they may alias), each rank calling
@@ -102,7 +102,7 @@ private:
     std::size_t half_bytes(std::size_t payload_bytes, bool halving) const;
     void ring_chunk(std::size_t n, uint32_t chunk, std::size_t& offset, std::size_t& count) const;
     void* ring_slot(const Signature& sig, const Piece& piece, uint32_t rank, uint32_t chunk) const;
-    void halving_range(std::size_t n, uint32_t rank, uint32_t level, std::size_t& lo, std::size_t& hi) const;
+    static void halving_range(std::size_t n, uint32_t rank, uint32_t level, std::size_t& lo, std::size_t& hi);
     void* halving_stage(const Signature& sig, const Piece& piece, uint32_t rank, uint32_t region) const;
 
     TPRecording m_rec;
