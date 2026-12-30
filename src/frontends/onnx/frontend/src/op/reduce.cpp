@@ -22,6 +22,7 @@
 #include "openvino/op/reduce_prod.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/sqrt.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "utils/common.hpp"
@@ -130,9 +131,18 @@ std::shared_ptr<ov::Node> make_abs(const ov::Output<ov::Node>& input) {
     return std::make_shared<v0::Abs>(input);
 }
 
+// Element-wise steps of the ONNX ReduceL2-18 function body. This is not replaced with Abs, because the square
+// is computed in the input type and can overflow or underflow.
+std::shared_ptr<ov::Node> make_square_sqrt(const ov::Output<ov::Node>& input) {
+    const auto square = std::make_shared<v1::Multiply>(input, input);
+    const auto square_f32 = std::make_shared<v0::Convert>(square, ov::element::f32);
+    const auto sqrt = std::make_shared<v0::Sqrt>(square_f32);
+    return std::make_shared<v0::Convert>(sqrt, input.get_element_type());
+}
+
 // make_noop_output builds the result when noop_with_empty_axes=1 and the axes are empty.
 // Per the ONNX spec, only the reduction step is skipped then: composite reductions still apply
-// their element-wise steps (ReduceL1 -> |x|, ReduceL2 -> sqrt(x^2) = |x|, ReduceLogSum -> log(x)).
+// their element-wise steps (ReduceL1 -> |x|, ReduceL2 -> sqrt(x * x), ReduceLogSum -> log(x)).
 template <typename OpType>
 std::shared_ptr<ov::Node> make_ov_reduction_op(
     const Node& node,
@@ -346,7 +356,11 @@ static bool registered = register_multiple_translators();
 
 namespace opset_18 {
 ov::OutputVector reduce_l2(const Node& node) {
-    return {make_ov_reduction_op<v4::ReduceL2>(node, node.get_ov_inputs().at(0), supported_types_v2, false, make_abs)};
+    return {make_ov_reduction_op<v4::ReduceL2>(node,
+                                               node.get_ov_inputs().at(0),
+                                               supported_types_v2,
+                                               false,
+                                               make_square_sqrt)};
 }
 
 ov::OutputVector reduce_l1(const Node& node) {
