@@ -252,8 +252,11 @@ void PagedGatedDeltaNetLayerTest::SetUp() {
         if ((data_type == ov::element::bf16) && !with_cpu_x86_avx512_core_amx_bf16()) {
             GTEST_SKIP();
         }
-        if ((data_type == ov::element::f16) && !with_cpu_x86_avx512_core_fp16()) {
-            GTEST_SKIP();
+        if (data_type == ov::element::f16) {
+            const auto caps = core->get_property(device, ov::device::capabilities);
+            if (std::find(caps.begin(), caps.end(), ov::device::capability::FP16) == caps.end()) {
+                GTEST_SKIP();
+            }
         }
     }
 
