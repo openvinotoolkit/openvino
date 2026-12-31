@@ -24,9 +24,9 @@ public:
 
     static std::optional<std::shared_ptr<ISection>> decode(const ov::runtime::hsm::Section& section);
 
-    std::vector<SectionID> get_priority_queue() const;
+    std::vector<SectionID>& get_priority_queue();
 
-    std::map<SectionID, SectionID> get_main_to_inits() const;
+    std::map<SectionID, SectionID>& get_main_to_inits();
 
 private:
     std::vector<SectionID> m_priority_queue;

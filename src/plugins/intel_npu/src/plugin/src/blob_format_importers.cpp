@@ -482,22 +482,19 @@ public:
     HSMSectionsRegistry get_hsm_sections_registry() override {
         OPENVINO_ASSERT(m_graph, "Invalid state");
 
-        // Moving forward, the "Graph" object will manage the ownership of the compiler schedules
-        auto elf_main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(
-            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
+        // Moving forward, the "Graph" object will manage the ownership of the compiler schedules selected for import
+        auto elf_main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(m_selected_main_schedule);
 
         if (elf_main_schedule_section) {
-            auto init_schedules_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
-                m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
-
             elf_main_schedule_section->set_graph(m_graph);
-            if (init_schedules_section) {
-                init_schedules_section->set_graph(m_graph);
+            if (m_selected_init_schedules) {
+                m_selected_init_schedules->set_graph(m_graph);
             }
         } else {
-            auto dynamic_schedule_section = std::dynamic_pointer_cast<DynamicScheduleSection>(
-                m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
+            auto dynamic_schedule_section = std::dynamic_pointer_cast<DynamicScheduleSection>(m_selected_main_schedule);
+            OPENVINO_ASSERT(dynamic_schedule_section != nullptr);
             dynamic_schedule_section->set_graph(m_graph);
+            OPENVINO_ASSERT(m_selected_init_schedules == nullptr);
         }
 
         return m_hsm_sections_registry;
@@ -559,39 +556,6 @@ private:
         OPENVINO_ASSERT(m_hsm_sections_registry.count_sections_of_type(SectionTypeCode::RUNTIME_REQUIREMENTS) <= 1);
         OPENVINO_ASSERT(m_hsm_sections_registry.count_sections_of_type(SectionTypeCode::COMPILER_SCHEDULES_PACK_INFO) <=
                         1);
-
-        if (m_hsm_sections_registry.has_section_of_type(SectionTypeCode::COMPILER_SCHEDULES_PACK_INFO)) {
-            // Validate its content
-            auto section =
-                m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::COMPILER_SCHEDULES_PACK_INFO);
-            const auto pack_info_section = std::dynamic_pointer_cast<CompilerSchedulesPackInfoSection>(section);
-            OPENVINO_ASSERT(pack_info_section != nullptr);
-
-            const std::vector<SectionID> priority_queue = pack_info_section->get_priority_queue();
-            const std::map<SectionID, SectionID> main_to_inits = pack_info_section->get_main_to_inits();
-
-            // Note: no need to check for duplicates. The decoder of the section is already able to check for that. But
-            // the decoder cannot check the types corresponding to the IDs it parsed, so we're doing that here.
-            for (const SectionID& section_id : priority_queue) {
-                section = m_hsm_sections_registry.retrieve_section(section_id);
-                // Section instances that evaluated to "UNSUPPORTED" were skipped. Check the types of the remaining ones
-                if (section != nullptr) {
-                    OPENVINO_ASSERT(section->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE ||
-                                    section->get_type() == SectionTypeCode::DYNAMIC_SCHEDULE);
-                }
-            }
-
-            for (const auto& [main_id, inits_id] : main_to_inits) {
-                section = m_hsm_sections_registry.retrieve_section(main_id);
-                if (section != nullptr) {
-                    OPENVINO_ASSERT(section->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE);
-                }
-                section = m_hsm_sections_registry.retrieve_section(inits_id);
-                if (section != nullptr) {
-                    OPENVINO_ASSERT(section->get_type() == SectionTypeCode::ELF_INIT_SCHEDULES);
-                }
-            }
-        }
     }
 
     void set_tensor_source_and_requirements() {
@@ -629,6 +593,7 @@ private:
         const auto schedules_pack_info_section = std::dynamic_pointer_cast<CompilerSchedulesPackInfoSection>(
             m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::COMPILER_SCHEDULES_PACK_INFO));
         if (!schedules_pack_info_section) {
+            // Only a single main schedule is expected
             const auto main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(
                 m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
             if (main_schedule_section) {
@@ -645,36 +610,51 @@ private:
 
         // Follow the priority queue and select the first main schedule section that has been successfully parsed.
         // Unsupported sections have been already skipped.
-        const std::vector<SectionID> priority_queue = schedules_pack_info_section->get_priority_queue();
+        std::vector<SectionID>& priority_queue = schedules_pack_info_section->get_priority_queue();
+        std::map<SectionID, SectionID>& main_to_inits = schedules_pack_info_section->get_main_to_inits();
 
-        for (const SectionID& main_section_id : priority_queue) {
-            std::shared_ptr<ISection> section = m_hsm_sections_registry.retrieve_section(main_section_id);
-            if (section == nullptr) {
+        for (auto priority_queue_it = priority_queue.begin(); priority_queue_it != priority_queue.end();
+             ++priority_queue_it) {
+            const SectionID& main_section_id = *priority_queue_it;
+            const std::shared_ptr<ISection> main_section = m_hsm_sections_registry.retrieve_section(main_section_id);
+            if (main_section == nullptr) {
+                // Unsupported section. Remove its entries to avoid re-writing them at re-export
+                priority_queue.erase(priority_queue_it);
+                main_to_inits.erase(main_section_id);
                 continue;
             }
 
-            OPENVINO_ASSERT(section->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE ||
-                            section->get_type() == SectionTypeCode::DYNAMIC_SCHEDULE);
-            m_selected_main_schedule = section;
+            OPENVINO_ASSERT(main_section->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE ||
+                            main_section->get_type() == SectionTypeCode::DYNAMIC_SCHEDULE);
 
             if (m_selected_main_schedule->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE) {
                 // Look for the associated init schedules section
-                const std::map<SectionID, SectionID> main_to_inits = schedules_pack_info_section->get_main_to_inits();
-
                 if (main_to_inits.contains(main_section_id)) {
-                    m_selected_init_schedules = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
+                    const auto inits_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
                         m_hsm_sections_registry.retrieve_section(main_to_inits.at(main_section_id)));
-                    if (m_selected_init_schedules == nullptr) {
-                        // The associated init schedules section was not parsed successfully. Keep looking for a
-                        // complete set of schedules
+                    if (inits_section == nullptr) {
+                        // The associated init schedules section was not parsed successfully
+                        priority_queue.erase(priority_queue_it);
+                        main_to_inits.erase(main_section_id);
                         continue;
                     }
+
+                    if (m_selected_main_schedule == nullptr) {
+                        m_selected_init_schedules = inits_section;
+                    }
                 }
+            } else {
+                OPENVINO_ASSERT(!main_to_inits.contains(main_section_id), "Dynamic schedules cannot be weightless");
             }
-            return;
+
+            if (m_selected_main_schedule == nullptr) {
+                // The first one (highest priority) is selected for import
+                m_selected_main_schedule = main_section;
+            }
         }
 
-        OPENVINO_THROW("Did not find any supported set of compiler schedule sections that was successfully parsed");
+        OPENVINO_ASSERT(m_selected_main_schedule != nullptr,
+                        "Did not find any supported set of compiler schedule sections that was successfully parsed");
     }
 
     /**

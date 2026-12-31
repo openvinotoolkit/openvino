@@ -217,11 +217,11 @@ std::optional<std::shared_ptr<ISection>> CompilerSchedulesPackInfoSection::decod
     return std::make_shared<CompilerSchedulesPackInfoSection>(std::move(priority_queue), std::move(main_to_inits));
 }
 
-std::vector<SectionID> CompilerSchedulesPackInfoSection::get_priority_queue() const {
+std::vector<SectionID>& CompilerSchedulesPackInfoSection::get_priority_queue() {
     return m_priority_queue;
 }
 
-std::map<SectionID, SectionID> CompilerSchedulesPackInfoSection::get_main_to_inits() const {
+std::map<SectionID, SectionID>& CompilerSchedulesPackInfoSection::get_main_to_inits() {
     return m_main_to_inits;
 }
 

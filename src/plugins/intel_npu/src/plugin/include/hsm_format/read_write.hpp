@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <pair>
-
 #include "hsm_format/hsm_sections_registry.hpp"
 #include "hsm_format/runtime_requirements.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
