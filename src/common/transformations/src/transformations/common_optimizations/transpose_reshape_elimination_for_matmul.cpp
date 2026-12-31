@@ -210,10 +210,10 @@ ov::pass::TransposeReshapeEliminationForMatmul::TransposeReshapeEliminationForMa
             if (broadcast_shape_after_transpose.size() != transpose_before_order.size()) {
                 return false;
             }
-            std::vector<int64_t> broadcast_shape_no_transpose;
-            broadcast_shape_no_transpose.reserve(broadcast_shape_after_transpose.size());
-            for (auto idx : transpose_before_order) {
-                broadcast_shape_no_transpose.push_back(broadcast_shape_after_transpose[idx]);
+            // dimension i of the Transpose output is dimension transpose_before_order[i] of its input
+            std::vector<int64_t> broadcast_shape_no_transpose(broadcast_shape_after_transpose.size());
+            for (size_t i = 0; i < transpose_before_order.size(); ++i) {
+                broadcast_shape_no_transpose[transpose_before_order[i]] = broadcast_shape_after_transpose[i];
             }
             auto broadcast_shape_no_transpose_constant = v0::Constant::create(element::i64,
                                                                               broadcast_before_constant->get_shape(),
@@ -223,6 +223,10 @@ ov::pass::TransposeReshapeEliminationForMatmul::TransposeReshapeEliminationForMa
         }
 
         const auto new_matmul = std::make_shared<v0::MatMul>(input_1, matmul_2_input, transposed_a, false);
+        // the Reshape after MatMul is not checked above: the replacement must keep the output shape
+        const auto& new_matmul_shape = new_matmul->get_output_partial_shape(0);
+        if (new_matmul_shape.is_dynamic() || new_matmul_shape != transpose_after->get_output_partial_shape(0))
+            return false;
         new_matmul->set_friendly_name(transpose_after->get_friendly_name());
         copy_runtime_info({transpose_before, reshape_before, matmul, reshape_after, transpose_after}, new_matmul);
         replace_node(transpose_after, new_matmul);
