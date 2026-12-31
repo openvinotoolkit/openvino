@@ -1274,12 +1274,15 @@ TEST_P(gated_residual_write_read_test, matches_separate_write_and_read) {
     const auto read_inst = separate_net->get_primitive("read");
     ASSERT_EQ(fused_inst->outputs_memory_count(), tc.write_gate ? 3U : 2U);
 
-    // One node: the WRITE kernel first and then the stages of the READ, unless the READ's DOWN_PROJ folds RBAR in (the one-token
-    // GEMV pair or the gemv-tier fused RBAR) and then applies the WRITE itself.
+    // One node: the WRITE kernel first and then the stages of the READ, unless the READ applies the WRITE itself:
+    // the decode DOWN_PROJ folds RBAR in (the one-token GEMV pair or the gemv-tier fused RBAR), or the 3-dispatch
+    // pipeline's gr_rbar fuses it (GR_RBAR_FUSED_WRITE).
     const bool gemv_pair = tc.wtype == 8 && runs_gemv_pair(p.rows, p.D, p.L, true, tc.write_gate);
     const bool fused_rbar = !gemv_pair && tc.wtype != 0 && runs_fused_rbar(p.rows, p.D, p.L, tc.wtype == 4, tc.write_gate);
-    const bool write_in_read = gemv_pair || fused_rbar;
     const auto read_stages = executed_stages(*separate_net, "read");
+    const bool rbar_fused_write =
+        !gemv_pair && !fused_rbar && std::find(read_stages.begin(), read_stages.end(), "RBAR") != read_stages.end();
+    const bool write_in_read = gemv_pair || fused_rbar || rbar_fused_write;
     std::vector<std::string> expected_stages;
     if (gemv_pair) {
         expected_stages = {"DOWN_GEMV", "UP_GEMV"};
@@ -1287,7 +1290,9 @@ TEST_P(gated_residual_write_read_test, matches_separate_write_and_read) {
         expected_stages = {"DOWN_PROJ", "UP_PROJ"};
     } else {
         expected_stages = read_stages;
-        expected_stages.insert(expected_stages.begin(), "WRITE");
+        if (!rbar_fused_write) {
+            expected_stages.insert(expected_stages.begin(), "WRITE");
+        }
     }
     if (write_in_read) {
         EXPECT_EQ(read_stages, expected_stages) << "the separate READ takes the same route";
@@ -1338,6 +1343,8 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            gr_write_read_case{0, 64, 32, true, 0},     // single kernel: rows > 4 * EUs
                                            gr_write_read_case{37, 64, 16, true, 0},    // scalar gr_read
                                            gr_write_read_case{1, 64, 32, true, 4},     // 4-bit gemv: fused-RBAR DOWN_PROJ applies the WRITE
+                                           gr_write_read_case{1, 256, 256, true, 4},   // compressed K-permuted decode (GR_KPERM=1)
+                                           gr_write_read_case{2, 256, 256, true, 4},   // compressed K-permuted 2-token MTP (GR_KPERM=1)
                                            gr_write_read_case{3, 64, 32, false, 4},    // the same without a write gate
                                            gr_write_read_case{0, 64, 32, true, 4},     // compressed predequantized single kernel: rows > 5 * EUs
                                            gr_write_read_case{7, 128, 32, true, 8},    // 8-bit gemv: DOWN_PROJ applies the WRITE

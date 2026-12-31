@@ -40,6 +40,9 @@
 // GR_RB_S subgroups per (branch, row): gws = [C * GR_RB_S * 16, rows, 1], lws = [C * GR_RB_S * 16, 1, 1].
 // GR_KPERM: Rbar is stored K-permuted for the 4-bit decode GEMMs (see GR_KP).
 // ---------------------------------------------------------------------------------------------------------------
+#ifndef GR_RBAR_FUSED_WRITE
+#define GR_RBAR_FUSED_WRITE 0
+#endif
 #if GR_KPERM
 #if GR_NV_CH != 8
     #error "gr_read_pipeline.cl: the K-permuted RBAR needs 128-half chunks"
@@ -47,13 +50,23 @@
 // lane l owns the halves 8 l .. 8 l + 7 of a chunk (not 16 v + l), so the K permutation (GR_KP) is a register swizzle
 #define GR_RB_LDU(P) as_ushort8(vload4(get_sub_group_local_id(), (const __global uint*)(P)))
 #define GR_RB_ST(P, O) vstore4(as_uint4(GR_F2U(8, O).s04152637), get_sub_group_local_id(), (__global uint*)(P))
+#define GR_RB_ST_PLAIN(P, U) vstore4(as_uint4(U), get_sub_group_local_id(), (__global uint*)(P))
 #else
 #define GR_RB_LDU(P) GR_BRU(GR_NV_CH, P)
 #define GR_RB_ST(P, O) GR_STF(GR_NV_CH, P, O)
+#define GR_RB_ST_PLAIN(P, U) CAT(GR_BW_, GR_NV_CH)(P, U)
 #endif
 #define GR_RB_LDF(P) GR_U2F(GR_NV_CH, GR_RB_LDU(P))
 REQD_SUB_GROUP_SIZE(16)
-KERNEL(gr_rbar)(const __global ushort* residual, const __global ushort* norm_weight, __global ushort* rbar_out, uint num_rows) {
+KERNEL(gr_rbar)(const __global ushort* residual,
+#if GR_RBAR_FUSED_WRITE
+                const __global ushort* sublayer_y,
+                const __global ushort* write_gate_in,
+                __global ushort* residual_out,
+#endif
+                const __global ushort* norm_weight,
+                __global ushort* rbar_out,
+                uint num_rows) {
     const uint sg = get_sub_group_id();
     const uint c = sg / GR_RB_S;
     const uint row = get_group_id(1);
@@ -64,6 +77,10 @@ KERNEL(gr_rbar)(const __global ushort* residual, const __global ushort* norm_wei
     const uint d_begin = (sg % GR_RB_S) * GR_NCHP * GR_CH;
     const size_t base = (size_t)row * GR_CD + c * GR_HIDDEN + d_begin;
     const uint gbase = c * GR_HIDDEN + d_begin;
+#if GR_RBAR_FUSED_WRITE
+    const size_t ybase = (size_t)row * GR_HIDDEN + d_begin;
+    const float wg = convert_float(as_half(write_gate_in[(size_t)row * GR_BRANCHES + c]));
+#endif
 
 #if GR_HIDDEN <= 4096
     // The subgroup's part of the branch row stays in registers: one read, normalized in place.
@@ -71,8 +88,15 @@ KERNEL(gr_rbar)(const __global ushort* residual, const __global ushort* norm_wei
     float sq = 0.0f;
 #pragma unroll
     for (uint i = 0; i < GR_NCHP; i++) {
-        r[i] = GR_RB_LDU(residual + base + i * GR_CH);
-        const GR_FT(GR_NV_CH) f = GR_U2F(GR_NV_CH, r[i]);
+        GR_UT(GR_NV_CH) ri = GR_RB_LDU(residual + base + i * GR_CH);
+        GR_FT(GR_NV_CH) f = GR_U2F(GR_NV_CH, ri);
+#if GR_RBAR_FUSED_WRITE
+        const GR_FT(GR_NV_CH) y = GR_RB_LDF(sublayer_y + ybase + i * GR_CH);
+        ri = GR_F2U(GR_NV_CH, f + wg * y);
+        GR_RB_ST_PLAIN(residual_out + base + i * GR_CH, ri);
+        f = GR_U2F(GR_NV_CH, ri);
+#endif
+        r[i] = ri;
         const GR_FT(GR_NV_CH) q = f * f;
         GR_ACC(GR_NV_CH, sq, q);
     }
@@ -114,7 +138,13 @@ KERNEL(gr_rbar)(const __global ushort* residual, const __global ushort* norm_wei
     // Wide branches: two passes over the subgroup's part of the row, the second one re-reads it from cache.
     float sq = 0.0f;
     for (uint d = 0; d < GR_NCHP * GR_CH; d += GR_CH) {
-        const GR_FT(GR_NV_CH) f = GR_RB_LDF(residual + base + d);
+        GR_FT(GR_NV_CH) f = GR_RB_LDF(residual + base + d);
+#if GR_RBAR_FUSED_WRITE
+        const GR_FT(GR_NV_CH) y = GR_RB_LDF(sublayer_y + ybase + d);
+        const GR_UT(GR_NV_CH) ru = GR_F2U(GR_NV_CH, f + wg * y);
+        GR_RB_ST_PLAIN(residual_out + base + d, ru);
+        f = GR_U2F(GR_NV_CH, ru);
+#endif
         const GR_FT(GR_NV_CH) q = f * f;
         GR_ACC(GR_NV_CH, sq, q);
     }
@@ -134,7 +164,11 @@ KERNEL(gr_rbar)(const __global ushort* residual, const __global ushort* norm_wei
 #endif
     const float inv_rms = native_rsqrt(sq * (1.0f / (float)GR_HIDDEN) + GR_EPS);
     for (uint d = 0; d < GR_NCHP * GR_CH; d += GR_CH) {
+#if GR_RBAR_FUSED_WRITE
+        const GR_FT(GR_NV_CH) f = GR_RB_LDF(residual_out + base + d);
+#else
         const GR_FT(GR_NV_CH) f = GR_RB_LDF(residual + base + d);
+#endif
         const GR_FT(GR_NV_CH) gain = GR_RB_LDF(norm_weight + gbase + d);
         const GR_FT(GR_NV_CH) o = (f * inv_rms) * gain;
         GR_RB_ST(rbar_out + base + d, o);
@@ -481,13 +515,22 @@ KERNEL(gr_down_proj_dpas)(const __global ushort* rbar,
 // Group of K32 slice s: W_inject has its own group size (GR_WI_GS32) in the write-gate tile
 #if GR_PRODUCE_WRITE_GATE
 #define GR_DN_GRP(s) (is_wgate ? GR_WQ_G(s, GR_WI_GS32) : GR_WQ_G(s, GR_WD_GS32))
+#define GR_DN_ONE_GRP_PER_CHUNK (GR_WD_GS32 >= (GR_WD_KCH / 32) && GR_WI_GS32 >= (GR_WD_KCH / 32))
 #else
 #define GR_DN_GRP(s) GR_WQ_G(s, GR_WD_GS32)
+#define GR_DN_ONE_GRP_PER_CHUNK (GR_WD_GS32 >= (GR_WD_KCH / 32))
 #endif
-// scale / zp of the groups of the chunk at KK (one entry per K32 slice); W_inject's [G, C] rows are too short for block reads
+#if GR_DN_ONE_GRP_PER_CHUNK
+#define GR_DN_SZ_N 1
+#define GR_DN_SZ_IDX(s) 0
+#else
+#define GR_DN_SZ_N (GR_WD_KCH / 32)
+#define GR_DN_SZ_IDX(s) (s)
+#endif
+// scale / zp of the groups of the chunk at KK (one entry per group in the chunk); W_inject's [G, C] rows are too short for block reads
 #define GR_DN_LDSZ(SC, ZP, KK)                                                                                  \
     unroll_for (uint j_ = 0; j_ < GR_NT; j_++) {                                                                \
-        unroll_for (uint s_ = 0; s_ < GR_WD_KCH / 32; s_++) {                                                   \
+        unroll_for (uint s_ = 0; s_ < GR_DN_SZ_N; s_++) {                                                       \
             const uint i_ = GR_DN_GRP(((KK) >> 5) + s_) * qn + nrow[j_];                                        \
             SC[j_][s_] = qs[i_];                                                                                \
             ZP[j_][s_] = GR_HAS_ZP ? qz[GR_WQ_BITS == 4 ? (i_ >> 1) : i_] : 0;                                  \
@@ -759,8 +802,8 @@ KERNEL(gr_down_proj_dpas)(
     }
 #endif
 #if GR_W_TYPE != GR_WT_F16 && !GR_WQ_FOLD
-    ushort scr[GR_NT][GR_WD_KCH / 32];
-    uchar zpr[GR_NT][GR_WD_KCH / 32];
+    ushort scr[GR_NT][GR_DN_SZ_N];
+    uchar zpr[GR_NT][GR_DN_SZ_N];
     GR_DN_LDSZ(scr, zpr, k_begin);
     uint zsh[GR_NT];
     unroll_for (uint j_ = 0; j_ < GR_NT; j_++) {
@@ -811,8 +854,8 @@ KERNEL(gr_down_proj_dpas)(
             GR_WQ_LOAD_RAW(rwn[j_], GR_WD_NRAW, brow[j_], kn);
         }
 #if GR_W_TYPE != GR_WT_F16 && !GR_WQ_FOLD
-        ushort scn[GR_NT][GR_WD_KCH / 32];
-        uchar zpn[GR_NT][GR_WD_KCH / 32];
+        ushort scn[GR_NT][GR_DN_SZ_N];
+        uchar zpn[GR_NT][GR_DN_SZ_N];
         GR_DN_LDSZ(scn, zpn, kn);
 #endif
 #if GR_APF && !GR_FUSED_RBAR
@@ -850,8 +893,8 @@ KERNEL(gr_down_proj_dpas)(
             const uint sl_ = (k >> 5) + s_;
             if ((sl_ + 1) % gs32 == 0 || sl_ + 1 == (k_end >> 5)) {
                 unroll_for (uint j_ = 0; j_ < GR_NT; j_++) {
-                    const float sc = convert_float(as_half(scr[j_][s_]));
-                    const float zz = GR_WQ_BIAS + (float)GR_WQ_ZPLD(zpr[j_][s_], zsh[j_]);
+                    const float sc = convert_float(as_half(scr[j_][GR_DN_SZ_IDX(s_)]));
+                    const float zz = GR_WQ_BIAS + (float)GR_WQ_ZPLD(zpr[j_][GR_DN_SZ_IDX(s_)], zsh[j_]);
                     unroll_for (uint m_ = 0; m_ < GR_MT; m_++) {
                         acc[j_ * GR_MT + m_] = fma((float8)(sc), fma((float8)(-zz), rs[m_], tq[j_ * GR_MT + m_]), acc[j_ * GR_MT + m_]);
                         tq[j_ * GR_MT + m_] = (float8)(0.0f);
@@ -876,7 +919,7 @@ KERNEL(gr_down_proj_dpas)(
                 rw[j_][i_] = rwn[j_][i_];
             }
 #if GR_W_TYPE != GR_WT_F16 && !GR_WQ_FOLD
-            unroll_for (uint s_ = 0; s_ < GR_WD_KCH / 32; s_++) {
+            unroll_for (uint s_ = 0; s_ < GR_DN_SZ_N; s_++) {
                 scr[j_][s_] = scn[j_][s_];
                 zpr[j_][s_] = zpn[j_][s_];
             }
@@ -1196,9 +1239,16 @@ KERNEL(gr_up_proj_dpas)(const __global ushort* t_in,
 #if GR_W_TYPE != GR_WT_U4 || !GR_KPERM || GR_LOWRANK % GR_WU_KCH != 0
     #error "gr_read_pipeline.cl: the branch-split UP_PROJ is the 4-bit decode kernel"
 #endif
-// scale / (bias + zp) of the groups of the chunk at KK (one entry per K32 slice) for the subgroup's branch
+#if GR_WU_GS32 >= (GR_WU_KCH / 32)
+#define GR_UPB_SZ_N 1
+#define GR_UPB_SZ_IDX(s) 0
+#else
+#define GR_UPB_SZ_N (GR_WU_KCH / 32)
+#define GR_UPB_SZ_IDX(s) (s)
+#endif
+// scale / (bias + zp) of the groups of the chunk at KK for the subgroup's branch
 #define GR_UPB_LDSZ(SC, ZZ, KK)                                                                                 \
-    unroll_for (uint s_ = 0; s_ < GR_WU_KCH / 32; s_++) {                                                       \
+    unroll_for (uint s_ = 0; s_ < GR_UPB_SZ_N; s_++) {                                                          \
         const uint zb_ = GR_WQ_G(((KK) >> 5) + s_, GR_WU_GS32) * GR_CD + cb * GR_HIDDEN + d0;                    \
         SC[s_] = convert_float(as_half(intel_sub_group_block_read_us(w_scale + zb_)));                          \
         ZZ[s_] = GR_WQ_BIAS + (float)GR_WQ_ZPAT(w_zp, zb_ + lane);                                              \
@@ -1235,16 +1285,16 @@ KERNEL(gr_up_proj_dpas)(const __global ushort* t_in,
     // the raw bytes and scale / zp of the next chunk are in flight while the current one is consumed
     uint rw[GR_WU_NRAW];
     GR_WQ_LOAD_RAW(rw, GR_WU_NRAW, brow, 0);
-    float scf[GR_WU_KCH / 32];
-    float zzf[GR_WU_KCH / 32];
+    float scf[GR_UPB_SZ_N];
+    float zzf[GR_UPB_SZ_N];
     GR_UPB_LDSZ(scf, zzf, 0);
     for (uint k = 0; k < GR_LOWRANK; k += GR_WU_KCH) {
 #if GR_WU_KCH < GR_LOWRANK
         uint rwn[GR_WU_NRAW];
         const uint kn = min(k + GR_WU_KCH, (uint)(GR_LOWRANK - GR_WU_KCH));
         GR_WQ_LOAD_RAW(rwn, GR_WU_NRAW, brow, kn);
-        float scn[GR_WU_KCH / 32];
-        float zzn[GR_WU_KCH / 32];
+        float scn[GR_UPB_SZ_N];
+        float zzn[GR_UPB_SZ_N];
         GR_UPB_LDSZ(scn, zzn, kn);
 #endif
         unroll_for (uint s_ = 0; s_ < GR_WU_KCH / 32; s_++) {
@@ -1262,7 +1312,7 @@ KERNEL(gr_up_proj_dpas)(const __global ushort* t_in,
             const uint sl_ = (k >> 5) + s_;
             if ((sl_ + 1) % GR_WU_GS32 == 0 || sl_ + 1 == GR_LOWRANK / 32) {
                 unroll_for (uint m_ = 0; m_ < GR_MT; m_++) {
-                    acc[m_] = fma((float8)(scf[s_]), fma((float8)(-zzf[s_]), rs[m_], tq[m_]), acc[m_]);
+                    acc[m_] = fma((float8)(scf[GR_UPB_SZ_IDX(s_)]), fma((float8)(-zzf[GR_UPB_SZ_IDX(s_)]), rs[m_], tq[m_]), acc[m_]);
                     tq[m_] = (float8)(0.0f);
                     rs[m_] = (float8)(0.0f);
                 }
@@ -1272,7 +1322,7 @@ KERNEL(gr_up_proj_dpas)(const __global ushort* t_in,
         unroll_for (uint i_ = 0; i_ < GR_WU_NRAW; i_++) {
             rw[i_] = rwn[i_];
         }
-        unroll_for (uint s_ = 0; s_ < GR_WU_KCH / 32; s_++) {
+        unroll_for (uint s_ = 0; s_ < GR_UPB_SZ_N; s_++) {
             scf[s_] = scn[s_];
             zzf[s_] = zzn[s_];
         }
