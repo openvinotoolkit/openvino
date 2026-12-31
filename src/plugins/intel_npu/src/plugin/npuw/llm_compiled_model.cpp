@@ -42,6 +42,7 @@
 #include "npuw_transformations/shrink_sliding_window_kv_cache.hpp"
 #include "npuw_transformations/slice_out_embeds.hpp"
 #include "npuw_transformations/split_kvcache_into_blocks.hpp"
+#include "npuw_transformations/unroll_shared_query_pooling.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/greater.hpp"
 #include "openvino/op/ops.hpp"
@@ -1001,6 +1002,10 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // decide whether the regular-tile mask-skipping optimization is safe for that layer.
     ov::npuw::DetectAttentionMask().run_on_model(kvcache_model);
     ov::npuw::log_detected_masks(kvcache_model);
+
+    // Attention pooling with a learned query (e.g. of the looped layer states in Inkling) takes NPU compiler
+    // minutes per subgraph in its batched MatMul form. No-op for models without it.
+    ov::npuw::UnrollSharedQueryPooling().run_on_model(kvcache_model);
 
     const bool is_per_layer_inputs_model = has_per_layer_inputs(kvcache_model);
     // Gemma-4 E2B/E4B cross-group KV sharing models benefit the most from shrinking the SWA KV
