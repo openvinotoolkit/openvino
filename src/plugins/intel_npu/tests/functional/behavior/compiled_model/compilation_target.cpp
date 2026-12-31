@@ -118,11 +118,11 @@ public:
     }
 
     void SetUp() override {
+        target_device = GetParam();
         SKIP_IF_CURRENT_TEST_IS_DISABLED();
         OVCompiledModelPropertiesBase::SetUp();
-        deviceName = GetParam();
 
-        const auto devices = core.get_available_devices();
+        const auto devices = core->get_available_devices();
         const bool hasNpu = std::any_of(devices.begin(), devices.end(), [](const std::string& device) {
             return device.rfind(ov::test::utils::DEVICE_NPU, 0) == 0;
         });
@@ -130,10 +130,10 @@ public:
             GTEST_SKIP() << "No NPU device is available";
         }
 
-        const std::string architecture = core.get_property(deviceName, ov::device::architecture);
+        const std::string architecture = core->get_property(target_device, ov::device::architecture);
         devicePlatform = ov::intel_npu::Platform::standardize(architecture);
 
-        targets = core.get_property(deviceName, ov::offline_compilation_targets);
+        targets = core->get_property(target_device, ov::offline_compilation_targets);
         ASSERT_FALSE(targets.empty()) << "The compiler does not list any offline compilation target";
 
         const auto it = std::find_if(targets.begin(), targets.end(), [this](const std::string& target) {
@@ -168,21 +168,20 @@ protected:
     // The result of the model compiled online, for the attached device, with the compiler-in-plugin.
     // An exception thrown by the helpers below fails the test that called them.
     ov::Tensor referenceOutput(const ov::Tensor& input) {
-        ov::CompiledModel online =
-            core.compile_model(model, deviceName, {ov::intel_npu::compiler_type(ov::intel_npu::CompilerType::PLUGIN)});
+        ov::CompiledModel online = core->compile_model(model,
+                                                       target_device,
+                                                       {ov::intel_npu::compiler_type(ov::intel_npu::CompilerType::PLUGIN)});
         return infer(online, input);
     }
 
     ov::CompiledModel compileForTarget(const std::string& target) {
-        return core.compile_model(model, deviceName, ov::compilation_target(target));
+        return core->compile_model(model, target_device, ov::compilation_target(target));
     }
 
-    std::string deviceName;
+    // `core` (the one of the PluginCache), `model` and `target_device` are inherited from the base classes
     std::string devicePlatform;
     std::string deviceTarget;
     std::vector<std::string> targets;
-    std::shared_ptr<ov::Model> model;
-    ov::Core core;
 };
 
 // compile for the target of the device -> export -> import on the device -> infer: same result as an online compile
@@ -198,7 +197,7 @@ TEST_P(CompilationTargetImportTests, CompileExportImportAndInfer) {
     ASSERT_GT(artifact.str().size(), 0u);
 
     ov::CompiledModel imported;
-    OV_ASSERT_NO_THROW(imported = core.import_model(artifact, deviceName));
+    OV_ASSERT_NO_THROW(imported = core->import_model(artifact, target_device));
 
     ov::Tensor actual;
     OV_ASSERT_NO_THROW(actual = infer(imported, input));
@@ -219,13 +218,13 @@ TEST_P(CompilationTargetImportTests, ReExportedImportedModelRuns) {
     std::stringstream secondArtifact;
     {
         ov::CompiledModel imported;
-        OV_ASSERT_NO_THROW(imported = core.import_model(firstArtifact, deviceName));
+        OV_ASSERT_NO_THROW(imported = core->import_model(firstArtifact, target_device));
         OV_ASSERT_NO_THROW(imported.export_model(secondArtifact));
     }
     ASSERT_GT(secondArtifact.str().size(), 0u);
 
     ov::CompiledModel reimported;
-    OV_ASSERT_NO_THROW(reimported = core.import_model(secondArtifact, deviceName));
+    OV_ASSERT_NO_THROW(reimported = core->import_model(secondArtifact, target_device));
 
     ov::Tensor actual;
     OV_ASSERT_NO_THROW(actual = infer(reimported, input));
@@ -241,7 +240,7 @@ TEST_P(CompilationTargetImportTests, CompatibilityCheckSupportsTargetOfTheDevice
     ASSERT_FALSE(requirements.empty());
 
     ov::CompatibilityCheck result = ov::CompatibilityCheck::NOT_APPLICABLE;
-    OV_ASSERT_NO_THROW(result = core.get_property(deviceName,
+    OV_ASSERT_NO_THROW(result = core->get_property(target_device,
                                                   ov::compatibility_check,
                                                   std::make_pair(ov::runtime_requirements.name(), requirements)));
     ASSERT_EQ(result, ov::CompatibilityCheck::SUPPORTED);
@@ -263,7 +262,7 @@ TEST_P(CompilationTargetImportTests, CompatibilityCheckRejectsTargetOfAnotherPla
     ASSERT_FALSE(requirements.empty());
 
     ov::CompatibilityCheck result = ov::CompatibilityCheck::NOT_APPLICABLE;
-    OV_ASSERT_NO_THROW(result = core.get_property(deviceName,
+    OV_ASSERT_NO_THROW(result = core->get_property(target_device,
                                                   ov::compatibility_check,
                                                   std::make_pair(ov::runtime_requirements.name(), requirements)));
     ASSERT_EQ(result, ov::CompatibilityCheck::UNSUPPORTED);
@@ -287,7 +286,7 @@ TEST_P(CompilationTargetImportTests, MultiBlobTargetReportsCompiledSupportedAndC
     std::vector<std::string> bundlesCompiled;
     std::optional<size_t> bundlesResolved;
     {
-        PluginLogCollector logs(core, deviceName);
+        PluginLogCollector logs(*core, target_device);
         ov::CompiledModel compiledForTarget = compileForTarget(deviceTarget);
         OV_ASSERT_NO_THROW(compiledForTarget.export_model(artifact));
         OV_ASSERT_NO_THROW(requirements = compiledForTarget.get_property(ov::runtime_requirements));
@@ -323,12 +322,12 @@ TEST_P(CompilationTargetImportTests, MultiBlobTargetReportsCompiledSupportedAndC
     // 2. What the device supports
     std::optional<size_t> deviceTiles;
     try {
-        deviceTiles = static_cast<size_t>(core.get_property(deviceName, ov::intel_npu::max_tiles));
+        deviceTiles = static_cast<size_t>(core->get_property(target_device, ov::intel_npu::max_tiles));
     } catch (const std::exception&) {
     }
     std::string fullName = "n/a";
     try {
-        fullName = core.get_property(deviceName, ov::device::full_name);
+        fullName = core->get_property(target_device, ov::device::full_name);
     } catch (const std::exception&) {
     }
     report("device: " + fullName + ", platform " + devicePlatform +
@@ -356,8 +355,8 @@ TEST_P(CompilationTargetImportTests, MultiBlobTargetReportsCompiledSupportedAndC
     std::vector<std::string> notDetermined;
     ov::CompiledModel imported;
     {
-        PluginLogCollector logs(core, deviceName);
-        OV_ASSERT_NO_THROW(imported = core.import_model(artifact, deviceName));
+        PluginLogCollector logs(*core, target_device);
+        OV_ASSERT_NO_THROW(imported = core->import_model(artifact, target_device));
         picked = logs.messagesWith("Importing schedule variant");
         notDetermined = logs.messagesWith("Could not determine which schedule variant the device supports");
     }
