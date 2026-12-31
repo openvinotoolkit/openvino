@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-31-16-27-04-000-52983912779",
+  "timestamp": "2026-12-31T16:27:04Z",
+  "run_id": "52983912779",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52983912779",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "c630920d46ec5c4ec81a987c794937491a4c495b",
+  "pr_number": "40166",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40166",
+  "author": "harshil-sri",
+  "category": "Flaky Test",
+  "title": "TF Keras GRU layer test test_keras_gru (elu activation, float64 input) fails on one CPU case with a single-element numeric mismatch vs TensorFlow",
+  "signature": "AssertionError: Comparing with Framework failed in test_keras_gru: single output element of CPU GRU result differs from TensorFlow reference beyond tolerance (non-FP32)|Flaky Test",
+  "signature_hash": "138bb464f154925e",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "TF FE layer tests: 1 failed (test_keras_gru elu, float64, units:2, flag2:True, flag1:False, use_bias:True, dropouts (0.0, 0.0)) with a single-element mismatch; 2092 passed, 120 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because the TensorFlow Layer Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "[gw4] [ 35%] FAILED ../../../home/runner/_work/openvino/openvino/install/tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_gru.py::TestKerasGru::test_keras_gru[ ie_device:CPU - precision: - flag2:True - flag1:False - use_bias:True - dropouts:(0.0, 0.0) - recurrent_activation:tanh - activation:elu - units:2 - input_type:<class 'numpy.float64'> - input_shapes:[[2, 3, 4]] ]",
+    "E       AssertionError: Comparing with Framework failed: ie_res={'output_0': array([[-1.0732422 ,  0.08557129], [-0.2841797 , -3.6601562 ]], dtype=float32)}; framework_res={'output_0': <tf.Tensor: shape=(2, 2), dtype=float32, numpy= array([[-1.0740771 ,  0.08504742], [-0.36572123, -3.660797  ]], dtype=float32)>}.",
+    "/home/runner/_work/openvino/openvino/install/tests/layer_tests/common/layer_test_class.py:111: AssertionError",
+    "= 1 failed, 2092 passed, 120 skipped, 22 xfailed, 23 xpassed, 234 warnings in 116.24s (0:01:56) ="
+  ],
+  "root_cause": "Only one of 1728 test_keras_gru cases failed in this run: the elu-activation, float64, units:2, flag1:False, flag2:True, use_bias:True case. Its output differs from the TensorFlow reference in a single element (-0.2842 vs -0.3657, abs diff about 0.082), and the other three elements agree within about 1e-3. That exceeds the non-FP32 tolerance of 5e-2 that the harness applies when the precision parameter is empty. The test seeds its float64 input (default_rng(233534)) but not the Keras weights, and the layer-test harness sets no TensorFlow seed, so each run draws different GRU weights. Of the 432 unique elu-activation variants in the same job, 431 passed, and the neighbouring flag combinations for this config also passed. This points to a rare, weight-dependent numeric outlier rather than a regression. The triggering commit 40166 only adds a PyTorch FE translator (src/frontends/pytorch/op/distance.cpp) and a PyTorch test, and does not touch the TensorFlow frontend or the GRU test. The commit is therefore unlikely to be causal. A deterministic CPU ELU-GRU precision issue cannot be fully excluded because the failing weights were not captured.",
+  "reproduction_steps": "Build OpenVINO with the TensorFlow frontend and install tests/layer_tests requirements, then run: pytest tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_gru.py --ie_device=CPU -k \"test_keras_gru and elu and float64\" -p no:cacheprovider. Because the weights are unseeded, repeat the run (for example 20 times) to hit the outlier. Expected: the failing case reports the same element mismatch.",
+  "recommended_actions": [
+    "Re-run the failing parametrization in a loop (about 20 runs with -k \"test_keras_gru and elu and float64\") to measure how often it reproduces.",
+    "Add a fixed TensorFlow seed (tf.random.set_seed / keras.utils.set_random_seed) in TestKerasGru.create_keras_gru_net so the failing weights are reproducible.",
+    "If it reproduces with a fixed seed, dump the failing model and compare the CPU GRU ELU path (reset_after=True, go_backwards=False) against the reference, then decide between a fix and a per-activation tolerance.",
+    "If it does not reproduce, treat it as a flaky numeric outlier and consider a tolerance review for ELU in GRU float64 cases."
+  ],
+  "prevention_strategies": "Seed the TensorFlow weight initialisers in layer tests so failures are reproducible from the test ID. Track weight-dependent outliers by parametrization so a single-case numeric miss is not mistaken for a regression in an unrelated frontend.",
+  "historical_context": "No earlier investigation mentions test_keras_gru in this database. Related numeric-mismatch pattern: da5b0923c1cd0777 (smoke_tf2_keras_lstm test_keras_lstm_flags_float32 small numeric mismatch vs TensorFlow, count 8, Flaky Test). The TF Keras Conv3DTranspose timeout (1c37e20d584db481) is a different failure in the same job."
+}

@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 283,
+  "total": 284,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2928,6 +2928,17 @@
       "category": "Flaky Test",
       "signature_hash": "9f9ea52f699d8da3",
       "commit_sha": "7c5b12703706602dce304108bcb1875d1fe7bc05"
+    },
+    {
+      "investigation_id": "2026-12-31-16-27-04-000-52983912779",
+      "run_id": "52983912779",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52983912779",
+      "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-31T16:27:04Z",
+      "title": "TF Keras GRU layer test test_keras_gru (elu activation, float64 input) fails on one CPU case with a single-element numeric mismatch vs TensorFlow",
+      "category": "Flaky Test",
+      "signature_hash": "138bb464f154925e",
+      "commit_sha": "c630920d46ec5c4ec81a987c794937491a4c495b"
     }
   ]
 }
