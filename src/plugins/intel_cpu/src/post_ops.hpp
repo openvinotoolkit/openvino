@@ -58,6 +58,7 @@ struct ActivationPostOp {
         soft_sign,
         erfinv,
         log,
+        is_inf,
     };
 
     ActivationPostOp(const Type type,
@@ -119,7 +120,6 @@ struct ScaleShiftPostOp {
         less,
         less_equal,
         is_finite,
-        is_inf,
         is_nan,
         bitwise_and,
         bitwise_not,
