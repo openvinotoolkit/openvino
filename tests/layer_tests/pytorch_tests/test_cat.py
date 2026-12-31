@@ -409,3 +409,40 @@ class TestCatAlignTypesPT(PytorchLayerTest):
         self._test(self.create_model_param_last(in_types), ["aten::cat", "prim::ListConstruct"],
                    ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"in_types": in_types}, trace_model=trace_model)
+
+
+class TestCatSplitComplex(PytorchLayerTest):
+    # torch.complex is converted to a ComplexTypeMark with separate real and imaginary inputs
+    def _prepare_input(self):
+        return (self.random.randn(3, 2), self.random.randn(3, 2))
+
+    def create_model(self, dim, mixed):
+        class aten_cat_split_complex(torch.nn.Module):
+            def __init__(self, dim):
+                super().__init__()
+                self.dim = dim
+
+            def forward(self, x, y):
+                c = torch.complex(x, y)
+                return torch.view_as_real(torch.cat([c, c], self.dim))
+
+        class aten_cat_split_and_packed_complex(torch.nn.Module):
+            def __init__(self, dim):
+                super().__init__()
+                self.dim = dim
+
+            def forward(self, x, y):
+                c = torch.complex(x, y)
+                packed = torch.view_as_complex(torch.stack([y, x], -1))
+                return torch.view_as_real(torch.cat([c, packed], self.dim))
+
+        model_class = aten_cat_split_and_packed_complex if mixed else aten_cat_split_complex
+        return model_class(dim), ["aten::complex", "aten::cat"]
+
+    @pytest.mark.parametrize("dim", [0, 1, -1])
+    @pytest.mark.parametrize("mixed", [False, True])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_cat_split_complex(self, dim, mixed, ie_device, precision, ir_version):
+        self._test(*self.create_model(dim, mixed), ie_device, precision, ir_version, freeze_model=False)

@@ -30,7 +30,7 @@ OutputVector translate_unsqueeze(const NodeContext& context) {
             dim = context.mark_node(std::make_shared<v0::Convert>(dim, element::i32));
         }
 
-        auto data = complex->get_input_source_output(0);
+        auto data = complex->get_data();
 
         auto one = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {1}));
 

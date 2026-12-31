@@ -73,10 +73,9 @@ OutputVector translate_cat_common(const NodeContext& context,
             axis -= 1;
         for (const auto& elem : list_elems) {
             // Remove complex type marks
-            auto elem_node = elem.get_node_shared_ptr();
-            PYTORCH_OP_CONVERSION_CHECK(as_type_ptr<ComplexTypeMark>(elem_node),
-                                        "Mixing complex and non-complex is not supported in aten::cat.");
-            inputs_vec.push_back(elem_node->get_input_source_output(0));
+            auto complex = as_type_ptr<ComplexTypeMark>(elem.get_node_shared_ptr());
+            PYTORCH_OP_CONVERSION_CHECK(complex, "Mixing complex and non-complex is not supported in aten::cat.");
+            inputs_vec.push_back(complex->get_data());
         }
     } else {
         inputs_vec = OutputVector(list_elems.begin(), list_elems.end());

@@ -91,7 +91,7 @@ OutputVector translate_slice_common(const NodeContext& context,
     if (const auto complex = as_type_ptr<ComplexTypeMark>(data.get_node_shared_ptr())) {
         auto rank = std::get<1>(get_shape_rank(context, data, true));
         dim = normalize_axis(context, dim, rank);
-        data = complex->get_input_source_output(0);
+        data = complex->get_data();
         Output<Node> slice = context.mark_node(std::make_shared<v8::Slice>(data, start, end, step, dim));
         return {context.mark_node(std::make_shared<ComplexTypeMark>(slice, slice.get_element_type()))};
     } else {
