@@ -4257,3 +4257,72 @@ TEST(prepare_buffer_fusing, crop_dynamic_split_form_explicit_axis_stays_in_place
         }
     }
 }
+
+namespace {
+void run_crop_byxf_to_bfyx_reorder_padding_test(int32_t channel_offset) {
+    auto& engine = get_test_engine();
+    constexpr int32_t C = 3;
+    constexpr int32_t H = 8;
+    constexpr int32_t W = 8;
+
+    auto src_mem = engine.allocate_memory({{1, C, H, W}, data_types::f32, format::byxf});
+    auto wei_mem = engine.allocate_memory({{1, 1, 1, 1}, data_types::f32, format::bfyx});
+
+    // Fill src_mem directly in byxf layout so producer and crop naturally stay in byxf.
+    std::vector<float> src_byxf_data(C * H * W);
+    for (int32_t y = 0; y < H; ++y) {
+        for (int32_t x = 0; x < W; ++x) {
+            for (int32_t c = 0; c < C; ++c) {
+                src_byxf_data[(y * W + x) * C + c] = static_cast<float>((c + 1) * 100 + y * W + x);
+            }
+        }
+    }
+    set_values(src_mem, src_byxf_data);
+    set_values(wei_mem, {1.0f});
+
+    // Replicates the byxf -> in-place crop (F=1) -> optimized reorder(byxf -> bfyx) -> bfyx consumer pattern.
+    // Before prepare_buffer_fusing, remove_redundant_reorders marks reorder(byxf->bfyx) as
+    // can_be_optimized(true) because F=1 with pad=0 makes byxf and bfyx compatible.
+    // Once crop becomes in-place with feature padding, byxf and bfyx are no longer compatible.
+    topology topo;
+    topo.add(input_layout("src", {{1, C, H, W}, data_types::f32, format::byxf}),
+             data("wei", wei_mem),
+             activation("producer", input_info("src"), activation_func::linear, activation_additional_params{1.0f, 0.0f}),
+             crop("slice", input_info("producer"), tensor(batch(1), feature(1), spatial(W, H)), tensor(batch(0), feature(channel_offset), spatial(0, 0))),
+             reorder("to_bfyx", input_info("slice"), format::bfyx, data_types::f32),
+             convolution("out", input_info("to_bfyx"), "wei", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+
+    auto cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"producer", {format::byxf, "", impl_types::ocl}}, {"out", {format::bfyx, "", impl_types::ocl}}}));
+
+    network net(engine, topo, cfg);
+    ASSERT_TRUE(net.get_primitive("slice")->can_be_optimized());
+    ASSERT_EQ(net.get_primitive("slice")->get_node().get_output_layout().format, format::byxf);
+    const auto& slice_users = net.get_primitive("slice")->get_node().get_users();
+    ASSERT_EQ(slice_users.size(), 1u);
+    ASSERT_TRUE(slice_users.front()->is_type<reorder>()) << "user=" << slice_users.front()->id();
+
+    net.set_input_data("src", src_mem);
+    auto outputs = net.execute();
+
+    mem_lock<float> out(outputs.at("out").get_memory(), get_test_stream());
+    ASSERT_EQ(out.size(), static_cast<size_t>(H * W));
+    for (int32_t y = 0; y < H; ++y) {
+        for (int32_t x = 0; x < W; ++x) {
+            const float expected = src_byxf_data[(y * W + x) * C + channel_offset];
+            ASSERT_NEAR(out[y * W + x], expected, 1e-4f) << "offset=" << channel_offset << " y=" << y << " x=" << x;
+        }
+    }
+    ASSERT_FALSE(slice_users.front()->can_be_optimized());
+}
+}  // namespace
+
+TEST(prepare_buffer_fusing, crop_byxf_to_bfyx_reorder_unoptimized_on_lower_feature_padding) {
+    run_crop_byxf_to_bfyx_reorder_padding_test(/*channel_offset=*/2);
+}
+
+TEST(prepare_buffer_fusing, crop_byxf_to_bfyx_reorder_unoptimized_on_upper_feature_padding) {
+    run_crop_byxf_to_bfyx_reorder_padding_test(/*channel_offset=*/0);
+}
