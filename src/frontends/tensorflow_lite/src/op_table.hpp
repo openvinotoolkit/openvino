@@ -29,6 +29,7 @@ TFL_OP_CONVERTER(conv2d);
 TFL_OP_CONVERTER(conv3d);
 TFL_OP_CONVERTER(depthwise_conv2d);
 TFL_OP_CONVERTER(dequantize);
+TFL_OP_CONVERTER(dynamic_update_slice);
 TFL_OP_CONVERTER(embedding_lookup);
 TFL_OP_CONVERTER(fully_connected);
 TFL_OP_CONVERTER(gather);
