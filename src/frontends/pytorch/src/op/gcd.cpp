@@ -14,6 +14,7 @@
 #include "openvino/op/not_equal.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_logical_or.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/openvino.hpp"
 #include "utils.hpp"
@@ -47,12 +48,10 @@ Output<Node> compute_gcd(const NodeContext& context, const Output<Node>& x, cons
     auto new_x = context.mark_node(std::make_shared<v1::Select>(condition, y_input, x_input));
     auto new_y = context.mark_node(std::make_shared<v1::Select>(condition, mod, zero));
 
-    Output<Node> axes = zero_i32;
-    const auto cond_rank = condition->get_output_partial_shape(0).rank();
-    if (!cond_rank.is_static() || cond_rank.get_length() != 1) {
-        axes = get_node_axes_range(context, condition);
-    }
-    auto reduced_condition = context.mark_node(std::make_shared<v1::ReduceLogicalOr>(condition, axes));
+    auto flat_shape = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {-1}));
+    auto reshaped_condition = context.mark_node(std::make_shared<v1::Reshape>(condition, flat_shape, false));
+    auto axis = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
+    auto reduced_condition = context.mark_node(std::make_shared<v1::ReduceLogicalOr>(reshaped_condition, axis));
 
     auto body =
         std::make_shared<Model>(OutputVector{new_x, new_y, reduced_condition}, ParameterVector{x_input, y_input});
@@ -64,7 +63,7 @@ Output<Node> compute_gcd(const NodeContext& context, const Output<Node>& x, cons
     loop->set_merged_input(y_input, y, new_y);
 
     auto gcd_output = loop->get_iter_value(new_x, -1);
-    return context.mark_node(gcd_output.get_node_shared_ptr());
+    return context.mark_node(std::make_shared<v0::Abs>(gcd_output));
 }
 }  // namespace
 
