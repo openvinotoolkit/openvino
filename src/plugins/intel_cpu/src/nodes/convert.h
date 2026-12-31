@@ -22,6 +22,9 @@ namespace ov::intel_cpu::node {
 
 class Convert : public Node {
 public:
+    [[nodiscard]] bool updatesDependOnInputsOnly() const override {
+        return true;
+    }
     Convert(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context);
     Convert(const Shape& shape,
             const ov::element::Type& inPrc,

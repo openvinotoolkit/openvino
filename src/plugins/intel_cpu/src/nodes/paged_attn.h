@@ -20,6 +20,9 @@ namespace ov::intel_cpu::node {
 
 class PagedAttention : public Node {
 public:
+    [[nodiscard]] bool updatesDependOnInputsOnly() const override {
+        return !m_hasScore && !m_has_adaptive_rkv_diversity_output;
+    }
     PagedAttention(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context);
 
     void getSupportedDescriptors() override {}

@@ -22,6 +22,9 @@ namespace ov::intel_cpu::node {
 
 class QKVProjection : public Node {
 public:
+    [[nodiscard]] bool updatesDependOnInputsOnly() const override {
+        return true;
+    }
     QKVProjection(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context);
 
     void getSupportedDescriptors() override {}

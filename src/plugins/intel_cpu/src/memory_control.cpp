@@ -612,6 +612,7 @@ void NetworkMemoryControl::releaseMemory() {
     for (auto&& item : m_controlUnits) {
         item->releaseMemory();
     }
+    m_releaseCount++;
 }
 
 std::vector<std::pair<std::string, MemoryStatistics>> NetworkMemoryControl::dumpStatistics() const {

@@ -490,13 +490,23 @@ public:
     // but this requires changes in all the nodes. Since moving to a numa node right before an execute
     // is a temprorary solution, do it this way for now.
     void executeStatic(const dnnl::stream& strm, int numaId = -1);
-    void updateShapes();
+    // returns true if the node needed shape inference, i.e. its inputs changed since the last update
+    bool updateShapes();
     void updateDynamicParams();
     void invalidateDynamicPreparationCache() noexcept;
-    void executeDynamic(const dnnl::stream& strm, int numaId = -1);
+    // True if updateShapes() and updateDynamicParams() are no-ops and the output shapes stay the same as long as the
+    // input shapes and the values of the shape inference data dependent inputs are unchanged; for nodes with internal
+    // dynamism, that the output shapes they set in execute() depend on the input shapes only. Lets the graph skip
+    // both calls for nodes whose producers did not change.
+    virtual bool updatesDependOnInputsOnly() const {
+        return false;
+    }
+    void executeDynamic(const dnnl::stream& strm, int numaId = -1, bool inputsUpdated = true);
     virtual void redefineOutputMemory(const std::vector<VectorDims>& newOutputShapes);
     void redefineOutputMemory(size_t port, const VectorDims& new_output_shape) const;
     bool outputShapeDataDependency() const;
+    // the output shapes are only known after execute()
+    bool hasInternalDynamism() const;
 
     virtual void initSupportedPrimitiveDescriptors();
 
@@ -816,7 +826,8 @@ protected:
     std::vector<VectorDims> shapeInferGeneric(const std::vector<Shape>& shapes) const;
     virtual IShapeInfer::Result shapeInfer() const;
 
-    void execute(const dnnl::stream& strm, int numaId);
+    // inputsUpdated = false: the inputs did not change since the last execution (no need to record their dims)
+    void execute(const dnnl::stream& strm, int numaId, bool inputsUpdated = true);
     virtual void execute(const dnnl::stream& strm) = 0;
     // TODO [DS] : make pure after all nodes support dynamic shapes
     virtual void executeDynamicImpl([[maybe_unused]] const dnnl::stream& strm) {

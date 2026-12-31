@@ -44,6 +44,9 @@ struct FCTensorParallelConfig {
 
 class FullyConnected : public Node {
 public:
+    [[nodiscard]] bool updatesDependOnInputsOnly() const override {
+        return true;
+    }
     FullyConnected(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context);
 
     void getSupportedDescriptors() override {};

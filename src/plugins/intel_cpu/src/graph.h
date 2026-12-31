@@ -289,6 +289,52 @@ public:
         return m_outputNodesMemBlocks;
     }
 
+    /**
+     * Which dynamic nodes need updateShapes() / updateDynamicParams() in the current inference. Nodes that opted in
+     * (Node::updatesDependOnInputsOnly) are updated only if a graph input or a producer changed its output shapes;
+     * all other dynamic nodes are updated always, as are all nodes on the first inference and after a failure or
+     * a memory reallocation.
+     */
+    class ShapeUpdatePlan {
+    public:
+        void build(const std::vector<NodePtr>& executableNodes,
+                   const std::vector<NodePtr>& inputNodes,
+                   const std::vector<NodePtr>& outputNodes);
+        void begin(bool full);
+        [[nodiscard]] bool needsUpdate(size_t execIndex) const {
+            return m_update[execIndex] != 0;
+        }
+        void updated(size_t execIndex, bool inputsChanged) {
+            if (inputsChanged || (m_flags[execIndex] & AlwaysPropagate) != 0) {
+                markChildren(execIndex);
+            }
+        }
+        [[nodiscard]] bool built() const {
+            return m_built;
+        }
+
+    private:
+        enum Flags : uint8_t { Dynamic = 1, AlwaysUpdate = 2, AlwaysPropagate = 4 };
+        void markChildren(size_t execIndex) {
+            for (size_t i = m_childrenBegin[execIndex]; i < m_childrenBegin[execIndex + 1]; i++) {
+                m_update[m_children[i]] = 1;
+            }
+        }
+
+        std::vector<uint8_t> m_flags;  // per executable node
+        std::vector<uint8_t> m_update;
+        // executable children of each executable node: m_children[m_childrenBegin[i]..m_childrenBegin[i + 1])
+        std::vector<size_t> m_childrenBegin;
+        std::vector<size_t> m_children;
+        struct DynamicInput {
+            NodePtr node;
+            VectorDims lastDims;
+            std::vector<size_t> children;
+        };
+        std::vector<DynamicInput> m_inputs;
+        bool m_built = false;
+    };
+
     friend class GraphOptimizer;
 
 protected:
@@ -300,6 +346,8 @@ protected:
         graphNodes.clear();
         graphEdges.clear();
         m_executableSyncNodesInds.clear();
+        m_shapeUpdatePlan = {};
+        m_updateAllNodes = true;
     }
     Status status{Status::NotReady};
 
@@ -340,7 +388,10 @@ protected:
      * @params request  Current inference request, which is checked for cancelation
      * @params numaId   Numa Id to be used for an execution
      */
-    void ExecuteNodeWithCatch(const NodePtr& node, SyncInferRequest* request = nullptr, int numaId = -1) const;
+    void ExecuteNodeWithCatch(const NodePtr& node,
+                              SyncInferRequest* request = nullptr,
+                              int numaId = -1,
+                              bool inputsUpdated = true) const;
 
     /**
      * Execute a given \p node within \p request using \p numaId
@@ -349,7 +400,10 @@ protected:
      * @params request  Current inference request, which is checked for cancelation
      * @params numaId   Numa Id to be used for an execution
      */
-    void ExecuteNode(const NodePtr& node, SyncInferRequest* request = nullptr, int numaId = -1) const;
+    void ExecuteNode(const NodePtr& node,
+                     SyncInferRequest* request = nullptr,
+                     int numaId = -1,
+                     bool inputsUpdated = true) const;
 
     void InferStatic(SyncInferRequest* request, int numaId);
     template <typename UpdateStrategy>
@@ -374,6 +428,11 @@ private:
     // non-executable (optimized out) nodes, such as Input, Reshape, etc.
     std::vector<NodePtr> m_executableGraphNodes;
     std::vector<size_t> m_executableSyncNodesInds;
+    ShapeUpdatePlan m_shapeUpdatePlan;
+    // update all dynamic nodes in the next inference (first one, or the previous one failed)
+    bool m_updateAllNodes = true;
+    // GraphContext::memoryReleaseCount() seen by the last inference
+    size_t m_memoryReleaseCount = 0;
 
     GraphContext::CPtr m_context;
     dnnl::stream m_stream;
