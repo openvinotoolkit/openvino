@@ -212,10 +212,15 @@ DynamicPipeline::DynamicPipeline(const std::shared_ptr<ZeroInitStructsHolder>& i
     for (const auto& desc : _graph->get_metadata().outputs) {
         _logger.debug("Update tensor property for output desc index: %u", desc.indexUsedByDriver);
         const auto& tensor = output_tensors.at(io_index);
-        dynamicArguments.setArgumentProperties(desc.indexUsedByDriver,
-                                               tensor->data(),
-                                               tensor->get_shape(),
-                                               get_strides(*tensor));
+        if (tensor != nullptr) {
+            dynamicArguments.setArgumentProperties(desc.indexUsedByDriver,
+                                                   tensor->data(),
+                                                   tensor->get_shape(),
+                                                   get_strides(*tensor));
+        }
+        // Otherwise the output allocation was deferred (its real shape is only known after the first shape
+        // prediction): keep the placeholder arguments set by initArguments() (metadata max shape, null pointer)
+        // until prepare_outputs() allocates the real tensor and calls update_graph_arguments().
         ++io_index;
     }
     _logger.debug("Initialization completed");
