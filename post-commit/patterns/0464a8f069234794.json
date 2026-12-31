@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "Not enough CPU resources!|Infrastructure",
+  "signature_hash": "0464a8f069234794",
+  "title": "CPU functional tests: smoke_Model_Distribution_MatMul_BothTranspose (TENSOR_PARALLEL) fail with Not enough CPU resources error",
+  "category": "Infrastructure",
+  "count": 1,
+  "first_seen": "2026-12-31T03:14:48Z",
+  "last_seen": "2026-12-31T03:14:48Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52881941448"
+  ],
+  "affected_commits": [
+    "5f8dea690dd6a40c7f42ddd6bb86e4a1450357ec"
+  ],
+  "recent_timestamps": [
+    "2026-12-31T03:14:48Z"
+  ]
+}

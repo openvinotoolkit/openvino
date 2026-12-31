@@ -1,0 +1,39 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-31-03-14-48-711-52881941448",
+  "timestamp": "2026-12-31T03:14:48Z",
+  "run_id": "52881941448",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52881941448",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "5f8dea690dd6a40c7f42ddd6bb86e4a1450357ec",
+  "pr_number": null,
+  "pr_url": null,
+  "author": null,
+  "category": "Infrastructure",
+  "title": "CPU functional tests: smoke_Model_Distribution_MatMul_BothTranspose (TENSOR_PARALLEL) fail with Not enough CPU resources error",
+  "signature": "Not enough CPU resources!|Infrastructure",
+  "signature_hash": "0464a8f069234794",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "10 distinct gtest failures reported (12 counted): 7 smoke_Model_Distribution_MatMul_BothTranspose cases throw 'Not enough CPU resources!', 3 smoke_ScatterElementsUpdateOutOfRangeIndices cases do not throw ov::Exception"
+    }
+  ],
+  "key_errors": [
+    "[ RUN      ] smoke_Model_Distribution_MatMul_BothTranspose/MatMulLayerTest.Inference/IS=([]_[])_TS={(5)_(5)}_transpose_a=1_transpose_b=1_secondary_input_type=PARAMETER_modelType=f32_trgDev=CPU config=(ENABLE_TENSOR_PARALLEL, true; INFERENCE_NUM_THREADS, 1; MODEL_DISTRIBUTION_POLICY, TENSOR_PARALLEL; NUM_STREAMS, 1;)\nsrc/tests/functional/base_func_tests/src/base/ov_subgraph.cpp:97: Failure\nException from src/inference/src/cpp/core.cpp:117:\nException from src/inference/src/dev/plugin.cpp:54:\nException from src/inference/src/dev/threading/istreams_executor.cpp:189:\nNot enough CPU resources!",
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/scatter_elements_update.cpp:183: Failure\nExpected exception ov::Exception\n[  FAILED  ] smoke_ScatterElementsUpdateOutOfRangeIndices/ScatterElementsUpdateLayerCPUErrorConditionTest.ThrowsOnOutOfRangeIndices/i32_IS=[?.?]_[?.?]_[?.?]_TS=((2.2)_)_((2.2)_)_((2.2)_)__indices_values=(_1000.1.0.0)axis=0_idx_precision=i32",
+    "INFO:test_parallel_runner:passed test counter is: 165057; skipped: 16212; failed: 12; disabled: 16 (run: --workers=8, --gtest_filter=*smoke*, Intel CPU plugin func tests (parallel), runner aks-linux-8-cores-32gb)"
+  ],
+  "root_cause": "The 7 failing MatMul cases are all TENSOR_PARALLEL (MODEL_DISTRIBUTION_POLICY=TENSOR_PARALLEL, INFERENCE_NUM_THREADS=1, NUM_STREAMS=1) variants of the BothTranspose shape group. They fail in ov::threading::CPUStreamsExecutor (src/inference/src/dev/threading/istreams_executor.cpp:189), where the requested threads-per-processor-type total exceeds the CPU mapping the process sees. That throw is different from the 'No CPU resources available for reservation' path at line 163. The same run's NoTranspose, FirstTranspose and SecondTranspose TENSOR_PARALLEL cases passed, so this is not a blanket runner outage. The trigger is not proven from the logs: it could be CPU-reservation state left by models compiled earlier in the same test process, or the runner's CPU visibility under 8 parallel workers on an 8-core machine. Root cause needs human triage. The commit's changed files (PyTorch frontend and layer tests) do not touch CPU threading. PR 41688 merged at 2026-12-31T01:52Z has 2 changed files in those areas, but the commit-to-PR link could not be verified.",
+  "reproduction_steps": "Build ov_cpu_func_tests on Linux x86-64 and run: ./ov_cpu_func_tests --gtest_filter='smoke_Model_Distribution_MatMul_BothTranspose/*'. For the CI setup, run: python3 install/tests/functional_test_utils/layer_tests_summary/run_parallel.py -e install/tests/ov_cpu_func_tests -c install/tests/test_cache.lst -w install/tests -s suite -rf 0 -- --gtest_print_time=1 --gtest_filter=*smoke* (8 workers). Not verified locally: if the single-suite run passes, the failure depends on parallel contention or on test ordering in a shared process.",
+  "recommended_actions": [
+    "Reproduce with the single-suite gtest filter above and with the 8-worker parallel runner; compare results to decide between contention and state leakage.",
+    "Inspect src/inference/src/dev/threading/istreams_executor.cpp around lines 160-190 to see how proc_type_table is built and whether CPU reservation state persists across compiled models in one process.",
+    "Check whether the TENSOR_PARALLEL test instances (src/plugins/intel_cpu/tests/functional/shared_tests_instances/single_layer_tests/mat_mul.cpp, model_distribution_config) release earlier compiled models before compiling the next one.",
+    "Track the ScatterElements out-of-range failure under existing pattern c679b29f4fb1c2b4 (now 5 occurrences)."
+  ],
+  "prevention_strategies": "Add a unit test that compiles several TENSOR_PARALLEL models in one process and asserts that CPU reservation state is released between them. Keep CPU-resource-dependent tests out of the 8-worker smoke run, or give them an explicit resource limit.",
+  "historical_context": "No prior pattern for 'Not enough CPU resources!' exists in the post-commit knowledge base (first occurrence, signature 0464a8f069234794). Recurring related pattern c679b29f4fb1c2b4 (smoke_ScatterElementsUpdateOutOfRangeIndices, Code Issue) recurred in this run and is updated to count 5. Related earlier pattern c7d3b823733ac934 (smoke_ScatterUpdateGeneralPathOutOfRangeIndices) is not part of this run."
+}
