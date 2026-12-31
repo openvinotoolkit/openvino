@@ -664,3 +664,94 @@ TEST(remove_redundant_reorders, removed_mean_reorder_keeps_consumer_format_accur
     ASSERT_EQ(consumer.type()->calc_output_layouts(consumer, *consumer.get_kernel_impl_params())[0].format, format::bfyx);
     ASSERT_EQ(std::static_pointer_cast<const reorder>(topology.at("consumer"))->output_format, format::any);
 }
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+TEST(remove_redundant_reorders, keep_rank_lowering_reorder_before_quantize) {
+    // Topology (window partition of a vision transformer: a Reshape from 6D to 4D is lowered to a reorder):
+    // input(bfwzyx) -> permute(bfwzyx) -> reorder(bfyx) -> quantize(i8)
+    // fc_input(bfyx) -> fully_connected(oneDNN)
+    //
+    // Expectation:
+    // quantize kernels index the input with the coordinates of the output, so the reorder that merges the w, z and y
+    // dimensions must stay (remove_redundant_reorders). Otherwise quantize gets a 6D input and a 4D output.
+    // The fully_connected only keeps the oneDNN implementations enabled: reorder_inputs drops them for programs
+    // without oneDNN nodes, and with them enabled the reorder in front of quantize is removed.
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "the reorder in front of quantize is removed only with oneDNN implementations (supports_immad)";
+    }
+
+    auto input = engine.allocate_memory({ov::PartialShape{1, 2, 2, 3, 3, 16}, data_types::f16, format::bfwzyx});
+    auto fc_input = engine.allocate_memory({data_types::f16, format::bfyx, {2, 64, 1, 1}});
+    auto fc_weights = engine.allocate_memory({data_types::f16, format::bfyx, {32, 64, 1, 1}});
+
+    // x = (level + 0.5) / 127.5 is quantized to the level exactly with the ranges [-1, 1] -> [-128, 127] below.
+    auto get_level = [](size_t i) {
+        return static_cast<int>(i % 201) - 100;
+    };
+    std::vector<ov::float16> input_data(input->count());
+    for (size_t i = 0; i < input_data.size(); ++i) {
+        input_data[i] = ov::float16((static_cast<float>(get_level(i)) + 0.5f) / 127.5f);
+    }
+    set_values(input, input_data);
+    set_values(fc_input, std::vector<ov::float16>(fc_input->count(), ov::float16(1.f)));
+    set_values(fc_weights, std::vector<ov::float16>(fc_weights->count(), ov::float16(1.f)));
+
+    auto make_range = [&engine](float value) {
+        auto range = engine.allocate_memory({data_types::f16, format::bfyx, {1, 1, 1, 1}});
+        set_values<ov::float16>(range, {ov::float16(value)});
+        return range;
+    };
+
+    topology topology;
+    topology.add(input_layout("input", input->get_layout()));
+    topology.add(permute("permute", input_info("input"), {0, 1, 3, 2, 4, 5}));
+    topology.add(reorder("reorder", input_info("permute"), format::bfyx, data_types::f16));
+    topology.add(data("input_low", make_range(-1.f)));
+    topology.add(data("input_high", make_range(1.f)));
+    topology.add(data("output_low", make_range(-128.f)));
+    topology.add(data("output_high", make_range(127.f)));
+    topology.add(quantize("quantize",
+                          input_info("reorder"),
+                          input_info("input_low"),
+                          input_info("input_high"),
+                          input_info("output_low"),
+                          input_info("output_high"),
+                          256,
+                          data_types::i8));
+    topology.add(input_layout("fc_input", fc_input->get_layout()));
+    topology.add(data("fc_weights", fc_weights));
+    topology.add(fully_connected("fc", input_info("fc_input"), "fc_weights"));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+
+    auto prog = network.get_program();
+    ASSERT_EQ(prog->get_node("fc").get_preferred_impl_type(), impl_types::onednn);
+    auto& quantize_node = prog->get_node("quantize");
+    ASSERT_EQ(quantize_node.get_input_layout(0).get_rank(), quantize_node.get_output_layout().get_rank());
+
+    network.set_input_data("input", input);
+    network.set_input_data("fc_input", fc_input);
+    auto outputs = network.execute();
+
+    auto output = outputs.at("quantize").get_memory();
+    ASSERT_EQ(output->count(), input->count());
+    cldnn::mem_lock<int8_t, mem_lock_type::read> output_ptr(output, get_test_stream());
+    // permute {0, 1, 3, 2, 4, 5} swaps w and z: out(f, z, w, y, x) = in(f, w, z, y, x); reorder merges (z, w, y) into y.
+    for (size_t f = 0; f < 2; ++f) {
+        for (size_t w = 0; w < 2; ++w) {
+            for (size_t z = 0; z < 3; ++z) {
+                for (size_t y = 0; y < 3; ++y) {
+                    for (size_t x = 0; x < 16; ++x) {
+                        const size_t in_idx = (((f * 2 + w) * 3 + z) * 3 + y) * 16 + x;
+                        const size_t out_idx = (((f * 3 + z) * 2 + w) * 3 + y) * 16 + x;
+                        ASSERT_EQ(output_ptr[out_idx], get_level(in_idx)) << "f=" << f << " w=" << w << " z=" << z << " y=" << y << " x=" << x;
+                    }
+                }
+            }
+        }
+    }
+}
+#endif  // ENABLE_ONEDNN_FOR_GPU
