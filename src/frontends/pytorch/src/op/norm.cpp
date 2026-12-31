@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "openvino/core/validation_util.hpp"
 #include "openvino/decompositions/rms_norm.hpp"
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/abs.hpp"
@@ -34,6 +35,18 @@ namespace ov::frontend::pytorch::op {
 using namespace ov::op;
 
 namespace {
+// PyTorch reduces over all dimensions if dim is None or an empty list,
+// while Reduce operations with empty axes return their input unchanged.
+Output<Node> get_norm_axes(const NodeContext& context, size_t dim_idx, const Output<Node>& x) {
+    if (!context.input_is_none(dim_idx)) {
+        const auto dims = get_input_concat_if_list(context, dim_idx);
+        if (!ov::util::is_empty_constant_tensor(dims)) {
+            return dims;
+        }
+    }
+    return get_node_axes_range(context, x);
+}
+
 Output<Node> norm_vector(const NodeContext& context,
                          Output<Node> input_tensor,
                          Output<Node> dim,
@@ -117,12 +130,7 @@ OutputVector translate_norm(const NodeContext& context) {
     auto input_tensor = context.get_input(0);
     auto p_node_type = context.get_input_type(1);
     bool keep_dim = false;
-    Output<Node> dim;
-    if (context.input_is_none(2)) {
-        dim = get_node_axes_range(context, input_tensor);
-    } else {
-        dim = concat_list_construct(context.get_input(2));
-    }
+    const auto dim = get_norm_axes(context, 2, input_tensor);
     if (!context.input_is_none(3)) {
         keep_dim = context.const_input<bool>(3);
     }
@@ -185,14 +193,9 @@ OutputVector translate_linalg_vector_norm(const NodeContext& context) {
     if (!context.input_is_none(3)) {
         keep_dim = context.const_input<bool>(3);
     }
-    Output<Node> dim;
     Output<Node> result;
-    // If dim= None, x will be flattened before the norm is computed.
-    if (context.input_is_none(2)) {
-        dim = get_node_axes_range(context, x);
-    } else {
-        dim = concat_list_construct(context.get_input(2));
-    }
+    // If dim is None or empty, x will be flattened before the norm is computed.
+    const auto dim = get_norm_axes(context, 2, x);
     // dtype may be used to perform the computation in a more precise dtype. It is semantically equivalent to calling
     // linalg.vector_norm(x.to(dtype))
     x = apply_optional_dtype(context, 4, x);
@@ -299,13 +302,7 @@ OutputVector translate_frobenius_norm(const NodeContext& context) {
     num_inputs_check(context, 3, 4);
     auto x = context.get_input(0);
     bool keep_dim = context.const_input<bool>(2);
-    Output<Node> dim;
-    if (context.input_is_none(1)) {
-        dim = get_axes_range(context, 0);
-
-    } else {
-        dim = concat_list_construct(context.get_input(1));
-    }
+    const auto dim = get_norm_axes(context, 1, x);
     auto result = frobenius_norm(context, x, dim, keep_dim);
     if (!context.input_is_none(3)) {
         context.mutate_input(3, result);

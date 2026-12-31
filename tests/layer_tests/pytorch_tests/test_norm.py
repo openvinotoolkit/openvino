@@ -18,7 +18,7 @@ _FROBENIUS_NORM_DEPRECATED = version.parse(torch.__version__) >= version.parse("
 def _compute_out_shape(input_shape, dim, keepdim):
     """Return the output shape for a norm reduction given dim and keepdim."""
     ndim = len(input_shape)
-    if dim is None:
+    if dim is None or dim == ():
         return tuple(1 for _ in input_shape) if keepdim else ()
     dims = {dim % ndim} if isinstance(dim, int) else {d % ndim for d in dim}
     return tuple(
@@ -73,7 +73,7 @@ class TestNorm(PytorchLayerTest):
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.parametrize('p', [-1, 0, 1, 2, 2.5, float('inf'), float('-inf')])
-    @pytest.mark.parametrize('dim', [[0], [0, 1], [0, 1, 2]])
+    @pytest.mark.parametrize('dim', [(), [0], [0, 1], [0, 1, 2]])
     @pytest.mark.parametrize('keepdim', [True, False])
     def test_norm(self, ie_device, precision, ir_version, p, dim, keepdim):
         self._test(*self.create_model(p, dim, keepdim),
@@ -82,7 +82,7 @@ class TestNorm(PytorchLayerTest):
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.parametrize('p', [-1, 0, 1, 2, 2.5, float('inf'), float('-inf')])
-    @pytest.mark.parametrize('dim', [None, [0], [0, 1], [0, 1, 2]])
+    @pytest.mark.parametrize('dim', [None, (), [0], [0, 1], [0, 1, 2]])
     @pytest.mark.parametrize('keepdim', [None, True, False])
     def test_norm_tensor(self, ie_device, precision, ir_version, p, dim, keepdim):
         self._test(*self.create_model_tensor_norm(p, dim, keepdim),
@@ -138,7 +138,7 @@ class TestFrobeniusNorm(PytorchLayerTest):
 
     @pytest.mark.nightly
     @pytest.mark.precommit
-    @pytest.mark.parametrize('dim', [(1, ), (0, ), (-1, ), (0, 1), (1, 0)])
+    @pytest.mark.parametrize('dim', [(), (1, ), (0, ), (-1, ), (0, 1), (1, 0)])
     @pytest.mark.parametrize('keepdim', [True, False])
     @pytest.mark.parametrize("out", [False, True])
     @pytest.mark.parametrize("dtype", ["float32", "float64"])
@@ -210,7 +210,7 @@ class TestLinalgVectorNorm(PytorchLayerTest):
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.parametrize('p', [0, 1, 2, 2.5, float('inf'), float('-inf')])
-    @pytest.mark.parametrize('dim', [0, [0, 1], None])
+    @pytest.mark.parametrize('dim', [0, [0, 1], (), None])
     @pytest.mark.parametrize('keepdim', [True, False])
     @pytest.mark.parametrize("dtype", ["float32", None])
     @pytest.mark.parametrize("out", [True, False])
@@ -238,6 +238,7 @@ class TestLinalgVectorNormZeroOrder(PytorchLayerTest):
         ((2, 2, 3), 1),
         ((2, 2, 3), (0, 2)),
         ((2, 2, 3), None),
+        ((2, 2, 3), ()),
     ])
     @pytest.mark.parametrize("keepdim", [False, True])
     @pytest.mark.parametrize("dynamic_shapes", [False, True])
