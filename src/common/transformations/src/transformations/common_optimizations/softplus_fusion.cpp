@@ -43,6 +43,15 @@ SoftPlusFusion::SoftPlusFusion() {
             return false;
         }
 
+        // SoftPlus(x) keeps the shape of x, while Add broadcasts x against the constant. A single-element
+        // constant changes the output shape only when its rank exceeds the rank of x, so skip such cases.
+        // The check compares two matched nodes, so it cannot be expressed as a pattern predicate.
+        const auto& input_rank = exp_input.get_partial_shape().rank();
+        const auto constant_rank = static_cast<int64_t>(constant->get_shape().size());
+        if (constant_rank > 0 && (input_rank.is_dynamic() || input_rank.get_length() < constant_rank)) {
+            return false;
+        }
+
         auto softplus = std::make_shared<ov::op::v4::SoftPlus>(exp_input);
 
         softplus->set_friendly_name(m.get_match_root()->get_friendly_name());
