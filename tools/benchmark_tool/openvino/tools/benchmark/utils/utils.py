@@ -335,7 +335,8 @@ def parse_value_for_virtual_device(device, values_string):
             value = values_string.get(device)
             values_string.clear()
             values_string[device] = value
-    keys = values_string.keys()
+    if device in values_string and len(values_string) == 1:
+        return
     for key in list(values_string):
         if device not in list(values_string):
             values_string[device] = '{'
