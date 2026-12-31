@@ -272,6 +272,27 @@ const std::vector<ov::op::v4::Interpolate::CoordinateTransformMode> coordinateTr
         ov::op::v4::Interpolate::CoordinateTransformMode::ALIGN_CORNERS,
 };
 
+const std::vector<ShapeParams> shapeParams3D_LinearOnnx = {
+    {ov::op::v4::Interpolate::ShapeCalcMode::SCALES,
+     InputShape{{2, 18, 101}, {{2, 18, 101}}},
+     ov::test::utils::InputLayerType::CONSTANT,
+     ov::test::utils::InputLayerType::CONSTANT,
+     {{1.f, 1.f, 1.6f}},
+     {0, 1, 2}},
+    {ov::op::v4::Interpolate::ShapeCalcMode::SCALES,
+     InputShape{{-1, 18, -1}, {{1, 18, 7}, {2, 18, 11}}},
+     ov::test::utils::InputLayerType::CONSTANT,
+     ov::test::utils::InputLayerType::CONSTANT,
+     {{1.f, 1.f, 1.6f}},
+     {0, 1, 2}},
+    {ov::op::v4::Interpolate::ShapeCalcMode::SIZES,
+     InputShape{{2, 18, -1}, {{2, 18, 7}, {2, 18, 11}}},
+     ov::test::utils::InputLayerType::CONSTANT,
+     ov::test::utils::InputLayerType::CONSTANT,
+     {{2.f, 18.f, 31.f}},
+     {0, 1, 2}},
+};
+
 const std::vector<ov::op::v4::Interpolate::NearestMode> nearestModes_Smoke = {
         ov::op::v4::Interpolate::NearestMode::SIMPLE,
         ov::op::v4::Interpolate::NearestMode::ROUND_PREFER_FLOOR,
@@ -467,6 +488,21 @@ const auto interpolateCasesLinearOnnx_Full = ::testing::Combine(
         ::testing::ValuesIn(pads4D),
         ::testing::ValuesIn(pads4D),
         ::testing::ValuesIn(cubeCoefs));
+
+INSTANTIATE_TEST_SUITE_P(smoke_InterpolateLinearOnnx3D_Layout_Test, InterpolateLayerGPUTest,
+        ::testing::Combine(
+            ::testing::Combine(
+                ::testing::Values(ov::op::v4::Interpolate::InterpolateMode::LINEAR_ONNX),
+                ::testing::ValuesIn(coordinateTransformModes_Smoke),
+                ::testing::ValuesIn(defNearestModes),
+                ::testing::ValuesIn(antialias),
+                ::testing::Values(std::vector<size_t>{0, 0, 0}),
+                ::testing::Values(std::vector<size_t>{0, 0, 0}),
+                ::testing::ValuesIn(cubeCoefs)),
+            ::testing::ValuesIn(shapeParams3D_LinearOnnx),
+            ::testing::Values(ov::element::f32, ov::element::f16),
+            ::testing::Bool()),
+    InterpolateLayerGPUTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_InterpolateLinearOnnx_Layout_Test, InterpolateLayerGPUTest,
         ::testing::Combine(
