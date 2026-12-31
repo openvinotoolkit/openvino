@@ -35,9 +35,9 @@ namespace {
 constexpr int64_t max_single_token_rows = 4;
 
 // Several query rows stay on the multi-token kernels where the single-token stages are not exact for them:
-// per-channel compressed KV needs the micro kernel, every key partition adds the sink to its softmax sum,
-// the finalization stage merges at most get_max_partitions_num() partitions, and the query's local memory is K wide
-// while its loads and the output reduction use the V width. A transposed V is read by the sdpa_ocl multi-token stage
+// per-channel compressed KV needs the micro kernel, and the query's local memory is K wide while its loads and the
+// output reduction use the V width. A sink and more than get_max_partitions_num() key partitions are handled by the
+// single-token stages but verified for one row only. A transposed V is read by the sdpa_ocl multi-token stage
 // (or the one-row opt stage), never by the key-partitioned stage for several rows.
 bool single_token_supports_query_rows(const RuntimeParams& params) {
     return !SDPAOpt::has_per_channel_compressed_kv(params) && !SDPABase::has_transposed_v(params) &&

@@ -19,11 +19,18 @@ ov::Output<ov::Node> rope(ov::pass::NodeRegistry& reg,
                           const ov::Output<ov::Node>& cos,
                           const ov::Output<ov::Node>& sin,
                           int64_t half_head_size) {
-    // Split x along the last axis into two equal halves of size `half_head_size`.
-    auto split_axis = reg.make<ov::op::v0::Constant>(ov::element::i64, ov::Shape{}, std::vector<int64_t>{-1});
     auto split_lengths = reg.make<ov::op::v0::Constant>(ov::element::i64,
                                                         ov::Shape{2},
                                                         std::vector<int64_t>{half_head_size, half_head_size});
+    return rope(reg, x, cos, sin, split_lengths);
+}
+
+ov::Output<ov::Node> rope(ov::pass::NodeRegistry& reg,
+                          const ov::Output<ov::Node>& x,
+                          const ov::Output<ov::Node>& cos,
+                          const ov::Output<ov::Node>& sin,
+                          const ov::Output<ov::Node>& split_lengths) {
+    auto split_axis = reg.make<ov::op::v0::Constant>(ov::element::i64, ov::Shape{}, std::vector<int64_t>{-1});
     auto halves = reg.make<ov::op::v1::VariadicSplit>(x, split_axis, split_lengths)->outputs();
     const auto& first_half = halves[0];
     const auto& second_half = halves[1];
