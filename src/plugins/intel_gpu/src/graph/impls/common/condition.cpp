@@ -130,12 +130,14 @@ struct condition_impl : typed_primitive_impl<condition> {
                 const auto& dep_info = instance.dependencies().at(mem_idx);
                 const primitive_id& dep_base_id = dep_info.first->id();
                 primitive_id lookup_key = dep_base_id;
-                if (dep_info.second != 0)
+                if (dep_info.second != 0) {
                     lookup_key += ".out" + std::to_string(dep_info.second);
+                }
 
                 auto mapping = branch.input_map.find(mem_idx);
-                if (mapping == branch.input_map.end())
+                if (mapping == branch.input_map.end()) {
                     continue;
+                }
                 const primitive_id& input_internal_id = mapping->second.internal_id;
 
                 auto mem_ptr = instance.input_memory_ptr(mem_idx);

@@ -1258,8 +1258,9 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
     const bool is_nms = get_node().is_type<non_max_suppression>() || get_node().is_type<multiclass_nms>();
     bool output_0_bound_to_external_memory = false;
     if (try_bind_remote_permute_output(actual_layouts[0])) {
-        if (!is_nms)
+        if (!is_nms) {
             return;
+        }
         output_0_bound_to_external_memory = true;
     }
 

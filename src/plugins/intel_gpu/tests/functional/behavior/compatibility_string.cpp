@@ -97,10 +97,10 @@ TEST_F(CompatibilityStringGPU, PreviousBlobLayoutRequirementsAreUnsupported) {
     auto erase_pos = blob_version;
     auto erase_len = blob_len;
     if (erase_pos + erase_len < requirements.size() && requirements[erase_pos + erase_len] == ';') {
-        // Prefer erasing the trailing delimiter: "blob=3;"
+        // Prefer erasing the trailing delimiter: "blob=5;"
         ++erase_len;
     } else if (erase_pos > 0 && requirements[erase_pos - 1] == ';') {
-        // Otherwise erase the leading delimiter: ";blob=3"
+        // Otherwise erase the leading delimiter: ";blob=5"
         --erase_pos;
         ++erase_len;
     }
