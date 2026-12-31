@@ -61,8 +61,15 @@ std::shared_ptr<ov::Model> RoPETestFlux::build_rope_flux(int batch,
                                                          int seq_length,
                                                          int num_head,
                                                          int ndims,
-                                                         ov::element::Type element_type) {
-    auto x = std::make_shared<ov::opset1::Parameter>(element_type, PartialShape{batch, num_head, seq_length, ndims});
+                                                         ov::element::Type element_type,
+                                                         bool transpose_input) {
+    const auto input_shape = transpose_input ? PartialShape{batch, seq_length, num_head, ndims}
+                                             : PartialShape{batch, num_head, seq_length, ndims};
+    auto input = std::make_shared<ov::opset1::Parameter>(element_type, input_shape);
+    ov::Output<ov::Node> x = input;
+    if (transpose_input) {
+        x = std::make_shared<ov::op::v1::Transpose>(input, makeConst(element::i64, ov::Shape({4}), {0, 2, 1, 3}));
+    }
     auto t_cos = std::make_shared<ov::opset1::Parameter>(element_type, PartialShape{1, 1, seq_length, ndims});
     auto t_sin = std::make_shared<ov::opset1::Parameter>(element_type, PartialShape{1, 1, seq_length, ndims});
 
@@ -84,7 +91,7 @@ std::shared_ptr<ov::Model> RoPETestFlux::build_rope_flux(int batch,
     auto y2 = std::make_shared<ov::op::v1::Multiply>(x3, t_sin);
     auto y = std::make_shared<ov::op::v1::Add>(y1, y2);
 
-    return std::make_shared<ov::Model>(ov::OutputVector{y}, ov::ParameterVector{x, t_cos, t_sin});
+    return std::make_shared<ov::Model>(ov::OutputVector{y}, ov::ParameterVector{input, t_cos, t_sin});
 }
 
 void RoPETestFlux::generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) {
@@ -115,6 +122,14 @@ void RoPETestFlux::generate_inputs(const std::vector<ov::Shape>& targetInputStat
 }
 
 void RoPETestFlux::SetUp() {
+    init(false);
+}
+
+void RoPETestFluxTranspose::SetUp() {
+    init(true);
+}
+
+void RoPETestFlux::init(bool transpose_input) {
     const auto& [element_type, _targetDevice] = this->GetParam();
     targetDevice = _targetDevice;
 
@@ -124,12 +139,14 @@ void RoPETestFlux::SetUp() {
     const size_t ndims = 128;
     const size_t num_head = 24;
 
+    const auto input_shape =
+        transpose_input ? ov::Shape{batch, seq_length, num_head, ndims} : ov::Shape{batch, num_head, seq_length, ndims};
     std::vector<InputShape> input_shapes = {
-        {{batch, num_head, seq_length, ndims}, {{batch, num_head, seq_length, ndims}}},
+        {input_shape, {input_shape}},
         {{1, 1, seq_length, ndims}, {{1, 1, seq_length, ndims}}},
         {{1, 1, seq_length, ndims}, {{1, 1, seq_length, ndims}}}};
     init_input_shapes(input_shapes);
-    function = build_rope_flux(batch, -1, num_head, ndims, element_type);
+    function = build_rope_flux(batch, -1, num_head, ndims, element_type, transpose_input);
 }
 
 std::string RoPETestFlux::getTestCaseName(const testing::TestParamInfo<rope_params>& obj) {

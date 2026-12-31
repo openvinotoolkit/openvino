@@ -21,14 +21,22 @@ private:
                                                int seq_length,
                                                int num_head,
                                                int ndims,
-                                               ov::element::Type element_type);
+                                               ov::element::Type element_type,
+                                               bool transpose_input);
 
 protected:
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
     void SetUp() override;
+    void init(bool transpose_input);
 
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<rope_params>& obj);
+};
+
+// The input is [batch, seq_length, num_head, ndims], transposed before RoPE.
+class RoPETestFluxTranspose : public RoPETestFlux {
+protected:
+    void SetUp() override;
 };
 
 class RoPETestQwenVL : public SubgraphBaseTest, public testing::WithParamInterface<rope_params_qwenvit> {
