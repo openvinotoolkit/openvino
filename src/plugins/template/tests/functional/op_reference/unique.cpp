@@ -104,6 +104,57 @@ TEST_P(ReferenceUniqueLayerTest, CompareWithHardcodedRefs) {
     Exec();
 }
 
+class ReferenceUniqueEmptyLayerTest : public testing::Test, public CommonReferenceTest {
+protected:
+    void run_case(const Shape& shape,
+                  const std::shared_ptr<op::v0::Constant>& axis,
+                  bool sorted,
+                  const Shape& expected_shape,
+                  const std::vector<int64_t>& indices = {},
+                  const std::vector<int64_t>& reverse_indices = {},
+                  const std::vector<int64_t>& counts = {}) {
+        const auto data = std::make_shared<op::v0::Parameter>(element::f32, shape);
+        const auto unique = axis ? std::make_shared<op::v10::Unique>(data, axis, sorted)
+                                 : std::make_shared<op::v10::Unique>(data, sorted);
+        function = std::make_shared<Model>(unique, ParameterVector{data});
+        inputData = {ov::Tensor(element::f32, shape)};
+
+        const auto index_tensor = [](const std::vector<int64_t>& values) {
+            return values.empty() ? ov::Tensor(element::i64, Shape{0}) : CreateTensor(element::i64, values);
+        };
+        refOutData = {ov::Tensor(element::f32, expected_shape),
+                      index_tensor(indices),
+                      index_tensor(reverse_indices),
+                      index_tensor(counts)};
+        Exec();
+    }
+};
+
+TEST_F(ReferenceUniqueEmptyLayerTest, empty_no_axis) {
+    for (const auto& shape : {Shape{0}, Shape{2, 0, 3}}) {
+        for (const bool sorted : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "shape=" << shape << ", sorted=" << sorted);
+            run_case(shape, nullptr, sorted, Shape{0});
+        }
+    }
+}
+
+TEST_F(ReferenceUniqueEmptyLayerTest, empty_axis) {
+    for (const int64_t axis : {1, -2}) {
+        for (const bool sorted : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "axis=" << axis << ", sorted=" << sorted);
+            run_case(Shape{2, 0, 3}, make_axis(axis), sorted, Shape{2, 0, 3});
+        }
+    }
+}
+
+TEST_F(ReferenceUniqueEmptyLayerTest, nonempty_axis_with_empty_slices) {
+    for (const bool sorted : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "sorted=" << sorted);
+        run_case(Shape{2, 0, 3}, make_axis(0), sorted, Shape{1, 0, 3}, {0}, {0, 0}, {2});
+    }
+}
+
 template <typename T>
 std::vector<T> flatten(std::initializer_list<std::vector<T>> test_cases) {
     using std::begin;
