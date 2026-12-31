@@ -163,7 +163,7 @@ std::tuple<uint64_t, uint64_t, std::optional<uint32_t>> Graph::write_blob(
     }
 
     const auto& [sizeWithPadding, blobHash] =
-        utils::write_blob(ov::Tensor(ov::element::Type_t::u8, ov::Shape{blobSize}, blobRawPtr), sink, true);
+        utils::write_blob(ov::Tensor(ov::element::Type_t::u8, ov::Shape{blobSize}, blobRawPtr), sink, computeHash);
 
     return {blobSize, sizeWithPadding, blobHash};
 }

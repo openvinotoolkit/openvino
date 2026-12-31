@@ -612,6 +612,10 @@ private:
         // Unsupported sections have been already skipped.
         std::vector<SectionID>& priority_queue = schedules_pack_info_section->get_priority_queue();
         std::map<SectionID, SectionID>& main_to_inits = schedules_pack_info_section->get_main_to_inits();
+        // TODO should remove the check and print a warning instead?
+        OPENVINO_ASSERT(priority_queue.size() == 1 || m_runtime_requirements.has_value(),
+                        "No runtime requirements found. The runtime requirements are required to select the correct "
+                        "compiler schedule to import from the bundle");
 
         for (auto priority_queue_it = priority_queue.begin(); priority_queue_it != priority_queue.end();
              ++priority_queue_it) {

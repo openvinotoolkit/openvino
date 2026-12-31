@@ -6,13 +6,19 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
+#include <optional>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "openvino/runtime/allocator.hpp"
 #include "openvino/runtime/hsm_writer.hpp"
 #include "openvino/runtime/tensor.hpp"
+#include "openvino/util/memory.hpp"
 
 namespace intel_npu {
 
@@ -80,7 +86,7 @@ inline std::pair<uint64_t, std::optional<uint32_t>> write_blob(const ov::Tensor&
                                                                const ov::runtime::hsm::SectionSink& sink,
                                                                const bool computeHash = false) {
     const size_t blobSize = blob.get_byte_size();
-    if (blobSize > std::numeric_limits<std::streamsize>::max()) {
+    if (blobSize > static_cast<size_t>(std::numeric_limits<std::streamsize>::max())) {
         OPENVINO_THROW("Blob size is too large to be represented on a std::streamsize!");
     }
     sink(ov::util::MemoryView(reinterpret_cast<const std::byte*>(blob.data()), blobSize));
@@ -88,7 +94,8 @@ inline std::pair<uint64_t, std::optional<uint32_t>> write_blob(const ov::Tensor&
     std::optional<uint32_t> blobHash = std::nullopt;
     if (computeHash) {
         blobHash = 1171117u;
-        for (const uint8_t* it = blob.data<const uint8_t>(); it != blob.data<const uint8_t>() + blobSize; ++it) {
+        const auto* blobPtr = blob.data<const uint8_t>();
+        for (const uint8_t* it = blobPtr; it != blobPtr + blobSize; ++it) {
             blobHash = ((blobHash.value() << 7) + blobHash.value()) + static_cast<uint32_t>(*it);
         }
     }

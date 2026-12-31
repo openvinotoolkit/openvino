@@ -171,8 +171,8 @@ std::optional<std::shared_ptr<ISection>> CompilerSchedulesPackInfoSection::decod
         return std::nullopt;
     }
     offset += sizeof(main_to_inits_size);
-    // Every entry should have at least one main schedule ID and a size (the number of init schedules). Thus 2 *
-    // sizeof(uint16_t)
+    // Every entry should have at least one main schedule section ID and one inits section ID, thus "2 *
+    // sizeof(uint16_t)"
     if (main_to_inits_size * (2 * sizeof(uint16_t)) > section_length - offset) {
         logger.error("The size of the main to inits schedules mapping exceeds the remaining section size");
         return std::nullopt;
@@ -201,7 +201,7 @@ std::optional<std::shared_ptr<ISection>> CompilerSchedulesPackInfoSection::decod
             return std::nullopt;
         }
         if (main_ids_in_queue.contains(inits_section_id_value)) {
-            logger.error("The ID %" PRIu16 "was used as both main and init schedule ID", section_id_value);
+            logger.error("The ID %" PRIu16 " was used as both main and init schedule ID", inits_section_id_value);
             return std::nullopt;
         }
 
