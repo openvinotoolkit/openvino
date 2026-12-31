@@ -203,6 +203,21 @@ public:
     }
 };
 
+// The same model, exported and imported, as when it is loaded from the model cache.
+class InitGraphStatefulImportedModel : public InitGraphStatefulModel {
+protected:
+    void compile_model() override {
+        InitGraphStatefulModel::compile_model();
+        std::stringstream blob;
+        compiledModel.export_model(blob);
+        compiledModel = core->import_model(blob, targetDevice, configuration);
+    }
+};
+
+TEST_P(InitGraphStatefulImportedModel, CompareWithRefs) {
+    run();
+}
+
 TEST_P(InitGraphStatefulModel, CompareWithRefs) {
     run();
 }
@@ -628,6 +643,11 @@ const std::vector<bool> readValueAssginDirectPair = {true, false};
 const auto testParams_smoke = ::testing::Combine(
     ::testing::ValuesIn(inputShapes),
     ::testing::ValuesIn(readValueAssginDirectPair));
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulImportedModel,
+                         testParams_smoke,
+                         InitGraphStatefulImportedModel::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
                          InitGraphStatefulModel,
