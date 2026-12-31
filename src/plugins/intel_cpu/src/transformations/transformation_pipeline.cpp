@@ -25,9 +25,7 @@
 #include "nodes/rms_norm.h"
 #include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/descriptor/tensor.hpp"
-#if defined(SNIPPETS_LIBXSMM_TPP) || (!defined(OPENVINO_ARCH_ARM64) && !defined(OPENVINO_ARCH_RISCV64))
-#    include "openvino/core/except.hpp"
-#endif
+#include "openvino/core/except.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_input.hpp"
@@ -69,6 +67,7 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/gated_residual.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/group_conv.hpp"
 #include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/matmul.hpp"
@@ -90,11 +89,15 @@
 // Common transformations
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/node_registry.hpp"
+#include "openvino/pass/pattern/matcher.hpp"
+#include "openvino/pass/pattern/op/label.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
+#include "openvino/pass/pattern/op/pattern.hpp"
+#include "openvino/pass/pattern/op/predicate.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/pass/validate.hpp"
-#include "ov_ops/gather_compressed.hpp"
 #include "selective_build.h"
 #include "transformations/common_optimizations/activations_scaling.hpp"
 #include "transformations/common_optimizations/add_fake_quantize_fusion.hpp"
@@ -175,7 +178,6 @@
 #include "transformations/op_conversions/unique_decomposition.hpp"
 #include "transformations/opset_conversions/convert_opset2_to_opset1.hpp"
 #include "transformations/paged_attention/convert_pagedattn_inputs.hpp"
-#include "transformations/rt_info/disable_constant_folding.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
 #include "transformations/rt_info/original_precision_attribute.hpp"
 #include "transformations/smart_reshape/matmul_sr.hpp"
@@ -409,21 +411,18 @@ ov::pass::pattern::op::Predicate is_gather_scale_const_only() {
             if (target_inputs.empty()) {
                 return false;
             }
-            for (const auto& target_input : target_inputs) {
+            const auto is_supported_target_input = [&is_gather_scale_input](const ov::Input<ov::Node>& target_input) {
                 if (is_gather_scale_input(target_input)) {
-                    continue;
+                    return true;
                 }
                 const auto* scale_conv = ov::as_type<ov::op::v0::Convert>(target_input.get_node());
                 if (!scale_conv || scale_conv->get_output_element_type(0) != ov::element::f32) {
                     return false;
                 }
                 const auto conv_inputs = scale_conv->output(0).get_target_inputs();
-                if (conv_inputs.empty() ||
-                    !std::all_of(conv_inputs.begin(), conv_inputs.end(), is_gather_scale_input)) {
-                    return false;
-                }
-            }
-            return true;
+                return !conv_inputs.empty() && std::ranges::all_of(conv_inputs, is_gather_scale_input);
+            };
+            return std::ranges::all_of(target_inputs, is_supported_target_input);
         },
         "is_gather_scale_const_only");
 }

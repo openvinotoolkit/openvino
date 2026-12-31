@@ -7,6 +7,8 @@
 #include <partitioned_mem_blk.h>
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +24,7 @@
 
 #include "common/cpu_memcpy.h"
 #include "cpu_memory.h"
+#include "cpu_parallel.hpp"
 #include "cpu_types.h"
 #include "edge.h"
 #include "graph_context.h"
@@ -54,7 +57,7 @@
 #if defined(__linux__)
 #    include <sys/mman.h>
 #    include <sys/syscall.h>
-#    include <sys/uio.h>
+#    include <sys/uio.h>  // NOLINT(misc-include-cleaner)
 #    include <unistd.h>
 
 #    include <array>
@@ -77,7 +80,7 @@ constexpr size_t kParallelPrefetchThreshold = 512U;
 
 size_t get_os_page_size() {
     static const size_t page_size = []() {
-        const long ps = sysconf(_SC_PAGESIZE);
+        const auto ps = sysconf(_SC_PAGESIZE);
         return (ps > 0 && (ps & (ps - 1)) == 0) ? static_cast<size_t>(ps) : size_t{4096};
     }();
     return page_size;
@@ -105,7 +108,7 @@ void advise_random_once(const void* ptr, size_t bytes, std::atomic<const void*>&
     const size_t ps = get_os_page_size();
     const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~(ps - 1);
     const uintptr_t end = (reinterpret_cast<uintptr_t>(ptr) + bytes + ps - 1) & ~(ps - 1);
-    (void)madvise(reinterpret_cast<void*>(start), end - start, MADV_RANDOM);
+    (void)madvise(std::bit_cast<void*>(start), end - start, MADV_RANDOM);
     advised_ptr.store(ptr, std::memory_order_relaxed);
 }
 
@@ -115,7 +118,7 @@ struct SelfPidFd {
     std::atomic<bool> enabled{false};
 
     SelfPidFd() {
-        const long r = syscall(SYS_pidfd_open, getpid(), 0);
+        const auto r = syscall(SYS_pidfd_open, getpid(), 0);
         if (r >= 0) {
             fd = static_cast<int>(r);
             enabled.store(true, std::memory_order_relaxed);
@@ -147,7 +150,7 @@ void advise_willneed_batch(const struct iovec* iovs, size_t count) {
 #    if defined(SYS_pidfd_open) && defined(SYS_process_madvise)
     auto& self = get_self_pidfd();
     if (self.enabled.load(std::memory_order_relaxed)) {
-        const long r = syscall(SYS_process_madvise, self.fd, iovs, count, MADV_WILLNEED, 0U);
+        const auto r = syscall(SYS_process_madvise, self.fd, iovs, count, MADV_WILLNEED, 0U);
         if (r >= 0) {
             return;
         }
@@ -165,7 +168,7 @@ void advise_willneed_batch(const struct iovec* iovs, size_t count) {
 
 inline bool is_page_resident(uintptr_t page_start, size_t ps) {
     unsigned char vec = 0;
-    return mincore(reinterpret_cast<void*>(page_start), ps, &vec) == 0 && (vec & 1U) != 0U;
+    return mincore(std::bit_cast<void*>(page_start), ps, &vec) == 0 && (vec & 1U) != 0U;
 }
 
 // Prefetches cold pages across all (b, j) lookups while keeping the caller's parallel_for2d dispatch intact
@@ -182,9 +185,9 @@ bool prefetch_large_table(const CpuParallelPtr& cpu_parallel,
                           bool canPrefetchData,
                           const uint8_t* scaleBase,
                           bool canPrefetchScale,
-                          DataRangeFn&& dataRangeFn,
-                          ScaleRangeFn&& scaleRangeFn,
-                          ProcessElemFn&& processElem) {
+                          const DataRangeFn& dataRangeFn,
+                          const ScaleRangeFn& scaleRangeFn,
+                          const ProcessElemFn& processElem) {
     const size_t total_indices = beforeBatchSize * specIndicesSize;
     if (total_indices <= 1U || (!canPrefetchData && !canPrefetchScale)) {
         return false;
@@ -250,7 +253,7 @@ bool prefetch_large_table(const CpuParallelPtr& cpu_parallel,
         }
         auto prefetch_slice = [&](size_t s_begin, size_t s_end) {
             std::array<uintptr_t, kPrefetchDedupSlots> seen{};
-            std::array<struct iovec, kPrefetchBatchIovs> iovs;
+            std::array<struct iovec, kPrefetchBatchIovs> iovs{};
             size_t niov = 0;
 
             auto enqueue = [&](const uint8_t* base, size_t off, size_t len) {
@@ -267,7 +270,7 @@ bool prefetch_large_table(const CpuParallelPtr& cpu_parallel,
                     }
                     seen[slot] = start;
                 }
-                iovs[niov].iov_base = reinterpret_cast<void*>(start);
+                iovs[niov].iov_base = std::bit_cast<void*>(start);
                 iovs[niov].iov_len = span;
                 ++niov;
                 if (niov == kPrefetchBatchIovs) {
@@ -1022,7 +1025,7 @@ void Gather::execCompressedLowBit() {
                     bool cond3 = have_scalar_scale && cond2;
                     if (cond3) {
                         processed = true;
-                        const float cur_scale = static_cast<float>(scale[0]);
+                        const auto cur_scale = static_cast<float>(scale[0]);
                         for (; p < srcIdx + afterAxisSize; p++) {
                             pdst[dst_idx] = static_cast<OUT_TYPE>((getLowBit(srcData, p) - zp[0]) * cur_scale);
                             dst_idx++;
@@ -1030,7 +1033,7 @@ void Gather::execCompressedLowBit() {
                     } else if (cond1 || cond2) {
                         processed = true;
                         for (; p < srcIdx + afterAxisSize; p += scale_group_size) {
-                            const float cur_scale = static_cast<float>(scale[p / scale_group_size]);
+                            const auto cur_scale = static_cast<float>(scale[p / scale_group_size]);
                             const auto& cur_zp = cond2 ? zp[0] : zp[p / zp_group_size];
                             for (size_t g = p; g < p + scale_group_size; g++) {
                                 pdst[dst_idx] = static_cast<OUT_TYPE>((getLowBit(srcData, g) - cur_zp) * cur_scale);
@@ -1148,7 +1151,7 @@ void Gather::execCompressed8Bit() {
                     bool cond3 = have_scalar_scale && cond2;
                     if (cond3) {
                         processed = true;
-                        const float cur_scale = static_cast<float>(scale[0]);
+                        const auto cur_scale = static_cast<float>(scale[0]);
                         for (; p < srcIdx + afterAxisSize; p++) {
                             pdst[dst_idx] = static_cast<OUT_TYPE>((static_cast<float>(srcData[p]) - zp[0]) * cur_scale);
                             dst_idx++;
@@ -1156,7 +1159,7 @@ void Gather::execCompressed8Bit() {
                     } else if (cond1 || cond2) {
                         processed = true;
                         for (; p < srcIdx + afterAxisSize; p += scale_group_size) {
-                            const float cur_scale = static_cast<float>(scale[p / scale_group_size]);
+                            const auto cur_scale = static_cast<float>(scale[p / scale_group_size]);
                             const auto& cur_zp = cond2 ? zp[0] : zp[p / zp_group_size];
                             for (size_t g = p; g < p + scale_group_size; g++) {
                                 pdst[dst_idx] =
