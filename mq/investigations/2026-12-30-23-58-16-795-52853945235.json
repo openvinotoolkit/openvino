@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-30-23-58-16-795-52853945235",
+  "timestamp": "2026-12-30T23:58:16Z",
+  "run_id": "52853945235",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52853945235",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41763",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41763",
+  "author": "BaibhavKundu2005",
+  "category": "Configuration",
+  "title": "Conformance Pack Artifacts fails - tar file changed as we read it",
+  "signature": "tar file changed as we read it|Configuration",
+  "signature_hash": "c0643d23262bbd29",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Conformance (API)",
+      "conclusion": "failure",
+      "symptom": "Pack Conformance Artifacts step exits 1: tar reports conformance_artifacts.tar.gz 'file changed as we read it' while packing its own output directory"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because Conformance (API) failed (downstream only)"
+    }
+  ],
+  "key_errors": [
+    "tar: conformance_artifacts.tar.gz: file changed as we read it",
+    "conformance_artifacts.tar.gz (listed as an input member of the archive, job-163637687302.log line 4891)",
+    "##[error]Process completed with exit code 1.",
+    "tar -cvf - * | pigz > ${CONFORMANCE_ARTIFACTS_DIR}/conformance_artifacts.tar.gz"
+  ],
+  "root_cause": "The Pack Conformance Artifacts step in .github/workflows/ubuntu_22.yml (API matrix entry, around line 324) runs 'tar -cvf - * | pigz > ${CONFORMANCE_ARTIFACTS_DIR}/conformance_artifacts.tar.gz' inside CONFORMANCE_ARTIFACTS_DIR. The archive is written into the directory it packs. The pipeline's two sides run concurrently: pigz creates conformance_artifacts.tar.gz while bash expands '*' for tar. When the expansion happens after the file exists, tar lists the archive as an input and reports it as changed while reading. GNU tar exits 1 on that warning, and bash runs with -e -o pipefail, so the step fails. The conformance run itself completed (719 passed, 14 skipped, report written), so the test results are not the cause. The PR's ONNX FE changes do not touch this path. The ERROR lines about the 'bin' pattern and 'exited with code 0' in the log are unrelated noise.",
+  "reproduction_steps": "N/A - timing-dependent race on the CI runner. It can be exercised locally by running 'tar -cvf - * | pigz > out.tar.gz' in a directory where out.tar.gz is written into that same directory and the directory holds many files; tar may then warn 'file changed as we read it'.",
+  "recommended_actions": [
+    "In .github/workflows/ubuntu_22.yml, fix both Pack Conformance Artifacts steps (OP around line 297, API around line 324): exclude the archive from its own input, for example 'tar -cvf - --exclude=conformance_artifacts.tar.gz * | pigz > ...', or write the archive outside CONFORMANCE_ARTIFACTS_DIR and move it in after tar exits.",
+    "Do not mask the failure with '|| true' or a blanket warning suppression; that would also hide real packing errors.",
+    "Audit the other workflows that use 'tar -cvf - * | pigz > <dir>' (for example linux_conditional_compilation.yml, linux_sanitizers.yml, dev_cpu_linux_snippets_libxsmm.yml, job_build_linux.yml) and confirm that none writes its archive into the directory it packs."
+  ],
+  "prevention_strategies": "Never write an archive into the directory it packs. Pack from a staging directory or exclude the output path explicitly. Review new 'tar ... * | pigz >' steps for this pattern.",
+  "historical_context": "Pattern c0643d23262bbd29 had 4 earlier occurrences recorded (first 2026-07-28, last 2026-08-27; PRs 37656, 37016, 37080). This run makes the count 5. Earlier records name the job Conformance (OP); this run failed in Conformance (API). The signature is job-agnostic, so both are counted together. No prior remediation is recorded in the pattern record."
+}
