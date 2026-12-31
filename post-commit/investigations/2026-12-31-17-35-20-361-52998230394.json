@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-31-17-35-20-361-52998230394",
+  "timestamp": "2026-12-31T17:35:20Z",
+  "run_id": "52998230394",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52998230394",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "8e1a40c21a92753a996e5cfca9cf18a1532dd233",
+  "pr_number": "41338",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41338",
+  "author": null,
+  "category": "Network",
+  "title": "Artifact upload fails with FinalizeArtifact ECONNREFUSED after content upload completes",
+  "signature": "Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "0c33a04c2cbe783c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Upload OpenVINO js package step fails: FinalizeArtifact ECONNREFUSED after the 35880466-byte blob upload and SHA256 digest completed"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because the Build job failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-31T17:30:49.1288040Z Uploaded bytes 35880466\n2026-12-31T17:30:49.2067888Z Finished uploading artifact content to blob storage!\n2026-12-31T17:30:49.2069260Z SHA256 digest of uploaded artifact is 501998bc657fd8561116f742c63dcd1c569040b119cfb00cf43fa08dcc95f173\n2026-12-31T17:30:49.2070861Z Finalizing artifact upload\n2026-12-31T17:30:49.2282795Z ##[error]Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED",
+    "2026-12-31T17:30:46.5646142Z Artifact openvino_wheels has been successfully uploaded! Final size is 283786537 bytes. Artifact ID is 18346404105"
+  ],
+  "root_cause": "The 'Upload OpenVINO js package' step (ababushk/upload-artifact pinned to ebc7d74ace101c08868aed05dba2aaf274b9a2c7, job_build_linux.yml lines 481-487) uploaded openvino_js_package.tar.gz (35880466 bytes) to blob storage and computed its SHA256 digest. The final FinalizeArtifact request to the GitHub artifact service was refused (ECONNREFUSED) on the self-hosted runner aks-linux-16-cores-32gb-arm. The openvino_wheels upload earlier in the same job finalized without error on the same runner, so the failure is limited to one connection attempt. The head commit 8e1a40c (squash of PR #41338, ONNX frontend ReduceL1/L2/LogSum fix) changes only src/frontends/onnx files according to the failure snapshot, and it does not touch the upload step. This is a transient runner-to-GitHub connectivity failure, not a build or code defect. Separately, TensorFlow test-model export logged non-fatal AssertionError lines (export directory already exists) during the build step; they did not fail the job.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Rerun the failed Build / Build job. The GitHub API reported attempt 2 of run 52998230394 as in_progress at investigation time. No code change is needed for a transient finalize failure.",
+    "Check egress from the aks-linux-16-cores-32gb-arm runner pool to the GitHub Actions artifact service around 17:30 UTC on 2026-12-31, and compare with earlier occurrences of pattern 0c33a04c2cbe783c.",
+    "Consider bounded retries for the 'Upload OpenVINO js package' step (job_build_linux.yml line 481) and the other upload-artifact steps that feed downstream jobs, rather than continue-on-error.",
+    "Keep watching pattern 0c33a04c2cbe783c (now 6 occurrences). Raise a runner-connectivity issue if it keeps recurring on the ARM64 pool."
+  ],
+  "prevention_strategies": "Retry transient artifact-service errors (ECONNREFUSED, ECONNRESET, ENOTFOUND, EAI_AGAIN) in upload and download steps. Track per-runner-pool recurrence of the artifact signatures so that a connectivity problem on one pool is noticed early. Make the TensorFlow test-model export idempotent (clean the export directory first) to remove the non-fatal AssertionError noise.",
+  "historical_context": "Pattern 0c33a04c2cbe783c had 5 earlier occurrences: 2026-11-05 (run 42029379851), 2026-11-06 (run 42166627607), 2026-12-16 (run 49711488268), 2026-12-24 13:11 UTC (run 51586114251) and 2026-12-24 17:17 UTC (run 51626374946). This run is occurrence 6 and the first recorded occurrence on the Linux ARM64 workflow. Related patterns b6957c2b9e09de1c (CreateArtifact ECONNREFUSED, 5 occurrences) and 1808e665f1f70825 (ListArtifacts ECONNREFUSED) belong to the same artifact-service connectivity family. Earlier occurrences were classified as transient network failures, and no resolution is recorded in the pattern schema."
+}

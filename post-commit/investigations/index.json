@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 284,
+  "total": 285,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2939,6 +2939,17 @@
       "category": "Flaky Test",
       "signature_hash": "138bb464f154925e",
       "commit_sha": "c630920d46ec5c4ec81a987c794937491a4c495b"
+    },
+    {
+      "investigation_id": "2026-12-31-17-35-20-361-52998230394",
+      "run_id": "52998230394",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52998230394",
+      "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-31T17:35:20Z",
+      "title": "Artifact upload fails with FinalizeArtifact ECONNREFUSED after content upload completes",
+      "category": "Network",
+      "signature_hash": "0c33a04c2cbe783c",
+      "commit_sha": "8e1a40c21a92753a996e5cfca9cf18a1532dd233"
     }
   ]
 }
