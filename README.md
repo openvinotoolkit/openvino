@@ -60,7 +60,7 @@ Learn how to optimize and deploy popular models with the [OpenVINO Notebooks](ht
 
 Discover more examples in the [OpenVINO Samples (Python & C++)](https://docs.openvino.ai/2026/get-started/learn-openvino/openvino-samples.html) and [Notebooks (Python)](https://docs.openvino.ai/2026/get-started/learn-openvino/interactive-tutorials-python.html).
 
-Here are easy-to-follow code examples demonstrating how to run PyTorch and TensorFlow model inference using OpenVINO:
+Here are easy-to-follow code examples demonstrating how to run PyTorch, TensorFlow, and ONNX model inference using OpenVINO:
 
 **PyTorch Model**
 
@@ -104,6 +104,22 @@ compiled_model = core.compile_model(ov_model, 'CPU')
 # infer the model on random data
 data = np.random.rand(1, 224, 224, 3)
 output = compiled_model({0: data})
+```
+
+**ONNX Model**
+
+```python
+import numpy as np
+import openvino as ov
+
+# compile the ONNX model directly for CPU device
+core = ov.Core()
+compiled_model = core.compile_model("model.onnx", "CPU")
+
+# infer the model on random data matching your model's input shape
+data = np.random.rand(1, 3, 224, 224).astype(np.float32)
+output = compiled_model({0: data})
+result = output[0]
 ```
 
 OpenVINO supports the CPU, GPU, and NPU [devices](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes.html) and works with models from PyTorch, TensorFlow, ONNX, TensorFlow Lite, PaddlePaddle, and JAX/Flax [frameworks](https://docs.openvino.ai/2026/openvino-workflow/model-preparation.html). It includes [APIs](https://docs.openvino.ai/2026/api/api_reference.html) in C++, Python, C, NodeJS, and offers the GenAI API for optimized model pipelines and performance.
