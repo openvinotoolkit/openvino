@@ -9,12 +9,16 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <random>
 #include <string>
+#include <system_error>
 #include <variant>
 
+#include "openvino/core/except.hpp"
 #include "openvino/runtime/icache_manager.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/runtime/tensor.hpp"
@@ -52,19 +56,36 @@ private:
         ScopedLocale plocal_C(LC_ALL, "C");
         const auto blob_path = get_blob_file(id);
 
-        if (ov::util::file_exists(blob_path)) {
-            std::filesystem::permissions(blob_path,
-                                         std::filesystem::perms::owner_write,
-                                         std::filesystem::perm_options::add);
-        }
+        std::random_device random_device;
+        const auto unique_suffix = (static_cast<std::uint64_t>(random_device()) << 32U) | random_device();
+        struct TempFile {
+            std::filesystem::path path;
+            ~TempFile() {
+                std::error_code ignored;
+                std::filesystem::remove(path, ignored);
+            }
+        } temp{std::filesystem::path{blob_path} += ".tmp." + std::to_string(unique_suffix)};
 
         std::ofstream stream;
         stream.exceptions(std::ios_base::failbit | std::ios_base::badbit);
-        stream.open(blob_path, std::ios_base::binary);
+        stream.open(temp.path, std::ios_base::binary);
         writer(stream);
         stream.close();
-        std::filesystem::permissions(blob_path,
+        std::filesystem::permissions(temp.path,
                                      std::filesystem::perms::owner_read | std::filesystem::perms::group_read);
+
+        std::error_code ignored;
+        std::filesystem::permissions(blob_path,
+                                     std::filesystem::perms::owner_write,
+                                     std::filesystem::perm_options::add,
+                                     ignored);
+        std::error_code move_error;
+        std::filesystem::rename(temp.path, blob_path, move_error);
+        OPENVINO_ASSERT(!move_error || ov::util::file_exists(blob_path),
+                        "Cannot store cache blob ",
+                        blob_path,
+                        ": ",
+                        move_error.message());
     }
 
     void read_cache_entry(const std::string& id, bool enable_mmap, StreamReader reader) override {
