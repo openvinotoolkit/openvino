@@ -143,6 +143,27 @@ TEST_F(MlaTypeProp, bad_growing_total) {
         HasSubstr("must equal past_sequence_length + sequence_length"));
 }
 
+TEST_F(MlaTypeProp, first_prompt_constant_total_must_match_query_length) {
+    OV_EXPECT_THROW(std::ignore = make_mla(make_args({1, 3, N * D}, {1, 3, D}, no_past(), total_const(4))),
+                    NodeValidationFailure,
+                    HasSubstr("must equal past_sequence_length + sequence_length"));
+    OV_EXPECT_THROW(
+        std::ignore = make_mla(make_args({1, 3, N * D}, {1, 3, D}, past_param({1, 1, 16, D}), total_const(2))),
+        NodeValidationFailure,
+        HasSubstr("at least sequence_length"));
+}
+
+TEST_F(MlaTypeProp, bounded_cache_preserves_present_length_bounds) {
+    const auto past = past_param({1, 1, Dimension(4, 16), D});
+    const auto q = PartialShape{1, Dimension(1, 3), N * D};
+    const auto k = PartialShape{1, Dimension(1, 3), D};
+    EXPECT_EQ(make_mla(make_args(q, k, past, total_const(8)))->get_output_partial_shape(1)[2], Dimension(8, 16));
+    EXPECT_EQ(make_mla(make_args(q, k, past, total_param()))->get_output_partial_shape(1)[2], Dimension(4, 19));
+    OV_EXPECT_THROW(std::ignore = make_mla(make_args(q, k, past, total_const(20))),
+                    NodeValidationFailure,
+                    HasSubstr("must equal past_sequence_length + sequence_length"));
+}
+
 TEST_F(MlaTypeProp, invalid_attributes) {
     OV_EXPECT_THROW(std::ignore = make_mla(make_args({1, 2, N * D}, {1, 2, D}, no_past(), total_param()),
                                            MultiHeadLatentAttention::Config{N, DV, VOFF, 0.0f}),
