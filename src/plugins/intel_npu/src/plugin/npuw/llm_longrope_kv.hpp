@@ -61,6 +61,8 @@ struct KeyTensorLayout {
     size_t seq_stride = 0;      // elements per sequence entry
     size_t rows_per_token = 0;  // head rows inside one sequence entry
     size_t head_dim = 0;
+    float* scale = nullptr;  // i8/u8 only: one f32 scale per head row
+    void* zp = nullptr;      // asymmetric i8/u8 only: one zero-point per head row, of the key's type
 };
 
 // Resolves one past-key tensor and throws unless the delta can be applied to it in
@@ -68,15 +70,24 @@ struct KeyTensorLayout {
 // and that it is fully densely packed - rerotate_keys() addresses rows by plain
 // pointer arithmetic, which a strided or padded tensor would silently send to the
 // wrong offsets.
+//
+// An i8 or u8 key is accepted only together with its per-row f32 scale and, for an
+// asymmetric cache, its zero-point (required for u8); the same checks apply to them.
 KeyTensorLayout check_key_tensor(const ov::SoPtr<ov::ITensor>& tensor,
                                  uint32_t seq_dim,
                                  uint32_t num_tokens,
-                                 const ModeDelta& delta);
+                                 const ModeDelta& delta,
+                                 const ov::SoPtr<ov::ITensor>& scale = {},
+                                 const ov::SoPtr<ov::ITensor>& zp = {});
 
 // Applies the delta in place to the leading num_tokens sequence entries of one densely
 // packed past-key tensor, turning the rotate_half pair (j, j + half) of every head.
 // Channels beyond 2 * delta.half are pass-through in a partial-rotary model and were
 // never rotated, so they are left alone.
+//
+// A quantized key row is dequantized, turned, and quantized again with the formula the
+// graph stores it with, which rewrites its scale and zero-point too. Pass-through
+// channels then pick up the requantization error of the new scale.
 //
 // delta_row_offset says which delta row the tensor's row 0 holds: zero for a cache that
 // starts at the beginning of the conversation, the block's own offset for one block of a
@@ -95,7 +106,9 @@ void rerotate_keys(const ov::SoPtr<ov::ITensor>& tensor, uint32_t seq_dim, uint3
 // the current maximum position, so a cache filled under one mode stops matching the
 // queries the moment that choice flips mid-conversation. Instead of dropping the cache,
 // its keys are turned by the difference between the two modes - see make_mode_delta.
-// Values carry no rotation and are left alone.
+// Values carry no rotation and are left alone. For a dynamically quantized cache the
+// key's DynamicQuantize/<layer>/past_key_values/key/{scale,zp} inputs are rewritten
+// along with it.
 //
 // All or nothing: every past-key port is resolved and checked before the first byte is
 // written, and anything that cannot be rewritten throws. A cache turned only in part
