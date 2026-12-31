@@ -48,7 +48,7 @@ Output<Node> compute_gcd(const NodeContext& context, const Output<Node>& x, cons
     auto new_y = context.mark_node(std::make_shared<v1::Select>(condition, mod, zero));
 
     Output<Node> axes = zero_i32;
-    const auto cond_rank = condition.get_partial_shape().rank();
+    const auto cond_rank = condition->get_output_partial_shape(0).rank();
     if (!cond_rank.is_static() || cond_rank.get_length() != 1) {
         axes = get_node_axes_range(context, condition);
     }
