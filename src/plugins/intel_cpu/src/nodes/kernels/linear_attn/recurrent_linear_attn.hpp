@@ -8,6 +8,34 @@
 #include "cpu_parallel.hpp"
 #include "utils/plain_tensor.hpp"
 
+namespace ov::Extensions::Cpu {
+
+/// Tokens recurrent_linear_attn_paged stages at a time: it caps the scratch size, longer batches run in chunks.
+constexpr size_t paged_gdn_chunk_tokens = 512;
+/// Value rows of a head that one work item of recurrent_linear_attn_paged updates together.
+constexpr size_t paged_gdn_row_block = 8;
+
+/// \brief f32 elements of the scratch buffer recurrent_linear_attn_paged needs.
+/// \param tokens Tokens in the batch; \param num_sequences sequences in it (subsequence_begins size - 1);
+/// \param num_threads CpuParallel::get_num_worker_threads(); the other arguments are the head counts and sizes.
+inline size_t paged_gdn_scratch_floats(size_t tokens,
+                                       size_t num_sequences,
+                                       size_t qk_heads,
+                                       size_t k_head_dims,
+                                       size_t v_heads,
+                                       size_t v_head_dims,
+                                       size_t num_threads) {
+    const size_t chunk = tokens < paged_gdn_chunk_tokens ? tokens : paged_gdn_chunk_tokens;
+    const size_t per_token = 2 * qk_heads * k_head_dims + 2 * v_heads * v_head_dims + 2 * v_heads;
+    // a sequence that continues past a chunk boundary carries its state; at most one per boundary
+    const size_t boundaries = chunk == 0 ? 0 : (tokens - 1) / chunk;
+    const size_t carried = boundaries < num_sequences ? boundaries : num_sequences;
+    return chunk * per_token + num_threads * paged_gdn_row_block * k_head_dims +
+           carried * v_heads * v_head_dims * k_head_dims;
+}
+
+}  // namespace ov::Extensions::Cpu
+
 namespace ov::Extensions::Cpu::XARCH {
 
 /// \brief Computes recurrent linear attention for a contiguous token batch.
@@ -67,7 +95,7 @@ void recurrent_linear_attn(const ov::intel_cpu::PlainTensor& query,
 /// \param k_l2_norm_eps Epsilon used for key L2 normalization.
 /// \param use_qk_l2norm Enables Q/K L2 normalization path.
 /// \param output_attn Output attention tensor [batch_in_tokens, v_heads, v_head_size].
-/// \param temp_buffer buffer contains `num_threads * 3 * qk_head_size * sizeof(float)` bytes, 64-byte aligned.
+/// \param scratch f32 buffer of `paged_gdn_scratch_floats(...)` elements, 64-byte aligned.
 /// \param cpu_parallel CPU parallel runtime used for threading/work split.
 void recurrent_linear_attn_paged(const ov::intel_cpu::PlainTensor& query,
                                  const ov::intel_cpu::PlainTensor& key,
@@ -84,7 +112,7 @@ void recurrent_linear_attn_paged(const ov::intel_cpu::PlainTensor& query,
                                  float k_l2_norm_eps,
                                  bool use_qk_l2norm,
                                  ov::intel_cpu::PlainTensor& output_attn,
-                                 float* temp_buffer,
+                                 float* scratch,
                                  const ov::intel_cpu::CpuParallelPtr& cpu_parallel);
 
 }  // namespace ov::Extensions::Cpu::XARCH
