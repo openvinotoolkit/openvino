@@ -54,4 +54,26 @@ private:
     size_t m_layer_index = 0;
 };
 
+/**
+ * @ingroup ov_transformation_common_api
+ * @brief Converts the dense QSAIndexer in DSA k-pool mode (Config::dsa_kpool), as FuseDSAIndexer leaves it, into
+ * PagedQSAIndexer.
+ *
+ * The conversion is that of PagedQSAIndexerFusion, with these differences:
+ *  - a raw key row of one index key head is [key | gate], so index_key_cache.N is [-1, H_ik, -1, 2 * D_idx];
+ *  - cos / sin are zero-width, so they are flattened to [B * L, 0] with the token count of the query;
+ *  - the incomplete RoPE row is empty and is not a state: only the block-key and raw-key variables are retired;
+ *  - pool_ape is passed as is and head_weights [B, L, H_iq] is flattened to [B * L, H_iq].
+ * Cache numbers continue after the caches PagedQSAIndexerFusion has added to pa_params, so register it first.
+ */
+class TRANSFORMATIONS_API PagedDSAIndexerFusion : public MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("PagedDSAIndexerFusion");
+
+    PagedDSAIndexerFusion(paged_attention::PaParams& pa_params, std::unordered_set<std::string>& var_ids_to_remove);
+
+private:
+    size_t m_layer_index = 0;
+};
+
 }  // namespace ov::pass

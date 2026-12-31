@@ -55,6 +55,7 @@ KERNEL(paged_gated_delta_net_ref)
  int v_token_stride,
  int v_head_stride,
  int g_token_stride,
+ int g_head_stride,
  int g_offset,
  int b_token_stride,
  int b_offset) {
@@ -109,7 +110,7 @@ KERNEL(paged_gated_delta_net_ref)
         int q_base = token * q_token_stride + q_head_base;
         int k_base = token * k_token_stride + k_head_base;
         int v_base = token * v_token_stride + v_head_base;
-        int g_idx = token * g_token_stride + g_offset + h;
+        int g_idx = token * g_token_stride + g_offset + h * g_head_stride;
         int b_idx = token * b_token_stride + b_offset + h;
 
         for (; token < chunk_end; token++, q_base += q_token_stride, k_base += k_token_stride, v_base += v_token_stride, g_idx += g_token_stride, b_idx += b_token_stride) {
@@ -144,7 +145,16 @@ KERNEL(paged_gated_delta_net_ref)
                 k_norm[ks] *= k_scale;
             }
 
+#if PER_KEY_GATE
+            // gate [tokens, H, K]: state row k_idx = lid + ks * SUBGROUP_SIZE decays by exp(gate[.., k_idx]).
+            float g_key[K_SLICE_SIZE];
+            for (int ks = 0; ks < K_SLICE_SIZE; ks++) {
+                const int k_idx = lid + ks * SUBGROUP_SIZE;
+                g_key[ks] = (k_idx < K_HEAD_DIM) ? exp(PGDN_SDEC(G_KT, gate[g_idx + k_idx])) : 0.0f;
+            }
+#else
             const float b_g = exp(PGDN_GATE_VAL(gate[g_idx], h));
+#endif
             const float b_beta = PGDN_BETA_VAL(beta[b_idx]);
 
 #pragma unroll
@@ -154,7 +164,11 @@ KERNEL(paged_gated_delta_net_ref)
                     continue;
                 float h_k_local = 0.0f;
                 for (int ks = 0; ks < K_SLICE_SIZE; ks++) {
+#if PER_KEY_GATE
+                    state[v_idx][ks] *= g_key[ks];
+#else
                     state[v_idx][ks] *= b_g;
+#endif
                     h_k_local = fma(state[v_idx][ks], k_norm[ks], h_k_local);
                 }
 
