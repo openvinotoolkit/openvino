@@ -84,6 +84,12 @@ TEST(ONNXFeConvertException, exception_if_qlinear_concat_invalid_x_input_triplet
                     testing::AllOf(testing::HasSubstr("expected 2 + 3*N inputs"), testing::HasSubstr(" got: 6")));
 }
 
+TEST(ONNXFeConvertException, exception_if_fusedgemm_activation_unsupported) {
+    OV_EXPECT_THROW(convert_model("com.microsoft/fusedgemm_unsupported_activation.onnx"),
+                    ov::AssertFailure,
+                    testing::HasSubstr("FusedGemm: activation is not supported: ScaledTanh"));
+}
+
 TEST(ONNXFeConvertException, exception_if_matmulnbits_weight_prepacked_unsupported) {
     OV_EXPECT_THROW(convert_model("com.microsoft/matmulnbits_weight_prepacked_unsupported.onnx"),
                     ov::AssertFailure,
