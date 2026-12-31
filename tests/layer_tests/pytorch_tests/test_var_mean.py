@@ -65,7 +65,7 @@ class TestVarMean(PytorchLayerTest):
     @pytest.mark.precommit_torch_export
     @pytest.mark.precommit_fx_backend
     @pytest.mark.parametrize("unbiased", [False, True])
-    @pytest.mark.parametrize("dim", [None, 0, 1, 2, 3, -1, -2, (0, 1), (-1, -2), (0, 1, -1), (0, 1, 2, 3)])
+    @pytest.mark.parametrize("dim", [None, (), 0, 1, 2, 3, -1, -2, (0, 1), (-1, -2), (0, 1, -1), (0, 1, 2, 3)])
     @pytest.mark.parametrize("keepdim", [True, False])
     @pytest.mark.parametrize("op_type", ["var", "var_mean", "std", "std_mean"])
     @pytest.mark.xfail(condition=platform.system() == 'Darwin' and platform.machine() == 'arm64',
@@ -108,6 +108,6 @@ class TestVarMeanDefaultCorrection(PytorchLayerTest):
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
     @pytest.mark.parametrize("op_type", ["var", "var_mean", "std", "std_mean"])
-    @pytest.mark.parametrize("dim", [None, 1, (0, 2)])
+    @pytest.mark.parametrize("dim", [None, (), 1, (0, 2)])
     def test_op_default_correction(self, op_type, dim, ie_device, precision, ir_version):
         self._test(*self.create_model(op_type, dim), ie_device, precision, ir_version, trace_model=True)

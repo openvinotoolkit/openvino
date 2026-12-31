@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "openvino/core/validation_util.hpp"
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/divide.hpp"
@@ -20,6 +21,19 @@ namespace ov::frontend::pytorch::op {
 using namespace ov::op;
 
 namespace {
+// PyTorch reduces over all dimensions if dim is None or an empty list,
+// while Reduce operations with empty axes return their input unchanged.
+// Returns an empty output in both cases, translate_var_mean_common then uses all axes.
+Output<Node> get_var_mean_axes(const NodeContext& context, size_t dim_idx) {
+    if (!context.input_is_none(dim_idx)) {
+        const auto dims = get_input_concat_if_list(context, dim_idx);
+        if (!ov::util::is_empty_constant_tensor(dims)) {
+            return dims;
+        }
+    }
+    return {};
+}
+
 OutputVector translate_var_mean_common(const NodeContext& context,
                                        const Output<Node>& data,
                                        const Output<Node>& axes,
@@ -77,9 +91,7 @@ OutputVector translate_var_mean(const NodeContext& context) {
         if (!context.input_is_none(3)) {
             keepdim = context.const_input<bool>(3);
         }
-        if (!context.input_is_none(1)) {
-            axes = context.get_input(1);
-        }
+        axes = get_var_mean_axes(context, 1);
     }
     auto res = translate_var_mean_common(context, data, axes, static_cast<int32_t>(unbiased), keepdim);
     return res;
@@ -88,11 +100,7 @@ OutputVector translate_var_mean(const NodeContext& context) {
 OutputVector translate_var_mean_fx(const NodeContext& context) {
     num_inputs_check(context, 1, 2);
     auto data = context.get_input(0);
-    ov::Output<ov::Node> axes;
-
-    if (!context.input_is_none(1)) {
-        axes = context.get_input(1);
-    }
+    const auto axes = get_var_mean_axes(context, 1);
     // correction=None in the aten.*.correction schemas means Bessel correction (1), as in PyTorch
     int32_t correction = 1;
     if (context.has_attribute("correction")) {
@@ -108,11 +116,7 @@ OutputVector translate_var_mean_fx(const NodeContext& context) {
 OutputVector translate_var_fx(const NodeContext& context) {
     num_inputs_check(context, 1, 2);
     auto data = context.get_input(0);
-    ov::Output<ov::Node> axes;
-
-    if (!context.input_is_none(1)) {
-        axes = context.get_input(1);
-    }
+    const auto axes = get_var_mean_axes(context, 1);
     // correction=None in the aten.*.correction schemas means Bessel correction (1), as in PyTorch
     int32_t correction = 1;
     if (context.has_attribute("correction")) {
@@ -134,11 +138,7 @@ OutputVector translate_var(const NodeContext& context) {
 OutputVector translate_std_fx(const NodeContext& context) {
     num_inputs_check(context, 1, 2);
     auto data = context.get_input(0);
-    ov::Output<ov::Node> axes;
-
-    if (!context.input_is_none(1)) {
-        axes = context.get_input(1);
-    }
+    const auto axes = get_var_mean_axes(context, 1);
     // correction=None in the aten.*.correction schemas means Bessel correction (1), as in PyTorch
     int32_t correction = 1;
     if (context.has_attribute("correction")) {
