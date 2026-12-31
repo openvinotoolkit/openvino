@@ -14,6 +14,7 @@
 #include "intel_npu/utils/zero/zero_mem_types.hpp"
 #include "intel_npu/utils/zero/zero_remote_tensor.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/runtime/intel_npu/remote_properties.hpp"
 #include "openvino/runtime/make_tensor.hpp"
@@ -161,6 +162,37 @@ namespace {
 bool has_default_batch_axis(const IODescriptor& desc) {
     return desc.shapeFromCompiler.rank().is_static() && desc.shapeFromCompiler.size() > 0 &&
            *desc.shapeFromCompiler.begin() == intel_npu::utils::DEFAULT_BATCH_SIZE;
+}
+
+// The user tensor is checked against the IR model shape only, but the argument is bound by pointer and accessed using
+// the compiler shape (per batch item with plugin batching). Returns the shape the argument would be accessed with if
+// the tensor was used directly.
+ov::PartialShape get_argument_shape(const IODescriptor& desc, const ov::ITensor& tensor) {
+    if (desc.shapeFromCompiler.is_dynamic()) {
+        return desc.shapeFromCompiler;
+    }
+
+    ov::Shape argumentShape = desc.shapeFromCompiler.get_shape();
+    const auto& tensorShape = tensor.get_shape();
+    if (has_default_batch_axis(desc) && tensorShape.size() == argumentShape.size()) {
+        // Only the size of a batch item is checked here. The batch size of the inputs/outputs with a dynamic batch is
+        // checked against the request when running (update_batch_size_from_user_inputs, validate_output_batch_sizes).
+        argumentShape[utils::BATCH_AXIS] = tensorShape[utils::BATCH_AXIS];
+    }
+    return argumentShape;
+}
+
+// Import user memory only when it has the size of the argument.
+bool user_tensor_matches_argument_size(const IODescriptor& desc,
+                                       const ov::ITensor& tensor,
+                                       const ov::PartialShape& argumentShape) {
+    if (argumentShape.is_dynamic()) {
+        return false;
+    }
+
+    // The compiler shape comes from the blob: an overflowing size must not wrap around.
+    const auto argumentByteSize = ov::util::get_memory_size_safe(desc.precision, argumentShape.get_shape());
+    return argumentByteSize.has_value() && tensor.get_byte_size() == *argumentByteSize;
 }
 
 }  // namespace
@@ -848,24 +880,8 @@ void ZeroInferRequest::sync_zero_tensor_with_graph(const ZeroInferRequest::Found
     if (_initStructs->getMutableCommandListExtVersion() >= ZE_MAKE_VERSION(1, 0) &&
         !has_related_shape_tensor(metadata, foundPort.idx)) {
         bool updateCommandListArg = false;
-        try {
-            _logger.debug("sync_zero_tensor_with_graph - create zero tensor");
-            OV_ITT_TASK_NEXT(ZERO_SET_TENSOR, "create zero tensor");
-
-            // Try to use the user tensor directly if its underlying data is already allocated in the same Level Zero
-            // context.
-            const AllocationInfo importInfo(memory_purpose::unknown,
-                                            make_allocation_name(name_origin::port,
-                                                                 metadata.at(foundPort.idx).nameFromCompiler,
-                                                                 tensor->get_element_type(),
-                                                                 tensor->get_shape()));
-            levelZeroTensor = std::make_shared<ZeroTensor>(_initStructs, tensor, importInfo);
-            updateCommandListArg = true;
-        } catch (const ZeroMemException& exception) {
-            _logger.debug("sync_zero_tensor_with_graph - exception caught while trying to create a "
-                          "Level Zero tensor from the user tensor: %s",
-                          exception.what());
-
+        // Backs up the user tensor with Level Zero memory owned by the plugin. The data is copied when running.
+        const auto useLevelZeroAllocation = [&]() {
             // Check if the current Level Zero tensor was previously shared with the user. If so, it cannot be reused;
             // allocate a new tensor to back up the user tensor (which cannot be imported or used directly).
             if (_dynamicBatchValueChanged || levelZeroTensor == nullptr || !levelZeroTensor->can_be_reused()) {
@@ -883,6 +899,37 @@ void ZeroInferRequest::sync_zero_tensor_with_graph(const ZeroInferRequest::Found
             if (userTensorElementType == ov::element::boolean &&
                 levelZeroTensor->get_element_type() == ov::element::u8) {
                 levelZeroTensor->set_element_type(userTensorElementType);
+            }
+        };
+
+        const auto& descriptor = metadata.at(foundPort.idx);
+        const auto argumentShape = get_argument_shape(descriptor, *tensor);
+        if (!user_tensor_matches_argument_size(descriptor, *tensor, argumentShape)) {
+            _logger.warning("sync_zero_tensor_with_graph - the tensor of %s has shape %s, while the Level Zero "
+                            "argument has shape %s. It is copied at each inference instead of being used directly",
+                            descriptor.nodeFriendlyName.c_str(),
+                            tensor->get_shape().to_string().c_str(),
+                            argumentShape.to_string().c_str());
+            useLevelZeroAllocation();
+        } else {
+            try {
+                _logger.debug("sync_zero_tensor_with_graph - create zero tensor");
+                OV_ITT_TASK_NEXT(ZERO_SET_TENSOR, "create zero tensor");
+
+                // Try to use the user tensor directly if its underlying data is already allocated in the same Level
+                // Zero context.
+                const AllocationInfo importInfo(memory_purpose::unknown,
+                                                make_allocation_name(name_origin::port,
+                                                                     descriptor.nameFromCompiler,
+                                                                     tensor->get_element_type(),
+                                                                     tensor->get_shape()));
+                levelZeroTensor = std::make_shared<ZeroTensor>(_initStructs, tensor, importInfo);
+                updateCommandListArg = true;
+            } catch (const ZeroMemException& exception) {
+                _logger.debug("sync_zero_tensor_with_graph - exception caught while trying to create a "
+                              "Level Zero tensor from the user tensor: %s",
+                              exception.what());
+                useLevelZeroAllocation();
             }
         }
 
@@ -974,36 +1021,52 @@ void ZeroInferRequest::sync_zero_tensors_with_graph(const ZeroInferRequest::Foun
         !has_related_shape_tensor(_metadata.inputs, foundPort.idx)) {
         if (batchSize.has_value()) {
             get_level_zero_inputs(foundPort.idx).resize(tensors.size());
+            // Backs up a user tensor with Level Zero memory owned by the plugin. The data is copied when running.
+            const auto useLevelZeroAllocation = [&](const size_t i) {
+                _logger.debug("sync_zero_tensors_with_graph - allocate locally L0 tensor");
+                OV_ITT_TASK_NEXT(ZERO_SET_TENSORS, "allocate_tensor");
+                auto& levelZeroTensor = get_level_zero_input(foundPort.idx, i);
+                levelZeroTensor = allocate_tensor(foundPort.idx, INPUT);
+
+                // corner case for boolean inputs as compiler maps them to u8
+                const auto& userTensorElementType = tensors.at(i)->get_element_type();
+                if (userTensorElementType == ov::element::boolean &&
+                    levelZeroTensor->get_element_type() == ov::element::u8) {
+                    levelZeroTensor->set_element_type(userTensorElementType);
+                }
+            };
+
+            const auto& descriptor = _metadata.inputs.at(foundPort.idx);
             for (size_t i = 0; i < tensors.size(); i++) {
-                try {
-                    _logger.debug("sync_zero_tensors_with_graph - create zero tensor");
-                    OV_ITT_TASK_NEXT(ZERO_SET_TENSORS, "create zero tensor");
-                    const auto& listTensor = tensors.at(i);
-                    get_level_zero_input(foundPort.idx, i) = std::make_shared<ZeroTensor>(
-                        _initStructs,
-                        listTensor,
-                        AllocationInfo(memory_purpose::unknown,
-                                       make_allocation_name(name_origin::port_list,
-                                                            _metadata.inputs.at(foundPort.idx).nameFromCompiler,
-                                                            listTensor->get_element_type(),
-                                                            listTensor->get_shape(),
-                                                            i)));
-                } catch (const ZeroMemException& exception) {
-                    _logger.debug(
-                        "sync_zero_tensors_with_graph - exception caught while trying to create a Level Zero tensor "
-                        "from the user tensor: %s",
-                        exception.what());
-
-                    _logger.debug("sync_zero_tensors_with_graph - allocate locally L0 tensor");
-                    OV_ITT_TASK_NEXT(ZERO_SET_TENSORS, "allocate_tensor");
-                    auto& levelZeroTensor = get_level_zero_input(foundPort.idx, i);
-                    levelZeroTensor = allocate_tensor(foundPort.idx, INPUT);
-
-                    // corner case for boolean inputs as compiler maps them to u8
-                    const auto& userTensorElementType = tensors.at(i)->get_element_type();
-                    if (userTensorElementType == ov::element::boolean &&
-                        levelZeroTensor->get_element_type() == ov::element::u8) {
-                        levelZeroTensor->set_element_type(userTensorElementType);
+                const auto argumentShape = get_argument_shape(descriptor, *tensors.at(i));
+                if (!user_tensor_matches_argument_size(descriptor, *tensors.at(i), argumentShape)) {
+                    _logger.warning("sync_zero_tensors_with_graph - tensor %zu of %s has shape %s, while the Level "
+                                    "Zero argument has shape %s. It is copied at each inference instead of being used "
+                                    "directly",
+                                    i,
+                                    descriptor.nodeFriendlyName.c_str(),
+                                    tensors.at(i)->get_shape().to_string().c_str(),
+                                    argumentShape.to_string().c_str());
+                    useLevelZeroAllocation(i);
+                } else {
+                    try {
+                        _logger.debug("sync_zero_tensors_with_graph - create zero tensor");
+                        OV_ITT_TASK_NEXT(ZERO_SET_TENSORS, "create zero tensor");
+                        const auto& listTensor = tensors.at(i);
+                        get_level_zero_input(foundPort.idx, i) = std::make_shared<ZeroTensor>(
+                            _initStructs,
+                            listTensor,
+                            AllocationInfo(memory_purpose::unknown,
+                                           make_allocation_name(name_origin::port_list,
+                                                                descriptor.nameFromCompiler,
+                                                                listTensor->get_element_type(),
+                                                                listTensor->get_shape(),
+                                                                i)));
+                    } catch (const ZeroMemException& exception) {
+                        _logger.debug("sync_zero_tensors_with_graph - exception caught while trying to create a Level "
+                                      "Zero tensor from the user tensor: %s",
+                                      exception.what());
+                        useLevelZeroAllocation(i);
                     }
                 }
 
