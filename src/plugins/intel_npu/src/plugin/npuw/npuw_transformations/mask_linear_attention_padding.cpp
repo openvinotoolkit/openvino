@@ -354,6 +354,29 @@ std::optional<std::pair<InputPath, InputPath>> find_time_step(const ov::Input<ov
     return std::nullopt;
 }
 
+// Mask after any common layout ops when possible, so both paths keep the same dt output for FuseSSMLoop.
+void trim_shared_time_step_tail(InputPath& decay, InputPath& update) {
+    size_t trim = 0;
+    for (size_t offset = 1; offset < std::min(decay.size(), update.size()); ++offset) {
+        const auto decay_index = decay.size() - offset;
+        const auto update_index = update.size() - offset;
+        if (decay[decay_index] != update[update_index] || !is_layout_op(decay[decay_index].get_node())) {
+            break;
+        }
+        const auto source = decay[decay_index - 1].get_source_output();
+        if (source != update[update_index - 1].get_source_output()) {
+            break;
+        }
+        if (source.get_partial_shape().rank() == 3) {
+            trim = offset;
+        }
+    }
+    for (; trim > 0; --trim) {
+        decay.pop_back();
+        update.pop_back();
+    }
+}
+
 // The selective-scan Loop of Mamba2: the state carried to the next iteration is
 // Add(Multiply(state, dA), dBx), where dA and dBx are per-token slices of two Loop inputs computed from the same
 // time step dt. A token with dt = 0 has dA = 1 and dBx = 0, which is an identity step.
@@ -437,6 +460,7 @@ std::optional<Mamba2Site> match_mamba2(const std::shared_ptr<ov::Node>& node) {
     if (time_step_shape.rank().is_dynamic() || time_step_shape.size() != 3 || time_step_shape[1] != decay_shape[1]) {
         return std::nullopt;
     }
+    trim_shared_time_step_tail(paths->first, paths->second);
     return Mamba2Site{static_cast<size_t>(decay_shape[1].get_length()),
                       state,
                       std::move(paths->first),

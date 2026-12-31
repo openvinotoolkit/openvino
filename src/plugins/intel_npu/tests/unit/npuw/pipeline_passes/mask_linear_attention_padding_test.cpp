@@ -34,6 +34,7 @@
 #include "openvino/op/scatter_update.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/softplus.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -420,6 +421,32 @@ TEST_F(MaskLinearAttentionPaddingTest, Mamba2ModelIsRewrittenForAnyChunkLength) 
         EXPECT_EQ(count_masked_time_steps(model), n_ssm) << "chunk " << chunk;
         EXPECT_EQ(count_fusable_ssm_loops(model), n_ssm) << "chunk " << chunk;
     }
+}
+
+TEST_F(MaskLinearAttentionPaddingTest, Mamba2WithSharedConvertedTimeStepStillFuses) {
+    auto model = make_static(stateless(ov::test::npuw::build_mamba2_llm_test_model()), 8u);
+    const auto n_ssm = count_inputs(model, "cache_params.past.ssm");
+    ASSERT_GT(n_ssm, 0u);
+
+    size_t converted = 0;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v4::SoftPlus>(node)) {
+            continue;
+        }
+        const auto dt = node->output(0);
+        const auto consumers = dt.get_target_inputs();
+        const auto dt_f16 = std::make_shared<ov::op::v0::Convert>(dt, ov::element::f16);
+        const auto dt_f32 = std::make_shared<ov::op::v0::Convert>(dt_f16, ov::element::f32);
+        for (auto consumer : consumers) {
+            consumer.replace_source_output(dt_f32);
+        }
+        ++converted;
+    }
+
+    ASSERT_EQ(converted, n_ssm);
+    ASSERT_EQ(count_fusable_ssm_loops(model), n_ssm);
+    ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model));
+    EXPECT_EQ(count_fusable_ssm_loops(model), n_ssm);
 }
 
 TEST_F(MaskLinearAttentionPaddingTest, Mamba2ChunkedPrefillPipelineAppliesThePass) {
