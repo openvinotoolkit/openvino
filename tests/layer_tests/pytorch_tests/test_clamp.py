@@ -8,6 +8,8 @@ from pytorch_layer_test_class import PytorchLayerTest, skip_if_export
 
 class TestClamp(PytorchLayerTest):
     def _prepare_input(self, input_dtype="float32"):
+        if input_dtype == "bool":
+            return (self.random.random_bool(1, 3, 224, 224),)
         if input_dtype in ("int32", "int64"):
             return (self.random.randint(-10, 10, size=(1, 3, 224, 224), dtype=input_dtype),)
         return (self.random.randn(1, 3, 224, 224),)
@@ -55,7 +57,8 @@ class TestClamp(PytorchLayerTest):
 
     @pytest.mark.parametrize("input_dtype", ["int32", "int64"])
     @pytest.mark.parametrize("minimum,maximum",
-                             [(-0.5, 1.5), (-0.5, None), (None, 1.5), (-1, 1.5), (-0.5, 1), (-1, 1), (10.5, 5.5)])
+                             [(-0.5, 1.5), (-0.5, None), (None, 1.5), (-1, 1.5), (-0.5, 1), (-1, 1), (10.5, 5.5),
+                              (2**31, 0.5), (0.5, 2**31)])
     @pytest.mark.parametrize("as_tensors", [skip_if_export(True), False])
     @pytest.mark.nightly
     @pytest.mark.precommit
@@ -65,6 +68,17 @@ class TestClamp(PytorchLayerTest):
         self._test(*self.create_model(minimum, maximum, as_tensors, "clamp"),
                    ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"input_dtype": input_dtype},
+                   fx_kind="aten.clamp")
+
+    @pytest.mark.parametrize("minimum,maximum", [(False, 0.5), (2**31, 0.5), (0.5, 1.5), (False, 1)])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    def test_clamp_bool_promotion(self, minimum, maximum, ie_device, precision, ir_version):
+        self._test(*self.create_model(minimum, maximum, False, "clamp"),
+                   ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"input_dtype": "bool"},
                    fx_kind="aten.clamp")
 
     @pytest.mark.parametrize("input_dtype", ["int32", "int64"])
