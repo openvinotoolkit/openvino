@@ -32,6 +32,21 @@ def paddle_conv2d_transpose(input_x, name, input_shape, kernel, dilation, paddin
     run_and_save_model(input_x, name, data, conv2d, main_program, startup_program)
 
 
+def paddle_conv2d_transpose_output(input_x, name, kernel, stride, padding, output_size=None,
+                                   output_padding=0, groups=1):
+    main_program = paddle.static.Program()
+    startup_program = paddle.static.Program()
+    with paddle.static.program_guard(main_program, startup_program):
+        data = paddle.static.data(name='x', shape=list(input_x.shape), dtype='float32')
+        weight = paddle.static.create_parameter(
+            shape=list(kernel.shape), dtype='float32', name="conv2d_weight",
+            default_initializer=paddle.nn.initializer.Assign(kernel))
+        conv2d = paddle.nn.functional.conv2d_transpose(data, weight, stride=stride, padding=padding,
+                                                       output_padding=output_padding, groups=groups,
+                                                       output_size=output_size)
+    run_and_save_model(input_x, name, data, conv2d, main_program, startup_program)
+
+
 if __name__ == "__main__":
 
     test_cases =[
@@ -144,4 +159,23 @@ if __name__ == "__main__":
                     1 if "groups" not in test else test['groups'],
                     True if "use_cudnn" not in test else test['use_cudnn'])
 
-
+    # output_size and output_padding add rows and columns at the end.
+    input_x = np.arange(9).astype(np.float32).reshape([1, 1, 3, 3])
+    paddle_conv2d_transpose_output(input_x, "conv2d_transpose_output_size",
+                                   np.ones([1, 1, 2, 2]).astype(np.float32), 2, 0, output_size=[7, 7])
+    paddle_conv2d_transpose_output(input_x, "conv2d_transpose_output_padding",
+                                   np.ones([1, 1, 2, 2]).astype(np.float32), 2, 0, output_padding=1)
+    # With padding, the extra rows and columns receive values from the input.
+    input_x = np.arange(25).astype(np.float32).reshape([1, 1, 5, 5])
+    paddle_conv2d_transpose_output(input_x, "conv2d_transpose_output_size_padding",
+                                   np.arange(18).astype(np.float32).reshape([1, 2, 3, 3]), [2, 3], 1,
+                                   output_size=[10, 14])
+    input_x = np.arange(50).astype(np.float32).reshape([1, 2, 5, 5])
+    paddle_conv2d_transpose_output(input_x, "conv2d_transpose_output_padding_groups",
+                                   np.ones([2, 1, 3, 3]).astype(np.float32), 2, 1, output_padding=[1, 0],
+                                   groups=2)
+    # SAME padding depends on the output size.
+    input_x = np.arange(9).astype(np.float32).reshape([1, 1, 3, 3])
+    paddle_conv2d_transpose_output(input_x, "conv2d_transpose_SAME_output_size",
+                                   np.arange(9).astype(np.float32).reshape([1, 1, 3, 3]), 2, "SAME",
+                                   output_size=[6, 5])
