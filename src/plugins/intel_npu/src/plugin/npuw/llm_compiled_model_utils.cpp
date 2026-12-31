@@ -187,7 +187,8 @@ std::optional<ov::npuw::util::NPUDesc> ov::npuw::util::extract_npu_descriptor(
 namespace {
 ov::AnyMap get_baseline_common_config(const std::optional<ov::npuw::util::NPUDesc>& npudesc) {
     ov::AnyMap config = {
-        {"NPU_COMPILATION_MODE_PARAMS", "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm"},
+        {"NPU_COMPILATION_MODE_PARAMS",
+         "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm,RMS,Add_BeforeRMSNorm"},
         {"NPUW_DEVICES", "NPU"},
         {"NPU_USE_NPUW", "YES"},
         {"NPUW_FOLD", "YES"},

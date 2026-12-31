@@ -63,7 +63,7 @@ TEST(PAVariantConfig, PartitionsThePAOpsOffNPU) {
     EXPECT_EQ(str(config, "NPUW_ONLINE_NO_FOLD"), "pa");
     EXPECT_EQ(str(config, "NPUW_WEIGHTS_BANK"), "bank0");
     EXPECT_EQ(str(config, "NPU_COMPILATION_MODE_PARAMS"),
-              "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm");
+              "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm,RMS,Add_BeforeRMSNorm");
 }
 
 // A GPU takes f32 links.

@@ -1239,7 +1239,7 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, ArchIn5000SeriesSetsNpuTilesInDefault
         EXPECT_EQ(prop_i64(call->props, "NPU_TILES"), 3);
         expect_prop(call->props,
                     "NPU_COMPILATION_MODE_PARAMS",
-                    "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm");
+                    "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm,RMS,Add_BeforeRMSNorm");
     }
 }
 
@@ -1342,7 +1342,7 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, Arch2700SkipsNpuTilesInDefaultStageCo
         expect_missing_prop(call->props, "NPU_TILES");
         expect_prop(call->props,
                     "NPU_COMPILATION_MODE_PARAMS",
-                    "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm");
+                    "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm,RMS,Add_BeforeRMSNorm");
     }
 }
 // avtual config for one of platform with embargo details.
@@ -1364,7 +1364,7 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, ArchAutoDetectSkipsNpuTilesInDefaultS
         expect_missing_prop(call->props, "NPU_TILES");
         expect_prop(call->props,
                     "NPU_COMPILATION_MODE_PARAMS",
-                    "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm");
+                    "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm,RMS,Add_BeforeRMSNorm");
     }
 }
 
@@ -1386,7 +1386,7 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, Arch4000AddsOptimizationLevelAndSetsN
         EXPECT_EQ(prop_i64(call->props, "NPU_TILES"), 4);
         expect_prop(call->props,
                     "NPU_COMPILATION_MODE_PARAMS",
-                    "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm optimization-level=3");
+                    "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm,RMS,Add_BeforeRMSNorm optimization-level=3");
     }
 }
 
@@ -1408,7 +1408,7 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, ArchAtLeast6000UsesDefaultConfig) {
         expect_missing_prop(call->props, "NPU_TILES");
         expect_prop(call->props,
                     "NPU_COMPILATION_MODE_PARAMS",
-                    "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm");
+                    "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm,RMS,Add_BeforeRMSNorm");
     }
 }
 
