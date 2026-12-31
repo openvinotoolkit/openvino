@@ -1,0 +1,64 @@
+ir_version: 10
+producer_name: "OpenVINO ONNX Frontend"
+graph {
+  node {
+    input: "X"
+    input: ""
+    input: ""
+    input: "sizes"
+    output: "Y"
+    op_type: "Resize"
+    attribute {
+      name: "axes"
+      ints: -1
+      type: INTS
+    }
+    attribute {
+      name: "cubic_coeff_a"
+      f: -0.5
+      type: FLOAT
+    }
+    attribute {
+      name: "exclude_outside"
+      i: 1
+      type: INT
+    }
+    attribute {
+      name: "mode"
+      s: "cubic"
+      type: STRING
+    }
+  }
+  name: "resize_dynrank_sizes_neg_axis_exclude_outside"
+  input   {
+    name: "X"
+    type {
+      tensor_type {
+        elem_type: 1
+      }
+    }
+  }
+  input   {
+    name: "sizes"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim { dim_value: 1 }
+        }
+      }
+    }
+  }
+  output   {
+    name: "Y"
+    type {
+      tensor_type {
+        elem_type: 1
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 18
+}
