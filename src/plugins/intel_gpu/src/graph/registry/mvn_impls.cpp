@@ -3,6 +3,7 @@
 //
 
 #include <algorithm>
+#include <limits>
 
 #include "dynamic_quantize_inst.h"
 #include "intel_gpu/primitives/mvn.hpp"
@@ -54,6 +55,24 @@ struct MvnImplementationManager : public ImplementationManagerLegacy<mvn> {
         }
 
         const auto& input_pshape = input_layout.get_partial_shape();
+
+        // Only mvn_gpu_bzyxf handles bzyxf efficiently; mirror its limits so other cases reorder to planar.
+        if (fmt == format::bzyxf) {
+            constexpr int64_t bzyxf_max_features = 32;
+            if (!input_pshape.is_static())
+                return false;
+            const auto shape = input_pshape.to_shape();
+            // mvn_gpu_bzyxf computes statistics per batch.
+            const auto rank = static_cast<int64_t>(shape.size());
+            const bool reduces_batch = shape[0] > 1 && std::any_of(prim->reduction_axes.begin(), prim->reduction_axes.end(),
+                                                                   [rank](int64_t a) { return a == 0 || a == -rank; });
+            return !reduces_batch && !prim->requires_alignment(input_pshape) &&
+                   input_pshape[1].get_length() <= bzyxf_max_features && !input_layout.data_padding &&
+                   !node.get_output_layout().data_padding &&
+                   ov::shape_size(shape.begin() + 2, shape.end()) <=
+                       static_cast<size_t>(std::numeric_limits<int32_t>::max());
+        }
+
         // reorder_inputs always reorders an aligned dynamic MVN to planar, so offering a blocked layout
         // here only makes format propagation surround it with a reorder pair.
         if (input_pshape.is_dynamic()) {

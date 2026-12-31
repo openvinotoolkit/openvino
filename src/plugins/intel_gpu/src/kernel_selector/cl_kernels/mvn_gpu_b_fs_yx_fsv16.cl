@@ -400,6 +400,12 @@ DECLARE_SG_PACKED_REDUCE_ADD(reduce_inverse_variance, MEAN_TYPE, FSV, CALC_INVER
 #define INPUT_PACKED_BLOCK_READ(ptr)   ((INPUT_PACKED_TYPE)(BLOCK_READN(INPUT0_TYPE, 8, ptr, 0), BLOCK_READN(INPUT0_TYPE, 8, ptr, 8 * SIMD)))
 #endif
 
+// Opposite extremes overflow x - mean while the normalized value is finite.
+inline MEAN_TYPE FUNC(normalize)(MEAN_TYPE x, MEAN_TYPE mean, MEAN_TYPE inv_variance) {
+    const MEAN_TYPE d = x - mean;
+    return isinf(d) ? ((x * (MEAN_TYPE)0.5f - mean * (MEAN_TYPE)0.5f) * inv_variance) * (MEAN_TYPE)2.f : d * inv_variance;
+}
+
 REQD_SUB_GROUP_SIZE(SIMD)
 #if !IS_DYNAMIC
 __attribute__((reqd_work_group_size(LWS, 1, 1)))
@@ -493,7 +499,7 @@ KERNEL(mvn_final)(
     MEAN_TYPE inv_variance = 1;
 #endif
 
-#if OUTPUT_IS_FP && (INPUT_SLICE_PITCH == FSV)
+#if OUTPUT_IS_FP && (INPUT_SLICE_PITCH == FSV) && (OUTPUT_SLICE_PITCH == FSV)
     input_offset = data_sets_offset + sgid * SIMD * FSV;
     uint output_spatial_base = sgid * SIMD;
 #if OUTPUT_DIMS == 5
@@ -509,7 +515,7 @@ KERNEL(mvn_final)(
 
         unroll_for(uint si = 0; si < SIMD; ++si) {
             uint output_spatial = output_spatial_base + si;
-            MEAN_TYPE normalized = (DECODE_INPUT0_COMPUTE_TYPE(in_pack[si]) - mean) * inv_variance;
+            MEAN_TYPE normalized = FUNC_CALL(normalize)(DECODE_INPUT0_COMPUTE_TYPE(in_pack[si]), mean, inv_variance);
             OUTPUT_TYPE result;
 #           if HAS_FUSED_OPS
                 ACTIVATION_TYPE normalized_activation = TO_ACTIVATION_TYPE(normalized);
@@ -552,7 +558,7 @@ KERNEL(mvn_final)(
 
         unroll_for(uint si = 0; si < SIMD; ++si) {
             uint output_spatial = output_spatial_base + si;
-            MEAN_TYPE normalized = (DECODE_INPUT0_COMPUTE_TYPE(in_pack[si]) - mean) * inv_variance;
+            MEAN_TYPE normalized = FUNC_CALL(normalize)(DECODE_INPUT0_COMPUTE_TYPE(in_pack[si]), mean, inv_variance);
             OUTPUT_TYPE result;
 #           if HAS_FUSED_OPS
                 ACTIVATION_TYPE normalized_activation = TO_ACTIVATION_TYPE(normalized);
@@ -615,7 +621,7 @@ KERNEL(mvn_final)(
         OUTPUT_PACKED_TYPE result;
         unroll_for(uint si = 0; si < sg_uniform_leftovers; ++si) {
             uint output_spatial = output_spatial_base + si;
-            MEAN_TYPE normalized = (DECODE_INPUT0_COMPUTE_TYPE(in_pack[si]) - mean) * inv_variance;
+            MEAN_TYPE normalized = FUNC_CALL(normalize)(DECODE_INPUT0_COMPUTE_TYPE(in_pack[si]), mean, inv_variance);
             OUTPUT_TYPE result;
 #           if HAS_FUSED_OPS
                 ACTIVATION_TYPE normalized_activation = TO_ACTIVATION_TYPE(normalized);
@@ -641,7 +647,7 @@ KERNEL(mvn_final)(
 #endif
         }
     }
-#else  // => !OUTPUT_IS_FP || INPUT_SLICE_PITCH != FSV
+#else  // => !OUTPUT_IS_FP || INPUT_SLICE_PITCH != FSV || OUTPUT_SLICE_PITCH != FSV
     // Per-spatial-position path: works for both int types and cross-layout (e.g. fsv32 in, fsv16 out)
     input_offset = data_sets_offset + sgid * SIMD * INPUT_SLICE_PITCH;
 #if OUTPUT_DIMS == 5
@@ -656,7 +662,8 @@ KERNEL(mvn_final)(
 
         OUTPUT_PACKED_TYPE result;
         unroll_for(uint set_idx = 0; set_idx < FSV; ++set_idx) {
-            MEAN_TYPE normalized = (DECODE_INPUT0_COMPUTE_TYPE(in_pack[set_idx]) - _sub_group_shuffle(mean, set_idx)) * _sub_group_shuffle(inv_variance, set_idx);
+            MEAN_TYPE normalized = FUNC_CALL(normalize)(DECODE_INPUT0_COMPUTE_TYPE(in_pack[set_idx]), _sub_group_shuffle(mean, set_idx),
+                                                        _sub_group_shuffle(inv_variance, set_idx));
 #           if HAS_FUSED_OPS
                 ACTIVATION_TYPE normalized_activation = TO_ACTIVATION_TYPE(normalized);
                 FUSED_OPS;
@@ -699,7 +706,8 @@ KERNEL(mvn_final)(
 
         OUTPUT_PACKED_TYPE result;
         unroll_for(uint set_idx = 0; set_idx < FSV; ++set_idx) {
-            MEAN_TYPE normalized = (DECODE_INPUT0_COMPUTE_TYPE(in_pack[set_idx]) - _sub_group_shuffle(mean, set_idx)) * _sub_group_shuffle(inv_variance, set_idx);
+            MEAN_TYPE normalized = FUNC_CALL(normalize)(DECODE_INPUT0_COMPUTE_TYPE(in_pack[set_idx]), _sub_group_shuffle(mean, set_idx),
+                                                        _sub_group_shuffle(inv_variance, set_idx));
 #           if HAS_FUSED_OPS
                 ACTIVATION_TYPE normalized_activation = TO_ACTIVATION_TYPE(normalized);
                 FUSED_OPS;
@@ -730,7 +738,8 @@ KERNEL(mvn_final)(
 
         OUTPUT_PACKED_TYPE result;
         unroll_for(uint set_idx = 0; set_idx < FSV; ++set_idx) {
-            MEAN_TYPE normalized = (DECODE_INPUT0_COMPUTE_TYPE(in_pack[set_idx]) - _sub_group_shuffle(mean, set_idx)) * _sub_group_shuffle(inv_variance, set_idx);
+            MEAN_TYPE normalized = FUNC_CALL(normalize)(DECODE_INPUT0_COMPUTE_TYPE(in_pack[set_idx]), _sub_group_shuffle(mean, set_idx),
+                                                        _sub_group_shuffle(inv_variance, set_idx));
 #           if HAS_FUSED_OPS
                 ACTIVATION_TYPE normalized_activation = TO_ACTIVATION_TYPE(normalized);
                 FUSED_OPS;
