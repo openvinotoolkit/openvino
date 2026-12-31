@@ -73,6 +73,7 @@ bool fuse_type_to_multinomial_v13(const std::shared_ptr<ov::Node>& node, const p
 bool fuse_type_to_generate_proposals(const std::shared_ptr<ov::Node>& node, const precisions_map& precisions);
 bool fuse_type_to_topk(const std::shared_ptr<ov::Node>& node, const precisions_map& precisions);
 bool fuse_type_to_maxpool(const std::shared_ptr<ov::Node>& node, const precisions_map& precisions);
+bool fuse_type_to_adaptive_max_pool(const std::shared_ptr<ov::Node>& node, const precisions_map& precisions);
 bool fuse_type_to_nonzero(const std::shared_ptr<ov::Node>& node, const precisions_map& precisions);
 bool fuse_type_to_bucketize(const std::shared_ptr<ov::Node>& node, const precisions_map& precisions);
 bool fuse_type_to_ctc_greedy_decoder_seq_len(const std::shared_ptr<ov::Node>& node, const precisions_map& precisions);
@@ -473,6 +474,7 @@ bool ov::pass::ConvertPrecision::run_on_model(const std::shared_ptr<ov::Model>& 
         {ov::op::v11::TopK::get_type_info_static(), fuse_type_to_topk},
         {v8::MaxPool::get_type_info_static(), fuse_type_to_maxpool},
         {v14::MaxPool::get_type_info_static(), fuse_type_to_maxpool},
+        {v8::AdaptiveMaxPool::get_type_info_static(), fuse_type_to_adaptive_max_pool},
         {v3::NonZero::get_type_info_static(), fuse_type_to_nonzero},
         {v3::Bucketize::get_type_info_static(), fuse_type_to_bucketize},
         {v1::Equal::get_type_info_static(), fuse_type_to_binary_comparision<v1::Equal>},
@@ -995,6 +997,15 @@ bool fuse_type_to_maxpool(const std::shared_ptr<ov::Node>& node, const precision
     } else if (maxpool_v8) {
         return update_type(1, node, precisions, [&](const element::Type& to) {
             maxpool_v8->set_index_element_type(to);
+        });
+    }
+    return false;
+}
+
+bool fuse_type_to_adaptive_max_pool(const std::shared_ptr<ov::Node>& node, const precisions_map& precisions) {
+    if (auto pool = ov::as_type_ptr<v8::AdaptiveMaxPool>(node)) {
+        return update_type(1, node, precisions, [&](const element::Type& to) {
+            pool->set_index_element_type(to);
         });
     }
     return false;

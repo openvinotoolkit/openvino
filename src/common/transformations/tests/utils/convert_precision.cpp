@@ -15,6 +15,7 @@
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
+#include "openvino/op/adaptive_max_pool.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/bucketize.hpp"
@@ -673,6 +674,41 @@ TEST(TransformationTests, ConvertPrecision_TopK) {
     OV_ASSERT_NO_THROW(check_rt_info(f));
     ASSERT_FALSE(has_type<element::Type_t::f16>(f));
     ASSERT_FALSE(has_type<element::Type_t::i64>(f));
+}
+
+TEST_F(TransformationTestsF, ConvertPrecision_AdaptiveMaxPool) {
+    {
+        auto input = std::make_shared<opset8::Parameter>(element::f32, Shape{1, 3, 4, 4});
+        auto output_size = opset8::Constant::create(element::i32, Shape{2}, {2, 2});
+        auto pool = std::make_shared<opset8::AdaptiveMaxPool>(input, output_size, element::i64);
+        model = std::make_shared<Model>(pool->outputs(), ParameterVector{input});
+
+        manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{element::i64, element::i32}});
+    }
+    {
+        auto input = std::make_shared<opset8::Parameter>(element::f32, Shape{1, 3, 4, 4});
+        auto output_size = opset8::Constant::create(element::i32, Shape{2}, {2, 2});
+        auto pool = std::make_shared<opset8::AdaptiveMaxPool>(input, output_size, element::i32);
+        model_ref = std::make_shared<Model>(OutputVector{pool->output(0), pool->output(1)}, ParameterVector{input});
+    }
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
+TEST(TransformationTests, ConvertPrecision_AdaptiveMaxPool_KeepOutputPrecision) {
+    auto input = std::make_shared<opset8::Parameter>(element::f32, Shape{1, 3, 4, 4});
+    auto output_size = opset8::Constant::create(element::i32, Shape{2}, {2, 2});
+    auto pool = std::make_shared<opset8::AdaptiveMaxPool>(input, output_size, element::i64);
+    auto model = std::make_shared<Model>(pool->outputs(), ParameterVector{input});
+
+    pass::Manager manager;
+    manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{element::i64, element::i32}},
+                                                      type_to_fuse_map{},
+                                                      false,
+                                                      false);
+    manager.run_passes(model);
+
+    EXPECT_EQ(pool->get_index_element_type(), element::i32);
+    EXPECT_EQ(model->outputs()[1].get_element_type(), element::i64);
 }
 
 TEST(TransformationTests, ConvertPrecision_Unique10) {
