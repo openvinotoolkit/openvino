@@ -1733,6 +1733,19 @@ void ov::npuw::util::XARCH::transpose_i4(const uint8_t* src, uint8_t* dst, size_
 #endif
 }
 
+#if !defined(HAVE_AVX2)
+namespace {
+template <typename T>
+void transpose_scalar(const T* src, T* dst, size_t rows, size_t cols) {
+    ov::parallel_for(cols, [&](size_t c) {
+        for (size_t r = 0; r < rows; ++r) {
+            dst[c * rows + r] = src[r * cols + c];
+        }
+    });
+}
+}  // namespace
+#endif
+
 void ov::npuw::util::XARCH::transpose_f16(const uint16_t* src, uint16_t* dst, size_t rows, size_t cols) {
 #if defined(HAVE_AVX2)
     const size_t blockSize = 16;  // AVX2 can handle 8 floats per register.
@@ -1765,7 +1778,7 @@ void ov::npuw::util::XARCH::transpose_f16(const uint16_t* src, uint16_t* dst, si
         }
     });
 #else
-    OPENVINO_THROW("AVX2 support is necessary but it's not enabled!");
+    transpose_scalar(src, dst, rows, cols);
 #endif
 }
 
@@ -1793,7 +1806,7 @@ void ov::npuw::util::XARCH::transpose_f32(const float* src, float* dst, size_t r
         }
     });
 #else
-    OPENVINO_THROW("AVX2 support is necessary but it's not enabled!");
+    transpose_scalar(src, dst, rows, cols);
 #endif
 }
 

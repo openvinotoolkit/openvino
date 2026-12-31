@@ -47,6 +47,9 @@ struct Context {
     std::set<PPtr> closures_to_f16;
     void to_f16(const PPtr& orig_param);
 
+    std::set<PPtr> closures_to_f32;
+    void to_f32(const PPtr& orig_param);
+
     std::map<PPtr, PPtr> closures_to_subtract_128;
     PPtr subtract_128(const PPtr& orig_param);
 
@@ -292,6 +295,22 @@ class ConvToMatmul : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("npuw::patterns::opt::ConvToMatmul");
     ConvToMatmul(Context::Ref ctx);
+};
+
+// Relayout MOECompressed expert scales on the host so a compatible backend can read each group's scales contiguously.
+//
+// Before: Parameter [E,N,G] ---------------------> MOECompressed scale input
+// After:  Parameter [E,G,N] -> Transpose{0,2,1} -> MOECompressed scale input [E,N,G]
+//
+// Applies only to symmetric GEMM3 with 12 inputs when all three scales are static rank-3 f16/f32 closure Parameters
+// with G > 1 and one consumer each. If any scale is ineligible, none are changed. Rank-4 scales are skipped because
+// the lazy permutation supports rank 3. The transpose preserves the MOECompressed input semantics and exposes the
+// layout to a compatible backend; it does not itself select a group-major kernel. If to_f32 is true, f16 closures
+// are converted to f32 after permutation.
+class MoECompressedScaleGroupMajor : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("npuw::patterns::opt::MoECompressedScaleGroupMajor");
+    explicit MoECompressedScaleGroupMajor(Context::Ref ctx, bool to_f32 = false);
 };
 
 // UntangleConst
