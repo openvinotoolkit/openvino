@@ -103,3 +103,28 @@ class TestReverse(PytorchLayerTest):
 
         self._test(Model(), ["aten::append", "aten::reverse"],
                    ie_device, precision, ir_version, freeze_model=False)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("reverse_through_alias", [False, True])
+    def test_reverse_appended_shape_alias(self, reverse_through_alias, ie_device, precision, ir_version):
+        class Model(torch.nn.Module):
+            __constants__ = ["reverse_through_alias"]
+
+            def __init__(self):
+                super().__init__()
+                self.reverse_through_alias = reverse_through_alias
+
+            def forward(self, x):
+                shape = x.size()
+                shape.append(1)
+                nested = [shape]
+                alias = nested[0]
+                if self.reverse_through_alias:
+                    alias.reverse()
+                else:
+                    shape.reverse()
+                return x.reshape(shape), x.reshape(alias)
+
+        self._test(Model(), ["aten::append", "aten::__getitem__", "aten::reverse"],
+                   ie_device, precision, ir_version, freeze_model=False)

@@ -129,7 +129,8 @@ void NodeContext::mutate_input(const std::string& name, Output<Node> ov_output) 
 void NodeContext::mutate_tensor(size_t input_id, Output<Node> ov_output, const std::string& name) const {
     auto tensor_it = m_tensor_map->find(input_id);
     FRONT_END_GENERAL_CHECK(tensor_it != m_tensor_map->end(), "No tensor corresponding input: ", input_id, " exist.");
-    if (normalize_op_type(get_op_type()) == "aten::reverse" && ov::is_type<SequenceMark>(ov_output.get_node())) {
+    // Packed scalar lists can change from a SequenceMark to a tensor when reversed.
+    if (normalize_op_type(get_op_type()) == "aten::reverse") {
         auto& aliases = m_translate_session->m_may_be_alias;
         std::set<size_t> list_ids{input_id};
         std::vector<size_t> pending{input_id};
@@ -137,7 +138,7 @@ void NodeContext::mutate_tensor(size_t input_id, Output<Node> ov_output, const s
             const auto id = pending.back();
             pending.pop_back();
             for (const auto& [alias_id, info] : aliases) {
-                if ((alias_id == id || info.base_id == id) && ov::is_type<SequenceMark>(info.base_value.get_node()) &&
+                if ((alias_id == id || info.base_id == id) &&
                     (info.same_tensor ||
                      (info.output == info.base_value && info.decoder->get_schema().find('!') != std::string::npos))) {
                     const auto related = alias_id == id ? info.base_id : alias_id;
