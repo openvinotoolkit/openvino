@@ -22,7 +22,8 @@ const std::unordered_set<std::string> supported_image_extensions = {"bmp"};
 const std::unordered_set<std::string> supported_numpy_extensions = {"npy"};
 const std::unordered_set<std::string> supported_binary_extensions = {"bin"};
 
-typedef std::chrono::high_resolution_clock Time;
+typedef std::chrono::steady_clock Time;
+static_assert(Time::is_steady, "Benchmark timing requires a steady clock");
 typedef std::chrono::nanoseconds ns;
 
 inline uint64_t get_duration_in_milliseconds(uint64_t duration) {
