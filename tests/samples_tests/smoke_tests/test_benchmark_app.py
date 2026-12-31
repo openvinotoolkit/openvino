@@ -510,27 +510,34 @@ def test_benchmark_app_sub_ms_console_output_only(sample_language, json_stats, c
     report_folder = tmp_path / ('json_report' if json_stats else 'csv_report')
     report_folder.mkdir()
 
-    output = get_cmd_output(
-        get_executable(sample_language),
-        *prepend(cache, model=model, tmp_path=tmp_path),
-        '-d', 'CPU',
-        '-api', 'sync',
-        '-nireq', '1',
-        '-niter', '20',
-        '-report_type', 'no_counters',
-        '-report_folder', report_folder,
-        *(('-json_stats=true',) if json_stats else ()),
-    )
+    # The average latency is wall-clock based and a single outlier on a loaded CI runner can push it above 1 ms,
+    # which switches the output to milliseconds. Retry so that only a consistent failure is reported.
+    max_attempts = 5
+    for attempt in range(max_attempts):
+        output = get_cmd_output(
+            get_executable(sample_language),
+            *prepend(cache, model=model, tmp_path=tmp_path),
+            '-d', 'CPU',
+            '-api', 'sync',
+            '-nireq', '1',
+            '-niter', '20',
+            '-report_type', 'no_counters',
+            '-report_folder', report_folder,
+            *(('-json_stats=true',) if json_stats else ()),
+        )
 
-    assert 'Latency:' in output
-    assert 'Average:' in output
-    assert ' us' in output
-    assert 'Throughput' in output
+        assert 'Latency:' in output
+        assert 'Average:' in output
+        assert 'Throughput' in output
 
-    if json_stats:
-        with (report_folder / 'benchmark_report.json').open(encoding='utf-8') as file:
-            report = json.load(file)['execution_results']
-    else:
-        report = read_csv_report(report_folder / 'benchmark_report.csv')
+        if json_stats:
+            with (report_folder / 'benchmark_report.json').open(encoding='utf-8') as file:
+                report = json.load(file)['execution_results']
+        else:
+            report = read_csv_report(report_folder / 'benchmark_report.csv')
 
-    assert get_avg_latency_from_report(report) < 1.0
+        if ' us' in output and get_avg_latency_from_report(report) < 1.0:
+            return
+
+    pytest.fail(f'Sub-millisecond latency was not reported in {max_attempts} attempts. Last output:\n{output}\n'
+                f'Last report: {report}')
