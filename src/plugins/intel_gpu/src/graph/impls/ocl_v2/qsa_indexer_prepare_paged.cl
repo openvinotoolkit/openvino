@@ -12,6 +12,8 @@
 // JIT: QSA_IDX_QUERY_HEADS, QSA_IDX_HEAD_DIM, QSA_IDX_ROTARY_DIM, QSA_COMPRESS_RATIO, QSA_PAGE_SIZE,
 //      QSA_IDX_NORM_EPS, SUBGROUP_SIZE
 // Dispatch: gws = [SG, HIQ + 1, num_wg], lws = [SG, 1, 1]
+// q_idx / k_idx may be in-place views of a wider buffer (a split of a fused projection): a token row is read at
+// offset + token * pitch.
 
 #define QSA_INDEXER_HELPERS
 #include "qsa_common.cl"
@@ -32,7 +34,11 @@ KERNEL(qsa_indexer_prepare_paged)(const __global half* q_idx,                  /
                                   __global half* rope_cache,                   // [num_blocks, page_size/r, 2*rotary_dim]
                                   __global half* indexer_q,                    // [tokens, Hiq, Di]
                                   const uint num_wg,
-                                  const uint num_seqs) {
+                                  const uint num_seqs,
+                                  const uint q_pitch,                          // elements between token rows of q_idx
+                                  const uint q_offset,                         // first element of q_idx
+                                  const uint k_pitch,                          // elements between token rows of k_idx
+                                  const uint k_offset) {                       // first element of k_idx
     const uint HIQ = QSA_IDX_QUERY_HEADS;
     const uint DI = QSA_IDX_HEAD_DIM;
     const uint ROT = QSA_IDX_ROTARY_DIM;
@@ -87,7 +93,7 @@ KERNEL(qsa_indexer_prepare_paged)(const __global half* q_idx,                  /
         for (uint p = lo; p < hi; p++) {
             const uint token_idx = seq_begin + (p - past_len);
             float q[QSA_NE];
-            FUNC_CALL(qsa_rd_f32)(q_idx + (token_idx * HIQ + role) * DI, q, QSA_NE);
+            FUNC_CALL(qsa_rd_f32)(q_idx + q_offset + token_idx * q_pitch + role * DI, q, QSA_NE);
             FUNC_CALL(qsa_rms_norm)(q, q_norm_weight);
 #if QSA_IDX_ROTARY_DIM > 0
             FUNC_CALL(qsa_rope)(q, rope_cos + token_idx * ROT, rope_sin + token_idx * ROT, 1);
@@ -103,7 +109,7 @@ KERNEL(qsa_indexer_prepare_paged)(const __global half* q_idx,                  /
         const uint page = (uint)block_indices[page_begin + p / PAGE];
         const uint dst = (page * PAGE + p % PAGE) * DI;
         ushort kh[QSA_NE];
-        FUNC_CALL(qsa_rd)((const __global ushort*)(k_idx + token_idx * DI), kh, QSA_NE);
+        FUNC_CALL(qsa_rd)((const __global ushort*)(k_idx + k_offset + token_idx * k_pitch), kh, QSA_NE);
         FUNC_CALL(qsa_wr)((__global ushort*)(raw_k_cache + dst), kh, QSA_NE);
 #if QSA_IDX_ROTARY_DIM > 0
         if (p == block_start) {
@@ -130,7 +136,7 @@ KERNEL(qsa_indexer_prepare_paged)(const __global half* q_idx,                  /
         const uint p = block_start + s;
         float v[QSA_NE];
         if (p >= past_len) {
-            FUNC_CALL(qsa_rd_f32)(k_idx + (seq_begin + (p - past_len)) * DI, v, QSA_NE);
+            FUNC_CALL(qsa_rd_f32)(k_idx + k_offset + (seq_begin + (p - past_len)) * k_pitch, v, QSA_NE);
         } else {
             const uint page = (uint)block_indices[page_begin + p / PAGE];
             FUNC_CALL(qsa_rd_f32)(raw_k_cache + (page * PAGE + p % PAGE) * DI, v, QSA_NE);

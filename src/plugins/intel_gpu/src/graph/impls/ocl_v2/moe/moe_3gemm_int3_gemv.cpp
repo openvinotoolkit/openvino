@@ -35,7 +35,7 @@ bool MoE3GemmInt3Gemv::is_supported(const RuntimeParams& params) {
     for (size_t matrix = 0; matrix < 3; ++matrix) {
         const auto ref = get_int3_matrix_desc(params, matrix == 2 ? 2 : 0, false);
         const auto proj = matrix == 2 ? Projection::DOWN : Projection::GATE_UP;
-        if (ref.k % (SIMD * 32) != 0 || ref.weight_group_size == 0 || ref.weight_group_size % 32 != 0 || ref.n % (SGN * get_nb(params, proj)) != 0) {
+        if (ref.k % 32 != 0 || ref.weight_group_size == 0 || ref.weight_group_size % 32 != 0 || ref.n % (SGN * get_nb(params, proj)) != 0) {
             return false;
         }
         for (bool is_shared : {false, true}) {

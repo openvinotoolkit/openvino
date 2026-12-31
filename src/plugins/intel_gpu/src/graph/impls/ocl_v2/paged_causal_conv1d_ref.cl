@@ -4,6 +4,19 @@
 
 #include "include/batch_headers/common.cl"
 
+// Optional activation fused by prepare_primitive_fusing. The same helper is used for every output store,
+// including the zero fill of sequences without a state block, since activation(0) is not 0 in general.
+#if HAS_FUSED_OPS
+#define STORE_OUTPUT(dst, val) \
+    do {                       \
+        float fused_in = (val); \
+        FUSED_OPS;             \
+        (dst) = TO_OUTPUT_TYPE(FUSED_OPS_RESULT); \
+    } while (0)
+#else
+#define STORE_OUTPUT(dst, val) (dst) = TO_OUTPUT_TYPE(val)
+#endif
+
 KERNEL(paged_causal_conv1d_ref)
 (__global INPUT0_TYPE* input_embeds,
  __global INPUT1_TYPE* conv_state_table,
@@ -37,7 +50,12 @@ KERNEL(paged_causal_conv1d_ref)
  int block_begins_offset,
  int past_lens_offset,
  int cache_interval_offset,
- int output_offset) {
+ int output_offset
+#if HAS_FUSED_OPS_DECLS
+ ,
+ FUSED_OPS_DECLS
+#endif
+) {
     input_embeds += input_offset;
     conv_state_table += state_offset;
     conv_weight += weight_offset;
@@ -69,7 +87,7 @@ KERNEL(paged_causal_conv1d_ref)
     if (blk_end <= blk_begin || block_span <= 1) {
         for (int t = 0; t < seq_tokens; t++) {
             const int out_off = (token_begin + t) * output_token_stride + h * output_hidden_stride;
-            output_embeds[out_off] = TO_OUTPUT_TYPE(0.0f);
+            STORE_OUTPUT(output_embeds[out_off], 0.0f);
         }
         return;
     }
@@ -78,7 +96,7 @@ KERNEL(paged_causal_conv1d_ref)
     if (read_physical_block < 0 || read_physical_block >= num_blocks) {
         for (int t = 0; t < seq_tokens; t++) {
             const int out_off = (token_begin + t) * output_token_stride + h * output_hidden_stride;
-            output_embeds[out_off] = TO_OUTPUT_TYPE(0.0f);
+            STORE_OUTPUT(output_embeds[out_off], 0.0f);
         }
         return;
     }
@@ -115,7 +133,7 @@ KERNEL(paged_causal_conv1d_ref)
         }
 
         const int out_off = token_idx * output_token_stride + h * output_hidden_stride;
-        output_embeds[out_off] = TO_OUTPUT_TYPE(sum);
+        STORE_OUTPUT(output_embeds[out_off], sum);
 
         const int cached_tokens = prev_nums + (t + 1);
         const int interval_hit = (seq_interval > 0) && ((cached_tokens % seq_interval) == 0);
@@ -134,3 +152,5 @@ KERNEL(paged_causal_conv1d_ref)
         }
     }
 }
+
+#undef STORE_OUTPUT

@@ -29,8 +29,8 @@ public:
           m_proj(proj) {}
 
     // Whether the kernels support this MoE: u3 weights, f16 activations and scales, a u8/i8 zero point that is scalar
-    // or shaped like the scales (or none), K a multiple of 512 and weight groups a multiple of 32 values. A shared
-    // expert needs u3 weights of the same layout.
+    // or shaped like the scales (or none), K and weight groups a multiple of 32 values (a K that is no multiple of 512 leaves
+    // lanes idle in the last run of K). A shared expert needs u3 weights of the same layout.
     static bool is_supported(const RuntimeParams& params);
 
     // Output columns per subgroup of a projection, tied to the GPU size. A shared expert on its own (top_k = 0) counts as
