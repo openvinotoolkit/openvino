@@ -30,6 +30,8 @@
 #include "program_wrapper.h"
 
 #include <memory>
+#include <string>
+#include <vector>
 
 using namespace cldnn;
 using namespace ::tests;
@@ -401,4 +403,47 @@ TEST_F(align_shape_for_numpy_broadcast_test, test_simple_format_dynamic) {
 
 TEST_F(align_shape_for_numpy_broadcast_test, test_imcompatible_blocked_format_dynamic) {
     this->test_eltwise_broadcast_dynamic(format::b_fs_yx_fsv16);
+}
+
+namespace {
+void run_existing_reorder_collision_case(const std::string& other_reorder_id, bool collide) {
+    auto& engine = get_test_engine();
+    const layout in_l{ov::PartialShape{1, 32, 32, 32}, data_types::f32, format::bfyx};
+
+    topology t;
+    t.add(input_layout("in", in_l));
+    t.add(input_layout("other", in_l));
+    t.add(activation("Y", input_info("in"), activation_func::abs));
+    t.add(reorder("R", input_info("Y"), format::bfzyx, data_types::f32));
+    t.add(activation("U", input_info("R"), activation_func::abs));
+    t.add(activation("W", input_info("R"), activation_func::abs));
+    // This reorder owns the generated ID but reads a different tensor.
+    t.add(reorder(other_reorder_id, input_info("other"), format::bfyx, data_types::f16));
+    t.add(eltwise("Z", {input_info("U"), input_info("W")}, eltwise_mode::sum, data_types::f16));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"Z", other_reorder_id}));
+    program::ptr prog;
+    ASSERT_NO_THROW(prog = program::build_program(engine, t, config, false, false));
+    ASSERT_NE(prog, nullptr);
+
+    auto& lhs = prog->get_node("Z").get_dependency(0);
+    ASSERT_TRUE(lhs.is_type<reorder>()) << "no reorder on the edge: the case is not reached";
+    EXPECT_EQ(lhs.get_dependency(0).id(), "U") << "Z input 0 is wired to " << lhs.id();
+    if (collide) {
+        ASSERT_TRUE(prog->has_node("U_reorder_Z")) << "the collision fixture did not reach the expected ID";
+    } else {
+        EXPECT_EQ(lhs.id(), "U_reorder_Z") << "generated ID scheme changed: update the control case";
+    }
+}
+}  // namespace
+
+TEST(add_required_reorders_collision, existing_reorder_of_another_tensor_is_not_reused) {
+    run_existing_reorder_collision_case("U_reorder_Z", true);
+}
+
+TEST(add_required_reorders_collision, control) {
+    run_existing_reorder_collision_case("harmless", false);
 }
