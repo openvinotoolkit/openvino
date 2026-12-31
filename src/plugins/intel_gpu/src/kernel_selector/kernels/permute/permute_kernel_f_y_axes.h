@@ -16,12 +16,14 @@ public:
     ~PermuteKernel_f_y_axes() override = default;
 
     bool Validate(const Params& p) const override;
+    KernelsData GetKernelsData(const Params& params) const override;
     KernelsPriority GetKernelsPriority(const Params& params) const override;
     ParamsKey GetSupportedKey() const override;
 
 protected:
     JitConstants GetJitConstants(const permute_params& params, const CommonDispatchData& dispatchData) const override;
     CommonDispatchData SetDefault(const permute_params& params) const override;
+    void GetUpdateDispatchDataFunc(KernelData& kd) const override;
     std::vector<FusedOpType> GetSupportedFusedOps() const override {
         return {FusedOpType::REORDER, FusedOpType::ACTIVATION, FusedOpType::QUANTIZE, FusedOpType::ELTWISE};
     }

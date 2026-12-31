@@ -3160,21 +3160,24 @@ TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_not_used_for_dynamic_or_odd_x)
 }
 
 // The fused vector load reads VEC_SIZE elements of an operand along the vector axis. An operand that is dynamic along
-// that axis may have extent 1 at run time (broadcast), which the load would not handle, so another kernel must serve it.
-TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_dynamic_vector_axis_keeps_other_kernel) {
+// that axis may have extent 1 at run time (broadcast): the kernel then applies the fused op per element.
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_dynamic_vector_axis) {
     // x == 1: the vector axis is the output Y. The first shape broadcasts the operand along it.
     FYAxesDynamicExtra along_y;
     along_y.scale_shape = [](const ov::Shape& out) {
         return out[0] == 1 ? ov::Shape{out[0], out[1], 1, out[3]} : out;
     };
-    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, -1, -1, 1}, {{1, 4, 3, 1}, {2, 5, 7, 1}}, true, false, along_y);
+    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, -1, -1, 1}, {{1, 4, 3, 1}, {2, 5, 7, 1}, {2, 37, 24, 1}}, true, true, along_y);
+    // A single row in between: F or Y is 1.
+    test_permute_f_y_axes_dynamic<ov::float16>({0, 2, 1, 3}, {-1, -1, -1, 1},
+                                               {{2, 5, 24, 1}, {1, 37, 1, 1}, {2, 37, 1, 1}, {2, 5, 24, 1}, {1, 1, 37, 1}, {2, 1, 37, 1}}, true, true, along_y);
     // x > 1: the vector axis is X. The first shape broadcasts the operand along it.
     FYAxesDynamicExtra along_x;
     along_x.scale_dyn_shape = ov::PartialShape{-1, -1, -1, -1};
     along_x.scale_shape = [](const ov::Shape& out) {
         return out[0] == 1 ? ov::Shape{out[0], out[1], out[2], 1} : out;
     };
-    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, -1, 4, 8}, {{1, 13, 4, 8}, {2, 3, 4, 8}}, true, false, along_x);
+    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, -1, 4, 8}, {{1, 13, 4, 8}, {2, 3, 4, 8}}, true, true, along_x);
 }
 
 // With x == 1 the tile reads and writes VEC_SIZE contiguous Y elements, which X padding would break.
