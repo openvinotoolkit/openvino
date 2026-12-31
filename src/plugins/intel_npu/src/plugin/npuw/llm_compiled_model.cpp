@@ -20,6 +20,7 @@
 #include "moe_transformations/llm_moe.hpp"
 #include "npuw_transformations/add_position_ids_param.hpp"
 #include "npuw_transformations/broadcast_u2_zero_point.hpp"
+#include "npuw_transformations/canonicalize_kv_cache_layout.hpp"
 #include "npuw_transformations/convert_kvcache_to_precision.hpp"
 #include "npuw_transformations/convert_sparse_attention_to_dense.hpp"
 #include "npuw_transformations/cut_lm_head.hpp"
@@ -939,6 +940,11 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         }
         LOG_DEBUG("Transform kvcache model from stateful to stateless.");
         ov::pass::StatefulToStateless().run_on_model(kvcache_model);
+        // Later steps expect [batch, heads, seq, head_size], so a [batch, seq, heads, head_size] cache is moved
+        // first; the axes then no longer describe the source model.
+        if (ov::npuw::CanonicalizeKVCacheLayout(axes).run_on_model(kvcache_model)) {
+            axes.seq_len = 2;
+        }
     }
 
     // Reported after the embedding branch, since an encoder embedding model turns chunking off and
@@ -1070,7 +1076,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     }
 
     m_kvcache_desc =
-        KVCacheDesc{max_prompt_len, max_prompt_len + min_response_len, 0u, seq_len_dim, max_generation_token_len};
+        KVCacheDesc{max_prompt_len, max_prompt_len + min_response_len, 0u, axes.seq_len, max_generation_token_len};
 
     uint32_t whisper_lhs_seq_size = 0;  // Not applicable for LLMs/VLMs
     if (m_is_whisper) {
