@@ -43,15 +43,14 @@ namespace npuw {
 // added to that decayed state, and the sum (optionally converted) is what the next iteration starts from
 // (the GatedDeltaNet layout), so a zero g and beta is an identity step.
 //
-// Mamba2 computes the decay dA = exp(dt * A) and the update dBx = (dt * B) * x outside of its selective-scan Loop
-// and slices both per token, the body carrying Add(Multiply(state, dA), dBx) to the next iteration. The time step dt
-// of a padded token is set to zero, which makes dA = 1 and dBx = 0, an identity step. The Loop is not changed:
-// later passes recognize it and replace it with SelectiveSSM.
+// Mamba2 uses the same time step dt for the decay dA = exp(dt * A) and update dBx = (dt * B) * x. The pass replaces
+// dt with Select(chunk_mask, dt, 0) on these two paths only. A padded token then has dA = 1 and dBx = 0 for finite
+// A, B and x, even if its unmasked dt is non-finite. The Loop body is unchanged and remains fusable to SelectiveSSM.
 class MaskLinearAttentionPadding : public ov::pass::ModelPass {
 public:
     OPENVINO_MODEL_PASS_RTTI("ov::npuw::MaskLinearAttentionPadding");
 
-    // Returns true when every conv/ssm state of the model has been made padding-safe.
+    // Returns true only when this run makes every conv/ssm state of the model padding-safe.
     bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
 };
 

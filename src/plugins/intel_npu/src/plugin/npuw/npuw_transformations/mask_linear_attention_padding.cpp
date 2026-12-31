@@ -27,6 +27,7 @@
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scatter_update.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
@@ -41,6 +42,7 @@ namespace opv1 = ov::op::v1;
 namespace opv8 = ov::op::v8;
 
 constexpr size_t kSeqAxis = 2;
+constexpr auto kPaddingApplied = "npuw_linear_attention_padding_applied";
 
 struct ConvSite {
     std::shared_ptr<opv0::Concat> concat;    // Concat(past [B,C,K], x [B,C,L]) along the sequence axis
@@ -59,12 +61,13 @@ struct SsmSite {
 
 // The selective-scan Loop of Mamba2: the decay dA = exp(dt * A) and the update dB * x are computed outside
 // of the Loop and sliced per token, the body only computes state * dA + dBx.
+using InputPath = std::vector<ov::Input<ov::Node>>;  // ordered from the Loop input back to the time step
+
 struct Mamba2Site {
-    std::shared_ptr<ov::op::v5::Loop> loop;
     size_t seq_len;                          // L, the number of tokens of the chunk
     std::shared_ptr<opv0::Parameter> state;  // the past ssm state parameter the recurrence starts from
-    ov::Input<ov::Node> decay_time_step;     // reads the [B, L, H] time step dt on the way to dA
-    ov::Input<ov::Node> update_time_step;    // reads the same dt on the way to dBx
+    InputPath decay_path;
+    InputPath update_path;
 };
 
 bool has_name(const ov::descriptor::Tensor& tensor, const char* kind, const std::string& past_or_present) {
@@ -286,19 +289,21 @@ bool keeps_token_axes(const ov::Output<ov::Node>& from, const ov::Output<ov::Nod
            source[0] == result[0] && source[1] == result[1];
 }
 
-// As skip_layout_ops, but stops at an op which moves the elements of a token to another one.
-ov::Input<ov::Node> skip_token_preserving_ops(const ov::Input<ov::Node>& input) {
-    const auto node = input.get_source_output().get_node();
-    if (is_layout_op(node) && keeps_token_axes(node->input_value(0), node->output(0))) {
-        return skip_token_preserving_ops(node->input(0));
+// Record the layout ops that keep every token in its place so that shared ops can be cloned later.
+void skip_token_preserving_ops(InputPath& path) {
+    auto* node = path.back().get_source_output().get_node();
+    while (is_layout_op(node) && keeps_token_axes(node->input_value(0), node->output(0))) {
+        path.push_back(node->input(0));
+        node = path.back().get_source_output().get_node();
     }
-    return input;
 }
 
-// The node of type T which `input` reads, looking through the ops which keep every token in its place.
+// Follow `input` (and any layout ops) to its producer of type T.
 template <class T>
-std::shared_ptr<T> producer_of(const ov::Input<ov::Node>& input) {
-    return ov::as_type_ptr<T>(skip_token_preserving_ops(input).get_source_output().get_node_shared_ptr());
+std::shared_ptr<T> follow_input(InputPath& path, const ov::Input<ov::Node>& input) {
+    path.push_back(input);
+    skip_token_preserving_ops(path);
+    return ov::as_type_ptr<T>(path.back().get_source_output().get_node_shared_ptr());
 }
 
 // The inputs of an elementwise `product` which have its token axes: a lower rank would be aligned with other axes
@@ -315,26 +320,33 @@ std::vector<ov::Input<ov::Node>> token_aligned_factors(const std::shared_ptr<opv
     return factors;
 }
 
-// The inputs reading the time step dt, which dA = Exp(dt * A) and dBx = (dt * B) * x have in common.
-std::optional<std::pair<ov::Input<ov::Node>, ov::Input<ov::Node>>> find_time_step(const ov::Input<ov::Node>& decay,
-                                                                                  const ov::Input<ov::Node>& update) {
-    const auto exp = producer_of<opv0::Exp>(decay);
-    const auto decay_product = exp ? producer_of<opv1::Multiply>(exp->input(0)) : nullptr;
-    const auto update_product = producer_of<opv1::Multiply>(update);
+// The paths from dA = Exp(dt * A) and dBx = (dt * B) * x to their common time step dt.
+std::optional<std::pair<InputPath, InputPath>> find_time_step(const ov::Input<ov::Node>& decay,
+                                                              const ov::Input<ov::Node>& update) {
+    InputPath decay_path;
+    InputPath update_path;
+    const auto exp = follow_input<opv0::Exp>(decay_path, decay);
+    const auto decay_product = exp ? follow_input<opv1::Multiply>(decay_path, exp->input(0)) : nullptr;
+    const auto update_product = follow_input<opv1::Multiply>(update_path, update);
     if (!decay_product || !update_product) {
         return std::nullopt;
     }
     for (const auto& decay_factor : token_aligned_factors(decay_product)) {
-        const auto decay_time_step = skip_token_preserving_ops(decay_factor);
+        auto decay_dt_path = decay_path;
+        decay_dt_path.push_back(decay_factor);
+        skip_token_preserving_ops(decay_dt_path);
         for (const auto& update_factor : token_aligned_factors(update_product)) {
-            const auto scaled = producer_of<opv1::Multiply>(update_factor);
+            auto scaled_path = update_path;
+            const auto scaled = follow_input<opv1::Multiply>(scaled_path, update_factor);
             if (!scaled) {
                 continue;
             }
             for (const auto& factor : token_aligned_factors(scaled)) {
-                const auto update_time_step = skip_token_preserving_ops(factor);
-                if (update_time_step.get_source_output() == decay_time_step.get_source_output()) {
-                    return std::make_pair(decay_time_step, update_time_step);
+                auto update_dt_path = scaled_path;
+                update_dt_path.push_back(factor);
+                skip_token_preserving_ops(update_dt_path);
+                if (update_dt_path.back().get_source_output() == decay_dt_path.back().get_source_output()) {
+                    return std::make_pair(std::move(decay_dt_path), std::move(update_dt_path));
                 }
             }
         }
@@ -417,19 +429,37 @@ std::optional<Mamba2Site> match_mamba2(const std::shared_ptr<ov::Node>& node) {
     if (decay_axis != 1 || update_axis != 1 || decay_shape[1].is_dynamic() || decay_shape[1] != update_shape[1]) {
         return std::nullopt;
     }
-    const auto time_step = find_time_step(loop->input(decay->m_input_index), loop->input(update->m_input_index));
-    if (!time_step) {
+    auto paths = find_time_step(loop->input(decay->m_input_index), loop->input(update->m_input_index));
+    if (!paths) {
         return std::nullopt;
     }
-    const auto& time_step_shape = time_step->first.get_partial_shape();
+    const auto& time_step_shape = paths->first.back().get_partial_shape();
     if (time_step_shape.rank().is_dynamic() || time_step_shape.size() != 3 || time_step_shape[1] != decay_shape[1]) {
         return std::nullopt;
     }
-    return Mamba2Site{loop,
-                      static_cast<size_t>(decay_shape[1].get_length()),
+    return Mamba2Site{static_cast<size_t>(decay_shape[1].get_length()),
                       state,
-                      time_step->first,
-                      time_step->second};
+                      std::move(paths->first),
+                      std::move(paths->second)};
+}
+
+void mask_time_step_on_path(InputPath& path, ov::Output<ov::Node> masked) {
+    // Keep unmatched consumers on the original graph. Clone from dt up to the shared producer nearest the Loop.
+    size_t join = 0;
+    while (join + 1 < path.size() && path[join].get_source_output().get_target_inputs().size() == 1) {
+        ++join;
+    }
+    for (size_t i = path.size() - 1; i > join; --i) {
+        const auto& input = path[i];
+        const auto node = input.get_node()->shared_from_this();
+        auto inputs = node->input_values();
+        inputs.at(input.get_index()) = masked;
+        auto clone = node->clone_with_new_inputs(inputs);
+        clone->set_friendly_name(node->get_friendly_name() + "/pad_aware/" + clone->get_name());
+        ov::copy_runtime_info(node, clone);
+        masked = clone->output(path[i - 1].get_source_output().get_index());
+    }
+    path[join].replace_source_output(masked);
 }
 
 // value * mask, with the mask converted to the type of the value. One converted mask per type is kept.
@@ -506,6 +536,12 @@ ov::Output<ov::Node> make_history_columns(const ov::Output<ov::Node>& pad, size_
 }  // namespace
 
 bool ov::npuw::MaskLinearAttentionPadding::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    const auto& rt_info = model->get_rt_info();
+    if (const auto applied = rt_info.find(kPaddingApplied);
+        applied != rt_info.end() && applied->second.is<bool>() && applied->second.as<bool>()) {
+        return false;
+    }
+
     size_t past_conv_count = 0;
     size_t past_ssm_count = 0;
     for (const auto& param : model->get_parameters()) {
@@ -525,7 +561,7 @@ bool ov::npuw::MaskLinearAttentionPadding::run_on_model(const std::shared_ptr<ov
         } else if (auto ssm = match_ssm(node)) {
             ssm_sites.push_back(*ssm);
         } else if (auto mamba2 = match_mamba2(node)) {
-            mamba2_sites.push_back(*mamba2);
+            mamba2_sites.push_back(std::move(*mamba2));
         }
     }
     if (!covers_all_states(model, "conv", conv_sites) || !covers_all_states(model, "ssm", ssm_sites, mamba2_sites)) {
@@ -624,23 +660,24 @@ bool ov::npuw::MaskLinearAttentionPadding::run_on_model(const std::shared_ptr<ov
         }
     }
 
-    // A padded token gets dt = 0, so dA = exp(dt * A) = 1 and dBx = (dt * B) * x = 0: an identity step, B and x of a
-    // padded token being finite. The Loop is left as it is, so that it can still be replaced by SelectiveSSM.
+    // Select zero even if a padded dt is infinite or NaN. For finite A, B and x, this gives dA = 1 and dBx = 0.
     if (!mamba2_sites.empty()) {
         // [B, L, 1], broadcast over the heads of the [B, L, H] time step.
         const auto mask_per_token = std::make_shared<opv0::Unsqueeze>(chunk_mask, i64_vector(2));
-        ov::copy_runtime_info(chunk_mask, mask_per_token);
-        std::map<ov::element::Type_t, ov::Output<ov::Node>> mask_by_type;
+        const auto is_valid = std::make_shared<opv0::Convert>(mask_per_token, ov::element::boolean);
+        ov::copy_runtime_info(chunk_mask, {mask_per_token, is_valid});
         for (auto& site : mamba2_sites) {
-            const auto time_step = site.decay_time_step.get_source_output();
-            const auto masked = multiply_by_mask(time_step, mask_per_token, mask_by_type);
-            ov::copy_runtime_info(time_step.get_node_shared_ptr(), masked);
-            site.decay_time_step.replace_source_output(masked);
-            site.update_time_step.replace_source_output(masked);
+            const auto time_step = site.decay_path.back().get_source_output();
+            const auto zero = opv0::Constant::create(time_step.get_element_type(), ov::Shape{}, {0});
+            const auto masked = std::make_shared<opv1::Select>(is_valid, time_step, zero);
+            ov::copy_runtime_info(time_step.get_node_shared_ptr(), {zero, masked});
+            mask_time_step_on_path(site.decay_path, masked);
+            mask_time_step_on_path(site.update_path, masked);
         }
     }
 
     model->validate_nodes_and_infer_types();
+    model->set_rt_info(true, kPaddingApplied);
     LOG_DEBUG("MaskLinearAttentionPadding: " << conv_sites.size() << " conv and "
                                              << ssm_sites.size() + mamba2_sites.size()
                                              << " ssm states are padding-safe (chunk length " << len << ")");
