@@ -3,11 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from copy import deepcopy, copy
+import gc
 import os
 import subprocess
 import sys
 
 import re
+import weakref
 
 import numpy as np
 
@@ -790,6 +792,23 @@ def test_tensor_keeps_memory():
 
     tensor = get_tensor()
     assert np.allclose(tensor.data[0][0][0:3], [0, 0, 1])
+
+
+@pytest.mark.parametrize("make_tensor", [
+    lambda arr: ov.Tensor(arr, shared_memory=True),
+    lambda arr: ov.Tensor(arr, arr.shape, ov.Type.f32),
+    lambda arr: ov.Tensor(ops.parameter(arr.shape, ov.Type.f32).output(0), arr),
+], ids=["shared_memory", "shape", "port"])
+def test_tensor_copy_in_cpp_keeps_memory(make_tensor):
+    def get_constant():
+        arr = np.arange(16, dtype=np.float32)
+        # Constant keeps only a C++ copy of the Tensor, not the Python object.
+        return ov.op.Constant(make_tensor(arr), shared_memory=True), weakref.ref(arr)
+
+    constant, arr_ref = get_constant()
+    gc.collect()
+    assert arr_ref() is not None
+    assert np.array_equal(constant.data, np.arange(16, dtype=np.float32))
 
 
 @pytest.mark.parametrize(

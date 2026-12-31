@@ -24,7 +24,6 @@ void regclass_Tensor(py::module m) {
             }),
             py::arg("array"),
             py::arg("shared_memory") = false,
-            py::ov_extension::conditional_keep_alive<1, 2, 3>(),
             R"(
                 Tensor's special constructor.
 
@@ -44,7 +43,6 @@ void regclass_Tensor(py::module m) {
             py::arg("array"),
             py::arg("shape"),
             py::arg("type") = ov::element::dynamic,
-            py::keep_alive<1, 2>(),
             R"(
                 Another Tensor's special constructor.
 
@@ -78,7 +76,6 @@ void regclass_Tensor(py::module m) {
             py::arg("array"),
             py::arg("shape"),
             py::arg("type") = ov::element::dynamic,
-            py::keep_alive<1, 2>(),
             R"(
                  Another Tensor's special constructor.
 
@@ -167,7 +164,6 @@ void regclass_Tensor(py::module m) {
             }),
             py::arg("port"),
             py::arg("array"),
-            py::keep_alive<1, 3>(),
             R"(
                 Constructs Tensor using port from node.
                 Type and shape will be taken from the port.
@@ -195,7 +191,6 @@ void regclass_Tensor(py::module m) {
             }),
             py::arg("port"),
             py::arg("array"),
-            py::keep_alive<1, 3>(),
             R"(
                 Constructs Tensor using port from node.
                 Type and shape will be taken from the port.
