@@ -1604,6 +1604,69 @@ TEST_F(TransformationTestsF, EliminateSliceBeforeGatherElements) {
     }
 }
 
+TEST(nop_elimination, preserve_gather_axis_slice_for_potentially_negative_indices) {
+    for (const bool constant_indices : {true, false}) {
+        SCOPED_TRACE(constant_indices);
+        auto data = make_shared<v0::Parameter>(element::f32, Shape{5});
+        auto start = v0::Constant::create(element::i64, Shape{1}, {0});
+        auto stop = v0::Constant::create(element::i64, Shape{1}, {3});
+        auto step = v0::Constant::create(element::i64, Shape{1}, {1});
+        auto slice = make_shared<op::v8::Slice>(data, start, stop, step);
+        ParameterVector parameters{data};
+        Output<Node> indices;
+        if (constant_indices) {
+            indices = v0::Constant::create(element::i64, Shape{1}, {-1});
+        } else {
+            auto parameter = make_shared<v0::Parameter>(element::i64, Shape{1});
+            parameters.push_back(parameter);
+            indices = parameter;
+        }
+        auto gather = make_shared<op::v6::GatherElements>(slice, indices, -1);
+        auto model = make_shared<Model>(OutputVector{gather}, parameters);
+
+        pass::Manager manager;
+        manager.register_pass<pass::EliminateSliceBeforeGatherElements>();
+        manager.run_passes(model);
+
+        EXPECT_EQ(gather->input_value(0), slice->output(0));
+    }
+}
+
+TEST(nop_elimination, eliminate_gather_axis_slice_for_nonnegative_indices) {
+    auto data = make_shared<v0::Parameter>(element::f32, Shape{5});
+    auto start = v0::Constant::create(element::i64, Shape{1}, {0});
+    auto stop = v0::Constant::create(element::i64, Shape{1}, {3});
+    auto step = v0::Constant::create(element::i64, Shape{1}, {1});
+    auto slice = make_shared<op::v8::Slice>(data, start, stop, step);
+    auto indices = v0::Constant::create(element::i64, Shape{2}, {0, 2});
+    auto gather = make_shared<op::v6::GatherElements>(slice, indices, 0);
+    auto model = make_shared<Model>(OutputVector{gather}, ParameterVector{data});
+
+    pass::Manager manager;
+    manager.register_pass<pass::EliminateSliceBeforeGatherElements>();
+    manager.run_passes(model);
+
+    EXPECT_EQ(gather->input_value(0), data->output(0));
+}
+
+TEST(nop_elimination, eliminate_gather_axis_slice_for_bounded_nonnegative_indices) {
+    auto data = make_shared<v0::Parameter>(element::f32, Shape{5});
+    auto start = v0::Constant::create(element::i64, Shape{1}, {0});
+    auto stop = v0::Constant::create(element::i64, Shape{1}, {3});
+    auto step = v0::Constant::create(element::i64, Shape{1}, {1});
+    auto slice = make_shared<op::v8::Slice>(data, start, stop, step);
+    auto shape_input = make_shared<v0::Parameter>(element::f32, PartialShape{Dimension(1, 2)});
+    auto indices = make_shared<op::v3::ShapeOf>(shape_input, element::i32);
+    auto gather = make_shared<op::v6::GatherElements>(slice, indices, 0);
+    auto model = make_shared<Model>(OutputVector{gather}, ParameterVector{data, shape_input});
+
+    pass::Manager manager;
+    manager.register_pass<pass::EliminateSliceBeforeGatherElements>();
+    manager.run_passes(model);
+
+    EXPECT_EQ(gather->input_value(0), data->output(0));
+}
+
 TEST_F(TransformationTestsF, EliminateConcatStridedSlice) {
     {
         int64_t axis = 2;
