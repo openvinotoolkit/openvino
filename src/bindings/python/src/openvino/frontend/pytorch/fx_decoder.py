@@ -716,6 +716,11 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             return OVAny(self.get_legacy_op_type())
         if name == "__openvino_consumed_only_by_sparse_mm":
             return OVAny("true" if self._consumed_only_by_sparse_mm() else "false")
+        if name == "__openvino_sparse_mm_has_sparse_layout":
+            lhs = self._sparse_mm_operand(self.pt_module, 0, ("self", "sparse", "mat1"))
+            rhs = self._sparse_mm_operand(self.pt_module, 1, ("mat2", "dense", "other"))
+            layouts = (self._fx_value_layout(v) for v in (lhs, rhs, self.pt_module))
+            return OVAny("true" if any(layout not in (None, torch.strided) for layout in layouts) else "false")
         if name == "__openvino_sparse_mm_lhs_from_to_sparse":
             return OVAny("true" if self._sparse_mm_lhs_from_to_sparse() else "false")
         if name in self.pt_module.kwargs:
@@ -867,6 +872,9 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         # be the sparse (first) operand, and a known sparse RHS/output layout is
         # rejected so sparse-sparse mm is not rewritten as dense MatMul.
         if not isinstance(self.pt_module, torch.fx.Node):
+            return False
+        source = self._sparse_mm_operand(self.pt_module, 0, ("self",))
+        if self._fx_value_layout(source) not in (None, torch.strided):
             return False
         users = list(self.pt_module.users)
         if not users:

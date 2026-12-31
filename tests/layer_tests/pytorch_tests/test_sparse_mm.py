@@ -129,12 +129,13 @@ class TestSparseMM(PytorchLayerTest):
 
     @pytest.mark.nightly
     @pytest.mark.precommit_torch_export
-    def test_sparse_mm_skips_zeros_with_infinite_rhs(self, ie_device, precision, ir_version):
+    @pytest.mark.parametrize("nonfinite", [float("inf"), float("nan")])
+    def test_sparse_mm_skips_zeros_with_nonfinite_rhs(self, nonfinite, ie_device, precision, ir_version):
         # Sparse mm skips implicit zeros, so 0 * inf is not evaluated. Dense
         # MatMul would produce NaNs for this input.
         self._skip_unless_torch_export()
         lhs = torch.tensor([[0.0, 0.0], [1.0, 0.0]], dtype=torch.float32)
-        rhs = torch.tensor([[2.0], [float("inf")]], dtype=torch.float32)
+        rhs = torch.tensor([[2.0], [nonfinite]], dtype=torch.float32)
         program = torch.export.export(aten_sparse_mm(), (lhs, rhs))
         converted = ov.convert_model(program, dynamo=True)
         result = ov.Core().compile_model(converted, ie_device)([lhs.numpy(), rhs.numpy()])[0]
@@ -157,3 +158,47 @@ class TestSparseMM(PytorchLayerTest):
         result = ov.Core().compile_model(converted, ie_device)([lhs.numpy(), rhs.numpy()])[0]
         expected = torch.ops.aten._sparse_mm.default(lhs, rhs).detach().numpy()
         np.testing.assert_array_equal(result, expected)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("dynamic", [False, True])
+    def test_empty_reduction(self, dynamic, ie_device, precision, ir_version):
+        self._skip_unless_torch_export()
+        k = 2 if dynamic else 0
+        program = torch.export.export(aten_sparse_mm(), (torch.ones(2, k), torch.ones(k, 3)))
+        converted = ov.convert_model(program, dynamo=True)
+        if dynamic:
+            converted.reshape({0: [2, -1], 1: [-1, 3]})
+        compiled = ov.Core().compile_model(converted, ie_device)
+        result = compiled([np.empty((2, 0), np.float32), np.empty((0, 3), np.float32)])[0]
+        np.testing.assert_array_equal(result, np.zeros((2, 3), np.float32))
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    def test_mismatched_reduction(self, ie_device, precision, ir_version):
+        self._skip_unless_torch_export()
+        program = torch.export.export(aten_sparse_mm(), (torch.ones(1, 2), torch.ones(2, 1)))
+        converted = ov.convert_model(program, dynamo=True)
+        converted.reshape({0: [1, -1], 1: [-1, 1]})
+        compiled = ov.Core().compile_model(converted, ie_device)
+        for last in (100.0, np.inf):
+            with pytest.raises(RuntimeError):
+                compiled([np.array([[1, 2]], np.float32), np.array([[3], [4], [last]], np.float32)])
+        with pytest.raises(RuntimeError):
+            converted.reshape({0: [1, 2], 1: [3, 1]})
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("from_to_sparse,operand", [(True, 0), (False, 0), (False, 1), (False, 2)])
+    def test_known_sparse_layout_rejected(self, from_to_sparse, operand, ie_device, precision, ir_version):
+        self._skip_unless_torch_export()
+        model = aten_sparse_mm() if from_to_sparse else aten_dense_sparse_mm()
+        program = torch.export.export(model, (torch.eye(2), torch.eye(2)))
+        # Isolate the decoder's layout check from torch.export support for
+        # sparse placeholders. Keep the input shapes and dtypes unchanged.
+        inputs = [node for node in program.graph.nodes if node.op == "placeholder"]
+        mm = next(node for node in program.graph.nodes if node.target == torch.ops.aten._sparse_mm.default)
+        target = (inputs[0], inputs[1], mm)[operand]
+        target.meta["val"] = torch.eye(2).to_sparse()
+        with pytest.raises(ov.frontend.OpConversionFailure, match="aten::to_sparse|aten::_sparse_mm"):
+            ov.convert_model(program, dynamo=True)
