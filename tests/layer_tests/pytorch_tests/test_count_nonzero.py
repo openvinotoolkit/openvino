@@ -89,3 +89,21 @@ class TestCountNonzeroEmptyDim(PytorchLayerTest):
         # An empty list of dimensions means all of them.
         self._test(aten_count_nonzero_empty_dim(), "aten::count_nonzero", ie_device, precision, ir_version,
                    trace_model=trace_model)
+
+
+class TestCountNonzeroDimFromSize(PytorchLayerTest):
+    def _prepare_input(self, y_shape):
+        return (np.array([[0.0, 1.0, 3.0], [2.0, 0.0, 0.0]], dtype=np.float32), np.zeros(y_shape, dtype=np.float32))
+
+    @pytest.mark.parametrize("y_shape", [[], [0], [1], [0, 1]])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_count_nonzero_dim_from_size(self, y_shape, ie_device, precision, ir_version):
+        class aten_count_nonzero_dim_from_size(torch.nn.Module):
+            def forward(self, x, y):
+                return torch.count_nonzero(x, dim=y.size())
+
+        # The rank of y is not known when the operation is translated. For a 0-d y the list of dimensions is empty,
+        # which means all dimensions.
+        self._test(aten_count_nonzero_dim_from_size(), "aten::count_nonzero", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"y_shape": y_shape}, dynamic_shapes=False)
