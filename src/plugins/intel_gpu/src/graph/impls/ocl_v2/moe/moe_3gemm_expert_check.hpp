@@ -52,12 +52,14 @@ constexpr size_t moe_onednn_group_size_step = 32;
 //   point types.
 // - 8-bit zero points and a single zero point for all the weights (zp_scalar) in the u3 GEMMs: only the u3 kernels take them.
 //   The u3 kernels check that their GEMMs agree in zp_scalar (same_int3_layout()), the grouped GEMM takes one per GEMM.
-// - Gate and up have one weight width, signedness and zero point form: they share one GEMV, which lays out the activations
-//   once, for the gate's weight width. Down has a GEMV of its own.
+// - Gate and up have the same signedness and zero point form (and same weight width for u3); non-u3 gate and up may
+//   differ in weight width (4-bit vs 8-bit) and per-channel vs grouped group_size (e.g. NNCF ratio < 1.0). Down has a
+//   GEMV of its own.
 // - The batched GEMV reads 4-bit zero points packed and 8-bit ones unpacked: 4-bit weights take 4-bit or u8 zero points
 //   (GGUF Q4_1/Q4_K), 8-bit weights 8-bit ones.
-// - Group sizes (if given) are those the OneDNN path takes: one for the three GEMMs, or a single group in each (per channel),
-//   of a multiple of moe_onednn_group_size_step.
+// - Group sizes (if given) are those the OneDNN path takes: at most one grouped group_size across the three GEMMs,
+//   optionally mixed with per-channel projections (single group of K) for non-u3 experts, all multiples of
+//   moe_onednn_group_size_step.
 inline bool is_supported_expert_compression(const std::array<MoeGemmCompression, 3>& gemms, ov::element::Type scale_type) {
     const auto is_per_channel = [](const MoeGemmCompression& gemm) {
         return gemm.group_size == gemm.k;
@@ -75,13 +77,16 @@ inline bool is_supported_expert_compression(const std::array<MoeGemmCompression,
             }
             for (size_t j = 0; j < i; ++j) {
                 const auto& other = gemms[j];
-                if (other.group_size != 0 && other.group_size != gemm.group_size && (!is_per_channel(other) || !is_per_channel(gemm))) {
-                    return false;
+                if (other.group_size != 0 && other.group_size != gemm.group_size) {
+                    const bool ok_mixed = gate_u3 ? (is_per_channel(other) && is_per_channel(gemm)) : (is_per_channel(other) || is_per_channel(gemm));
+                    if (!ok_mixed) {
+                        return false;
+                    }
                 }
             }
         }
         const bool has_zp = gemm.zp != ov::element::dynamic;
-        if (i == 1 && (gemm.weight.bitwidth() != gate.weight.bitwidth() || gemm.weight.is_signed() != gate.weight.is_signed() ||
+        if (i == 1 && ((gate_u3 && gemm.weight.bitwidth() != gate.weight.bitwidth()) || gemm.weight.is_signed() != gate.weight.is_signed() ||
                        has_zp != (gate.zp != ov::element::dynamic))) {
             return false;
         }

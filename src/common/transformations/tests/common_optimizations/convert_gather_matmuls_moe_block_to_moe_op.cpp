@@ -414,7 +414,9 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_to_moe_reference_model(
     bool has_batch_dim = true,
     bool restore_output_shape = false,
     const std::optional<MoeCompression>& compression = std::nullopt,
-    const std::optional<MoeCompression>& down_compression = std::nullopt) {
+    const std::optional<MoeCompression>& down_compression = std::nullopt,
+    const std::optional<MoeCompression>& up_compression = std::nullopt,
+    std::optional<size_t> config_group_size = std::nullopt) {
     using namespace ov;
 
     const size_t batch = 2;
@@ -450,11 +452,13 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_to_moe_reference_model(
     // MOE op with compact routing
     auto hidden_states = input->output(0);
     ov::OutputVector moe_inputs = {hidden_states, routing, topk_indices};
-    for (auto [n, k, down] : {std::tuple{intermediate_size, hidden_size, false},
-                              std::tuple{intermediate_size, hidden_size, false},
-                              std::tuple{hidden_size, intermediate_size, true}}) {
-        const auto w =
-            make_expert_weights(number_of_experts, n, k, down && down_compression ? down_compression : compression);
+    const std::array<std::tuple<size_t, size_t, std::optional<MoeCompression>>, 3> proj_specs = {
+        std::tuple{intermediate_size, hidden_size, compression},
+        std::tuple{intermediate_size, hidden_size, up_compression ? up_compression : compression},
+        std::tuple{hidden_size, intermediate_size, down_compression ? down_compression : compression},
+    };
+    for (const auto& [n, k, proj_comp] : proj_specs) {
+        const auto w = make_expert_weights(number_of_experts, n, k, proj_comp);
         moe_inputs.insert(moe_inputs.end(), w.begin(), w.end());
     }
 
@@ -468,7 +472,7 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_to_moe_reference_model(
             number_of_experts,
             0,  // num_shared_expert
             topk,
-            compression->group_size,
+            config_group_size.value_or(compression->group_size),
             has_batch_dim,
             // has_zp: any GEMM is asymmetric
             moe_inputs[5].get_element_type() != element::dynamic ||
@@ -1076,4 +1080,42 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_unaligned_group
                                   compression,
                                   compression);
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
+}
+
+TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_mixed_per_channel_and_grouped_default_not_fused) {
+    using ov::test::utils::DecompressionType;
+    MoeCompression gate_pc{ov::element::u8, DecompressionType::full, ov::element::u8};
+    gate_pc.group_size = 2048;  // num_groups == 1 (per-channel)
+    MoeCompression grouped{ov::element::u4, DecompressionType::full, ov::element::u4};
+    grouped.group_size = 32;
+    model = build_3gemm_bgm_model(ov::op::internal::MOE::Activation_type::SWIGLU,
+                                  true,
+                                  false,
+                                  gate_pc,
+                                  grouped,
+                                  grouped);
+    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>(32, /*allow_mixed_group_size=*/false);
+}
+
+TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_mixed_per_channel_u8_and_grouped_u4_fused) {
+    using AT = ov::op::internal::MOE::Activation_type;
+    using ov::test::utils::DecompressionType;
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    MoeCompression gate_pc{ov::element::u8, DecompressionType::full, ov::element::u8};
+    gate_pc.group_size = 2048;  // per-channel (hidden_size=2048)
+    MoeCompression grouped{ov::element::u4, DecompressionType::full, ov::element::u4};
+    grouped.group_size = 32;
+    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, gate_pc, grouped, grouped);
+    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>(32, /*allow_mixed_group_size=*/true);
+    model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SWIGLU, true, false, gate_pc, grouped, grouped, size_t{32});
+}
+
+TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_two_different_grouped_sizes_not_fused_mixed) {
+    using ov::test::utils::DecompressionType;
+    MoeCompression gs32{ov::element::u4, DecompressionType::full, ov::element::u4};
+    gs32.group_size = 32;
+    MoeCompression gs64{ov::element::u4, DecompressionType::full, ov::element::u4};
+    gs64.group_size = 64;
+    model = build_3gemm_bgm_model(ov::op::internal::MOE::Activation_type::SWIGLU, true, false, gs32, gs32, gs64);
+    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>(32, /*allow_mixed_group_size=*/true);
 }

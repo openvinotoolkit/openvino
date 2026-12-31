@@ -30,14 +30,16 @@ public:
     OPENVINO_MATCHER_PASS_RTTI("Convert3GatherMatmulMoeBlockToMoeOp");
     // group_size_alignment: weight scale groups that are not a multiple of it keep GatherMatmul. The default 32 is what
     // the fused GPU MoE kernels need (e.g. not GGUF Q3_K's 16-weight groups).
-    explicit Convert3GatherMatmulMoeBlockToMoeOp(size_t group_size_alignment = 32);
+    // allow_mixed_group_size: allow per-channel projections (num_groups == 1) to coexist with a single grouped
+    // group_size in the same MoE layer (e.g. NNCF ratio < 1.0 producing per-channel u8 + grouped u4).
+    explicit Convert3GatherMatmulMoeBlockToMoeOp(size_t group_size_alignment = 32, bool allow_mixed_group_size = false);
 };
 
 class ov::pass::MoeOpFusion : public ov::pass::GraphRewrite {
 public:
     OPENVINO_GRAPH_REWRITE_RTTI("MoeOpFusion");
-    explicit MoeOpFusion(size_t group_size_alignment = 32) {
+    explicit MoeOpFusion(size_t group_size_alignment = 32, bool allow_mixed_group_size = false) {
         add_matcher<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
-        add_matcher<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>(group_size_alignment);
+        add_matcher<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>(group_size_alignment, allow_mixed_group_size);
     }
 };

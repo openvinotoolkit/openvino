@@ -91,6 +91,33 @@ inline size_t get_group_size(const cldnn::MOECompressed::Config& config, size_t 
     return config.group_size == std::numeric_limits<size_t>::max() ? k : config.group_size;
 }
 
+// Weight group size of a single projection derived from its scale layout ([E, N, groups, 1] or [E, N, groups]).
+// A single group (groups <= 1) is per-channel compression (group_size == k). Falls back to config.group_size when dynamic.
+inline size_t get_proj_group_size(const cldnn::layout& scale_layout, size_t k, const cldnn::MOECompressed::Config& config) {
+    const auto& scale_shape = scale_layout.get_partial_shape();
+    if (scale_shape.is_static()) {
+        const size_t groups = scale_shape.size() >= 3 ? static_cast<size_t>(scale_shape[2].get_length()) : 1;
+        if (groups <= 1) {
+            return k;
+        }
+        if (k % groups == 0) {
+            return k / groups;
+        }
+    }
+    return get_group_size(config, k);
+}
+
+// Weight group size of projection `gemm` (0=gate, 1=up, 2=down) for routed or shared expert.
+inline size_t get_proj_group_size(const RuntimeParams& params, size_t gemm, bool shared = false) {
+    const auto& config = params.typed_desc<cldnn::moe_3gemm_fused_compressed>()->_config;
+    const size_t k = gemm == 2 ? config.inter_size : config.hidden_size;
+    const size_t scale_idx = static_cast<size_t>(shared ? MOE3GemmInputIndex::SHARED_GATE_WEIGHT : MOE3GemmInputIndex::WEIGHT_0) + gemm * 3 + 1;
+    if (scale_idx >= params.input_layouts.size()) {
+        return get_group_size(config, k);
+    }
+    return get_proj_group_size(params.get_input_layout(scale_idx), k, config);
+}
+
 // Selects the gate activation MOE_GATE_ACT of moe_gate_activation.cl (SwiGLU by default)
 inline void add_gate_activation_jit(JitConstants& jit, ov::op::internal::MOE::Activation_type activation_type) {
     switch (activation_type) {

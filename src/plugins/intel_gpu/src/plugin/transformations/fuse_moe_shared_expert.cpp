@@ -161,8 +161,14 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
             return false;
         }
         const auto& config = compressed->get_config();
-        // One group size for all the routed GEMMs, SIZE_MAX for per channel (a single group of K)
-        const auto routed_group_size = [&](size_t k) {
+        // Per-projection group size derived from each scale shape ([E, N, groups, 1] or [E, N, groups]).
+        // A single group (groups <= 1) is per-channel compression (group_size == k).
+        const auto routed_group_size = [&](size_t scale_idx, size_t k) -> size_t {
+            const auto& s = moe->get_input_partial_shape(scale_idx);
+            if (s.is_static()) {
+                const size_t groups = s.size() >= 3 ? static_cast<size_t>(s[2].get_length()) : 1;
+                return groups != 0 && k % groups == 0 ? k / groups : 1;
+            }
             return config.group_size == std::numeric_limits<size_t>::max() ? k : config.group_size;
         };
         std::array<ocl::MoeGemmCompression, 3> routed;
@@ -172,7 +178,12 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
             const auto zp_type = moe->get_input_element_type(first + 2);
             const auto& zp_shape = moe->get_input_partial_shape(first + 2);
             const bool zp_scalar = zp_type != ov::element::dynamic && zp_shape.is_static() && ov::shape_size(zp_shape.to_shape()) == 1;
-            routed[i] = {moe->get_input_element_type(first), moe->get_input_element_type(first + 1), zp_type, routed_group_size(k), k, zp_scalar};
+            routed[i] = {moe->get_input_element_type(first),
+                         moe->get_input_element_type(first + 1),
+                         zp_type,
+                         routed_group_size(first + 1, k),
+                         k,
+                         zp_scalar};
         }
         // ConvertPrecision, which runs later, gives the scales the type the primitive takes
         return ocl::is_supported_expert_compression(routed, routed[0].scale);
