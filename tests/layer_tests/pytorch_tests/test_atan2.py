@@ -163,3 +163,55 @@ class TestAtan2ZeroEdgeCases(PytorchLayerTest):
         self.zero_case = zero_case
         self._test(*self.create_model(), ie_device, precision, ir_version,
                    use_convert_model=True, fx_kind="aten.arctan2")
+
+
+class TestAtan2InfAndSignedZeroEdgeCases(PytorchLayerTest):
+    """Regression test for atan2 with infinite inputs and with y = +-0 and x < 0.
+
+    The decomposition starts from atan(y / x), so inf / inf gives NaN, and
+    GreaterEqual(-0, 0) is true, so atan2(-0, x < 0) used to return +pi.
+    Expected values follow IEEE 754 / C atan2, which torch.atan2 implements:
+      atan2(+-inf, +inf) = +-pi/4
+      atan2(+-inf, -inf) = +-3pi/4
+      atan2(+-0, x < 0)  = +-pi (including x = -inf)
+    """
+
+    def _prepare_input(self):
+        inf = float("inf")
+        nan = float("nan")
+        if self.edge_case == "both_infinite":
+            y = torch.tensor([inf, inf, -inf, -inf], dtype=torch.float32).numpy()
+            x = torch.tensor([inf, -inf, inf, -inf], dtype=torch.float32).numpy()
+        elif self.edge_case == "signed_zero_y_negative_x":
+            y = torch.tensor([0.0, -0.0, 0.0, -0.0], dtype=torch.float32).numpy()
+            x = torch.tensor([-2.0, -2.0, -inf, -inf], dtype=torch.float32).numpy()
+        elif self.edge_case == "one_infinite_input":
+            y = torch.tensor([2.0, -2.0, 2.0, -2.0, inf, -inf, inf, -inf, -0.0], dtype=torch.float32).numpy()
+            x = torch.tensor([inf, inf, -inf, -inf, 2.0, 2.0, -2.0, -2.0, inf], dtype=torch.float32).numpy()
+        elif self.edge_case == "nan_inputs":
+            y = torch.tensor([nan, inf, nan, -0.0, nan], dtype=torch.float32).numpy()
+            x = torch.tensor([inf, nan, -2.0, nan, nan], dtype=torch.float32).numpy()
+        return (y, x)
+
+    def create_model(self):
+        class aten_atan2(torch.nn.Module):
+            def forward(self, lhs, rhs):
+                out = torch.arctan2(lhs, rhs)
+                # Reciprocal keeps the sign of zero results observable: +0 -> +inf, -0 -> -inf.
+                return 1.0 / out
+
+        return aten_atan2(), "aten::atan2"
+
+    @pytest.mark.parametrize("edge_case", [
+        "both_infinite",
+        "signed_zero_y_negative_x",
+        "one_infinite_input",
+        "nan_inputs",
+    ])
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.nightly
+    def test_atan2_inf_and_signed_zero_edge_cases(self, ie_device, precision, ir_version, edge_case):
+        self.edge_case = edge_case
+        self._test(*self.create_model(), ie_device, precision, ir_version,
+                   use_convert_model=True, fx_kind="aten.arctan2")
