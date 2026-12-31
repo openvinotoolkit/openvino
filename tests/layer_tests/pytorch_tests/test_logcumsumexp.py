@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import numpy as np
+import openvino.properties.hint as hints
 import pytest
 import torch
-from openvino import Core, PartialShape, convert_model
+from openvino import Core, PartialShape, Type, convert_model
 
 from pytorch_layer_test_class import PytorchLayerTest
 
@@ -265,8 +266,10 @@ class TestLogCumSumExpGraph:
         ov_model = convert_model(model, example_input=torch.zeros(3, length), input=[3, length])
         ov_model.reshape([3, 5])
         x = np.arange(15, dtype=np.float32).reshape(3, 5)
-        result = Core().compile_model(ov_model, ie_device)(x)[0]
-        np.testing.assert_allclose(result, model(torch.from_numpy(x)).numpy(), rtol=1e-4)
+        config = {hints.inference_precision: Type.f32} if precision == "FP32" else {}
+        result = Core().compile_model(ov_model, ie_device, config)(x)[0]
+        eps = 1e-4 if precision == "FP32" else 5e-2
+        np.testing.assert_allclose(result, model(torch.from_numpy(x)).numpy(), rtol=eps, atol=eps)
 
     @pytest.mark.nightly
     @pytest.mark.precommit
