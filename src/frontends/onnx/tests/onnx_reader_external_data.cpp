@@ -570,15 +570,24 @@ void populate_sparse_tensor(::ONNX_NAMESPACE::SparseTensorProto* sparse,
     }
 }
 
+void write_model(const ModelProto& proto, const std::filesystem::path& path) {
+    std::ofstream ofs(path, std::ios::out | std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(ofs.is_open()) << "Could not open temporary model file: " << path;
+    ASSERT_TRUE(proto.SerializeToOstream(&ofs));
+}
+
+void expect_temp_model_accepted(const ModelProto& proto, const std::string& label) {
+    ScopedTempOnnxFile tmp(label);
+    ASSERT_NO_FATAL_FAILURE(write_model(proto, tmp.path()));
+    Core core;
+    EXPECT_NO_THROW(core.read_model(tmp.path()));
+}
+
 void expect_temp_model_rejected(const ModelProto& proto,
                                 const std::string& label,
                                 const std::string& expected_tensor_name) {
     ScopedTempOnnxFile tmp(label);
-    {
-        std::ofstream ofs(tmp.path(), std::ios::out | std::ios::binary | std::ios::trunc);
-        ASSERT_TRUE(ofs.is_open()) << "Could not open temporary model file: " << tmp.path();
-        ASSERT_TRUE(proto.SerializeToOstream(&ofs));
-    }
+    ASSERT_NO_FATAL_FAILURE(write_model(proto, tmp.path()));
     Core core;
     const auto expected_msg = "Tensor '" + expected_tensor_name +
                               "' has external data location */_ORT_MEM_ADDR_/* which is not allowed for a model read "
@@ -688,6 +697,31 @@ TEST(OnnxFeOrtMemAddr, onnx_external_data_ORT_MEM_ADDR_in_function_attribute_pro
             set_ort_mem_addr(&initializer, name, ::ONNX_NAMESPACE::TensorProto::FLOAT, 4, bad_length);
         }
         expect_temp_model_rejected(proto, "malformed_length", init_name);
+    }
+}
+
+TEST(OnnxFeOrtMemAddr, onnx_external_data_ORT_MEM_ADDR_empty_length_on_unused_tensor_is_rejected) {
+    // Nothing uses this Constant, so conversion does not read its tensor and only the file check can reject it
+    ModelProto no_length_proto = make_inline_base_model();
+    auto* unused_node = no_length_proto.mutable_graph()->add_node();
+    unused_node->set_op_type("Constant");
+    unused_node->add_output("unused_output");
+    auto* attr = unused_node->add_attribute();
+    attr->set_name("value");
+    attr->set_type(::ONNX_NAMESPACE::AttributeProto::TENSOR);
+    set_ort_mem_addr(attr->mutable_t(), "unused_tensor", ::ONNX_NAMESPACE::TensorProto::FLOAT, 0, "");
+    const ModelProto empty_length_proto = no_length_proto;
+
+    auto* external_data = attr->mutable_t()->mutable_external_data();
+    ASSERT_EQ(external_data->rbegin()->key(), "length");
+    external_data->RemoveLast();
+
+    for (const char* iterator_mode : {"0", "1"}) {
+        SCOPED_TRACE(std::string("ONNX_ITERATOR=") + iterator_mode);
+        ov::test::utils::ScopedEnvVar env_guard("ONNX_ITERATOR", iterator_mode);
+        expect_temp_model_rejected(empty_length_proto, std::string("empty_length_") + iterator_mode, "unused_tensor");
+        // Without a "length" entry the length is zero, which is accepted
+        expect_temp_model_accepted(no_length_proto, std::string("no_length_") + iterator_mode);
     }
 }
 

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
@@ -327,7 +328,7 @@ void check_ort_mem_addr(const TensorProto& tensor) {
         return;
     }
     std::string location{};
-    std::string length{};
+    std::optional<std::string> length;  // no entry means zero length, an empty value is malformed
     for (const auto& entry : tensor.external_data()) {
         if (entry.key() == "location") {
             location = entry.value();
@@ -335,12 +336,12 @@ void check_ort_mem_addr(const TensorProto& tensor) {
             length = entry.value();
         }
     }
-    if (location == detail::ORT_MEM_ADDR && !length.empty()) {
+    if (location == detail::ORT_MEM_ADDR && length.has_value()) {
         bool is_zero_length = false;
         try {
             size_t pos = 0;
             is_zero_length =
-                length.find('-') == std::string::npos && std::stoull(length, &pos, 10) == 0 && pos == length.size();
+                length->find('-') == std::string::npos && std::stoull(*length, &pos, 10) == 0 && pos == length->size();
         } catch (const std::exception&) {
             is_zero_length = false;
         }
