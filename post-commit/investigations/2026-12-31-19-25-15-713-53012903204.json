@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-31-19-25-15-713-53012903204",
+  "timestamp": "2026-12-31T19:25:15Z",
+  "run_id": "53012903204",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/53012903204",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "7582fbe707ae79aa61406be36221a97669db2234",
+  "pr_number": null,
+  "pr_url": null,
+  "author": null,
+  "category": "Code Issue",
+  "title": "smoke_paged_attention_feature_bidir matches_reference fails on single-element fp16 tolerance miss (iGPU unit tests)",
+  "signature": "ASSERT_NEAR tolerance miss at one index in PagedAttention GPU unit test compare() (float16 data output, abs tolerance 2e-3) in smoke_paged_attention_feature_bidir/matches_reference|Code Issue",
+  "signature_hash": "d7351e5a6091884e",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "OpenVINO GPU unit Tests exit 255: 1 test failed (smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6); 25911 passed, 2613 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exits 1 because the iGPU Tests (unit) / GPU job failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_gpu/tests/unit/test_cases/paged_attention_gpu_test.h:2553: Failure\nThe difference between mem_ptr[i] and std::get<0>(ref_data)[i] is 0.0033130645751953125, which exceeds tolerance, where\nmem_ptr[i] evaluates to 0.0003566741943359375,\nstd::get<0>(ref_data)[i] evaluates to -0.002956390380859375, and\ntolerance evaluates to 0.0020000000949949026.\n at index=133126",
+    "[  FAILED  ] smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6, where GetParam() = 376-byte object ... (4741 ms)",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "A single float16 output element of the PagedAttention GPU unit test differs from PagedAttentionReference by 0.00331 at index 133126 in parameter case /6, against an absolute tolerance of 2e-3 (tolerance set at paged_attention_gpu_test.h:1975). The device value is +0.000357 and the reference is -0.002956, so the signs differ and the error is about the size of the values themselves. This is not fp16 rounding, so loosening the tolerance is not a valid fix. The other 25911 enabled tests in the same run passed. The same signature recurs with a different case and index on each commit (see historical context), which points to nondeterministic output (a race or an uninitialized read in a PagedAttention kernel or test buffer) rather than a fixed logic error. The triggering commit 7582fbe707ae79aa61406be36221a97669db2234 is not in the local checkout (HEAD 17e1e217), and its contents were not readable through the GitHub tool (integrity policy), so the failure is not attributed to that commit. No reproduction was run.",
+  "reproduction_steps": "On an Intel iGPU machine with an OpenVINO build that includes ov_gpu_unit_tests: ./ov_gpu_unit_tests --gtest_filter='smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/*' --gtest_repeat=20. Repeated runs show whether the failure is deterministic or intermittent, and whether the outlier index moves between runs.",
+  "recommended_actions": [
+    "Route signature d7351e5a6091884e to the Intel GPU plugin owners. It has now occurred on four commits (0445aad, 413de37, 7bfc32a, 7582fbe) in cases /6 and /8.",
+    "Run the PagedAttention matches_reference filter with --gtest_repeat=20 on an iGPU runner to decide whether the failure is deterministic or flaky.",
+    "If it reproduces, check the PagedAttention GPU kernels and test buffers for uninitialized reads or races near the reported index, and compare the device and reference signs, not only the tolerance.",
+    "Do not relax the 2e-3 tolerance: the device and reference values differ in sign, which fp16 rounding cannot explain.",
+    "Do not attribute this failure to commit 7582fbe without reading its diff."
+  ],
+  "prevention_strategies": "Initialize all PagedAttention GPU test input and output buffers deterministically. Make the reference comparison report the failing element's neighbourhood and whether the sign differs. Keep the signature job-agnostic and case-agnostic so recurrences keep aggregating into one pattern.",
+  "historical_context": "Same signature d7351e5a6091884e: run 49267146633 (commit 0445aad, case /6, index 147456, error 0.00279); run 49393723677 (commit 413de37, case /8, index 32867, error 0.00256); run 49724751058 (commit 7bfc32a, case /8, index 32900, error 0.00269); this run 53012903204 (commit 7582fbe, case /6, index 133126, error 0.00331). Occurrence count is now 4. The failing case and index change between runs, so this is not a fixed element."
+}
