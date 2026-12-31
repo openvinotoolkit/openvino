@@ -25,6 +25,9 @@ void mvn(const T* arg,
          const bool normalize_variance,
          const AxisSet& reduction_axes,
          const double eps) {
+    if (shape_size(in_shape) == 0) {
+        return;
+    }
     auto reduced_shape = util::reduce_keep_dims(in_shape, reduction_axes);
     std::vector<T> tmp_buffer(shape_size(in_shape));
     reduce_mean(arg, tmp_buffer.data(), in_shape, reduction_axes);
@@ -55,6 +58,9 @@ void mvn_6(const T* arg,
            bool normalize_variance,
            double eps,
            op::MVNEpsMode eps_mode) {
+    if (shape_size(in_shape) == 0) {
+        return;
+    }
     auto reduced_shape = util::reduce_keep_dims(in_shape, reduction_axes);
     std::vector<T> tmp_buffer(shape_size(in_shape));
     reduce_mean(arg, tmp_buffer.data(), in_shape, reduction_axes);

@@ -43,6 +43,7 @@
 #include "openvino/op/logical_not.hpp"
 #include "openvino/op/max_pool.hpp"
 #include "openvino/op/minimum.hpp"
+#include "openvino/op/mvn.hpp"
 #include "openvino/op/negative.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/range.hpp"
@@ -4387,5 +4388,30 @@ TEST(eval, interpolate_padding_overflow) {
                                      {element::i64, Shape{1}}};
 
     OV_EXPECT_THROW(std::ignore = op->evaluate(outputs, inputs), ov::Exception, _);
+}
+
+TEST(eval, mvn_6_empty_input) {
+    const std::vector<std::pair<Shape, std::vector<int64_t>>> cases{
+        {Shape{0}, {0}},
+        {Shape{0, 3}, {0}},
+        {Shape{0, 3}, {1}},
+        {Shape{2, 0}, {0}},
+        {Shape{2, 0}, {1}},
+        {Shape{2, 0}, {0, 1}},
+        {Shape{3, 0, 2}, {2}},
+    };
+    for (const auto& eps_mode : {op::MVNEpsMode::INSIDE_SQRT, op::MVNEpsMode::OUTSIDE_SQRT}) {
+        for (const auto& [data_shape, axes_values] : cases) {
+            SCOPED_TRACE("shape: " + data_shape.to_string() + ", axes: " + ::testing::PrintToString(axes_values));
+            const auto data = std::make_shared<Parameter>(element::f32, data_shape);
+            const auto axes = Constant::create(element::i64, Shape{axes_values.size()}, axes_values);
+            const auto mvn = std::make_shared<op::v6::MVN>(data, axes, true, 1e-5f, eps_mode);
+            const auto model = std::make_shared<Model>(OutputVector{mvn}, ParameterVector{data});
+
+            auto outputs = TensorVector{{element::f32, data_shape}};
+            ASSERT_TRUE(model->evaluate(outputs, TensorVector{{element::f32, data_shape}}));
+            EXPECT_EQ(outputs[0].get_shape(), data_shape);
+        }
+    }
 }
 }  // namespace ov::test
