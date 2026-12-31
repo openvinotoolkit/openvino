@@ -83,7 +83,7 @@ inline std::pair<uint64_t, std::optional<uint32_t>> write_blob(const ov::Tensor&
     if (blobSize > std::numeric_limits<std::streamsize>::max()) {
         OPENVINO_THROW("Blob size is too large to be represented on a std::streamsize!");
     }
-    sink(ov::util::MemoryView(blob.data<const std::byte>(), blobSize));
+    sink(ov::util::MemoryView(reinterpret_cast<const std::byte*>(blob.data()), blobSize));
 
     std::optional<uint32_t> blobHash = std::nullopt;
     if (computeHash) {

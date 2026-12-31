@@ -459,7 +459,7 @@ public:
                                const Config& config)
         : IBlobFormatImporter(original_model, backend, config, Logger("HSMFormatImporter", config.get<LOG_LEVEL>())),
           m_tensor_source(tensor_source) {
-        std::tie(m_hsm_sections_registry, m_runtime_requirements, m_runtime_requirements_evaluation_result) =
+        std::tie(m_hsm_sections_registry, m_runtime_requirements) =
             hsm::read_from(base_reader, get_section_readers(), {}, create_instance_evaluators(option_helper));
 
         if (!m_runtime_requirements.has_value()) {
@@ -518,6 +518,7 @@ private:
             {SectionTypeCode::BATCH_SIZE, BatchSizeSection::decode},
             {SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG, EncryptedSchedulesFlagSection::decode},
             {SectionTypeCode::COMPILER_VERSION, CompilerVersionSection::decode},
+            {SectionTypeCode::COMPILER_SCHEDULES_PACK_INFO, CompilerSchedulesPackInfoSection::decode},
         };
     }
 
@@ -573,15 +574,22 @@ private:
             // the decoder cannot check the types corresponding to the IDs it parsed, so we're doing that here.
             for (const SectionID& section_id : priority_queue) {
                 section = m_hsm_sections_registry.retrieve_section(section_id);
-                OPENVINO_ASSERT(section != nullptr && (section->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE ||
-                                                       section->get_type() == SectionTypeCode::DYNAMIC_SCHEDULE));
+                // Section instances that evaluated to "UNSUPPORTED" were skipped. Check the types of the remaining ones
+                if (section != nullptr) {
+                    OPENVINO_ASSERT(section->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE ||
+                                    section->get_type() == SectionTypeCode::DYNAMIC_SCHEDULE);
+                }
             }
 
             for (const auto& [main_id, inits_id] : main_to_inits) {
                 section = m_hsm_sections_registry.retrieve_section(main_id);
-                OPENVINO_ASSERT(section != nullptr && section->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE);
+                if (section != nullptr) {
+                    OPENVINO_ASSERT(section->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE);
+                }
                 section = m_hsm_sections_registry.retrieve_section(inits_id);
-                OPENVINO_ASSERT(section != nullptr && section->get_type() == SectionTypeCode::ELF_INIT_SCHEDULES);
+                if (section != nullptr) {
+                    OPENVINO_ASSERT(section->get_type() == SectionTypeCode::ELF_INIT_SCHEDULES);
+                }
             }
         }
     }
@@ -635,38 +643,38 @@ private:
             return;
         }
 
-        // Follow the priority queue and select the first supported main schedule
-        OPENVINO_ASSERT(m_runtime_requirements_evaluation_result.has_value());
+        // Follow the priority queue and select the first main schedule section that has been successfully parsed.
+        // Unsupported sections have been already skipped.
         const std::vector<SectionID> priority_queue = schedules_pack_info_section->get_priority_queue();
 
-        for (const SectionID& section_id : priority_queue) {
-            const std::shared_ptr<ISection> section = m_hsm_sections_registry.retrieve_section(section_id);
-            OPENVINO_ASSERT(section != nullptr && (section->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE ||
-                                                   section->get_type() == SectionTypeCode::DYNAMIC_SCHEDULE));
-
-            if (m_runtime_requirements_evaluation_result->instance_evaluations.contains(section_id) &&
-                m_runtime_requirements_evaluation_result->instance_evaluations.at(section_id) ==
-                    ov::CompatibilityCheck::SUPPORTED) {
-                m_selected_main_schedule = section;
-
-                if (m_selected_main_schedule->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE) {
-                    // Look for the associated init schedules section
-                    const std::map<SectionID, SectionID> main_to_inits =
-                        schedules_pack_info_section->get_main_to_inits();
-
-                    m_selected_init_schedules =
-                        main_to_inits.contains(section_id)
-                            ? std::dynamic_pointer_cast<ELFInitSchedulesSection>(
-                                  m_hsm_sections_registry.retrieve_section(main_to_inits.at(section_id)))
-                            : nullptr;
-                }
-                return;
+        for (const SectionID& main_section_id : priority_queue) {
+            std::shared_ptr<ISection> section = m_hsm_sections_registry.retrieve_section(main_section_id);
+            if (section == nullptr) {
+                continue;
             }
+
+            OPENVINO_ASSERT(section->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE ||
+                            section->get_type() == SectionTypeCode::DYNAMIC_SCHEDULE);
+            m_selected_main_schedule = section;
+
+            if (m_selected_main_schedule->get_type() == SectionTypeCode::ELF_MAIN_SCHEDULE) {
+                // Look for the associated init schedules section
+                const std::map<SectionID, SectionID> main_to_inits = schedules_pack_info_section->get_main_to_inits();
+
+                if (main_to_inits.contains(main_section_id)) {
+                    m_selected_init_schedules = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
+                        m_hsm_sections_registry.retrieve_section(main_to_inits.at(main_section_id)));
+                    if (m_selected_init_schedules == nullptr) {
+                        // The associated init schedules section was not parsed successfully. Keep looking for a
+                        // complete set of schedules
+                        continue;
+                    }
+                }
+            }
+            return;
         }
 
-        OPENVINO_THROW(
-            "Did not find any compiler schedule whose runtime requirements have been evaluated to \"SUPPORTED\". This "
-            "may indicate a problem with the compatibility requriements expression or a code logic error.");
+        OPENVINO_THROW("Did not find any supported set of compiler schedule sections that was successfully parsed");
     }
 
     /**
@@ -799,7 +807,6 @@ private:
 
     HSMSectionsRegistry m_hsm_sections_registry;
     std::optional<RuntimeRequirements> m_runtime_requirements;
-    std::optional<RuntimeRequirementsEvaluationResult> m_runtime_requirements_evaluation_result;
     std::shared_ptr<ov::Tensor> m_tensor_source;
     std::shared_ptr<ISection> m_selected_main_schedule;
     std::shared_ptr<ELFInitSchedulesSection> m_selected_init_schedules;

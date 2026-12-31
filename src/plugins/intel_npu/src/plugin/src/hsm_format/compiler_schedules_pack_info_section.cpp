@@ -44,6 +44,12 @@ std::vector<std::shared_ptr<CREToken>> CompilerSchedulesPackInfoSection::get_cre
 
         switch (all_registered_sections.at(*priority_queue_it)->get_type().get_code()) {
         case SectionTypeCode::ELF_MAIN_SCHEDULE: {
+            if (m_main_to_inits.contains(*priority_queue_it)) {
+                // Required to assure the correct operator precedence in this case
+                // E.g. (ELF_MAIN_SCHEDULE_1 AND ELF_INIT_SCHEDULES_2) OR (ELF_MAIN_SCHEDULE_3 AND ELF_INIT_SCHEDULES_4)
+                subexpression.push_back(CRE::OPEN_PTR);
+            }
+
             subexpression.push_back(ELF_MAIN_SCHEDULE_TYPE);
             subexpression.push_back(std::make_shared<SectionID>(*priority_queue_it));
 
@@ -59,6 +65,7 @@ std::vector<std::shared_ptr<CREToken>> CompilerSchedulesPackInfoSection::get_cre
             subexpression.push_back(CRE::AND_PTR);
             subexpression.push_back(ELF_INIT_SCHEDULES_TYPE);
             subexpression.push_back(std::make_shared<SectionID>(init_schedule_section_id));
+            subexpression.push_back(CRE::CLOSE_PTR);
             break;
         }
         case SectionTypeCode::DYNAMIC_SCHEDULE: {
@@ -80,7 +87,9 @@ std::vector<std::shared_ptr<CREToken>> CompilerSchedulesPackInfoSection::get_cre
         // Avoid adding the current section within the CRE unless necessary. This should facilitate compatibility
         subexpression.push_back(CRE::AND_PTR);
         OPENVINO_ASSERT(get_id().has_value());
-        return {std::make_shared<SectionType>(get_type()), std::make_shared<SectionID>(get_id().value())};
+
+        subexpression.push_back(std::make_shared<SectionType>(get_type()));
+        subexpression.push_back(std::make_shared<SectionID>(get_id().value()));
     }
 
     return subexpression;

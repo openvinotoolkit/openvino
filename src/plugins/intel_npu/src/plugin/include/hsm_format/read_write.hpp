@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <tuple>
+#include <pair>
 
 #include "hsm_format/hsm_sections_registry.hpp"
 #include "hsm_format/runtime_requirements.hpp"
@@ -30,11 +30,11 @@ namespace intel_npu::hsm {
  * @return A blob sections registry containing all sections parsed during the call. If a runtime requirements section
  * was found and evaluated, then the call will also return the runtime requirements object.
  */
-std::tuple<HSMSectionsRegistry, std::optional<RuntimeRequirements>, std::optional<RuntimeRequirementsEvaluationResult>>
-read_from(ov::runtime::hsm::Reader& base_reader,
-          const std::unordered_map<SectionType, ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>>>& readers,
-          const std::unordered_map<SectionType, std::shared_ptr<ISectionTypeEvaluator>>& type_evaluators,
-          const std::unordered_map<SectionType, std::shared_ptr<ISectionInstanceEvaluator>>& instance_evaluators);
+std::pair<HSMSectionsRegistry, std::optional<RuntimeRequirements>> read_from(
+    ov::runtime::hsm::Reader& base_reader,
+    const std::unordered_map<SectionType, ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>>>& readers,
+    const std::unordered_map<SectionType, std::shared_ptr<ISectionTypeEvaluator>>& type_evaluators,
+    const std::unordered_map<SectionType, std::shared_ptr<ISectionInstanceEvaluator>>& instance_evaluators);
 
 /**
  * @brief Writes all sections found in the registry and their runtime requirements to the provided stream using the HSM
