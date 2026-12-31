@@ -7,11 +7,19 @@
 #include "common_test_utils/test_common.hpp"
 #include "common_test_utils/node_builders/eltwise.hpp"
 #include "common_test_utils/node_builders/constant.hpp"
+#include "common_test_utils/ov_tensor_utils.hpp"
 #include "functional_test_utils/skip_tests_config.hpp"
 #include "openvino/opsets/opset9_decl.hpp"
+#include "openvino/op/assign.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/read_value.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/softmax.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/opsets/opset9_decl.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
 
 namespace {
 
@@ -123,5 +131,106 @@ INSTANTIATE_TEST_SUITE_P(smoke_ExportImportTest,
                                                              testing_property_for_scheduling_core_type,
                                                              testing_property_for_enable_hyper_threading,
                                                              testing_property_for_enable_cpu_pinning)));
+
+// A stateful SDPA is fused with its KV cache into a plugin operation, which has to survive export and import.
+// The parameter tells whether the inputs come as [B, L, H, S] and are transposed to [B, H, L, S] before the SDPA.
+class ExportImportStatefulSDPA : public ::testing::TestWithParam<bool> {
+protected:
+    static constexpr size_t heads = 4;
+    static constexpr size_t head_size = 16;
+
+    static std::shared_ptr<ov::Model> make_model(bool transposed) {
+        const auto type = ov::element::f32;
+        const auto H = static_cast<int64_t>(heads);
+        const auto S = static_cast<int64_t>(head_size);
+        const auto shape = transposed ? ov::PartialShape{-1, -1, H, S} : ov::PartialShape{-1, H, -1, S};
+        const int64_t length_axis = transposed ? 1 : 2;
+
+        ov::ParameterVector params;
+        auto add_param = [&](const std::string& name, ov::element::Type param_type, const ov::PartialShape& ps) {
+            params.push_back(std::make_shared<ov::op::v0::Parameter>(param_type, ps));
+            params.back()->output(0).set_names({name});
+            return params.back();
+        };
+        const auto q = add_param("q", type, shape);
+        const auto k = add_param("k", type, shape);
+        const auto v = add_param("v", type, shape);
+        const auto init = add_param("init", type, shape);
+        const auto beam_idx = add_param("beam_idx", ov::element::i32, ov::PartialShape{-1});
+
+        ov::SinkVector sinks;
+        auto add_cache = [&](const ov::Output<ov::Node>& current, const std::string& name) {
+            const auto variable =
+                std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{shape, type, name});
+            const auto past = std::make_shared<ov::op::v6::ReadValue>(init, variable);
+            const auto axis = ov::op::v0::Constant::create(ov::element::i32, {}, {0});
+            const auto gather = std::make_shared<ov::op::v8::Gather>(past, beam_idx, axis);
+            const auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{gather, current}, length_axis);
+            sinks.push_back(std::make_shared<ov::op::v6::Assign>(concat, variable));
+            return concat;
+        };
+        auto to_bhls = [&](const ov::Output<ov::Node>& node) -> ov::Output<ov::Node> {
+            if (!transposed) {
+                return node;
+            }
+            const auto order = ov::op::v0::Constant::create(ov::element::i32, {4}, {0, 2, 1, 3});
+            return std::make_shared<ov::op::v1::Transpose>(node, order);
+        };
+        const auto keys = add_cache(k, "past_k");
+        const auto values = add_cache(v, "past_v");
+        const auto sdpa =
+            std::make_shared<ov::op::v13::ScaledDotProductAttention>(to_bhls(q), to_bhls(keys), to_bhls(values), true);
+        return std::make_shared<ov::Model>(ov::OutputVector{sdpa}, sinks, params, "StatefulSDPA");
+    }
+
+    static std::vector<float> infer(ov::InferRequest& request, bool transposed, size_t length, int seed) {
+        auto shape = [&](size_t L) {
+            return transposed ? ov::Shape{1, L, heads, head_size} : ov::Shape{1, heads, L, head_size};
+        };
+        for (const std::string name : {"q", "k", "v"}) {
+            const ov::test::utils::InputGenerateData data(-1, 2, 256, seed++);
+            request.set_tensor(name, ov::test::utils::create_and_fill_tensor(ov::element::f32, shape(length), data));
+        }
+        request.set_tensor("init", ov::Tensor(ov::element::f32, shape(0)));
+        ov::Tensor beam_idx(ov::element::i32, {1});
+        beam_idx.data<int32_t>()[0] = 0;
+        request.set_tensor("beam_idx", beam_idx);
+        request.infer();
+        const auto output = request.get_output_tensor(0);
+        return {output.data<const float>(), output.data<const float>() + output.get_size()};
+    }
+};
+
+TEST_P(ExportImportStatefulSDPA, CompareWithCompiled) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    const auto transposed = GetParam();
+    ov::Core core;
+    auto compiled = core.compile_model(make_model(transposed), "CPU");
+    std::stringstream blob;
+    compiled.export_model(blob);
+    auto imported = core.import_model(blob, "CPU");
+
+    for (const auto& model : {compiled, imported}) {
+        ov::test::CheckNumberOfNodesWithType(model, "ScaledDotProductAttention", 1);
+        ov::test::CheckNumberOfNodesWithType(model, "Concatenation", 0);
+    }
+
+    auto compiled_request = compiled.create_infer_request();
+    auto imported_request = imported.create_infer_request();
+    int seed = 1;
+    for (const size_t length : {5, 1, 1}) {
+        const auto expected = infer(compiled_request, transposed, length, seed);
+        const auto actual = infer(imported_request, transposed, length, seed);
+        ASSERT_EQ(expected, actual) << "sequence length " << length << ", seed " << seed;
+        seed += 3;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ExportImportTest,
+                         ExportImportStatefulSDPA,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                             return std::string(info.param ? "BLHS" : "BHLS");
+                         });
 
 }  // namespace
