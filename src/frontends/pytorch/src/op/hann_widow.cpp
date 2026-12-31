@@ -21,6 +21,25 @@ namespace ov::frontend::pytorch::op {
 
 using namespace ov::op;
 
+namespace {
+Output<Node> build_hann_window(const NodeContext& context, const Output<Node>& window_size, bool periodic) {
+    auto zero_f = context.mark_node(v0::Constant::create(element::f32, Shape{}, {0}));
+    auto one_f = context.mark_node(v0::Constant::create(element::f32, Shape{}, {1}));
+    auto two_f = context.mark_node(v0::Constant::create(element::f32, Shape{}, {2}));
+    auto window_size_f = context.mark_node(std::make_shared<v0::Convert>(window_size, element::f32));
+    auto range = context.mark_node(std::make_shared<v4::Range>(zero_f, window_size_f, one_f, ov::element::f32));
+    auto pi = context.mark_node(v0::Constant::create(ov::element::f32, Shape{}, {static_cast<float>(M_PI)}));
+    auto output = context.mark_node(std::make_shared<v1::Multiply>(range, pi));
+    auto factor = window_size_f;
+    if (!periodic) {
+        factor = context.mark_node(std::make_shared<v1::Subtract>(window_size_f, one_f));
+    }
+    output = context.mark_node(std::make_shared<v1::Divide>(output, factor));
+    auto sin = context.mark_node(std::make_shared<v0::Sin>(output));
+    return context.mark_node(std::make_shared<v1::Power>(sin, two_f));
+}
+}  // namespace
+
 OutputVector translate_hann_window(const NodeContext& context) {
     // aten::hann_window(int window_length, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool?
     // pin_memory=None) -> Tensor
@@ -35,20 +54,7 @@ OutputVector translate_hann_window(const NodeContext& context) {
     if ((num_inputs == 3 || num_inputs == 6) && !context.input_is_none(1)) {
         periodic = context.const_input<bool>(1);
     }
-    auto zero_f = context.mark_node(v0::Constant::create(element::f32, Shape{}, {0}));
-    auto one_f = context.mark_node(v0::Constant::create(element::f32, Shape{}, {1}));
-    auto two_f = context.mark_node(v0::Constant::create(element::f32, Shape{}, {2}));
-    auto window_size_f = context.mark_node(std::make_shared<v0::Convert>(window_size, element::f32));
-    auto range = context.mark_node(std::make_shared<v4::Range>(zero_f, window_size_f, one_f, ov::element::f32));
-    auto pi = context.mark_node(v0::Constant::create(ov::element::f32, Shape{}, {static_cast<float>(M_PI)}));
-    auto output = context.mark_node(std::make_shared<v1::Multiply>(range, pi));
-    auto factor = window_size_f;
-    if (!periodic) {
-        factor = context.mark_node(std::make_shared<v1::Subtract>(window_size_f, one_f));
-    }
-    output = context.mark_node(std::make_shared<v1::Divide>(output, factor));
-    auto sin = context.mark_node(std::make_shared<v0::Sin>(output));
-    Output<Node> squared_sin = context.mark_node(std::make_shared<v1::Power>(sin, two_f));
+    auto squared_sin = build_hann_window(context, window_size, periodic);
     if (num_inputs > 3) {
         size_t dtype_id = num_inputs == 5 ? 1 : 2;
         if (!context.input_is_none(dtype_id)) {
@@ -63,6 +69,21 @@ OutputVector translate_hann_window(const NodeContext& context) {
         }
     }
     return {squared_sin};
+};
+
+OutputVector translate_hann_window_fx(const NodeContext& context) {
+    // aten.hann_window.default(window_length, dtype = torch.float32, layout = torch.strided, device =
+    // device(type='cpu'), pin_memory = False)
+    // aten.hann_window.periodic(window_length, periodic, dtype = torch.float32, ...)
+    // Only window_length and periodic are inputs here, the keyword arguments are attributes.
+    num_inputs_check(context, 1, 2);
+    const bool periodic = context.input_is_none(1) || context.const_input<bool>(1);
+    auto window = build_hann_window(context, context.get_input(0), periodic);
+    if (context.has_attribute("dtype")) {
+        const auto dtype = context.get_attribute<element::Type>("dtype");
+        window = context.mark_node(std::make_shared<v0::Convert>(window, dtype));
+    }
+    return {window};
 };
 
 }  // namespace ov::frontend::pytorch::op

@@ -345,6 +345,7 @@ OP_CONVERTER(translate_full_fx);
 OP_CONVERTER(translate_full_like_fx);
 OP_CONVERTER(translate_gelu_fx);
 OP_CONVERTER(translate_group_norm_fx);
+OP_CONVERTER(translate_hann_window_fx);
 OP_CONVERTER(translate_index_fx);
 OP_CONVERTER(translate_layer_norm_fx);
 OP_CONVERTER(translate_leaky_relu_fx);
@@ -958,6 +959,8 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"aten.full_like.default", op::translate_full_like_fx},
         {"aten.gelu.default", op::translate_gelu_fx},
         {"aten.grid_sampler_2d.default", op::translate_grid_sampler},
+        {"aten.hann_window.default", op::translate_hann_window_fx},
+        {"aten.hann_window.periodic", op::translate_hann_window_fx},
         {"aten.index.Tensor", op::translate_index_fx},
         {"aten._unsafe_index.Tensor", op::translate_index_fx},
         {"aten.index_fill.int_Scalar", op::translate_index_fill_},
