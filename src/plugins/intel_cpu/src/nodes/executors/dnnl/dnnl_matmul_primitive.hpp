@@ -70,6 +70,17 @@ public:
 
     static bool useWeightsDecompressionImpl(ov::element::Type inputType, ov::element::Type weightsType);
 
+    // Native fp8 matmul (fp8 src quantized at runtime by DnnlFp8MatMulExecutor): one f32 src scale per (row, K group
+    // of attrs.dynamicQuantizationGroupSize), bound by the executor as ARG_SRC | ARG_ATTR_SCALES.
+    static bool useSrcGroupScales(const MatMulAttrs& attrs) {
+        return attrs.fcSemantic && attrs.dynamicQuantizationGroupSize != 0;
+    }
+
+    // Native fp8 matmul (fp8 src quantized with the static scale of the model): one common src scale attrs.fp8SrcScale.
+    static bool useSrcCommonScale(const MatMulAttrs& attrs) {
+        return attrs.fcSemantic && attrs.fp8SrcScale != 0.0F;
+    }
+
     static DnnlShapeAgnosticDataPtr createShapeAgnosticData(const MatMulAttrs& attrs,
                                                             const MemoryArgs& memory,
                                                             const ExecutorContext::CPtr& context,
