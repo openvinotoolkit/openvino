@@ -174,7 +174,9 @@ ConvertPagedAttnInputs::ConvertPagedAttnInputs(const KVCacheConfig& config,
                 return false;
             }
 
-            auto gated_delta_cache_precision = m_config.inferencePrecision;
+            auto gated_delta_cache_precision = m_config.gatedDeltaStatePrecision.is_dynamic()
+                                                   ? m_config.inferencePrecision
+                                                   : m_config.gatedDeltaStatePrecision;
             if (m_update_precision_func) {
                 m_update_precision_func(gated_delta_cache_precision);
             }

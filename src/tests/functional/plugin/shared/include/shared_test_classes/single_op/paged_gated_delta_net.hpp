@@ -33,6 +33,7 @@ public:
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
 
 protected:
+    void infer() override;
     std::vector<ov::Tensor> calculate_refs() override;
     std::vector<ov::Tensor> get_plugin_outputs() override;
     void compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) override;
