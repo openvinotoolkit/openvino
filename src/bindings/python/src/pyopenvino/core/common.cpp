@@ -8,6 +8,7 @@
 
 #include "Python.h"
 #include "openvino/core/except.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/util/common_util.hpp"
 #include "pyopenvino/core/remote_tensor.hpp"
 #include "pyopenvino/utils/utils.hpp"
@@ -38,6 +39,9 @@ const std::map<ov::element::Type, py::dtype>& ov_type_to_dtype() {
 }
 
 py::dtype get_dtype(const ov::element::Type& ov_type) {
+    if (ov::element::is_gguf_block(ov_type)) {
+        return py::dtype("uint8");
+    }
     return ov_type_to_dtype().at(ov_type);
 }
 
@@ -325,7 +329,7 @@ py::array array_from_tensor(ov::Tensor&& t, bool is_shared) {
 
     ov::Shape shape;
     ov::Strides strides;
-    if (is_sub_byte && t.is_continuous()) {
+    if (ov::element::is_gguf_block(ov_type) || (is_sub_byte && t.is_continuous())) {
         shape = {t.get_byte_size()};
         strides = {1};
     } else {
@@ -346,7 +350,7 @@ py::array array_from_tensor(ov::Tensor&& t, bool is_shared) {
 py::array array_from_constant_copy(ov::op::v0::Constant&& c) {
     const auto& ov_type = c.get_element_type();
     const auto dtype = Common::type_helpers::get_dtype(ov_type);
-    if (ov_type.bitwidth() < Common::values::min_bitwidth) {
+    if (ov::element::is_gguf_block(ov_type) || ov_type.bitwidth() < Common::values::min_bitwidth) {
         return py::array(dtype, c.get_byte_size(), c.get_data_ptr());
     }
     return py::array(dtype, c.get_shape(), constant_helpers::_get_strides(c), c.get_data_ptr());
@@ -408,7 +412,7 @@ py::array array_from_constant_view(ov::op::v0::Constant&& c) {
     const auto& ov_type = c.get_element_type();
     const auto dtype = Common::type_helpers::get_dtype(ov_type);
     py::array data;
-    if (ov_type.bitwidth() < Common::values::min_bitwidth) {
+    if (ov::element::is_gguf_block(ov_type) || ov_type.bitwidth() < Common::values::min_bitwidth) {
         data = py::array(dtype, c.get_byte_size(), c.get_data_ptr(), py::cast(c));
     } else {
         data = py::array(dtype, c.get_shape(), constant_helpers::_get_strides(c), c.get_data_ptr(), py::cast(c));

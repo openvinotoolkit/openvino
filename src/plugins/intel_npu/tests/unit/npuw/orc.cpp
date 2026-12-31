@@ -16,10 +16,56 @@
 #include <vector>
 
 #include "common_test_utils/test_assertions.hpp"
+#include "lazy_tensor.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 
 namespace {
 
 using namespace ov::npuw::orc;
+
+TEST(NpuwOrc, DetachedGeneratedConstantKeepsPackedDataForExport) {
+    const std::array<uint8_t, 4> payload{0x10, 0x32, 0x54, 0x76};
+    const ov::Shape shape{8};
+    auto constant = std::make_shared<ov::op::v0::Constant>(ov::element::u4, shape, payload.data());
+    using Marker = ov::frontend::gguf::DecodedGGUFConstant;
+    constant->get_rt_info()[Marker::get_type_info_static()] = Marker{};
+    const std::weak_ptr<ov::op::v0::Constant> owner = constant;
+    ov::npuw::weights::op::Const lazy(constant);
+    constant.reset();
+    lazy.detach();
+    ASSERT_FALSE(owner.expired());
+
+    std::ostringstream output;
+    auto writer = Stream::writer(output);
+    lazy.serialize(writer);
+    EXPECT_TRUE(owner.expired());
+
+    std::istringstream input(output.str());
+    auto reader = Stream::reader(input);
+    ov::npuw::weights::op::Const restored;
+    restored.serialize(reader);
+    const auto tensor = restored.eval();
+    EXPECT_EQ(tensor.get_element_type(), ov::element::u4);
+    EXPECT_EQ(tensor.get_shape(), shape);
+    ASSERT_EQ(tensor.get_byte_size(), payload.size());
+    EXPECT_EQ(std::memcmp(tensor.data(), payload.data(), payload.size()), 0);
+}
+
+TEST(NpuwOrc, UnmarkedConstantExportsOriginalSnapshot) {
+    ov::Tensor source(ov::element::u8, {1});
+    source.data<uint8_t>()[0] = 17;
+    ov::npuw::weights::op::Const lazy(std::make_shared<ov::op::v0::Constant>(source));
+    lazy.detach();
+    source.data<uint8_t>()[0] = 23;
+    std::ostringstream output;
+    auto writer = Stream::writer(output);
+    lazy.serialize(writer);
+    std::istringstream input(output.str());
+    auto reader = Stream::reader(input);
+    ov::npuw::weights::op::Const restored;
+    restored.serialize(reader);
+    EXPECT_EQ(restored.eval().data<uint8_t>()[0], 17);
+}
 
 // Small sequential TypeIds that fit in u16.
 constexpr TypeId TYPE_NCMD = 0x0001u;

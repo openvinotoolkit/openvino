@@ -7,6 +7,7 @@
 #include <fstream>
 #include <numeric>
 #include <optional>
+#include <unordered_set>
 
 #include "blob_format_importers.hpp"
 #include "compiled_model.hpp"
@@ -32,6 +33,8 @@
 #include "plugin_property_manager.hpp"
 #include "remote_context.hpp"
 #include "transformations.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
+#include "openvino/op/util/multi_subgraph_base.hpp"
 
 namespace {
 using namespace intel_npu;
@@ -41,6 +44,27 @@ constexpr std::string_view NO_BACKEND_MESSAGE = "No backend registered during mo
 constexpr std::string_view NPUW_MODEL_IMPORTED_MESSAGE = "Finished importing the NPUW compiled model";
 constexpr std::string_view FAILED_IMPORT_MODEL_PREFACE = "Could not import the model: ";
 constexpr std::string_view IMPORT_MODEL_UNEXPECTED_FAILURE_MESSAGE = "Unexpected exception while importing the model";
+
+bool has_deferred_gguf_weights(const ov::Model& model) {
+    for (const auto& node : model.get_ops()) {
+        if (ov::is_type<ov::op::internal::GGUFFileWeight>(node)) {
+            return true;
+        }
+        if (const auto subgraphs = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(node)) {
+            for (const auto& body : subgraphs->get_functions()) {
+                if (body && has_deferred_gguf_weights(*body)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+std::shared_ptr<ov::Model> prepare_weights(std::shared_ptr<ov::Model> model, bool mark_decoded_constants = false) {
+    ov::pass::ConvertGGUFFileWeights(mark_decoded_constants).run_on_model(model);
+    return model;
+}
 
 /**
  * @brief Creates the compiler for the device described by `deviceProperties`, or, without them, the compiler-in-plugin
@@ -281,7 +305,7 @@ void Plugin::update_global_properties(const ov::AnyMap& properties) const {
     }
 }
 
-std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>& model,
+std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>& originalModel,
                                                           const ov::AnyMap& properties) const {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "Plugin::compile_model");
     update_global_properties(properties);
@@ -294,18 +318,22 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     ov::AnyMap localProperties = properties;
     if (localProperties.count(useNpuwKey)) {
         if (localProperties.at(useNpuwKey).as<bool>() == true) {
-            return ov::npuw::ICompiledModel::create(model->clone(), shared_from_this(), localProperties);
+            return ov::npuw::ICompiledModel::create(prepare_weights(originalModel->clone(), true),
+                                                    shared_from_this(),
+                                                    localProperties);
         } else {
             // NPUW is disabled, remove the key from the properties
             localProperties.erase(useNpuwKey);
         }
-    } else if (ov::npuw::GQACompiledModel::supports(model)) {
+    } else if (ov::npuw::GQACompiledModel::supports(originalModel)) {
         // Zero-config path: detect if the model suits the NPUW_GQA path
         _logger.info("Auto-detected NPUW_GQA path with no NPU_USE_NPUW set; routing through NPUW "
                      "automatically.");
         auto npuwProperties = localProperties;
         npuwProperties[useNpuwKey] = true;
-        return ov::npuw::ICompiledModel::create(model->clone(), shared_from_this(), npuwProperties);
+        return ov::npuw::ICompiledModel::create(prepare_weights(originalModel->clone(), true),
+                                                shared_from_this(),
+                                                npuwProperties);
     }
 
     // DEVICE_ID can be passed both as an index and as a platform name.
@@ -334,6 +362,11 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     auto& unknownProperties = mergedConfigAndUnknownProperties.second;
 
     localConfig.update(ov::intel_npu::compiler_version.name(), compiler->get_version());
+
+    const bool maySeparateWeights = localConfig.get<ENABLE_WEIGHTLESS>() ||
+                                    localConfig.get<CACHE_MODE>() == ov::CacheMode::OPTIMIZE_SIZE;
+    auto preparedModel = maySeparateWeights ? prepare_weightless_gguf(originalModel) : nullptr;
+    const std::shared_ptr<const ov::Model> model = preparedModel ? preparedModel : originalModel;
 
     // Resolve HostCompile before batching so the selected mode controls subsequent model and batch handling.
     if (should_use_host_compile_interpreter(model,
@@ -450,6 +483,11 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         localConfig.update(ov::enable_weightless.name(), cacheModeOptimizeSize ? "YES" : "NO");
     }
 
+    if (preparedModel && originalModel->has_rt_info("__weights_path")) {
+        _logger.debug("Embedding decoded GGUF weights because synthetic IDs are not offsets in the original BIN");
+        localConfig.update(ov::enable_weightless.name(), "NO");
+    }
+
     std::shared_ptr<intel_npu::IGraph> graph;
 
     AdapterDescriptor adapterDesc;
@@ -464,7 +502,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
             return compiler->compile(modelToCompile, config, adapterDesc);
         }
 
-        check_weightless_cache_attribute_occurrence(model);
+        check_weightless_cache_attribute_occurrence(modelToCompile);
         return compiler->compileWS(std::move(modelToCompile), config, adapterDesc);
     };
 
@@ -472,7 +510,13 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         _logger.debug("performing compile");
 
         // Determine which model to use
-        auto modelToCompile = successfullyDebatched ? std::move(batchedModel) : model->clone();
+        auto modelToCompile = successfullyDebatched ? std::move(batchedModel) : preparedModel;
+        if (!modelToCompile) {
+            modelToCompile = model->clone();
+        }
+        if (!preparedModel) {
+            prepare_weights(modelToCompile);
+        }
 
         const bool performanceHintSetByUser = localConfig.has(ov::hint::performance_mode.name());
         const bool shouldForceThroughput = successfullyDebatched && !performanceHintSetByUser;
@@ -712,15 +756,30 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
     auto localConfig =
         _propertiesManager->getMergedConfigAndUnknownProperties(localProperties, ConfigMergeMode::Query).first;
 
-    ov::SupportedOpsMap supportedOpsMap;
+    ov::SupportedOpsMap queriedOps;
+    std::unordered_set<std::string> supportedOps;
     try {
-        supportedOpsMap = compiler->query(model->clone(), localConfig);
+        if (!has_deferred_gguf_weights(*model)) {
+            return compiler->query(model->clone(), localConfig);
+        }
+        supportedOps = ov::get_supported_nodes(
+            model,
+            [&](std::shared_ptr<ov::Model>& transformedModel) {
+                queriedOps = compiler->query(prepare_weights(transformedModel), localConfig);
+            },
+            [&](const std::shared_ptr<ov::Node>& node) {
+                return queriedOps.count(node->get_friendly_name()) != 0;
+            });
     } catch (const std::runtime_error& e) {
         OPENVINO_THROW(e.what());
     } catch (...) {
         OPENVINO_THROW("NPU query_model got unexpected error from compiler");
     }
 
+    ov::SupportedOpsMap supportedOpsMap;
+    for (const auto& name : supportedOps) {
+        supportedOpsMap.emplace(name, "NPU");
+    }
     return supportedOpsMap;
 }
 
