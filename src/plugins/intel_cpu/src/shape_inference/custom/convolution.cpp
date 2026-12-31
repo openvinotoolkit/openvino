@@ -73,15 +73,16 @@ VectorDims convolution_shape_infer(const VectorDims& data_shape,
         auto filters_dim = filters_shape.cend() - spatial_num;
 
         for (size_t i = 0; i < spatial_num; ++i, ++data_dim_it, ++filters_dim) {
-            auto dim = *data_dim_it + pads_begin[i] + pads_end[i];
-
-            const auto f_dim = *filters_dim;
-            const auto filter_dilated = (f_dim - 1) * dilations[i] + 1;
-
-            dim = (dim - filter_dilated) / strides[i];
-            dim += 1;
-
-            output_shape.push_back(dim);
+            const auto padded_dim = static_cast<ptrdiff_t>(*data_dim_it) + pads_begin[i] + pads_end[i];
+            const auto filter_dilated = dilated(*filters_dim, dilations[i]);
+            OPENVINO_ASSERT(padded_dim >= 0 && static_cast<size_t>(padded_dim) >= filter_dilated,
+                            "Kernel after dilation has size (dim: ",
+                            filter_dilated,
+                            ") larger than the data shape after padding (dim: ",
+                            padded_dim,
+                            ") at axis ",
+                            i);
+            output_shape.push_back((static_cast<size_t>(padded_dim) - filter_dilated) / strides[i] + 1);
         }
     }
 
