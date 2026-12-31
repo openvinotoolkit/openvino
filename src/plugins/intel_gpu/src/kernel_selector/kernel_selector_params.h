@@ -409,6 +409,8 @@ struct EngineInfo {
     gpu_arch arch = gpu_arch::unknown;
     uint32_t maxThreadsPerExecutionUnit = 0;
     uint32_t maxThreadsPerDevice = 0;
+    uint32_t numSubSlices = 0;
+    uint32_t numEusPerSubSlice = 0;
     size_t maxWorkGroupSize = 0;
     // Per-dimension work-group limits in OpenCL dimension order, as cldnn::device_info::get_max_work_item_size() gives
     // them: already combined with maxWorkGroupSize. 0 only in an EngineInfo filled by hand (see GetMaxWorkItemSize).
