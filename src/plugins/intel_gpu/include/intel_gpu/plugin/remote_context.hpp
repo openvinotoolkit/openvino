@@ -62,6 +62,9 @@ public:
     cldnn::engine& get_engine();
     const cldnn::engine& get_engine() const;
     const cldnn::device& get_device() { return *m_device; }
+    bool has_same_device(const cldnn::device::ptr& device) const {
+        return m_device->is_same(device);
+    }
     ov::intel_gpu::gpu_handle_param get_external_queue() const { return m_external_queue; }
 
     cldnn::memory::ptr try_get_cached_memory(size_t hash);

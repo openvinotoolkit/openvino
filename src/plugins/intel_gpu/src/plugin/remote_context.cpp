@@ -280,7 +280,7 @@ ov::SoPtr<ov::IRemoteTensor> RemoteContextImpl::create_tensor(const ov::element:
 // For external contexts we try to match underlying handles with default contexts created by plugin to find device name
 std::string RemoteContextImpl::get_device_name(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, const cldnn::device::ptr current_device) {
     for (const auto& c : known_contexts) {
-        if (c.second->m_device->is_same(current_device)) {
+        if (c.second->has_same_device(current_device)) {
             return c.second->get_device_name();
         }
     }

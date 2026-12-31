@@ -320,7 +320,7 @@ std::map<std::string, RemoteContextImpl::Ptr> Plugin::get_default_contexts() con
 
             // If already initialized, use existing one
             if (weak_singleton_default_contexts.find(device.first) != weak_singleton_default_contexts.end()) {
-                if (auto ctx = weak_singleton_default_contexts[device.first].lock()) {
+                if (auto ctx = weak_singleton_default_contexts[device.first].lock(); ctx && ctx->has_same_device(device.second)) {
                     m_default_contexts[device.first] = ctx;
                     continue;
                 }
