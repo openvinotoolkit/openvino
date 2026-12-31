@@ -262,8 +262,8 @@ void ov::template_plugin::InferRequest::infer_postprocess() {
         // plugin's post-transform model resolved it to static - so is_dynamic() alone can wrongly
         // skip the copy below. Also copy whenever the shapes don't already match.
         if (result->get_output_partial_shape(0).is_dynamic() || tensor->get_shape() != host_tensor.get_shape()) {
-            ov::Output<const ov::Node> output{result->output(0).get_node(), result->output(0).get_index()};
-            allocate_tensor(output, [&host_tensor](ov::SoPtr<ov::ITensor>& tensor) {
+            // The transformed Result may have a different friendly name. Allocate through the public port.
+            allocate_tensor(get_outputs()[i], [&host_tensor](ov::SoPtr<ov::ITensor>& tensor) {
                 allocate_tensor_impl(tensor, host_tensor.get_element_type(), host_tensor.get_shape());
                 host_tensor.copy_to(ov::make_tensor(tensor));
             });

@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "itt.hpp"
@@ -17,6 +19,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/dsa_prepare.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/paged_qsa_indexer.hpp"
 #include "openvino/op/qsa_indexer.hpp"
@@ -50,15 +53,194 @@ namespace v8 = ov::op::v8;
 namespace op_internal = ov::op::internal;
 using QSAIndexerOutputIdx = op_internal::QSAIndexer::OutputIdx;
 
+namespace {
+
+constexpr size_t query_heads_axis = 1;
+constexpr size_t query_sequence_axis = 2;
+constexpr size_t query_head_dim_axis = 3;
+constexpr size_t keys_sequence_axis = 1;
+constexpr size_t rotary_dim_axis = 2;
+
+// Check both dimensions before the matcher accepts the indexer. The predicate can run
+// before the input patterns, so check the producer and ranks here too.
+template <typename Prepare>
+bool compatible_indexer_inputs(const ov::Output<ov::Node>& value) {
+    const auto indexer = ov::as_type_ptr<v17::SparseAttentionIndexer>(value.get_node_shared_ptr());
+    const auto prepare = ov::as_type_ptr<Prepare>(indexer->get_input_node_shared_ptr(1));
+    if (!prepare || indexer->get_key_block_size() != prepare->get_key_block_size()) {
+        return false;
+    }
+    const auto& query = indexer->get_input_partial_shape(0);
+    const auto& keys = prepare->get_input_partial_shape(0);
+    return query.rank() == 4 && keys.rank() == 3 && query[query_sequence_axis].compatible(keys[keys_sequence_axis]);
+}
+
+// The values FuseQSAIndexer and FuseDSAIndexer both take from their matches.
+struct DenseIndexerSource {
+    std::shared_ptr<v17::SparseAttentionIndexer> indexer;
+    std::shared_ptr<ov::Node> prepare;  // QSAPrepare or DSAPrepare; outputs 0 and 1 are replaced
+    int64_t key_block_size = 0;
+    ov::Output<ov::Node> query;
+    ov::Output<ov::Node> raw_keys;
+    ov::Output<ov::Node> past_block_keys;
+    ov::Output<ov::Node> key_length;
+    ov::Output<ov::Node> incomplete_raw_keys;
+};
+
+// The layout adapters shared by both fusions. A mode fills the remaining QSAIndexer inputs in mode_inputs().
+class DenseIndexerFusion {
+public:
+    DenseIndexerFusion(const DenseIndexerSource& source, bool padding)
+        : m_source(source),
+          m_padding(padding),
+          m_sources{source.prepare, source.indexer} {}
+
+    ov::pass::NodeRegistry& registry() {
+        return m_rg;
+    }
+
+    // The shape and length subgraphs are built in i32: plugins may run this pass after lowering i64, so i64
+    // tensors created here could reach kernels or shape subgraphs that support only i32.
+    ov::Output<ov::Node> dims_of(const ov::Output<ov::Node>& data, const std::vector<size_t>& axes) const {
+        return ov::op::util::node_to_get_shape_value_of_indices_from_shape_source(data,
+                                                                                  axes,
+                                                                                  m_sources,
+                                                                                  ov::element::i32);
+    }
+
+    // The Broadcasts are skipped only when the batches are proven equal by static values.
+    bool is_batch(const ov::Dimension& dim) const {
+        const auto& batch_dim = m_source.raw_keys.get_partial_shape()[0];
+        return dim.is_static() && batch_dim.is_static() && dim.get_length() == batch_dim.get_length();
+    }
+
+    // Rows of zeros shaped [the raw-key dimensions `axes`..., width].
+    ov::Output<ov::Node> zeros(const std::vector<size_t>& axes, size_t width) {
+        const auto shape = m_rg.add(ov::op::util::make_try_fold<v0::Concat>(
+            ov::OutputVector{dims_of(m_source.raw_keys, axes),
+                             v0::Constant::create(ov::element::i32, ov::Shape{1}, {width})},
+            0));
+        const auto zero =
+            m_rg.make<v0::Constant>(m_source.raw_keys.get_element_type(), ov::Shape{}, std::vector<float>{0.0f});
+        return m_rg.make<v3::Broadcast>(zero, shape);
+    }
+
+    // Builds QSAIndexer and replaces the SparseAttentionIndexer outputs and the prepare outputs 0 and 1.
+    // `mode_inputs` holds every QSAIndexer input; the adapters of the shared ones are filled here.
+    std::shared_ptr<op_internal::QSAIndexer> fuse(const op_internal::QSAIndexer::Config& config,
+                                                  ov::OutputVector mode_inputs) {
+        using In = op_internal::QSAIndexer::InputIdx;
+        const auto& indexer = m_source.indexer;
+        const auto& prepare = m_source.prepare;
+        const auto key_block_size = m_source.key_block_size;
+        const auto& raw_keys = m_source.raw_keys;
+        const auto& past_block_keys = m_source.past_block_keys;
+        const auto& key_length = m_source.key_length;
+        const auto data_type = raw_keys.get_element_type();
+
+        // QSAIndexer takes [B, L, H, D] activations and head-first states, while the public ops are head-first for
+        // the query and head-less for the keys.
+        const auto zero = v0::Constant::create(ov::element::i32, ov::Shape{1}, {0});
+        const auto one = v0::Constant::create(ov::element::i32, ov::Shape{1}, {1});
+        const auto activation_head_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
+        const auto state_head_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+        // key_length is [N] or [1].
+        ov::Output<ov::Node> batched_key_length = key_length;
+        if (!is_batch(key_length.get_partial_shape()[0])) {
+            batched_key_length = m_rg.make<v3::Broadcast>(key_length, dims_of(raw_keys, {0}));
+        }
+        const auto key_length_i32 = key_length.get_element_type() == ov::element::i32
+                                        ? batched_key_length
+                                        : m_rg.make<v0::Convert>(batched_key_length, ov::element::i32);
+
+        // Without padding, QSAIndexer follows the QSAPrepare cache contract and takes the cache as is.
+        // With padding, QSAIndexer keeps the cache shape, while output 0 of the prepare op holds the complete blocks
+        // of the longest sequence, so the cache is grown by zero blocks before the call.
+        ov::Output<ov::Node> block_keys_cache = m_rg.make<v0::Unsqueeze>(past_block_keys, state_head_axis);
+        ov::Output<ov::Node> needed_blocks;
+        if (m_padding) {
+            const auto max_key_length = m_rg.make<v1::ReduceMax>(key_length_i32, zero, true);
+            needed_blocks =
+                m_rg.make<v1::Divide>(max_key_length,
+                                      v0::Constant::create(ov::element::i32, ov::Shape{1}, {key_block_size}));
+            const auto past_block_count = dims_of(past_block_keys, {1});
+            const auto missing_blocks = m_rg.make<v1::Subtract>(needed_blocks, past_block_count);
+            const auto cache_growth_blocks = m_rg.make<v1::Maximum>(missing_blocks, zero);
+            const auto cache_growth_shape = m_rg.add(ov::op::util::make_try_fold<v0::Concat>(
+                ov::OutputVector{dims_of(raw_keys, {0}),
+                                 one,
+                                 cache_growth_blocks,
+                                 v0::Constant::create(ov::element::i32, ov::Shape{1}, {config.indexer_head_dim})},
+                0));
+            const auto zero_key = m_rg.make<v0::Constant>(data_type, ov::Shape{}, std::vector<float>{0.0f});
+            const auto cache_padding = m_rg.make<v3::Broadcast>(zero_key, cache_growth_shape);
+            constexpr int64_t state_blocks_axis = 2;
+            block_keys_cache =
+                m_rg.make<v0::Concat>(ov::OutputVector{block_keys_cache, cache_padding}, state_blocks_axis);
+        }
+
+        mode_inputs[In::INDEX_QUERY] =
+            m_rg.make<v1::Transpose>(m_source.query,
+                                     v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 2, 1, 3}));
+        mode_inputs[In::RAW_INDEX_KEYS] = m_rg.make<v0::Unsqueeze>(raw_keys, activation_head_axis);
+        mode_inputs[In::KEY_LENGTH] = key_length_i32;
+        mode_inputs[In::Q_NORM_WEIGHT] =
+            m_rg.make<v0::Constant>(data_type, ov::Shape{config.indexer_head_dim}, std::vector<float>{1.0f});
+        mode_inputs[In::BLOCK_INDEX_KEYS_CACHE] = block_keys_cache;
+        mode_inputs[In::PAST_INCOMPLETE_RAW_K] =
+            m_rg.make<v0::Unsqueeze>(m_source.incomplete_raw_keys, state_head_axis);
+        const auto fused = m_rg.make<op_internal::QSAIndexer>(mode_inputs, config);
+        fused->set_friendly_name(indexer->get_friendly_name());
+        // The squeezed states replace the prepare outputs 0 and 1, so they are named after them.
+        const auto squeeze_state = [&](size_t fused_output, size_t prepare_output) {
+            const auto squeeze = m_rg.make<v0::Squeeze>(fused->output(fused_output), state_head_axis);
+            squeeze->set_friendly_name(prepare->get_friendly_name() + "." + std::to_string(prepare_output));
+            return squeeze;
+        };
+        ov::Output<ov::Node> block_keys = squeeze_state(QSAIndexerOutputIdx::BLOCK_INDEX_KEYS_CACHE, 0);
+        if (m_padding) {
+            // QSAIndexer returns the grown cache on BLOCK_INDEX_KEYS_CACHE, while output 0 of the prepare op holds
+            // only the complete blocks of the longest sequence, so the replacement is sliced back to that block
+            // count. A Constant key_length folds the count so the sliced shape stays as static as the original
+            // output.
+            ov::Output<ov::Node> block_count = needed_blocks;
+            if (const auto lengths = ov::as_type_ptr<v0::Constant>(key_length.get_node_shared_ptr())) {
+                const auto values = lengths->cast_vector<int64_t>();
+                if (!values.empty()) {
+                    const auto max_length = *std::max_element(values.begin(), values.end());
+                    block_count = v0::Constant::create(ov::element::i32, ov::Shape{1}, {max_length / key_block_size});
+                }
+            }
+            block_keys.get_node()->set_friendly_name(prepare->get_friendly_name() + ".0.capacity");
+            // Expose only the required block range, not any extra capacity added before QSAIndexer.
+            const auto sliced = m_rg.make<v8::Slice>(block_keys, zero, block_count, one, one);
+            sliced->set_friendly_name(prepare->get_friendly_name() + ".0");
+            block_keys = sliced;
+        }
+        const auto incomplete_raw_keys_out = squeeze_state(QSAIndexerOutputIdx::PAST_INCOMPLETE_RAW_K, 1);
+        ov::copy_runtime_info(m_sources, m_rg.get());
+
+        // replace_node/replace_output_update_name do not support replacing two multi-output producers with one node.
+        // Output::replace moves consumers, tensor names, and output runtime info.
+        indexer->output(0).replace(fused->output(QSAIndexerOutputIdx::SELECTED_BLOCK_INDICES));
+        indexer->output(1).replace(fused->output(QSAIndexerOutputIdx::SELECTED_BLOCK_COUNT));
+        prepare->output(0).replace(block_keys);
+        prepare->output(1).replace(incomplete_raw_keys_out);
+        return fused;
+    }
+
+private:
+    DenseIndexerSource m_source;
+    bool m_padding;
+    ov::NodeVector m_sources;
+    ov::pass::NodeRegistry m_rg;
+};
+
+}  // namespace
+
 FuseQSAIndexer::FuseQSAIndexer(bool padding) {
     MATCHER_SCOPE(FuseQSAIndexer);
     using namespace ov::pass::pattern;
-
-    constexpr size_t query_heads_axis = 1;
-    constexpr size_t query_sequence_axis = 2;
-    constexpr size_t query_head_dim_axis = 3;
-    constexpr size_t keys_sequence_axis = 1;
-    constexpr size_t rotary_dim_axis = 2;
 
     // QSAIndexer kernels are specialized for the query head count, the head size and the rotary dimension.
     // The ranks are fixed, since the callback reads the dimensions.
@@ -81,6 +263,7 @@ FuseQSAIndexer::FuseQSAIndexer(bool padding) {
                                                                     p_incomplete_rope});
 
     const auto p_indexer = wrap_type<v17::SparseAttentionIndexer>({p_query, p_prepare->output(0), p_key_length},
+                                                                  compatible_indexer_inputs<v17::QSAPrepare>,
                                                                   {{"num_selection_heads", 1}});
 
     ov::matcher_pass_callback callback = [=, this](Matcher& m) {
@@ -98,25 +281,24 @@ FuseQSAIndexer::FuseQSAIndexer(bool padding) {
         const auto& raw_keys = pattern_map.at(p_raw_keys);
         const auto& k_norm_weight = pattern_map.at(p_k_norm_weight);
         const auto& head_dim = query.get_partial_shape()[query_head_dim_axis];
-        // QSAIndexer takes the query and the raw keys for the same tokens, a single key_block_size and an enabled
-        // key norm; the source ops validate the other head sizes against the query.
-        if (!query.get_partial_shape()[query_sequence_axis].compatible(
-                raw_keys.get_partial_shape()[keys_sequence_axis]) ||
-            indexer->get_key_block_size() != prepare->get_key_block_size() ||
-            !k_norm_weight.get_partial_shape()[0].compatible(head_dim)) {
+        DenseIndexerFusion fusion({indexer,
+                                   prepare,
+                                   prepare->get_key_block_size(),
+                                   query,
+                                   raw_keys,
+                                   pattern_map.at(p_past_block_keys),
+                                   pattern_map.at(p_key_length),
+                                   pattern_map.at(p_incomplete_raw_keys)},
+                                  padding);
+        // QSAIndexer also takes an enabled key norm.
+        if (!k_norm_weight.get_partial_shape()[0].compatible(head_dim)) {
             return false;
         }
-        const auto& past_block_keys = pattern_map.at(p_past_block_keys);
-        const auto& key_length = pattern_map.at(p_key_length);
-        const auto& incomplete_raw_keys = pattern_map.at(p_incomplete_raw_keys);
-        const auto& incomplete_rope = pattern_map.at(p_incomplete_rope);
         const auto& rope_cos = pattern_map.at(p_rope_cos);
         const auto& rope_sin = pattern_map.at(p_rope_sin);
 
         // The source ops validate the batch, the head size, element types and token_budget % key_block_size == 0.
         const auto key_block_size = prepare->get_key_block_size();
-        const auto data_type = raw_keys.get_element_type();
-        const auto& batch_dim = raw_keys.get_partial_shape()[0];
         op_internal::QSAIndexer::Config config;
         config.key_block_size = static_cast<size_t>(key_block_size);
         config.block_topk = static_cast<size_t>(indexer->get_token_budget() / key_block_size);
@@ -127,128 +309,99 @@ FuseQSAIndexer::FuseQSAIndexer(bool padding) {
         config.query_norm = false;
         config.query_rope = false;
 
-        // QSAIndexer takes [B, L, H, D] activations and head-first states, while the public ops are head-first for
-        // the query and head-less for the keys.
-        ov::pass::NodeRegistry rg;
-        const ov::NodeVector sources{prepare, indexer};
-        // The shape and length subgraphs are built in i32: plugins may run this pass after lowering i64, so i64
-        // tensors created here could reach kernels or shape subgraphs that support only i32.
-        const auto dims_of = [&sources](const ov::Output<ov::Node>& data, const std::vector<size_t>& axes) {
-            return ov::op::util::node_to_get_shape_value_of_indices_from_shape_source(data,
-                                                                                      axes,
-                                                                                      sources,
-                                                                                      ov::element::i32);
-        };
-
-        const auto q_norm_weight =
-            rg.make<v0::Constant>(data_type, ov::Shape{config.indexer_head_dim}, std::vector<float>{1.0f});
-        const auto zero = v0::Constant::create(ov::element::i32, ov::Shape{1}, {0});
-        const auto one = v0::Constant::create(ov::element::i32, ov::Shape{1}, {1});
-        const auto activation_head_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
-        const auto state_head_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
-        const auto raw_keys_blhd = rg.make<v0::Unsqueeze>(raw_keys, activation_head_axis);
-        const auto incomplete_raw_keys_with_head = rg.make<v0::Unsqueeze>(incomplete_raw_keys, state_head_axis);
-        // The Broadcasts below are skipped only when the batches are proven equal by static values.
-        const auto is_batch = [&batch_dim](const ov::Dimension& dim) {
-            return dim.is_static() && batch_dim.is_static() && dim.get_length() == batch_dim.get_length();
-        };
-        // key_length is [N] or [1].
-        ov::Output<ov::Node> batched_key_length = key_length;
-        if (!is_batch(key_length.get_partial_shape()[0])) {
-            batched_key_length = rg.make<v3::Broadcast>(key_length, dims_of(raw_keys, {0}));
-        }
-
         // QSAPrepare broadcasts cos / sin of a single row over the batch, while QSAIndexer takes them per row.
+        auto& rg = fusion.registry();
         const auto rope_for_batch = [&](const ov::Output<ov::Node>& rope) -> ov::Output<ov::Node> {
-            if (is_batch(rope.get_partial_shape()[0])) {
+            if (fusion.is_batch(rope.get_partial_shape()[0])) {
                 return rope;
             }
             const auto target = rg.add(ov::op::util::make_try_fold<v0::Concat>(
-                ov::OutputVector{dims_of(raw_keys, {0, keys_sequence_axis}),
+                ov::OutputVector{fusion.dims_of(raw_keys, {0, keys_sequence_axis}),
                                  v0::Constant::create(ov::element::i32, ov::Shape{1}, {config.indexer_rotary_dim})},
                 0));
             return rg.make<v3::Broadcast>(rope, target);
         };
-
-        const auto key_length_i32 = key_length.get_element_type() == ov::element::i32
-                                        ? batched_key_length
-                                        : rg.make<v0::Convert>(batched_key_length, ov::element::i32);
-
-        // Without padding, QSAIndexer follows the QSAPrepare cache contract and takes the cache as is.
-        // With padding, QSAIndexer keeps the cache shape, while QSAPrepare output 0 holds the complete blocks of the
-        // longest sequence, so the cache is grown by zero blocks before the call.
-        ov::Output<ov::Node> block_keys_cache = rg.make<v0::Unsqueeze>(past_block_keys, state_head_axis);
-        ov::Output<ov::Node> needed_blocks;
-        if (padding) {
-            const auto max_key_length = rg.make<v1::ReduceMax>(key_length_i32, zero, true);
-            needed_blocks = rg.make<v1::Divide>(max_key_length,
-                                                v0::Constant::create(ov::element::i32, ov::Shape{1}, {key_block_size}));
-            const auto past_block_count = dims_of(past_block_keys, {1});
-            const auto missing_blocks = rg.make<v1::Subtract>(needed_blocks, past_block_count);
-            const auto cache_growth_blocks = rg.make<v1::Maximum>(missing_blocks, zero);
-            const auto cache_growth_shape = rg.add(ov::op::util::make_try_fold<v0::Concat>(
-                ov::OutputVector{dims_of(raw_keys, {0}),
-                                 one,
-                                 cache_growth_blocks,
-                                 v0::Constant::create(ov::element::i32, ov::Shape{1}, {config.indexer_head_dim})},
-                0));
-            const auto zero_key = rg.make<v0::Constant>(data_type, ov::Shape{}, std::vector<float>{0.0f});
-            const auto cache_padding = rg.make<v3::Broadcast>(zero_key, cache_growth_shape);
-            constexpr int64_t state_blocks_axis = 2;
-            block_keys_cache =
-                rg.make<v0::Concat>(ov::OutputVector{block_keys_cache, cache_padding}, state_blocks_axis);
-        }
-
-        const auto query_blhd =
-            rg.make<v1::Transpose>(query, v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 2, 1, 3}));
-        const auto fused = rg.make<op_internal::QSAIndexer>(ov::OutputVector{query_blhd,
-                                                                             raw_keys_blhd,
-                                                                             rope_for_batch(rope_cos),
-                                                                             rope_for_batch(rope_sin),
-                                                                             key_length_i32,
-                                                                             q_norm_weight,
-                                                                             k_norm_weight,
-                                                                             block_keys_cache,
-                                                                             incomplete_raw_keys_with_head,
-                                                                             incomplete_rope},
-                                                            config);
-        fused->set_friendly_name(indexer->get_friendly_name());
+        using In = op_internal::QSAIndexer::InputIdx;
+        ov::OutputVector inputs(In::COUNT);
+        inputs[In::ROPE_COS] = rope_for_batch(rope_cos);
+        inputs[In::ROPE_SIN] = rope_for_batch(rope_sin);
+        inputs[In::K_NORM_WEIGHT] = k_norm_weight;
+        inputs[In::PAST_INCOMPLETE_ROPE] = pattern_map.at(p_incomplete_rope);
+        const auto fused = fusion.fuse(config, std::move(inputs));
         register_new_node(fused);
-        // The squeezed states replace QSAPrepare outputs 0 and 1, so they are named after them.
-        const auto squeeze_state = [&](size_t fused_output, size_t prepare_output) {
-            const auto squeeze = rg.make<v0::Squeeze>(fused->output(fused_output), state_head_axis);
-            squeeze->set_friendly_name(prepare->get_friendly_name() + "." + std::to_string(prepare_output));
-            return squeeze;
-        };
-        ov::Output<ov::Node> block_keys = squeeze_state(QSAIndexerOutputIdx::BLOCK_INDEX_KEYS_CACHE, 0);
-        if (padding) {
-            // QSAIndexer returns the grown cache on BLOCK_INDEX_KEYS_CACHE, while QSAPrepare output 0 holds only the
-            // complete blocks of the longest sequence, so the replacement is sliced back to that block count.
-            // A Constant key_length folds the count so the sliced shape stays as static as the original output.
-            ov::Output<ov::Node> block_count = needed_blocks;
-            if (const auto lengths = ov::as_type_ptr<v0::Constant>(key_length.get_node_shared_ptr())) {
-                const auto values = lengths->cast_vector<int64_t>();
-                if (!values.empty()) {
-                    const auto max_length = *std::max_element(values.begin(), values.end());
-                    block_count = v0::Constant::create(ov::element::i32, ov::Shape{1}, {max_length / key_block_size});
-                }
-            }
-            block_keys.get_node()->set_friendly_name(prepare->get_friendly_name() + ".0.capacity");
-            // Expose only the required block range, not any extra capacity added before QSAIndexer.
-            const auto sliced = rg.make<v8::Slice>(block_keys, zero, block_count, one, one);
-            sliced->set_friendly_name(prepare->get_friendly_name() + ".0");
-            block_keys = sliced;
-        }
-        const auto incomplete_raw_keys_out = squeeze_state(QSAIndexerOutputIdx::PAST_INCOMPLETE_RAW_K, 1);
-        ov::copy_runtime_info(sources, rg.get());
-
-        // replace_node/replace_output_update_name do not support replacing two multi-output producers with one node.
-        // Output::replace moves consumers, tensor names, and output runtime info.
-        indexer->output(0).replace(fused->output(QSAIndexerOutputIdx::SELECTED_BLOCK_INDICES));
-        indexer->output(1).replace(fused->output(QSAIndexerOutputIdx::SELECTED_BLOCK_COUNT));
-        prepare->output(0).replace(block_keys);
-        prepare->output(1).replace(incomplete_raw_keys_out);
         prepare->output(2).replace(fused->output(QSAIndexerOutputIdx::PAST_INCOMPLETE_ROPE));
+        return true;
+    };
+
+    register_matcher(std::make_shared<Matcher>(p_indexer, matcher_name), callback);
+}
+
+FuseDSAIndexer::FuseDSAIndexer(bool padding) {
+    MATCHER_SCOPE(FuseDSAIndexer);
+    using namespace ov::pass::pattern;
+
+    const auto p_query = any_input(rank_equals(4) && has_static_dims({query_heads_axis, query_head_dim_axis}));
+    const auto p_raw_keys = any_input(rank_equals(3));
+    const auto p_past_block_keys = any_input();
+    const auto p_key_length = any_input(rank_equals(1));
+    const auto p_incomplete_raw_keys = any_input();
+    const auto p_pool_bias = any_input(rank_equals(2));
+    const auto p_prepare = wrap_type_strict_index<op_internal::DSAPrepare>(
+        {p_raw_keys, p_past_block_keys, p_key_length, p_incomplete_raw_keys, p_pool_bias});
+    const auto p_index_weights = any_input(rank_equals(3));
+    const auto p_indexer =
+        wrap_type<v17::SparseAttentionIndexer>({p_query, p_prepare->output(0), p_key_length, p_index_weights},
+                                               compatible_indexer_inputs<op_internal::DSAPrepare>,
+                                               {{"num_selection_heads", 1}});
+
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
+        const auto& pattern_map = m.get_pattern_value_map();
+        const auto indexer =
+            ov::as_type_ptr<v17::SparseAttentionIndexer>(pattern_map.at(p_indexer).get_node_shared_ptr());
+        OPENVINO_ASSERT(indexer, "FuseDSAIndexer: matched node is expected to be SparseAttentionIndexer");
+        if (transformation_callback(indexer)) {
+            return false;
+        }
+        const auto prepare = ov::as_type_ptr<op_internal::DSAPrepare>(m.get_pattern_map().at(p_prepare));
+        OPENVINO_ASSERT(prepare, "FuseDSAIndexer: matched node is expected to be DSAPrepare");
+
+        const auto& query = pattern_map.at(p_query);
+        const auto& raw_keys = pattern_map.at(p_raw_keys);
+        DenseIndexerFusion fusion({indexer,
+                                   prepare,
+                                   prepare->get_key_block_size(),
+                                   query,
+                                   raw_keys,
+                                   pattern_map.at(p_past_block_keys),
+                                   pattern_map.at(p_key_length),
+                                   pattern_map.at(p_incomplete_raw_keys)},
+                                  padding);
+
+        const auto key_block_size = prepare->get_key_block_size();
+        op_internal::QSAIndexer::Config config;
+        config.key_block_size = static_cast<size_t>(key_block_size);
+        config.block_topk = static_cast<size_t>(indexer->get_token_budget() / key_block_size);
+        config.indexer_rotary_dim = 0;
+        config.indexer_head_dim = static_cast<size_t>(query.get_partial_shape()[query_head_dim_axis].get_length());
+        config.dsa_kpool = true;
+        // DSA scores are sum_h w[h] * relu(q . k): the caller folds any scale into the index weights.
+        config.scale = 1.0f;
+        config.query_norm = false;
+        config.query_rope = false;
+
+        // DSA has no RoPE and no key norm: QSAIndexer takes zero-width RoPE rows and unit norm weights.
+        using In = op_internal::QSAIndexer::InputIdx;
+        ov::OutputVector inputs(In::COUNT_DSA);
+        const auto empty_rope = fusion.zeros({0, keys_sequence_axis}, 0);
+        inputs[In::ROPE_COS] = empty_rope;
+        inputs[In::ROPE_SIN] = empty_rope;
+        inputs[In::K_NORM_WEIGHT] = fusion.registry().make<v0::Constant>(raw_keys.get_element_type(),
+                                                                         ov::Shape{config.indexer_head_dim},
+                                                                         std::vector<float>{1.0f});
+        inputs[In::PAST_INCOMPLETE_ROPE] = fusion.zeros({0}, 0);
+        inputs[In::POOL_APE] = pattern_map.at(p_pool_bias);
+        inputs[In::HEAD_WEIGHTS] = pattern_map.at(p_index_weights);
+        register_new_node(fusion.fuse(config, std::move(inputs)));
         return true;
     };
 

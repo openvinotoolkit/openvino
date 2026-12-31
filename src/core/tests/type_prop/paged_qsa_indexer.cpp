@@ -9,6 +9,7 @@
 #include <memory>
 #include <tuple>
 
+#include "common_test_utils/test_assertions.hpp"
 #include "common_test_utils/type_prop.hpp"
 #include "openvino/op/parameter.hpp"
 
@@ -194,6 +195,58 @@ TEST(type_prop, paged_qsa_indexer_allows_different_activation_and_cache_precisio
     }
 
     EXPECT_NO_THROW(std::ignore = std::make_shared<PagedQSAIndexer>(inputs, make_paged_qsa_indexer_config()));
+}
+
+TEST(type_prop, paged_qsa_indexer_dsa_kpool_inputs) {
+    using In = PagedQSAIndexer::InputIdx;
+    // DSA k-pool mode: [key | gate] raw rows and key cache, no RoPE, and the pool_ape and head_weights inputs.
+    auto config = make_paged_qsa_indexer_config();
+    config.dsa_kpool = true;
+    config.indexer_rotary_dim = 0;
+    config.query_norm = false;
+    config.query_rope = false;
+    const auto make_inputs = [](const element::Type& type) {
+        auto inputs = make_paged_qsa_indexer_inputs();
+        const auto set = [&](size_t idx, const PartialShape& shape) {
+            inputs[idx] = std::make_shared<Parameter>(type, shape);
+        };
+        set(In::INDEX_QUERY, {6, 8});
+        set(In::RAW_INDEX_KEYS, {6, 8});
+        set(In::ROPE_COS, {6, 0});
+        set(In::ROPE_SIN, {6, 0});
+        set(In::Q_NORM_WEIGHT, {4});
+        set(In::K_NORM_WEIGHT, {4});
+        set(In::INDEX_KEY_CACHE, {8, 1, 8, 8});
+        set(In::INDEX_BLOCK_ROPE_CACHE, {8, 2, 0});
+        set(In::BLOCK_INDEX_KEYS_CACHE, {8, 1, 2, 4});
+        inputs.push_back(std::make_shared<Parameter>(type, PartialShape{4, 4}));
+        inputs.push_back(std::make_shared<Parameter>(type, PartialShape{6, 2}));
+        return inputs;
+    };
+    const auto op = std::make_shared<PagedQSAIndexer>(make_inputs(element::f16), config);
+    EXPECT_EQ(op->get_index_key_heads(), 1u);
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{6, 1, 3}));
+
+    // The kernels read pool_ape and head_weights at the activation precision.
+    for (const auto idx : {In::POOL_APE, In::HEAD_WEIGHTS}) {
+        for (const auto& type : {element::f32, element::i32}) {
+            auto inputs = make_inputs(element::f16);
+            inputs[idx] = std::make_shared<Parameter>(type, inputs[idx].get_partial_shape());
+            OV_EXPECT_THROW(std::ignore = std::make_shared<PagedQSAIndexer>(inputs, config),
+                            NodeValidationFailure,
+                            ::testing::HasSubstr("share one element type"));
+        }
+    }
+
+    // Both inputs are required in this mode and rejected outside it.
+    auto inputs = make_inputs(element::f16);
+    inputs.pop_back();
+    EXPECT_THROW(std::ignore = std::make_shared<PagedQSAIndexer>(inputs, config), NodeValidationFailure);
+    inputs = make_paged_qsa_indexer_inputs();
+    inputs.push_back(std::make_shared<Parameter>(element::f32, PartialShape{4, 4}));
+    inputs.push_back(std::make_shared<Parameter>(element::f32, PartialShape{6, 2}));
+    EXPECT_THROW(std::ignore = std::make_shared<PagedQSAIndexer>(inputs, make_paged_qsa_indexer_config()),
+                 NodeValidationFailure);
 }
 
 TEST(type_prop, paged_qsa_indexer_rejects_different_cache_precisions) {

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <numeric>
 
 #include "builder/api/metadata_store.hpp"
@@ -14,13 +15,17 @@
 #include "builder/gguf_graph.hpp"
 #include "gtest/gtest.h"
 #include "model_contract.hpp"
+#include "op_table.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "openvino/frontend/gguf/adapt_to_genai.hpp"
 #include "openvino/frontend/gguf/builder/graph_context.hpp"
 #include "openvino/frontend/gguf/frontend.hpp"
 #include "openvino/frontend/gguf/make_stateful.hpp"
 #include "openvino/op/assign.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "openvino/runtime/core.hpp"
 #include "projector.hpp"
 
@@ -504,6 +509,115 @@ TEST(GGUFBuilderAPI, RopeScalingPreservesTypedDefaultsWithoutAnOverride) {
         env.real("test.rope.scaling.factor", factor);
         EXPECT_FLOAT_EQ(read_decoder_parameters(env.context.metadata, defaults).attention.rope.freq_scale,
                         factor == 0.0f ? 0.125f : 1.0f / factor);
+    }
+}
+
+TEST(GGUFBuilderAPI, Glm5NextKeepsOneSequenceThroughStatefulAdaptation) {
+    for (const std::string arch : {"glm5next", "glm5-next"}) {
+        SCOPED_TRACE(arch);
+        Environment env;
+        env.decoder();
+        env.metadata["test.attention.head_count_kv"] = std::vector<int32_t>{1, 0};
+        env.integer("test.hyper_connection.count", 4);
+        env.integer("test.hyper_connection.sinkhorn_iterations", 2);
+        env.integer("test.kda.head_dim", 8);
+        env.real("test.kda.gate_lower_bound", -5.f);
+        env.integer("test.ssm.conv_kernel", 4);
+        env.integer("test.attention.q_lora_rank", 8);
+        env.integer("test.attention.kv_lora_rank", 8);
+        env.integer("test.attention.key_length_mla", 8);
+        env.integer("test.attention.value_length_mla", 8);
+        env.integer("test.attention.indexer.head_count", 2);
+        env.integer("test.attention.indexer.key_length", 8);
+        env.integer("test.attention.indexer.top_k", 8);
+        env.integer("test.attention.indexer.kpool", 4);
+        env.architecture(arch);
+        env.context.arch = arch;
+        const auto weight = [&](const std::string& name, const ov::Shape& shape) {
+            ov::Tensor t(ov::element::f32, shape);
+            std::fill_n(t.data<float>(), t.get_size(), 0.f);
+            env.weights[name] = t;
+        };
+        weight("token_embd.weight", {64, 32});
+        weight("output_norm.weight", {32});
+        weight("output.weight", {64, 32});
+        // One MLA layer with a cached latent and one KDA layer with recurrent state.
+        for (const std::string prefix : {"blk.0.", "blk.1."}) {
+            for (const std::string kind : {"attn", "ffn"}) {
+                weight(prefix + kind + "_norm.weight", {32});
+                weight(prefix + "hc_" + kind + "_fn.weight", {24, 128});
+                weight(prefix + "hc_" + kind + "_scale.weight", {3});
+                weight(prefix + "hc_" + kind + "_base.weight", {24});
+            }
+            for (const std::string name : {"attn_output", "ffn_gate", "ffn_up", "ffn_down"})
+                weight(prefix + name + ".weight", {32, 32});
+        }
+        for (const std::string name : {"attn_q_a", "attn_kv_a_mqa", "indexer.attn_k", "indexer_compressor_gate"})
+            weight("blk.0." + name + ".weight", {8, 32});
+        for (const std::string name : {"attn_q_a_norm", "attn_kv_a_norm", "indexer.k_norm"})
+            weight("blk.0." + name + ".weight", {8});
+        weight("blk.0.attn_q_b.weight", {32, 8});
+        weight("blk.0.attn_k_b.weight", {4, 8, 8});
+        weight("blk.0.attn_v_b.weight", {4, 8, 8});
+        weight("blk.0.indexer.attn_q_b.weight", {16, 8});
+        weight("blk.0.indexer.k_norm.bias", {8});
+        weight("blk.0.indexer.proj.weight", {2, 32});
+        weight("blk.0.indexer_compressor_ape.weight", {4, 8});
+        for (const std::string c : {"q", "k", "v"}) {
+            weight("blk.1.attn_" + c + ".weight", {32, 32});
+            weight("blk.1.ssm_conv1d_" + c + ".weight", {32, 1, 4});
+        }
+        for (const std::string kind : {"f", "g"}) {
+            weight("blk.1.ssm_" + kind + "_a.weight", {8, 32});
+            weight("blk.1.ssm_" + kind + "_b.weight", {32, 8});
+        }
+        weight("blk.1.ssm_beta.weight", {4, 32});
+        weight("blk.1.ssm_a", {4});
+        weight("blk.1.ssm_dt.bias", {32});
+        weight("blk.1.ssm_norm.weight", {8});
+
+        auto translators = get_supported_ops();
+        std::map<std::string, size_t> calls;
+        for (const std::string op : {"GGML_OP_DSV4_HC_PRE",
+                                     "GGML_OP_DSV4_HC_POST",
+                                     "GGML_OP_GATED_DELTA_NET",
+                                     "GGUF_OP_QSA_INDEXER",
+                                     "GGUF_OP_SPARSE_ATTENTION"}) {
+            translators.at(op) = [&, op, translate = translators.at(op)](const NodeContext& ctx) {
+                ++calls[op];
+                return translate(ctx);
+            };
+        }
+        env.tensors.translators = &translators;
+        ArchRegistry registry;
+        const auto definition = registry.find(env.context.metadata);
+        ASSERT_TRUE(definition);
+        const auto model = convert(definition->factory(env.context)->build());
+        // The indexer and KDA each use one joint projection including their narrower third output.
+        std::vector<std::vector<int64_t>> groups;
+        for (const auto& node : model->get_ops()) {
+            if (ov::is_type<ov::op::v1::VariadicSplit>(node) && node->get_output_size() == 3) {
+                const auto lengths = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(2));
+                ASSERT_TRUE(lengths);
+                groups.push_back(lengths->cast_vector<int64_t>());
+            }
+        }
+        std::sort(groups.begin(), groups.end());
+        EXPECT_EQ(groups, (std::vector<std::vector<int64_t>>{{8, 8, 2}, {8, 8, 4}}));
+        EXPECT_EQ(calls["GGML_OP_DSV4_HC_PRE"], 4u);
+        EXPECT_EQ(calls["GGML_OP_DSV4_HC_POST"], 4u);
+        EXPECT_EQ(calls["GGML_OP_GATED_DELTA_NET"], 1u);
+        EXPECT_EQ(calls["GGUF_OP_QSA_INDEXER"], 1u);
+        EXPECT_EQ(calls["GGUF_OP_SPARSE_ATTENTION"], 1u);
+        EXPECT_EQ(read_model_contract(model).batchable_recurrent, std::optional<bool>{false});
+        ov::pass::Manager passes;
+        passes.register_pass<pass::GGUFMakeStateful>();
+        passes.run_passes(model);
+        ASSERT_TRUE(pass::AdaptToGenAI().run_on_model(model));
+        EXPECT_EQ(model->input("input_ids").get_partial_shape(), (ov::PartialShape{1, -1}));
+        EXPECT_EQ(model->input("beam_idx").get_element_type(), ov::element::i32);
+        ASSERT_TRUE(ov::pass::SDPAToPagedAttention().run_on_model(model));
+        ASSERT_NO_THROW(model->reshape({{"input_ids", {7}}, {"position_ids", {7}}}));
     }
 }
 
