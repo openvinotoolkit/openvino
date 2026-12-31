@@ -60,6 +60,12 @@ protected:
     void generate_inputs(const std::vector<ov::Shape>& shapes) override;
 };
 
+class ReduceAllNegativeInfinityLayerTest : public ReduceCPULayerTest {
+protected:
+    void runAndCheck();
+    void generate_inputs(const std::vector<ov::Shape>& shapes) override;
+};
+
 const std::vector<bool>& keepDims();
 const std::vector<std::vector<int>>& axes();
 const std::vector<std::vector<int>>& axesND();

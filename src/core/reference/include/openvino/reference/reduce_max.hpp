@@ -25,7 +25,11 @@ namespace reference {
  */
 template <class T>
 void reduce_max(const T* in, T* out, const Shape& in_shape, const AxisSet& reduction_axes) {
-    constexpr auto min_value = std::numeric_limits<T>::lowest();
+    T min_value = std::numeric_limits<T>::lowest();
+
+    if constexpr (std::numeric_limits<T>::has_infinity) {
+        min_value = -std::numeric_limits<T>::infinity();
+    }
 
     const auto out_shape = util::reduce(in_shape, reduction_axes);
     std::fill(out, std::next(out, shape_size(out_shape)), min_value);
