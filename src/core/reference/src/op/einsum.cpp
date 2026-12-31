@@ -13,7 +13,6 @@
 #include "openvino/reference/reduce_sum.hpp"
 #include "openvino/reference/reshape.hpp"
 #include "openvino/reference/transpose.hpp"
-#include "openvino/reference/utils/span.hpp"
 
 namespace ov {
 namespace reference {
