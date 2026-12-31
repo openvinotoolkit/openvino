@@ -2185,6 +2185,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         if (!device_info.supports_immad) {
             manager.register_pass<ov::intel_gpu::UnsqueezeBroadcastReshapeMatmulFusion>();
         }
+        // Refresh shape symbols after KVCache and Transpose fusion so SDPA can prove reshape dimensions equal.
+        manager.register_pass<ov::pass::SymbolicPropagation>();
         manager.register_pass<ov::intel_gpu::ExpandBroadcastReshapeSDPAFusion>();
         manager.register_pass<ov::intel_gpu::StatelessKVFusion>();
 

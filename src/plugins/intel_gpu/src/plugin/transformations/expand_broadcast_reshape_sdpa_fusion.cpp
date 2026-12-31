@@ -4,6 +4,7 @@
 
 #include "expand_broadcast_reshape_sdpa_fusion.hpp"
 
+#include <algorithm>
 #include <optional>
 
 #include "intel_gpu/op/kv_cache.hpp"
@@ -14,6 +15,7 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/pattern/op/label.hpp"
@@ -21,10 +23,74 @@
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "ov_ops/rotary_positional_embeddings.hpp"
+#include "transformations/symbolic_transformations/utils.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::intel_gpu {
 using ov::pass::pattern::op::Or;
+
+namespace {
+// True when the 5D expansion only inserts a unit axis into its source; otherwise it also splits or merges
+// dimensions (e.g. flat [1, 1, L*H, S] cache rows into [1, L, H, 1, S]) and its source cannot replace it.
+bool only_inserts_unit_axis(const ov::Node& expansion, size_t axis) {
+    const auto& in = expansion.get_input_partial_shape(0);
+    const auto& out = expansion.get_output_partial_shape(0);
+    if (in.rank().is_dynamic() || out.rank().is_dynamic() || out.size() != in.size() + 1 ||
+        axis >= out.size() || out[axis] != 1) {
+        return false;
+    }
+    if (ov::is_type<ov::op::v0::Unsqueeze>(&expansion)) {
+        const auto axes = ov::as_type_ptr<ov::op::v0::Constant>(expansion.get_input_node_shared_ptr(1));
+        if (!axes || ov::shape_size(axes->get_shape()) != 1) {
+            return false;
+        }
+        const auto inserted_axis = axes->cast_vector<int64_t>().front();
+        return inserted_axis == static_cast<int64_t>(axis) ||
+               inserted_axis == static_cast<int64_t>(axis) - out.rank().get_length();
+    }
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (!ov::symbol::util::dims_are_equal(in[i], out[i < axis ? i : i + 1])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<size_t> get_broadcast_axis(const ov::op::v3::Broadcast& broadcast) {
+    const auto& in = broadcast.get_input_partial_shape(0);
+    const auto& out = broadcast.get_output_partial_shape(0);
+    if (in.rank() != 5 || out.rank() != 5) {
+        return std::nullopt;
+    }
+    const auto mode = broadcast.get_broadcast_spec().m_type;
+    if (mode != ov::op::BroadcastType::BIDIRECTIONAL && mode != ov::op::BroadcastType::NUMPY) {
+        return std::nullopt;
+    }
+    const auto target = ov::as_type_ptr<ov::op::v0::Constant>(broadcast.get_input_node_shared_ptr(1));
+    const auto values = target ? target->cast_vector<int64_t>() : std::vector<int64_t>{};
+    if (target && values.size() != in.size()) {
+        return std::nullopt;
+    }
+    const bool static_output = out.is_static();
+    size_t target_differences = 0;
+    std::optional<size_t> axis;
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (target && (static_output ? in[i] != values[i] : values[i] != 1)) {
+            ++target_differences;
+        }
+        if (in[i] == 1 && out[i].is_static() && out[i].get_length() > 1) {
+            if (axis) {
+                return std::nullopt;
+            }
+            axis = i;
+        } else if (!ov::symbol::util::dims_are_equal(in[i], out[i]) &&
+                   !(mode == ov::op::BroadcastType::BIDIRECTIONAL && values.size() == in.size() && values[i] == 1)) {
+            return std::nullopt;
+        }
+    }
+    return !target || target_differences == 1 ? axis : std::nullopt;
+}
+}  // namespace
 
 ExpandBroadcastReshapeSDPAFusion::ExpandBroadcastReshapeSDPAFusion() {
     using namespace ov::pass::pattern;
@@ -124,86 +190,22 @@ ExpandBroadcastReshapeSDPAFusion::ExpandBroadcastReshapeSDPAFusion() {
 
         auto sdpa = ov::as_type_ptr<op::SDPA>(m.get_match_root());
 
-        auto valid_broadcast_target_shape = [](const std::vector<int32_t>& input_shape, const std::vector<int32_t>& target_shape, bool is_static_output) {
-            if (is_static_output) {
-                // For static output shapes, check that input_shape and target_shape differ in exactly one dimension
-                if (input_shape.empty() || (input_shape.size() != target_shape.size())) {
-                    return false;
-                }
-                int diff_cnt = 0;
-                for (size_t i = 0; i < input_shape.size(); ++i) {
-                    if (input_shape[i] != target_shape[i]) {
-                        ++diff_cnt;
-                    }
-                }
-                return diff_cnt == 1;
-            }
-            // For dynamic output shapes, check the target_shape pattern
-            return std::count_if(target_shape.begin(), target_shape.end(), [](int32_t s) {
-                       return s != 1;
-                   }) == 1;
-        };
-        auto get_input_shape = [](const std::shared_ptr<ov::op::v3::Broadcast>& broadcast) -> std::vector<int32_t> {
-            if (!broadcast) {
-                return {};
-            }
-            auto input_node = broadcast->get_input_node_shared_ptr(0);
-            if (input_node && input_node->get_output_partial_shape(0).is_static()) {
-                auto pshape = input_node->get_output_shape(0);
-                std::vector<int32_t> result(pshape.size());
-                std::transform(pshape.begin(), pshape.end(), result.begin(), [](size_t v) {
-                    return static_cast<int32_t>(v);
-                });
-                return result;
-            }
-            return {};
-        };
-
         // ── Pattern B path: bypass reshape→expand→reshape by rewiring SDPA inputs directly ──
         if (pattern_map.count(expand_key_m) > 0) {
             if (pattern_map.count(expand_value_m) == 0) {
                 return false;
             }
 
-            // --- Validate broadcast for expand_key_m ---
-            auto expand_key_node = pattern_map.at(expand_key_m).get_node_shared_ptr();
-            if (auto broadcast = ov::as_type_ptr<ov::op::v3::Broadcast>(expand_key_node)) {
-                auto input_node = broadcast->get_input_node_shared_ptr(0);
-                auto target_shape_const = ov::as_type_ptr<ov::op::v0::Constant>(broadcast->get_input_node_shared_ptr(1));
-                if (input_node && target_shape_const) {
-                    auto input_shape_vec = get_input_shape(broadcast);
-                    auto target_shape_vec = target_shape_const->cast_vector<int32_t>();
-                    bool is_static = broadcast->get_output_partial_shape(0).is_static();
-                    if (!valid_broadcast_target_shape(input_shape_vec, target_shape_vec, is_static)) {
-                        return false;
-                    }
-                }
-            }
-
-            // --- Validate broadcast for expand_value_m ---
-            auto expand_value_node = pattern_map.at(expand_value_m).get_node_shared_ptr();
-            if (auto broadcast = ov::as_type_ptr<ov::op::v3::Broadcast>(expand_value_node)) {
-                auto input_node = broadcast->get_input_node_shared_ptr(0);
-                auto target_shape_const = ov::as_type_ptr<ov::op::v0::Constant>(broadcast->get_input_node_shared_ptr(1));
-                if (input_node && target_shape_const) {
-                    auto input_shape_vec = get_input_shape(broadcast);
-                    auto target_shape_vec = target_shape_const->cast_vector<int32_t>();
-                    bool is_static = broadcast->get_output_partial_shape(0).is_static();
-                    if (!valid_broadcast_target_shape(input_shape_vec, target_shape_vec, is_static)) {
-                        return false;
-                    }
-                }
-            }
-
             auto rank_matches_order = [](const ov::Output<ov::Node>& out, size_t order_size) -> bool {
                 const auto& r = out.get_partial_shape().rank();
                 return r.is_static() && r.get_length() == static_cast<int64_t>(order_size);
             };
-            auto replace_sdpa_inputs = [&](ov::Node* reshape_k, ov::Node* reshape_v) {
+            auto replace_sdpa_inputs = [&](ov::Node* reshape_k, ov::Node* reshape_v, size_t key_axis, size_t value_axis) {
                 auto key_source = reshape_k->input_value(0);
                 auto value_source = reshape_v->input_value(0);
                 if (!rank_matches_order(key_source, sdpa->get_input1_transpose_order().size()) ||
-                    !rank_matches_order(value_source, sdpa->get_input2_transpose_order().size())) {
+                    !rank_matches_order(value_source, sdpa->get_input2_transpose_order().size()) ||
+                    !only_inserts_unit_axis(*reshape_k, key_axis) || !only_inserts_unit_axis(*reshape_v, value_axis)) {
                     return false;
                 }
                 sdpa->input(1).replace_source_output(key_source);
@@ -212,44 +214,42 @@ ExpandBroadcastReshapeSDPAFusion::ExpandBroadcastReshapeSDPAFusion() {
             };
 
             if (pattern_map.count(concat_k_expand_m) > 0 && pattern_map.count(concat_v_expand_m) > 0) {
-                auto concat_k_node = pattern_map.at(concat_k_expand_m).get_node_shared_ptr();
+                auto concat_k_node = ov::as_type_ptr<ov::op::v0::Concat>(pattern_map.at(concat_k_expand_m).get_node_shared_ptr());
                 auto* reshape_k = concat_k_node->input_value(0).get_node();
-                auto concat_v_node = pattern_map.at(concat_v_expand_m).get_node_shared_ptr();
+                auto concat_v_node = ov::as_type_ptr<ov::op::v0::Concat>(pattern_map.at(concat_v_expand_m).get_node_shared_ptr());
                 auto* reshape_v = concat_v_node->input_value(0).get_node();
-                return replace_sdpa_inputs(reshape_k, reshape_v);
+                return replace_sdpa_inputs(reshape_k, reshape_v, concat_k_node->get_axis(), concat_v_node->get_axis());
             }
 
             if (pattern_map.count(broadcast_k_expand_m) > 0 && pattern_map.count(broadcast_v_expand_m) > 0) {
+                const auto k_bc = ov::as_type_ptr<ov::op::v3::Broadcast>(pattern_map.at(broadcast_k_expand_m).get_node_shared_ptr());
+                const auto v_bc = ov::as_type_ptr<ov::op::v3::Broadcast>(pattern_map.at(broadcast_v_expand_m).get_node_shared_ptr());
+                const auto k_axis = get_broadcast_axis(*k_bc);
+                const auto v_axis = get_broadcast_axis(*v_bc);
+                if (!k_axis || !v_axis) {
+                    return false;
+                }
                 auto* reshape_k = pattern_map.at(reshape_k_m).get_node_shared_ptr().get();
                 auto* reshape_v = pattern_map.at(reshape_v_m).get_node_shared_ptr().get();
-                return replace_sdpa_inputs(reshape_k, reshape_v);
+                return replace_sdpa_inputs(reshape_k, reshape_v, *k_axis, *v_axis);
             }
+            return false;
         }
 
         // ── Pattern A path: validate broadcast shapes and rebuild SDPA without the expand chain ──
         auto broadcast_b = ov::as_type_ptr<ov::op::v3::Broadcast>(pattern_map.at(broadcast_b_m).get_node_shared_ptr());
         auto broadcast_c = ov::as_type_ptr<ov::op::v3::Broadcast>(pattern_map.at(broadcast_c_m).get_node_shared_ptr());
 
-        std::vector<int32_t> target_shape_val_b;
+        std::vector<int64_t> target_shape_val_b;
         auto target_shape_constant_b = ov::as_type_ptr<ov::op::v0::Constant>(broadcast_b->get_input_node_shared_ptr(1));
         if (target_shape_constant_b) {
-            target_shape_val_b = target_shape_constant_b->cast_vector<int32_t>();
-            std::vector<int32_t> input_shape_b = get_input_shape(broadcast_b);
-            bool is_static_b = broadcast_b->get_output_partial_shape(0).is_static();
-            if (!valid_broadcast_target_shape(input_shape_b, target_shape_val_b, is_static_b)) {
-                return false;
-            }
+            target_shape_val_b = target_shape_constant_b->cast_vector<int64_t>();
         }
 
-        std::vector<int32_t> target_shape_val_c;
+        std::vector<int64_t> target_shape_val_c;
         auto target_shape_constant_c = ov::as_type_ptr<ov::op::v0::Constant>(broadcast_c->get_input_node_shared_ptr(1));
         if (target_shape_constant_c) {
-            target_shape_val_c = target_shape_constant_c->cast_vector<int32_t>();
-            std::vector<int32_t> input_shape_c = get_input_shape(broadcast_c);
-            bool is_static_c = broadcast_c->get_output_partial_shape(0).is_static();
-            if (!valid_broadcast_target_shape(input_shape_c, target_shape_val_c, is_static_c)) {
-                return false;
-            }
+            target_shape_val_c = target_shape_constant_c->cast_vector<int64_t>();
         }
 
         // Expect the same broadcast rules for key and value inputs
@@ -259,71 +259,50 @@ ExpandBroadcastReshapeSDPAFusion::ExpandBroadcastReshapeSDPAFusion() {
 
         auto ensure_4d = [&](const ov::Output<ov::Node>& input,
                              const std::shared_ptr<ov::Node>& orig_5d_expansion,
-                             const std::shared_ptr<ov::Node>& orig_broadcast) -> std::optional<ov::Output<ov::Node>> {
-            const auto& pshape = input.get_partial_shape();
-
-            // If it's already 4D, we don't need to do anything
-            if (pshape.rank().is_static() && pshape.rank().get_length() == 4) {
-                return input;
-            }
-
-            // Check which axis the Broadcast node is expanding
-            auto pshape_in = orig_broadcast->get_input_partial_shape(0);
-            auto pshape_out = orig_broadcast->get_output_partial_shape(0);
-            int broadcast_axis = -1;
-
-            for (size_t i = 0; i < pshape_in.size(); ++i) {
-                if (pshape_in[i].is_static() && pshape_out[i].is_static()) {
-                    if (pshape_in[i].get_length() == 1 && pshape_out[i].get_length() > 1) {
-                        broadcast_axis = static_cast<int>(i);
-                        break;
-                    }
-                }
-            }
-
-            if (broadcast_axis == -1) {
+                             const std::shared_ptr<ov::op::v3::Broadcast>& orig_broadcast) -> std::optional<ov::Output<ov::Node>> {
+            const auto expanded_axis = get_broadcast_axis(*orig_broadcast);
+            if (!expanded_axis) {
                 return std::nullopt;
+            }
+            const auto broadcast_axis = static_cast<int64_t>(*expanded_axis);
+            if (only_inserts_unit_axis(*orig_5d_expansion, *expanded_axis)) {
+                return input;
             }
 
             // handle if the 5D expansion was a reshape
             if (auto reshape_node = ov::as_type_ptr<ov::op::v1::Reshape>(orig_5d_expansion)) {
                 auto pshape = reshape_node->get_output_partial_shape(0);
-                bool orig_special_zero = reshape_node->get_special_zero();
+                if (pshape.is_dynamic() && reshape_node->get_special_zero()) {
+                    // Copy dimensions in the original target may constrain runtime input shapes.
+                    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {broadcast_axis});
+                    auto squeezed = std::make_shared<ov::op::v0::Squeeze>(reshape_node->output(0), axis);
+                    squeezed->set_friendly_name(input.get_node()->get_friendly_name() + "_dynamic_4d_reshape");
+                    ov::copy_runtime_info({orig_5d_expansion, orig_broadcast}, {axis, squeezed});
+                    return squeezed->output(0);
+                }
+                if (pshape.is_dynamic() &&
+                    !ov::is_type<ov::op::v0::Constant>(reshape_node->get_input_node_shared_ptr(1))) {
+                    return std::nullopt;
+                }
                 std::vector<int64_t> shape_vec;
                 for (const auto& dim : pshape) {
                     if (dim.is_static()) {
                         shape_vec.push_back(dim.get_length());
                     } else {
-                        shape_vec.push_back(orig_special_zero ? 0 : -1);
+                        shape_vec.push_back(-1);
                     }
                 }
                 // Remove the broadcast axis
                 shape_vec.erase(shape_vec.begin() + broadcast_axis);
+                const auto inferred_dims = std::count(shape_vec.begin(), shape_vec.end(), -1);
+                if (inferred_dims > 1 ||
+                    (inferred_dims == 1 && std::find(shape_vec.begin(), shape_vec.end(), 0) != shape_vec.end())) {
+                    return std::nullopt;
+                }
 
                 auto new_shape_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, shape_vec);
-                auto new_reshape = std::make_shared<ov::op::v1::Reshape>(input, new_shape_const, orig_special_zero);
+                auto new_reshape = std::make_shared<ov::op::v1::Reshape>(input, new_shape_const, false);
                 new_reshape->set_friendly_name(input.get_node()->get_friendly_name() + "_dynamic_4d_reshape");
-                ov::copy_runtime_info({orig_5d_expansion, orig_broadcast}, {new_shape_const, new_reshape});
-                return new_reshape->output(0);
-            }
-
-            if (auto unsqueeze_node = ov::as_type_ptr<ov::op::v0::Unsqueeze>(orig_5d_expansion)) {
-                auto pshape = unsqueeze_node->get_output_partial_shape(0);
-                std::vector<int64_t> shape_vec;
-                for (const auto& dim : pshape) {
-                    if (dim.is_static()) {
-                        shape_vec.push_back(dim.get_length());
-                    } else {
-                        shape_vec.push_back(0);
-                    }
-                }
-
-                // Remove the broadcast axis
-                shape_vec.erase(shape_vec.begin() + broadcast_axis);
-
-                auto new_shape_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, shape_vec);
-                auto new_reshape = std::make_shared<ov::op::v1::Reshape>(input, new_shape_const, true);
-                new_reshape->set_friendly_name(input.get_node()->get_friendly_name() + "_dynamic_4d_unsqueeze_to_reshape");
                 ov::copy_runtime_info({orig_5d_expansion, orig_broadcast}, {new_shape_const, new_reshape});
                 return new_reshape->output(0);
             }
@@ -345,14 +324,11 @@ ExpandBroadcastReshapeSDPAFusion::ExpandBroadcastReshapeSDPAFusion() {
             v_5d = pattern_map.at(unsqueeze_c_m).get_node_shared_ptr();
         }
 
-        auto k_bc = pattern_map.at(broadcast_b_m).get_node_shared_ptr();
-        auto v_bc = pattern_map.at(broadcast_c_m).get_node_shared_ptr();
-
         OutputVector data_inputs;
         data_inputs.push_back(pattern_map.at(input_a_m).get_node_shared_ptr());  // Q input
         if (pattern_map.count(unsqueeze_b_m) || pattern_map.count(pre_reshape_b_m)) {
             ov::Output<ov::Node> key_input = k_5d->input_value(0);
-            auto opt_key_input = ensure_4d(key_input, k_5d, k_bc);
+            auto opt_key_input = ensure_4d(key_input, k_5d, broadcast_b);
             if (!opt_key_input) {
                 return false;
             }
@@ -363,7 +339,7 @@ ExpandBroadcastReshapeSDPAFusion::ExpandBroadcastReshapeSDPAFusion() {
 
         if (pattern_map.count(unsqueeze_c_m) || pattern_map.count(pre_reshape_c_m)) {
             ov::Output<ov::Node> value_input = v_5d->input_value(0);
-            auto opt_value_input = ensure_4d(value_input, v_5d, v_bc);
+            auto opt_value_input = ensure_4d(value_input, v_5d, broadcast_c);
             if (!opt_value_input) {
                 return false;
             }
