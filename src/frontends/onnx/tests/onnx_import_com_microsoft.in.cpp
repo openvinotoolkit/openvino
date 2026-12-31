@@ -2527,6 +2527,22 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_fusedgemm_thresholded_relu) {
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_fusedgemm_thresholded_relu_non_finite) {
+    const auto model = convert_model("com.microsoft/fusedgemm_thresholded_relu.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    const auto inf = std::numeric_limits<float>::infinity();
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+
+    // The result before the activation is {{nan, nan}, {-inf, inf}}
+    test_case.add_input<float>(Shape{2, 3}, {nan, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+    test_case.add_input<float>(Shape{3, 2}, {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f});
+    test_case.add_input<float>(Shape{2}, {-inf, inf});
+    test_case.add_expected_output<float>(Shape{2, 2}, {0.0f, 0.0f, 0.0f, inf});
+
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_com_microsoft_fused_conv_hard_sigmoid) {
     const auto model = convert_model("com.microsoft/fused_conv_hard_sigmoid.onnx");
     auto test_case = ov::test::TestCase(model, s_device);

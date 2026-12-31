@@ -9,7 +9,6 @@
 #include "openvino/frontend/exception.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/convert.hpp"
 #include "openvino/op/elu.hpp"
 #include "openvino/op/greater.hpp"
 #include "openvino/op/hard_sigmoid.hpp"
@@ -17,6 +16,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/prelu.hpp"
 #include "openvino/op/relu.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/selu.hpp"
 #include "openvino/op/sigmoid.hpp"
 #include "openvino/op/softplus.hpp"
@@ -89,10 +89,11 @@ ov::OutputVector fusedgemm(const ov::frontend::onnx::Node& node) {
     } else if (activation_type == "Softsign") {
         return {std::make_shared<v9::SoftSign>(gemm_res)};
     } else if (activation_type == "ThresholdedRelu") {
-        const auto mask = std::make_shared<v0::Convert>(
-            std::make_shared<v1::Greater>(gemm_res, activation_param("activation_alpha", 1.0f)),
-            element_type);
-        return {std::make_shared<v1::Multiply>(gemm_res, mask)};
+        // Select, not a multiplication by a mask: -inf * 0 and NaN * 0 are NaN, the result must be 0
+        const auto above_threshold =
+            std::make_shared<v1::Greater>(gemm_res, activation_param("activation_alpha", 1.0f));
+        const auto zero = v0::Constant::create(element_type, ov::Shape{}, {0});
+        return {std::make_shared<v1::Select>(above_threshold, gemm_res, zero)};
     }
     FRONT_END_GENERAL_CHECK(false, "FusedGemm: activation is not supported: " + activation_type);
     return {gemm_res};
