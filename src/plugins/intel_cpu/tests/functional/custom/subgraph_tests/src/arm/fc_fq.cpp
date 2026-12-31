@@ -12,6 +12,7 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/sigmoid.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
@@ -463,6 +464,116 @@ INSTANTIATE_TEST_SUITE_P(smoke_FCInt8AndNonFoldableFQ_CPU,
                                                               InputShape{{-1, 4}, {{4, 4}, {7, 4}}}),
                                             ::testing::Values(false, true)),
                          FCInt8AndNonFoldableFQ::getTestCaseName);
+
+}  // namespace
+
+/*
+ * INT8 FullyConnected with per-channel weight scales, a dynamic shape and an f32 destination:
+ *   FakeQuantize(u8/i8) -> MatMul(const i8 weights, scales[outChannels, 1]) -> [Add(bias)] -> [Sigmoid]
+ * The scales are fused into the FullyConnected. ACL cannot apply them to an f32 destination, so
+ * ACLLowpFullyConnectedExecutor applies them after the matrix multiplication, and a fused activation after the scales.
+ */
+using FCPerChannelScalesParams = std::tuple<InputShape,     // input shape
+                                            element::Type,  // quantized activations type
+                                            bool,           // bias
+                                            bool            // sigmoid
+                                            >;
+
+class FCPerChannelScales : public testing::WithParamInterface<FCPerChannelScalesParams>,
+                           virtual public SubgraphBaseTest,
+                           public CPUTestsBase {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<FCPerChannelScalesParams>& obj) {
+        const auto& [inputShape, srcType, withBias, withSigmoid] = obj.param;
+        std::ostringstream results;
+        results << "IS=" << inputShape << "_src=" << srcType << "_bias=" << withBias << "_sigmoid=" << withSigmoid;
+        return results.str();
+    }
+
+protected:
+    static constexpr size_t inChannels = 64;
+    static constexpr size_t outChannels = 32;
+
+    void SetUp() override {
+        const auto& [inputShape, srcType, withBias, withSigmoid] = GetParam();
+        targetDevice = utils::DEVICE_CPU;
+        selectedType = srcType == element::u8 ? "gemm_acl_I8" : "gemm_acl_i8";
+        configuration.insert(ov::hint::inference_precision(element::f32));
+        abs_threshold = 1e-3F;
+        init_input_shapes({inputShape});
+
+        inputLow = srcType == element::u8 ? 0.0F : -1.28F;
+        const float inputHigh = inputLow + 2.55F;
+        ov::ParameterVector params{std::make_shared<op::v0::Parameter>(element::f32, inputDynamicShapes[0])};
+        const auto fq = utils::make_fake_quantize(params[0],
+                                                  element::f32,
+                                                  256,
+                                                  {},
+                                                  {inputLow},
+                                                  {inputHigh},
+                                                  {inputLow},
+                                                  {inputHigh});
+
+        std::vector<int8_t> weightsData(outChannels * inChannels);
+        for (size_t i = 0; i < weightsData.size(); i++) {
+            weightsData[i] = static_cast<int8_t>(static_cast<int>((i * 101 + i / inChannels * 13) % 255) - 127);
+        }
+        std::vector<float> scalesData(outChannels);
+        std::vector<float> biasData(outChannels);
+        for (size_t i = 0; i < outChannels; i++) {
+            scalesData[i] = 0.0002F * static_cast<float>(i + 1);
+            biasData[i] = 0.05F * static_cast<float>(i) - 0.8F;
+        }
+        const auto weights = op::v0::Constant::create(element::i8, Shape{outChannels, inChannels}, weightsData);
+        const auto convertWeights = std::make_shared<op::v0::Convert>(weights, element::f32);
+        const auto dequantizedWeights = std::make_shared<op::v1::Multiply>(
+            convertWeights,
+            op::v0::Constant::create(element::f32, Shape{outChannels, 1}, scalesData));
+        std::shared_ptr<ov::Node> last = std::make_shared<op::v0::MatMul>(fq, dequantizedWeights, false, true);
+        if (withBias) {
+            last =
+                std::make_shared<op::v1::Add>(last,
+                                              op::v0::Constant::create(element::f32, Shape{1, outChannels}, biasData));
+        }
+        if (withSigmoid) {
+            last = std::make_shared<op::v0::Sigmoid>(last);
+        }
+
+        function = create_ov_model(element::f32, params, last, "FCPerChannelScales");
+    }
+
+    void generate_inputs(const std::vector<Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        const auto input = function->input();
+        Tensor tensor(input.get_element_type(), targetInputStaticShapes[0]);
+        auto* data = tensor.data<float>();
+        // Steps of 0.01 over the activation range, so the input FakeQuantize is exact.
+        for (size_t i = 0; i < tensor.get_size(); i++) {
+            data[i] = inputLow + 0.01F * static_cast<float>((32 + i * 37) % 256);
+        }
+        inputs.insert({input.get_node_shared_ptr(), tensor});
+    }
+
+    float inputLow = 0.0F;
+};
+
+TEST_P(FCPerChannelScales, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    run();
+
+    CheckPluginRelatedResults(compiledModel, "FullyConnected");
+}
+
+namespace {
+
+INSTANTIATE_TEST_SUITE_P(smoke_FCPerChannelScales_CPU,
+                         FCPerChannelScales,
+                         ::testing::Combine(::testing::Values(InputShape{{-1, 64}, {{2, 64}, {5, 64}, {1, 64}}},
+                                                              InputShape{{-1, -1, 64}, {{1, 4, 64}, {2, 3, 64}}}),
+                                            ::testing::Values(element::u8, element::i8),
+                                            ::testing::Values(false, true),
+                                            ::testing::Values(false, true)),
+                         FCPerChannelScales::getTestCaseName);
 
 }  // namespace
 #endif
