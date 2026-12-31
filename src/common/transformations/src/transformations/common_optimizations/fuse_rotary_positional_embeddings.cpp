@@ -372,7 +372,11 @@ RoPEFusionIOSlicing::RoPEFusionIOSlicing() {
                      {x | varsplit->output(0), pattern::any_input(), pattern::any_input()}) |
                  pattern::wrap_type<ov::op::internal::RoPE>(
                      {x | varsplit->output(0), pattern::any_input(), pattern::any_input(), pattern::any_input()});
-    auto result = pattern::wrap_type<v0::Concat>({x_emb, y | varsplit->output(1)}, {{"axis", -1}});
+    // The Concat joins rank-4 halves, so axis 3 is the last axis as well.
+    auto result = pattern::wrap_type<v0::Concat>({x_emb, y | varsplit->output(1)}, [](const Output<Node>& output) {
+        const auto axis = ov::as_type<v0::Concat>(output.get_node())->get_axis();
+        return axis == -1 || axis == 3;
+    });
 
     matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
