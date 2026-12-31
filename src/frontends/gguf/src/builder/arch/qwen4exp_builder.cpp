@@ -118,7 +118,7 @@ public:
         const auto stream = reshape(embeddings, {0, -1, n_embd});
         auto streams = stream;
         for (int64_t s = 1; s < hc; ++s)
-            streams = g.node("GGML_OP_CONCAT", {streams, stream}, 0, {{"concat_axis", 0}});
+            streams = g.node("GGML_OP_CONCAT", {streams, stream}, {{"concat_axis", 0}});
 
         for (int layer = 0; layer < dims.layers; ++layer) {
             const auto prefix = "blk." + std::to_string(layer) + ".";
@@ -179,10 +179,10 @@ private:
             g.build_norm(reshape(embeddings, {0, -1, 1, n_embd}), weights->require(prefix + "nextn.enorm.weight"), eps);
         auto e_streams = e;
         for (int64_t s = 1; s < hc; ++s)
-            e_streams = g.node("GGML_OP_CONCAT", {e_streams, e}, 0, {{"concat_axis", 1}});
+            e_streams = g.node("GGML_OP_CONCAT", {e_streams, e}, {{"concat_axis", 1}});
         auto streams = join_streams(g.node("GGML_OP_MUL_MAT",
                                            {weights->require(prefix + "nextn.eh_proj.weight"),
-                                            g.node("GGML_OP_CONCAT", {e_streams, h}, 0, {{"concat_axis", 0}})}));
+                                            g.node("GGML_OP_CONCAT", {e_streams, h}, {{"concat_axis", 0}})}));
         auto attention = mix(streams, prefix + "hc_attn_");
         streams = combine(streams, g.decoder_attention(layer, attention.mixed), attention.inject);
         auto ffn = mix(streams, prefix + "hc_ffn_");
@@ -213,25 +213,24 @@ private:
     };
 
     GgufValue reshape(const GgufValue& value, std::vector<int64_t> target) {
-        return g.node("GGML_OP_RESHAPE", {value}, 6, {{"reshape_target", target}, {"special_zero", true}});
+        return g.node("GGML_OP_RESHAPE", {value}, {{"reshape_target", target}, {"special_zero", true}});
     }
     // [B, T, hc, n] -> [B, 1, T, hc * n]
     GgufValue flat(const GgufValue& streams) {
         return reshape(streams, {0, 1, -1, hc * n_embd});
     }
     GgufValue slice(const GgufValue& value, int64_t axis, int64_t start, int64_t length) {
-        return g.node("GGML_OP_VIEW", {value}, 3, {{"view_slice", std::vector<int64_t>{axis, start, length}}});
+        return g.node("GGML_OP_VIEW", {value}, {{"view_slice", std::vector<int64_t>{axis, start, length}}});
     }
     GgufValue scale(const GgufValue& value, float factor) {
-        return g.node("GGML_OP_SCALE", {value}, 0, {{"scale", factor}});
+        return g.node("GGML_OP_SCALE", {value}, {{"scale", factor}});
     }
     // RMS norm over each stream with a [hc, n] gain; `value` is [B, T, hc, n].
     GgufValue grouped_norm(const GgufValue& value, const std::string& weight) {
         const auto gain = g.node("GGML_OP_RESHAPE",
                                  {weights->require(weight)},
-                                 6,
                                  {{"reshape_target", std::vector<int64_t>{hc, n_embd}}, {"special_zero", false}});
-        return g.node("GGML_OP_MUL", {g.node("GGML_OP_RMS_NORM", {value}, 0, {{"eps", eps}}), gain});
+        return g.node("GGML_OP_MUL", {g.node("GGML_OP_RMS_NORM", {value}, {{"eps", eps}}), gain});
     }
 
     // [B, T, hc * n] <-> [B, T, hc, n]
@@ -249,11 +248,10 @@ private:
     Mix mix(const GgufValue& streams, const std::string& prefix) {
         const auto gain = g.node("GGML_OP_RESHAPE",
                                  {weights->require(prefix + "norm.weight")},
-                                 6,
                                  {{"reshape_target", std::vector<int64_t>{hc * n_embd}}, {"special_zero", false}});
         const auto normalized =
             g.node("GGML_OP_MUL",
-                   {join_streams(g.node("GGML_OP_RMS_NORM", {split_streams(streams)}, 0, {{"eps", eps}})), gain});
+                   {join_streams(g.node("GGML_OP_RMS_NORM", {split_streams(streams)}, {{"eps", eps}})), gain});
         const float inv = 1.0f / static_cast<float>(hc);
         GgufValue down, inject_weight;
         if (weights->has(prefix + "down_inject.weight")) {
@@ -274,7 +272,7 @@ private:
             g.node("GGML_OP_MUL_MAT", {weights->require(prefix + "up.weight"), g.node("GGML_UNARY_OP_SILU", {low})});
         const auto gated = split_streams(g.node("GGML_OP_MUL", {g.node("GGML_UNARY_OP_SIGMOID", {gate}), normalized}));
         const auto sum =
-            g.node("GGML_OP_SUM_ROWS", {gated}, 0, {{"axes", std::vector<int64_t>{-2}}, {"keep_dims", false}});
+            g.node("GGML_OP_SUM_ROWS", {gated}, {{"axes", std::vector<int64_t>{-2}}, {"keep_dims", false}});
         return {reshape(scale(sum, inv), {0, 1, -1, n_embd}), inject};
     }
 
@@ -327,7 +325,6 @@ private:
         auto hashed = g.node_outputs("GGUF_OP_NGRAM_HASH",
                                      {g.add_input("inp_tokens", i32, ov::PartialShape({1, 1, 1, -1})), history},
                                      2,
-                                     0,
                                      {{"ngram_size", ngram.ngram_size},
                                       {"heads_per_ngram", ngram.heads_per_ngram},
                                       {"multipliers", ngram.multipliers},
@@ -362,7 +359,6 @@ private:
             g.node("GGML_OP_SQRT",
                    {g.node("GGML_OP_CLAMP",
                            {g.node("GGML_UNARY_OP_ABS", {similarity})},
-                           0,
                            {{"clamp_min", 1e-6f}, {"clamp_max", std::numeric_limits<float>::infinity()}})});
         const auto gate = g.node("GGML_UNARY_OP_SIGMOID",
                                  {g.node("GGML_OP_MUL", {g.node("GGML_UNARY_OP_SGN", {similarity}), magnitude})});
@@ -389,10 +385,10 @@ private:
         const auto normalized =
             g.node("GGML_OP_TRANSPOSE", {flat(grouped_norm(gated, prefix + "ple_norm_conv.weight"))});
         const auto state = g.add_input("ple_conv_state_l" + std::to_string(layer), f32, {1, 1, channels, history});
-        const auto window = g.node("GGML_OP_CONCAT", {state, normalized}, 0, {{"concat_axis", 0}});
+        const auto window = g.node("GGML_OP_CONCAT", {state, normalized}, {{"concat_axis", 0}});
         g.add_recurrent_state(state, slice(window, 3, -history, history));
         const auto conv =
-            g.node("GGML_OP_SSM_CONV", {window, dense_kernel}, 0, {{"batch_major", true}, {"fuse_silu", true}});
+            g.node("GGML_OP_SSM_CONV", {window, dense_kernel}, {{"batch_major", true}, {"fuse_silu", true}});
         const auto added = g.node("GGML_OP_ADD", {gated, split_streams(conv)});
         return g.node("GGML_OP_ADD", {streams, join_streams(added)});
     }

@@ -161,15 +161,13 @@ void GgufGraphContext::build_attn_inp_kv(bool swa) {
 
 GgufValue GgufGraphContext::node(const std::string& op_type,
                                  const std::vector<GgufValue>& inputs,
-                                 int op_case,
                                  const std::map<std::string, ov::Any>& attrs) {
-    return node_outputs(op_type, inputs, 1, op_case, attrs).front();
+    return node_outputs(op_type, inputs, 1, attrs).front();
 }
 
 std::vector<GgufValue> GgufGraphContext::node_outputs(const std::string& op_type,
                                                       const std::vector<GgufValue>& inputs,
                                                       size_t outputs,
-                                                      int op_case,
                                                       const std::map<std::string, ov::Any>& attrs) {
     m_impl->check_open();
     OPENVINO_ASSERT(outputs > 0, "[GGUF] node_outputs requires at least one output");
@@ -183,7 +181,7 @@ std::vector<GgufValue> GgufGraphContext::node_outputs(const std::string& op_type
     for (size_t i = 1; i < outputs; ++i) {
         extra.push_back(name + "." + std::to_string(i));
     }
-    m_impl->emitter.add_op(op_type, name, names, op_case, attrs, extra);
+    m_impl->emitter.add_op(op_type, name, names, attrs, extra);
     std::vector<GgufValue> result{GgufValue(name, m_impl->emitter.value(name))};
     for (const auto& output : extra) {
         result.emplace_back(output, m_impl->emitter.value(output));
@@ -202,12 +200,12 @@ void GgufGraphContext::configure_rope(const RopeConfig& config) {
 // Normalization blocks
 
 GgufValue GgufGraphContext::build_norm(const GgufValue& cur, const GgufValue& w, float eps) {
-    auto out = node("GGML_OP_RMS_NORM", {cur}, 0, {{"eps", eps}});
+    auto out = node("GGML_OP_RMS_NORM", {cur}, {{"eps", eps}});
     return w ? node("GGML_OP_MUL", {out, w}) : out;
 }
 
 GgufValue GgufGraphContext::build_norm_ln(const GgufValue& cur, const GgufValue& w, const GgufValue& b, float eps) {
-    auto out = node("GGML_OP_NORM", {cur}, 0, {{"eps", eps}});
+    auto out = node("GGML_OP_NORM", {cur}, {{"eps", eps}});
     if (w) {
         out = node("GGML_OP_MUL", {out, w});
     }
@@ -234,7 +232,7 @@ void GgufGraphContext::set_output(const GgufValue& value, const std::string& nam
     OPENVINO_ASSERT(!name.empty() && !emitter.graph()->values->count(name) && !emitter.has_weight(name),
                     "[GGUF] output name is already used: ",
                     name);
-    emitter.add_op("GGML_OP_CONT", name, {m_impl->value_name(value)}, 1, {{"op_case", 1}});
+    emitter.add_op("GGML_OP_CONT", name, {m_impl->value_name(value)});
     // The copy may be the source tensor itself; keep the names it already exposes.
     emitter.value(name).get_tensor().add_names({name});
     emitter.graph()->model_output_names.push_back(name);

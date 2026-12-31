@@ -16,8 +16,6 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/floor_mod.hpp"
 #include "openvino/op/gather.hpp"
-#include "openvino/op/reshape.hpp"
-#include "openvino/op/shape_of.hpp"
 #include "openvino/op/subtract.hpp"
 #include "utils.hpp"
 
@@ -59,7 +57,7 @@ ov::Output<ov::Node> translate_circular_pad(ov::Output<ov::Node> input,
 // GGML_OP_PAD: constant (zero) pad, or circular pad. The 8 per-edge pad extents and the circular
 // flag are exposed by the decoder as typed attributes ("pad_params" / "pad_circular").
 OutputVector translate_pad(const NodeContext& context) {
-    num_inputs_check(context, 1, 1);
+    num_inputs_check(context, 1, 2);
 
     auto input = context.get_input(0);
     const auto reflect = context.get_attribute<int64_t>("reflect_last_axis", 0);
@@ -107,18 +105,17 @@ OutputVector translate_pad(const NodeContext& context) {
                                                ov::op::PadMode::CONSTANT);
         return rename_outputs_with_suffix({std::move(res)}, context.get_name());
     }
-    // "pad_end_to" names a reference tensor and "pad_end_to_axes" = {reference axis, padded axis}: the end of the
-    // padded axis grows to the reference extent at run time, e.g. no-cache attention K/V padded to the KQ-mask
-    // width, which changes with the token count. Checked first because dynamic shapes compare equal.
-    const auto pad_end_to = context.get_attribute<std::string>("pad_end_to", "");
-    if (!pad_end_to.empty()) {
+    // With a second operand (a reference tensor, e.g. the KQ mask), "pad_end_to_axes" = {reference axis, padded
+    // axis}: the end of the padded axis grows to the reference extent at run time, e.g. no-cache attention K/V
+    // padded to the KQ-mask width, which changes with the token count.
+    if (context.get_input_size() == 2) {
         const auto pad_params = context.get_attribute<std::vector<int32_t>>("pad_params");
         FRONT_END_CHECK_IMPLEMENTED(pad_params.size() >= 8, "PAD requires 8 pad extents");
         const auto axes = context.get_attribute<std::vector<int64_t>>("pad_end_to_axes");
         FRONT_END_OP_CONVERSION_CHECK(
             axes.size() == 2 && axes[1] >= 0 && axes[1] < 4 && input.get_partial_shape().rank() == 4,
             "PAD \"pad_end_to_axes\" requires a reference axis and a rank-4 input axis");
-        const auto reference = context.get_input(pad_end_to);
+        const auto reference = context.get_input(1);
         const int64_t reference_axis = axes[0];
         const int64_t axis = axes[1];
         auto dim = [](const ov::Output<ov::Node>& tensor, int64_t index) {
@@ -148,12 +145,6 @@ OutputVector translate_pad(const NodeContext& context) {
                                               ov::op::PadMode::CONSTANT);
         return rename_outputs_with_suffix({std::move(res)}, context.get_name());
     }
-    if (context.get_input_shape(0) == context.get_output_shape()) {
-        auto input_shape = std::make_shared<ov::op::v3::ShapeOf>(input);
-        auto res = std::make_shared<ov::op::v1::Reshape>(input, input_shape, false);
-        return rename_outputs_with_suffix({std::move(res)}, context.get_name());
-    }
-
     auto pad_params = context.get_attribute<std::vector<int32_t>>("pad_params");
     FRONT_END_CHECK_IMPLEMENTED(pad_params.size() >= 8, "PAD requires 8 pad extents");
     const std::array<int32_t, 8> pads = {pad_params[0],
@@ -167,7 +158,9 @@ OutputVector translate_pad(const NodeContext& context) {
     const bool circular = context.get_attribute<bool>("pad_circular", false);
 
     if (circular) {
-        auto res = translate_circular_pad(input, pads, context.get_input_shape(0).to_shape());
+        FRONT_END_OP_CONVERSION_CHECK(input.get_partial_shape().is_static(),
+                                      "Circular PAD requires a static logical operand shape");
+        auto res = translate_circular_pad(input, pads, input.get_shape());
         return rename_outputs_with_suffix({std::move(res)}, context.get_name());
     }
 

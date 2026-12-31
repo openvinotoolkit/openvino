@@ -21,14 +21,14 @@
 namespace ov::frontend::gguf::op {
 
 // L2 normalization over the last dimension: x / max(sqrt(sum(x^2)), eps).
-// op_case 100 (builder): clip the last dimension to an L2 norm threshold,
+// "threshold": clip the last dimension to an L2 norm threshold,
 // x * clamp(threshold / (||x|| + eps), 0, 1). ReduceL2 keeps GPU execution out of F32 islands.
-// op_case 101: scaled L2 magnitude along the last dimension, keeping that dimension.
-// op_case 102: multiply the first input by the second input divided by its scaled L2 magnitude.
+// "scale" with one input: scaled L2 magnitude along the last dimension, keeping that dimension.
+// "scale" with two inputs: multiply the first input by the second divided by its scaled L2 magnitude.
 OutputVector translate_l2_norm(const NodeContext& context) {
-    const auto op_case = context.get_op_case();
-    num_inputs_check(context, op_case == 102 ? 2 : 1, op_case == 102 ? 2 : 1);
-    if (op_case == 101 || op_case == 102) {
+    const bool scaled = context.has_attribute("scale");
+    num_inputs_check(context, 1, scaled ? 2 : 1);
+    if (scaled) {
         const auto input = context.get_input(0);
         const auto type = input.get_element_type();
         const auto scale_value = context.get_attribute<float>("scale");
@@ -50,7 +50,7 @@ OutputVector translate_l2_norm(const NodeContext& context) {
         // Squaring scaled FP16 values and the subsequent ratio can underflow or overflow.
         ov::disable_conversion(scaled, ov::element::f16);
         ov::disable_conversion(result.get_node_shared_ptr(), ov::element::f16);
-        if (op_case == 102) {
+        if (context.get_input_size() == 2) {
             const auto target = std::make_shared<ov::op::v1::ConvertLike>(context.get_input(1), value);
             const auto ratio = std::make_shared<ov::op::v1::Divide>(target, result);
             result = std::make_shared<ov::op::v1::Multiply>(value, ratio);
@@ -63,7 +63,7 @@ OutputVector translate_l2_norm(const NodeContext& context) {
             result = std::make_shared<ov::op::v0::Convert>(result, type);
         return rename_outputs_with_suffix({result}, context.get_name());
     }
-    if (op_case == 100) {
+    if (context.has_attribute("threshold")) {
         const auto input = context.get_input(0);
         const auto rank = input.get_partial_shape().rank();
         FRONT_END_OP_CONVERSION_CHECK(rank.is_static(), "L2 clipping requires a static rank");

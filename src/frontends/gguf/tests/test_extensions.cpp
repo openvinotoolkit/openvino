@@ -128,13 +128,15 @@ namespace {
 // One GGML_OP_SET_ROWS writing `data` rows at `idx` into the `cache` input -- the shape of a KV
 // cache write, in the layout the native .gguf builder emits: [1, tokens, n_head_kv, head_size],
 // whose one dynamic axis (1, the token axis) is what GGUFMakeStateful infers the append axis from.
+// Like the builder, it declares the per-token indices ("whole_token_write").
 SingleOpBuilder kv_cache_write_builder() {
     return SingleOpBuilder()
         .op("GGML_OP_SET_ROWS")
         .input("data", ov::element::f32, {1, -1, 2, 4})
         .input("idx", ov::element::i64, {1, 1, 1, -1})
         .input("cache", ov::element::f16, {1, -1, 2, 4})
-        .output("cache_out", ov::element::f16, {1, -1, 2, 4});
+        .output("cache_out", ov::element::f16, {1, -1, 2, 4})
+        .attr("whole_token_write", true);
 }
 
 size_t count_ops_of_type(const std::shared_ptr<ov::Model>& model, const ov::DiscreteTypeInfo& type) {

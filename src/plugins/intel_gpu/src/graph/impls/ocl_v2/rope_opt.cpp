@@ -36,6 +36,13 @@ size_t get_vec_size(const RuntimeParams& params) {
         vec_size = 1;
     }
 
+    // RotateHalf / RotateInterleaved read the input with vector loads at SLICED_FROM_START + r, which must stay
+    // vector-aligned. (The Qwen and ChatGLM kernels slice whole heads.)
+    const bool sliced = desc->config.slice_stop > desc->config.slice_start;
+    if (sliced && !desc->config.is_qwen && !desc->config.is_chatglm && desc->config.slice_start % vec_size != 0) {
+        vec_size = 1;
+    }
+
     // Some models use f32 precision for input1 (cos) and input2 (sin) for better accuracy.
     // If input0 is not f32, we set vec_size as 1 for simple type conversion.
     if (input1.data_type == ov::element::f32 && input.data_type != input1.data_type) {

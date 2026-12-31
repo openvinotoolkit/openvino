@@ -87,6 +87,7 @@ GGUF_OP_CONVERTER(translate_unary_elu);
 GGUF_OP_CONVERTER(translate_unary_expm1);
 GGUF_OP_CONVERTER(translate_unary_hardsigmoid);
 GGUF_OP_CONVERTER(translate_unary_round);
+GGUF_OP_CONVERTER(translate_unary_softplus);
 
 // Unary element-wise math.
 GGUF_OP_CONVERTER(translate_sqr);
@@ -107,6 +108,9 @@ GGUF_OP_CONVERTER(translate_pool_1d);
 GGUF_OP_CONVERTER(translate_pool_2d);
 GGUF_OP_CONVERTER(translate_conv_2d);
 GGUF_OP_CONVERTER(translate_conv_2d_dw);
+GGUF_OP_CONVERTER(translate_conv_3d);
+GGUF_OP_CONVERTER(translate_conv_transpose_2d);
+GGUF_OP_CONVERTER(translate_im2col_3d);
 GGUF_OP_CONVERTER(translate_upscale);
 GGUF_OP_CONVERTER(translate_pad);
 GGUF_OP_CONVERTER(translate_roll);

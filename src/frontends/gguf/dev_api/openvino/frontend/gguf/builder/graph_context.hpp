@@ -59,13 +59,11 @@ public:
     // Invoke a registered converter; its OpenVINO outputs supply shape/type inference.
     GgufValue node(const std::string& op_type,
                    const std::vector<GgufValue>& inputs,
-                   int op_case = 0,
                    const std::map<std::string, ov::Any>& attrs = {});
     // Invoke a converter with `outputs` outputs and return them in order.
     std::vector<GgufValue> node_outputs(const std::string& op_type,
                                         const std::vector<GgufValue>& inputs,
                                         size_t outputs,
-                                        int op_case = 0,
                                         const std::map<std::string, ov::Any>& attrs = {});
 
     // Declare the position contract before emitting nodes; config.per_op selects per-node tables.
