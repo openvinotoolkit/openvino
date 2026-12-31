@@ -410,7 +410,7 @@ std::string CompiledModel::build_runtime_requirements(const cldnn::device_info& 
     //   blob (serialized layout), rt (compile-time runtime - OCL/ZE store incompatible kernel
     //   binaries), driver (owns the kernel binaries), ip (GFX IP hardware version), eus (execution units).
     std::ostringstream ss;
-    ss << "meta=1.1"
+    ss << "meta=1.2"
        << ";ov=" << OPENVINO_VERSION_MAJOR << "." << OPENVINO_VERSION_MINOR << "." << OPENVINO_VERSION_PATCH
        << ";desc=[blob=" << runtime_requirements_version
        << ";rt=" << cldnn::get_runtime_cache_tag()

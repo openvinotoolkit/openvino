@@ -75,6 +75,7 @@ OP_CONVERTER(translate_convolution);
 OP_CONVERTER(translate_convolution_mode);
 OP_CONVERTER(translate_constant_pad_nd);
 OP_CONVERTER(translate_copy_);
+OP_CONVERTER(translate_cosine_similarity);
 OP_CONVERTER(translate_cross);
 OP_CONVERTER(translate_cumsum);
 OP_CONVERTER(translate_diff);
@@ -119,6 +120,7 @@ OP_CONVERTER(translate_flatten);
 OP_CONVERTER(translate_flip);
 OP_CONVERTER(translate_floor_divide);
 OP_CONVERTER(translate_fmod);
+OP_CONVERTER(translate_frac);
 OP_CONVERTER(translate_frobenius_norm);
 OP_CONVERTER(translate_full);
 OP_CONVERTER(translate_full_like);
@@ -315,6 +317,8 @@ OP_CONVERTER(translate_view_as_complex);
 OP_CONVERTER(translate_view_as_real);
 OP_CONVERTER(translate_weight_norm);
 OP_CONVERTER(translate_where);
+OP_CONVERTER(translate_xlogy);
+OP_CONVERTER(translate_xlogy_);
 OP_CONVERTER(translate_zeros);
 OP_CONVERTER(translate_zeros_like);
 OP_CONVERTER(translate_quantized_cat);
@@ -522,6 +526,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::cos_", op::inplace_op<op::translate_1to1_match_1_inputs<opset10::Cos>>},
         {"aten::cosh", op::optional_out<op::translate_1to1_match_1_inputs_with_fp32_type_alignment<opset10::Cosh>, 1>},
         {"aten::cosh_", op::inplace_op<op::translate_1to1_match_1_inputs<opset10::Cosh>>},
+        {"aten::cosine_similarity", op::translate_cosine_similarity},
         {"aten::cross", op::translate_cross},
         {"aten::cumsum", op::translate_cumsum},
         {"aten::diff", op::translate_diff},
@@ -577,6 +582,8 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::floor_divide", op::translate_floor_divide},
         {"aten::floordiv", op::translate_floor_divide},
         {"aten::fmod", op::translate_fmod},
+        {"aten::frac", op::optional_out<op::translate_frac, 1>},
+        {"aten::frac_", op::inplace_op<op::translate_frac>},
         {"aten::frobenius_norm", op::translate_frobenius_norm},
         {"aten::full", op::translate_full},
         {"aten::full_like", op::translate_full_like},
@@ -779,6 +786,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::sort", op::translate_sort},
         {"aten::special_expit",
          op::optional_out<op::translate_1to1_match_1_inputs_with_fp32_type_alignment<opset10::Sigmoid>, 1>},
+        {"aten::special_xlogy", op::translate_xlogy},
         // aten::split - Supported in limited set of patterns
         {"aten::split_with_sizes", op::translate_split_with_sizes},
         {"aten::split_with_sizes_copy", op::translate_split_with_sizes},
@@ -837,6 +845,8 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::vstack", op::translate_vstack},
         {"aten::wait", op::skip_node},
         {"aten::where", op::translate_where},
+        {"aten::xlogy", op::translate_xlogy},
+        {"aten::xlogy_", op::translate_xlogy_},
         {"aten::zero", op::translate_zeros_like},
         {"aten::zeros", op::translate_zeros},
         {"aten::zeros_like", op::translate_zeros_like},
@@ -937,12 +947,14 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"aten.cat.default", op::translate_cat_fx},
         {"aten.chunk.default", op::translate_list_view_fx},
         {"aten.copy.default", op::translate_copy_fx},
+        {"aten.cosine_similarity.default", op::translate_cosine_similarity},
         {"aten.cumsum.default", op::translate_cumsum_fx},
         {"aten.detach_.default", op::skip_node},
         {"aten.div.Scalar", op::translate_div_fx},
         {"aten.div.Tensor", op::translate_div_fx},
         {"aten.div.Tensor_mode", op::translate_div_fx},
         {"aten.div_.Tensor", op::translate_div_fx_},
+        {"aten.div_.Tensor_mode", op::translate_div_fx_},
         {"aten.empty_like.default", op::translate_zeros_like_fx},
         {"aten.empty.memory_format", op::translate_empty_fx},
         {"aten.eye.default", op::translate_eye_fx},
@@ -1010,6 +1022,10 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"aten.unsqueeze_copy.default", op::translate_1to1_match_2_inputs<opset10::Unsqueeze>},
         {"aten.var.correction", op::translate_var_fx},
         {"aten.var_mean.correction", op::translate_var_mean_fx},
+        {"aten.xlogy.Tensor", op::translate_xlogy},
+        {"aten.xlogy.Scalar_Self", op::translate_xlogy},
+        {"aten.xlogy.Scalar_Other", op::translate_xlogy},
+        {"aten.special_xlogy.default", op::translate_xlogy},
         {"aten.zero.default", op::translate_zeros_like_fx},
         {"aten.zeros.default", op::translate_zeros_fx},
         {"aten.zeros.out", op::translate_zeros_fx},

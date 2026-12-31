@@ -315,6 +315,9 @@ public:
     bool is_new_shape_infer() const { return new_shape_infer; }
     layout_optimizer& get_layout_optimizer() const { return *_layout_optimizer; }
 
+    // Guards the memory of the program's constants, which any node's implementation may place, see data_node
+    std::mutex& get_constant_placement_mutex() const { return _constant_placement_mutex; }
+
 private:
     uint32_t prog_id = 0;
     engine& _engine;
@@ -337,6 +340,7 @@ private:
     bool _can_be_optimized;
     std::unique_ptr<ImplementationsCache> _impls_cache;
     mutable std::mutex _static_impl_types_mutex;
+    mutable std::mutex _constant_placement_mutex;
     std::set<primitive_type_id> _static_impl_types;
     std::shared_ptr<ICompilationContext> _compilation_context;
     bool _loaded_from_cache = false;
