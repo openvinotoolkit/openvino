@@ -26,7 +26,8 @@ class _InferRequestWrapper(InferRequestBase):
         super().__init__(other)
 
     def _is_single_input(self) -> bool:
-        return len(self.input_tensors) == 1
+        # Count ports, not tensors: reading tensors fails while an input holds a batch from set_input_tensors
+        return len(self.model_inputs) == 1
 
 
 class OVDict(Mapping):
