@@ -33,13 +33,12 @@ public:
 
     void execute(const dnnl::stream& strm) override;
     [[nodiscard]] bool created() const override;
+    void createPrimitive() override;
 
     [[nodiscard]] bool needPrepareParams() const override {
         return false;
     };
-    [[nodiscard]] bool needShapeInfer() const override {
-        return true;
-    };
+    [[nodiscard]] bool needShapeInfer() const override;
     void executeDynamicImpl(const dnnl::stream& strm) override;
 
     static bool isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept;
@@ -48,6 +47,7 @@ private:
     template <typename T>
     void batchToSpaceKernel();
 
+    bool hasOutputShapeDataDependency = false;
     std::vector<size_t> blockShapeIn;
     std::vector<size_t> cropsBeginIn;
 };
