@@ -257,8 +257,8 @@ ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad
              //  - large_k_thin_mn: K >= 8192 and (M <= 512 or N <= 4096);
              //  - thin_m_small_k:  M <= 512, K <= 4096 and N <= 16384. Wider N (e.g. vocab projections)
              //    is neutral on B390 but regresses by up to ~1.35x on discrete GPUs at small M.
-             // 4096 < K < 8192 is intentionally kept transposed (see MediumK_F16_Transposed test); do not
-             // merge the two regions into a single K threshold.
+             // Do not merge the two regions into a single K threshold: 4096 < K < 8192 stays transposed except
+             // for the narrow medium_k_thin_output case below.
              // MatMul requires equal input element types, so checking input 0 covers the weights as well.
              const auto in_type = matmul->get_input_element_type(0);
              const bool is_half = in_type == ov::element::f16 || in_type == ov::element::bf16;
@@ -268,18 +268,17 @@ ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad
                  use_transposed_weights = false;
              }
 
-             // Also keep weights non-transposed for a narrow range of medium-K thin-output f16 matmuls
-             // (e.g. visual MLP-down M=256, K=3420, N=1280).
+             // Also keep weights non-transposed for a narrow range of medium-K (4096 < K < 8192)
+             // thin-output f16 matmuls.
              const bool medium_k_thin_output =
                  in_type == ov::element::f16 &&
                  !is_compressed_weight &&
-                 k >= 2048 &&
+                 k > 4096 &&
                  k < 8192 &&
                  m >= 128 &&
                  m <= 512 &&
                  n >= 1024 &&
-                 n <= 4096 &&
-                 k > n;
+                 n <= 4096;
 
              if (medium_k_thin_output) {
                  use_transposed_weights = false;

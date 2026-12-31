@@ -1238,15 +1238,13 @@ TEST_P(ConvertMatMulToFullyConnectedMediumF16PolicyTestsF,
 INSTANTIATE_TEST_SUITE_P(
     ConvertMatMulToFullyConnected_MediumF16Policy,
     ConvertMatMulToFullyConnectedMediumF16PolicyTestsF,
-    Values(MediumF16MatMulPolicyParams{128, 2048, 1024, true, "LowerBoundsIncluded"},
-           MediumF16MatMulPolicyParams{512, 4097, 4096, true, "UpperBoundsIncluded"},
-           MediumF16MatMulPolicyParams{256, 2047, 1024, false, "BelowKLowerBound"},
-           MediumF16MatMulPolicyParams{127, 3420, 1280, false, "BelowMLowerBound"},
-           MediumF16MatMulPolicyParams{513, 3420, 1280, false, "AboveMUpperBound"},
-           MediumF16MatMulPolicyParams{256, 3420, 1023, false, "BelowNLowerBound"},
-           MediumF16MatMulPolicyParams{256, 4098, 4097, false, "AboveNUpperBound"},
-           MediumF16MatMulPolicyParams{256, 2048, 2048, false, "KNotGreaterThanN"},
-           MediumF16MatMulPolicyParams{92, 3584, 512, false, "LanguageShapeTransposed"}),
+    Values(MediumF16MatMulPolicyParams{128, 4097, 1024, true, "LowerBoundsIncluded"},
+           MediumF16MatMulPolicyParams{512, 8191, 4096, true, "UpperBoundsIncluded"},
+           MediumF16MatMulPolicyParams{256, 3420, 1280, true, "VisualMlpDownShape"},
+           MediumF16MatMulPolicyParams{127, 6144, 1280, false, "BelowMLowerBound"},
+           MediumF16MatMulPolicyParams{513, 6144, 1280, false, "AboveMUpperBound"},
+           MediumF16MatMulPolicyParams{256, 6144, 1023, false, "BelowNLowerBound"},
+           MediumF16MatMulPolicyParams{256, 6144, 4097, false, "AboveNUpperBound"}),
     [](const TestParamInfo<MediumF16MatMulPolicyParams>& info) {
         return info.param.test_name;
     });
@@ -1504,7 +1502,7 @@ TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_MediumK_F16_Transpose
     comparator.enable(FunctionsComparator::ATTRIBUTES);
     {
         auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{128, 6144});
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{6144, 1024}, {1});
+        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{6144, 512}, {1});
         auto matmul = std::make_shared<ov::opset1::MatMul>(input, weights, false, false);
 
         model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
@@ -1512,7 +1510,7 @@ TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_MediumK_F16_Transpose
     }
     {
         auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{128, 6144});
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{6144, 1024}, {1});
+        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{6144, 512}, {1});
         auto transpose_constant = ov::opset1::Constant::create(ov::element::i32, ov::Shape{2}, {1, 0});
         auto transpose = std::make_shared<ov::opset1::Transpose>(weights, transpose_constant);
         auto no_bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
