@@ -11272,6 +11272,14 @@ TEST(fully_connected_onednn_gpu, unfused_subgraph_keeps_deterministic_impl_when_
         {"f32_inference_precision", {ov::hint::inference_precision(ov::element::f32)}, true},
         // Makes the inference precision dynamic
         {"accuracy_execution_mode", {ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY)}, true},
+        {"performance_explicit_dq_disabled",
+         {ov::hint::execution_mode(ov::hint::ExecutionMode::PERFORMANCE),
+          ov::hint::dynamic_quantization_group_size(0)},
+         false},
+        {"accuracy_execution_mode_explicit_per_token_dq",
+         {ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY),
+          ov::hint::dynamic_quantization_group_size(std::numeric_limits<uint64_t>::max())},
+         true},
         // Only the execution mode asks for the deterministic implementations here
         {"accuracy_execution_mode_f16_inference_precision",
          {ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY), ov::hint::inference_precision(ov::element::f16)},
@@ -11315,6 +11323,8 @@ TEST(fully_connected_onednn_gpu, unfused_subgraph_keeps_deterministic_impl_when_
 
         auto subgraph = PrimitiveInstTestHelper::get_unfused_subgraph(fc_inst);
         ASSERT_NE(subgraph, nullptr);
+        ASSERT_EQ(subgraph->get_config().get_dynamic_quantization_group_size(),
+                  net.get_config().get_dynamic_quantization_group_size());
         // The subgraph does not inherit force_implementations: check that oneDNN was chosen, else the attribute would not matter
         auto* impl = dynamic_cast<cldnn::onednn::typed_primitive_onednn_impl<cldnn::fully_connected>*>(subgraph->get_primitive("fc")->get_impl());
         ASSERT_NE(impl, nullptr) << "the fc of the unfused subgraph is not a oneDNN primitive implementation";

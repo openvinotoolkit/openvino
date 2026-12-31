@@ -3890,6 +3890,12 @@ cldnn::network::ptr primitive_inst::get_unfused_subgraph() {
         // even if it was disabled for the parent network (e.g. due to an external out-of-order queue). The subgraph shares the stream
         // of the parent network, hence it must not use oneDNN impls if the parent doesn't.
         subgraph_config.set_user_property({ov::intel_gpu::use_onednn(get_network().get_config().get_use_onednn())});
+        // Preserve the parent's finalized DQ policy explicitly. Otherwise finalize()
+        // can replace a zero value with a device default instead of inheriting it.
+        subgraph_config.set_user_property(
+            {ov::hint::dynamic_quantization_group_size(
+                get_network().get_config().get_dynamic_quantization_group_size())},
+            ov::OptionVisibility::RELEASE);
         auto prog = program::build_program(get_network().get_engine(),
                                            t,
                                            subgraph_config,
