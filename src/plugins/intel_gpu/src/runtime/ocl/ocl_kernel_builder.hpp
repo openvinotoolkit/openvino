@@ -50,6 +50,12 @@ class ocl_kernel_builder : public kernel_builder{
                 program_handle = clCreateProgramWithBinary(context, count, &device_id, lenghts, binaries, nullptr, &err);
                 break;
             }
+            case KernelFormat::SPIRV: {
+                using CreateProgramWithIL = cl_program(CL_API_CALL*)(cl_context, const void*, size_t, cl_int*);
+                const auto create_program = load_entrypoint<CreateProgramWithIL>(m_device.get_platform()(), "clCreateProgramWithILKHR");
+                program_handle = create_program(context, src, src_bytes, &err);
+                break;
+            }
             default:
                 OPENVINO_THROW("[GPU] Trying to build kernel from unexpected format");
                 break;

@@ -75,6 +75,10 @@ void ze_kernel_builder::build_kernels_ze(const void *src, size_t src_bytes, Kern
             module_desc.format = ZE_MODULE_FORMAT_NATIVE;
             break;
         }
+        case KernelFormat::SPIRV: {
+            module_desc.format = ZE_MODULE_FORMAT_IL_SPIRV;
+            break;
+        }
         default:
             OPENVINO_THROW("[GPU] Trying to build kernel from unexpected format");
             break;
