@@ -1850,6 +1850,83 @@ TEST(constant_folding, const_gather_v1_subgraph_neg_axis) {
     ASSERT_TRUE(ov::test::utils::all_close_f(values_out, {b_value}, MIN_FLOAT_TOLERANCE_BITS));
 }
 
+TEST(constant_folding, const_gather_v1_subgraph_keeps_output_index_of_multi_output_node) {
+    // Gather(Concat(Split:1, B), {0}) must be replaced with Split output 1, not with its default output 0.
+    const auto data = make_shared<ov::op::v0::Parameter>(element::f32, Shape{2});
+    const auto split_axis = ov::op::v0::Constant::create(element::i64, {}, {0});
+    const auto split = make_shared<op::v1::Split>(data, split_axis, 2);  // two outputs, both Shape{1}
+    const auto B_const = ov::op::v0::Constant::create(element::f32, {1}, {3.21f});
+    const auto concat = make_shared<op::v0::Concat>(OutputVector{split->output(1), B_const}, 0);
+    const auto indices_const = ov::op::v0::Constant::create(element::i64, {1}, {0});
+    const auto axis_const = ov::op::v0::Constant::create(element::i64, {}, {0});
+    const auto gather = make_shared<op::v1::Gather>(concat, indices_const, axis_const);
+    auto f = make_shared<Model>(gather, ParameterVector{data});
+
+    run_constant_folding(f);
+
+    ASSERT_EQ(count_ops_of_type<op::v1::Gather>(f), 0);
+    const auto source = f->get_results().at(0)->input_value(0);
+    EXPECT_EQ(source.get_node(), split.get());
+    EXPECT_EQ(source.get_index(), 1u);
+}
+
+TEST(constant_folding, const_gather_v1_subgraph_keeps_output_index_scalar_index) {
+    // Same as above, but a scalar index adds a Squeeze on top of the selected Output.
+    const auto data = make_shared<ov::op::v0::Parameter>(element::f32, Shape{2});
+    const auto split_axis = ov::op::v0::Constant::create(element::i64, {}, {0});
+    const auto split = make_shared<op::v1::Split>(data, split_axis, 2);
+    const auto B_const = ov::op::v0::Constant::create(element::f32, {1}, {3.21f});
+    const auto concat = make_shared<op::v0::Concat>(OutputVector{split->output(1), B_const}, 0);
+    const auto indices_const = ov::op::v0::Constant::create(element::i64, {}, {0});
+    const auto axis_const = ov::op::v0::Constant::create(element::i64, {}, {0});
+    const auto gather = make_shared<op::v1::Gather>(concat, indices_const, axis_const);
+    auto f = make_shared<Model>(gather, ParameterVector{data});
+
+    run_constant_folding(f);
+
+    ASSERT_EQ(count_ops_of_type<op::v1::Gather>(f), 0);
+    const auto squeeze = ov::as_type_ptr<op::v0::Squeeze>(f->get_results().at(0)->input_value(0).get_node_shared_ptr());
+    ASSERT_TRUE(squeeze);
+    const auto source = squeeze->input_value(0);
+    EXPECT_EQ(source.get_node(), split.get());
+    EXPECT_EQ(source.get_index(), 1u);
+    EXPECT_EQ(f->get_results().at(0)->get_output_partial_shape(0), PartialShape{});
+}
+
+TEST(constant_folding, const_gather_v1_subgraph_gru_sequence_final_state) {
+    // Gather(Concat(GRUSequence:1, C), {0}) (WebNN gru -> concat -> gather) must keep consuming the final hidden
+    // state [1, 1, 1] and never be rewired to the full sequence output 0 [1, 1, S, 1].
+    constexpr size_t S = 8;
+    const auto X = make_shared<op::v0::Parameter>(element::f32, Shape{1, S, 1});
+    const auto H = op::v0::Constant::create(element::f32, {1, 1, 1}, {0.f});
+    const auto lengths = op::v0::Constant::create(element::i32, {1}, {static_cast<int32_t>(S)});
+    const auto W = op::v0::Constant::create(element::f32, {1, 3, 1}, {1.f, 1.f, 1.f});
+    const auto R = op::v0::Constant::create(element::f32, {1, 3, 1}, {1.f, 1.f, 1.f});
+    const auto B = op::v0::Constant::create(element::f32, {1, 3}, {0.f, 0.f, 0.f});
+    const auto gru =
+        make_shared<op::v5::GRUSequence>(X, H, lengths, W, R, B, 1, op::RecurrentSequenceDirection::FORWARD);
+    ASSERT_EQ(gru->get_output_partial_shape(0), (PartialShape{1, 1, S, 1}));
+    ASSERT_EQ(gru->get_output_partial_shape(1), (PartialShape{1, 1, 1}));
+
+    const auto C_const = op::v0::Constant::create(element::f32, {1, 1, 1}, {-1000.f});
+    const auto concat = make_shared<op::v0::Concat>(OutputVector{gru->output(1), C_const}, 0);
+    const auto indices_const = op::v0::Constant::create(element::i32, {1}, {0});
+    const auto axis_const = op::v0::Constant::create(element::i64, {}, {0});
+    const auto gather = make_shared<op::v1::Gather>(concat, indices_const, axis_const);
+    const auto table = op::v0::Constant::create(element::f32, {2, S, 1}, std::vector<float>(2 * S, 1.f));
+    const auto add = make_shared<op::v1::Add>(gather, table);
+    auto f = make_shared<Model>(add, ParameterVector{X});
+
+    ASSERT_EQ(add->get_output_partial_shape(0), (PartialShape{2, S, 1}));
+    run_constant_folding(f);
+
+    ASSERT_EQ(count_ops_of_type<op::v1::Gather>(f), 0);
+    const auto source = f->get_results().at(0)->input_value(0).get_node()->input_value(0);
+    EXPECT_EQ(source.get_node(), gru.get());
+    EXPECT_EQ(source.get_index(), 1u);
+    EXPECT_EQ(f->get_results().at(0)->get_output_partial_shape(0), (PartialShape{2, S, 1}));
+}
+
 TEST(constant_folding, const_gather_v1_subgraph_no_constant_input) {
     const auto A = make_shared<ov::op::v0::Parameter>(element::f32, Shape{1});
     const auto B = make_shared<ov::op::v0::Parameter>(element::f32, Shape{1});
