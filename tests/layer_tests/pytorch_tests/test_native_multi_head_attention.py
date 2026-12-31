@@ -87,12 +87,17 @@ class TestNativeMultiHeadAttention(PytorchLayerTest):
     def _get_mask_data(self, mask):
         """Generate mask data based on mask type."""
         if mask == ATTN_MASK:
-            return self.random.randint(0, 2, (SEQ_LENGTH, SEQ_LENGTH))
+            mask_data = self.random.randint(0, 2, (SEQ_LENGTH, SEQ_LENGTH))
         elif mask == KEY_PAD_MASK:
-            return self.random.randint(0, 2, (BATCH_SIZE, SEQ_LENGTH))
+            mask_data = self.random.randint(0, 2, (BATCH_SIZE, SEQ_LENGTH))
         elif mask == MERGED_MASK:
-            return self.random.randint(0, 2, (BATCH_SIZE, NUM_HEADS, SEQ_LENGTH, SEQ_LENGTH))
-        return None
+            mask_data = self.random.randint(0, 2, (BATCH_SIZE, NUM_HEADS, SEQ_LENGTH, SEQ_LENGTH))
+        else:
+            return None
+        # Keep one key visible: for a fully masked row this op gives NaN in PyTorch, while OpenVINO gives zeros
+        # when need_weights=False, since it is converted to ScaledDotProductAttention.
+        mask_data[..., 0] = 0
+        return mask_data
 
     @pytest.mark.nightly
     @pytest.mark.precommit

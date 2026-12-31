@@ -16,12 +16,14 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater_eq.hpp"
 #include "openvino/op/logical_not.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/range.hpp"
+#include "openvino/op/reduce_logical_and.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
@@ -143,8 +145,10 @@ std::shared_ptr<ov::Node> ov::pass::ScaledDotProductAttentionDecomposition::deco
     auto atten = register_new_node<v0::MatMul>(query, k_transposed)->output(0);
     auto scaled_atten = register_new_node<v1::Multiply>(atten, scale)->output(0);
 
-    minus_inf = register_new_node<v1::ConvertLike>(minus_inf, scaled_atten);
+    // Folded when the type is known: ConvertLike has no evaluate().
+    minus_inf = register_new_node(ov::op::util::make_try_fold<v1::ConvertLike>(minus_inf, scaled_atten));
 
+    Output<Node> fully_masked_row;
     if (node->get_causal() || node->get_input_size() > 3) {
         Output<Node> mask;
         Output<Node> atten_mask;
@@ -154,10 +158,19 @@ std::shared_ptr<ov::Node> ov::pass::ScaledDotProductAttentionDecomposition::deco
             // two types of masks are supported. A boolean mask where a value of True indicates that the element should
             // take part in attention. A float mask of the same type as query, key, value that is added to the attention
             // score.
+            Output<Node> is_masked;
             if (mask.get_element_type() == element::boolean) {
                 atten_mask = register_new_node<v1::Select>(mask, zero_f, minus_inf);
+                is_masked = register_new_node<v1::LogicalNot>(mask);
             } else {
                 atten_mask = mask;
+                is_masked = register_new_node<v1::Equal>(mask, minus_inf);
+            }
+            // Softmax gives NaN for a query row masked at every key, while SDPA must give zeros. The row is found from
+            // the mask, since a second consumer of the scores would prevent the MHA tokenization in Snippets.
+            // A scalar mask means "no mask", and a finite sink already leaves zeros for the masked keys.
+            if (!has_sink && mask.get_partial_shape().rank() != 0) {
+                fully_masked_row = register_new_node<v1::ReduceLogicalAnd>(is_masked, minus_one, true);
             }
         } else {
             auto target_s_len = build_extract_dim_subgraph(q_shape, -2);
@@ -196,6 +209,12 @@ std::shared_ptr<ov::Node> ov::pass::ScaledDotProductAttentionDecomposition::deco
         scaled_atten = register_new_node<v8::Slice>(scaled_atten, zero_i, prev_seq_len, one_i, minus_one);
     } else {
         scaled_atten = register_new_node<v8::Softmax>(scaled_atten, -1);
+    }
+
+    if (fully_masked_row.get_node()) {
+        // Not zero_f: Snippets cannot compile a scalar shared by the Selects before and after Softmax.
+        auto zero = register_new_node(ov::op::util::make_try_fold<v1::ConvertLike>(zero_i, scaled_atten));
+        scaled_atten = register_new_node<v1::Select>(fully_masked_row, zero, scaled_atten);
     }
 
     auto result = register_new_node<v0::MatMul>(scaled_atten, value);

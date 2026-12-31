@@ -1,6 +1,8 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import platform
+
 import numpy as np
 import openvino as ov
 import pytest
@@ -503,3 +505,52 @@ class TestScaledDotProductAttentionGQAKVCacheFusion:
         model = self._make_stateful_model(heads, head_size, prefix, scale, with_mask, dynamo)
         compiled, _ = self._compile(model, ie_device)
         self._check_outputs(compiled, heads, head_size, prefix, scale, with_mask)
+
+
+class TestScaledDotProductAttentionFullyMaskedRow(PytorchLayerTest):
+    """Left padding under a causal mask masks a query row at every key. PyTorch returns zeros for it."""
+
+    def _prepare_input(self, mask_kind):
+        # Row 0 is masked at every key, row 1 only at one.
+        mask = np.ones((1, 1, 4, 4), dtype=bool)
+        mask[..., 0, :] = False
+        mask[..., 1, 0] = False
+        if mask_kind == "additive":
+            mask = np.where(mask, 0.0, -np.inf).astype(np.float32)
+        return (self.random.randn(1, 2, 4, 8, dtype=np.float32),
+                self.random.randn(1, 2, 4, 8, dtype=np.float32),
+                self.random.randn(1, 2, 4, 8, dtype=np.float32),
+                mask)
+
+    def create_model(self):
+        import torch.nn.functional as F
+
+        class aten_sdpa_fully_masked_row(torch.nn.Module):
+            def forward(self, query, key, value, mask):
+                return F.scaled_dot_product_attention(query, key, value, attn_mask=mask)
+
+        return aten_sdpa_fully_masked_row(), "aten::scaled_dot_product_attention"
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("mask_kind", ["bool", "additive"])
+    def test_fully_masked_query_row(self, ie_device, precision, ir_version, mask_kind):
+        self._test(*self.create_model(),
+                   ie_device, precision, ir_version, dynamic_shapes=False,
+                   kwargs_to_prepare_input={"mask_kind": mask_kind})
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("mask_kind", ["bool", "additive"])
+    def test_fully_masked_row_keeps_mha_fusion(self, ie_device, precision, mask_kind):
+        if ie_device != "CPU" or precision != "FP32" or platform.machine() not in ("x86_64", "AMD64"):
+            pytest.skip("checks the MHA tokenization on x64 CPU")
+        example = tuple(torch.from_numpy(x) for x in self._prepare_input(mask_kind))
+        model = ov.convert_model(self.create_model()[0], example_input=example, input=[x.shape for x in example])
+        # One thread, since the CPU plugin may skip the tokenization if there are fewer heads than threads.
+        compiled = ov.Core().compile_model(model, ie_device, {"INFERENCE_PRECISION_HINT": "f32",
+                                                              "INFERENCE_NUM_THREADS": 1})
+        op_types = [node.get_rt_info()["layerType"].astype(str) for node in compiled.get_runtime_model().get_ops()]
+        assert "Subgraph" in op_types, op_types
+        assert not {"MatMul", "Softmax"} & set(op_types), op_types
