@@ -39,18 +39,29 @@ ov::pass::ConvertWeightCompressedConv1x1ToMatmul::ConvertWeightCompressedConv1x1
 
     auto first_input_m = ov::pass::pattern::any_input();
     auto a_order_m = ov::pass::pattern::wrap_type<ov::op::v0::Constant>();
-    auto transpose_activations_m = ov::pass::pattern::wrap_type<ov::op::v1::Transpose>({first_input_m, a_order_m});
+    // MatMul contracts the last dimension of its activation, so an input Transpose must make it the channel one
+    auto transpose_order_m = ov::pass::pattern::wrap_type<ov::op::v0::Constant>(pattern::value_matches("[?, 3, ?, ?]"));
+    auto transpose_activations_m =
+        ov::pass::pattern::wrap_type<ov::op::v1::Transpose>({first_input_m, transpose_order_m});
     auto reshape_activations_m =
         ov::pass::pattern::wrap_type<ov::op::v1::Reshape>({first_input_m, a_order_m},
                                                           pattern::shape_matches("[?, hidden_in, 1, 1]"));
-    auto direct_activation_m = ov::pass::pattern::any_input();
+    // A Transpose with a constant order is left to transpose_activations_m, so that an order rejected there does not
+    // match here as a plain NCHW activation
+    auto direct_activation_m = ov::pass::pattern::any_input(pattern::op::Predicate(
+        [](const Output<Node>& output) {
+            const auto node = output.get_node_shared_ptr();
+            return !ov::is_type<ov::op::v1::Transpose>(node) ||
+                   !ov::is_type<ov::op::v0::Constant>(node->get_input_node_shared_ptr(1));
+        },
+        "no_constant_order_transpose"));
     auto a_m = std::make_shared<ov::pass::pattern::op::Or>(
         OutputVector{transpose_activations_m, reshape_activations_m, direct_activation_m});
 
-    auto weights_const_m = wrap_type<ov::op::v0::Constant>(pattern::shape_matches("[?, ?, 1, 1]") ||
-                                                           pattern::shape_matches("[?, ?, ?, 1, 1]"));
-    auto weights_param_m = wrap_type<ov::op::v0::Parameter>(pattern::shape_matches("[?, ?, 1, 1]") ||
-                                                            pattern::shape_matches("[?, ?, ?, 1, 1]"));
+    // [O, I, 1, 1] weights, or [O, G, S, 1, 1] group weights
+    const auto shape_1x1 = pattern::shape_matches("[?, ?, 1, 1]") || pattern::shape_matches("[?, ?, ?, 1, 1]");
+    auto weights_const_m = wrap_type<ov::op::v0::Constant>(shape_1x1);
+    auto weights_param_m = wrap_type<ov::op::v0::Parameter>(shape_1x1);
     auto weights_m = std::make_shared<ov::pass::pattern::op::Or>(OutputVector{weights_const_m, weights_param_m});
     auto weight_convert_m = ov::pass::pattern::wrap_type<ov::op::v0::Convert>({weights_m});
     auto weights_scales_m = ov::pass::pattern::wrap_type<ov::op::v0::Constant>();
@@ -61,12 +72,24 @@ ov::pass::ConvertWeightCompressedConv1x1ToMatmul::ConvertWeightCompressedConv1x1
     // Make zp subtraction optional to account for symmetrical quantization cases
     auto weight_dequantized_m =
         std::make_shared<ov::pass::pattern::op::Or>(OutputVector{weight_convert_m, weight_subtract_m});
-    auto weight_mult_m = ov::pass::pattern::wrap_type<ov::op::v1::Multiply>({weight_dequantized_m, weights_scales_m});
-    auto weight_reshape_m =
-        ov::pass::pattern::wrap_type<ov::op::v1::Reshape>({weight_mult_m, ov::pass::pattern::any_input()});
+    auto weight_mult_m =
+        ov::pass::pattern::wrap_type<ov::op::v1::Multiply>({weight_dequantized_m, weights_scales_m}, shape_1x1);
+    // The weight Reshape may only merge the group dimensions: [O, G, S, 1, 1] -> [O, G * S, 1, 1]
+    const auto merges_group_dims = [](const Output<Node>& output) {
+        const auto& grouped_shape = output.get_node()->get_input_partial_shape(0);
+        return grouped_shape.rank() == 5 && grouped_shape[0] == output.get_partial_shape()[0];
+    };
+    auto weight_reshape_m = ov::pass::pattern::wrap_type<ov::op::v1::Reshape>(
+        {weight_mult_m, ov::pass::pattern::any_input()},
+        pattern::shape_matches("[?, ?, 1, 1]") && pattern::op::Predicate(merges_group_dims, "merges_group_dims"));
     auto weight_input_m = std::make_shared<ov::pass::pattern::op::Or>(OutputVector{weight_mult_m, weight_reshape_m});
-    auto conv1x1_m =
-        ov::pass::pattern::wrap_type<ov::op::v1::Convolution>({a_m, weight_input_m}, ov::pass::pattern::rank_equals(4));
+    // MatMul keeps the spatial dimensions of the activation, so the Convolution must keep them too: a 1x1 filter (see
+    // weight_input_m) with unit strides and no padding (dilations have no effect on a 1x1 kernel)
+    auto conv1x1_m = ov::pass::pattern::wrap_type<ov::op::v1::Convolution>({a_m, weight_input_m},
+                                                                           ov::pass::pattern::rank_equals(4),
+                                                                           {{"strides", std::vector<int64_t>{1, 1}},
+                                                                            {"pads_begin", std::vector<int64_t>{0, 0}},
+                                                                            {"pads_end", std::vector<int64_t>{0, 0}}});
 
     ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
@@ -152,21 +175,27 @@ ov::pass::ConvertWeightCompressedConv1x1ToMatmul::ConvertWeightCompressedConv1x1
             return false;
         }
 
-        // If two transpose nodes are present, confirm they match each other
-        if (has_input_transpose && consumer_transpose != nullptr) {
-            auto a_order = ov::as_type_ptr<ov::op::v0::Constant>(pattern_map.at(a_order_m).get_node_shared_ptr());
+        // MatMul contracts the last dimension of its activation and keeps the order of the others, so its output is
+        // the Convolution output transposed by matmul_order: NCHW->NHWC, or the inverse of the input Transpose.
+        const std::vector<int64_t> nchw_to_nhwc{0, 2, 3, 1};
+        auto matmul_order = nchw_to_nhwc;
+        if (has_input_transpose) {
+            auto a_order =
+                ov::as_type_ptr<ov::op::v0::Constant>(pattern_map.at(transpose_order_m).get_node_shared_ptr());
             const auto a_order_value = a_order->cast_vector<int64_t>();
+            for (size_t i = 0; i < a_order_value.size(); ++i) {
+                matmul_order.at(static_cast<size_t>(a_order_value[i])) = static_cast<int64_t>(i);
+            }
+        }
+        if (consumer_transpose != nullptr) {
+            // The absorbed consumer Transpose must produce the layout of the MatMul output
             auto c_order = ov::as_type_ptr<ov::op::v0::Constant>(consumer_transpose->get_input_node_shared_ptr(1));
-            if (c_order == nullptr) {
+            if (c_order == nullptr || c_order->cast_vector<int64_t>() != matmul_order) {
                 return false;
             }
-            const auto c_order_value = c_order->cast_vector<int64_t>();
-            OPENVINO_ASSERT(a_order_value.size() == c_order_value.size());
-            for (size_t i = 0; i < a_order_value.size(); ++i) {
-                if (c_order_value[a_order_value[i]] != static_cast<int64_t>(i)) {
-                    return false;
-                }
-            }
+        } else if (matmul_order != nchw_to_nhwc) {
+            // The NCHW output is restored below by an NHWC->NCHW Transpose
+            return false;
         }
 
         auto reshape_const_to_2d = [](std::shared_ptr<ov::Node> node) {

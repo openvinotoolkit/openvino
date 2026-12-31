@@ -11,6 +11,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
@@ -575,5 +576,232 @@ TEST_F(ConvertWeightCompressedConv1x1ToMatmulTest_ReshapeConsumerSpatial, conv1x
 
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{reshape}, ov::ParameterVector{input});
     }
+}
+
+namespace {
+// Weight-compressed Convolution (i8 weights with zero point and scale) with an optional Transpose or Reshape on its
+// activation and on its output.
+struct CompressedConvParams {
+    enum class Op { None, Transpose, Reshape };
+
+    std::string name;
+    ov::Shape input_shape;
+    ov::Shape weights_shape;  // [O, I, 1, 1], or [O, G, S, 1, 1] reshaped to filter_shape
+    ov::Shape filter_shape;
+    ov::Strides strides{1, 1};
+    ov::CoordinateDiff pads{0, 0};  // pads_begin == pads_end
+    ov::Strides dilations{1, 1};
+    Op input_op = Op::None;
+    std::vector<int64_t> input_pattern;
+    Op output_op = Op::None;
+    std::vector<int64_t> output_pattern;
+
+    CompressedConvParams(std::string name, ov::Shape input_shape, ov::Shape weights_shape)
+        : name(std::move(name)),
+          input_shape(std::move(input_shape)),
+          weights_shape(std::move(weights_shape)) {}
+
+    CompressedConvParams& with_input(Op op, std::vector<int64_t> pattern) {
+        input_op = op;
+        input_pattern = std::move(pattern);
+        return *this;
+    }
+    CompressedConvParams& with_output(Op op, std::vector<int64_t> pattern) {
+        output_op = op;
+        output_pattern = std::move(pattern);
+        return *this;
+    }
+    CompressedConvParams& with_filter_reshape(ov::Shape shape) {
+        filter_shape = std::move(shape);
+        return *this;
+    }
+    CompressedConvParams& with_strides(ov::Strides value) {
+        strides = std::move(value);
+        return *this;
+    }
+    CompressedConvParams& with_pads(ov::CoordinateDiff value) {
+        pads = std::move(value);
+        return *this;
+    }
+    CompressedConvParams& with_dilations(ov::Strides value) {
+        dilations = std::move(value);
+        return *this;
+    }
+};
+
+void PrintTo(const CompressedConvParams& params, std::ostream* os) {
+    *os << params.name;
+}
+
+// Convert(i8 weights) - Convert(zero point) -> Multiply(scale), with one zero point and scale per output channel (per
+// output channel and group for 5D weights). The weight values vary so that a wrong rewrite changes the output values.
+std::shared_ptr<ov::Node> make_dequantized_weights(const ov::Shape& weights_shape) {
+    std::vector<int64_t> values(ov::shape_size(weights_shape));
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = static_cast<int64_t>(i % 7) - 3;
+    }
+    ov::Shape quantization_shape(weights_shape.size(), 1);
+    quantization_shape[0] = weights_shape[0];
+    if (weights_shape.size() == 5) {
+        quantization_shape[1] = weights_shape[1];
+    }
+    auto weights = ov::op::v0::Constant::create(ov::element::i8, weights_shape, values);
+    auto weights_convert = std::make_shared<ov::op::v0::Convert>(weights, ov::element::f32);
+    auto zero_point = ov::op::v0::Constant::create(ov::element::i8, quantization_shape, {1});
+    auto zero_point_convert = std::make_shared<ov::op::v0::Convert>(zero_point, ov::element::f32);
+    auto subtract = std::make_shared<ov::op::v1::Subtract>(weights_convert, zero_point_convert);
+    auto scale = ov::op::v0::Constant::create(ov::element::f32, quantization_shape, {0.5f});
+    return std::make_shared<ov::op::v1::Multiply>(subtract, scale);
+}
+
+std::shared_ptr<ov::Node> make_layout_op(CompressedConvParams::Op op,
+                                         const std::shared_ptr<ov::Node>& input,
+                                         const std::vector<int64_t>& pattern) {
+    if (op == CompressedConvParams::Op::None) {
+        return input;
+    }
+    auto pattern_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{pattern.size()}, pattern);
+    if (op == CompressedConvParams::Op::Transpose) {
+        return std::make_shared<ov::op::v1::Transpose>(input, pattern_const);
+    }
+    return std::make_shared<ov::op::v1::Reshape>(input, pattern_const, true);
+}
+
+std::shared_ptr<ov::Model> gen_compressed_conv_model(const CompressedConvParams& p) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, p.input_shape);
+    auto filter = make_dequantized_weights(p.weights_shape);
+    if (!p.filter_shape.empty()) {
+        auto filter_shape =
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{p.filter_shape.size()}, p.filter_shape);
+        filter = std::make_shared<ov::op::v1::Reshape>(filter, filter_shape, false);
+    }
+    auto conv = std::make_shared<ov::op::v1::Convolution>(make_layout_op(p.input_op, input, p.input_pattern),
+                                                          filter,
+                                                          p.strides,
+                                                          p.pads,
+                                                          p.pads,
+                                                          p.dilations);
+    auto output = make_layout_op(p.output_op, conv, p.output_pattern);
+    return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
+}
+
+// MatMul that replaces the Convolution and its output Transpose: the activation (an NCHW input is transposed to NHWC
+// first) times the dequantized [O, I] weights.
+std::shared_ptr<ov::Model> gen_compressed_matmul_ref(const ov::Shape& input_shape,
+                                                     bool nchw_input,
+                                                     const ov::Shape& weights_shape) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
+    std::shared_ptr<ov::Node> activation = input;
+    if (nchw_input) {
+        auto order = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{4}, {0, 2, 3, 1});
+        activation = std::make_shared<ov::op::v1::Transpose>(input, order);
+    }
+    auto matmul =
+        std::make_shared<ov::op::v0::MatMul>(activation, make_dequantized_weights(weights_shape), false, true);
+    return std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
+}
+
+std::vector<CompressedConvParams> get_output_mismatch_params() {
+    using Op = CompressedConvParams::Op;
+    const std::vector<int64_t> nchw_to_nhwc{0, 2, 3, 1};
+    return {
+        // Padding grows the spatial dimensions of the Convolution output, the MatMul keeps those of its input
+        CompressedConvParams("padded_conv", {1, 2, 2, 2}, {2, 2, 1, 1})
+            .with_pads({3, 0})
+            .with_output(Op::Transpose, nchw_to_nhwc),
+        CompressedConvParams("padded_conv_nhwc_input", {1, 2, 2, 2}, {2, 2, 1, 1})
+            .with_input(Op::Transpose, {0, 3, 1, 2})
+            .with_pads({3, 0})
+            .with_output(Op::Transpose, nchw_to_nhwc),
+        CompressedConvParams("padded_conv_output_reshape", {1, 2, 1, 1}, {1, 2, 1, 1})
+            .with_pads({3, 0})
+            .with_output(Op::Reshape, {0, -1}),
+        // Strides shrink the spatial dimensions of the Convolution output
+        CompressedConvParams("strided_conv", {1, 2, 2, 2}, {2, 2, 1, 1})
+            .with_strides({2, 1})
+            .with_output(Op::Transpose, nchw_to_nhwc),
+        // The output Transpose does not give the NHWC layout of the MatMul output
+        CompressedConvParams("output_transpose_not_nhwc", {1, 2, 2, 3}, {2, 2, 1, 1})
+            .with_output(Op::Transpose, {0, 1, 3, 2}),
+        // The input Transpose does not move the channels to the last dimension, which the MatMul contracts
+        CompressedConvParams("input_transpose_last_dim_not_channel", {1, 2, 3, 2}, {2, 2, 1, 1})
+            .with_input(Op::Transpose, {0, 1, 3, 2})
+            .with_output(Op::Transpose, {0, 1, 3, 2}),
+        // With an output Reshape, the same input Transpose must not be taken as a plain NCHW activation either
+        CompressedConvParams("input_transpose_last_dim_not_channel_output_reshape", {1, 2, 3, 2}, {2, 2, 1, 1})
+            .with_input(Op::Transpose, {0, 1, 3, 2})
+            .with_output(Op::Reshape, {0, -1}),
+        // The NWHC MatMul output is not NCHW after the NHWC to NCHW Transpose that restores the Convolution layout
+        CompressedConvParams("nwhc_input", {1, 3, 2, 2}, {2, 2, 1, 1}).with_input(Op::Transpose, {0, 3, 2, 1}),
+        CompressedConvParams("nwhc_input_output_reshape", {1, 3, 2, 2}, {2, 2, 1, 1})
+            .with_input(Op::Transpose, {0, 3, 2, 1})
+            .with_output(Op::Reshape, {0, -1}),
+        // The weight Reshape builds a 3x3 filter
+        CompressedConvParams("grouped_weights_to_3x3_filter", {1, 2, 5, 5}, {18, 1, 2, 1, 1})
+            .with_filter_reshape({2, 2, 3, 3})
+            .with_output(Op::Transpose, nchw_to_nhwc),
+        // The weight Reshape changes the number of output channels
+        CompressedConvParams("grouped_weights_change_output_channels", {4, 2}, {1, 2, 2, 1, 1})
+            .with_input(Op::Reshape, {-1, 2, 1, 1})
+            .with_filter_reshape({2, 2, 1, 1})
+            .with_output(Op::Reshape, {-1, 2}),
+    };
+}
+}  // namespace
+
+// The MatMul keeps the spatial dimensions and the layout of its activation, so the Convolution must stay when the
+// Convolution attributes, the weight Reshape or the Transposes around it would give another output shape or other
+// values. The accuracy check compares the output with the one of the original model.
+class ConvertWeightCompressedConv1x1ToMatmulTest_BlockedOutputMismatch
+    : public TransformationTestsF,
+      public WithParamInterface<CompressedConvParams> {
+public:
+    static std::string get_test_case_name(const testing::TestParamInfo<CompressedConvParams>& obj) {
+        return obj.param.name;
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        comparator.enable(FunctionsComparator::ACCURACY);
+        model = gen_compressed_conv_model(GetParam());
+        manager.register_pass<ov::pass::ConvertWeightCompressedConv1x1ToMatmul>();
+    }
+};
+
+TEST_P(ConvertWeightCompressedConv1x1ToMatmulTest_BlockedOutputMismatch, CompareFunctions) {}
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         ConvertWeightCompressedConv1x1ToMatmulTest_BlockedOutputMismatch,
+                         ::testing::ValuesIn(get_output_mismatch_params()),
+                         ConvertWeightCompressedConv1x1ToMatmulTest_BlockedOutputMismatch::get_test_case_name);
+
+// Converted cases: the MatMul gives the output shape and values of the Convolution and its output Transpose.
+class ConvertWeightCompressedConv1x1ToMatmulTest_Converted : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+        comparator.enable(FunctionsComparator::ACCURACY);
+        manager.register_pass<ov::pass::ConvertWeightCompressedConv1x1ToMatmul>();
+    }
+};
+
+// Dilations have no effect on a 1x1 kernel
+TEST_F(ConvertWeightCompressedConv1x1ToMatmulTest_Converted, dilated_conv) {
+    model = gen_compressed_conv_model(CompressedConvParams("dilated_conv", {1, 2, 2, 3}, {3, 2, 1, 1})
+                                          .with_dilations({2, 2})
+                                          .with_output(CompressedConvParams::Op::Transpose, {0, 2, 3, 1}));
+    model_ref = gen_compressed_matmul_ref({1, 2, 2, 3}, true, {3, 2});
+}
+
+// The output Transpose is the inverse of the input Transpose, so the MatMul output keeps the NWHC input layout
+TEST_F(ConvertWeightCompressedConv1x1ToMatmulTest_Converted, nwhc_input_inverse_output_transpose) {
+    model = gen_compressed_conv_model(
+        CompressedConvParams("nwhc_input_inverse_output_transpose", {1, 3, 2, 2}, {3, 2, 1, 1})
+            .with_input(CompressedConvParams::Op::Transpose, {0, 3, 2, 1})
+            .with_output(CompressedConvParams::Op::Transpose, {0, 3, 2, 1}));
+    model_ref = gen_compressed_matmul_ref({1, 3, 2, 2}, false, {3, 2});
 }
 }  // namespace ov::test
