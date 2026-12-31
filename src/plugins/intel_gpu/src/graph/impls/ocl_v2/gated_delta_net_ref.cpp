@@ -4,6 +4,8 @@
 
 #include "gated_delta_net_ref.hpp"
 
+#include <algorithm>
+
 #include "intel_gpu/primitives/gated_delta_net.hpp"
 #include "primitive_ocl_base.hpp"
 #include "utils/kernel_generator.hpp"
@@ -12,6 +14,8 @@ namespace ov::intel_gpu::ocl {
 namespace {
 
 constexpr size_t v_block_size = 4;
+// Tokens that a work group of the opt stage reads and shares at a time.
+constexpr size_t token_batch = 16;
 
 size_t get_subgroup_size(gpu_arch arch) {
     switch (arch) {
@@ -28,11 +32,40 @@ size_t get_subgroup_size(gpu_arch arch) {
     }
 }
 
+// Whether the opt stage, which a work group runs on several tokens at a time, supports the head sizes. The V columns have
+// to fill at least two subgroups, which share the inputs.
+bool supports_opt_stage(const RuntimeParams& params) {
+    const auto& k_head_dim = params.get_input_layout(0).get_partial_shape()[3];
+    const auto& v_head_dim = params.get_input_layout(2).get_partial_shape()[3];
+    return k_head_dim == 128 && v_head_dim.is_static() && v_head_dim.get_length() % (2 * v_block_size) == 0;
+}
+
+// The larger work groups of the opt stage start later, which pays off from about one full batch of tokens: decode, also of
+// a few tokens at a time, stays on the ref stage.
+bool uses_opt_stage(const RuntimeParams& params) {
+    return supports_opt_stage(params) && params.get_input_layout(0).get_partial_shape()[1].get_length() >= static_cast<int64_t>(token_batch);
+}
+
+// Subgroups per work group of the opt stage.
+size_t get_group_subgroups(const RuntimeParams& params) {
+    // Fastest on Xe-HPG (32 subgroups of 8), Xe2 and Xe3 (16 of 16).
+    const auto& info = params.get_device_info();
+    const size_t work_group_size = std::min<size_t>(256, info.max_work_group_size);
+    size_t subgroups = work_group_size / get_subgroup_size(info.arch);
+    const auto v_blocks = params.get_input_layout(2).get_partial_shape()[3].get_length() / v_block_size;
+    while (v_blocks % subgroups != 0) {
+        subgroups /= 2;
+    }
+    return subgroups;
+}
+
 class GatedDeltaNetRefGenerator : public KernelGenerator {
 public:
-    GatedDeltaNetRefGenerator() : KernelGenerator("gated_delta_net_ref") {}
+    GatedDeltaNetRefGenerator() : GatedDeltaNetRefGenerator("gated_delta_net_ref") {}
 
 protected:
+    explicit GatedDeltaNetRefGenerator(std::string_view kernel_name) : KernelGenerator(kernel_name) {}
+
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = KernelGenerator::get_jit_constants(params);
         auto desc = params.typed_desc<gated_delta_net>();
@@ -136,19 +169,50 @@ protected:
     }
 };
 
+class GatedDeltaNetOptGenerator : public GatedDeltaNetRefGenerator {
+public:
+    GatedDeltaNetOptGenerator() : GatedDeltaNetRefGenerator("gated_delta_net_opt") {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = GatedDeltaNetRefGenerator::get_jit_constants(params);
+        jit.make("GROUP_SUBGROUPS", get_group_subgroups(params));
+        jit.make("TOKEN_BATCH", token_batch);
+        return jit;
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[set_ref_dispatch = GatedDeltaNetRefGenerator::get_dispatch_data_func()](const RuntimeParams& params,
+                                                                                                         KernelData& kd,
+                                                                                                         ImplRuntimeParams* rt_params) {
+            set_ref_dispatch(params, kd, rt_params);
+            kd.params.workGroups.local[2] *= get_group_subgroups(params);
+        }};
+    }
+};
+
 class GatedDeltaNetRefImpl : public PrimitiveImplOCL {
 public:
     DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::GatedDeltaNetRefImpl)
 
     Stage::Ptr gated_delta_net = make_stage<GatedDeltaNetRefGenerator>();
+    Stage::Ptr gated_delta_net_opt = make_stage<GatedDeltaNetOptGenerator>();
 
     GatedDeltaNetRefImpl() : PrimitiveImplOCL(GatedDeltaNetRef::get_type_info_static()) {}
     GatedDeltaNetRefImpl(const program_node& node, const RuntimeParams& params) : GatedDeltaNetRefImpl() {
         add_stage(gated_delta_net, params);
+        if (params.is_dynamic() ? supports_opt_stage(params) : uses_opt_stage(params)) {
+            add_stage(gated_delta_net_opt, params);
+        }
     }
 
     [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
         return make_deep_copy<GatedDeltaNetRefImpl>(this);
+    }
+
+    // Indices in the order of make_stage().
+    [[nodiscard]] std::vector<size_t> get_stages_execution_order(const RuntimeParams& params) const override {
+        return {has_stage(gated_delta_net_opt) && uses_opt_stage(params) ? size_t{1} : size_t{0}};
     }
 };
 

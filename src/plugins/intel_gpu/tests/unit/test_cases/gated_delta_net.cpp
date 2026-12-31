@@ -193,13 +193,16 @@ struct gated_delta_net_gpu_test : public ::testing::TestWithParam<gated_delta_ne
                                                                     cldnn::memory::ptr state_mem,
                                                                     cldnn::memory::ptr g_mem,
                                                                     cldnn::memory::ptr beta_mem,
-                                                                    const bool is_caching_test) {
+                                                                    const bool is_caching_test,
+                                                                    cldnn::network::ptr net) {
         auto& engine = get_test_engine();
 
         ExecutionConfig config = get_test_default_config(engine);
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
 
-        cldnn::network::ptr net = get_network(engine, topo, config, get_test_stream_ptr(), is_caching_test);
+        if (!net) {
+            net = get_network(engine, topo, config, get_test_stream_ptr(), is_caching_test);
+        }
 
         net->set_input_data("q", q_mem);
         net->set_input_data("k", k_mem);
@@ -214,7 +217,7 @@ struct gated_delta_net_gpu_test : public ::testing::TestWithParam<gated_delta_ne
     }
 
     template <typename T>
-    void execute_t(gated_delta_net_test_params& p, data_types data_type, float tolerance, const bool is_caching_test = false) {
+    void execute_t(gated_delta_net_test_params& p, data_types data_type, float tolerance, const bool is_caching_test, cldnn::network::ptr& net) {
         const auto batch = p.batch;
         const auto t = p.t;
         const auto qk_num_heads = p.num_heads;
@@ -251,7 +254,8 @@ struct gated_delta_net_gpu_test : public ::testing::TestWithParam<gated_delta_ne
         auto input_q = rg.generate_random_1d<T>(ov::shape_size(q_mem->get_layout().get_shape()), -1, 1, 256);
         auto input_k = rg.generate_random_1d<T>(ov::shape_size(k_mem->get_layout().get_shape()), -1, 1, 256);
         auto input_v = rg.generate_random_1d<T>(ov::shape_size(v_mem->get_layout().get_shape()), -1, 1, 256);
-        auto input_g = rg.generate_random_1d<T>(ov::shape_size(g_mem->get_layout().get_shape()), -1, 1, 256);
+        // exp(g) <= 1 decays the state, otherwise it would outgrow the tolerance on longer sequences.
+        auto input_g = rg.generate_random_1d<T>(ov::shape_size(g_mem->get_layout().get_shape()), -1, 0, 256);
         auto input_beta = rg.generate_random_1d<T>(ov::shape_size(beta_mem->get_layout().get_shape()), 0, 1, 256);
         auto input_state = rg.generate_random_1d<T>(ov::shape_size(state_mem->get_layout().get_shape()), -1, 1, 256);
 
@@ -262,7 +266,12 @@ struct gated_delta_net_gpu_test : public ::testing::TestWithParam<gated_delta_ne
         load_input(g_mem, 4, input_g);
         load_input(beta_mem, 5, input_beta);
         // execute networks
-        auto [mem_opt_ptr, net_opt_ptr] = run_network(opt_topo, q_mem, k_mem, v_mem, state_mem, g_mem, beta_mem, is_caching_test);
+        auto [mem_opt_ptr, net_opt_ptr] = run_network(opt_topo, q_mem, k_mem, v_mem, state_mem, g_mem, beta_mem, is_caching_test, net);
+        net = net_opt_ptr;
+        const auto gdn_inst = net_opt_ptr->get_primitive("gated_delta_net");
+        const auto executed_kernels = gdn_inst->get_impl()->get_kernels_dump_info(*gdn_inst->get_impl_params()).get_entries();
+        // Fewer tokens than one batch of the opt stage stay on the ref stage
+        ASSERT_EQ(executed_kernels.find("gated_delta_net_opt") != std::string::npos, head_size == 128 && t >= 16) << "executed kernels: " << executed_kernels;
         std::vector<T> ref_output(batch * t * v_num_heads * head_size);
         run_reference<T>(input_q, input_k, input_v, input_g, input_beta, 1 / sqrt(this->K), input_state, ref_output);
         // validate results
@@ -284,16 +293,15 @@ struct gated_delta_net_gpu_test : public ::testing::TestWithParam<gated_delta_ne
         }
     }
 
-    void execute(gated_delta_net_test_params& p, const bool is_caching_test = false) {
+    void execute(gated_delta_net_test_params& p, const bool is_caching_test, cldnn::network::ptr& net) {
         auto cldnn_precision = cldnn::element_type_to_data_type(p.precision);
-        float tolerance = 0.02f;
         if (p.precision == ov::element::f16) {
-            execute_t<ov::float16>(p, cldnn_precision, tolerance, is_caching_test);
+            execute_t<ov::float16>(p, cldnn_precision, 1e-3f, is_caching_test, net);
             return;
         }
 
         if (p.precision == ov::element::f32) {
-            execute_t<float>(p, cldnn_precision, 1e-4f, is_caching_test);
+            execute_t<float>(p, cldnn_precision, 1e-4f, is_caching_test, net);
             return;
         }
 
@@ -324,8 +332,29 @@ struct gated_delta_net_gpu_test : public ::testing::TestWithParam<gated_delta_ne
 
 TEST_P(gated_delta_net_gpu_test, basic) {
     auto p = GetParam();
-    execute(p, p.is_caching_test);
+    cldnn::network::ptr net;
+    execute(p, p.is_caching_test, net);
 }
+
+struct gated_delta_net_stages_gpu_test : public gated_delta_net_gpu_test {};
+
+// A prompt, one token and another prompt in the same network: the ref and opt stages take turns.
+TEST_P(gated_delta_net_stages_gpu_test, take_turns) {
+    auto p = GetParam();
+    cldnn::network::ptr net;
+    for (const int32_t tokens : {p.t, 1, p.t}) {
+        p.t = tokens;
+        T = tokens;
+        execute(p, p.is_caching_test, net);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_gated_delta_net_gpu_test,
+                         gated_delta_net_stages_gpu_test,
+                         ::testing::Values(gated_delta_net_test_params{1, 37, 2, 4, 128, ov::element::f16},
+                                           gated_delta_net_test_params{1, 37, 2, 4, 128, ov::element::f32},
+                                           gated_delta_net_test_params{1, 37, 2, 4, 128, ov::element::f16, true}),
+                         gated_delta_net_gpu_test::PrintToStringParamName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_gated_delta_net_gpu_test,
                          gated_delta_net_gpu_test,
@@ -334,16 +363,23 @@ INSTANTIATE_TEST_SUITE_P(smoke_gated_delta_net_gpu_test,
                              gated_delta_net_test_params{1, 1, 2, 2, 16, ov::element::f16},
                              gated_delta_net_test_params{1, 8, 2, 2, 16, ov::element::f16},
                              gated_delta_net_test_params{2, 8, 2, 2, 16, ov::element::f16},
+                             gated_delta_net_test_params{1, 1, 2, 2, 128, ov::element::f16},
                              gated_delta_net_test_params{1, 8, 2, 2, 128, ov::element::f16},
                              gated_delta_net_test_params{2, 8, 2, 2, 128, ov::element::f16},
                              gated_delta_net_test_params{1, 8, 4, 4, 128, ov::element::f16},
+                             gated_delta_net_test_params{1, 16, 2, 2, 128, ov::element::f16},
+                             gated_delta_net_test_params{2, 37, 2, 4, 128, ov::element::f16},
                              gated_delta_net_test_params{1, 1, 2, 2, 16, ov::element::f32},
                              gated_delta_net_test_params{1, 8, 2, 2, 16, ov::element::f32},
                              gated_delta_net_test_params{2, 8, 2, 2, 16, ov::element::f32},
+                             gated_delta_net_test_params{1, 1, 2, 2, 128, ov::element::f32},
                              gated_delta_net_test_params{1, 8, 2, 2, 128, ov::element::f32},
                              gated_delta_net_test_params{2, 8, 2, 2, 128, ov::element::f32},
                              gated_delta_net_test_params{1, 8, 4, 4, 128, ov::element::f32},
-                             gated_delta_net_test_params{1, 1, 2, 2, 16, ov::element::f16, true}),
+                             gated_delta_net_test_params{1, 16, 2, 2, 128, ov::element::f32},
+                             gated_delta_net_test_params{2, 37, 2, 4, 128, ov::element::f32},
+                             gated_delta_net_test_params{1, 1, 2, 2, 16, ov::element::f16, true},
+                             gated_delta_net_test_params{1, 16, 2, 2, 128, ov::element::f16, true}),
                          gated_delta_net_gpu_test::PrintToStringParamName);
 
 }  // namespace
