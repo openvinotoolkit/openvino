@@ -308,7 +308,7 @@ ov::Output<ov::Node> resize_cubic_exclude_outside(const ov::frontend::onnx::Node
                                                    element,
                                                    is_size,
                                                    attrs.coordinate_transformation_mode,
-                                                   attrs.cube_coeff);
+                                                   static_cast<float>(attrs.cube_coeff));
     }
     return result;
 }
