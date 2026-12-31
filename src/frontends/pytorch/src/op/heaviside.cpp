@@ -35,8 +35,8 @@ OutputVector translate_heaviside(const NodeContext& context) {
     const auto is_self_equal = context.mark_node(std::make_shared<v1::Equal>(input, input));
 
     auto result = context.mark_node(std::make_shared<v1::Select>(is_positive, one, zero));
-    result = context.mark_node(std::make_shared<v1::Select>(is_zero, values, result));
     result = context.mark_node(std::make_shared<v1::Select>(is_self_equal, result, zero));
+    result = context.mark_node(std::make_shared<v1::Select>(is_zero, values, result));
 
     if (!context.input_is_none(2)) {
         context.mutate_input(2, result);
