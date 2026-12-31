@@ -98,14 +98,11 @@ def main():
         logger.info("Parsing input parameters")
         args, is_network_compiled = parse_and_check_command_line()
 
-        command_line_arguments = get_command_line_arguments(sys.argv)
         if args.report_type:
+            command_line_arguments = get_command_line_arguments(sys.argv)
             _statistics_class = JsonStatisticsReport if args.json_stats else CsvStatisticsReport
             statistics = _statistics_class(StatisticsReport.Config(args.report_type, args.report_folder))
             statistics.add_parameters(StatisticsReport.Category.COMMAND_LINE_PARAMETERS, command_line_arguments)
-
-        def is_flag_set_in_command_line(flag):
-            return any(x.strip('-') == flag for x, y in command_line_arguments)
 
         # When number_iterations is explicitly set to 0 (via -niter 0 or --number_iterations 0),
         # compile the model and exit without running inference. The default is None, so == 0
@@ -155,7 +152,7 @@ def main():
             perf_hint = properties.hint.PerformanceMode.THROUGHPUT
             supported_properties = benchmark.core.get_property(device, properties.supported_properties())
             if properties.hint.performance_mode() in supported_properties:
-                if is_flag_set_in_command_line('hint'):
+                if args.perf_hint:
                     if args.perf_hint == "throughput" or args.perf_hint == "tput":
                         perf_hint = properties.hint.PerformanceMode.THROUGHPUT
                     elif args.perf_hint == "latency":
@@ -218,13 +215,13 @@ def main():
             ## high-level performance modes
             set_performance_hint(device)
 
-            if is_flag_set_in_command_line('nireq'):
+            if args.number_infer_requests:
                 config[device][properties.hint.num_requests()] = str(args.number_infer_requests)
 
             ## Set performance counter
-            if is_flag_set_in_command_line('pc'):
+            if args.perf_counts is not None:
                 ## set to user defined value
-                config[device][properties.enable_profiling()] = True if args.perf_counts else False
+                config[device][properties.enable_profiling()] = args.perf_counts
             elif properties.enable_profiling() in config[device].keys() and config[device][properties.enable_profiling()] == True:
                 logger.warning(f"Performance counters for {device} device is turned on. " +
                                "To print results use -pc option.")
@@ -236,14 +233,13 @@ def main():
                 logger.warning(f"Turn on performance counters for {device} device " +
                                "due to execution graph dumping.")
                 config[device][properties.enable_profiling()] = True
-            elif is_flag_set_in_command_line('pcsort'):
-                ## set to default value
+            elif args.perf_counts_sort:
                 logger.warning(f"Turn on performance counters for {device} device " +
                                f"since pcsort value is {args.perf_counts_sort}.")
-                config[device][properties.enable_profiling()] = True if args.perf_counts_sort else False
+                config[device][properties.enable_profiling()] = True
             else:
                 ## set to default value
-                config[device][properties.enable_profiling()] = args.perf_counts
+                config[device][properties.enable_profiling()] = False
             perf_counts = True if config[device][properties.enable_profiling()] == True else perf_counts
 
             ## insert or append property into hw device properties list
@@ -342,11 +338,11 @@ def main():
                         update_configs(CPU_DEVICE_NAME, property_name, property_value)
                 return
 
-            if args.number_threads and is_flag_set_in_command_line("nthreads"):
+            if args.number_threads:
                 # limit threading for CPU portion of inference
                 set_nthreads_pin(properties.inference_num_threads(), str(args.number_threads))
 
-            if is_flag_set_in_command_line('pin'):
+            if args.infer_threads_pinning is not None:
                 ## set for CPU to user defined value
                 set_nthreads_pin(properties.hint.enable_cpu_pinning(), args.infer_threads_pinning)
 
@@ -374,7 +370,7 @@ def main():
             device_config["ALLOW_AUTO_BATCHING"] = False
 
         topology_name = ""
-        load_from_file_enabled = is_flag_set_in_command_line('load_from_file') or is_flag_set_in_command_line('lfile')
+        load_from_file_enabled = hasattr(args, 'load_from_file')
         if load_from_file_enabled and not is_network_compiled:
             if args.mean_values or args.scale_values:
                 raise RuntimeError("--mean_values and --scale_values aren't supported with --load_from_file. "

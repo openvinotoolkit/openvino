@@ -177,7 +177,7 @@ def parse_args():
                       help="Optional. Path to a folder where statistics report is stored.")
     args.add_argument('-json_stats', '--json_stats', type=str2bool, required=False, default=False, nargs='?', const=True,
                       help="Optional. Enables JSON-based statistics output (by default reporting system will use CSV format). Should be used together with -report_folder option.")
-    stat.add_argument('-pc', '--perf_counts', type=str2bool, required=False, default=False, nargs='?', const=True,
+    stat.add_argument('-pc', '--perf_counts', type=str2bool, required=False, default=None, nargs='?', const=True,
                       help='Optional. Report performance counters.', )
     stat.add_argument('-pcsort', '--perf_counts_sort', type=str, required=False, default="",
                       choices=['no_sort', 'sort', 'simple_sort'],
