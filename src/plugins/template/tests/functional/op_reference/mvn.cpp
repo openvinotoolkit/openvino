@@ -174,7 +174,21 @@ INSTANTIATE_TEST_SUITE_P(
                 std::vector<float>{-1.5491934,  -1.161895, -0.7745967, -0.38729835, 0.,         0.38729835,  0.7745967,
                                    1.161895,    1.5491934, -1.5491934, -1.161895,   -0.7745967, -0.38729835, 0.,
                                    0.38729835,  0.7745967, 1.161895,   1.5491934,   -1.5491934, -1.161895,   -0.7745967,
-                                   -0.38729835, 0.,        0.38729835, 0.7745967,   1.161895,   1.5491934}})),
+                                   -0.38729835, 0.,        0.38729835, 0.7745967,   1.161895,   1.5491934}}),
+        // empty input, variance=false
+        MVN1Params(reference_tests::Tensor{{2, 0}, ov::element::f32, std::vector<float>{}},
+                   {1},
+                   false,
+                   false,
+                   1e-9,
+                   reference_tests::Tensor{{2, 0}, ov::element::f32, std::vector<float>{}}),
+        // empty input, variance=true
+        MVN1Params(reference_tests::Tensor{{2, 0}, ov::element::f32, std::vector<float>{}},
+                   {1},
+                   false,
+                   true,
+                   1e-9,
+                   reference_tests::Tensor{{2, 0}, ov::element::f32, std::vector<float>{}})),
     ReferenceMVN1LayerTest::getTestCaseName);
 
 // ------------------------------ V6 ------------------------------
