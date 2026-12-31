@@ -154,8 +154,12 @@ struct simple_attached_memory : memory {
 
     void* lock(const stream& /* stream */, mem_lock_type /* type */) override { return _pointer; }
     void unlock(const stream& /* stream */) override {}
-    event::ptr fill(stream& /* stream */, unsigned char, const std::vector<event::ptr>&, bool) override { return nullptr; }
-    event::ptr fill(stream& /* stream */, const std::vector<event::ptr>&, bool) override { return nullptr; }
+    event::ptr fill(stream& /* stream */, unsigned char /*pattern*/, const std::vector<event::ptr>& /*dep_events*/, bool /*blocking*/) override {
+        return nullptr;
+    }
+    event::ptr fill(stream& /* stream */, const std::vector<event::ptr>& /*dep_events*/, bool /*blocking*/) override {
+        return nullptr;
+    }
     shared_mem_params get_internal_params(runtime_types rt_type) const override { return { shared_mem_type::shared_mem_empty, nullptr, nullptr, nullptr,
 #ifdef _WIN32
         nullptr,
@@ -177,6 +181,12 @@ struct simple_attached_memory : memory {
 private:
     void* _pointer;
 };
+
+/// @brief Copies host data to dst through usm_host staging memory, in pieces of at most 64 MiB, and waits for the copy.
+/// The data may be a memory-mapped model file, which some drivers cannot copy to usm_device directly (DG2 on Windows:
+/// clEnqueueMemcpyINTEL returns CL_OUT_OF_RESOURCES). staging is allocated, or replaced when it is smaller than the
+/// first piece, so callers that upload many buffers keep one.
+void upload_through_staging(stream& stream, memory& dst, const void* src, size_t size, memory::ptr& staging);
 
 template <class T, mem_lock_type lock_type = mem_lock_type::read_write>
 struct mem_lock {

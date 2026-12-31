@@ -145,7 +145,7 @@ std::istream* variant_to_stream_ptr(const ov::Any& variant, std::fstream& fs, st
         return variant.as<std::istream*>();
     } else if (variant.is<std::shared_ptr<ov::AlignedBuffer>>()) {
         auto& aligned_weights_buffer = variant.as<std::shared_ptr<ov::AlignedBuffer>>();
-        ss.write(aligned_weights_buffer->get_ptr<char>(), aligned_weights_buffer->size());
+        ss.write(aligned_weights_buffer->data_as<char>(), aligned_weights_buffer->size());
         FRONT_END_INITIALIZATION_CHECK(ss && ss.good(), "Cannot open ov::tensor.");
         return &ss;
     } else if (const auto path = ov::frontend::get_path_from_any(variant)) {

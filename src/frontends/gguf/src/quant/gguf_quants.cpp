@@ -15,6 +15,7 @@
 
 #include "gguf.hpp"
 #include "openvino/core/parallel.hpp"
+#include "openvino/core/type/element_iterator.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
 #include "weights.hpp"
 
@@ -596,36 +597,44 @@ void fill_q5_k(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& sc
     }
 
     // Store one 32-value group whose source values are q[k] in [0..31], w = d1*q - m1.
-    const auto store_group = [&](size_t group, float d1, float m1, const uint8_t* q, uint8_t* dst) {
-        if (!zp.is_integer()) {
-            scales[group] = ov::float16(d1);
-            zp.store(group, zp_from_offset(m1, d1));
-            std::copy_n(q, 32, dst);
-            return;
-        }
-        float values[32];
-        float lo = 0.0f, hi = 0.0f;
-        for (int k = 0; k < 32; ++k) {
-            values[k] = d1 * static_cast<float>(q[k]) - m1;
-            lo = std::min(lo, values[k]);
-            hi = std::max(hi, values[k]);
-        }
-        const ov::float16 scale_f16((hi - lo) / 255.0f);
-        const float scale = static_cast<float>(scale_f16);
-        if (!(scale > 0.0f) || !std::isfinite(scale)) {
-            // A (near-)zero range: every value rounds to zero.
-            scales[group] = ov::float16(0.0f);
-            zp.store_integer(group, 0);
-            std::fill_n(dst, 32, 0);
-            return;
-        }
-        const long zpi = std::clamp(std::lround(-lo / scale), 0L, 255L);
-        scales[group] = scale_f16;
-        zp.store_integer(group, static_cast<uint8_t>(zpi));
-        for (int k = 0; k < 32; ++k) {
-            dst[k] = static_cast<uint8_t>(std::clamp(std::lround(values[k] / scale) + zpi, 0L, 255L));
-        }
-    };
+    const auto store_group =
+        [&](size_t group, float d1, float m1, float source_min_scale, const uint8_t* q, uint8_t* dst) {
+            if (!zp.is_integer()) {
+                if (d1 == 0.f && m1 != 0.f) {
+                    const float scale = std::fabs(source_min_scale);
+                    scales[group] = ov::float16(scale);
+                    zp.store(group, m1 / scale);
+                    std::fill_n(dst, 32, 0);
+                    return;
+                }
+                scales[group] = ov::float16(d1);
+                zp.store(group, zp_from_offset(m1, d1));
+                std::copy_n(q, 32, dst);
+                return;
+            }
+            float values[32];
+            float lo = 0.0f, hi = 0.0f;
+            for (int k = 0; k < 32; ++k) {
+                values[k] = d1 * static_cast<float>(q[k]) - m1;
+                lo = std::min(lo, values[k]);
+                hi = std::max(hi, values[k]);
+            }
+            const ov::float16 scale_f16((hi - lo) / 255.0f);
+            const float scale = static_cast<float>(scale_f16);
+            if (!(scale > 0.0f) || !std::isfinite(scale)) {
+                // A (near-)zero range: every value rounds to zero.
+                scales[group] = ov::float16(0.0f);
+                zp.store_integer(group, 0);
+                std::fill_n(dst, 32, 0);
+                return;
+            }
+            const long zpi = std::clamp(std::lround(-lo / scale), 0L, 255L);
+            scales[group] = scale_f16;
+            zp.store_integer(group, static_cast<uint8_t>(zpi));
+            for (int k = 0; k < 32; ++k) {
+                dst[k] = static_cast<uint8_t>(std::clamp(std::lround(values[k] / scale) + zpi, 0L, 255L));
+            }
+        };
 
     ov::parallel_for(n_super_block, [&](size_t i) {
         const uint8_t* block_data = data + i * bytes_per_block;
@@ -648,8 +657,8 @@ void fill_q5_k(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& sc
                 q1[l] = static_cast<uint8_t>((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0));
                 q2[l] = static_cast<uint8_t>((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0));
             }
-            store_group(i * 8 + is, d1, m1, q1, weights + i * 256 + j);
-            store_group(i * 8 + is + 1, d2, m2, q2, weights + i * 256 + j + 32);
+            store_group(i * 8 + is, d1, m1, dmin, q1, weights + i * 256 + j);
+            store_group(i * 8 + is + 1, d2, m2, dmin, q2, weights + i * 256 + j + 32);
             ql += 32;
             is += 2;
             u1 <<= 2;
@@ -682,12 +691,14 @@ void fill_q5_1(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& sc
 // Q3_K symmetric: super-block = 32(hmask) + 64(qs) + 12(scales 6-bit) + 2(f16 d) = 110 bytes.
 // 16 sub-blocks of 16; 3-bit values (2 low bits from qs, 1 inverted high bit from hmask) centered
 // to [-4..3]. Mirrors ggml dequantize_row_q3_K: kmask1/kmask2 scale interleave + strided qs order.
-// Output: i4 weights (2 per byte, low nibble first) + f16 scales (d * (scale6 - 32)). No zp.
+// Output: u3 codes (value + 4), or centered i4 codes for an i4 destination, + f16 scales (d * (scale6 - 32)).
 void fill_q3_k(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& scales_arr) {
     const uint64_t bytes_per_block = 32 + 64 + 12 + 2;  // 110
     const uint64_t n_super_block = tensor.bsize / bytes_per_block;
     auto data = static_cast<const uint8_t*>(tensor.weights_data);
-    auto weights = static_cast<uint8_t*>(weights_arr.data());  // packed i4 nibbles
+    auto weights = static_cast<uint8_t*>(weights_arr.data());
+    const bool i4 = weights_arr.get_element_type() == ov::element::i4;
+    OPENVINO_ASSERT(i4 || weights_arr.get_element_type() == ov::element::u3, "[GGUF] unsupported Q3_K storage");
     auto scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
     ov::parallel_for(n_super_block, [&](size_t i) {
         const uint8_t* block = data + i * bytes_per_block;
@@ -711,12 +722,18 @@ void fill_q3_k(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& sc
         }
 
         // Unpack in ggml element order; the hmask bit is inverted (set means high bit 0).
-        uint8_t* wdst = weights + i * 128;
-        std::fill_n(wdst, 128, 0);
-        size_t out = 0;
+        const size_t block_bytes = i4 ? 128 : 96;
+        uint8_t* wdst = weights + i * block_bytes;
+        std::fill_n(wdst, block_bytes, 0);
+        auto out = ov::element::iterator<ov::element::u3>(static_cast<void*>(wdst));
+        size_t nibble = 0;
         const auto put = [&](int8_t c) {
-            wdst[out / 2] |= static_cast<uint8_t>((static_cast<uint8_t>(c) & 0xF) << ((out % 2) * 4));
-            ++out;
+            if (i4) {
+                wdst[nibble / 2] |= static_cast<uint8_t>((static_cast<uint8_t>(c) & 0xF) << ((nibble % 2) * 4));
+                ++nibble;
+            } else {
+                *out++ = static_cast<uint8_t>(c + 4);
+            }
         };
         uint8_t m = 1;
         for (int n = 0; n < 2; ++n) {

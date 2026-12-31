@@ -270,9 +270,6 @@ std::vector<CPUSpecificParams> filterCPUInfoForDevice() {
         resCPUParams.push_back(CPUSpecificParams{{nChw8c, x, x, x}, {nChw8c}, {"jit_avx2"}, "jit_avx2"});
         resCPUParams.push_back(CPUSpecificParams{{nhwc, x, x, x}, {nhwc}, {"jit_avx2"}, "jit_avx2"});
         resCPUParams.push_back(CPUSpecificParams{{nchw, x, x, x}, {nchw}, {"jit_avx2"}, "jit_avx2"});
-    } else if (ov::with_cpu_x86_sse42()) {
-        resCPUParams.push_back(CPUSpecificParams{{nChw8c, x, x, x}, {nChw8c}, {"jit_sse42"}, "jit_sse42"});
-        resCPUParams.push_back(CPUSpecificParams{{nhwc, x, x, x}, {nhwc}, {"jit_sse42"}, "jit_sse42"});
     } else {
         resCPUParams.push_back(CPUSpecificParams{{nchw, x, x, x}, {nchw}, {"ref"}, "ref"});
     }
@@ -287,8 +284,6 @@ std::vector<CPUSpecificParams> filterCPUInfoForDevice3DimResizeIn4D() {
     } else if (ov::with_cpu_x86_avx2()) {
         resCPUParams.push_back(CPUSpecificParams{{nhwc, x, x, x}, {nhwc}, {"jit_avx2"}, "jit_avx2"});
         resCPUParams.push_back(CPUSpecificParams{{nchw, x, x, x}, {nchw}, {"jit_avx2"}, "jit_avx2"});
-    } else if (ov::with_cpu_x86_sse42()) {
-        resCPUParams.push_back(CPUSpecificParams{{nhwc, x, x, x}, {nhwc}, {"jit_sse42"}, "jit_sse42"});
     } else {
         resCPUParams.push_back(CPUSpecificParams{{nchw, x, x, x}, {nchw}, {"ref"}, "ref"});
     }
@@ -617,9 +612,6 @@ std::vector<CPUSpecificParams> filterCPUInfoForDevice5D() {
         resCPUParams.push_back(CPUSpecificParams{{nCdhw8c, x, x, x}, {nCdhw8c}, {"jit_avx2"}, "jit_avx2"});
         resCPUParams.push_back(CPUSpecificParams{{ndhwc, x, x, x}, {ndhwc}, {"jit_avx2"}, "jit_avx2"});
         resCPUParams.push_back(CPUSpecificParams{{ncdhw, x, x, x}, {ncdhw}, {"jit_avx2"}, "jit_avx2"});
-    } else if (ov::with_cpu_x86_sse42()) {
-        resCPUParams.push_back(CPUSpecificParams{{nCdhw8c, x, x, x}, {nCdhw8c}, {"jit_sse42"}, "jit_sse42"});
-        resCPUParams.push_back(CPUSpecificParams{{ndhwc, x, x, x}, {ndhwc}, {"jit_sse42"}, "jit_sse42"});
     } else {
         resCPUParams.push_back(CPUSpecificParams{{ncdhw, x, x, x}, {ncdhw}, {"ref"}, "ref"});
     }
@@ -875,6 +867,22 @@ const std::vector<ShapeParams> shapeParams4D_Pillow_Smoke = {
         ov::test::utils::InputLayerType::PARAMETER,
         {{4, 4}, {10, 20}, {10, 4}},
         defaultAxes4D_pillow.front()
+    },
+    // many rows and columns, one side is shrunk and the other one is enlarged
+    ShapeParams{
+        ov::op::v11::Interpolate::ShapeCalcMode::SIZES,
+        InputShape{{}, {{1, 3, 61, 83}}},
+        ov::test::utils::InputLayerType::CONSTANT,
+        {{23, 120}},
+        defaultAxes4D_pillow.front()
+    },
+    // empty output
+    ShapeParams{
+        ov::op::v11::Interpolate::ShapeCalcMode::SIZES,
+        InputShape{{}, {{1, 3, 8, 8}}},
+        ov::test::utils::InputLayerType::CONSTANT,
+        {{4, 0}},
+        defaultAxes4D_pillow.front()
     }
 };
 
@@ -884,8 +892,6 @@ std::vector<CPUSpecificParams> filterCPUInfoForDevice_pillow() {
         resCPUParams.push_back(CPUSpecificParams{{nhwc, x, x}, {nhwc}, {"jit_avx512"}, "jit_avx512"});
     } else if (ov::with_cpu_x86_avx2()) {
         resCPUParams.push_back(CPUSpecificParams{{nhwc, x, x}, {nhwc}, {"jit_avx2"}, "jit_avx2"});
-    } else if (ov::with_cpu_x86_sse42()) {
-        resCPUParams.push_back(CPUSpecificParams{{nhwc, x, x}, {nhwc}, {"jit_sse42"}, "jit_sse42"});
     }
     resCPUParams.push_back(CPUSpecificParams{{nchw, x, x}, {nchw}, {"ref"}, "ref"});
     return resCPUParams;
@@ -965,6 +971,13 @@ const std::vector<ShapeParams> shapeParams4D_Pillow_Smoke_nchw_as_nhwc = {
         ov::test::utils::InputLayerType::CONSTANT,
         {{6, 8}},
         defaultAxes4D_pillow_nchw_as_nhwc.front()
+    },
+    ShapeParams{
+        ov::op::v11::Interpolate::ShapeCalcMode::SIZES,
+        InputShape{{}, {{1, 61, 83, 3}}},
+        ov::test::utils::InputLayerType::CONSTANT,
+        {{130, 31}},
+        defaultAxes4D_pillow_nchw_as_nhwc.front()
     }
 };
 
@@ -978,8 +991,6 @@ std::vector<CPUSpecificParams> filterCPUInfoForDevice_pillow_nchw_as_nhwc() {
         resCPUParams.push_back(CPUSpecificParams{{nchw, x, x}, {nchw}, {"jit_avx512"}, "jit_avx512"});
     } else if (ov::with_cpu_x86_avx2()) {
         resCPUParams.push_back(CPUSpecificParams{{nchw, x, x}, {nchw}, {"jit_avx2"}, "jit_avx2"});
-    } else if (ov::with_cpu_x86_sse42()) {
-        resCPUParams.push_back(CPUSpecificParams{{nchw, x, x}, {nchw}, {"jit_sse42"}, "jit_sse42"});
     }
     return resCPUParams;
 }
@@ -997,7 +1008,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_InterpolateBilinearPillow_LayoutAlign_Test, Inter
         ::testing::Combine(
             interpolateCasesBilinearPillow_Smoke_nchw_as_nhwc,
             ::testing::ValuesIn(shapeParams4D_Pillow_Smoke_nchw_as_nhwc),
-            ::testing::Values(ElementType::f32),
+            ::testing::Values(ElementType::f32, ElementType::u8),
             ::testing::ValuesIn(filterCPUInfoForDevice_pillow_nchw_as_nhwc()),
             ::testing::ValuesIn(interpolateFusingPillowParamsSet),
             ::testing::ValuesIn(filterPillowAdditionalConfig())),
@@ -1016,7 +1027,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_InterpolateBicubicPillow_LayoutAlign_Test, Interp
         ::testing::Combine(
             interpolateCasesBicubicPillow_Smoke_nchw_as_nhwc,
             ::testing::ValuesIn(shapeParams4D_Pillow_Smoke_nchw_as_nhwc),
-            ::testing::Values(ElementType::f32),
+            ::testing::Values(ElementType::f32, ElementType::u8),
             ::testing::ValuesIn(filterCPUInfoForDevice_pillow_nchw_as_nhwc()),
             ::testing::ValuesIn(interpolateFusingPillowParamsSet),
             ::testing::ValuesIn(filterPillowAdditionalConfig())),
@@ -1029,9 +1040,6 @@ std::vector<CPUSpecificParams> filterCPUInfoForDevice_HalfPixelPrecision() {
     } else if (ov::with_cpu_x86_avx2()) {
         resCPUParams.push_back(CPUSpecificParams{{nhwc, x, x}, {nhwc}, {"jit_avx2"}, "jit_avx2"});
         resCPUParams.push_back(CPUSpecificParams{{nchw, x, x}, {nchw}, {"jit_avx2"}, "jit_avx2"});
-    } else if (ov::with_cpu_x86_sse42()) {
-        resCPUParams.push_back(CPUSpecificParams{{nhwc, x, x}, {nhwc}, {"jit_sse42"}, "jit_sse42"});
-        resCPUParams.push_back(CPUSpecificParams{{nchw, x, x}, {nchw}, {"jit_sse42"}, "jit_sse42"});
     } else {
         resCPUParams.push_back(CPUSpecificParams{{nchw, x, x}, {nchw}, {"ref"}, "ref"});
     }

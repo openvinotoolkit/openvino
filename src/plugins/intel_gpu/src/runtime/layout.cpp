@@ -14,8 +14,6 @@
 #include "intel_gpu/runtime/debug_configuration.hpp"
 
 namespace cldnn {
-/* c++11 requires to have a definition in cpp file */
-constexpr padding::DynamicDimsMask padding::EMPTY_MASK;
 
 static inline bool check_redundant_1d_along_feature(layout const& l1, layout const& l2);
 namespace {
@@ -29,7 +27,7 @@ std::vector<int32_t> convert_dimensions(const std::vector<int32_t>& sizes, const
         }
 
         auto in_idx = in_order.find(channel);
-        if (in_idx != in_order.npos) {
+        if (in_idx != std::string::npos) {
             if (in_idx < sizes.size()) {
                 new_sizes[out_idx] = sizes[in_idx];
             }
@@ -56,30 +54,32 @@ size_t layout::get_spatial_rank() const {
     return format.spatial_num();
 }
 
+namespace {
+// Same as get_dims()[idx]
+tensor::value_type dim_of(const ov::PartialShape& size, size_t idx) {
+    OPENVINO_ASSERT(size.is_static(), "[GPU] layout dimension ", idx, " is queried for dynamic shape ", size);
+    return idx < size.size() ? static_cast<tensor::value_type>(size[idx].get_length()) : 1;
+}
+}  // namespace
+
 tensor::value_type layout::get_dim(size_t idx) const {
-    const auto& dims = get_dims();
-    return dims[idx];
+    return dim_of(size, idx);
 }
 
 tensor::value_type layout::batch() const {
-    const auto& dims = get_dims();
-    const size_t dim_idx = 0;
-    return dims[dim_idx];
+    return dim_of(size, 0);
 }
 
 tensor::value_type layout::feature() const {
-    const auto& dims = get_dims();
-    const size_t dim_idx = 1;
-    return dims[dim_idx];
+    return dim_of(size, 1);
 }
 
 tensor::value_type layout::spatial(size_t spatial_idx) const {
     if (spatial_idx >= format.spatial_num() ) {
         return 1;
     }
-    const auto& dims = get_dims();
     const size_t dim_idx = (format::is_grouped(format) ? 3 : 2) + (format.spatial_num() - 1 - spatial_idx);
-    return dims[dim_idx];
+    return dim_of(size, dim_idx);
 }
 
 tensor::value_type layout::group() const {
@@ -120,6 +120,7 @@ std::vector<tensor::value_type> layout::get_dims() const {
     }
 
     std::vector<tensor::value_type> res;
+    res.reserve(std::max(size.size(), format.dimension()));
     for (const auto& dim : size) {
         res.push_back(static_cast<tensor::value_type>(dim.get_length()));
     }
@@ -133,26 +134,22 @@ std::vector<tensor::value_type> layout::get_dims() const {
 
 std::vector<tensor::value_type> layout::get_padded_dims() const {
     OPENVINO_ASSERT(!is_dynamic() || has_upper_bound(), "[GPU] get_tensor() is called for dynamic shape without upper bound");
-    ov::Shape shape = is_dynamic() ? size.get_max_shape() : size.to_shape();
+    const bool use_upper_bound = is_dynamic();
+    const auto dims = size.cbegin();
+    const size_t shape_rank = static_cast<size_t>(size.cend() - dims);
+    const auto& fmt_traits = format.traits();
+    const bool is_weights = format == format::custom || fmt_traits.internal_order.find_first_of("oi") != std::string::npos;
+    const auto rank = std::max(fmt_traits.order.size(), shape_rank);
+    const auto default_fmt = format::get_default_format(rank, is_weights, fmt_traits.group_num != 0);
+    const size_t out_rank = default_fmt.dimension();
+    const size_t n = std::min(out_rank, shape_rank);
 
-    std::vector<tensor::value_type> dims;
-    for (auto dim : shape) {
-        dims.push_back(static_cast<tensor::value_type>(dim));
+    std::vector<tensor::value_type> res(out_rank, 1);
+    for (size_t i = 0; i < n; i++) {
+        res[i] = static_cast<tensor::value_type>(use_upper_bound ? size[i].get_max_length() : size[i].get_length());
     }
-
-    auto rank = std::max(format.dimension(), dims.size());
-    auto default_fmt = format::get_default_format(rank, format::is_weights_format(format), format::is_grouped(format));
-    if (default_fmt.dimension() > dims.size()) {
-        dims.insert(dims.end(), default_fmt.dimension() - dims.size(), 1);
-    }
-
-    while (dims.size() > default_fmt.dimension()) {
-        dims.pop_back();
-    }
-
-    std::vector<tensor::value_type> res(dims.size());
-    for (size_t i = 0; i < res.size(); i++) {
-        res[i] = dims[i] + data_padding._upper_size[i] + data_padding._lower_size[i];
+    for (size_t i = 0; i < out_rank; i++) {
+        res[i] += data_padding._upper_size[i] + data_padding._lower_size[i];
     }
 
     return res;
@@ -212,7 +209,7 @@ std::vector<tensor::value_type> layout::get_ordered_dims() const {
     return t.sizes(format);
 }
 
-std::vector<size_t> layout::get_dims_order() const {
+const std::vector<size_t>& layout::get_dims_order() const {
     return format.dims_order();
 }
 
@@ -284,7 +281,11 @@ size_t layout::count() const {
         throw std::runtime_error("[GPU] Count is called for dynamic shape");
     }
 
-    return ov::shape_size(size.to_shape());
+    size_t elements = 1;
+    for (const auto& dim : size) {
+        elements *= static_cast<size_t>(dim.get_length());
+    }
+    return elements;
 }
 
 bool layout::is_dynamic() const {
@@ -304,33 +305,28 @@ ov::Shape layout::get_shape() const {
 }
 
 tensor layout::get_tensor() const {
-    OPENVINO_ASSERT(!is_dynamic() || has_upper_bound(), "[GPU] get_tensor() is called for dynamic shape without upper bound");
-    ov::Shape shape;
-    if (is_dynamic() && has_upper_bound()) {
-        for (const auto& dim : size) {
-            shape.push_back(dim.get_max_length());
+    const auto dims = size.cbegin();
+    const size_t shape_rank = static_cast<size_t>(size.cend() - dims);
+    const auto& fmt_traits = format.traits();
+    const bool is_weights = format == format::custom || fmt_traits.internal_order.find_first_of("oi") != std::string::npos;
+    const auto rank = std::max(fmt_traits.order.size(), shape_rank);
+    const auto default_fmt = format::get_default_format(rank, is_weights, fmt_traits.group_num != 0);
+    const size_t out_rank = format::traits(default_fmt.value).order.size();
+
+    const auto get_dim = [&](size_t i) -> tensor::value_type {
+        if (i >= shape_rank) {
+            return 1;
         }
-    } else {
-        shape = size.to_shape();
+        const auto& d = dims[static_cast<std::ptrdiff_t>(i)];
+        const auto v = d.get_max_length();
+        OPENVINO_ASSERT(v >= 0, "[GPU] get_tensor() is called for dynamic shape without upper bound");
+        return static_cast<tensor::value_type>(v);
+    };
+    for (size_t i = out_rank; i < shape_rank; ++i) {
+        OPENVINO_ASSERT(dims[static_cast<std::ptrdiff_t>(i)].get_max_length() >= 0,
+                        "[GPU] get_tensor() is called for dynamic shape without upper bound");
     }
-
-    std::vector<tensor::value_type> dims;
-    for (auto dim : shape) {
-        dims.push_back(static_cast<tensor::value_type>(dim));
-    }
-
-    auto rank = std::max(format.dimension(), dims.size());
-    auto default_fmt = format::get_default_format(rank, format::is_weights_format(format), format::is_grouped(format));
-    if (default_fmt.dimension() > dims.size()) {
-        dims.insert(dims.end(), default_fmt.dimension() - dims.size(), 1);
-    }
-
-    while (dims.size() > default_fmt.dimension()) {
-        dims.pop_back();
-    }
-
-    tensor t(default_fmt, dims);
-    return t;
+    return tensor(default_fmt, out_rank, get_dim);
 }
 
 template<typename T>
@@ -372,13 +368,11 @@ std::vector<tensor::value_type> layout::get_pitches() const {
 
 
 size_t layout::get_linear_offset(tensor element) const {
-    auto default_fmt = format::get_default_format(format.dimension(), format::is_weights_format(format), format::is_grouped(format));
-
-    std::vector<tensor::value_type> lower_sizes, upper_sizes;
-    lower_sizes.assign(data_padding._lower_size.begin(), data_padding._lower_size.begin() + format.dimension());
-    upper_sizes.assign(data_padding._upper_size.begin(), data_padding._upper_size.begin() + format.dimension());
-    const auto& l_padd = tensor(default_fmt, lower_sizes, 0);
-    const auto& u_padd = tensor(default_fmt, upper_sizes, 0);
+    const auto is_zero = [](ov::Dimension::value_type v) {
+        return v == 0;
+    };
+    const bool no_padding = std::all_of(data_padding._lower_size.begin(), data_padding._lower_size.end(), is_zero) &&
+                            std::all_of(data_padding._upper_size.begin(), data_padding._upper_size.end(), is_zero);
 
     auto t = get_tensor();
     for (auto& d : t.raw) {
@@ -386,6 +380,32 @@ size_t layout::get_linear_offset(tensor element) const {
             d = 1;
         }
     }
+
+    const auto out_of_range = []() {
+        return std::invalid_argument("Requested to calculate linear offset for an element which lies outside of the buffer range.");
+    };
+
+    if (no_padding) {
+        // Zero padding: padding tensors are all zeros, so skip building them and the adds.
+        if ((element.batch[0] < 0) || (element.feature[0] < 0) ||
+            (element.spatial[0] < 0) || (element.spatial[1] < 0) ||
+            (element.spatial[2] < 0) || (element.spatial[3] < 0) ||
+            (element.batch[0] >= t.batch[0]) ||
+            (element.feature[0] >= t.feature[0]) ||
+            (element.spatial[0] >= t.spatial[0]) ||
+            (element.spatial[1] >= t.spatial[1]) ||
+            (element.spatial[2] >= t.spatial[2]) ||
+            (element.spatial[3] >= t.spatial[3])) {
+            throw out_of_range();
+        }
+        return t.get_linear_offset(element, format);
+    }
+
+    const size_t fmt_dim = format.dimension();
+    auto default_fmt = format::get_default_format(fmt_dim, format::is_weights_format(format), format::is_grouped(format));
+
+    const tensor l_padd(default_fmt, data_padding._lower_size.data(), fmt_dim, 0);
+    const tensor u_padd(default_fmt, data_padding._upper_size.data(), fmt_dim, 0);
 
     if ((element.batch[0] < 0 && -element.batch[0] > l_padd.batch[0]) ||
         (element.feature[0] < 0 && -element.feature[0] > l_padd.feature[0]) ||
@@ -399,12 +419,14 @@ size_t layout::get_linear_offset(tensor element) const {
         (element.spatial[1] >= t.spatial[1] + u_padd.spatial[1]) ||
         (element.spatial[2] >= t.spatial[2] + u_padd.spatial[2]) ||
         (element.spatial[3] >= t.spatial[3] + u_padd.spatial[3])) {
-        throw std::invalid_argument("Requested to calculate linear offset for an element which lies outside of the buffer range.");
+        throw out_of_range();
     }
 
-    auto padded_size = t + l_padd + u_padd;
-    auto padded_element = element + l_padd;
-    return padded_size.get_linear_offset(padded_element, format);
+    // In-place adds: avoid creating temporary tensors
+    t += l_padd;
+    t += u_padd;
+    element += l_padd;
+    return t.get_linear_offset(element, format);
 }
 
 /// @brief Get aligned linear size calculated as multiplication of all elements.

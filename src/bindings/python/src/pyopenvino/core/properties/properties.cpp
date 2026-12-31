@@ -10,6 +10,7 @@
 #include "openvino/runtime/intel_cpu/properties.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
+#include "openvino/runtime/mp/properties.hpp"
 #include "pyopenvino/core/common.hpp"
 #include "pyopenvino/graph/any.hpp"
 #include "pyopenvino/utils/utils.hpp"
@@ -32,6 +33,30 @@ void regmodule_properties(py::module m) {
         .value("NOT_APPLICABLE", ov::CompatibilityCheck::NOT_APPLICABLE)
         .value("SUPPORTED", ov::CompatibilityCheck::SUPPORTED)
         .value("UNSUPPORTED", ov::CompatibilityCheck::UNSUPPORTED);
+
+    py::enum_<ov::QoS>(m_properties, "QoS", py::arithmetic())
+        .value("DEFAULT", ov::QoS::DEFAULT)
+        .value("HIGH", ov::QoS::HIGH)
+        .value("MEDIUM", ov::QoS::MEDIUM)
+        .value("LOW", ov::QoS::LOW)
+        .value("UTILITY", ov::QoS::UTILITY)
+        .value("ECO", ov::QoS::ECO);
+
+    // Special case: ov::QoSInfo
+    py::class_<ov::QoSInfo, std::shared_ptr<ov::QoSInfo>> cls_qosinfo(m_properties, "QoSInfo");
+    cls_qosinfo.def_readonly("level", &ov::QoSInfo::level);
+    cls_qosinfo.def_readonly("is_overridden", &ov::QoSInfo::is_overridden);
+    cls_qosinfo.def("__repr__", [](const ov::QoSInfo& info) {
+        std::stringstream qosinfo_stream;
+        qosinfo_stream << info;
+        return py::cast(qosinfo_stream.str());
+    });
+    cls_qosinfo.def(
+        "__eq__",
+        [](const ov::QoSInfo& lhs, const ov::QoSInfo& rhs) {
+            return lhs.level == rhs.level && lhs.is_overridden == rhs.is_overridden;
+        },
+        py::is_operator());
 
     // Submodule properties - properties
     wrap_property_RW(m_properties, ov::enable_profiling, "enable_profiling");
@@ -63,8 +88,14 @@ void regmodule_properties(py::module m) {
     wrap_property_RO(m_properties, ov::loaded_from_cache, "loaded_from_cache");
     wrap_property_RO(m_properties, ov::compatibility_check, "compatibility_check");
     wrap_property_RO(m_properties, ov::runtime_requirements, "runtime_requirements");
+    wrap_property_RO(m_properties, ov::qos_info, "qos_info");
 
     wrap_property_WO(m_properties, ov::cache_encryption_callbacks, "cache_encryption_callbacks");
+    wrap_property_WO(m_properties, ov::qos, "qos");
+    // Zero-argument overload returning the name, required by the openvino.properties Property wrapper
+    m_properties.def("qos", []() {
+        return ov::qos.name();
+    });
 
     // Submodule hint
     py::module m_hint =
@@ -123,6 +154,7 @@ void regmodule_properties(py::module m) {
 
     // Submodule intel_cpu property
     wrap_property_RW(m_intel_cpu, ov::intel_cpu::denormals_optimization, "denormals_optimization");
+    wrap_property_RW(m_intel_cpu, ov::intel_cpu::multi_app_thread_sync_execution, "multi_app_thread_sync_execution");
     wrap_property_RW(m_intel_cpu,
                      ov::intel_cpu::sparse_weights_decompression_rate,
                      "sparse_weights_decompression_rate");
@@ -393,4 +425,24 @@ void regmodule_properties(py::module m) {
         .value("PREFER_PLUGIN", ov::intel_npu::CompilerType::PREFER_PLUGIN);
 
     wrap_property_RW(m_intel_npu, ov::intel_npu::compiler_type, "compiler_type");
+
+    // Submodule mp
+    py::module m_mp = m_properties.def_submodule("mp", "openvino.properties.mp submodule that simulates ov::mp");
+
+    py::enum_<ov::mp::Parallelism>(m_mp, "Parallelism", py::arithmetic())
+        .value("TENSOR",
+               ov::mp::Parallelism::TENSOR,
+               "Every layer is split over all devices, which work on the same token together.")
+        .value("PIPELINE",
+               ov::mp::Parallelism::PIPELINE,
+               "Consecutive groups of layers on consecutive devices. Not supported yet: compile_model rejects it.")
+        .value("DATA",
+               ov::mp::Parallelism::DATA,
+               "The whole model on every device, each serving its own requests. Not supported yet: compile_model "
+               "rejects it.");
+
+    wrap_property_RW(m_mp, ov::mp::parallelism, "parallelism");
+    wrap_property_RW(m_mp, ov::mp::communication_backend, "communication_backend");
+    wrap_property_RW(m_mp, ov::mp::communication_timeout_ms, "communication_timeout_ms");
+    wrap_property_RW(m_mp, ov::mp::communication_buffer_size, "communication_buffer_size");
 }

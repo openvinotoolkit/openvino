@@ -2,26 +2,28 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "intel_gpu/plugin/program_builder.hpp"
+
+#include <algorithm>
+#include <iterator>
+
+#include "intel_gpu/op/fully_connected_compressed.hpp"
+#include "intel_gpu/op/placeholder.hpp"
+#include "intel_gpu/plugin/common_utils.hpp"
+#include "intel_gpu/primitives/data.hpp"
+#include "intel_gpu/primitives/mutable_data.hpp"
+#include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
+#include "intel_gpu/runtime/itt.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/weights_prefetch.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/split.hpp"
-#include "openvino/op/variadic_split.hpp"
+#include "openvino/op/loop.hpp"
 #include "openvino/op/lstm_cell.hpp"
 #include "openvino/op/lstm_sequence.hpp"
-#include "openvino/op/loop.hpp"
+#include "openvino/op/split.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "openvino/runtime/properties.hpp"
-
-#include "intel_gpu/plugin/common_utils.hpp"
-#include "intel_gpu/plugin/program_builder.hpp"
-#include "intel_gpu/primitives/data.hpp"
-#include "intel_gpu/runtime/itt.hpp"
-#include "intel_gpu/runtime/debug_configuration.hpp"
-#include "intel_gpu/primitives/mutable_data.hpp"
-#include "intel_gpu/primitives/data.hpp"
-#include "intel_gpu/op/fully_connected_compressed.hpp"
-#include "intel_gpu/op/placeholder.hpp"
 #include "openvino/util/pp.hpp"
 #include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
 
@@ -147,6 +149,7 @@ void ProgramBuilder::prepare_build() {
 
 void ProgramBuilder::cleanup_build() {
     m_topology.reset();
+    m_constant_staging.reset();
 #if defined(OPENVINO_GNU_LIBC) && !defined(__ANDROID__)
     //  NOTE: In linux, without malloc_trim, an amount of the memory used by compilation is not being returned to system thought they are freed.
     //  (It is at least 500 MB when we perform parallel compilation)
@@ -163,14 +166,15 @@ std::shared_ptr<cldnn::program> ProgramBuilder::build(const std::vector<std::sha
     prepare_build();
     {
         GPU_DEBUG_DEFINE_MEM_LOGGER("CreateSingleLayerPrimitives");
-        const std::vector<std::shared_ptr<ov::Node>> no_ops;
-#ifdef _WIN32
-        // TODO: CVS-198510 enable on Windows once prefetch shows a compile-time gain there.
-        const bool use_prefetch = false;
-#else
-        const bool use_prefetch = m_config.get_offload_ratio() == 0;
-#endif
-        ov::util::OrderedPrefetchScheduler weights_prefetch(use_prefetch ? ops : no_ops);
+        // Attached constants are read, and prefetched, in program::transfer_memory_to_device()
+        std::vector<std::shared_ptr<ov::Node>> prefetched_ops;
+        if (m_config.get_offload_ratio() == 0) {
+            std::copy_if(ops.begin(), ops.end(), std::back_inserter(prefetched_ops), [this](const std::shared_ptr<ov::Node>& op) {
+                const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op);
+                return constant && !attaches_constant(*constant);
+            });
+        }
+        ov::util::OrderedPrefetchScheduler weights_prefetch(prefetched_ops);
         for (const auto& op : ops) {
             weights_prefetch.acquire(*op);
             CreateSingleLayerPrimitive(op);
@@ -182,7 +186,7 @@ std::shared_ptr<cldnn::program> ProgramBuilder::build(const std::vector<std::sha
     cldnn::program::ptr program;
     try {
         program = cldnn::program::build_program(m_engine,
-                                                *m_topology,
+                                                std::move(m_topology),
                                                 m_config,
                                                 get_task_executor(),
                                                 get_compilation_context(),
@@ -377,6 +381,15 @@ int64_t ProgramBuilder::get_result_index(const ov::Output<const ov::Node>& value
 
 void ProgramBuilder::register_weight_sharing_source_buffer(std::shared_ptr<ov::AlignedBuffer> source) {
     m_weight_sharing_source_buffers.insert(source);
+}
+
+bool ProgramBuilder::uploads_constants_to_device() const {
+    return m_engine.keeps_constants_in_device_memory() && m_engine.get_device_info().dev_type == cldnn::device_type::discrete_gpu;
+}
+
+bool ProgramBuilder::attaches_constant(const ov::op::v0::Constant& op) const {
+    const auto& type = op.get_output_element_type(0);
+    return uploads_constants_to_device() && type == ov::element::Type(cldnn::element_type_to_data_type(type));
 }
 
 void validate_inputs_count(const std::shared_ptr<ov::Node>& op, std::vector<size_t> valid_inputs_count) {
