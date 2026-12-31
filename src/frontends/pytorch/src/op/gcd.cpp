@@ -24,25 +24,26 @@ using namespace ov::op;
 
 namespace {
 Output<Node> compute_gcd(const NodeContext& context, const Output<Node>& x, const Output<Node>& y) {
-    auto zero_i32 = ov::op::v0::Constant::create(element::i32, Shape{}, {0});
+    auto zero_i32 = context.mark_node(v0::Constant::create(element::i32, Shape{}, {0}));
 
-    auto trip_count = std::make_shared<v0::Constant>(element::i32, Shape{}, 1000);
-    auto exec_condition = std::make_shared<v0::Constant>(element::boolean, Shape{}, true);
+    auto trip_count = context.mark_node(std::make_shared<v0::Constant>(element::i32, Shape{}, 1000));
+    auto exec_condition = context.mark_node(std::make_shared<v0::Constant>(element::boolean, Shape{}, true));
 
-    auto loop = std::make_shared<op::v5::Loop>(trip_count, exec_condition);
+    auto loop = context.mark_node(std::make_shared<op::v5::Loop>(trip_count, exec_condition));
 
     auto x_input = std::make_shared<v0::Parameter>(x.get_element_type(), x.get_partial_shape());
     auto y_input = std::make_shared<v0::Parameter>(y.get_element_type(), y.get_partial_shape());
 
     x_input->set_element_type(x.get_element_type());
     y_input->set_element_type(y.get_element_type());
-    auto zero = context.mark_node(std::make_shared<ov::op::v1::ConvertLike>(zero_i32, x_input));
+    auto zero = context.mark_node(std::make_shared<v1::ConvertLike>(zero_i32, x_input));
     auto condition = context.mark_node(std::make_shared<v1::NotEqual>(y_input, zero));
     auto mod = context.mark_node(std::make_shared<v1::Mod>(x_input, y_input));
     auto new_x = context.mark_node(std::make_shared<v1::Select>(condition, y_input, x_input));
     auto new_y = context.mark_node(std::make_shared<v1::Select>(condition, mod, zero));
 
-    auto reduced_condition = context.mark_node(std::make_shared<v1::ReduceLogicalOr>(condition, zero));
+    auto axes = get_node_axes_range(context, condition);
+    auto reduced_condition = context.mark_node(std::make_shared<v1::ReduceLogicalOr>(condition, axes));
 
     auto body =
         std::make_shared<Model>(OutputVector{new_x, new_y, reduced_condition}, ParameterVector{x_input, y_input});
@@ -76,8 +77,10 @@ OutputVector translate_lcm(const NodeContext& context) {
         y = context.mark_node(std::make_shared<v0::Abs>(y));
     }
     auto g = compute_gcd(context, x, y);
-    auto zero = context.mark_node(std::make_shared<v1::ConvertLike>(v0::Constant::create(element::i32, Shape{}, {0}), x));
-    auto one = context.mark_node(std::make_shared<v1::ConvertLike>(v0::Constant::create(element::i32, Shape{}, {1}), x));
+    auto zero_i32 = context.mark_node(v0::Constant::create(element::i32, Shape{}, {0}));
+    auto zero = context.mark_node(std::make_shared<v1::ConvertLike>(zero_i32, x));
+    auto one_i32 = context.mark_node(v0::Constant::create(element::i32, Shape{}, {1}));
+    auto one = context.mark_node(std::make_shared<v1::ConvertLike>(one_i32, x));
     auto g_is_zero = context.mark_node(std::make_shared<v1::Equal>(g, zero));
     auto safe_g = context.mark_node(std::make_shared<v1::Select>(g_is_zero, one, g));
     auto div = context.mark_node(std::make_shared<v1::Divide>(x, safe_g));

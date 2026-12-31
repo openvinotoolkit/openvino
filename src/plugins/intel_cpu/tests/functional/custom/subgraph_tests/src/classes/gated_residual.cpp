@@ -428,10 +428,11 @@ TEST_P(GatedResidualLayerCPUTest, Inference) {
     run();
     const auto runtime_model = compiledModel.get_runtime_model();
     if (std::get<0>(GetParam()) == Mode::WRITE) {
-        // The Multiply and the residual Add are one Eltwise after GatedResidualWriteSinkReshape; the node does not run
-        // WRITE.
         CheckNumberOfNodesWithType(runtime_model, {"GatedResidual"}, 0);
-        CheckNumberOfNodesWithType(runtime_model, {"Eltwise"}, 1);
+        CheckNumberOfNodesWithType(runtime_model, {"Eltwise"}, ov::with_cpu_x86_avx2() ? 1 : 2);
+    } else if (!ov::with_cpu_x86_avx2()) {
+        // READ requires AVX2 to fuse; run() still validates every target shape on the decomposed graph.
+        CheckNumberOfNodesWithType(runtime_model, {"GatedResidual"}, 0);
     } else {
         CheckNumberOfNodesWithType(runtime_model, {"GatedResidual"}, 1);
         // The write gate is an output of the node, not a decomposed branch next to it.
@@ -520,7 +521,7 @@ TEST(smoke_GatedResidualFusionPipeline, TooSmallWeightGroupsStayDecompressed) {
             EXPECT_TRUE(node->get_input_element_type(w_down).is_real());
         }
     }
-    EXPECT_EQ(fused, 1U);
+    EXPECT_EQ(fused, ov::with_cpu_x86_avx2() ? 1U : 0U);
 }
 
 // Layers of different sizes in one model share the scratchpads of the stream: the second one grows the blocks the first
@@ -558,7 +559,7 @@ TEST(smoke_GatedResidualScratchPad, LayersOfDifferentSizesShareThePads) {
     for (const auto& node : shared_compiled.get_runtime_model()->get_ordered_ops()) {
         fused += node->get_rt_info().at(ov::exec_model_info::LAYER_TYPE).as<std::string>() == "GatedResidual" ? 1 : 0;
     }
-    ASSERT_EQ(fused, 2U);
+    ASSERT_EQ(fused, ov::with_cpu_x86_avx2() ? 2U : 0U);
     auto shared_request = shared_compiled.create_infer_request();
     std::array<ov::InferRequest, 2> alone_requests{
         core.compile_model(small, ov::test::utils::DEVICE_CPU).create_infer_request(),

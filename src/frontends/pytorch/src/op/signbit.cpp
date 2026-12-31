@@ -19,13 +19,14 @@ using namespace ov::op;
 OutputVector translate_signbit(const NodeContext& context) {
     num_inputs_check(context, 1, 2);
     auto x = context.get_input(0);
-    auto zero = context.mark_node(std::make_shared<v1::ConvertLike>(v0::Constant::create(element::i32, Shape{}, {0}), x));
+    auto zero_i32 = context.mark_node(v0::Constant::create(element::i32, Shape{}, {0}));
+    auto zero = context.mark_node(std::make_shared<v1::ConvertLike>(zero_i32, x));
     Output<Node> res = context.mark_node(std::make_shared<v1::Less>(x, zero));
 
     if (x.get_element_type().is_real()) {
         // Detect -0.0 via 1.0 / x < 0 (yields -inf < 0 for -0.0, +inf > 0 for +0.0).
-        auto one =
-            context.mark_node(std::make_shared<v1::ConvertLike>(v0::Constant::create(element::i32, Shape{}, {1}), x));
+        auto one_i32 = context.mark_node(v0::Constant::create(element::i32, Shape{}, {1}));
+        auto one = context.mark_node(std::make_shared<v1::ConvertLike>(one_i32, x));
         auto is_zero = context.mark_node(std::make_shared<v1::Equal>(x, zero));
         auto inv = context.mark_node(std::make_shared<v1::Divide>(one, x));
         auto is_neg_inf = context.mark_node(std::make_shared<v1::Less>(inv, zero));

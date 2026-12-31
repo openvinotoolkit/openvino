@@ -10,10 +10,14 @@
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater_eq.hpp"
 #include "openvino/op/less_eq.hpp"
+#include "openvino/op/maximum.hpp"
+#include "openvino/op/minimum.hpp"
+#include "openvino/op/negative.hpp"
 #include "openvino/op/non_zero.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "utils.hpp"
 
@@ -37,6 +41,13 @@ OutputVector translate_base_triu_tril(const NodeContext& context, bool upper) {
     Output<Node> vertical_range;
     if (!context.input_is_none(1)) {
         auto diagonal = context.get_input(1);
+        diagonal = context.mark_node(std::make_shared<v0::Convert>(diagonal, element::i64));
+        auto n_i64 = context.mark_node(std::make_shared<v0::Convert>(n, element::i64));
+        auto m_i64 = context.mark_node(std::make_shared<v0::Convert>(m, element::i64));
+        // Offsets outside [-n, m] are equivalent to the nearest boundary diagonal.
+        auto min_diagonal = context.mark_node(std::make_shared<v0::Negative>(n_i64));
+        diagonal = context.mark_node(std::make_shared<v1::Maximum>(diagonal, min_diagonal));
+        diagonal = context.mark_node(std::make_shared<v1::Minimum>(diagonal, m_i64));
         diagonal = context.mark_node(std::make_shared<v0::Convert>(diagonal, element::i32));
         auto stop = context.mark_node(std::make_shared<v1::Add>(n, diagonal));
         vertical_range = context.mark_node(std::make_shared<v4::Range>(diagonal, stop, one, element::i32));
@@ -56,41 +67,32 @@ OutputVector translate_base_triu_tril(const NodeContext& context, bool upper) {
 
     return {context.mark_node(std::make_shared<v1::Select>(mask, input_tensor, zero))};
 }
-};  // namespace
 
-OutputVector translate_triu(const NodeContext& context) {
-    return translate_base_triu_tril(context, true);
-};
-
-OutputVector translate_tril(const NodeContext& context) {
-    return translate_base_triu_tril(context, false);
-};
-
-namespace {
 OutputVector translate_base_trilu_indices(const NodeContext& context, bool upper) {
-    // aten::tril_indices(int row, int col, int? offset=0, *, ScalarType? dtype=4, Layout? layout=None, Device? device=None, bool? pin_memory=None)
+    // aten::tril_indices(int row, int col, int? offset=0, *, ScalarType? dtype=4, Layout? layout=None, Device?
+    // device=None, bool? pin_memory=None)
     num_inputs_check(context, 2, 7);
-    auto row = context.mark_node(std::make_shared<v0::Convert>(context.get_input(0), element::i32));
-    auto col = context.mark_node(std::make_shared<v0::Convert>(context.get_input(1), element::i32));
-    auto zero = context.mark_node(v0::Constant::create(element::i32, Shape{}, {0}));
-    auto one = context.mark_node(v0::Constant::create(element::i32, Shape{}, {1}));
+    auto row = context.mark_node(std::make_shared<v0::Convert>(context.get_input(0), element::i64));
+    auto col = context.mark_node(std::make_shared<v0::Convert>(context.get_input(1), element::i64));
+    auto zero = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
+    auto one = context.mark_node(v0::Constant::create(element::i64, Shape{}, {1}));
 
-    auto row_range = context.mark_node(std::make_shared<v4::Range>(zero, row, one, element::i32));
-    row_range = context.mark_node(std::make_shared<v0::Unsqueeze>(row_range, one));
-    auto col_range = context.mark_node(std::make_shared<v4::Range>(zero, col, one, element::i32));
-    col_range = context.mark_node(std::make_shared<v0::Unsqueeze>(col_range, zero));
+    auto row_range_1d = context.mark_node(std::make_shared<v4::Range>(zero, row, one, element::i64));
+    auto row_range = context.mark_node(std::make_shared<v0::Unsqueeze>(row_range_1d, one));
+    auto col_range_1d = context.mark_node(std::make_shared<v4::Range>(zero, col, one, element::i64));
+    auto col_range = context.mark_node(std::make_shared<v0::Unsqueeze>(col_range_1d, zero));
 
-    Output<Node> rhs = row_range;
+    auto col_minus_row = context.mark_node(std::make_shared<v1::Subtract>(col_range, row_range));
+    Output<Node> offset = zero;
     if (!context.input_is_none(2)) {
-        auto offset = context.mark_node(std::make_shared<v0::Convert>(context.get_input(2), element::i32));
-        rhs = context.mark_node(std::make_shared<v1::Add>(row_range, offset));
+        offset = context.mark_node(std::make_shared<v0::Convert>(context.get_input(2), element::i64));
     }
 
     Output<Node> mask;
     if (upper) {
-        mask = context.mark_node(std::make_shared<v1::GreaterEqual>(col_range, rhs));
+        mask = context.mark_node(std::make_shared<v1::GreaterEqual>(col_minus_row, offset));
     } else {
-        mask = context.mark_node(std::make_shared<v1::LessEqual>(col_range, rhs));
+        mask = context.mark_node(std::make_shared<v1::LessEqual>(col_minus_row, offset));
     }
 
     auto target_type = element::i64;
@@ -104,6 +106,14 @@ OutputVector translate_base_trilu_indices(const NodeContext& context, bool upper
     return {indices};
 }
 }  // namespace
+
+OutputVector translate_triu(const NodeContext& context) {
+    return translate_base_triu_tril(context, true);
+}
+
+OutputVector translate_tril(const NodeContext& context) {
+    return translate_base_triu_tril(context, false);
+}
 
 OutputVector translate_triu_indices(const NodeContext& context) {
     return translate_base_trilu_indices(context, true);

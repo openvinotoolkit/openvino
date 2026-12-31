@@ -333,7 +333,7 @@ A plain SDPA with Q/K/V `[B, L, E]` (heads folded into B; a mask `[B, Lq, Lk]`, 
 
 - Where: `sdpa_ocl_plain_3d_ok()`, i.e. the lane and arch >= xe_hpc, discrete or integrated. Measured on B70 (Xe2),
   LNL (Xe2) and PTL-H (Xe3); xe_hpc and xe3p were not measured. The head must pass `sdpa_ocl_plain_3d_head_ok()`: 64..256
-  and a multiple of 16.
+  and a multiple of 8.
 - Static op: `transformations_pipeline.cpp` skips the Gemm + Softmax + Gemm decomposition rule
   (`should_decompose_sdpa_for_memory_size()`) when `is_fused_sdpa_ocl_3d_faster()`. That requires the DPAS kernel on,
   f16, non-causal, no mask or one f16 mask of rank >= 2, at most a constant scalar scale, and equal static heads. The mask

@@ -24,7 +24,8 @@
 
 ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed::ConvertGroupedMatMulToGroupedMatMulCompressed(
     const std::vector<ov::element::Type>& supported_weights_types,
-    const SupportsPredicate& supports_config) {
+    const SupportsPredicate& supports_config,
+    const ov::element::TypeVector& convert_zp_types_to_u8) {
     using namespace ov::pass::pattern;
     using ov::op::internal::GroupedMatMulCompressed;
 
@@ -78,7 +79,7 @@ ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed::ConvertGroupedMatMulToG
             ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(
                 weights_block,
                 pattern_map,
-                /*convert_zp_types_to_u8=*/{},
+                convert_zp_types_to_u8,
                 has_transpose,
                 grouped,
                 /*batched_weights=*/true,
