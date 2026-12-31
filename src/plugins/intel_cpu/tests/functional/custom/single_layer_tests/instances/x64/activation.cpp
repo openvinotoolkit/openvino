@@ -195,6 +195,47 @@ INSTANTIATE_TEST_SUITE_P(smoke_ExpNan_CPU, ExpNanLayerCPUTest,
         ::testing::Values(false, true)),
     ExpNanLayerCPUTest::getTestCaseName);
 
+/* ============= Sigmoid with NaN and inf ============= */
+class SigmoidNanLayerCPUTest : public ActivationLayerCPUTest {
+protected:
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        ActivationLayerCPUTest::generate_inputs(targetInputStaticShapes);
+        auto* data = inputs.begin()->second.data<float>();
+        data[0] = std::numeric_limits<float>::quiet_NaN();
+        data[1] = -std::numeric_limits<float>::quiet_NaN();
+        data[2] = std::numeric_limits<float>::infinity();
+        data[3] = -std::numeric_limits<float>::infinity();
+        data[4] = 0.0f;
+    }
+
+    void compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) override {
+        ActivationLayerCPUTest::compare(expected, actual);
+        const auto* out = actual[0].data<const float>();
+        EXPECT_TRUE(std::isnan(out[0])) << "sigmoid(NaN) is " << out[0];
+        EXPECT_TRUE(std::isnan(out[1])) << "sigmoid(-NaN) is " << out[1];
+        EXPECT_EQ(out[2], 1.0f);
+        EXPECT_EQ(out[3], 0.0f);
+        EXPECT_EQ(out[4], 0.5f);
+    }
+};
+
+TEST_P(SigmoidNanLayerCPUTest, CompareWithRefs) {
+    run();
+    CheckPluginRelatedResults(compiledModel, "Eltwise");
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_SigmoidNan_CPU, SigmoidNanLayerCPUTest,
+    ::testing::Combine(
+        ::testing::ValuesIn(static_shapes_to_test_representation(basic3D())),
+        ::testing::Values(activationShapes()),
+        ::testing::Values(std::make_pair(Sigmoid, std::vector<float>{})),
+        ::testing::Values(ov::element::f32),
+        ::testing::Values(ov::element::f32),
+        ::testing::Values(ov::element::f32),
+        ::testing::ValuesIn(filterCPUSpecificParams(cpuParams3D())),
+        ::testing::Values(false)),
+    SigmoidNanLayerCPUTest::getTestCaseName);
+
 }  // namespace
 }  // namespace Activation
 }  // namespace test
