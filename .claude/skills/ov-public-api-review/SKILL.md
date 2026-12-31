@@ -72,6 +72,11 @@ Record the base and head SHAs. Read the PR description. Treat author explanation
 Take the highest rating of all items. C++ binary-compatibility findings are hints and never raise the impact above Low
 by themselves (see the catalog). Passing CI does not lower the rating: tests exercise only in-repository consumers.
 
+C++ `dev_api` headers may change without a deprecation window or a compatibility path: do not request them. When the
+in-repository consumers are updated, rate a source break there Low and name the affected consumers. Preserve Medium for
+an implementer break, and keep the full rating for a silent behavior change, the installed CMake package contract, and
+data or format contracts.
+
 ## Output
 
 Inside `code-review`, follow its [delivery contract](../code-review/references/delivery.md). Its summary table has no
