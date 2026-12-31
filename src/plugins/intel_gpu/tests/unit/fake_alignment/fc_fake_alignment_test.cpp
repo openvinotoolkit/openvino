@@ -272,6 +272,61 @@ INSTANTIATE_TEST_SUITE_P(smoke, fully_connected_fake_align_int4_small_batch_test
         {5, 16, 16, 8},
     }));
 
+struct fc_fake_align_int8_gemv_params {
+    int64_t rows;
+    int64_t k;
+    int64_t n;
+    int64_t scale_groups;
+    int64_t aligned_rows_xmx_igpu;
+    int64_t aligned_rows_non_immad_igpu;
+    int64_t aligned_rows_dgpu;
+};
+
+class fully_connected_fake_align_int8_gemv_test : public testing::TestWithParam<fc_fake_align_int8_gemv_params> {};
+
+TEST_P(fully_connected_fake_align_int8_gemv_test, fake_alignment) {
+    auto p = GetParam();
+    auto& engine = get_test_engine();
+
+    auto input_layout_prim = std::make_shared<input_layout>("input", layout{ov::PartialShape{p.rows, p.k}, data_types::f16, format::bfyx});
+    auto weight_layout_prim = std::make_shared<input_layout>("weight", layout{ov::PartialShape{p.n, p.k}, data_types::i8, format::bfyx});
+    auto scale_layout_prim = std::make_shared<input_layout>("scale", layout{ov::PartialShape{p.n, p.scale_groups}, data_types::f16, format::bfyx});
+    auto fully_connected_prim = std::make_shared<fully_connected>("output", input_info("input"), "weight", "", "scale", "", data_types::f16, 2, 2);
+
+    cldnn::program prog(engine);
+    auto& input_node = prog.get_or_create(input_layout_prim);
+    auto& weight_node = prog.get_or_create(weight_layout_prim);
+    auto& scale_node = prog.get_or_create(scale_layout_prim);
+    auto& fully_connected_node = prog.get_or_create(fully_connected_prim);
+    program_wrapper::add_connection(prog, input_node, fully_connected_node);
+    program_wrapper::add_connection(prog, weight_node, fully_connected_node);
+    program_wrapper::add_connection(prog, scale_node, fully_connected_node);
+
+    auto impl_param = fully_connected_node.get_kernel_impl_params();
+    impl_param->output_layouts[0] = fully_connected_inst::calc_output_layouts<ov::PartialShape>(fully_connected_node, *impl_param)[0];
+
+    auto updated_param = fully_connected_inst::get_fake_aligned_params(*impl_param);
+
+    const auto& device_info = engine.get_device_info();
+    auto aligned_rows = p.aligned_rows_dgpu;
+    if (device_info.dev_type == cldnn::device_type::integrated_gpu) {
+        aligned_rows = device_info.supports_immad ? p.aligned_rows_xmx_igpu : p.aligned_rows_non_immad_igpu;
+    }
+    ASSERT_EQ(updated_param.get_input_layout(), (layout{ov::PartialShape{aligned_rows, p.k}, data_types::f16, format::bfyx}));
+    ASSERT_EQ(updated_param.get_output_layout(), (layout{ov::PartialShape{aligned_rows, p.n}, data_types::f16, format::bfyx}));
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         fully_connected_fake_align_int8_gemv_test,
+                         testing::ValuesIn(std::vector<fc_fake_align_int8_gemv_params>{
+                             // rows, k, n, scale_groups, XMX iGPU, non-immad iGPU, dGPU
+                             {1, 512, 1024, 1, 16, 1, 8},
+                             {1, 512, 1024, 4, 16, 16, 8},
+                             {1, 128, 1024, 1, 16, 16, 8},
+                             {1, 512, 1000, 1, 16, 16, 8},
+                             {2, 512, 1024, 1, 16, 16, 8},
+                         }));
+
 class fully_connected_skip_fake_align_test : public testing::TestWithParam<fc_fake_align_params> {};
 
 // Skip fake alignment when fused desc has full tensor dependency

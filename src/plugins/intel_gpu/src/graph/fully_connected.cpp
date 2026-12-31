@@ -438,10 +438,12 @@ bool fully_connected_inst::can_apply_single_batch_optimization(const kernel_impl
         return false;
     }
 
-    // Only support i4/u4 weight so far
-    if (impl_param.weights_layout) {
-        auto weights_layout_dt = impl_param.weights_layout.value().data_type;
-        if (weights_layout_dt != data_types::i4 && weights_layout_dt != data_types::u4) {
+    // Support i4/u4 and compressed f16 x (i8/u8) GEMV on non-immad integrated GPUs
+    bool is_int8 = false;
+    if (impl_param.weights_layout || impl_param.input_layouts.size() > 1) {
+        const auto weights_layout_dt = impl_param.weights_layout ? impl_param.weights_layout.value().data_type : impl_param.input_layouts[1].data_type;
+        is_int8 = (weights_layout_dt == data_types::i8 || weights_layout_dt == data_types::u8);
+        if (weights_layout_dt != data_types::i4 && weights_layout_dt != data_types::u4 && !is_int8) {
             return false;
         }
     }
@@ -455,9 +457,77 @@ bool fully_connected_inst::can_apply_single_batch_optimization(const kernel_impl
         }
     }
 
-    // Single batch
     auto shape = impl_param.output_layouts[0].get_partial_shape().to_shape();
     auto shape_size = ov::shape_size(shape);
+    if (is_int8) {
+        const auto desc = impl_param.typed_desc<fully_connected>();
+        if (desc == nullptr || !desc->compressed_weights || desc->dynamic_quantized_activation || !desc->weights_transposed ||
+            desc->decompression_zero_point_after_scale || desc->weights_layout == ov::intel_gpu::op::FcWeightsLayout::GNK || desc->hadamard_block != 0 ||
+            !desc->decompression_scale.is_valid()) {
+            return false;
+        }
+        const auto& dev_info = impl_param.get_device_info();
+        if (impl_param.dev_type != cldnn::device_type::integrated_gpu || dev_info.supports_immad || dev_info.max_work_group_size < 128) {
+            return false;
+        }
+        const auto out_dt = impl_param.output_layouts[0].data_type;
+        if (out_dt != data_types::f16 && out_dt != data_types::f32) {
+            return false;
+        }
+        if (impl_param.input_layouts.empty() || impl_param.input_layouts[0].is_dynamic() || impl_param.input_layouts[0].data_type != data_types::f16 ||
+            static_cast<bool>(impl_param.input_layouts[0].data_padding) || static_cast<bool>(impl_param.output_layouts[0].data_padding) || shape.empty()) {
+            return false;
+        }
+        const auto in_shape = impl_param.input_layouts[0].get_partial_shape().to_shape();
+        if (in_shape.empty()) {
+            return false;
+        }
+        const size_t k = in_shape.back();
+        const size_t n = shape.back();
+        if (k < 256 || k % 16 != 0 || n == 0 || n % 32 != 0) {
+            return false;
+        }
+        const size_t scale_idx = desc->bias.is_valid() ? 3 : 2;
+        if (impl_param.input_layouts.size() <= scale_idx || impl_param.input_layouts[scale_idx].is_dynamic()) {
+            return false;
+        }
+        const auto& scale_layout = impl_param.input_layouts[scale_idx];
+        const size_t scale_elems = scale_layout.count();
+        if ((scale_layout.data_type != data_types::f16 && scale_layout.data_type != data_types::f32) || static_cast<bool>(scale_layout.data_padding) ||
+            (scale_elems != 1 && scale_elems != n)) {
+            return false;
+        }
+        if (desc->decompression_zero_point.is_valid()) {
+            const size_t zp_idx = scale_idx + 1;
+            if (impl_param.input_layouts.size() <= zp_idx || impl_param.input_layouts[zp_idx].is_dynamic()) {
+                return false;
+            }
+            const auto& zp_layout = impl_param.input_layouts[zp_idx];
+            const size_t zp_elems = zp_layout.count();
+            const bool is_scalar_zp = (zp_elems == 1 && desc->decompression_zero_point_scalar.has_value());
+            if (!is_scalar_zp) {
+                const auto zp_dt = zp_layout.data_type;
+                if ((zp_dt != data_types::i8 && zp_dt != data_types::u8 && zp_dt != data_types::f16 && zp_dt != data_types::f32) ||
+                    static_cast<bool>(zp_layout.data_padding) || (zp_elems != 1 && zp_elems != n)) {
+                    return false;
+                }
+            }
+        }
+        if (desc->bias.is_valid()) {
+            if (impl_param.input_layouts.size() <= 2 || impl_param.input_layouts[2].is_dynamic()) {
+                return false;
+            }
+            const auto& bias_layout = impl_param.input_layouts[2];
+            if ((bias_layout.data_type != data_types::f16 && bias_layout.data_type != data_types::f32) || static_cast<bool>(bias_layout.data_padding) ||
+                bias_layout.count() != n) {
+                return false;
+            }
+        }
+        const size_t batch = shape_size / n;
+        return batch == 1;
+    }
+
+    // Single batch
     return one_of(shape_size, shape) && (shape_size % 16 == 0);
 }
 
