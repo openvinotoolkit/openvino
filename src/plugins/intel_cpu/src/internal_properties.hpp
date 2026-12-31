@@ -87,4 +87,14 @@ static constexpr Property<bool, PropertyMutability::RW> enable_sage_attn{"ENABLE
  */
 static constexpr Property<bool, PropertyMutability::RW> export_hsm_format{"CPU_EXPORT_HSM_FORMAT"};
 
+/**
+ * @brief Applies the softmax row sums of an int8 MHA after its second MatMul instead of before the quantizer that feeds
+ * it (ov::snippets::pass::DeferSoftmaxNormalization). It is more accurate when the Softmax output is quantized on
+ * [0, 1], but it changes the result of the graph as written, so it is off by default.
+ * @param true - defer the normalization past the MatMul
+ * @param false - normalize in place (default)
+ */
+static constexpr Property<bool, PropertyMutability::RW> snippets_defer_softmax_normalization{
+    "SNIPPETS_DEFER_SOFTMAX_NORMALIZATION"};
+
 }  // namespace ov::intel_cpu

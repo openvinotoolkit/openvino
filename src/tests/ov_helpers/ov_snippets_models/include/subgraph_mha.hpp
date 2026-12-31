@@ -357,12 +357,17 @@ protected:
  */
 class MHAINT8MatMulFunction : public SnippetsFunctionBase {
 public:
-    explicit MHAINT8MatMulFunction(const std::vector<PartialShape>& inputShapes)
-            : SnippetsFunctionBase(inputShapes) {
+    // `softmaxOutputHigh` is the upper bound of the FakeQuantize on the Softmax output. 1.f gives the full range of a
+    // softmax, the form DeferSoftmaxNormalization applies to.
+    explicit MHAINT8MatMulFunction(const std::vector<PartialShape>& inputShapes, float softmaxOutputHigh = 0.820726f)
+        : SnippetsFunctionBase(inputShapes),
+          softmax_output_high(softmaxOutputHigh) {
         OPENVINO_ASSERT(input_shapes.size() == 4, "Got invalid number of input shapes");
     }
+
 protected:
     std::shared_ptr<ov::Model> initOriginal() const override;
+    const float softmax_output_high;
 };
 
 /* Graph:
