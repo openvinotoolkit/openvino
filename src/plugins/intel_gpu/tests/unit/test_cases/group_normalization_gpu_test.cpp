@@ -20,6 +20,7 @@
 #include "ocl_v2/primitive_ocl_base.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <tuple>
 
 
@@ -978,6 +979,62 @@ bool gn_ref_validate(const ov::PartialShape& shape, format fmt, data_types in_dt
 
 // The kernel handles blocked formats, but validate accepts only the formats of the opt impls (plus bfwzyx).
 // Otherwise format propagation keeps gn in a blocked format and ref replaces the reorder + opt impl path.
+TEST(group_normalization_ref, smoke_local_fallback_cl12) {
+    // Limit only this engine to OpenCL C 1.2, including on devices that support collectives.
+    auto engine = create_test_engine();
+    auto& info = const_cast<device_info&>(engine->get_device_info());
+    info.supports_opencl_c_2_0 = false;
+    info.supports_work_group_collective_functions = false;
+
+    const layout data_layout{ov::PartialShape{1, 32, 8, 8}, data_types::f32, format::bfyx};
+    const layout sb_layout{ov::PartialShape{1, 32, 1, 1}, data_types::f32, format::bfyx};
+    constexpr float epsilon = 0.0025f;
+    topology tp(input_layout("data", data_layout),
+                input_layout("scale", sb_layout),
+                input_layout("bias", sb_layout),
+                group_normalization("gn", input_info("data"), input_info("scale"), input_info("bias"), 4, epsilon));
+    auto config = get_test_default_config(*engine);
+    config.set_property(ov::intel_gpu::optimize_data(false));
+    network net(*engine, tp, config);
+    auto inst = gn_ref_find_inst(net);
+    ASSERT_NE(inst, nullptr);
+    ASSERT_NO_FATAL_FAILURE(gn_ref_check_dispatch(*inst));
+
+    // Compilation releases the sources. Regenerate them with the selected manager to check the language mode.
+    const auto* manager = inst->get_impl()->m_manager;
+    ASSERT_NE(manager, nullptr);
+    auto impl = manager->create(inst->get_node(), *inst->get_impl_params());
+    ASSERT_NE(impl, nullptr);
+    const auto sources = impl->get_kernels_source();
+    ASSERT_EQ(sources.size(), 2u);
+    for (const auto& source : sources) {
+        EXPECT_NE(source->options.find("-cl-std=CL1.2"), std::string::npos) << source->options;
+    }
+
+    auto data = engine->allocate_memory(data_layout);
+    auto scale = engine->allocate_memory(sb_layout);
+    auto bias = engine->allocate_memory(sb_layout);
+    {
+        mem_lock<float, mem_lock_type::write> x(data, net.get_stream());
+        mem_lock<float, mem_lock_type::write> gamma(scale, net.get_stream());
+        mem_lock<float, mem_lock_type::write> beta(bias, net.get_stream());
+        for (size_t i = 0; i < data_layout.count(); ++i) {
+            x[i] = i % 2 ? 1.f : -1.f;
+        }
+        std::fill(gamma.begin(), gamma.end(), 1.f);
+        std::fill(beta.begin(), beta.end(), 0.f);
+    }
+    net.set_input_data("data", data);
+    net.set_input_data("scale", scale);
+    net.set_input_data("bias", bias);
+    auto output = net.execute().at("gn").get_memory();
+    mem_lock<float, mem_lock_type::read> actual(output, net.get_stream());
+    const float expected = 1.f / std::sqrt(1.f + epsilon);
+    for (size_t i = 0; i < data_layout.count(); ++i) {
+        ASSERT_NEAR(actual[i], i % 2 ? expected : -expected, 2e-4f) << i;
+    }
+}
+
 TEST(group_normalization_ref, validate_formats) {
     const std::vector<std::tuple<ov::PartialShape, format, bool>> cases = {
         {{2, 32, 4, 4}, format::bfyx, true},
@@ -1039,6 +1096,9 @@ class group_normalization_padded_per_channel_input : public ::testing::TestWithP
 TEST_P(group_normalization_padded_per_channel_input, bfyx_opt) {
     const auto& c = GetParam();
     auto& engine = get_test_engine();
+    if (!ov::intel_gpu::ocl::supports_group_normalization_work_group_collectives(engine.get_device_info())) {
+        GTEST_SKIP() << "The optimized GroupNormalization kernel requires work-group collectives";
+    }
     const float epsilon = 0.0025f;
     const int64_t channels = c.shape[1];
     const auto plain_fmt = format::get_default_format(c.shape.size());

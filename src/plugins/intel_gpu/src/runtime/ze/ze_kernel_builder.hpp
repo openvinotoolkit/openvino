@@ -24,9 +24,12 @@ public:
     ze_kernel_builder(const ze_device &device) : m_device(device) {}
     void build_kernels(const void *src, size_t src_bytes, KernelFormat src_format, const std::string &options, std::vector<kernel::ptr> &out) const override;
 
+    void query_compiler_info(device_info& info) const;
+
 private:
-    /// @brief Check if ZE can build kernels from source
-    bool check_ze_build_support() const;
+    enum class compiler { ocl, ze, ze_cl20 };
+    compiler get_compiler() const;
+    std::shared_ptr<ocl::ocl_device> find_ocl_device() const;
     /// @brief Build kernels through ZE API
     void build_kernels_ze(const void *src, size_t src_bytes, KernelFormat src_format, const std::string &options, std::vector<kernel::ptr> &out) const;
     /// @brief Build kernels through OCL API and repackage to ZE module

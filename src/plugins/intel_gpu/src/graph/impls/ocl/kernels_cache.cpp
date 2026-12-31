@@ -117,6 +117,14 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "KernelsCache::BuildAll::GetProgramSource");
     std::map<std::string, std::tuple<int32_t, std::vector<batch_program>>> program_buckets;
 
+    const auto& device_info = _device->get_info();
+    const auto vendor_id = device_info.vendor_id;
+    const auto& platform = device_info.platform_vendor;
+    // Apple and NVIDIA OpenCL compilers reject -cl-uniform-work-group-size.
+    const bool supports_uniform_work_group_size =
+        vendor_id != NVIDIA_VENDOR_ID &&
+        (platform.empty() ? vendor_id != APPLE_VENDOR_ID : platform.find("Apple") == std::string::npos && platform.find("NVIDIA") == std::string::npos);
+
     for (const auto& k : kernels_source_code) {
         const auto& code = k.second;
         bool dump_custom_program = code.dump_custom_program;
@@ -129,13 +137,7 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
             bool batch_compilation = kernel_string->batch_compilation;
             bool is_cm = kernel_string->language == kernel_language::CM;
 
-            const auto& device_info = _device->get_info();
-            const auto vendor_id = device_info.vendor_id;
-            const bool platform_supports_uniform_work_group_size =
-                device_info.platform_vendor.empty()
-                    ? vendor_id != APPLE_VENDOR_ID && vendor_id != NVIDIA_VENDOR_ID
-                    : device_info.platform_vendor.find("Apple") == std::string::npos && device_info.platform_vendor.find("NVIDIA") == std::string::npos;
-            if (!is_cm && platform_supports_uniform_work_group_size && options.find("-cl-uniform-work-group-size") == std::string::npos) {
+            if (!is_cm && supports_uniform_work_group_size && options.find("-cl-uniform-work-group-size") == std::string::npos) {
                 options += " -cl-uniform-work-group-size";
             }
 

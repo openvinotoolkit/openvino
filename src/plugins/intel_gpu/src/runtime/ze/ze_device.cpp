@@ -3,16 +3,15 @@
 //
 
 #include "ze_device.hpp"
-
-#include <algorithm>
-#include <cassert>
-#include <vector>
+#include "ze_common.hpp"
+#include "ze_kernel_builder.hpp"
+#include "ze_ocl_interop.hpp"
+#include "level_zero/zex_common.h"
 
 #include "level_zero/ze_intel_gpu.h"
-#include "level_zero/zex_common.h"
-#include "ocl/ocl_device.hpp"
-#include "ze_common.hpp"
-#include "ze_ocl_interop.hpp"
+#include <vector>
+#include <algorithm>
+#include <cassert>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -261,10 +260,6 @@ device_info init_device_info(ze_driver_handle_t driver, ze_device_handle_t devic
     // queue families correspond to ZE cmd queue ordinal and index
     info.supports_queue_families = true;
 
-    if (info.supports_leo) {
-        ocl::query_opencl_compiler_info(ocl_interop.find_ocl_device(device), info);
-    }
-
     if (supports_ip_version) {
         info.ip_version = ip_version_properties.ipVersion;
         info.gfx_ver = parse_version(ip_version_properties.ipVersion);
@@ -380,7 +375,9 @@ ze_device::ze_device(ze_driver_resource driver, ze_device_resource device, ze_co
 , _mem_caps(init_memory_caps(_device.handle(), _info)) {
     OPENVINO_ASSERT(!_driver.is_empty(), "[GPU] Expected non-empty driver when creating ze_device");
     OPENVINO_ASSERT(!_device.is_empty(), "[GPU] Expected non-empty device when creating ze_device");
-    if (initialize_device) {
+    if (is_initialized()) {
+        ze_kernel_builder(*this).query_compiler_info(_info);
+    } else if (initialize_device) {
         initialize();
     }
 }
@@ -394,6 +391,7 @@ void ze_device::initialize() {
     ze_context_handle_t ctx = nullptr;
     OV_ZE_EXPECT(ze::zeContextCreate(_driver.handle(), &context_desc, &ctx));
     _context = ze_context_resource{ctx};
+    ze_kernel_builder(*this).query_compiler_info(_info);
 }
 
 bool ze_device::is_initialized() const {

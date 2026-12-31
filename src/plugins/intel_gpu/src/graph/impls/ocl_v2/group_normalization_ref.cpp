@@ -41,16 +41,12 @@ public:
 protected:
     [[nodiscard]] std::string get_build_options(const RuntimeParams& params) const override {
         auto options = KernelGenerator::get_build_options(params);
-        const auto standard_option = options.find(" -cl-std=");
-        if (standard_option != std::string::npos) {
-            options.erase(standard_option);
-        }
-
-        const auto& device_info = params.get_device_info();
-        if (device_info.supports_work_group_collective_functions) {
-            options += " -cl-std=CL3.0";
-        } else if (device_info.supports_opencl_c_2_0) {
-            options += " -cl-std=CL2.0";
+        if (!supports_group_normalization_work_group_collectives(params.get_device_info())) {
+            constexpr std::string_view cl2 = "-cl-std=CL2.0";
+            const auto pos = options.find(cl2);
+            if (pos != std::string::npos) {
+                options.replace(pos, cl2.size(), "-cl-std=CL1.2");
+            }
         }
         return options;
     }

@@ -53,6 +53,7 @@
 
 namespace cldnn {
 namespace ocl {
+namespace {
 
 void query_opencl_compiler_info(cl_device_id device, device_info& info) {
     info.supports_opencl_c_2_0 = false;
@@ -70,30 +71,35 @@ void query_opencl_compiler_info(cl_device_id device, device_info& info) {
         }
     }
 
-    size_t version_size = 0;
-    if (clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_VERSION, 0, nullptr, &version_size) == CL_SUCCESS && version_size > 0) {
-        std::vector<char> version(version_size, '\0');
-        unsigned int major = 0;
-        unsigned int minor = 0;
-        if (clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_VERSION, version_size, version.data(), nullptr) == CL_SUCCESS) {
-            std::istringstream version_stream(version.data());
-            std::string opencl;
-            std::string c;
-            char dot = 0;
-            if (version_stream >> opencl >> c >> major >> dot >> minor && opencl == "OpenCL" && c == "C" && dot == '.') {
-                info.supports_opencl_c_2_0 = major == 2;
+    // CL_DEVICE_OPENCL_C_VERSION can report 1.2 on an OpenCL 3.0 device.
+    size_t size = 0;
+    if (clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_ALL_VERSIONS, 0, nullptr, &size) == CL_SUCCESS &&
+        size > 0 && size % sizeof(cl_name_version_khr) == 0) {
+        std::vector<cl_name_version_khr> versions(size / sizeof(cl_name_version_khr));
+        if (clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_ALL_VERSIONS, size, versions.data(), nullptr) == CL_SUCCESS) {
+            bool supports_opencl_c_3 = false;
+            for (const auto& version : versions) {
+                const auto major = CL_VERSION_MAJOR_KHR(version.version);
+                info.supports_opencl_c_2_0 |= major == 2;
+                supports_opencl_c_3 |= major >= 3;
             }
+            cl_bool collectives = CL_FALSE;
+            if (supports_opencl_c_3 &&
+                clGetDeviceInfo(device, CL_DEVICE_WORK_GROUP_COLLECTIVE_FUNCTIONS_SUPPORT, sizeof(collectives), &collectives, nullptr) ==
+                    CL_SUCCESS) {
+                info.supports_work_group_collective_functions = collectives == CL_TRUE;
+            }
+            return;
         }
     }
 
-    cl_bool supports_collectives = CL_FALSE;
-    if (clGetDeviceInfo(device, CL_DEVICE_WORK_GROUP_COLLECTIVE_FUNCTIONS_SUPPORT, sizeof(supports_collectives), &supports_collectives, nullptr) ==
-        CL_SUCCESS) {
-        info.supports_work_group_collective_functions = supports_collectives == CL_TRUE;
+    if (clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_VERSION, 0, nullptr, &size) == CL_SUCCESS && size > 0) {
+        std::vector<char> version(size);
+        if (clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_VERSION, size, version.data(), nullptr) == CL_SUCCESS) {
+            info.supports_opencl_c_2_0 = std::string(version.data()).find("OpenCL C 2.") == 0;
+        }
     }
 }
-
-namespace {
 
 #if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_WITH_OCL_RT)
 gpu_arch convert_ngen_arch(ngen::HW gpu_arch) {
