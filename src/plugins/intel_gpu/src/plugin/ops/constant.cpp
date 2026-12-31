@@ -104,6 +104,24 @@ static void upload_to_device(ProgramBuilder& p, cldnn::memory& dst, const char* 
     cldnn::upload_through_staging(p.get_engine().get_service_stream(), dst, src, size, p.get_constant_staging_buffer());
 }
 
+// A lock of usm_device memory would copy it to the host first, so upload it instead
+static void upload_to_device_memory(ProgramBuilder& p,
+                                    cldnn::memory& mem,
+                                    const char* src,
+                                    const ov::element::Type& src_et,
+                                    const ov::element::Type& dst_et,
+                                    size_t count,
+                                    const cldnn::layout& layout) {
+    const auto bytes = layout.bytes_count();
+    if (src_et == dst_et) {
+        upload_to_device(p, mem, src, bytes);
+    } else {
+        std::vector<char> converted(bytes);
+        convert_and_copy(src, src_et, converted.data(), dst_et, count, layout);
+        upload_to_device(p, mem, converted.data(), bytes);
+    }
+}
+
 static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const std::shared_ptr<ov::op::v0::Constant>& op, const ConstProperties& props) {
     cldnn::tensor constTensor = getConstTensor(const_shape);
     auto constFormat = cldnn::format::get_default_format(const_shape.size());
@@ -129,19 +147,14 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
     // ensuring the buffer remains valid for the lifetime of the graph. Once the graph was created,
     // the instance of CompiledModel takes on the ownership of the buffer.
     // This ensures the validity of the buffer during the lifetime of the compiled model.
-    std::shared_ptr<ov::AlignedBuffer> weight_sharing_constant_buffer_view;
-    if (p.get_weight_sharing_ctx()) {
-        // It's assumed that the constant is a shared constant with cross-device visibility if the model has
-        // a weight sharing context and a valid source buffer and a constant id is registered in the weight sharing context.
-        auto constant_source_id = weight_sharing::Extension::get_constant_source_id(*op);
-        auto source_buffer = weight_sharing::Extension::get_constant_source_buffer(*op);
-        if (source_buffer) {
-            p.register_weight_sharing_source_buffer(source_buffer);
-            auto constant_id = weight_sharing::Extension::get_constant_id(*op);
-            weight_sharing_constant_buffer_view =
-                weight_sharing::get_buffer(*p.get_weight_sharing_ctx(), constant_source_id, constant_id);
-        }
-    }
+    //
+    // On discrete GPUs, kernels would read such a host buffer over the bus, so the constant is uploaded once instead and
+    // every compiled model of the remote context uses the same device memory. The device memory does not refer to the
+    // source buffer, so the source buffer is not registered in that case.
+    //
+    // It's assumed that the constant is a shared constant with cross-device visibility if the model has
+    // a weight sharing context and a valid source buffer and a constant id is registered in the weight sharing context.
+    const auto weight_sharing_constant_buffer_view = p.get_shared_constant_data(*op);
     const auto cache_key =
         std::make_tuple(data, const_shape, op->get_output_element_type(0), weight_sharing_constant_buffer_view != nullptr);
 
@@ -154,20 +167,49 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
     } else {
         cldnn::memory::ptr mem = nullptr;
         if (weight_sharing_constant_buffer_view) {
-            mem = p.get_engine().create_hostbuffer(
-                weight_sharing_constant_buffer_view->data(),
-                ov::util::align_size_up(weight_sharing_constant_buffer_view->size(), ov::util::get_system_page_size()),
-                cldnn::allocation_type::cl_mem,
-                constLayout);
-            p.add_primitive(*op, cldnn::data(initialconstPrimID, mem));
+            auto& engine = p.get_engine();
+            const auto weight_sharing_source_buffer = weight_sharing::Extension::get_constant_source_buffer(*op);
+            const auto weight_sharing_constant_id = weight_sharing::Extension::get_constant_id(*op);
+            if (p.uploads_constants_to_device() && !constLayout.format.is_image_2d()) {
+                OPENVINO_ASSERT(weight_sharing_constant_buffer_view->size() >= op->get_byte_size(),
+                                "[GPU] Shared constant ", initialconstPrimID, " has ", weight_sharing_constant_buffer_view->size(),
+                                " bytes in the weight-sharing context, the constant has ", op->get_byte_size());
+                bool uploaded = false;
+                mem = p.get_or_create_shared_constant(weight_sharing_source_buffer, weight_sharing_constant_id, constLayout, [&]() {
+                    auto device_mem = engine.allocate_memory(constLayout, cldnn::allocation_type::usm_device, false);
+                    upload_to_device_memory(p,
+                                            *device_mem,
+                                            reinterpret_cast<const char*>(weight_sharing_constant_buffer_view->data()),
+                                            op->get_output_element_type(0),
+                                            ov::element::Type(out_dtype),
+                                            ov::shape_size(const_shape),
+                                            constLayout);
+                    uploaded = true;
+                    return device_mem;
+                });
+                GPU_DEBUG_LOG << "[" << initialconstPrimID << ": shared constant] " << (uploaded ? "uploaded" : "reused")
+                              << " device memory: source ID: " << weight_sharing::Extension::get_constant_source_id(*op)
+                              << ", constant ID: " << weight_sharing_constant_id << ", mem_ptr(" << mem << ", " << mem->size()
+                              << " bytes), layout: " << constLayout.to_short_string() << std::endl;
+            } else {
+                p.register_weight_sharing_source_buffer(weight_sharing_source_buffer);
+                mem = engine.create_hostbuffer(
+                    weight_sharing_constant_buffer_view->data(),
+                    ov::util::align_size_up(weight_sharing_constant_buffer_view->size(), ov::util::get_system_page_size()),
+                    cldnn::allocation_type::cl_mem,
+                    constLayout);
+                GPU_DEBUG_LOG << "[" << initialconstPrimID << ": import shared constant] imported shared constant: source ID: "
+                              << weight_sharing::Extension::get_constant_source_id(*op)
+                              << ", constant ID: " << weight_sharing_constant_id
+                              << ", ptr: " << weight_sharing_constant_buffer_view->data()
+                              << ", size: " << weight_sharing_constant_buffer_view->size()
+                              << ", layout: " << constLayout.to_short_string() << std::endl;
+            }
+            auto data_prim = cldnn::data(initialconstPrimID, mem);
+            data_prim.mark_shared_between_programs();
+            p.add_primitive(*op, data_prim);
             p.blobMemCache[cache_key] = initialconstPrimID;
             constPrimID = initialconstPrimID;
-            GPU_DEBUG_LOG << "[" << initialconstPrimID << ": import shared constant] imported shared constant: source ID: "
-                          << weight_sharing::Extension::get_constant_source_id(*op)
-                          << ", constant ID: " << weight_sharing::Extension::get_constant_id(*op)
-                          << ", ptr: " << weight_sharing_constant_buffer_view->data()
-                          << ", size: " << weight_sharing_constant_buffer_view->size()
-                          << ", layout: " << constLayout.to_short_string() << std::endl;
             return;
         }
         auto partial_upload = try_prepare_partial_upload(p.get_engine(), p.get_config(), op, const_shape, out_dtype, constFormat, constLayout);
@@ -214,14 +256,7 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
             const auto src_et = op->get_output_element_type(0);
             const auto dst_et = ov::element::Type(out_dtype);
             if (mem->get_allocation_type() == cldnn::allocation_type::usm_device) {
-                // A lock of usm_device memory would copy it to the host first, so upload it instead
-                if (src_et == dst_et) {
-                    upload_to_device(p, *mem, data, bufSize);
-                } else {
-                    std::vector<char> converted(bufSize);
-                    convert_and_copy(data, src_et, converted.data(), dst_et, upload_count, constLayout);
-                    upload_to_device(p, *mem, converted.data(), bufSize);
-                }
+                upload_to_device_memory(p, *mem, data, src_et, dst_et, upload_count, constLayout);
             } else {
                 cldnn::mem_lock<char> lock{mem, stream};
                 auto* buf = lock.data();

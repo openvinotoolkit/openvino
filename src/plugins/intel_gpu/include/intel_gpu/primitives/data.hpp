@@ -364,8 +364,18 @@ struct data : public primitive_base<data> {
         return _skip_device_transfer;
     }
 
+    /// @brief Whether the memory is shared with other compiled models (weight-sharing context), so the program must not
+    /// write it. Not serialized: a program imported from the cache gets its own memory.
+    bool is_shared_between_programs() const {
+        return _shared_between_programs;
+    }
+    void mark_shared_between_programs() {
+        _shared_between_programs = true;
+    }
+
 private:
     bool _skip_device_transfer = false;
+    bool _shared_between_programs = false;
 
 public:
     std::shared_ptr<weightless_cache_manager> cache_info;
