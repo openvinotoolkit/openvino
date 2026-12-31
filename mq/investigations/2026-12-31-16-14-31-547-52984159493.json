@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-31-16-14-31-547-52984159493",
+  "timestamp": "2026-12-31T16:14:31Z",
+  "run_id": "52984159493",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52984159493",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41650",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41650",
+  "author": "jahandadirfan",
+  "category": "Flaky Test",
+  "title": "test_keras_lstm_flags_float32 (CPU FP32) fails with framework accuracy mismatch",
+  "signature": "AssertionError: Comparing with Framework failed ie_res framework_res|Flaky Test",
+  "signature_hash": "eb870183266cd648",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "1 failed, 2113 passed: test_keras_lstm_flags_float32[CPU FP32] exceeds the 1e-4 framework tolerance (Max diff 0.0675)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the TensorFlow Layer Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "E       AssertionError: Comparing with Framework failed: ie_res={'output_0': array([[ -1.5070494 , -2.9078543 , -0.83792055], ...]}; framework_res={'output_0': ... numpy=array([[ -1.5048069 , -2.9066534 , -0.83587265], ...",
+    "/home/runner/_work/openvino/openvino/install/tests/layer_tests/common/layer_test_class.py:111: AssertionError",
+    "Max diff is 0.06750726699829102",
+    "FAILED ../../../home/runner/_work/openvino/openvino/install/tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32[ ie_device:CPU - precision: - params:{... 'flags': True} ]",
+    "= 1 failed, 2113 passed, 111 skipped, 7 xfailed, 26 xpassed, 242 warnings in 544.91s (0:09:04) =",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The only failing test is test_keras_lstm_flags_float32 (CPU, FP32). Its Keras LSTM weights are created by TensorFlow without any seed (tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py sets no tf.random.set_seed or NumPy seed; only the test inputs use default_rng(43) in layer_test_class.py), so each run compares OpenVINO and TensorFlow on different random weights. The mismatch (Max diff 0.0675 against a 1e-4 FP32 tolerance) appears only for some weight draws, which is consistent with a flaky test. The same assertion appeared in earlier unrelated PRs (pattern eb870183266cd648, pattern 134f01149f41adcc). The PR under test (#41650) only changes PyTorch frontend files and tests/layer_tests/pytorch_tests/test_unary_ops.py, so it does not touch the TensorFlow LSTM path. Confidence is Medium because no rerun was available to confirm intermittency, and a real numeric issue in the TF FE LSTM translation cannot be ruled out until it is reproduced with seeded weights.",
+  "reproduction_steps": "Build OpenVINO with the layer tests installed, then run: cd tests/layer_tests && python -m pytest tensorflow2_keras_tests/test_tf2_keras_lstm.py -k test_keras_lstm_flags_float32 -v. Repeat several times because the weights are random on each run; an intermittent 'Comparing with Framework failed' with Max diff above 1e-4 indicates the flake.",
+  "recommended_actions": [
+    "Re-run the failed TensorFlow Layer Tests job (remediation requested via remediate_transient_failure) and confirm test_keras_lstm_flags_float32 passes.",
+    "Make test_tf2_keras_lstm.py deterministic: seed TensorFlow and NumPy (tf.random.set_seed, np.random.seed) before building the Keras LSTM in create_keras_lstm_net, or assign fixed weights with set_weights, then re-run the test many times.",
+    "If the mismatch still reproduces with fixed weights, investigate the TF FE LSTM translation numerics (Max diff 0.0675 against eps 1e-4) and decide whether the FP32 tolerance for LSTM is too tight.",
+    "Track recurrences under pattern eb870183266cd648; if the mismatch recurs with seeded weights, escalate it as a real regression."
+  ],
+  "prevention_strategies": "Seed every random source (TensorFlow, NumPy, and the framework's weight initialization) in layer tests that compare against a framework, so accuracy comparisons are reproducible. Keep FP32 tolerances based on measured error rather than a fixed 1e-4 when random weights are involved.",
+  "historical_context": "Pattern eb870183266cd648 (job-agnostic signature, Flaky Test) had count 2 before this run, seen 2026-12-09 and 2026-12-10 on PRs 37436 and 40882. This run is its third occurrence. Pattern a284d27dfee44614 ('test keras lstm flags numerical mismatch with dropout float32|Flaky Test', count 20, 2026-08-27 to 2026-12-24, about 10 unrelated PRs) tracks the same test, and this run's failing parameter set uses dropouts (0.1, 0.3). Its hash does not come from the job-agnostic normalization used here, so it was left unchanged. The two records should be merged by a maintainer. Legacy pattern 134f01149f41adcc also tracks this assertion with a job-keyed signature (count 3, June-July 2026, PRs 36640, 36510 and 36518) and was left untouched; its rerun_search_string contains a job name and is not a valid log-line candidate."
+}
