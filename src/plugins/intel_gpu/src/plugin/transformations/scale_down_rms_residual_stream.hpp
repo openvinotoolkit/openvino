@@ -32,13 +32,17 @@ namespace ov::intel_gpu {
  *                                                |
  *                                                +--> RMS(eps / s^2) --> ...
  *
+ * The candidates are the FP16 values that RMS nodes read and the FP16 Adds after them. A candidate is left as it is when
+ * it has a consumer other than an RMS (as data) or an Add (e.g. a hidden state that is also a model output), or when it
+ * is a residual Add with a branch that is not a MatMul. The candidates it is computed from are then left too, as are the
+ * other inputs of the Adds that take it. The stream starts again at those Adds, which are computed unscaled and so have
+ * to be in range themselves.
+ *
  * Conditions:
- * - the stream is FP16, and every consumer of each of its values is an RMS (as data) or the next residual Add;
- * - every branch that a residual Add brings in is a MatMul, and the model has at least one such branch;
+ * - the other candidates form streams, as far as Adds link them, and a stream is scaled only if one of its residual Adds
+ *   brings in a MatMul branch;
  * - the pipeline registers the pass for FP16 inference without ACTIVATIONS_SCALE_FACTOR, and not for stateful or
  *   paged-attention LLMs.
- * A value with another consumer (e.g. a model output) is left as it is, and so are the parts of the stream it is
- * computed from.
  *
  * Scaling by a power of two is exact for values that stay normal in FP16. A stream value below s * 2^-14 (4.9e-4 for
  * s = 8) is rounded in the subnormal range, by at most s * 2^-25 (2.4e-7) in the original scale. That is small against
