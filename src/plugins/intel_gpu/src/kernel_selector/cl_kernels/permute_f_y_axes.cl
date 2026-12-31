@@ -16,7 +16,34 @@
 #define OUT_VEC_TYPE                    MAKE_VECTOR_TYPE(OUTPUT_TYPE, VEC_SIZE)
 #define TO_OUT_VEC_TYPE(x)              CAT(convert_, OUT_VEC_TYPE)(x)
 
-#if defined (PERMUTE_SIMPLE_MEM_COPY)
+#if defined (SINGLE_ROW)
+// F or Y is 1: the elements keep their order and only the fused ops are left to apply.
+KERNEL (permute_f_y_axes)(
+    OPTIONAL_SHAPE_INFO_ARG
+    const __global INPUT0_TYPE* input,
+    __global OUTPUT_TYPE* output
+#if HAS_FUSED_OPS_DECLS
+    , FUSED_OPS_DECLS
+#endif
+    )
+{
+    const int f_idx = get_global_id(0) % INPUT0_FEATURE_NUM;
+    const int y_idx = get_global_id(0) / INPUT0_FEATURE_NUM;
+    const int b_idx = get_global_id(1);
+    const int x_idx = 0;
+    const int f_out_idx = y_idx;
+    const int y_out_idx = f_idx;
+
+    INPUT0_TYPE res = input[INPUT0_GET_INDEX(b_idx, f_idx, y_idx, x_idx)];
+#if HAS_FUSED_OPS
+    FUSED_OPS;
+    output[OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx)] = FUSED_OPS_RESULT;
+#else
+    output[OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx)] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(res), ACTIVATION_PARAMS));
+#endif
+}
+
+#elif defined (PERMUTE_SIMPLE_MEM_COPY)
 KERNEL (permute_f_y_axes)(
     OPTIONAL_SHAPE_INFO_ARG
     const __global INPUT0_TYPE* input,
@@ -189,10 +216,9 @@ KERNEL (permute_f_y_axes)(
     if (f_out_idx < INPUT0_SIZE_Y) {
 #if HAS_FUSED_OPS
         // FUSED_OPS_VEC loads the fused inputs through a vector pointer cast, which needs them contiguous and aligned to
-        // the vector. A row of F elements, a padded input or an offset input may not be: the fused ops are applied per
-        // element then. The vectors of a work item follow each other along Y from f_begin, a multiple of VEC_SIZE, so
-        // checking the first one covers all of them. The fused inputs are static along the vector axis (checked when
-        // the kernel is selected), so none of them broadcasts along it at run time.
+        // the vector. A row of F elements, a padded input, an offset input or one that broadcasts along the vector axis
+        // may not be: the fused ops are applied per element then. The vectors of a work item follow each other along Y
+        // from f_begin, a multiple of VEC_SIZE, so checking the first one covers all of them.
         const bool can_load_fused_vec = CAN_LOAD_FUSED_VEC(b_idx, f_out_idx, f_begin, x_idx);
 #endif
         __attribute__((opencl_unroll_hint(J_TIMES)))

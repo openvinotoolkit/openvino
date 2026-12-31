@@ -2980,6 +2980,9 @@ struct FYAxesDynamicExtra {
     bool pad_output_x = false;
     // Padding of the fused multiply operand (it is copied into a padded buffer first).
     std::optional<padding> pad_scale;
+    // Checks that shapes with F or Y equal to 1 run the kernel for a single row, and the others the tile.
+    bool single_row_kernel = false;
+    bool is_caching_test = false;
 };
 
 // True if the bf16 value is the product rounded either way: at an exact tie the kernel can round the other way than
@@ -3033,7 +3036,8 @@ void test_permute_f_y_axes_dynamic(const std::vector<uint16_t>& order, const ov:
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::optimize_data(true));
-    network network(engine, topology, config);
+    auto net = get_network(engine, topology, config, get_test_stream_ptr(), extra.is_caching_test);
+    auto& network = *net;
 
     for (const auto& shape : shapes) {
         ov::Shape out_shape;
@@ -3064,6 +3068,12 @@ void test_permute_f_y_axes_dynamic(const std::vector<uint16_t>& order, const ov:
             EXPECT_EQ(impl->get_kernel_name(), "permute_f_y_axes") << "shape " << shape;
         } else {
             EXPECT_NE(impl->get_kernel_name(), "permute_f_y_axes") << "shape " << shape;
+        }
+        if (extra.single_row_kernel) {
+            // The entry point ends in <partition>_<stage>: the kernel for a single row is the second partition.
+            const auto executed = impl->get_kernels_dump_info(*permute_inst->get_impl_params()).get_entries();
+            const bool single_row = shape[1] == 1 || shape[2] == 1;
+            EXPECT_EQ(executed.find("_1_0__sa") != std::string::npos, single_row) << "shape " << shape << ": " << executed;
         }
         ASSERT_EQ(permute_inst->get_node().has_fused_primitives(), fuse_multiply);
         ASSERT_EQ(outputs.at("out").get_layout().get_partial_shape(), ov::PartialShape(out_shape));
@@ -3160,15 +3170,23 @@ TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_not_used_for_dynamic_or_odd_x)
 }
 
 // The fused vector load reads VEC_SIZE elements of an operand along the vector axis. An operand that is dynamic along
-// that axis may have extent 1 at run time (broadcast), which the load would not handle, so another kernel must serve it.
-TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_dynamic_vector_axis_keeps_other_kernel) {
+// that axis may have extent 1 at run time (broadcast): the kernel then applies the fused op per element.
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_dynamic_vector_axis) {
     // x == 1: the vector axis is the output Y. The first shape broadcasts the operand along it.
     FYAxesDynamicExtra along_y;
     along_y.scale_shape = [](const ov::Shape& out) {
         return out[0] == 1 ? ov::Shape{out[0], out[1], 1, out[3]} : out;
     };
-    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, -1, -1, 1}, {{1, 4, 3, 1}, {2, 5, 7, 1}}, true, false, along_y);
-    // x > 1: the vector axis is X. The first shape broadcasts the operand along it.
+    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, -1, -1, 1}, {{1, 4, 3, 1}, {2, 5, 7, 1}, {2, 37, 24, 1}}, true, true, along_y);
+    // A single row in between: F or Y is 1.
+    along_y.single_row_kernel = true;
+    const std::vector<ov::Shape> with_single_rows = {{2, 5, 24, 1}, {1, 37, 1, 1}, {2, 37, 1, 1}, {2, 5, 24, 1}, {1, 1, 37, 1}, {2, 1, 37, 1}};
+    for (const bool is_caching_test : {false, true}) {
+        along_y.is_caching_test = is_caching_test;
+        test_permute_f_y_axes_dynamic<ov::float16>({0, 2, 1, 3}, {-1, -1, -1, 1}, with_single_rows, true, true, along_y);
+        test_permute_f_y_axes_dynamic<ov::bfloat16>({0, 2, 1, 3}, {-1, -1, -1, 1}, with_single_rows, true, true, along_y);
+    }
+    // x > 1: the vector axis is X. Another kernel serves such an operand. The first shape broadcasts it along X.
     FYAxesDynamicExtra along_x;
     along_x.scale_dyn_shape = ov::PartialShape{-1, -1, -1, -1};
     along_x.scale_shape = [](const ov::Shape& out) {

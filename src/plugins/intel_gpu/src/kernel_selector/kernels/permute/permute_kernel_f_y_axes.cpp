@@ -99,8 +99,9 @@ size_t GetTileSize(const permute_params& params) {
 // Condition, in terms of the output indices b, f, y and x of one vector, under which FUSED_OPS_VEC may load the fused
 // inputs. It loads VEC_SIZE elements of every input along the vector axis through a vector pointer, so they have to be
 // contiguous and the first one has to be aligned to the vector. Which input is padded or offset (for example the output
-// of an in-place crop) is known only at run time, so the kernel checks the addresses of the first and the last element
-// and loads element by element when they do not fit. An input with extent 1 along the vector axis is read as a scalar.
+// of an in-place crop) or has a dynamic extent of 1 along the vector axis is known only at run time, so the kernel checks
+// the addresses of the first and the last element and loads element by element when they do not fit. An input with a
+// static extent of 1 along the vector axis is read as a scalar.
 std::string GetFusedVecLoadCondition(const permute_params& params, Tensor::DataChannelName vec_axis) {
     const bool is_y = vec_axis == Tensor::DataChannelName::Y;
     std::string condition = "1";
@@ -249,6 +250,63 @@ CommonDispatchData PermuteKernel_f_y_axes::SetDefault(const permute_params& para
     return dispatchData;
 }
 
+KernelsData PermuteKernel_f_y_axes::GetKernelsData(const Params& params) const {
+    auto kernels_data = Parent::GetKernelsData(params);
+    const auto& prim_params = static_cast<const permute_params&>(params);
+    // A transpose of a single row (F or Y is 1, for example one token in decode) moves no elements. The tile with its
+    // local memory only costs time then, so a second kernel applies the fused ops alone. Without fused ops the transpose
+    // is usually skipped at run time (do_runtime_skip_permute).
+    const auto can_be_one = [](const Tensor::Dim& dim) {
+        return dim.is_dynamic || dim.v == 1;
+    };
+    const auto& in = prim_params.inputs[0];
+    const bool can_be_single_row = can_be_one(in.Feature()) || can_be_one(in.Y());
+    if (kernels_data.empty() || !params.is_shape_agnostic || in.X().v != 1 || prim_params.fused_ops.empty() || !can_be_single_row) {
+        return kernels_data;
+    }
+
+    const CommonDispatchData dispatchData;
+    auto cldnn_jit = GetJitConstants(prim_params, dispatchData);
+    cldnn_jit.AddConstant(MakeJitConstant("SINGLE_ROW", ""));
+    const auto entry_point = GetEntryPoint(kernelName, prim_params.layerID, params, 1);
+    auto& kernels = kernels_data[0].kernels;
+    kernels.resize(2);
+    kernels[1].skip_execution = kernels[0].skip_execution;
+    FillCLKernelData(kernels[1],
+                     dispatchData,
+                     params.engineInfo,
+                     kernelName,
+                     CreateJit(kernelName, cldnn_jit, entry_point),
+                     entry_point,
+                     "",
+                     false,
+                     false,
+                     1,
+                     GetFusedPrimitiveInputsCount(params),
+                     1,
+                     params.is_shape_agnostic);
+    return kernels_data;
+}
+
+void PermuteKernel_f_y_axes::GetUpdateDispatchDataFunc(KernelData& kd) const {
+    kd.update_dispatch_data_func = [this](const Params& params, KernelData& kernel_data) {
+        const auto& prim_params = static_cast<const permute_params&>(params);
+        const auto& in = prim_params.inputs[0];
+        const bool single_row = kernel_data.kernels.size() == 2 && (in.Feature().v == 1 || in.Y().v == 1);
+        auto dispatchData = SetDefault(prim_params);
+        if (single_row) {
+            dispatchData.gws = {in.Feature().v * in.Y().v, in.Batch().v, 1};
+            dispatchData.lws = GetOptimalLocalWorkGroupSizes(dispatchData.gws, params.engineInfo);
+        }
+        for (size_t i = 0; i < kernel_data.kernels.size(); ++i) {
+            auto& kernel = kernel_data.kernels[i];
+            kernel.params.workGroups.global = dispatchData.gws;
+            kernel.params.workGroups.local = dispatchData.lws;
+            kernel.skip_execution = i != static_cast<size_t>(single_row) || KernelData::SkipKernelExecution(prim_params);
+        }
+    };
+}
+
 bool PermuteKernel_f_y_axes::Validate(const Params& p) const {
     if (!Parent::Validate(p)) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
@@ -288,16 +346,15 @@ bool PermuteKernel_f_y_axes::Validate(const Params& p) const {
         if (in.X().v == 1 && (has_x_padding(in) || has_x_padding(out))) {
             DO_NOT_USE_THIS_KERNEL(p.layerID);
         }
-        // FUSED_OPS_VEC loads VEC_SIZE elements of every fused input along the vector axis (Y with x == 1, X
-        // otherwise). An input that is dynamic along it can have extent 1 at run time and has to broadcast, so
-        // another kernel must serve it. Padding of an input is not checked here: the kernel looks at the actual
-        // addresses at run time (CAN_LOAD_FUSED_VEC), because an input such as the output of an in-place crop has
-        // padding that is known only then.
-        const bool vec_axis_is_y = in.X().v == 1;
-        for (const auto& fused_op : params.fused_ops) {
-            for (const auto& tensor : fused_op.tensors) {
-                if ((vec_axis_is_y ? tensor.Y() : tensor.X()).is_dynamic) {
-                    DO_NOT_USE_THIS_KERNEL(p.layerID);
+        // Whether a fused input broadcasts along the vector axis (Y with x == 1, X otherwise) or is padded, such as the
+        // output of an in-place crop, can be known only at run time (CAN_LOAD_FUSED_VEC). With x > 1 an input that is
+        // dynamic along X is still left to permute_ref, which is faster on a few rows.
+        if (in.X().v > 1) {
+            for (const auto& fused_op : params.fused_ops) {
+                for (const auto& tensor : fused_op.tensors) {
+                    if (tensor.X().is_dynamic) {
+                        DO_NOT_USE_THIS_KERNEL(p.layerID);
+                    }
                 }
             }
         }
