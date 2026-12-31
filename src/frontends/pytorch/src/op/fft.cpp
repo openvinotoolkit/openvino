@@ -259,12 +259,12 @@ OutputVector translate_fft_fftfreq(const NodeContext& context) {
     auto indices = context.mark_node(std::make_shared<v0::Concat>(OutputVector{positive, negative}, 0));
     auto indices_f32 = context.mark_node(std::make_shared<v0::Convert>(indices, element::f32));
 
-    Output<Node> divisor = n_f32;
+    Output<Node> freq = context.mark_node(std::make_shared<v1::Divide>(indices_f32, n_f32));
     if (!context.input_is_none(1)) {
+        // Divide twice, because n * d can overflow f32 when the frequencies are still representable.
         auto d = context.mark_node(std::make_shared<v0::Convert>(context.get_input(1), element::f32));
-        divisor = context.mark_node(std::make_shared<v1::Multiply>(n_f32, d));
+        freq = context.mark_node(std::make_shared<v1::Divide>(freq, d));
     }
-    Output<Node> freq = context.mark_node(std::make_shared<v1::Divide>(indices_f32, divisor));
 
     if (context.get_input_size() == 3) {
         if (!context.input_is_none(2)) {

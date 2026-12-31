@@ -191,6 +191,18 @@ class TestFFTFreq(PytorchLayerTest):
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
+    def test_fftfreq_large_d(self, ie_device, precision, ir_version):
+        class aten_fft_fftfreq_large_d(torch.nn.Module):
+            def forward(self, x):
+                # n * d does not fit in f32, but the frequencies do. They are scaled up because the comparison
+                # would accept zeros instead of such small values.
+                return torch.fft.fftfreq(8, 1e38, dtype=torch.float32) * 1e38, x
+
+        self._test(aten_fft_fftfreq_large_d(), "aten::fft_fftfreq", ie_device, precision, ir_version, trace_model=True)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
     @pytest.mark.parametrize("default_dtype", [torch.float32, torch.float64])
     def test_fftfreq_default_dtype(self, default_dtype, ie_device, precision, ir_version):
         class aten_fft_fftfreq(torch.nn.Module):
