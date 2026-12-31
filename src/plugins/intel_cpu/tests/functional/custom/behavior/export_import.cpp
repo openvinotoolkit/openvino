@@ -7,8 +7,10 @@
 #include "common_test_utils/test_common.hpp"
 #include "common_test_utils/node_builders/eltwise.hpp"
 #include "common_test_utils/node_builders/constant.hpp"
+#include "common_test_utils/ov_tensor_utils.hpp"
 #include "functional_test_utils/skip_tests_config.hpp"
 #include "openvino/opsets/opset9_decl.hpp"
+#include "openvino/op/loop.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/opsets/opset9_decl.hpp"
@@ -123,5 +125,67 @@ INSTANTIATE_TEST_SUITE_P(smoke_ExportImportTest,
                                                              testing_property_for_scheduling_core_type,
                                                              testing_property_for_enable_hyper_threading,
                                                              testing_property_for_enable_cpu_pinning)));
+
+// Two MatMul with separate but identical weights, the second one is in the body of a Loop if inLoop is true.
+class ExportDuplicatedConstants : public ::testing::TestWithParam<bool> {
+protected:
+    static constexpr size_t size = 256;
+
+    static std::shared_ptr<ov::Node> MakeMatMul(const ov::Output<ov::Node>& input) {
+        std::vector<float> values(size * size);
+        for (size_t i = 0; i < values.size(); i++) {
+            values[i] = static_cast<float>(i % 101) / 1000.0F;
+        }
+        auto weights = ov::op::v0::Constant::create(ov::element::f32, {size, size}, values);
+        return std::make_shared<ov::op::v0::MatMul>(input, weights);
+    }
+
+    static std::shared_ptr<ov::Model> MakeModel(bool inLoop) {
+        const ov::Shape shape{1, size};
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        auto matmul = MakeMatMul(input);
+        if (!inLoop) {
+            return std::make_shared<ov::Model>(ov::OutputVector{MakeMatMul(matmul)}, ov::ParameterVector{input});
+        }
+        auto body_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        auto body_output = std::make_shared<ov::op::v0::Result>(MakeMatMul(body_input));
+        auto condition =
+            std::make_shared<ov::op::v0::Result>(ov::op::v0::Constant::create(ov::element::boolean, {}, {true}));
+        auto body =
+            std::make_shared<ov::Model>(ov::ResultVector{body_output, condition}, ov::ParameterVector{body_input});
+        auto loop = std::make_shared<ov::op::v5::Loop>(ov::op::v0::Constant::create(ov::element::i32, {}, {2}),
+                                                       ov::op::v0::Constant::create(ov::element::boolean, {}, {true}));
+        loop->set_function(body);
+        loop->set_special_body_ports({-1, 1});
+        loop->set_merged_input(body_input, matmul, body_output);
+        return std::make_shared<ov::Model>(ov::OutputVector{loop->get_iter_value(body_output, -1)},
+                                           ov::ParameterVector{input});
+    }
+
+    static ov::Tensor Infer(ov::CompiledModel& model) {
+        auto request = model.create_infer_request();
+        ov::Tensor input(ov::element::f32, {1, size});
+        std::fill_n(input.data<float>(), input.get_size(), 1.0F);
+        request.set_input_tensor(input);
+        request.infer();
+        return request.get_output_tensor();
+    }
+};
+
+TEST_P(ExportDuplicatedConstants, StoredOnce) {
+    ov::Core core;
+    auto compiled_model = core.compile_model(MakeModel(GetParam()), "CPU");
+    std::stringstream blob;
+    compiled_model.export_model(blob);
+
+    const size_t weights_size = size * size * sizeof(float);
+    EXPECT_GE(blob.str().size(), weights_size);
+    EXPECT_LT(blob.str().size(), 2 * weights_size);
+
+    auto imported_model = core.import_model(blob, "CPU");
+    ov::test::utils::compare(Infer(compiled_model), Infer(imported_model));
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ExportImport, ExportDuplicatedConstants, ::testing::Bool());
 
 }  // namespace
