@@ -115,11 +115,16 @@ class MapHolder final : public MappedMemory {
     // Handles shared with hint_prefetch()'s caller; joined before unmapping (see ~MapHolder).
     std::mutex m_pending_prefetch_mutex;
     std::vector<util::PrefetchToken> m_pending_prefetch;
+#ifdef POSIX_FADV_SEQUENTIAL
+    // Number of running bulk prefetches; the file keeps sequential readahead advice while it is nonzero.
+    std::mutex m_bulk_read_mutex;
+    size_t m_bulk_reads = 0;
+#endif
 
     void adopt_pending_prefetch(util::PrefetchToken task) noexcept {
         if (task.valid()) {
             try {
-                std::lock_guard<std::mutex> lock(m_pending_prefetch_mutex);
+                std::lock_guard lock(m_pending_prefetch_mutex);
                 // Reap already-finished handles so the vector doesn't grow without bound across repeated
                 // hint_prefetch() calls over this mapping's lifetime.
                 m_pending_prefetch.erase(std::remove_if(m_pending_prefetch.begin(),
@@ -138,7 +143,7 @@ class MapHolder final : public MappedMemory {
     }
 
     void wait_for_pending_prefetch() noexcept {
-        std::lock_guard<std::mutex> lock(m_pending_prefetch_mutex);
+        std::lock_guard lock(m_pending_prefetch_mutex);
         for (auto& task : m_pending_prefetch) {
             if (task.valid()) {
                 task.wait();
@@ -146,6 +151,68 @@ class MapHolder final : public MappedMemory {
         }
         m_pending_prefetch.clear();
     }
+
+    void begin_bulk_read() noexcept {
+#ifdef POSIX_FADV_SEQUENTIAL
+        std::lock_guard lock(m_bulk_read_mutex);
+        if (m_bulk_reads++ == 0) {
+            // Doubles the readahead window, so that readahead keeps up with the PMD-sized folios of the prefetch.
+            std::ignore = posix_fadvise(m_handle.get(), 0, 0, POSIX_FADV_SEQUENTIAL);
+        }
+#endif
+    }
+
+    void end_bulk_read() noexcept {
+#ifdef POSIX_FADV_SEQUENTIAL
+        std::lock_guard lock(m_bulk_read_mutex);
+        if (--m_bulk_reads == 0) {
+            std::ignore = posix_fadvise(m_handle.get(), 0, 0, POSIX_FADV_NORMAL);
+        }
+#endif
+    }
+
+    /**
+     * Large-I/O hints for a region while its pages are populated: page faults read the file in PMD-sized folios
+     * (where the filesystem supports large folios) and the file readahead window is doubled. Both are dropped once the
+     * region is populated, so later, possibly sparse, readers of the mapping keep the default readahead.
+     */
+    class BulkReadScope {
+    public:
+        BulkReadScope(MapHolder& owner, void* address, size_t length) noexcept
+            : m_owner(owner),
+              m_address(address),
+              m_length(length) {
+            m_owner.begin_bulk_read();
+            set_huge_page_advice(m_address, m_length, true);
+        }
+        BulkReadScope(const BulkReadScope&) = delete;
+        BulkReadScope& operator=(const BulkReadScope&) = delete;
+        BulkReadScope(BulkReadScope&&) = delete;
+        BulkReadScope& operator=(BulkReadScope&&) = delete;
+        ~BulkReadScope() {
+            // No advice restores the default; MADV_NOHUGEPAGE also keeps khugepaged off the range. Region only on
+            // purpose: the VMA split stops a later fault from mapping a whole large folio over evicted neighbours.
+            set_huge_page_advice(m_address, m_length, false);
+            m_owner.end_bulk_read();
+        }
+
+    private:
+        static void set_huge_page_advice([[maybe_unused]] void* address,
+                                         [[maybe_unused]] size_t length,
+                                         [[maybe_unused]] bool enable) noexcept {
+#if defined(MADV_HUGEPAGE) && defined(MADV_NOHUGEPAGE)
+            // Only for 2 MiB PMDs (4 KiB pages): e.g. arm64 with 64 KiB pages has 512 MiB PMDs, and kernels before
+            // 6.10 read up to two of them per page fault.
+            if (static_cast<size_t>(util::get_system_page_size()) == util::min_page_alignment) {
+                std::ignore = madvise(address, length, enable ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+            }
+#endif
+        }
+
+        MapHolder& m_owner;
+        void* m_address;
+        size_t m_length;
+    };
 
 public:
     MapHolder() = default;
@@ -228,9 +295,17 @@ public:
     util::PrefetchToken hint_prefetch(size_t offset, size_t size) noexcept override {
         if (const auto region = util::clamp_align_region(m_data, m_size, offset, size);
             region.m_length > util::default_parallel_io_threshold) {
-            auto future = util::submit_page_toucher_tasks(reinterpret_cast<void*>(region.m_address),
+            auto* const address = reinterpret_cast<void*>(region.m_address);
+            std::shared_ptr<BulkReadScope> hints;
+            try {
+                hints = std::make_shared<BulkReadScope>(*this, address, region.m_length);
+            } catch (const std::exception&) {
+                // Populate without the hints.
+            }
+            auto future = util::submit_page_toucher_tasks(address,
                                                           region.m_length,
-                                                          util::prefetch_thread_count(region.m_length));
+                                                          util::prefetch_thread_count(region.m_length),
+                                                          std::move(hints));
             adopt_pending_prefetch(future);
             return future;
         } else {
