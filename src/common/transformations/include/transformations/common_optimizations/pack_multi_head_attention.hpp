@@ -100,6 +100,7 @@ namespace ov::pass {
 
 /// \brief Description: merges unrolled Scaled Dot-Product Attention (SDPA) subgraphs.
 /// \details Detects multiple per-head SDPA branches and replaces them with a single SDPA operating on packed Q/K/V.
+///          Skipped if the packed result would change the output shape.
 class TRANSFORMATIONS_API MergeUnrolledSDPA : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("MergeUnrolledSDPA");
