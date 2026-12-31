@@ -106,8 +106,8 @@ inline uint FUNC(get_input0_index)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint 
 }
 
 inline uint FUNC(get_input1_index_nt)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint w, uint z, uint y, uint x) {
-#ifdef DO_BROADCAST_KEY_VALUE
-    DO_BROADCAST_KEY_VALUE;
+#ifdef DO_BROADCAST_KEY
+    DO_BROADCAST_KEY;
 #endif
 #if INPUT1_SIMPLE
     return GET_DATA_INDEX_6D_SAFE(INPUT1, b, f, w, z, y, x);
@@ -133,8 +133,8 @@ inline uint FUNC(get_input1_index)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint 
 }
 
 inline uint FUNC(get_input2_index_nt)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint w, uint z, uint y, uint x) {
-#ifdef DO_BROADCAST_KEY_VALUE
-    DO_BROADCAST_KEY_VALUE;
+#ifdef DO_BROADCAST_VALUE
+    DO_BROADCAST_VALUE;
 #endif
 #if INPUT2_SIMPLE
     return GET_DATA_INDEX_6D_SAFE(INPUT2, b, f, w, z, y, x);
@@ -203,6 +203,18 @@ inline uint FUNC(get_bt_index_value)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uin
 // regardless of whether the attention-mask input is actually used at runtime
 // (a placeholder attn_mask input is still present whenever scale is provided).
 #define SCALE_TYPE INPUT4_TYPE
+#if INPUT4_TYPE_SIZE == 2 && !INPUT4_IS_FP
+    #define LOAD_SCALE(v) _convert_as_bfloat16_float(v)
+#else
+    #define LOAD_SCALE(v) TO_ACCUMULATOR_TYPE(v)
+#endif
+#endif
+
+// A {0,2,1,3} output order (SDPATransposeFusion) stores [batch, seq, heads, head].
+#ifdef OUTPUT_TRANSPOSE_ORDER_PRESENT
+    #define SDPA_OUTPUT_GET_INDEX(b, h, s, d)  OUTPUT_GET_INDEX(b, s, h, d)
+#else
+    #define SDPA_OUTPUT_GET_INDEX(b, h, s, d)  OUTPUT_GET_INDEX(b, h, s, d)
 #endif
 
 KERNEL(sdpa_ref)(
@@ -214,7 +226,7 @@ KERNEL(sdpa_ref)(
     const __global INPUT3_TYPE* attn_mask,
 #endif
 #if HAS_SCALE_INPUT
-    const __global half* scale,
+    const __global SCALE_TYPE* scale,
 #endif
 #ifdef HAS_SINK_INPUT
     global SINK_DATA_T *sink_ptr,
@@ -240,21 +252,22 @@ KERNEL(sdpa_ref)(
     const uint target_seq_idx = get_global_id(1);
     const uint head_size_idx = get_global_id(2);
 
+    // Scale, softmax and both contractions are in f32 (ACCUMULATOR_TYPE); tmp_buf keeps the output compute type.
 #if HAS_SCALE_INPUT
-    const OUTPUT_COMPUTE_T scale_val = *scale;
+    const ACCUMULATOR_TYPE scale_val = LOAD_SCALE(*scale);
 #elif defined(STATIC_SCALE_VALUE)
-    const OUTPUT_COMPUTE_T scale_val = TO_OUTPUT_COMPUTE_T(STATIC_SCALE_VALUE);
+    const ACCUMULATOR_TYPE scale_val = TO_ACCUMULATOR_TYPE(STATIC_SCALE_VALUE);
 #elif PER_CHANNEL_INT4
-    const OUTPUT_COMPUTE_T scale_val = OUTPUT_COMPUTE_VAL_ONE / sqrt(TO_OUTPUT_COMPUTE_T(K_HEAD_SIZE));
+    const ACCUMULATOR_TYPE scale_val = ACCUMULATOR_VAL_ONE / sqrt(TO_ACCUMULATOR_TYPE(K_HEAD_SIZE));
 #else
-    const OUTPUT_COMPUTE_T scale_val = OUTPUT_COMPUTE_VAL_ONE / sqrt(TO_OUTPUT_COMPUTE_T(INPUT1_SIZE_X));
+    const ACCUMULATOR_TYPE scale_val = ACCUMULATOR_VAL_ONE / sqrt(TO_ACCUMULATOR_TYPE(INPUT1_SIZE_X));
 #endif
 
     // Process 1*seq_len elements (Gemm1 + SoftMax) using a single work item, saving results to tmp_buf and
     // reusing them between all work items within a single workgroup for Gemm2 calculations.
     if (get_local_id(2) == 0) {
         for (uint s = 0; s < SOURCE_SEQ_LEN /* seq_len */; s++) {
-            OUTPUT_COMPUTE_T acc = OUTPUT_COMPUTE_VAL_ZERO;
+            ACCUMULATOR_TYPE acc = ACCUMULATOR_VAL_ZERO;
             for (uint h = 0; h < HEAD_SIZE /* head_size */; h++) {
                 uint query_offset = FUNC_CALL(get_input0_index)(OPTIONAL_SHAPE_INFO_TENSOR b0, b1, 0, 0, target_seq_idx, h);
 #ifdef BEAM_TABLE_TYPE
@@ -269,9 +282,9 @@ KERNEL(sdpa_ref)(
 #endif
 
 #if APPLY_SCALE_TO_QUERY
-                INPUT0_COMPUTE_T q_val = LOAD_INPUT0(query_input[query_offset]) * scale_val;
+                ACCUMULATOR_TYPE q_val = TO_ACCUMULATOR_TYPE(LOAD_INPUT0(query_input[query_offset])) * scale_val;
 #else
-                INPUT0_COMPUTE_T q_val = LOAD_INPUT0(query_input[query_offset]);
+                ACCUMULATOR_TYPE q_val = TO_ACCUMULATOR_TYPE(LOAD_INPUT0(query_input[query_offset]));
 #endif
 
                 INPUT1_TYPE k_val_packed = key_input[key_offset];
@@ -295,7 +308,7 @@ KERNEL(sdpa_ref)(
 #else
                 INPUT1_COMPUTE_T k_val = LOAD_INPUT1(k_val_packed);
 #endif
-                acc += q_val * k_val;
+                acc += q_val * TO_ACCUMULATOR_TYPE(k_val);
             }
 
 #if !APPLY_SCALE_TO_QUERY
@@ -305,7 +318,7 @@ KERNEL(sdpa_ref)(
             uint tmp_buf_offset = b0 * (NUM_HEADS * TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
                                   b1 * (TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
                                   target_seq_idx * (SOURCE_SEQ_LEN) + s;
-            tmp_buf[tmp_buf_offset] = acc;
+            tmp_buf[tmp_buf_offset] = TO_OUTPUT_COMPUTE_T(acc);
         }
 
         ACCUMULATOR_TYPE qk_max = ACCUMULATOR_VAL_MIN;
@@ -354,7 +367,7 @@ KERNEL(sdpa_ref)(
             ACCUMULATOR_TYPE val = native_exp(qk_val - qk_max);
             exp_sum += val;
 
-            tmp_buf[tmp_buf_offset] = val;
+            tmp_buf[tmp_buf_offset] = TO_OUTPUT_COMPUTE_T(val);
         }
         #ifdef HAS_SINK_INPUT
         ACCUMULATOR_TYPE val = native_exp(TO_ACCUMULATOR_TYPE(sink_ptr[b1] - qk_max));
@@ -373,13 +386,13 @@ KERNEL(sdpa_ref)(
 
             ACCUMULATOR_TYPE qk_val = tmp_buf[tmp_buf_offset];
             ACCUMULATOR_TYPE val = qk_val * inv_sum;
-            tmp_buf[tmp_buf_offset] = val;
+            tmp_buf[tmp_buf_offset] = TO_OUTPUT_COMPUTE_T(val);
         }
     }
 
     barrier(CLK_GLOBAL_MEM_FENCE);
 
-    OUTPUT_COMPUTE_T acc = OUTPUT_COMPUTE_VAL_ZERO;
+    ACCUMULATOR_TYPE acc = ACCUMULATOR_VAL_ZERO;
     for (uint s = 0; s < SOURCE_SEQ_LEN /* seq_len */; s++) {
         uint tmp_buf_offset = b0 * (NUM_HEADS * TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
                               b1 * (TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
@@ -417,9 +430,9 @@ KERNEL(sdpa_ref)(
         INPUT2_COMPUTE_T value = LOAD_INPUT2(value_packed);
 #endif
 
-        acc += tmp_buf[tmp_buf_offset] * value;
+        acc += TO_ACCUMULATOR_TYPE(tmp_buf[tmp_buf_offset]) * TO_ACCUMULATOR_TYPE(value);
     }
 
-    uint output_offset = OUTPUT_GET_INDEX(b0, b1, target_seq_idx, head_size_idx);
+    uint output_offset = SDPA_OUTPUT_GET_INDEX(b0, b1, target_seq_idx, head_size_idx);
     output[output_offset] = STORE_OUTPUT(acc);
 }
