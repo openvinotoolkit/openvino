@@ -1,6 +1,7 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import logging
 import sys
 import unittest
@@ -305,6 +306,26 @@ class TestAutomationOnlyChanges(unittest.TestCase):
 
     def test_empty_changeset_does_not_skip(self):
         self.assertFalse(self.run_smart_ci([]))
+
+    def test_npu_changes_keep_validation_and_build_only_dependencies(self):
+        npu_file = 'src/plugins/intel_npu/src/plugin/src/plugin.cpp'
+        npuw_file = 'src/plugins/intel_npu/src/plugin/npuw/compiled_model.cpp'
+        for path, labels in (
+            (npu_file, ('category: NPU',)),
+            (npuw_file, ('category: NPUW',)),
+            (npuw_file, ('category: NPU', 'category: NPUW')),
+        ):
+            with self.subTest(path=path, labels=labels):
+                outputs = {}
+                self.assertFalse(self.run_smart_ci([path], labels=labels, outputs=outputs))
+                affected = json.loads(outputs['affected_components'])
+                self.assertEqual(affected['NPU'], {'build': True, 'test': True})
+                for dependency in ('AUTO', 'HETERO', 'CPU', 'TEMPLATE'):
+                    if 'category: NPU' in labels:
+                        self.assertEqual(affected[dependency], {'build': True})
+                    else:
+                        self.assertNotIn(dependency, affected)
+                self.assertNotIn('GPU', affected)
 
     def test_postcommit_does_not_skip(self):
         self.assertFalse(self.run_smart_ci(self.automation_files, 'push'))
