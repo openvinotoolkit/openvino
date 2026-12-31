@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -17,6 +18,7 @@
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "openvino/core/shape.hpp"
 #include "openvino/core/type/element_iterator.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/add.hpp"
@@ -45,6 +47,9 @@
 namespace {
 
 using Mode = ov::op::internal::GatedResidual::Mode;
+
+// Equals gemv_jit_kernel::max_rows.
+constexpr size_t kGemvMaxRows = 8;
 
 struct QuantRange {
     int32_t qmin;
@@ -121,30 +126,42 @@ ov::Output<ov::Node> make_compressed_weight(size_t n,
     const auto range = quant_range_for(spec.weights_precision);
     const size_t group_width = k / groups;
     std::uniform_int_distribution<int32_t> q_dist(range.qmin, range.qmax);
-    std::uniform_real_distribution<float> scale_dist(0.001F, 0.01F);
+    // Scales of 4-bit weights give the projections about unit variance; 8-bit ones are 16 times smaller (16 times more
+    // levels). Outputs and gates then sit away from zero, so a wrong nibble order or a lost group scale shows.
+    const float unit = 16.0F / static_cast<float>(range.qmax - range.qmin + 1);
+    std::uniform_real_distribution<float> scale_dist(spec.zero_coded ? 100.0F : 0.01F * unit,
+                                                     spec.zero_coded ? 200.0F : 0.05F * unit);
 
     ov::Tensor weight(spec.weights_precision, ov::Shape{n, groups, group_width});
     std::vector<int32_t> q_values(n * k);
     for (auto& q : q_values) {
         q = q_dist(rng);
     }
-    write_quantized(weight, q_values);
 
     ov::Tensor scale(spec.scale_precision, ov::Shape{n, groups, 1});
     for (size_t i = 0; i < n * groups; i++) {
         write_float(scale, i, scale_dist(rng));
     }
 
-    auto weights_const = std::make_shared<v0::Constant>(weight);
-    ov::Output<ov::Node> decompressed = std::make_shared<v0::Convert>(weights_const, data_type);
+    const ov::Shape zp_shape = spec.scalar_zero_point ? ov::Shape{1} : ov::Shape{n, groups, 1};
+    ov::Tensor zp(spec.weights_precision, zp_shape);
     if (spec.has_zero_points) {
-        const ov::Shape zp_shape = spec.scalar_zero_point ? ov::Shape{1} : ov::Shape{n, groups, 1};
-        ov::Tensor zp(spec.weights_precision, zp_shape);
         std::vector<int32_t> zp_values(ov::shape_size(zp_shape));
         for (auto& z : zp_values) {
             z = q_dist(rng);
         }
         write_quantized(zp, zp_values);
+        if (spec.zero_coded) {
+            for (size_t i = 0; i < n * k; i++) {
+                q_values[i] = zp_values[spec.scalar_zero_point ? 0 : (i / k) * groups + (i % k) / group_width];
+            }
+        }
+    }
+    write_quantized(weight, q_values);
+
+    auto weights_const = std::make_shared<v0::Constant>(weight);
+    ov::Output<ov::Node> decompressed = std::make_shared<v0::Convert>(weights_const, data_type);
+    if (spec.has_zero_points) {
         auto zp_const = std::make_shared<v0::Constant>(zp);
         auto zp_f = std::make_shared<v0::Convert>(zp_const, data_type);
         decompressed = std::make_shared<v1::Subtract>(decompressed, zp_f);
@@ -172,7 +189,9 @@ ov::Output<ov::Node> make_weight(size_t n,
         return make_compressed_weight(n, k, groups, compression, data_type, rng);
     }
     ov::Tensor t(data_type, ov::Shape{n, k});
-    std::uniform_real_distribution<float> dist(-0.1F, 0.1F);
+    // Weights sized so the projections have unit variance.
+    const float bound = 1.7F / std::sqrt(static_cast<float>(k));
+    std::uniform_real_distribution<float> dist(-bound, bound);
     std::mt19937 local(static_cast<uint32_t>(n * 131 + k));
     for (size_t i = 0; i < n * k; i++) {
         write_float(t, i, dist(local));
@@ -287,7 +306,7 @@ std::shared_ptr<ov::Model> make_reference_model(Mode mode,
 namespace ov::test {
 
 std::string GatedResidualLayerCPUTest::getTestCaseName(const testing::TestParamInfo<GatedResidualLayerParams>& obj) {
-    const auto& [mode, shape, produce_write_gate, input_shape, additional_config, device] = obj.param;
+    const auto& [mode, shape, produce_write_gate, input_shape, additional_config, expect_gemv, device] = obj.param;
     const auto& [hc_count, hidden_size, lowrank, precision, compression] = shape;
     std::ostringstream result;
     result << "Mode=" << static_cast<int>(mode);
@@ -315,10 +334,11 @@ std::string GatedResidualLayerCPUTest::getTestCaseName(const testing::TestParamI
 }
 
 void GatedResidualLayerCPUTest::SetUp() {
-    const auto& [mode, shape, produce_write_gate, input_shape, additional_config, device] = GetParam();
+    const auto& [mode, shape, produce_write_gate, input_shape, additional_config, expect_gemv, device] = GetParam();
     targetDevice = device;
     configuration.insert(additional_config.begin(), additional_config.end());
     m_mode = mode;
+    m_expect_gemv = expect_gemv;
     m_hc_count = shape.hc_count;
     m_hidden_size = shape.hidden_size;
     m_lowrank = shape.lowrank;
@@ -365,6 +385,28 @@ void GatedResidualLayerCPUTest::SetUp() {
     init_input_shapes(input_shapes);
 }
 
+void GatedResidualLayerCPUTest::infer() {
+    SubgraphBaseTest::infer();
+    if (!m_expect_gemv) {
+        return;
+    }
+    const size_t rows =
+        ov::shape_size(inputs.at(function->get_parameters()[0]).get_shape()) / (m_hc_count * m_hidden_size);
+    if (rows <= kGemvMaxRows) {
+        selectedType = "jit_avx512_(f32|bf16)";
+        CheckPluginRelatedResults(compiledModel, std::string("GatedResidual"));
+    } else if (rows == kGemvMaxRows + 1) {
+        for (const auto& node : compiledModel.get_runtime_model()->get_ordered_ops()) {
+            const auto& rt_info = node->get_rt_info();
+            if (rt_info.at(ov::exec_model_info::LAYER_TYPE).as<std::string>() == "GatedResidual") {
+                // Past the kernel's row limit the node reports the FullyConnected implementation.
+                EXPECT_EQ(rt_info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>().find("jit_avx512"),
+                          std::string::npos);
+            }
+        }
+    }
+}
+
 void GatedResidualLayerCPUTest::generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) {
     inputs.clear();
     const auto& params = function->get_parameters();
@@ -388,7 +430,7 @@ void GatedResidualLayerCPUTest::generate_inputs(const std::vector<ov::Shape>& ta
 
     // Residual and norm weight are the only model inputs; the projection weights are constants of the graph.
     fill(params[0], targetInputStaticShapes[0], -1.0F, 1.0F);  // residual
-    fill(params[1], targetInputStaticShapes[1], -0.1F, 0.1F);  // norm weight
+    fill(params[1], targetInputStaticShapes[1], 0.5F, 1.5F);   // norm weight
 }
 
 void GatedResidualLayerCPUTest::compare(const std::vector<ov::Tensor>& expected,
@@ -409,14 +451,24 @@ void GatedResidualLayerCPUTest::compare(const std::vector<ov::Tensor>& expected,
         rel_threshold = 1e-4F;
     }
     if (m_compression.compressed) {
-        // Decompression rounding dominates the error for quantized weights, more so for 4-bit types; dynamic
-        // quantization (on by default) adds int8 activation error.
         const auto dq_group_size = configuration.find(ov::hint::dynamic_quantization_group_size.name());
         const bool dyn_quant = dq_group_size == configuration.end() || dq_group_size->second.as<uint64_t>() != 0;
-        const bool narrow = dyn_quant || m_compression.weights_precision == ov::element::u4 ||
-                            m_compression.weights_precision == ov::element::i4;
-        abs_threshold = std::max(abs_threshold, narrow ? 0.2 : 0.1);
-        rel_threshold = std::max(rel_threshold, narrow ? 0.2 : 0.1);
+        const size_t rows = ov::shape_size(actual[0].get_shape()) / m_hidden_size;
+        double threshold = 0.0;
+        if (!dyn_quant && rows <= kGemvMaxRows && m_expect_gemv) {
+            // The GEMV kernel runs without dynamic quantization: only weight and activation rounding remain. bf16 sums
+            // over K up to 8192 reach 1.7e-2 measured (u8, u4), so 2e-2 cannot shrink; f32 reaches 2e-4 (f16 IR).
+            const bool bf16 = m_precision == ov::element::bf16 || inference_precision == ov::element::bf16;
+            threshold = bf16 ? 2e-2 : 1e-3;
+        } else {
+            // Decompression rounding dominates the error for quantized weights, more so for 4-bit types; dynamic
+            // quantization (on by default) adds int8 activation error.
+            const bool narrow = dyn_quant || m_compression.weights_precision == ov::element::u4 ||
+                                m_compression.weights_precision == ov::element::i4;
+            threshold = narrow ? 0.2 : 0.1;
+        }
+        abs_threshold = std::max<double>(abs_threshold, threshold);
+        rel_threshold = std::max<double>(rel_threshold, threshold);
     }
     for (size_t i = 0; i < expected.size(); i++) {
         ov::test::utils::compare(expected[i], actual[i], abs_threshold, rel_threshold);
