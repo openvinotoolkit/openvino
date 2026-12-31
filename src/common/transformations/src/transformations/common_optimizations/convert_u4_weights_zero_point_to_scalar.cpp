@@ -56,6 +56,12 @@ ConvertU4WeightsZeroPointToScalar::ConvertU4WeightsZeroPointToScalar() {
         if (ov::shape_size(weights->get_shape()) < ov::shape_size(zero_point->get_shape()))
             std::swap(zero_point, weights);
 
+        // After the swap "zero_point" may be the u4 constant, which is matched without a consumers_count(1)
+        // predicate, and replace_node below rewires every consumer of it. Collapsing a shared constant would change
+        // the shape seen by consumers outside the matched Subtract.
+        if (zero_point->get_output_target_inputs(0).size() != 1)
+            return false;
+
         const auto& zp_shape = zero_point->get_shape();
         if (ov::shape_size(zp_shape) == 1)
             return false;

@@ -161,29 +161,40 @@ bool can_swap(const pattern::PatternValueMap& pt_map,
         auto first_node = pt_map.at(first_pattern).get_node_shared_ptr();
         auto second_node = pt_map.at(second_pattern).get_node_shared_ptr();
 
-        if (first_pattern->output(0).get_target_inputs().size() == 1)
+        // swap_nodes() rewires in place: after the swap EVERY consumer of first_node reads the output of
+        // second_node, so the consumers of the matched node (not of the pattern node) must be checked.
+        auto target_inputs = first_node->output(0).get_target_inputs();
+        if (target_inputs.size() == 1)
+            return target_inputs.begin()->get_node() == second_node.get() && target_inputs.begin()->get_index() == 0;
+
+        // second_node may consume first_node only as its data input, otherwise the swap creates a cycle.
+        const bool second_uses_first_as_data_only =
+            std::all_of(target_inputs.begin(), target_inputs.end(), [&](const ov::Input<ov::Node>& input) {
+                return input.get_node() != second_node.get() || input.get_index() == 0;
+            });
+        if (!second_uses_first_as_data_only)
+            return false;
+
+        if (!first_node->get_output_partial_shape(0).is_static() ||
+            !second_node->get_output_partial_shape(0).is_static())
+            return false;
+
+        // Step 2 (see steps description in the comments above): first_node already has the shape of second_node,
+        // so the swap does not change the shape seen by any consumer.
+        if (first_node->get_output_shape(0) == second_node->get_output_shape(0))
             return true;
 
-        auto target_inputs = first_node->output(0).get_target_inputs();
-
-        if (target_inputs.begin()->get_node()->get_output_partial_shape(0).is_static()) {
-            auto first_shape = target_inputs.begin()->get_node()->output(0).get_shape();
-
-            // Step 1 (see steps description in the comments above)
-            if (std::all_of(std::next(target_inputs.begin()),
-                            target_inputs.end(),
-                            [&](const ov::Input<ov::Node>& input) {
-                                return input.get_node()->get_output_partial_shape(0).is_static() &&
-                                       input.get_node()->get_shape() == first_shape;
-                            })) {
-                return true;
-            } else if (first_node->get_output_partial_shape(0).is_static() &&
-                       second_node->get_output_partial_shape(0).is_static() &&
-                       first_node->get_output_shape(0) == second_node->get_output_shape(0)) {
-                // Step 2
-                return true;
-            }
-        }
+        // Step 1: every other consumer must itself be a Reshape taking first_node as data and producing the same
+        // static shape as second_node. Reshaping an already reshaped tensor to that shape is a no-op. A consumer of
+        // another type (Gather, Transpose, ...) or on another port would silently receive a tensor of a different
+        // shape, even if its own output shape happens to equal the Reshape's.
+        const auto& second_shape = second_node->get_output_shape(0);
+        return std::all_of(target_inputs.begin(), target_inputs.end(), [&](const ov::Input<ov::Node>& input) {
+            const auto node = input.get_node();
+            return node == second_node.get() ||
+                   (input.get_index() == 0 && ov::is_type<v1::Reshape>(node) &&
+                    node->get_output_partial_shape(0).is_static() && node->get_output_shape(0) == second_shape);
+        });
     }
 
     return false;
