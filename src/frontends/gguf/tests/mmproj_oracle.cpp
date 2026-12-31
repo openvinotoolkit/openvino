@@ -3,7 +3,9 @@
 //
 
 // Offline reference generator. Link against the pinned llama.cpp libmtmd and libggml.
-// Usage: mmproj_oracle model.gguf vision|audio width height input.f32 output.f32
+// Usage: mmproj_oracle model.gguf vision|audio width height input.f32 output.f32 [second_frame.f32]
+// Built with -DGGUF_ORACLE_VIDEO (llama.cpp revisions with video batches), the environment
+// variable GGUF_ORACLE_VIDEO marks the batch as video; without the define it is an error (exit code 5).
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +24,12 @@ using clip_image_f32_batch = mtmd_image_f32_batch;
 int main(int argc, char** argv) {
     if (argc != 7 && argc != 8)
         return 2;
+#if !defined(GGUF_ORACLE_VIDEO) || __has_include("clip.h")
+    if (std::getenv("GGUF_ORACLE_VIDEO") != nullptr) {
+        std::cerr << "GGUF_ORACLE_VIDEO needs a build with -DGGUF_ORACLE_VIDEO\n";
+        return 5;
+    }
+#endif
     ggml_backend_load_all();
 #if __has_include("clip.h")
     clip_context_params params{};
@@ -77,11 +85,17 @@ int main(int argc, char** argv) {
     input.cpy_buf(values);
 #if __has_include("clip.h")
     std::vector<float> output(size_t(clip_n_output_tokens(context, &input)) * clip_n_mmproj_embd(context));
+#elif defined(GGUF_ORACLE_VIDEO)
+    const bool video = std::getenv("GGUF_ORACLE_VIDEO") != nullptr;
+    std::vector<float> output(size_t(model->n_output_tokens(&input, video)) * model->n_mmproj_embd());
 #else
     std::vector<float> output(size_t(model->n_output_tokens(&input)) * model->n_mmproj_embd());
 #endif
     clip_image_f32_batch batch;
     batch.is_audio = audio;
+#if defined(GGUF_ORACLE_VIDEO) && !__has_include("clip.h")
+    batch.is_video = video;
+#endif
     batch.entries.push_back(input);
     if (argc == 8) {
         std::ifstream second(argv[7], std::ios::binary);

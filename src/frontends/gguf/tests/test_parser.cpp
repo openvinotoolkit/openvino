@@ -435,6 +435,78 @@ TEST_F(GGUFParser, AcceptsEmptyQuantizedTensors) {
     }
 }
 
+// ggml takes the rank of a tensor without its trailing unit dimensions (ggml_n_dims), so a file may
+// store every tensor with four dimensions.
+TEST_F(GGUFParser, TrailingUnitDimensionsAreNotPartOfTheRank) {
+    GgufWriter writer;
+    writer.filled_tensor("vector", {128, 1, 1, 1});
+    writer.filled_tensor("matrix", {64, 4, 1, 1});
+    writer.filled_tensor("scalar", {1, 1, 1, 1});
+    writer.filled_tensor("inner_unit", {1, 128});
+    writer.filled_tensor("middle_unit", {3, 1, 2, 1});
+    ASSERT_TRUE(writer.write(m_path));
+    const auto weights = std::get<1>(get_gguf_data(m_path));
+    EXPECT_EQ(weights.at("vector").shape, (ov::Shape{128}));
+    EXPECT_EQ(weights.at("matrix").shape, (ov::Shape{4, 64}));
+    EXPECT_EQ(weights.at("scalar").shape, (ov::Shape{1}));
+    EXPECT_EQ(weights.at("inner_unit").shape, (ov::Shape{128, 1}));
+    EXPECT_EQ(weights.at("middle_unit").shape, (ov::Shape{2, 1, 3}));
+}
+
+TEST_F(GGUFParser, ConvertsModelStoredWithFourDimensionalTensors) {
+    const std::vector<std::pair<std::string, std::vector<uint64_t>>> tensors{
+        {"token_embd.weight", {8, 16}},
+        {"output_norm.weight", {8}},
+        {"blk.0.attn_norm.weight", {8}},
+        {"blk.0.attn_q.weight", {8, 8}},
+        {"blk.0.attn_k.weight", {8, 4}},
+        {"blk.0.attn_v.weight", {8, 4}},
+        {"blk.0.attn_output.weight", {8, 8}},
+        {"blk.0.attn_q_norm.weight", {4}},
+        {"blk.0.attn_k_norm.weight", {4}},
+        {"blk.0.ffn_norm.weight", {8}},
+        {"blk.0.ffn_gate.weight", {8, 12}},
+        {"blk.0.ffn_up.weight", {8, 12}},
+        {"blk.0.ffn_down.weight", {12, 8}},
+    };
+    const auto reference_path = ov::test::utils::generateTestFilePrefix() + "_reference.gguf";
+    // Declared before the models: a converted model maps its file.
+    const struct RemoveFile {
+        std::string path;
+        ~RemoveFile() {
+            ov::test::utils::removeFile(path);
+        }
+    } remove_reference{reference_path};
+    const auto convert = [&](bool four_dimensional) {
+        GgufWriter writer;
+        writer.kv_str("general.architecture", "qwen3");
+        writer.kv_u32("qwen3.block_count", 1);
+        writer.kv_u32("qwen3.embedding_length", 8);
+        writer.kv_u32("qwen3.attention.head_count", 2);
+        writer.kv_u32("qwen3.attention.head_count_kv", 1);
+        writer.kv_u32("qwen3.rope.dimension_count", 4);
+        writer.kv_u32("qwen3.context_length", 32);
+        writer.kv_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-5f);
+        for (auto [name, dims] : tensors) {
+            if (four_dimensional)
+                dims.resize(4, 1);
+            writer.filled_tensor(name, dims, name.find("norm") != std::string::npos);
+        }
+        // The converted model maps its file, so each model needs a file of its own.
+        const auto path = four_dimensional ? m_path : reference_path;
+        EXPECT_TRUE(writer.write(path));
+        ov::frontend::gguf::FrontEnd frontend;
+        return frontend.convert(frontend.load(path));
+    };
+    std::shared_ptr<ov::Model> reference, model;
+    ASSERT_NO_THROW(reference = convert(false));
+    ASSERT_NO_THROW(model = convert(true));
+    auto comparator = FunctionsComparator::with_default();
+    comparator.enable(FunctionsComparator::CONST_VALUES).enable(FunctionsComparator::ATTRIBUTES);
+    const auto comparison = comparator.compare(model, reference);
+    EXPECT_TRUE(comparison.valid) << comparison.message;
+}
+
 TEST_F(GGUFParser, RejectsMXFP4WithZeroColumns) {
     ASSERT_NO_FATAL_FAILURE(write_tensor("empty.weight", GGUF_TYPE_MXFP4, 0, 2));
     try {

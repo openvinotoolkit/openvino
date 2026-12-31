@@ -23,8 +23,10 @@
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/type/bfloat16.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/extractimagepatches.hpp"
@@ -36,6 +38,7 @@
 #include "openvino/op/pad.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
 #include "openvino/op/selective_ssm.hpp"
 #include "openvino/op/slice.hpp"
@@ -2953,6 +2956,68 @@ TEST(GGUFOps, FlashAttnExtFlatKvGqaWithoutMask) {
                            {"k_flat", make_f32_tensor({1, 1, 1, 10}, k_flat)},
                            {"v_flat", make_f32_tensor({1, 1, 1, 10}, v_flat)},
                            {"attention_size_static", make_i64_tensor({1}, {2})}});
+
+    // GGML_OP_FLASH_ATTN_EXT on ggml CPU, flash_attn_gqa_oracle.c (Hq=4, Hkv=2).
+    expect_near(out,
+                {1.537883f,
+                 2.537883f,
+                 2.244919f,
+                 3.244919f,
+                 6.635149f,
+                 7.635149f,
+                 5.755081f,
+                 6.755082f,
+                 2.462117f,
+                 3.462117f,
+                 1.364851f,
+                 2.364851f,
+                 5.537883f,
+                 6.537883f,
+                 5.875648f,
+                 6.875647f},
+                2e-2f);
+}
+
+// Builder layout (op_case 100): q/k/v arrive as [1, T, H(_kv), D]. The K/V head repeat must follow the
+// Transpose to [1, H, T, D]: a repeat followed by a Transpose gives a wrong fused attention on GPU.
+TEST(GGUFOps, FlashAttnExtBuilderLayoutGqaRepeatsHeadsAfterTranspose) {
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_FLASH_ATTN_EXT")
+                     .input("q", ov::element::f32, {1, 2, 4, 2})
+                     .input("k", ov::element::f32, {1, 2, 2, 2})
+                     .input("v", ov::element::f32, {1, 2, 2, 2})
+                     .output("out", ov::element::f32, {1, 2, 4, 2})
+                     .op_case(100)
+                     .attr<float>("scale", 1.0f)
+                     .build();
+
+    size_t attentions = 0;
+    for (const auto& node : model->get_ops()) {
+        if (!ov::is_type<ov::op::v13::ScaledDotProductAttention>(node))
+            continue;
+        ++attentions;
+        for (const size_t port : {1, 2}) {
+            auto source = node->get_input_node_shared_ptr(port);
+            while (ov::is_type<ov::op::v0::Convert>(source) || ov::is_type<ov::op::v1::ConvertLike>(source))
+                source = source->get_input_node_shared_ptr(0);
+            ASSERT_TRUE(ov::is_type<ov::op::v1::Reshape>(source)) << source->get_type_name();
+            const auto broadcast = source->get_input_node_shared_ptr(0);
+            ASSERT_TRUE(ov::is_type<ov::op::v3::Broadcast>(broadcast)) << broadcast->get_type_name();
+            const auto unsqueeze = broadcast->get_input_node_shared_ptr(0);
+            ASSERT_TRUE(ov::is_type<ov::op::v0::Unsqueeze>(unsqueeze)) << unsqueeze->get_type_name();
+            EXPECT_TRUE(ov::is_type<ov::op::v1::Transpose>(unsqueeze->get_input_node_shared_ptr(0)));
+        }
+    }
+    EXPECT_EQ(attentions, 1u);
+
+    // The data of flash_attn_gqa_oracle.c ([H, T, D]) in the [T, H, D] layout of the builder.
+    const std::vector<float> q{1, 0, 0.5f, 1, -1, 1, 0, -1, 0, 1, 1, -0.5f, 1, 0, 0.5f, 0.5f};
+    const std::vector<float> k{1, 0, 0.5f, 0.5f, 0, 1, -0.5f, 1};
+    const std::vector<float> v{1, 2, 5, 6, 3, 4, 7, 8};
+    auto out = run_on_cpu(model,
+                          {{"q", make_f32_tensor({1, 2, 4, 2}, q)},
+                           {"k", make_f32_tensor({1, 2, 2, 2}, k)},
+                           {"v", make_f32_tensor({1, 2, 2, 2}, v)}});
 
     // GGML_OP_FLASH_ATTN_EXT on ggml CPU, flash_attn_gqa_oracle.c (Hq=4, Hkv=2).
     expect_near(out,

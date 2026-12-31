@@ -70,28 +70,20 @@ ov::Output<ov::Node> reshape_flat_kv(const NodeContext& context,
                                                    ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
 }
 
-// Expand K/V from n_head_kv to n_head (GQA): insert a repeat axis after the head axis, broadcast it
-// to `factor`, then fold it back in. `ggml_natural` selects [B, L, H, S] (head axis 2) over the
-// canonical SDPA [B, H, L, S] (head axis 1).
-ov::Output<Node> tile_kv(int64_t num_heads,
-                         int64_t num_heads_kv,
-                         int64_t head_size,
-                         ov::Output<Node> kv,
-                         bool ggml_natural) {
-    const size_t head_axis = ggml_natural ? 2 : 1;
+// Expand K/V from n_head_kv to n_head (GQA) in the canonical SDPA layout [B, H, L, S]: insert a
+// repeat axis after the head axis, broadcast it to `factor`, then fold it back in.
+ov::Output<Node> tile_kv(int64_t num_heads, int64_t num_heads_kv, int64_t head_size, ov::Output<Node> kv) {
     const int64_t factor = num_heads / num_heads_kv;
     if (factor <= 1 || num_heads_kv <= 1) {
         return kv;
     }
-    auto unsqueeze_axes = ov::op::v0::Constant::create(ov::element::i64, Shape{}, {(int64_t)head_axis + 1});
+    auto unsqueeze_axes = ov::op::v0::Constant::create(ov::element::i64, Shape{}, {2});
     auto kv_unsqueezed = std::make_shared<ov::op::v0::Unsqueeze>(kv, unsqueeze_axes);
-    std::vector<int64_t> bcast(5, 1);
-    bcast[head_axis + 1] = factor;
-    auto kv_broadcast_shape = ov::op::v0::Constant::create(ov::element::i64, {5}, bcast);
-    // special_zero keeps the leading dims (incl. the dynamic token axis) as-is.
-    std::vector<int64_t> new_shape = ggml_natural ? std::vector<int64_t>{0, 0, num_heads, head_size}
-                                                  : std::vector<int64_t>{0, num_heads, -1, head_size};
-    auto new_kv_shape = ov::op::v0::Constant::create(ov::element::i64, {4}, new_shape);
+    auto kv_broadcast_shape =
+        ov::op::v0::Constant::create(ov::element::i64, {5}, std::vector<int64_t>{1, 1, factor, 1, 1});
+    // special_zero keeps the batch dim; the token axis stays dynamic.
+    auto new_kv_shape =
+        ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, num_heads, -1, head_size});
     kv = std::make_shared<ov::op::v3::Broadcast>(kv_unsqueezed,
                                                  kv_broadcast_shape,
                                                  ov::op::BroadcastType::BIDIRECTIONAL);
@@ -164,14 +156,15 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
         }
     }
 
-    // The two decoders hand q/k/v over in different layouts, so the head axis and the need for a
-    // transpose depend on the op_case:
+    // The two decoders hand q/k/v over in different layouts:
     //   op_case 0   (llama.cpp cgraph decoder): already PERMUTEd to [B, n_head, n_tokens, head_size],
-    //               the canonical SDPA layout -- tile K/V on axis 1, feed SDPA directly.
-    //   op_case 100 (native .gguf builder): ggml-natural [B, n_tokens, n_head(_kv), head_size] -- tile
-    //               K/V on axis 2 first, then transpose all three. That ordering (concat -> GQA tile
-    //               -> single Transpose -> SDPA) is what the CPU plugin's stateful_sdpa_fusion
-    //               matches, so the attention fuses into ScaledDotProductAttentionWithKVCache.
+    //               the canonical SDPA layout.
+    //   op_case 100 (native .gguf builder): ggml-natural [B, n_tokens, n_head(_kv), head_size],
+    //               transposed here to the canonical layout.
+    // K/V are tiled to n_head in the canonical layout, after the transpose: the GPU plugin gives a
+    // wrong fused attention for a head repeat followed by a Transpose outside the stateful KV-cache
+    // form. GGUFMakeStateful moves the repeat back before the Transpose for the stateful form. The
+    // tile can return in front of the transpose once the GPU plugin handles that order.
     FRONT_END_CHECK_IMPLEMENTED(op_case == 0 || flat_kv || op_case == 100, "Unsupported FLASH_ATTN_EXT case");
     const bool ggml_natural = op_case == 100;
     const size_t head_axis = ggml_natural ? 2 : 1;
@@ -182,8 +175,6 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
                                  : context.get_input_shape(1)[head_axis].get_length();
     const auto v_heads = flat_kv ? context.get_attribute<std::vector<int64_t>>("flat_kv_shape_v")[1]
                                  : context.get_input_shape(2)[head_axis].get_length();
-    k = tile_kv(heads, k_heads, q_shape[3].get_length(), k, ggml_natural);
-    v = tile_kv(heads, v_heads, q_shape[3].get_length(), v, ggml_natural);
 
     // SDPA requires q/k/v to share an element type; match k/v to q (ConvertConvertLike lowers these).
     k = std::make_shared<ov::op::v1::ConvertLike>(k, q);
@@ -191,9 +182,8 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
 
     ov::Output<ov::Node> q_t = q, k_t = k, v_t = v;
     if (ggml_natural) {
-        // [B, L, H, S] -> [B, H, L, S] (canonical SDPA layout). Each transpose gets its OWN order
-        // constant: the GPU plugin's TransposeSDPAMatcher requires consumers_count(1) on it, and a
-        // shared one leaves the permutes in the decode path and blocks the broadcast-into-SDPA fusion.
+        // Each transpose gets its OWN order constant: the GPU plugin's TransposeSDPAMatcher requires
+        // consumers_count(1) on it.
         auto to_bhls = [] {
             return ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
         };
@@ -201,6 +191,8 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
         k_t = std::make_shared<ov::op::v1::Transpose>(k, to_bhls());
         v_t = std::make_shared<ov::op::v1::Transpose>(v, to_bhls());
     }
+    k_t = tile_kv(heads, k_heads, q_shape[3].get_length(), k_t);
+    v_t = tile_kv(heads, v_heads, q_shape[3].get_length(), v_t);
 
     ov::Output<ov::Node> sdpa;
     if (kq_soft_cap != 0.0f) {

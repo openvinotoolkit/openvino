@@ -47,6 +47,7 @@
 #include "openvino/pass/manager.hpp"
 #include "pass/ggml_fusions.hpp"
 #include "pass/isolate_precision_sensitive_outputs.hpp"
+#include "pass/keep_activations_in_f32.hpp"
 #include "pass/lower_set_rows_stateless.hpp"
 #include "pass/materialize_weights.hpp"
 #include "pass/prune_orphaned_parameters.hpp"
@@ -542,6 +543,7 @@ std::shared_ptr<Model> TranslateSession::apply_transformations(std::shared_ptr<M
         manager.register_pass<pass::PruneParametersOrphanedSince>(live_before_gdn);
     }
 
+    manager.register_pass<pass::KeepActivationsInF32>();
     manager.register_pass<pass::IsolatePrecisionSensitiveOutputs>();
 
     fold_hadamard_input_signs(model);

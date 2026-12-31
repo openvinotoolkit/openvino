@@ -309,8 +309,9 @@ std::string attention(GraphEmitter& e,
         }
 
         // q/k/v stay in the ggml-natural [1, n_tokens, n_head(_kv), head_size] layout: the FLASH_ATTN
-        // translator permutes AFTER the GQA broadcast of K/V, so Concat -> GQA tile -> Transpose -> SDPA
-        // matches the CPU plugin's stateful_sdpa_fusion (ScaledDotProductAttentionWithKVCache).
+        // translator permutes them and then repeats the K/V heads (GQA). GGUFMakeStateful reorders that to
+        // Concat -> GQA tile -> Transpose -> SDPA, which the CPU plugin's stateful_sdpa_fusion matches
+        // (ScaledDotProductAttentionWithKVCache).
 
         // FLASH_ATTN_EXT(q, k, v, mask[, sinks]) -> [1, n_tokens, n_head, head_size].
         // gpt-oss: SWA layers use the sliding-window mask; plus a per-head sink logit.

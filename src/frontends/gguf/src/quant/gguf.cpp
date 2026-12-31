@@ -572,6 +572,10 @@ GgufFile read_gguf_file(const std::filesystem::path& file) {
         for (uint32_t d = 0; d < ti.ndim; d++) {
             ti.dim[d] = cur.read<uint64_t>();
         }
+        // As ggml_n_dims: trailing unit dimensions are not part of the rank.
+        while (ti.ndim > 1 && ti.dim[ti.ndim - 1] == 1) {
+            --ti.ndim;
+        }
         ti.type = cur.read<uint32_t>();
         ti.offset = cur.read<uint64_t>();
     }
