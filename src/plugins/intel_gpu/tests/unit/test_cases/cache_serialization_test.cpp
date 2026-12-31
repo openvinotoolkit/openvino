@@ -17,8 +17,17 @@
 #include "intel_gpu/graph/serialization/binary_buffer.hpp"
 #include "intel_gpu/graph/serialization/utils.hpp"
 #include "intel_gpu/plugin/compiled_model.hpp"
+#include "intel_gpu/primitives/concatenation.hpp"
+#include "intel_gpu/primitives/convolution.hpp"
 #include "intel_gpu/primitives/data.hpp"
+#include "intel_gpu/primitives/input_layout.hpp"
+#include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/primitives/rope.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
 #include "test_utils.h"
 
 using namespace cldnn;
@@ -438,4 +447,155 @@ TEST(cache_serialization, rope_cos_sin_ndims_contract_and_round_trip) {
     EXPECT_EQ(loaded.config.rotary_ndims, 64u);
     EXPECT_EQ(loaded, original);
     EXPECT_EQ(loaded.hash(), original.hash());
+}
+
+namespace {
+template <typename T>
+void run_concat_input_order_weightless_cache_round_trip(data_types dt, ov::element::Type ov_dt) {
+    auto& engine = get_test_engine();
+
+    // Build a graph where concat_input_order swaps [1 ch, 16 ch] -> [16 ch, 1 ch] in b_fs_yx_fsv16
+    // and permutes the 1x1 conv weights [1, 0, ..., 0] -> [0, ..., 0, 1].
+    auto in1_mem = engine.allocate_memory({{1, 1, 1, 1}, dt, format::bfyx});
+    auto in16_mem = engine.allocate_memory({{1, 16, 1, 1}, dt, format::bfyx});
+    set_values(in1_mem, {T(1.0f)});
+    set_values(in16_mem, std::vector<T>(16, T(2.0f)));
+
+    std::vector<T> orig_weights(17, T(0.0f));
+    orig_weights[0] = T(1.0f);
+    const layout wei_layout({1, 17, 1, 1}, dt, format::bfyx);
+    auto wei_mem = engine.allocate_memory(wei_layout);
+    set_values(wei_mem, orig_weights);
+
+    // Attach weightless cache metadata pointing to the original unpermuted weights at bin_offset 0.
+    data wei_prim("conv_weights", wei_mem);
+    wei_prim.cache_info->set_constant_info(0, wei_layout.bytes_count(), ov_dt, ov_dt, wei_layout.get_shape());
+
+    // Backing ov::Model carrying the original unpermuted constant for warm load from weightless cache.
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov_dt, ov::Shape{1, 17, 1, 1});
+    auto orig_const = std::make_shared<ov::op::v0::Constant>(ov_dt, ov::Shape{1, 17, 1, 1}, orig_weights);
+    orig_const->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+        ov::WeightlessCacheAttribute(wei_layout.bytes_count(), /*bin_offset=*/0, ov_dt);
+    auto dummy_add = std::make_shared<ov::op::v1::Add>(param, orig_const);
+    auto backing_model = std::make_shared<ov::Model>(ov::OutputVector{dummy_add}, ov::ParameterVector{param});
+
+    topology topo;
+    topo.add(input_layout("in1", {{1, 1, 1, 1}, dt, format::bfyx}),
+             input_layout("in16", {{1, 16, 1, 1}, dt, format::bfyx}),
+             reorder("in1_fsv16", input_info("in1"), format::b_fs_yx_fsv16, dt),
+             reorder("in16_fsv16", input_info("in16"), format::b_fs_yx_fsv16, dt),
+             concatenation("concat", {input_info("in1_fsv16"), input_info("in16_fsv16")}, 1, dt),
+             wei_prim,
+             convolution("conv", input_info("concat"), "conv_weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false),
+             reorder("out", input_info("conv"), format::bfyx, dt));
+
+    auto cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE));
+    cfg.set_property(ov::enable_weightless(true));
+    cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"concat", {format::b_fs_yx_fsv16, "", impl_types::ocl}}}));
+
+    auto prog = program::build_program(engine, topo, cfg);
+    // Sanity check: concat_input_order actually reordered the concat inputs to [in16_fsv16, in1_fsv16].
+    ASSERT_TRUE(prog->has_node("concat"));
+    const auto& concat_deps = prog->get_node("concat").get_dependencies();
+    ASSERT_EQ(concat_deps.size(), 2u);
+    ASSERT_EQ(concat_deps[0].first->id(), "in16_fsv16");
+    ASSERT_EQ(concat_deps[1].first->id(), "in1_fsv16");
+
+    // Cold execution must select channel 0 from in1 (= 1.0).
+    {
+        network cold_net(prog);
+        cold_net.set_input_data("in1", in1_mem);
+        cold_net.set_input_data("in16", in16_mem);
+        auto cold_outs = cold_net.execute();
+        mem_lock<T> cold_ptr(cold_outs.at("out").get_memory(), get_test_stream());
+        ASSERT_EQ(cold_ptr.size(), 1u);
+        ASSERT_NEAR(static_cast<float>(cold_ptr[0]), 1.0f, 1e-3f);
+    }
+
+    // Serialize compiled program and reload with weightless backing model (original unpermuted weights).
+    membuf mem_buf;
+    {
+        std::ostream out_mem(&mem_buf);
+        BinaryOutputBuffer ob(out_mem);
+        ob.set_stream(get_test_stream_ptr().get());
+        prog->save(ob);
+    }
+
+    auto imported_prog = std::make_shared<program>(engine, cfg);
+    {
+        std::istream in_mem(&mem_buf);
+        BinaryInputBuffer ib(in_mem, engine);
+        imported_prog->load(ib, backing_model);
+    }
+
+    // Warm execution must still produce 1.0 (not 2.0 from stale unpermuted weightless cache weights).
+    network warm_net(imported_prog);
+    warm_net.set_input_data("in1", in1_mem);
+    warm_net.set_input_data("in16", in16_mem);
+    auto warm_outs = warm_net.execute();
+    mem_lock<T> warm_ptr(warm_outs.at("out").get_memory(), get_test_stream());
+    ASSERT_EQ(warm_ptr.size(), 1u);
+    ASSERT_NEAR(static_cast<float>(warm_ptr[0]), 1.0f, 1e-3f);
+}
+}  // namespace
+
+TEST(cache_serialization, concat_input_order_weightless_cache_round_trip_fp32) {
+    run_concat_input_order_weightless_cache_round_trip<float>(data_types::f32, ov::element::f32);
+}
+
+TEST(cache_serialization, concat_input_order_weightless_cache_round_trip_fp16) {
+    run_concat_input_order_weightless_cache_round_trip<ov::float16>(data_types::f16, ov::element::f16);
+}
+
+TEST(cache_serialization, concat_input_order_shared_weights_not_mutated) {
+    auto& engine = get_test_engine();
+
+    auto in1_mem = engine.allocate_memory({{1, 1, 1, 1}, data_types::f32, format::bfyx});
+    auto in16_mem = engine.allocate_memory({{1, 16, 1, 1}, data_types::f32, format::bfyx});
+    auto direct_mem = engine.allocate_memory({{1, 17, 1, 1}, data_types::f32, format::bfyx});
+    set_values(in1_mem, {1.0f});
+    set_values(in16_mem, std::vector<float>(16, 2.0f));
+    std::vector<float> direct_vals(17, 2.0f);
+    direct_vals[0] = 3.0f;
+    set_values(direct_mem, direct_vals);
+
+    std::vector<float> orig_weights(17, 0.0f);
+    orig_weights[0] = 1.0f;
+    auto wei_mem = engine.allocate_memory({{1, 17, 1, 1}, data_types::f32, format::bfyx});
+    set_values(wei_mem, orig_weights);
+
+    topology topo;
+    topo.add(input_layout("in1", {{1, 1, 1, 1}, data_types::f32, format::bfyx}),
+             input_layout("in16", {{1, 16, 1, 1}, data_types::f32, format::bfyx}),
+             input_layout("direct", {{1, 17, 1, 1}, data_types::f32, format::bfyx}),
+             reorder("in1_fsv16", input_info("in1"), format::b_fs_yx_fsv16, data_types::f32),
+             reorder("in16_fsv16", input_info("in16"), format::b_fs_yx_fsv16, data_types::f32),
+             concatenation("concat", {input_info("in1_fsv16"), input_info("in16_fsv16")}, 1, data_types::f32),
+             data("shared_weights", wei_mem),
+             convolution("conv_shuffled", input_info("concat"), "shared_weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false),
+             convolution("conv_direct", input_info("direct"), "shared_weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false),
+             reorder("out_shuffled", input_info("conv_shuffled"), format::bfyx, data_types::f32),
+             reorder("out_direct", input_info("conv_direct"), format::bfyx, data_types::f32));
+
+    auto cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"concat", {format::b_fs_yx_fsv16, "", impl_types::ocl}}}));
+
+    auto prog = program::build_program(engine, topo, cfg);
+    ASSERT_EQ(prog->get_node("concat").get_dependencies()[0].first->id(), "in16_fsv16");
+
+    network net(prog);
+    net.set_input_data("in1", in1_mem);
+    net.set_input_data("in16", in16_mem);
+    net.set_input_data("direct", direct_mem);
+    auto outs = net.execute();
+
+    mem_lock<float> out_shuf(outs.at("out_shuffled").get_memory(), get_test_stream());
+    mem_lock<float> out_dir(outs.at("out_direct").get_memory(), get_test_stream());
+    ASSERT_EQ(out_shuf.size(), 1u);
+    ASSERT_EQ(out_dir.size(), 1u);
+    ASSERT_NEAR(out_shuf[0], 1.0f, 1e-3f);
+    ASSERT_NEAR(out_dir[0], 3.0f, 1e-3f);
 }
