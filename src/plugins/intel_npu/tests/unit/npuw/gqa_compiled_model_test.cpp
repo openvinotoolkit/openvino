@@ -1778,7 +1778,7 @@ TEST_F(GQACompiledModelTest, PaddingBufferIsLazyZeroedAndReleasedWhenReplaced) {
         auto compiled = std::make_shared<ov::npuw::GQACompiledModel>(
             build_gqa_model_with_dynamic_kv_cache(axis),
             m_plugin,
-            ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}},
+            ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}, {"NPUW_GQA_INPLACE_KV", "NO"}},
             fake_inner_factory(state));
         auto request = compiled->create_infer_request();
         const auto input = std::find_if(compiled->inputs().begin(), compiled->inputs().end(), [](const auto& port) {
@@ -1816,6 +1816,242 @@ TEST_F(GQACompiledModelTest, PaddingBufferIsLazyZeroedAndReleasedWhenReplaced) {
         request->set_tensor(*input, make_f16_kv_cache_tensor(shape));
         EXPECT_TRUE(old_padding.expired());
     }
+}
+
+namespace {
+ov::Output<const ov::Node> find_port(const std::vector<ov::Output<const ov::Node>>& ports, const std::string& name) {
+    const auto it = std::find_if(ports.begin(), ports.end(), [&](const auto& port) {
+        return port.get_node()->get_friendly_name() == name;
+    });
+    OPENVINO_ASSERT(it != ports.end(), "No port ", name);
+    return *it;
+}
+
+std::vector<uint8_t> bytes_of(const ov::SoPtr<ov::ITensor>& tensor) {
+    const auto* data = static_cast<const uint8_t*>(tensor->data());
+    return std::vector<uint8_t>(data, data + tensor->get_byte_size());
+}
+}  // namespace
+
+TEST_F(GQACompiledModelTest, ShortPastAndPresentShareOneStaticBuffer) {
+    for (const size_t axis : {2u, 3u}) {
+        auto state = std::make_shared<FakeInnerRequestState>();
+        auto compiled = std::make_shared<ov::npuw::GQACompiledModel>(
+            build_gqa_model_with_dynamic_kv_cache(axis),
+            m_plugin,
+            ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}},
+            fake_inner_factory(state));
+        auto request = compiled->create_infer_request();
+        const auto past_key_port = find_port(compiled->inputs(), "past_keys_0");
+
+        auto shape = request->get_tensor(past_key_port)->get_shape();
+        shape.at(axis) = 4;
+        auto short_tensor = make_f16_kv_cache_tensor(shape, 1.f);
+        request->set_tensor(past_key_port, short_tensor);
+        ASSERT_NO_THROW(request->infer());
+
+        // One capacity-sized buffer serves both ends, and it is the only one allocated.
+        const auto shared = state->tensors.at("past_keys_0");
+        EXPECT_EQ(shared._ptr, state->tensors.at("present_keys_0")._ptr);
+        EXPECT_EQ(state->tensors.at("past_values_0")._ptr, state->tensors.at("present_values_0")._ptr);
+        EXPECT_EQ(state->allocated_ports.count("past_keys_0"), 0u);
+        EXPECT_EQ(state->allocated_ports.count("past_values_0"), 0u);
+        EXPECT_EQ(shared->get_shape().at(axis), 16u);
+
+        // The caller's prefix is in place and the rest is zero.
+        const auto* data = static_cast<const ov::float16*>(shared->data());
+        const auto* source_data = static_cast<const ov::float16*>(short_tensor->data());
+        const auto row_size = shared->get_shape().back();
+        for (size_t index = 0; index < shared->get_size(); ++index) {
+            const auto sequence_index = axis == 2 ? (index / row_size) % 16 : index % 16;
+            if (sequence_index >= 4) {
+                EXPECT_FLOAT_EQ(static_cast<float>(data[index]), 0.f);
+            } else {
+                const auto source_index = axis == 2 ? (index / (16 * row_size)) * 4 * row_size + index % (16 * row_size)
+                                                    : (index / 16) * 4 + index % 16;
+                EXPECT_FLOAT_EQ(static_cast<float>(data[index]), static_cast<float>(source_data[source_index]));
+            }
+        }
+
+        // A full-capacity caller tensor is bound directly; the shared buffer stays the output.
+        shape.at(axis) = 16;
+        auto full_tensor = make_f16_kv_cache_tensor(shape, 7.f);
+        const auto full_copy = bytes_of(full_tensor);
+        request->set_tensor(past_key_port, full_tensor);
+        ASSERT_NO_THROW(request->infer());
+        EXPECT_EQ(state->tensors.at("past_keys_0")._ptr, full_tensor._ptr);
+        EXPECT_EQ(state->tensors.at("present_keys_0")._ptr, shared._ptr);
+
+        // Back to a short tensor: the same buffer is shared again, the stale caller tensor is left alone.
+        request->set_tensor(past_key_port, short_tensor);
+        ASSERT_NO_THROW(request->infer());
+        EXPECT_EQ(state->tensors.at("past_keys_0")._ptr, shared._ptr);
+        EXPECT_EQ(state->tensors.at("present_keys_0")._ptr, shared._ptr);
+        EXPECT_EQ(bytes_of(full_tensor), full_copy);
+    }
+}
+
+TEST_F(GQACompiledModelTest, SharedBufferReturnsToTheInnerOutputWhenCallerStopsOwningIt) {
+    auto state = std::make_shared<FakeInnerRequestState>();
+    auto compiled = std::make_shared<ov::npuw::GQACompiledModel>(
+        build_gqa_model_with_dynamic_kv_cache(2),
+        m_plugin,
+        ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}},
+        fake_inner_factory(state));
+    auto request = compiled->create_infer_request();
+    const auto past_key_port = find_port(compiled->inputs(), "past_keys_0");
+    const auto present_key_port = find_port(compiled->outputs(), "present_keys_0");
+
+    request->set_tensor(past_key_port, make_f16_kv_cache_tensor({1, 2, 4, 16}, 1.f));
+    ASSERT_NO_THROW(request->infer());
+    const auto shared = state->tensors.at("present_keys_0");
+    ASSERT_EQ(state->tensors.at("past_keys_0")._ptr, shared._ptr);
+
+    // While the caller owns the inner output, the shared buffer still backs the past input
+    // and nothing is written into the caller's tensor.
+    auto full_present = make_f16_kv_cache_tensor({1, 2, 16, 16}, 100.f);
+    const auto full_copy = bytes_of(full_present);
+    request->set_tensor(present_key_port, full_present);
+    ASSERT_NO_THROW(request->infer());
+    EXPECT_EQ(state->tensors.at("present_keys_0")._ptr, full_present._ptr);
+    EXPECT_EQ(state->tensors.at("past_keys_0")._ptr, shared._ptr);
+    EXPECT_EQ(bytes_of(full_present), full_copy);
+
+    // A shorter present tensor puts the same buffer back on the inner output at once.
+    request->set_tensor(present_key_port, make_f16_kv_cache_tensor({1, 2, 4, 16}, 500.f));
+    EXPECT_EQ(state->tensors.at("present_keys_0")._ptr, shared._ptr);
+    ASSERT_NO_THROW(request->infer());
+    EXPECT_EQ(state->tensors.at("past_keys_0")._ptr, shared._ptr);
+    EXPECT_EQ(bytes_of(full_present), full_copy);
+}
+
+TEST_F(GQACompiledModelTest, PastViewOverTheInnerPresentBufferSurvivesBecomingTheSharedBuffer) {
+    auto state = std::make_shared<FakeInnerRequestState>();
+    auto compiled = std::make_shared<ov::npuw::GQACompiledModel>(
+        build_gqa_model_with_dynamic_kv_cache(2),
+        m_plugin,
+        ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}},
+        fake_inner_factory(state));
+    auto request = compiled->create_infer_request();
+    const auto past_key_port = find_port(compiled->inputs(), "past_keys_0");
+    const auto present_key_port = find_port(compiled->outputs(), "present_keys_0");
+
+    // A full-capacity past: nothing shared yet, and the whole inner present buffer is the result.
+    request->set_tensor(past_key_port, make_f16_kv_cache_tensor({1, 2, 16, 16}, 1.f));
+    ASSERT_NO_THROW(request->infer());
+    const auto inner_present = request->get_tensor(present_key_port);
+    ASSERT_EQ(inner_present._ptr, state->tensors.at("present_keys_0")._ptr);
+    auto* data = static_cast<ov::float16*>(inner_present->data());
+    for (size_t i = 0; i < inner_present->get_size(); ++i) {
+        data[i] = ov::float16(static_cast<float>(i % 97 + 1));
+    }
+
+    // The caller feeds back the first 4 rows of that very buffer as a view.
+    auto past_view = ov::SoPtr<ov::ITensor>(
+        ov::make_tensor(inner_present._ptr, ov::Coordinate{0, 0, 0, 0}, ov::Coordinate{1, 2, 4, 16}));
+    request->set_tensor(past_key_port, past_view);
+    ASSERT_NO_THROW(request->infer());
+
+    ASSERT_EQ(state->tensors.at("past_keys_0")._ptr, inner_present._ptr);
+    for (size_t i = 0; i < inner_present->get_size(); ++i) {
+        const auto row = (i / 16) % 16;
+        const float expected = row < 4 ? static_cast<float>(i % 97 + 1) : 0.f;
+        ASSERT_FLOAT_EQ(static_cast<float>(data[i]), expected) << "at index " << i;
+    }
+}
+
+TEST_F(GQACompiledModelTest, InplaceKvKeepsSeparateBuffersWhenDisabledOrPresentIsCallerOwned) {
+    for (const bool enabled : {false, true}) {
+        auto state = std::make_shared<FakeInnerRequestState>();
+        auto compiled =
+            std::make_shared<ov::npuw::GQACompiledModel>(build_gqa_model_with_dynamic_kv_cache(2),
+                                                         m_plugin,
+                                                         ov::AnyMap{{"NPUW_GQA", "YES"},
+                                                                    {"NPUW_LLM_MAX_CONTEXT_LEN", "16"},
+                                                                    {"NPUW_GQA_INPLACE_KV", enabled ? "YES" : "NO"}},
+                                                         fake_inner_factory(state));
+        auto request = compiled->create_infer_request();
+        auto full_present = make_f16_kv_cache_tensor({1, 2, 16, 16}, 100.f);
+        const auto full_copy = bytes_of(full_present);
+        if (enabled) {
+            // Bound before anything was shared: never adopted as the past's storage.
+            request->set_tensor(find_port(compiled->outputs(), "present_keys_0"), full_present);
+        }
+        request->set_tensor(find_port(compiled->inputs(), "past_keys_0"), make_f16_kv_cache_tensor({1, 2, 4, 16}, 1.f));
+        ASSERT_NO_THROW(request->infer());
+        EXPECT_NE(state->tensors.at("past_keys_0")._ptr, state->tensors.at("present_keys_0")._ptr);
+        EXPECT_EQ(bytes_of(full_present), full_copy);
+        EXPECT_EQ(state->tensors.at("past_values_0")._ptr == state->tensors.at("present_values_0")._ptr, enabled);
+    }
+}
+
+namespace {
+// One non-sliding GQA layer whose value cache is fed and returned through Transposes;
+// `present_order` is the permutation applied on the way out.
+std::shared_ptr<ov::Model> build_static_gqa_layer_with_transposed_value(const std::vector<int64_t>& present_order) {
+    auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 4, 1, 16});
+    auto key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 2, 1, 16});
+    auto value = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 2, 1, 16});
+    auto past_key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 2, 8, 16});
+    past_key->set_friendly_name("past_keys_0");
+    auto past_value = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 2, 16, 8});
+    past_value->set_friendly_name("past_values_0");
+    auto bnhs_to_bnsh = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 1, 3, 2});
+    auto past_value_bnsh = std::make_shared<ov::op::v1::Transpose>(past_value, bnhs_to_bnsh);
+    auto seqlens_k = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{1});
+    auto total_sequence_length = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{1});
+
+    auto gqa = std::make_shared<ov::op::internal::GroupQueryAttention>(
+        ov::OutputVector{query, key, value, past_key, past_value_bnsh, seqlens_k, total_sequence_length},
+        4,
+        2,
+        0.0f,
+        false,
+        false);
+
+    auto present_key = std::make_shared<ov::op::v0::Result>(gqa->output(1));
+    present_key->set_friendly_name("present_keys_0");
+    auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, present_order);
+    auto present_value =
+        std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v1::Transpose>(gqa->output(2), order));
+    present_value->set_friendly_name("present_values_0");
+
+    ov::ResultVector results = {std::make_shared<ov::op::v0::Result>(gqa->output(0)), present_key, present_value};
+    ov::ParameterVector params = {query, key, value, past_key, past_value, seqlens_k, total_sequence_length};
+    return std::make_shared<ov::Model>(results, params, "gqa_static_transposed_value_layer");
+}
+}  // namespace
+
+TEST(GQACompiledModelInplaceKvCacheTest, StaticFullLengthCacheIsInplaceSafe) {
+    const auto outputs = ov::npuw::GQACompiledModel::find_inplace_kv_cache_outputs(build_full_gqa_transformer_model());
+    EXPECT_EQ(outputs, (std::unordered_set<std::string>{"present_keys_0", "present_values_0"}));
+}
+
+TEST(GQACompiledModelInplaceKvCacheTest, SlidingWindowCacheIsNotInplaceSafe) {
+    // A sliding-window cache moves rows inside the buffer, so in and out must stay apart.
+    auto model = build_gqa_model_with_sliding_window_cache(2);
+    ov::npuw::ReshapeToStaticGQA(16, std::nullopt, std::nullopt).run_on_model(model);
+    EXPECT_TRUE(ov::npuw::GQACompiledModel::find_inplace_kv_cache_outputs(model).empty());
+}
+
+TEST(GQACompiledModelInplaceKvCacheTest, DynamicCapacityIsNotInplaceSafe) {
+    EXPECT_TRUE(
+        ov::npuw::GQACompiledModel::find_inplace_kv_cache_outputs(build_gqa_model_with_dynamic_kv_cache(2)).empty());
+}
+
+TEST(GQACompiledModelInplaceKvCacheTest, TransposedValueNeedsTheInverseTransposeOnTheWayOut) {
+    // The value pair must be mapped at all before it can share a buffer.
+    EXPECT_EQ(ov::npuw::GQACompiledModel::find_present_to_past_param_names(
+                  build_static_gqa_layer_with_transposed_value({0, 1, 3, 2})),
+              (std::unordered_map<std::string, std::string>{{"present_keys_0", "past_keys_0"},
+                                                            {"present_values_0", "past_values_0"}}));
+    EXPECT_EQ(ov::npuw::GQACompiledModel::find_inplace_kv_cache_outputs(
+                  build_static_gqa_layer_with_transposed_value({0, 1, 3, 2})),
+              (std::unordered_set<std::string>{"present_keys_0", "present_values_0"}));
+    // Not undone on the way out: the value pair keeps two buffers.
+    EXPECT_EQ(ov::npuw::GQACompiledModel::find_inplace_kv_cache_outputs(
+                  build_static_gqa_layer_with_transposed_value({0, 1, 2, 3})),
+              (std::unordered_set<std::string>{"present_keys_0"}));
 }
 
 TEST_F(GQACompiledModelTest, SetTensorDoesNotCorruptStaleFullCapacityCallerTensorAfterShortTensor) {
@@ -2814,6 +3050,27 @@ TEST_F(GQACompiledModelTest, ImportRejectsOutOfRangeGQACacheAxis) {
     OV_EXPECT_THROW_HAS_SUBSTRING(GQA::import_model(stream, m_plugin, {}),
                                   ov::Exception,
                                   "Invalid GQA cache axis for input 'past_keys_0'");
+}
+
+TEST_F(GQACompiledModelTest, ImportReadsV0MetaWithoutInplaceKvOutputs) {
+    namespace orc = ov::npuw::orc;
+    using GQA = ov::npuw::GQACompiledModel;
+    std::stringstream stream;
+    orc::write_file_header(stream, orc::schema_npuw::NPUW_ORC_GQA_SCHEMA);
+    orc::with_section(stream, GQA::kOrcType, 0u, 0u, [&] {
+        orc::with_leaf_section(stream, orc::META_SECTION_TYPE, 0u, [&] {
+            auto meta = orc::Stream::writer(stream);
+            meta& uint64_t{1} & std::string{"past_keys_0"} & std::string{"f16"} & std::string{"[1,2,?,4]"} &
+                std::unordered_set<std::string>{"past_keys_0"};
+            meta& uint64_t{0} & std::unordered_map<std::string, size_t>{{"past_keys_0", 2}};
+            meta& uint32_t{16} & uint32_t{0} & uint32_t{0} & std::optional<std::string>{} &
+                std::unordered_map<std::string, std::string>{};
+        });
+    });
+    // The whole v0 META is consumed; import only stops at the (here absent) inner model.
+    OV_EXPECT_THROW_HAS_SUBSTRING(GQA::import_model(stream, m_plugin, {}),
+                                  ov::Exception,
+                                  "missing inner CompiledModel section after META");
 }
 
 TEST_F(GQACompiledModelTest, ImportRejectsORCGQAMetaMissingOrNonLeafSection) {
