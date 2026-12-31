@@ -59,11 +59,26 @@ protected:
         return primitive->input_size() == 3 ? 3 : 2;
     }
 
+    static bool has_zero_reduction(const gemm_inst& instance) {
+        return instance.get_input_layout(0).count() == 0 || instance.get_input_layout(1).count() == 0;
+    }
+
+    static bool has_effective_bias(const gemm_inst& instance) {
+        const auto& primitive = instance.get_typed_desc<gemm>();
+        return primitive->input_size() == 3 && primitive->beta != 0.0f;
+    }
+
     kernel_arguments_data get_arguments(const gemm_inst& instance, size_t stage) const override {
         kernel_arguments_data args;
 
+        const bool zero_reduction_with_bias = has_zero_reduction(instance) && has_effective_bias(instance);
         for (size_t i = 0; i < instance.inputs_memory_count(); i++) {
-            args.inputs.push_back(instance.input_memory_ptr(i));
+            auto input_memory = instance.input_memory_ptr(i);
+            if (zero_reduction_with_bias && i < 2) {
+                // The zero-reduction GEMM kernel does not read either matrix input.
+                input_memory = instance.output_memory_ptr();
+            }
+            args.inputs.push_back(input_memory);
         }
 
         if (instance.has_fused_primitives()) {
@@ -161,7 +176,7 @@ protected:
     event::ptr execute_impl(const std::vector<event::ptr>& events, gemm_inst& instance) override {
         kernel_dump_info.clear_entries();
 
-        if (instance.get_input_layout(0).count() == 0 || instance.get_input_layout(1).count() == 0) {
+        if (has_zero_reduction(instance) && !has_effective_bias(instance)) {
             stream& stream = instance.get_network().get_stream();
             stream.enqueue_barrier();
             return instance.output_memory_ptr()->fill(stream, {}, false);
@@ -203,6 +218,10 @@ public:
 
         auto input0_pshape = impl_param.input_layouts[0].get_partial_shape();
         auto input1_pshape = impl_param.input_layouts[1].get_partial_shape();
+        params.zero_k_may_be_empty = gemm_inst::zero_reduction_may_be_empty(input0_pshape,
+                                                                            input1_pshape,
+                                                                            primitive->input0_transpose_order,
+                                                                            primitive->input1_transpose_order);
         const auto is_broadcastable = input0_pshape.rank().is_static() && input1_pshape.rank().is_static() && input0_pshape.size() > 1 &&
                                       input1_pshape.size() > 1 && (primitive->input_rank == primitive->weight_rank);
         if (is_broadcastable) {

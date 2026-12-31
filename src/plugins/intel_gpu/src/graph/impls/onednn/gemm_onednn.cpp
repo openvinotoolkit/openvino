@@ -26,25 +26,107 @@ protected:
     }
 
     std::unordered_map<int, dnnl::memory> get_arguments(gemm_inst& instance) const override {
-        std::unordered_map<int, dnnl::memory> args = parent::get_arguments(instance);
-        auto& engine = instance.get_network().get_engine();
-        auto dnnl_engine = engine.get_onednn_engine();
+        std::unordered_map<int, dnnl::memory> args;
 
+        const bool is_dynamic = this->is_dynamic();
+        const bool gemm_with_bias = instance.inputs_memory_count() == 3 &&
+                                    instance.get_typed_desc<gemm>()->beta != 0.0f;
+
+        dnnl::memory::desc in0_md = _pd.src_desc();
+        dnnl::memory::desc in1_md = _pd.weights_desc(0);
+        dnnl::memory::desc out_md = _pd.dst_desc();
+        dnnl::memory::desc bias_md;
+        if (gemm_with_bias) {
+            bias_md = _pd.weights_desc(1);
+        }
+
+        if (is_dynamic) {
+            const auto* impl_params = instance.get_impl_params();
+            OPENVINO_ASSERT(impl_params != nullptr, "[GPU] Missing impl params for dynamic oneDNN GEMM");
+
+            dnnl::memory::data_type in0_dt;
+            dnnl::memory::data_type in1_dt;
+            dnnl::memory::data_type out_dt;
+            dnnl::memory::data_type bias_dt = dnnl::memory::data_type::undef;
+
+            dnnl::memory::dims in0_dims;
+            dnnl::memory::dims in1_dims;
+            dnnl::memory::dims out_dims;
+            dnnl::memory::dims bias_dims;
+
+            dnnl::memory::dims in0_strides;
+            dnnl::memory::dims in1_strides;
+
+            dnnl::memory::format_tag in0_fmt;
+            dnnl::memory::format_tag in1_fmt;
+            dnnl::memory::format_tag out_fmt;
+            dnnl::memory::format_tag bias_fmt = dnnl::memory::format_tag::undef;
+
+            get_gemm_primitive_md(*impl_params,
+                                  in0_dt,
+                                  in1_dt,
+                                  out_dt,
+                                  in0_dims,
+                                  in1_dims,
+                                  in0_strides,
+                                  in1_strides,
+                                  out_dims,
+                                  in0_fmt,
+                                  in1_fmt,
+                                  out_fmt,
+                                  gemm_with_bias,
+                                  bias_dt,
+                                  bias_dims,
+                                  bias_fmt);
+
+            in0_md = get_input_memory_desc(in0_dims, in0_dt, in0_fmt, in0_strides);
+            in1_md = get_input_memory_desc(in1_dims, in1_dt, in1_fmt, in1_strides);
+            out_md = dnnl::memory::desc(out_dims, out_dt, out_fmt);
+            if (gemm_with_bias) {
+                bias_md = dnnl::memory::desc(bias_dims, bias_dt, bias_fmt);
+            }
+        }
+
+        {
+            dnnl::memory input0_mem;
+            auto& input0 = instance.input_memory(0);
+            auto offset0 = onednn::get_offset(instance.get_input_layout(0), dnnl::memory::desc(in0_md));
+            if (instance.get_input_layout(0).count() != 0) {
+                input0_mem = input0.get_onednn_memory(in0_md, offset0);
+            }
+            args.insert({DNNL_ARG_SRC, input0_mem});
+        }
         {
             dnnl::memory input1_mem;
             auto& weights = instance.input_memory(1);
-            auto offset = onednn::get_offset(instance.get_input_layout(1), _pd.dnnl::primitive_desc_base::weights_desc(0));
+            auto offset = onednn::get_offset(instance.get_input_layout(1), dnnl::memory::desc(in1_md));
             if (instance.get_input_layout(1).count() != 0) {
-                input1_mem = weights.get_onednn_memory(_pd.weights_desc(0), offset);
+                input1_mem = weights.get_onednn_memory(in1_md, offset);
             }
             args.insert({DNNL_ARG_WEIGHTS, input1_mem});
         }
-
-        if (instance.inputs_memory_count() == 3) {
-            auto& weights = instance.input_memory(2);
-            auto offset = onednn::get_offset(instance.get_input_layout(2), _pd.dnnl::primitive_desc_base::weights_desc(1));
-            args.insert({DNNL_ARG_BIAS, weights.get_onednn_memory(_pd.weights_desc(1), offset)});
+        {
+            auto& output = instance.output_memory();
+            auto offset = onednn::get_offset(instance.get_output_layout(), dnnl::memory::desc(out_md));
+            args.insert({DNNL_ARG_DST, output.get_onednn_memory(out_md, offset)});
         }
+
+        if (gemm_with_bias) {
+            auto& weights = instance.input_memory(2);
+            auto offset = onednn::get_offset(instance.get_input_layout(2), dnnl::memory::desc(bias_md));
+            args.insert({DNNL_ARG_BIAS, weights.get_onednn_memory(bias_md, offset)});
+        }
+
+        if (_scratchpad_md.get_size() != 0) {
+            const auto& intermediates = instance.get_intermediates_memories();
+            OPENVINO_ASSERT(!intermediates.empty(),
+                            "[GPU] oneDNN primitive ", instance.id(), " requires scratchpad of size ",
+                            _scratchpad_md.get_size(), " bytes, but intermediates memory is missing");
+            auto scratchpad = intermediates[0];
+            args.insert({DNNL_ARG_SCRATCHPAD, scratchpad->get_onednn_memory(_scratchpad_md, 0)});
+        }
+
+        configure_post_ops_arguments(instance, args);
 
         return args;
     }
@@ -97,7 +179,7 @@ protected:
         auto out_l = impl_params.get_output_layout();
 
         std::vector<layout> in_layouts { impl_params.get_input_layout(0), impl_params.get_input_layout(1) };
-        if (gemm_with_bias) {
+        if (prim->dependencies().size() == 3) {
             in_layouts.emplace_back(impl_params.get_input_layout(2));
         }
         in_layouts = gemm_inst::transform_input_layouts(prim, in_layouts, impl_params.get_program().is_new_shape_infer());
@@ -112,9 +194,9 @@ protected:
         in1_dt = onednn::convert_data_type(in1_l.data_type);
         out_dt = onednn::convert_data_type(out_l.data_type);
 
-        in0_dims = onednn::convert_tensor(in0_l.get_tensor(), rank);
-        in1_dims = onednn::convert_tensor(in1_l.get_tensor(), rank);
-        out_dims = onednn::convert_tensor(out_l.get_tensor(), rank);
+        in0_dims = onednn::convert_layout(in0_l, rank);
+        in1_dims = onednn::convert_layout(in1_l, rank);
+        out_dims = onednn::convert_layout(out_l, rank);
 
         in0_fmt = onednn::convert_gemm_data_format(in0_dims, in0_l.format);
         in1_fmt = onednn::convert_gemm_data_format(in1_dims, in1_l.format);
@@ -154,10 +236,8 @@ protected:
                 }
             }
             size_t last_idx = transpose_order.size() - 1;
-            if (static_cast<size_t>(transpose_order[last_idx]) != last_idx - 1) {
-                return false;
-            }
-            return static_cast<size_t>(transpose_order[last_idx - 1]) == last_idx;
+            return static_cast<size_t>(transpose_order[last_idx]) == last_idx - 1 &&
+                   static_cast<size_t>(transpose_order[last_idx - 1]) == last_idx;
         };
 
         auto transpose_dims_and_format_tag = [](std::vector<int64_t> transpose_order,
@@ -228,11 +308,25 @@ protected:
             }
         }
 
+        const auto batch_dims = out_dims.size() - 2;
+        const auto has_runtime_batch_dim_in = [batch_dims](const dnnl::memory::dims& dims) {
+            return std::find(dims.begin(), dims.begin() + batch_dims, DNNL_RUNTIME_DIM_VAL) !=
+                   dims.begin() + batch_dims;
+        };
+        const bool has_runtime_batch_dim =
+            has_runtime_batch_dim_in(in0_dims) || has_runtime_batch_dim_in(in1_dims) || has_runtime_batch_dim_in(out_dims);
+        if (has_runtime_batch_dim) {
+            // oneDNN requires runtime batch dimensions to be consistent across matmul operands.
+            std::fill_n(in0_dims.begin(), batch_dims, DNNL_RUNTIME_DIM_VAL);
+            std::fill_n(in1_dims.begin(), batch_dims, DNNL_RUNTIME_DIM_VAL);
+            std::fill_n(out_dims.begin(), batch_dims, DNNL_RUNTIME_DIM_VAL);
+        }
+
         if (gemm_with_bias) {
-            auto bias_l = impl_params.get_input_layout(2);
+            const auto& bias_l = in_layouts[2];
             auto bias_rank = cldnn::format::dimension(bias_l.format);
             bias_dt = onednn::convert_data_type(bias_l.data_type);
-            bias_dims = onednn::convert_tensor(bias_l.get_tensor(), bias_rank);
+            bias_dims = onednn::convert_layout(bias_l, bias_rank);
             bias_fmt = onednn::convert_gemm_data_format(bias_dims, bias_l.format);
         }
     }
@@ -254,7 +348,7 @@ protected:
                                                                                        const dnnl::primitive_attr& attr = dnnl::primitive_attr()) {
         auto& engine = impl_params.prog->get_engine();
         auto prim = impl_params.typed_desc<gemm>();
-        auto gemm_with_bias = prim->dependencies().size() == 3;
+        const bool gemm_with_bias = prim->dependencies().size() == 3 && prim->beta != 0.0f;
 
         dnnl::memory::data_type in0_dt;
         dnnl::memory::data_type in1_dt;
@@ -302,7 +396,7 @@ public:
 
         const kernel_impl_params* impl_params = reinterpret_cast<kernel_impl_params*>(ob.getKernelImplParams());
         auto prim = impl_params->typed_desc<gemm>();
-        bool gemm_with_bias = prim->dependencies().size() == 3;
+        const bool gemm_with_bias = prim->dependencies().size() == 3 && prim->beta != 0.0f;
 
         ob << gemm_with_bias;
 
@@ -423,16 +517,21 @@ public:
 #endif
     }
 
-    static std::unique_ptr<primitive_impl> create(const gemm_node& arg, const kernel_impl_params& impl_params) {
+    static std::unique_ptr<primitive_impl> create(const kernel_impl_params& impl_params) {
         auto& engine = impl_params.prog->get_engine();
         const auto& config = impl_params.prog->get_config();
         auto attr = impl_params.attrs_onednn;
 
-        if (impl_params.get_input_layout(0).count() == 0 ||
-            impl_params.get_input_layout(1).count() == 0) {
+        const bool is_dynamic = impl_params.is_dynamic();
+        if (!is_dynamic && (impl_params.get_input_layout(0).count() == 0 ||
+                           impl_params.get_input_layout(1).count() == 0)) {
             return std::make_unique<gemm_onednn>(engine);
         }
 
+        // Dynamic node attributes may not yet use the plugin-managed scratchpad.
+        if (is_dynamic && attr->get_scratchpad_mode() != dnnl::scratchpad_mode::user) {
+            attr->set_scratchpad_mode(dnnl::scratchpad_mode::user);
+        }
         auto prim_desc = get_gemm_primitive_descriptor(impl_params, *attr);
 
         return std::make_unique<gemm_onednn>(engine, config, attr, *prim_desc);
@@ -452,7 +551,27 @@ public:
 
 std::unique_ptr<primitive_impl> GemmImplementationManager::create_impl(const program_node& node, const kernel_impl_params& params) const  {
     assert(node.is_type<gemm>());
-    return onednn::gemm_onednn::create(static_cast<const gemm_node&>(node), params);
+    if (node.as<gemm>().get_primitive()->dependencies().size() == 3) {
+        const auto& bias_padding = params.get_input_layout(2).data_padding;
+        const auto& node_bias_padding = node.get_input_layout(2).data_padding;
+        if (bias_padding || bias_padding.is_dynamic() ||
+            (get_shape_type() == shape_types::dynamic_shape && (node_bias_padding || node_bias_padding.is_dynamic()))) {
+            return nullptr;
+        }
+    }
+    if (get_shape_type() == shape_types::dynamic_shape) {
+        const auto& input0_padding = node.get_input_layout(0).data_padding;
+        const auto& input1_padding = node.get_input_layout(1).data_padding;
+        const auto& input0_runtime_padding = params.get_input_layout(0).data_padding;
+        const auto& input1_runtime_padding = params.get_input_layout(1).data_padding;
+        if (!params.is_dynamic() || !node.get_fused_primitives().empty() ||
+            input0_padding || input1_padding || input0_padding.is_dynamic() || input1_padding.is_dynamic() ||
+            input0_runtime_padding || input1_runtime_padding || input0_runtime_padding.is_dynamic() ||
+            input1_runtime_padding.is_dynamic()) {
+            return nullptr;
+        }
+    }
+    return onednn::gemm_onednn::create(params);
 }
 
 }  // namespace onednn
