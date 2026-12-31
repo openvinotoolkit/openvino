@@ -741,6 +741,11 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
             ? std::make_unique<cldnn::EncryptedBinaryInputBuffer>(*model, engine, encryption_callbacks.decrypt)
             : std::make_unique<cldnn::BinaryInputBuffer>(*model, engine, tensor_base);
         ib = ib_ptr.get();
+        if (blob != nullptr && !encryption_callbacks.decrypt) {
+            if (auto region = ov::get_tensor_file_region(*blob)) {
+                ib->set_file(std::move(region->path), region->offset);
+            }
+        }
         *ib >> cldnn::make_data(&loaded_cache_mode, sizeof(ov::CacheMode));
     }
 
@@ -812,7 +817,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(const ov::Tensor& model
     }
 
     // Ensure the tensor stays alive as long as the compiled model
-    if (compiled_model) {
+    if (compiled_model && compiled_model->needs_backing_tensor()) {
         compiled_model->set_backing_tensor(std::make_shared<ov::Tensor>(model));
     }
 
@@ -1099,6 +1104,8 @@ std::vector<ov::PropertyName> Plugin::get_caching_properties() {
         ov::PropertyName{ov::hint::dynamic_quantization_group_size.name(), PropertyMutability::RW},
         ov::PropertyName{ov::hint::activations_scale_factor.name(), PropertyMutability::RW},
         ov::PropertyName{ov::hint::kv_cache_precision.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_host_gather.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_host_model_match.name(), PropertyMutability::RW},
         ov::PropertyName{ov::intel_gpu::runtime_type.name(), PropertyMutability::RO},
         // Separate legacy and HSM cache entries.
         ov::PropertyName{ov::intel_gpu::export_hsm_format.name(), PropertyMutability::RW},
@@ -1163,6 +1170,12 @@ std::vector<ov::PropertyName> Plugin::get_supported_properties() {
         ov::PropertyName{ov::hint::model.name(), PropertyMutability::WO},
         ov::PropertyName{ov::intel_gpu::offload_ratio.name(), PropertyMutability::RW},
         ov::PropertyName{ov::intel_gpu::config_file.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_budget.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_budget_percent.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_host_gather.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_host_model_match.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_ssd_dir.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_host_budget.name(), PropertyMutability::RW},
     };
 
     return supported_properties;

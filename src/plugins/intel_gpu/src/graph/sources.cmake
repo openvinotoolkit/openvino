@@ -253,6 +253,8 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/unique_inst.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/variable.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/vl_sdpa_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/weight_streaming.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/weight_streaming_file.hpp
     ${CMAKE_CURRENT_LIST_DIR}/input_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/istft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernel_dump_info.hpp
@@ -422,4 +424,6 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/tp_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unique.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vl_sdpa.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/weight_streaming.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/weight_streaming_file.cpp
 )
