@@ -1168,6 +1168,45 @@ LinuxCpuMapTestCase freq_1sockets_4cores_2 = {
     {},
 };
 
+LinuxCpuMapTestCase freq_1sockets_4cores_1_offline = {
+    3,
+    1,
+    1,
+    3,
+    {{3, 3, 0, 0, 0, 0, 0}},
+    {
+        {0, 0, 0, 0, MAIN_CORE_PROC, 0, -1},
+        {2, 0, 0, 1, MAIN_CORE_PROC, 1, -1},
+        {3, 0, 0, 2, MAIN_CORE_PROC, 2, -1},
+    },
+    {
+        {"0", "0", "1800000"},
+        {"", "", ""},
+        {"2", "0", "1800000"},
+        {"3", "0", "1800000"},
+    },
+    {},
+};
+LinuxCpuMapTestCase freq_2sockets_4cores_1_offline = {
+    3,
+    2,
+    2,
+    3,
+    {{3, 3, 0, 0, 0, -1, -1}, {1, 1, 0, 0, 0, 0, 0}, {2, 2, 0, 0, 0, 1, 1}},
+    {
+        {0, 0, 0, 0, MAIN_CORE_PROC, 0, -1},
+        {2, 1, 1, 1, MAIN_CORE_PROC, 1, -1},
+        {3, 1, 1, 2, MAIN_CORE_PROC, 2, -1},
+    },
+    {
+        {"0", "0", "1800000"},
+        {"", "", ""},
+        {"2", "1", "1800000"},
+        {"3", "1", "1800000"},
+    },
+    {},
+};
+
 TEST_P(LinuxCpuMapFreqParserTests, LinuxFreq) {}
 
 INSTANTIATE_TEST_SUITE_P(CPUMap,
@@ -1189,7 +1228,9 @@ INSTANTIATE_TEST_SUITE_P(CPUMap,
                                          freq_1sockets_8cores_hyperthreading,
                                          freq_1sockets_8cores_hyperthreading_1,
                                          freq_1sockets_4cores,
-                                         freq_1sockets_4cores_2));
+                                         freq_1sockets_4cores_2,
+                                         freq_1sockets_4cores_1_offline,
+                                         freq_2sockets_4cores_1_offline));
 
 #endif
 }  // namespace
