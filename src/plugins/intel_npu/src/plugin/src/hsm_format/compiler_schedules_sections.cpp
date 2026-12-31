@@ -206,17 +206,24 @@ ELFInitSchedulesSection::ELFInitSchedulesSection(
 
 void ELFInitSchedulesSection::encode(const ov::runtime::hsm::SectionSink& sink) const {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "ELFInitSchedulesSection::encode");
-    const auto* weightless_graph = std::get_if<std::shared_ptr<IGraph>>(&m_graph_or_schedules);
-    OPENVINO_ASSERT(weightless_graph, INVALID_STATE_MESSAGE);
+    const auto* graph = std::get_if<std::shared_ptr<IGraph>>(&m_graph_or_schedules);
+    const auto* schedules = std::get_if<std::vector<ov::Tensor>>(&m_graph_or_schedules);
+    OPENVINO_ASSERT(graph || schedules, INVALID_STATE_MESSAGE);
 
-    const size_t number_of_inits_before_cast = (*weightless_graph)->get_number_of_inits();
+    const size_t number_of_inits_before_cast = graph ? (*graph)->get_number_of_inits() : schedules->size();
     OPENVINO_ASSERT(number_of_inits_before_cast <= std::numeric_limits<uint16_t>::max());
     const auto number_of_inits = static_cast<uint16_t>(number_of_inits_before_cast);
     m_logger.debug("Writting %u init schedules", number_of_inits);
 
     std::vector<uint64_t> init_sizes;
     if (!m_encryption_callback) {
-        init_sizes = (*weightless_graph)->export_init_blobs(sink);
+        if (graph) {
+            init_sizes = (*graph)->export_init_blobs(sink);
+        } else {
+            for (const auto& schedule : *schedules) {
+                init_sizes.push_back(utils::write_blob(schedule, sink).first);
+            }
+        }
     } else {
         // Encrypt and write every compiler schedule
         std::string encrypted_payload;
@@ -224,10 +231,18 @@ void ELFInitSchedulesSection::encode(const ov::runtime::hsm::SectionSink& sink) 
             std::string tmp_plain_payload;
             {
                 std::stringstream tmp_stream;
-                init_sizes = (*weightless_graph)->export_init_blobs([&tmp_stream](ov::util::MemoryView data) {
+                const auto tmp_sink = [&tmp_stream](ov::util::MemoryView data) {
                     tmp_stream.write(reinterpret_cast<const char*>(data.data()), data.size());
                     OPENVINO_ASSERT(tmp_stream, "Stream invalidated during blob writing");
-                });
+                };
+
+                if (graph) {
+                    init_sizes = (*graph)->export_init_blobs(tmp_sink);
+                } else {
+                    for (const auto& schedule : *schedules) {
+                        init_sizes.push_back(utils::write_blob(schedule, tmp_sink).first);
+                    }
+                }
                 tmp_plain_payload = tmp_stream.str();  // +2x init schedules size
             }  // -1x init schedules size when deallocating temporary stringstream
 
