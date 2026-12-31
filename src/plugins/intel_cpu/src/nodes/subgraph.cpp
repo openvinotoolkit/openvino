@@ -816,12 +816,6 @@ Subgraph::getControlFlowPasses() {  // NOLINT(readability-convert-member-functio
 }
 
 uint32_t Subgraph::getBroadcastingMask(const std::vector<VectorDims>& input_shapes) {
-    if (is_dynamic && input_shapes.size() == 1 && !has_domain_sensitive_ops()) {
-        // Single-input pointwise kernels specialize scalar loads and stores using the innermost dimension.
-        const auto& shape = input_shapes.front();
-        return !shape.empty() && shape.back() == 1 ? 1U : 0U;
-    }
-
     uint32_t mask = 0;
     CPU_NODE_ASSERT(broadcastable_inputs.size() < sizeof(mask) * CHAR_BIT,
                     "Incorrect size of broadcastable inputs of Subgraph");
@@ -873,11 +867,11 @@ void Subgraph::optimizeIR() {
     subgraph->data_flow_transformations(in_blocked_shapes, precisions.first, precisions.second, getDataFlowPasses());
 
     // DataFlow transformations includes AnalyzeBroadcastableInputs pass:
-    // we should verify that the received map is aligned with our blocked input shapes
+    // we should verify that the received indexes are aligned with our blocked input shapes
     CPU_NODE_ASSERT((broadcastable_inputs.size() < in_shapes.size()) ||
                         (!broadcastable_inputs.empty() && broadcastable_inputs.rbegin()->first < in_shapes.size()),
                     "Incorrect indexes of broadcastable inputs of Subgraph");
-    for (const auto broadcastable_input : broadcastable_inputs) {
+    for (const auto& broadcastable_input : broadcastable_inputs) {
         CPU_NODE_ASSERT(broadcastable_input.second < in_shapes[broadcastable_input.first].size(),
                         "Incorrect processing dimension index of broadcastable index");
     }

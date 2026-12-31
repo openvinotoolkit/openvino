@@ -28,6 +28,12 @@ std::vector<std::vector<ov::test::InputShape>> inputShapesTransposedB {
         {PartialShape{2, -1, 49, -1}, {{2, 3, 49, 70}, {2, 1, 49, 96}}},
         {PartialShape{2, -1, 49, -1}, {{2, 1, 49, 17}, {2, 2, 49, 81}}},
     },
+    // The code is generated for the scalar last dimension of MatMul0 first
+    {
+        {PartialShape{1, 4, 6, 64}, {{1, 4, 6, 64}, {1, 4, 6, 64}}},
+        {PartialShape{1, 4, -1, 64}, {{1, 4, 1, 64}, {1, 4, 40, 64}}},
+        {PartialShape{1, 4, -1, 64}, {{1, 4, 1, 64}, {1, 4, 40, 64}}},
+    },
 };
 
 #if defined(OPENVINO_ARCH_RISCV64)
@@ -49,10 +55,17 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(CPUTestUtils::empty_plugin_config)),
     MHA::getTestCaseName);
 
-std::vector<std::vector<ov::test::InputShape>> shared_kv_shapes = {{
-    {PartialShape{-1, -1, -1, -1}, {{1, 3, 64, 128}}},
-    {PartialShape{-1, -1, -1, -1}, {{1, 3, 64, 128}}},
-}};
+std::vector<std::vector<ov::test::InputShape>> shared_kv_shapes = {
+    {
+        {PartialShape{-1, -1, -1, -1}, {{1, 3, 64, 128}}},
+        {PartialShape{-1, -1, -1, -1}, {{1, 3, 64, 128}}},
+    },
+    // The code is generated for the scalar last dimension of MatMul0 first
+    {
+        {PartialShape{-1, -1, -1, -1}, {{1, 3, 6, 128}, {1, 3, 6, 128}}},
+        {PartialShape{-1, -1, -1, -1}, {{1, 3, 1, 128}, {1, 3, 40, 128}}},
+    },
+};
 
 INSTANTIATE_TEST_SUITE_P(smoke_Snippets_MHA_SharedKV,
                          MHASharedKV,
