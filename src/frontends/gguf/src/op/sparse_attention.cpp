@@ -21,6 +21,7 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/dsa_prepare.hpp"
 #include "openvino/op/equal.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/logical_and.hpp"
@@ -32,6 +33,7 @@
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/sparse_attention_indexer.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
@@ -100,6 +102,25 @@ OutputVector translate_attention_key_length(const NodeContext& context) {
 // block keys [batch, blocks, Di], incomplete raw keys [batch, block - 1, Di], incomplete RoPE row
 // [batch, 2 * n_dims]. Outputs: block indices, block count and the updated states.
 OutputVector translate_qsa_indexer(const NodeContext& context) {
+    // Builder case 106: gated pooling, a weighted indexer and two retained cache states.
+    if (context.get_op_case() == 106) {
+        num_inputs_check(context, 7, 7);
+        const auto block = context.get_attribute<int64_t>("key_block_size");
+        const auto budget = context.get_attribute<int64_t>("token_budget");
+        const auto lengths = context.get_input(2);
+        const auto prepare = std::make_shared<internal::DSAPrepare>(OutputVector{context.get_input(1),
+                                                                                 context.get_input(3),
+                                                                                 lengths,
+                                                                                 context.get_input(4),
+                                                                                 context.get_input(5)},
+                                                                    block);
+        const auto indexer = std::make_shared<v17::SparseAttentionIndexer>(
+            OutputVector{context.get_input(0), prepare->output(0), lengths, context.get_input(6)},
+            block,
+            budget,
+            1);
+        return {indexer->output(0), indexer->output(1), prepare->output(0), prepare->output(1)};
+    }
     num_inputs_check(context, 10, 10);
     using Indexer = ov::op::internal::QSAIndexer;
     const auto heads = context.get_attribute<int64_t>("heads");

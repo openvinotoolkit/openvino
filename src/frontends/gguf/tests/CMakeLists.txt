@@ -60,6 +60,7 @@ set(FRONTEND_SRCS
     "${FE_SRC_DIR}/builder/arch/lfm3_projector_builder.cpp"
     "${FE_SRC_DIR}/builder/arch/lfm3_audio_generator.cpp"
     "${FE_SRC_DIR}/builder/arch/dspark_builder.cpp"
+    "${FE_SRC_DIR}/builder/arch/glm5next_builder.cpp"
     "${FE_SRC_DIR}/builder/arch/inkling_builder.cpp"
     "${FE_SRC_DIR}/builder/arch/mamba_builder.cpp"
     "${FE_SRC_DIR}/builder/arch/qwen4exp_builder.cpp"
@@ -180,6 +181,10 @@ ov_add_test_target(
     LABELS
         OV UNIT GGUF_FE
 )
+
+if (ENABLE_TEMPLATE)
+    add_dependencies(${TARGET_NAME} openvino_template_plugin)
+endif()
 
 # Install the reference data next to the test binary (found via getExecutableDirectory()):
 # *.npy op/dequant references, plus the per-architecture fixture manifest.

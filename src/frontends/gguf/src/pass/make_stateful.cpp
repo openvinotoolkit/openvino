@@ -320,14 +320,21 @@ static bool make_recurrent_states_stateful(const std::shared_ptr<ov::Model>& mod
         }
         OPENVINO_ASSERT(state_result, "[GGUF] GGUFMakeStateful: no Result produces recurrent state '", out_name, "'");
 
-        normalize_causal_conv_state(param, state_result);
+        if (param->get_partial_shape().is_static())
+            normalize_causal_conv_state(param, state_result);
         const auto& ps = param->get_partial_shape();
         const auto et = param->get_element_type();
         auto var = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{ps, et, in_name});
         // A dynamic axis (a state that grows, such as an append-only cache) starts empty.
         ov::Shape init_shape;
-        for (const auto& dim : ps)
+        for (const auto& dim : ps) {
+            OPENVINO_ASSERT(dim.is_static() || dim.get_min_length() == 0,
+                            "[GGUF] GGUFMakeStateful: growing recurrent state '",
+                            in_name,
+                            "' must allow empty dynamic axes, got ",
+                            ps);
             init_shape.push_back(dim.is_static() ? static_cast<size_t>(dim.get_length()) : 0);
+        }
         auto init = v0::Constant::create(et, init_shape, std::vector<float>(ov::shape_size(init_shape) ? 1 : 0, 0.0f));
         auto read_value = std::make_shared<v6::ReadValue>(init, var);
         read_value->set_friendly_name(in_name);

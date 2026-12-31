@@ -244,6 +244,11 @@ bool QSAIndexer::isSupportedOperation(const std::shared_ptr<const ov::Node>& op,
             errorMessage = "Only QSAIndexer operation is supported";
             return false;
         }
+        // The executor has no gated pooling and reads raw key rows of indexer_head_dim, not [key | gate].
+        if (qsa_indexer->get_config().dsa_kpool) {
+            errorMessage = "QSAIndexer CPU implementation does not support the DSA k-pool mode.";
+            return false;
+        }
         // The head counts are fixed once, when the executor is built; the batch and the window may change.
         const auto& query_ps = op->get_input_partial_shape(InputIdx::INDEX_QUERY);
         const auto& key_ps = op->get_input_partial_shape(InputIdx::RAW_INDEX_KEYS);

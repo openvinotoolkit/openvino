@@ -175,6 +175,8 @@ bool ov::pass::SDPAToPagedAttention::run_on_model(const std::shared_ptr<ov::Mode
     // The dense block-key cache is replaced by the paged one, so it is not padded.
     manager.register_pass<FuseQSAIndexer>(false);
     manager.register_pass<PagedQSAIndexerFusion>(m_params, var_ids_to_remove);
+    manager.register_pass<FuseDSAIndexer>(false);
+    manager.register_pass<PagedDSAIndexerFusion>(m_params, var_ids_to_remove);
     if (m_options.is_draft_model) {
         manager.register_pass<Gemma4MTPStateManagementPattern>(m_params, params_to_remove, m_options);
     } else {
