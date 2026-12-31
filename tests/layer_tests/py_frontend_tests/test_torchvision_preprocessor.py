@@ -273,6 +273,24 @@ def test_grayscale_num_output_channels():
     assert np.max(np.absolute(torch_result - ov_result)) < 2e-04
 
 
+@pytest.mark.parametrize(
+    "transforms_list",
+    [
+        [transforms.CenterCrop(200), transforms.Grayscale(3)],
+        [transforms.Pad(2), transforms.Grayscale(3)],
+        [transforms.Resize((112, 120), interpolation=transforms.InterpolationMode.NEAREST), transforms.Grayscale(3)],
+        [transforms.Grayscale(3), transforms.Resize((112, 120), interpolation=transforms.InterpolationMode.NEAREST)],
+        [transforms.Grayscale(3), transforms.Grayscale(3)],
+    ],
+)
+def test_grayscale_num_output_channels_combinations(transforms_list):
+    test_input = np.random.randint(255, size=(224, 240, 3), dtype=np.uint8)
+    preprocess_pipeline = transforms.Compose([*transforms_list, transforms.ToTensor()])
+    torch_result, ov_result = _infer_pipelines(test_input, preprocess_pipeline)
+    assert torch_result.shape == ov_result.shape
+    assert np.max(np.absolute(torch_result - ov_result)) < 5e-03
+
+
 def test_pipeline_1():
     test_input = np.random.randint(255, size=(260, 260, 3), dtype=np.uint8)
     preprocess_pipeline = transforms.Compose(

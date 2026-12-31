@@ -161,13 +161,18 @@ class _(TransformConverterBase):
 
         ppp.input(input_idx).preprocess().convert_color(ColorFormat.GRAY)
         if transform.num_output_channels != 1:
-            input_shape[layout.get_index_by_name("C")] = transform.num_output_channels
+            channel_idx = layout.get_index_by_name("C")
+            input_shape[channel_idx] = transform.num_output_channels
 
             @custom_preprocess_function
             def broadcast_node(output: Output) -> Callable:  # type: ignore[name-defined]
+                # Broadcast only the channel, the height and width in input_shape can be outdated or unknown
+                target_shape = [1] * len(input_shape)
+                target_shape[channel_idx] = input_shape[channel_idx]
                 return ops.broadcast(  # type: ignore
                     data=output,
-                    target_shape=input_shape,
+                    target_shape=target_shape,
+                    broadcast_spec="BIDIRECTIONAL",
                 )
             ppp.input(input_idx).preprocess().custom(broadcast_node)
 
