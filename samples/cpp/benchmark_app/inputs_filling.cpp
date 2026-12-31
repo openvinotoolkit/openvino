@@ -262,22 +262,22 @@ ov::Tensor create_tensor_random(const benchmark_app::InputInfo& inputInfo,
     return tensor;
 }
 
-ov::Tensor create_tensor_random_4bit(const benchmark_app::InputInfo& inputInfo,
-                                     uint8_t rand_min = std::numeric_limits<uint8_t>::min(),
-                                     uint8_t rand_max = std::numeric_limits<uint8_t>::max()) {
+// Fills a tensor of a sub-byte element type (u2/u4/i4/nf4) with random values.
+// Elements are packed LSB-first, matching OpenVINO's packing (e.g. u2 [0,1,2,3] -> 0xe4).
+ov::Tensor create_tensor_random_lowbit(const benchmark_app::InputInfo& inputInfo, uint8_t rand_min, uint8_t rand_max) {
     auto tensor = ov::Tensor(inputInfo.type, inputInfo.dataShape);
     auto data = reinterpret_cast<uint8_t*>(tensor.data());
+    const size_t bits = inputInfo.type.bitwidth();
+    OPENVINO_ASSERT(bits > 0 && bits < 8 && 8 % bits == 0, "Unsupported sub-byte type ", inputInfo.type);
+    const size_t per_byte = 8 / bits;
+    const uint8_t mask = static_cast<uint8_t>((1u << bits) - 1);
+    std::fill_n(data, tensor.get_byte_size(), uint8_t{0});
 
     std::mt19937 gen(0);
     uniformDistribution<int32_t> distribution(rand_min, rand_max);
     for (size_t i = 0; i < tensor.get_size(); i++) {
-        uint8_t val = static_cast<uint8_t>(distribution(gen));
-        size_t dst_idx = i / 2;
-        if (i % 2) {
-            data[dst_idx] = (data[dst_idx] & 0x0f) | (val << 4);
-        } else {
-            data[dst_idx] = (data[dst_idx] & 0xf0) | (val & 0x0f);
-        }
+        const uint8_t val = static_cast<uint8_t>(distribution(gen)) & mask;
+        data[i / per_byte] |= static_cast<uint8_t>(val << ((i % per_byte) * bits));
     }
 
     return tensor;
@@ -545,7 +545,8 @@ ov::Tensor get_binary_tensor(const std::vector<std::string>& files,
                                                   inputInfo.second,
                                                   inputInfo.first,
                                                   filenames_used);
-    } else if ((type == ov::element::u8) || (type == ov::element::boolean) || (type == ov::element::u4)) {
+    } else if ((type == ov::element::u8) || (type == ov::element::boolean) || (type == ov::element::u4) ||
+               (type == ov::element::u2)) {
         return create_tensor_from_binary<uint8_t>(files,
                                                   inputId,
                                                   batchSize,
@@ -608,12 +609,10 @@ ov::Tensor get_random_tensor(const std::pair<std::string, benchmark_app::InputIn
         return create_tensor_random<int16_t, int16_t>(inputInfo.second);
     } else if (type == ov::element::boolean) {
         return create_tensor_random<uint8_t, uint32_t>(inputInfo.second, 0, 1);
-    } else if (type == ov::element::u4) {
-        return create_tensor_random_4bit(inputInfo.second, 0, 15);
-    } else if (type == ov::element::i4) {
-        return create_tensor_random_4bit(inputInfo.second, 0, 15);
-    } else if (type == ov::element::nf4) {
-        return create_tensor_random_4bit(inputInfo.second, 0, 15);
+    } else if (type == ov::element::u4 || type == ov::element::i4 || type == ov::element::nf4) {
+        return create_tensor_random_lowbit(inputInfo.second, 0, 15);
+    } else if (type == ov::element::u2) {
+        return create_tensor_random_lowbit(inputInfo.second, 0, 3);
     } else if (type == ov::element::string) {
         const auto& in_info = inputInfo.second;
         const auto tensor_size = ov::shape_size(in_info.dataShape);
