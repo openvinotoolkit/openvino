@@ -694,6 +694,47 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
     return file;
 }
 
+namespace {
+// Setting an OpenCL user event from the reader thread can block while the host thread is in a blocking driver call.
+struct host_event : event {
+    void wait_impl() override {
+        OPENVINO_THROW("[GPU] Weight streaming: a read is waited for through the file source");
+    }
+    void set_impl() override {}
+    bool is_set_impl() override {
+        return false;
+    }
+};
+
+// Querying an OpenCL marker from the reader thread blocks for the whole tail of a pass on iGPU (lm_head, output wait).
+struct flag_event : event {
+    flag_event(memory::ptr flag, uint8_t generation)
+        : flag(std::move(flag)),
+          byte(static_cast<const volatile uint8_t*>(this->flag->buffer_ptr())),
+          generation(generation) {}
+    void wait_impl() override {
+        while (!is_set_impl()) {
+            std::this_thread::yield();
+        }
+    }
+    void set_impl() override {}
+    bool is_set_impl() override {
+        return *byte == generation;
+    }
+    memory::ptr flag;
+    const volatile uint8_t* byte;
+    uint8_t generation;
+};
+}  // namespace
+
+event::ptr make_flag_event(memory::ptr flag, uint8_t generation) {
+    return std::make_shared<flag_event>(std::move(flag), generation);
+}
+
+event::ptr make_ready_event(stream&) {
+    return std::make_shared<host_event>();
+}
+
 void post_unit(state::file_source& file, size_t unit, size_t slot, event::ptr slot_free, event::ptr ready) {
     file.post({unit, slot, std::move(slot_free), std::move(ready)});
 }
@@ -708,6 +749,14 @@ const char* file_exported_bytes(state::file_source& file, size_t unit, size_t of
 #else
 std::shared_ptr<state::file_source> make_file_source(program&, state&, const std::string&, bool, size_t, uint64_t) {
     OPENVINO_THROW("[GPU] Weight streaming from a file is only implemented on Windows");
+}
+
+event::ptr make_ready_event(stream& compute) {
+    return compute.create_user_event(false);
+}
+
+event::ptr make_flag_event(memory::ptr, uint8_t) {
+    return nullptr;
 }
 
 void post_unit(state::file_source&, size_t, size_t, event::ptr, event::ptr) {}

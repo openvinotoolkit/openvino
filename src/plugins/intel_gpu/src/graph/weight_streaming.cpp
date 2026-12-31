@@ -375,7 +375,7 @@ void pack_modules(program& p) {
     OPENVINO_ASSERT(config.get_num_streams() == 1 && !config.get_record_replay(), "[GPU] Weight streaming requires one stream and no record/replay");
 
     // With weights_streaming_ssd_dir the units are read from a file there for every pass. Integrated GPUs (or
-    // weights_streaming_ssd_direct) read into three host slots that the kernels use in place; discrete GPUs read
+    // weights_streaming_ssd_direct) read into six host slots that the kernels use in place; discrete GPUs read
     // into pinned staging and copy to two device slots.
     const auto& ssd_dir = config.get_weights_streaming_ssd_dir();
     const char* file_dir = ssd_dir.empty() ? nullptr : ssd_dir.c_str();
@@ -411,7 +411,8 @@ void pack_modules(program& p) {
     size_t slot_count = modules.size() > 1 ? 2 : 1;
     if (file_dir != nullptr) {
         slot_bytes = (slot_bytes + slot_alignment - 1) / slot_alignment * slot_alignment;
-        slot_count = std::min<size_t>(modules.size(), direct ? 3 : 2);
+        // Six direct slots let the reads of the next pass cover the tail of this one (lm_head); three left the SSD idle.
+        slot_count = std::min<size_t>(modules.size(), direct ? 6 : 2);
     }
     const layout slot_layout{ov::PartialShape{static_cast<int64_t>(slot_bytes)}, data_types::u8, format::bfyx};
     for (size_t i = 0; i < slot_count; ++i) {
@@ -436,6 +437,12 @@ void pack_modules(program& p) {
     modules.clear();
     if (file_dir != nullptr) {
         streaming->file = make_file_source(p, *streaming, file_dir, direct, slot_bytes, config.get_weights_streaming_host_budget());
+        const layout flag_layout{ov::PartialShape{64}, data_types::u8, format::bfyx};
+        for (size_t i = 0; i < slot_count; ++i) {
+            streaming->slot_done.push_back(engine.allocate_memory(flag_layout, allocation_type::usm_host, false));
+            std::memset(streaming->slot_done.back()->buffer_ptr(), 0, 64);
+        }
+        streaming->slot_generation.assign(slot_count, 0);
     }
 
     size_t resident_bytes = 0;
@@ -541,7 +548,7 @@ void state::submit(size_t unit_index, stream& compute) {
     const auto slot = unit_index % slots.size();
     compute.flush();
     if (file) {
-        ready[slot] = compute.create_user_event(false);
+        ready[slot] = make_ready_event(compute);
         post_unit(*file, unit_index, slot, last_use[slot], ready[slot]);
         return;
     }
@@ -592,7 +599,14 @@ void state::after_exec(const std::string& node_id, stream& compute) {
     }
     const auto unit_index = it->second;
     const auto slot = unit_index % slots.size();
-    last_use[slot] = compute.enqueue_marker({}, true);
+    if (file) {
+        auto& generation = slot_generation[slot];
+        generation = generation == 255 ? 1 : generation + 1;
+        slot_done[slot]->fill(compute, generation, {}, false);
+        last_use[slot] = make_flag_event(slot_done[slot], generation);
+    } else {
+        last_use[slot] = compute.enqueue_marker({}, true);
+    }
     OPENVINO_ASSERT(last_use[slot], "[GPU] Weight streaming: no compute marker");
     if (unit_index + slots.size() < units.size()) {
         submit(unit_index + slots.size(), compute);
@@ -605,8 +619,9 @@ void state::after_exec(const std::string& node_id, stream& compute) {
                 prefetched[next] = true;
             }
         }
-    } else if (copy_stream && !prefetched[slot]) {
-        // Unit `slot` of the next pass maps to this slot; constants do not change between passes.
+    } else if (!prefetched[slot]) {
+        // Unit `slot` of the next pass maps to this slot; constants do not change between passes. Direct file reads take
+        // posts in any order, so this keeps the SSD busy through the tail of the pass.
         submit(slot, compute);
         prefetched[slot] = true;
     }

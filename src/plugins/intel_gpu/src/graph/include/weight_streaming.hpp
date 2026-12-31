@@ -149,6 +149,9 @@ struct state {
     std::vector<memory::ptr> views;  // sub-buffers of the slots bound to the data nodes
     stream::ptr copy_stream;
     std::shared_ptr<file_source> file;
+    // Per slot: host byte that the compute queue fills with slot_generation once the slot is no longer read (file mode).
+    std::vector<memory::ptr> slot_done;
+    std::vector<uint8_t> slot_generation;
     // The streamed units are read from the imported blob file; nothing refers to the blob mapping any more.
     bool reads_blob_file = false;
 

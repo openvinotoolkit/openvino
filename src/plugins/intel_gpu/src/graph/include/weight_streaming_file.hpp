@@ -21,6 +21,12 @@ namespace cldnn::weight_streaming {
 // order, stay in pinned host memory instead.
 std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const std::string& dir, bool direct, size_t slot_bytes, uint64_t host_budget);
 
+// The event that a file read sets when its unit has arrived; only the host waits for it, so it is not an OpenCL event.
+event::ptr make_ready_event(stream& compute);
+
+// Set once the compute queue has filled `flag` with `generation`; checked by reading host memory, without the driver.
+event::ptr make_flag_event(memory::ptr flag, uint8_t generation);
+
 // Queues the read of `unit` into `slot`; `ready` is set when it has arrived, once `slot_free` has been set.
 void post_unit(state::file_source& file, size_t unit, size_t slot, event::ptr slot_free, event::ptr ready);
 
