@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-31-09-36-14-824-52928718446",
+  "timestamp": "2026-12-31T09:36:14Z",
+  "run_id": "52928718446",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52928718446",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41377",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41377",
+  "author": "davidsnam-intel",
+  "category": "Network",
+  "title": "Artifact download fails with ECONNREFUSED from GitHub artifact service on self-hosted runner",
+  "signature": "Failed to ListArtifacts: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "1808e665f1f70825",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Conformance (API)",
+      "conclusion": "failure",
+      "symptom": "Download OpenVINO package step cannot list artifacts (ECONNREFUSED); Pack Conformance Artifacts then fails with tar exit 2 on an empty conformance_artifacts directory"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because Conformance (API) failed (downstream of the artifact download failure)"
+    }
+  ],
+  "key_errors": [
+    "##[error]Action failed with error: Failed to ListArtifacts: Unable to make request: ECONNREFUSED",
+    "##[error]Unable to download artifact(s): Failed to ListArtifacts: Unable to make request: ECONNREFUSED",
+    "tar: *: Cannot stat: No such file or directory",
+    "##[error]Process completed with exit code 2."
+  ],
+  "root_cause": "The Download OpenVINO package step (download-artifact action, no token provided, runID 52928718446) could not reach GitHub's artifact service from the self-hosted runner aks-linux-16-cores-64gb (ECONNREFUSED on ListArtifacts). The openvino_package artifact was therefore never extracted, so the Pack Conformance Artifacts step ran against an empty conformance_artifacts directory and tar exited 2. ci/gha_overall_status then failed as a consequence. The failure is runner-to-GitHub connectivity, not the PR code (PR 41377 changes only src/plugins/intel_gpu). The same signature has 11 prior occurrences, all with the same Network classification. Attempt 2 of this run completed with Conformance (API) = success, which confirms the failure was transient.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "No code change needed for PR 41377; the failure is transient runner-to-GitHub connectivity",
+    "If it recurs, rerun the failed jobs (attempt 2 of run 52928718446 already passed)",
+    "If ECONNREFUSED recurs on the same runner pool, check runner network egress to the GitHub artifact service endpoints",
+    "Consider failing the pack step explicitly when install/ or conformance_artifacts is empty, so the root cause is reported as the download failure rather than a tar error"
+  ],
+  "prevention_strategies": "Retry transient artifact-service failures inside the download step, and fail fast with a clear message when the downloaded package is missing before the pack step runs. Keep the existing rerun rule for Unable to make request (ticket 135715) in errors_to_look_for.json.",
+  "historical_context": "Pattern 1808e665f1f70825 (Failed to ListArtifacts: Unable to make request: ECONNREFUSED | Network) had 11 prior occurrences from 2026-07-01 to 2026-12-22 across several PRs (for example 41294, 41058, 39602). Its rerun_search_string is already covered by errors_to_look_for.json, so no new rerun pattern is proposed. Related patterns: 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED), b6957c2b9e09de1c (CreateArtifact ECONNREFUSED)."
+}
