@@ -17,6 +17,26 @@ def _get_name(**kwargs: Any) -> Node:
     return None
 
 
+def _name_resolver(function: Callable) -> Callable[..., Optional[str]]:
+    """Return a function that finds the `name` argument of a call, passed by keyword or by position."""
+    try:
+        params = list(signature(function).parameters.values())
+    except (TypeError, ValueError):
+        params = []
+    positional = [p.name for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    index = positional.index("name") if "name" in positional else None
+
+    def resolve(*args: Any, **kwargs: Any) -> Optional[str]:
+        if "name" in kwargs:
+            return kwargs["name"]
+        if index is not None and len(args) > index and isinstance(args[index], str):
+            return args[index]
+        # Positional values that are not strings were always ignored; keep that for compatibility.
+        return None
+
+    return resolve
+
+
 def _set_node_friendly_name(node: Node, *, name: Optional[str] = None) -> Node:
     if name is not None:
         node.friendly_name = name
@@ -25,11 +45,12 @@ def _set_node_friendly_name(node: Node, *, name: Optional[str] = None) -> Node:
 
 def nameable_op(node_factory_function: Callable) -> Callable:
     """Set the name to the openvino operator returned by the wrapped function."""
+    get_name = _name_resolver(node_factory_function)
 
     @wraps(node_factory_function)
     def wrapper(*args: Any, **kwargs: Any) -> Node:
         node = node_factory_function(*args, **kwargs)
-        node = _set_node_friendly_name(node, name=_get_name(**kwargs))
+        node = _set_node_friendly_name(node, name=get_name(*args, **kwargs))
         return node
 
     return wrapper
@@ -37,12 +58,14 @@ def nameable_op(node_factory_function: Callable) -> Callable:
 
 def unary_op(node_factory_function: Callable) -> Callable:
     """Convert the first input value to a Constant Node if a numeric value is detected."""
+    get_name = _name_resolver(node_factory_function)
 
     @wraps(node_factory_function)
     def wrapper(input_value: NodeInput, *args: Any, **kwargs: Any) -> Node:
-        input_node = as_node(input_value, name=_get_name(**kwargs))
+        name = get_name(input_value, *args, **kwargs)
+        input_node = as_node(input_value, name=name)
         node = node_factory_function(input_node, *args, **kwargs)
-        node = _set_node_friendly_name(node, name=_get_name(**kwargs))
+        node = _set_node_friendly_name(node, name=name)
         return node
 
     return wrapper
@@ -50,12 +73,14 @@ def unary_op(node_factory_function: Callable) -> Callable:
 
 def binary_op(node_factory_function: Callable) -> Callable:
     """Convert the first two input values to Constant Nodes if numeric values are detected."""
+    get_name = _name_resolver(node_factory_function)
 
     @wraps(node_factory_function)
     def wrapper(left: NodeInput, right: NodeInput, *args: Any, **kwargs: Any) -> Node:
-        left, right = as_nodes(left, right, name=_get_name(**kwargs))
+        name = get_name(left, right, *args, **kwargs)
+        left, right = as_nodes(left, right, name=name)
         node = node_factory_function(left, right, *args, **kwargs)
-        node = _set_node_friendly_name(node, name=_get_name(**kwargs))
+        node = _set_node_friendly_name(node, name=name)
         return node
 
     return wrapper
