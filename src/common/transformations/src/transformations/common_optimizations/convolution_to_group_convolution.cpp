@@ -4,15 +4,20 @@
 
 #include "openvino/op/convolution.hpp"
 
+#include <algorithm>
+#include <functional>
+
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/group_conv.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/variadic_split.hpp"
+#include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/common_optimizations/convolution_to_group_convolution_fusion.hpp"
 #include "transformations/utils/utils.hpp"
@@ -97,19 +102,37 @@ ov::pass::ConvolutionToGroupConvolutionFusion::ConvolutionToGroupConvolutionFusi
         if (!is_type<v1::Split>(split) && !is_type<v1::VariadicSplit>(split))
             return false;
 
+        // GroupConvolution consumes the whole Split input, so every Split
+        // output has to go through a Convolution, in order.
+        if (split->get_output_size() != num_inputs)
+            return false;
+
         // go through Concat inputs and check
         // - if all of them are Convolutions
-        // - if those Convolutions have the same Split input
-        for (size_t i = 1; i < concat->get_input_size(); i++) {
+        // - if Convolution i consumes output i of the same Split
+        for (size_t i = 0; i < num_inputs; i++) {
             const auto conv = concat->get_input_node_ptr(i);
-            if (conv->get_input_node_ptr(0) != split)
-                return false;
             if (!compare_convolutions(first_conv, conv))
+                return false;
+            const auto conv_input = conv->input_value(0);
+            if (conv_input.get_node() != split || conv_input.get_index() != i)
                 return false;
         }
         return true;
     };
-    auto concat_label = ov::pass::pattern::wrap_type<v0::Concat>(has_conv_inputs);
+    // GroupConvolution stacks the group outputs along the channel axis, so the
+    // Concat has to be on axis 1 as well. Otherwise the output shape changes:
+    // Concat(axis 0) of G outputs [N,O,H,W] is [G*N,O,H,W], while the
+    // GroupConvolution produces [N,G*O,H,W].
+    auto concat_on_channel_axis = [](const Output<Node>& node) -> bool {
+        const auto concat = as_type<v0::Concat>(node.get_node());
+        OPENVINO_ASSERT(concat, "ConvolutionToGroupConvolutionFusion: matched node is expected to be v0::Concat");
+        return ov::util::try_normalize_axis(concat->get_axis(), node.get_partial_shape().rank(), *concat) == 1;
+    };
+    auto concat_label = ov::pass::pattern::wrap_type<v0::Concat>(
+        ov::pass::pattern::has_static_rank() &&
+        ov::pass::pattern::op::Predicate(concat_on_channel_axis, "concat_on_channel_axis") &&
+        ov::pass::pattern::op::Predicate(has_conv_inputs, "has_conv_inputs"));
 
     matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_value_map = m.get_pattern_value_map();
@@ -129,15 +152,19 @@ ov::pass::ConvolutionToGroupConvolutionFusion::ConvolutionToGroupConvolutionFusi
             return false;
 
         if (is_variadic_split) {
-            // split_lengths in VariadicSplit must have the same values
-            if (auto split_lengths = as_type<v0::Constant>(split->get_input_node_ptr(1))) {
-                const auto split_lengths_values = split_lengths->cast_vector<int>();
-                const auto first_length = split_lengths_values[0];
-                if (!std::all_of(split_lengths_values.begin() + 1,
-                                 split_lengths_values.end(),
-                                 [first_length](int split_length) {
-                                     return split_length == first_length;
-                                 }))
+            // split_lengths in VariadicSplit must have the same values. A length of -1
+            // takes the remaining size, so it is not compared here. It still equals the
+            // others: create_new_weights() requires all weights to have the same shape,
+            // and the weights of a Convolution have as many input channels as the Split
+            // output it consumes.
+            if (auto split_lengths = as_type<v0::Constant>(split->get_input_node_ptr(2))) {
+                std::vector<int64_t> known_lengths;
+                for (const auto split_length : split_lengths->cast_vector<int64_t>()) {
+                    if (split_length != -1)
+                        known_lengths.push_back(split_length);
+                }
+                if (std::adjacent_find(known_lengths.begin(), known_lengths.end(), std::not_equal_to<>()) !=
+                    known_lengths.end())
                     return false;
             } else {
                 return false;

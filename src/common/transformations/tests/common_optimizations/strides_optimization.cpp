@@ -608,3 +608,92 @@ TEST_F(TransformationTestsF, StridesOptimization9) {
         model_ref = std::make_shared<ov::Model>(OutputVector{conv_3}, ParameterVector{data, data_2, data_3});
     }
 }
+
+// Pl->Relu->Conv(1x1,4x4,pads 6) => Same
+// Hoisting the stride above a padded 1x1 Convolution changes its output shape
+// from [1,64,4,4] to [1,64,13,13], so the stride has to stay on the Convolution.
+TEST_F(TransformationTestsF, StridesOptimizationPaddedConv1x1) {
+    {
+        auto data = std::make_shared<v0::Parameter>(element::f32, Shape{1, 2, 4, 4});
+        auto relu = std::make_shared<v0::Relu>(data);
+        auto weights = v0::Constant::create(element::f32, Shape{64, 2, 1, 1}, {1});
+        auto conv = std::make_shared<v1::Convolution>(relu,
+                                                      weights,
+                                                      Strides{4, 4},
+                                                      CoordinateDiff{6, 6},
+                                                      CoordinateDiff{6, 6},
+                                                      Strides{1, 1});
+
+        model = std::make_shared<ov::Model>(OutputVector{conv}, ParameterVector{data});
+        manager.register_pass<ov::pass::StridesOptimization>();
+    }
+}
+
+// Pl->Relu->Conv(1x1,2x2,SAME_UPPER) => Pl->MaxPool(1x1,2x2)->Relu->Conv(1x1,1x1,SAME_UPPER)
+// auto_pad resolves to zero pads for a 1x1 kernel, so the stride is still hoisted.
+TEST_F(TransformationTestsF, StridesOptimizationSameUpperConv1x1) {
+    {
+        auto data = std::make_shared<v0::Parameter>(element::f32, Shape{1, 3, 224, 224});
+        auto relu = std::make_shared<v0::Relu>(data);
+        auto weights = v0::Constant::create(element::f32, Shape{3, 3, 1, 1}, {128});
+        auto conv = std::make_shared<v1::Convolution>(relu,
+                                                      weights,
+                                                      Strides{2, 2},
+                                                      CoordinateDiff{},
+                                                      CoordinateDiff{},
+                                                      Strides{1, 1},
+                                                      op::PadType::SAME_UPPER);
+
+        model = std::make_shared<ov::Model>(OutputVector{conv}, ParameterVector{data});
+        manager.register_pass<ov::pass::StridesOptimization>();
+    }
+    {
+        auto data = std::make_shared<v0::Parameter>(element::f32, Shape{1, 3, 224, 224});
+        auto pool = std::make_shared<v1::MaxPool>(data, Strides{2, 2}, Shape{0, 0}, Shape{0, 0}, Shape{1, 1});
+        auto relu = std::make_shared<v0::Relu>(pool);
+        auto weights = v0::Constant::create(element::f32, Shape{3, 3, 1, 1}, {128});
+        auto conv = std::make_shared<v1::Convolution>(relu,
+                                                      weights,
+                                                      Strides{1, 1},
+                                                      CoordinateDiff{},
+                                                      CoordinateDiff{},
+                                                      Strides{1, 1},
+                                                      op::PadType::SAME_UPPER);
+
+        model_ref = std::make_shared<ov::Model>(OutputVector{conv}, ParameterVector{data});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
+
+namespace {
+
+// Pl->Conv(1x1,conv_1_strides,pads 1)->Conv(1x1,conv_2_strides)
+std::shared_ptr<ov::Model> getPaddedConv1x1ChainModel(const Strides& conv_1_strides, const Strides& conv_2_strides) {
+    auto data = std::make_shared<v0::Parameter>(element::f32, Shape{1, 3, 224, 224});
+    auto weights_1 = v0::Constant::create(element::f32, Shape{3, 3, 1, 1}, {128});
+    auto conv_1 = std::make_shared<v1::Convolution>(data,
+                                                    weights_1,
+                                                    conv_1_strides,
+                                                    CoordinateDiff{1, 1},
+                                                    CoordinateDiff{1, 1},
+                                                    Strides{1, 1});
+    auto weights_2 = v0::Constant::create(element::f32, Shape{3, 3, 1, 1}, {128});
+    auto conv_2 = std::make_shared<v1::Convolution>(conv_1,
+                                                    weights_2,
+                                                    conv_2_strides,
+                                                    CoordinateDiff{0, 0},
+                                                    CoordinateDiff{0, 0},
+                                                    Strides{1, 1});
+    return std::make_shared<ov::Model>(OutputVector{conv_2}, ParameterVector{data});
+}
+
+}  // namespace
+
+// Pl->Conv(1x1,1x1,pads 1)->Conv(1x1,2x2) => Pl->Conv(1x1,2x2,pads 1)->Conv(1x1,1x1)
+// A padded 1x1 Convolution still absorbs the stride of its consumer.
+TEST_F(TransformationTestsF, StridesOptimizationPaddedConv1x1AbsorbsStride) {
+    model = getPaddedConv1x1ChainModel(Strides{1, 1}, Strides{2, 2});
+    model_ref = getPaddedConv1x1ChainModel(Strides{2, 2}, Strides{1, 1});
+    manager.register_pass<ov::pass::StridesOptimization>();
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
