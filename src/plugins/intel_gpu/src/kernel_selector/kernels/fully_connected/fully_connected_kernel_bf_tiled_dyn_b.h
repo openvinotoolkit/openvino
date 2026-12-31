@@ -39,8 +39,8 @@ public:
     };
 
     // Select optimal TILE_B for the given batch_size.
-    // Prefers exact divisor in [8..4]; falls back to 8 with tail handling.
-    static size_t SelectTileB(size_t batch_size);
+    // Prefers the largest exact divisor between max_tile_b and 4, then falls back to max_tile_b with tail handling.
+    static size_t SelectTileB(size_t batch_size, size_t max_tile_b = 8);
 
     // Check whether dyn_b is beneficial for the given params (IFM/OFM ratio, !swiglu, INT4 compressed F16).
     // Used by bf_tiled to decide whether to add dyn_b as a sub-kernel.
