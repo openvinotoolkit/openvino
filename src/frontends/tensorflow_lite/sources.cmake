@@ -16,6 +16,7 @@ set(TENSORFLOW_LITE_FRONTEND_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/src/op/depthwise_conv2d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/embedding_lookup.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/fully_connected.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/gated_delta_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/l2_normalization.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/op_translation_utils.cpp

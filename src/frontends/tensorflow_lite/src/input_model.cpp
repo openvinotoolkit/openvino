@@ -399,6 +399,15 @@ InputModel::InputModelTFLiteImpl::get_subgraphs() {
 InputModel::InputModel(const GraphIterator::Ptr& graph_iterator, const std::shared_ptr<TelemetryExtension>& telemetry)
     : _impl{std::make_shared<InputModelTFLiteImpl>(graph_iterator, *this, telemetry)} {}
 
+void InputModel::set_gated_delta_update_enabled(bool enabled) {
+    m_gated_delta_update_enabled = enabled;
+    for (const auto& subgraph : get_subgraphs()) {
+        if (subgraph) {
+            subgraph->set_gated_delta_update_enabled(enabled);
+        }
+    }
+}
+
 std::vector<std::shared_ptr<ov::frontend::tensorflow::OpPlace>> InputModel::get_op_places() const {
     return _impl->get_op_places();
 }

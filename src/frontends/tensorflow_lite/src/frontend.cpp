@@ -4,6 +4,9 @@
 
 #include "openvino/frontend/tensorflow_lite/frontend.hpp"
 
+#include <optional>
+#include <string>
+
 #include "graph_iterator_flatbuffer.hpp"
 #include "input_model.hpp"
 #include "op/op_translation_utils.hpp"
@@ -26,17 +29,35 @@ using namespace ov;
 using namespace ov::frontend::tensorflow_lite;
 
 namespace {
+/// \brief Returns the translator for op_type, or nullptr if there is none.
+/// The registered translators (including those added through add_extension()) take precedence over the
+/// opt-in translators enabled for the loaded model by load options.
+const ov::frontend::tensorflow_lite::CreatorFunction* find_translator(
+    const ov::frontend::tensorflow_lite::TranslatorDictionaryType& op_translators,
+    const std::string& op_type,
+    bool gated_delta_update_enabled) {
+    if (const auto it = op_translators.find(op_type); it != op_translators.end()) {
+        return &it->second;
+    }
+    if (gated_delta_update_enabled && op_type == ov::frontend::tensorflow_lite::op::GATED_DELTA_UPDATE_CUSTOM_CODE) {
+        static const ov::frontend::tensorflow_lite::CreatorFunction kGatedDeltaUpdateTranslator =
+            ov::frontend::tensorflow_lite::op::gated_delta_update;
+        return &kGatedDeltaUpdateTranslator;
+    }
+    return nullptr;
+}
+
 void translate_framework_node(const std::shared_ptr<ov::frontend::tensorflow::FrameworkNode>& node,
-                              const ov::frontend::tensorflow_lite::TranslatorDictionaryType& op_translators) {
+                              const ov::frontend::tensorflow_lite::TranslatorDictionaryType& op_translators,
+                              bool gated_delta_update_enabled) {
     auto type = node->get_op_type();
-    const auto& TRANSLATE_OP_MAP = op_translators;
-    auto translator_it = TRANSLATE_OP_MAP.find(type);
-    FRONT_END_OP_CONVERSION_CHECK(translator_it != TRANSLATE_OP_MAP.end(), "No translator found for ", type, " node.");
+    const auto translator = find_translator(op_translators, type, gated_delta_update_enabled);
+    FRONT_END_OP_CONVERSION_CHECK(translator != nullptr, "No translator found for ", type, " node.");
     ov::OutputVector ov_inputs = node->input_values();
     const auto& decoder = std::dynamic_pointer_cast<ov::frontend::tensorflow_lite::DecoderBase>(node->get_decoder());
     FRONT_END_GENERAL_CHECK(decoder != nullptr, "Decoder must be tensorflow_lite::DecoderBase or its child");
     ov::frontend::tensorflow_lite::NodeContext node_ctx(decoder, ov_inputs);
-    auto new_outputs = translator_it->second(node_ctx);
+    auto new_outputs = (*translator)(node_ctx);
     ov::frontend::tensorflow_lite::op::set_output_names(node_ctx, new_outputs);
     auto old_outputs = node->outputs();
     FRONT_END_GENERAL_CHECK(new_outputs.size() == old_outputs.size());
@@ -44,6 +65,65 @@ void translate_framework_node(const std::shared_ptr<ov::frontend::tensorflow::Fr
         old_outputs[i].replace(new_outputs[i]);
         apply_quantization(new_outputs[i], node->get_output_element_type(i));
     }
+}
+
+void translate_framework_nodes(const std::shared_ptr<ov::Model>& model,
+                               const ov::frontend::tensorflow_lite::TranslatorDictionaryType& op_translators,
+                               bool gated_delta_update_enabled) {
+    for (const auto& node : model->get_ordered_ops()) {
+        if (const auto fw_node = ov::as_type_ptr<ov::frontend::tensorflow::FrameworkNode>(node)) {
+            translate_framework_node(fw_node, op_translators, gated_delta_update_enabled);
+        }
+    }
+    for (const auto& result : model->get_results()) {
+        result->validate_and_infer_types();
+    }
+}
+
+bool is_gated_delta_update_enabled(const ov::frontend::InputModel::Ptr& model) {
+    const auto model_lite = std::dynamic_pointer_cast<ov::frontend::tensorflow_lite::InputModel>(model);
+    return model_lite && model_lite->is_gated_delta_update_enabled();
+}
+
+/// \brief load()/supported() variants: <model> [ov::AnyMap options] [bool reserved for FE configuration].
+struct LoadVariants {
+    const ov::Any* model = nullptr;
+    ov::AnyMap options;
+};
+
+std::optional<LoadVariants> split_load_variants(const std::vector<ov::Any>& variants) {
+    size_t count = variants.size();
+    if (count > 0 && variants[count - 1].is<bool>()) {
+        --count;
+    }
+    LoadVariants result;
+    if (count == 2 && variants[1].is<ov::AnyMap>()) {
+        result.options = variants[1].as<ov::AnyMap>();
+        --count;
+    }
+    if (count != 1) {
+        return std::nullopt;
+    }
+    result.model = &variants[0];
+    return result;
+}
+
+/// \brief Returns an error message for unsupported load options, or an empty string if all are valid.
+std::string validate_load_options(const ov::AnyMap& options) {
+    for (const auto& [name, value] : options) {
+        if (name != ov::frontend::tensorflow_lite::op::ENABLE_GATED_DELTA_UPDATE_OPTION) {
+            return "Unsupported TensorFlow Lite frontend load option: " + name;
+        }
+        if (!value.is<bool>()) {
+            return std::string("TensorFlow Lite frontend load option ") + name + " must be a bool";
+        }
+    }
+    return {};
+}
+
+bool gated_delta_update_requested(const ov::AnyMap& options) {
+    const auto it = options.find(ov::frontend::tensorflow_lite::op::ENABLE_GATED_DELTA_UPDATE_OPTION);
+    return it != options.end() && it->second.as<bool>();
 }
 }  // namespace
 
@@ -53,36 +133,44 @@ FrontEnd::FrontEnd() {
 
 /// \brief Check if FrontEndTensorflowLite can recognize model from given parts
 bool FrontEnd::supported_impl(const std::vector<ov::Any>& variants) const {
-    // Last boolean flag in `variants` (if presented) is reserved for FE configuration
-    size_t extra_variants_num = variants.size() > 0 && variants[variants.size() - 1].is<bool>() ? 1 : 0;
-    if (variants.size() != 1 + extra_variants_num)
+    const auto load_variants = split_load_variants(variants);
+    if (!load_variants || !validate_load_options(load_variants->options).empty())
         return false;
 
-    if (const auto path = ov::frontend::get_path_from_any(variants[0])) {
+    const auto& model = *load_variants->model;
+    if (const auto path = ov::frontend::get_path_from_any(model)) {
         if (GraphIteratorFlatBuffer::is_supported(*path)) {
             return true;
         }
-    } else if (variants[0].is<GraphIterator::Ptr>()) {
+    } else if (model.is<GraphIterator::Ptr>()) {
         return true;
     }
     return false;
 }
 
 ov::frontend::InputModel::Ptr FrontEnd::load_impl(const std::vector<ov::Any>& variants) const {
-    // Last boolean flag in `variants` (if presented) is reserved for FE configuration
-    size_t extra_variants_num = variants.size() > 0 && variants[variants.size() - 1].is<bool>() ? 1 : 0;
-    if (variants.size() == 1 + extra_variants_num) {
-        if (const auto path = ov::frontend::get_path_from_any(variants[0])) {
-            if (GraphIteratorFlatBuffer::is_supported(*path)) {
-                return std::make_shared<tensorflow_lite::InputModel>(std::make_shared<GraphIteratorFlatBuffer>(*path),
-                                                                     m_telemetry);
-            }
-        } else if (variants[0].is<GraphIterator::Ptr>()) {
-            auto graph_iterator = variants[0].as<GraphIterator::Ptr>();
-            return std::make_shared<tensorflow_lite::InputModel>(graph_iterator, m_telemetry);
-        }
+    const auto load_variants = split_load_variants(variants);
+    if (!load_variants) {
+        return nullptr;
     }
-    return nullptr;
+    const auto options_error = validate_load_options(load_variants->options);
+    FRONT_END_GENERAL_CHECK(options_error.empty(), options_error);
+
+    std::shared_ptr<tensorflow_lite::InputModel> input_model;
+    const auto& model = *load_variants->model;
+    if (const auto path = ov::frontend::get_path_from_any(model)) {
+        if (GraphIteratorFlatBuffer::is_supported(*path)) {
+            input_model =
+                std::make_shared<tensorflow_lite::InputModel>(std::make_shared<GraphIteratorFlatBuffer>(*path),
+                                                              m_telemetry);
+        }
+    } else if (model.is<GraphIterator::Ptr>()) {
+        input_model = std::make_shared<tensorflow_lite::InputModel>(model.as<GraphIterator::Ptr>(), m_telemetry);
+    }
+    if (input_model && gated_delta_update_requested(load_variants->options)) {
+        input_model->set_gated_delta_update_enabled(true);
+    }
+    return input_model;
 }
 
 std::shared_ptr<ov::Model> FrontEnd::convert(const ov::frontend::InputModel::Ptr& model) const {
@@ -95,7 +183,8 @@ std::shared_ptr<ov::Model> FrontEnd::convert(const ov::frontend::InputModel::Ptr
             transformation->register_pass(manager);
         }
         manager.run_passes(ov_model);
-        convert(ov_model);
+        translate_framework_nodes(ov_model, m_op_translators, is_gated_delta_update_enabled(model));
+        normalize(ov_model);
         return ov_model;
     }
 
@@ -117,14 +206,8 @@ std::shared_ptr<ov::Model> FrontEnd::convert(const ov::frontend::InputModel::Ptr
 }
 
 void FrontEnd::convert(const std::shared_ptr<ov::Model>& partiallyConverted) const {
-    for (const auto& node : partiallyConverted->get_ordered_ops()) {
-        if (ov::is_type<ov::frontend::tensorflow::FrameworkNode>(node)) {
-            translate_framework_node(ov::as_type_ptr<ov::frontend::tensorflow::FrameworkNode>(node), m_op_translators);
-        }
-    }
-    for (const auto& result : partiallyConverted->get_results()) {
-        result->validate_and_infer_types();
-    }
+    // The ov::Model does not carry the load options, so opt-in translators are not available here.
+    translate_framework_nodes(partiallyConverted, m_op_translators, false);
     normalize(partiallyConverted);
 }
 
@@ -136,7 +219,8 @@ std::shared_ptr<ov::Model> FrontEnd::convert_partially(const ov::frontend::Input
             transformation->register_pass(manager);
         }
         manager.run_passes(function);
-        convert(function);
+        translate_framework_nodes(function, m_op_translators, is_gated_delta_update_enabled(model));
+        normalize(function);
         return function;
     }
 
@@ -169,8 +253,7 @@ void FrontEnd::translate_graph(const InputModel::Ptr& model,
         submodel_translation_functions.push_back(input_to_ov_model(subgraph));
     }
 
-    const auto& translate_map =
-        no_conversion ? ov::frontend::tensorflow_lite::TranslatorDictionaryType{} : m_op_translators;
+    const bool gated_delta_update_enabled = model_lite->is_gated_delta_update_enabled();
 
     auto all_tensor_values = model_lite->get_tensor_values();
     auto all_tensor_places = model_lite->get_tensor_places();
@@ -217,15 +300,18 @@ void FrontEnd::translate_graph(const InputModel::Ptr& model,
 
         const auto& out_size = decoder->get_output_size();
         ov::OutputVector ov_outputs(out_size);
+        // decode() (no_conversion) keeps every operation as a FrameworkNode.
+        const auto op_fun = no_conversion
+                                ? nullptr
+                                : find_translator(m_op_translators, decoder->get_op_type(), gated_delta_update_enabled);
         try {
-            FRONT_END_OP_CONVERSION_CHECK(translate_map.count(decoder->get_op_type()),
+            FRONT_END_OP_CONVERSION_CHECK(op_fun != nullptr,
                                           "No translator found for " + decoder->get_op_type() + " node.");
-            auto op_fun = &(translate_map.at(decoder->get_op_type()));
             ov::frontend::tensorflow_lite::NodeContext node_context(decoder, inputs, submodel_translation_functions);
             ov_outputs = (*op_fun)(node_context);
         } catch (...) {
             if (fail_fast) {
-                if (m_telemetry && translate_map.count(decoder->get_op_type()) == 0) {
+                if (m_telemetry && op_fun == nullptr) {
                     m_telemetry->send_event("error_cause", "tflite_" + decoder->get_op_type());
                 }
                 throw;

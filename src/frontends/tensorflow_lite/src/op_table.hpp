@@ -43,6 +43,12 @@ TFL_OP_CONVERTER(transpose_conv);
 TFL_OP_CONVERTER(unique);
 TFL_OP_CONVERTER(while_op);
 
+/// opt-in custom ops: not part of get_supported_ops(), enabled per loaded model by a load option
+/// (see FrontEnd::load documentation in frontend.hpp)
+TFL_OP_CONVERTER(gated_delta_update);
+inline constexpr char GATED_DELTA_UPDATE_CUSTOM_CODE[] = "gated_delta_update";
+inline constexpr char ENABLE_GATED_DELTA_UPDATE_OPTION[] = "enable_gated_delta_update";
+
 template <typename OV_TYPE>
 OutputVector translate_binary_op_with_activation(const ov::frontend::tensorflow_lite::NodeContext& node);
 
