@@ -35,13 +35,15 @@ class TestSqueeze(PytorchLayerTest):
             pytest.xfail(reason="export fails if dim is not provided")
         self._test(*self.create_model(dim), ie_device, precision, ir_version, dynamic_shapes=dynamic_shapes)
 
-    @pytest.mark.parametrize("dim", [-1, 2])
+    @pytest.mark.parametrize("dim", [-1, 2, (0, 2)])
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
     def test_squeeze_non_1(self, dim, ie_device, precision, ir_version):
-        # Dynamic shapes are introducing dynamic rank, with is not suppoerted by Squeeze operation.
-        self._test(*self.create_model(dim), ie_device, precision, ir_version, dynamic_shapes=False)
+        # With torch.export the output rank is known, so dynamic input shapes are supported.
+        # TorchScript has no output rank, and Squeeze would produce a dynamic rank there.
+        self._test(*self.create_model(dim), ie_device, precision, ir_version,
+                   dynamic_shapes=PytorchLayerTest.use_torch_export())
 
 class TestSqueezeCopy(PytorchLayerTest):
     def _prepare_input(self):
