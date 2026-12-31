@@ -55,5 +55,5 @@ class Automation:
         archive_path = os.path.join(os.path.dirname(__file__), out_file_name)
         if os.path.exists(archive_path):
             os.remove(archive_path)
-        with tarfile.open(out_file_name, "w:gz") as tar:
+        with tarfile.open(archive_path, "w:gz") as tar:
             tar.add(source_dir, arcname=os.path.basename(source_dir))
