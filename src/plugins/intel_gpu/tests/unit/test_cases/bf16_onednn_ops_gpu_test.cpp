@@ -6,12 +6,15 @@
 #include "random_generator.hpp"
 
 #include "intel_gpu/runtime/internal_properties.hpp"
+#include "primitive_inst.h"
 
 #include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/convolution.hpp>
 #include <intel_gpu/primitives/gemm.hpp>
 #include <intel_gpu/primitives/fully_connected.hpp>
 #include <intel_gpu/primitives/pooling.hpp>
+#include <intel_gpu/primitives/quantize.hpp>
 #include <intel_gpu/primitives/concatenation.hpp>
 #include <intel_gpu/primitives/reduce.hpp>
 #include <intel_gpu/primitives/deconvolution.hpp>
@@ -23,6 +26,7 @@
 #include "openvino/core/type/float16.hpp"
 #include "ov_ops/moe_compressed.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -141,6 +145,124 @@ TEST(bf16_onednn_ops, convolution_bf16) {
     // With 16 input channels and 3x3 kernel = 144 MACs, error can accumulate
     compare_outputs(result_f32, result_bf16, 0.05f);  // 5% tolerance
 }
+
+// =====================================================
+// TEST: Convolution with bias and fused post-ops for each destination type, f16 vs bf16 parity
+// Float destination is the compute type: the static conv output type follows the src unless a fused op changes it
+// =====================================================
+struct conv_post_ops_params {
+    data_types compute_type;
+    data_types output_type;
+    uint32_t kernel;
+};
+
+class bf16_onednn_conv_post_ops : public ::testing::TestWithParam<conv_post_ops_params> {};
+
+TEST_P(bf16_onednn_conv_post_ops, bias_relu) {
+    const auto& p = GetParam();
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "The test is skipped (device does not support immad)";
+
+    tests::random_generator rg("bf16_conv_post_ops");
+    const int in_f = 16, out_f = 32, spatial = 8;
+    const int k = static_cast<int>(p.kernel);
+    const ptrdiff_t pad = k / 2;
+    const bool int_output = p.output_type == data_types::u8 || p.output_type == data_types::i8;
+
+    // bf16-representable values, so the f16 and f32 paths see the same inputs
+    auto input = generate_bf16_data(rg, in_f * spatial * spatial);
+    auto weights = generate_bf16_data(rg, out_f * in_f * k * k);
+    auto bias = generate_bf16_data(rg, out_f);
+
+    auto make_mem = [&](const ov::PartialShape& shape, data_types dt, const std::vector<ov::bfloat16>& values) {
+        auto mem = engine.allocate_memory({shape, dt, format::bfyx});
+        std::vector<float> f32(values.begin(), values.end());
+        if (dt == data_types::bf16) {
+            set_values(mem, values);
+        } else if (dt == data_types::f16) {
+            set_values(mem, std::vector<ov::float16>(f32.begin(), f32.end()));
+        } else {
+            set_values(mem, f32);
+        }
+        return mem;
+    };
+
+    auto run = [&](data_types dt, bool check_impl) {
+        auto in_mem = make_mem({1, in_f, spatial, spatial}, dt, input);
+        topology tp;
+        tp.add(input_layout("input", in_mem->get_layout()));
+        tp.add(data("weights", make_mem({out_f, in_f, k, k}, dt, weights)));
+        tp.add(data("bias", make_mem({1, out_f, 1, 1}, dt, bias)));
+        tp.add(convolution("conv", input_info("input"), "weights", "bias", 1, {1, 1}, {1, 1}, {pad, pad}, {pad, pad}, false));
+        tp.add(activation("relu", input_info("conv"), activation_func::relu));
+        std::string last = "relu";
+        if (int_output) {
+            const bool is_u8 = p.output_type == data_types::u8;
+            auto scalar = [&](float v) {
+                auto mem = engine.allocate_memory({{1, 1, 1, 1}, data_types::f32, format::bfyx});
+                set_values(mem, {v});
+                return mem;
+            };
+            tp.add(data("in_lo", scalar(is_u8 ? 0.f : -8.f)));
+            tp.add(data("in_hi", scalar(8.f)));
+            tp.add(data("out_lo", scalar(is_u8 ? 0.f : -127.f)));
+            tp.add(data("out_hi", scalar(is_u8 ? 255.f : 127.f)));
+            tp.add(quantize("quantize", input_info("relu"), input_info("in_lo"), input_info("in_hi"),
+                            input_info("out_lo"), input_info("out_hi"), is_u8 ? 256 : 255, p.output_type));
+            last = "quantize";
+        }
+        tp.add(reorder("output", input_info(last), format::bfyx, data_types::f32));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network net(engine, tp, config);
+        net.set_input_data("input", in_mem);
+        auto outputs = net.execute();
+
+        if (check_impl) {
+            auto impl = net.get_primitive("conv")->get_impl();
+            EXPECT_NE(impl, nullptr);
+            if (impl) {
+                EXPECT_TRUE(impl->is_onednn()) << "conv selected " << impl->get_kernel_name();
+            }
+            auto executed = net.get_executed_primitive_ids();
+            EXPECT_EQ(std::count(executed.begin(), executed.end(), "relu"), 0) << "relu was not fused into conv";
+            EXPECT_EQ(std::count(executed.begin(), executed.end(), "quantize"), 0) << "quantize was not fused into conv";
+        }
+
+        mem_lock<float> out_ptr(outputs.at("output").get_memory(), get_test_stream());
+        return std::vector<float>(out_ptr.begin(), out_ptr.end());
+    };
+
+    auto actual = run(p.compute_type, true);
+    auto ref = run(data_types::f32, false);
+
+    if (int_output) {
+        // Accumulation order may move a value across one quantization step
+        ASSERT_EQ(ref.size(), actual.size());
+        for (size_t i = 0; i < ref.size(); ++i)
+            ASSERT_NEAR(ref[i], actual[i], 1.f) << "index " << i;
+    } else {
+        compare_outputs(ref, actual, 0.05f);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    bf16_onednn_ops,
+    bf16_onednn_conv_post_ops,
+    ::testing::ValuesIn([] {
+        std::vector<conv_post_ops_params> params;
+        for (auto compute : {data_types::f16, data_types::bf16})
+            for (auto out : {compute, data_types::u8, data_types::i8})
+                for (uint32_t kernel : {1u, 3u})
+                    params.push_back({compute, out, kernel});
+        return params;
+    }()),
+    [](const ::testing::TestParamInfo<conv_post_ops_params>& info) {
+        return ov::element::Type(info.param.compute_type).get_type_name() + "_to_" +
+               ov::element::Type(info.param.output_type).get_type_name() + "_k" + std::to_string(info.param.kernel);
+    });
 
 // =====================================================
 // TEST: Gemm bf16
