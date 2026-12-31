@@ -714,6 +714,11 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             return OVAny(_real_dtype_from_meta(self.pt_module))
         if name == "__openvino_legacy_op_type":
             return OVAny(self.get_legacy_op_type())
+        if name in ("nan", "posinf", "neginf") and self.get_op_type() == "aten.nan_to_num.default":
+            index = ("nan", "posinf", "neginf").index(name) + 1
+            value = self._raw_input(index)
+            # Preserve Python float precision for double tensors.
+            return OVAny(float(value) if isinstance(value, (float, int)) else None)
         if name in self.pt_module.kwargs:
             attr = self.pt_module.kwargs[name]
             if isinstance(attr, torch.dtype):

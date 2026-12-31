@@ -421,6 +421,14 @@ class TorchScriptPythonDecoder(TorchDecoderBase):
     def get_schema(self) -> str:
         return self.graph_element.schema()
 
+    def get_attribute(self, name):
+        if name in ("nan", "posinf", "neginf") and self.get_op_type() == "aten::nan_to_num":
+            index = ("nan", "posinf", "neginf").index(name) + 1
+            value = self._raw_input(index).toIValue()
+            # Preserve Python float precision for double tensors.
+            return OVAny(float(value) if isinstance(value, (float, int)) else None)
+        return super().get_attribute(name)
+
     def outputs(self) -> list:
         return self._output_ids
 
