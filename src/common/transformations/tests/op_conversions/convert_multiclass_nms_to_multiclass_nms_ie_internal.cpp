@@ -79,6 +79,7 @@ std::shared_ptr<Model> make_multiclass_nms(const PartialShape& boxes_shape, cons
 }  // namespace
 
 TEST_F(TransformationTestsF, ConvertMulticlassNmsToMulticlassNmsIE_StaticShape) {
+    comparator.enable(FunctionsComparator::NAMES);
     model = make_multiclass_nms(Shape{1, 1000, 4}, Shape{1, 1, 1000});
     manager.register_pass<ov::pass::ConvertMulticlassNmsToMulticlassNmsIE>();
 
@@ -91,6 +92,7 @@ TEST_F(TransformationTestsF, ConvertMulticlassNmsToMulticlassNmsIE_StaticShape) 
 
 // Dynamic inputs are converted, and the outputs keep a dynamic number of boxes instead of the upper-bound shape.
 TEST_F(TransformationTestsF, ConvertMulticlassNmsToMulticlassNmsIE_DynamicShape) {
+    comparator.enable(FunctionsComparator::NAMES);
     model = make_multiclass_nms(PartialShape{DYN, DYN, 4}, PartialShape{DYN, 1, DYN});
     manager.register_pass<ov::pass::ConvertMulticlassNmsToMulticlassNmsIE>();
 
