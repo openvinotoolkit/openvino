@@ -605,6 +605,9 @@ void program::post_optimize_graph(bool is_internal) {
         get_processing_order().calculate_BFS_processing_order();
     }
 
+    // After the last processing order rewrite, before mark_state_init_subgraphs.
+    apply_opt_pass<order_runtime_concat_predecessors>();
+
     apply_opt_pass<mark_state_init_subgraphs>();
 
     // The single point where the oneDNN in-place post-ops become final. Last statement of the phase and outside the dry_run gate of
@@ -702,6 +705,39 @@ void program::transfer_memory_to_device() {
         // TODO: Do we need finish call here? Maybe call it in network::execute() ?
         get_stream().finish();
     };
+    // Constants still attached from the host get their memory now, smallest first, so that the large weights are the
+    // last device allocations of the build (see CreateConstantOp)
+    std::vector<data_node*> attached;
+    for (const auto& node : processing_order) {
+        if (node->is_type<data>() && !node->as<data>().is_memory_placed()) {
+            attached.push_back(&node->as<data>());
+        }
+    }
+    std::stable_sort(attached.begin(), attached.end(), [](const data_node* a, const data_node* b) {
+        return a->get_attached_layout().bytes_count() < b->get_attached_layout().bytes_count();
+    });
+    // As ProgramBuilder::build does when it creates the constants: read the model data of the next ones in the background
+    // while one is copied (their pages were evicted since then), and release each one's pages once it is copied, so the
+    // build never holds all the weights in memory at once
+    std::vector<std::shared_ptr<ov::Node>> sources;
+    for (const auto* data_node : attached) {
+        if (auto constant = data_node->get_attached_constant()) {
+            sources.push_back(std::move(constant));
+        }
+    }
+    ov::util::OrderedPrefetchScheduler weights_prefetch(sources);
+    memory::ptr staging;
+    for (auto* data_node : attached) {
+        const auto source = data_node->get_attached_constant();
+        if (source) {
+            weights_prefetch.acquire(*source);
+        }
+        data_node->place_memory(staging);
+        if (source) {
+            weights_prefetch.release(*source);
+        }
+    }
+    staging.reset();
     for (const auto& node : processing_order) {
         if (node->is_shape_infer_dep() || node->need_lockable_memory()) {
             // CreateConstantOp allocates constants in usm_device when the engine keeps them there; the ones that
@@ -1746,24 +1782,28 @@ void program::set_layout_optimizer_attributes(layout_optimizer& lo) {
                                   total_dw_splitted_conv_layers == 0 &&
                                   total_dw_conv_layers == 0;
 
-    if (should_use_fs_b_yx_fsv32_conv) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::fs_b_yx_fsv32_network, 1);
-    }
+    // The blocked fsv16 / fsv32 kernels exist only in sub-group form, so a device without sub-groups stays on planar
+    // layouts.
+    if (get_engine().get_device_info().supports_sub_groups()) {
+        if (should_use_fs_b_yx_fsv32_conv) {
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::fs_b_yx_fsv32_network, 1);
+        }
 
-    if (should_use_b_fs_zyx_fsv32_conv) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_zyx_fsv32_network, 1);
-    }
+        if (should_use_b_fs_zyx_fsv32_conv) {
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_zyx_fsv32_network, 1);
+        }
 
-    if (should_use_b_fs_yx_fsv16_conv) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_yx_fsv16_network, 1);
-    }
+        if (should_use_b_fs_yx_fsv16_conv) {
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_yx_fsv16_network, 1);
+        }
 
-    if (lo.get_optimized_conv_count({format::b_fs_zyx_fsv16, false}) >= 1 || opt_deconv_layers_b_fs_zyx_fsv16 >= 1) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_zyx_fsv16_network, 1);
-    }
+        if (lo.get_optimized_conv_count({format::b_fs_zyx_fsv16, false}) >= 1 || opt_deconv_layers_b_fs_zyx_fsv16 >= 1) {
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_zyx_fsv16_network, 1);
+        }
 
-    if (should_use_bs_fs_yx_bsv16_fsv16) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::bs_fs_yx_bsv16_fsv16_network, 1);
+        if (should_use_bs_fs_yx_bsv16_fsv16) {
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::bs_fs_yx_bsv16_fsv16_network, 1);
+        }
     }
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
@@ -1890,7 +1930,8 @@ void program::save(cldnn::BinaryOutputBuffer& ob) const {
     for (const auto& node : nodes_map) {
         ob.setKernelImplParams(node.second->get_kernel_impl_params().get());
 
-        if (node.second->is_type<data>() && node.second->as<data>().get_primitive()->mem == nullptr) {
+        if (node.second->is_type<data>() &&
+            (node.second->as<data>().get_primitive()->mem == nullptr || !node.second->as<data>().is_memory_placed())) {
             auto& data_node = node.second->as<data>();
             if (data_node.get_attached_memory_ptr() == nullptr) {
                 ob << false;

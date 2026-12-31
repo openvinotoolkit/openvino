@@ -149,6 +149,8 @@ set(GPU_PLUGIN_OPS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/swiglu_with_clamp.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/tile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/topk.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/tp_allreduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/tp_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/transpose.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/unary.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/unique.cpp
@@ -223,6 +225,7 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/print_model_statistics.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_gated_residual_scale_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/gated_residual_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/qkv_split_matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/reduce_fc_dimensions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/remove_fq_before_dw_conv.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/scale_down_gated_mlp_input.cpp

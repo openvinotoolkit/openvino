@@ -6,6 +6,7 @@
 
 #include "openvino/core/node.hpp"
 #include "openvino/runtime/profiling_info.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 
 #include "intel_gpu/plugin/custom_layer.hpp"
@@ -157,8 +158,14 @@ public:
         return m_weight_sharing_source_buffers;
     }
 
-    // usm_host buffer of at least the given size that constants pass through on their way to usm_device memory
-    cldnn::memory::ptr get_constant_staging_buffer(size_t bytes);
+    // usm_host buffer that constants pass through on their way to usm_device memory, see cldnn::upload_through_staging
+    cldnn::memory::ptr& get_constant_staging_buffer() { return m_constant_staging; }
+
+    // Whether constants are uploaded to usm_device memory during the build
+    bool uploads_constants_to_device() const;
+    // Whether the constant stays a view of the model data until program::transfer_memory_to_device() uploads it
+    bool attaches_constant(const ov::op::v0::Constant& op) const;
+
 private:
     static factories_map_t factories_map;
     std::shared_ptr<cldnn::program> m_program;
