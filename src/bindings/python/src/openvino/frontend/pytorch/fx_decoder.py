@@ -714,6 +714,15 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             return OVAny(_real_dtype_from_meta(self.pt_module))
         if name == "__openvino_legacy_op_type":
             return OVAny(self.get_legacy_op_type())
+        if name == "__openvino_consumed_only_by_sparse_mm":
+            return OVAny("true" if self._consumed_only_by_sparse_mm() else "false")
+        if name == "__openvino_sparse_mm_has_sparse_layout":
+            lhs = self._sparse_mm_operand(self.pt_module, 0, ("self", "sparse", "mat1"))
+            rhs = self._sparse_mm_operand(self.pt_module, 1, ("mat2", "dense", "other"))
+            layouts = (self._fx_value_layout(v) for v in (lhs, rhs, self.pt_module))
+            return OVAny("true" if any(layout not in (None, torch.strided) for layout in layouts) else "false")
+        if name == "__openvino_sparse_mm_lhs_from_to_sparse":
+            return OVAny("true" if self._sparse_mm_lhs_from_to_sparse() else "false")
         if name in self.pt_module.kwargs:
             attr = self.pt_module.kwargs[name]
             if isinstance(attr, torch.dtype):
@@ -824,6 +833,85 @@ class TorchFXPythonDecoder (BaseFXDecoder):
                 and inspect.isfunction(self.pt_module.target)):
             return str(self.pt_module.target)
         return ""
+
+    @staticmethod
+    def _fx_call_target_name(node):
+        if not isinstance(node, torch.fx.Node) or node.op != "call_function":
+            return ""
+        target = node.target
+        if type(target).__name__ == "EdgeOpOverload":
+            return target.__name__
+        if inspect.isfunction(target):
+            return f"{target.__module__}.{target.__qualname__}"
+        return str(TorchFXPythonDecoder._functional_out_target(target))
+
+    @staticmethod
+    def _fx_value_layout(value):
+        tensor = value
+        if isinstance(value, torch.fx.Node):
+            tensor = value.meta.get("val")
+            if not isinstance(tensor, torch.Tensor):
+                tensor_meta = value.meta.get("tensor_meta")
+                tensor = tensor_meta if isinstance(tensor_meta, torch.Tensor) else None
+        if not isinstance(tensor, torch.Tensor):
+            return None
+        return tensor.layout
+
+    @staticmethod
+    def _sparse_mm_operand(user, index, names):
+        if len(user.args) > index:
+            return user.args[index]
+        for name in names:
+            if name in user.kwargs:
+                return user.kwargs[name]
+        return None
+
+    def _consumed_only_by_sparse_mm(self):
+        # Used by the aten::to_sparse translator: identity conversion is valid only
+        # for torch.sparse.mm(lhs.to_sparse(), dense_rhs). The eliminated node must
+        # be the sparse (first) operand, and a known sparse RHS/output layout is
+        # rejected so sparse-sparse mm is not rewritten as dense MatMul.
+        if not isinstance(self.pt_module, torch.fx.Node):
+            return False
+        source = self._sparse_mm_operand(self.pt_module, 0, ("self",))
+        if self._fx_value_layout(source) not in (None, torch.strided):
+            return False
+        users = list(self.pt_module.users)
+        if not users:
+            return False
+        for user in users:
+            name = self._fx_call_target_name(user).replace("::", ".")
+            if not name.startswith("aten._sparse_mm"):
+                return False
+            lhs = self._sparse_mm_operand(user, 0, ("self", "sparse", "mat1"))
+            rhs = self._sparse_mm_operand(user, 1, ("mat2", "dense", "other"))
+            if lhs is not self.pt_module:
+                return False
+            if isinstance(rhs, torch.fx.Node):
+                rhs_name = self._fx_call_target_name(rhs).replace("::", ".")
+                if rhs_name.startswith("aten.to_sparse"):
+                    return False
+            rhs_layout = self._fx_value_layout(rhs)
+            output_layout = self._fx_value_layout(user)
+            if rhs_layout is not None and rhs_layout != torch.strided:
+                return False
+            if output_layout is not None and output_layout != torch.strided:
+                return False
+        return True
+
+    def _sparse_mm_lhs_from_to_sparse(self):
+        # aten::_sparse_mm also accepts two dense tensors (IEEE 0*Inf -> NaN).
+        # Sparse zero-skipping applies only when the first operand is to_sparse.
+        if not isinstance(self.pt_module, torch.fx.Node):
+            return False
+        name = self._fx_call_target_name(self.pt_module).replace("::", ".")
+        if not name.startswith("aten._sparse_mm"):
+            return False
+        lhs = self._sparse_mm_operand(self.pt_module, 0, ("self", "sparse", "mat1"))
+        if not isinstance(lhs, torch.fx.Node):
+            return False
+        lhs_name = self._fx_call_target_name(lhs).replace("::", ".")
+        return lhs_name.startswith("aten.to_sparse")
 
     def get_schema(self):
         schema = getattr(getattr(self.pt_module, "target", None), "_schema", None)
