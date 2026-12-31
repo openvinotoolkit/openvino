@@ -16,12 +16,14 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/convert_promote_types.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/exp.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater_eq.hpp"
 #include "openvino/op/is_inf.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/log.hpp"
+#include "openvino/op/logical_and.hpp"
 #include "openvino/op/logical_or.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/maximum.hpp"
@@ -83,27 +85,28 @@ OutputVector translate_logcumsumexp(const NodeContext& context) {
     auto x = context.get_input(0);
     const auto rank = x.get_partial_shape().rank();
 
-    // Along an axis of length 1, and for a 0-d input, every prefix is the element itself. `dim` can also be a runtime
-    // value in a scripted model.
+    // `dim` can also be a runtime value in a scripted model.
     const auto dim_const = ov::util::get_constant_from_source(context.get_input_from_visible_context(1));
-    bool is_identity = rank.is_static() && rank.get_length() == 0;
-    if (rank.is_static() && dim_const) {
+    const bool is_dim_checked = rank.is_static() && dim_const;
+    if (is_dim_checked) {
         const auto dim = dim_const->cast_vector<int64_t>()[0];
         // PyTorch accepts dim 0 and -1 for a 0-d input.
         const auto r = std::max<int64_t>(rank.get_length(), 1);
         PYTORCH_OP_CONVERSION_CHECK(dim >= -r && dim < r, "aten::logcumsumexp: dim is out of range.");
-        is_identity = is_identity || x.get_partial_shape()[dim < 0 ? dim + r : dim] == Dimension(1);
     }
 
     Output<Node> result;
-    if (is_identity) {
-        result = x;
+    if (is_dim_checked && rank.get_length() == 0) {
+        // A 0-d input is returned as is, but as a node of its own, so that it does not share tensor names with the
+        // input.
+        auto scalar_shape = context.mark_node(v0::Constant::create(element::i64, Shape{0}, std::vector<int64_t>{}));
+        result = context.mark_node(std::make_shared<v1::Reshape>(x, scalar_shape, false));
     } else {
         // Accumulate f16 and bf16 in f32, like PyTorch, because the rounding errors of the steps would add up. The type
         // can still be unknown here, so it is promoted against an f32 value, which keeps f64 as it is.
-        const auto input = x;
-        const auto input_type = input.get_element_type();
-        const bool is_promoted = input_type != element::f32 && input_type != element::f64;
+        const auto result_like = x;
+        const auto result_type = x.get_element_type();
+        const bool is_promoted = result_type != element::f32 && result_type != element::f64;
         if (is_promoted) {
             auto anchor = context.mark_node(v0::Constant::create(element::f32, Shape{1}, {0}));
             x = context.mark_node(std::make_shared<v14::ConvertPromoteTypes>(x, anchor))->output(0);
@@ -126,6 +129,7 @@ OutputVector translate_logcumsumexp(const NodeContext& context) {
 
         Output<Node> axis = context.mark_node(std::make_shared<v0::Convert>(context.get_input(1), element::i64));
         axis = context.mark_node(std::make_shared<v1::Reshape>(axis, one_1d, false));
+        const auto dim = axis;
         auto is_negative = context.mark_node(std::make_shared<v1::Less>(axis, zero_1d));
         auto axis_from_end = context.mark_node(std::make_shared<v1::Add>(axis, rank_1d));
         axis = context.mark_node(std::make_shared<v1::Select>(is_negative, axis_from_end, axis));
@@ -140,9 +144,21 @@ OutputVector translate_logcumsumexp(const NodeContext& context) {
         auto is_not_empty = context.mark_node(std::make_shared<v1::Minimum>(min_size, one_1d));
         auto n_1d = context.mark_node(std::make_shared<v1::Multiply>(axis_size, is_not_empty));
         auto n = context.mark_node(std::make_shared<v0::Squeeze>(n_1d, zero));
-        auto scan_shape = context.mark_node(std::make_shared<v0::Concat>(OutputVector{before, n_1d, after}, 0));
+        Output<Node> scan_shape = context.mark_node(std::make_shared<v0::Concat>(OutputVector{before, n_1d, after}, 0));
+        if (!is_dim_checked) {
+            // Nothing reports an out of range `dim` at runtime: Gather may return any value for it. Make it an error
+            // with a scan shape of one element more than x has, which the Reshape below rejects.
+            auto min_dim = context.mark_node(std::make_shared<v0::Negative>(rank_1d));
+            auto is_above_min = context.mark_node(std::make_shared<v1::GreaterEqual>(dim, min_dim));
+            auto is_below_max = context.mark_node(std::make_shared<v1::Less>(dim, rank_1d));
+            auto is_valid = context.mark_node(std::make_shared<v1::LogicalAnd>(is_above_min, is_below_max));
+            auto size = context.mark_node(std::make_shared<v1::ReduceProd>(shape, zero, true));
+            auto wrong_size = context.mark_node(std::make_shared<v1::Add>(size, one_1d));
+            auto wrong_shape =
+                context.mark_node(std::make_shared<v0::Concat>(OutputVector{wrong_size, one_1d, one_1d}, 0));
+            scan_shape = context.mark_node(std::make_shared<v1::Select>(is_valid, scan_shape, wrong_shape));
+        }
         x = context.mark_node(std::make_shared<v1::Reshape>(x, scan_shape, false));
-        auto positions = context.mark_node(std::make_shared<v4::Range>(zero, n, one, element::i64));
 
         // Number of scan steps: ceil(log2(n)), counted exactly as the number of shifts 1, 2, 4, ... below n (a float
         // log2 rounds down for n just above a large power of two and would skip the last step). At least one step
@@ -162,13 +178,18 @@ OutputVector translate_logcumsumexp(const NodeContext& context) {
         auto y_param = std::make_shared<v0::Parameter>(x.get_element_type(), PartialShape::dynamic(3));
         auto step_param = std::make_shared<v0::Parameter>(element::i64, PartialShape{});
         auto shifts_param = std::make_shared<v0::Parameter>(element::i64, PartialShape{Dimension::dynamic()});
-        auto positions_param = std::make_shared<v0::Parameter>(element::i64, PartialShape{Dimension::dynamic()});
-        context.mark_nodes({y_param, step_param, shifts_param, positions_param});
+        context.mark_nodes({y_param, step_param, shifts_param});
 
         auto body_zero = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
         auto body_axis = context.mark_node(v0::Constant::create(element::i64, Shape{}, {1}));
+        auto body_one = context.mark_node(v0::Constant::create(element::i64, Shape{}, {1}));
+        // The positions are computed from the shape inside of the body. As an input of the body they would be replaced
+        // with a constant when the shape is static, and the model could not be reshaped anymore.
+        auto body_shape = context.mark_node(std::make_shared<v3::ShapeOf>(y_param, element::i64));
+        auto body_n = context.mark_node(std::make_shared<v8::Gather>(body_shape, body_axis, body_zero));
+        auto body_positions = context.mark_node(std::make_shared<v4::Range>(body_zero, body_n, body_one, element::i64));
         auto k = context.mark_node(std::make_shared<v8::Gather>(shifts_param, step_param, body_zero));
-        auto source = context.mark_node(std::make_shared<v1::Subtract>(positions_param, k));
+        auto source = context.mark_node(std::make_shared<v1::Subtract>(body_positions, k));
         auto has_source = context.mark_node(std::make_shared<v1::GreaterEqual>(source, body_zero));
         // Shape [n, 1] broadcasts against [before, n, after].
         auto has_source_2d = context.mark_node(std::make_shared<v0::Unsqueeze>(has_source, body_axis));
@@ -182,7 +203,7 @@ OutputVector translate_logcumsumexp(const NodeContext& context) {
         auto body_condition = context.mark_node(v0::Constant::create(element::boolean, Shape{}, {true}));
 
         auto body = std::make_shared<Model>(OutputVector{y_new, body_condition},
-                                            ParameterVector{y_param, step_param, shifts_param, positions_param});
+                                            ParameterVector{y_param, step_param, shifts_param});
         for (const auto& body_result : body->get_results()) {
             context.mark_node(body_result);
         }
@@ -192,13 +213,17 @@ OutputVector translate_logcumsumexp(const NodeContext& context) {
         loop->set_special_body_ports({1, 1});
         loop->set_merged_input(y_param, x, y_new);
         loop->set_invariant_input(shifts_param, shifts);
-        loop->set_invariant_input(positions_param, positions);
         result = loop->get_iter_value(y_new, -1);
         context.mark_node(loop);
 
+        if (rank.is_dynamic() || rank.get_length() == 0) {
+            // PyTorch returns a 0-d input as is, while the scan would turn -0.0 into 0.0.
+            auto is_scalar = context.mark_node(std::make_shared<v1::Equal>(input_rank, zero_1d));
+            result = context.mark_node(std::make_shared<v1::Select>(is_scalar, x, result));
+        }
         result = context.mark_node(std::make_shared<v1::Reshape>(result, input_shape, false));
         if (is_promoted) {
-            result = context.mark_node(std::make_shared<v1::ConvertLike>(result, input));
+            result = context.mark_node(std::make_shared<v1::ConvertLike>(result, result_like));
         }
     }
 
