@@ -343,12 +343,12 @@ void Unique::slicedTensorExec() {
     std::vector<size_t> uniqIdx(axisDim, 0LU);
     // Search for unique slices.
     for (size_t a = 1LU; a < axisDim; a++) {
-        const auto* first1 = srcDataPtr + a * innerLen;
-        const auto* last1 = srcDataPtr + (a + 1LU) * innerLen;
         bool equal = true;
         size_t uIdx = 0LU;
         // Compare with unique blocks.
         for (; uIdx < uniqueLen; uIdx++) {
+            const auto* first1 = srcDataPtr + a * innerLen;
+            const auto* last1 = first1 + innerLen;
             const auto* first2 = srcDataPtr + uniqIdx[uIdx] * innerLen;
             equal = true;
             for (int64_t o = 0LU; o < outerLen; o++) {
