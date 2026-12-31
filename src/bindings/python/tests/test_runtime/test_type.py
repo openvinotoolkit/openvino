@@ -2,8 +2,12 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-import pytest
+import os
+import subprocess
+import sys
+
 import numpy as np
+import pytest
 
 from openvino import Type
 
@@ -133,3 +137,8 @@ def test_ovtypes_compatibility(ovtype_one, ovtype_two, expected):
 ])
 def test_ovtypes_merge(ovtype_one, ovtype_two, expected):
     assert ovtype_one.merge(ovtype_two) == expected
+
+
+def test_concurrent_first_to_dtype():
+    script = os.path.join(os.path.dirname(__file__), "subprocess_test_type.py")
+    subprocess.run([sys.executable, script], check=True, timeout=30)
