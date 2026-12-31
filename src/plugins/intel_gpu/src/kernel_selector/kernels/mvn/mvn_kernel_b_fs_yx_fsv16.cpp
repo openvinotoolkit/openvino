@@ -256,6 +256,8 @@ bool MVNKernel_b_fs_yx_fsv16::CanUseSinglePassStats(const mvn_params& params) {
 KernelsData MVNKernel_b_fs_yx_fsv16::GetSinglePassStatsKernelsData(const mvn_params& params) const {
     constexpr size_t rows_per_sg = 8;
     constexpr size_t max_stats_groups = 1024;
+    constexpr size_t max_partial_bytes = 64 * 1024 * 1024;
+    constexpr size_t nstats = 5;
     const std::string stats_kernel_name = "mvn_gpu_b_fs_yx_fsv16_stats";
 
     auto dispatchData = SetDefaultForMulti(params);
@@ -264,7 +266,10 @@ KernelsData MVNKernel_b_fs_yx_fsv16::GetSinglePassStatsKernelsData(const mvn_par
     const size_t f_blocks = CeilDiv(params.outputs[0].Feature().v, fsv);
     const size_t batch = params.outputs[0].Batch().v;
     const size_t lws = dispatchData.stage_1.lws[0];
-    const size_t groups = std::max<size_t>(1, std::min(max_stats_groups, CeilDiv(items_num, lws / simd * rows_per_sg * 4)));
+    const size_t set_floats = batch * f_blocks * fsv;
+    // Bound the partial buffer for large batch * features; fewer groups only means more rows per group.
+    const size_t groups_cap = std::min(max_stats_groups, max_partial_bytes / (set_floats * nstats * sizeof(float)));
+    const size_t groups = std::max<size_t>(1, std::min(groups_cap, CeilDiv(items_num, lws / simd * rows_per_sg * 4)));
 
     DispatchData stats = dispatchData.stage_1;
     stats.gws = {lws * groups, f_blocks, batch};
@@ -274,7 +279,6 @@ KernelsData MVNKernel_b_fs_yx_fsv16::GetSinglePassStatsKernelsData(const mvn_par
 
     KernelData kd = KernelData::Default<mvn_params>(params, 3);
     const auto final_kernel_name = GetKernelName(params);
-    const size_t set_floats = batch * f_blocks * fsv;
 
     {
         auto jit = GetJitConstants(params, stats);
@@ -287,7 +291,7 @@ KernelsData MVNKernel_b_fs_yx_fsv16::GetSinglePassStatsKernelsData(const mvn_par
         kernel.params.arguments.clear();
         kernel.params.arguments.push_back({ArgumentDescriptor::Types::INPUT, 0});
         kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});
-        kd.internalBuffers.push_back(set_floats * groups * 5 * sizeof(float));
+        kd.internalBuffers.push_back(set_floats * groups * nstats * sizeof(float));
     }
     {
         auto jit = GetJitConstants(params, finalize);
