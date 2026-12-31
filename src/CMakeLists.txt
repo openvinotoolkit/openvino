@@ -9,9 +9,13 @@ if(CMAKE_COMPILER_IS_GNUCXX OR OV_COMPILER_IS_CLANG)
 endif()
 
 # Disable adhoc codesign on Apple AARCH64 by default for internal builds.
-# For community distribution channels (e.g. conda, brew), enable it via -DOV_FORCE_ADHOC_SIGN=ON.
+# For wheel builds (ENABLE_WHEEL=ON) or community distribution channels (e.g. conda, brew),
+# enable adhoc codesign (or pass -DOV_FORCE_ADHOC_SIGN=ON).
 if(APPLE AND AARCH64 AND NOT OV_FORCE_ADHOC_SIGN)
-    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-no_adhoc_codesign")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/options.cmake")
+    if(NOT ENABLE_WHEEL)
+        set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-no_adhoc_codesign")
+    endif()
 endif()
 
 
