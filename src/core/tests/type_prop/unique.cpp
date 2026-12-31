@@ -223,3 +223,18 @@ TEST(type_prop, unique_with_constant_input_no_axis) {
 
     CHECK_OUTPUT_SHAPES(unique, {{Shape{4}, Shape{4}, Shape{5}, Shape{4}}});
 }
+
+TEST(type_prop, unique_with_empty_constant_input_no_axis) {
+    const auto data = op::v0::Constant::create(element::i32, Shape{0}, {});
+    const auto unique = make_shared<op::v10::Unique>(data);
+
+    CHECK_OUTPUT_SHAPES(unique, {{Shape{0}, Shape{0}, Shape{0}, Shape{0}}});
+}
+
+TEST(type_prop, unique_with_empty_constant_input_axis) {
+    const auto data = op::v0::Constant::create(element::i32, Shape{1, 0, 2}, {});
+    const auto axis = op::v0::Constant::create(element::i32, Shape{}, {1});
+    const auto unique = make_shared<op::v10::Unique>(data, axis);
+
+    CHECK_OUTPUT_SHAPES(unique, {{Shape{1, 0, 2}, Shape{0}, Shape{0}, Shape{0}}});
+}
