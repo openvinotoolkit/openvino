@@ -9,6 +9,7 @@
 #include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
+#include "arg_max_min_inst.h"
 #include "concatenation_inst.h"
 #include "crop_inst.h"
 #include "data_inst.h"
@@ -17,6 +18,7 @@
 #include "gather_inst.h"
 #include "pass_manager.h"
 #include "permute_inst.h"
+#include "reorder_inst.h"
 #include "reshape_inst.h"
 #include "shape_of_inst.h"
 #include "convolution_inst.h"
@@ -342,4 +344,51 @@ TEST_F(align_shape_for_numpy_broadcast_test, test_simple_format_dynamic) {
 
 TEST_F(align_shape_for_numpy_broadcast_test, test_imcompatible_blocked_format_dynamic) {
     this->test_eltwise_broadcast_dynamic(format::b_fs_yx_fsv16);
+}
+
+// A reorder added in front of a multi-output producer must read the same output port, not port 0.
+TEST(add_required_reorders, reorder_keeps_dependency_port) {
+    auto& engine = get_test_engine();
+    auto input_mem = engine.allocate_memory({ov::PartialShape{1, 4, 2, 2}, data_types::f32, format::bfyx});
+    auto top_k_mem = engine.allocate_memory({ov::PartialShape{1}, data_types::f32, format::bfyx});
+    auto const_mem = engine.allocate_memory({ov::PartialShape{1, 2, 2, 2}, data_types::f32, format::bfyx});
+
+    auto top_k = arg_max_min("arg_max", {input_info("input"), input_info("top_k")}, ov::op::TopKMode::MAX, 2, 1,
+                             ov::op::TopKSortType::SORT_VALUES, false, false, data_types::f32, 2);
+    top_k.output_paddings = {padding(), padding()};
+    top_k.output_data_types = {optional_data_type{data_types::f32}, optional_data_type{data_types::f32}};
+
+    topology topo;
+    topo.add(input_layout("input", input_mem->get_layout()));
+    topo.add(data("top_k", top_k_mem));
+    topo.add(top_k);
+    topo.add(data("const", const_mem));
+    topo.add(concatenation("concat", {input_info("arg_max", 1), input_info("const")}, 1));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_user_property(ov::intel_gpu::use_onednn(false));
+    auto prog = program::build_program(engine, topo, config, false, true);
+    ASSERT_NE(prog, nullptr);
+
+    // Equal-shape f32 outputs in byxf, and a concat format without an f32 kernel, so the bfyx constant's format is tried.
+    auto& top_k_node = prog->get_node("arg_max");
+    for (size_t port = 0; port < 2; ++port) {
+        auto l = top_k_node.get_output_layout(false, port);
+        l.format = format::byxf;
+        top_k_node.set_output_layout(l, false, port);
+    }
+    auto& concat_node = prog->get_node("concat");
+    auto concat_layout = concat_node.get_output_layout();
+    concat_layout.format = format::b_fs_yx_fsv4;
+    concat_node.set_output_layout(concat_layout, false);
+
+    program_wrapper::apply_opt_pass<add_required_reorders>(*prog);
+
+    auto& new_reorder = concat_node.get_dependency(0);
+    ASSERT_TRUE(new_reorder.is_type<reorder>());
+    ASSERT_EQ(new_reorder.get_dependency_with_port(0).first, &top_k_node);
+    ASSERT_EQ(new_reorder.get_dependency_with_port(0).second, 1);
+    ASSERT_EQ(new_reorder.as<reorder>().get_primitive()->input[0].idx, 1);
+    ASSERT_EQ(new_reorder.get_output_layout().format, format::bfyx);
 }

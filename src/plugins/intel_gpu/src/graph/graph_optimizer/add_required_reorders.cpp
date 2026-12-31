@@ -177,28 +177,20 @@ If not than required reorder is added to the network.
 /*
 Add a reorder in between node and usr
 */
-void add_required_reorders::add_reorder(program& p, program_node* node, program_node* usr, bool keep_original_dt) {
-    layout reorder_layout = node->get_output_layout();
+void add_required_reorders::add_reorder(program& p, program_node* usr, size_t idx, bool keep_original_dt) {
+    const auto [node, port] = usr->get_dependency_with_port(idx);
+    layout reorder_layout = node->get_output_layout(false, port);
     reorder_layout.format = usr->get_output_layout().format;
     reorder_layout.data_type = usr->get_output_layout().data_type;
 
     if (keep_original_dt) {
-        reorder_layout.data_type = node->get_output_layout().data_type;
+        reorder_layout.data_type = node->get_output_layout(false, port).data_type;
     }
 
     // dep index in reorder id distinguishes multi-port edges; otherwise add_intermediate fails on the second pass.
-    auto it = std::find_if(usr->get_dependencies().begin(), usr->get_dependencies().end(), [&](const std::pair<program_node*, int32_t>& dep) {
-        return node == dep.first;
-    });
-    if (it == usr->get_dependencies().end()) {
-        throw std::runtime_error("Inconcistency in topology description: user of a node is not present among its dependecies.");
-    }
-    auto idx = it - usr->get_dependencies().begin();
-    if (idx < 0 || (size_t)idx >= usr->get_dependencies().size()) {
-        throw std::runtime_error("Internal Error: container index out of range exception.");
-    }
-
-    auto new_reorder = std::make_shared<reorder>(node->id() + "_reorder_" + usr->id() + "_p" + std::to_string(idx), node->id(), reorder_layout);
+    auto new_reorder = std::make_shared<reorder>(node->id() + "_reorder_" + usr->id() + "_p" + std::to_string(idx),
+                                                 input_info(node->id(), port),
+                                                 reorder_layout);
     auto& new_reorder_node = p.get_or_create(new_reorder);
     new_reorder_node.set_output_layout(reorder_layout, false);
 
@@ -223,13 +215,14 @@ bool add_required_reorders::test_format(cldnn::program_node& node, format reques
             continue;
         }
 
-        if (dep->is_type<reorder>()) {
+        // Retargeting a shared or output reorder would change a layout someone else observes.
+        if (dep->is_type<reorder>() && dep->get_users().size() == 1 && !dep->is_output()) {
             const auto& port = dep_with_port.second;
             auto new_layout = dep->get_output_layout(false, port);
             new_layout.format = requested_format;
             dep->set_output_layout(new_layout, false, port);
         } else if (current_format != requested_format) {
-            add_reorder(node.get_program(), dep_with_port.first, &node, true);
+            add_reorder(node.get_program(), &node, i, true);
         }
     }
 
@@ -372,8 +365,15 @@ void add_required_reorders::run(program& p) {
                        formats
                     */
                     layout current_layout(original_layout.get_partial_shape(), original_layout.data_type, node.first->get_output_layout().format);
-                    usr->set_output_layout(current_layout, false);
-                    if (usr->type()->has_impl_for(*usr)) {
+                    bool supported = false;
+                    if (usr->is_type<concatenation>()) {
+                        // Concat kernels may need every input in the output format, so reorder runtime inputs too.
+                        supported = test_format(*usr, current_layout.format);
+                    } else {
+                        usr->set_output_layout(current_layout, false);
+                        supported = usr->type()->has_impl_for(*usr);
+                    }
+                    if (supported) {
                         correct_layout_selected = true;
                         break;
                     }

@@ -68,6 +68,31 @@ struct ConcatenationImplementationManager : public ImplementationManager {
             return false;
         }
 
+        // Leave 5D channels-last concat to the faster OCL concatenation_gpu_channels_last kernel, but only for
+        // configurations that kernel accepts; no other OCL concat kernel supports bzyxf.
+        auto ocl_channels_last_eligible = [&]() {
+            if (out_layout.format != format::bzyxf || out_layout.is_dynamic() || node.has_fused_primitives() ||
+                !one_of(out_layout.data_type, {data_types::f16, data_types::f32})) {
+                return false;
+            }
+            const int64_t rank = static_cast<int64_t>(out_layout.get_rank());
+            int64_t axis = node.as<concatenation>().get_primitive()->axis;
+            if ((axis < 0 ? axis + rank : axis) != 1) {
+                return false;
+            }
+            for (const auto& dep : node.get_dependencies()) {
+                const auto& in_layout = dep.first->get_output_layout(false, dep.second);
+                if (in_layout.format != format::bzyxf || in_layout.data_type != out_layout.data_type ||
+                    in_layout.is_dynamic() || in_layout.data_padding) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (ocl_channels_last_eligible()) {
+            return false;
+        }
+
         auto is_feature_aligned = [](const layout& l) {
             if (!format::is_blocked(l.format)) {
                 return true;
