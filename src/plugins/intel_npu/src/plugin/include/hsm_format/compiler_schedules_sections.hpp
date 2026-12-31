@@ -38,6 +38,15 @@ public:
         const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
 
     /**
+     * @details The plugin importer needs to know how to handle ELF schedules to properly work with the content of this
+     * section. Each schedule has individual requirements that need to be interpreted by the compiler, thus the need to
+     * add the id token as well.
+     * @return The section type and id as CRE tokens
+     */
+    std::vector<std::shared_ptr<CREToken>> get_cre_tokens(
+        const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const override;
+
+    /**
      * @brief Exports the schedule being held by the graph, either in plain format or encrypted.
      * @details The compiler schedule has both boundaries page aligned. The starting padding region is placed by the
      * OV HSM writer. The tailing one is added in this method.
@@ -128,6 +137,25 @@ public:
         const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
 
     /**
+     * @details The plugin importer needs to know how to handle ELF schedules to properly work with the content of this
+     * section. Each schedule has individual requirements that need to be interpreted by the compiler, thus the need to
+     * add the id token as well.
+     * @return The section type and id as CRE tokens
+     */
+    std::vector<std::shared_ptr<CREToken>> get_cre_tokens(
+        const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const override;
+
+    /**
+     * @details The plugin importer needs to know how to handle ELF init schedules to properly work with the content of
+     * this section. Unlike the main schedule, init schedules do not have individual requirements that need to go
+     * through the compiler for validation. The ID was appended to assure the section is mandatory. The import should
+     * fail if the init schedule(s) cannot be parsed.
+     * @return The section type and ID as a CRE tokens
+     */
+    std::vector<std::shared_ptr<CREToken>> get_cre_tokens(
+        const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const override;
+
+    /**
      * @brief Exports the schedules being held by the graph, either in plain format or encrypted. The following format
      * is used:
      * <padding><schedule 1 content><padding> ... <schedule n content><padding>
@@ -216,6 +244,15 @@ public:
     explicit DynamicScheduleSection(
         ov::Tensor&& main_schedule,
         const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
+
+    /**
+     * @details The plugin importer needs to know how to handle dynamic schedules to properly work with the content of
+     * this section. Each schedule has individual requirements that need to be interpreted by the compiler, thus the
+     * need to add the id token as well.
+     * @return The section type and id as CRE tokens
+     */
+    std::vector<std::shared_ptr<CREToken>> get_cre_tokens(
+        const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const override;
 
     /**
      * @brief Exports the schedule being held by the graph, either in plain format or encrypted.

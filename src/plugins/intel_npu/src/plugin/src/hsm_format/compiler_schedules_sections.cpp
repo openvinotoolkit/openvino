@@ -51,6 +51,19 @@ ELFMainScheduleSection::ELFMainScheduleSection(
       m_encryption_callback(encryption_callback),
       m_logger("ELFMainScheduleSection", Logger::global().level()) {}
 
+std::vector<std::shared_ptr<CREToken>> ELFMainScheduleSection::get_cre_tokens(
+    const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const {
+    for (const auto& [section_id, section] : all_registered_sections) {
+        if (section->get_type() == SectionTypeCode::COMPILER_SCHEDULES_PACK_INFO) {
+            return {};
+        }
+    }
+
+    OPENVINO_ASSERT(get_id().has_value());
+    m_logger.debug("Returned ELF_MAIN_SCHEDULE_%u for CRE registration", get_id().value().get_value());
+    return {std::make_shared<SectionType>(get_type()), std::make_shared<SectionID>(get_id().value())};
+}
+
 void ELFMainScheduleSection::encode(const ov::runtime::hsm::SectionSink& sink) const {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "ELFMainScheduleSection::encode");
     const auto* graph = std::get_if<std::shared_ptr<IGraph>>(&m_graph_or_schedule);
@@ -203,6 +216,19 @@ ELFInitSchedulesSection::ELFInitSchedulesSection(
       m_graph_or_schedules(std::move(init_schedules)),
       m_encryption_callback(encryption_callback),
       m_logger("ELFInitSchedulesSection", Logger::global().level()) {}
+
+std::vector<std::shared_ptr<CREToken>> ELFInitSchedulesSection::get_cre_tokens(
+    const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const {
+    for (const auto& [section_id, section] : all_registered_sections) {
+        if (section->get_type() == SectionTypeCode::COMPILER_SCHEDULES_PACK_INFO) {
+            return {};
+        }
+    }
+
+    OPENVINO_ASSERT(get_id().has_value());
+    m_logger.debug("Returned ELF_INIT_SCHEDULES_%u for CRE registration", get_id().value().get_value());
+    return {std::make_shared<SectionType>(get_type()), std::make_shared<SectionID>(get_id().value())};
+}
 
 void ELFInitSchedulesSection::encode(const ov::runtime::hsm::SectionSink& sink) const {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "ELFInitSchedulesSection::encode");
@@ -406,6 +432,19 @@ DynamicScheduleSection::DynamicScheduleSection(
     : ISection(SectionTypeCode::DYNAMIC_SCHEDULE, PAGE_ALIGNED_BEGINNING),
       m_impl(std::move(main_schedule), encryption_callback),
       m_logger("DynamicScheduleSection", Logger::global().level()) {}
+
+std::vector<std::shared_ptr<CREToken>> DynamicScheduleSection::get_cre_tokens(
+    const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const {
+    for (const auto& [section_id, section] : all_registered_sections) {
+        if (section->get_type() == SectionTypeCode::COMPILER_SCHEDULES_PACK_INFO) {
+            return {};
+        }
+    }
+
+    OPENVINO_ASSERT(get_id().has_value());
+    m_logger.debug("Returned DYNAMIC_SCHEDULE_%u for CRE registration", get_id().value().get_value());
+    return {std::make_shared<SectionType>(get_type()), std::make_shared<SectionID>(get_id().value())};
+}
 
 void DynamicScheduleSection::encode(const ov::runtime::hsm::SectionSink& sink) const {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "DynamicScheduleSection::encode");
