@@ -73,8 +73,31 @@ bool is_decode_shape(const kernel_impl_params& params) {
     return seqs > 0 && tokens == seqs;
 }
 
+bool is_gqa_split_shape(const kernel_impl_params& params) {
+    if (is_decode_shape(params)) {
+        return true;
+    }
+    const auto& q_layout = params.get_input_layout(SparsePAIn::QUERY);
+    const auto& past_lens_layout = params.get_input_layout(SparsePAIn::PAST_LENS);
+    const auto& block_indices_layout = params.get_input_layout(SparsePAIn::BLOCK_INDICES);
+    if (q_layout.is_dynamic() || past_lens_layout.is_dynamic() || block_indices_layout.is_dynamic()) {
+        return false;
+    }
+    const auto tokens = q_layout.get_shape()[0];
+    const auto seqs = past_lens_layout.get_shape()[0];
+    if (seqs == 0 || tokens > qsa::gqa_split_max_tokens) {
+        return false;
+    }
+    const size_t used_tokens = block_indices_layout.get_shape()[0] * page_size_of(params);
+    return used_tokens >= qsa::gqa_split_min_kv;
+}
+
 bool may_decode(const kernel_impl_params& params) {
     return params.is_dynamic() || is_decode_shape(params);
+}
+
+bool may_gqa_split(const kernel_impl_params& params) {
+    return params.is_dynamic() || is_gqa_split_shape(params);
 }
 
 // ===========================================================================
@@ -246,7 +269,7 @@ public:
         add_stage(attention, params);
         if (use_gqa_dpas_attention(params)) {
             add_stage(attention_gqa_dpas, params);
-            if (may_decode(params)) {
+            if (may_gqa_split(params)) {
                 add_stage(attention_gqa_split, params);
                 add_stage(split_reduce, params);
             }
@@ -293,8 +316,9 @@ public:
         const auto desc = params.typed_desc<sparse_pa>();
 
         std::vector<BufferDescriptor> bufs;
-        // Only decode-shaped calls dispatch the split kernels, where `tokens` equals the (small) sequence count.
-        const auto split_rows = is_decode_shape(params) ? tokens : size_t{1};
+        // Split-KV kernels run on decode-shaped calls and small speculative-verification GQA windows.
+        const bool needs_split = use_gqa_dpas_attention(params) ? is_gqa_split_shape(params) : is_decode_shape(params);
+        const auto split_rows = needs_split ? tokens : size_t{1};
         const auto partitions = qsa::decode_split_partitions(*desc, page_size_of(params), params.get_device_info(), params.get_program().get_config());
         bufs.emplace_back(split_rows * desc->num_heads * partitions * desc->v_head_size, ov::element::f32);  // SPLIT_ACC
         bufs.emplace_back(split_rows * desc->num_heads * partitions * 2, ov::element::f32);                  // SPLIT_ML
@@ -320,7 +344,7 @@ public:
 
         const auto& params = *instance.get_impl_params();
         if (use_gqa_dpas_attention(params)) {
-            if (has_stage(attention_gqa_split) && rt().is_decode) {
+            if (has_stage(attention_gqa_split) && rt().use_gqa_split) {
                 auto split_event = run_stage(attn_deps, instance, attention_gqa_split);
                 return run_stage({split_event}, instance, split_reduce);
             }
@@ -346,6 +370,7 @@ public:
         rtp->num_seqs = params.get_input_layout(SparsePAIn::PAST_LENS).get_shape()[0];
         rtp->num_tokens = q_layout.get_shape()[0];
         rtp->is_decode = is_decode_shape(params);
+        rtp->use_gqa_split = is_gqa_split_shape(params);
         // At most tokens / 16 + num_seqs query tiles (a tile never straddles two sequences).
         rtp->tile_count = rtp->num_tokens / qsa::dpas_query_tile + rtp->num_seqs;
         rtp->q_base = q_layout.get_linear_offset();

@@ -35,6 +35,7 @@ struct SparseAttentionRuntimeParams : public ImplRuntimeParams {
     size_t num_seqs = 0;
     size_t tile_count = 0;
     bool is_decode = false;
+    bool use_gqa_split = false;
     size_t batch = 0;
     size_t seq_len = 0;
     size_t history_len = 0;
