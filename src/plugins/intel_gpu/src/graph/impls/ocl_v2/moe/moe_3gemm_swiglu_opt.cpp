@@ -547,6 +547,8 @@ bool can_use_moe_wide(const RuntimeParams& params) {
            get_group_size(config, config.inter_size) % 8 == 0;
 }
 
+bool is_shared_compressed_as_routed(const RuntimeParams& params);
+
 // The batched GEMV variant of moe_3gemm_swiglu_mlp.cl: the JIT constants (MOE_WIDE, U4_GROUP_LOAD8 and N_BLOCK) and the
 // dispatches of a stage all follow it
 enum class GemvScheme {
@@ -567,17 +569,26 @@ GemvScheme get_gemv_scheme(const RuntimeParams& params) {
     return GemvScheme::slm_staged;
 }
 
-// Output rows per subgroup of the batched GEMVs. The wide gate_up streams 2 rows of both matrices, which fills the GPU with
-// one wave of subgroups for the routed experts; with the shared expert in an extra slot (shared_slot) that would take a
-// second wave, so it keeps 4 rows. U4_GROUP_LOAD8 takes 16 rows, a shared slot included, to amortize the activation staging
-// over more outputs.
+// Output rows per subgroup of the batched GEMVs. Wide gate_up streams 2 rows of both matrices in a fused pass; mixed-precision
+// shared experts (SHARED_MIXED, which need N_BLOCK divisible by MOE_SHARED_SPLIT) and separate shared dispatches (top_k == 0)
+// keep 4 rows. U4_GROUP_LOAD8 takes 16 rows, a shared slot included, to amortize the activation staging over more outputs.
 size_t get_gemv_n_block(const RuntimeParams& params, bool down, bool shared_slot) {
     constexpr size_t default_n_block = 4;
     switch (get_gemv_scheme(params)) {
     case GemvScheme::u4_group_load8:
         return 16;
-    case GemvScheme::wide:
-        return down || shared_slot ? default_n_block : 2;
+    case GemvScheme::wide: {
+        if (down) {
+            return default_n_block;
+        }
+        if (shared_slot) {
+            const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+            if (config.top_k == 0 || !is_shared_compressed_as_routed(params)) {
+                return default_n_block;
+            }
+        }
+        return 2;
+    }
     case GemvScheme::slm_staged:
         return default_n_block;
     }
@@ -612,7 +623,8 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
         // then runs its K loop not unrolled (unrolled 4 times it spilled and ran slower)
         const bool vec2 = use_moe_w_vec2(params, down);
         jit.make("MOE_W_VEC", vec2 ? 2 : 1);
-        jit.make("MOE_W_UNR", vec2 && !down ? 1 : 4);
+        const size_t nb = get_gemv_n_block(params, down, has_shared_expert(params));
+        jit.make("MOE_W_UNR", vec2 && !down ? (nb <= 2 ? 2 : 1) : 4);
     }
     jit.make("SUBGROUP_SIZE", get_gemv_subgroup_size(params));
     jit.make("FAKE_GROUP_SIZE", get_gemv_iteration_size(params));
