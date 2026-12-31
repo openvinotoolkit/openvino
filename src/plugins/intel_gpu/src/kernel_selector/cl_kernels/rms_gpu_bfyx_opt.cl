@@ -123,13 +123,13 @@ KERNEL(rms_gpu_bfyx_opt)(
         {
             ACC_TYPE vec_tmp = TO_ACC_TYPE(BLOCK_READ(input, input_data_offset + subgroup_offset + i * get_sub_group_size()));
 #if SUBGROUP_BLOCK_SIZE == 1
-            rms += native_powr(vec_tmp, 2);
+            rms += vec_tmp * vec_tmp;
             data[i] = vec_tmp;
 #else
             unroll_for (int j = 0; j < SUBGROUP_BLOCK_SIZE; j++)
             {
                 ACCUMULATOR_TYPE tmp = vec_tmp[j];
-                rms += native_powr(tmp, 2);
+                rms += tmp * tmp;
                 data[i + j] = tmp;
             }
 #endif
@@ -146,7 +146,7 @@ KERNEL(rms_gpu_bfyx_opt)(
     #else
         ACCUMULATOR_TYPE tmp = TO_ACCUMULATOR_TYPE(input[input_data_offset + subgroup_offset + get_sub_group_local_id() + i * get_sub_group_size()]);
     #endif
-        rms += native_powr(tmp, 2);
+        rms += tmp * tmp;
         data[i] = tmp;
     }
 
@@ -159,7 +159,7 @@ KERNEL(rms_gpu_bfyx_opt)(
 #else
         ACCUMULATOR_TYPE tmp = TO_ACCUMULATOR_TYPE(input[input_data_offset + workers_per_data * items_num + in_data_idx]);
 #endif
-        rms += native_powr(tmp, 2);
+        rms += tmp * tmp;
         data[items_num] = tmp;
     }
 
