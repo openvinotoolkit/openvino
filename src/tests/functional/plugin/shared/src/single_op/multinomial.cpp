@@ -57,6 +57,10 @@ void MultinomialLayerTest::SetUp() {
     targetDevice = _targetDevice;
 
     m_probs = probs;
+    if (probs.get_element_type() == ov::element::bf16) {
+        // Keep the reference in bf16
+        convert_precisions.insert({ov::element::bf16, ov::element::bf16});
+    }
     m_num_samples = num_samples;
 
     uint64_t global_seed = global_op_seed.first;

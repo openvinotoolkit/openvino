@@ -13,6 +13,10 @@
 #include "cpu_types.h"
 #include "graph_context.h"
 #include "node.h"
+#include "nodes/executors/executor.hpp"
+#include "nodes/executors/executor_factory.hpp"
+#include "nodes/executors/memory_arguments.hpp"
+#include "nodes/executors/philox_uniform_config.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/type/element_type.hpp"
 
@@ -72,6 +76,15 @@ private:
     size_t m_input_elements_count = 0;
     size_t m_output_elements_count = 0;
     size_t m_batches_samples_probs_count = 0;
+
+    ExecutorFactoryPtr<PhiloxUniformAttrs> m_philox_factory;
+    ExecutorPtr m_philox_executor;
+    MemoryArgs m_philox_memory;
+    // uniform samples in [0, 1) of the probs precision
+    MemoryPtr m_samples_memory;
+    // Uniform samples in [0, 1)
+    PhiloxScalar m_min_val = {};
+    PhiloxScalar m_range_val = {};
 
     template <typename P>
     void execute_probs_type();
