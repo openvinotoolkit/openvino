@@ -933,3 +933,47 @@ def test_scalar_tensor():
     assert np.array_equal(tensor.data, exp_data)
     tensor = ov.Tensor(exp_data, ov.Shape(), ov.Type.i32)
     assert np.array_equal(tensor.data, exp_data)
+
+
+@pytest.mark.parametrize(
+    ("dtype_code", "values"),
+    [
+        ("f2", [1.0, -2.5, 3.25, 0.5]),
+        ("f4", [1.0, 2.0, -3.5, 4.25]),
+        ("f8", [1.0, 2.0, -3.5, 4.25]),
+        ("i2", [-10, 0, 255, 1024]),
+        ("i4", [-100000, 0, 42, 123456]),
+        ("i8", [-10000000000, 0, 42, 123456789012]),
+        ("u2", [0, 1, 512, 65535]),
+        ("u4", [0, 1, 65536, 4294967295]),
+        ("u8", [0, 1, 65536, 2**40]),
+    ],
+)
+def test_non_native_endian_copy(dtype_code, values):
+    non_native_order = ">" if sys.byteorder == "little" else "<"
+    arr = np.array(values, dtype=f"{non_native_order}{dtype_code}")
+    expected = np.array(values, dtype=f"={dtype_code}")
+
+    tensor = ov.Tensor(arr)
+    assert np.array_equal(tensor.data, expected)
+
+    dst = ov.Tensor(tensor.element_type, arr.shape)
+    dst.copy_from(arr)
+    assert np.array_equal(dst.data, expected)
+
+    const = ops.constant(arr)
+    assert np.array_equal(const.data, expected)
+
+
+def test_non_native_endian_shared_raises():
+    non_native_order = ">" if sys.byteorder == "little" else "<"
+    arr = np.array([1.0, 2.0, 3.0], dtype=f"{non_native_order}f4")
+
+    with pytest.raises(RuntimeError, match="native byte order"):
+        ov.Tensor(arr, shared_memory=True)
+
+    with pytest.raises(RuntimeError, match="native byte order"):
+        ov.Tensor(arr, ov.Shape(arr.shape), ov.Type.f32)
+
+    with pytest.raises(RuntimeError, match="native byte order"):
+        ops.constant(arr, shared_memory=True)
