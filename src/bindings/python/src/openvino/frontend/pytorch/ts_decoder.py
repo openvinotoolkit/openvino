@@ -455,6 +455,8 @@ class TorchScriptPythonDecoder(TorchDecoderBase):
             else:
                 res = convert_quantized_tensor(weight, self._shared_memory)
                 self._add_name_to_const_and_cache(res, w_name)
+            # The other params are appended below, keep them out of the cached list.
+            res = list(res)
 
             if isinstance(bias, torch.Tensor):
                 b_name = name + ".bias"

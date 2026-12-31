@@ -91,3 +91,24 @@ class TestQuantizedLinear(PytorchLayerTest):
     def test_quantized_hardtanh_linear(self, trace, inplace, ie_device, precision, ir_version):
         self._test(*self.create_hardtanh_model([10, 9], True, 1, 0.3, inplace), ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"input_shape": [2, 3, 9]}, trace_model=trace, freeze_model=False, quantized_ops=True, quant_size=0.3)
+
+    @pytest.mark.parametrize("bias", [True, False])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.xfail(condition=platform.system() == 'Darwin' and platform.machine() == 'arm64',
+                       reason='Ticket - 122715')
+    def test_quantized_linear_reused(self, bias, ie_device, precision, ir_version):
+        class aten_quantized_linear_reused(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.ao.nn.quantized.Linear(9, 9, bias)
+                if bias:
+                    torch.nn.init.normal_(self.linear.bias())
+
+            def forward(self, inp):
+                inp_q = torch.quantize_per_tensor(inp, 1.0, 0, torch.quint8)
+                return torch.dequantize(self.linear(self.linear(inp_q)))
+
+        self._test(aten_quantized_linear_reused(), "quantized::linear", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"input_shape": [3, 9]}, trace_model=True, freeze_model=False,
+                   quantized_ops=True, quant_size=1.0)
