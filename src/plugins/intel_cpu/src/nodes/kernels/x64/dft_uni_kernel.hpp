@@ -39,6 +39,23 @@ struct jit_args_fft {
     size_t n_complex;
 };
 
+inline jit_args_fft make_fft_block_args(const float* src,
+                                        float* dst,
+                                        const float* twiddles,
+                                        size_t n_complex,
+                                        size_t block,
+                                        size_t num_blocks,
+                                        size_t block_size) {
+    // num_blocks is the work count for this call. The twiddle table is laid out by stage.
+    const size_t stage_blocks = n_complex / block_size;
+    return {src + block * block_size * 2,
+            dst + block * block_size,
+            twiddles + (stage_blocks + block - 1) * 2,
+            num_blocks,
+            block_size,
+            n_complex};
+}
+
 struct jit_uni_dft_kernel {
     void (*ker_)(const jit_args_dft*) = nullptr;
 

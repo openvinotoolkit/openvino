@@ -386,14 +386,13 @@ void DFT::fft(float* inBuffer,
     std::function<void(const size_t, const size_t, const size_t)> blockIteration;
     if (fftKernel != nullptr) {
         blockIteration = [&](const size_t block, const size_t numBlocks, const size_t nextIterationBlockSize) {
-            auto arg = jit_args_fft();
-
-            arg.src = inBuffer + block * nextIterationBlockSize * 2;
-            arg.dst = outBuffer + block * nextIterationBlockSize;
-            arg.twiddles = &twiddlesFFT[(numBlocks + block - 1) * 2];
-            arg.num_blocks = numBlocks;
-            arg.work_amount = nextIterationBlockSize;
-            arg.n_complex = nComplex;
+            const auto arg = make_fft_block_args(inBuffer,
+                                                 outBuffer,
+                                                 twiddlesFFT.data(),
+                                                 nComplex,
+                                                 block,
+                                                 numBlocks,
+                                                 nextIterationBlockSize);
 
             (*fftKernel)(&arg);
         };
