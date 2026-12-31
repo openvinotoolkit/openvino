@@ -50,6 +50,11 @@ namespace pass {
 ///                     ┌────┴────┐
 ///                     │  Output │
 ///                     └─────────┘
+///
+/// The fusion is applied only if the original output shape is preserved: the SDPA output either has a compatible
+/// shape, differs from it only by leading 1s (aligned with an Unsqueeze/Squeeze), or feeds a single Reshape that
+/// produces the same output from it, i.e. a Reshape with static input and output shapes of the same element count
+/// whose target shape does not copy input dims (no 0 entries with special_zero).
 class TRANSFORMATIONS_API SDPAFusionMatcher : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("SDPAFusionMatcher", "0");
@@ -114,6 +119,11 @@ public:
 ///                                 ┌────┴────┐
 ///                                 │  Output │
 ///                                 └─────────┘
+///
+/// Concat, ReduceMax (with keep_dims) and the Slice have to work on the last axis only (the Slice may list other axes
+/// if it keeps them whole), the Slice has to start from the first element of the last axis with step 1, and the final
+/// MatMul must not transpose its inputs. The output shape is aligned the same way as in SDPAFusionMatcher; the fusion
+/// is skipped if the SDPA output shape cannot be aligned to the original one.
 
 class TRANSFORMATIONS_API SDPAFusionMatcherSinks : public ov::pass::MatcherPass {
 public:
