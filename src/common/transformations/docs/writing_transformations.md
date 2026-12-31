@@ -58,6 +58,7 @@ Several rules follow from this table:
 - **A pass has a single responsibility.** Long `if (case_1) … else if (case_2) …` chains inside one callback signal that the pass is doing two jobs — split them into separate matchers registered in one `GraphRewrite`, sharing a common helper.
 - **Register the matcher in a `BackwardGraphRewrite` when the pattern root is optional.** `GraphRewrite` visits nodes in topological order, so a matcher whose root is an `optional<...>` node fires on the shorter variant as soon as the optional node's producer is reached, and the full pattern is never tried. Backward traversal reaches the optional tail first and matches the complete pattern. Encapsulate this in the pass itself — expose the matcher as a standalone `MatcherPass` and register it inside a `BackwardGraphRewrite` container.
 - Prefer composing existing generic passes over re-implementing their effect inline.
+- **Keep the pattern root type-based.** A root that is an operation, a `wrap_type`, or an `Or` or `optional` whose alternatives are all type-based lets `GraphRewrite` run each matcher only on nodes of the matching types. A single untyped root alternative forces the whole container to try every matcher on every node.
 
 ## Anatomy of a MatcherPass
 
