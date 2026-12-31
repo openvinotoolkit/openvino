@@ -46,10 +46,14 @@
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/avg_pool.hpp"
+#include "openvino/op/batch_to_space.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/depth_to_space.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/gather.hpp"
@@ -58,24 +62,35 @@
 #include "openvino/op/gru_cell.hpp"
 #include "openvino/op/gru_sequence.hpp"
 #include "openvino/op/histc.hpp"
+#include "openvino/op/interpolate.hpp"
 #include "openvino/op/lstm_cell.hpp"
 #include "openvino/op/lstm_sequence.hpp"
+#include "openvino/op/max_pool.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/normalize_l2.hpp"
+#include "openvino/op/pad.hpp"
+#include "openvino/op/prelu.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/abs.hpp"
 #include "openvino/op/ceiling.hpp"
 #include "openvino/op/clamp.hpp"
 #include "openvino/op/reduce_mean.hpp"
+#include "openvino/op/reduce_min.hpp"
 #include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/rnn_cell.hpp"
 #include "openvino/op/rnn_sequence.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "scaled_dot_product_attention_shape_inference.hpp"
+#include "openvino/op/slice.hpp"
+#include "openvino/op/space_to_batch.hpp"
+#include "openvino/op/split.hpp"
+#include "openvino/op/strided_slice.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/squeeze.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/paged_gated_delta_net.hpp"
@@ -267,6 +282,7 @@
 #include "transformations/rt_info/keep_const_precision.hpp"
 #include "transformations/smart_reshape/matmul_sr.hpp"
 #include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
+#include "transformations/utils/utils.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/moe.hpp"
@@ -814,6 +830,165 @@ void register_mixed_precision_marking(ov::pass::Manager& manager, const precisio
         manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
     }
 }
+
+// True when data carries the scale-up of a layer that ScaleDownSingleLayer scales. The activations scaling LPT run visits
+// the ops in topological order, so it has moved that scale-up through every op above the Add, or left it in front of the
+// op. The search follows the inputs that carry an op's scale (not the slope of a PRelu, for example). It stops at an op
+// that LPT left a dequantization in front of (a Concat with an input without one, a linear or align_corners
+// Interpolate), and at any op that no enabled LPT transformation matches, which keeps the scale-up in front of it
+// (Sigmoid, Softmax) or consumes it (normalizations).
+bool depends_on_scaled_layer(const ov::Output<ov::Node>& data, ov::element::Type infer_precision) {
+    // As ScaleDownSingleLayer selects them: ActivationsScaling skips a layer whose data input is not in the inference
+    // precision (INT8, kept in f32), and of the MOE experts it scales only GEMM2_BIAS_SWIGLU_CLAMP.
+    const auto is_scaled_layer = [infer_precision](const ov::Node* node) {
+        if (const auto* moe = ov::as_type<const ov::op::internal::MOECompressed>(node)) {
+            if (moe->get_config().expert_type != ov::op::internal::MOE::Expert_type::GEMM2_BIAS_SWIGLU_CLAMP) {
+                return false;
+            }
+        } else if (!ov::is_type_any_of<ov::op::v0::MatMul, ov::op::v1::Convolution, ov::op::v1::GroupConvolution, ov::op::v1::ConvolutionBackpropData>(node)) {
+            return false;
+        }
+        return node->get_input_element_type(0) == infer_precision;
+    };
+    // Dequantization ops and the ops of the LowPrecision transformations that ActivationsScaling keeps enabled, as they
+    // match them, except FakeQuantize and NormalizeL2, which absorb the scale. Integer data carries no scale-up.
+    const auto moves_scale_up = [](const ov::Node* node) {
+        if (ov::is_type<ov::op::v0::Convert>(node)) {
+            return node->get_input_element_type(0).is_real() && node->get_output_element_type(0).is_real();
+        }
+        return ov::is_type_any_of<ov::op::v1::Add,
+                                  ov::op::v1::Subtract,
+                                  ov::op::v1::Multiply,
+                                  ov::op::v0::Concat,
+                                  ov::op::v1::Reshape,
+                                  ov::op::v0::Squeeze,
+                                  ov::op::v0::Unsqueeze,
+                                  ov::op::v1::Transpose,
+                                  ov::op::v1::Gather,
+                                  ov::op::v7::Gather,
+                                  ov::op::v8::Gather,
+                                  ov::op::v1::Split,
+                                  ov::op::v1::VariadicSplit,
+                                  ov::op::v1::StridedSlice,
+                                  ov::op::v8::Slice,
+                                  ov::op::v1::Broadcast,
+                                  ov::op::v3::Broadcast,
+                                  ov::op::util::PadBase,
+                                  ov::op::v0::DepthToSpace,
+                                  ov::op::v1::BatchToSpace,
+                                  ov::op::v1::SpaceToBatch,
+                                  ov::op::v0::ShuffleChannels,
+                                  ov::op::v0::Interpolate,
+                                  ov::op::v4::Interpolate,
+                                  ov::op::v1::AvgPool,
+                                  ov::op::v1::MaxPool,
+                                  ov::op::v1::ReduceMax,
+                                  ov::op::v1::ReduceMin,
+                                  ov::op::v1::ReduceMean,
+                                  ov::op::v1::ReduceSum,
+                                  ov::op::v0::Relu,
+                                  ov::op::v0::Clamp,
+                                  ov::op::v0::PRelu>(node);
+    };
+    // Inputs that carry the scale of the output: all inputs of Add, Concat and the dequantization ops, else the data input
+    // (not the shape, index, axes, pads or slope input).
+    const auto scale_inputs = [](const ov::Node* node) -> size_t {
+        return ov::is_type_any_of<ov::op::v1::Add, ov::op::v1::Subtract, ov::op::v1::Multiply, ov::op::v0::Concat>(node) ? node->get_input_size() : 1;
+    };
+    // True when LPT left a dequantization in front of the op, so its output carries no scale-up. Not for Add and the
+    // dequantization ops, which the search passes as parts of dequantizations: a moved Add rescales one input by a
+    // constant Multiply in front of it.
+    const auto kept_dequantization = [&scale_inputs](const ov::Node* node) {
+        if (ov::is_type_any_of<ov::op::v0::Convert, ov::op::v1::Add, ov::op::v1::Subtract, ov::op::v1::Multiply>(node)) {
+            return false;
+        }
+        for (size_t i = 0; i < scale_inputs(node); ++i) {
+            const auto input = node->get_input_node_shared_ptr(i);
+            if (ov::is_type<ov::op::v1::Multiply>(input) && ov::pass::low_precision::NetworkHelper::getDQConstBranchIndex(input).has_value()) {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::unordered_set<const ov::Node*> visited{data.get_node()};
+    std::vector<const ov::Node*> nodes{data.get_node()};
+    while (!nodes.empty()) {
+        const auto* node = nodes.back();
+        nodes.pop_back();
+        if (is_scaled_layer(node)) {
+            return true;
+        }
+        if (!moves_scale_up(node) || kept_dequantization(node)) {
+            continue;
+        }
+        for (size_t i = 0; i < scale_inputs(node); ++i) {
+            const auto* input = node->get_input_node_ptr(i);
+            if (visited.insert(input).second) {
+                nodes.push_back(input);
+            }
+        }
+    }
+    return false;
+}
+
+// AddTransformation callback of the activations scaling LPT run; true keeps the Add as it is.
+// Moving S * (y - SH) below the Add folds Z = S * SH / S_x into the other input x, and f16 rounds x at |Z|. Only
+// scale-ups may move: not an integer mask with a zero point (T5: (Convert(mask) - 1) * 65504 erases the position bias),
+// nor unscaled float data with max|Z| > 64 (float masks).
+bool keep_add_out_of_activations_scaling(const std::shared_ptr<const ov::Node>& add, ov::element::Type infer_precision) {
+    using namespace ov::pass::low_precision;
+    const auto dq0 = NetworkHelper::getDequantization(add, {infer_precision}, 0);
+    const auto dq1 = NetworkHelper::getDequantization(add, {infer_precision}, 1);
+    if (dq0.empty() && dq1.empty()) {
+        return false;
+    }
+
+    // The input whose scale moves, picked as EltwiseBaseTransformation::getNotEmpty() does with updatePrecisions = false.
+    const bool in0_const = ov::is_type<ov::op::v0::Constant>(dq0.data.get_node());
+    const bool has_const = in0_const || ov::is_type<ov::op::v0::Constant>(dq1.data.get_node());
+    const bool low0 = !dq0.empty() && dq0.isLowPrecision();
+    const bool low1 = !dq1.empty() && dq1.isLowPrecision();
+    size_t moved_port = 1;
+    if (has_const) {
+        moved_port = in0_const ? 1 : 0;
+    } else if (low0 != low1) {
+        moved_port = low0 ? 0 : 1;
+    } else if (!dq0.empty() && dq1.empty()) {
+        moved_port = 0;
+    }
+    const auto& moved = (moved_port == 0) ? dq0 : dq1;
+    const auto& other = (moved_port == 0) ? dq1 : dq0;
+
+    const auto convert = moved.convert != nullptr ? moved.convert : ov::as_type_ptr<ov::op::v0::Convert>(moved.data.get_node_shared_ptr());
+    // Integer data carries no activations scaling scale-up: it moves only as a pure rescale of another activation, never
+    // with a zero point or past a constant (T5 mask), also in front of a normalization.
+    if (convert != nullptr && !convert->get_input_element_type(0).is_real()) {
+        return has_const || moved.subtract != nullptr;
+    }
+    if (moved.subtract == nullptr || depends_on_scaled_layer(moved.data, infer_precision)) {
+        return false;
+    }
+
+    // Z folded element-wise as AddTransformation folds it (per-channel constants broadcast)
+    using ov::op::util::make_try_fold;
+    const auto [zero_point, scale] = NetworkHelper::createEmptyValues(moved, ov::element::f32);
+    const auto other_scale = std::get<1>(NetworkHelper::createEmptyValues(other, ov::element::f32));
+    // AddTransformation folds Z with NUMPY broadcasting too, so it cannot move an Add whose constants do not broadcast
+    // that way (a PDPD Add): keep it as it is.
+    auto folded_shape = zero_point->get_output_partial_shape(0);
+    if (!ov::PartialShape::broadcast_merge_into(folded_shape, scale->get_output_partial_shape(0), ov::op::AutoBroadcastType::NUMPY) ||
+        !ov::PartialShape::broadcast_merge_into(folded_shape, other_scale->get_output_partial_shape(0), ov::op::AutoBroadcastType::NUMPY)) {
+        return true;
+    }
+    const auto folded_zero_point =
+        ov::as_type_ptr<ov::op::v0::Constant>(make_try_fold<ov::op::v1::Divide>(make_try_fold<ov::op::v1::Multiply>(zero_point, scale), other_scale));
+    OPENVINO_ASSERT(folded_zero_point != nullptr, "The zero point folded into ", add->get_friendly_name(), " is not a constant");
+    constexpr float kMaxFoldedZeroPoint = 64.0F;  // heuristic: the 0.02 test tolerance first fails at 100
+    const auto values = folded_zero_point->cast_vector<float>();
+    return std::any_of(values.begin(), values.end(), [](float z) {
+        return std::abs(z) > kMaxFoldedZeroPoint;
+    });
+}
 }  // namespace
 
 bool TransformationsPipeline::fuse_type_to_convert(const std::shared_ptr<ov::Node>& node, const precisions_map& precisions) {
@@ -1084,6 +1259,11 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
     float activations_scale_factor = config.get_activations_scale_factor();
 
     if (activations_scale_factor > 0.F && infer_precision == ov::element::f16) {
+        // ActivationsScaling copies this PassConfig into its LPT run.
+        pass_config->set_callback<ov::pass::low_precision::AddTransformation>([infer_precision](const std::shared_ptr<const ov::Node>& add) {
+            return keep_add_out_of_activations_scaling(add, infer_precision);
+        });
+
         manager.register_pass<ov::pass::ActivationsScaling>(activations_scale_factor, infer_precision);
     }
 
