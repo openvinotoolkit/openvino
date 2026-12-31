@@ -59,6 +59,43 @@ static size_t weight_group_size(const ov::Output<ov::Node>& weights, const ov::O
     return groups <= 1 ? std::numeric_limits<size_t>::max() : weight_logical_K(weights.get_shape()) / groups;
 }
 
+// Expert weights: static [E, ofm, K] or [E, ofm, K_groups, group_size]
+static pattern::op::Predicate static_expert_weight() {
+    return pattern::has_static_shape() && (pattern::rank_equals(3) || pattern::rank_equals(4));
+}
+
+// [E, ofm, logical K] of an expert weight matched by static_expert_weight()
+static std::array<size_t, 3> weight_geometry(const ov::Output<ov::Node>& weights) {
+    const auto& shape = weights.get_shape();
+    return {shape[0], shape[1], weight_logical_K(shape)};
+}
+
+// The MoE op takes num_expert, inter_size and hidden_size from the first weight [E, inter_size, hidden_size] and gives
+// its output the shape of hidden_states, so the matched block must have that geometry: hidden_states end in hidden_size
+// (a Reshape before the expert GEMMs may only flatten the tokens), the other gate/up weights match the first one, and
+// the down weight maps the activation (half of a fused gate_up) back to hidden_size for the same experts.
+static bool has_moe_geometry(const ov::Output<ov::Node>& hidden_states,
+                             const ov::OutputVector& gate_up_weights,
+                             const ov::Output<ov::Node>& down_weights,
+                             size_t gate_up_outputs_per_down_input) {
+    // Not a pattern predicate: hidden_states feed an optional Reshape, so a failed predicate would make the matcher
+    // take the Reshape output as hidden_states instead of rejecting the block
+    const auto& hidden_dim = hidden_states.get_partial_shape()[-1];
+    if (hidden_dim.is_dynamic()) {
+        return false;
+    }
+    const auto gate_up = weight_geometry(gate_up_weights.front());
+    const auto same_geometry = [&](const ov::Output<ov::Node>& weights) {
+        return weight_geometry(weights) == gate_up;
+    };
+    const auto [num_expert, inter_size, hidden_size] = gate_up;
+    const auto [down_num_expert, down_ofm, down_K] = weight_geometry(down_weights);
+    return static_cast<size_t>(hidden_dim.get_length()) == hidden_size &&
+           std::all_of(gate_up_weights.begin(), gate_up_weights.end(), same_geometry) &&
+           down_num_expert == num_expert && down_ofm == hidden_size &&
+           down_K * gate_up_outputs_per_down_input == inter_size;
+}
+
 Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t group_size_alignment) {
     MATCHER_SCOPE(Convert3GatherMatmulMoeBlockToMoeOp);
 
@@ -66,7 +103,7 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
     auto hidden_state_reshape = pattern::optional<v1::Reshape>({hidden_states_m, pattern::any_input()});
     auto unsqueeze_m = pattern::wrap_type<v0::Unsqueeze>({hidden_state_reshape, pattern::any_input()});
 
-    auto gate_w_m = pattern::any_input();
+    auto gate_w_m = pattern::any_input(static_expert_weight());
     auto topk_indices_m = pattern::any_input();
 
     // Plain BGM (4 inputs: A, B, indices, bias)
@@ -82,7 +119,7 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
     // Gate activation: Swish (SwiGLU) or Gelu (GeGLU) with TANH or ERF approximation.
     auto swish_m = pattern::wrap_type<v4::Swish, v7::Gelu>({bgm_gate_m});
 
-    auto up_w_m = pattern::any_input();
+    auto up_w_m = pattern::any_input(static_expert_weight());
     auto bgm_up_4_m = pattern::wrap_type<GatherMatmul>({unsqueeze_m, up_w_m, topk_indices_m, pattern::any_input()});
     auto up_scale_m = pattern::any_input();
     auto up_zp_m = pattern::any_input();
@@ -92,7 +129,7 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
 
     auto swiglu_m = pattern::wrap_type<v1::Multiply>({swish_m, bgm_up_m});
 
-    auto down_w_m = pattern::any_input();
+    auto down_w_m = pattern::any_input(static_expert_weight());
     auto bgm_down_4_m = pattern::wrap_type<GatherMatmul>({swiglu_m, down_w_m, topk_indices_m, pattern::any_input()});
     auto down_scale_m = pattern::any_input();
     auto down_zp_m = pattern::any_input();
@@ -128,6 +165,9 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
         auto gate_w = pm.at(gate_w_m);
         auto up_w = pm.at(up_w_m);
         auto down_w = pm.at(down_w_m);
+        if (!has_moe_geometry(hidden_states, {gate_w, up_w}, down_w, 1)) {
+            return false;
+        }
 
         // Extract expert_beta and detect activation type from the matched gate activation node.
         float expert_beta = 1.0f;
@@ -322,7 +362,7 @@ Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp() {
     auto hidden_state_reshape = pattern::optional<v1::Reshape>({hidden_states_m, pattern::any_input()});
     auto unsqueeze_m = pattern::wrap_type<v0::Unsqueeze>({hidden_state_reshape, pattern::any_input()});
 
-    auto gate_up_w_m = pattern::any_input();
+    auto gate_up_w_m = pattern::any_input(static_expert_weight());
     auto topk_indices_m = pattern::any_input();
     auto gate_up_bias_m = pattern::any_input();
 
@@ -349,7 +389,7 @@ Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp() {
 
     auto multiply2_m = pattern::wrap_type<v1::Multiply>({add1_m, swish_m});
 
-    auto down_w_m = pattern::any_input();
+    auto down_w_m = pattern::any_input(static_expert_weight());
     auto down_bias_m = pattern::any_input();
     // Plain BGM (4 inputs)
     auto bgm_down_4_m = pattern::wrap_type<GatherMatmul>({multiply2_m, down_w_m, topk_indices_m, down_bias_m});
@@ -393,6 +433,10 @@ Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp() {
         auto gate_up_bias = pm.at(gate_up_bias_m);
         auto down_w = pm.at(down_w_m);
         auto down_bias = pm.at(down_bias_m);
+        // gate_up holds the gate and up outputs interleaved: the down projection takes half of them
+        if (!has_moe_geometry(hidden_states, {gate_up_w}, down_w, 2)) {
+            return false;
+        }
 
         // Extract expert_beta from Swish beta
         auto swish_beta_const = ov::as_type_ptr<v0::Constant>(pm.at(swish_beta_m).get_node_shared_ptr());

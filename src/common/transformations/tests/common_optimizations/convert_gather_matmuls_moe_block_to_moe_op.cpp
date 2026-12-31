@@ -294,6 +294,13 @@ struct MoeCompression {
     size_t group_size = 128;
 };
 
+// Dimensions of a block that differ from its first expert weight [E, intermediate_size, hidden_size]
+struct MoeBlockDims {
+    std::optional<ov::PartialShape> input_shape;  // hidden_states before the Reshape to [-1, hidden_size]
+    std::optional<size_t> up_ofm;                 // 3-GEMM up weight [E, up_ofm, hidden_size]
+    std::optional<size_t> down_ofm;               // down weight [E, down_ofm, intermediate_size]
+};
+
 // Returns {weights} for plain experts, {weights, scale, zp} for compressed ones
 inline ov::OutputVector make_expert_weights(size_t number_of_experts,
                                             size_t n,
@@ -323,7 +330,8 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
     bool restore_output_shape = false,
     const std::optional<MoeCompression>& gate_compression = std::nullopt,
     const std::optional<MoeCompression>& up_compression = std::nullopt,
-    const std::optional<MoeCompression>& down_compression = std::nullopt) {
+    const std::optional<MoeCompression>& down_compression = std::nullopt,
+    const MoeBlockDims& dims = {}) {
     using namespace ov;
 
     const size_t batch = 2;
@@ -333,7 +341,8 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
     const size_t number_of_experts = 3;
     const size_t topk = 2;
 
-    auto input_shape = has_batch_dim ? PartialShape{batch, in_dim, hidden_size} : PartialShape{in_dim, 1, hidden_size};
+    auto input_shape = dims.input_shape.value_or(has_batch_dim ? PartialShape{batch, in_dim, hidden_size}
+                                                               : PartialShape{in_dim, 1, hidden_size});
     auto input = std::make_shared<op::v0::Parameter>(element::f32, input_shape);
     auto experts_reshape = std::make_shared<op::v1::Reshape>(
         input,
@@ -379,9 +388,9 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
     } else {
         gate_act = std::make_shared<op::v4::Swish>(bgm_gate);
     }
-    auto bgm_up = make_bgm(unsqueeze, intermediate_size, hidden_size, up_compression);
+    auto bgm_up = make_bgm(unsqueeze, dims.up_ofm.value_or(intermediate_size), hidden_size, up_compression);
     auto swiglu = std::make_shared<op::v1::Multiply>(gate_act, bgm_up);
-    auto bgm_down = make_bgm(swiglu, hidden_size, intermediate_size, down_compression);
+    auto bgm_down = make_bgm(swiglu, dims.down_ofm.value_or(hidden_size), intermediate_size, down_compression);
 
     // Compact routing: chosen_experts → Transpose({1,0}) → Unsqueeze(-1)
     auto router_transpose = std::make_shared<op::v1::Transpose>(
@@ -498,7 +507,9 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_to_moe_reference_model(
     return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
 }
 
-inline std::shared_ptr<ov::Model> build_2gemm_bgm_model(bool has_batch_dim = true, bool restore_output_shape = false) {
+inline std::shared_ptr<ov::Model> build_2gemm_bgm_model(bool has_batch_dim = true,
+                                                        bool restore_output_shape = false,
+                                                        const MoeBlockDims& dims = {}) {
     using namespace ov;
 
     const size_t batch = 2;
@@ -511,7 +522,8 @@ inline std::shared_ptr<ov::Model> build_2gemm_bgm_model(bool has_batch_dim = tru
     const auto expert_alpha = 1.702f;
     const auto expert_beta = 7.0f;
 
-    auto input_shape = has_batch_dim ? PartialShape{batch, in_dim, hidden_size} : PartialShape{in_dim, 1, hidden_size};
+    auto input_shape = dims.input_shape.value_or(has_batch_dim ? PartialShape{batch, in_dim, hidden_size}
+                                                               : PartialShape{in_dim, 1, hidden_size});
     auto input = std::make_shared<op::v0::Parameter>(element::f32, input_shape);
     auto experts_reshape = std::make_shared<op::v1::Reshape>(
         input,
@@ -580,9 +592,9 @@ inline std::shared_ptr<ov::Model> build_2gemm_bgm_model(bool has_batch_dim = tru
     auto multiply2 = std::make_shared<op::v1::Multiply>(add1, swish);
 
     // Down proj
-    auto down_w =
-        op::v0::Constant::create(element::f32, Shape{number_of_experts, hidden_size, intermediate_size}, {1.0f});
-    auto down_bias = op::v0::Constant::create(element::f32, Shape{number_of_experts, 1, hidden_size}, {1.0f});
+    const size_t down_ofm = dims.down_ofm.value_or(hidden_size);
+    auto down_w = op::v0::Constant::create(element::f32, Shape{number_of_experts, down_ofm, intermediate_size}, {1.0f});
+    auto down_bias = op::v0::Constant::create(element::f32, Shape{number_of_experts, 1, down_ofm}, {1.0f});
     auto bgm_down = std::make_shared<GatherMatmul>(multiply2, down_w, topk_indices, down_bias);
 
     // Compact routing
@@ -1077,3 +1089,89 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_unaligned_group
                                   compression);
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
 }
+
+// The MoE op takes num_expert, inter_size and hidden_size from the first expert weight and gives its output the shape
+// of hidden_states: blocks with other dimensions keep GatherMatmul (model_ref is the unchanged model)
+struct MoeGeometryMismatchCase {
+    std::string name;
+    bool has_batch_dim;
+    MoeBlockDims dims;
+    std::optional<MoeCompression> compression = std::nullopt;  // 3-GEMM only: applied to gate, up and down
+};
+
+inline void PrintTo(const MoeGeometryMismatchCase& test_case, std::ostream* os) {
+    *os << test_case.name;
+}
+
+inline std::string geometry_mismatch_case_name(const testing::TestParamInfo<MoeGeometryMismatchCase>& info) {
+    return info.param.name;
+}
+
+const MoeCompression u4_compression{ov::element::u4, ov::test::utils::DecompressionType::full, ov::element::u8};
+
+// First expert weight [E, 4096, 2048]: inter_size 4096, hidden_size 2048
+class Convert3GatherMatmulMoeBlockToMoeOpGeometryMismatchTest
+    : public TransformationTestsF,
+      public testing::WithParamInterface<MoeGeometryMismatchCase> {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        const auto& test_case = GetParam();
+        model = build_3gemm_bgm_model(ov::op::internal::MOE::Activation_type::SWIGLU,
+                                      test_case.has_batch_dim,
+                                      false,
+                                      test_case.compression,
+                                      test_case.compression,
+                                      test_case.compression,
+                                      test_case.dims);
+        manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
+    }
+};
+
+TEST_P(Convert3GatherMatmulMoeBlockToMoeOpGeometryMismatchTest, NotFused) {}
+
+INSTANTIATE_TEST_SUITE_P(
+    BlockGeometry,
+    Convert3GatherMatmulMoeBlockToMoeOpGeometryMismatchTest,
+    testing::Values(
+        MoeGeometryMismatchCase{"down_weight_wider_than_hidden", true, {std::nullopt, std::nullopt, 4096}},
+        MoeGeometryMismatchCase{"down_weight_narrower_than_hidden", true, {std::nullopt, std::nullopt, 64}},
+        // hidden_states [32, 64] are reshaped to [1, 2048] before the expert GEMMs: the element count matches, the
+        // last dimension does not
+        MoeGeometryMismatchCase{"hidden_states_reshape_mismatch", false, {ov::PartialShape{32, 64}}},
+        // A dynamic last dimension of hidden_states before the Reshape does not prove that it is hidden_size
+        MoeGeometryMismatchCase{"hidden_states_dynamic_last_dim", false, {ov::PartialShape::dynamic(2)}},
+        // The Multiply after the gate activation broadcasts an up output with a single feature
+        MoeGeometryMismatchCase{"up_weight_shape_mismatch", true, {std::nullopt, 1}},
+        MoeGeometryMismatchCase{"compressed_down_weight_hidden_mismatch",
+                                true,
+                                {std::nullopt, std::nullopt, 4096},
+                                u4_compression},
+        MoeGeometryMismatchCase{"compressed_hidden_states_reshape_mismatch",
+                                false,
+                                {ov::PartialShape{32, 64}},
+                                u4_compression}),
+    geometry_mismatch_case_name);
+
+// The fused gate_up weight [E, 8192, 2048] gives inter_size 8192 and hidden_size 2048
+class Convert2GatherMatmulMoeBlockToMoeOpGeometryMismatchTest
+    : public TransformationTestsF,
+      public testing::WithParamInterface<MoeGeometryMismatchCase> {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        const auto& test_case = GetParam();
+        model = build_2gemm_bgm_model(test_case.has_batch_dim, false, test_case.dims);
+        manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
+    }
+};
+
+TEST_P(Convert2GatherMatmulMoeBlockToMoeOpGeometryMismatchTest, NotFused) {}
+
+INSTANTIATE_TEST_SUITE_P(
+    BlockGeometry,
+    Convert2GatherMatmulMoeBlockToMoeOpGeometryMismatchTest,
+    testing::Values(MoeGeometryMismatchCase{"down_weight_hidden_mismatch", true, {std::nullopt, std::nullopt, 4096}},
+                    // hidden_states [?, 1024] are reshaped to [?, 2048] before the expert GEMMs
+                    MoeGeometryMismatchCase{"hidden_states_reshape_mismatch", false, {ov::PartialShape{-1, 1024}}}),
+    geometry_mismatch_case_name);
