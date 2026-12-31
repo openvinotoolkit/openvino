@@ -1819,8 +1819,7 @@ void jit_less_equal_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
     OV_CPU_JIT_EMITTER_ASSERT(exec_prc_ == ov::element::f32, "unsupported precision: " + exec_prc_.to_string());
     const TReg aux = TReg(aux_vec_idxs[0]);
 
-    h->fcmgt(dst.s, src1.s, src2.s);
-    h->not_(dst.b16, dst.b16);
+    h->fcmge(dst.s, src2.s, src1.s);
     h->ld1r(aux.s, table_val2("one"));
     h->and_(dst.b16, dst.b16, aux.b16);
 }
