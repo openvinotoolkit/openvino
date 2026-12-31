@@ -203,6 +203,18 @@ INSTANTIATE_TEST_SUITE_P(
                 ::testing::Values(ov::test::utils::DEVICE_GPU)),
                 DeformableConvolutionLayerSharedGPUTest::getTestCaseName);
 
+// Two output channels per group: the offsets are chosen by the input channel, not by the output channel
+INSTANTIATE_TEST_SUITE_P(
+        smoke_DeformableConvolution2D_MultipleGroups_MultipleOutputsPerGroup, DeformableConvolutionLayerSharedGPUTest,
+        ::testing::Combine(
+                DeformableConvolution2D_MultipleGroups22,
+                ::testing::ValuesIn(with_modulated_scalar),
+                ::testing::ValuesIn(netPrecisions),
+                ::testing::Values(ov::test::static_shapes_to_test_representation(
+                        std::vector<ov::Shape>({{1, 4, 3, 3}, {1, 16, 2, 2}, {4, 2, 2, 2}, {1, 8, 2, 2}}))),
+                ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                DeformableConvolutionLayerSharedGPUTest::getTestCaseName);
+
 const auto DeformableConvolution2D_MultipleGroups_41 = ::testing::Combine(
     ::testing::ValuesIn(stride_values),
     ::testing::Values(std::vector<ptrdiff_t>({0, 0})),
