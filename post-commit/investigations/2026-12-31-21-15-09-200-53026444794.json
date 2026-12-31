@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-31-21-15-09-200-53026444794",
+  "timestamp": "2026-12-31T21:15:09Z",
+  "run_id": "53026444794",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/53026444794",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "84287e3261e297c55e762254f625b16387c482fc",
+  "pr_number": "40855",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40855",
+  "author": "ylei1",
+  "category": "Flaky Test",
+  "title": "GPU unit tests fail with gtest-parallel worker crashes (exit code 3) in convolution smoke tests",
+  "signature": "GPU unit tests accuracy tolerance mismatch in fusion test (val_ref vs val_opt difference exceeds tolerance in fusion_test_common.hpp) followed by burst of concurrent gtest-parallel worker processes exiting with code 3|Flaky Test",
+  "signature_hash": "502c01bffd8f35db",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "GPU unit tests PTL / GPU_Tests",
+      "conclusion": "failure",
+      "symptom": "test_parallel_runner reported 22 ov_gpu_unit_tests.exe worker processes exiting with code 3 (all basic/convolution_random_smoke_test.*), 21 tests interrupted, run not successful"
+    },
+    {
+      "name": "NPU Models Tests / 3720",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Keras ResNet50 convert-model test (NPU compile-only) failed: weights download from storage.googleapis.com failed with getaddrinfo Errno 11001"
+    }
+  ],
+  "key_errors": [
+    "2026-12-31T20:34:27.9123418Z ERROR:test_parallel_runner:Process of log_1009.log exited with code 3 during test: basic/convolution_random_smoke_test.s8s8f32_fsv4_input/b_fs_yx_fsv16_i1x32x28x28_w48x32x1x1_s2x2_ofs0x0_d1x1_g1_bias_wzp",
+    "2026-12-31T20:34:35.7917317Z ERROR:test_parallel_runner:Number of tests started in ...\\test-results-unit-gpu\\temp\\log_2.log: 490. Expected: 1762",
+    "2026-12-31T20:34:50.2172824Z ERROR:test_parallel_runner:Run is not successful",
+    "2026-12-31T20:34:50.2867011Z ##[error]Process completed with exit code 1.",
+    "2026-12-31T20:31:24.0950658Z E           Exception: URL fetch failure on https://storage.googleapis.com/tensorflow/keras-applications/resnet/resnet50_weights_tf_dim_ordering_tf_kernels.h5: None -- [Errno 11001] getaddrinfo failed"
+  ],
+  "root_cause": "Second occurrence in this run of the recurring gtest-parallel worker-crash pattern 502c01bffd8f35db on the Windows PTL GPU runner. test_parallel_runner ran ov_gpu_unit_tests.exe with 16 workers; 22 worker processes exited with raw exit code 3 and no gtest PASSED/FAILED output, all in basic/convolution_random_smoke_test.* (u8s8f32 and s8s8f32 variants with weight/input zero points, fsv16 and fsv32 layouts). 21 tests were reported as interrupted and the run ended with 'Run is not successful'. No fusion accuracy or tolerance mismatch appears in this log. Exit code 3 without captured assertion output indicates worker crashes, most likely from GPU driver or OpenCL context exhaustion or resource contention under 16 parallel workers, not a deterministic assertion. The triggering commit 84287e3 (PR #40855, NPUW PLE and ngram changes, touching src/plugins/intel_npu and src/core only) does not touch GPU code, so it is not attributable. The NPU failure is a separate network issue: the Keras ResNet50 weights download failed on DNS resolution on the Windows NPU runner. The Overall_Status job fails only as a gate on these two jobs.",
+  "reproduction_steps": "Not reproduced locally: requires the Windows PTL GPU runner. On that runner, run ov_gpu_unit_tests.exe with --gtest_filter=basic/convolution_random_smoke_test.* under the parallel test runner with 16 workers, and check for exit code 3 workers. For the NPU failure, it needs access to storage.googleapis.com; N/A outside CI.",
+  "recommended_actions": [
+    "Download the test-results-unit-gpu artifact for run 53026444794 and read logs/crashed/*.log and temp/log_*.log for the exit-code-3 workers to capture the real crash reason (driver TDR, OOM, or assertion).",
+    "Escalate to the GPU plugin CI and PTL runner owners: this signature has now recurred 14 times since 2026-11-13 with no fix landed.",
+    "Test whether lowering the worker count on the PTL GPU unit-test job (currently 16) removes the exit-code-3 burst.",
+    "For the NPU job, cache the Keras ResNet50 weights on the Windows NPU runner image or skip the download-dependent case on network failure, and track the DNS problem with the runner network owners (pattern 30a2eda292a88eb7, now 2 occurrences)."
+  ],
+  "prevention_strategies": "Pre-cache model weights used by NPU model tests so they do not depend on live DNS. For the GPU lane, cap parallel workers on the PTL runner and surface per-worker crash logs in the job summary so exit-code-3 crashes can be attributed without digging through artifacts.",
+  "historical_context": "Pattern 502c01bffd8f35db (Flaky Test): 14th recorded occurrence, first seen 2026-11-13T17:54:36Z. This run's log has no fusion tolerance clause, which the pattern signature text includes, so the signature may be over-specific; the exit-code-3 burst is the shared element. Pattern 30a2eda292a88eb7 (Network, Keras ResNet50 DNS failure): 2nd occurrence, first seen 2026-10-21T01:02:30Z. Related but separate: 8cb9f3fca1ccce19 (Kaggle DNS failure on Windows NPU runners) and 707b40097aaea564 (tfhub temp dir access denied on NPU runner)."
+}

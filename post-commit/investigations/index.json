@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 286,
+  "total": 287,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2961,6 +2961,17 @@
       "category": "Code Issue",
       "signature_hash": "d7351e5a6091884e",
       "commit_sha": "7582fbe707ae79aa61406be36221a97669db2234"
+    },
+    {
+      "investigation_id": "2026-12-31-21-15-09-200-53026444794",
+      "run_id": "53026444794",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/53026444794",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-31T21:15:09Z",
+      "title": "GPU unit tests fail with gtest-parallel worker crashes (exit code 3) in convolution smoke tests",
+      "category": "Flaky Test",
+      "signature_hash": "502c01bffd8f35db",
+      "commit_sha": "84287e3261e297c55e762254f625b16387c482fc"
     }
   ]
 }

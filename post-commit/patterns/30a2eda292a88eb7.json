@@ -4,16 +4,18 @@
     "signature_hash": "30a2eda292a88eb7",
     "title": "TensorFlow model hub tests fail downloading Keras ResNet50 weights with getaddrinfo DNS failure",
     "category": "Network",
-    "count": 1,
+    "count": 2,
     "first_seen": "2026-10-21T01:02:30Z",
-    "last_seen": "2026-10-21T01:02:30Z",
+    "last_seen": "2026-12-31T21:15:09Z",
     "recent_run_urls": [
+        "https://github.com/openvinotoolkit/openvino/actions/runs/53026444794",
         "https://github.com/openvinotoolkit/openvino/actions/runs/39512513588"
     ],
     "affected_commits": [
+        "84287e3261e297c55e762254f625b16387c482fc",
         "7de55d7fb2c8297d8c97fbab83174c2d0d9ce622"
     ],
     "recent_timestamps": [
-        "2026-10-21T01:02:30Z"
+        "2026-12-31T21:15:09Z"
     ]
 }

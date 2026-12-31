@@ -2,12 +2,13 @@
   "schema_version": "1.0",
   "signature": "GPU unit tests accuracy tolerance mismatch in fusion test (val_ref vs val_opt difference exceeds tolerance in fusion_test_common.hpp) followed by burst of concurrent gtest-parallel worker processes exiting with code 3|Flaky Test",
   "signature_hash": "502c01bffd8f35db",
-  "title": "GPU unit tests fail with a burst of 36 gtest-parallel worker crashes among the first ~37 scheduled tests",
+  "title": "GPU unit tests fail with gtest-parallel worker crashes (exit code 3) in convolution smoke tests",
   "category": "Flaky Test",
-  "count": 13,
+  "count": 14,
   "first_seen": "2026-11-13T17:54:36Z",
-  "last_seen": "2026-11-18T02:38:01Z",
+  "last_seen": "2026-12-31T21:15:09Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/53026444794",
     "https://github.com/openvinotoolkit/openvino/actions/runs/44138791692",
     "https://github.com/openvinotoolkit/openvino/actions/runs/44119261076",
     "https://github.com/openvinotoolkit/openvino/actions/runs/44068555035",
@@ -16,10 +17,10 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/44077977987",
     "https://github.com/openvinotoolkit/openvino/actions/runs/43516902466",
     "https://github.com/openvinotoolkit/openvino/actions/runs/43473585791",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/43461440649",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/43440149471"
+    "https://github.com/openvinotoolkit/openvino/actions/runs/43461440649"
   ],
   "affected_commits": [
+    "84287e3261e297c55e762254f625b16387c482fc",
     "bfbb23500507535827fa817e0cd069b0bc7b664d",
     "eb3c488e64cc8cb20a378cbc35051a1c6d5aca48",
     "d07632e9530196158b0714c659f1e97aff5490ea",
@@ -28,15 +29,9 @@
     "599946f676aacb6f0b3ef2d1ba078f34d0f88185",
     "3c9a5d2928fb85965c82d5c59a87a247b6440ff2",
     "0c51a97339b7c5284ce3ec78c5e05ca6b2c1ddce",
-    "9041181274a6fa43661525a07fb3fafb3303ab4c",
-    "d6bbd412444c8409cd7a264e87d03c3d427957dc"
+    "9041181274a6fa43661525a07fb3fafb3303ab4c"
   ],
   "recent_timestamps": [
-    "2026-11-18T02:38:01Z",
-    "2026-11-18T01:25:58Z",
-    "2026-11-17T22:11:09Z",
-    "2026-11-17T20:50:03Z",
-    "2026-11-17T19:14:36Z",
-    "2026-11-17T16:14:03Z"
+    "2026-12-31T21:15:09Z"
   ]
 }
