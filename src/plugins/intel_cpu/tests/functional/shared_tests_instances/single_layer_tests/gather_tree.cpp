@@ -10,6 +10,7 @@
 
 namespace {
 using ov::test::GatherTreeLayerTest;
+using ov::test::GatherTreeZeroSeqLenLayerTest;
 using ov::test::utils::InputLayerType;
 
 const std::vector<ov::element::Type> model_types = {
@@ -31,5 +32,16 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatherTree, GatherTreeLayerTest,
                             ::testing::ValuesIn(model_types),
                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                         GatherTreeLayerTest::getTestCaseName);
+
+// With a batch size of 1 every beam has max_seq_len 0; the other shapes mix zero and non-zero max_seq_len.
+const std::vector<ov::Shape> zero_seq_len_input_shapes = {{5, 1, 10}, {5, 3, 10}, {20, 20, 10}};
+
+INSTANTIATE_TEST_SUITE_P(smoke_GatherTreeZeroSeqLen, GatherTreeZeroSeqLenLayerTest,
+                        ::testing::Combine(
+                            ::testing::ValuesIn(zero_seq_len_input_shapes),
+                            ::testing::Values(InputLayerType::PARAMETER),
+                            ::testing::ValuesIn(model_types),
+                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                        GatherTreeZeroSeqLenLayerTest::getTestCaseName);
 
 }  // namespace

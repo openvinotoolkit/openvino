@@ -11,5 +11,12 @@ namespace test {
 TEST_P(GatherTreeLayerTest, Inference) {
     run();
 };
+
+TEST_P(GatherTreeZeroSeqLenLayerTest, Inference) {
+    run_with_reused_request();
+};
+
+// Plugins that include this header may instantiate only GatherTreeLayerTest.
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(GatherTreeZeroSeqLenLayerTest);
 } // namespace test
 } // namespace ov
