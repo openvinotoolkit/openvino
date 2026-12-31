@@ -255,15 +255,17 @@ ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad
              // GEMM becomes compute-bound and the transposed layout (acb) is faster (the non-transposed
              // kernel can regress by up to ~1.3x there). Two regions use the non-transposed layout:
              //  - large_k_thin_mn: K >= 8192 and (M <= 512 or N <= 4096);
-             //  - thin_m_small_k:  M <= 512, K <= 4096 and N <= 16384. Wider N (e.g. vocab projections)
-             //    is neutral on B390 but regresses by up to ~1.35x on discrete GPUs at small M.
+             //  - thin_m_small_k:  M <= 512, K <= 4096 and 2048 <= N <= 16384. The lower N bound
+             //    keeps narrow-N projections (e.g. 768x768, 3072->768) transposed while wide-N
+             //    projections (e.g. 4096x4096, 768->3072) stay non-transposed; the upper N bound
+             //    limits very wide projections.
              // 4096 < K < 8192 is intentionally kept transposed (see MediumK_F16_Transposed test); do not
              // merge the two regions into a single K threshold.
              // MatMul requires equal input element types, so checking input 0 covers the weights as well.
              const auto in_type = matmul->get_input_element_type(0);
              const bool is_half = in_type == ov::element::f16 || in_type == ov::element::bf16;
              const bool large_k_thin_mn = k >= 8192 && (m <= 512 || n <= 4096);
-             const bool thin_m_small_k = m <= 512 && k <= 4096 && n <= 16384;
+             const bool thin_m_small_k = m <= 512 && k <= 4096 && n <= 16384 && n >= 2048;
              if (is_half && !is_compressed_weight && (large_k_thin_mn || thin_m_small_k)) {
                  use_transposed_weights = false;
              }
