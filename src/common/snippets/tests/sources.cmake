@@ -23,6 +23,7 @@ set(SNIPPETS_TESTS_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lowering_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/canonicalization.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/collapse_subgraph.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/eliminate_convert.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/fake_quantize_decomposition_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/fuse_transpose_brgemm.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/gated_mlp_tokenization.cpp

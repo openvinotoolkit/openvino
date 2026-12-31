@@ -7,6 +7,7 @@
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/fusing_test_utils.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/strided_slice.hpp"
 #include "openvino/op/variadic_split.hpp"
@@ -104,6 +105,48 @@ public:
     };
 };
 
+// Convert to the same type is the only operation between Parameter and Result, and the other branch has a higher rank:
+//   in0   in1 (lower rank)
+//    |     |
+//    |   Convert
+//    |   /     \
+//    Add     Result
+//     |
+//   Relu
+//     |
+//   Result
+using ConvertWithResultCPUTestParams = std::vector<InputShape>;
+
+class ConvertWithResultCPUTest : public testing::WithParamInterface<ConvertWithResultCPUTestParams>,
+                                 virtual public SubgraphBaseTest {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<ConvertWithResultCPUTestParams>& obj) {
+        std::ostringstream result;
+        for (size_t i = 0; i < obj.param.size(); ++i) {
+            result << (i ? "_" : "") << "IS[" << i << "]=" << obj.param[i];
+        }
+        return result.str();
+    }
+
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_CPU;
+        init_input_shapes(this->GetParam());
+        auto data0 = std::make_shared<ov::op::v0::Parameter>(element::f32, inputDynamicShapes[0]);
+        auto data1 = std::make_shared<ov::op::v0::Parameter>(element::f32, inputDynamicShapes[1]);
+        auto convert = std::make_shared<ov::op::v0::Convert>(data1, element::f32);
+        auto add = std::make_shared<ov::op::v1::Add>(data0, convert);
+        // Without Relu, Convert and Add are tokenized into different Subgraphs
+        auto relu = ov::test::utils::make_activation(add, element::f32, ov::test::utils::ActivationTypes::Relu);
+        function = std::make_shared<ov::Model>(ov::OutputVector{convert, relu},
+                                               ov::ParameterVector{data0, data1},
+                                               "convert_with_result");
+    };
+};
+
+TEST_P(ConvertWithResultCPUTest, CompareWithRefs) {
+    run();
+}
+
 TEST_P(RemoveUselessBF16ConvertCPUTest, CompareWithRefs) {
     run();
     CheckNumberOfNodesWithTypes(compiledModel, {"Convert", "Subgraph"}, 0);
@@ -150,6 +193,20 @@ INSTANTIATE_TEST_SUITE_P(smoke_RemoveConvert,
                          ::testing::Combine(::testing::Values(ElementType::f32), ::testing::Values(inputShapes[0]),
                              ::testing::Values(empty_plugin_config)),
                          RemoveUselessConvertCPUTest::getTestCaseName);
+
+const std::vector<ConvertWithResultCPUTestParams> convertWithResultShapes = {
+    // the same rank
+    {{{}, {{2, 3, 4, 18}}}, {{}, {{2, 3, 4, 18}}}},
+    // the second input has lower rank
+    {{{}, {{2, 3, 4, 18}}}, {{}, {{4, 18}}}},
+    {{{}, {{2, 3, 4, 18}}}, {{}, {{3, 1, 18}}}},
+    {{{}, {{2, 3, 4, 67}}}, {{}, {{67}}}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvertWithResult,
+                         ConvertWithResultCPUTest,
+                         ::testing::ValuesIn(convertWithResultShapes),
+                         ConvertWithResultCPUTest::getTestCaseName);
 }  // namespace
 }  // namespace test
 }  // namespace ov
