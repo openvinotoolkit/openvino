@@ -585,7 +585,7 @@ void Partitioner::identifySubgraphs() {
             }
             return true;
         };
-        auto parameter_from = [&input_mapping, is_hp_tag, connect_in_f16](ov::Output<ov::Node> output) {
+        auto parameter_from = [&input_mapping, is_hp_tag, connect_in_f16, this_group_idx](ov::Output<ov::Node> output) {
             auto orig_node = output.get_node_shared_ptr();
             auto it = input_mapping.find(output);
             if (it != input_mapping.end()) {
@@ -620,6 +620,9 @@ void Partitioner::identifySubgraphs() {
                     }
                 }
                 auto new_param = std::make_shared<ov::op::v0::Parameter>(otype, output.get_partial_shape());
+                // Cached blobs are matched by port names, so automatic names (which differ between runs) don't work.
+                new_param->set_friendly_name("npuw_part" + std::to_string(this_group_idx) + "_param" +
+                                             std::to_string(input_mapping.size()));
                 result = std::static_pointer_cast<ov::Node>(new_param);
             }
             input_mapping[output] = result;
@@ -879,6 +882,8 @@ void Partitioner::identifySubgraphs() {
                             }
                         }
                         auto new_result = std::make_shared<ov::op::v0::Result>(result_src);
+                        new_result->set_friendly_name("npuw_part" + std::to_string(this_group_idx) + "_result" +
+                                                      std::to_string(group.sg._results.size()));
                         result_cache[output_desc] = LinkPtrFrom{this_group_idx, new_result};
 
                         ov::copy_runtime_info(output_desc.get_node_shared_ptr(), new_result);
@@ -1752,9 +1757,27 @@ void Partitioner::matchResults(const std::string& func_name) {
             if (ov::op::util::is_output(node)) {
                 auto&& port = node->input(0).get_source_output();
                 RKey rkey = {layer_to_prototype.at(port.get_node()->get_friendly_name()), port.get_index()};
-                auto& orig_result = proto_results.at(rkey);
                 auto this_result = std::dynamic_pointer_cast<RPtr::element_type>(node);
-                func.result_call_to_proto[SubgResult(subg_ref, this_result)] = orig_result;
+                auto proto_iter = proto_results.find(rkey);
+                if (proto_iter == proto_results.end()) {
+                    // Only this call's output is consumed outside (e.g. hidden states tapped from some of the
+                    // layers), so the function body has to return it too.
+                    auto& body = model_group.front();
+                    const auto body_ops = body->get_ordered_ops();
+                    const auto writer = std::find_if(body_ops.begin(), body_ops.end(), [&](const auto& op) {
+                        return op->get_friendly_name() == rkey.first;
+                    });
+                    NPUW_ASSERT(writer != body_ops.end() && "Output writer is missing in the function body");
+                    auto proto_result = std::make_shared<ov::op::v0::Result>((*writer)->output(rkey.second));
+                    proto_result->set_friendly_name(this_result->get_friendly_name() + "_proto");
+                    ov::copy_runtime_info(this_result, proto_result);
+                    body->add_results({proto_result});
+                    func.refs.front().get()._results.push_back(proto_result);
+                    func.result_call_to_proto[SubgResult(func.refs.front(), proto_result)] = proto_result;
+                    proto_iter = proto_results.emplace(rkey, proto_result).first;
+                    LOG_DEBUG("Added " << proto_result << " to the function body for " << this_result);
+                }
+                func.result_call_to_proto[SubgResult(subg_ref, this_result)] = proto_iter->second;
             }
         }
     }
@@ -1815,6 +1838,7 @@ void Partitioner::createFunction(FunctionPipeline& func_ggg) {
 
                 auto new_param = std::make_shared<ov::op::v0::Parameter>(prod_output.get_element_type(),
                                                                          prod_output.get_partial_shape());
+                new_param->set_friendly_name("npuw_closure_param" + std::to_string(new_param_idx));
                 input_desc.replace_source_output(new_param);  // (n)/1/i/a
                 function._model->add_parameters({std::move(new_param)});
                 LOG_DEBUG("Register Parameter[" << new_param_idx << "] as input to " << iport.first << " / "

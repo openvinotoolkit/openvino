@@ -47,7 +47,8 @@ struct LLMVariantSwitchTestAccess {
         return compiled->m_kvcache_desc.max_generation_token_len;
     }
 
-    static void set_num_stored_tokens(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled, uint32_t num_tokens) {
+    static void set_num_stored_tokens(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled,
+                                      uint32_t num_tokens) {
         compiled->m_kvcache_desc.num_stored_tokens = num_tokens;
     }
 
@@ -136,9 +137,14 @@ struct LLMVariantSwitchTestAccess {
     static void generate(ov::npuw::LLMInferRequest& req,
                          ov::SoPtr<ov::ITensor> input_ids,
                          ov::SoPtr<ov::ITensor> attention_mask,
-                         ov::SoPtr<ov::ITensor> position_ids) {
+                         ov::SoPtr<ov::ITensor> position_ids,
+                         ov::SoPtr<ov::ITensor> token_type_ids = {}) {
         req.m_generate_initialized = true;
-        req.infer_generate(std::move(input_ids), std::move(attention_mask), std::move(position_ids), {});
+        req.infer_generate(std::move(input_ids),
+                           std::move(attention_mask),
+                           std::move(position_ids),
+                           {},
+                           std::move(token_type_ids));
     }
 
     static ov::SoPtr<ov::ITensor> generate_attention_mask(const ov::npuw::LLMInferRequest& req) {
@@ -764,6 +770,61 @@ TEST_F(LLMInferRequestVariantSwitchTest, GenerateBuildsInternalMaskFromStaticCal
     for (size_t i = 1u; i < dest_past_capacity; ++i) {
         EXPECT_EQ(internal_mask->data<int64_t>()[i], 0);
     }
+}
+
+// A generate model that reads token_type_ids outside the Gemma3 pattern keeps the input.
+TEST_F(LLMInferRequestVariantSwitchTest, GenerateFillsKeptTokenTypeIds) {
+    auto model = build_llm_test_model();
+    auto type_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
+    type_ids->set_friendly_name("token_type_ids");
+    type_ids->output(0).set_names({"token_type_ids"});
+    const auto ids_parameter = model->input("input_ids").get_node_shared_ptr();
+    std::shared_ptr<ov::Node> embedding;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v8::Gather>(node) && node->input_value(1).get_node_shared_ptr() == ids_parameter) {
+            embedding = node;
+        }
+    }
+    ASSERT_TRUE(embedding);
+    const auto consumers = embedding->output(0).get_target_inputs();
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {2});
+    auto extra = std::make_shared<ov::op::v0::Convert>(std::make_shared<ov::op::v0::Unsqueeze>(type_ids, axis),
+                                                       embedding->get_output_element_type(0));
+    auto sum = std::make_shared<ov::op::v1::Add>(embedding, extra);
+    for (auto consumer : consumers) {
+        consumer.replace_source_output(sum->output(0));
+    }
+    model->add_parameters({type_ids});
+    model->validate_nodes_and_infer_types();
+
+    VariantSwitchFactory factory;
+    auto compiled = std::make_shared<ov::npuw::LLMCompiledModel>(model, m_plugin, base_props(), factory.make_factory());
+    ov::npuw::LLMInferRequest req(compiled);
+    const auto& ports = LLMVariantSwitchTestAccess::kvcache_in_ports(req);
+    ASSERT_TRUE(ports.count("token_type_ids"));
+
+    auto input_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, 1});
+    input_ids->data<int64_t>()[0] = 42;
+    auto position_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, 1});
+    position_ids->data<int64_t>()[0] = 0;
+    auto attention_mask = ov::make_tensor(ov::element::i64, ov::Shape{1, 1});
+    attention_mask->data<int64_t>()[0] = 1;
+    auto token_type_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, 1});
+    token_type_ids->data<int64_t>()[0] = 1;
+
+    const auto port_values = [&]() {
+        const auto tensor = LLMVariantSwitchTestAccess::kvcache_request(req)->get_tensor(ports.at("token_type_ids"));
+        return std::vector<int64_t>(tensor->data<int64_t>(), tensor->data<int64_t>() + tensor->get_size());
+    };
+    LLMVariantSwitchTestAccess::generate(req, input_ids, attention_mask, position_ids, token_type_ids);
+    auto values = port_values();
+    ASSERT_FALSE(values.empty());
+    EXPECT_EQ(values.back(), 1);
+    EXPECT_EQ(std::count(values.begin(), values.end(), 1), 1);
+
+    LLMVariantSwitchTestAccess::generate(req, input_ids, attention_mask, position_ids);
+    values = port_values();
+    EXPECT_EQ(std::count(values.begin(), values.end(), 0), values.size());
 }
 
 // m_prefill_other_outs_seqdims is keyed by prefill output ports, which can't be serialized
