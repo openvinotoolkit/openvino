@@ -4,6 +4,7 @@
 
 #include "utils/pooling_factory.hpp"
 
+#include <algorithm>
 #include <iterator>
 
 #include "exceptions.hpp"
@@ -16,7 +17,10 @@
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/max_pool.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/pad.hpp"
 #include "openvino/op/power.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/transpose.hpp"
 #include "utils/convpool.hpp"
 
@@ -88,7 +92,71 @@ ov::Output<ov::Node> PoolingFactory::make_avg_pool_op(const ov::Output<ov::Node>
 
 ov::OutputVector PoolingFactory::make_avg_pool() const {
     const bool count_include_pad = m_onnx_node.get_attribute_value<std::int64_t>("count_include_pad", 0);
-    return {make_avg_pool_op(m_inputs.at(0), !count_include_pad)};
+    const auto& data = m_inputs.at(0);
+    const auto pooled = make_avg_pool_op(data, !count_include_pad);
+    const auto nonzero = [](size_t value) {
+        return value != 0;
+    };
+    const bool has_end_padding = std::any_of(m_padding_above.begin(), m_padding_above.end(), nonzero);
+    const bool has_padding = has_end_padding || std::any_of(m_padding_below.begin(), m_padding_below.end(), nonzero);
+    if (!count_include_pad || !has_padding || m_strides.empty() || m_rounding_type != RoundingType::CEIL ||
+        m_auto_pad != PadType::EXPLICIT) {
+        return {pooled};
+    }
+
+    // CEIL_TORCH has already removed windows starting in the right pad. Only a retained
+    // window extending beyond the explicit padding can change the divisor.
+    const auto& input_shape = data.get_partial_shape();
+    const auto& output_shape = pooled.get_partial_shape();
+    const auto may_overhang = [&] {
+        for (size_t i = 0; i < m_kernel_shape.size(); ++i) {
+            const auto dilation = m_dilations.empty() ? 1 : m_dilations[i];
+            const auto span = (m_kernel_shape[i] - 1) * dilation;
+            if (m_strides[i] == 1 || span <= m_padding_above[i]) {
+                continue;
+            }
+            const auto axis = i + 2;
+            if (input_shape.rank().is_dynamic() || input_shape[axis].is_dynamic() || output_shape[axis].is_dynamic()) {
+                return true;
+            }
+            const auto size =
+                static_cast<size_t>(input_shape[axis].get_length()) + m_padding_below[i] + m_padding_above[i];
+            const auto windows = static_cast<size_t>(output_shape[axis].get_length());
+            if (windows > 0 && (windows - 1) * m_strides[i] + span >= size) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (!may_overhang()) {
+        return {pooled};
+    }
+
+    // Count explicit zeros in the average but exclude ceil-only positions.
+    std::vector<int64_t> begin{0, 0}, end{0, 0};
+    begin.insert(begin.end(), m_padding_below.begin(), m_padding_below.end());
+    end.insert(end.end(), m_padding_above.begin(), m_padding_above.end());
+    const auto rank = begin.size();
+    const auto pads_begin = v0::Constant::create(element::i64, Shape{rank}, begin);
+    const auto pads_end = v0::Constant::create(element::i64, Shape{rank}, end);
+    const auto zero = std::make_shared<v1::ConvertLike>(v0::Constant::create(element::f32, Shape{}, {0}), data);
+    const auto padded = std::make_shared<v1::Pad>(data, pads_begin, pads_end, zero, PadMode::CONSTANT);
+    const auto averaged = std::make_shared<v16::AvgPool>(padded,
+                                                         m_strides,
+                                                         m_dilations,
+                                                         Shape(m_kernel_shape.size(), 0),
+                                                         Shape(m_kernel_shape.size(), 0),
+                                                         m_kernel_shape,
+                                                         true,
+                                                         RoundingType::CEIL_TORCH,
+                                                         PadType::EXPLICIT);
+    if (!has_end_padding) {
+        return {averaged};
+    }
+    // Materializing the right pad may admit an extra window. Keep the original extent.
+    const auto starts = v0::Constant::create(element::i64, Shape{rank}, std::vector<int64_t>(rank, 0));
+    const auto steps = v0::Constant::create(element::i64, Shape{rank}, std::vector<int64_t>(rank, 1));
+    return {std::make_shared<v8::Slice>(averaged, starts, std::make_shared<v3::ShapeOf>(pooled), steps)};
 }
 
 ov::OutputVector PoolingFactory::make_lp_pool(float p_norm) const {

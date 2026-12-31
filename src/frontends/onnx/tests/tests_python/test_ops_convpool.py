@@ -350,6 +350,40 @@ def test_pool_average(ndarray_1x1x4x4):
     assert np.array_equal(graph_results, [outputs])
 
 
+def _import_ceil_average_pool(length, stride, dilation=1):
+    node = make_node(
+        "AveragePool", ["x"], ["y"], kernel_shape=[3], strides=[stride], pads=[1, 1],
+        dilations=[dilation], ceil_mode=1, count_include_pad=1,
+    )
+    x = make_tensor_value_info("x", onnx.TensorProto.FLOAT, [1, 1, length])
+    y = make_tensor_value_info("y", onnx.TensorProto.FLOAT, [1, 1, None])
+    graph = make_graph([node], "ceil_average_pool", [x], [y])
+    return import_onnx_model(make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 22)]))
+
+
+@pytest.mark.parametrize("length,stride,dilation", [(None, 1, 1), (5, 2, 1), (2, 3, 1), (6, 3, 2)])
+def test_ceil_average_pool_windows_fit(length, stride, dilation):
+    model = _import_ceil_average_pool(length, stride, dilation)
+    assert [op.get_type_name() for op in model.get_ordered_ops()] == ["Parameter", "AvgPool", "Result"]
+
+
+def test_ceil_average_pool_dilated_overhang():
+    model = _import_ceil_average_pool(5, 3, dilation=2)
+    result = get_runtime().computation(model)(np.ones((1, 1, 5), dtype=np.float32))[0]
+    np.testing.assert_allclose(result, [[[2 / 3, 1]]], rtol=1e-6)
+
+
+def test_ceil_average_pool_dynamic_length():
+    model = _import_ceil_average_pool(None, 3)
+    runtime = get_runtime()
+    compiled = runtime.backend.compile_model(model, runtime.backend_name, {"INFERENCE_PRECISION_HINT": "f32"})
+    request = compiled.create_infer_request()
+    # Length 2 drops a window starting in the right pad. Length 6 keeps a partial last window.
+    for length, expected in [(2, [2 / 3]), (6, [2 / 3, 1, 1 / 2])]:
+        result = request.infer([np.ones((1, 1, length), dtype=np.float32)])[0]
+        np.testing.assert_allclose(result, [[expected]], rtol=1e-6)
+
+
 def test_pool_average_3d(ndarray_1x1x4x4):
     inputs = np.broadcast_to(ndarray_1x1x4x4, (1, 1, 4, 4, 4))
     node = onnx.helper.make_node("AveragePool", inputs=["x"], outputs=["y"], kernel_shape=(2, 2, 2), strides=(2, 2, 2))
