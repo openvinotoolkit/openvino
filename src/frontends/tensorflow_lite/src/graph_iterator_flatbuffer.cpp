@@ -148,7 +148,7 @@ std::shared_ptr<DecoderBase> GraphIteratorFlatBuffer::get_decoder() const {
             type = custom_code->str();
         }
         auto name = std::to_string(node_index - m_graph->inputs()->size() - m_graph->outputs()->size());
-        return std::make_shared<DecoderFlatBuffer>(node, type, name, input_info, output_info);
+        return std::make_shared<DecoderFlatBuffer>(node, type, name, input_info, output_info, m_model);
     } else {
         auto tensor_id = m_nodes[node_index].as<int32_t>();
         FRONT_END_GENERAL_CHECK(tensor_id >= 0 && static_cast<size_t>(tensor_id) < tensors_size,

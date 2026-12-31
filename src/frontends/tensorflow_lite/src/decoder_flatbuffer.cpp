@@ -163,6 +163,100 @@ ov::Any get_value_as_ov_any(const flexbuffers::Reference& value) {
     }
 }
 
+namespace {
+// Classifies the body region of STABLEHLO_REDUCE_WINDOW, which the LiteRT converter stores as a separate
+// subgraph with two scalar inputs (accumulator, element) and one output. Returns "ADD", "MUL", "MAX", "MIN",
+// "AND" or "OR" for a single binary operator applied to both inputs (in either order), as a TFL builtin
+// (without fused activation) or as a STABLEHLO_* builtin, or a description of any other region. As for the
+// other StableHLO region ops, the region is inspected rather than translated: the STABLEHLO_* binary ops have
+// no standalone translators, and the subgraphs of the model are not available through
+// NodeContext::get_subgraph for an op that is itself inside a subgraph (WHILE body).
+std::string classify_reduce_window_body(const tflite::Model* model, int32_t subgraph_index) {
+    FRONT_END_GENERAL_CHECK(model != nullptr && model->subgraphs() != nullptr,
+                            "STABLEHLO_REDUCE_WINDOW: the model subgraphs are not accessible");
+    const auto subgraphs = model->subgraphs();
+    FRONT_END_GENERAL_CHECK(
+        subgraph_index > 0 && static_cast<flatbuffers::uoffset_t>(subgraph_index) < subgraphs->size(),
+        "STABLEHLO_REDUCE_WINDOW: body_subgraph_index ",
+        subgraph_index,
+        " is out of range. Number of subgraphs: ",
+        subgraphs->size());
+    const auto body = subgraphs->Get(subgraph_index);
+    FRONT_END_GENERAL_CHECK(body != nullptr && body->inputs() != nullptr && body->outputs() != nullptr,
+                            "STABLEHLO_REDUCE_WINDOW: malformed body subgraph ",
+                            subgraph_index);
+    if (body->inputs()->size() != 2 || body->outputs()->size() != 1) {
+        return "body with " + std::to_string(body->inputs()->size()) + " inputs and " +
+               std::to_string(body->outputs()->size()) + " outputs";
+    }
+    const int32_t accumulator = body->inputs()->Get(0);
+    const int32_t element = body->inputs()->Get(1);
+    const auto ops = body->operators();
+    const size_t num_ops = ops != nullptr ? ops->size() : 0;
+    if (num_ops != 1)
+        return "body with " + std::to_string(num_ops) + " operators";
+
+    const auto op = ops->Get(0);
+    const auto op_codes = model->operator_codes();
+    FRONT_END_GENERAL_CHECK(op != nullptr && op_codes != nullptr && op->opcode_index() < op_codes->size() &&
+                                op_codes->Get(op->opcode_index()) != nullptr,
+                            "STABLEHLO_REDUCE_WINDOW: malformed operator in body subgraph ",
+                            subgraph_index);
+    const auto op_code = op_codes->Get(op->opcode_index());
+    const auto deprecated_code = op_code->deprecated_builtin_code();
+    const auto code = deprecated_code < tflite::BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES
+                          ? static_cast<tflite::BuiltinOperator>(deprecated_code)
+                          : op_code->builtin_code();
+    const std::string type = code >= tflite::BuiltinOperator_MIN && code <= tflite::BuiltinOperator_MAX
+                                 ? tflite::EnumNameBuiltinOperator(code)
+                                 : std::to_string(code);
+
+    const auto op_inputs = op->inputs();
+    const auto op_outputs = op->outputs();
+    if (op_inputs == nullptr || op_inputs->size() != 2 || op_outputs == nullptr || op_outputs->size() != 1 ||
+        op_outputs->Get(0) != body->outputs()->Get(0)) {
+        return type + " that does not produce the body result from two inputs";
+    }
+    const int32_t lhs = op_inputs->Get(0);
+    const int32_t rhs = op_inputs->Get(1);
+    if (!((lhs == accumulator && rhs == element) || (lhs == element && rhs == accumulator)))
+        return type + " that is not applied to (accumulator, element)";
+
+    switch (code) {
+    case tflite::BuiltinOperator_ADD: {
+        const auto options = op->builtin_options_as_AddOptions();
+        if (options != nullptr && options->fused_activation_function() != tflite::ActivationFunctionType_NONE)
+            return "ADD with a fused activation";
+        return "ADD";
+    }
+    case tflite::BuiltinOperator_MUL: {
+        const auto options = op->builtin_options_as_MulOptions();
+        if (options != nullptr && options->fused_activation_function() != tflite::ActivationFunctionType_NONE)
+            return "MUL with a fused activation";
+        return "MUL";
+    }
+    case tflite::BuiltinOperator_STABLEHLO_ADD:
+        return "ADD";
+    case tflite::BuiltinOperator_STABLEHLO_MULTIPLY:
+        return "MUL";
+    case tflite::BuiltinOperator_MAXIMUM:
+    case tflite::BuiltinOperator_STABLEHLO_MAXIMUM:
+        return "MAX";
+    case tflite::BuiltinOperator_MINIMUM:
+    case tflite::BuiltinOperator_STABLEHLO_MINIMUM:
+        return "MIN";
+    case tflite::BuiltinOperator_LOGICAL_AND:
+    case tflite::BuiltinOperator_STABLEHLO_AND:
+        return "AND";
+    case tflite::BuiltinOperator_LOGICAL_OR:
+    case tflite::BuiltinOperator_STABLEHLO_OR:
+        return "OR";
+    default:
+        return type;
+    }
+}
+}  // namespace
+
 ov::Any DecoderFlatBuffer::get_attribute(const std::string& name) const {
     if (name == "new_shape" && m_type == "RESHAPE") {
         bool has_attribute = this->has_attribute(&tflite::ReshapeOptions::new_shape);
@@ -401,6 +495,30 @@ ov::Any DecoderFlatBuffer::get_attribute(const std::string& name) const {
         } else {
             return {};
         }
+    } else if (m_type == "STABLEHLO_REDUCE_WINDOW") {
+        const auto opts = m_node_def->builtin_options_2_as<tflite::StablehloReduceWindowOptions>();
+        FRONT_END_GENERAL_CHECK(opts != nullptr,
+                                "StablehloReduceWindowOptions not found for STABLEHLO_REDUCE_WINDOW op");
+        // Absent vectors are returned empty; the translator applies the defaults of the TFLite runtime.
+        const auto to_vector = [](const flatbuffers::Vector<int64_t>* values) {
+            return values != nullptr ? std::vector<int64_t>(values->begin(), values->end()) : std::vector<int64_t>{};
+        };
+        if (name == "window_dimensions")
+            return to_vector(opts->window_dimensions());
+        if (name == "window_strides")
+            return to_vector(opts->window_strides());
+        if (name == "base_dilations")
+            return to_vector(opts->base_dilations());
+        if (name == "window_dilations")
+            return to_vector(opts->window_dilations());
+        if (name == "padding")
+            return to_vector(opts->padding());
+        if (name == "body") {
+            if (!flatbuffers::IsFieldPresent(opts, tflite::StablehloReduceWindowOptions::VT_BODY_SUBGRAPH_INDEX))
+                return std::string("missing body_subgraph_index");
+            return classify_reduce_window_body(m_model, opts->body_subgraph_index());
+        }
+        return {};
     }
 
     // For STABLEHLO_COMPOSITE, look up unknown attributes in composite_attributes FlexBuffer.
