@@ -32,6 +32,10 @@ class StatisticsReport(metaclass = abc.ABCMeta):
     def __init__(self, config) -> None:
         self.config = config
         self.parameters = {}
+        # A report folder is a destination, not a precondition: create it when the
+        # path does not exist yet, so a finished run is not lost at the last step.
+        if config.report_folder:
+            os.makedirs(config.report_folder, exist_ok=True)
 
     def add_parameters(self, category, parameters):
         if category not in self.parameters.keys():
