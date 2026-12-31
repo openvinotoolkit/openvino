@@ -291,6 +291,76 @@ class TestMinimumMaximum(PytorchLayerTest):
                    )
 
 
+class TestFminFmax(PytorchLayerTest):
+    def _prepare_input(self, lhs_type, rhs_type, out):
+        import numpy as np
+
+        x = np.array([[0, 1, 3], [-1, 0, 2]], dtype=lhs_type)
+        y = np.array([1, 0, 2], dtype=rhs_type)
+        if x.dtype.kind == "f":
+            x[0, 0] = x[1, 1] = np.nan
+        if y.dtype.kind == "f":
+            y[1] = np.nan
+        if out:
+            return x, y, np.zeros_like(x)
+        return x, y
+
+    @pytest.mark.parametrize("op_type", ["fmin", "fmax"])
+    @pytest.mark.parametrize("lhs_type,rhs_type,out", [
+        ("float32", "float32", False), ("float16", "float16", False),
+        ("float32", "float32", True), ("float16", "float32", True),
+        ("float16", "float32", False), ("int32", "float32", False),
+        ("int32", "int64", False), ("bool", "bool", False),
+    ])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_fmin_fmax(self, op_type, lhs_type, rhs_type, out, ie_device, precision, ir_version):
+        import torch
+
+        class aten_fmin_fmax(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.op = getattr(torch, op_type)
+                if out:
+                    self.op = PytorchLayerTest.out_variant(self.op, getattr(torch.ops.aten, op_type).out)
+                    self.forward = self.forward_out
+
+            def forward(self, x, y):
+                return self.op(x, y)
+
+            def forward_out(self, x, y, z):
+                result = self.op(x, y, out=z)
+                result.add_(1)
+                return result, z, x
+
+        self._test(aten_fmin_fmax(), f"aten::{op_type}", ie_device, precision, ir_version,
+                   fx_kind=f"aten.{op_type}.out" if out else None,
+                   kwargs_to_prepare_input={"lhs_type": lhs_type, "rhs_type": rhs_type, "out": out})
+
+    @pytest.mark.precommit_torch_export
+    def test_fmin_fmax_signed_zero(self, ie_device, precision, ir_version):
+        import numpy as np
+        import openvino as ov
+        import torch
+
+        class Model(torch.nn.Module):
+            def forward(self, x, y):
+                return torch.fmax(x, y), torch.fmin(x, y)
+
+        x = torch.tensor([-0., 0., -0., 0.])
+        y = torch.tensor([0., -0., -0., 0.])
+        exported = torch.export.export(Model(), (x, y)).run_decompositions()
+        targets = {node.target for node in exported.graph.nodes}
+        assert {torch.ops.aten.fmax.default, torch.ops.aten.fmin.default} <= targets
+        compiled = ov.Core().compile_model(ov.convert_model(exported), ie_device)
+        result = compiled([x.numpy(), y.numpy()])
+        # The usual tolerance-based comparison cannot distinguish the two zero signs.
+        for i, signs in enumerate(([False, False, True, False], [True, True, True, False])):
+            np.testing.assert_array_equal(result[i], 0)
+            np.testing.assert_array_equal(np.signbit(result[i]), signs)
+
+
 class TestAminAmax(PytorchLayerTest):
     def _prepare_input(self, input_dtype="float32", out=False, axes=None, keep_dims=False):
         import numpy as np
