@@ -17,6 +17,7 @@ set(TEST_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/ov_tensor_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ov_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ov_util_test.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ov_variable_state_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ov_windows_conflict_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_model_repo.cpp
 )

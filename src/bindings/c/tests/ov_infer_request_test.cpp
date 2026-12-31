@@ -307,6 +307,13 @@ TEST_P(ov_infer_request_test, cancel) {
         GTEST_FAIL();
 }
 
+TEST_P(ov_infer_request_test, reset_state) {
+    OV_EXPECT_OK(ov_infer_request_set_tensor(infer_request, in_tensor_name, input_tensor));
+    OV_ASSERT_OK(ov_infer_request_infer(infer_request));
+    OV_EXPECT_OK(ov_infer_request_reset_state(infer_request));
+    OV_EXPECT_NOT_OK(ov_infer_request_reset_state(nullptr));
+}
+
 TEST_P(ov_infer_request_ppp, infer_ppp) {
     OV_EXPECT_OK(ov_infer_request_set_input_tensor_by_index(infer_request, 0, input_tensor));
 

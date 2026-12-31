@@ -386,6 +386,31 @@ ov_status_e ov_core_import_model(const ov_core_t* core,
     return ov_status_e::OK;
 }
 
+ov_status_e ov_core_import_model_props(const ov_core_t* core,
+                                       const char* content,
+                                       const size_t content_size,
+                                       const char* device_name,
+                                       const size_t num_properties,
+                                       const ov_property_t* properties,
+                                       ov_compiled_model_t** compiled_model) {
+    if (!core || !content || !device_name || !compiled_model) {
+        return ov_status_e::INVALID_C_PARAM;
+    }
+    if (num_properties > 0 && !properties) {
+        return ov_status_e::INVALID_C_PARAM;
+    }
+    try {
+        const ov::AnyMap property = ov_build_property_map(properties, num_properties);
+        const ov::Tensor model_blob(ov::element::u8, ov::Shape{content_size}, content);
+        auto _compiled_model = std::make_unique<ov_compiled_model_t>();
+        auto object = core->object->import_model(model_blob, device_name, property);
+        _compiled_model->object = std::make_shared<ov::CompiledModel>(std::move(object));
+        *compiled_model = _compiled_model.release();
+    }
+    CATCH_OV_EXCEPTIONS
+    return ov_status_e::OK;
+}
+
 ov_status_e ov_core_get_versions_by_device_name(const ov_core_t* core,
                                                 const char* device_name,
                                                 ov_core_version_list_t* versions) {

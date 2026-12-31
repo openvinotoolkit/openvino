@@ -25,6 +25,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/ov_shape.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ov_tensor.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ov_util.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ov_variable_state.cpp
 )
 
 set(HEADERS
@@ -48,6 +49,7 @@ set(HEADERS
     ${OpenVINO_C_API_SOURCE_DIR}/include/openvino/c/ov_shape.h
     ${OpenVINO_C_API_SOURCE_DIR}/include/openvino/c/ov_tensor.h
     ${OpenVINO_C_API_SOURCE_DIR}/include/openvino/c/ov_util.h
+    ${OpenVINO_C_API_SOURCE_DIR}/include/openvino/c/ov_variable_state.h
 )
 
 # create library
