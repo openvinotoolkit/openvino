@@ -43,6 +43,14 @@ SoftPlusFusion::SoftPlusFusion() {
             return false;
         }
 
+        // A single-element constant can still increase the input rank through broadcasting.
+        const auto input_rank = exp_input.get_partial_shape().rank();
+        const auto constant_rank = constant->get_shape().size();
+        if (constant_rank > 0 &&
+            (input_rank.is_dynamic() || constant_rank > static_cast<size_t>(input_rank.get_length()))) {
+            return false;
+        }
+
         auto softplus = std::make_shared<ov::op::v4::SoftPlus>(exp_input);
 
         softplus->set_friendly_name(m.get_match_root()->get_friendly_name());

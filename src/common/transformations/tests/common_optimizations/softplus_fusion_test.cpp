@@ -88,3 +88,45 @@ TEST_F(TransformationTestsF, SoftPlusFusingNegative) {
         model_ref = std::make_shared<ov::Model>(OutputVector{log}, ParameterVector{input0});
     }
 }
+
+TEST_F(TransformationTestsF, SoftPlusFusingBroadcastIncreasesRank) {
+    auto input = std::make_shared<opset4::Parameter>(element::f32, Shape{4});
+    auto exp = std::make_shared<opset4::Exp>(input);
+    auto constant = opset4::Constant::create(element::f32, Shape{1, 1}, {1.0});
+    auto add = std::make_shared<opset4::Add>(exp, constant);
+    auto log = std::make_shared<opset4::Log>(add);
+
+    model = std::make_shared<ov::Model>(OutputVector{log}, ParameterVector{input});
+    model_ref = model->clone();
+
+    manager.register_pass<ov::pass::SoftPlusFusion>();
+}
+
+TEST_F(TransformationTestsF, SoftPlusFusingDynamicRankNonScalarConstant) {
+    auto input = std::make_shared<opset4::Parameter>(element::f32, PartialShape::dynamic());
+    auto exp = std::make_shared<opset4::Exp>(input);
+    auto constant = opset4::Constant::create(element::f32, Shape{1}, {1.0});
+    auto add = std::make_shared<opset4::Add>(exp, constant);
+    auto log = std::make_shared<opset4::Log>(add);
+
+    model = std::make_shared<ov::Model>(OutputVector{log}, ParameterVector{input});
+    model_ref = model->clone();
+
+    manager.register_pass<ov::pass::SoftPlusFusion>();
+}
+
+TEST_F(TransformationTestsF, SoftPlusFusingDynamicRankScalarConstant) {
+    auto input = std::make_shared<opset4::Parameter>(element::f32, PartialShape::dynamic());
+    auto exp = std::make_shared<opset4::Exp>(input);
+    auto constant = opset4::Constant::create(element::f32, Shape{}, {1.0});
+    auto add = std::make_shared<opset4::Add>(exp, constant);
+    auto log = std::make_shared<opset4::Log>(add);
+
+    model = std::make_shared<ov::Model>(OutputVector{log}, ParameterVector{input});
+
+    auto data = std::make_shared<opset4::Parameter>(element::f32, PartialShape::dynamic());
+    auto softplus = std::make_shared<opset4::SoftPlus>(data);
+    model_ref = std::make_shared<ov::Model>(OutputVector{softplus}, ParameterVector{data});
+
+    manager.register_pass<ov::pass::SoftPlusFusion>();
+}
