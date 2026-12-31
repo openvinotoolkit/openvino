@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-31-10-22-21-941-52934848313",
+  "timestamp": "2026-12-31T10:22:21Z",
+  "run_id": "52934848313",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52934848313",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "7c5b12703706602dce304108bcb1875d1fe7bc05",
+  "pr_number": "41419",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41419",
+  "author": null,
+  "category": "Flaky Test",
+  "title": "CachingTest.LoadMultiWithConfig_race fails with mock import_model call count mismatch on Windows",
+  "signature": "caching_test.cpp mock import_model call count mismatch EXPECT_CALL unsatisfied LoadMultiWithConfig_race|Flaky Test",
+  "signature_hash": "9f9ea52f699d8da3",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "OpenVINO Inference Functional Tests: CachingTest.LoadMultiWithConfig_race/ByModelName_testCache fails (import_model called 7 times, 8 expected); 1 FAILED TEST"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because a required job failed"
+    }
+  ],
+  "key_errors": [
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\inference\\tests\\functional\\caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))...\n  Expected: to be called 8 times\n    Actual: called 7 times - unsatisfied and active",
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\inference\\tests\\functional\\caching_test.cpp(318): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get())\n  Actual: false\nExpected: true",
+    "Caching LoadMulti Test completed. Tried 110 times\n[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModelName_testCache, where GetParam() = ((4-byte object <02-00 00-00>, \"ByModelName\", false), \"testCache\") (2056 ms)\n[  FAILED  ] 1 test, listed below:\n 1 FAILED TEST\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "CachingTest.LoadMultiWithConfig_race (src/inference/tests/functional/caching_test.cpp, TEST_P starting at line 2644) is a wall-clock-bounded stress loop. It runs MULTI-device compile_model iterations for about 2000 ms, with devCount cycling 1..9. Each iteration installs EXPECT_CALL(import_model(istream&, _)).Times(devCount - 1) and then the loop exits once the deadline is passed. The loop does not wait for the MULTI async import work of the last iteration to finish. TearDown() then runs Mock::VerifyAndClearExpectations(mockPlugin), which fails when an expectation is still unsatisfied and active. In this run the expectation reported at line 2673 expected 8 calls (devCount = 9) and received 7. This is consistent with a late import from a devCount=9 iteration still in flight. The exact attribution of the in-flight call is inferred from the log and not reproduced. The failure is timing-dependent (the test's own comment says so), and the same test has failed 8 times across different commits. The triggering commit (#41419, per its message an ONNX FE Reduce empty-axes fix) is unlikely to affect CPU caching or mock code. Its diff could not be read in this run, so this is inferred from the commit message only.",
+  "reproduction_steps": "Build ieFuncTests on Windows (Release) and run repeatedly under CPU load: ieFuncTests.exe --gtest_filter=CachingTest/CachingTest.LoadMultiWithConfig_race*. The failure is intermittent. Running several times or under contention increases the odds of hitting the race window.",
+  "recommended_actions": [
+    "In src/inference/tests/functional/caching_test.cpp, LoadMultiWithConfig_race (around lines 2644-2685): verify each iteration's expectations after that iteration's testLoad() has fully returned and its async import_model calls have completed, before installing the next iteration's EXPECT_CALLs. Alternatively, bound the loop by iteration count instead of wall-clock time.",
+    "Apply the same change to LoadMulti_race (around lines 2600-2640), which uses the same wall-clock loop structure and is likely to fail the same way.",
+    "Until fixed, treat this as a known flake. Re-run the Windows job once to confirm the failure is transient before escalating.",
+    "Do not disable the test without maintainer agreement. The race it covers is real."
+  ],
+  "prevention_strategies": "Avoid wall-clock-bounded loops in gmock-verified tests. Verify expectations per iteration instead of only in TearDown(), so a failure is attributed to the iteration that caused it.",
+  "historical_context": "Pattern 9f9ea52f699d8da3 (same test and signature) is now at 8 recorded occurrences, first seen 2026-11-09 and last seen 2026-12-29 (run 52479460999). Earlier investigations recorded the same wall-clock-loop root cause and recommended the same loop fix. The local checkout at 1d7e43ab still contains the wall-clock loop, so the fix has not been applied. The failing commit 7c5b127 is not available in the local clone, so its exact test file could not be compared. The line references (2673 and 318) do match the local file."
+}

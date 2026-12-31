@@ -4,10 +4,11 @@
   "signature_hash": "9f9ea52f699d8da3",
   "title": "CachingTest.LoadMultiWithConfig_race fails with mock import_model call count mismatch on Windows",
   "category": "Flaky Test",
-  "count": 7,
+  "count": 8,
   "first_seen": "2026-11-09T23:43:11Z",
-  "last_seen": "2026-12-29T09:43:32Z",
+  "last_seen": "2026-12-31T10:22:21Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52934848313",
     "https://github.com/openvinotoolkit/openvino/actions/runs/52479460999",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50751359939",
     "https://github.com/openvinotoolkit/openvino/actions/runs/45272584487",
@@ -17,6 +18,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/42699508369"
   ],
   "affected_commits": [
+    "7c5b12703706602dce304108bcb1875d1fe7bc05",
     "cdc745de6615f5a4d973bef4857500bd714c5c81",
     "0525be96cf8c3fae5bb71f3923c1e2582a96065d",
     "b47d57bb9c10af8879cc121ce23e6ada4e7f4ba9",
@@ -26,6 +28,6 @@
     "8741112ef223226e9010d15488f1c3fb8acb3261"
   ],
   "recent_timestamps": [
-    "2026-12-29T09:43:32Z"
+    "2026-12-31T10:22:21Z"
   ]
 }
