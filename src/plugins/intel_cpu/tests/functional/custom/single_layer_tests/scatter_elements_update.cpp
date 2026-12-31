@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <array>
+#include <cstring>
+
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "functional_test_utils/skip_tests_config.hpp"
@@ -199,5 +202,88 @@ INSTANTIATE_TEST_SUITE_P(smoke_ScatterElementsUpdateOutOfRangeIndices,
                                             ::testing::ValuesIn(inputPrecisions),
                                             ::testing::ValuesIn(constantPrecisions)),
                          ScatterElementsUpdateLayerCPUTest::getTestCaseName);
+
+using ScatterElementsUpdateMeanParams = std::tuple<ElementType,   // data precision
+                                                   std::int64_t,  // axis
+                                                   bool>;         // use_init_val
+
+// For integer types the mean must be rounded down (towards negative infinity), not towards zero.
+class ScatterElementsUpdateNegativeMeanCPUTest : public testing::WithParamInterface<ScatterElementsUpdateMeanParams>,
+                                                 public SubgraphBaseStaticTest {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<ScatterElementsUpdateMeanParams>& obj) {
+        const auto& [precision, axis, useInitVal] = obj.param;
+        std::ostringstream result;
+        result << precision << "_axis=" << axis << "_useInitVal=" << useInitVal;
+        return result.str();
+    }
+
+protected:
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_CPU;
+        const auto& [precision, axis, useInitVal] = this->GetParam();
+
+        // The scatter is done along the dimension of size 2, axis selects whether this is the last one or not.
+        const bool lastAxis = axis == 1;
+        const ov::Shape dataShape = lastAxis ? ov::Shape{4, 2} : ov::Shape{2, 4};
+
+        auto data = std::make_shared<ov::op::v0::Parameter>(precision, dataShape);
+        auto updates = std::make_shared<ov::op::v0::Parameter>(precision, dataShape);
+        auto indices = ov::op::v0::Constant::create(ElementType::i32, dataShape, {0});
+        auto axisNode = ov::op::v0::Constant::create(ElementType::i32, {}, {axis});
+        auto scatter =
+            std::make_shared<ov::op::v12::ScatterElementsUpdate>(data,
+                                                                 indices,
+                                                                 updates,
+                                                                 axisNode,
+                                                                 ov::op::v12::ScatterElementsUpdate::Reduction::MEAN,
+                                                                 useInitVal);
+        function = std::make_shared<ov::Model>(ov::OutputVector{scatter}, ov::ParameterVector{data, updates});
+    }
+
+    // Four independent slices, each of them has two data elements and two updates of the first element.
+    ov::Tensor make_tensor(const std::vector<std::array<float, 2>>& slices) const {
+        const auto& [precision, axis, useInitVal] = this->GetParam();
+        const bool lastAxis = axis == 1;
+        std::vector<float> values(slices.size() * 2);
+        for (size_t i = 0; i < slices.size(); ++i) {
+            for (size_t j = 0; j < 2; ++j) {
+                values[lastAxis ? i * 2 + j : j * slices.size() + i] = slices[i][j];
+            }
+        }
+        const auto shape = lastAxis ? ov::Shape{slices.size(), 2} : ov::Shape{2, slices.size()};
+        const auto constant = ov::op::v0::Constant::create(precision, shape, values);
+        ov::Tensor tensor{precision, shape};
+        std::memcpy(tensor.data(), constant->get_data_ptr(), tensor.get_byte_size());
+        return tensor;
+    }
+};
+
+TEST_P(ScatterElementsUpdateNegativeMeanCPUTest, RoundsDown) {
+    const auto& [precision, axis, useInitVal] = this->GetParam();
+    compile_model();
+    auto request = compiledModel.create_infer_request();
+    request.set_input_tensor(0, make_tensor({{-3, -7}, {-1, 5}, {-6, -9}, {7, -5}}));
+    request.set_input_tensor(1, make_tensor({{-3, -4}, {0, -1}, {-2, -4}, {2, 5}}));
+    request.infer();
+
+    // The second element of every slice is not updated, so it must be kept as is.
+    std::vector<std::array<float, 2>> expected;
+    if (useInitVal) {
+        // -10 / 3, -2 / 3, -12 / 3, 14 / 3
+        expected = {{-4, -7}, {-1, 5}, {-4, -9}, {4, -5}};
+    } else {
+        // -7 / 2, -1 / 2, -6 / 2, 7 / 2
+        expected = {{-4, -7}, {-1, 5}, {-3, -9}, {3, -5}};
+    }
+    ov::test::utils::compare(make_tensor(expected), request.get_output_tensor(), 0.0, 0.0);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ScatterElementsUpdateNegativeMean,
+                         ScatterElementsUpdateNegativeMeanCPUTest,
+                         ::testing::Combine(::testing::Values(ElementType::i32, ElementType::i8),
+                                            ::testing::Values(std::int64_t{0}, std::int64_t{1}),
+                                            ::testing::Bool()),
+                         ScatterElementsUpdateNegativeMeanCPUTest::getTestCaseName);
 }  // namespace test
 }  // namespace ov
