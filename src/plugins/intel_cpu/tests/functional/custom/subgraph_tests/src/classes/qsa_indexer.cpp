@@ -418,11 +418,6 @@ void QSAIndexerSubgraphTest::SetUp() {
         configuration.insert(ov::hint::inference_precision(data_precision));
     }
 
-    if (scenario == QSAIndexerScenario::kStateBatchMismatch) {
-        // 2 threads: with 1 thread and 1 stream the plugin drops a node's exception (CPUStreamsExecutor::execute()).
-        configuration[ov::inference_num_threads.name()] = 2;
-    }
-
     OPENVINO_ASSERT(key_block_size > 1 && rotary_dim <= indexer_head_dim && rotary_dim % 2 == 0);
     OPENVINO_ASSERT(key_lengths.size() == new_tokens.second.size(), "key_lengths of every call");
     m_calls.clear();

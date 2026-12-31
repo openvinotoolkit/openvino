@@ -4,7 +4,6 @@
 
 #include "async_infer_request.h"
 
-#include <exception>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -123,22 +122,7 @@ public:
     void run(ov::threading::Task task) override {
         // Apply denormals handling and restore the caller thread's own OpenMP/MXCSR state afterwards.
         CallerThreadStateGuard state_guard(m_denormals_opt_mode, m_apply_mxcsr);
-        // The task must not throw through execute(): CPUStreamsExecutor's Defer() pops a task only after it ran and
-        // swallows exceptions, so a throwing task would stay at the head of this application thread's queue and be
-        // re-run by its next infer(). Catch here and rethrow after execute() returns, instead of relying on
-        // make_next_stage_task() to wrap the task.
-        // Owned by the lambda too, so nothing dangles even if a re-entrant Defer() runs the task after return.
-        auto task_exception = std::make_shared<std::exception_ptr>();
-        m_stream_executor->execute([task = std::move(task), task_exception] {
-            try {
-                task();
-            } catch (...) {
-                *task_exception = std::current_exception();
-            }
-        });
-        if (*task_exception) {
-            std::rethrow_exception(*task_exception);
-        }
+        m_stream_executor->execute(std::move(task));
     }
 
 private:

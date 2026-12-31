@@ -342,10 +342,8 @@ void SparsePALayerCPUTest::SetUp() {
     abs_threshold = 1e-4F;
     configuration.insert(ov::hint::inference_precision(m_inference_precision));
     // A prefill runs as AMX products at any thread count; a decode packs heads only with enough work items (mixed: 2
-    // threads). An invalid case needs 2 threads: with 1 thread and 1 stream the plugin drops a node's exception
-    // (CPUStreamsExecutor::execute() catches it).
-    configuration[ov::inference_num_threads.name()] =
-        (m_cfg.mixed_lengths || m_cfg.invalid != SparsePAInvalid::kNone) ? 2 : 1;
+    // threads).
+    configuration[ov::inference_num_threads.name()] = m_cfg.mixed_lengths ? 2 : 1;
     if (m_inference_precision == ov::element::bf16) {
         rel_threshold = 5e-2F;
         abs_threshold = 5e-2F;
