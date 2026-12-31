@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-31-08-35-40-127-52917644988",
+  "timestamp": "2026-12-31T08:35:40Z",
+  "run_id": "52917644988",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52917644988",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40152",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40152",
+  "author": "mvanhorn",
+  "category": "Code Issue",
+  "title": "smoke_SparsePA_CPU_InvalidInputs tests fail: invalid input accepted",
+  "signature": "the invalid input was accepted|Code Issue",
+  "signature_hash": "775671ee3ec5e7e4",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "3 of ~181k smoke tests fail: smoke_SparsePA_CPU_InvalidInputs (BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort, Prc=f32) with 'the invalid input was accepted' (sparse_pa.cpp:785); run_parallel exits 255"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate 'Check status of all jobs' step exits 1 because the CPU functional tests job failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure\nthe invalid input was accepted",
+    "[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/Prc=f32_Hint=dynamic_Steps=3_..._Invalid=BlockIdOutOfRange (also Invalid=NegativeBlockId and Invalid=SubsequenceBeginsShort)",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "The three smoke_SparsePA_CPU_InvalidInputs cases (Invalid=BlockIdOutOfRange, Invalid=NegativeBlockId, Invalid=SubsequenceBeginsShort, all Prc=f32, dynamic hint) call infer() on deliberately invalid paged page-table inputs and expect an exception whose text contains 'block id' or 'must cover the tokens' (sparse_pa.cpp:779-795). infer() returns normally, so ADD_FAILURE fires at sparse_pa.cpp:785. The node calls check_paged_page_table in SparsePA::execute() (src/plugins/intel_cpu/src/nodes/sparse_pa.cpp:345), whose messages match the expected substrings, so the check is designed to throw for these inputs. Either execute() is not reached for these inputs on this path, or the exception is lost before infer() returns. This is NOT verified: no local build or instrumentation was run. The same signature has recurred on unrelated PRs since 2026-12-03. PR #40152 changes only src/frontends/pytorch/src/op/frac.cpp, src/frontends/pytorch/src/op_table.cpp and tests/layer_tests/pytorch_tests/test_frac.py, none on the SparsePA test or node path, so the failure is not attributed to the PR.",
+  "reproduction_steps": "Build ov_cpu_func_tests (Release) on the merge-group base and run: ov_cpu_func_tests --gtest_filter='smoke_SparsePA_CPU_InvalidInputs/*'. Not run locally for this investigation.",
+  "recommended_actions": [
+    "Do not block PR #40152 or other unrelated PRs on this failure: the PR changes PyTorch frontend files only, and the same signature has recurred on unrelated PRs since 2026-12-03.",
+    "intel_cpu SparsePA owners: on a local build, log inside SparsePA::execute (src/plugins/intel_cpu/src/nodes/sparse_pa.cpp) or check_paged_page_table (line 345) to see whether it runs and throws for the three InvalidInputs inputs.",
+    "Track signature 775671ee3ec5e7e4 as one open issue with an owner; quarantine the three InvalidInputs cases until fixed so unrelated merge-queue PRs stop being ejected.",
+    "Do not add a rerun pattern: the category is a deterministic Code Issue, and a plain rerun cannot fix it."
+  ],
+  "prevention_strategies": "Do not leave a known-failing smoke case on master untriaged; quarantine it with a tracked ticket or fix it so merge-queue gating stays meaningful for unrelated PRs.",
+  "historical_context": "Signature 775671ee3ec5e7e4 now at 15 occurrences (first seen 2026-12-03; previous last seen 2026-12-24, run 51521794781). Affected PRs include 41127 (investigation 2026-12-23), 40697, 37459, 41000 and 38891. Recent 12-hour count is 1, so no recurring escalation."
+}
