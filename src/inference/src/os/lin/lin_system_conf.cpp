@@ -9,16 +9,65 @@
 #include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
-#include "dev/threading/parallel_custom_arena.hpp"
 #include "dev/threading/thread_affinity.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "os/cpu_map_info.hpp"
 
 namespace ov {
+
+TbbCoreKindTopology collect_tbb_core_kind_topology(const std::vector<std::vector<int>>& cpu_mapping_table,
+                                                   const ov::threading::CpuSet& process_mask,
+                                                   int process_mask_ncpus,
+                                                   bool collect_frequencies,
+                                                   const std::function<int(int)>& read_max_frequency) {
+    TbbCoreKindTopology topology;
+    if (process_mask == nullptr) {
+        return topology;
+    }
+
+    const auto mask_size = CPU_ALLOC_SIZE(process_mask_ncpus);
+    constexpr auto kind_count = LP_EFFICIENT_CORE_PROC - MAIN_CORE_PROC + 1;
+    topology.presence.resize(kind_count);
+    std::vector<std::map<int, int>> frequencies_by_core(kind_count);
+    for (const auto& cpu : cpu_mapping_table) {
+        const int cpu_id = cpu[CPU_MAP_PROCESSOR_ID];
+        const int core_type = cpu[CPU_MAP_CORE_TYPE] == HYPER_THREADING_PROC ? MAIN_CORE_PROC : cpu[CPU_MAP_CORE_TYPE];
+        if (cpu_id < 0 || !CPU_ISSET_S(cpu_id, mask_size, process_mask.get()) || core_type < MAIN_CORE_PROC ||
+            core_type > LP_EFFICIENT_CORE_PROC) {
+            continue;
+        }
+        const auto kind_index = core_type - MAIN_CORE_PROC;
+        topology.presence[kind_index] = 1;
+        if (collect_frequencies) {
+            const int frequency_key = core_type == MAIN_CORE_PROC ? cpu[CPU_MAP_CORE_ID] : cpu_id;
+            auto& frequency = frequencies_by_core[kind_index][frequency_key];
+            if (frequency <= 0) {
+                frequency = read_max_frequency(cpu_id);
+            }
+        }
+    }
+    if (collect_frequencies) {
+        std::vector<int> counts;
+        for (const auto& kind_frequencies : frequencies_by_core) {
+            std::set<int> distinct_frequencies;
+            for (const auto& core_frequency : kind_frequencies) {
+                if (core_frequency.second <= 0) {
+                    return topology;
+                }
+                distinct_frequencies.insert(core_frequency.second);
+            }
+            counts.push_back(static_cast<int>(distinct_frequencies.size()));
+        }
+        topology.frequency_group_counts = std::move(counts);
+    }
+    return topology;
+}
 
 CPU::CPU() {
     std::vector<std::vector<std::string>> system_info_table;
@@ -290,6 +339,24 @@ CPU::CPU() {
                            _cores);
         }
     }
+
+    const bool collect_frequencies = (_proc_type_table[0][MAIN_CORE_PROC] > 0) +
+                                         (_proc_type_table[0][EFFICIENT_CORE_PROC] > 0) +
+                                         (_proc_type_table[0][LP_EFFICIENT_CORE_PROC] > 0) >
+                                     1;
+    auto topology = collect_tbb_core_kind_topology(_cpu_mapping_table,
+                                                   _process_mask,
+                                                   _process_mask_ncpus,
+                                                   collect_frequencies,
+                                                   [](int cpu_id) {
+                                                       std::ifstream freq_file("/sys/devices/system/cpu/cpu" +
+                                                                               std::to_string(cpu_id) +
+                                                                               "/cpufreq/cpuinfo_max_freq");
+                                                       int freq = 0;
+                                                       return freq_file >> freq ? freq : 0;
+                                                   });
+    _tbb_core_kind_presence = std::move(topology.presence);
+    _tbb_frequency_group_counts = std::move(topology.frequency_group_counts);
     std::vector<std::vector<std::string>>().swap(system_info_table);
 
     if (check_valid_cpu() < 0) {

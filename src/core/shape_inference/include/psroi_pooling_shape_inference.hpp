@@ -6,7 +6,6 @@
 
 #include <cmath>
 
-#include "compare.hpp"
 #include "dimension_util.hpp"
 #include "openvino/op/psroi_pooling.hpp"
 #include "openvino/op/roi_pooling.hpp"

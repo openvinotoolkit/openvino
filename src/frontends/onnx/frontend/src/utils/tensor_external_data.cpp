@@ -91,12 +91,12 @@ Buffer<ov::AlignedBuffer> TensorExternalData::load_external_data(const std::file
         OPENVINO_ASSERT(!external_data_stream.fail(), "Failed to open external data file: ", full_path);
 
         external_data_stream.seekg(m_offset, std::ios::beg);
-        external_data_stream.read(read_data->get_ptr<char>(), read_data_length);
+        external_data_stream.read(read_data->data_as<char>(), read_data_length);
         const auto read_valid =
             external_data_stream && static_cast<size_t>(external_data_stream.gcount()) == read_data_length;
         OPENVINO_ASSERT(read_valid, "Failed to read external data from ", full_path);
     }
-    return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(read_data->get_ptr<char>(),
+    return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(read_data->data_as<char>(),
                                                                                   read_data->size(),
                                                                                   read_data);
 }
@@ -114,9 +114,9 @@ Buffer<ov::AlignedBuffer> TensorExternalData::load_external_mem_data() const {
     char* addr_ptr = reinterpret_cast<char*>(m_offset);
     auto aligned_memory = std::make_shared<ov::AlignedBuffer>(m_data_length);
     if (m_data_length > 0) {
-        std::memcpy(aligned_memory->get_ptr<char>(), addr_ptr, m_data_length);
+        std::memcpy(aligned_memory->data_as<char>(), addr_ptr, m_data_length);
     }
-    return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(aligned_memory->get_ptr<char>(),
+    return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(aligned_memory->data_as<char>(),
                                                                                   aligned_memory->size(),
                                                                                   aligned_memory);
 }
