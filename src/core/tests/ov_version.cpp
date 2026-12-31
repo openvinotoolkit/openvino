@@ -122,10 +122,19 @@ TEST_F(VersionTest, ParseVersionWithComplexSuffix) {
     EXPECT_EQ(version.build, 12345);
 }
 
+TEST_F(VersionTest, ParseVersionWithoutBuildNumber) {
+    ov::util::Version version("2024.5.3");
+    EXPECT_EQ(version.major, 2024);
+    EXPECT_EQ(version.minor, 5);
+    EXPECT_EQ(version.patch, 3);
+    EXPECT_EQ(version.tweak, 0);
+    EXPECT_EQ(version.build, 0);
+}
+
 TEST_F(VersionTest, ThrowsOnInvalidFormat) {
     EXPECT_THROW(ov::util::Version("invalid"), ov::Exception);
     EXPECT_THROW(ov::util::Version("2024.5"), ov::Exception);
-    EXPECT_THROW(ov::util::Version("2024.5.0"), ov::Exception);
+    EXPECT_THROW(ov::util::Version("2024.5.0.1"), ov::Exception);
     EXPECT_THROW(ov::util::Version("2024.5.0-"), ov::Exception);
     EXPECT_THROW(ov::util::Version("a.b.c-1-test"), ov::Exception);
     EXPECT_THROW(ov::util::Version("2024.5.0-abc-test"), ov::Exception);
