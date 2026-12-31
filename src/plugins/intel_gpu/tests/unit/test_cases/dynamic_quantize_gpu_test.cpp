@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "intel_gpu/primitives/activation.hpp"
 #include "intel_gpu/primitives/tile.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/layout.hpp"
@@ -209,6 +210,43 @@ public:
         dyn_quan_kernel_id = find_kernel_id("dyn_quan_prim");
     }
 };
+
+TEST_F(dynamic_quantization_gpu_tests, skipped_bf16_quantization_preserves_input) {
+    auto& engine = get_test_engine();
+    const ov::Shape input_shape{1, 1, 1, 128};
+    auto input_mem = engine.allocate_memory({input_shape, data_types::bf16, format::bfyx});
+    std::vector<ov::bfloat16> input_values;
+    for (size_t i = 0; i < input_shape.back(); ++i) {
+        input_values.emplace_back(i % 2 == 0 ? -2.0f : 1.5f);
+    }
+    set_values(input_mem, input_values);
+
+    dynamic_quantize::Attributes attrs;
+    attrs.quantization_dt = data_types::i8;
+    attrs.scale_dt = data_types::f16;
+    attrs.group_sizes = {1, 1, 1, input_shape.back()};
+
+    topology topology(input_layout("input", layout{ov::PartialShape{-1, 1, 1, 128}, data_types::bf16, format::bfyx}),
+                      activation("input_abs", input_info("input"), activation_func::abs),
+                      dynamic_quantize("dyn_quan", input_info("input_abs"), attrs));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true), ov::intel_gpu::dynamic_quantization_threshold(1));
+
+    network network(engine, topology, config);
+    network.set_input_data("input", input_mem);
+    const auto output = network.execute().at("dyn_quan");
+    EXPECT_EQ(output.get_layout().data_type, data_types::bf16);
+
+    const auto abs_inst = network.get_primitive("input_abs");
+    ASSERT_NE(abs_inst, nullptr);
+    EXPECT_EQ(output.get_memory()->buffer_ptr(), abs_inst->output_memory_ptr()->buffer_ptr());
+
+    cldnn::mem_lock<ov::bfloat16, mem_lock_type::read> output_ptr(output.get_memory(), get_test_stream());
+    ASSERT_EQ(output_ptr.size(), input_values.size());
+    for (size_t i = 0; i < input_values.size(); ++i) {
+        EXPECT_EQ(output_ptr[i], ov::bfloat16(std::abs(static_cast<float>(input_values[i]))));
+    }
+}
 
 TEST_F(dynamic_quantization_gpu_tests, static_quantizing_large_size_non_uniform_workgroup) {
     // dispatch_block_num is always aligned to block_num (dynamic_quantize_kernel_opt.cpp),
