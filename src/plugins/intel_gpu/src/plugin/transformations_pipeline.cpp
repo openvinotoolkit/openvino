@@ -159,6 +159,7 @@
 #include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
 #include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
 #include "plugin/transformations/scale_down_gated_mlp_input.hpp"
+#include "plugin/transformations/scale_down_rms_residual_stream.hpp"
 #include "plugin/transformations/disable_fp16_comp_gaussian_topk.hpp"
 #include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
 #include "plugin/transformations/disable_fp16_comp_rms.hpp"
@@ -267,6 +268,7 @@
 #include "transformations/rt_info/keep_const_precision.hpp"
 #include "transformations/smart_reshape/matmul_sr.hpp"
 #include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
+#include "transformations/utils/utils.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/moe.hpp"
@@ -1101,6 +1103,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     bool enableInt8;
     bool unroll_loop = config.get_enable_loop_unrolling();
     auto is_model_quantized = ov::pass::low_precision::LowPrecision::isFunctionQuantized(func);
+    // Before the KV cache is fused, with the ops that ExecutionConfig::apply_model_specific_options checks too.
+    const bool is_llm = ov::op::util::is_large_language_model(*func, [](const std::shared_ptr<ov::Node>& node) {
+        return ov::is_type<ov::op::internal::PagedSparseAttention>(node);
+    });
 
     // call conversion of float types with keep_precision_sensitive_in_fp32 = true
     auto fp_precision_supported = [&](ov::element::Type e) -> bool {
@@ -2098,6 +2104,13 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::pass::ConvertWeightCompressedConv1x1ToMatmul>();
         manager.register_pass<ov::intel_gpu::IncreaseRMSInputPrecision>();
         manager.register_pass<ov::intel_gpu::ClampFP16Output>();
+        // Before ConvertMatMulToFullyConnected: the branches of a residual stream are found as MatMuls.
+        // ActivationsScaling, when enabled, already scales the stream. LLMs keep their streams as they are, as
+        // ExecutionConfig ignores the default activations scale factor of their rt_info. LLMs here are the stateful or
+        // paged-attention ones: a stateless-KV model is treated like any other model in both places.
+        if (infer_precision == ov::element::f16 && !(config.get_activations_scale_factor() > 0.F) && !is_llm) {
+            manager.register_pass<ov::intel_gpu::ScaleDownRMSResidualStream>();
+        }
         manager.register_pass<ov::intel_gpu::ConvertMatMulToFullyConnected>(device_info.supports_immad);
         manager.register_pass<ov::pass::MoveFCReshapeToWeights<ov::intel_gpu::op::FullyConnected>>();
         if (!device_info.supports_immad) {
