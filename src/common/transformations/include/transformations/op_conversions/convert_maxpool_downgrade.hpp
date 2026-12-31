@@ -29,6 +29,7 @@ public:
 /**
  * @ingroup ov_transformation_common_api
  * @brief ConvertMaxPool14ToMaxPool8 converts v14::MaxPool into v8::MaxPool.
+ * CEIL_TORCH uses FLOOR with adjusted end padding so that indices refer to the original input.
  */
 class ov::pass::ConvertMaxPool14ToMaxPool8 : public ov::pass::MatcherPass {
 public:

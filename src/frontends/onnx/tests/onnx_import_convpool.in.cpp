@@ -23,9 +23,9 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "onnx_utils.hpp"
-#include "openvino/op/max_pool.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
 #include "openvino/op/util/framework_node.hpp"
+#include "openvino/op/util/max_pool_base.hpp"
 
 using namespace ov;
 using namespace ov::frontend::onnx::tests;
@@ -459,11 +459,20 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_average_pool_2d_ceil_last_window_start
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_max_pool_2d_padded_ceil_indices) {
+    const auto model = convert_model("max_pool_2d_padded_ceil_indices.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f});
+    test_case.add_expected_output<float>(Shape{1, 1, 2, 2}, {1.f, 3.f, 9.f, 11.f});
+    test_case.add_expected_output<int64_t>(Shape{1, 1, 2, 2}, {1, 3, 9, 11});
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_max_pool_empty_auto_pad) {
     const auto model = convert_model("max_pool_empty_auto_pad.onnx");
 
     for (const auto& op : model->get_ops()) {
-        if (const auto max_pool = ov::as_type_ptr<op::v8::MaxPool>(op)) {
+        if (const auto max_pool = ov::as_type_ptr<op::util::MaxPoolBase>(op)) {
             EXPECT_EQ(max_pool->get_auto_pad(), op::PadType::EXPLICIT);
             return;
         }

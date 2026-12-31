@@ -2,15 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "common_test_utils/ov_tensor_utils.hpp"
-#include "shared_test_classes/base/ov_subgraph.hpp"
 #include "shared_test_classes/single_op/pooling.hpp"
 
-#include "openvino/op/parameter.hpp"
-#include "openvino/op/constant.hpp"
-#include "openvino/op/result.hpp"
+#include <numeric>
+
+#include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/avg_pool.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/max_pool.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/result.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
 
 namespace {
 using ov::test::InputShape;
@@ -72,7 +74,9 @@ protected:
         std::shared_ptr<ov::Node> poolInput = params[0];
 
         std::shared_ptr<ov::Node> pooling;
-        if (ov::test::utils::PoolingTypes::MAX == poolType) {
+        if (poolType == ov::test::utils::PoolingTypes::MAX && roundingType == ov::op::RoundingType::CEIL_TORCH) {
+            pooling = std::make_shared<ov::op::v14::MaxPool>(poolInput, stride, ov::Strides(stride.size(), 1), padBegin, padEnd, kernel, roundingType, padType);
+        } else if (ov::test::utils::PoolingTypes::MAX == poolType) {
             pooling = std::make_shared<ov::op::v1::MaxPool>(poolInput, stride, padBegin, padEnd, kernel, roundingType, padType);
         } else if (roundingType == ov::op::RoundingType::CEIL_TORCH) {
             pooling = std::make_shared<ov::op::v16::AvgPool>(poolInput,
@@ -101,6 +105,33 @@ protected:
 };
 
 TEST_P(PoolingLayerGPUTest, Inference) {
+    run();
+}
+
+class DilatedMaxPoolGPUTest : public ov::test::SubgraphBaseTest {
+protected:
+    void generate_inputs(const std::vector<ov::Shape>& shapes) override {
+        ov::Tensor data(ov::element::f32, shapes.at(0));
+        auto* values = data.data<float>();
+        std::iota(values, values + data.get_size(), 0.f);
+        inputs = {{function->get_parameters().at(0), data}};
+    }
+};
+
+TEST_F(DilatedMaxPoolGPUTest, smoke_CeilTorchPaddedIndices) {
+    targetDevice = ov::test::utils::DEVICE_GPU;
+    const ov::Shape shape{1, 1, 6, 6};
+    init_input_shapes({InputShape{{}, {shape}}});
+    auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto pool = std::make_shared<ov::op::v14::MaxPool>(data,
+                                                       ov::Strides{2, 2},
+                                                       ov::Strides{4, 4},
+                                                       ov::Shape{3, 3},
+                                                       ov::Shape{0, 0},
+                                                       ov::Shape{2, 2},
+                                                       ov::op::RoundingType::CEIL_TORCH);
+    // The first window starts at (-3, -3), but dilation puts its last sample at (1, 1).
+    function = std::make_shared<ov::Model>(pool->outputs(), ov::ParameterVector{data});
     run();
 }
 
@@ -305,6 +336,20 @@ INSTANTIATE_TEST_SUITE_P(smoke_MaxPool_GPU_4D, PoolingLayerGPUTest,
                             ::testing::ValuesIn(inputShapes4D),
                             ::testing::ValuesIn(inpOutPrecision)),
                         PoolingLayerGPUTest::getTestCaseName);
+
+// Check both outputs. A leading pad of one exposes shifted indices, while a pad of four
+// produces empty windows that must still write the minimum value and the plane's first index.
+const std::vector<ov::test::poolSpecificParams> paramsMaxCeilTorch4D = {
+    {ov::test::utils::PoolingTypes::MAX, {2, 2}, {2, 2}, {1, 1}, {0, 0}, ov::op::RoundingType::CEIL_TORCH, ov::op::PadType::EXPLICIT, false},
+    {ov::test::utils::PoolingTypes::MAX, {2, 2}, {2, 2}, {4, 4}, {0, 0}, ov::op::RoundingType::CEIL_TORCH, ov::op::PadType::EXPLICIT, false},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_MaxPool_CeilTorch_Indices_GPU_4D,
+                         PoolingLayerGPUTest,
+                         ::testing::Combine(::testing::ValuesIn(paramsMaxCeilTorch4D),
+                                            ::testing::Values(InputShape{{}, {{1, 1, 3, 3}}}, InputShape{{}, {{2, 2, 3, 3}}}),
+                                            ::testing::ValuesIn(inpOutPrecision)),
+                         PoolingLayerGPUTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_AvgPool_GPU_4D, PoolingLayerGPUTest,
                         ::testing::Combine(

@@ -435,6 +435,7 @@ public:
                                                                                         ov::op::v11::Interpolate,
                                                                                         v1::MaxPool,
                                                                                         v8::MaxPool,
+                                                                                        ov::op::v14::MaxPool,
                                                                                         op::util::PadBase,
                                                                                         v1::ReduceMax,
                                                                                         v1::ReduceMin,
