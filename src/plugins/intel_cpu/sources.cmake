@@ -15,6 +15,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/cache/lru_cache.h
     ${CPU_SRC_DIR}/cache/multi_cache.cpp
     ${CPU_SRC_DIR}/cache/multi_cache.h
+    ${CPU_SRC_DIR}/cgroup_cpu_quota.cpp
+    ${CPU_SRC_DIR}/cgroup_cpu_quota.hpp
     ${CPU_SRC_DIR}/compiled_model.cpp
     ${CPU_SRC_DIR}/compiled_model.h
     ${CPU_SRC_DIR}/config.cpp

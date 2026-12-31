@@ -15,6 +15,17 @@ namespace {
 
 #ifdef __linux__
 
+TEST(LinuxCpuMapTests, NumaLookupUsesProcessorIdsAfterAffinityFiltering) {
+    std::vector<std::vector<int>> rows = {{1, 0, 0, 0, MAIN_CORE_PROC, 0, NOT_USED},
+                                          {7, 1, 0, 1, MAIN_CORE_PROC, 1, NOT_USED}};
+    rows.swap(cpu_info()._cpu_mapping_table);
+    EXPECT_EQ(0, get_numa_node_id(1));
+    EXPECT_EQ(1, get_numa_node_id(7));
+    EXPECT_EQ(-1, get_numa_node_id(0));
+    EXPECT_EQ(-1, get_numa_node_id(-1));
+    rows.swap(cpu_info()._cpu_mapping_table);
+}
+  
 TEST(LinuxTbbCoreKindTopology, CountsPcoreWhenOnlySmtSiblingIsAllowed) {
     const std::vector<std::vector<int>> cpu_mapping_table = {
         {0, 0, 0, 0, MAIN_CORE_PROC, 0, NOT_USED},
