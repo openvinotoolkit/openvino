@@ -63,7 +63,8 @@ public:
     // v2: added the compile-time runtime tag (rt=) to partition OCL/ZE blobs.
     // v3: custom primitives persist dispatch rules and their shape-inference operation.
     // v4: rope primitive persists config.cos_sin_ndims.
-    // v5: serialized condition::branch inputs by dependency index with external and internal ids.
+    // v5: serialized condition::branch inputs by dependency index with external and internal ids,
+    //     and multiclass_nms persists has_roisnum.
     static constexpr uint32_t runtime_requirements_version = 5;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
