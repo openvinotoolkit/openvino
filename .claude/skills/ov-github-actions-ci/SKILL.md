@@ -88,7 +88,9 @@ For framework syntax, use the official [GitHub Actions documentation](https://do
 * **Caches** — GHA cache (`actions/cache`, ≤10 GB) for small deps; shared drive (`/mount/...`, e.g.
   `PIP_CACHE_PATH: /mount/caches/pip/linux`) for large assets on Linux self-hosted; `sccache` → Azure
   Blob for C/C++ build cache (needs `SCCACHE_AZURE_*` env + `CMAKE_*_COMPILER_LAUNCHER: sccache` +
-  `SCCACHE_AZURE_KEY_PREFIX`).
+  `SCCACHE_AZURE_KEY_PREFIX`). `torch.hub` / torchvision weight downloads on `aks-*` jobs set
+  `TORCH_HOME` (`/mount/caches/huggingface/torch` on Linux, `C:/mount/caches/huggingface/torch` on
+  Windows); see [caches.md](../../../docs/dev/ci/github_actions/caches.md).
 * **Artifacts** — `Build` job packs and uploads; test jobs `needs: Build` and download. Follow the
   existing `store_artifacts`/`restore_artifacts` actions and artifact-name conventions in the workflow.
 * **`timeout-minutes`** — always set a sensible per-job timeout.

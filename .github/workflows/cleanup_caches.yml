@@ -54,7 +54,12 @@ jobs:
       - name: Cleanup cache
         run: |
           echo "Delete cache files if they have not been used in over 30 days"
-          [ ! -z "${HF_CACHE_PATH}" ] && find ${HF_CACHE_PATH} ! -type d -atime +30 -delete
+          # Keep TORCH_HOME intact. torch.hub treats an existing repo directory as a
+          # complete checkout, so deleting only the files inside it would be a false hit.
+          # -delete implies -depth, which breaks -prune, so remove files with rm.
+          [ ! -z "${HF_CACHE_PATH}" ] && find "${HF_CACHE_PATH}" \
+            \( -path "${HF_CACHE_PATH}/torch" -o -path "${HF_CACHE_PATH}/torch/*" \) -prune \
+            -o ! -type d -atime +30 -exec rm -f {} +
 
       - name: Post-Collecting Cache Info
         run: |
@@ -109,9 +114,12 @@ jobs:
       - name: Cleanup cache
         run: |
           Write-Host "Delete cache files if they have not been used in over 30 days"
+          # Keep TORCH_HOME intact. torch.hub treats an existing repo directory as a
+          # complete checkout, so deleting only the files inside it would be a false hit.
           $cutoff = (Get-Date).AddDays(-30)
+          $torchPrefix = (Join-Path $env:HF_CACHE_PATH "torch") + [IO.Path]::DirectorySeparatorChar
           Get-ChildItem -Path "$env:HF_CACHE_PATH" -Recurse -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.LastAccessTime -lt $cutoff } |
+            Where-Object { $_.LastAccessTime -lt $cutoff -and -not $_.FullName.StartsWith($torchPrefix, [StringComparison]::OrdinalIgnoreCase) } |
             Remove-Item -Force -ErrorAction SilentlyContinue
 
       - name: Post-Collecting Cache Info

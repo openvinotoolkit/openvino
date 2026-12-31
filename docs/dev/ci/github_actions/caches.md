@@ -160,6 +160,32 @@ model test downloaded, keeping entries that existed before the test, to limit di
 It refuses to run unless `HF_HUB_CACHE`, after resolving `..` and
 symlinks, is inside `RUNNER_TEMP`, so the proxy and shared caches are never cleared.
 
+### Torch Hub cache
+
+`torch.hub` downloads, including torchvision weights loaded through
+`torch.hub.load_state_dict_from_url`, are not served by the Hugging Face proxy.
+Jobs that run those tests on `aks-*` runners set `TORCH_HOME` so the files land
+on the shared drive. `torch.hub` stores them under `$TORCH_HOME/hub`.
+
+* PyTorch Models tests in
+  [`job_pytorch_models_tests.yml`](./../../../../.github/workflows/job_pytorch_models_tests.yml)
+  run on `aks-linux-*`. They download torchvision weights with
+  `get_model(..., weights="DEFAULT")` and call `torch.hub.load` for keypoint
+  detectors. `TORCH_HOME` is `/mount/caches/huggingface/torch` on Linux and
+  `C:/mount/caches/huggingface/torch` when `runner.os` is not Linux.
+* NPU Models tests in
+  [`job_npu_tests.yml`](./../../../../.github/workflows/job_npu_tests.yml)
+  run on `aks-win-*`. The torchvision entries in `test_npu_models.py` download
+  the same way. `TORCH_HOME` is `C:/mount/caches/huggingface/torch`.
+  The platform legs run in parallel and share that directory. `torch.hub` does
+  not lock downloads, and on Windows replacing an existing file truncates it, so
+  each leg takes an exclusive `download.lock` and downloads those checkpoints
+  before the tests. Later legs wait, then find the files already present.
+
+The monthly Hugging Face cleanup deletes files and leaves directories.
+`torch.hub.load` treats an existing repo directory as a complete checkout, so
+the Linux and Windows Hugging Face cleanup jobs skip `$HF_CACHE_PATH/torch`.
+
 ### Remote Storage Compiler Cache
 
 Builds can share compiled objects through ccache's remote storage on the shared drive
