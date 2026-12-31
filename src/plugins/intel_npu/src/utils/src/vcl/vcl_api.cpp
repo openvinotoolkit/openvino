@@ -4,7 +4,9 @@
 
 #include "intel_npu/utils/vcl/vcl_api.hpp"
 
+#include <filesystem>
 #include <stdexcept>
+#include <system_error>
 
 #include "openvino/core/except.hpp"
 #include "openvino/util/file_util.hpp"
@@ -18,7 +20,18 @@ VCLLoader::VCLLoader() : _logger("VCLLoader", Logger::global().level()) {
                     "Cannot load the VCL compiler library: the directory of the OpenVINO runtime library is unknown");
 
     try {
-        const auto libpath = ov::util::make_plugin_library_name(libraryDir, baseName);
+        auto libpath = ov::util::make_plugin_library_name(libraryDir, baseName);
+#ifdef __linux__
+        // Some distributions package the loader outside the plugin directory.
+        // Keep a colocated library authoritative, including its load errors.
+        std::error_code statusError;
+        const auto status = std::filesystem::symlink_status(libpath, statusError);
+        if (status.type() == std::filesystem::file_type::not_found &&
+            (!statusError || statusError == std::errc::no_such_file_or_directory)) {
+            _logger.debug("Colocated VCL compiler library is missing; use the standard dynamic loader search path");
+            libpath = libpath.filename();
+        }
+#endif
         _logger.debug("Try to load: %s", ov::util::path_to_string(libpath).c_str());
         this->lib = ov::util::load_shared_object(libpath);
     } catch (const std::runtime_error& error) {
