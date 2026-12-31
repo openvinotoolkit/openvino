@@ -1,5 +1,5 @@
-# vLLM test dependencies, installed only by their own CI job: vllm-cpu needs numpy>=2, which conflicts with the
-# other test requirements, and brings its own torch. Bump vllm-cpu only after re-running the vLLM tests.
+# vllm-cpu needs numpy>=2 and pins torch 2.13; keep this validated stack isolated
+# until a torch 2.15-compatible release is available and the vLLM tests are rerun.
 --extra-index-url https://download.pytorch.org/whl/cpu
 vllm-cpu==0.28.0
 

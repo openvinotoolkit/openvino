@@ -19,24 +19,24 @@ End-to-end procedure for bumping the PyTorch version used by OpenVINO layer test
 Before editing anything, confirm with the user:
 
 - Target versions for `torch`, `torchvision`:
-  - `torchvision` minor = torch minor **+ 15** — e.g. torch `2.9.0` ↔ torchvision `0.24.0`, torch `2.12.0` ↔ torchvision `0.27.0`. Always confirm against the official release matrix.
+  - Choose `torchvision` using its official release notes and wheel metadata, rather than assuming a fixed minor-version offset. See [Learnings](#learnings).
   - `torchaudio` is **not** pinned by [tests/requirements_pytorch](../../../tests/requirements_pytorch): it is unused by these tests and PyTorch removed it from the official installation instructions starting with the 2.8 release. **Do not re-add it.** If a future task genuinely needs torchaudio, note that it is in a maintenance phase and its latest release can lag torch by one or more minors (e.g. torch `2.12.0` ↔ torchaudio `2.11.0`), so `torchaudio==<torch version>` may not exist — look up the latest available wheel at `https://download.pytorch.org/whl/cpu/torchaudio/`. Recent torchaudio wheels carry **no** `Requires-Dist: torch` pin, so a slightly older torchaudio installs cleanly alongside a newer torch.
 - Whether [tests/model_hub_tests/pytorch/envs/compile_gptq.txt](../../../tests/model_hub_tests/pytorch/envs/compile_gptq.txt) (pinned at `torch==2.3.1`, `torchaudio==2.3.1` for auto-gptq) should be touched. **Default: leave it alone.**
 - Both the default TorchScript path **and** `PYTORCH_TRACING_MODE=EXPORT` (FX) path must be validated. Skip the FX run only if the user explicitly opts out.
 
 ## Step 1: Update Version Pins
 
-Edit the following files. Keep `~=` style in `constraints.txt`, exact `==` in `requirements_*`. `A.B` is the torchvision version (torch minor + 15):
+Edit the following files, preserving the existing exact `==` pins. `A.B.C` is the verified compatible torchvision version:
 
-- [tests/constraints.txt](../../../tests/constraints.txt) — `torch~=X.Y.0`, `torchvision~=A.B.0` (constraints.txt does not pin torchaudio)
-- [tests/requirements_pytorch](../../../tests/requirements_pytorch) — `torch==X.Y.0`, `torchvision==A.B.0` (no torchaudio — see Step 0)
-- `tests/model_hub_tests/pytorch/envs/*.txt` — bump in lockstep **except** `compile_gptq.txt` unless the user confirms.
+- [tests/constraints.txt](../../../tests/constraints.txt) — `torch==X.Y.0`, `torchvision==A.B.C` (constraints.txt does not pin torchaudio)
+- [tests/requirements_pytorch](../../../tests/requirements_pytorch) — `torch==X.Y.0`, `torchvision==A.B.C` (no torchaudio — see Step 0)
+- Check other test workflows and `tests/model_hub_tests/pytorch/envs/*.txt` for explicit pins; leave `compile_gptq.txt` alone unless the user confirms.
 
 Install into the active environment:
 
 ```bash
 pip3 install --index-url https://download.pytorch.org/whl/cpu --upgrade \
-    torch==X.Y.0 torchvision==A.B.0
+    torch==X.Y.0 torchvision==A.B.C
 ```
 
 ## Step 2: Run the Layer Tests in Parallel
@@ -45,7 +45,7 @@ Always test against a freshly built `openvino_pytorch_frontend`. A site-wide ins
 
 ```bash
 cd "$OV_REPO/tests/layer_tests"
-export PYTHONPATH="$OV_BUILD_BIN/python"
+export PYTHONPATH="$OV_BUILD_BIN/python:$OV_REPO/tools/ovc"
 export LD_LIBRARY_PATH="$OV_BUILD_BIN"
 export TEST_DEVICE=CPU TEST_PRECISION=FP32
 ```
@@ -227,6 +227,10 @@ The pre-commit hook runs `clang-format` and may amend `src/frontends/pytorch/src
 - Test markers are filterable but not enforced — a class marked only `precommit_torch_export` still runs under TS if pytest is invoked without `-m`. Use marker-filtered invocations from Step 2; reserve inline `pytest.skip` for genuinely dual-marked tests.
 - New TS op_table aliases/registrations are easy to leave untested: their tests are frequently marked `precommit_fx_backend` only. Always add `precommit` + `nightly` so the TorchScript job covers them (see Buckets A/B).
 - `pytest -n auto` requires `pytest-xdist` (in `tests/requirements_pytorch`); confirm it is installed in the active env.
-- `torchvision` minor = torch minor **+ 15** (`torch 2.9` ↔ `torchvision 0.24`, `torch 2.12` ↔ `torchvision 0.27`). Double-check the official release matrix before pinning.
 - In `tests/requirements_pytorch`, place `--extra-index-url https://download.pytorch.org/whl/cpu` **before** the `torch==` and `torchvision==` lines so the PyTorch CPU index is available when pip resolves those packages. The line order matters for some pip-based tooling even though pip applies the option globally once parsed.
 - `torchaudio` is intentionally **not** in `requirements_pytorch` (unused; dropped from PyTorch's official install since 2.8). Do not re-add it. If you ever must, note it is in a maintenance phase and lags torch (`torch 2.12.0` ↔ `torchaudio 2.11.0`), so pinning `torchaudio==<torch version>` blindly causes a CI install failure (`No matching distribution found for torchaudio==X.Y.0`) — look up the latest available wheel.
+
+## Learnings
+
+- PyTorch and torchvision no longer have a fixed minor-version offset: torchvision 0.29.2 declares `torch>=2.14`, including 2.15. Check release notes and wheel metadata instead of deriving the version.
+- The model-hub GPTQ test downgrades torch and installs torchaudio 2.3.1, which requires torch 2.3.1. Remove that torchaudio and restore the shared PyTorch requirements and a compatible MoE stack before subsequent non-legacy tests; Optimum 1.27 imports a private ONNX helper absent from newer torch versions.

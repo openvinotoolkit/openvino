@@ -43,7 +43,7 @@ class TestAliases(PytorchLayerTest):
                                   "aten::select",
                                   "aten::copy_"],
                    ie_device, precision, ir_version,
-                   fx_kind=["aten.clone.default", "aten.select.int", "aten.fill_.Tensor"])
+                   fx_kind=["aten.clone.default", "aten.select.int", "aten.fill_"])
 
     @pytest.mark.nightly
     @pytest.mark.precommit
@@ -63,7 +63,7 @@ class TestAliases(PytorchLayerTest):
                                        "aten::copy_",
                                        "prim::Loop"],
                    ie_device, precision, ir_version, freeze_model=False,
-                   fx_kind=["aten.clone.default", "aten.select.int", "aten.fill_.Tensor"])
+                   fx_kind=["aten.clone.default", "aten.select.int", "aten.fill_"])
 
 
 class TestAliasSchema(PytorchLayerTest):
