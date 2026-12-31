@@ -228,7 +228,14 @@ TEST_P(TopKLayerCPUTest, CompareWithRefs) {
     CheckPluginRelatedResults(compiledModel, "TopK");
 }
 
-class TopKLayerInvalidK : public TopKLayerCPUTest {};
+class TopKLayerInvalidK : public TopKLayerCPUTest {
+protected:
+    // There is no valid result to compare with, and the reference implementation reads out of bounds when K exceeds
+    // the axis dimension.
+    std::vector<ov::Tensor> calculate_refs() override {
+        return {};
+    }
+};
 
 TEST_P(TopKLayerInvalidK, CompareWithRefsNegative) {
     bool exception_caught = false;
@@ -420,6 +427,24 @@ INSTANTIATE_TEST_SUITE_P(
                                           ::testing::Values(ElementType::dynamic),
                                           ::testing::Values(ElementType::dynamic),
                                           ::testing::Values(InputShape{{}, {{21, 21, 21, 21}}})),
+                       ::testing::Values(CPUSpecificParams({nchw, x}, {nchw, nchw}, {}, {})),
+                       ::testing::Values(additionalConfig[0])),
+    TopKLayerCPUTest::getTestCaseName);
+
+// The input is empty along the TopK axis, so any K >= 1 exceeds the axis dimension and must be rejected
+// rather than leave the output unwritten.
+INSTANTIATE_TEST_SUITE_P(
+    smoke_TopK_negative_empty_axis,
+    TopKLayerInvalidK,
+    ::testing::Combine(::testing::Combine(::testing::Values(1),
+                                          ::testing::Values(0),
+                                          ::testing::Values(SortMode::MAX),
+                                          ::testing::Values(std::tuple<SortType, bool>{SortType::SORT_VALUES, false}),
+                                          ::testing::Values(ElementType::f32),
+                                          ::testing::Values(ElementType::dynamic),
+                                          ::testing::Values(ElementType::dynamic),
+                                          ::testing::Values(InputShape{{}, {{0, 21, 21, 21}}},
+                                                            InputShape{{{0, 21}, 21, 21, 21}, {{0, 21, 21, 21}}})),
                        ::testing::Values(CPUSpecificParams({nchw, x}, {nchw, nchw}, {}, {})),
                        ::testing::Values(additionalConfig[0])),
     TopKLayerCPUTest::getTestCaseName);
