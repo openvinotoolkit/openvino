@@ -865,20 +865,37 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModel_v2) {
                           fence);
 
     npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
-    npu_vm_runtime_create_execution_context_params_t createContextParams;
+    npu_vm_runtime_create_execution_context_params_t createContextParams{};
     createContextParams.commandQueue = nullptr;
     createContextParams.ctx = initStruct->getContext();
     createContextParams.device = initStruct->getDevice();
     createContextParams.graphDdiTableExt = graphDdiTableExt;
     createContextParams.commandQueueDdiTableExt = commandQueueDdiTableExt;
+    constexpr auto invalid = NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
+    EXPECT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(nullptr, &createContextParams, &executionContextHandle), invalid);
+    EXPECT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, nullptr, &executionContextHandle), invalid);
+    EXPECT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, nullptr), invalid);
+    EXPECT_EQ(executionContextHandle, nullptr);
     ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &executionContextHandle),
               NPU_VM_RUNTIME_RESULT_SUCCESS);
     ASSERT_NE(executionContextHandle, nullptr);
 
     auto execParams =
         buildExecParams_v2(inputArgs, outputArgs, commandQueue, /*pConfig*/ nullptr, executionContextHandle);
+    const auto checkRequired = [&](const auto& operation, auto params) {
+        EXPECT_EQ(operation(nullptr, &params), invalid);
+        EXPECT_EQ(operation(handle, nullptr), invalid);
+        params.executionContext = nullptr;
+        EXPECT_EQ(operation(handle, &params), invalid);
+    };
+    npu_vm_runtime_predict_output_shape_params_t2 prediction{};
+    prediction.executionContext = executionContextHandle;
+    checkRequired(fntbl.npuVMRuntimePredictOutputShape2, prediction);
+    checkRequired(fntbl.npuVMRuntimeExecute2, execParams);
+    checkRequired(fntbl.npuVMRuntimeHostSync, execParams);
     EXPECT_EQ(fntbl.npuVMRuntimeExecute2(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
     EXPECT_EQ(fntbl.npuVMRuntimeHostSync(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(executionContextHandle), NPU_VM_RUNTIME_RESULT_SUCCESS);
 
     // TODO: dump output to check accuracy once more models are supported
     EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);

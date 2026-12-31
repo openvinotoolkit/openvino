@@ -8,6 +8,7 @@
 #include "npu_bytecode_utils/network_description.hpp"
 #include "utils/network_metadata.hpp"
 #include "utils/parameters.hpp"
+#include "utils/recording.hpp"
 #include "vm_runtime/virtual_machine.h"
 
 #include <ze_command_queue_npu_ext.h>
@@ -784,7 +785,6 @@ npuVMRuntimeExecute2(npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_execute_pa
         return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
     }
 
-    bool recordingRequired = true;
     try {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
         const bool useInternalCmdQueue = pParams->commandQueue == nullptr;
@@ -801,55 +801,15 @@ npuVMRuntimeExecute2(npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_execute_pa
         // checks whether the command list needs to be recorded or not.
         // If the command list is already recorded, we can skip the recording step
         // and directly submit the recorded command list for execution.
-        recordingRequired = npu_vm_host_code_execution_required(engine, pParams);
-        auto result = NPU_VM_RUNTIME_RESULT_SUCCESS;
-        if (recordingRequired) {
-            if (npu_vm_reset_state(engine, /*resetExecutionContext=*/true) == NPU_VM_SUCCESS) {
-                if (npu_vm_infer2(engine, pParams) != NPU_VM_SUCCESS) {
-                    NPU_VM_LOG_ERROR("Inference failed for the given parameters");
-                    result = NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-                }
-            } else {
-                NPU_VM_LOG_ERROR("Failed to reset engine state before inference");
-                result = NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-            }
-        } else {
-            // submit recorded command lists
-            if (npu_vm_submit_recorded_command_lists(engine, pParams) != NPU_VM_SUCCESS) {
-                NPU_VM_LOG_ERROR("Failed to submit recorded command lists for the given parameters");
-                result = NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-            }
-        }
-
-        if (useInternalCmdQueue) {
-            // reset command queue handle
-            pParams->commandQueue = nullptr;
-        }
-
-        if (result != NPU_VM_RUNTIME_RESULT_SUCCESS) {
-            return result;
-        }
-
+        return intel_npu::vm::executeCommandLists(
+                *pParams, npu_vm_host_code_execution_required(engine, pParams), useInternalCmdQueue,
+                [engine] { return npu_vm_reset_state(engine, true); },
+                [engine, pParams] { return npu_vm_infer2(engine, pParams); },
+                [engine, pParams] { return npu_vm_submit_recorded_command_lists(engine, pParams); });
     } catch (const std::exception& e) {
         NPU_VM_LOG_ERROR("Exception while executing model: {}", e.what());
         return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
     }
-
-    if (recordingRequired) {
-        // Reset dirty bits for all input and output memrefs after execution
-        // for avoiding unnecessary commandlist recording
-        for (uint32_t i = 0; i < pParams->numOfInputs; ++i) {
-            auto memRef = reinterpret_cast<npu_vm_runtime_mem_ref*>(pParams->pInputs[i]);
-            memRef->resetDirtyBits();
-        }
-
-        for (uint32_t i = 0; i < pParams->numOfOutputs; ++i) {
-            auto memRef = reinterpret_cast<npu_vm_runtime_mem_ref*>(pParams->pOutputs[i]);
-            memRef->resetDirtyBits();
-        }
-    }
-
-    return NPU_VM_RUNTIME_RESULT_SUCCESS;
 }
 
 DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL

@@ -144,22 +144,49 @@ TEST_F(VirtualMachineBufferManagerTest, CreateMultipleBuffers) {
     EXPECT_NE(handle1, handle2);
 }
 
-TEST_F(VirtualMachineBufferManagerTest, CreateZeroSizeThrows) {
-    EXPECT_THROW(manager.create(0), std::invalid_argument);
+struct AllocationBoundary {
+    enum class Result { invalidSize, success, exhausted };
+    const char* name;
+    size_t budget;
+    size_t used;
+    size_t requested;
+    Result result;
+};
+
+class BufferAllocationBoundaryTest : public ::testing::TestWithParam<AllocationBoundary> {};
+
+TEST_P(BufferAllocationBoundaryTest, Create) {
+    const auto& param = GetParam();
+    BufferManager manager(param.budget, makeHostAllocator());
+    if (param.used != 0) {
+        manager.create(param.used);
+    }
+    switch (param.result) {
+    case AllocationBoundary::Result::invalidSize:
+        EXPECT_THROW(manager.create(param.requested), std::invalid_argument);
+        break;
+    case AllocationBoundary::Result::success:
+        EXPECT_NO_THROW(manager.create(param.requested));
+        break;
+    case AllocationBoundary::Result::exhausted:
+        EXPECT_THROW(manager.create(param.requested), std::bad_alloc);
+        break;
+    }
+    const auto allocated = param.result == AllocationBoundary::Result::success ? param.requested : 0;
+    EXPECT_EQ(manager.getCurrentMemorySize(), param.used + allocated);
 }
 
-TEST_F(VirtualMachineBufferManagerTest, CreateExactlyMaximumSizeSucceeds) {
-    EXPECT_NO_THROW(manager.create(DEFAULT_MAX_MEMORY));
-}
+constexpr AllocationBoundary allocationBoundaries[] = {
+    {"ZeroSize", 1024, 0, 0, AllocationBoundary::Result::invalidSize},
+    {"ExactLimit", 1024, 0, 1024, AllocationBoundary::Result::success},
+    {"OverLimit", 1024, 0, 1025, AllocationBoundary::Result::exhausted},
+    {"CumulativeOverLimit", 1024, 512, 513, AllocationBoundary::Result::exhausted},
+};
 
-TEST_F(VirtualMachineBufferManagerTest, CreateExceedingMaximumSizeThrows) {
-    EXPECT_THROW(manager.create(DEFAULT_MAX_MEMORY + 1), std::bad_alloc);
-}
-
-TEST_F(VirtualMachineBufferManagerTest, CreateCumulativeExceedingMaximumSizeThrows) {
-    manager.create(DEFAULT_MAX_MEMORY / 2);
-    EXPECT_THROW(manager.create(DEFAULT_MAX_MEMORY / 2 + 1), std::bad_alloc);
-}
+INSTANTIATE_TEST_SUITE_P(VirtualMachine,
+                         BufferAllocationBoundaryTest,
+                         ::testing::ValuesIn(allocationBoundaries),
+                         [](const ::testing::TestParamInfo<AllocationBoundary>& info) { return info.param.name; });
 
 TEST_F(VirtualMachineBufferManagerTest, CreateAfterDeleteFitsWithinMaximumSize) {
     auto handle = manager.create(DEFAULT_MAX_MEMORY);
@@ -432,6 +459,32 @@ TEST(VirtualMachineBufferManagerArenaTest, RecycleReusesDeviceMemoryAcrossRounds
     EXPECT_EQ(counters.live, slabsAfterFirst);
 }
 
+TEST(VirtualMachineBufferManagerArenaTest, AlternatingSizesStayWithinWarmAllocation) {
+    AllocCounters counters;
+    {
+        BufferManager manager(DEFAULT_BUFFER_MEMORY_LIMIT_BYTES, makeCountingArena(counters));
+        manager.create(kPage);
+        manager.recycle();
+        const auto warm = counters.allocCalls;
+        ASSERT_GT(warm, 0);
+        for (int round = 0; round < 20; ++round) {
+            SCOPED_TRACE(round);
+            for (size_t bytes : {kPage / 4, kPage, kPage / 2, kPage / 4}) {
+                const auto parent = manager.create(bytes);
+                const auto view = manager.createFromBuffer(parent, 1, bytes - 1);
+                EXPECT_EQ(manager.getCurrentMemorySize(), bytes);
+                manager.recycle();
+                EXPECT_FALSE(manager.exists(parent));
+                EXPECT_FALSE(manager.exists(view));
+                EXPECT_EQ(manager.getCurrentMemorySize(), 0u);
+                EXPECT_EQ(counters.allocCalls, warm);
+                EXPECT_EQ(counters.live, warm);
+            }
+        }
+    }
+    EXPECT_EQ(counters.live, 0);
+}
+
 TEST(VirtualMachineBufferManagerArenaTest, RecycleRetainsUnderlyingSlabsForReuse) {
     AllocCounters counters;
     BufferManager manager(DEFAULT_BUFFER_MEMORY_LIMIT_BYTES, makeCountingArena(counters));
@@ -514,22 +567,31 @@ TEST(VirtualMachineBufferManagerLeafTest, RecycleDeallocatesOwnedBuffersWithLeaf
     for (int round = 0; round < 5; ++round) {
         manager.create(/*size=*/64);
         manager.create(/*size=*/64);
+        ASSERT_EQ(counters.live, 2);
         manager.recycle();
         EXPECT_EQ(counters.live, 0);
+        EXPECT_EQ(manager.getCurrentMemorySize(), 0u);
     }
-}
 
-TEST(VirtualMachineBufferManagerLeafTest, RecycleDeallocatesOwnedBuffersWithLeafAllocator2) {
-    AllocCounters counters;
-    BufferManager manager(DEFAULT_BUFFER_MEMORY_LIMIT_BYTES, AnyAllocator{CountingLeaf{&counters}});
-
-    manager.create(/*size=*/64);
-    manager.create(/*size=*/128);
-    ASSERT_EQ(counters.live, 2);
-
-    manager.recycle();
-    EXPECT_EQ(counters.live, 0);
-    EXPECT_EQ(manager.getCurrentMemorySize(), 0u);
+    std::array<uint8_t, 4> external = {1, 2, 3, 4};
+    const auto expected = external;
+    for (const size_t size : {128u, 512u, 32u, 256u, 64u}) {
+        SCOPED_TRACE(size);
+        manager.create(64);
+        manager.create(size);
+        ASSERT_EQ(counters.live, 2);
+        ASSERT_EQ(manager.getCurrentMemorySize(), 64u + size);
+        const auto borrowed = manager.createFromMemory(external.data(), external.size(), Permission::Read);
+        const auto view = manager.createFromBuffer(borrowed, 1, 2);
+        ASSERT_TRUE(manager.exists(view));
+        ASSERT_EQ(counters.live, 2);
+        manager.recycle();
+        EXPECT_FALSE(manager.exists(view));
+        EXPECT_FALSE(manager.exists(borrowed));
+        EXPECT_EQ(external, expected);
+        EXPECT_EQ(counters.live, 0);
+        EXPECT_EQ(manager.getCurrentMemorySize(), 0u);
+    }
 }
 
 TEST(VirtualMachineBufferManagerLeafTest, DestructorDeallocatesOwnedBuffersWithLeafAllocator) {
