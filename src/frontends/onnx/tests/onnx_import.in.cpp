@@ -39,6 +39,7 @@
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/elu.hpp"
+#include "openvino/op/interpolate.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/prelu.hpp"
@@ -50,6 +51,7 @@
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/pass/constant_folding.hpp"
+#include "transformations/op_conversions/convert_convertlike.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/util/file_util.hpp"
 
@@ -2796,6 +2798,211 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_down_sizes_cubic_half_pixel_symmetr
     test_case.add_input<float>({1.f, 2.f, 3.f, 4.f});
     test_case.add_expected_output<float>(Shape{1, 1, 1, 2}, {1.411764706f, 3.588235294f});
     test_case.run_with_tolerance_as_fp(2.0e-5f);
+
+    model->reshape({{"X", PartialShape{1, 1, 2, 4}}});
+    auto reshaped_case = ov::test::TestCase(model, s_device);
+    reshaped_case.add_input<float>({1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f});
+    reshaped_case.add_expected_output<float>(Shape{1, 1, 1, 2}, {3.411764706f, 5.588235294f});
+    reshaped_case.run_with_tolerance_as_fp(2.0e-5f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize19_down_scales_cubic_half_pixel_symmetric_exclude_outside) {
+    const auto model = convert_model("resize19_down_scales_cubic_half_pixel_symmetric_exclude_outside.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({1.f, 2.f, 3.f, 4.f});
+    test_case.add_expected_output<float>(Shape{1, 1, 1, 2}, {1.607142857f, 3.392857143f});
+    test_case.run_with_tolerance_as_fp(2.0e-5f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_up_scales_cubic_rank_reshape_exclude_outside) {
+    const std::vector<float> expected_row =
+        {0.9117647f, 1.1678832f, 1.7099237f, 2.25f, 2.75f, 3.2900763f, 3.8321168f, 4.0882353f};
+    std::vector<float> input(24);
+    std::vector<float> expected;
+    expected.reserve(48);
+    for (size_t i = 0; i < 6; ++i) {
+        for (size_t j = 0; j < 4; ++j) {
+            input[i * 4 + j] = static_cast<float>(j + 1);
+        }
+        expected.insert(expected.end(), expected_row.begin(), expected_row.end());
+    }
+
+    for (const auto* model_name : {"resize18_up_scales_cubic_pos_axis_exclude_outside.onnx",
+                                   "resize18_up_scales_cubic_neg_axis_exclude_outside.onnx"}) {
+        const auto model = convert_model(model_name);
+        model->reshape({{"X", PartialShape{2, 3, 4}}});
+
+        auto test_case = ov::test::TestCase(model, s_device);
+        test_case.add_input<float>(input);
+        test_case.add_expected_output<float>(Shape{2, 3, 8}, expected);
+        test_case.run_with_tolerance_as_fp(2.0e-5f);
+    }
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_nearest_asymmetric_rpc_precision_exclude_outside) {
+    const auto model = convert_model("resize18_nearest_asymmetric_rpc_precision_exclude_outside.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({10.f, 20.f});
+    test_case.add_expected_output<float>(Shape{12},
+                                         {10.f, 10.f, 10.f, 10.f, 20.f, 20.f, 20.f, 20.f, 20.f, 20.f, 0.f, 0.f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_nearest_tf_half_pixel_for_nn_unit_scale_exclude_outside) {
+    {
+        const auto model = convert_model("resize13_nearest_tf_half_pixel_for_nn_rpf_dyn_scales_exclude_outside.onnx");
+        EXPECT_EQ(count_ops_of_type<op::v11::Interpolate>(model), 0);
+
+        auto test_case = ov::test::TestCase(model, s_device);
+        test_case.add_input<float>(Shape{4}, {10.f, 20.f, 30.f, 40.f});
+        test_case.add_input<float>(Shape{1}, {1.0f});
+        test_case.add_expected_output<float>(Shape{4}, {10.f, 20.f, 30.f, 40.f});
+        test_case.run();
+    }
+    {
+        const auto model = convert_model("resize13_nearest_tf_half_pixel_for_nn_rpc_dyn_scales_exclude_outside.onnx");
+        EXPECT_EQ(count_ops_of_type<op::v11::Interpolate>(model), 0);
+
+        auto test_case = ov::test::TestCase(model, s_device);
+        test_case.add_input<float>(Shape{4}, {10.f, 20.f, 30.f, 40.f});
+        test_case.add_input<float>(Shape{1}, {1.0f});
+        test_case.add_expected_output<float>(Shape{4}, {20.f, 30.f, 40.f, 0.f});
+        test_case.run();
+    }
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_linear_tf_half_pixel_for_nn_unit_scale_exclude_outside) {
+    const auto model = convert_model("resize13_linear_tf_half_pixel_for_nn_unit_scale_exclude_outside.onnx");
+    EXPECT_EQ(count_ops_of_type<op::v11::Interpolate>(model), 0);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({1.f, 2.f, 3.f, 4.f});
+    test_case.add_expected_output<float>(Shape{1, 1, 1, 4}, {1.5f, 2.5f, 3.5f, 4.f});
+    test_case.run_with_tolerance_as_fp(2.0e-5f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_exclude_outside_interpolate_fast_paths) {
+    const std::vector<float> lin_expected = {1.f, 1.25f, 1.75f, 2.25f, 2.75f, 3.25f, 3.75f, 4.f};
+    {
+        const auto model = convert_model("resize13_up_scales_linear_half_pixel_exclude_outside.onnx");
+        EXPECT_EQ(count_ops_of_type<op::v11::Interpolate>(model), 1);
+
+        auto test_case = ov::test::TestCase(model, s_device);
+        test_case.add_input<float>({1.f, 2.f, 3.f, 4.f});
+        test_case.add_expected_output<float>(Shape{1, 1, 1, 8}, lin_expected);
+        test_case.run_with_tolerance_as_fp(2.0e-5f);
+    }
+    {
+        ov::frontend::FrontEnd::Ptr front_end;
+        auto input_model = load_model("resize13_up_scales_linear_half_pixel_exclude_outside.onnx", &front_end);
+        input_model->set_element_type(input_model->get_place_by_tensor_name("X"), element::f16);
+        const auto model = front_end->convert(input_model);
+        EXPECT_EQ(count_ops_of_type<op::v11::Interpolate>(model), 1);
+
+        auto test_case = ov::test::TestCase(model, s_device);
+        test_case.add_input<ov::float16>({1.f, 2.f, 3.f, 4.f});
+        test_case.add_expected_output<ov::float16>(Shape{1, 1, 1, 8},
+                                                   {1.f, 1.25f, 1.75f, 2.25f, 2.75f, 3.25f, 3.75f, 4.f});
+        test_case.run_with_tolerance_as_fp(1.0e-2f);
+    }
+    {
+        ov::frontend::FrontEnd::Ptr front_end;
+        auto input_model = load_model("resize13_up_scales_linear_half_pixel_exclude_outside.onnx", &front_end);
+        input_model->set_element_type(input_model->get_place_by_tensor_name("X"), element::bf16);
+        const auto model = front_end->convert(input_model);
+        EXPECT_EQ(count_ops_of_type<op::v11::Interpolate>(model), 1);
+
+        auto test_case = ov::test::TestCase(model, s_device);
+        test_case.add_input<ov::bfloat16>({1.f, 2.f, 3.f, 4.f});
+        test_case.add_expected_output<ov::bfloat16>(Shape{1, 1, 1, 8},
+                                                    {1.f, 1.25f, 1.75f, 2.25f, 2.75f, 3.25f, 3.75f, 4.f});
+        test_case.run_with_tolerance_as_fp(2.0e-2f);
+    }
+    for (const auto* model_name : {"resize13_nearest_half_pixel_rpf_exclude_outside.onnx",
+                                   "resize13_nearest_asymmetric_floor_exclude_outside.onnx"}) {
+        const auto model = convert_model(model_name);
+        EXPECT_EQ(count_ops_of_type<op::v11::Interpolate>(model), 1);
+
+        auto test_case = ov::test::TestCase(model, s_device);
+        test_case.add_input<float>({1.f, 2.f, 3.f, 4.f});
+        test_case.add_expected_output<float>(Shape{1, 1, 1, 8}, {1.f, 1.f, 2.f, 2.f, 3.f, 3.f, 4.f, 4.f});
+        test_case.run();
+    }
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_down_scales_f64_data_f32_scale_exclude_outside) {
+    const auto model = convert_model("resize13_down_scales_f64_data_f32_scale_exclude_outside.onnx");
+    ov::pass::Manager manager;
+    manager.register_pass<ov::pass::ConvertConvertLike>();
+    manager.run_passes(model);
+    model->validate_nodes_and_infer_types();
+    EXPECT_EQ(model->get_output_element_type(0), element::f64);
+    EXPECT_EQ(model->get_output_partial_shape(0), PartialShape{7});
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_shrink_before_expand_sizes_exclude_outside) {
+    const auto model = convert_model("resize13_shrink_before_expand_sizes_exclude_outside.onnx");
+    size_t max_static_elems = 0;
+    for (const auto& op : model->get_ops()) {
+        const std::string op_type = op->get_type_name();
+        if ((op_type == "Gather" || op_type == "Multiply") && op->get_output_partial_shape(0).is_static()) {
+            max_static_elems = std::max(max_static_elems, shape_size(op->get_output_shape(0)));
+        }
+    }
+    EXPECT_LE(max_static_elems, 10000u);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_nearest_specialize_i64_exclude_outside) {
+    for (const bool via_dynamic : {false, true}) {
+        const auto model = convert_model("resize13_nearest_asymmetric_ceil_exclude_outside.onnx");
+        if (via_dynamic) {
+            model->get_parameters()[0]->set_element_type(element::dynamic);
+            model->validate_nodes_and_infer_types();
+        }
+        model->get_parameters()[0]->set_element_type(element::i64);
+        model->validate_nodes_and_infer_types();
+        EXPECT_EQ(model->get_output_element_type(0), element::i64);
+
+        auto test_case = ov::test::TestCase(model, s_device);
+        test_case.add_input<int64_t>({16777217LL, 16777219LL});
+        test_case.add_expected_output<int64_t>(Shape{4}, {16777217LL, 16777219LL, 16777219LL, 0LL});
+        test_case.run();
+    }
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_dynrank_sizes_cubic_neg_axis_exclude_outside) {
+    const auto model = convert_model("resize18_dynrank_sizes_cubic_neg_axis_exclude_outside.onnx");
+    for (const Shape& shape : {Shape{2, 4}, Shape{1, 2, 4}}) {
+        std::vector<float> input(shape_size(shape));
+        std::vector<float> expected;
+        for (size_t i = 0; i < input.size(); ++i) {
+            input[i] = static_cast<float>((i % 4) + 1);
+        }
+        const size_t rows = input.size() / 4;
+        for (size_t r = 0; r < rows; ++r) {
+            expected.push_back(1.411764706f);
+            expected.push_back(3.588235294f);
+        }
+        Shape out_shape = shape;
+        out_shape.back() = 2;
+
+        auto test_case = ov::test::TestCase(model, s_device);
+        test_case.add_input<float>(shape, input);
+        test_case.add_input<int64_t>(Shape{1}, {2});
+        test_case.add_expected_output<float>(out_shape, expected);
+        test_case.run_with_tolerance_as_fp(2.0e-5f);
+    }
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize_exclude_outside_unsupported_errors) {
+    OV_EXPECT_THROW_HAS_SUBSTRING(convert_model("resize19_half_pixel_symmetric_no_exclude_outside.onnx"),
+                                  ov::Exception,
+                                  "only supported with exclude_outside=1");
+    OV_EXPECT_THROW_HAS_SUBSTRING(convert_model("resize18_antialias_cubic_exclude_outside.onnx"),
+                                  ov::Exception,
+                                  "does not support antialias=1");
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_shape) {

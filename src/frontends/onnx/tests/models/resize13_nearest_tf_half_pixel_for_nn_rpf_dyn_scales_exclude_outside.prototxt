@@ -1,0 +1,70 @@
+ir_version: 10
+producer_name: "OpenVINO ONNX Frontend"
+graph {
+  node {
+    input: "X"
+    input: ""
+    input: "scales"
+    input: ""
+    output: "Y"
+    op_type: "Resize"
+    attribute {
+      name: "coordinate_transformation_mode"
+      s: "tf_half_pixel_for_nn"
+      type: STRING
+    }
+    attribute {
+      name: "exclude_outside"
+      i: 1
+      type: INT
+    }
+    attribute {
+      name: "mode"
+      s: "nearest"
+      type: STRING
+    }
+    attribute {
+      name: "nearest_mode"
+      s: "round_prefer_floor"
+      type: STRING
+    }
+  }
+  name: "resize_nn_tfhp_rpf_dyn_exclude_outside"
+  input   {
+    name: "X"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {}
+        }
+      }
+    }
+  }
+  input   {
+    name: "scales"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim { dim_value: 1 }
+        }
+      }
+    }
+  }
+  output   {
+    name: "Y"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {}
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 13
+}

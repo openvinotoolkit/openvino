@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
 #include <numeric>
 #include <optional>
 
@@ -13,10 +14,12 @@
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/equal.hpp"
 #include "openvino/op/floor.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/greater.hpp"
 #include "openvino/op/greater_eq.hpp"
 #include "openvino/op/interpolate.hpp"
 #include "openvino/op/less.hpp"
@@ -53,7 +56,8 @@ enum class Transform_mode {
     ALIGN_CORNERS = static_cast<int>(InterpolateTransformMode::ALIGN_CORNERS),
     ASYMMETRIC = static_cast<int>(InterpolateTransformMode::ASYMMETRIC),
     TF_HALF_PIXEL_FOR_NN = static_cast<int>(InterpolateTransformMode::TF_HALF_PIXEL_FOR_NN),
-    HALF_PIXEL_SYMMETRIC = 5
+    // Frontend-only mode; negative values are outside the core transform enum's range.
+    HALF_PIXEL_SYMMETRIC = -1
 };
 static const std::map<std::string, int> transform_mode_map = {
     {"half_pixel", static_cast<int>(Transform_mode::HALF_PIXEL)},
@@ -102,16 +106,27 @@ ov::Output<ov::Node> make_scalar_float(ov::element::Type type, double value) {
 bool can_use_interpolate_for_exclude_outside(ov::element::Type orig_type,
                                              const InterpolateAttrs& attrs,
                                              Transform_mode transform_mode) {
-    // For f32 linear interpolation without antialiasing, these coordinate modes keep at least
+    // For f32/f16/bf16 linear interpolation without antialiasing, these coordinate modes keep at least
     // one tap inside [0, in_dim - 1], so zeroing and renormalizing out-of-bounds taps equals
-    // edge clamping in v11::Interpolate.
-    if (attrs.mode == InterpolateMode::LINEAR_ONNX && !attrs.antialias && orig_type == ov::element::f32) {
+    // edge clamping in v11::Interpolate. TF_HALF_PIXEL_FOR_NN stays decomposed because
+    // v11::Interpolate's reference implementation returns the input unchanged at scale=1.0
+    // instead of sampling at index + 0.5.
+    if (attrs.mode == InterpolateMode::LINEAR_ONNX && !attrs.antialias &&
+        (orig_type == ov::element::f32 || orig_type == ov::element::f16 || orig_type == ov::element::bf16)) {
         return transform_mode == Transform_mode::HALF_PIXEL || transform_mode == Transform_mode::PYTORCH_HALF_PIXEL ||
                transform_mode == Transform_mode::ALIGN_CORNERS || transform_mode == Transform_mode::ASYMMETRIC;
     }
-    // align_corners always maps output indices into [0, in_dim - 1] for nearest mode.
-    if (attrs.mode == InterpolateMode::NEAREST && transform_mode == Transform_mode::ALIGN_CORNERS) {
-        return true;
+    if (attrs.mode == InterpolateMode::NEAREST) {
+        if (transform_mode == Transform_mode::ALIGN_CORNERS) {
+            return true;
+        }
+        if ((transform_mode == Transform_mode::HALF_PIXEL || transform_mode == Transform_mode::PYTORCH_HALF_PIXEL) &&
+            attrs.nearest_mode == Nearest_mode::ROUND_PREFER_FLOOR) {
+            return true;
+        }
+        if (transform_mode == Transform_mode::ASYMMETRIC && attrs.nearest_mode == Nearest_mode::FLOOR) {
+            return true;
+        }
     }
     return false;
 }
@@ -254,10 +269,8 @@ ov::Output<ov::Node> compute_cubic_weight(const ov::Output<ov::Node>& dist, doub
 }
 
 ov::Output<ov::Node> resize_1d_exclude_outside(const ov::Output<ov::Node>& data,
-                                               int64_t axis,
                                                const ov::Output<ov::Node>& axis_scalar,
-                                               const std::optional<size_t>& known_rank,
-                                               const ov::Output<ov::Node>& data_shape,
+                                               const ov::Output<ov::Node>& rank_1d,
                                                const ov::Output<ov::Node>& in_dim_i64,
                                                const ov::Output<ov::Node>& out_dim_i64,
                                                const ov::Output<ov::Node>& scale_f,
@@ -277,19 +290,12 @@ ov::Output<ov::Node> resize_1d_exclude_outside(const ov::Output<ov::Node>& data,
 
     auto x = compute_source_coords(out_indices_f, in_dim_f, out_dim_f, scale_f, coord_type, transform_mode);
 
-    ov::Output<ov::Node> weight_target_shape;
-    if (known_rank.has_value()) {
-        std::vector<int64_t> weight_shape_vals(*known_rank, 1);
-        weight_shape_vals[static_cast<size_t>(axis)] = -1;
-        weight_target_shape =
-            std::make_shared<v0::Constant>(ov::element::i64, ov::Shape{*known_rank}, weight_shape_vals);
-    } else {
-        auto rank_1d = std::make_shared<v3::ShapeOf>(data_shape, ov::element::i64);
-        auto ones_shape = std::make_shared<v3::Broadcast>(one_i64_1d, rank_1d);
-        auto axis_1d = std::make_shared<v1::Reshape>(axis_scalar, one_i64_1d, false);
-        auto out_dim_1d = std::make_shared<v1::Reshape>(out_dim_i64, one_i64_1d, false);
-        weight_target_shape = std::make_shared<v3::ScatterUpdate>(ones_shape, axis_1d, out_dim_1d, zero_i64);
-    }
+    // Always derive the broadcast shape from runtime rank so reshape() to another valid rank stays valid.
+    auto ones_shape = std::make_shared<v3::Broadcast>(one_i64_1d, rank_1d);
+    auto axis_1d = std::make_shared<v1::Reshape>(axis_scalar, one_i64_1d, false);
+    auto out_dim_1d = std::make_shared<v1::Reshape>(out_dim_i64, one_i64_1d, false);
+    ov::Output<ov::Node> weight_target_shape =
+        std::make_shared<v3::ScatterUpdate>(ones_shape, axis_1d, out_dim_1d, zero_i64);
 
     auto max_valid_idx = std::make_shared<v1::Subtract>(in_dim_i64, one_i64);
 
@@ -305,15 +311,21 @@ ov::Output<ov::Node> resize_1d_exclude_outside(const ov::Output<ov::Node>& data,
             nearest_f = std::make_shared<v1::Subtract>(zero_f, std::make_shared<v0::Floor>(neg_x));
             break;
         }
-        case Nearest_mode::ROUND_PREFER_CEIL:
-            nearest_f = std::make_shared<v0::Floor>(std::make_shared<v1::Add>(x, half_f));
+        case Nearest_mode::ROUND_PREFER_CEIL: {
+            auto base = std::make_shared<v0::Floor>(x);
+            auto frac = std::make_shared<v1::Subtract>(x, base);
+            auto round_up = std::make_shared<v1::GreaterEqual>(frac, half_f);
+            nearest_f = std::make_shared<v1::Select>(round_up, std::make_shared<v1::Add>(base, one_f), base);
             break;
+        }
         case Nearest_mode::ROUND_PREFER_FLOOR:
-        default:
-            nearest_f =
-                std::make_shared<v1::Subtract>(zero_f,
-                                               std::make_shared<v0::Floor>(std::make_shared<v1::Subtract>(half_f, x)));
+        default: {
+            auto base = std::make_shared<v0::Floor>(x);
+            auto frac = std::make_shared<v1::Subtract>(x, base);
+            auto round_up = std::make_shared<v1::Greater>(frac, half_f);
+            nearest_f = std::make_shared<v1::Select>(round_up, std::make_shared<v1::Add>(base, one_f), base);
             break;
+        }
         }
         auto nearest_idx = std::make_shared<v0::Convert>(nearest_f, ov::element::i64);
         auto ge_zero = std::make_shared<v1::GreaterEqual>(nearest_idx, zero_i64);
@@ -326,11 +338,7 @@ ov::Output<ov::Node> resize_1d_exclude_outside(const ov::Output<ov::Node>& data,
         // Gather directly in the input element type so wide integers (e.g. i64) are not narrowed to float.
         auto gathered = std::make_shared<v8::Gather>(data, clamped_idx, axis_scalar);
 
-        const auto orig_type = data.get_element_type();
-        ov::Output<ov::Node> zero_orig = v0::Constant::create(ov::element::u8, ov::Shape{}, std::vector<uint8_t>{0});
-        if (orig_type != ov::element::u8) {
-            zero_orig = std::make_shared<v0::Convert>(zero_orig, orig_type);
-        }
+        auto zero_orig = std::make_shared<v1::ConvertLike>(zero_i64, data);
         return std::make_shared<v1::Select>(in_bounds_broadcast, gathered, zero_orig);
     }
 
@@ -433,9 +441,10 @@ ov::OutputVector resize_with_exclude_outside(const ov::frontend::onnx::Node& nod
     } else {
         target_axes = axes_attr;
         if (known_rank.has_value()) {
-            for (auto& axis : target_axes) {
-                axis =
-                    common::normalize_axis(node.get_description(), axis, ov::Rank(static_cast<int64_t>(*known_rank)));
+            // Validate axes against known rank without replacing negative axes so reshape() to another rank stays
+            // valid.
+            for (const auto& axis : target_axes) {
+                (void)common::normalize_axis(node.get_description(), axis, ov::Rank(static_cast<int64_t>(*known_rank)));
             }
         }
     }
@@ -447,40 +456,76 @@ ov::OutputVector resize_with_exclude_outside(const ov::frontend::onnx::Node& nod
                    : get_work_float_type(orig_type);
 
     auto data_shape = std::make_shared<v3::ShapeOf>(data, ov::element::i64);
+    auto rank_1d = std::make_shared<v3::ShapeOf>(data_shape, ov::element::i64);
     const auto zero_i64 = v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{0});
+    const auto one_i64 = v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{1});
+
+    const auto const_sos = ov::as_type_ptr<v0::Constant>(scale_or_sizes.get_node_shared_ptr());
+    const bool is_sizes_mode = (attrs.shape_calculation_mode == v11::Interpolate::ShapeCalcMode::SIZES);
+    std::vector<int64_t> const_sizes_vec;
+    std::vector<double> const_scales_vec;
+    if (const_sos) {
+        if (is_sizes_mode) {
+            const_sizes_vec = const_sos->cast_vector<int64_t>();
+        } else {
+            const_scales_vec = const_sos->cast_vector<double>();
+        }
+    }
+
+    // Order known shrinking axes before unchanged/unknown axes, and expanding axes last,
+    // to avoid unnecessarily large intermediate tensors.
+    std::vector<size_t> axis_order(target_axes.size());
+    std::iota(axis_order.begin(), axis_order.end(), 0);
+    if (const_sos) {
+        auto get_priority = [&](size_t idx) -> int {
+            if (is_sizes_mode) {
+                if (rank_is_static && idx < const_sizes_vec.size()) {
+                    const auto norm_axis = static_cast<size_t>(
+                        common::normalize_axis(node.get_description(), target_axes[idx], data_pshape.rank()));
+                    if (data_pshape[norm_axis].is_static()) {
+                        const int64_t in_len = data_pshape[norm_axis].get_length();
+                        if (const_sizes_vec[idx] < in_len) {
+                            return 0;
+                        }
+                        if (const_sizes_vec[idx] > in_len) {
+                            return 2;
+                        }
+                    }
+                }
+            } else if (idx < const_scales_vec.size()) {
+                if (const_scales_vec[idx] < 1.0) {
+                    return 0;
+                }
+                if (const_scales_vec[idx] > 1.0) {
+                    return 2;
+                }
+            }
+            return 1;
+        };
+        std::stable_sort(axis_order.begin(), axis_order.end(), [&](size_t a, size_t b) {
+            return get_priority(a) < get_priority(b);
+        });
+    }
 
     ov::Output<ov::Node> current = data;
     bool did_resize = false;
-    for (size_t i = 0; i < target_axes.size(); ++i) {
+    for (size_t i : axis_order) {
         const int64_t axis = target_axes[i];
 
-        if (transform_mode != Transform_mode::TF_HALF_PIXEL_FOR_NN) {
-            if (const auto const_node = ov::as_type_ptr<v0::Constant>(scale_or_sizes.get_node_shared_ptr())) {
-                if (attrs.shape_calculation_mode == v11::Interpolate::ShapeCalcMode::SIZES) {
-                    if (rank_is_static && axis >= 0 && data_pshape[axis].is_static()) {
-                        const auto sizes_vec = const_node->cast_vector<int64_t>();
-                        if (i < sizes_vec.size() && sizes_vec[i] == data_pshape[axis].get_length()) {
-                            continue;
-                        }
-                    }
-                } else {
-                    const auto scales_vec = const_node->cast_vector<double>();
-                    if (i < scales_vec.size() && scales_vec[i] == 1.0) {
-                        continue;
-                    }
-                }
-            }
+        if (transform_mode != Transform_mode::TF_HALF_PIXEL_FOR_NN && !is_sizes_mode && const_sos &&
+            i < const_scales_vec.size() && const_scales_vec[i] == 1.0) {
+            continue;
         }
 
-        if (!did_resize && !is_nearest && orig_type != coord_type) {
+        if (!did_resize && !is_nearest) {
+            // Convert unconditionally so later element-type specialization never mixes input and weight types.
             current = std::make_shared<v0::Convert>(current, coord_type);
         }
         did_resize = true;
 
         ov::Output<ov::Node> axis_scalar =
             v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{axis});
-        if (!known_rank.has_value() && axis < 0) {
-            auto rank_1d = std::make_shared<v3::ShapeOf>(data_shape, ov::element::i64);
+        if (axis < 0) {
             auto rank_scalar = std::make_shared<v8::Gather>(rank_1d, zero_i64, zero_i64);
             axis_scalar = std::make_shared<v1::Add>(axis_scalar, rank_scalar);
         }
@@ -491,7 +536,7 @@ ov::OutputVector resize_with_exclude_outside(const ov::frontend::onnx::Node& nod
         ov::Output<ov::Node> out_dim_i64;
         ov::Output<ov::Node> scale_f;
 
-        if (attrs.shape_calculation_mode == v11::Interpolate::ShapeCalcMode::SIZES) {
+        if (is_sizes_mode) {
             auto size_elem = std::make_shared<v8::Gather>(scale_or_sizes, idx_scalar, zero_i64);
             out_dim_i64 = std::make_shared<v0::Convert>(size_elem, ov::element::i64);
             auto out_dim_f = std::make_shared<v0::Convert>(out_dim_i64, coord_type);
@@ -500,16 +545,17 @@ ov::OutputVector resize_with_exclude_outside(const ov::frontend::onnx::Node& nod
         } else {
             auto scale_elem = std::make_shared<v8::Gather>(scale_or_sizes, idx_scalar, zero_i64);
             scale_f = std::make_shared<v0::Convert>(scale_elem, coord_type);
-            auto in_dim_f = std::make_shared<v0::Convert>(in_dim_i64, coord_type);
-            auto scaled_f = std::make_shared<v0::Floor>(std::make_shared<v1::Multiply>(in_dim_f, scale_f));
-            out_dim_i64 = std::make_shared<v0::Convert>(scaled_f, ov::element::i64);
+            auto in_dim_for_shape = std::make_shared<v1::ConvertLike>(in_dim_i64, scale_elem);
+            auto scaled_f = std::make_shared<v0::Floor>(std::make_shared<v1::Multiply>(in_dim_for_shape, scale_elem));
+            auto scaled_i64 = std::make_shared<v0::Convert>(scaled_f, ov::element::i64);
+            auto one_for_shape = std::make_shared<v1::ConvertLike>(one_i64, scale_elem);
+            auto is_unit_scale = std::make_shared<v1::Equal>(scale_elem, one_for_shape);
+            out_dim_i64 = std::make_shared<v1::Select>(is_unit_scale, in_dim_i64, scaled_i64);
         }
 
         current = resize_1d_exclude_outside(current,
-                                            axis,
                                             axis_scalar,
-                                            known_rank,
-                                            data_shape,
+                                            rank_1d,
                                             in_dim_i64,
                                             out_dim_i64,
                                             scale_f,
@@ -518,8 +564,8 @@ ov::OutputVector resize_with_exclude_outside(const ov::frontend::onnx::Node& nod
                                             transform_mode);
     }
 
-    if (did_resize && !is_nearest && orig_type != coord_type) {
-        current = std::make_shared<v0::Convert>(current, orig_type);
+    if (did_resize && !is_nearest) {
+        current = std::make_shared<v1::ConvertLike>(current, data);
     }
 
     return {current};
@@ -554,8 +600,8 @@ ov::OutputVector resize(const ov::frontend::onnx::Node& node) {
                          !attrs.antialias || attrs.mode == InterpolateMode::NEAREST,
                          "Resize with exclude_outside=1 does not support antialias=1 for linear or cubic modes.");
         if (data.get_partial_shape().rank().is_static()) {
-            for (auto& axis : axes_attr) {
-                axis = common::normalize_axis(node.get_description(), axis, data.get_partial_shape().rank());
+            for (const auto& axis : axes_attr) {
+                (void)common::normalize_axis(node.get_description(), axis, data.get_partial_shape().rank());
             }
         }
         return resize_with_exclude_outside(node, data, scale_or_sizes, axes_attr, attrs, transform_mode);
@@ -568,8 +614,7 @@ ov::OutputVector resize(const ov::frontend::onnx::Node& node) {
         CHECK_VALID_NODE(node,
                          false,
                          "half_pixel_symmetric",
-                         " requires the frontend Resize decomposition and is only supported here with "
-                         "exclude_outside=1.");
+                         " - this coordinate transformation mode is only supported with exclude_outside=1.");
     }
 
     if (axes_attr.empty()) {

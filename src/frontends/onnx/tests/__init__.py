@@ -133,10 +133,8 @@ xfail_issue_113506 = xfail_test(reason="Unsupported operation of type: LSTMSeque
 # ONNX 1.14
 xfail_issue_119896 = xfail_test(reason="Unsupported element type: FLOAT8", strict=False)
 xfail_issue_119900 = xfail_test(reason="While validating ONNX node '<Node(Resize): Y>': "
-                                       "half_pixel_symmetric - this type of coordinate transformation mode "
-                                       "is not supported. Choose one of the following modes: "
-                                       "tf_half_pixel_for_nn, asymmetric, align_corners, pytorch_half_pixel, "
-                                       "half_pixel")
+                                       "half_pixel_symmetric - this coordinate transformation mode "
+                                       "is only supported with exclude_outside=1.")
 xfail_issue_119919 = xfail_test(reason="While validating ONNX node '<Node(Pad): y>': Unsupported padding mode: [wrap]")
 xfail_issue_119922 = xfail_test(reason="ai.onnx.ml operators domain isn't supported")
 xfail_issue_119925 = xfail_test(reason="AveragePool AssertionError: Not equal to tolerance rtol=0.001, atol=1e-07")
