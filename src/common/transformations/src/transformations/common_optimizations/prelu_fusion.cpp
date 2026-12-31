@@ -27,6 +27,14 @@ namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
 namespace op_util = ov::op::util;
 
+namespace {
+// PRelu keeps the shape of its data input, so the fusion must not change the shape of the matched root.
+bool keeps_input_shape(const ov::Output<ov::Node>& input, const ov::Node& root) {
+    const auto& input_shape = input.get_partial_shape();
+    return input_shape.rank().is_static() && input_shape == root.get_output_partial_shape(0);
+}
+}  // namespace
+
 namespace ov::pass {
 
 PReluFusionNegativeAdd::PReluFusionNegativeAdd() {
@@ -43,6 +51,9 @@ PReluFusionNegativeAdd::PReluFusionNegativeAdd() {
     ov::matcher_pass_callback callback = [=](pattern::Matcher& m) {
         const auto& pattern_to_output = m.get_pattern_value_map();
         auto input_output = pattern_to_output.at(input);
+        if (!keeps_input_shape(input_output, *m.get_match_root())) {
+            return false;
+        }
         auto slope_output = pattern_to_output.at(mul_constant);
         auto add_node = pattern_to_output.at(add).get_node_shared_ptr();
         auto prelu = std::make_shared<v0::PRelu>(input_output, slope_output);
@@ -74,6 +85,9 @@ PReluFusionNegativeSub::PReluFusionNegativeSub() {
     ov::matcher_pass_callback callback = [=](pattern::Matcher& m) {
         const auto& pattern_to_output = m.get_pattern_value_map();
         auto input_output = pattern_to_output.at(input);
+        if (!keeps_input_shape(input_output, *m.get_match_root())) {
+            return false;
+        }
         auto slope_output = pattern_to_output.at(mul_constant);
         auto sub_node = pattern_to_output.at(sub).get_node_shared_ptr();
         auto prelu = std::make_shared<v0::PRelu>(input_output, slope_output);
@@ -127,6 +141,9 @@ PReluFusionMultiplyAdd::PReluFusionMultiplyAdd() {
     ov::matcher_pass_callback callback = [=](pattern::Matcher& m) {
         const auto& pattern_to_output = m.get_pattern_value_map();
         auto input_output = pattern_to_output.at(input);
+        if (!keeps_input_shape(input_output, *m.get_match_root())) {
+            return false;
+        }
         auto slope_output = pattern_to_output.at(mul_constant);
         auto add_node = pattern_to_output.at(add).get_node_shared_ptr();
         auto negative = op_util::make_try_fold<v0::Negative>(slope_output);
@@ -160,6 +177,9 @@ PReluFusionMultiplySub::PReluFusionMultiplySub() {
     ov::matcher_pass_callback callback = [=](pattern::Matcher& m) {
         const auto& pattern_to_output = m.get_pattern_value_map();
         auto input_output = pattern_to_output.at(input);
+        if (!keeps_input_shape(input_output, *m.get_match_root())) {
+            return false;
+        }
         auto slope_output = pattern_to_output.at(mul_constant);
         auto sub_node = pattern_to_output.at(sub).get_node_shared_ptr();
         auto prelu = std::make_shared<v0::PRelu>(input_output, slope_output);
@@ -200,6 +220,9 @@ PReluFusionAbsSubMulMulAdd::PReluFusionAbsSubMulMulAdd() {
     ov::matcher_pass_callback callback = [=](pattern::Matcher& m) {
         const auto& pattern_to_output = m.get_pattern_value_map();
         const auto input_output = pattern_to_output.at(input);
+        if (!keeps_input_shape(input_output, *m.get_match_root())) {
+            return false;
+        }
         const auto add_node = pattern_to_output.at(add).get_node_shared_ptr();
         const auto slope = pattern_to_output.at(mul_1_constant);
         const auto prelu = std::make_shared<v0::PRelu>(input_output, slope);
@@ -233,6 +256,9 @@ PReluFusionNegReluMulAdd::PReluFusionNegReluMulAdd() {
     ov::matcher_pass_callback callback = [=](pattern::Matcher& m) {
         const auto& pattern_to_output = m.get_pattern_value_map();
         const auto input_output = pattern_to_output.at(input);
+        if (!keeps_input_shape(input_output, *m.get_match_root())) {
+            return false;
+        }
         const auto add_node = pattern_to_output.at(add).get_node_shared_ptr();
         const auto slope = op_util::make_try_fold<v0::Negative>(pattern_to_output.at(mul_constant));
         const auto prelu = std::make_shared<v0::PRelu>(input_output, slope);

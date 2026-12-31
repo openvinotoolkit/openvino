@@ -45,6 +45,7 @@
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/negative.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/prelu.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reduce_min.hpp"
 #include "openvino/op/relu.hpp"
@@ -923,6 +924,37 @@ TEST(eval, evaluate_negative_i32) {
     auto result_val = read_vector<int32_t>(result);
     vector<int32_t> expec{-1, -8, 8, -17, 2, -1, -8, 8, -17, 0};
     ASSERT_EQ(result_val, expec);
+}
+
+TEST(eval, evaluate_prelu_slope_broadcasts_arg) {
+    const auto arg = make_shared<ov::op::v0::Parameter>(element::i8, Shape{1, 4});
+    const auto slope = make_shared<ov::op::v0::Parameter>(element::i8, Shape{3, 4});
+    const auto prelu = make_shared<op::v0::PRelu>(arg, slope);
+    auto out_vector = ov::TensorVector{ov::Tensor(element::i8, Shape{1, 4})};
+    const auto in_vector = ov::TensorVector{ov::Tensor(element::i8, Shape{1, 4}), ov::Tensor(element::i8, Shape{3, 4})};
+    EXPECT_FALSE(prelu->evaluate(out_vector, in_vector));
+}
+
+TEST(eval, evaluate_prelu_slope_with_leading_ones) {
+    const auto arg = make_shared<ov::op::v0::Parameter>(element::f32, Shape{2, 2});
+    const auto slope = make_shared<ov::op::v0::Parameter>(element::f32, Shape{1, 1, 2});
+    const auto prelu = make_shared<op::v0::PRelu>(arg, slope);
+    auto out_vector = ov::TensorVector{ov::Tensor(element::f32, Shape{2, 2})};
+    const auto in_vector = ov::TensorVector{make_tensor<element::Type_t::f32>(Shape{2, 2}, {-1, -1, 1, -1}),
+                                            make_tensor<element::Type_t::f32>(Shape{1, 1, 2}, {0.5f, 2})};
+    ASSERT_TRUE(prelu->evaluate(out_vector, in_vector));
+    EXPECT_EQ(read_vector<float>(out_vector.at(0)), (vector<float>{-0.5f, -2, 1, -2}));
+}
+
+TEST(eval, evaluate_prelu_per_channel_slope) {
+    const auto arg = make_shared<ov::op::v0::Parameter>(element::f32, Shape{1, 2, 2});
+    const auto slope = make_shared<ov::op::v0::Parameter>(element::f32, Shape{2});
+    const auto prelu = make_shared<op::v0::PRelu>(arg, slope);
+    auto out_vector = ov::TensorVector{ov::Tensor(element::f32, Shape{1, 2, 2})};
+    const auto in_vector = ov::TensorVector{make_tensor<element::Type_t::f32>(Shape{1, 2, 2}, {-1, 1, -1, 1}),
+                                            make_tensor<element::Type_t::f32>(Shape{2}, {0.5f, 2})};
+    ASSERT_TRUE(prelu->evaluate(out_vector, in_vector));
+    EXPECT_EQ(read_vector<float>(out_vector.at(0)), (vector<float>{-0.5f, 1, -2, 1}));
 }
 
 TEST(eval, evaluate_relu_2Ffprop_f32) {
