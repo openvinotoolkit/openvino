@@ -9,6 +9,7 @@ set(OV_TENSORFLOW_LITE_TESTS_SRC
     ${CMAKE_CURRENT_LIST_DIR}/convert_sparse_incomplete.cpp
     ${CMAKE_CURRENT_LIST_DIR}/convert_tricky_models.cpp
     ${CMAKE_CURRENT_LIST_DIR}/convert_unsupported.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/gated_delta_block.cpp
     ${CMAKE_CURRENT_LIST_DIR}/library_extension.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_extension.cpp
     ${CMAKE_CURRENT_LIST_DIR}/quantization.cpp

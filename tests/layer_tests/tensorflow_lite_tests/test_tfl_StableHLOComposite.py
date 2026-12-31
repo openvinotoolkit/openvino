@@ -47,6 +47,19 @@ def _dequantize(data, scale, zero_point):
     return (data.astype(np.float32) - zero_point) * scale
 
 
+def _make_opcode(builtin):
+    oc = schema_fb.OperatorCodeT()
+    oc.builtinCode = builtin
+    # builtinCode is widened to int32 in newer schemas; deprecated_builtin_code
+    # must mirror it (or PLACEHOLDER_FOR_GREATER_OP_CODES for codes > 127).
+    if builtin > 127:
+        oc.deprecatedBuiltinCode = schema_fb.BuiltinOperator.PLACEHOLDER_FOR_GREATER_OP_CODES
+    else:
+        oc.deprecatedBuiltinCode = builtin
+    oc.version = 1
+    return oc
+
+
 def _build_rms_norm_decomposition_subgraph(input_shape, last_dim, model_buffers, opcode_index):
     """Build the rms_norm decomposition subgraph implementing
        out = (x / sqrt(mean(x^2, axis=-1, keepdims=True) + eps)) * gamma
@@ -167,23 +180,11 @@ def build_stablehlo_composite_rms_norm_model(input_shape, epsilon, composite_nam
 
     # Operator codes: STABLEHLO_COMPOSITE for the parent op + the primitives
     # used by the decomposition subgraph.
-    def mk_opcode(builtin):
-        oc = schema_fb.OperatorCodeT()
-        oc.builtinCode = builtin
-        # builtinCode is widened to int32 in newer schemas; deprecated_builtin_code
-        # must mirror it (or PLACEHOLDER_FOR_GREATER_OP_CODES for codes > 127).
-        if builtin > 127:
-            oc.deprecatedBuiltinCode = schema_fb.BuiltinOperator.PLACEHOLDER_FOR_GREATER_OP_CODES
-        else:
-            oc.deprecatedBuiltinCode = builtin
-        oc.version = 1
-        return oc
-
     decomp_ops = ["SQUARE", "MEAN", "ADD", "SQRT", "DIV", "MUL"]
-    model.operatorCodes = [mk_opcode(schema_fb.BuiltinOperator.STABLEHLO_COMPOSITE)]
+    model.operatorCodes = [_make_opcode(schema_fb.BuiltinOperator.STABLEHLO_COMPOSITE)]
     opcode_index = {}
     for name in decomp_ops:
-        model.operatorCodes.append(mk_opcode(getattr(schema_fb.BuiltinOperator, name)))
+        model.operatorCodes.append(_make_opcode(getattr(schema_fb.BuiltinOperator, name)))
         opcode_index[name] = len(model.operatorCodes) - 1
 
     # Tensor 0: input
@@ -399,3 +400,230 @@ class TestTFLiteStableHLOCompositeRmsNorm:
             temp_dir=temp_dir,
             model_filename='stablehlo_composite_rms_norm_fallback.tflite',
         )
+
+
+# odml.gated_delta_block: litert-torch `apply_gated_delta_block`.
+# dims: B (batch), T (sequence), Hk (key heads), Hv (value heads), Dk (key head dim), Dv (value head dim).
+gated_delta_block_params = [
+    pytest.param({'dims': (1, 1, 4, 4, 16, 16), 'valid_lens': None, 'output_gate_type': None}, id='decode'),
+    pytest.param({'dims': (1, 8, 2, 4, 16, 32), 'valid_lens': [5], 'output_gate_type': 'sigmoid'},
+                 id='prefill_masked_gqa_sigmoid'),
+    pytest.param({'dims': (2, 6, 2, 2, 32, 16), 'valid_lens': [6, 3], 'output_gate_type': None},
+                 id='batch2_masked'),
+    pytest.param({'dims': (2, 5, 2, 4, 16, 16), 'valid_lens': None, 'output_gate_type': 'silu'},
+                 id='batch2_gqa_silu'),
+    # Large activations with real head dims: a sum-based L2 norm and a naive softplus overflow in f16 here,
+    # the decomposition (mean-based norm, relu(x) + log1p(exp(-|x|))) does not. Padded tokens are exactly zero.
+    pytest.param({'dims': (1, 8, 2, 4, 128, 32), 'valid_lens': [3], 'output_gate_type': None,
+                  'conv_scale': 60.0, 'a_shift': 30.0, 'zero_padding': True},
+                 id='large_activations_zero_padding'),
+]
+
+
+def _sigmoid(x):
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+def gated_delta_block_reference(inputs, constants, eps, norm_eps, output_gate_type):
+    """NumPy (float64) reference of litert-torch `gated_delta_block`; padded steps (valid_mask == 0) are skipped.
+
+    ``inputs`` holds conv_out, zba, recurrent_state and the optional valid_mask; ``constants`` holds a_log,
+    dt_bias and norm_weight.
+    """
+    conv_out, zba, state = (inputs[name].astype(np.float64) for name in ('conv_out', 'zba', 'recurrent_state'))
+    valid_mask = inputs.get('valid_mask')
+    a_log, dt_bias, norm_weight = (constants[name] for name in ('a_log', 'dt_bias', 'norm_weight'))
+    batch, seq_len, _ = conv_out.shape
+    _, num_v_heads, head_k_dim, head_v_dim = state.shape
+    value_dim = num_v_heads * head_v_dim
+    key_dim = (conv_out.shape[-1] - value_dim) // 2
+    num_k_heads = key_dim // head_k_dim
+
+    query = conv_out[..., :key_dim].reshape(batch, seq_len, num_k_heads, head_k_dim)
+    key = conv_out[..., key_dim:2 * key_dim].reshape(batch, seq_len, num_k_heads, head_k_dim)
+    value = conv_out[..., 2 * key_dim:].reshape(batch, seq_len, num_v_heads, head_v_dim)
+    z = zba[..., :value_dim].reshape(batch, seq_len, num_v_heads, head_v_dim)
+    beta = _sigmoid(zba[..., value_dim:value_dim + num_v_heads])
+    gate = -np.exp(a_log) * np.logaddexp(0.0, zba[..., value_dim + num_v_heads:] + dt_bias)
+
+    def l2_normalize(x):
+        return x / np.sqrt(np.sum(x * x, axis=-1, keepdims=True) + eps)
+
+    # GQA: value head h uses key head h // (Hv / Hk), like torch.repeat_interleave.
+    group = num_v_heads // num_k_heads
+    query = np.repeat(l2_normalize(query) / np.sqrt(head_k_dim), group, axis=2)
+    key = np.repeat(l2_normalize(key), group, axis=2)
+
+    new_state = state.copy()
+    core = np.zeros((batch, seq_len, num_v_heads, head_v_dim))
+    for b in range(batch):
+        for t in range(seq_len):
+            if valid_mask is not None and valid_mask[b, t] == 0:
+                continue
+            s = new_state[b] * np.exp(gate[b, t])[:, None, None]  # [Hv, Dk, Dv]
+            delta = (value[b, t] - np.einsum('hkv,hk->hv', s, key[b, t])) * beta[b, t][:, None]
+            s = s + np.einsum('hk,hv->hkv', key[b, t], delta)
+            core[b, t] = np.einsum('hkv,hk->hv', s, query[b, t])
+            new_state[b] = s
+
+    normed = core / np.sqrt(np.mean(core * core, axis=-1, keepdims=True) + norm_eps) * norm_weight
+    act = _sigmoid(z) if output_gate_type == 'sigmoid' else z * _sigmoid(z)
+    out = normed * act
+    if valid_mask is not None:
+        out = out * (valid_mask != 0)[:, :, None, None]
+    return out.reshape(batch, seq_len, value_dim).astype(np.float32), new_state.astype(np.float32)
+
+
+def build_stablehlo_composite_gated_delta_block_model(dims, with_valid_mask, eps, norm_eps, output_gate_type,
+                                                      constants):
+    """Build a TFLite model with a single odml.gated_delta_block STABLEHLO_COMPOSITE op.
+
+    conv_out, zba, recurrent_state and the optional valid_mask are model inputs; a_log, dt_bias and
+    norm_weight are constants, as in exported models. The real decomposition subgraph is built around the
+    `gated_delta_update` TFLite custom op, which the frontend cannot translate, so none is attached: the
+    hand-written translator never reads it.
+    """
+    batch, seq_len, num_k_heads, num_v_heads, head_k_dim, head_v_dim = dims
+    key_dim = num_k_heads * head_k_dim
+    value_dim = num_v_heads * head_v_dim
+
+    model = schema_fb.ModelT()
+    model.version = 3
+    model.description = "StableHLO Composite gated delta block test model"
+    model.buffers = [schema_fb.BufferT()]  # [0] is the empty sentinel buffer
+    model.operatorCodes = [_make_opcode(schema_fb.BuiltinOperator.STABLEHLO_COMPOSITE)]
+
+    tensors = []
+
+    def add_tensor(name, shape, data=None):
+        buffer_idx = 0
+        if data is not None:
+            buf = schema_fb.BufferT()
+            buf.data = list(np.ascontiguousarray(data, dtype=np.float32).tobytes())
+            model.buffers.append(buf)
+            buffer_idx = len(model.buffers) - 1
+        t = schema_fb.TensorT()
+        t.shape = list(shape)
+        t.type = schema_fb.TensorType.FLOAT32
+        t.buffer = buffer_idx
+        t.name = name.encode()
+        tensors.append(t)
+        return len(tensors) - 1
+
+    conv_out = add_tensor("conv_out", [batch, seq_len, 2 * key_dim + value_dim])
+    zba = add_tensor("zba", [batch, seq_len, value_dim + 2 * num_v_heads])
+    a_log = add_tensor("a_log", [num_v_heads], constants['a_log'])
+    dt_bias = add_tensor("dt_bias", [num_v_heads], constants['dt_bias'])
+    norm_weight = add_tensor("norm_weight", [head_v_dim], constants['norm_weight'])
+    state = add_tensor("recurrent_state", [batch, num_v_heads, head_k_dim, head_v_dim])
+    op_inputs = [conv_out, zba, a_log, dt_bias, norm_weight, state]
+    model_inputs = [conv_out, zba, state]
+    if with_valid_mask:
+        valid_mask = add_tensor("valid_mask", [batch, seq_len])
+        op_inputs.append(valid_mask)
+        model_inputs.append(valid_mask)
+    out = add_tensor("GatedDeltaBlockOutput", [batch, seq_len, value_dim])
+    new_state = add_tensor("NewRecurrentState", [batch, num_v_heads, head_k_dim, head_v_dim])
+
+    op = schema_fb.OperatorT()
+    op.opcodeIndex = 0
+    op.inputs = op_inputs
+    op.outputs = [out, new_state]
+    op.builtinOptions2Type = schema_fb.BuiltinOptions2.StableHLOCompositeOptions
+    composite_opts = schema_fb.StableHLOCompositeOptionsT()
+    composite_opts.name = "odml.gated_delta_block"
+    composite_opts.decompositionSubgraphIndex = -1
+    composite_opts.version = 1
+    attributes = {"mode": 0, "eps": float(eps), "norm_eps": float(norm_eps)}
+    if output_gate_type is not None:  # litert-torch omits the attribute for the default silu gate
+        attributes["output_gate_type"] = output_gate_type
+    fbb = flexbuffers.Builder()
+    fbb.MapFromElements(attributes)
+    composite_opts.compositeAttributes = list(fbb.Finish())
+    composite_opts.compositeAttributesFormat = schema_fb.CustomOptionsFormat.FLEXBUFFERS
+    op.builtinOptions2 = composite_opts
+
+    main_subgraph = schema_fb.SubGraphT()
+    main_subgraph.tensors = tensors
+    main_subgraph.inputs = model_inputs
+    main_subgraph.outputs = [out, new_state]
+    main_subgraph.operators = [op]
+    main_subgraph.name = b"main"
+    model.subgraphs = [main_subgraph]
+    return model
+
+
+class TestTFLiteStableHLOCompositeGatedDeltaBlock:
+    """Layer test for the hand-written odml.gated_delta_block translator (GatedDeltaNet).
+
+    Covers decode, masked prefill with padded tail tokens, GQA (Hv > Hk), both output gates and
+    batch > 1, comparing the output and the new recurrent state with a NumPy reference.
+    """
+
+    @pytest.mark.parametrize("params", gated_delta_block_params)
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_stablehlo_composite_gated_delta_block(self, params, ie_device, precision, temp_dir):
+        dims = params['dims']
+        valid_lens = params['valid_lens']
+        output_gate_type = params['output_gate_type']
+        conv_scale = params.get('conv_scale', 1.0)
+        a_shift = params.get('a_shift', 0.0)
+        batch, seq_len, num_k_heads, num_v_heads, head_k_dim, head_v_dim = dims
+        key_dim = num_k_heads * head_k_dim
+        value_dim = num_v_heads * head_v_dim
+        eps, norm_eps = 1e-6, 1e-5
+
+        rng = np.random.default_rng(42)
+        constants = {
+            'a_log': rng.uniform(-1.0, 1.0, [num_v_heads]).astype(np.float32),
+            'dt_bias': rng.uniform(-1.0, 1.0, [num_v_heads]).astype(np.float32),
+            'norm_weight': rng.uniform(0.5, 1.5, [head_v_dim]).astype(np.float32),
+        }
+        inputs = {
+            'conv_out': rng.uniform(-1.0, 1.0, [batch, seq_len, 2 * key_dim + value_dim]).astype(np.float32),
+            'zba': rng.uniform(-2.0, 2.0, [batch, seq_len, value_dim + 2 * num_v_heads]).astype(np.float32),
+            'recurrent_state': rng.uniform(-0.5, 0.5,
+                                           [batch, num_v_heads, head_k_dim, head_v_dim]).astype(np.float32),
+        }
+        # `a` is the last third of zba.
+        inputs['zba'][..., value_dim + num_v_heads:] += a_shift
+        inputs['conv_out'] *= conv_scale
+        valid_mask = None
+        if valid_lens is not None:
+            # Right padding; padded tokens keep random (non-zero) data and must not affect the result.
+            valid_mask = (np.arange(seq_len)[None, :] < np.array(valid_lens)[:, None]).astype(np.float32)
+            inputs['valid_mask'] = valid_mask
+            if params.get('zero_padding'):
+                # Padded positions are all zero, as the exported model produces for padded tokens.
+                inputs['conv_out'] *= valid_mask[..., None]
+
+        model_obj = build_stablehlo_composite_gated_delta_block_model(
+            dims, valid_mask is not None, eps, norm_eps, output_gate_type, constants)
+        model_path = os.path.join(temp_dir, 'stablehlo_composite_gated_delta_block.tflite')
+        fb_utils.write_model(model_obj, model_path)
+
+        core = ov.Core()
+        ov_model = core.read_model(model_path)
+        op_types = [op.get_type_name() for op in ov_model.get_ordered_ops()]
+        assert op_types.count("GatedDeltaNet") == 1, f"Expected a single GatedDeltaNet op, got: {op_types}"
+
+        if precision != 'FP32':
+            ir_path = model_path + '.xml'
+            ov.save_model(ov_model, ir_path, compress_to_fp16=True)
+            ov_model = core.read_model(ir_path)
+        # Keep FP32 inference exact on devices that default to a lower inference precision.
+        config = {'INFERENCE_PRECISION_HINT': 'f32'} if precision == 'FP32' else {}
+        compiled_model = core.compile_model(ov_model, ie_device, config)
+        result = compiled_model(inputs)
+        ov_out = result[compiled_model.output(0)]
+        ov_state = result[compiled_model.output(1)]
+
+        expected_out, expected_state = gated_delta_block_reference(inputs, constants, eps, norm_eps, output_gate_type)
+
+        tolerance = 1e-4 if precision == 'FP32' else 5e-2
+        for name, actual, expected in (("output", ov_out, expected_out), ("state", ov_state, expected_state)):
+            assert np.allclose(actual, expected, atol=tolerance, rtol=tolerance), (
+                f"gated delta block {name} mismatch. Max diff: {np.max(np.abs(actual - expected)):.2e}, "
+                f"tolerance: {tolerance:.2e}"
+            )
