@@ -12,7 +12,7 @@
 #include "openvino/op/clamp.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
-#include "openvino/op/equal.hpp"
+#include "openvino/op/less_eq.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
@@ -360,7 +360,9 @@ ov::npuw::DecomposeDynamicQuantize::DecomposeDynamicQuantize(bool v_tensors_tran
         // An all-zero token has range 0: use scale 1 instead of dividing 0 by 0. Any scale restores it
         // exactly, its codes are all equal to the zero-point.
         auto cst_one = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f});
-        auto zero_range = std::make_shared<ov::op::v1::Equal>(range, cst_zero);
+        // range >= 0, so LessEqual is the same check as Equal. It keeps the compiler from fusing this
+        // chain into its symmetric DynamicQuantize kernel.
+        auto zero_range = std::make_shared<ov::op::v1::LessEqual>(range, cst_zero);
         set_friendly_name(zero_range, "zero_range");
         auto scale = std::make_shared<ov::op::v1::Select>(zero_range, cst_one, scale_raw);
         set_friendly_name(scale, "scale");
