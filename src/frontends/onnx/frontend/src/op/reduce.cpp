@@ -50,7 +50,7 @@ std::shared_ptr<ov::Node> get_dynamic_all_axes_range(const Node& node) {
 std::shared_ptr<ov::Node> get_reduction_axes_from_input(const Node& node) {
     const std::int64_t noop_with_empty_axes = node.get_attribute_value<std::int64_t>("noop_with_empty_axes", 0);
     const auto input = node.get_ov_inputs().at(0);
-    if (node.get_ov_inputs().size() > 1) {
+    if (common::is_input_valid(node, 1)) {
         const auto reduction_axes = node.get_ov_inputs().at(1);
         const auto reduction_axes_rank = reduction_axes.get_partial_shape().rank();
         FRONT_END_GENERAL_CHECK(reduction_axes.get_partial_shape().is_static(),

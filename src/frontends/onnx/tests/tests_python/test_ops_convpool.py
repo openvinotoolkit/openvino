@@ -380,6 +380,19 @@ def test_pool_global_max(ndarray_1x1x4x4):
     assert np.array_equal(graph_results, [outputs])
 
 
+def test_pool_global_lp_dynamic_batch_and_channels():
+    node = make_node("GlobalLpPool", ["x"], ["y"])
+    x = make_tensor_value_info("x", onnx.TensorProto.FLOAT, ["N", "C", 2, 2])
+    y = make_tensor_value_info("y", onnx.TensorProto.FLOAT, ["N", "C", 1, 1])
+    model = make_model(make_graph([node], "global_lp_pool", [x], [y]))
+    compute = get_runtime().computation(import_onnx_model(model))
+
+    for shape in [(1, 3, 2, 2), (2, 2, 2, 2)]:
+        inputs = np.arange(np.prod(shape), dtype=np.float32).reshape(shape) - 5
+        expected = np.linalg.norm(inputs, axis=(2, 3), keepdims=True)
+        np.testing.assert_allclose(compute(inputs)[0], expected, rtol=1e-6)
+
+
 def test_pool_global_average(ndarray_1x1x4x4):
     node = onnx.helper.make_node("GlobalAveragePool", inputs=["x"], outputs=["y"])
 
