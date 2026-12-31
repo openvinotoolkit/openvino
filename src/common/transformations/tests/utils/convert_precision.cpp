@@ -839,6 +839,121 @@ TEST(TransformationTests, ConvertPrecision_TIBody) {
     }
 }
 
+class ConvertPrecisionSharedConstantTests : public TransformationTestsF {
+public:
+    ConvertPrecisionSharedConstantTests() {
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+        // The consumers of an output are counted over the outer model and the bodies together, so this shows which
+        // consumers share a converted Constant.
+        comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        static const precisions_map precisions = {{element::i64, element::i32}, {element::boolean, element::u8}};
+        manager.register_pass<pass::ConvertPrecision>(precisions);
+    }
+};
+
+// A Constant used both in a TensorIterator body and in the outer model is visited once per ov::Model. Here the body
+// visits it first: the Constant is converted, all its recorded consumers are rewired, and then the body's Equal is
+// replaced by TypeRelaxed<Equal>, which destroys the old Equal. The later visit from the outer model must not convert
+// the Constant again through the stale consumer handle of the destroyed Equal.
+TEST_F(ConvertPrecisionSharedConstantTests, ConstantSharedWithTIBody_ConvertedInBodyFirst) {
+    // Only the model owns the nodes, as for a model read from IR, so that a replaced node is destroyed.
+    {
+        auto X = std::make_shared<opset4::Parameter>(element::i64, Shape{2, 1});
+        auto shared_const = opset4::Constant::create(element::i64, Shape{1}, {1});
+
+        auto Xi = std::make_shared<opset4::Parameter>(element::i64, Shape{1, 1});
+        auto equal = std::make_shared<opset4::Equal>(Xi, shared_const);
+        auto body_res = std::make_shared<opset4::Result>(equal);
+        auto body = std::make_shared<Model>(OutputVector{body_res}, ParameterVector{Xi});
+
+        auto tensor_iterator = std::make_shared<opset4::TensorIterator>();
+        tensor_iterator->set_body(body);
+        tensor_iterator->set_sliced_input(Xi, X, 0, 1, 1, -1, 0);
+        auto ti_out = tensor_iterator->get_iter_value(body_res, -1);
+
+        // The Constant is input 1 of Add, so the outer model visits it after the TensorIterator.
+        auto convert = std::make_shared<opset4::Convert>(ti_out, element::i64);
+        auto add = std::make_shared<opset4::Add>(convert, shared_const);
+        model = std::make_shared<Model>(OutputVector{add}, ParameterVector{X});
+    }
+    // The outer Add and the body's Equal still consume one and the same converted Constant.
+    {
+        auto X = std::make_shared<opset4::Parameter>(element::i32, Shape{2, 1});
+        auto shared_const = opset4::Constant::create(element::i32, Shape{1}, {1});
+
+        auto Xi = std::make_shared<opset4::Parameter>(element::i32, Shape{1, 1});
+        auto equal = std::make_shared<ov::op::TypeRelaxed<opset4::Equal>>(element::TypeVector{},
+                                                                          element::TypeVector{element::u8},
+                                                                          Xi,
+                                                                          shared_const);
+        auto body_res = std::make_shared<opset4::Result>(equal);
+        auto body = std::make_shared<Model>(OutputVector{body_res}, ParameterVector{Xi});
+
+        auto tensor_iterator = std::make_shared<opset4::TensorIterator>();
+        tensor_iterator->set_body(body);
+        tensor_iterator->set_sliced_input(Xi, X, 0, 1, 1, -1, 0);
+        auto ti_out = tensor_iterator->get_iter_value(body_res, -1);
+
+        auto convert = std::make_shared<opset4::Convert>(ti_out, element::i32);
+        auto add = std::make_shared<opset4::Add>(convert, shared_const);
+        model_ref = std::make_shared<Model>(OutputVector{add}, ParameterVector{X});
+    }
+}
+
+// Same as above, but the outer model visits the shared Constant first: the Constant is converted for the outer
+// consumers, and then the outer Equal is replaced by TypeRelaxed<Equal>, which destroys the old Equal. The later visit
+// from the body must convert the Constant for the body's consumer only, without touching the destroyed Equal.
+TEST_F(ConvertPrecisionSharedConstantTests, ConstantSharedWithTIBody_ConvertedOutsideFirst) {
+    // Only the model owns the nodes, as for a model read from IR, so that a replaced node is destroyed.
+    {
+        auto P = std::make_shared<opset4::Parameter>(element::i64, Shape{2, 1});
+        auto shared_const = opset4::Constant::create(element::i64, Shape{1}, {1});
+        auto equal = std::make_shared<opset4::Equal>(P, shared_const);
+        auto convert = std::make_shared<opset4::Convert>(equal, element::i64);
+        auto add = std::make_shared<opset4::Add>(convert, shared_const);
+
+        auto Xi = std::make_shared<opset4::Parameter>(element::i64, Shape{1, 1});
+        auto body_add = std::make_shared<opset4::Add>(Xi, shared_const);
+        auto body_res = std::make_shared<opset4::Result>(body_add);
+        auto body = std::make_shared<Model>(OutputVector{body_res}, ParameterVector{Xi});
+
+        // The TensorIterator consumes the outer Add, so the outer model visits the Constant and Equal before it.
+        auto tensor_iterator = std::make_shared<opset4::TensorIterator>();
+        tensor_iterator->set_body(body);
+        tensor_iterator->set_sliced_input(Xi, add, 0, 1, 1, -1, 0);
+        auto ti_out = tensor_iterator->get_iter_value(body_res, -1);
+        model = std::make_shared<Model>(OutputVector{ti_out}, ParameterVector{P});
+    }
+    // The outer Equal and Add still consume one and the same converted Constant; the body's Add consumes its own one.
+    {
+        auto P = std::make_shared<opset4::Parameter>(element::i32, Shape{2, 1});
+        auto outer_const = opset4::Constant::create(element::i32, Shape{1}, {1});
+        auto equal = std::make_shared<ov::op::TypeRelaxed<opset4::Equal>>(element::TypeVector{},
+                                                                          element::TypeVector{element::u8},
+                                                                          P,
+                                                                          outer_const);
+        auto convert = std::make_shared<opset4::Convert>(equal, element::i32);
+        auto add = std::make_shared<opset4::Add>(convert, outer_const);
+
+        auto Xi = std::make_shared<opset4::Parameter>(element::i32, Shape{1, 1});
+        auto body_const = opset4::Constant::create(element::i32, Shape{1}, {1});
+        auto body_add = std::make_shared<opset4::Add>(Xi, body_const);
+        auto body_res = std::make_shared<opset4::Result>(body_add);
+        auto body = std::make_shared<Model>(OutputVector{body_res}, ParameterVector{Xi});
+
+        auto tensor_iterator = std::make_shared<opset4::TensorIterator>();
+        tensor_iterator->set_body(body);
+        tensor_iterator->set_sliced_input(Xi, add, 0, 1, 1, -1, 0);
+        auto ti_out = tensor_iterator->get_iter_value(body_res, -1);
+        model_ref = std::make_shared<Model>(OutputVector{ti_out}, ParameterVector{P});
+    }
+}
+
 TEST(TransformationTests, ConvertPrecision_Equal) {
     std::shared_ptr<Model> f(nullptr);
     {

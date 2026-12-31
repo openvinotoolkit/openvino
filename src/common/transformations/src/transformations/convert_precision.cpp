@@ -188,14 +188,20 @@ bool convert_node_output_precision(
     const std::shared_ptr<ov::Node>& node,
     const precisions_map& precisions,
     const type_to_fuse_map& type_to_fuse,
-    const std::unordered_map<const ov::Node*, std::vector<Input<Node>>>& const_to_internal_output,
+    std::unordered_map<const ov::Node*, std::vector<Input<Node>>>& const_to_internal_output,
     bool function_changed) {
     bool node_changed = false;
     // Handle case with Constants as they can have consumers from other ov::Model object
     const auto constant = ov::as_type_ptr<v0::Constant>(node);
     const auto it = const_to_internal_output.find(node.get());
     if (constant && it != const_to_internal_output.end()) {
-        return fuse_type_to_constant(node, precisions, it->second);
+        const bool converted = fuse_type_to_constant(node, precisions, it->second);
+        // A Constant shared with a sub-graph is visited once per ov::Model it is used in. The first conversion
+        // rewires all recorded consumers, which may be replaced and destroyed later, so the record is not reused.
+        if (converted) {
+            const_to_internal_output.erase(it);
+        }
+        return converted;
     }
 
     // Check that node type exists in map and we can fuse type into node
