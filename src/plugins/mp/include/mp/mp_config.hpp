@@ -13,8 +13,10 @@
 #include "openvino/runtime/plugin_config.hpp"
 
 #ifdef MP_DEBUG_CONFIG
-#    define OV_CONFIG_MP_DEBUG_OPTION(...)        OV_CONFIG_DEBUG_OPTION(__VA_ARGS__)
-#    define OV_CONFIG_MP_DEBUG_GLOBAL_OPTION(...) OV_CONFIG_DEBUG_GLOBAL_OPTION(__VA_ARGS__)
+#    define OV_CONFIG_MP_DEBUG_OPTION(PropertyNamespace, PropertyVar, ...) \
+        OV_CONFIG_DEBUG_OPTION(PropertyNamespace, PropertyVar, __VA_ARGS__)
+#    define OV_CONFIG_MP_DEBUG_GLOBAL_OPTION(PropertyNamespace, PropertyVar, ...) \
+        OV_CONFIG_DEBUG_GLOBAL_OPTION(PropertyNamespace, PropertyVar, __VA_ARGS__)
 #else
 #    define OV_CONFIG_MP_DEBUG_OPTION(...)
 #    define OV_CONFIG_MP_DEBUG_GLOBAL_OPTION(...)
