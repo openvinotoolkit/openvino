@@ -144,6 +144,9 @@ private:
     }
 
     void updateBiasMemory(const MemoryPtr& memory) {
+        if (m_shapeAgnosticData->m_primAttrs.cpuArgs.count(DNNL_ARG_BIAS) != 0U) {
+            return;
+        }
         m_primArgs[DNNL_ARG_BIAS] = memory->getPrimitive();
     }
 

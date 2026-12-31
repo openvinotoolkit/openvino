@@ -91,6 +91,10 @@ public:
      * @return A shared pointer to the created Executor.
      */
     ExecutorPtr make(const MemoryArgs& memory, bool initVariableExecutor = true) {
+        return make(memory, m_attrs, initVariableExecutor);
+    }
+
+    ExecutorPtr make(const MemoryArgs& memory, const Attrs& attrs, bool initVariableExecutor = true) {
         std::vector<ExecutorImplementationRef> implementations;
 
         auto acceptsConfig = [](const ExecutorImplementationRef& impl, const executor::Config<Attrs>& config) {
@@ -100,7 +104,7 @@ public:
 
         // Filter out implementations that still require changes in configuration
         for (const auto& impl : m_suitableImplementations) {
-            auto config = createConfig(memory, m_attrs);
+            auto config = createConfig(memory, attrs);
 
             if (!acceptsConfig(impl, config)) {
                 continue;
@@ -122,11 +126,11 @@ public:
         // only single executor is available
         if (implementations.size() == 1) {
             const auto& theOnlyImplementation = implementations.front().get();
-            return theOnlyImplementation.create(m_attrs, memory, m_context);
+            return theOnlyImplementation.create(attrs, memory, m_context);
         }
 
         return std::make_shared<VariableExecutor<Attrs>>(memory,
-                                                         m_attrs,
+                                                         attrs,
                                                          m_context,
                                                          implementations,
                                                          initVariableExecutor);
