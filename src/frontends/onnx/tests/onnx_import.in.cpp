@@ -2919,7 +2919,7 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_exclude_outside_interpolate_fast_pa
         test_case.add_input<ov::bfloat16>({1.f, 2.f, 3.f, 4.f});
         test_case.add_expected_output<ov::bfloat16>(Shape{1, 1, 1, 8},
                                                     {1.f, 1.25f, 1.75f, 2.25f, 2.75f, 3.25f, 3.75f, 4.f});
-        test_case.run_with_tolerance_as_fp(2.0e-2f);
+        test_case.run();
     }
     for (const auto* model_name : {"resize13_nearest_half_pixel_rpf_exclude_outside.onnx",
                                    "resize13_nearest_asymmetric_floor_exclude_outside.onnx"}) {
@@ -2975,6 +2975,7 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_nearest_specialize_i64_exclude_outs
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_dynrank_sizes_cubic_neg_axis_exclude_outside) {
     const auto model = convert_model("resize18_dynrank_sizes_cubic_neg_axis_exclude_outside.onnx");
+    ASSERT_TRUE(model->get_parameters().at(0)->get_partial_shape().rank().is_dynamic());
     for (const Shape& shape : {Shape{2, 4}, Shape{1, 2, 4}}) {
         std::vector<float> input(shape_size(shape));
         std::vector<float> expected;
@@ -2989,7 +2990,13 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_dynrank_sizes_cubic_neg_axis_exclud
         Shape out_shape = shape;
         out_shape.back() = 2;
 
-        auto test_case = ov::test::TestCase(model, s_device);
+        // Specialize only after conversion so the translator sees the unknown rank,
+        // but plugins compile static ranks.
+        const auto specialized_model = model->clone();
+        specialized_model->reshape({{"X", PartialShape(shape)}});
+        ASSERT_TRUE(specialized_model->get_parameters().at(0)->get_partial_shape().rank().is_static());
+
+        auto test_case = ov::test::TestCase(specialized_model, s_device);
         test_case.add_input<float>(shape, input);
         test_case.add_input<int64_t>(Shape{1}, {2});
         test_case.add_expected_output<float>(out_shape, expected);
