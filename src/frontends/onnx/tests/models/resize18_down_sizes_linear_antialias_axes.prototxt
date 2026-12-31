@@ -1,0 +1,102 @@
+ir_version: 8
+producer_name: "OpenVINO ONNX Frontend"
+graph {
+  node {
+    output: "sizes"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 2
+        data_type: 7
+        int64_data: 2
+        int64_data: 3
+        name: "const_tensor"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "X"
+    input: ""
+    input: ""
+    input: "sizes"
+    output: "Y"
+    op_type: "Resize"
+    attribute {
+      name: "antialias"
+      i: 1
+      type: INT
+    }
+    attribute {
+      name: "axes"
+      ints: -2
+      ints: -1
+      type: INTS
+    }
+    attribute {
+      name: "coordinate_transformation_mode"
+      s: "half_pixel"
+      type: STRING
+    }
+    attribute {
+      name: "exclude_outside"
+      i: 1
+      type: INT
+    }
+    attribute {
+      name: "mode"
+      s: "linear"
+      type: STRING
+    }
+  }
+  name: "test-model"
+  input {
+    name: "X"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 5
+          }
+          dim {
+            dim_value: 8
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "Y"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 3
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 18
+}
