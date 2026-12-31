@@ -4,12 +4,15 @@
 
 #include "translate_session.hpp"
 
+#include <optional>
+
 #include "helper_ops/gather_assign.hpp"
 #include "helper_ops/slice_assign.hpp"
 #include "input_model.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/identity.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
@@ -33,6 +36,28 @@ namespace {
 std::string get_legacy_op_type(const TorchDecoder& decoder) {
     const auto value = decoder.get_attribute("__openvino_legacy_op_type");
     return value.is<std::string>() ? value.as<std::string>() : std::string{};
+}
+
+bool has_decomposition(const TorchDecoder& decoder) {
+    const auto value = decoder.get_attribute("__openvino_has_decomposition");
+    return value.is<bool>() && value.as<bool>();
+}
+
+// Returns the names requested for the outputs of an FX graph by their tensor ids, e.g. keys of the returned dict.
+std::unordered_map<size_t, std::string> get_model_output_names(const TorchDecoder& model) {
+    std::unordered_map<size_t, std::string> names_by_id;
+    const auto value = model.get_attribute("__openvino_model_output_names");
+    if (value.is<std::vector<std::string>>()) {
+        const auto& names = value.as<std::vector<std::string>>();
+        const auto& ids = model.outputs();
+        FRONT_END_GENERAL_CHECK(names.size() == ids.size(), "Each model output must have a name, which may be empty.");
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (!names[i].empty()) {
+                names_by_id[ids[i]] = names[i];
+            }
+        }
+    }
+    return names_by_id;
 }
 
 // Alias views and their base values belong to the graph where they were converted.
@@ -120,20 +145,43 @@ std::shared_ptr<ov::Model> TranslateSession::translate_graph(const ov::frontend:
     auto pytorch_model = std::dynamic_pointer_cast<pytorch::InputModel>(input_model);
     FRONT_END_GENERAL_CHECK(pytorch_model != nullptr, "Invalid input model");
     auto model = convert_pytorch_model(pytorch_model->m_model_decoder, {}, pytorch_model);
+    std::unordered_map<size_t, std::string> output_names;
+    if (m_is_fx) {
+        output_names = get_model_output_names(*pytorch_model->m_model_decoder);
+    }
+    const auto output_places = input_model->get_outputs();
+    const auto& results = model->get_results();
+    FRONT_END_GENERAL_CHECK(results.size() == output_places.size(), "Each model output must have a single result.");
     // First delete tensor indexes from outputs then resolve input names, otherwise Parameter->Result will fail
     std::set<Output<Node>> named_outputs;
-    for (auto& result : model->get_results()) {
-        auto tensor_desc = result->input_value(0);
-        if (!named_outputs.insert(tensor_desc).second) {
-            continue;
-        }
-        auto names = tensor_desc.get_names();
-        if (!names.empty()) {
-            auto tensor_idx = decode_tensor_name(tensor_desc);
-            if (names.erase(std::to_string(tensor_idx))) {
-                tensor_desc.set_names(names);
+    for (size_t i = 0; i < results.size(); ++i) {
+        auto tensor_desc = results[i]->input_value(0);
+        const bool is_named = !named_outputs.insert(tensor_desc).second;
+        if (!is_named) {
+            auto names = tensor_desc.get_names();
+            if (!names.empty()) {
+                auto tensor_idx = decode_tensor_name(tensor_desc);
+                if (names.erase(std::to_string(tensor_idx))) {
+                    tensor_desc.set_names(names);
+                }
             }
         }
+        // Requested names are set when aliases are resolved and tensor ids are not needed, so they can be any strings.
+        const auto place = std::dynamic_pointer_cast<pytorch::Place>(output_places[i]);
+        const auto name = output_names.find(place->get_tensor_index());
+        if (name == output_names.end()) {
+            continue;
+        }
+        const auto node = tensor_desc.get_node_shared_ptr();
+        const bool is_framework_node = ov::is_type<ov::op::util::FrameworkNode>(node);
+        if ((is_named || ov::is_type<v0::Parameter>(node)) && !is_framework_node) {
+            // Model input and the other model output keep their own names.
+            tensor_desc = std::make_shared<v16::Identity>(tensor_desc);
+            results[i]->input(0).replace_source_output(tensor_desc);
+        } else if (is_named) {
+            continue;
+        }
+        tensor_desc.set_names({name->second});
     }
     // Set input tensor names to be equal to signature name saved in friendly name
     for (auto& param : model->get_parameters()) {
@@ -218,7 +266,7 @@ std::shared_ptr<Model> TranslateSession::convert_pytorch_model(
             }
         }
 
-        auto node_visitor = [&](std::shared_ptr<TorchDecoder> node) {
+        NodeVisitor node_visitor = [&](std::shared_ptr<TorchDecoder> node) {
             // Explore all inputs of node. Node may refer to input value that hasn't been created in the current scope.
             // But this value can be found in the outer scope, for this purpose we create new input for the model to
             // link with external scope on a higher level.
@@ -253,7 +301,7 @@ std::shared_ptr<Model> TranslateSession::convert_pytorch_model(
             auto context = NodeContext(node, external_tensor_map, tensor_map, parameters, mutated_tensors, this);
             // Add op type in the statistics
             m_op_statistics[context.get_op_type()]++;
-            auto converted_outputs = convert_node(context);
+            auto converted_outputs = convert_node(context, node_visitor);
             const bool has_out = m_is_fx && context.has_attribute("out");
             if (has_out) {
                 FRONT_END_OP_CONVERSION_CHECK(converted_outputs.size() == 1, "Expected a single out tensor.");
@@ -355,14 +403,27 @@ std::shared_ptr<Model> TranslateSession::convert_pytorch_model(
                     }
                 }
             }
+            // Elements of a tuple returned by an inlined subgraph or a decomposition may be views of its operands.
+            auto element_alias = m_tuple_element_aliases.end();
+            if (op_type == "<built-in function getitem>" && has_inputs) {
+                if (const auto index_node = ov::util::get_constant_from_source(context.get_input(1))) {
+                    auto index = index_node->cast_vector<int64_t>().at(0);
+                    if (index < 0) {
+                        index += static_cast<int64_t>(get_list_as_outputs(context.get_input(0)).size());
+                    }
+                    element_alias = m_tuple_element_aliases.find({first_input_id, index});
+                }
+            }
             for (size_t i = 0; i < fw_outputs.size(); ++i) {
                 size_t fw_tensor_id = fw_outputs.at(i);
                 const auto extracted = sequence_aliases.find(i);
                 const bool sequence_element = extracted != sequence_aliases.end();
                 const auto in_tensor_id =
                     sequence_element ? extracted->second : (unpacked_ids.empty() ? first_input_id : unpacked_ids.at(i));
-                if (has_out || sequence_element ||
-                    (has_inputs && (constructs_sequence || node->may_produce_alias(0, i)))) {
+                if (element_alias != m_tuple_element_aliases.end()) {
+                    m_may_be_alias[fw_tensor_id] = element_alias->second;
+                } else if (has_out || sequence_element ||
+                           (has_inputs && (constructs_sequence || node->may_produce_alias(0, i)))) {
                     auto alias_iter = m_may_be_alias.find(fw_tensor_id);
                     // TODO: do we need to check other inputs, not only 0?
                     if (alias_iter != m_may_be_alias.end()) {
@@ -411,19 +472,6 @@ std::shared_ptr<Model> TranslateSession::convert_pytorch_model(
                     }
                 }
 #endif
-                if (op_type == "<built-in function getitem>" && has_inputs && !m_may_be_alias.count(fw_tensor_id)) {
-                    // Elements of a tuple returned by an inlined subgraph may be views of its operands.
-                    if (const auto index_node = ov::util::get_constant_from_source(context.get_input(1))) {
-                        auto index = index_node->cast_vector<int64_t>().at(0);
-                        if (index < 0) {
-                            index += static_cast<int64_t>(get_list_as_outputs(context.get_input(0)).size());
-                        }
-                        const auto element_alias = m_tuple_element_aliases.find({first_input_id, index});
-                        if (element_alias != m_tuple_element_aliases.end()) {
-                            m_may_be_alias[fw_tensor_id] = element_alias->second;
-                        }
-                    }
-                }
                 (*tensor_map)[fw_tensor_id] = converted_outputs[i];
                 encode_tensor_name(converted_outputs[i], fw_tensor_id, {node->get_output_debug_name(i)});
             }
@@ -539,7 +587,53 @@ std::shared_ptr<Model> TranslateSession::convert_pytorch_model(
     return resulting_model;
 }
 
-OutputVector TranslateSession::convert_node(const NodeContext& context) {
+OutputVector TranslateSession::convert_decomposition(const NodeContext& context, const NodeVisitor& node_visitor) {
+    const auto decoder = context.get_decoder();
+    const auto body = decoder->get_subgraph_decoder(0);
+    // Nodes of the decomposition have unique ids in the graph of the operation, so they are converted in its scope.
+    // Mutations and aliases of the operands are handled as for any other node of this graph.
+    body->visit_subgraph(node_visitor);
+
+    // Ids of the decomposition follow the ids of the original graph.
+    const auto output_id = decoder->output(0);
+    const bool is_sequence = decoder->output_list_size() > 0;
+    const auto& body_outputs = body->outputs();
+    FRONT_END_OP_CONVERSION_CHECK(is_sequence || body_outputs.size() == 1,
+                                  "Decomposition of ",
+                                  context.get_op_type(),
+                                  " must return a single tensor.");
+    OutputVector outputs;
+    for (size_t i = 0; i < body_outputs.size(); ++i) {
+        const auto id = body_outputs[i];
+        auto output = context.resolve_tensor(id);
+        std::optional<AliasInfo> alias;
+        if (id < output_id) {
+            // The operand itself is returned.
+            alias = AliasInfo{id, decoder, output, output, {}, true};
+        } else {
+            const auto body_alias = m_may_be_alias.find(id);
+            if (body_alias != m_may_be_alias.end()) {
+                alias = body_alias->second;
+            }
+            if (output.get_names().count(std::to_string(id))) {
+                // The value is going to be named as the output of the decomposed operation.
+                output.set_names({});
+            }
+        }
+        if (alias && is_sequence) {
+            m_tuple_element_aliases[{output_id, static_cast<int64_t>(i)}] = *alias;
+        } else if (alias) {
+            m_may_be_alias[output_id] = *alias;
+        }
+        outputs.push_back(output);
+    }
+    if (is_sequence) {
+        return {context.mark_node(make_list_construct(outputs))};
+    }
+    return outputs;
+}
+
+OutputVector TranslateSession::convert_node(const NodeContext& context, const NodeVisitor& node_visitor) {
     std::string exception;
     try {
         const auto& raw_op_type = context.get_op_type();
@@ -594,6 +688,9 @@ OutputVector TranslateSession::convert_node(const NodeContext& context) {
             }
         }
         OPENVINO_DEBUG("No translator found for: ", op_type, "\n");
+        if (node_visitor && has_decomposition(*context.get_decoder())) {
+            return convert_decomposition(context, node_visitor);
+        }
     } catch (std::exception& e) {
         exception = e.what();
     } catch (...) {
