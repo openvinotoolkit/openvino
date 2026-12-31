@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "openvino/cc/pass/itt.hpp"
@@ -16,15 +17,48 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_vector.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/type.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/read_value.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/op/util/op_types.hpp"
+#include "openvino/op/util/variable_extension.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/cpu_opset/common/op/read_value_with_subgraph.hpp"
+#include "transformations/utils/utils.hpp"
+
+namespace {
+// ReadValue, or an operation like Loop with a state in its body
+bool has_state(const std::shared_ptr<ov::Node>& node) {
+    if (std::dynamic_pointer_cast<ov::op::util::VariableExtension>(node)) {
+        return true;
+    }
+    const auto multi_subgraph = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(node);
+    if (!multi_subgraph) {
+        return false;
+    }
+    const auto& bodies = multi_subgraph->get_functions();
+    return std::any_of(bodies.begin(), bodies.end(), [](const std::shared_ptr<ov::Model>& body) {
+        const auto ops = body->get_ops();
+        return std::any_of(ops.begin(), ops.end(), has_state);
+    });
+}
+
+bool depends_on_state(const std::shared_ptr<ov::Node>& node, std::unordered_set<ov::Node*>& visited) {
+    if (!visited.insert(node.get()).second) {
+        return false;
+    }
+    const auto values = node->input_values();
+    return has_state(node) || std::any_of(values.begin(), values.end(), [&](const ov::Output<ov::Node>& value) {
+               return depends_on_state(value.get_node_shared_ptr(), visited);
+           });
+}
+}  // namespace
 
 ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
     MATCHER_SCOPE(MoveReadValueInputsToSubgraph);
@@ -47,8 +81,7 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
         NodeVector subgraph_nodes;
         std::unordered_set<std::shared_ptr<ov::Node>> visited_path_to_output;  // Cache nodes which connect to Output.
         std::unordered_set<std::shared_ptr<ov::Node>> visited_path_to_rv;  // Cache nodes which connect to ReadValue.
-        NodeVector inputs = {};
-        OutputVector outputs = {};
+        OutputVector inputs = {};
 
         // DFS, Check if current node's final successor is only ReadValue.
         std::function<void(std::shared_ptr<ov::Node>, bool&)> dfs = [&](const std::shared_ptr<ov::Node>& node,
@@ -66,15 +99,16 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
                 return;
             }
 
-            // node is Output
-            if (node->get_output_target_inputs(0).empty()) {
+            const auto users = node->get_users();
+
+            // node is Output, or stays in the main graph like an Output
+            if (users.empty() || has_state(node)) {
                 found_output = true;
                 return;
             }
 
             bool any_child_on_output_path = false;
-            for (const auto& child : node->get_output_target_inputs(0)) {
-                auto son = child.get_node()->shared_from_this();
+            for (const auto& son : users) {
                 if (son == readvalue) {
                     continue;
                 }
@@ -92,9 +126,16 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
             }
         };
 
-        std::function<void(std::shared_ptr<ov::Node>)> reverse_dfs = [&](const std::shared_ptr<ov::Node>& node) {
+        auto add_input = [&](const ov::Output<ov::Node>& value) {
+            if (std::find(inputs.begin(), inputs.end(), value) == inputs.end()) {
+                inputs.emplace_back(value);
+            }
+        };
+
+        std::function<void(const ov::Output<ov::Node>&)> reverse_dfs = [&](const ov::Output<ov::Node>& value) {
+            const auto node = value.get_node_shared_ptr();
             if (visited_path_to_output.find(node) != visited_path_to_output.end()) {
-                inputs.emplace_back(node);
+                add_input(value);
                 return;
             }
 
@@ -102,8 +143,9 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
                 return;
             }
 
-            if (ov::op::util::is_parameter(node)) {
-                inputs.emplace_back(node);
+            // The states belong to the model, so another state can only be an input of the subgraph
+            if (ov::op::util::is_parameter(node) || has_state(node)) {
+                add_input(value);
                 return;
             }
 
@@ -112,7 +154,7 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
             dfs(node, found_output);
 
             if (found_output) {
-                inputs.emplace_back(node);
+                add_input(value);
                 visited_path_to_output.emplace(std::shared_ptr<ov::Node>(node));
                 return;
             }
@@ -123,29 +165,64 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
             subgraph_nodes.emplace_back(node);
 
             for (size_t i = 0; i < node->get_input_size(); i++) {
-                reverse_dfs(node->get_input_node_shared_ptr(i));
+                reverse_dfs(node->input_value(i));
             }
         };
 
         // Reverse DFS ReadValue, find all suitable nodes and move them to subgraph_nodes.
-        reverse_dfs(readvalue->get_input_node_shared_ptr(0));
+        reverse_dfs(readvalue->input_value(0));
+
+        // Constant paths which are also used outside of the subgraph
+        const auto first_const_path = std::stable_partition(inputs.begin(), inputs.end(), [](const auto& input) {
+            std::unordered_set<ov::Node*> visited;
+            return !ov::op::util::is_on_path<ov::op::v0::Constant>(input) ||
+                   depends_on_state(input.get_node_shared_ptr(), visited);
+        });
+        const OutputVector const_paths(first_const_path, inputs.end());
+        inputs.erase(first_const_path, inputs.end());
 
         if (inputs.empty() || subgraph_nodes.empty()) {
             return false;
         }
 
+        auto replace_in_subgraph = [&](const ov::Output<ov::Node>& input, const ov::Output<ov::Node>& new_source) {
+            for (const auto& child : input.get_target_inputs()) {
+                auto it = std::find(subgraph_nodes.begin(), subgraph_nodes.end(), child.get_node()->shared_from_this());
+                if (it != subgraph_nodes.end()) {
+                    child.replace_source_output(new_source);
+                }
+            }
+        };
+
+        // Copy the constant paths to the subgraph: behind a Parameter they are not constant anymore, while some nodes
+        // (e.g. FullyConnected) require constant inputs. The copied Constants share the data with the original ones.
+        std::unordered_map<ov::Node*, std::shared_ptr<ov::Node>> clones;
+        std::function<std::shared_ptr<ov::Node>(const std::shared_ptr<ov::Node>&)> clone_path =
+            [&](const std::shared_ptr<ov::Node>& node) {
+                if (auto it = clones.find(node.get()); it != clones.end()) {
+                    return it->second;
+                }
+                OutputVector args;
+                for (const auto& arg : node->input_values()) {
+                    args.push_back(clone_path(arg.get_node_shared_ptr())->output(arg.get_index()));
+                }
+                auto clone = node->clone_with_new_inputs(args);
+                clone->set_friendly_name(node->get_friendly_name());
+                ov::copy_runtime_info(node, clone);
+                ov::copy_weightless_cache_attr(node, clone);
+                clones.emplace(node.get(), clone);
+                return clone;
+            };
+        for (const auto& path : const_paths) {
+            replace_in_subgraph(path, clone_path(path.get_node_shared_ptr())->output(path.get_index()));
+        }
+
         // Subgraph's input
         auto params = ParameterVector{};
         for (const auto& inp : inputs) {
-            auto param =
-                std::make_shared<ov::op::v0::Parameter>(inp->get_element_type(), inp->get_output_partial_shape(0));
+            auto param = std::make_shared<ov::op::v0::Parameter>(inp.get_element_type(), inp.get_partial_shape());
             params.push_back(param);
-            for (const auto& child : inp->get_output_target_inputs(0)) {
-                auto it = std::find(subgraph_nodes.begin(), subgraph_nodes.end(), child.get_node()->shared_from_this());
-                if (it != subgraph_nodes.end()) {
-                    child.replace_source_output(param);
-                }
-            }
+            replace_in_subgraph(inp, param);
         }
 
         // Subgraph's output
@@ -156,7 +233,7 @@ ov::intel_cpu::MoveReadValueInputsToSubgraph::MoveReadValueInputsToSubgraph() {
         auto new_rv = std::make_shared<ov::intel_cpu::ReadValueWithSubgraph>(readvalue->get_variable(), func);
 
         for (size_t i = 0; i < inputs.size(); i++) {
-            new_rv->set_input(inputs[i]->output(0), params[i]);
+            new_rv->set_input(inputs[i], params[i]);
         }
         new_rv->set_output(output);
 

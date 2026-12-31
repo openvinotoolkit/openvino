@@ -9,9 +9,12 @@
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/read_value.hpp"
+#include "openvino/op/relu.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "transformations/cpu_opset/common/op/read_value_with_subgraph.hpp"
 
@@ -89,6 +92,102 @@ TEST_F(TransformationTestsF, ReadValueWithSubgraph_1) {
                                                 ov::ParameterVector{input});
     }
     manager.register_pass<ov::intel_cpu::MoveReadValueInputsToSubgraph>();
+}
+
+/***************************************************************************************************
+ * Decompressed weights shared by the init graph and the main graph: the constant path is copied to the subgraph.
+ *
+ *  input   Constant   input_1            input                      Constant   input_1
+ *    |        |          |                 |                           |          |
+ *    |     Convert       |               ReadValueWithSubgraph      Convert       |
+ *     \    /     \     /         ->      (Constant->Convert->MatMul)     \     /
+ *     MatMul     MatMul                    |   \                         MatMul
+ *       |           |                  Result  Assign                       |
+ *   ReadValue    Result                                                   Result
+ *    |     \
+ *  Result  Assign
+ ***************************************************************************************************/
+TEST_F(TransformationTestsF, ReadValueWithSubgraph_SharedConstantPath) {
+    disable_rt_info_check();
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    const ov::PartialShape shape{1, 1, 2};
+    const ov::element::Type type = ov::element::f32;
+    auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{shape, type, "var_id"});
+
+    auto make_weights = [&]() {
+        auto weights =
+            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{2, 2}, std::vector<float>{1, 2, 3, 4});
+        return std::make_shared<ov::op::v0::Convert>(weights, type);
+    };
+    auto make_model = [&](const std::shared_ptr<ov::Node>& readvalue,
+                          const std::shared_ptr<ov::Node>& weights,
+                          const std::shared_ptr<ov::op::v0::Parameter>& input) {
+        auto input_1 = std::make_shared<ov::op::v0::Parameter>(type, shape);
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(input_1, weights, false, false);
+        auto assign = std::make_shared<ov::op::v6::Assign>(readvalue, variable);
+        return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(readvalue),
+                                                            std::make_shared<ov::op::v0::Result>(matmul)},
+                                           ov::SinkVector{assign},
+                                           ov::ParameterVector{input, input_1});
+    };
+
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(type, shape);
+        auto weights = make_weights();
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(input, weights, false, false);
+        model = make_model(std::make_shared<ov::op::v6::ReadValue>(matmul, variable), weights, input);
+    }
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(type, shape);
+        auto func_input = std::make_shared<ov::op::v0::Parameter>(type, shape);
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(func_input, make_weights(), false, false);
+        auto func_output = std::make_shared<ov::op::v0::Result>(matmul);
+        auto func = std::make_shared<ov::Model>(ov::ResultVector{func_output},
+                                                ov::ParameterVector{func_input},
+                                                "state_init_submodel");
+        auto readvalue = std::make_shared<ov::intel_cpu::ReadValueWithSubgraph>(variable, func);
+        readvalue->set_input(input->output(0), func_input);
+        readvalue->set_output(func_output);
+        readvalue->validate_and_infer_types();
+        model_ref = make_model(readvalue, make_weights(), input);
+    }
+    manager.register_pass<ov::intel_cpu::MoveReadValueInputsToSubgraph>();
+}
+
+// Without the attribute, the weights are stored in the model cache blob even if they can be read from the original
+// file.
+TEST(TransformationTests, ReadValueWithSubgraph_SharedConstantWeightlessAttribute) {
+    const ov::PartialShape shape{1, 1, 2};
+    const ov::element::Type type = ov::element::f32;
+    auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{shape, type, "var_id"});
+    auto input = std::make_shared<ov::op::v0::Parameter>(type, shape);
+    auto weights = std::make_shared<ov::op::v0::Constant>(type, ov::Shape{2, 2}, std::vector<float>{1, 2, 3, 4});
+    weights->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+        ov::WeightlessCacheAttribute(weights->get_byte_size(), 64, type);
+    auto init = std::make_shared<ov::op::v0::MatMul>(input, weights);
+    auto readvalue = std::make_shared<ov::op::v6::ReadValue>(init, variable);
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(readvalue, weights);
+    auto assign = std::make_shared<ov::op::v6::Assign>(matmul, variable);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(matmul)},
+                                             ov::SinkVector{assign},
+                                             ov::ParameterVector{input});
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::intel_cpu::MoveReadValueInputsToSubgraph>();
+    manager.run_passes(model);
+
+    const auto readvalue_with_subgraph =
+        ov::as_type_ptr<ov::intel_cpu::ReadValueWithSubgraph>(matmul->get_input_node_shared_ptr(0));
+    ASSERT_NE(readvalue_with_subgraph, nullptr);
+    std::shared_ptr<ov::op::v0::Constant> copied_weights;
+    for (const auto& node : readvalue_with_subgraph->get_function()->get_ops()) {
+        if (auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node)) {
+            copied_weights = constant;
+        }
+    }
+    ASSERT_NE(copied_weights, nullptr);
+    EXPECT_EQ(copied_weights->get_data_ptr(), weights->get_data_ptr());
+    EXPECT_EQ(copied_weights->get_rt_info().count(ov::WeightlessCacheAttribute::get_type_info_static()), 1);
 }
 
 /***************************************************************************************************
@@ -242,6 +341,65 @@ static std::shared_ptr<ov::intel_cpu::ReadValueWithSubgraph> constructRVWithSubG
 
     return readvalue;
 }
+
+/***************************************************************************************************
+ * Only one output of Split is used by the init graph, so Split stays in the main graph.
+ *
+ *         input                            input
+ *           |                                |
+ *         Split                            Split
+ *         /   \            ->             /    \
+ *      Relu   Result     ReadValueWithSubgraph  Result
+ *        |                     (Relu)
+ *    ReadValue                 /    \
+ *     /    \               Result  Assign
+ *  Result  Assign
+ ***************************************************************************************************/
+class ReadValueWithSubgraphSplitTest : public TransformationTestsF, public WithParamInterface<size_t> {};
+
+TEST_P(ReadValueWithSubgraphSplitTest, OutputUsedOutside) {
+    disable_rt_info_check();
+    const ov::element::Type type = ov::element::f32;
+    const ov::PartialShape part_shape{1, 2};
+    const size_t init_port = GetParam();
+    auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{part_shape, type, "var_id"});
+
+    auto make_model = [&](bool with_subgraph) {
+        auto input = std::make_shared<ov::op::v0::Parameter>(type, ov::PartialShape{2, 2});
+        auto axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0});
+        auto split = std::make_shared<ov::op::v1::Split>(input, axis, 2);
+
+        std::shared_ptr<ov::Node> readvalue;
+        if (with_subgraph) {
+            auto func_input = std::make_shared<ov::op::v0::Parameter>(type, part_shape);
+            auto func_output = std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v0::Relu>(func_input));
+            auto func = std::make_shared<ov::Model>(ov::ResultVector{func_output},
+                                                    ov::ParameterVector{func_input},
+                                                    "state_init_submodel");
+            auto rv_with_subgraph = std::make_shared<ov::intel_cpu::ReadValueWithSubgraph>(variable, func);
+            rv_with_subgraph->set_input(split->output(init_port), func_input);
+            rv_with_subgraph->set_output(func_output);
+            rv_with_subgraph->validate_and_infer_types();
+            readvalue = rv_with_subgraph;
+        } else {
+            auto relu = std::make_shared<ov::op::v0::Relu>(split->output(init_port));
+            readvalue = std::make_shared<ov::op::v6::ReadValue>(relu, variable);
+        }
+
+        auto assign = std::make_shared<ov::op::v6::Assign>(readvalue, variable);
+        return std::make_shared<ov::Model>(
+            ov::ResultVector{std::make_shared<ov::op::v0::Result>(readvalue),
+                             std::make_shared<ov::op::v0::Result>(split->output(1 - init_port))},
+            ov::SinkVector{assign},
+            ov::ParameterVector{input});
+    };
+
+    model = make_model(false);
+    model_ref = make_model(true);
+    manager.register_pass<ov::intel_cpu::MoveReadValueInputsToSubgraph>();
+}
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests, ReadValueWithSubgraphSplitTest, Values(0, 1));
 
 TEST(TransformationTests, ReadValueWithSubgraph_Serialize) {
     const ov::PartialShape shape{1, 1, 2};
