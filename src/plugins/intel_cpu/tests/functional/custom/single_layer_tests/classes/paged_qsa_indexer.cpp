@@ -20,6 +20,7 @@
 #include "openvino/op/paged_qsa_indexer.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "utils/precision_support.h"
 
@@ -53,7 +54,7 @@ std::vector<ov::Tensor> calculate_paged_qsa_indexer_refs(const std::map<std::sha
         return std::vector<int32_t>(t.data<const int32_t>(), t.data<const int32_t>() + t.get_size());
     };
     const size_t d_idx = shape_of(InputIdx::Q_NORM_WEIGHT)[0];
-    const size_t rotary_dim = shape_of(InputIdx::ROPE_COS)[1];
+    const size_t rotary_dim = shape_of(InputIdx::ROPE_COS).back();
     const size_t tokens = shape_of(InputIdx::INDEX_QUERY)[0];
     const size_t h_iq = shape_of(InputIdx::INDEX_QUERY)[1] / d_idx;
     const size_t h_ik = shape_of(InputIdx::INDEX_KEY_CACHE)[1];
@@ -302,9 +303,10 @@ void PagedQSAIndexerLayerCPUTest::SetUp() {
     if (!ov::intel_cpu::hasHardwareSupport(data_precision)) {
         GTEST_SKIP() << "CPU precision policy does not preserve " << data_precision << " data on this system.";
     }
-    m_query_norm = query_fusion_type == QSAIndexerQueryFusionType::kNormAndRope ||
+    m_exported_query = query_fusion_type == QSAIndexerQueryFusionType::kExportedNormAndRope;
+    m_query_norm = m_exported_query || query_fusion_type == QSAIndexerQueryFusionType::kNormAndRope ||
                    query_fusion_type == QSAIndexerQueryFusionType::kNormOnly;
-    m_query_rope = query_fusion_type == QSAIndexerQueryFusionType::kNormAndRope ||
+    m_query_rope = m_exported_query || query_fusion_type == QSAIndexerQueryFusionType::kNormAndRope ||
                    query_fusion_type == QSAIndexerQueryFusionType::kRopeOnly;
     targetDevice = device;
     m_scenario = scenario;
@@ -348,9 +350,10 @@ void PagedQSAIndexerLayerCPUTest::SetUp() {
         m_mismatch_share = 0.02;
     }
     // A hint of the model data precision unless the test parameter asks for another one.
-    m_convert_outputs = inference_precision != ov::element::dynamic && inference_precision != data_precision;
+    m_convert_outputs =
+        !m_exported_query && inference_precision != ov::element::dynamic && inference_precision != data_precision;
     m_inference_precision = inference_precision;
-    if (m_convert_outputs) {
+    if (m_convert_outputs || m_exported_query) {
         if (!ov::intel_cpu::hasHardwareSupport(inference_precision)) {
             GTEST_SKIP() << "CPU precision policy does not preserve " << inference_precision << " on this system.";
         }
@@ -369,12 +372,11 @@ void PagedQSAIndexerLayerCPUTest::SetUp() {
     auto p_k_idx = std::make_shared<ov::op::v0::Parameter>(
         data_precision,
         ov::PartialShape{tokens, static_cast<ov::Dimension::value_type>(m_h_ik * m_indexer_head_dim)});
-    auto p_rope_cos = std::make_shared<ov::op::v0::Parameter>(
-        data_precision,
-        ov::PartialShape{tokens, static_cast<ov::Dimension::value_type>(m_rotary_dim)});
-    auto p_rope_sin = std::make_shared<ov::op::v0::Parameter>(
-        data_precision,
-        ov::PartialShape{tokens, static_cast<ov::Dimension::value_type>(m_rotary_dim)});
+    const auto rotary_width = static_cast<int64_t>(m_rotary_dim);
+    const auto rope_shape =
+        m_exported_query ? ov::PartialShape{1, tokens, rotary_width} : ov::PartialShape{tokens, rotary_width};
+    auto p_rope_cos = std::make_shared<ov::op::v0::Parameter>(data_precision, rope_shape);
+    auto p_rope_sin = std::make_shared<ov::op::v0::Parameter>(data_precision, rope_shape);
     auto p_q_norm_weight = std::make_shared<ov::op::v0::Parameter>(data_precision, ov::Shape{m_indexer_head_dim});
     auto p_k_norm_weight = std::make_shared<ov::op::v0::Parameter>(data_precision, ov::Shape{m_indexer_head_dim});
     auto p_past_lens = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{m_num_sequences});
@@ -427,10 +429,18 @@ void PagedQSAIndexerLayerCPUTest::SetUp() {
         const bool token_input = cache_shape == cache_shapes.end() && p->get_partial_shape().is_dynamic();
         std::vector<ov::Shape> target_shapes;
         for (const auto new_tokens_per_seq : m_calls) {
-            ov::Shape shape = token_input                         ? ov::Shape{m_num_sequences * new_tokens_per_seq,
-                                                      static_cast<size_t>(p->get_partial_shape()[1].get_length())}
-                              : cache_shape != cache_shapes.end() ? cache_shape->second
-                                                                  : p->get_shape();
+            ov::Shape shape;
+            if (cache_shape != cache_shapes.end()) {
+                shape = cache_shape->second;
+            } else if (token_input) {
+                const auto width = static_cast<size_t>(p->get_partial_shape()[-1].get_length());
+                shape = {m_num_sequences * new_tokens_per_seq, width};
+                if (p->get_partial_shape().size() == 3) {
+                    shape.insert(shape.begin(), 1);
+                }
+            } else {
+                shape = p->get_shape();
+            }
             target_shapes.push_back(shape);
         }
         input_shapes.emplace_back(p->get_partial_shape(), target_shapes);
@@ -445,10 +455,26 @@ void PagedQSAIndexerLayerCPUTest::SetUp() {
     config.indexer_head_dim = m_indexer_head_dim;
     config.epsilon = kEps;
     config.scale = kScale;
-    config.query_norm = m_query_norm;
-    config.query_rope = m_query_rope;
+    config.query_norm = m_query_norm && !m_exported_query;
+    config.query_rope = m_query_rope && !m_exported_query;
 
     ov::OutputVector args(params_in.begin(), params_in.end());
+    if (m_exported_query) {
+        // The [tokens, H * D] query of a paged model, unflattened for the exported preprocessing and flattened back.
+        using namespace ov::opset1;
+        using InputIdx = ov::op::internal::PagedQSAIndexer::InputIdx;
+        const auto reshape = [](const ov::Output<ov::Node>& data, const std::vector<int64_t>& shape) {
+            return std::make_shared<Reshape>(data, Constant::create(ov::element::i64, {shape.size()}, shape), false);
+        };
+        const auto query =
+            reshape(p_q_idx, {1, -1, static_cast<int64_t>(h_iq), static_cast<int64_t>(indexer_head_dim)});
+        const auto head_first = exported_qsa_query(query, p_rope_cos, p_rope_sin, m_rotary_dim, kEps);
+        const auto order = Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
+        args[InputIdx::INDEX_QUERY] = reshape(std::make_shared<Transpose>(head_first, order),
+                                              {-1, static_cast<int64_t>(h_iq * indexer_head_dim)});
+        args[InputIdx::ROPE_COS] = reshape(p_rope_cos, {-1, rotary_width});
+        args[InputIdx::ROPE_SIN] = reshape(p_rope_sin, {-1, rotary_width});
+    }
     auto paged_qsa_indexer = std::make_shared<ov::op::internal::PagedQSAIndexer>(args, config);
 
     ov::ResultVector results;
@@ -528,8 +554,8 @@ void PagedQSAIndexerLayerCPUTest::generate_inputs(const std::vector<ov::Shape>& 
     {
         // theta follows each token's absolute position; the two halves of a row are deliberately not duplicates, so a
         // kernel assuming cos[j] == cos[j + rotary_dim / 2] fails.
-        ov::Tensor t_cos(m_data_precision, ov::Shape{m_num_sequences * L, m_rotary_dim});
-        ov::Tensor t_sin(m_data_precision, ov::Shape{m_num_sequences * L, m_rotary_dim});
+        ov::Tensor t_cos(m_data_precision, targetInputStaticShapes[InputIdx::ROPE_COS]);
+        ov::Tensor t_sin(m_data_precision, targetInputStaticShapes[InputIdx::ROPE_SIN]);
         std::vector<float> cos_data(m_num_sequences * L * m_rotary_dim);
         std::vector<float> sin_data(m_num_sequences * L * m_rotary_dim);
         for (size_t s = 0; s < m_num_sequences; s++) {
@@ -549,6 +575,10 @@ void PagedQSAIndexerLayerCPUTest::generate_inputs(const std::vector<ov::Shape>& 
         tensors[InputIdx::ROPE_SIN] = t_sin;
     }
     tensors[InputIdx::Q_NORM_WEIGHT] = make_norm_weight(6);
+    if (m_exported_query) {
+        // The exported query has a constant gamma: the reference reads it from the unused weight input.
+        write_f32_to_tensor(tensors[InputIdx::Q_NORM_WEIGHT], exported_qsa_query_gamma(m_indexer_head_dim));
+    }
     if (m_scenario == PagedQSAIndexerScenario::kOverflowScores || m_scenario == PagedQSAIndexerScenario::kTinyScores) {
         // Degenerate scores through the gain of the query RMSNorm: it scales the query, so the scores.
         const float gain = m_scenario == PagedQSAIndexerScenario::kOverflowScores ? 3e38F : 1e-37F;
@@ -741,8 +771,31 @@ void PagedQSAIndexerLayerCPUTest::validate() {
     }
 }
 
+void PagedQSAIndexerLayerCPUTest::check_query_fusion() const {
+    if (!m_exported_query) {
+        return;
+    }
+    const auto runtime_model = compiledModel.get_runtime_model();
+    size_t indexers = 0;
+    for (const auto& op : runtime_model->get_ops()) {
+        const auto type = op->get_rt_info().at(ov::exec_model_info::LAYER_TYPE).as<std::string>();
+        if (type == "PagedQSAIndexer") {
+            ++indexers;
+            using InputIdx = ov::op::internal::PagedQSAIndexer::InputIdx;
+            EXPECT_EQ(op->get_input_element_type(InputIdx::INDEX_QUERY), ov::element::f16);
+            EXPECT_EQ(op->get_input_element_type(InputIdx::BLOCK_INDEX_KEYS_CACHE), ov::element::f16);
+        }
+        // Neither the fused nor the decomposed query norm and RoPE are left in front of the indexer.
+        EXPECT_NE(type, "RoPE");
+        EXPECT_NE(type, "RMS");
+        EXPECT_NE(type, "Reduce");
+    }
+    EXPECT_EQ(indexers, 1);
+}
+
 TEST_P(PagedQSAIndexerLayerCPUTest, CompareWithRefs) {
     run();
+    check_query_fusion();
 }
 
 }  // namespace test

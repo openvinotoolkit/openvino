@@ -91,6 +91,15 @@ const Schedule long_prefill{2, 2, {80}, {{80, 80}}};
 
 }  // namespace
 
+INSTANTIATE_TEST_SUITE_P(smoke_QSAIndexer_FP16CompileFusion,
+                         QSAIndexerSubgraphTest,
+                         testing::Values(make_case(2,
+                                                   {4, 2, {13, 1}, {{13, 13}, {14, 14}}},
+                                                   QSAIndexerQueryFusionType::kExportedNormAndRope,
+                                                   QSAIndexerScenario::kReference,
+                                                   ov::element::f32)),
+                         QSAIndexerSubgraphTest::getTestCaseName);
+
 INSTANTIATE_TEST_SUITE_P(
     smoke_QSAIndexer_Subgraph_DensePrefill,
     QSAIndexerSubgraphTest,
