@@ -210,4 +210,152 @@ INSTANTIATE_TEST_SUITE_P(PackGQATests,
                                            std::make_tuple(1, 128, 64, 16, 8, "ManyGroups")),
                          PackGQATestName);
 
+namespace {
+
+// Head concat as produced by MergeUnrolledSDPA, which the other Merge* passes start from.
+std::shared_ptr<Concat> make_packed_heads_concat(const OutputVector& heads) {
+    auto concat = std::make_shared<Concat>(heads, 1);
+    concat->get_rt_info().emplace(ov::pass::PackMultiHeadAttentionRTInfo::get_type_info_static(),
+                                  ov::pass::PackMultiHeadAttentionRTInfo{});
+    return concat;
+}
+
+std::shared_ptr<Node> build_sdpa_head_with_reduce(const Dimension& batch,
+                                                  int64_t reduce_axis,
+                                                  ParameterVector& params) {
+    auto q = std::make_shared<Parameter>(element::f32, PartialShape{batch, 1, 4, 8});
+    auto k = std::make_shared<Parameter>(element::f32, PartialShape{batch, 1, 8, 6});
+    auto v = std::make_shared<Parameter>(element::f32, PartialShape{batch, 1, 6, 8});
+    auto mask = std::make_shared<Parameter>(element::f32, PartialShape{batch, 1, 4, 6});
+    auto proj = std::make_shared<Parameter>(element::f32, PartialShape{batch, 1, 8, 16});
+    params.insert(params.end(), {q, k, v, mask, proj});
+
+    auto qk = std::make_shared<MatMul>(q, k);
+    auto biased = std::make_shared<Add>(qk, mask);
+    auto softmax = std::make_shared<Softmax>(biased, -1);
+    auto qkv = std::make_shared<MatMul>(softmax, v);
+    auto out = std::make_shared<MatMul>(qkv, proj);
+    return std::make_shared<ReduceSum>(out, Constant::create(element::i64, Shape{1}, {reduce_axis}), false);
+}
+
+std::shared_ptr<Node> build_rope_head(const std::shared_ptr<Parameter>& input, const Shape& reshape_to) {
+    std::vector<int64_t> target(reshape_to.begin(), reshape_to.end());
+    auto reshape =
+        std::make_shared<Reshape>(input, Constant::create(element::i64, Shape{target.size()}, target), false);
+    const auto half = static_cast<int64_t>(reshape_to.back() / 2);
+    auto split = std::make_shared<VariadicSplit>(reshape,
+                                                 Constant::create(element::i64, Shape{}, {3}),
+                                                 Constant::create(element::i64, Shape{2}, {half, half}));
+    auto negated = std::make_shared<Negative>(split->output(1));
+    auto rotated = std::make_shared<Concat>(OutputVector{negated, split->output(0)}, 3);
+    const Shape coef_shape{1, 1, 1, reshape_to.back()};
+    auto sin = std::make_shared<Multiply>(rotated, Constant::create(element::f32, coef_shape, {1.0f}));
+    auto cos = std::make_shared<Multiply>(reshape, Constant::create(element::f32, coef_shape, {1.0f}));
+    return std::make_shared<Add>(cos, sin);
+}
+
+std::shared_ptr<Node> build_projection_head(const std::shared_ptr<Parameter>& input, const Shape& reshape_to) {
+    const auto in_dim = input->get_output_shape(0).back();
+    const size_t out_dim = 3;
+    auto matmul = std::make_shared<MatMul>(input, Constant::create(element::f32, Shape{1, in_dim, out_dim}, {0.1f}));
+    auto biased = std::make_shared<Add>(matmul, Constant::create(element::f32, Shape{out_dim}, {0.1f}));
+    std::vector<int64_t> target(reshape_to.begin(), reshape_to.end());
+    return std::make_shared<Reshape>(biased, Constant::create(element::i64, Shape{target.size()}, target), false);
+}
+
+std::shared_ptr<Node> build_dq_head(const Shape& weights_shape, const Shape& reshape_to) {
+    auto weights = std::make_shared<Convert>(Constant::create(element::u8, weights_shape, {3}), element::f32);
+    auto zero_point = std::make_shared<Convert>(Constant::create(element::u8, weights_shape, {1}), element::f32);
+    auto shifted = std::make_shared<Subtract>(weights, zero_point);
+    auto scaled =
+        std::make_shared<Multiply>(shifted, Constant::create(element::f32, Shape{weights_shape[0], 1}, {0.5f}));
+    std::vector<int64_t> target(reshape_to.begin(), reshape_to.end());
+    return std::make_shared<Reshape>(scaled, Constant::create(element::i64, Shape{target.size()}, target), false);
+}
+
+std::shared_ptr<Node> build_kv_cache_head(const Shape& shape, ParameterVector& params) {
+    auto cache = std::make_shared<Parameter>(element::f32, shape);
+    auto current = std::make_shared<Parameter>(element::f32, shape);
+    params.insert(params.end(), {cache, current});
+    return std::make_shared<Concat>(OutputVector{cache, current}, 1);
+}
+
+}  // namespace
+
+// Each head reduces over the sequence axis, which the packed ReduceSum over the head axis does not reproduce.
+TEST_F(TransformationTestsF, MergeUnrolledSDPA_PerHeadReduceSumChangesShape_NotFused) {
+    ParameterVector params;
+    auto lhs = build_sdpa_head_with_reduce(1, 2, params);
+    auto rhs = build_sdpa_head_with_reduce(1, 2, params);
+    model = std::make_shared<ov::Model>(OutputVector{std::make_shared<Add>(lhs, rhs)}, params);
+    manager.register_pass<ov::pass::MergeUnrolledSDPA>();
+}
+
+// Per-head ReduceSum over the head axis keeps the shape, so packing still applies with a dynamic batch.
+TEST_F(TransformationTestsF, MergeUnrolledSDPA_DynamicBatch_Fused) {
+    {
+        ParameterVector params;
+        auto lhs = build_sdpa_head_with_reduce(Dimension::dynamic(), 1, params);
+        auto rhs = build_sdpa_head_with_reduce(Dimension::dynamic(), 1, params);
+        model = std::make_shared<ov::Model>(OutputVector{std::make_shared<Add>(lhs, rhs)}, params);
+        manager.register_pass<ov::pass::MergeUnrolledSDPA>();
+    }
+    {
+        ParameterVector lhs, rhs;
+        build_sdpa_head_with_reduce(Dimension::dynamic(), 1, lhs);
+        build_sdpa_head_with_reduce(Dimension::dynamic(), 1, rhs);
+        auto packed = [&](size_t i) {
+            return make_packed_heads_concat({lhs[i], rhs[i]});
+        };
+        auto qk = std::make_shared<MatMul>(packed(0), packed(1));
+        auto biased = std::make_shared<Add>(qk, packed(3));
+        auto softmax = std::make_shared<Softmax>(biased, -1);
+        auto qkv = std::make_shared<MatMul>(softmax, packed(2));
+        auto out = std::make_shared<MatMul>(qkv, packed(4));
+        auto reduced = std::make_shared<ReduceSum>(out, Constant::create(element::i64, Shape{1}, {1}), false);
+        ParameterVector params = lhs;
+        params.insert(params.end(), rhs.begin(), rhs.end());
+        model_ref = std::make_shared<ov::Model>(OutputVector{reduced}, params);
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    // concat_any does not propagate rt_info to the Concat nodes it creates.
+    disable_rt_info_check();
+}
+
+// Per-head Reshape [4,1,2,8] -> [1,1,8,8] is not a plain head-axis insertion.
+TEST_F(TransformationTestsF, MergeUnrolledRoPE_ReshapeChangesShape_NotFused) {
+    auto lhs_in = std::make_shared<Parameter>(element::f32, Shape{4, 1, 2, 8});
+    auto rhs_in = std::make_shared<Parameter>(element::f32, Shape{4, 1, 2, 8});
+    auto concat = make_packed_heads_concat(
+        {build_rope_head(lhs_in, Shape{1, 1, 8, 8}), build_rope_head(rhs_in, Shape{1, 1, 8, 8})});
+    model = std::make_shared<ov::Model>(OutputVector{concat}, ParameterVector{lhs_in, rhs_in});
+    manager.register_pass<ov::pass::MergeUnrolledRoPE>();
+}
+
+// Per-head Reshape [4,2,3] -> [1,1,2,12] folds the batch into the feature axis.
+TEST_F(TransformationTestsF, MergeLinearProjections_ReshapeChangesShape_NotFused) {
+    auto input = std::make_shared<Parameter>(element::f32, Shape{4, 2, 8});
+    auto concat = make_packed_heads_concat(
+        {build_projection_head(input, Shape{1, 1, 2, 12}), build_projection_head(input, Shape{1, 1, 2, 12})});
+    model = std::make_shared<ov::Model>(OutputVector{concat}, ParameterVector{input});
+    manager.register_pass<ov::pass::MergeLinearProjections>();
+}
+
+// Per-head Reshape [4,8] -> [1,1,8,4] is not a plain head-axis insertion.
+TEST_F(TransformationTestsF, MergeDQ_ReshapeChangesShape_NotFused) {
+    auto concat = make_packed_heads_concat(
+        {build_dq_head(Shape{4, 8}, Shape{1, 1, 8, 4}), build_dq_head(Shape{4, 8}, Shape{1, 1, 8, 4})});
+    model = std::make_shared<ov::Model>(OutputVector{concat}, ParameterVector{});
+    manager.register_pass<ov::pass::MergeDQ>();
+}
+
+// The merged cache is aligned to rank 4 and no longer matches the rank-3 root concat.
+TEST_F(TransformationTestsF, MergeKVCaches_RankChange_NotFused) {
+    ParameterVector params;
+    auto lhs = build_kv_cache_head(Shape{1, 2, 8}, params);
+    auto rhs = build_kv_cache_head(Shape{1, 2, 8}, params);
+    model = std::make_shared<ov::Model>(OutputVector{make_packed_heads_concat({lhs, rhs})}, params);
+    manager.register_pass<ov::pass::MergeKVCaches>();
+}
+
 }  // namespace ov::test

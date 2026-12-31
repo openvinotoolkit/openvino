@@ -159,6 +159,21 @@ static std::shared_ptr<ov::Node> extract_scale_node(const std::shared_ptr<ov::No
     return nullptr;
 };
 
+// The packed subgraph built by the matchers below may compute a different shape than the node it replaces (e.g. when
+// per-head Reshape/ReduceSum nodes are dropped). Only replace when the output shapes are identical.
+bool same_output_shape(const std::shared_ptr<ov::Node>& original, const std::shared_ptr<ov::Node>& replacement) {
+    if (original->get_output_size() != replacement->get_output_size())
+        return false;
+    for (size_t i = 0; i < original->get_output_size(); ++i) {
+        const auto& original_shape = original->get_output_partial_shape(i);
+        const auto& replacement_shape = replacement->get_output_partial_shape(i);
+        if (original_shape.rank().is_dynamic() || replacement_shape.rank().is_dynamic() ||
+            original_shape != replacement_shape)
+            return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 bool PackMultiHeadAttention::run_on_model(const std::shared_ptr<ov::Model>& model) {
@@ -308,6 +323,8 @@ MergeUnrolledSDPA::MergeUnrolledSDPA() {
 
         auto reduce_axis = v0::Constant::create(element::i64, Shape{1}, {1});
         auto reduce = std::make_shared<v1::ReduceSum>(proj, reduce_axis, false);
+        if (!same_output_shape(add_node, reduce))
+            return false;
 
         reduce->set_friendly_name(add_node->get_friendly_name() + "_reduced");
         copy_runtime_info(add_node, reduce);
@@ -453,6 +470,8 @@ MergeUnrolledRoPE::MergeUnrolledRoPE() {
         auto output_node = post_reshape_lhs
                                ? post_reshape_lhs->copy_with_new_inputs({add_fused, post_reshape_lhs->input_value(1)})
                                : add_fused;
+        if (!same_output_shape(concat_node, output_node))
+            return false;
 
         replace_node(concat_node, output_node);
 
@@ -568,6 +587,8 @@ MergeLinearProjections::MergeLinearProjections() {
         }
         auto add_fused = add_lhs->copy_with_new_inputs({mm_fused, bias_fused});
         copy_runtime_info({add_lhs, add_rhs}, add_fused);
+        if (!same_output_shape(concat_node, add_fused))
+            return false;
 
         replace_node(concat_node, add_fused);
 
@@ -657,6 +678,8 @@ MergeDQ::MergeDQ() {
 
         auto mul_fused = mul_lhs->copy_with_new_inputs(OutputVector{sub_fused, scale_fused});
         copy_runtime_info({mul_lhs, mul_rhs}, mul_fused);
+        if (!same_output_shape(concat_node, mul_fused))
+            return false;
 
         replace_node(concat_node, mul_fused);
 
@@ -710,6 +733,8 @@ MergeKVCaches::MergeKVCaches() {
         }
         auto concat_merged = concat_cache_lhs->copy_with_new_inputs({concat_merged_input1, concat_merged_input2});
         copy_runtime_info({concat_cache_lhs, concat_cache_rhs}, concat_merged);
+        if (!same_output_shape(concat_node, concat_merged))
+            return false;
 
         // splitting cache output
         const auto& pshape_lhs = concat_node->input_value(0).get_partial_shape();
