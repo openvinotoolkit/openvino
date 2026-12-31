@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 281,
+  "total": 282,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2906,6 +2906,17 @@
       "category": "Infrastructure",
       "signature_hash": "0464a8f069234794",
       "commit_sha": "5f8dea690dd6a40c7f42ddd6bb86e4a1450357ec"
+    },
+    {
+      "investigation_id": "2026-12-31-08-53-20-000-52922736092",
+      "run_id": "52922736092",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52922736092",
+      "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-31T08:53:20Z",
+      "title": "TensorFlow layer test test_keras_conv_3D_transpose_float32 (CPU) hits 60s OpenVINO inference timeout",
+      "category": "Flaky Test",
+      "signature_hash": "1c37e20d584db481",
+      "commit_sha": "9c5efb72c50207f8140f125614ec2ea98009e31b"
     }
   ]
 }

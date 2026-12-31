@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-31-08-53-20-000-52922736092",
+  "timestamp": "2026-12-31T08:53:20Z",
+  "run_id": "52922736092",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/52922736092",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "commit_sha": "9c5efb72c50207f8140f125614ec2ea98009e31b",
+  "pr_number": "39981",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39981",
+  "author": "osabnis",
+  "category": "Flaky Test",
+  "title": "TensorFlow layer test test_keras_conv_3D_transpose_float32 (CPU) hits 60s OpenVINO inference timeout",
+  "signature": "multiprocessing.context.TimeoutError: OpenVINO running timed out!|Flaky Test",
+  "signature_hash": "1c37e20d584db481",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "TF FE layer tests: 1 failed (test_keras_conv_3D_transpose_float32 on CPU) with a 60s OpenVINO inference timeout; 2113 passed, 111 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the TensorFlow Layer Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "[gw1] [ 16%] FAILED ../../../home/runner/_work/openvino/openvino/install/tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_conv_3d_transpose.py::TestKerasConv3DTranspose::test_keras_conv_3D_transpose_float32[ ie_device:CPU - precision: - params:{'conv_params': {'filters': 27, 'kernel_size': 3, 'padding': 'valid', 'strides': (1, 1, 2)}, 'input_names': ['x'], 'input_shapes': [[5, 3, 5, 7, 6]], 'input_type': tf.float32} ]",
+    "queue.get(timeout=timeout)  # common/utils/multiprocessing_utils.py; func_log_name = 'OpenVINO', timeout = 60",
+    "E           multiprocessing.context.TimeoutError: OpenVINO running timed out!",
+    "/home/runner/_work/openvino/openvino/install/tests/layer_tests/common/utils/multiprocessing_utils.py:59: TimeoutError",
+    "= 1 failed, 2113 passed, 111 skipped, 6 xfailed, 27 xpassed, 2542 warnings in 595.08s (0:09:55) ="
+  ],
+  "root_cause": "The only failure is a 60 s client-side timeout while waiting for the OpenVINO CPU inference subprocess (multiprocessing_run, queue.get(timeout=60)) for a tiny Conv3DTranspose model (input [5,3,5,7,6], filters 27, kernel 3, strides (1,1,2)). Neighbouring parametrizations on the same xdist worker finish in about 0.6 s each, so the child process most likely stalled (hang or starvation on a 4-core runner running 4 xdist workers) rather than being slow by design. The triggering commit 9c5efb72 (PR #39981) changes only src/plugins/intel_gpu files, and this test runs on the CPU device, so the commit is unlikely to be causal. The logs do not capture the stalled child's state, so the exact hang mechanism is unconfirmed.",
+  "reproduction_steps": "Build OpenVINO with the TensorFlow frontend and install the layer test requirements, then run: pytest tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_conv_3d_transpose.py -k \"test_keras_conv_3D_transpose_float32 and CPU\" repeatedly (for example with --count or a loop) under parallel load to look for the intermittent timeout.",
+  "recommended_actions": [
+    "Re-run the failed job to confirm the failure is intermittent; if it passes, keep this signature in the Flaky Test pattern and track its recurrence.",
+    "On the next occurrence, capture the child process state (faulthandler dump or py-spy) inside tests/layer_tests/common/utils/multiprocessing_utils.py to find where the OpenVINO subprocess stalls.",
+    "Check CPU contention on the aks-linux-4-cores-16gb runner for the TensorFlow Layer Tests job (4 xdist workers on 4 cores).",
+    "If it recurs, consider a per-test infer_timeout for test_keras_conv_3D_transpose_float32, or investigate a CPU hang for this Conv3DTranspose shape."
+  ],
+  "prevention_strategies": "Make multiprocessing_run log the child process state when it times out so the next occurrence is diagnosable. Avoid oversubscribing the 4-core layer-test runners, and treat a single timeout on a tiny model as a flake candidate that needs a repeat before blaming a commit.",
+  "historical_context": "No prior post-commit pattern matched signature 1c37e20d584db481 (94 patterns existed before this run). The test file already skips ARM for 'timeout issue for inference on ARM' (tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_conv_3d_transpose.py:64), which suggests a known timeout history for this test. Earlier timeout patterns in the database (49e48b464b80bcb7, 6519f63a719d4f66) are network download timeouts and do not match."
+}

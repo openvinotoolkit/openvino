@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "multiprocessing.context.TimeoutError: OpenVINO running timed out!|Flaky Test",
+  "signature_hash": "1c37e20d584db481",
+  "title": "TensorFlow layer test test_keras_conv_3D_transpose_float32 (CPU) hits 60s OpenVINO inference timeout",
+  "category": "Flaky Test",
+  "count": 1,
+  "first_seen": "2026-12-31T08:53:20Z",
+  "last_seen": "2026-12-31T08:53:20Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/52922736092"
+  ],
+  "affected_commits": [
+    "9c5efb72c50207f8140f125614ec2ea98009e31b"
+  ],
+  "recent_timestamps": [
+    "2026-12-31T08:53:20Z"
+  ]
+}
