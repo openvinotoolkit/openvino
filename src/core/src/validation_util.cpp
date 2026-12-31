@@ -318,7 +318,7 @@ void generate_transpose_default_order(std::vector<int64_t>& axes_order, const si
 }
 
 bool is_valid_axes_order(const std::vector<int64_t>& axes_order, const size_t size) {
-    return are_unique(axes_order) &&
+    return axes_order.size() == size && are_unique(axes_order) &&
            std::all_of(axes_order.cbegin(), axes_order.cend(), ov::cmp::Between<int64_t, ov::cmp::LOWER>(0, size));
 }
 
