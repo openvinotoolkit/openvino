@@ -7,7 +7,7 @@
 //
 // Topology (primary): R1 = reorder(in1), R2 = reorder(in2), C = concat({R2, R1}, axis) (in-place),
 // A = abs(C) (ocl), N = gemm(R1, in3) forced to oneDNN (plain input formats, so no reorder is inserted in front of N).
-// The axis-1 control only has feature padding, which eliminate_pad_for_onednn_impl keeps (early return).
+// The axis-1 case checks the copy policy for an aligned batch-1 slice.
 
 #include "test_utils.h"
 
@@ -217,8 +217,12 @@ void run_f7(int64_t axis) {
             EXPECT_FALSE(has_any_padding(n_in->get_output_layout().data_padding)) << graph;
         }
     } else {
-        EXPECT_TRUE(n_reads_r1_directly) << graph;
+        // The B1 feature slice is contiguous and aligned, so oneDNN could use its offset with USM, but it still gets a copy.
+        EXPECT_FALSE(n_reads_r1_directly) << graph;
         EXPECT_EQ(r1_pad._lower_size[1], 16) << graph;
+        if (!n_reads_r1_directly) {
+            EXPECT_FALSE(has_any_padding(n_in->get_output_layout().data_padding)) << graph;
+        }
     }
     expect_outputs_match(res, ref);
 }
@@ -230,7 +234,7 @@ TEST(inplace_alias_conflict_f7, F7_spatial_concat_reorder_pred_with_onednn_gemm_
     run_f7(2);
 }
 
-// Control: feature-only padding is kept by eliminate_pad_for_onednn_impl (early return), before and after the fix.
+// The producer keeps its feature padding and the oneDNN reader gets an unpadded copy.
 TEST(inplace_alias_conflict_f7, F7_control_feature_axis_concat) {
     run_f7(1);
 }

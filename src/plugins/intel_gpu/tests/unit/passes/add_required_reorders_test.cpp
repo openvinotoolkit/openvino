@@ -9,6 +9,9 @@
 #include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
+#include "intel_gpu/primitives/dynamic_quantize.hpp"
+#include "intel_gpu/primitives/gemm.hpp"
+#include "primitive_inst.h"
 #include "concatenation_inst.h"
 #include "crop_inst.h"
 #include "data_inst.h"
@@ -343,3 +346,153 @@ TEST_F(align_shape_for_numpy_broadcast_test, test_simple_format_dynamic) {
 TEST_F(align_shape_for_numpy_broadcast_test, test_imcompatible_blocked_format_dynamic) {
     this->test_eltwise_broadcast_dynamic(format::b_fs_yx_fsv16);
 }
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+struct onednn_reader_of_concat_input_params {
+    int64_t batch;
+    bool reorder_producers;
+};
+
+// pred_b writes into an in-place concat buffer and is also read by a oneDNN convolution.
+// Check that the convolution reads a separate copy while the concat stays in place.
+class onednn_reader_of_concat_input : public ::testing::TestWithParam<onednn_reader_of_concat_input_params> {};
+
+TEST_P(onednn_reader_of_concat_input, reads_unpadded_copy) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "oneDNN convolution requires IMMAD support";
+
+    const auto& p = GetParam();
+    const int64_t feature = 16, y_size = 4, x_size = 4;
+    auto in_layout = layout{ov::PartialShape{p.batch, feature, y_size, x_size}, data_types::f16, format::bfyx};
+    const size_t count = in_layout.count();
+
+    // Each element gets a distinct integer, exact in f16 up to 2048 elements. input_b is negative, so a read
+    // from pred_a's slice instead of pred_b's shows. A 1x1 convolution with identity weights copies its input.
+    std::vector<ov::float16> input_a(count), input_b(count);
+    for (size_t i = 0; i < count; ++i) {
+        input_a[i] = ov::float16(static_cast<float>(i));
+        input_b[i] = ov::float16(-static_cast<float>(i) - 1.f);
+    }
+    std::vector<ov::float16> weights(static_cast<size_t>(feature * feature), ov::float16(0.f));
+    for (int64_t f = 0; f < feature; ++f) {
+        weights[static_cast<size_t>(f * feature + f)] = ov::float16(1.f);
+    }
+
+    auto input_a_mem = engine.allocate_memory(in_layout);
+    auto input_b_mem = engine.allocate_memory(in_layout);
+    auto weights_mem = engine.allocate_memory({ov::PartialShape{feature, feature, 1, 1}, data_types::f16, format::bfyx});
+    set_values(input_a_mem, input_a);
+    set_values(input_b_mem, input_b);
+    set_values(weights_mem, weights);
+
+    topology topology;
+    topology.add(input_layout("input_a", in_layout));
+    topology.add(input_layout("input_b", in_layout));
+    if (p.reorder_producers) {
+        topology.add(reorder("pred_a", input_info("input_a"), format::b_fs_yx_fsv16, data_types::f16));
+        topology.add(reorder("pred_b", input_info("input_b"), format::b_fs_yx_fsv16, data_types::f16));
+    } else {
+        topology.add(pooling("pred_a", input_info("input_a"), pooling_mode::max, {1, 1}, {1, 1}));
+        topology.add(pooling("pred_b", input_info("input_b"), pooling_mode::max, {1, 1}, {1, 1}));
+    }
+    topology.add(concatenation("concat", {input_info("pred_a"), input_info("pred_b")}, 1));
+    topology.add(reorder("concat_out", input_info("concat"), format::bfyx, data_types::f32));
+    topology.add(data("weights", weights_mem));
+    topology.add(convolution("conv", input_info("pred_b"), "weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+    topology.add(reorder("conv_out", input_info("conv"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    // OCL producers: with a oneDNN producer, match() allows in-place concat only at batch 1.
+    ov::intel_gpu::ImplementationDesc ocl_fsv16 = {format::b_fs_yx_fsv16, "", impl_types::ocl};
+    ov::intel_gpu::ImplementationDesc onednn_fsv16 = {format::b_fs_yx_fsv16, "", impl_types::onednn};
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"pred_a", ocl_fsv16}, {"pred_b", ocl_fsv16}, {"concat", ocl_fsv16}, {"conv", onednn_fsv16}}));
+
+    network network(engine, topology, config);
+    network.set_input_data("input_a", input_a_mem);
+    network.set_input_data("input_b", input_b_mem);
+    auto outputs = network.execute();
+
+    cldnn::mem_lock<float> concat_ptr(outputs.at("concat_out").get_memory(), get_test_stream());
+    cldnn::mem_lock<float> conv_ptr(outputs.at("conv_out").get_memory(), get_test_stream());
+    const size_t per_batch = static_cast<size_t>(feature * y_size * x_size);
+    for (size_t b = 0; b < static_cast<size_t>(p.batch); ++b) {
+        for (size_t i = 0; i < per_batch; ++i) {
+            const size_t in = b * per_batch + i;
+            ASSERT_EQ(concat_ptr[2 * b * per_batch + i], static_cast<float>(input_a[in])) << "b=" << b << " i=" << i;
+            ASSERT_EQ(concat_ptr[2 * b * per_batch + per_batch + i], static_cast<float>(input_b[in])) << "b=" << b << " i=" << i;
+            ASSERT_EQ(conv_ptr[in], static_cast<float>(input_b[in])) << "b=" << b << " i=" << i;
+        }
+    }
+
+    // The convolution always gets a copy, including for aligned batch-1 inputs.
+    ASSERT_TRUE(network.get_primitive("concat")->can_be_optimized());
+    const auto& conv_input_layout = network.get_program()->get_node("conv").get_input_layout(0);
+    ASSERT_FALSE(static_cast<bool>(conv_input_layout.data_padding));
+}
+
+INSTANTIATE_TEST_SUITE_P(add_required_reorders,
+                         onednn_reader_of_concat_input,
+                         ::testing::Values(onednn_reader_of_concat_input_params{1, false},
+                                           onednn_reader_of_concat_input_params{2, false},
+                                           onednn_reader_of_concat_input_params{2, true}),
+                         [](const ::testing::TestParamInfo<onednn_reader_of_concat_input_params>& info) {
+                             return "b" + std::to_string(info.param.batch) + (info.param.reorder_producers ? "_reorder" : "_pooling");
+                         });
+
+TEST(add_required_reorders, onednn_gemm_only_second_output_padded) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "oneDNN GEMM requires IMMAD support";
+
+    // Only the scales (port 1) have spatial padding. GEMM multiplies a column of ones by each row of scales.
+    auto a = engine.allocate_memory({ov::PartialShape{1, 16, 8, 1}, data_types::f16, format::bfyx});
+    auto b = engine.allocate_memory({ov::PartialShape{1, 16, 8, 64}, data_types::f16, format::bfyx});
+    set_values(a, std::vector<ov::float16>(a->get_layout().count(), ov::float16(1.f)));
+    std::vector<ov::float16> values(b->get_layout().count());
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = ov::float16(127.f * static_cast<float>(1 + (i / 64) % 8));
+    }
+    set_values(b, values);
+
+    dynamic_quantize::Attributes attrs;
+    attrs.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+    attrs.quantization_dt = data_types::i8;
+    attrs.scale_dt = data_types::f16;
+    attrs.zp_dt = data_types::dynamic;
+    attrs.group_sizes = {1, 1, 1, UINT64_MAX};
+    attrs.scales_zp_output_order = {0, 1, 2, 3};
+    attrs.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
+    auto quant = dynamic_quantize("quant", input_info("b"), attrs, 4, 64);
+    quant.output_paddings = {padding(), padding({0, 0, 8, 0}, {0, 0, 0, 0})};
+    topology topo(input_layout("a", a->get_layout()),
+                  input_layout("b", b->get_layout()),
+                  quant,
+                  gemm("gemm", {input_info("a"), input_info("quant", 1)}, data_types::f16, false, true));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(
+        ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"quant", {format::bfyx, "dynamic_quantize_gpu_ref", impl_types::ocl}},
+                                                                           {"gemm", {format::bfyx, "", impl_types::onednn}}}));
+    network net(engine, topo, config);
+    net.set_input_data("a", a);
+    net.set_input_data("b", b);
+    auto outputs = net.execute();
+    ASSERT_TRUE(net.get_primitive("gemm")->get_impl()->is_onednn());
+    const auto& node = net.get_program()->get_node("gemm");
+    const auto& copy = node.get_dependency(1);
+    ASSERT_TRUE(copy.is_type<reorder>());
+    ASSERT_EQ(copy.get_dependency(0).id(), "quant");
+    EXPECT_EQ(copy.get_dependency_with_port(0).second, 1);
+    EXPECT_FALSE(node.get_input_layout(1).data_padding);
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out(outputs.at("gemm").get_memory(), get_test_stream());
+    ASSERT_EQ(out.size(), 16 * 8 * 8);
+    for (size_t i = 0; i < out.size(); ++i) {
+        ASSERT_NEAR(static_cast<float>(out[i]), static_cast<float>(1 + i % 8), 0.01f) << i;
+    }
+}
+#endif  // ENABLE_ONEDNN_FOR_GPU

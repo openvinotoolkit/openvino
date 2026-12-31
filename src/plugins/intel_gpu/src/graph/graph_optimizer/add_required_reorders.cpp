@@ -27,6 +27,13 @@ bool has_in_place_concat_user(const program_node& n) {
     });
 }
 
+// Optimized-out users can share this node's buffer and rely on its padding.
+bool has_in_place_user(const program_node& node) {
+    return std::ranges::any_of(node.get_users(), [](const program_node* user) {
+        return user->can_be_optimized();
+    });
+}
+
 void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
     // Padded offsets aren't supported by onednn kernels
     bool has_paddings = false;
@@ -36,7 +43,7 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
         if (!input.is_in_data_flow() || input.is_constant()) {
             continue;
         }
-        if (input.get_output_layout().data_padding) {
+        if (node.get_input_layout(idx).data_padding) {
             has_paddings = true;
             break;
         }
@@ -85,25 +92,50 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
                     batch_padding = false;
                 }
 
-                if (spatial_padding || batch_padding) {
+                // A start offset cannot describe the concat stride at batch > 1 and is not bound for all readers.
+                const bool remove_feature_padding = feature_padding && has_in_place_concat_user(input) &&
+                                                    node.get_preferred_impl_type() == impl_types::onednn && !in_layout.is_dynamic() && !in_padding.is_dynamic();
+
+                if (spatial_padding || batch_padding || remove_feature_padding) {
                     cldnn::layout layout_wo_padding = in_layout;
                     layout_wo_padding.data_padding = cldnn::padding{};
-                    layout_wo_padding.data_padding._lower_size[1] = in_layout.data_padding._lower_size[1];
-                    layout_wo_padding.data_padding._upper_size[1] = in_layout.data_padding._upper_size[1];
+                    if (!remove_feature_padding) {
+                        layout_wo_padding.data_padding._lower_size[1] = in_layout.data_padding._lower_size[1];
+                        layout_wo_padding.data_padding._upper_size[1] = in_layout.data_padding._upper_size[1];
+                    } else if (idx == 0 && node.is_type<fully_connected>() && in_layout.get_partial_shape().size() == 2 &&
+                               format::is_default_format(in_layout.format)) {
+                        const auto& fc = node.as<fully_connected>();
+                        const auto& weights = fc.weights();
+                        const auto weights_type = weights.get_output_layout().data_type;
+                        const auto element_size = ov::element::Type(in_layout.data_type).bitwidth() / 8;
+                        const auto features = in_layout.feature();
+                        if (weights.is_constant() && (weights_type == data_types::i4 || weights_type == data_types::u4) &&
+                            fc.get_primitive()->weights_layout != ov::intel_gpu::op::FcWeightsLayout::GNK && features % 2 != 0 &&
+                            (element_size == 1 || element_size == 2)) {
+                            const auto alignment = 4 / element_size;
+                            const auto padding_remainder = (in_padding._lower_size[1] + in_padding._upper_size[1]) % alignment;
+                            if ((features + padding_remainder) % alignment == 0) {
+                                layout_wo_padding.data_padding._upper_size[1] = padding_remainder;
+                            }
+                        }
+                    }
                     // F7: an in-place concat predecessor's padding positions it inside the concat buffer (set earlier by
                     // prepare_buffer_fusing); clearing it would make the predecessor write at the wrong offsets and corrupt the
                     // concat output. Give this node an unpadded copy instead, exactly as for non-reorder inputs.
-                    if (input.is_type<reorder>() && !has_in_place_concat_user(input)) {
+                    if (input.is_type<reorder>() && !has_in_place_user(input)) {
                         input.set_output_padding(padding());
                         input.set_output_layout(layout_wo_padding, false, port);
                     } else {
-                        auto new_reorder = std::make_shared<reorder>(input.id() + "_padding_reorder_" + node.id(), input.id(), layout_wo_padding);
+                        // Include the consumer index (idx) so two consumer edges of the same producer
+                        // don't collide on the reorder id in get_or_create; pass the producer output port
+                        // so a padded nonzero output port is read from the right port.
+                        auto new_reorder = std::make_shared<reorder>(input.id() + "_padding_reorder_" + node.id() + "_" + std::to_string(idx),
+                                                                     input_info(input.id(), port),
+                                                                     layout_wo_padding);
                         auto& new_reorder_node = p.get_or_create(new_reorder);
                         p.add_intermediate(new_reorder_node, node, idx);
                         new_reorder_node.recalc_output_layouts(false);
                     }
-                } else {
-                    return;
                 }
             }
         }
