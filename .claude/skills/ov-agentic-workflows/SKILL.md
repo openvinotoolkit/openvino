@@ -193,6 +193,24 @@ them — see below):
 - **Teams source badge** (`notify-teams.md`) — the shared Teams job is used by both `ci-doctor-mq` and
   `ci-doctor-post-commit`; each must pass the `source` input (`merge_queue` / `post_commit`) so the
   card shows the right `[MQ]` / `[PC]` badge and uploads the correctly-named statistics artifact.
+- **Statistics payload limits** — custom safe-output strings are capped at 10 KiB. Never send the
+  full pattern database through `notify_teams` arguments or trim it to fit; the notification job
+  builds complete statistics from the current run's investigations artifact after the agent exits.
+- **Schema-validator interpreter** — the pre-agent step installs `jsonschema` into setup-python's
+  environment. Invoke `"$pythonLocation/bin/python3"` with format checking; plain `python3` may
+  select the system interpreter. Include the `format-nongpl` extra: without its optional dependencies,
+  even `FormatChecker()` can silently accept invalid timestamps. RFC 3339 permits lowercase `t`/`z`;
+  normalize them before passing schema-validated timestamps to `datetime.fromisoformat`.
+  Never use partial ad-hoc checks.
+- **Safe-output runner dependencies** — safe-output jobs run on separate runners from pre-agent
+  steps. Check out the schemas and install their validation dependencies in the safe-output job
+  itself; do not assume packages or files installed by an earlier job are available. For
+  `download-artifact`, a single artifact matched by `pattern` is extracted directly into `path`;
+  handle this root layout as well as artifact-name subdirectories when multiple matches are possible.
+- **Attempt-specific step provenance** — use `failed-jobs.json` job/step conclusions and timestamps
+  for rerun-pattern verification; querying the latest jobs can silently inspect a newer attempt.
+  Manual dispatches have no `workflow_run` payload: use the gate-resolved target, including for
+  link-only remediation, and keep the MQ `should_investigate` guard outside the dispatch alternative.
 - **Secrets** — new Teams/queue-style behavior may need dedicated secrets (e.g. `TEAMS_WEBHOOK_URL`,
   `MERGE_QUEUE_TOKEN`); the default `GITHUB_TOKEN` cannot re-trigger `merge_group` runs.
 - **MQ re-add safety** — pass the pre-analysis PR `head_sha`, never a refreshed head. Re-add
