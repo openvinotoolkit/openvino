@@ -16,6 +16,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/paged_gated_delta_net.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
@@ -66,6 +67,17 @@ ov::Output<ov::Node> flatten_batch_length(const ov::Output<ov::Node>& input,
     ov::copy_runtime_info(input.get_node_shared_ptr(), {shape_of, tail_dims, flat_shape, reshaped});
 
     return reshaped;
+}
+
+ov::Output<ov::Node> tokens_to_updates(const ov::Output<ov::Node>& token_counts, const ov::Dimension& length) {
+    // length is the number of recurrent updates per token, see the description of the pass
+    if (length.is_dynamic() || length.get_length() == 1) {
+        return token_counts;
+    }
+    const auto updates_per_token = v0::Constant::create(token_counts.get_element_type(), {}, {length.get_length()});
+    const auto update_counts = std::make_shared<ov::op::v1::Multiply>(token_counts, updates_per_token);
+    ov::copy_runtime_info(token_counts.get_node_shared_ptr(), {updates_per_token, update_counts});
+    return update_counts;
 }
 }  // namespace
 
@@ -121,6 +133,12 @@ PagedGatedDeltaNetFusion::PagedGatedDeltaNetFusion(ov::pass::paged_attention::Pa
         const auto gate_flat = flatten_batch_length(pm.at(gate), {2});
         const auto beta_flat = flatten_batch_length(pm.at(beta), {2});
 
+        const auto& query_shape = pm.at(query).get_partial_shape();
+        const auto length = query_shape.rank().is_static() ? query_shape[1] : ov::Dimension::dynamic();
+        const auto update_begins = tokens_to_updates(pa_params["subsequence_begins"], length);
+        const auto num_past_updates = tokens_to_updates(pa_params["la.past_lens"], length);
+        const auto update_interval = tokens_to_updates(pa_params["la.cache_interval"], length);
+
         // Inputs 0-5 are flattened from matched GatedDeltaNet [B,L,H,*] to PagedGDN [B*L,H,*].
         const auto paged_gdn =
             std::make_shared<ov::op::internal::PagedGatedDeltaNet>(query_flat,
@@ -129,11 +147,11 @@ PagedGatedDeltaNetFusion::PagedGatedDeltaNetFusion(ov::pass::paged_attention::Pa
                                                                    state_table_param->output(0),
                                                                    gate_flat,
                                                                    beta_flat,
-                                                                   pa_params["subsequence_begins"],
+                                                                   update_begins,
                                                                    pa_params["la.block_indices"],
                                                                    pa_params["la.block_indices_begins"],
-                                                                   pa_params["la.past_lens"],
-                                                                   pa_params["la.cache_interval"],
+                                                                   num_past_updates,
+                                                                   update_interval,
                                                                    gdn_node->get_fuse_qk_l2norm(),
                                                                    gdn_node->get_q_l2_norm_eps(),
                                                                    gdn_node->get_k_l2_norm_eps());

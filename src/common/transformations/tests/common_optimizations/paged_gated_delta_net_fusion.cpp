@@ -17,6 +17,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/paged_gated_delta_net.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/read_value.hpp"
@@ -36,17 +37,17 @@ namespace v3 = ov::op::v3;
 namespace v8 = ov::op::v8;
 namespace internal = ov::op::internal;
 
-std::shared_ptr<ov::Model> build_fusable_model() {
-    auto query = ov::test::utils::make_param(element::f32, Shape{2, 3, 4, 8}, "query");
-    auto key = ov::test::utils::make_param(element::f32, Shape{2, 3, 4, 8}, "key");
-    auto value = ov::test::utils::make_param(element::f32, Shape{2, 3, 4, 6}, "value");
+std::shared_ptr<ov::Model> build_fusable_model(const Dimension& length) {
+    auto query = ov::test::utils::make_param(element::f32, PartialShape{2, length, 4, 8}, "query");
+    auto key = ov::test::utils::make_param(element::f32, PartialShape{2, length, 4, 8}, "key");
+    auto value = ov::test::utils::make_param(element::f32, PartialShape{2, length, 4, 6}, "value");
 
     auto recurrent_state = ov::test::utils::make_param(element::f32, Shape{2, 4, 8, 6}, "past_recurrent_state");
     recurrent_state->get_output_tensor(0).set_names({"cache_params.past.recurrent_state.0"});
     auto read_value = std::make_shared<ov::op::v3::ReadValue>(recurrent_state->output(0), "cache_param_0");
 
-    auto gate = ov::test::utils::make_param(element::f32, Shape{2, 3, 4}, "gate");
-    auto beta = ov::test::utils::make_param(element::f32, Shape{2, 3, 4}, "beta");
+    auto gate = ov::test::utils::make_param(element::f32, PartialShape{2, length, 4}, "gate");
+    auto beta = ov::test::utils::make_param(element::f32, PartialShape{2, length, 4}, "beta");
 
     auto gdn = std::make_shared<internal::GatedDeltaNet>(query, key, value, read_value, gate, beta);
 
@@ -130,6 +131,16 @@ ov::Output<ov::Node> ref_flatten_blh_to_th(const ov::Output<ov::Node>& input) {
     return std::make_shared<v1::Reshape>(input, flat_shape, false);
 }
 
+// Mirrors tokens_to_updates() from paged_gated_delta_net_fusion.cpp.
+ov::Output<ov::Node> ref_tokens_to_updates(const std::shared_ptr<v0::Parameter>& token_counts,
+                                           const Dimension& length) {
+    if (length.is_dynamic() || length.get_length() == 1) {
+        return token_counts->output(0);
+    }
+    const auto updates_per_token = v0::Constant::create(element::i32, Shape{}, {length.get_length()});
+    return std::make_shared<v1::Multiply>(token_counts, updates_per_token);
+}
+
 // Builds the PagedGDN block + output reshape that replaces GDN in the fused graph.
 // Returns {paged_gdn_out, paged_gdn} where paged_gdn_out is the final reshaped output.
 ov::Output<ov::Node> build_paged_gdn_block(const std::shared_ptr<v0::Parameter>& query,
@@ -149,6 +160,7 @@ ov::Output<ov::Node> build_paged_gdn_block(const std::shared_ptr<v0::Parameter>&
     const auto value_flat = ref_flatten_blhd_to_thd(value);
     const auto gate_flat = ref_flatten_blh_to_th(gate);
     const auto beta_flat = ref_flatten_blh_to_th(beta);
+    const auto length = query->get_partial_shape()[1];
 
     auto paged_gdn = std::make_shared<internal::PagedGatedDeltaNet>(query_flat,
                                                                     key_flat,
@@ -156,11 +168,11 @@ ov::Output<ov::Node> build_paged_gdn_block(const std::shared_ptr<v0::Parameter>&
                                                                     state_table->output(0),
                                                                     gate_flat,
                                                                     beta_flat,
-                                                                    subseq_begins->output(0),
+                                                                    ref_tokens_to_updates(subseq_begins, length),
                                                                     block_indices->output(0),
                                                                     block_indices_begins->output(0),
-                                                                    past_lens->output(0),
-                                                                    cache_interval->output(0));
+                                                                    ref_tokens_to_updates(past_lens, length),
+                                                                    ref_tokens_to_updates(cache_interval, length));
     paged_gdn->set_friendly_name(gdn_friendly_name + "/PagedGatedDeltaNet");
 
     const auto v_shape = std::make_shared<v3::ShapeOf>(value, element::i64);
@@ -171,14 +183,14 @@ ov::Output<ov::Node> build_paged_gdn_block(const std::shared_ptr<v0::Parameter>&
 
 // Reference graph for build_fusable_model() after PagedGatedDeltaNetFusion.
 // GDN is replaced by PagedGDN; state Result reconnected to ReadValue.
-std::shared_ptr<ov::Model> build_reference_fused_model() {
-    auto query = ov::test::utils::make_param(element::f32, Shape{2, 3, 4, 8}, "query");
-    auto key = ov::test::utils::make_param(element::f32, Shape{2, 3, 4, 8}, "key");
-    auto value = ov::test::utils::make_param(element::f32, Shape{2, 3, 4, 6}, "value");
+std::shared_ptr<ov::Model> build_reference_fused_model(const Dimension& length) {
+    auto query = ov::test::utils::make_param(element::f32, PartialShape{2, length, 4, 8}, "query");
+    auto key = ov::test::utils::make_param(element::f32, PartialShape{2, length, 4, 8}, "key");
+    auto value = ov::test::utils::make_param(element::f32, PartialShape{2, length, 4, 6}, "value");
     auto recurrent_state = ov::test::utils::make_param(element::f32, Shape{2, 4, 8, 6}, "past_recurrent_state");
     recurrent_state->get_output_tensor(0).set_names({"cache_params.past.recurrent_state.0"});
-    auto gate = ov::test::utils::make_param(element::f32, Shape{2, 3, 4}, "gate");
-    auto beta = ov::test::utils::make_param(element::f32, Shape{2, 3, 4}, "beta");
+    auto gate = ov::test::utils::make_param(element::f32, PartialShape{2, length, 4}, "gate");
+    auto beta = ov::test::utils::make_param(element::f32, PartialShape{2, length, 4}, "beta");
 
     // ReadValue remains as the reconnected source for the state Result (dead branch).
     const auto read_value = std::make_shared<v3::ReadValue>(recurrent_state->output(0), "cache_param_0");
@@ -435,15 +447,29 @@ void run_paged_gated_delta_net_fusion(const std::shared_ptr<ov::Model>& model) {
     model->validate_nodes_and_infer_types();
 }
 
-TEST_F(PagedGatedDeltaNetFusionTest, FusesWhenStateOutputIsOnlyResultConsumer) {
-    model = build_fusable_model();
-    model_ref = build_reference_fused_model();
+class PagedGatedDeltaNetFusionLengthTest : public TransformationTestsF, public testing::WithParamInterface<Dimension> {
+public:
+    static std::string get_test_case_name(const testing::TestParamInfo<Dimension>& info) {
+        return info.param.is_dynamic() ? "LengthDynamic" : "Length" + std::to_string(info.param.get_length());
+    }
+};
+
+// The token counts are multiplied by a static length other than 1.
+TEST_P(PagedGatedDeltaNetFusionLengthTest, FusesWhenStateOutputIsOnlyResultConsumer) {
+    model = build_fusable_model(GetParam());
+    model_ref = build_reference_fused_model(GetParam());
     disable_rt_info_check();
+    comparator.enable(FunctionsComparator::CONST_VALUES);
     comparator.disable(FunctionsComparator::PRECISIONS);
     comparator.disable(FunctionsComparator::TENSOR_NAMES);
 
     run_paged_gated_delta_net_fusion(model);
 }
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         PagedGatedDeltaNetFusionLengthTest,
+                         testing::Values(Dimension(1), Dimension(3), Dimension::dynamic()),
+                         PagedGatedDeltaNetFusionLengthTest::get_test_case_name);
 
 TEST_F(PagedGatedDeltaNetFusionTest, FusesWhenStateOutputHasNonResultConsumer) {
     model = build_non_fusable_model();
