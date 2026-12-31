@@ -5,6 +5,7 @@
 #pragma once
 #include <optional>
 
+#include "moe_3gemm_fused_compressed.hpp"  // moe_otd_descriptor
 #include "primitive.hpp"
 
 namespace cldnn {
@@ -63,10 +64,13 @@ struct grouped_matmul : public primitive_base<grouped_matmul> {
     input_info decompression_scale;
     input_info decompression_zero_point;
     std::optional<float> decompression_zero_point_scalar;
+    // OFFLOAD_RATIO: the weights of the experts that are not resident are streamed from the weights file
+    moe_otd_descriptor _otd;
 
     size_t hash() const override {
         size_t seed = primitive::hash();
         seed = hash_combine(seed, compressed_weights);
+        seed = hash_combine(seed, _otd.lru_expert_num);
         seed = hash_combine(seed, decompression_scale.is_valid());
         seed = hash_combine(seed, decompression_zero_point.is_valid());
         seed = hash_combine(seed, decompression_zero_point_scalar.has_value());
@@ -81,7 +85,7 @@ struct grouped_matmul : public primitive_base<grouped_matmul> {
         auto rhs_casted = downcast<const grouped_matmul>(rhs);
         return compressed_weights == rhs_casted.compressed_weights && decompression_scale.is_valid() == rhs_casted.decompression_scale.is_valid() &&
                decompression_zero_point.is_valid() == rhs_casted.decompression_zero_point.is_valid() &&
-               decompression_zero_point_scalar.value_or(0.0F) == rhs_casted.decompression_zero_point_scalar.value_or(0.0F);
+               decompression_zero_point_scalar.value_or(0.0F) == rhs_casted.decompression_zero_point_scalar.value_or(0.0F) && _otd == rhs_casted._otd;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -95,6 +99,7 @@ struct grouped_matmul : public primitive_base<grouped_matmul> {
         } else {
             ob << false;
         }
+        _otd.save(ob);
     }
 
     void load(BinaryInputBuffer& ib) override {
@@ -111,6 +116,7 @@ struct grouped_matmul : public primitive_base<grouped_matmul> {
         } else {
             decompression_zero_point_scalar = std::optional<float>();
         }
+        _otd.load(ib);
     }
 
 protected:

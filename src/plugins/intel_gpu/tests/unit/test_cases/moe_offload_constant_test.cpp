@@ -18,6 +18,7 @@
 #include "openvino/op/relu.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
+#include "ov_ops/grouped_matmul_compressed.hpp"
 #include "ov_ops/moe_compressed.hpp"
 #include "plugin/ops/moe_offload_constant.hpp"
 
@@ -532,4 +533,39 @@ TEST(moe_offload_constant, layer_sharing_weights_with_a_resident_layer_stays_res
         EXPECT_FALSE(is_moe_constant_offloadable(constant));
         EXPECT_FALSE(prepare_partial_upload(constant, 50).enabled);
     }
+}
+
+// A 2D x 3D GroupedMatMulCompressed with the given weights, [num_experts, N=256, K=128]
+static std::shared_ptr<ov::op::internal::GroupedMatMulCompressed> make_grouped_matmul(const std::shared_ptr<ov::op::v0::Constant>& weights) {
+    const size_t num_experts = weights->get_shape()[0];
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{4, 128});
+    auto offsets = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{num_experts});
+    auto scale = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{num_experts, 1, 256}, 0);
+    auto zero_point = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{num_experts, 1, 256}, 0);
+    return std::make_shared<ov::op::internal::GroupedMatMulCompressed>(input, weights, offsets, scale, zero_point);
+}
+
+// Only the weights of a GroupedMatMulCompressed are offloaded: its scales and zero points stay resident
+TEST(moe_offload_constant, grouped_matmul_weights_are_offloaded) {
+    auto weights = make_file_backed_const(ov::element::u4, {8, 256, 128});
+    auto gmm = make_grouped_matmul(weights);
+
+    EXPECT_EQ(get_moe_constant_role(weights), MoEConstantRole::OffloadableRoutedExpert);
+    EXPECT_EQ(get_routed_weight_slot_count(weights, 0), 0U);
+    EXPECT_EQ(get_routed_weight_slot_count(weights, 25), 6U);
+    EXPECT_EQ(get_routed_weight_slot_count(weights, 100), 1U);
+    for (const size_t index : {3, 4}) {
+        EXPECT_FALSE(is_moe_constant_offloadable(ov::as_type_ptr<ov::op::v0::Constant>(gmm->get_input_node_shared_ptr(index)))) << "input " << index;
+    }
+}
+
+TEST(moe_offload_constant, grouped_matmul_weights_stay_resident_unless_unmodified_and_unshared) {
+    auto recomputed = std::make_shared<ov::op::v0::Constant>(ov::element::u4, ov::Shape{8, 256, 128}, 0);
+    auto recomputed_gmm = make_grouped_matmul(recomputed);
+    EXPECT_EQ(get_routed_weight_slot_count(recomputed, 50), 0U);
+
+    auto shared = make_file_backed_const(ov::element::u4, {8, 256, 128});
+    auto shared_gmm = make_grouped_matmul(shared);
+    auto other_consumer = std::make_shared<ov::op::v0::Relu>(shared);
+    EXPECT_EQ(get_routed_weight_slot_count(shared, 50), 0U);
 }
