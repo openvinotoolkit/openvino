@@ -149,6 +149,12 @@ void STFT::execute([[maybe_unused]] const dnnl::stream& strm) {
         dst = dst_mem->getDataAs<float>();
     }
 
+    // DFT twiddles (non power of two sizes) are O(N^2) to generate, so keep them until the frame size changes.
+    if (frame_size != m_twiddles_frame_size) {
+        m_twiddles = rdft_executor->generateTwiddles({static_cast<int>(frame_size)}, fft_out_shape, {0}, cpu_parallel);
+        m_twiddles_frame_size = frame_size;
+    }
+
     cpu_parallel->parallel_for2d(batch_size, num_frames, [&](size_t batch, size_t frame_idx) {
         size_t batch_in_start = batch * signal_length;
         size_t batch_frames_out = batch * num_frames;
@@ -163,11 +169,9 @@ void STFT::execute([[maybe_unused]] const dnnl::stream& strm) {
                        std::multiplies<>());
 
         const auto result_idx = (batch_frames_out + frame_idx) * fft_out_shape_size;
-        auto twiddles =
-            rdft_executor->generateTwiddles({static_cast<int>(signal_slice.size())}, fft_out_shape, {0}, cpu_parallel);
         rdft_executor->execute(signal_slice.data(),
                                dst + result_idx,
-                               twiddles,
+                               m_twiddles,
                                1,
                                {0},
                                {static_cast<int>(frame_size)},
