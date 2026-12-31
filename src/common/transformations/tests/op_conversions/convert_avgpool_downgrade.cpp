@@ -31,10 +31,13 @@ namespace v1 = ov::op::v1;
 namespace v3 = ov::op::v3;
 namespace {
 
-std::shared_ptr<ov::Model> create_v14_model(const ov::op::RoundingType rounding_type, const bool exclude_pad = true) {
+std::shared_ptr<ov::Model> create_v14_model(const ov::op::RoundingType rounding_type,
+                                            const bool exclude_pad = true,
+                                            const ov::Shape& pads_begin = {1, 1},
+                                            const ov::Shape& pads_end = {1, 1}) {
     const auto input = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 3, 64, 64});
     const ov::Strides strides{1, 1}, dilations{1, 1};
-    const ov::Shape pads_begin{1, 1}, pads_end{1, 1}, kernel{2, 2};
+    const ov::Shape kernel{2, 2};
 
     const auto avg_pool_v14 = std::make_shared<ov::op::v14::AvgPool>(input,
                                                                      strides,
@@ -69,7 +72,9 @@ std::shared_ptr<ov::Model> create_v1_model(const ov::op::RoundingType rounding_t
     return std::make_shared<ov::Model>(avg_pool_v1->outputs(), ov::ParameterVector{input});
 }
 
-std::shared_ptr<ov::Node> make_exclude_pad_workaround(const ov::Output<ov::Node>& input, const ov::Shape& pads_begin) {
+std::shared_ptr<ov::Node> make_exclude_pad_workaround(const ov::Output<ov::Node>& input,
+                                                      const ov::Shape& pads_begin,
+                                                      const ov::Shape& pads_end) {
     using v0::Concat;
     using v0::Constant;
     using v1::ConvertLike;
@@ -84,20 +89,22 @@ std::shared_ptr<ov::Node> make_exclude_pad_workaround(const ov::Output<ov::Node>
     const auto shape = std::make_shared<ShapeOf>(input, ov::element::i64);
     const auto rank = std::make_shared<ShapeOf>(shape, ov::element::i64);
     const auto pads_begin_node = Constant::create(ov::element::i64, ov::Shape{pads_begin.size()}, pads_begin);
+    const auto pads_end_node = Constant::create(ov::element::i64, ov::Shape{pads_end.size()}, pads_end);
     const auto pads_len = Constant::create(ov::element::i64, ov::Shape{}, {pads_begin.size()});
     const auto pads_diff = std::make_shared<Subtract>(rank, pads_len);
     const auto pads_remaining = std::make_shared<Broadcast>(zero_i64, pads_diff);
     const auto pads_begin_v1 = std::make_shared<Concat>(ov::OutputVector{pads_remaining, pads_begin_node}, 0);
-    const auto pads_end_v1 = std::make_shared<Concat>(ov::OutputVector{pads_remaining, pads_begin_node}, 0);
+    const auto pads_end_v1 = std::make_shared<Concat>(ov::OutputVector{pads_remaining, pads_end_node}, 0);
     return std::make_shared<Pad>(input, pads_begin_v1, pads_end_v1, zero_node, ov::op::PadMode::CONSTANT);
 }
 
-std::shared_ptr<ov::Model> create_exclude_pad_workaround_model() {
+std::shared_ptr<ov::Model> create_exclude_pad_workaround_model(const ov::Shape& pads_begin = {1, 1},
+                                                               const ov::Shape& pads_end = {1, 1}) {
     const auto input = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 3, 64, 64});
     const ov::Strides strides{1, 1};
-    const ov::Shape pads_begin{1, 1}, kernel{2, 2};
+    const ov::Shape kernel{2, 2};
 
-    const auto pad_node = make_exclude_pad_workaround(input, pads_begin);
+    const auto pad_node = make_exclude_pad_workaround(input, pads_begin, pads_end);
     const auto pads_begin_zeros = ov::Shape{0, 0};
     const auto pads_end_zeros = ov::Shape{0, 0};
     const auto avg_pool_v1 = std::make_shared<v1::AvgPool>(pad_node,
@@ -143,6 +150,14 @@ TEST_F(TransformationTestsF, ConvertAvgPool14ToAvgPool1_ceil_torch_to_ceil_no_ex
     manager.register_pass<ov::pass::ConvertAvgPool14ToAvgPool1>();
     model = create_v14_model(ov::op::RoundingType::CEIL_TORCH, false);
     model_ref = create_exclude_pad_workaround_model();
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
+
+TEST_F(TransformationTestsF, ConvertAvgPool14ToAvgPool1_ceil_torch_asymmetric_pads) {
+    manager.register_pass<ov::pass::ConvertAvgPool14ToAvgPool1>();
+    model = create_v14_model(ov::op::RoundingType::CEIL_TORCH, false, ov::Shape{1, 0}, ov::Shape{0, 1});
+    model_ref = create_exclude_pad_workaround_model(ov::Shape{1, 0}, ov::Shape{0, 1});
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
@@ -299,7 +314,7 @@ protected:
         ov::Output<ov::Node> pool_input = input;
         ov::Shape pads_begin{pad_begin}, pads_end{pad_end};
         if (!exclude_pad) {
-            pool_input = make_exclude_pad_workaround(input, pads_begin);
+            pool_input = make_exclude_pad_workaround(input, pads_begin, pads_end);
             pads_begin = pads_end = ov::Shape{0};
         }
         const auto avg_pool = std::make_shared<v1::AvgPool>(pool_input,
