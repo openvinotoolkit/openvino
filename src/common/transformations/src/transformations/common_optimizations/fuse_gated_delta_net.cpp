@@ -73,7 +73,7 @@ bool matches_linear_attention_loop(const std::shared_ptr<ov::Node>& node) {
     auto recurrent_state = pattern::any_input(pattern::shape_matches("[?, head_num, k_head_size, v_head_size]"));
     auto beta = pattern::any_input(pattern::shape_matches("[?, head_num, 1]"));
     auto gate = pattern::any_input(pattern::shape_matches("[?, head_num, 1]"));
-    auto value = pattern::any_input(pattern::shape_matches("[?, head_num, 1, value_head_size]"));
+    auto value = pattern::any_input(pattern::shape_matches("[?, head_num, 1, v_head_size]"));
     auto key = pattern::any_input(pattern::shape_matches("[?, head_num, 1, k_head_size]"));
     auto query = pattern::any_input(pattern::shape_matches("[?, head_num, 1, k_head_size]"));
     auto step_index = pattern::any_input();
@@ -115,7 +115,13 @@ bool matches_linear_attention_loop(const std::shared_ptr<ov::Node>& node) {
     ov::pass::pattern::Matcher loop_output_matcher(output_result);
     ov::pass::pattern::Matcher loop_state_matcher(state_result);
     auto body = loop->get_function();
+    if (!body) {
+        return false;
+    }
     const auto& body_results = body->get_results();
+    if (body_results.size() < 3) {
+        return false;
+    }
 
     // match output
     if (!loop_output_matcher.match(body_results[2]->output(0))) {
@@ -324,11 +330,18 @@ ov::pass::FuseL2NormIntoGDN::FuseL2NormIntoGDN() {
         const auto& pattern_map = m.get_pattern_value_map();
         auto gdn_node = ov::as_type_ptr<ov::op::internal::GatedDeltaNet>(pattern_map.at(gdn).get_node_shared_ptr());
 
-        auto l2_norm_q_eps_node = pattern_map.at(eps_q_const).get_node_shared_ptr();
-        auto l2_norm_k_eps_node = pattern_map.at(eps_k_const).get_node_shared_ptr();
-
-        float q_l2_norm_eps = ov::as_type_ptr<v0::Constant>(l2_norm_q_eps_node)->cast_vector<float>()[0];
-        float k_l2_norm_eps = ov::as_type_ptr<v0::Constant>(l2_norm_k_eps_node)->cast_vector<float>()[0];
+        auto l2_norm_q_eps_node = ov::as_type_ptr<v0::Constant>(pattern_map.at(eps_q_const).get_node_shared_ptr());
+        auto l2_norm_k_eps_node = ov::as_type_ptr<v0::Constant>(pattern_map.at(eps_k_const).get_node_shared_ptr());
+        if (!l2_norm_q_eps_node || !l2_norm_k_eps_node) {
+            return false;
+        }
+        const auto q_eps_vec = l2_norm_q_eps_node->cast_vector<float>();
+        const auto k_eps_vec = l2_norm_k_eps_node->cast_vector<float>();
+        if (q_eps_vec.size() != 1 || k_eps_vec.size() != 1) {
+            return false;
+        }
+        float q_l2_norm_eps = q_eps_vec[0];
+        float k_l2_norm_eps = k_eps_vec[0];
 
         ov::Output<ov::Node> gdn_input_query = pattern_map.at(query);
         ov::Output<ov::Node> gdn_input_key = pattern_map.at(key);
