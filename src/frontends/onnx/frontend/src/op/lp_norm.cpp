@@ -31,10 +31,8 @@ ov::OutputVector lp_norm(const ov::frontend::onnx::Node& node) {
     const auto& data_type = data.get_element_type();
 
     if (p_norm == 2) {
-        // The eps only guards zero norms (0/0). It must be much smaller than real norms, or it changes the
-        // result for small inputs. 1e-30 underflows to 0 in f16, so other types keep FLT_EPSILON.
-        // The x / Sqrt(ReduceSum(x^2) + eps) form is kept on purpose: NormalizeL2Fusion and the GPU
-        // L2NormToRMS transformations match it.
+        // Keep the Add(eps) form so NormalizeL2Fusion and GPU L2NormToRMS still match.
+        // 1e-30 is 0 in f16, so f16 keeps FLT_EPSILON.
         const bool small_eps_fits =
             data_type == ov::element::f32 || data_type == ov::element::f64 || data_type == ov::element::bf16;
         const float eps = small_eps_fits ? 1e-30f : std::numeric_limits<float>::epsilon();
@@ -42,9 +40,7 @@ ov::OutputVector lp_norm(const ov::frontend::onnx::Node& node) {
         return {std::make_shared<v1::Divide>(data, norm)};
     }
 
-    // ONNX defines the output as 0 where the norm is 0. Select handles that exactly; an eps would change
-    // the result for small non-zero norms. The norm keeps its Add(..., 0) on purpose: MarkDivWithEps matches it
-    // and keeps the division in f32 under f16 inference.
+    // ONNX: output is 0 where the norm is 0. The Add(..., 0) in the norm keeps MarkDivWithEps matching.
     const auto norm = ov::op::util::lp_norm(data, normalize_axis_const, 1, 0.0f, true);
     const auto zero = v0::Constant::create(data_type, {}, {0});
     const auto norm_is_zero = std::make_shared<v1::Equal>(norm, zero);
