@@ -104,6 +104,16 @@ public:
     }
 
 protected:
+    // run() sets or resets the state before each inference, so it never reads a state written by the model
+    void validate_written_state() {
+        validate();
+
+        inferRequest.reset_state();
+        inferRequestRef.reset_state();
+        validate();
+        validate();
+    }
+
     virtual void check_init_graph_node() = 0;
 
     virtual ov::Shape get_state_shape(size_t i) = 0;
@@ -205,6 +215,54 @@ public:
 
 TEST_P(InitGraphStatefulModel, CompareWithRefs) {
     run();
+}
+
+// The Assign input has a static shape while the Variable shape is dynamic.
+//
+//      input
+//     /     \
+//    |   ReadValue ........
+//    |       |            .
+//    |      Add           .
+//    |       |            .
+//    |     Result         .
+//    |                    .
+//  Multiply -- Assign .....
+class StatefulStaticAssignModel : public InitGraphStatefulModelBase {
+public:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        inputShapes = std::get<0>(this->GetParam());
+        init_input_shapes(inputShapes);
+        auto input = std::make_shared<ov::op::v0::Parameter>(netPrc, inputDynamicShapes[0]);
+
+        statePrc = netPrc;
+        auto variable = std::make_shared<ov::op::util::Variable>(
+            ov::op::util::VariableInfo{ov::PartialShape::dynamic(2), statePrc, "var_static_assign"});
+
+        auto read = std::make_shared<ov::op::v6::ReadValue>(input, variable);
+        auto add = std::make_shared<ov::op::v1::Add>(read, ov::op::v0::Constant::create(netPrc, {1}, {1.0f}));
+        auto multiply = std::make_shared<ov::op::v1::Multiply>(input, ov::op::v0::Constant::create(netPrc, {1}, {3.0f}));
+        auto assign = std::make_shared<ov::op::v6::Assign>(multiply, variable);
+        // the state is read before it is written, even though the assigned value doesn't depend on it
+        assign->add_control_dependency(read);
+        auto res = std::make_shared<ov::op::v0::Result>(add);
+        function = std::make_shared<ov::Model>(ov::ResultVector({res}), ov::SinkVector({assign}), ov::ParameterVector{input});
+    }
+
+    void check_init_graph_node() override {}
+
+    ov::Shape get_state_shape(size_t i) override {
+        auto shape = inputShapes[0].second[i];
+        shape[0] += 1;
+        return shape;
+    }
+};
+
+TEST_P(StatefulStaticAssignModel, CompareWithRefs) {
+    run();
+
+    validate_written_state();
 }
 
 // Init graph ending with Softmax. Unlike Eltwise, which reads the data pointers at the execution time,
@@ -633,6 +691,17 @@ INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
                          InitGraphStatefulModel,
                          testParams_smoke,
                          InitGraphStatefulModel::getTestCaseName);
+
+const std::vector<std::vector<InputShape>> inputShapesStaticAssign = {
+    {
+        {{2, 8}, {{2, 8}}},
+    },
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         StatefulStaticAssignModel,
+                         ::testing::Combine(::testing::ValuesIn(inputShapesStaticAssign), ::testing::Values(false)),
+                         StatefulStaticAssignModel::getTestCaseName);
 
 const std::vector<std::vector<InputShape>> inputShapesSoftmax = {
     {

@@ -338,22 +338,10 @@ void MemoryOutput::assignExtMemory(const MemoryPtr& mem, const MemoryDescPtr& me
     }
 }
 
-void MemoryOutput::runStatic([[maybe_unused]] dnnl::stream strm) {
-    auto inputMem = getSrcMemoryAtPort(0);
+void MemoryOutput::resizeAssignedMemory() {
     CPU_NODE_ASSERT(assignedMem, " uninitialized assigned memory");
 
-    if (inputMem->getData() != assignedMem->getData()) {
-        assignedMem->load(*inputMem, true, false);
-    }
-}
-
-void MemoryOutput::runDynamic(dnnl::stream strm) {
-    // first we have to resize the output memory
-    auto inputMem = getSrcMemoryAtPort(0);
-
-    CPU_NODE_ASSERT(assignedMem, " uninitialized assigned memory");
-
-    const auto& newShape = inputMem->getShape();
+    const auto& newShape = getSrcMemoryAtPort(0)->getShape();
     const auto& stateShape = assignedMem->getShape();
 
     if (stateShape.isDynamic() || stateShape.getStaticDims() != newShape.getStaticDims()) {
@@ -361,8 +349,22 @@ void MemoryOutput::runDynamic(dnnl::stream strm) {
         auto newExternDesc = extMemDesc->cloneWithNewDims(newShape.getStaticDims());
         assignedMem->redefineDesc(newExternDesc);
     }
+}
 
-    if (!newShape.hasZeroDims()) {  // no need to copy data for empty tensor
+void MemoryOutput::runStatic([[maybe_unused]] dnnl::stream strm) {
+    // the state shape may be dynamic even when the input shape is static
+    resizeAssignedMemory();
+
+    auto inputMem = getSrcMemoryAtPort(0);
+    if (inputMem->getData() != assignedMem->getData()) {
+        assignedMem->load(*inputMem, true, false);
+    }
+}
+
+void MemoryOutput::runDynamic(dnnl::stream strm) {
+    if (getSrcMemoryAtPort(0)->getShape().hasZeroDims()) {  // no need to copy data for empty tensor
+        resizeAssignedMemory();
+    } else {
         runStatic(strm);
     }
 }

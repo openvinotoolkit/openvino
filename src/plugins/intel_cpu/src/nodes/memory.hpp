@@ -124,6 +124,8 @@ protected:
     void assignExtMemory(const MemoryPtr& mem, const MemoryDescPtr& memDesc) override;
 
 private:
+    void resizeAssignedMemory();
+
     MemoryPtr assignedMem = nullptr;
     MemoryDescPtr extMemDesc = nullptr;  // used for resize
     ProxyMemoryBlockPtr memBlock = nullptr;
