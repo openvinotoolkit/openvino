@@ -186,4 +186,31 @@ OutputVector translate_aminmax(const NodeContext& context) {
     return {amin, amax};
 }
 
+OutputVector translate_sym_min(const NodeContext& context) {
+    // torch.sym_min(a, b) — symbolic shape lower bound
+    // inputs are scalar shape values (i64), not tensors
+    num_inputs_check(context, 2, 2);
+    auto a = context.get_input(0);
+    auto b = context.get_input(1);
+    auto a_i64 = context.mark_node(
+        std::make_shared<ov::op::v0::Convert>(a, ov::element::i64));
+    auto b_i64 = context.mark_node(
+        std::make_shared<ov::op::v0::Convert>(b, ov::element::i64));
+    return {context.mark_node(
+        std::make_shared<ov::op::v1::Minimum>(a_i64, b_i64))};
+}
+
+OutputVector translate_sym_max(const NodeContext& context) {
+    // torch.sym_max(a, b) — symbolic shape upper bound
+    num_inputs_check(context, 2, 2);
+    auto a = context.get_input(0);
+    auto b = context.get_input(1);
+    auto a_i64 = context.mark_node(
+        std::make_shared<ov::op::v0::Convert>(a, ov::element::i64));
+    auto b_i64 = context.mark_node(
+        std::make_shared<ov::op::v0::Convert>(b, ov::element::i64));
+    return {context.mark_node(
+        std::make_shared<ov::op::v1::Maximum>(a_i64, b_i64))};
+}
+
 }  // namespace ov::frontend::pytorch::op
