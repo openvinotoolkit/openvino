@@ -77,8 +77,17 @@
 #ifndef GR_WD_PACKED
 #define GR_WD_PACKED 0
 #endif
+#ifndef GR_WU_PACKED
+#define GR_WU_PACKED 0
+#endif
+#ifndef GR_RD_FUSED_WRITE
+#define GR_RD_FUSED_WRITE 0
+#endif
 #if GR_WD_PACKED && (GR_W_TYPE != GR_WT_F16 || GR_LOWRANK % 16 != 0)
     #error "gr_read_dpas.cl: the packed W_down layout is an f16 scratch of 16-row tiles"
+#endif
+#if GR_WU_PACKED && (GR_W_TYPE != GR_WT_F16 || GR_LOWRANK % 32 != 0 || GR_HIDDEN % 16 != 0)
+    #error "gr_read_dpas.cl: the packed W_up layout is an f16 scratch of 16-row K32 tiles"
 #endif
 
 #if GR_W_TYPE == GR_WT_F16
@@ -101,7 +110,7 @@
 #define GR_P2_LDB(dst, j, KK) GR_P2_LDR(dst, j, KK)
 #endif
 
-#define GR_P2_LOAD(AT, GE, GS, B, KK) { GR_RD2D(GR_RD_TM, residual, GR_CD * 2, num_rows, GR_CD * 2, (KK), t0, AT); GR_P2_GAIN(GE, GS, KK); unroll_for (uint j_ = 0; j_ < GR_RD_NT; j_++) { GR_P2_LDB(B[j_], j_, KK); } }
+#define GR_P2_LOAD(AT, GE, GS, B, KK) { GR_RD2D(GR_RD_TM, r_src, GR_CD * 2, num_rows, GR_CD * 2, (KK), t0, AT); GR_P2_GAIN(GE, GS, KK); unroll_for (uint j_ = 0; j_ < GR_RD_NT; j_++) { GR_P2_LDB(B[j_], j_, KK); } }
 #endif
 
 // Rbar of 8 token rows (component i = token i, lane = k) in f32, rounded once: the gr_rbar formula, so the A operand stays
@@ -129,6 +138,11 @@
 
 REQD_SUB_GROUP_SIZE(16)
 KERNEL(gr_read_dpas)(const __global ushort* residual,
+#if GR_RD_FUSED_WRITE
+                     const __global ushort* sublayer_y,
+                     const __global ushort* write_gate_in,
+                     __global ushort* residual_out,
+#endif
                      const __global ushort* norm_weight,
 #if GR_W_TYPE == GR_WT_F16
                      const __global ushort* w_down,
@@ -197,32 +211,62 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
 #endif
 
     // Phase 1: inv_rms[c][row] for 4 rows per task. Rows past num_rows re-read the last row and get 0.
+    // With GR_RD_FUSED_WRITE, also computes R' = R + S_prev * Y and stores residual_out before reducing R'.
     for (uint p = sg; p < GR_BRANCHES * (GR_RD_TM / 4); p += GR_WG_SIZE) {
         const uint c = p / (GR_RD_TM / 4);
         const uint r0 = (p % (GR_RD_TM / 4)) * 4;
         size_t off[4];
         float sq[4];
+#if GR_RD_FUSED_WRITE
+        size_t yoff[4];
+        float wg[4];
+#endif
 #pragma unroll
         for (uint r = 0; r < 4; r++) {
-            off[r] = (size_t)min(t0 + r0 + r, num_rows - 1) * GR_CD + c * GR_HIDDEN;
+            const uint row = min(t0 + r0 + r, num_rows - 1);
+            off[r] = (size_t)row * GR_CD + c * GR_HIDDEN;
+#if GR_RD_FUSED_WRITE
+            yoff[r] = (size_t)row * GR_HIDDEN;
+            wg[r] = convert_float(as_half(write_gate_in[(size_t)row * GR_BRANCHES + c]));
+#endif
             sq[r] = 0.0f;
         }
         // The next chunk of the 4 rows is in flight while the current one is reduced (the last step re-reads the last chunk).
         GR_UT(GR_NV_KD) x[4];
+#if GR_RD_FUSED_WRITE
+        GR_UT(GR_NV_KD) y[4];
+#endif
 #pragma unroll
         for (uint r = 0; r < 4; r++) {
             x[r] = GR_BRU(GR_NV_KD, residual + off[r]);
+#if GR_RD_FUSED_WRITE
+            y[r] = GR_BRU(GR_NV_KD, sublayer_y + yoff[r]);
+#endif
         }
         for (uint d = 0; d < GR_HIDDEN; d += GR_KD) {
             const uint dn = min(d + GR_KD, (uint)(GR_HIDDEN - GR_KD));
             GR_UT(GR_NV_KD) xn[4];
+#if GR_RD_FUSED_WRITE
+            GR_UT(GR_NV_KD) yn[4];
+#endif
 #pragma unroll
             for (uint r = 0; r < 4; r++) {
                 xn[r] = GR_BRU(GR_NV_KD, residual + off[r] + dn);
+#if GR_RD_FUSED_WRITE
+                yn[r] = GR_BRU(GR_NV_KD, sublayer_y + yoff[r] + dn);
+#endif
             }
 #pragma unroll
             for (uint r = 0; r < 4; r++) {
-                const GR_FT(GR_NV_KD) f = GR_U2F(GR_NV_KD, x[r]);
+                GR_FT(GR_NV_KD) f = GR_U2F(GR_NV_KD, x[r]);
+#if GR_RD_FUSED_WRITE
+                const GR_UT(GR_NV_KD) ru = GR_F2U(GR_NV_KD, f + wg[r] * GR_U2F(GR_NV_KD, y[r]));
+                if (t0 + r0 + r < num_rows) {
+                    CAT(GR_BW_, GR_NV_KD)(residual_out + off[r] + d, ru);
+                }
+                f = GR_U2F(GR_NV_KD, ru);
+                y[r] = yn[r];
+#endif
                 const GR_FT(GR_NV_KD) q = f * f;
                 GR_ACC(GR_NV_KD, sq[r], q);
                 x[r] = xn[r];
@@ -237,7 +281,13 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
             vstore4(inv, 0, slm_inv + c * GR_RD_TM + r0);
         }
     }
+#if GR_RD_FUSED_WRITE
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+    const __global ushort* r_src = residual_out;
+#else
     barrier(CLK_LOCAL_MEM_FENCE);
+    const __global ushort* r_src = residual;
+#endif
 
     // Phase 2: down projection, GR_RD_NT low-rank tiles (or the write-gate tile) per task.
     //   acc += half((R[:, c] * inv_rms[:, c]) * gain[c]) @ W[:, c]^T   per branch c
@@ -317,7 +367,7 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
                     GR_WQ_LOAD_RAW(rw[j_], GR_WD_NRAW, brow[j_], k);
                 }
                 unroll_for (uint s_ = 0; s_ < GR_WD_KCH / 32; s_++) {
-                    GR_RD2D(GR_RD_TM, residual, GR_CD * 2, num_rows, GR_CD * 2, k + 32 * s_, t0, at0);
+                    GR_RD2D(GR_RD_TM, r_src, GR_CD * 2, num_rows, GR_CD * 2, k + 32 * s_, t0, at0);
                     GR_P2_GAIN(ge0, gs0, k + 32 * s_);
                     unroll_for (uint j_ = 0; j_ < GR_RD_NT; j_++) {
 #if GR_WD_PERCH
@@ -390,13 +440,22 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
             const __global ushort* wrow[GR_P3_GB];
 #pragma unroll
             for (uint g = 0; g < GR_P3_GB; g++) {
+#if GR_WU_PACKED
+                wrow[g] = w_up + ((size_t)(dt * GR_BRANCHES + (cg + g)) * (GR_LOWRANK / 32)) * 512;
+#else
                 wrow[g] = w_up + (size_t)((cg + g) * GR_HIDDEN + d0 + lane) * GR_LOWRANK;
+#endif
             }
             for (uint kb = 0; kb < GR_KB; kb += 2) {
                 uint16 b[GR_P3_GB];
 #pragma unroll
                 for (uint g = 0; g < GR_P3_GB; g++) {
+#if GR_WU_PACKED
+                    const __global uint* p_ = (const __global uint*)(wrow[g] + (size_t)(kb >> 1) * 512);
+                    b[g] = (uint16)(intel_sub_group_block_read8(p_), intel_sub_group_block_read8(p_ + 128));
+#else
                     b[g] = vload16(0, (const __global uint*)(wrow[g] + kb * 16));
+#endif
                 }
 #pragma unroll
                 for (uint m = 0; m < GR_MT; m++) {
@@ -458,7 +517,7 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
                 ushort rt[GR_MT][8];
 #pragma unroll
                 for (uint m = 0; m < GR_MT; m++) {
-                    GR_RD2D1(8, residual, GR_CD * 2, num_rows, GR_CD * 2, c * GR_HIDDEN + d0, t0 + m * 8, rt[m]);
+                    GR_RD2D1(8, r_src, GR_CD * 2, num_rows, GR_CD * 2, c * GR_HIDDEN + d0, t0 + m * 8, rt[m]);
                 }
                 const float gain = convert_float(as_half(intel_sub_group_block_read_us(norm_weight + c * GR_HIDDEN + d0)));
 #pragma unroll
