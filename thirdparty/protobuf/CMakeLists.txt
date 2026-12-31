@@ -55,6 +55,11 @@ set(protobuf_BUILD_TESTS OFF CACHE BOOL "Build tests" FORCE)
 set(protobuf_BUILD_SHARED_LIBS OFF CACHE BOOL "Build shared libs" FORCE)
 set(protobuf_WITH_ZLIB OFF CACHE BOOL "Build with zlib support" FORCE)
 set(ABSL_PROPAGATE_CXX_STD ON CACHE BOOL "Abseil protogate CXX standard to dependent targets" FORCE)
+if(NOT protobuf_LOCAL_DEPENDENCIES_ONLY)
+    # Always build the FetchContent'd (and patched) Abseil rather than picking
+    # up a locally installed (e.g. Homebrew) abseil via find_package(absl CONFIG).
+    set(protobuf_FORCE_FETCH_DEPENDENCIES ON CACHE BOOL "Ignore locally installed protobuf dependencies" FORCE)
+endif()
 # Disable protobuf's own install/export rules.  OpenVINO installs and exports
 # libprotobuf/libprotobuf-lite via ov_install_static_lib → OpenVINOTargets.
 set(protobuf_INSTALL OFF CACHE BOOL "Disable protobuf self-install (managed by OpenVINO)" FORCE)
@@ -201,6 +206,7 @@ if(NOT protobuf_BUILD_PROTOC_BINARIES)
         CMAKE_ARGS "-Dprotobuf_VERBOSE=${protobuf_VERBOSE}"
                    "-Dprotobuf_BUILD_TESTS=${protobuf_BUILD_TESTS}"
                    "-Dprotobuf_WITH_ZLIB=${protobuf_WITH_ZLIB}"
+                   "-Dprotobuf_FORCE_FETCH_DEPENDENCIES=${protobuf_FORCE_FETCH_DEPENDENCIES}"
         NATIVE_SOURCE_SUBDIR "${protobuf_dir}"
         NATIVE_TARGETS protoc libprotobuf-lite
         BUILD_BYPRODUCTS "${PROTOC_EXECUTABLE}")
