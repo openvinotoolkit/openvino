@@ -21,6 +21,7 @@
 #include <tuple>
 #include <vector>
 
+#include "common_test_utils/test_assertions.hpp"
 #include "compiled_model.hpp"
 #include "llm_test_helpers.hpp"
 #include "openvino/op/ops.hpp"
@@ -265,6 +266,7 @@ public:
         desc.compiled_model = {std::make_shared<EvaluatedModel>(model, log), {}};
         state->_compiled_models[decode ? 0 : chunk] = desc.compiled_model;
         ov::npuw::moe::put_compiled_experts(desc.pipeline.context, state);
+        moe_state = state;
         desc.replaced_by = 0;
         desc.param_base = 2;
         desc.closure.get().closure = {weights};
@@ -352,9 +354,17 @@ public:
         return "CPU";
     }
 
+    size_t input_count() const {
+        return desc.compiled_model->inputs().size();
+    }
+    ov::SoPtr<ov::ITensor> request_tensor(size_t input_idx) const {
+        return request->get_tensor(desc.compiled_model->inputs().at(input_idx));
+    }
+
     size_t token_count;
     size_t active_expert_count;
     ov::Tensor scores, weights, shared_scale, input, output, accumulator;
+    std::shared_ptr<ov::npuw::compiled::MoEExperts> moe_state;
     std::shared_ptr<ExecutionLog> log;
     std::unique_ptr<ov::npuw::moe::MoEExecutor> executor;
 
@@ -544,6 +554,40 @@ INSTANTIATE_TEST_SUITE_P(ScoreTypesAndModes,
                          ::testing::Combine(::testing::Bool(),
                                             ::testing::Values(size_t{1}, size_t{7}),
                                             ::testing::Values(size_t{0}, size_t{2})));
+
+// The mapping comes from an imported blob; a bad port in a later slot must be rejected before any slot is bound.
+TEST(MoEExecutorValidationTest, RejectsOutOfRangeUnrolledPortInLaterSlotBeforeBindingClosure) {
+    ExecutorHarness harness(1, ov::element::f32, 0);
+    auto& weight_ports = harness.moe_state->_param_mapping.at(2);
+    ASSERT_EQ(weight_ports.size(), ExecutorHarness::selected);
+
+    const auto first_slot_before = harness.request_tensor(weight_ports.front());
+    const auto valid_port = weight_ports.back();
+    const auto invalid_port = harness.input_count();
+    weight_ports.back() = invalid_port;
+
+    std::memset(harness.scores.data(), 0, harness.scores.get_byte_size());
+    harness.set_score(0, 0, 0.5f);
+    harness.set_score(1, 0, 0.25f);
+    harness.bind(0.5f);
+    OV_EXPECT_THROW_HAS_SUBSTRING(harness.executor->run(0, 0),
+                                  ov::Exception,
+                                  "MoE: unrolled input index " + std::to_string(invalid_port) +
+                                      " is out of range (inputs: " + std::to_string(invalid_port) + ")");
+
+    // The first slot is valid, yet it must be left untouched.
+    const auto first_slot_after = harness.request_tensor(weight_ports.front());
+    EXPECT_EQ(first_slot_after._ptr, first_slot_before._ptr);
+    const auto untouched = ov::make_tensor(first_slot_after);
+    for (size_t i = 0; i < untouched.get_size(); ++i)
+        EXPECT_EQ(untouched.data<float>()[i], 0.0f);
+    EXPECT_EQ(harness.log->pending.load(), 0u);
+
+    // The executor stays usable once the mapping is valid again.
+    weight_ports.back() = valid_port;
+    harness.bind(0.25f);
+    harness.check();
+}
 
 TEST(MoEExecutorCleanupTest, DrainsDeferredRequestsAndRemainsReusableAfterFailures) {
     for (const auto type : {ov::element::f32, ov::element::f16}) {
