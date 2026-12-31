@@ -183,6 +183,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/drop_zp_subtract.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/fold_scalar_dq.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/fold_scalar_dq.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/restore_contiguous_kv.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/restore_contiguous_kv.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/right_align_mask_slice_for_conv.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/right_align_mask_slice_for_conv.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/kv_axes_position.hpp
@@ -226,6 +228,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/split_kvcache_into_blocks.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/strip_noop_gather_ids_reshape.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/strip_noop_gather_ids_reshape.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/tile_flat_moe.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/tile_flat_moe.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/untangle_dq_scale.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/untangle_dq_scale.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/orc.cpp
