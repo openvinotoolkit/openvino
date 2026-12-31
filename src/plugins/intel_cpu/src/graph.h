@@ -34,6 +34,7 @@ namespace ov::intel_cpu {
 class SyncInferRequest;
 namespace node {
 class MemoryStateNode;
+class MemoryInputBase;
 }  // namespace node
 
 class Graph {
@@ -300,6 +301,7 @@ protected:
         graphNodes.clear();
         graphEdges.clear();
         m_executableSyncNodesInds.clear();
+        m_memoryInputNodes.clear();
     }
     Status status{Status::NotReady};
 
@@ -374,6 +376,7 @@ private:
     // non-executable (optimized out) nodes, such as Input, Reshape, etc.
     std::vector<NodePtr> m_executableGraphNodes;
     std::vector<size_t> m_executableSyncNodesInds;
+    std::vector<std::shared_ptr<node::MemoryInputBase>> m_memoryInputNodes;
 
     GraphContext::CPtr m_context;
     dnnl::stream m_stream;
