@@ -6,8 +6,8 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -54,22 +54,6 @@ std::vector<int32_t> read_i32_input(const primitive_inst& instance, size_t input
     auto mem = instance.input_memory_ptr(input_idx);
     mem_lock<int32_t, mem_lock_type::read> lock(mem, instance.get_network().get_stream());
     return std::vector<int32_t>(lock.begin(), lock.end());
-}
-
-// -----------------------------
-// Routing/config helpers
-// -----------------------------
-
-MixedRouteMode get_mixed_route_mode_from_config(const kernel_impl_params& params) {
-    std::string mode = params.get_program().get_config().get_pa_mixed_route_mode();
-    std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    if (mode == "split") {
-        return MixedRouteMode::SPLIT;
-    }
-
-    return MixedRouteMode::MULTI;
 }
 
 }  // namespace
@@ -136,6 +120,8 @@ public:
         const auto desc = params.typed_desc<paged_attention>();
         auto* rt_params = static_cast<PagedAttentionRuntimeParams*>(m_rt_params.get());
 
+        // One block size serves the whole batch: the kernels take the value of the first subsequence and the others are not checked (the
+        // scheduler gives every subsequence the same xattention_block_size).
         const size_t block_size = get_xattn_block_size(params);
         const uint32_t block_wg_n = XAttentionEstimateGeneratorBase::get_block_wg_n(params);
         const uint32_t block_wg_m = XAttentionEstimateGeneratorBase::get_block_wg_m(params);
@@ -173,6 +159,9 @@ public:
                             value);
             return static_cast<int32_t>(value);
         };
+
+        // Every subsequence has its own threshold (e.g. decode subsequences carry 0.0, a prefill chunk of the same batch carries the user's one).
+        const auto thresholds = get_xattn_thresholds(params, !subsequence_begins.empty() ? (subsequence_begins.size() - 1) : 0);
 
         for (size_t i = 0; i + 1 < subsequence_begins.size(); ++i) {
             const auto q_len = static_cast<size_t>(std::max<int32_t>(subsequence_begins[i + 1] - subsequence_begins[i], 0));
@@ -213,6 +202,10 @@ public:
             m_xattn_meta.push_back(bi_begin);
             // Store global WG start offset for this subsequence (prefix sum before adding this subsequence's wg_count_s).
             m_xattn_meta.push_back(to_i32_checked(total_wg_count, "total_wg_count"));
+            // The float threshold travels through the int32 metadata as its bit pattern.
+            int32_t thresh_bits = 0;
+            std::memcpy(&thresh_bits, &thresholds[i], sizeof(thresh_bits));
+            m_xattn_meta.push_back(thresh_bits);
 
             for (size_t m = 0; m < q_block_pad_s; ++m) {
                 m_xattn_find_wg_map.push_back(subseq_id);
@@ -255,6 +248,9 @@ public:
         }
 
         const auto& params = *instance.get_impl_params();
+        // The route mode is not serialized: an impl restored from the cache starts with the default one. It is read from the config here,
+        // where bypass_xattn() reads it too, so that the route taken and the bypass decision agree.
+        m_mixed_route_mode = get_mixed_route_mode_from_config(params);
         OPENVINO_ASSERT(!params.is_dynamic());
         auto* rt_params = static_cast<PagedAttentionRuntimeParams*>(m_rt_params.get());
         const auto& desc = params.typed_desc<paged_attention>();
@@ -298,8 +294,8 @@ public:
 
                 if (use_split_mixed) {
                     const auto past_len = static_cast<size_t>(std::max<int32_t>(past_lens[subsequence_id], 0));
-                    const bool decode_subsequence = (q_len == 1) && (past_len > 0);
-                    const bool small_q_subsequence = (q_len > 1) && (q_len <= SMALL_Q_THRESHOLD) && (past_len > 0);
+                    const bool decode_subsequence = is_decode_subsequence(q_len, past_len);
+                    const bool small_q_subsequence = is_small_q_subsequence(q_len, past_len);
 
                     if (decode_subsequence) {
                         rt_params->single_token_selected_count++;
@@ -452,8 +448,8 @@ public:
 
             const int32_t q_len = q_end - q_begin;
             const int32_t past_len = std::max<int32_t>(past_lens[sequence_id], 0);
-            const bool decode_subsequence = (q_len == 1) && (past_len > 0);
-            const bool small_q_subsequence = (q_len > 1) && (q_len <= static_cast<int32_t>(SMALL_Q_THRESHOLD)) && (past_len > 0);
+            const bool decode_subsequence = is_decode_subsequence(static_cast<size_t>(q_len), static_cast<size_t>(past_len));
+            const bool small_q_subsequence = is_small_q_subsequence(static_cast<size_t>(q_len), static_cast<size_t>(past_len));
 
             if (decode_subsequence) {
                 OPENVINO_ASSERT(selected_count < selected_capacity,
@@ -549,6 +545,9 @@ public:
     }
 
     event::ptr execute(const std::vector<event::ptr>& events, primitive_inst& instance) override {
+        // execute_stage() appends the kernels it enqueues: keep the ones of this execution only.
+        kernel_dump_info.clear_entries();
+
         const auto& params = *instance.get_impl_params();
         const auto desc = params.typed_desc<paged_attention>();
 
@@ -637,8 +636,11 @@ public:
 
         // In case of MIXED mode execution Paged Attention may require dispatch data update and internal
         // buffers reallocation even if the input shapes haven't been changed. Therefore, check the current execution
-        // mode and update parameters if needed
-        return stage == PagedAttentionStage::MIXED ||
+        // mode and update parameters if needed.
+        // The same holds for a single-sequence PREFILL with XAttention: the XAttention metadata is built from the values of the thresholds and
+        // of the block size inputs, and whether the estimation stages run depends on the thresholds, so neither is a function of the shapes.
+        const bool xattn_prefill = stage == PagedAttentionStage::PREFILL && impl_params.typed_desc<paged_attention>()->has_xattention;
+        return stage == PagedAttentionStage::MIXED || xattn_prefill ||
                ((stage == PagedAttentionStage::PREFILL || stage == PagedAttentionStage::UNKNOWN) && get_batch_size_in_sequences(impl_params.input_layouts) > 1);
     }
 
@@ -710,7 +712,7 @@ public:
                 internal_buffers.emplace_back(std::max<int64_t>(1, count_elements_mask_merged), ov::element::boolean);  // 7: sparse_block_mask_wg
 
                 auto count_meta_int32s = static_cast<int64_t>(rt_params->xattn_meta_num_int32s);
-                internal_buffers.emplace_back(std::max<int64_t>(16, count_meta_int32s),
+                internal_buffers.emplace_back(std::max<int64_t>(XATTN_META_STRIDE, count_meta_int32s),
                                               ov::element::i32,
                                               true,
                                               false);  // 8: xattn_subseq_meta (lockable for mem_lock<write>, not shareable)

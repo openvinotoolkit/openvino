@@ -1144,6 +1144,13 @@ struct PagedAttentionReference {
                                total_iterations,
                                ")");
             }
+            // The plugin takes the block size of the first subsequence for the whole batch, so that is the only contract this reference can check.
+            OPENVINO_ASSERT(std::all_of(pam.xattention_block_size.begin(),
+                                        pam.xattention_block_size.end(),
+                                        [&](int block_size) {
+                                            return block_size == pam.xattention_block_size.front();
+                                        }),
+                            "xattention_block_size must be the same for all subsequences");
         }
 
         std::vector<ov::float16> ref_data_output;
@@ -2452,7 +2459,14 @@ public:
         if (p.disable_sdpa_micro) {
             config.set_property(ov::intel_gpu::enable_sdpa_micro(false));
         }
-        cldnn::network::ptr network = tests::get_network(tests::get_test_engine(), topology, config, tests::get_test_stream_ptr(), pam.is_caching_test);
+        if (!p.allow_bypass_xattn) {
+            config.set_property(ov::intel_gpu::allow_bypass_xattn(false));
+        }
+        if (p.mixed_route_mode.has_value()) {
+            config.set_property(ov::intel_gpu::pa_mixed_route_mode(*p.mixed_route_mode));
+        }
+        cldnn::network::ptr network =
+            tests::get_network(tests::get_test_engine(), topology, config, tests::get_test_stream_ptr(), pam.is_caching_test || p.import_from_cache);
         network->set_input_data("query", query_mem);
         network->set_input_data("key", key_mem);
         network->set_input_data("value", value_mem);
@@ -2514,6 +2528,8 @@ public:
         }
 
         if (!run_reference) {
+            check_xattn_bypass(p, result);
+            check_small_q_kernel(p, result);
             return;
         }
 
@@ -2540,6 +2556,46 @@ public:
         } else {
             compare(output_data_mem, output_scores_mem, output_diversity_mem, ref_data);
         }
+
+        if (p.xattention_threshold_rerun.has_value()) {
+            ASSERT_TRUE(p.has_xattention);
+            // Same network, same shapes: only the values of the input change.
+            pam.xattention_threshold = to_float16(*p.xattention_threshold_rerun);
+            result.network->set_input_data("xattention_threshold", pam.get_xattention_threshold_memory());
+            result.outputs = result.network->execute();
+            last_output_data_mem = result.outputs.at("output_data").get_memory();
+
+            ref_data = PagedAttentionReference(pam).get_reference(result.key_cache_mem, result.value_cache_mem);
+            compare_xattention(last_output_data_mem, nullptr, ref_data, p.num_heads, p.k_head_size);
+        }
+
+        check_xattn_bypass(p, result);
+        check_small_q_kernel(p, result);
+    }
+
+    // The stages the last execution enqueued: the multi-token kernel always runs, the estimation (xattn_find_block) only if it was not bypassed.
+    void check_xattn_bypass(const T& p, const gpu_outputs& result) {
+        if (!p.expect_xattn_bypass.has_value()) {
+            return;
+        }
+        ASSERT_TRUE(p.has_xattention);
+        const auto pa_inst = result.network->get_primitive("paged_attention");
+        ASSERT_NE(pa_inst, nullptr);
+        const auto kernels = pa_inst->get_impl()->get_kernels_dump_info(*pa_inst->get_impl_params()).get_entries();
+        ASSERT_NE(kernels.find("pa_multi_token"), std::string::npos) << "the multi-token kernel did not run, kernels: " << kernels;
+        EXPECT_EQ(kernels.find("xattn_find_block") == std::string::npos, *p.expect_xattn_bypass) << "kernels that ran: " << kernels;
+    }
+
+    // The route the last execution took: pa_small_q ran only if the split-mixed mode sent a short chunk on top of a past to it.
+    void check_small_q_kernel(const T& p, const gpu_outputs& result) {
+        if (!p.expect_small_q_kernel.has_value()) {
+            return;
+        }
+        const auto pa_inst = result.network->get_primitive("paged_attention");
+        ASSERT_NE(pa_inst, nullptr);
+        const auto kernels = pa_inst->get_impl()->get_kernels_dump_info(*pa_inst->get_impl_params()).get_entries();
+        ASSERT_NE(kernels.find("pa_multi_token"), std::string::npos) << "the multi-token kernel did not run, kernels: " << kernels;
+        EXPECT_EQ(kernels.find("pa_small_q") != std::string::npos, *p.expect_small_q_kernel) << "kernels that ran: " << kernels;
     }
 
     void compare(cldnn::memory::ptr data_output_mem,
@@ -2612,6 +2668,7 @@ public:
 #endif
 
             EXPECT_LE(mismatch_count, int(data_output_mem->count() * 0.04));
+            compare_xattention_subsequences(mem_ptr.data(), std::get<0>(ref_data));
         }
 
         if (scores_output_mem) {
@@ -2629,6 +2686,34 @@ public:
                 }
             }
             EXPECT_LE(mismatch_count, int(scores_output_mem->count() * 0.04));
+        }
+    }
+
+    // The 4% budget of compare_xattention() is spent on the whole output, where a decode token or a short chunk next to a long prefill
+    // chunk is a fraction of a percent of the rows: a defect that only hits such a subsequence could never fail it. Every subsequence
+    // gets the same budget on its own.
+    void compare_xattention_subsequences(const ov::float16* actual, const std::vector<ov::float16>& expected) {
+        ASSERT_TRUE(this->pam.has_value());
+        const auto& descs = this->pam->subsequence_descs;
+        size_t total_tokens = 0;
+        for (const auto& desc : descs) {
+            total_tokens += static_cast<size_t>(desc.num_tokens);
+        }
+        ASSERT_NE(total_tokens, 0u);
+        const size_t row_size = expected.size() / total_tokens;
+
+        size_t begin = 0;
+        for (size_t i = 0; i < descs.size(); i++) {
+            const size_t count = static_cast<size_t>(descs[i].num_tokens) * row_size;
+            size_t mismatch_count = 0;
+            for (size_t j = begin; j < begin + count; j++) {
+                if (!(std::fabs(static_cast<float>(actual[j]) - static_cast<float>(expected[j])) <= tolerance)) {
+                    mismatch_count++;
+                }
+            }
+            EXPECT_LE(mismatch_count, static_cast<size_t>(count * 0.04))
+                << "subsequence " << i << " (" << descs[i].num_tokens << " new tokens, past_len " << descs[i].past_len << ") of " << descs.size();
+            begin += count;
         }
     }
 
@@ -3245,9 +3330,13 @@ private:
 
 public:
     static bool check_cm_available() {
+#ifdef ENABLE_CM_FOR_GPU
         auto& engine = tests::get_test_engine();
         ov::intel_gpu::ExecutionConfig config = tests::get_test_default_config(engine);
         return cldnn::check_cm_jit_support(engine, config) && engine.get_device_info().supports_immad;
+#else
+        return false;  // the device may support CM, but this build has no CM backend
+#endif
     }
 };
 
@@ -3343,6 +3432,27 @@ struct paged_attention_test_params {
     // Fails on the SG16 arms for a documented reason ("Known issues" in docs/sdpa_ocl.md), so it is skipped there; xe_hpg
     // still runs it.
     bool sg16_known_issue = false;
+
+    // XAttention only: false turns GPU_ALLOW_BYPASS_XATTN_EXEC off, so that the estimation kernels also run for thresholds >= 1.0.
+    bool allow_bypass_xattn = true;
+
+    // XAttention only: the same network is executed once more with these thresholds (same shapes, only the input values change);
+    // the output of the second execution is compared with the reference of these thresholds.
+    std::optional<std::vector<float>> xattention_threshold_rerun = std::nullopt;
+
+    // XAttention only: whether the last execution bypassed the estimation stages (the multi-token kernel ran without a block mask),
+    // i.e. enqueued no xattn_find_block.
+    std::optional<bool> expect_xattn_bypass = std::nullopt;
+
+    // CM only: GPU_PA_MIXED_ROUTE_MODE ("split" is the default of the plugin, "multi" sends every subsequence to the multi-token kernel).
+    std::optional<std::string> mixed_route_mode = std::nullopt;
+
+    // The program is saved and loaded back before the network runs, as with a model cache: the CM impl is then rebuilt by its default
+    // constructor, not from the params of the node.
+    bool import_from_cache = false;
+
+    // CM only: whether pa_small_q is among the kernels that ran, i.e. which route the last execution took.
+    std::optional<bool> expect_small_q_kernel = std::nullopt;
 };
 
 const auto ENABLE_CACHE_COMPRESSION = true;
