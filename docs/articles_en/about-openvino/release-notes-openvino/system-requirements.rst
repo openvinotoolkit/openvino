@@ -112,7 +112,7 @@ Operating systems and developer environment
         required for inference on GPU
       * GNU Compiler Collection and CMake are needed for building from source:
 
-        * `GNU Compiler Collection (GCC) <https://www.gnu.org/software/gcc/>`__ 7.5 and above
+        * `GNU Compiler Collection (GCC) <https://www.gnu.org/software/gcc/>`__ 10 and above
         * `CMake <https://cmake.org/download/>`__ 3.26 or higher
 
       Higher versions of kernel might be required for 10th Gen Intel® Core™ Processors and above,
@@ -128,7 +128,7 @@ Operating systems and developer environment
 
       Build environment components:
 
-      * `Microsoft Visual Studio 2019 or later <https://visualstudio.microsoft.com/downloads/>`__
+      * `Microsoft Visual Studio 2019 version 16.8 or later <https://visualstudio.microsoft.com/downloads/>`__
       * `CMake <https://cmake.org/download/>`__ 3.26 or higher
       * `Python <https://www.python.org/downloads/>`__ 3.11-3.15
       * `Intel® HD Graphics Driver <https://downloadcenter.intel.com/product/80939/Graphics-Drivers>`__
@@ -140,7 +140,7 @@ Operating systems and developer environment
 
       Build environment components:
 
-      * `Xcode <https://developer.apple.com/xcode/>`__ 10.3
+      * `Xcode <https://developer.apple.com/xcode/>`__ 13 or higher
       * `CMake <https://cmake.org/download/>`__ 3.26 or higher
       * `Python <https://www.python.org/downloads/>`__ 3.11-3.15
 
@@ -207,7 +207,7 @@ to learn more about the release types.
             :name: archive-win-sysreq
 
             * `C++ libraries (included in Visual Studio redistributable) <https://aka.ms/vs/17/release/vc_redist.x64.exe>`__ (a core dependency for OpenVINO Runtime)
-            * `Microsoft Visual Studio 2019 or later <http://visualstudio.microsoft.com/downloads/>`__ (for development and app compilation with OpenVINO)
+            * `Microsoft Visual Studio 2019 version 16.8 or later <http://visualstudio.microsoft.com/downloads/>`__ (for development and app compilation with OpenVINO)
             * `CMake 3.26 or higher, 64-bit <https://cmake.org/download/>`__ (optional, only required for building sample applications)
             * `Python 3.11 - 3.15, 64-bit <https://www.python.org/downloads/windows/>`__
 
@@ -307,7 +307,7 @@ to learn more about the release types.
             Software:
 
             * `CMake 3.26 or higher, 64-bit <https://cmake.org/download/>`_
-            * GCC 8.4.1
+            * GCC 10 or higher (to build C++ applications)
             * `Python 3.11 - 3.15, 64-bit <https://www.python.org/downloads/>`_
 
    .. tab-item:: ZYPPER
@@ -323,7 +323,7 @@ to learn more about the release types.
             Software:
 
             * `CMake 3.26 or higher, 64-bit <https://cmake.org/download/>`_
-            * GCC 8.2.0
+            * GCC 10 or higher (to build C++ applications)
             * `Python 3.11 - 3.15, 64-bit <https://www.python.org/downloads/>`_
 
 

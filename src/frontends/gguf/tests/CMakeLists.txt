@@ -239,7 +239,7 @@ set(ARCH_EXAMPLE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../examples/architecture_exten
 add_library(gguf_projector_extension MODULE
             "${ARCH_EXAMPLE_DIR}/projector.cpp" "${ARCH_EXAMPLE_DIR}/extension.cpp")
 target_link_libraries(gguf_projector_extension PRIVATE openvino::frontend::gguf)
-target_compile_features(gguf_projector_extension PRIVATE cxx_std_17)
+target_compile_features(gguf_projector_extension PRIVATE cxx_std_20)
 install(TARGETS gguf_projector_extension LIBRARY DESTINATION tests RUNTIME DESTINATION tests
         COMPONENT tests EXCLUDE_FROM_ALL)
 

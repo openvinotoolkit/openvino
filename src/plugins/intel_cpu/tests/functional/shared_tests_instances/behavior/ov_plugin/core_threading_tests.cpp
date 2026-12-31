@@ -21,7 +21,7 @@ const Params paramsStreams[] = {
 };
 
 // Forces application threads to call infer() at the same instant, proving genuine concurrent
-// overlap. Plain mutex/condition_variable + generation counter since this targets C++17.
+// overlap. Plain mutex/condition_variable + generation counter since std::barrier has no timed wait.
 class LocalThreadBarrier {
 public:
     explicit LocalThreadBarrier(unsigned expected_count) : m_expected(expected_count) {}

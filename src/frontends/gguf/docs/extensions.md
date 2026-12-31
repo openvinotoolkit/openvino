@@ -4,7 +4,7 @@ Extensions add architecture or projector builders, operation converters or norma
 one GGUF frontend instance, as C++ objects or from a shared library, without rebuilding OpenVINO.
 The builder headers in [`dev_api/openvino/frontend/gguf`](../dev_api/openvino/frontend/gguf) ship
 with the frontend development package (`openvino::frontend::gguf`) and have no compatibility
-guarantee across releases: build against the release that will load the extension (C++17).
+guarantee across releases: build against the release that will load the extension (C++20).
 
 ## Choose an extension
 
