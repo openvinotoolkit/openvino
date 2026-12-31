@@ -51,9 +51,10 @@
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/pass/constant_folding.hpp"
-#include "transformations/op_conversions/convert_convertlike.hpp"
+#include "openvino/pass/manager.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/util/file_util.hpp"
+#include "transformations/op_conversions/convert_convertlike.hpp"
 
 using namespace ov;
 using namespace ov::frontend::onnx::tests;
