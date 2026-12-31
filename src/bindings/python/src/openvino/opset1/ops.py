@@ -603,14 +603,14 @@ def deformable_psroi_pooling(
 def depth_to_space(node: Node, mode: str, block_size: int = 1, name: Optional[str] = None) -> Node:
     """Rearranges input tensor from depth into blocks of spatial data.
 
-    Values from the height and width dimensions are moved to the depth dimension.
+    Values from the depth dimension are moved into the height and width dimensions.
 
     Input tensor has shape [N,C,H,W], where N is the batch axis, C is the channel or depth,
     H is the height and W is the width.
 
     Output node produces a tensor with shape:
 
-    [N, C * `block_size` * `block_size`, H / `block_size`, W / `block_size`]
+    [N, C / (`block_size` * `block_size`), H * `block_size`, W * `block_size`].
 
     :param node: The node with input tensor data.
     :param mode: Specifies how the input depth dimension is split to block coordinates
