@@ -797,7 +797,7 @@ Output<Node> get_input_as_i32(const NodeContext& context, size_t idx) {
     return x;
 }
 
-Output<Node> get_input_concat_if_list(const NodeContext& context, size_t idx) {
+Output<Node> get_input_concat_if_list(const NodeContext& context, size_t idx, const element::Type& list_element_type) {
     auto x = context.get_input(static_cast<int>(idx));
     const auto& node = x.get_node_shared_ptr();
 
@@ -809,11 +809,15 @@ Output<Node> get_input_concat_if_list(const NodeContext& context, size_t idx) {
     if (is_sequence_mark || is_list_fw_node) {
         auto elems = get_list_as_outputs(x, true);
         if (elems.empty()) {
-            return v0::Constant::create(element::i32, Shape{0}, std::vector<int>{});
+            const auto empty_type = list_element_type.is_static() ? list_element_type : element::i32;
+            return v0::Constant::create(empty_type, Shape{0}, std::vector<int>{});
         }
         OutputVector inputs;
         inputs.reserve(elems.size());
-        for (const auto& elem : elems) {
+        for (auto& elem : elems) {
+            if (list_element_type.is_static() && elem.get_element_type() != list_element_type) {
+                elem = context.mark_node(std::make_shared<v0::Convert>(elem, list_element_type));
+            }
             inputs.push_back(try_constfold(elem));
         }
         auto new_x = std::make_shared<v0::Concat>(inputs, 0);

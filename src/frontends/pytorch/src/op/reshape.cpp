@@ -22,7 +22,8 @@ OutputVector translate_reshape(const NodeContext& context) {
     // For shape parameter, int[] is converted into single dimensional Tensor.
     num_inputs_check(context, 2, 2, true);
     auto tensor = context.get_input(0);
-    auto shape = get_input_concat_if_list(context, 1);
+    // A shape list may mix integer widths, for example from Tensor.item() and the literal -1.
+    auto shape = get_input_concat_if_list(context, 1, element::i64);
 
     auto complex_type_mark = as_type_ptr<ComplexTypeMark>(tensor.get_node_shared_ptr());
     if (complex_type_mark) {
