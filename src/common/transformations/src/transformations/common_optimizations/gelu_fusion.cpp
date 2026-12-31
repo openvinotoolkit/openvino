@@ -53,10 +53,24 @@ ov::pass::pattern::op::Predicate check_value(float ref, float eps = std::numeric
 bool gelu_replacer(Matcher& m,
                    const std::shared_ptr<ov::Node>& pattern_input_to_gelu,
                    ov::op::GeluApproximationMode mode = ov::op::GeluApproximationMode::ERF) {
-    ov::pass::NodeRegistry rg;
-    auto pattern_to_output = m.get_pattern_value_map();
-    auto x_output = pattern_to_output.at(pattern_input_to_gelu);
+    const auto& pattern_to_output = m.get_pattern_value_map();
+    const auto& x_output = pattern_to_output.at(pattern_input_to_gelu);
+    const auto& input_shape = x_output.get_partial_shape();
+    if (input_shape != m.get_match_value().get_partial_shape()) {
+        return false;
+    }
 
+    // Equal dynamic ranks can hide broadcasting from a non-scalar constant.
+    if (input_shape.rank().is_dynamic()) {
+        for (const auto& [pattern, output] : pattern_to_output) {
+            if (pattern != pattern_input_to_gelu && ov::is_type<v0::Constant>(output.get_node_shared_ptr()) &&
+                !output.get_shape().empty()) {
+                return false;
+            }
+        }
+    }
+
+    ov::pass::NodeRegistry rg;
     auto gelu = rg.make<ov::op::v7::Gelu>(x_output, mode);
 
     gelu->set_friendly_name(m.get_match_root()->get_friendly_name());
