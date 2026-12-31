@@ -392,17 +392,21 @@ static void fake_quantize_loop(const Shape& arg_shape,
     size_t out_low_stride = 0;
     size_t out_high_stride = 0;
 
-    for (size_t i = 0; i < shape_size(arg_shape); i += input_inner_stride) {
+    const size_t arg_size = shape_size(arg_shape);
+    for (size_t i = 0; i < arg_size; i += input_inner_stride) {
         std::tie(in_low_stride, in_high_stride, out_low_stride, out_high_stride) = get_outer_strides(i);
+        // The inner stride is derived from the intervals' shapes and does not have to divide the data size.
+        // Never process more elements than are left in arg / out.
+        const size_t chunk = std::min(input_inner_stride, arg_size - i);
         quantize_loop(arg,
-                      arg + input_inner_stride,
+                      arg + chunk,
                       in_low + in_low_stride,
                       in_high + in_high_stride,
                       out_low + out_low_stride,
                       out_high + out_high_stride,
                       out);
-        arg += input_inner_stride;
-        out += input_inner_stride;
+        arg += chunk;
+        out += chunk;
     }
 }
 

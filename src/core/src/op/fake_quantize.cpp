@@ -6,6 +6,7 @@
 
 #include "element_visitor.hpp"
 #include "itt.hpp"
+#include "openvino/core/partial_shape.hpp"
 #include "openvino/reference/fake_quantize.hpp"
 
 namespace ov {
@@ -110,6 +111,17 @@ bool FakeQuantize::evaluate(TensorVector& outputs, const TensorVector& inputs) c
     OPENVINO_ASSERT(inputs.size() == 5);
 
     const auto& shape0 = inputs[0].get_shape();
+
+    // The output has the data shape, so every interval has to broadcast to the data without enlarging it.
+    // Otherwise the reference kernel would process more elements than the data and output tensors hold.
+    for (size_t i = 1; i < inputs.size(); ++i) {
+        auto merged_shape = PartialShape(shape0);
+        if (!PartialShape::broadcast_merge_into(merged_shape, inputs[i].get_shape(), get_auto_broadcast()) ||
+            merged_shape != shape0) {
+            return false;
+        }
+    }
+
     outputs[0].set_shape(shape0);
 
     using namespace ov::element;

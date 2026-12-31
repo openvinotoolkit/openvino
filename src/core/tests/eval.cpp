@@ -66,6 +66,7 @@
 #include "openvino/op/topk.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/reference/fake_quantize.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "sequence_generator.hpp"
 #include "utils/eval_utils.hpp"
@@ -2753,6 +2754,62 @@ TEST(eval, evaluate_fake_quantize_dynamic_input) {
     EXPECT_EQ(result.get_shape(), exp_shape);
     EXPECT_THAT(read_vector<float>(result),
                 Pointwise(FloatEq(), std::vector<float>{2.f, 2.6666667f, 2.6666667f, 3.3333333f, 3.3333333f, 4.f}));
+}
+
+// Intervals that broadcast the data up do not fit the data-sized output: evaluate has to refuse them.
+TEST(eval, evaluate_fake_quantize_intervals_broadcast_data_up) {
+    constexpr auto et = element::f32;
+    constexpr size_t A = 7, N = 4;
+
+    auto param = make_shared<ov::op::v0::Parameter>(et, Shape{A, 1});
+    auto in_low = op::v0::Constant::create(et, Shape{}, {0.f});
+    auto in_high = op::v0::Constant::create(et, Shape{}, {5.f});
+    auto out_low = op::v0::Constant::create(et, Shape{N}, std::vector<float>(N, 2.f));
+    auto out_high = op::v0::Constant::create(et, Shape{N}, std::vector<float>(N, 4.f));
+    auto fq = make_shared<op::v0::FakeQuantize>(param, in_low, in_high, out_low, out_high, 4);
+
+    ov::TensorVector inputs{make_tensor<et>(Shape{A, 1}, std::vector<float>(A, 1.f)),
+                            make_tensor<et>(Shape{}, std::vector<float>{0.f}),
+                            make_tensor<et>(Shape{}, std::vector<float>{5.f}),
+                            make_tensor<et>(Shape{N}, std::vector<float>(N, 2.f)),
+                            make_tensor<et>(Shape{N}, std::vector<float>(N, 4.f))};
+    ov::TensorVector outputs{ov::Tensor(et, Shape{A, 1})};
+    EXPECT_FALSE(fq->evaluate(outputs, inputs));
+}
+
+// The reference kernel must not process more than the data size when the intervals' inner stride does not divide it.
+TEST(eval, reference_fake_quantize_does_not_overrun_when_stride_does_not_divide_data) {
+    constexpr size_t A = 7, N = 4, guard = 32;
+    const float canary = -12345.f;
+
+    std::vector<float> data(A, 1.f);
+    std::vector<float> in_low{0.f}, in_high{5.f};
+    std::vector<float> out_low(N, 2.f), out_high(N, 4.f);
+    std::vector<float> out(A, canary);
+    // Guard areas behind the data and the output make an overrun visible without a sanitizer.
+    data.resize(A + guard, canary);
+    out.resize(A + guard, canary);
+
+    ov::reference::fake_quantize<float>(data.data(),
+                                        in_low.data(),
+                                        in_high.data(),
+                                        out_low.data(),
+                                        out_high.data(),
+                                        out.data(),
+                                        Shape{A, 1},
+                                        Shape{},
+                                        Shape{},
+                                        Shape{N},
+                                        Shape{N},
+                                        4,
+                                        op::AutoBroadcastSpec(op::AutoBroadcastType::NUMPY));
+
+    for (size_t i = 0; i < A; ++i) {
+        EXPECT_NEAR(out[i], 2.6666667f, 1e-6f) << "element " << i;
+    }
+    for (size_t i = A; i < out.size(); ++i) {
+        EXPECT_EQ(out[i], canary) << "element " << i << " past the output was written";
+    }
 }
 
 ///////////////////////////////////// FakeConvert (FP8)
