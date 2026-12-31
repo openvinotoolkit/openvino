@@ -5,6 +5,7 @@
 #include <limits>
 #include <numeric>
 
+#include "openvino/core/validation_util.hpp"
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
@@ -14,6 +15,7 @@
 #include "openvino/op/convert_promote_types.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/loop.hpp"
+#include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_prod.hpp"
@@ -99,10 +101,11 @@ Output<Node> scan_product(const NodeContext& context, const Output<Node>& x, int
 Output<Node> cumulative_product(const NodeContext& context, const Output<Node>& x, int64_t dim) {
     const auto rank = x.get_partial_shape().rank();
     if (rank.is_static()) {
+        const auto axis = static_cast<int64_t>(ov::util::try_normalize_axis(dim, rank));
         if (rank.get_length() == 0) {
             return x;
         }
-        return scan_product(context, x, dim < 0 ? dim + rank.get_length() : dim);
+        return scan_product(context, x, axis);
     }
 
     auto zero = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
@@ -111,18 +114,24 @@ Output<Node> cumulative_product(const NodeContext& context, const Output<Node>& 
     auto max_1d =
         context.mark_node(v0::Constant::create(element::i64, Shape{1}, {std::numeric_limits<int64_t>::max()}));
     auto dim_1d = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {dim}));
+    Output<Node> next_dim = max_1d;
+    if (dim != -1) {
+        next_dim = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {dim + 1}));
+    }
 
     auto shape = context.mark_node(std::make_shared<v3::ShapeOf>(x, element::i64));
-    auto padded_shape = context.mark_node(
-        std::make_shared<v0::Concat>(dim < 0 ? OutputVector{one_1d, shape} : OutputVector{shape, one_1d}, 0));
-    auto length = context.mark_node(std::make_shared<v8::Gather>(padded_shape, dim_1d, zero));
-    auto outer_dims = context.mark_node(std::make_shared<v8::Slice>(padded_shape, zero_1d, dim_1d, one_1d, zero_1d));
+    auto input_rank = context.mark_node(std::make_shared<v3::ShapeOf>(shape, element::i64));
+    auto extended_shape = context.mark_node(std::make_shared<v0::Concat>(OutputVector{one_1d, shape}, 0));
+    auto shape_begin = context.mark_node(std::make_shared<v1::Minimum>(input_rank, one_1d));
+    auto shape_1d =
+        context.mark_node(std::make_shared<v8::Slice>(extended_shape, shape_begin, max_1d, one_1d, zero_1d));
+    auto axis_dim = context.mark_node(std::make_shared<v8::Slice>(shape_1d, dim_1d, next_dim, one_1d, zero_1d));
+    auto length = context.mark_node(std::make_shared<v1::Reshape>(axis_dim, one_1d, false));
+    auto outer_dims = context.mark_node(std::make_shared<v8::Slice>(shape_1d, zero_1d, dim_1d, one_1d, zero_1d));
     auto outer = context.mark_node(std::make_shared<v1::ReduceProd>(outer_dims, zero, true));
     Output<Node> inner = one_1d;
     if (dim != -1) {
-        auto next_dim = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {dim + 1}));
-        auto inner_dims =
-            context.mark_node(std::make_shared<v8::Slice>(padded_shape, next_dim, max_1d, one_1d, zero_1d));
+        auto inner_dims = context.mark_node(std::make_shared<v8::Slice>(shape_1d, next_dim, max_1d, one_1d, zero_1d));
         inner = context.mark_node(std::make_shared<v1::ReduceProd>(inner_dims, zero, true));
     }
     auto flat_shape = context.mark_node(std::make_shared<v0::Concat>(OutputVector{outer, length, inner}, 0));
@@ -158,6 +167,8 @@ OutputVector translate_cumprod_fx(const NodeContext& context) {
     if (context.has_attribute("dtype")) {
         auto dtype = context.get_attribute<element::Type>("dtype");
         x = context.mark_node(std::make_shared<v0::Convert>(x, dtype));
+    } else if (context.has_attribute("out")) {
+        x = context.mark_node(std::make_shared<v1::ConvertLike>(x, context.get_input("out")));
     } else {
         x = promote_cumprod_input(context, x);
     }

@@ -4,6 +4,8 @@
 import numpy as np
 import pytest
 import torch
+from openvino import PartialShape, Type, convert_model
+from openvino.frontend import OpConversionFailure
 
 from pytorch_layer_test_class import PytorchLayerTest
 
@@ -107,8 +109,8 @@ class TestCumProdDirectInput(PytorchLayerTest):
 
 
 class TestCumProdDirectValues(PytorchLayerTest):
-    def _prepare_input(self, value):
-        return (value,)
+    def _prepare_input(self, value, out=None):
+        return (value,) if out is None else (value, out)
 
     @pytest.mark.parametrize("value", [
         [2.0 ** -100, 2.0 ** 100, 2.0 ** 100, 2.0 ** -100],
@@ -122,6 +124,20 @@ class TestCumProdDirectValues(PytorchLayerTest):
             pytest.skip("values are outside of the f16 range")
         self._test(aten_cumprod_direct(0), "aten::cumprod", ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"value": np.array(value, dtype=np.float32)})
+
+    @pytest.mark.parametrize("value,input_dtype,out_dtype", [
+        ([100000, 100000, 100000, 100000], "int64", "float32"),
+        ([1.5, 1.5, 1.5, 2.0], "float32", "int64"),
+    ])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_cumprod_out_dtype(self, value, input_dtype, out_dtype, ie_device, precision, ir_version):
+        if out_dtype == "float32" and (ie_device == "GPU" or precision == "FP16"):
+            pytest.skip("values are outside of the f16 range")
+        self._test(aten_cumprod_out(0), "aten::cumprod", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"value": np.array(value, dtype=input_dtype),
+                                            "out": np.zeros(len(value), dtype=out_dtype)})
 
     @pytest.mark.parametrize("axis", [0, -1])
     @pytest.mark.parametrize("input_dtype", ["float32", "int32"])
@@ -145,3 +161,24 @@ class TestCumProdDirectValues(PytorchLayerTest):
         value = (self.random.rand(3, 4, 5) * 3 - 1.5).astype(np.float32)
         self._test(aten_cumprod_direct(axis), "aten::cumprod", ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"value": value})
+
+
+@pytest.mark.parametrize("shape,axis", [((), 1), ((), -2), ((1,), 1), ((1,), -2), ((2,), 1), ((2,), -2),
+                                        ((2, 3), 2), ((2, 3), -3)])
+class TestCumProdAxisOutOfRange:
+    @pytest.mark.parametrize("dynamic", [False, True])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_cumprod_unknown_rank(self, shape, axis, dynamic, ie_device, precision, ir_version):
+        model = convert_model(torch.jit.script(aten_cumprod_direct(axis)), dynamo=False)
+        parameter = model.inputs[0].get_node()
+        parameter.set_element_type(Type.f32)
+        parameter.set_partial_shape(PartialShape([-1] * len(shape) if dynamic else list(shape)))
+        with pytest.raises(RuntimeError):
+            model.validate_nodes_and_infer_types()
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_cumprod_static_rank(self, shape, axis, ie_device, precision, ir_version):
+        with pytest.raises(OpConversionFailure):
+            convert_model(torch.jit.script(aten_cumprod_direct(axis)), input=[(list(shape), Type.f32)], dynamo=False)
