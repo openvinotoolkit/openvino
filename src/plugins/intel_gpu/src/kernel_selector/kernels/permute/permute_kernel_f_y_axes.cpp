@@ -253,9 +253,14 @@ CommonDispatchData PermuteKernel_f_y_axes::SetDefault(const permute_params& para
 KernelsData PermuteKernel_f_y_axes::GetKernelsData(const Params& params) const {
     auto kernels_data = Parent::GetKernelsData(params);
     const auto& prim_params = static_cast<const permute_params&>(params);
-    // A transpose of a single row (F or Y is 1, for example one token in decode) is skipped at run time unless it has
-    // fused ops. The tile with its local memory only costs time then, so a second kernel applies the fused ops alone.
-    if (kernels_data.empty() || !params.is_shape_agnostic || prim_params.inputs[0].X().v != 1 || prim_params.fused_ops.empty()) {
+    // A transpose of a single row (F or Y is 1, for example one token in decode) moves no elements. The tile with its
+    // local memory only costs time then, so a second kernel applies the fused ops alone. Without fused ops the transpose
+    // is usually skipped at run time (do_runtime_skip_permute).
+    const auto can_be_one = [](const Tensor::Dim& dim) {
+        return dim.is_dynamic || dim.v == 1;
+    };
+    if (kernels_data.empty() || !params.is_shape_agnostic || prim_params.inputs[0].X().v != 1 || prim_params.fused_ops.empty() ||
+        !(can_be_one(prim_params.inputs[0].Feature()) || can_be_one(prim_params.inputs[0].Y()))) {
         return kernels_data;
     }
 
@@ -265,6 +270,7 @@ KernelsData PermuteKernel_f_y_axes::GetKernelsData(const Params& params) const {
     const auto entry_point = GetEntryPoint(kernelName, prim_params.layerID, params, 1);
     auto& kernels = kernels_data[0].kernels;
     kernels.resize(2);
+    kernels[1].skip_execution = kernels[0].skip_execution;
     FillCLKernelData(kernels[1],
                      dispatchData,
                      params.engineInfo,
@@ -339,8 +345,18 @@ bool PermuteKernel_f_y_axes::Validate(const Params& p) const {
         if (in.X().v == 1 && (has_x_padding(in) || has_x_padding(out))) {
             DO_NOT_USE_THIS_KERNEL(p.layerID);
         }
-        // The fused inputs are not checked here: whether one broadcasts along the vector axis or is padded, such as the
-        // output of an in-place crop, can be known only at run time (CAN_LOAD_FUSED_VEC).
+        // Whether a fused input broadcasts along the vector axis (Y with x == 1, X otherwise) or is padded, such as the
+        // output of an in-place crop, can be known only at run time (CAN_LOAD_FUSED_VEC). With x > 1 an input that is
+        // dynamic along X is still left to permute_ref, which is faster on a few rows.
+        if (in.X().v > 1) {
+            for (const auto& fused_op : params.fused_ops) {
+                for (const auto& tensor : fused_op.tensors) {
+                    if (tensor.X().is_dynamic) {
+                        DO_NOT_USE_THIS_KERNEL(p.layerID);
+                    }
+                }
+            }
+        }
         return true;
     }
 

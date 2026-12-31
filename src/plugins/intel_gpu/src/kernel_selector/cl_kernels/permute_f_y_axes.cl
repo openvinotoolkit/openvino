@@ -35,8 +35,12 @@ KERNEL (permute_f_y_axes)(
     const int y_out_idx = f_idx;
 
     INPUT0_TYPE res = input[INPUT0_GET_INDEX(b_idx, f_idx, y_idx, x_idx)];
+#if HAS_FUSED_OPS
     FUSED_OPS;
     output[OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx)] = FUSED_OPS_RESULT;
+#else
+    output[OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx)] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(res), ACTIVATION_PARAMS));
+#endif
 }
 
 #elif defined (PERMUTE_SIMPLE_MEM_COPY)
