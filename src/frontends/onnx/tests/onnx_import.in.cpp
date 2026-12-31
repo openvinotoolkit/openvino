@@ -2722,6 +2722,49 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_up_sizes_cubic_half_pixel_exclude_o
     test_case.run_with_tolerance_as_fp(2.0e-5f);
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_cubic_exclude_outside_identity_scales) {
+    const auto model = convert_model("resize13_cubic_exclude_outside_identity_scales.onnx");
+
+    // The data is passed through, the input has to keep its name
+    EXPECT_EQ(model->input().get_names().count("X"), 1u);
+}
+
+// cubic_coeff_a=0 and one input sample: the only in-bounds weight of the last position is ~1e-8
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_up_scales_cubic_coeff_a_zero_asymmetric_exclude_outside_right_border) {
+    const auto model =
+        convert_model("resize13_up_scales_cubic_coeff_a_zero_asymmetric_exclude_outside_right_border.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 1, 1, 1}, {42.f});
+    test_case.add_expected_output<float>(Shape{1, 1, 1, 1}, {42.f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_up_scales_cubic_half_pixel_exclude_outside_f16) {
+    const auto model = convert_model("resize13_up_scales_cubic_half_pixel_exclude_outside_f16.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::float16>(Shape{1, 1, 1, 4}, std::vector<ov::float16>(4, ov::float16(60000.f)));
+    test_case.add_expected_output<ov::float16>(Shape{1, 1, 1, 8}, std::vector<ov::float16>(8, ov::float16(60000.f)));
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_up_sizes_cubic_half_pixel_exclude_outside_runtime_sizes) {
+    const auto model = convert_model("resize13_up_sizes_cubic_half_pixel_exclude_outside_runtime_sizes.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 1, 3, 4}, {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f, 12.f});
+    test_case.add_input<int64_t>(Shape{4}, {1, 1, 5, 7});
+    test_case.add_expected_output<float>(
+        Shape{1, 1, 5, 7},
+        {0.411455572f, 0.785394847f, 1.42739832f, 2.03398037f, 2.64056206f, 3.28256607f, 3.65650558f,
+         2.01827121f,  2.39221025f,  3.03421378f, 3.64079595f, 4.24737787f, 4.88938141f, 5.26332092f,
+         4.87747526f,  5.2514143f,   5.89341784f, 6.5f,        7.10658169f, 7.7485857f,  8.12252522f,
+         7.73668003f,  8.11061954f,  8.7526226f,  9.35920525f, 9.96578693f, 10.6077909f, 10.9817314f,
+         9.34349537f,  9.71743393f,  10.359437f,  10.9660196f, 11.5726013f, 12.2146053f, 12.5885458f});
+    test_case.run_with_tolerance_as_fp(2.0e-5f);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_cubic_exclude_outside_tf_half_pixel_for_nn_unsupported) {
     EXPECT_THROW(convert_model("resize13_cubic_exclude_outside_tf_half_pixel_for_nn_unsupported.onnx"), ov::Exception);
 }

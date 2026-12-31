@@ -137,11 +137,12 @@ ov::Output<ov::Node> i64_scalar(int64_t value) {
 // implementation: |d| <= 1 for near taps, 1 < |d| < 2 for far taps.
 ov::Output<ov::Node> cubic_kernel(const ov::Output<ov::Node>& d, float a, bool near_tap) {
     if (near_tap) {
-        // ((a + 2) * d - (a + 3)) * d * d + 1
+        // (d - 1) * (((a + 2) * d - 1) * d - 1): the expanded polynomial can round a small nonzero weight to 0 near
+        // d = 1, and a position whose only in-bounds tap has a zero weight becomes NaN
         auto poly =
-            std::make_shared<v1::Subtract>(std::make_shared<v1::Multiply>(f32_scalar(a + 2.f), d), f32_scalar(a + 3.f));
-        auto sq = std::make_shared<v1::Multiply>(d, d);
-        return std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(poly, sq), f32_scalar(1.f));
+            std::make_shared<v1::Subtract>(std::make_shared<v1::Multiply>(f32_scalar(a + 2.f), d), f32_scalar(1.f));
+        auto quad = std::make_shared<v1::Subtract>(std::make_shared<v1::Multiply>(poly, d), f32_scalar(1.f));
+        return std::make_shared<v1::Multiply>(std::make_shared<v1::Subtract>(d, f32_scalar(1.f)), quad);
     }
     // a * (d - 1) * (d - 2) * (d - 2): the expanded polynomial loses precision near d = 2, where the weight is ~0
     // and the renormalisation at the borders divides by a small sum
@@ -289,7 +290,12 @@ ov::Output<ov::Node> resize_cubic_exclude_outside(const ov::frontend::onnx::Node
         }
     }
 
+    // f16 and bf16 can overflow in the weighted sums, so they are resampled in f32
+    const auto data_type = data.get_element_type();
+    const bool is_low_precision = data_type == ov::element::f16 || data_type == ov::element::bf16;
+
     auto result = data;
+    bool resized = false;
     for (size_t i = 0; i < axes.size(); ++i) {
         const auto axis = axes[i];
         // Resizing by a scale of 1 keeps every sample in place
@@ -300,6 +306,10 @@ ov::Output<ov::Node> resize_cubic_exclude_outside(const ov::frontend::onnx::Node
                 continue;
             }
         }
+        if (!resized && is_low_precision) {
+            result = std::make_shared<v0::Convert>(result, ov::element::f32);
+        }
+        resized = true;
         const auto element =
             std::make_shared<v8::Gather>(scale_or_sizes, i64_scalar(static_cast<int64_t>(i)), i64_scalar(0));
         result = resize_axis_cubic_exclude_outside(result,
@@ -309,6 +319,12 @@ ov::Output<ov::Node> resize_cubic_exclude_outside(const ov::frontend::onnx::Node
                                                    is_size,
                                                    attrs.coordinate_transformation_mode,
                                                    static_cast<float>(attrs.cube_coeff));
+    }
+    if (!resized) {
+        // keep the name of the input tensor when the data is passed through
+        common::mark_as_optimized_out(result);
+    } else if (is_low_precision) {
+        result = std::make_shared<v0::Convert>(result, data_type);
     }
     return result;
 }
