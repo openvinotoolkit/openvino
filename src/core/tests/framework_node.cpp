@@ -3,6 +3,7 @@
 //
 
 #include "openvino/op/util/framework_node.hpp"
+#include "openvino/op/parameter.hpp"
 
 #include <gtest/gtest.h>
 
@@ -40,4 +41,13 @@ TEST(framework_node, attrs) {
     ASSERT_FALSE(a1 == a2);
     a2["attr"] = "value";
     ASSERT_TRUE(a1 == a2);
+}
+
+TEST(framework_node, clone_with_null_body) {
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 3});
+    auto node = std::make_shared<ov::op::util::FrameworkNode>(ov::OutputVector{param}, 1, 1);
+
+    auto cloned = ov::as_type_ptr<ov::op::util::FrameworkNode>(node->clone_with_new_inputs({param}));
+    ASSERT_NE(cloned, nullptr);
+    EXPECT_EQ(cloned->get_function(0), nullptr);
 }
