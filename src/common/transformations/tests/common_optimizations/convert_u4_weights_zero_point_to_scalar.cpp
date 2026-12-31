@@ -209,3 +209,47 @@ TEST_F(TransformationTestsF, ConvertU4WeightsU4ZeroPointToScalarZPWithBiggerRank
     model = std::make_shared<Model>(OutputVector{multiply, zero_point_convert_consumer}, ParameterVector{});
     manager.register_pass<ov::pass::ConvertU4WeightsZeroPointToScalar>();
 }
+
+// The u4 constant is shared with a consumer outside of the matched Subtract. After the weights/zero-point swap
+// (the zero point is the bigger tensor) the pass must not collapse the shared u4 constant to a scalar, otherwise
+// the other consumer would silently change its shape from [K, C] to [].
+TEST_F(TransformationTestsF, ConvertU4WeightsToScalarSharedU4ConstantConsumer) {
+    auto weights_precision = ov::element::u4;
+    auto decompression_precision = ov::element::f32;
+    ov::Shape weights_shape{64, 256};
+    ov::Shape zero_point_shape{2, 64, 256};
+    auto weights = v0::Constant::create(weights_precision, weights_shape, {5});
+    auto convert = std::make_shared<v0::Convert>(weights, decompression_precision);
+    auto zero_point = v0::Constant::create(decompression_precision, zero_point_shape, {1.f});
+    auto subtract = std::make_shared<v1::Subtract>(convert, zero_point);
+    auto other_consumer = std::make_shared<v0::Convert>(weights, ov::element::f16);
+    model = std::make_shared<Model>(OutputVector{subtract, other_consumer}, ParameterVector{});
+    manager.register_pass<ov::pass::ConvertU4WeightsZeroPointToScalar>();
+}
+
+// Same, but the shared constant is not swapped: the u4 constant is the (bigger) weights and only the zero point is
+// collapsed, which keeps working for a shared weights constant.
+TEST_F(TransformationTestsF, ConvertU4WeightsToScalarSharedWeightsStillConverted) {
+    auto weights_precision = ov::element::u4;
+    auto decompression_precision = ov::element::f32;
+    ov::Shape weights_shape{32, 128, 64};
+    ov::Shape decompression_shape{32, 1, 64};
+    {
+        auto weights = v0::Constant::create(weights_precision, weights_shape, {4});
+        auto convert = std::make_shared<v0::Convert>(weights, decompression_precision);
+        auto zero_point = v0::Constant::create(decompression_precision, decompression_shape, {8.f});
+        auto subtract = std::make_shared<v1::Subtract>(convert, zero_point);
+        auto other_consumer = std::make_shared<v0::Convert>(weights, ov::element::f16);
+        model = std::make_shared<Model>(OutputVector{subtract, other_consumer}, ParameterVector{});
+        manager.register_pass<ov::pass::ConvertU4WeightsZeroPointToScalar>();
+    }
+    {
+        auto weights = v0::Constant::create(weights_precision, weights_shape, {4});
+        auto convert = std::make_shared<v0::Convert>(weights, decompression_precision);
+        auto zero_point = v0::Constant::create(decompression_precision, ov::Shape{}, {8.f});
+        auto subtract = std::make_shared<v1::Subtract>(convert, zero_point);
+        auto other_consumer = std::make_shared<v0::Convert>(weights, ov::element::f16);
+        model_ref = std::make_shared<Model>(OutputVector{subtract, other_consumer}, ParameterVector{});
+    }
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+}

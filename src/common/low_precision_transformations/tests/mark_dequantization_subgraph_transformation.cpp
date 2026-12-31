@@ -25,6 +25,8 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/transpose.hpp"
 
 using namespace ov;
 
@@ -1090,4 +1092,61 @@ TEST_F(TransformationTestsF, MarkGatherSubgraph_IndicesAsParam) {
     };
     manager.register_pass<pass::ConvertPrecision>(map);
     comparator.enable(FunctionsComparator::CmpValues::RUNTIME_KEYS);
+}
+
+enum class ZpConvertSibling { Gather, Transpose };
+
+// The zero-point Convert is shared by the dequantization Reshape and by a sibling which is not a Reshape. The sibling
+// output shape is equal to the Reshape target shape, so only a check of the consumer type tells that moving the
+// Reshape above the Convert (which makes the sibling consume the reshaped tensor) is not allowed.
+// ref_model: the expected graph, i.e. the same one with the markup only and without any Convert/Reshape swap.
+static std::shared_ptr<ov::Model> make_zp_convert_sibling_model(ZpConvertSibling sibling_type, bool ref_model) {
+    const size_t N = 16;
+    const bool is_gather = sibling_type == ZpConvertSibling::Gather;
+    const auto reshape_target = is_gather ? std::vector<int64_t>{1, 1, N} : std::vector<int64_t>{N, 1};
+    const auto data_shape = is_gather ? Shape{1, 1, N} : Shape{N, 1};
+
+    auto x = std::make_shared<opset10::Parameter>(element::u8, data_shape);
+    auto z = std::make_shared<opset10::Parameter>(element::u8, Shape{1, N});
+    ParameterVector params{x, z};
+
+    auto xf = std::make_shared<opset10::Convert>(x, element::f32);
+    auto zf = std::make_shared<opset10::Convert>(z, element::f32);
+    auto target = opset10::Constant::create(element::i64, Shape{reshape_target.size()}, reshape_target);
+    auto reshape = std::make_shared<opset10::Reshape>(zf, target, false);
+    auto subtract = std::make_shared<opset10::Subtract>(xf, reshape);
+    auto scale = opset10::Constant::create(element::f32, Shape{1}, {0.5f});
+    auto multiply = std::make_shared<opset10::Multiply>(subtract, scale);
+
+    std::shared_ptr<Node> sibling;
+    if (is_gather) {
+        auto idx = std::make_shared<opset10::Parameter>(element::i32, Shape{1, N});
+        params.push_back(idx);
+        auto axis = opset10::Constant::create(element::i64, Shape{}, {1});
+        sibling = std::make_shared<opset10::Gather>(zf, idx, axis);
+    } else {
+        auto perm = opset10::Constant::create(element::i64, Shape{2}, {1, 0});
+        sibling = std::make_shared<opset10::Transpose>(zf, perm);
+    }
+    OPENVINO_ASSERT(sibling->get_output_shape(0) == reshape->get_output_shape(0));
+
+    if (ref_model) {
+        mark_as_dequantization_node(subtract);
+        mark_as_dequantization_node(multiply);
+        disable_constant_folding(xf);
+        disable_constant_folding(zf);
+    }
+    return std::make_shared<Model>(OutputVector{multiply, sibling}, params);
+}
+
+TEST_F(TransformationTestsF, MarkDequantizationZpConvertSharedWithGatherNotSwapped) {
+    model = make_zp_convert_sibling_model(ZpConvertSibling::Gather, false);
+    model_ref = make_zp_convert_sibling_model(ZpConvertSibling::Gather, true);
+    manager.register_pass<pass::MarkDequantization>(element::TypeVector{element::u8});
+}
+
+TEST_F(TransformationTestsF, MarkDequantizationZpConvertSharedWithTransposeNotSwapped) {
+    model = make_zp_convert_sibling_model(ZpConvertSibling::Transpose, false);
+    model_ref = make_zp_convert_sibling_model(ZpConvertSibling::Transpose, true);
+    manager.register_pass<pass::MarkDequantization>(element::TypeVector{element::u8});
 }
