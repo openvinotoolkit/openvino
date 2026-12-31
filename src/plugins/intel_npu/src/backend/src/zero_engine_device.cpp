@@ -18,6 +18,10 @@ void* ZeroEngineDevice::getHandle() const {
     return _device->getHandle();
 }
 
+std::shared_ptr<IDriver> ZeroEngineDevice::getDriver() const {
+    return _device->getDriver();
+}
+
 std::string ZeroEngineDevice::getName() const {
     return _device->getName();
 }

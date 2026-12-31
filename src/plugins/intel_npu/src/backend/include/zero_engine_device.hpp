@@ -20,6 +20,7 @@ public:
     ZeroEngineDevice(const std::shared_ptr<ZeroInitStructsHolder>& initStructs);
 
     void* getHandle() const override;
+    std::shared_ptr<IDriver> getDriver() const override;
     std::string getName() const override;
     std::string getFullDeviceName() const override;
     Uuid getUuid() const override;
