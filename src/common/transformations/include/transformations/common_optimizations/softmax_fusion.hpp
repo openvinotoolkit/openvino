@@ -17,7 +17,10 @@ class TRANSFORMATIONS_API SoftmaxFusion;
 
 /**
  * @ingroup ov_transformation_common_api
- * @brief SoftmaxFusion transformation replaces following graphs:
+ * @brief Fuses exponential normalization, with or without a maximum shift, into a single Softmax.
+ *
+ * Subtracting the maximum improves numerical stability without changing the normalized result.
+ * The pass recognizes both forms below:
  *
  *            +---------------+
  *            │               │
@@ -94,11 +97,25 @@ class TRANSFORMATIONS_API SoftmaxFusion;
  *             │             │
  *             +-------------+
  *
+ * The ONNX frontend can also guard the maximum against an empty reduction axis:
+ * @code
+ *   length = Gather(ShapeOf(x), axes, 0)
+ *   empty  = ReduceLogicalOr(Equal(length, 0), 0)
+ *   max    = ReduceMax(x, axes, keep_dims=true)
+ *   shift  = Select(empty, scalar_fallback, max)
+ *   e      = Exp(Subtract(x, shift))
+ *   Divide(e, ReduceSum(e, sum_axes))  ->  Softmax(x, axis)
+ * @endcode
  *
- * to a single Softmax node
+ * In all three forms, the input rank must be static. ReduceSum and, when present,
+ * ReduceMax each take a one-element constant identifying the same axis after
+ * normalization of negative axes.
  *
- * * Restrictions:
- *   - ReduceMax and ReduceSum axes must be scalar constants and they have to point to the same axis
+ * The guard must test the length of that axis on the same input x. Gather shares
+ * its indices constant with ReduceMax. For rank-one inputs, ShapeOf(x) alone can
+ * supply the length if the identity Gather was folded. The condition and fallback
+ * must be scalars, and the guarded ReduceMax must keep dimensions. The fallback
+ * is selected only when the Softmax output has no elements, so its value is immaterial.
  */
 
 class ov::pass::SoftmaxFusion : public ov::pass::MatcherPass {

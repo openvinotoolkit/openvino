@@ -6402,6 +6402,29 @@ static ov::Core create_core_with_template_plugin() {
     return core;
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_max_empty_dimension) {
+    auto core = create_core_with_template_plugin();
+    auto model = convert_model("reduce_max_empty_dimension.onnx");
+    auto request = core.compile_model(model, s_device).create_infer_request();
+
+    // A ULP comparison may accept the lowest finite float instead of negative infinity.
+    request.set_input_tensor(Tensor(element::f32, Shape{2, 0}));
+    request.infer();
+    const auto empty = request.get_output_tensor();
+    ASSERT_EQ(empty.get_shape(), (Shape{2, 1}));
+    for (size_t i = 0; i < empty.get_size(); ++i) {
+        EXPECT_EQ(empty.data<const float>()[i], -std::numeric_limits<float>::infinity());
+    }
+
+    std::vector<float> values{-4.f, -2.f, 1.f, 3.f};
+    request.set_input_tensor(Tensor(element::f32, Shape{2, 2}, values.data()));
+    request.infer();
+    const auto nonempty = request.get_output_tensor();
+    ASSERT_EQ(nonempty.get_shape(), (Shape{2, 1}));
+    EXPECT_EQ(nonempty.data<const float>()[0], -2.f);
+    EXPECT_EQ(nonempty.data<const float>()[1], 3.f);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_bf16_precision) {
     constexpr size_t half = 20000;
     std::vector<ov::bfloat16> probabilities(half, ov::bfloat16(1.0f / 256.0f));
